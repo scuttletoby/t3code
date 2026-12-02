@@ -58,13 +58,13 @@ CLAUDE_OPTION_IDS = ('effort', ULTRACODE_OPTION_ID, 'contextWindow', 'fastMode',
 # value is refused (#629)
 CLAUDE_BOOLEAN_IDS = ('fastMode', 'thinking')
 # The option id each of T3's built-in drivers reads its reasoning level from, as the guard already knew it for Claude
-# (#629; a test reads each one from T3's code and keeps the list of built-in drivers in step). A pick of such a row
-# must name its effort there: under another id the driver ignores, it runs its default or the parent's level.
+# (#629; a test reads the current ids from T3's code). Keep retired drivers' ids for older linked servers.
+# A pick of such a row must name its effort there, or the driver runs its default or the parent's level.
 DRIVER_EFFORT_IDS = {
     CLAUDE_DRIVER: 'effort',          # apps/server/src/claudeModelOptions.ts
     'codex': 'reasoningEffort',       # apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
     'fx': 'effort',                   # packages/provider-fx/src/server/acpSupport.ts FX_EFFORT_CONFIG_ID
-    'grok': 'reasoningEffort',        # packages/provider-grok/src/server/adapter.ts GROK_REASONING_EFFORT_OPTION_ID
+    'grok': 'reasoningEffort',        # retired built-in, still used by older linked servers
     'kiro': 'reasoningEffort',        # packages/provider-kiro/src/server/adapter.ts applyKiroEffort
     'muse': 'reasoningEffort',        # packages/provider-muse/src/server/adapter.ts selectionEffort
     'opencode': 'variant',            # packages/provider-opencode/src/server/OpenCodeRuntime.ts openCodeVariant
@@ -74,10 +74,10 @@ DRIVER_EFFORT_IDS = {
 # a Cursor model's parameter). Their rows, like those of any driver not known here, list it in effortOptionIds; a
 # row with efforts and no such id refuses every T3 pick (fail closed).
 AGENT_NAMED_EFFORT_DRIVERS = ('acpRegistry', 'antigravity', 'cursor')
-# Every built-in driver kind of T3 (a contract test reads the list from T3's code). A row naming one of them in
+# Current and retired built-in driver kinds. A row naming one of them in
 # another case or with spaces around it is refused: a pick of it could run on that driver's instance, which the
 # guard would then check with the wrong row's ids (#638 review).
-BUILT_IN_DRIVER_KINDS = tuple(DRIVER_EFFORT_IDS) + AGENT_NAMED_EFFORT_DRIVERS
+KNOWN_DRIVER_KINDS = tuple(DRIVER_EFFORT_IDS) + AGENT_NAMED_EFFORT_DRIVERS
 # Option ids of a built-in driver that pick an agent, which brings settings the guard cannot see: an OpenCode "agent"
 # (packages/provider-opencode/src/server/adapter.ts turnPromptOptions; its own prompt, tools and settings) and a
 # Kiro "mode" (packages/provider-kiro/src/server/acpSupport.ts KIRO_AGENT_CONFIG_ID, which switches Kiro's agent and
@@ -223,7 +223,7 @@ def parse_policy(text, path):
     for i, raw in enumerate(policy['allow']):
         where = f'{path}.allow[{i}]'
         row = machine_file.fields(raw, ROW, where)
-        twin = [k for k in BUILT_IN_DRIVER_KINDS
+        twin = [k for k in KNOWN_DRIVER_KINDS
                 if k != row['driver'] and k.casefold() == js_trim(row['driver']).casefold()]
         if twin:
             raise PolicyError(f'{where}.driver: {row["driver"]!r} is not T3\'s driver kind {twin[0]!r}: write it '

@@ -649,6 +649,28 @@ class Recording(Base):
         self.assertEqual(heavy.job_options(['--measure', 'k'])[0], 'usage')
         self.assertEqual(heavy.job_options(['npm', 'test']), (None, ['npm', 'test']))
 
+    def test_legacy_stored_kind_names_keep_history_and_kinds_valid(self):
+        # Stored history and kinds files with legacy trailing-dot names (e.g. "build.") must stay readable
+        # so an upgrade never discards history for valid kinds.
+        with tempfile.TemporaryDirectory() as d:
+            hist = os.path.join(d, self.m.HISTORY)
+            lines = ([json.dumps({'v': 1, 'kind': 'build.', 'usedMb': 500, 'peakMb': 500, 'needMb': 500,
+                                  'end': 'exited', 'code': 0})] * 2
+                     + [json.dumps({'v': 1, 'kind': 'test', 'usedMb': 800, 'peakMb': 800, 'needMb': 800,
+                                    'end': 'exited', 'code': 0})] * 8)
+            with open(hist, 'w', encoding='utf-8') as f:
+                f.write('\n'.join(lines) + '\n')
+            records, note = self.m.read_history(d)
+            self.assertIsNotNone(records, note)
+            self.assertIsNone(note)
+            self.assertEqual(len(records), 10)
+            kinds_path = os.path.join(d, 'kinds.json')
+            with open(kinds_path, 'w', encoding='utf-8') as f:
+                json.dump({'version': 1, 'kinds': {'build.': {'fallbackMb': 1024}, 'test': {'fallbackMb': 1024}}}, f)
+            cfg = self.m.load_kinds(kinds_path)
+            self.assertIn('build.', cfg['kinds'])
+            self.assertIn('test', cfg['kinds'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

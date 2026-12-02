@@ -1305,6 +1305,7 @@ const c = log("agent(") || items.map(i => i.agent)
                 {'driver': 'opencode', 'model': 'example-oc', 'efforts': ['low']},
                 {'driver': 'pi', 'model': 'example-pi', 'efforts': ['low']},
                 {'driver': 'fx', 'model': 'example-fx', 'efforts': ['low']},
+                # Older linked servers can still use the retired driver.
                 {'driver': 'grok', 'model': 'example-grok', 'efforts': ['low']},
                 # the README's old advice for Codex: list reasoningEffort; still works, and is the same id
                 {'driver': 'codex', 'model': 'example-codex-listed', 'efforts': ['low'],
@@ -1436,7 +1437,7 @@ const c = log("agent(") || items.map(i => i.agent)
         typo = {'driver': 'Codex', 'model': 'example-oc', 'efforts': ['low'], 'effortOptionIds': ['thought_level']}
         t = 'mcp__t3-code__t3_thread_launch'
         pick = {'modelSelection': {'model': 'example-oc', 'options': {'thought_level': 'low'}}}
-        for kind in model_guard.BUILT_IN_DRIVER_KINDS:
+        for kind in model_guard.KNOWN_DRIVER_KINDS:
             for spelling in {kind.upper(), kind.capitalize(), kind.lower(), f' {kind}', f'{kind}\u00a0'} - {kind}:
                 row = dict(typo, driver=spelling)
                 for mode in model_guard.MODES:
@@ -2345,10 +2346,6 @@ class Contract(unittest.TestCase):
             ('packages/provider-fx/src/server/acpSupport.ts', r'const FX_EFFORT_CONFIG_ID = "{}";'),
             ('packages/provider-fx/src/server/acpSupport.ts',
              r'getModelSelectionStringOptionValue\(modelSelection, FX_EFFORT_CONFIG_ID\)')]),
-        'GrokDriver': ('packages/provider-grok/src/client.ts', [
-            ('packages/provider-grok/src/server/adapter.ts', r'const GROK_REASONING_EFFORT_OPTION_ID = "{}";'),
-            ('packages/provider-grok/src/server/adapter.ts',
-             r'getModelSelectionStringOptionValue\(\s*modelSelection,\s*GROK_REASONING_EFFORT_OPTION_ID,?\s*\)')]),
         'KiroDriver': ('packages/provider-kiro/src/client.ts', [('packages/provider-kiro/src/server/adapter.ts', READ)]),
         'MuseDriver': ('packages/provider-muse/src/client.ts', [('packages/provider-muse/src/server/adapter.ts', READ)]),
         # OpenCode reads its effort in one helper, openCodeVariant, which both adapters call
@@ -2452,8 +2449,9 @@ class Contract(unittest.TestCase):
                     self.assertRegex(self.read_repo(path), pattern.replace('{}', re.escape(effort_id)),
                                      f'{path}: {kind} no longer reads its effort from {effort_id!r}: update '
                                      'DRIVER_EFFORT_IDS and the README')
-        self.assertEqual(sorted(kinds.values()), sorted(set(model_guard.DRIVER_EFFORT_IDS) |
-                                                        set(model_guard.AGENT_NAMED_EFFORT_DRIVERS)))
+        # Grok no longer ships with T3, but a linked server on an older version can still run it.
+        self.assertEqual(model_guard.DRIVER_EFFORT_IDS['grok'], 'reasoningEffort')
+        self.assertEqual(set(kinds.values()), set(model_guard.KNOWN_DRIVER_KINDS) - {'grok'})
         self.assertFalse(set(model_guard.DRIVER_EFFORT_IDS) & set(model_guard.AGENT_NAMED_EFFORT_DRIVERS))
         self.assertEqual(kinds['ClaudeDriver'], model_guard.CLAUDE_DRIVER)
         # an OpenCode agent may set its own model: the guard never takes it as an option that changes neither
@@ -2465,7 +2463,6 @@ class Contract(unittest.TestCase):
         self.assertRegex(self.read_repo('packages/provider-kiro/src/server/adapter.ts'),
                          r'getModelSelectionStringOptionValue\(modelSelection, KIRO_AGENT_CONFIG_ID\)')
         self.assertEqual(model_guard.DRIVER_MODEL_OPTION_IDS, {'kiro': ('mode',), 'opencode': ('agent',)})
-        self.assertEqual(sorted(model_guard.BUILT_IN_DRIVER_KINDS), sorted(kinds.values()))
 
     def test_the_example_policy_is_valid(self):
         with open(os.path.join(KIT, 'model-policy.example.json'), encoding='utf-8') as f:
