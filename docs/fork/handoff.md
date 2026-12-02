@@ -30,7 +30,12 @@ settings first: with a mode other than `handoff` it reads nothing more and sends
 - **Before the account runs out.** With an [account order](#on-the-account-order) set, at the end
   of a turn on an account that is at its limit, a thread hands off at any size from 20,000 when an
   account in the order has room for the new session.
-- Never after a failed or interrupted run, after a `/compact`, or after a handoff run.
+- **After a run that stopped at the usage limit.** With an account order set, a run that failed
+  at its account's usage limit (upstream's `usage_limit` failure) hands off at its end when an
+  account in the order has room for the new session. See
+  [A run that already stopped at the limit](#a-run-that-already-stopped-at-the-limit).
+- Never after any other failed run or an interrupted one, after a `/compact`, or after a handoff
+  run.
 - Under 20,000 tokens never.
 
 Token counts are the provider's own last reading for the active session. A provider that reports
@@ -113,9 +118,7 @@ default), a handoff runs as before.
 - A thread the person pinned (or set to `pause`) in
   [`server.accountThreadRules`](README.md#serveraccountthreadrules) is never moved by the order and
   never handed off for its account; the `Account order:` line says so when an account is spent.
-- A run that already failed at the limit is not handed off (as every failed run); the thread waits
-  for a person or a later part of
-  [#877](https://github.com/scuttletoby/t3code/issues/877).
+- A run that already failed at the limit moves the thread too: see below.
 
 - A thread moves off an account once per reset window. When a sent handoff moved the new session
   off a spent account, T3 keeps that move (from, to, when, and when the spent account's full
@@ -152,6 +155,29 @@ default), a handoff runs as before.
 Apart from the kept move, nothing is stored for it: each read of the thread (the turn end, the
 settle, the send) reads the paces again, so a restart or a second trigger decides from the usage of
 its own moment, and the handoff's per-run ids still send it at most once.
+
+### A run that already stopped at the limit
+
+When a turn fails because its account hit its usage limit, its end hands off when the order has an
+account with room that lists the same model (the reason `limit`), at any size from 20,000:
+
+- **Its account counts as spent**, whatever its usage reading says (stale, not read yet, or room
+  left): the failure is newer. The `Account order:` line then says `its last run stopped at the
+  usage limit` where it would name the spent windows.
+- **No write turn.** It would run on the spent account and fail too, so with the `agent` source the
+  message says the old session wrote none and carries parts 1, 3 and 4. The `command` source still
+  runs (it uses no account).
+- **Its request is not done**, and part 1 says so. What the new session does with it follows
+  upstream's `autoResumeLimitedThreads`: on, the rules tell it to carry the request on; off (the
+  default), it replies with one line saying the request is not done and waits for a person, as the
+  thread would have waited for the reset.
+- **It alerts.** The relay shows the run's failure, not a finish, so the handoff run is loud.
+- **No room, another failure, an interrupted run, or no order:** nothing changes; upstream's limit
+  recovery (a wait for the reset) goes on as before. After a handoff, that recovery no longer applies:
+  the thread's latest run is the handoff run, not the failed one.
+- **A restart before the send** reads the thread again at start (within the same lookback as the
+  idle timer) and decides as the run's end would, with the same per-run ids, so at most one
+  handoff is sent.
 
 ## Hand off now
 
