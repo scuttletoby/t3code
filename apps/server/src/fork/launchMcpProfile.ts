@@ -1,10 +1,11 @@
 /**
  * Fork: a thread started by a narrower thread (`t3_thread_launch`, `create_threads`, a
  * `schedule_task` whose runs start new threads, a `t3_thread_transfer` fork) is refused unless its
- * profile is within the starter's. The assistant's lineage, and one marked outside input
- * (`outsideInputMarks.ts`), mark what they start or are refused; `delegate_task` cuts to the parent.
+ * profile is within the starter's or the starter is the assistant. The assistant's lineage, and one
+ * marked outside input, mark what they start or are refused; `delegate_task` cuts to the parent.
  */
 import {
+  currentAssistantThreadId,
   type EnvironmentId,
   OrchestratorMcpFailure,
   type OrchestrationV2ThreadShell,
@@ -120,10 +121,24 @@ const markIfAssistant = (
       );
 
 /**
+ * The thread that holds `threadRoles.assistant` now (assistantSenderRole.ts; `null` when unread)
+ * may start work in any project here, as the owner decided. Only a launch whose new thread has an
+ * id, so it is marked first and gets the owner's rule; threads it started keep the check.
+ */
+const startsWorkAnywhere = (
+  launcher: LineageThread,
+  own: McpProfileResolved,
+  launched: Launched,
+): boolean =>
+  own.assistantLineage &&
+  launched.threadId !== undefined &&
+  launcher.id === currentAssistantThreadId();
+
+/**
  * Refuses a launch whose new top-level thread in `projectId` would get anything the launcher's
- * profile does not keep. No calling thread is not checked. The assistant's lineage, on any
- * profile, marks the new thread, so it gets the owner's rule though it has no parent; a lineage
- * marked outside input marks it too, so it gets the read host tools at most.
+ * profile does not keep, unless the launcher is the assistant; no calling thread is not checked.
+ * The assistant's lineage marks the new thread, so it gets the owner's rule though it has no
+ * parent; a lineage marked outside input marks it too, so it gets the read host tools at most.
  */
 export const makeLaunchMcpProfileCheck = Effect.gen(function* () {
   const reads = yield* makeThreadMcpProfileReads;
@@ -136,7 +151,9 @@ export const makeLaunchMcpProfileCheck = Effect.gen(function* () {
     if (launcher === undefined) return;
     const profileFor = yield* Effect.mapError(reads, launcherUnknown);
     const own = yield* Effect.mapError(profileFor(launcher), launcherUnknown);
-    if (!isEveryMcpTool(own.profile)) yield* checkWithin(profileFor, own, launched);
+    if (!isEveryMcpTool(own.profile) && !startsWorkAnywhere(launcher, own, launched)) {
+      yield* checkWithin(profileFor, own, launched);
+    }
     yield* markIfAssistant(marks, own, launched.threadId);
     yield* outsideInput.carry(launcher, launched.threadId, "the new thread");
   });
