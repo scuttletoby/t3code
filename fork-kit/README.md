@@ -15,6 +15,7 @@ Every kit follows the same pattern:
 
 | Kit                                          | What                                                                                                                                                                                                                                                                            |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [adopt](adopt/README.md)                     | `fork-adopt` part 1: a repository's GitHub side (rulesets, Actions settings, secret names) shown in a template's form and planned against one; read only, no installer                                                                                                          |
 | [agent-guards](agent-guards/README.md)       | Claude Code hooks that guard every agent on a machine: no disabling Actions, no piped capacity check, a memory index in budget, no stop with a background command, agent slots (Linux)                                                                                          |
 | [ci-lane](ci-lane/README.md)                 | `ci-lane`: the own CI lane in shadow: runs the fork's own tests of trusted heads on fleet machines from the shared plan file, posts one non-required check per head, compares with Actions (parity report); timer every 2 minutes, off until a user enables it (Linux, systemd) |
 | [claude-login](claude-login/README.md)       | `claude-login`: sign Claude Code accounts in on a machine with no browser (the owner opens a link, an agent types the code), and an hourly check that opens an issue before a login ends (Linux, tmux, gh)                                                                      |
@@ -40,8 +41,9 @@ Every kit follows the same pattern:
 private machine file (`/etc/fork-kit/machine.json`) where the facts of one machine live, and the installer and
 bootstrap of the agent-guards, ci-lane, claude-login, cleaner, gardener, golive, schedule-kick and update-policy kits.
 
-[review](review/README.md), [toolfit](toolfit/README.md), [labels](labels/README.md),
+[review](review/README.md), [adopt](adopt/README.md), [toolfit](toolfit/README.md), [labels](labels/README.md),
 [placement-facts](placement-facts/README.md) and [claude-settings](claude-settings/README.md) have no installer: review
 is a skill, docs and tools an agent uses from a checkout of the fork, beside the merge gate whose parser it imports;
-toolfit is a skill and the checker of the report it writes, also used from a checkout; placement-facts holds example
-scripts a person copies and edits; claude-settings is one command run from a checkout.
+adopt is one command run from a checkout; toolfit is a skill and the checker of the report it writes, also used from a
+checkout; placement-facts holds example scripts a person copies and edits; claude-settings is one command run from a
+checkout.
