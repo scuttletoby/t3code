@@ -2180,7 +2180,9 @@ jobs:
 
           # `changes` outputs that say which jobs run and how much: a full suite has each exactly so.
           FULL = {'typecheck': 'true', 'build': 'true', 'desktop_launch': 'true', 'test': 'true', 'test_web': 'true',
-                  'test_server': 'true', 'rust': 'true', 'release_smoke': 'true', 'test_packages': ''}
+                  'test_server': 'true', 'rust': 'true', 'release_smoke': 'true', 'test_packages': '',
+                  'tooling': 'all', 'action_tests': 'true', 'kit_tests': 'true', 'kit_root_tests': 'true',
+                  'secret_tests': 'true'}
           # `changes` outputs that do not narrow the suite (the macOS lint is judged by its job's result).
           NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
                        'tested_main', 'probe_seconds', 'tested_tree', 'tested_by', 'tested_by_url'}

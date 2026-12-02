@@ -2,6 +2,7 @@
   "mode": "declared",
   "tests": [
     ".github/scripts/fork-ci-tests.test.cjs",
+    ".github/scripts/fork-ci-quarantine.test.cjs",
     ".github/scripts/fork-ci-cache-keys.test.cjs",
     ".github/scripts/fork-merge-skip.test.cjs",
     ".github/scripts/fork-checks-ran.test.py",
@@ -44,8 +45,10 @@
     ".github/scripts/fork-temp-files.test.sh",
     ".github/scripts/fork-secret-scan.test.sh",
     ".github/scripts/fork-setup-copy-check.test.cjs",
+    ".github/scripts/fork-test-names-check.test.cjs",
     ".github/scripts/fork-test-seconds.test.cjs",
     ".github/scripts/fork-test-shards.test.cjs",
+    ".github/scripts/fork-tested-tree.test.py",
     ".github/scripts/fork-tests-drift.test.cjs",
     ".github/scripts/fork-typecheck-failures.test.py",
     ".github/scripts/fork-upstream-files-check.test.cjs",
@@ -79,12 +82,14 @@
     "fork-ci/actions/pr-queue/review_glob.test.py",
     "fork-ci/actions/pr-queue/review_judge.test.py",
     "fork-ci/actions/pr-queue/tested-base/tested_base.test.py",
+    "fork-ci/actions/root-cause/root_cause.test.py",
     "fork-ci/actions/test-select/test-select.test.py",
     "fork-ci/actions/test-select/trace-check.test.py",
     "fork-ci/actions/weakened-tests/weakened_tests.test.py",
     "fork-ci/lanes/lanes.test.py",
     "fork-ci/laws/laws.test.py",
     "fork-kit/agent-guards/tests/actions-disable.test.py",
+    "fork-kit/adopt/tests/adopt.test.py",
     "fork-kit/agent-guards/tests/agent-slots.test.py",
     "fork-kit/agent-guards/tests/batch-nudge.test.py",
     "fork-kit/agent-guards/tests/bg-guard.test.py",
@@ -100,7 +105,9 @@
     "fork-kit/agent-guards/tests/poll-loop.test.py",
     "fork-kit/agent-guards/tests/read-size.test.py",
     "fork-kit/agent-guards/tests/rule-guard.test.py",
+    "fork-kit/agent-guards/tests/usage-guard.test.py",
     "fork-kit/agent-guards/tests/wiring.test.py",
+    "fork-kit/ci-lane/tests/install.test.py",
     "fork-kit/ci-lane/tests/lane.test.py",
     "fork-kit/ci-lane/tests/parity.test.py",
     "fork-kit/ci-lane/tests/parts.test.py",
@@ -112,6 +119,7 @@
     "fork-kit/cleaner/tests/dedupe.test.py",
     "fork-kit/cleaner/tests/engine.test.py",
     "fork-kit/cleaner/tests/guard.test.py",
+    "fork-kit/cleaner/tests/idle.test.py",
     "fork-kit/cleaner/tests/install.test.py",
     "fork-kit/cleaner/tests/report.test.py",
     "fork-kit/cleaner/tests/scratch.test.py",
@@ -124,6 +132,7 @@
     "fork-kit/desk/tests/install.test.py",
     "fork-kit/desk/tests/windows.test.py",
     "fork-kit/gardener/tests/checks.test.py",
+    "fork-kit/gardener/tests/ci_cost.test.py",
     "fork-kit/gardener/tests/install.test.py",
     "fork-kit/gardener/tests/report.test.py",
     "fork-kit/gardener/tests/run.test.py",
@@ -236,6 +245,11 @@
     }
   ],
   "inputs": [
+    {
+      "test": "fork-ci/actions/root-cause/**",
+      "reads": ["fork-ci/actions/root-cause/**"],
+      "why": "the action, root-cause checker and test fixtures"
+    },
     {
       "test": "fork-ci/actions/checkout-state/**",
       "reads": ["fork-ci/actions/checkout-state/**"],
@@ -486,6 +500,11 @@
       "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
     },
     {
+      "test": "fork-kit/adopt/**",
+      "reads": ["fork-kit/adopt/**"],
+      "why": "the adopter, its example template and test fixtures"
+    },
+    {
       "test": "fork-kit/agent-guards/**",
       "reads": [
         ".github/fork-actions-policies.json",
@@ -620,7 +639,12 @@
     },
     {
       "test": "fork-kit/ci-lane/**",
-      "reads": [".github/fork-ci-plan.json", ".github/fork-fleet.json", "fork-kit/ci-lane/**"],
+      "reads": [
+        ".github/fork-ci-plan.json",
+        ".github/fork-fleet.json",
+        ".github/scripts/fork-fleet-launch.sh",
+        "fork-kit/ci-lane/**"
+      ],
       "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
     },
     {
@@ -673,6 +697,7 @@
         "docs/fork/**",
         "fork-ci/actions/pr-queue/**",
         "fork-kit/agent-guards/**",
+        "fork-kit/ci-lane/sbin/ci-lane-install",
         "fork-kit/claude-login/**",
         "fork-kit/cleaner/**",
         "fork-kit/common/**",
@@ -848,8 +873,6 @@
         "packages/provider-cursor/src/client.ts",
         "packages/provider-fx/src/client.ts",
         "packages/provider-fx/src/server/acpSupport.ts",
-        "packages/provider-grok/src/client.ts",
-        "packages/provider-grok/src/server/adapter.ts",
         "packages/provider-kiro/src/client.ts",
         "packages/provider-kiro/src/server/acpSupport.ts",
         "packages/provider-kiro/src/server/adapter.ts",
@@ -1378,6 +1401,21 @@
       "test": ".github/scripts/fork-workflow-triggers.test.cjs",
       "reads": [".github/**"],
       "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-ci-quarantine.test.cjs",
+      "reads": [".github/**"],
+      "why": "the test runner and its quarantine ledger"
+    },
+    {
+      "test": ".github/scripts/fork-test-names-check.test.cjs",
+      "reads": [".github/**", "docs/fork/tooling-tests.md"],
+      "why": "the test-name checker, its allowlist and tooling test rules"
+    },
+    {
+      "test": ".github/scripts/fork-tested-tree.test.py",
+      "reads": [".github/**", "apps/web/package.json", "pnpm-workspace.yaml"],
+      "why": "the tested-tree lookup, cache inputs and workflow wiring"
     },
     {
       "test": ".github/scripts/fork-tooling-select.test.py",

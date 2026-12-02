@@ -127,12 +127,13 @@ TRACE_HUBS = {
                                          'the app files their scripts import',
 }
 # Tests whose (partial) trace is not held to their reads: {test: the hub of TRACE_HUBS its trace reaches}. Their reads
-# are the map's word alone (each reads `.github/**` or wider, bounded by its job's checkout). The check fails for an
+# are listed in the map and bounded by each job's checkout. The check fails for an
 # entry whose test's trace no longer reaches the hub, or finds no read its reads miss: drop it then, and the test is
 # held to the map again.
 TRACE_EXEMPT = {
     t: '.github/scripts/fork-ci-tests.cjs' for t in (
         '.github/scripts/fork-ci-plan.test.py',
+        '.github/scripts/fork-ci-quarantine.test.cjs',
         '.github/scripts/fork-follow-config.test.cjs',
         '.github/scripts/fork-follow-config.test.sh',
         '.github/scripts/fork-follow.test.sh',
@@ -145,6 +146,18 @@ TRACE_EXEMPT = {
         '.github/scripts/fork-tooling-select.test.py',
         '.github/scripts/fork-workflow-triggers.test.cjs',
         'fork-kit/agent-guards/tests/kitcmds.test.py',
+        # The launcher names the runner for its CI lane. These tests read the launcher's contract or exercise the
+        # fleet's desk, refresh and isolation paths, without running the repository's tooling suite through it.
+        '.github/scripts/fork-fleet-desk-agent.test.py',
+        '.github/scripts/fork-fleet-desk-seed.test.py',
+        '.github/scripts/fork-fleet-desk.test.py',
+        '.github/scripts/fork-fleet-refresh.test.py',
+        '.github/scripts/fork-fleet-walls-contract.test.py',
+        '.github/scripts/fork-fleet-walls-wsl2.test.py',
+        '.github/scripts/fork-fleet-walls.test.py',
+        'fork-kit/ci-lane/tests/parts.test.py',
+        'fork-kit/desk/tests/install.test.py',
+        'fork-kit/desk/tests/windows.test.py',
     )
 }
 
