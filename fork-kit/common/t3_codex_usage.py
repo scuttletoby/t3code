@@ -3,6 +3,7 @@ import argparse
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -11,8 +12,13 @@ import sys
 
 DEFAULT_COOLDOWN_HOURS = 4
 FUTURE_SKEW_S = 60
-CONFIG_KEYS = ('unsupportedCooldownHours', 'stateDatabase', 'remoteCodexUsage')
-METER_KEYS = ('unsupportedCooldownHours', 'maxUsedPercentByAccount', 'maxUsedPercent', 'maxAgeMinutes')
+RESERVE_RELEASE_S = 12 * 3600
+DEFAULT_PACE_BAND = 5.0
+WINDOW_KINDS = ('session', 'weekly', 'monthly', 'other')
+CONFIG_KEYS = ('unsupportedCooldownHours', 'stateDatabase', 'remoteCodexUsage',
+               'usageReadingsDir', 'remoteAntigravityUsage', 'pacing', 'usagePacing')
+METER_KEYS = ('unsupportedCooldownHours', 'maxUsedPercentByAccount', 'maxUsedPercent', 'maxAgeMinutes',
+              'pacing', 'usagePacing')
 
 
 def valid_instance_id(value):
@@ -24,6 +30,161 @@ def read_time(value):
     if time.tzinfo is None:
         raise ValueError('timestamp has no timezone')
     return time
+
+
+def _finite_number(value):
+    return type(value) is int or (isinstance(value, float) and math.isfinite(value))
+
+
+def _pacing_entry(cfg, meter):
+    """Resolve effective pacing settings for `meter`, or None when pacing is not configured."""
+    if not isinstance(cfg, dict):
+        return None
+    p_cfg = cfg.get('pacing')
+    up_cfg = cfg.get('usagePacing')
+    entry = {}
+    active = False
+    if isinstance(p_cfg, dict):
+        if p_cfg.get('enabled') is True:
+            active = True
+        for key in ('reservePercent', 'bandPercent', 'burnFirst', 'burnFirstWindows', 'noLimits', 'enabled'):
+            if key in p_cfg:
+                entry[key] = p_cfg[key]
+        if 'reservePercent' in p_cfg and p_cfg.get('enabled') is not False:
+            active = True
+        accounts = p_cfg.get('accounts')
+        if isinstance(accounts, dict) and isinstance(accounts.get(meter), dict):
+            entry.update(accounts[meter])
+            active = entry.get('enabled', True) is not False
+    if isinstance(up_cfg, dict) and isinstance(up_cfg.get(meter), dict):
+        entry.update(up_cfg[meter])
+        active = entry.get('enabled', True) is not False
+    if not active or entry.get('enabled') is False or entry.get('noLimits') is True:
+        return None
+    return entry
+
+
+def _burn_first_window_kinds(entry):
+    """Match T3's burnFirstWindowKinds: none without burnFirst, all kinds without a list,
+    exact listed kinds when a list is given (an empty list means even pace for every window)."""
+    if entry.get('burnFirst') is not True:
+        return ()
+    if 'burnFirstWindows' not in entry or entry['burnFirstWindows'] is None:
+        return WINDOW_KINDS
+    bf_windows = entry['burnFirstWindows']
+    if not isinstance(bf_windows, list):
+        return ()
+    return tuple(k for k in bf_windows if k in WINDOW_KINDS)
+
+
+def _validate_pacing_entry(entry, meter):
+    reserve = entry.get('reservePercent', 0)
+    band = entry.get('bandPercent', DEFAULT_PACE_BAND)
+    if not _finite_number(reserve) or not 0 <= reserve <= 100:
+        return None, None, f'invalid pacing reservePercent for {meter}'
+    if not _finite_number(band) or not 0 <= band <= 100:
+        return None, None, f'invalid pacing bandPercent for {meter}'
+    return float(reserve), float(band), None
+
+
+def _pace_window_verdict(entry, reserve, band, meter, window, now):
+    """Evaluate one window against T3's UsagePacer math. Returns (verdict, reason, message)."""
+    if not isinstance(window, dict):
+        return 'unknown', 'invalid', f'corrupt usage reading for {meter}'
+    label = window.get('label') or window.get('id') or 'window'
+    used = window.get('usedPercent')
+    if not _finite_number(used) or used < 0:
+        return 'unknown', 'invalid', f'corrupt usage reading for {meter} ({label})'
+    reset_raw = window.get('resetsAt')
+    secs_left = None
+    if reset_raw is not None:
+        if not isinstance(reset_raw, str) or not reset_raw:
+            return 'unknown', 'invalid', f'corrupt usage reading for {meter} ({label})'
+        try:
+            reset_at = read_time(reset_raw)
+        except ValueError:
+            return 'unknown', 'invalid', f'corrupt usage reading for {meter} ({label})'
+        secs_left = (reset_at - now).total_seconds()
+        if secs_left <= 0:
+            return 'unknown', 'resetPassed', f'{meter} usage window expired ({label} resetPassed)'
+    dur_raw = window.get('windowDurationMins')
+    dur_mins = float(dur_raw) if _finite_number(dur_raw) and dur_raw > 0 else None
+    pace_pct = None
+    if secs_left is not None and dur_mins is not None:
+        length_s = dur_mins * 60.0
+        elapsed = max(0.0, min(1.0, (length_s - secs_left) / length_s))
+        pace_pct = elapsed * 100.0
+    hours_left_share = None if secs_left is None else min(1.0, secs_left / RESERVE_RELEASE_S)
+    effective_reserve = 0.0 if reserve == 0 else (None if hours_left_share is None else reserve * hours_left_share)
+    ceiling = None if effective_reserve is None else 100.0 - effective_reserve
+    w_kind = window.get('kind')
+    window_burns_first = w_kind in _burn_first_window_kinds(entry)
+    if ceiling is None:
+        target = None
+    elif window_burns_first:
+        target = ceiling
+    elif pace_pct is None:
+        target = None
+    else:
+        target = min(pace_pct, ceiling)
+    if target is None or ceiling is None:
+        return 'unknown', 'noResetClock', f'{meter} usage pace unknown ({label} noResetClock)'
+    ceiling_binds = window_burns_first or pace_pct is None or ceiling < pace_pct
+    if used >= ceiling:
+        return 'ahead', 'reserve', f'{meter} is over usage reserve ({label} {used:g}% >= {ceiling:.0f}% ceiling)'
+    if ceiling_binds:
+        return 'behind', None, None
+    gap = used - target
+    if gap > band:
+        return 'ahead', 'pace', f'{meter} is ahead of usage pace ({label} {used:g}% used, pace {pace_pct:.0f}%)'
+    if gap < -band:
+        return 'behind', None, None
+    return 'onPace', None, None
+
+
+def pace_problem(cfg, meter, window, now):
+    """None when `window` is within its configured pace line and reserve, else why it is held."""
+    entry = _pacing_entry(cfg, meter)
+    if entry is None:
+        return None
+    reserve, band, err = _validate_pacing_entry(entry, meter)
+    if err:
+        return err
+    verdict, _, msg = _pace_window_verdict(entry, reserve, band, meter, window, now)
+    return msg if verdict in ('ahead', 'unknown') else None
+
+
+def pace_windows_problem(cfg, meter, windows, now):
+    """Evaluate a window set with T3's UsagePacer instanceVerdict semantics.
+    None when the instance has pace room (or pacing is off), else why it is held."""
+    entry = _pacing_entry(cfg, meter)
+    if entry is None:
+        return None
+    reserve, band, err = _validate_pacing_entry(entry, meter)
+    if err:
+        return err
+    if not isinstance(windows, list) or not windows:
+        return f'{meter} usage pace unknown (emptyRead)'
+    seen_ids = set()
+    for w in windows:
+        if not isinstance(w, dict):
+            return f'corrupt usage reading for {meter}'
+        wid = w.get('id')
+        if isinstance(wid, str) and wid:
+            if wid in seen_ids:
+                return f'{meter} usage pace unknown ({wid} ambiguous)'
+            seen_ids.add(wid)
+    results = [_pace_window_verdict(entry, reserve, band, meter, w, now) for w in windows]
+    timed = [r for r in results if r[1] != 'noResetClock']
+    for verdict, _, msg in timed:
+        if verdict == 'ahead':
+            return msg
+    for verdict, _, msg in timed:
+        if verdict == 'unknown':
+            return msg
+    if not timed:
+        return f'{meter} usage pace unknown (noResetClock)'
+    return None
 
 
 def last_limit_stop(database, instance, since, now):
@@ -63,22 +224,68 @@ def local_problem(cfg, instance, now, home=Path('~/.t3')):
         return 'invalid Codex provider instance id'
     try:
         cache = Path(cfg.get('cacheDir') or home / 'caches').expanduser()
-        usage = json.loads((cache / (instance + '.json')).read_text(encoding='utf-8'))['usageLimits']
-        windows = usage.get('windows') or []
-        unsupported = not windows and (usage.get('unavailable') or {}).get('reason') == 'unsupported'
+        raw = json.loads((cache / (instance + '.json')).read_text(encoding='utf-8'))
+        usage = raw['usageLimits'] if isinstance(raw, dict) else None
+        if not isinstance(usage, dict):
+            return f'no usage reading for {instance}'
+        windows_raw = usage.get('windows')
+        unavail = usage.get('unavailable')
+        if isinstance(unavail, dict):
+            unavail_reason = unavail.get('reason') or 'unavailable'
+        elif isinstance(unavail, str) and unavail:
+            unavail_reason = unavail
+        elif unavail is not None:
+            unavail_reason = 'unavailable'
+        else:
+            unavail_reason = None
+        unsupported = (not windows_raw) and unavail_reason == 'unsupported'
         if not unsupported:
-            if not windows:
+            if unavail_reason or not isinstance(windows_raw, list) or not windows_raw:
                 return f'no usage reading for {instance}'
-            checked = read_time(usage['checkedAt'])
-            max_used = (cfg.get('maxUsedPercentByAccount') or {}).get(instance) or cfg.get('maxUsedPercent') or 95
-            for window in windows:
+            checked_raw = usage.get('checkedAt')
+            if not isinstance(checked_raw, str):
+                return f'corrupt usage reading for {instance}'
+            checked = read_time(checked_raw)
+            if checked > now + timedelta(seconds=FUTURE_SKEW_S):
+                return f'usage reading for {instance} is ahead of clock'
+            by_acct = cfg.get('maxUsedPercentByAccount')
+            max_used = by_acct.get(instance) if isinstance(by_acct, dict) else None
+            if max_used is None:
+                max_used = cfg.get('maxUsedPercent')
+            if max_used is None:
+                max_used = 95
+            if not _finite_number(max_used):
+                return f'invalid maxUsedPercent for {instance}'
+            active_windows = []
+            for window in windows_raw:
+                if not isinstance(window, dict):
+                    return f'corrupt usage reading for {instance}'
+                used = window.get('usedPercent')
+                if not _finite_number(used) or used < 0:
+                    return f'corrupt usage reading for {instance}'
                 reset = window.get('resetsAt')
-                if reset and read_time(reset) <= now:
-                    continue
-                if (window.get('usedPercent') or 0) >= max_used:
-                    return f'{instance} is full ({window.get("label", window.get("id"))} {window["usedPercent"]}%)'
+                if reset is not None:
+                    if not isinstance(reset, str) or not reset:
+                        return f'corrupt usage reading for {instance}'
+                    if read_time(reset) <= now:
+                        continue
+                active_windows.append(window)
+            if not active_windows:
+                return f'usage reading for {instance} has expired windows'
+            for window in active_windows:
+                used = window['usedPercent']
+                if used >= max_used:
+                    return f'{instance} is full ({window.get("label", window.get("id", "window"))} {used:g}%)'
+            pace_why = pace_windows_problem(cfg, instance, windows_raw, now)
+            if pace_why:
+                return pace_why
             age = (now - checked).total_seconds() / 60
-            if age > (cfg.get('maxAgeMinutes') or 90):
+            max_age = cfg.get('maxAgeMinutes')
+            if max_age is None:
+                max_age = 90
+            if not _finite_number(max_age) or max_age < 0:
+                return f'invalid maxAgeMinutes for {instance}'
+            if age > max_age:
                 return f'usage reading for {instance} is {age:.0f} min old'
             return None
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
