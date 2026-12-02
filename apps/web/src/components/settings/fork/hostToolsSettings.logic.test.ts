@@ -57,12 +57,17 @@ describe("hostToolsComputerRows", () => {
       ["offUntil", "2026-11-30T08:00:00Z", "Off until T(2026-11-30T08:00:00Z)"],
       ["on", null, "On again since T(2026-11-29T11:00:00Z)"],
     ]);
-    expect(hostToolsAccess(settings, { environmentId: "pc", projectId: "p", now: NOW }).ok).toBe(
-      false,
-    );
-    expect(
-      hostToolsAccess(settings, { environmentId: "laptop", projectId: "p", now: NOW }).ok,
-    ).toBe(true);
+    const check = (environmentId: string) =>
+      hostToolsAccess(settings, {
+        environmentId,
+        projectId: "p",
+        now: NOW,
+        tool: "read",
+        lineage: { threads: ["thread-1"], complete: true },
+        outsideInput: {},
+      });
+    expect(check("pc").ok).toBe(false);
+    expect(check("laptop").ok).toBe(true);
   });
 
   it("keeps an entry for a computer that is no longer linked, after the linked ones", () => {
