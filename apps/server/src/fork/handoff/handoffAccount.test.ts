@@ -201,6 +201,51 @@ describe("handoffAccountPlan", () => {
     assert.isFalse(plan(providers, { selection: onSecond, blocked: new Set([SECOND]) })?.due);
   });
 
+  it("the thread's last run failed at the limit: its account counts as spent, whatever its reading", () => {
+    // Its reading shows room (40%) or is stale: the failure is the newer word.
+    for (const reading of [40, "stale"] as const) {
+      const providers = [provider(MAIN, reading), provider(SECOND, 10)];
+      const result = plan(providers, { threadLimitHit: true });
+      assert.deepStrictEqual(result?.selection, { instanceId: SECOND, model: MODEL });
+      assert.deepStrictEqual(result?.moved, { from: MAIN, to: SECOND });
+      assert.isTrue(result?.due);
+      assert.strictEqual(
+        result?.note,
+        "claude_main is at its limit (its last run stopped at the usage limit), so the new session runs on claude_second, the first account in the order with room.",
+      );
+      // Without the failure the same readings move nothing.
+      assert.isFalse(plan(providers)?.due);
+    }
+    // A reading that says spent keeps its windows in the note.
+    assert.include(
+      plan([provider(MAIN, 100), provider(SECOND, 10)], { threadLimitHit: true })?.note,
+      "(Weekly 100% used)",
+    );
+  });
+
+  it("the thread's last run failed at the limit and nobody has room: nothing is due", () => {
+    const providers = [provider(MAIN, 40), provider(SECOND, 100), provider(THIRD, "stale")];
+    const result = plan(providers, { threadLimitHit: true });
+    assert.isFalse(result?.due);
+    assert.isUndefined(result?.moved);
+    assert.include(result?.note, "no account in the order can take the new session");
+  });
+
+  it("the thread's last run failed at the limit and a model setting names another account", () => {
+    const providers = [provider(MAIN, 40), provider(SECOND, 10)];
+    const onSecond: ModelSelection = { instanceId: SECOND, model: MODEL };
+    const result = plan(providers, { selection: onSecond, threadLimitHit: true });
+    assert.isTrue(result?.due);
+    assert.include(result?.note, "its last run stopped at the usage limit");
+    // A setting's account that is spent itself: the thread's own (failed) account is no candidate.
+    const spentSetting = plan([provider(MAIN, 40), provider(SECOND, 100)], {
+      selection: onSecond,
+      threadLimitHit: true,
+    });
+    assert.isFalse(spentSetting?.due);
+    assert.include(spentSetting?.note, "claude_main is at its limit (its last run stopped");
+  });
+
   it("a setting's spent account moves while the thread's own has room: it moves, not due", () => {
     const providers = [provider(MAIN, 10), provider(SECOND, 100), provider(THIRD, 10)];
     const result = plan(providers, { selection: { instanceId: SECOND, model: MODEL } });
