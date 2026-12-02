@@ -47,6 +47,10 @@ export const FORK_DEFAULT_TEXT = {
   mcpProfile: D.mcpProfile,
   mcpSubagentProfile: D.mcpSubagentProfile,
   mcpThreadProfiles: Object.keys(D.mcpThreadProfiles).length === 0 ? "none" : "set",
+  hostTools:
+    Object.keys(D.hostTools.computers).length === 0 && D.hostTools.projects.length === 0
+      ? "every computer on, no project allowed"
+      : "set",
 } as const;
 
 export type ForkDefaultTextKey = keyof typeof FORK_DEFAULT_TEXT;
