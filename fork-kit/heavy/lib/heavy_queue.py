@@ -715,24 +715,44 @@ class Queue:
     # ----- wait log -----
 
     def log(self, kind, mb, waited, outcome, prune=True):
-        """One line per job in the wait log (under the queue lock: lines never mix, pruning never loses one;
-        prune=False appends without pruning when the queue lock could not be taken)."""
+        """One line per job in the wait log (serialized via waits.lock so unlocked lock-timeout appends never race
+        with pruning)."""
         d = self.box.state_dir
         try:
             os.makedirs(d, mode=0o700, exist_ok=True)
             path = os.path.join(d, 'waits.log')
+            lock_path = os.path.join(d, 'waits.lock')
             line = json.dumps({'at': _iso(self.now()), 'kind': kind, 'mb': mb, 'waitedS': round(waited, 1),
                                'outcome': outcome}, sort_keys=True) + '\n'
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
-                os.write(fd, line.encode())
-                size = os.fstat(fd).st_size
+                locked = False
+                wait_until = self.monotonic() + 2.0
+                while True:
+                    try:
+                        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    except BlockingIOError:
+                        if self.monotonic() >= wait_until:
+                            break
+                        self.sleep(0.02)
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                try:
+                    os.write(fd, line.encode())
+                    size = os.fstat(fd).st_size
+                finally:
+                    os.close(fd)
+                if locked and prune and size > WAITS_MAX_BYTES:
+                    with open(path, encoding='utf-8', errors='replace') as f:
+                        keep = f.readlines()[-WAITS_KEEP_LINES:]
+                    _replace(path, ''.join(keep))
             finally:
-                os.close(fd)
-            if prune and size > WAITS_MAX_BYTES:
-                with open(path, encoding='utf-8', errors='replace') as f:
-                    keep = f.readlines()[-WAITS_KEEP_LINES:]
-                _replace(path, ''.join(keep))
+                try:
+                    fcntl.flock(lfd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(lfd)
         except OSError as e:
             self.out(f'could not write the wait log ({e})')
 
