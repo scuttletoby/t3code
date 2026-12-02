@@ -277,6 +277,13 @@ interface Store {
   memory?: Record<string, unknown>;
   /** The environment ids t3_environment_read was asked for, in order. */
   memoryAsked?: Array<string>;
+  /** Optional resolved selection returned by delegate_task and stored on the subagent record. */
+  resolved?: {
+    readonly driver?: string;
+    readonly providerInstanceId: string;
+    readonly model: string;
+    readonly options?: ReadonlyArray<{ readonly id: string; readonly value: string }>;
+  };
 }
 
 const liveChild = {
@@ -312,6 +319,20 @@ const layerStore = (store: Store) =>
               ...liveChild,
               id,
               childThreadId: null,
+              ...(store.resolved === undefined
+                ? {}
+                : {
+                    driver: store.resolved.driver ?? "claudeAgent",
+                    providerInstanceId: store.resolved.providerInstanceId,
+                    model: store.resolved.model,
+                    modelSelection: {
+                      instanceId: store.resolved.providerInstanceId,
+                      model: store.resolved.model,
+                      ...(store.resolved.options === undefined
+                        ? {}
+                        : { options: store.resolved.options }),
+                    },
+                  }),
             })),
           ],
         } as never),
@@ -383,7 +404,22 @@ const fakeMcp = (store: Store): FillerDelegate.FillerMcp => ({
       const requestId = String(request.arguments.clientRequestId);
       const taskId = FillerDelegate.fillerCommands(parentId, requestId)[0]!.taskId;
       (store.tasks ??= new Map()).set(requestId, taskId);
-      return { content: [], structuredContent: { taskId, childThreadId: null } } as never;
+      return {
+        content: [],
+        structuredContent: {
+          taskId,
+          childThreadId: null,
+          ...(store.resolved === undefined
+            ? {}
+            : {
+                providerInstanceId: store.resolved.providerInstanceId,
+                model: store.resolved.model,
+                ...(store.resolved.options === undefined
+                  ? {}
+                  : { options: store.resolved.options }),
+              }),
+        },
+      } as never;
     }),
 });
 
@@ -576,6 +612,30 @@ describe("a delegate_task answer, as the MCP server writes it", () => {
       ),
     ).toEqual({ type: "refused", code: "orchestration_error", message: "the box did not answer" });
   });
+
+  it("reads the resolved model selection (including lowered effort options) from structuredContent", () => {
+    expect(
+      FillerDelegate.startAnswerOf(
+        new McpSchema.CallToolResult({
+          content: [],
+          structuredContent: {
+            taskId: "task:paced",
+            childThreadId: "thread:paced",
+            providerInstanceId: "claudeAgent",
+            model: "claude-opus-5-5",
+            options: [{ id: "effort", value: "medium" }],
+          },
+        }),
+      ),
+    ).toEqual({
+      type: "started",
+      taskId: "task:paced",
+      childThreadId: "thread:paced",
+      providerInstanceId: "claudeAgent",
+      model: "claude-opus-5-5",
+      options: [{ id: "effort", value: "medium" }],
+    });
+  });
 });
 
 describe("the slot filler routes in the server's router", () => {
@@ -588,7 +648,13 @@ describe("the slot filler routes in the server's router", () => {
         const first = yield* server.post(operate, input);
         expect(first.status).toBe(200);
         const taskId = FillerDelegate.fillerCommands(parentId, "item-1:1")[0]!.taskId;
-        expect(JSON.parse(first.text)).toEqual({ state: "started", taskId, childThreadId: null });
+        expect(JSON.parse(first.text)).toEqual({
+          state: "started",
+          taskId,
+          childThreadId: null,
+          providerInstanceId: "claudeAgent",
+          model: "claude-opus-5-5",
+        });
         expect(store.dispatched).toHaveLength(1);
         expect(store.dispatched[0]).toMatchObject({
           type: "message.dispatch",
@@ -651,6 +717,43 @@ describe("the slot filler routes in the server's router", () => {
         expect(store.dispatched).toEqual([]);
       }),
     ),
+  );
+
+  it.effect(
+    "returns the resolved selection (including lowered effort) on start and on replay lookup",
+    () =>
+      provided(
+        Effect.gen(function* () {
+          const store: Store = {
+            shell: { activeRunId: "run:1" },
+            dispatched: [],
+            calls: [],
+            resolved: {
+              driver: "claudeAgent",
+              providerInstanceId: "claudeAgent",
+              model: "claude-opus-5-5",
+              options: [{ id: "effort", value: "medium" }],
+            },
+          };
+          const server = yield* serve(store);
+          const first = yield* server.post(operate, input);
+          expect(first.status).toBe(200);
+          const taskId = FillerDelegate.fillerCommands(parentId, "item-1:1")[0]!.taskId;
+          const expected = {
+            state: "started",
+            taskId,
+            childThreadId: null,
+            providerInstanceId: "claudeAgent",
+            driverKind: "claudeAgent",
+            model: "claude-opus-5-5",
+            options: [{ id: "effort", value: "medium" }],
+          };
+          expect(JSON.parse(first.text)).toEqual(expected);
+          const replay = yield* server.post(operate, { ...input, lookupOnly: true });
+          expect(replay.status).toBe(200);
+          expect(JSON.parse(replay.text)).toEqual(expected);
+        }),
+      ),
   );
 
   it.effect("a request id whose dispatch was rejected: 409 request_rejected, nothing asked", () =>

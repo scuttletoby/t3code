@@ -75,6 +75,12 @@ PATH_MORE_RE = re.compile(r' +[\w.@+-]+(?:/[\w.@+-]+)*')
 PATH_SPACES = 8
 MAX_INLINE = 100_000
 AGE_RE = re.compile(r'is \d+ min old')
+PCT_RE = re.compile(r'\b\d+(?:\.\d+)?%')
+
+
+def note_key(line):
+    """Normalize ticking numbers (reading age, usage/pace/reserve percents) so a held item stays quiet."""
+    return PCT_RE.sub('%', AGE_RE.sub('is old', line))
 IDLE_PASSES = 3
 IDLE_EVERY_S = 15 * 60
 NOTIFY_MAX = 1500
@@ -184,6 +190,76 @@ DEFAULT_REVIEWERS = {
     'light': [{'tag': 'opus', 'model': 'claude-opus-5-5', 'effort': 'medium'}],
     'critical': [{'tag': 'opus', 'model': 'claude-opus-5-5', 'effort': 'high'},
                  {'tag': 'neon', 'account': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'}],
+}
+SUPPORTED_PROVIDERS = ('claude', 'codex', 'antigravity')
+DRIVER_KIND_BY_PROVIDER = {'claude': 'claudeAgent', 'codex': 'codex', 'antigravity': 'antigravity'}
+PROVIDER_BY_DRIVER_KIND = {v: k for k, v in DRIVER_KIND_BY_PROVIDER.items()}
+CANONICAL_FAMILIES = ('claude', 'openai', 'google')
+FAMILY_ALIASES = {
+    'claude': 'claude', 'anthropic': 'claude', 'claudeagent': 'claude',
+    'openai': 'openai', 'chatgpt': 'openai', 'codex': 'openai',
+    'google': 'google', 'gemini': 'google', 'antigravity': 'google',
+}
+DEFAULT_FAMILY_BY_PROVIDER = {'claude': 'claude', 'codex': 'openai'}
+SINGLE_FAMILY_PROVIDERS = DEFAULT_FAMILY_BY_PROVIDER
+DEFAULT_EFFORT_OPTION_IDS = {'claude': 'effort', 'codex': 'reasoningEffort', 'antigravity': 'thought_level'}
+LEDGER_FILE = 'tier-runs.jsonl'
+# General default model-tier table (fork issue #1555): job kind -> ordered allowed models (best first).
+# Matches existing default rules until a project overrides `modelTiers` in its config or queues items with `jobKind`.
+DEFAULT_MODEL_TIERS = {
+    'normal-review': {
+        'soleReviewer': True,
+        'requiresDifferentFamily': False,
+        'models': [
+            {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'medium', 'family': 'claude',
+             'soleReviewer': True},
+        ],
+    },
+    'critical-review-second': {
+        'soleReviewer': False,
+        'requiresDifferentFamily': True,
+        'models': [
+            {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high', 'family': 'google',
+             'soleReviewer': False},
+            {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high', 'family': 'claude',
+             'soleReviewer': True},
+        ],
+    },
+    'writer': {
+        'soleReviewer': False,
+        'requiresDifferentFamily': False,
+        'models': [
+            {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high', 'family': 'claude',
+             'soleReviewer': True},
+        ],
+    },
+    'mechanical': {
+        'soleReviewer': False,
+        'requiresDifferentFamily': False,
+        'models': [
+            {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'medium', 'family': 'claude',
+             'soleReviewer': True},
+        ],
+    },
+    'design': {
+        'soleReviewer': False,
+        'requiresDifferentFamily': False,
+        'models': [
+            {'provider': 'claude', 'model': 'claude-fable-5-2', 'effort': 'high', 'family': 'claude',
+             'soleReviewer': True},
+            {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high', 'family': 'claude',
+             'soleReviewer': True},
+        ],
+    },
+    'claude-refused': {
+        'soleReviewer': False,
+        'requiresDifferentFamily': False,
+        'models': [
+            {'provider': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'high', 'family': 'openai', 'soleReviewer': False},
+            {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high', 'family': 'google',
+             'soleReviewer': False},
+        ],
+    },
 }
 REPO_RE = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 HEAD_RE = re.compile(r'^[0-9a-f]{40}$')
@@ -354,6 +430,307 @@ def account_list(a):
     return None
 
 
+def provider_instances(v):
+    """Ordered provider instance IDs (string or non-empty list of valid IDs), else None."""
+    if isinstance(v, str) and t3_codex_usage.valid_instance_id(v):
+        return [v]
+    if isinstance(v, list) and v and all(t3_codex_usage.valid_instance_id(x) for x in v):
+        return list(dict.fromkeys(v))
+    return None
+
+
+def infer_provider(instance):
+    if not isinstance(instance, str) or not instance:
+        return 'other'
+    if instance == 'codex' or instance.startswith('codex_'):
+        return 'codex'
+    if instance == 'antigravity' or instance.startswith('antigravity_'):
+        return 'antigravity'
+    if instance.startswith('claude'):
+        return 'claude'
+    return 'other'
+
+
+def canonical_family(value):
+    """Canonical model family ('claude', 'openai', 'google') from name or known alias, else None."""
+    if not isinstance(value, str):
+        return None
+    return FAMILY_ALIASES.get(value.strip().lower())
+
+
+def derive_model_family_info(model):
+    """(canonical family or None, ambiguous_bool) derived from model name tokens."""
+    if not isinstance(model, str) or not model.strip():
+        return None, False
+    tokens = [t for t in re.split(r'[^a-z0-9]+', model.strip().lower()) if t]
+    hits = set()
+    for t in tokens:
+        if t in ('claude', 'anthropic', 'opus', 'sonnet', 'haiku', 'fable') or t.startswith('claude'):
+            hits.add('claude')
+        if t in ('gemini', 'google', 'neon', 'argon', 'carbon') or t.startswith('gemini'):
+            hits.add('google')
+        if t in ('gpt', 'openai', 'codex', 'sol', 'chatgpt', 'o1', 'o3', 'o4') or t.startswith('gpt'):
+            hits.add('openai')
+    if len(hits) > 1:
+        return None, True
+    return (next(iter(hits)) if len(hits) == 1 else None), False
+
+
+def derive_model_family(model):
+    """Canonical model family derived from model name alone, or None when unknown or ambiguous."""
+    fam, _ = derive_model_family_info(model)
+    return fam
+
+
+def resolve_entry_family(provider, model, explicit_family=None, require_verified=False):
+    """(canonical family or None, error or None) validating model name, provider, and explicit family."""
+    derived, ambiguous = derive_model_family_info(model)
+    if ambiguous:
+        return None, f'model "{model}" matches multiple families'
+    prov_fam = SINGLE_FAMILY_PROVIDERS.get(provider) if isinstance(provider, str) else None
+    if derived is not None and prov_fam is not None and derived != prov_fam:
+        return None, f'model "{model}" ({derived}) disagrees with provider "{provider}" ({prov_fam})'
+    verified = derived if derived is not None else prov_fam
+    if explicit_family is not None:
+        norm_fam = canonical_family(explicit_family)
+        if norm_fam is None:
+            return None, f'"family" must be a known model family ({", ".join(CANONICAL_FAMILIES)})'
+        if derived is not None and norm_fam != derived:
+            return None, f'"family" "{norm_fam}" disagrees with model "{model}" ({derived})'
+        if prov_fam is not None and norm_fam != prov_fam:
+            return None, f'"family" "{norm_fam}" disagrees with provider "{provider}" ({prov_fam})'
+        if require_verified and verified is None:
+            return None, f'model "{model}" family cannot be verified on multi-family provider "{provider}"'
+        return norm_fam, None
+    if require_verified and verified is None:
+        return None, f'model "{model}" has undetermined family on multi-family provider "{provider}"'
+    return verified, None
+
+
+def infer_family(provider, model=None):
+    derived, ambiguous = derive_model_family_info(model)
+    if ambiguous:
+        return 'unknown'
+    if derived is not None:
+        return derived
+    if isinstance(provider, str) and provider in SINGLE_FAMILY_PROVIDERS:
+        return SINGLE_FAMILY_PROVIDERS[provider]
+    return 'unknown'
+
+
+def valid_options_list(opts, allow_bool=False):
+    """Normalized [{'id': str, 'value': str|bool}, ...] when `opts` is a valid option list, else None."""
+    if not isinstance(opts, list):
+        return None
+    out = []
+    seen = set()
+    for o in opts:
+        if not (isinstance(o, dict) and isinstance(o.get('id'), str) and o['id'].strip()):
+            return None
+        raw_val = o.get('value')
+        if isinstance(raw_val, str) and raw_val.strip():
+            oval = raw_val.strip()
+        elif allow_bool and isinstance(raw_val, bool):
+            oval = raw_val
+        else:
+            return None
+        oid = o['id'].strip()
+        if oid in seen:
+            return None
+        seen.add(oid)
+        out.append({'id': oid, 'value': oval})
+    return out
+
+
+def effort_of_options(opts):
+    if not isinstance(opts, list):
+        return None
+    for opt in opts:
+        if isinstance(opt, dict) and opt.get('id') in ('effort', 'reasoningEffort', 'thought_level'):
+            val = opt.get('value')
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def validate_tier_target(target, tier_choice=None, item=None):
+    """(True, None) when a saved tiered target and tierChoice are complete and consistent, else (False, why)."""
+    if not isinstance(target, dict):
+        return False, 'missing target'
+    inst = target.get('providerInstanceId')
+    if not isinstance(inst, str) or not t3_codex_usage.valid_instance_id(inst):
+        return False, 'missing or invalid target.providerInstanceId'
+    dk = target.get('driverKind')
+    if not isinstance(dk, str) or dk not in PROVIDER_BY_DRIVER_KIND:
+        return False, 'missing or invalid target.driverKind'
+    model = target.get('model')
+    if not isinstance(model, str) or not model.strip():
+        return False, 'missing target.model'
+    opts = valid_options_list(target.get('options'))
+    if opts is None:
+        return False, 'missing or invalid target.options'
+    for k in ('environmentId', 'projectId'):
+        v = target.get(k)
+        if v is not None and (not isinstance(v, str) or not v.strip()):
+            return False, f'invalid target.{k}'
+    if not isinstance(tier_choice, dict):
+        return False, 'missing or invalid tierChoice'
+    tc_jk = tier_choice.get('jobKind')
+    if not isinstance(tc_jk, str) or not tc_jk.strip():
+        return False, 'missing or invalid tierChoice.jobKind'
+    if isinstance(item, dict):
+        item_jk = job_kind_of(item)
+        if item_jk is not None and tc_jk != item_jk:
+            return False, 'tierChoice.jobKind disagrees with item jobKind'
+    prov = tier_choice.get('provider')
+    if not isinstance(prov, str) or prov not in SUPPORTED_PROVIDERS:
+        return False, 'missing or invalid tierChoice.provider'
+    if DRIVER_KIND_BY_PROVIDER[prov] != dk:
+        return False, 'target.driverKind disagrees with tierChoice.provider'
+    tc_inst = tier_choice.get('instance')
+    if not isinstance(tc_inst, str) or tc_inst != inst:
+        return False, 'target.providerInstanceId disagrees with tierChoice.instance'
+    tc_model = tier_choice.get('model')
+    if not isinstance(tc_model, str) or tc_model != model:
+        return False, 'target.model disagrees with tierChoice.model'
+    tc_fam = tier_choice.get('family')
+    _, fam_err = resolve_entry_family(prov, model, explicit_family=tc_fam)
+    if fam_err:
+        return False, f'invalid tierChoice.family: {fam_err}'
+    if tc_fam is None and (derive_model_family(model) is not None or prov in SINGLE_FAMILY_PROVIDERS):
+        return False, 'missing tierChoice.family'
+    tc_effort = tier_choice.get('effort')
+    if tc_effort is not None:
+        if not isinstance(tc_effort, str) or not tc_effort.strip():
+            return False, 'invalid tierChoice.effort'
+        eff_opt = effort_of_options(opts)
+        if eff_opt is not None:
+            if eff_opt != tc_effort.strip():
+                return False, 'target.options effort disagrees with tierChoice.effort'
+        elif not any(o['value'] == tc_effort.strip() for o in opts):
+            return False, 'target.options missing tierChoice.effort'
+    return True, None
+
+
+def job_kind_of(it):
+    if not isinstance(it, dict):
+        return None
+    return it.get('jobKind') if 'jobKind' in it else it.get('tier')
+
+
+def effort_of_target(target):
+    if not isinstance(target, dict):
+        return None
+    return effort_of_options(target.get('options'))
+
+
+def parse_tier_entry(raw):
+    """(normalized entry dict, None) or (None, why)."""
+    if not isinstance(raw, dict):
+        return None, 'each model entry must be an object'
+    has_p, has_d = 'provider' in raw, 'driver' in raw
+    if has_p and has_d and raw['provider'] != raw['driver']:
+        return None, '"provider" and "driver" disagree'
+    provider = raw.get('provider') if has_p else raw.get('driver')
+    if not isinstance(provider, str) or provider not in SUPPORTED_PROVIDERS:
+        return None, f'"provider" must be one of {", ".join(SUPPORTED_PROVIDERS)}'
+    entry = {'provider': provider}
+    model = raw.get('model')
+    if not isinstance(model, str) or not model.strip():
+        return None, f'"model" must be a non-empty string for provider "{provider}"'
+    entry['model'] = model.strip()
+    effort = raw.get('effort')
+    if effort is not None:
+        if not isinstance(effort, str) or not effort.strip():
+            return None, '"effort" must be a non-empty string when given'
+        entry['effort'] = effort.strip()
+    opt_id = raw.get('effortOptionId')
+    if opt_id is not None:
+        if not isinstance(opt_id, str) or not opt_id.strip():
+            return None, '"effortOptionId" must be a non-empty string when given'
+        entry['effortOptionId'] = opt_id.strip()
+    options = raw.get('options')
+    if options is not None:
+        norm_opts = valid_options_list(options)
+        if norm_opts is None:
+            return None, '"options" must list unique {"id": "...", "value": "..."} objects'
+        entry['options'] = norm_opts
+    family = raw.get('family')
+    resolved_fam, fam_err = resolve_entry_family(provider, entry['model'], explicit_family=family)
+    if fam_err:
+        return None, fam_err
+    entry['family'] = resolved_fam
+    sole = raw.get('soleReviewer', True)
+    if not isinstance(sole, bool):
+        return None, '"soleReviewer" must be true or false'
+    entry['soleReviewer'] = sole
+    acct = raw.get('account') if 'account' in raw else raw.get('accounts')
+    if acct is not None:
+        accts = account_list(acct)
+        if accts is None:
+            return None, '"account" must be an instance id or non-empty list of instance ids'
+        entry['account'] = accts
+    return entry, None
+
+
+def parse_model_tier(raw, job_kind=None):
+    """({'soleReviewer': bool, 'requiresDifferentFamily': bool, 'models': [...]}, None) or (None, why)."""
+    if isinstance(raw, list):
+        sole, req_diff, models_raw = False, job_kind == 'critical-review-second', raw
+    elif isinstance(raw, dict):
+        sole = raw.get('soleReviewer', False)
+        if not isinstance(sole, bool):
+            return None, '"soleReviewer" must be true or false'
+        req_diff = raw.get('requiresDifferentFamily', job_kind == 'critical-review-second')
+        if not isinstance(req_diff, bool):
+            return None, '"requiresDifferentFamily" must be true or false'
+        if job_kind == 'critical-review-second':
+            req_diff = True
+        models_raw = raw.get('models')
+    else:
+        return None, 'must be a non-empty list of model entries or {"models": [...]}'
+    if not isinstance(models_raw, list) or not models_raw:
+        return None, 'must list at least one allowed model'
+    models = []
+    for idx, item in enumerate(models_raw):
+        entry, why = parse_tier_entry(item)
+        if why:
+            return None, f'entry #{idx + 1}: {why}'
+        models.append(entry)
+    return {'soleReviewer': sole, 'requiresDifferentFamily': req_diff, 'models': models}, None
+
+
+def parse_model_tiers(raw):
+    """(valid tiers dict, {tier_name: error}, global error or None). Isolated: one bad tier never breaks others."""
+    tiers = {}
+    for jk, spec in DEFAULT_MODEL_TIERS.items():
+        tiers[jk] = {'soleReviewer': bool(spec.get('soleReviewer', False)),
+                     'requiresDifferentFamily': bool(spec.get('requiresDifferentFamily', False)),
+                     'models': [dict(m) for m in spec['models']]}
+    if raw is None:
+        return tiers, {}, None
+    if not isinstance(raw, dict):
+        return {}, {}, '"modelTiers" must be an object mapping job kinds to allowed model lists'
+    errors = {}
+    for jk, spec in raw.items():
+        if not isinstance(jk, str) or not ID_RE.fullmatch(jk):
+            errors[str(jk)[:40]] = 'job kind name must use letters, digits, . _ -'
+            continue
+        parsed, why = parse_model_tier(spec, job_kind=jk)
+        if why:
+            errors[jk] = why
+            tiers.pop(jk, None)   # fail closed: a broken project override never falls back to a default
+        else:
+            tiers[jk] = parsed
+    return tiers, errors, None
+
+
+def tier_entry_label(entry):
+    model = entry.get('model') or 'default'
+    effort = f'/{entry["effort"]}' if entry.get('effort') else ''
+    return f'{entry["provider"]}/{model}{effort}'
+
+
 def load_config(path):
     try:
         c = read_json(path)
@@ -385,9 +762,10 @@ def load_config(path):
         if not isinstance(m, dict):
             raise ConfigError(f'config {path}: machine "{name}" must be an object')
         providers = m.get('providers', {})
-        if not (isinstance(providers, dict) and all(k == 'codex' and t3_codex_usage.valid_instance_id(v)
+        if not (isinstance(providers, dict) and all(k in SUPPORTED_PROVIDERS and provider_instances(v) is not None
                                                     for k, v in providers.items())):
-            raise ConfigError(f'config {path}: "machines.{name}.providers" must map "codex" to a provider instance id')
+            raise ConfigError(f'config {path}: "machines.{name}.providers" must map '
+                              f'{", ".join(SUPPORTED_PROVIDERS)} to a provider instance id or list of ids')
         amap = m.get('accounts')
         if amap is not None and not (isinstance(amap, dict) and all(
                 isinstance(k, str) and k and (v is None or (isinstance(v, str) and v)) for k, v in amap.items())):
@@ -665,6 +1043,9 @@ class Filler:
         self.notes_changed = False
         self.pr_cache = {}
         self.codex_usage = {}   # (environment, instance) -> usage answer, read once per pass
+        self.antigravity_usage = {}   # (machine, instance, model) -> usage answer, read once per pass
+        self.ledger_path = os.path.join(self.state, LEDGER_FILE)
+        self.model_tiers, self.tier_errors, self.model_tiers_error = parse_model_tiers(cfg.get('modelTiers'))
         self.offline = {}       # machine -> why it is skipped this run (see read_offline)
         self.offline_path = os.path.join(self.state, 'offline.json')
         self.readings = {}      # machine -> its memory this pass: a dict, None (no reading there) or why it failed
@@ -688,10 +1069,10 @@ class Filler:
             f.write(text + '\n')
 
     def note(self, key, line):
-        """A waiting or refused state: logged once, again only when it changes (a stale reading's age growing
-        by the minute is not a change)."""
+        """A waiting or refused state: logged once, again only when it changes (a stale reading's age or usage
+        percent ticking under the same hold is not a change)."""
         self.notes_seen.add(key)
-        if AGE_RE.sub('is old', self.notes.get(key) or '') != AGE_RE.sub('is old', line):
+        if note_key(self.notes.get(key) or '') != note_key(line):
             self.notes[key] = line
             self.notes_changed = True
             self.log(line)
@@ -796,11 +1177,33 @@ class Filler:
         if it.get('account') is not None and account_list(it['account']) is None:
             return None, '"account" must be an account or a non-empty list of accounts, in order of preference'
         if 'provider' in it:
-            if it['provider'] != 'codex':
-                return None, '"provider" must be "codex" when given'
+            if it['provider'] not in SUPPORTED_PROVIDERS:
+                return None, f'"provider" must be one of {", ".join(SUPPORTED_PROVIDERS)} when given'
             for key in ('model', 'effort'):
                 if key in it and not (isinstance(it[key], str) and it[key].strip()):
                     return None, f'"{key}" must be a non-empty string when given'
+        if 'jobKind' in it and 'tier' in it and it['jobKind'] != it['tier']:
+            return None, '"jobKind" and "tier" disagree'
+        jk = job_kind_of(it)
+        if 'jobKind' in it or 'tier' in it:
+            if not isinstance(jk, str) or not ID_RE.fullmatch(jk):
+                return None, '"jobKind" must be a non-empty tier name (letters, digits, . _ -)'
+            if 'provider' in it:
+                return None, '"jobKind" cannot be combined with "provider"'
+            if self.model_tiers_error:
+                return None, f'modelTiers config is invalid ({self.model_tiers_error})'
+            if jk in self.tier_errors:
+                return None, f'modelTiers.{jk} is invalid ({self.tier_errors[jk]})'
+            if jk not in self.model_tiers:
+                return None, f'unknown jobKind "{jk}" (not in modelTiers)'
+        ef = it.get('excludeFamilies')
+        if ef is not None and not (isinstance(ef, list) and all(canonical_family(x) is not None for x in ef)):
+            return None, f'"excludeFamilies" must be a list of known model families ({", ".join(CANONICAL_FAMILIES)})'
+        orf = it.get('otherReviewerFamily')
+        if orf is not None and canonical_family(orf) is None:
+            return None, f'"otherReviewerFamily" must be a known model family ({", ".join(CANONICAL_FAMILIES)})'
+        if 'soleReviewer' in it and it['soleReviewer'] is not None and not isinstance(it['soleReviewer'], bool):
+            return None, '"soleReviewer" must be true or false'
         why = self.parent_problem(it)
         if why:
             return None, why
@@ -2237,7 +2640,206 @@ class Filler:
                 return None
         return u
 
-    def usage(self, name, account, model, codex_target=None):
+    def _usage_readings_dir(self, u):
+        if u.get('usageReadingsDir'):
+            return expand(u['usageReadingsDir'])
+        if u.get('stateDatabase'):
+            return os.path.join(os.path.dirname(expand(u['stateDatabase'])), 'usage-readings')
+        if u.get('cacheDir'):
+            return os.path.join(os.path.dirname(expand(u['cacheDir']).rstrip('/')), 'userdata', 'usage-readings')
+        return expand('~/.t3/userdata/usage-readings')
+
+    def _parse_antigravity_reading(self, lim):
+        if not isinstance(lim, dict):
+            return None, 'not an object'
+        unavail = lim.get('unavailable')
+        if isinstance(unavail, dict):
+            reason = str(unavail.get('reason') or 'unavailable')
+        elif isinstance(unavail, str) and unavail:
+            reason = unavail
+        elif unavail is not None:
+            reason = 'unavailable'
+        else:
+            reason = None
+        checked_raw = lim.get('checkedAt')
+        checked = parse_time(checked_raw) if checked_raw is not None else None
+        if checked_raw is not None and checked is None:
+            return None, 'invalid checkedAt'
+        windows = lim.get('windows')
+        if reason is None:
+            if checked is None:
+                return None, 'no checkedAt'
+            if not isinstance(windows, list):
+                return None, 'invalid windows'
+        return {'checked': checked, 'windows': windows if isinstance(windows, list) else [], 'unavailable': reason}, None
+
+    def _read_antigravity_sources(self, u, meter):
+        """Read Antigravity usage from T3's cache JSON and/or usage-readings JSONL. Fails closed on corrupt files."""
+        cache_path = os.path.join(expand(u.get('cacheDir') or '~/.t3/caches'), meter + '.json')
+        readings_path = os.path.join(self._usage_readings_dir(u), meter + '.jsonl')
+        readings = []
+        if os.path.exists(cache_path):
+            try:
+                raw = read_json(cache_path)
+                lim = raw.get('usageLimits') if isinstance(raw, dict) else None
+            except (OSError, ValueError):
+                return None, f'corrupt usage reading for {meter}'
+            parsed, err = self._parse_antigravity_reading(lim)
+            if err:
+                return None, f'corrupt usage reading for {meter} ({err})'
+            readings.append(parsed)
+        if os.path.exists(readings_path):
+            try:
+                with open(readings_path, encoding='utf-8') as f:
+                    lines = [ln.strip() for ln in f if ln.strip()]
+                if not lines:
+                    return None, f'corrupt usage reading for {meter} (empty history)'
+                lim = json.loads(lines[-1])
+            except (OSError, ValueError, UnicodeError):
+                return None, f'corrupt usage reading for {meter}'
+            parsed, err = self._parse_antigravity_reading(lim)
+            if err:
+                return None, f'corrupt usage reading for {meter} ({err})'
+            readings.append(parsed)
+        if not readings:
+            return None, f'no usage reading for {meter}'
+        if len(readings) == 1:
+            return readings[0], None
+        # Both exist: newest checkedAt wins; on a tie (or missing checkedAt), an unavailable reading wins (fail closed).
+        a, b = readings[0], readings[1]
+        if a['checked'] is None or b['checked'] is None:
+            return (a if a['unavailable'] else b), None
+        if a['checked'] > b['checked']:
+            return a, None
+        if b['checked'] > a['checked']:
+            return b, None
+        return (a if a['unavailable'] else b), None
+
+    def _has_antigravity_meter(self, u, name, account):
+        env = self.cfg['machines'][name].get('environmentId')
+        if env and env != u.get('localEnvironmentId'):
+            if isinstance(u.get('remoteAntigravityUsage'), dict) and env in u['remoteAntigravityUsage']:
+                return True
+            return bool(((u.get('remoteAccounts') or {}).get(env) or {}).get(account))
+        cache_path = os.path.join(expand(u.get('cacheDir') or '~/.t3/caches'), account + '.json')
+        readings_path = os.path.join(self._usage_readings_dir(u), account + '.jsonl')
+        return os.path.exists(cache_path) or os.path.exists(readings_path)
+
+    def antigravity_usage_problem(self, u, name, instance, model):
+        """None when Antigravity `instance` has usage left under cap and pace line, else why not (fails closed)."""
+        key = (name, instance, model or '')
+        if key in self.antigravity_usage:
+            return self.antigravity_usage[key]
+        why = self._antigravity_usage_uncached(u, name, instance, model)
+        self.antigravity_usage[key] = why
+        return why
+
+    def _antigravity_usage_uncached(self, u, name, instance, model):
+        if not t3_codex_usage.valid_instance_id(instance):
+            return 'invalid Antigravity provider instance id'
+        now = self.w.now()
+        env = self.cfg['machines'][name].get('environmentId')
+        meter = instance
+        if env and env != u.get('localEnvironmentId'):
+            remote_cmd = (u.get('remoteAntigravityUsage') or {}).get(env)
+            if remote_cmd is not None:
+                if not (isinstance(remote_cmd, list) and remote_cmd
+                        and all(isinstance(arg, str) and arg for arg in remote_cmd)):
+                    return f'invalid Antigravity usage reader for environment {env}'
+                try:
+                    req = {'instanceId': instance, 'model': model or '', 'now': now.isoformat(),
+                           'usage': {k: u.get(k) for k in t3_codex_usage.METER_KEYS}}
+                    ans = subprocess.run(remote_cmd, input=json.dumps(req), capture_output=True, text=True,
+                                         timeout=5, check=True)
+                    hold = json.loads(ans.stdout)['hold']
+                    if hold is None or (isinstance(hold, str) and hold):
+                        return hold
+                except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+                    pass
+                return f'Antigravity usage reader for environment {env} did not return a reading for {instance}'
+            meter = ((u.get('remoteAccounts') or {}).get(env) or {}).get(instance)
+            if not meter:
+                return f'{instance} on {name} has no meter mapping (usage remoteAccounts)'
+        reading, err = self._read_antigravity_sources(u, meter)
+        if err:
+            return err
+        if reading['unavailable']:
+            return f'{meter} usage unavailable ({reading["unavailable"]})'
+        checked = reading['checked']
+        if checked is None:
+            return f'corrupt usage reading for {meter} (no checkedAt)'
+        if checked > now + datetime.timedelta(seconds=FUTURE_SKEW_S):
+            return f'usage reading for {meter} is ahead of clock'
+        windows = reading['windows']
+        if not windows:
+            return f'no usage reading for {meter}'
+        ml = (model or '').lower().strip()
+        if not ml:
+            return f'no model specified for Antigravity usage check ({meter})'
+        matched = []
+        for w in windows:
+            if not isinstance(w, dict):
+                return f'corrupt usage reading for {meter}'
+            wid_raw = w.get('id')
+            if wid_raw is not None and not isinstance(wid_raw, str):
+                return f'corrupt usage reading for {meter}'
+            wid = (wid_raw or '').lower()
+            if 'argon' in ml:
+                if not wid.startswith('gemini-argon-'):
+                    continue
+            elif 'carbon' in ml:
+                if not wid.startswith('gemini-carbon-'):
+                    continue
+            elif any(k in ml for k in ('gemini', 'neon')):
+                if not wid.startswith('gemini-') or wid.startswith('gemini-argon-') or wid.startswith('gemini-carbon-'):
+                    continue
+            else:
+                if not wid.startswith('3p-'):
+                    continue
+            matched.append(w)
+        if not matched:
+            return f'no matching usage windows for {meter}'
+        by_acct = u.get('maxUsedPercentByAccount')
+        maxp = by_acct.get(meter) if isinstance(by_acct, dict) else None
+        if maxp is None:
+            maxp = u.get('maxUsedPercent')
+        if maxp is None:
+            maxp = 95
+        if not finite_number(maxp):
+            return f'invalid maxUsedPercent for {meter}'
+        active_matched = []
+        for w in matched:
+            used = w.get('usedPercent')
+            if not finite_number(used) or used < 0:
+                return f'corrupt usage reading for {meter}'
+            reset_raw = w.get('resetsAt')
+            if reset_raw is not None:
+                reset_at = parse_time(reset_raw)
+                if reset_at is None:
+                    return f'corrupt usage reading for {meter}'
+                if reset_at <= now:
+                    continue
+            active_matched.append(w)
+        if not active_matched:
+            return f'no fresh matching usage windows for {meter}'
+        for w in active_matched:
+            used = w['usedPercent']
+            if used >= maxp:
+                return f'{meter} is full ({w.get("label", w.get("id", "window"))} {used:g}%)'
+        pace_why = t3_codex_usage.pace_windows_problem(u, meter, matched, now)
+        if pace_why:
+            return pace_why
+        age = (now - checked).total_seconds() / 60
+        max_age = u.get('maxAgeMinutes')
+        if max_age is None:
+            max_age = 90
+        if not finite_number(max_age) or max_age < 0:
+            return f'invalid maxAgeMinutes for {meter}'
+        if age > max_age:
+            return f'usage reading for {meter} is {age:.0f} min old'
+        return None
+
+    def usage(self, name, account, model, codex_target=None, provider=None, require_active=False):
         """None when the account has usage left on that machine, else why not (as usage-guard decides). A hold file
         `<stateDir>/holds/<account>.json` {"until": ISO, "why"} holds the account on every machine until then, also
         for accounts no meter covers (an unreadable one holds too: fail closed)."""
@@ -2250,17 +2852,25 @@ class Filler:
                 return f'{account} hold file {hold} unreadable'
             if active:
                 return f'{account} out of usage until {iso(until)} (hold file)'
-        if codex_target is None and not account.startswith('claude'):
+        eff_provider = provider or ('codex' if codex_target is not None else None)
+        if eff_provider is None and not account.startswith('claude'):
+            if account == 'antigravity' or account.startswith('antigravity_'):
+                u = self.usage_cfg()
+                if u is not None and self._has_antigravity_meter(u, name, account):
+                    return self.antigravity_usage_problem(u, name, account, model)
             return None
         u = self.usage_cfg()
         if u is None:
             return f'usage config {self.cfg["usage"].get("guardConfig")} unreadable'
-        if codex_target is not None:
-            env = codex_target.get('environmentId')
+        if eff_provider == 'codex':
+            env = (codex_target.get('environmentId') if isinstance(codex_target, dict)
+                   else self.cfg['machines'][name].get('environmentId'))
             key = (env, account)
             if key not in self.codex_usage:
                 self.codex_usage[key] = t3_codex_usage.usage_problem(u, env, account, self.w.now())
             return self.codex_usage[key]
+        if eff_provider == 'antigravity':
+            return self.antigravity_usage_problem(u, name, account, model)
         env = self.cfg['machines'][name].get('environmentId')
         meter = account
         if env:
@@ -2269,29 +2879,170 @@ class Filler:
                 return f'{account} on {name} has no meter mapping (usage remoteAccounts)'
         path = os.path.join(expand(u.get('cacheDir') or '~/.t3/caches'), meter + '.json')
         try:
-            lim = read_json(path).get('usageLimits') or {}
-            checked = datetime.datetime.fromisoformat(lim['checkedAt'].replace('Z', '+00:00'))
+            raw = read_json(path)
+            lim = raw.get('usageLimits') if isinstance(raw, dict) else None
+            if not isinstance(lim, dict):
+                return f'no usage reading for {meter}'
+            if lim.get('unavailable'):
+                unavail = lim['unavailable']
+                reason = unavail.get('reason') if isinstance(unavail, dict) else unavail
+                return f'{meter} usage unavailable ({reason})'
+            checked = parse_time(lim.get('checkedAt'))
+            if checked is None:
+                return f'no usage reading for {meter}'
         except Exception:  # noqa: BLE001
             return f'no usage reading for {meter}'
         now = self.w.now()
-        fam = next((f for f in ('fable', 'opus', 'sonnet', 'haiku') if f in model.lower()), '')
-        maxp = (u.get('maxUsedPercentByAccount') or {}).get(meter) or u.get('maxUsedPercent') or 95
-        for w in lim.get('windows') or []:
-            wid = w.get('id', '')
-            scoped = next((f for f in ('fable', 'opus', 'sonnet', 'haiku') if f in wid), None)
+        if checked > now + datetime.timedelta(seconds=FUTURE_SKEW_S):
+            return f'usage reading for {meter} is ahead of clock'
+        windows = lim.get('windows')
+        if not isinstance(windows, list) or not windows:
+            return f'no usage reading for {meter}'
+        fam = next((f for f in ('fable', 'opus', 'sonnet', 'haiku') if f in (model or '').lower()), '')
+        by_acct = u.get('maxUsedPercentByAccount')
+        maxp = by_acct.get(meter) if isinstance(by_acct, dict) else None
+        if maxp is None:
+            maxp = u.get('maxUsedPercent')
+        if maxp is None:
+            maxp = 95
+        if not finite_number(maxp):
+            return f'invalid maxUsedPercent for {meter}'
+        matched = []
+        active_matched = []
+        for w in windows:
+            if not isinstance(w, dict):
+                return f'corrupt usage reading for {meter}'
+            wid_raw = w.get('id')
+            if wid_raw is not None and not isinstance(wid_raw, str):
+                return f'corrupt usage reading for {meter}'
+            wid = wid_raw or ''
+            scoped = next((f for f in ('fable', 'opus', 'sonnet', 'haiku') if f in wid.lower()), None)
             if scoped and scoped != fam:
                 continue
-            try:
-                if w.get('resetsAt') and datetime.datetime.fromisoformat(w['resetsAt'].replace('Z', '+00:00')) <= now:
-                    continue
-            except ValueError:
-                pass
-            if (w.get('usedPercent') or 0) >= maxp:
-                return f'{meter} is full ({w.get("label", wid)} {w.get("usedPercent")}%)'
+            used = w.get('usedPercent')
+            if not finite_number(used) or used < 0:
+                return f'corrupt usage reading for {meter}'
+            reset_raw = w.get('resetsAt')
+            expired = False
+            if reset_raw is not None:
+                reset_at = parse_time(reset_raw)
+                if reset_at is None:
+                    return f'corrupt usage reading for {meter}'
+                if reset_at <= now:
+                    expired = True
+            matched.append(w)
+            if not expired:
+                active_matched.append(w)
+        if not matched:
+            return f'no usage reading for {meter}'
+        if require_active and not active_matched:
+            return f'no active matching usage windows for {meter}'
+        for w in active_matched:
+            if w['usedPercent'] >= maxp:
+                return f'{meter} is full ({w.get("label", w.get("id", "window"))} {w["usedPercent"]:g}%)'
+        pace_why = t3_codex_usage.pace_windows_problem(u, meter, matched, now)
+        if pace_why:
+            return pace_why
         age = (now - checked).total_seconds() / 60
-        if age > (u.get('maxAgeMinutes') or 90):
+        max_age = u.get('maxAgeMinutes')
+        if max_age is None:
+            max_age = 90
+        if not finite_number(max_age) or max_age < 0:
+            return f'invalid maxAgeMinutes for {meter}'
+        if age > max_age:
             return f'usage reading for {meter} is {age:.0f} min old'
         return None
+
+    def provider_instances_on(self, name, provider, entry=None):
+        """Ordered configured provider instance IDs for `provider` on machine `name`."""
+        m = self.cfg['machines'][name]
+        amap = m.get('accounts') or {}
+        if isinstance(entry, dict) and entry.get('account'):
+            return list(dict.fromkeys(b for b in (run_as(amap, a) for a in entry['account']) if b))
+        raw = (m.get('providers') or {}).get(provider)
+        if raw is not None:
+            return provider_instances(raw) or []
+        if provider == 'claude':
+            defaults = [a for a in self.accounts({}) if a.startswith('claude')]
+            return list(dict.fromkeys(b for b in (run_as(amap, a) for a in defaults) if b))
+        if provider == 'antigravity':
+            if 'antigravity' in amap:
+                mapped = run_as(amap, 'antigravity')
+                return [mapped] if mapped else []
+            defaults = [a for a in self.accounts({}) if a == 'antigravity' or a.startswith('antigravity_')]
+            return list(dict.fromkeys(b for b in (run_as(amap, a) for a in defaults) if b))
+        return []
+
+    def tier_candidates(self, it):
+        """(allowed model entries in preference order, reasons skipped by seat rules) for a tiered item."""
+        jk = job_kind_of(it)
+        tier = self.model_tiers.get(jk)
+        if not tier:
+            return [], [f'unknown jobKind "{jk}"']
+        excluded = set()
+        raw_ef = it.get('excludeFamilies')
+        if raw_ef is not None:
+            if not isinstance(raw_ef, list):
+                return [], ['invalid excludeFamilies']
+            for x in raw_ef:
+                fam = canonical_family(x)
+                if fam is None:
+                    return [], [f'unknown model family in excludeFamilies ({str(x)[:40]})']
+                excluded.add(fam)
+        orf = it.get('otherReviewerFamily')
+        if orf is not None:
+            fam = canonical_family(orf)
+            if fam is None:
+                return [], [f'unknown otherReviewerFamily ({str(orf)[:40]})']
+            excluded.add(fam)
+        needs_diff = bool(tier.get('requiresDifferentFamily')) or jk == 'critical-review-second'
+        if needs_diff and not excluded:
+            return [], [f'{jk} requires valid otherReviewerFamily or excludeFamilies']
+        # A tier's soleReviewer=True is non-overridable: an item may tighten to True, never relax to False.
+        sole_seat = bool(tier.get('soleReviewer')) or (it.get('soleReviewer') is True)
+        allowed, skipped = [], []
+        for entry in tier['models']:
+            label = tier_entry_label(entry)
+            entry_fam, fam_err = resolve_entry_family(
+                entry.get('provider'), entry.get('model'), explicit_family=entry.get('family'),
+                require_verified=(needs_diff or bool(excluded)))
+            if fam_err:
+                skipped.append(f'{label} {fam_err}')
+                continue
+            if (needs_diff or excluded) and entry_fam is None:
+                skipped.append(f'{label} has undetermined model family')
+                continue
+            if entry_fam in excluded:
+                skipped.append(f'{label} excluded family ({entry_fam})')
+                continue
+            if sole_seat and entry.get('soleReviewer') is False:
+                skipped.append(f'{label} may not review alone')
+                continue
+            allowed.append(entry)
+        return allowed, skipped
+
+    def target_for_entry(self, entry, name, instance):
+        d = self.cfg['defaults']
+        provider = entry['provider']
+        opts = [dict(o) for o in (entry.get('options') or [])]
+        if entry.get('effort'):
+            eids = d.get('effortOptionIds') or {}
+            opt_id = (entry.get('effortOptionId') or eids.get(instance) or eids.get(provider)
+                      or DEFAULT_EFFORT_OPTION_IDS[provider])
+            if not any(o.get('id') == opt_id for o in opts):
+                opts.append({'id': opt_id, 'value': entry['effort']})
+        target = {
+            'providerInstanceId': instance,
+            'driverKind': DRIVER_KIND_BY_PROVIDER[provider],
+            'model': entry['model'],
+            'options': opts,
+        }
+        m = self.cfg['machines'].get(name, {})
+        if m.get('environmentId'):
+            target['environmentId'] = m['environmentId']
+        if m.get('projectId'):
+            target['projectId'] = m['projectId']
+        return target
 
     def accounts(self, it):
         return account_list(it.get('account') or self.cfg['defaults'].get('account') or 'claudeAgent')
@@ -2300,44 +3051,61 @@ class Filler:
         """The item's accounts as they run on that machine, in order, repeats dropped: the machine's `accounts` map
         runs account X there as the account it names, followed to its end, or not at all (null); an account it does
         not name runs as it is."""
-        if it.get('provider') == 'codex':
-            instance = (self.cfg['machines'][name].get('providers') or {}).get('codex')
-            return [instance] if instance else []
+        if job_kind_of(it) is not None:
+            candidates, _ = self.tier_candidates(it)
+            return list(dict.fromkeys(
+                inst for entry in candidates for inst in self.provider_instances_on(name, entry['provider'], entry)))
+        if it.get('provider') in SUPPORTED_PROVIDERS:
+            return self.provider_instances_on(name, it['provider'])
         amap = self.cfg['machines'][name].get('accounts') or {}
         return list(dict.fromkeys(b for b in (run_as(amap, a) for a in self.accounts(it)) if b))
 
     def pick_account(self, name, it):
         """(the first of the item's accounts with usage left on that machine, why the ones before it were skipped)
         or (None, why none has)."""
-        model = it.get('model') or self.cfg['defaults'].get('model', 'claude-opus-5-5')
+        prov = it.get('provider')
+        default_model = ('gemini-4-neon' if prov == 'antigravity'
+                         else ('' if prov == 'codex' else self.cfg['defaults'].get('model', 'claude-opus-5-5')))
+        model = it.get('model') or default_model
         skipped = []
         accounts = self.accounts_on(name, it)
-        if it.get('provider') == 'codex' and not accounts:
-            return None, f'no Codex provider instance configured on {name}'
+        if prov in SUPPORTED_PROVIDERS and not accounts:
+            label = {'codex': 'Codex', 'antigravity': 'Antigravity', 'claude': 'Claude'}[prov]
+            return None, f'no {label} provider instance configured on {name}'
         if not accounts:
             return None, f'no account of {it["id"]} runs on {name} (its "accounts" map)'
-        target = self.target(it, name) if it.get('provider') == 'codex' else None
         for account in accounts:
-            r = self.held(it['id'], name, account) or self.usage(name, account, model, target)
+            target = self.target(it, name, account=account) if prov == 'codex' else None
+            r = self.held(it['id'], name, account) or self.usage(name, account, model, target, provider=prov)
             if r is None:
                 return account, '; '.join(skipped) or None
             skipped.append(r)
         return None, '; '.join(skipped)
 
     # --- start -----------------------------------------------------------------------------------------------
-    def target(self, it, name):
+    def target(self, it, name, account=None):
         d = self.cfg['defaults']
-        if it.get('provider') == 'codex':
-            target = {'providerInstanceId': self.accounts_on(name, it)[0]}
+        prov = it.get('provider')
+        if prov == 'codex':
+            inst = account or self.accounts_on(name, it)[0]
+            target = {'providerInstanceId': inst}
             if it.get('model'):
                 target['model'] = it['model']
             if it.get('effort'):
                 target['options'] = [{'id': 'reasoningEffort', 'value': it['effort']}]
+        elif prov in ('antigravity', 'claude'):
+            inst = account or self.accounts_on(name, it)[0]
+            eids = d.get('effortOptionIds') or {}
+            opt_id = eids.get(inst) or eids.get(prov) or DEFAULT_EFFORT_OPTION_IDS[prov]
+            default_model = 'gemini-4-neon' if prov == 'antigravity' else d.get('model', 'claude-opus-5-5')
+            target = {'providerInstanceId': inst,
+                      'model': it.get('model') or default_model,
+                      'options': [{'id': opt_id, 'value': it.get('effort') or d.get('effort', 'high')}]}
         else:
-            account = self.accounts(it)[0]
-            target = {'providerInstanceId': account,
+            acct = account or self.accounts(it)[0]
+            target = {'providerInstanceId': acct,
                       'model': it.get('model') or d.get('model', 'claude-opus-5-5'),
-                      'options': [{'id': d.get('effortOptionIds', {}).get(account, 'effort'),
+                      'options': [{'id': d.get('effortOptionIds', {}).get(acct, 'effort'),
                                    'value': it.get('effort') or d.get('effort', 'high')}]}
         if self.cfg['machines'].get(name, {}).get('environmentId'):
             target['environmentId'] = self.cfg['machines'][name]['environmentId']
@@ -2409,7 +3177,7 @@ class Filler:
         if not self.accounts_on(name, it):
             return False
         try:
-            self.body(it, name, '', '')
+            self.body(it, name, '', '', target={'providerInstanceId': 'check'} if job_kind_of(it) is not None else None)
         except UnicodeError as e:
             self.note(f'start/{it["id"]}/{name}', f'refused {it["id"]} on {name}: {e}')
             return False
@@ -2458,9 +3226,12 @@ class Filler:
         m = ((self.read_request(iid) or {}).get('machines') or {}).get(name)
         return m.get('lastCode') if isinstance(m, dict) else None
 
-    def held(self, iid, name, account):
-        """Why this account waits on this machine after the server's usage refusals, or None."""
-        return self.backoff(iid, ('accounts', name, account), f'{account} on {name}')
+    def held(self, iid, name, account, model=None):
+        """Why this account (or account+model) waits on this machine after per-account refusals, or None."""
+        why = self.backoff(iid, ('accounts', name, account), f'{account} on {name}')
+        if why or not model:
+            return why
+        return self.backoff(iid, ('accounts', name, f'{account}:{model}'), f'{account} ({model}) on {name}')
 
     def backoff(self, iid, keys, label):
         """The wait recorded at `keys` in the item's request file, or None. A wait set more than the longest
@@ -2481,14 +3252,26 @@ class Filler:
         at = iso(datetime.datetime.fromtimestamp(nxt, datetime.timezone.utc))
         return f'{label} backing off after {m.get("refusals")} refusal(s) (last: {m.get("lastCode")}) until {at}'
 
-    def refused(self, iid, name, code, parent, account=None):
+    def refused(self, iid, name, code, parent, account=None, per_account=False, model=None):
         """After a refusal or an unclear answer on one machine: that machine backs off for this item, doubling.
         A usage refusal (usage_pacing_hold: the server's guard holds that account, maybe well under the meter's
-        limit) backs off only that account there, so the next run moves on to the item's next account.
+        limit) backs off only that account there, so the next run moves on to the item's next account. For tiered
+        items, provider_unavailable backs off only that account and model_unavailable backs off only that
+        account+model so remaining instances/models on the same machine can still run.
         request_rejected (T3 refused that id for good) also gets a new id, and the count stays."""
         req = self.request_of(iid, parent)
         usage = bool(account) and code.startswith('usage_')
-        keys = ('accounts', name, account) if usage else ('machines', name)
+        acct_unavail = bool(account) and per_account and code in ('provider_unavailable', 'model_unavailable')
+        if usage or (acct_unavail and code == 'provider_unavailable'):
+            keys = ('accounts', name, account)
+            scope_label = f'{account} on {name}'
+        elif acct_unavail and code == 'model_unavailable':
+            acct_key = f'{account}:{model}' if isinstance(model, str) and model else account
+            keys = ('accounts', name, acct_key)
+            scope_label = f'{account} ({model}) on {name}' if isinstance(model, str) and model else f'{account} on {name}'
+        else:
+            keys = ('machines', name)
+            scope_label = name
         m = req
         for k in keys:
             m = m.get(k) if isinstance(m, dict) else None
@@ -2498,7 +3281,7 @@ class Filler:
         nxt = self.w.now().timestamp() + wait
         req = set_in(req, keys, {'refusals': n, 'lastCode': code, 'nextAt': nxt})
         at = iso(datetime.datetime.fromtimestamp(nxt, datetime.timezone.utc))
-        then = f'next try of {account} on {name} after {at}' if usage else f'next try on {name} after {at}'
+        then = f'next try of {scope_label} after {at}' if (usage or acct_unavail) else f'next try on {name} after {at}'
         if code == 'request_rejected':
             req['requestId'] = self.new_request_id(iid, req['requestId'])
             then += ', with a new request id'
@@ -2509,7 +3292,8 @@ class Filler:
         """The file a start came from: a backlog file (kept when it repeats), else the queue file."""
         return intent.get('from') or os.path.join(self.q, intent['item']['id'] + '.json')
 
-    def start(self, it, name, account=None, skipped=None, src=None, keep=False, hold=None):
+    def start(self, it, name, account=None, skipped=None, src=None, keep=False, hold=None, target=None,
+              tier_choice=None):
         """'started' | 'unknown' (no clear answer: the marker stays, pinned to its machine) | a refusal code |
         raises ApiError (no answer: the marker stays, the next run asks again). A new start runs as `account`
         (picked by usage); a left-over marker keeps the account it asked with, so a retry never moves the request
@@ -2518,7 +3302,25 @@ class Filler:
         current = self.parent_of(it)
         retry = os.path.exists(mk)
         if retry:
-            intent = read_json(mk)
+            try:
+                intent = read_json(mk)
+            except (OSError, ValueError):
+                self.note(f'inflight/{it["id"]}',
+                          f'held unreadable intent for {it["id"]} on {name}; inspect {mk} before deleting {mk}')
+                return 'unknown'
+            if not (isinstance(intent, dict) and isinstance(intent.get('item'), dict)
+                    and isinstance(intent.get('machine'), str) and intent['machine']
+                    and isinstance(intent.get('requestId'), str) and intent['requestId']):
+                self.note(f'inflight/{it["id"]}',
+                          f'held malformed intent for {it["id"]} on {name}: missing machine, item, or requestId; '
+                          f'inspect {mk} before deleting {mk}')
+                return 'unknown'
+            raw_parent = intent.get('parentThreadId')
+            if raw_parent is not None and not thread_id_ok(raw_parent):
+                self.note(f'inflight/{it["id"]}',
+                          f'held malformed intent for {it["id"]} on {intent["machine"]}: invalid parentThreadId; '
+                          f'inspect {mk} before deleting {mk}')
+                return 'unknown'
         else:
             intent = {'requestId': self.request_of(it['id'], current)['requestId'], 'parentThreadId': current,
                       'machine': name, 'at': iso(self.w.now()),
@@ -2527,14 +3329,58 @@ class Filler:
                 intent['skipped'] = skipped
             if src:
                 intent['from'], intent['keep'] = src, bool(keep)
+            if tier_choice is not None:
+                intent['tierChoice'] = tier_choice
         parent = intent.get('parentThreadId') or current
         machine, rid = intent['machine'], intent['requestId']
-        codex_target = intent.get('target')
-        if not retry and it.get('provider') == 'codex':
-            codex_target = intent['target'] = self.target(it, machine)
-        # Reconcile a possible Codex launch while usage is held, without dispatching new work.
-        if retry and codex_target is not None and parent == current and not hold:
-            hold = self.usage(machine, codex_target['providerInstanceId'], '', codex_target)
+        saved_target = intent.get('target')
+        is_tiered = job_kind_of(intent['item']) is not None or 'tierChoice' in intent
+        if not retry:
+            if target is not None:
+                saved_target = intent['target'] = target
+            elif it.get('provider') in SUPPORTED_PROVIDERS:
+                saved_target = intent['target'] = self.target(it, machine, account=account)
+        else:
+            if is_tiered:
+                ok, why = validate_tier_target(saved_target, intent.get('tierChoice'), item=intent['item'])
+                if not ok:
+                    self.note(f'inflight/{it["id"]}',
+                              f'held incomplete intent for {it["id"]} on {machine}: {why}; inspect {mk} and that '
+                              f'machine\'s children before deleting {mk}')
+                    return 'unknown'
+            elif isinstance(intent['item'].get('provider'), str) and intent['item'].get('provider') in SUPPORTED_PROVIDERS:
+                dk_ok = (saved_target.get('driverKind') is None
+                         or (isinstance(saved_target.get('driverKind'), str)
+                             and saved_target['driverKind'] in PROVIDER_BY_DRIVER_KIND)) if isinstance(saved_target, dict) else False
+                if not (isinstance(saved_target, dict) and dk_ok
+                        and isinstance(saved_target.get('providerInstanceId'), str)
+                        and t3_codex_usage.valid_instance_id(saved_target.get('providerInstanceId'))):
+                    self.note(f'inflight/{it["id"]}',
+                              f'held incomplete intent for {it["id"]} on {machine}: missing or invalid saved target; '
+                              f'inspect {mk} and that machine\'s children before deleting {mk}')
+                    return 'unknown'
+            elif saved_target is not None:
+                dk_raw = saved_target.get('driverKind') if isinstance(saved_target, dict) else None
+                dk_ok = dk_raw is None or (isinstance(dk_raw, str) and dk_raw in PROVIDER_BY_DRIVER_KIND)
+                if not (isinstance(saved_target, dict) and dk_ok
+                        and isinstance(saved_target.get('providerInstanceId'), str)
+                        and t3_codex_usage.valid_instance_id(saved_target.get('providerInstanceId'))):
+                    self.note(f'inflight/{it["id"]}',
+                              f'held malformed intent for {it["id"]} on {machine}: invalid saved target; '
+                              f'inspect {mk} and that machine\'s children before deleting {mk}')
+                    return 'unknown'
+        # Reconcile a possible launch while usage is held, without dispatching new work or switching models.
+        if retry and saved_target is not None and parent == current and not hold:
+            saved_tier = intent.get('tierChoice') if isinstance(intent.get('tierChoice'), dict) else {}
+            saved_dk = saved_target.get('driverKind')
+            saved_prov = ((PROVIDER_BY_DRIVER_KIND.get(saved_dk) if isinstance(saved_dk, str) else None)
+                          or saved_tier.get('provider') or intent['item'].get('provider')
+                          or infer_provider(saved_target.get('providerInstanceId')))
+            saved_model = saved_target.get('model') if isinstance(saved_target.get('model'), str) else ''
+            hold = self.usage(machine, saved_target['providerInstanceId'], saved_model,
+                              saved_target if saved_prov == 'codex' else None,
+                              provider=(saved_prov if isinstance(saved_prov, str) and saved_prov in SUPPORTED_PROVIDERS else None),
+                              require_active=is_tiered)
         # A start left under another parent (a handover) is only looked up there, never started fresh.
         look_only = parent != current or bool(hold)
         if retry and not look_only:
@@ -2544,7 +3390,7 @@ class Filler:
         # is checked in full (a left-over marker stays when that fails: what it asked may have started).
         kept = intent.get('prompt') if retry and isinstance(intent.get('prompt'), str) else None
         try:
-            body = self.body(intent['item'], machine, rid, parent, lookup=look_only, prompt=kept, target=codex_target)
+            body = self.body(intent['item'], machine, rid, parent, lookup=look_only, prompt=kept, target=saved_target)
         except (OSError, UnicodeError, BriefTooLong) as e:
             self.note(key, f'refused {it["id"]} on {machine}: {e}')
             return 'brief'
@@ -2593,7 +3439,9 @@ class Filler:
         if code in DEFINITE:
             # A clear refusal: nothing started under this id (the server looks a started one up first).
             os.remove(mk)
-            then = self.refused(it['id'], machine, code, parent, self.accounts(intent['item'])[0])
+            used_acct = (saved_target or {}).get('providerInstanceId') or self.accounts(intent['item'])[0]
+            used_model = (saved_target or {}).get('model') if isinstance(saved_target, dict) else None
+            then = self.refused(it['id'], machine, code, parent, used_acct, per_account=is_tiered, model=used_model)
             self.note(key, f'refused {it["id"]} on {machine}: {code}: {msg}; {then}')
             return code
         # No clear answer (a linked machine that stopped answering may have launched it): ask only there again.
@@ -2614,10 +3462,75 @@ class Filler:
 
     def finish(self, intent, ans):
         it = intent['item']
+        tgt = intent.get('target') if isinstance(intent.get('target'), dict) else None
+        tc = intent.get('tierChoice') if isinstance(intent.get('tierChoice'), dict) else None
+        req_inst = (tc or {}).get('instance') or (tgt or {}).get('providerInstanceId') or self.accounts(it)[0]
+        eff_tgt = tgt if tgt is not None else self.target(it, intent['machine'], account=req_inst)
+        ans_inst = ans.get('providerInstanceId') if t3_codex_usage.valid_instance_id(ans.get('providerInstanceId')) else None
+        ans_dk = (ans.get('driverKind') if isinstance(ans.get('driverKind'), str)
+                  and ans['driverKind'] in PROVIDER_BY_DRIVER_KIND else None)
+        ans_model = ans.get('model').strip() if isinstance(ans.get('model'), str) and ans['model'].strip() else None
+        ans_options = valid_options_list(ans.get('options'), allow_bool=True) if 'options' in ans else None
+
+        instance = ans_inst or req_inst
+        tgt_dk = (eff_tgt.get('driverKind') if isinstance(eff_tgt.get('driverKind'), str)
+                  and eff_tgt['driverKind'] in PROVIDER_BY_DRIVER_KIND else None)
+        driver_kind = ans_dk or tgt_dk
+        ans_prov = infer_provider(ans_inst) if ans_inst else None
+        provider = ((PROVIDER_BY_DRIVER_KIND.get(ans_dk) if ans_dk else None)
+                    or (ans_prov if ans_prov in SUPPORTED_PROVIDERS else None)
+                    or (PROVIDER_BY_DRIVER_KIND.get(driver_kind) if driver_kind else None)
+                    or (tc or {}).get('provider') or it.get('provider') or infer_provider(instance))
+        if driver_kind is None and provider in DRIVER_KIND_BY_PROVIDER:
+            driver_kind = DRIVER_KIND_BY_PROVIDER[provider]
+        model = ans_model or eff_tgt.get('model') or (tc or {}).get('model') or it.get('model')
+        if ans_options is not None:
+            options = ans_options
+            effort = effort_of_options(options)
+            if effort is None:
+                # Preserve custom effortOptionId if T3 kept that option id with a resolved value
+                req_effort = (tc or {}).get('effort') or it.get('effort')
+                req_opts = valid_options_list(eff_tgt.get('options')) or []
+                if isinstance(req_effort, str) and req_effort.strip():
+                    req_eff_ids = [o['id'] for o in req_opts if o['value'] == req_effort.strip()]
+                    if len(req_eff_ids) == 1:
+                        effort = next((o['value'] for o in options if o['id'] == req_eff_ids[0]), None)
+        else:
+            options = [dict(o) for o in eff_tgt['options']] if isinstance(eff_tgt.get('options'), list) else None
+            effort = effort_of_target(eff_tgt) or (tc or {}).get('effort') or it.get('effort')
+        family = derive_model_family(model) or canonical_family((tc or {}).get('family')) or infer_family(provider, model)
+        jk = (tc or {}).get('jobKind') or job_kind_of(it)
+        chosen = {
+            'provider': provider,
+            'providerInstanceId': instance,
+            'instance': instance,
+            'family': family,
+        }
+        if driver_kind:
+            chosen['driverKind'] = driver_kind
+        if model:
+            chosen['model'] = model
+        if effort:
+            chosen['effort'] = effort
+        if options is not None:
+            chosen['options'] = options
+        if jk:
+            chosen['jobKind'] = jk
+        started_at = iso(self.w.now())
         rec = dict(it, taskId=ans['taskId'], childThreadId=ans.get('childThreadId'), machine=intent['machine'],
                    requestId=intent['requestId'], parentThreadId=intent.get('parentThreadId'),
-                   startedAt=iso(self.w.now()))
+                   startedAt=started_at, chosenModel=chosen)
+        if tc is not None or ans_inst is not None or ans_model is not None or ans_options is not None:
+            rec['account'] = instance
+            rec['provider'] = provider
+            if model:
+                rec['model'] = model
+            if effort:
+                rec['effort'] = effort
+            elif ans_options is not None:
+                rec.pop('effort', None)
         write_json(os.path.join(self.started_dir, it['id'] + '.json'), rec)
+        record_run_ledger(self.ledger_path, build_run_ledger_entry(rec))
         if intent.get('keep') and it.get('backlog'):
             self.prune_runs(it['backlog'])
         if not intent.get('keep'):
@@ -2629,7 +3542,8 @@ class Filler:
         self.forget_request(it['id'])
         skipped = f' (skipped: {intent["skipped"]})' if intent.get('skipped') else ''
         frm = ' from the backlog' if it.get('backlog') else ''
-        self.log(f'started {it["id"]}{frm} on {intent["machine"]} as {self.accounts(it)[0]}{skipped}: task '
+        tier_info = f' [{jk}: {provider}/{model or "default"}{f"/{effort}" if effort else ""}]' if tc else ''
+        self.log(f'started {it["id"]}{frm} on {intent["machine"]} as {instance}{tier_info}{skipped}: task '
                  f'{ans["taskId"]} ({it["kind"]}, "{it["title"][:80]}")')
 
     def prune_runs(self, bid):
@@ -2658,6 +3572,8 @@ class Filler:
                 machine = intent['machine']
                 st = intent.get('stopped')
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if not isinstance(machine, str) or not machine:
                 continue
             iid = os.path.basename(path)[:-5]
             if stopped is None:
@@ -2704,18 +3620,43 @@ class Filler:
                 self.log(f'removed broken intent marker {n}')
                 os.remove(path)
                 continue
+            if not isinstance(iid, str) or not iid or not isinstance(machine, str) or not machine:
+                self.note(f'inflight/{n}', f'held malformed intent marker {n}: invalid item.id or machine; '
+                          f'inspect {path} before deleting it')
+                continue
+            if not isinstance(intent.get('requestId'), str) or not intent['requestId']:
+                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: missing or invalid '
+                          f'requestId; inspect {path} before deleting {path}')
+                continue
+            raw_parent = intent.get('parentThreadId')
+            if raw_parent is not None and not thread_id_ok(raw_parent):
+                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: invalid parentThreadId; '
+                          f'inspect {path} before deleting {path}')
+                continue
+            if intent.get('from') is not None and not isinstance(intent.get('from'), str):
+                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: invalid source path; '
+                          f'inspect {path} before deleting {path}')
+                continue
             done = os.path.join(self.started_dir, iid + '.json')
             src = self.source(intent)
-            if os.path.exists(done) and (read_json(done).get('requestId') == intent.get('requestId')):
-                if not intent.get('keep'):
-                    try:
-                        os.remove(src)
-                    except FileNotFoundError:
-                        pass
-                os.remove(path)
-                self.forget_request(iid)
-                self.log(f'finished {iid}: it was started and recorded before a stop')
-                continue
+            if os.path.exists(done):
+                try:
+                    done_rec = read_json(done)
+                except (OSError, ValueError):
+                    done_rec = None
+                if isinstance(done_rec, dict) and done_rec.get('requestId') == intent.get('requestId'):
+                    record_run_ledger(self.ledger_path, build_run_ledger_entry(done_rec))
+                    if intent.get('keep') and intent['item'].get('backlog'):
+                        self.prune_runs(intent['item']['backlog'])
+                    if not intent.get('keep'):
+                        try:
+                            os.remove(src)
+                        except FileNotFoundError:
+                            pass
+                    os.remove(path)
+                    self.forget_request(iid)
+                    self.log(f'finished {iid}: it was started and recorded before a stop')
+                    continue
             if not os.path.exists(src):
                 os.remove(path)
                 self.log(f'dropped the intent for {iid}: its {"backlog" if intent.get("from") else "queue"} file is '
@@ -2931,6 +3872,9 @@ class Filler:
             # alone (no reading there: an older T3), the item's (or the config's) order, as before.
             if all(left is not None for left, _, _ in ranked):
                 ranked.sort(key=lambda x: (-x[0], x[1]))
+            if job_kind_of(it) is not None:
+                self.fill_tiered(it, key, src, keep, ranked, counts, full, reasons, backing, backed)
+                continue
             for _, _, name in ranked:
                 r = self.capacity(name, it['kind'], it.get('capacityMb'))
                 account = skipped = None
@@ -2966,6 +3910,86 @@ class Filler:
                 if backed:
                     backing.append((it, backed))
         return backing
+
+    def fill_tiered(self, it, key, src, keep, ranked, counts, full, reasons, backing, backed):
+        """Route a tiered item (`jobKind`/`tier`) best-first through its allowed models. Never downgrades to an
+        unallowed model; waits and logs why once when no allowed model has usage on a fitting machine."""
+        jk = job_kind_of(it)
+        candidates, filtered = self.tier_candidates(it)
+        if not candidates:
+            self.note(key, f'waiting {it["id"]}: no allowed model for {jk} ({"; ".join(filtered) or "empty tier"})')
+            return
+        if not ranked:
+            self.note(key, f'waiting {it["id"]}: no machine has room ({"; ".join(reasons)})')
+            if backed:
+                backing.append((it, backed))
+            return
+        active = [name for _, _, name in ranked]
+        cap_cache = {}
+        skipped_entries = list(filtered)
+        wait_reasons = list(reasons) + list(filtered)
+        for entry in candidates:
+            label = tier_entry_label(entry)
+            prov = entry['provider']
+            model = entry.get('model') or ''
+            entry_reasons = []
+            for name in list(active):
+                if name not in cap_cache:
+                    cap_cache[name] = self.capacity(name, it['kind'], it.get('capacityMb'))
+                if cap_cache[name]:
+                    entry_reasons.append(cap_cache[name])
+                    continue
+                instances = self.provider_instances_on(name, prov, entry)
+                if not instances:
+                    entry_reasons.append(f'no {prov} instance on {name}')
+                    continue
+                for inst in instances:
+                    tgt = self.target_for_entry(entry, name, inst)
+                    r = self.held(it['id'], name, inst, model) or self.usage(
+                        name, inst, model, tgt if prov == 'codex' else None, provider=prov, require_active=True)
+                    if r:
+                        entry_reasons.append(r)
+                        continue
+                    tc = {'jobKind': jk, 'provider': prov, 'instance': inst, 'model': entry.get('model'),
+                          'effort': entry.get('effort') or effort_of_target(tgt), 'family': entry['family']}
+                    skipped_str = '; '.join(dict.fromkeys(skipped_entries + entry_reasons)) or None
+                    got = self.start(it, name, inst, skipped_str, src, keep, target=tgt, tier_choice=tc)
+                    if got == 'started':
+                        counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
+                        if it['kind'] == 'writer':
+                            counts[name]['writers'] += 1
+                        self.add_pending(name, it)
+                        return
+                    if got == 'unknown':
+                        counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
+                        self.add_pending(name, it)
+                        return
+                    if got == 'parent_missing':
+                        self.ask_parent(self.parent_of(it))['gone'] = True
+                        self.note(key, f'waiting {it["id"]}: {self.parent_hold(self.parent_of(it))}; kept')
+                        return
+                    if got == 'slots_full':
+                        full.add(name)
+                        active = [x for x in active if x != name]
+                        entry_reasons.append(f'{name} refused {got}')
+                        break
+                    if got == 'brief':
+                        active = [x for x in active if x != name]
+                        entry_reasons.append(f'{name} refused {got}')
+                        break
+                    if got.startswith('usage_') or got in ('provider_unavailable', 'model_unavailable'):
+                        entry_reasons.append(f'{inst} on {name} refused {got}')
+                        continue
+                    backed = backed or self.hold_on(it, name, got)
+                    entry_reasons.append(f'{name} refused {got}')
+                    break
+            summary = f'{label}: {", ".join(dict.fromkeys(entry_reasons)) or "no machine available"}'
+            wait_reasons.append(summary)
+            skipped_entries.append(summary)
+        self.note(key, f'waiting {it["id"]}: no allowed model available for {jk} '
+                  f'({"; ".join(dict.fromkeys(wait_reasons))})')
+        if backed:
+            backing.append((it, backed))
 
     def hold_on(self, it, name, code):
         """The machine a queue item backing off after `code` keeps a slot on, or None: a usage refusal keeps none
@@ -3022,15 +4046,29 @@ class Filler:
         """None when some account could start there now (usage), else why none can."""
         model = self.cfg['defaults'].get('model', 'claude-opus-5-5')
         why = []
+        seen_claude = set()
         for account in self.accounts_on(name, {'account': self.accounts({}) + ['claudeAgent']}):
+            seen_claude.add(account)
             r = self.usage(name, account, model)
             if r is None:
                 return None
             why.append(r)
+        for inst in self.provider_instances_on(name, 'claude'):
+            if inst in seen_claude:
+                continue
+            r = self.usage(name, inst, model, provider='claude')
+            if r is None:
+                return None
+            why.append(r)
         codex = {'provider': 'codex'}
-        if self.accounts_on(name, codex):
-            target = self.target(codex, name)
-            r = self.usage(name, target['providerInstanceId'], '', target)
+        for inst in self.accounts_on(name, codex):
+            target = self.target(codex, name, account=inst)
+            r = self.usage(name, inst, '', target, provider='codex')
+            if r is None:
+                return None
+            why.append(r)
+        for inst in self.provider_instances_on(name, 'antigravity'):
+            r = self.usage(name, inst, 'gemini-4-neon', provider='antigravity')
             if r is None:
                 return None
             why.append(r)
@@ -3142,6 +4180,10 @@ class Filler:
         return [c for parent in self.known_parents() for c in self.ask_parent(parent)['children']]
 
     def run(self):
+        if self.model_tiers_error:
+            self.note('modelTiers/config', f'modelTiers config invalid: {self.model_tiers_error}')
+        for jk, err in sorted(self.tier_errors.items()):
+            self.note(f'modelTiers/{jk}', f'modelTiers.{jk} invalid ({err}); items using it will be refused')
         children = self.children()
         self.read_offline(self.pinned())
         if self.recover():
@@ -3280,17 +4322,299 @@ def status(cfg, world=None, out=None):
     return rc
 
 
+def append_ledger(path, entry):
+    """Append one compact JSONL line to the tier ledger (`stateDir/tier-runs.jsonl`).
+    Guards against a torn final line without a trailing newline so it cannot swallow the next append."""
+    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    line = (json.dumps(entry, separators=(',', ':'), sort_keys=True) + '\n').encode('utf-8')
+    with open(path, 'a+b') as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        prefix = b''
+        if size > 0:
+            f.seek(size - 1)
+            if f.read(1) != b'\n':
+                prefix = b'\n'
+            f.seek(0, os.SEEK_END)
+        f.write(prefix + line)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def build_run_ledger_entry(rec):
+    """Build a canonical run ledger row from a started/<id>.json record."""
+    chosen = rec.get('chosenModel') if isinstance(rec.get('chosenModel'), dict) else {}
+    instance = chosen.get('providerInstanceId') or chosen.get('instance') or rec.get('account')
+    if isinstance(instance, list):
+        instance = instance[0] if instance else None
+    driver_kind = chosen.get('driverKind') if isinstance(chosen.get('driverKind'), str) else None
+    provider = ((PROVIDER_BY_DRIVER_KIND.get(driver_kind) if driver_kind else None)
+                or chosen.get('provider') or rec.get('provider') or infer_provider(instance))
+    if driver_kind is None and provider in DRIVER_KIND_BY_PROVIDER:
+        driver_kind = DRIVER_KIND_BY_PROVIDER[provider]
+    model = chosen.get('model') or rec.get('model')
+    options = [dict(o) for o in chosen['options']] if isinstance(chosen.get('options'), list) else None
+    effort = (chosen.get('effort') or effort_of_options(options)) if options is not None else (
+        chosen.get('effort') or rec.get('effort'))
+    family = derive_model_family(model) or canonical_family(chosen.get('family')) or infer_family(provider, model)
+    jk = chosen.get('jobKind') or job_kind_of(rec)
+    ledger = {
+        'type': 'run',
+        'at': rec.get('startedAt') or iso(utc_now()),
+        'id': rec.get('id'),
+        'taskId': rec.get('taskId'),
+        'kind': rec.get('kind'),
+        'machine': rec.get('machine'),
+        'provider': provider,
+        'providerInstanceId': instance,
+        'instance': instance,
+        'family': family,
+    }
+    if rec.get('requestId'):
+        ledger['requestId'] = rec['requestId']
+    if driver_kind:
+        ledger['driverKind'] = driver_kind
+    if rec.get('childThreadId'):
+        ledger['childThreadId'] = rec['childThreadId']
+    if jk:
+        ledger['jobKind'] = jk
+    if model:
+        ledger['model'] = model
+    if effort:
+        ledger['effort'] = effort
+    if options is not None:
+        ledger['options'] = options
+    if pr_number_ok(rec.get('pr')):
+        ledger['pr'] = rec['pr']
+    return ledger
+
+
+def record_run_ledger(path, entry):
+    """Idempotently record a run row in `path`, deduplicated by requestId or taskId. Returns True if appended."""
+    req_id = entry.get('requestId')
+    task_id = entry.get('taskId')
+    if os.path.isfile(path) and (req_id or task_id):
+        try:
+            with open(path, encoding='utf-8', errors='replace') as f:
+                for raw in f:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        row = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict) or row.get('type') != 'run':
+                        continue
+                    if (req_id and row.get('requestId') == req_id) or (task_id and row.get('taskId') == task_id):
+                        return False
+        except OSError:
+            pass
+    append_ledger(path, entry)
+    return True
+
+
+def _lookup_run(cfg, run_id=None, task_id=None):
+    """Find run metadata by started item id or task id, checking started/ then tier-runs.jsonl."""
+    started_dir = os.path.join(cfg['queueDir'], 'started')
+    if run_id and ID_RE.fullmatch(run_id):
+        path = os.path.join(started_dir, run_id + '.json')
+        if os.path.isfile(path):
+            try:
+                rec = read_json(path)
+                if isinstance(rec, dict):
+                    return rec
+            except (OSError, ValueError):
+                pass
+    if task_id and os.path.isdir(started_dir):
+        for n in sorted(os.listdir(started_dir)):
+            if not n.endswith('.json'):
+                continue
+            try:
+                rec = read_json(os.path.join(started_dir, n))
+            except (OSError, ValueError):
+                continue
+            if isinstance(rec, dict) and rec.get('taskId') == task_id:
+                return rec
+    ledger_path = os.path.join(cfg['stateDir'], LEDGER_FILE)
+    if os.path.isfile(ledger_path):
+        try:
+            with open(ledger_path, encoding='utf-8', errors='replace') as f:
+                for raw in reversed(f.read().splitlines()):
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        row = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict) or row.get('type') != 'run':
+                        continue
+                    if (run_id and row.get('id') == run_id) or (task_id and row.get('taskId') == task_id):
+                        return row
+        except OSError:
+            pass
+    return None
+
+
+def _run_metadata(rec):
+    chosen = rec.get('chosenModel') if isinstance(rec.get('chosenModel'), dict) else {}
+    inst = (chosen.get('providerInstanceId') or chosen.get('instance') or rec.get('providerInstanceId')
+            or rec.get('instance') or (rec.get('account') if isinstance(rec.get('account'), str) else None))
+    dk_raw = chosen.get('driverKind') or rec.get('driverKind')
+    dk = dk_raw if isinstance(dk_raw, str) else None
+    prov = ((PROVIDER_BY_DRIVER_KIND.get(dk) if dk else None) or chosen.get('provider') or rec.get('provider')
+            or (infer_provider(inst) if inst else None))
+    if dk is None and prov in DRIVER_KIND_BY_PROVIDER:
+        dk = DRIVER_KIND_BY_PROVIDER[prov]
+    mod = chosen.get('model') or rec.get('model')
+    opts = chosen.get('options') if isinstance(chosen.get('options'), list) else (
+        rec.get('options') if isinstance(rec.get('options'), list) else None)
+    eff = (chosen.get('effort') or effort_of_options(opts)) if isinstance(chosen.get('options'), list) else (
+        chosen.get('effort') or rec.get('effort'))
+    fam = (derive_model_family(mod) or canonical_family(chosen.get('family')) or canonical_family(rec.get('family'))
+           or (infer_family(prov, mod) if (prov or mod) else None))
+    jk = chosen.get('jobKind') or job_kind_of(rec)
+    rec_pr = rec.get('pr') if pr_number_ok(rec.get('pr')) else None
+    return {
+        'runId': rec.get('id'),
+        'taskId': rec.get('taskId'),
+        'pr': rec_pr,
+        'provider': prov,
+        'driverKind': dk,
+        'instance': inst,
+        'model': mod,
+        'effort': eff,
+        'options': opts,
+        'family': fam,
+        'jobKind': jk,
+    }
+
+
+def record_finding(cfg, run_id=None, task_id=None, pr=None, severity='confirmed', summary=None,
+                   provider=None, instance=None, model=None, effort=None, family=None, job_kind=None, now=None):
+    """Record a confirmed finding against the reviewer/run model in `<stateDir>/tier-runs.jsonl`."""
+    if pr is not None and not pr_number_ok(pr):
+        raise ValueError('"pr" must be a positive integer')
+    if not isinstance(severity, str) or not severity.strip():
+        raise ValueError('"severity" must be a non-empty string')
+    if summary is not None and not isinstance(summary, str):
+        raise ValueError('"summary" must be a string')
+    if run_id is not None and (not isinstance(run_id, str) or not ID_RE.fullmatch(run_id)):
+        raise ValueError('"run-id" must be a valid item id')
+    if task_id is not None and (not isinstance(task_id, str) or not task_id.strip()):
+        raise ValueError('"task-id" must be a non-empty string')
+    if provider is not None and provider not in SUPPORTED_PROVIDERS:
+        raise ValueError(f'"provider" must be one of {", ".join(SUPPORTED_PROVIDERS)}')
+    if instance is not None and not t3_codex_usage.valid_instance_id(instance):
+        raise ValueError('"instance" must be a valid provider instance id')
+    norm_family = None
+    if family is not None:
+        norm_family = canonical_family(family)
+        if norm_family is None:
+            raise ValueError(f'"family" must be a known model family ({", ".join(CANONICAL_FAMILIES)})')
+    if model is not None and (not isinstance(model, str) or not model.strip()):
+        raise ValueError('"model" must be a non-empty string')
+    if effort is not None and (not isinstance(effort, str) or not effort.strip()):
+        raise ValueError('"effort" must be a non-empty string')
+    if job_kind is not None and (not isinstance(job_kind, str) or not ID_RE.fullmatch(job_kind)):
+        raise ValueError('"job-kind" must be a valid jobKind')
+
+    os.makedirs(cfg['stateDir'], exist_ok=True)
+    fd = os.open(os.path.join(cfg['stateDir'], 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        rec = None
+        if run_id or task_id:
+            rec_by_run = _lookup_run(cfg, run_id=run_id) if run_id else None
+            rec_by_task = _lookup_run(cfg, task_id=task_id) if task_id else None
+            if run_id and rec_by_run is None:
+                raise ValueError(f'unknown --run-id {run_id!r}')
+            if task_id and rec_by_task is None:
+                raise ValueError(f'unknown --task-id {task_id!r}')
+            if rec_by_run is not None and rec_by_task is not None:
+                if (rec_by_run.get('id') != rec_by_task.get('id')
+                        or rec_by_run.get('taskId') != rec_by_task.get('taskId')):
+                    raise ValueError(f'--run-id {run_id!r} and --task-id {task_id!r} refer to different runs')
+            rec = rec_by_run or rec_by_task
+        meta = _run_metadata(rec) if isinstance(rec, dict) else {}
+        if rec is not None:
+            checks = (
+                ('runId', run_id), ('taskId', task_id), ('pr', pr), ('provider', provider),
+                ('instance', instance), ('model', model.strip() if model else None),
+                ('effort', effort.strip() if effort else None), ('family', norm_family),
+                ('jobKind', job_kind),
+            )
+            for field, given in checks:
+                recorded = meta.get(field)
+                if given is not None and recorded is not None and given != recorded:
+                    raise ValueError(f'{field} {given!r} does not match recorded run ({recorded!r})')
+        eff_instance = instance or meta.get('instance')
+        eff_provider = provider or meta.get('provider') or (infer_provider(eff_instance) if eff_instance else None)
+        eff_driver_kind = meta.get('driverKind') or (DRIVER_KIND_BY_PROVIDER.get(eff_provider) if eff_provider else None)
+        eff_model = (model.strip() if model else None) or meta.get('model')
+        eff_effort = (effort.strip() if effort else None) or meta.get('effort')
+        eff_options = meta.get('options')
+        eff_family = norm_family or meta.get('family') or (
+            infer_family(eff_provider, eff_model) if (eff_provider or eff_model) else None)
+        eff_job_kind = job_kind or meta.get('jobKind')
+        if not (eff_model or eff_provider):
+            raise ValueError('must name a known --run-id/--task-id or provide --model/--provider')
+        entry = {
+            'type': 'finding',
+            'at': iso(now() if callable(now) else (now or utc_now())),
+            'severity': severity.strip(),
+        }
+        eff_run_id = run_id or meta.get('runId')
+        eff_task_id = task_id or meta.get('taskId')
+        eff_pr = pr if pr is not None else meta.get('pr')
+        for k, v in (('runId', eff_run_id), ('taskId', eff_task_id), ('pr', eff_pr), ('jobKind', eff_job_kind),
+                     ('provider', eff_provider), ('driverKind', eff_driver_kind),
+                     ('providerInstanceId', eff_instance), ('instance', eff_instance),
+                     ('model', eff_model), ('effort', eff_effort), ('options', eff_options),
+                     ('family', eff_family)):
+            if v is not None:
+                entry[k] = v
+        if summary and summary.strip():
+            entry['summary'] = summary.strip()[:300]
+        append_ledger(os.path.join(cfg['stateDir'], LEDGER_FILE), entry)
+    finally:
+        os.close(fd)
+    return entry
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description='Fill free agent slots from a queue folder (one run), or show the '
-                                             'state (status).')
-    ap.add_argument('command', nargs='?', default='run', choices=('run', 'status'))
+    ap = argparse.ArgumentParser(description='Fill free agent slots from a queue folder (one run), show the '
+                                             'state (status), or record a confirmed finding (record-finding).')
+    ap.add_argument('command', nargs='?', default='run', choices=('run', 'status', 'record-finding'))
     ap.add_argument('--config', default=os.environ.get('SLOT_FILLER_CONFIG', '~/.config/slot-filler/config.json'))
+    ap.add_argument('--run-id')
+    ap.add_argument('--task-id')
+    ap.add_argument('--pr', type=int)
+    ap.add_argument('--severity', default='confirmed')
+    ap.add_argument('--summary')
+    ap.add_argument('--provider')
+    ap.add_argument('--instance')
+    ap.add_argument('--model')
+    ap.add_argument('--effort')
+    ap.add_argument('--family')
+    ap.add_argument('--job-kind')
     a = ap.parse_args(argv)
     try:
         cfg = load_config(expand(a.config))
     except ConfigError as e:
         print(f'slot-filler: {e}', file=sys.stderr)
         return 2
+    if a.command == 'record-finding':
+        try:
+            entry = record_finding(cfg, run_id=a.run_id, task_id=a.task_id, pr=a.pr, severity=a.severity,
+                                   summary=a.summary, provider=a.provider, instance=a.instance, model=a.model,
+                                   effort=a.effort, family=a.family, job_kind=a.job_kind)
+        except ValueError as e:
+            print(f'slot-filler: {e}', file=sys.stderr)
+            return 2
+        print(json.dumps(entry, sort_keys=True))
+        return 0
     return status(cfg) if a.command == 'status' else run_once(cfg)
 
 
