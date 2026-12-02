@@ -66,17 +66,23 @@ const LONGEST_WINDOW_MS = 7 * 24 * 60 * 60_000;
  * left is not open again. A move time that does not parse counts as ended: at worst one extra
  * move, never a thread stuck on a spent account.
  */
-const moveHeld = (input: HandoffAccountInput): boolean => {
-  if (input.lastMove === undefined) return false;
-  const { move, nowMs } = input.lastMove;
+export const accountMoveHeld = (
+  lastMove: HandoffAccountInput["lastMove"],
+  stateOf: HandoffAccountInput["stateOf"],
+): boolean => {
+  if (lastMove === undefined) return false;
+  const { move, nowMs } = lastMove;
   const atMs = Date.parse(move.at);
   if (Number.isNaN(atMs) || !(nowMs < atMs + LONGEST_WINDOW_MS)) return false;
   const untilMs = move.until === null ? Number.NaN : Date.parse(move.until);
   if (!Number.isNaN(untilMs)) return nowMs < untilMs;
-  return input.stateOf(move.from).kind !== "open";
+  return stateOf(move.from).kind !== "open";
 };
 
-const heldNote = (move: AccountMove) =>
+const moveHeld = (input: HandoffAccountInput): boolean =>
+  accountMoveHeld(input.lastMove, input.stateOf);
+
+export const heldNote = (move: AccountMove) =>
   `this thread moved from ${move.from} to ${move.to} at ${move.at} and moves once per reset window (again after ${move.until ?? `${move.from} has room again`})`;
 
 export interface HandoffAccountPlan {
@@ -94,7 +100,7 @@ export interface HandoffAccountPlan {
 }
 
 /** The provider lists the model (its slug, or an alias as the pickers accept it). */
-const listsModel = (provider: ServerProvider, model: string) =>
+export const listsModel = (provider: ServerProvider, model: string) =>
   provider.models.some(
     (candidate) =>
       candidate.slug === model ||
