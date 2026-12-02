@@ -17,6 +17,7 @@ import { AssistantSettings } from "./AssistantSettings";
 import { CalmSidebarSettings } from "./CalmSidebarSettings";
 import { forkFeatureStatuses } from "./forkStatus.logic";
 import { HandoffSettings } from "./HandoffSettings";
+import { HostToolsSettings } from "./HostToolsSettings";
 import { McpProfileSettings } from "./McpProfileSettings";
 import { OwnerQuestionsSettings } from "./OwnerQuestionsSettings";
 import { PlaytestSettings } from "./PlaytestSettings";
@@ -65,6 +66,7 @@ export function ForkSettingsPanel() {
       >
         {server(<ModelPolicySettings />)}
         <McpProfileSettings isProjectScope={isProjectScope} />
+        {server(<HostToolsSettings />)}
       </ForkGroup>
       {/* A group of one section shows no group heading: the section's own title names it. */}
       <HandoffSettings isProjectScope={isProjectScope} />
