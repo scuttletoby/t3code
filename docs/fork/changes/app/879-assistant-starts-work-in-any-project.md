@@ -1,0 +1,5 @@
+- Change: The assistant thread (`threadRoles.assistant`, held now) starts threads in any project here, also one on a wider MCP profile than its own; each is marked as the assistant's first, so it gets the owner's rule.
+- Why: The owner said yes to the assistant starting work without a tap (#158).
+- Setting: `server.threadRoles`
+- Default: always (only the thread the person named the assistant)
+- PR: [#1514](https://github.com/scuttletoby/t3code/pull/1514)
