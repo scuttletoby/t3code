@@ -83,6 +83,11 @@ export interface HandoffFacts {
    * (`handoffAccountPlan`'s `due`): a turn end hands off now, below the size backstop too.
    */
   readonly accountDue?: boolean | undefined;
+  /**
+   * The last run failed at its account's usage limit (its root error's class `usage_limit`). With
+   * `accountDue` (the order has another account with room), its turn end hands off (`limit`).
+   */
+  readonly lastRunLimitHit?: boolean | undefined;
 }
 
 export type HandoffSkipReason =
@@ -100,8 +105,11 @@ export type HandoffSkipReason =
   | "cache-expired"
   | "busy";
 
-/** `account`: the thread's account is spent and the order moves the new session (`accountDue`). */
-export type HandoffReason = "size" | "idle" | "asked" | "account";
+/**
+ * `account`: the thread's account is spent and the order moves the new session (`accountDue`).
+ * `limit`: the last run already failed at the usage limit, and the order moves the new session.
+ */
+export type HandoffReason = "size" | "idle" | "asked" | "account" | "limit";
 
 export type HandoffDecision =
   /** Nothing now; the next turn end decides again. */
@@ -131,8 +139,14 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
   // Its size may still be the one before the compaction.
   if (run.kind === "compact") return skip("last-run-compact");
   const asked = facts.trigger === "asked";
-  // A failed run (a usage limit too) or an interrupted one is never handed off unasked.
-  if (!asked && run.state !== "completed") return skip("last-run-not-completed");
+  // A run that failed at the usage limit, with an account in the order that has room: its turn end
+  // moves the thread there. Any other failed run, or an interrupted one, is never handed off unasked.
+  const limitMove =
+    facts.trigger === "turn-end" &&
+    run.state === "failed" &&
+    facts.lastRunLimitHit === true &&
+    facts.accountDue === true;
+  if (!asked && run.state !== "completed" && !limitMove) return skip("last-run-not-completed");
   // A reading that is not a number (NaN, Infinity) counts as missing: comparisons with it lie.
   const finite = (value: number | undefined) =>
     value !== undefined && Number.isFinite(value) ? value : undefined;
@@ -154,6 +168,7 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
           messageId: `handoff:${facts.threadId}:${run.id}`,
         };
   if (asked) return handoff("asked");
+  if (limitMove) return handoff("limit");
   if (facts.trigger === "turn-end" && (size ?? 0) >= dueAt(facts.sizeTokens)) {
     return handoff("size");
   }
