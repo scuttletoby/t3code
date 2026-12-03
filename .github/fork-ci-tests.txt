@@ -1,248 +1,41 @@
-# Every test file under .github/scripts, fork-ci and fork-kit (*.test.*, subdirectories included) and
-# where it runs (.github/scripts/fork-ci-tests.cjs checks this list).
-#   <test>                  run by Fork tests (fork-kit/ in the kit job, fork-ci/ and the
-#                           fleet walls' in the action job, the rest in the workflows job),
-#                           by extension (sh, py, cjs, mjs, js)
-#   <test> ~<seconds>s      the same, with its usual time on CI: the longest start first,
-#                           and a part split into shards (FORK_CI_TEST_SHARD) is split by
-#                           them. Tests without one start first and count as 10 s. A test
-#                           over 30 s without one, or far from its weight (more than 30 s
-#                           and more than double or under half, after allowing for the
-#                           runner's speed), fails its job, which says the weight to write.
-#   <test> run by <file>    run by <file>, which must name the test's path (not one
-#                           of upstream's workflows: they are disabled in the fork)
-#   ... unittest            (after any of those, a Python test only, which must say one of these
-#   ... ok lines            two) its format: its tests are unittest tests, counted through
-#                           fork-ci-unittest.py, or it prints ok lines, below. The runner judges
-#                           it by this word alone: a unittest test that wrote no plan line, or an
-#                           ok-lines test without its end line, counts nothing. A test the runner
-#                           does not run (upstream's, run by a plain step) is not judged by its
-#                           word: fork-ci-tests.test.cjs checks the word against its source
-# A test is listed once.
-# A test's own `fork-ci:` comment lines say more (the runner reads them):
-#   fork-ci: run [as root] [with <NAME>_TESTS=value ...] [only <TestClass>[.<test_method>]]
-#                           an own run, by `fork-ci-tests.cjs --run <test>` in fork-tests.yml;
-#                           it may skip no test
-#   fork-ci: may skip <test>
-#                           its run in a part skips this test (Class.test_method, module.Class.test_method
-#                           for a test of a module it loads, or an ok-lines
-#                           test's skip name), one line each: it must skip exactly the named ones
-#                           (fork-contracts.test.py pins them all)
-# A fork test is run by fork-tests.yml (a part, or `run by .github/workflows/fork-tests.yml`
-# for own runs); any test's other `run by` only where RUN_ELSEWHERE in fork-ci-tests.cjs names it.
-# Each run leaves a record that fork-ci-result checks: a listed test with no record, or
-# one that ran no test, skipped a test it does not name, or did not skip one it names, fails.
-# Every test is counted by its own outcome: Python through fork-ci-unittest.py (a class or
-# module skip counts each test in it, and a test its source defines that no run loaded is a
-# skip by name; a unittest test that never reaches its first run or its end counts nothing),
-# node through fork-ci-node-counts.cjs (a file that reports no test of its own, or stops
-# half-way, counts nothing); an ok-lines test (sh, or Python with "ok lines": `ok <what>`,
-# `FAIL <what>`, `skip <name> [why]` on stdout) ends with "all passed: <n> ok, <n> skipped"
-# (its own count), else it counts nothing. Its count is trusted: one that prints a matching end
-# line and stops before its other checks passes, so a new Python test is best a unittest test.
-# A present test that is not listed fails. A listed file that is not present yet
-# is a note; one that was present and then deleted fails.
-.github/scripts/fork-ci-tests.test.cjs ~24s
-.github/scripts/fork-ci-quarantine.test.cjs
-.github/scripts/fork-ci-cache-keys.test.cjs
-.github/scripts/fork-merge-skip.test.cjs
-.github/scripts/fork-checks-ran.test.py unittest
-.github/scripts/fork-ci-plan.test.py unittest
-.github/scripts/fork-ci-pressure.test.py unittest
-.github/scripts/fork-ci-rerun.test.py unittest
-.github/scripts/fork-ci-tested-main.test.py unittest
-.github/scripts/fork-tested-tree.test.py unittest
-.github/scripts/fork-android.test.py unittest
-.github/scripts/fork-contracts.test.py ~91s ok lines
-.github/scripts/fork-fleet-desk-agent.test.py ~23s unittest
-.github/scripts/fork-fleet-desk-key.test.py ~10s unittest
-.github/scripts/fork-fleet-desk-seed.test.py ~34s unittest
-.github/scripts/fork-fleet-desk.test.py ~9s unittest
-.github/scripts/fork-fleet.test.py ~141s unittest
-.github/scripts/fork-fleet-refresh.test.py ~59s unittest
-.github/scripts/fork-fleet-walls.test.py ~71s unittest
-.github/scripts/fork-fleet-walls-contract.test.py ~96s unittest
-.github/scripts/fork-fleet-walls-wsl2.test.py ~40s unittest
-.github/scripts/fork-gate-trust-docs.test.py ok lines
-.github/scripts/fork-head-gate-workflow.test.py ok lines
-.github/scripts/fork-follow-config.test.cjs
-.github/scripts/fork-follow-config.test.sh
-.github/scripts/fork-follow.test.sh ~41s
-.github/scripts/fork-interaction-limit.test.sh
-.github/scripts/fork-owned-paths.test.py ok lines
+# Every test file under .github/scripts, fork-ci and fork-kit (*.test.*, subdirectories included) is listed once,
+# here or in docs/fork/ci-tests/, and .github/scripts/fork-ci-tests.cjs checks the list (#1390):
+#   - a test some file runs by name is listed here, "<test> run by <file>": that file must name the test's path (not
+#     one of upstream's workflows: they are disabled in the fork). A fork test is run by fork-tests.yml (`run by
+#     .github/workflows/fork-tests.yml`: its own runs); any other `run by` only where RUN_ELSEWHERE in
+#     fork-ci-tests.cjs names it. A Python test's line then ends in its format, "unittest" or "ok lines".
+#   - every other test, which Fork tests runs in a part by extension, has its own entry file instead:
+#     docs/fork/ci-tests/<test>.txt holds its weight and a Python test's format (docs/fork/ci-tests/README.md).
+#     One file per test, so pull requests that add tests never edit the same lines; a line here without `run by`
+#     fails every part. A test listed here is added together with the workflow step that runs it.
+# This file stays where it was: the kit root job's sparse checkout (fork-tests.yml) holds this file and fork-kit/,
+# and its two tests are listed here. The formats, the `fork-ci:` lines and how each run is counted:
+# docs/fork/ci-tests/README.md.
+
 .github/scripts/fork-owned-reads.test.py run by .github/workflows/fork-tests.yml ok lines
-.github/scripts/fork-pr-queue-workflow.test.py ok lines
-.github/scripts/fork-ci-release.test.py ok lines
-.github/scripts/fork-ci-release-cleanup.test.py unittest
-.github/scripts/fork-changes-list.test.cjs
-.github/scripts/fork-release-workflow.test.py ok lines
-.github/scripts/fork-release.test.sh ~5s
-.github/scripts/fork-release-downloads.test.py ~10s unittest
-.github/scripts/fork-run-alert.test.sh
-.github/scripts/fork-reusable-permissions.test.py ok lines
-.github/scripts/fork-schema-check.test.cjs ~6s
-.github/scripts/fork-seam-check.test.cjs ~64s
-.github/scripts/fork-server-shards.test.cjs
-.github/scripts/fork-temp-files.test.sh
 .github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-secret-scan.yml
-.github/scripts/fork-setup-copy-check.test.cjs
-.github/scripts/fork-test-names-check.test.cjs
-.github/scripts/fork-test-seconds.test.cjs
-.github/scripts/fork-test-shards.test.cjs
-.github/scripts/fork-tests-drift.test.cjs
-.github/scripts/fork-typecheck-failures.test.py unittest
-.github/scripts/fork-upstream-files-check.test.cjs
-.github/scripts/fork-vitest-gc-check.test.cjs
-.github/scripts/fork-workflow-triggers.test.cjs
-fork-ci/actions/checkout-state/checkout_state.test.py unittest
-fork-ci/actions/ci-demand/ci_demand.test.py ~17s unittest
-fork-ci/actions/deploy/deploy.test.py ~38s unittest
-fork-ci/actions/deploy/deploy_laws.test.py unittest
-fork-ci/actions/doc-check/doc_check.test.py unittest
-fork-ci/actions/docs-scope/docs-scope.test.py ~12s unittest
-fork-ci/actions/fleet-route/fleet_route.test.py unittest
-fork-ci/actions/fleet-watch/fleet_watch.test.py unittest
-fork-ci/actions/frame-time/frame_time.test.py unittest
-fork-ci/actions/git-clean/git_clean.test.py ~8s unittest
-fork-ci/actions/gradle-cache/gradle_cache.test.py unittest
-fork-ci/actions/handoff-put/handoff.test.py ~16s unittest
-fork-ci/actions/head-check/head_check.test.py ~69s unittest
-fork-ci/actions/head-check/head_gate.test.py unittest
-fork-ci/actions/head-check/review_guide.test.py unittest
-fork-ci/actions/issue-labels/issue_labels.test.py unittest
-fork-ci/actions/job-changed/job-changed.test.py ~21s unittest
-fork-ci/actions/mutation-report/mutation_report.test.py unittest
-fork-ci/actions/nightly-lock/nightly_lock.test.py ~16s unittest
-fork-ci/actions/owner-questions/owner_questions.test.py unittest
-fork-ci/actions/pinned/pinned.test.py unittest
-fork-ci/actions/pr-queue/lens.test.py unittest
-fork-ci/actions/pr-queue/pr_queue.test.py ~89s unittest
-fork-ci/actions/pr-queue/pr_queue_laws.test.py ~23s unittest
-fork-ci/actions/pr-queue/review_config.test.py unittest
-fork-ci/actions/pr-queue/review_glob.test.py unittest
-fork-ci/actions/pr-queue/review_judge.test.py unittest
-fork-ci/actions/pr-queue/tested-base/tested_base.test.py unittest
-fork-ci/actions/root-cause/root_cause.test.py unittest
-fork-ci/actions/test-select/test-select.test.py ~29s unittest
-fork-ci/actions/test-select/trace-check.test.py unittest
-fork-ci/actions/weakened-tests/weakened_tests.test.py unittest
-fork-ci/lanes/lanes.test.py unittest
-fork-ci/laws/laws.test.py unittest
-fork-kit/adopt/tests/adopt.test.py unittest
-fork-kit/agent-guards/tests/actions-disable.test.py ~127s unittest
-fork-kit/agent-guards/tests/agent-slots.test.py unittest
-fork-kit/agent-guards/tests/batch-nudge.test.py unittest
-fork-kit/agent-guards/tests/bg-guard.test.py unittest
-fork-kit/agent-guards/tests/capacity-pipe.test.py unittest
-fork-kit/agent-guards/tests/config.test.py unittest
-fork-kit/agent-guards/tests/facts.test.py unittest
-fork-kit/agent-guards/tests/fast.test.py ~25s unittest
-fork-kit/agent-guards/tests/install.test.py ~20s unittest
-fork-kit/agent-guards/tests/kitcmds.test.py unittest
-fork-kit/agent-guards/tests/leak-guard.test.py unittest
-fork-kit/agent-guards/tests/lens-packet.test.py unittest
-fork-kit/agent-guards/tests/memory-index.test.py unittest
-fork-kit/agent-guards/tests/poll-loop.test.py unittest
-fork-kit/agent-guards/tests/read-size.test.py unittest
-fork-kit/agent-guards/tests/rule-guard.test.py unittest
-fork-kit/agent-guards/tests/usage-guard.test.py unittest
-fork-kit/agent-guards/tests/wiring.test.py unittest
-fork-kit/ci-lane/tests/install.test.py unittest
-fork-kit/ci-lane/tests/lane.test.py unittest
-fork-kit/ci-lane/tests/parity.test.py unittest
-fork-kit/ci-lane/tests/parts.test.py unittest
-fork-kit/claude-login/tests/claude-login.test.py unittest
-fork-kit/claude-login/tests/install.test.py unittest
-fork-kit/claude-settings/tests/settings.test.py unittest
-fork-kit/cleaner/tests/compress.test.py ~15s unittest
-fork-kit/cleaner/tests/daily.test.py ~19s unittest
-fork-kit/cleaner/tests/dedupe.test.py ~22s unittest
-fork-kit/cleaner/tests/engine.test.py unittest
-fork-kit/cleaner/tests/guard.test.py ~12s unittest
-fork-kit/cleaner/tests/idle.test.py unittest
-fork-kit/cleaner/tests/install.test.py ~11s unittest
-fork-kit/cleaner/tests/report.test.py unittest
-fork-kit/cleaner/tests/scratch.test.py unittest
-fork-kit/cleaner/tests/worktrees.test.py ~45s unittest
-fork-kit/common/tests/alert.test.py unittest
-fork-kit/common/tests/branch_work.test.py unittest
-fork-kit/common/tests/free_contract.test.py ~6s unittest
-fork-kit/common/tests/kit_install.test.py ~36s unittest
-fork-kit/common/tests/machine_file.test.py unittest
-fork-kit/desk/tests/install.test.py ~103s unittest
-fork-kit/desk/tests/windows.test.py ~65s unittest
-fork-kit/gardener/tests/checks.test.py ~31s unittest
-fork-kit/gardener/tests/ci_cost.test.py unittest
-fork-kit/gardener/tests/install.test.py unittest
-fork-kit/gardener/tests/report.test.py unittest
-fork-kit/gardener/tests/run.test.py ~30s unittest
-fork-kit/labels/tests/labels.test.py unittest
-fork-kit/labels/tests/status.test.py unittest
-fork-kit/golive/tests/back.test.py ~100s unittest
-fork-kit/golive/tests/check.test.py unittest
-fork-kit/golive/tests/contract.test.py unittest
-fork-kit/golive/tests/copy.test.py ~36s unittest
-fork-kit/golive/tests/gap.test.py ~84s unittest
-fork-kit/golive/tests/install.test.py ~18s unittest
-fork-kit/golive/tests/journal.test.py unittest
-fork-kit/golive/tests/rehearse.test.py ~56s unittest
-fork-kit/golive/tests/switch.test.py ~105s unittest
-fork-kit/gh-apps/tests/install.test.py unittest
-fork-kit/gh-apps/tests/mint.test.py unittest
-fork-kit/gh-apps/tests/parity.test.py unittest
-fork-kit/gh-apps/tests/policy.test.py unittest
-fork-kit/gh-apps/tests/run.test.py unittest
-fork-kit/gh-apps/tests/wrapper.test.py unittest
+
 # Real users and sudo on the throw-away runner, as root (it refuses anywhere else).
 fork-kit/gh-apps/tests/root.test.py run by .github/workflows/fork-tests.yml unittest
-fork-kit/heavy/tests/capacity_rule.test.py ~5s unittest
-fork-kit/heavy/tests/facts.test.py ~64s unittest
-fork-kit/heavy/tests/install.test.py ~14s unittest
-fork-kit/heavy/tests/measure.test.py ~10s unittest
-fork-kit/heavy/tests/queue.test.py ~18s unittest
-fork-kit/heavy/tests/sweep.test.py ~37s unittest
+
 # A real systemd user manager (the step starts one for the runner user).
 fork-kit/heavy/tests/heavy.test.py run by .github/workflows/fork-tests.yml unittest
-fork-kit/homelab/tests/check.test.py unittest
-fork-kit/homelab/tests/lease.test.py unittest
-fork-kit/model-guard/tests/guard.test.py ~14s unittest
-fork-kit/model-guard/tests/install.test.py ~21s unittest
-fork-kit/pc-agents/tests/check.test.py ~32s unittest
-fork-kit/pc-agents/tests/linux.test.py ~60s unittest
-fork-kit/pc-agents/tests/setup.test.py ~153s unittest
-fork-kit/pc-agents/tests/update.test.py ~66s unittest
-fork-kit/placement-facts/tests/scripts.test.py unittest
-fork-kit/toolfit/tests/toolfit.test.py unittest
-fork-kit/review/tests/comments.test.py unittest
-fork-kit/review/tests/eval.test.py unittest
-fork-kit/review/tests/merge.test.py ~60s unittest
-fork-kit/review/tests/packet.test.py unittest
-fork-kit/review/tests/plan.test.py unittest
-fork-kit/schedule-kick/tests/cron.test.py unittest
-fork-kit/schedule-kick/tests/heads.test.py unittest
-fork-kit/schedule-kick/tests/install.test.py unittest
-fork-kit/schedule-kick/tests/keepon.test.py unittest
-fork-kit/schedule-kick/tests/kick.test.py unittest
-fork-kit/schedule-kick/tests/late.test.py unittest
-fork-kit/slot-filler/tests/catch-up.test.py unittest
-fork-kit/slot-filler/tests/filler.test.py ~34s unittest
-fork-kit/update-policy/tests/baseline.test.py unittest
-fork-kit/update-policy/tests/exposure.test.py unittest
-fork-kit/update-policy/tests/idle.test.py unittest
-fork-kit/update-policy/tests/install.test.py unittest
-fork-kit/update-policy/tests/tick.test.py unittest
 
 # Upstream's tests, run where fork-tests.yml follows upstream's ci.yml.
 .github/scripts/check-nightly-release.test.cjs run by .github/workflows/fork-tests.yml
 .github/scripts/mobile-preview-comment.test.cjs run by .github/workflows/fork-tests.yml
 .github/scripts/mobile-ios-preview-record.test.cjs run by .github/workflows/fork-tests.yml
+
 # A plain `python3` step runs this one: its word is checked against its source, not by the runner.
 .github/scripts/stage-preview-bundle.test.py run by .github/workflows/fork-tests.yml unittest
 .github/scripts/test-delta.test.cjs run by .github/workflows/fork-tests.yml
 .github/scripts/vercel-deployment-output.test.cjs run by .github/workflows/fork-tests.yml
+
 # Reads mobile-eas-preview-fork.yml, which the fork deletes: its step puts upstream's copy back first.
 .github/scripts/workflow-credentials.test.cjs run by .github/workflows/fork-tests.yml
+
 # Upstream runs this one from thread-transfer-report.yml (workflow_run of the disabled CI).
 .github/scripts/thread-transfer-report.test.cjs run by .github/workflows/fork-tests.yml
-# Lint's Release Smoke step runs scripts/release-smoke.ts, which runs this one.
+
+# Release Smoke runs scripts/release-smoke.ts, which runs this one.
 .github/scripts/relay-state-output.test.cjs run by scripts/release-smoke.ts
