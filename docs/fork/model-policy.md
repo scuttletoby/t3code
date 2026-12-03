@@ -1,10 +1,10 @@
 # Model policy: who checks what, and the way back
 
 Fork only. The model policy decides which models and efforts agents may pick (the setting
-[`server.modelPolicy`](README.md#servermodelpolicy), **Settings → Fork → Models agents may use**).
+[`server.modelPolicy`](settings/server.modelPolicy.md), **Settings → Fork → Models agents may use**).
 This page says which part checks each way an agent can start or change an agent, how to make the
 check one an agent cannot turn off, and how to roll it back. The rules a pick must meet are in the
-setting's section of the [README](README.md#servermodelpolicy); the hook's are in
+setting's section of the [README](settings/server.modelPolicy.md); the hook's are in
 [fork-kit/model-guard](../../fork-kit/model-guard/README.md).
 
 ## One check per route
