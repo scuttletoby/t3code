@@ -64,7 +64,7 @@ size as busy. An answer without `memory.freeMb` makes no memory claim; the consu
 - [free-fixtures.json](../../packages/shared/src/capacity/free-fixtures.json) (with the other shared contract files,
   so app tests may read it too): the cases every reader, in any language, must agree on.
 - The T3 server's TypeScript reader, `apps/server/src/slots/freeAnswer.ts` (its test runs these fixtures): the
-  slot gate reads `heavy facts` with it (docs/fork/README.md, `server.agentSlots`, "The host kit").
+  slot gate reads `heavy facts` with it (docs/fork/settings/server.agentSlots.md, "The host kit").
 - Examples in [free/](free/):
   - [memory](free/memory): busy under memory pressure or with swap nearly full. The desk kit installs it as
     `/opt/fork-fleet/free-memory`. Pressure is "all tasks stalled" over 10 seconds, which can stay low while the

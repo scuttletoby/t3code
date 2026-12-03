@@ -203,4 +203,4 @@ any release.
 ## Tests
 
 `docs-scope.test.py` builds real git repositories with GitHub-style merge commits. It runs in the fork's CI
-(`.github/fork-ci-tests.txt`): `python3 fork-ci/actions/docs-scope/docs-scope.test.py`.
+(listed in `docs/fork/ci-tests/`): `python3 fork-ci/actions/docs-scope/docs-scope.test.py`.
