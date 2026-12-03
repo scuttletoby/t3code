@@ -74,6 +74,10 @@ SHOW_UP = 120          # seconds the watch waits for every routed fleet job to b
 FAILED = ('failure', 'timed_out')
 MAX_TRIES = 3          # runners the dispatcher starts for one job before it leaves the job to the watch and the sweep
 RUNNER_GROUP = 1       # the repository's default runner group
+# The JIT runner's work folder, relative to its copy: in the job's home (the launcher's $dir/home), as on GitHub-hosted
+# runners (/home/runner/work). actions/cache keeps a ~ path relative to the workspace, so an entry restored there comes
+# back into this job's home, not one folder above it. The runbook's hand-made runners use the same folder.
+WORK_FOLDER = 'home/_work'
 WORKER = 'Runner.Worker'
 
 
@@ -1224,7 +1228,7 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
         try:
             got = gh.call('actions/runners/generate-jitconfig', 'POST',
                           {'name': name, 'runner_group_id': RUNNER_GROUP, 'labels': list(j['labels']),
-                           'work_folder': '_work'})
+                           'work_folder': WORK_FOLDER})
         except urllib.error.HTTPError as e:
             if e.code != 409:
                 raise
