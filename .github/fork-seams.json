@@ -1191,6 +1191,21 @@
         "<ForkUpdate.Action machine={machine} environments={environments} />"
       ]
     },
+    "apps/server/src/orchestration-v2/testkit/ReplayRuntimeInstructions.ts": {
+      "why": "Replay concrete ACP runtime notes in their current form so changes to the shared instructions do not invalidate recordings. Preserve partial text matchers.",
+      "added": [],
+      "announced": {
+        "since": "2026-12-03",
+        "added": [
+          "// Fork: refresh concrete recordings when shared runtime instructions change.",
+          "if (recordedNotes !== expected && recordedNotes?.includes(\"</runtime_info>\") === true) {",
+          "const refreshedPrompt = [...prompt.slice(0, -1), { type: \"text\", text: expected }];",
+          "const refreshedParams = { ...frame.params, prompt: refreshedPrompt };",
+          "return { ...entry, frame: { ...frame, params: refreshedParams } };",
+          "} // Fork: retain wildcard patterns for intentionally partial recordings."
+        ]
+      }
+    },
     "packages/provider-core/src/server/runtimeInstructions.ts": {
       "why": "Give T3-managed agents shared efficiency guidance through their existing runtime context.",
       "added": [],
