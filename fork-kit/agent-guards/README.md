@@ -419,7 +419,7 @@ installed again (a clone from before that record installs once more). A
 
 ## Tests
 
-`tests/*.test.py`, run by the fork's CI (`.github/fork-ci-tests.txt`), with no root, no network and no installed
+`tests/*.test.py`, run by the fork's CI (listed in `docs/fork/ci-tests/`), with no root, no network and no installed
 kit. They cover each hook's refuse and pass cases, and what happens when state is missing or old. That means: a
 machine file that is missing, empty, garbled or not root-owned; a log or state folder that is missing or not
 writable; two hooks at once; very long commands; and commands that only mention a guarded word (echo, a heredoc
