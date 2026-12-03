@@ -49,6 +49,10 @@ fork-kit/
 # the list runs that test too.
 !.github/fork-known-flakes.json
 
+# The fork's script tests' entry files (one per test; .github/fork-ci-tests.txt is under .github/fork-* above): only
+# fork-ci-tests.cjs reads them, in the `workflows`, `action_tests` and `kit_tests` jobs.
+docs/fork/ci-tests/
+
 # The fork's changes list (the entry page and one file per change); fork-changes-list.test.cjs (the `workflows`
 # job) checks it against forkDefaults.ts.
 FORK_CHANGES.md

@@ -1,0 +1,5 @@
+- Change: Shared lists that every pull request appended to are one file per entry: each fork setting's docs page in `docs/fork/settings/`, each script test's entry in `docs/fork/ci-tests/` (tests run by name stay in `.github/fork-ci-tests.txt`).
+- Why: Two pull requests that add a setting or a test no longer conflict on the same lines.
+- Setting: none
+- Default: always
+- PR: [#1400](https://github.com/scuttletoby/t3code/pull/1400)

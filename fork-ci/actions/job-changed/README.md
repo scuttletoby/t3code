@@ -132,5 +132,5 @@ has no base and reads as `changed`.
 ## Tests
 
 `job-changed.test.py` runs the action's real `run:` text with bash in real git repositories, plus the rule on this
-repository's own workflows. It runs in the fork's CI (`.github/fork-ci-tests.txt`):
+repository's own workflows. It runs in the fork's CI (listed in `docs/fork/ci-tests/`):
 `python3 fork-ci/actions/job-changed/job-changed.test.py`.
