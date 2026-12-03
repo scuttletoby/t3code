@@ -34,8 +34,8 @@ One file per change is what lets two pull requests that each add or edit a chang
 conflict; a table here made every pair of them conflict, since the formatter re-pads it. This page
 holds no table row (the test refuses one).
 
-A new fork setting also needs its row in `packages/contracts/src/forkDefaults.ts` and its row and
-section in [docs/fork/README.md](docs/fork/README.md) (steps in
+A new fork setting also needs its row in `packages/contracts/src/forkDefaults.ts` and its own page
+in [docs/fork/settings/](docs/fork/settings/README.md) (steps in
 [updates.md](docs/fork/updates.md#adding-a-fork-setting)).
 
 ## An open pull request that still edits the old table
