@@ -546,7 +546,8 @@ class SkillFormat(unittest.TestCase):
     def test_review_md_says_which_decides_the_runner(self):
         """REVIEW.md says whether its file or T3's review rules setting decides the runner (#797): T3's `lens_start`
         reads the setting for the lenses it starts (only in enforce mode), this file for the lenses started by hand.
-        When T3's docs stop saying so, this fails and REVIEW.md must be read again."""
+        When T3's docs stop saying so, this fails and REVIEW.md must be read again. The setting's docs are its own file
+        under docs/fork/settings/ (#1390), the folder REVIEW.md points to."""
         review = ' '.join(kit_text('REVIEW.md').split())
         for words in ("**This file or T3's review rules setting:**", "While it is on, T3's `lens_start` tool reads it",
                       "T3's setting the runner of every lens `lens_start` starts on that machine",
@@ -555,9 +556,10 @@ class SkillFormat(unittest.TestCase):
                       'the gate does not read either'):
             with self.subTest(says=words):
                 self.assertIn(words, review)
-        with open(os.path.join(REPO, 'docs', 'fork', 'README.md'), encoding='utf-8') as f:
+        self.assertIn('docs/fork/settings/', review)
+        with open(os.path.join(REPO, 'docs', 'fork', 'settings', 'server.reviewRules.md'), encoding='utf-8') as f:
             t3 = ' '.join(f.read().split())
-        self.assertIn('`reviewRules`', t3)
+        self.assertIn('`server.reviewRules`', t3)
         self.assertIn('While it is on, the T3 tool `lens_start` (below) reads it', t3)
         self.assertIn('so outside `enforce` it refuses', t3)
         self.assertNotIn('Nothing reads it yet', t3)
