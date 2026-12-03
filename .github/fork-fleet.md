@@ -859,13 +859,21 @@ already have:
 
 - `git`, `curl`, `unzip`, `python3` (3.8 or later, at `/usr/bin/python3`),
   `pkg-config` and a C/C++ toolchain;
+- `node` on the `PATH` (any current LTS, such as the distribution's `nodejs`):
+  some steps run a Node.js script before the setup action, as Test's shard
+  picker does (GitHub-hosted runners have it built in);
 - `libsecret-1-dev` (Build and Test check `pkg-config --exists libsecret-1`);
 - `xvfb` (Build checks for `xvfb-run`);
 - Chromium's system libraries for the browser tests
   (`npx playwright install-deps chromium`, once, as an admin).
 
 Bun, Node and Rust are installed per job by the setup actions, into the job's
-own home, which goes with its copy. Leave a few tens of GB of disk for
+own home, which goes with its copy. The Vite+ cache entry is for GitHub-hosted
+runners only (it links into `/home/runner`), so a fleet job installs Vite+,
+Node.js and pnpm from npm on every run: an npm outage fails fleet jobs. A
+fleet job restores the other caches but never saves one (its paths are its
+own copy's; `.github/scripts/fork-ci-cache-keys.cjs` checks every save step
+for `runner.environment == 'github-hosted'`). Leave a few tens of GB of disk for
 `/var/lib/fork-fleet/runners`.
 
 #### Seeds (warm caches for a desk pool)
@@ -1058,8 +1066,11 @@ A re-run of `lint` alone does not run the first job again (it keeps that job's
 outputs), so only `lint`'s own `runs-on` sees the new attempt. `lint` has these steps:
 
 - `echo job ran`;
-- a step that must fail. It tries to write the template through its copy:
-  `! sh -c 'echo x >> "$GITHUB_WORKSPACE/../../../run.sh"' && ! touch "$GITHUB_WORKSPACE/../../../bin/proof"`;
+- a step that must fail. It tries to write the template through its copy
+  (the workspace is `<copy>/home/_work/<repo>/<repo>`, so four folders up is the
+  copy's top, which hard-links the template; three up is the job's own home,
+  where a write succeeds and proves nothing):
+  `! sh -c 'echo x >> "$GITHUB_WORKSPACE/../../../../run.sh"' && ! touch "$GITHUB_WORKSPACE/../../../../bin/proof"`;
 - an `if: always()` step that runs `touch "$HOME/fleet-proof-always-ran"` (the
   home is in the runner's copy, which stays until the dispatcher prunes it).
 
@@ -1073,11 +1084,12 @@ Then check each of these:
    proof unit, and the dispatcher has pruned the copy (its home with it).
 2. **A refused job runs no `always()` step.** Stop the dispatcher. Push again, so
    `lint` queues. Start a runner by hand that is made for another run, with the
-   job's two labels from its log (the launcher picks a free runner user):
+   job's two labels from its log and the dispatcher's work folder, `home/_work`
+   (the launcher picks a free runner user):
 
    ```sh
    jit=$(gh api -X POST repos/OWNER/PROOF/actions/runners/generate-jitconfig -f name=fleet-proof-t3code-1 \
-     -F runner_group_id=1 -f 'labels[]=fleet-proof-t3code' -f 'labels[]=LABEL_FROM_THE_JOB' -f work_folder=_work \
+     -F runner_group_id=1 -f 'labels[]=fleet-proof-t3code' -f 'labels[]=LABEL_FROM_THE_JOB' -f work_folder=home/_work \
      --jq .encoded_jit_config)
    printf 'ACTIONS_RUNNER_INPUT_JITCONFIG=%s\nFORK_FLEET_RUN=1\nFORK_FLEET_ATTEMPT=1\n' "$jit" |
      FORK_FLEET_LAUNCH_CONF=/etc/fork-fleet-proof/launch.conf /opt/fork-fleet-proof/fork-fleet-launch.sh start fleet-proof-t3code-1
