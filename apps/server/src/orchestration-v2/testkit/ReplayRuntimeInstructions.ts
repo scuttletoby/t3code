@@ -1,11 +1,13 @@
 import type { ProviderDriverKind, ProviderReplayTranscript } from "@t3tools/contracts";
 
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import { materializeMuseReplayRuntimeInstructions } from "./forkMuseReplayRuntimeInstructions.ts";
 
 export function materializeReplayTranscriptRuntimeInstructions(
   transcript: ProviderReplayTranscript,
   runtime: { readonly driver: ProviderDriverKind; readonly model: string },
 ): ProviderReplayTranscript {
+  if (runtime.driver === "muse") return materializeMuseReplayRuntimeInstructions(transcript);
   const harness =
     runtime.driver === "cursor"
       ? "Cursor"

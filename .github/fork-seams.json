@@ -1187,8 +1187,10 @@
       ]
     },
     "apps/server/src/orchestration-v2/testkit/ReplayRuntimeInstructions.ts": {
-      "why": "Replay concrete ACP runtime notes in their current form so changes to the shared instructions do not invalidate recordings. Preserve partial text matchers.",
+      "why": "Replay current shared runtime guidance in ACP and Muse fixtures while preserving provider-specific request fields and partial text matchers.",
       "added": [
+        "import { materializeMuseReplayRuntimeInstructions } from \"./forkMuseReplayRuntimeInstructions.ts\";",
+        "if (runtime.driver === \"muse\") return materializeMuseReplayRuntimeInstructions(transcript);",
         "// Fork: refresh concrete recordings when shared runtime instructions change.",
         "if (recordedNotes !== expected && recordedNotes?.includes(\"</runtime_info>\") === true) {",
         "const refreshedPrompt = [...prompt.slice(0, -1), { type: \"text\", text: expected }];",
@@ -1202,10 +1204,14 @@
       "added": [
         "export const AGENT_WORKFLOW_INSTRUCTIONS =",
         "\"Batch independent read-only tool calls. Read targeted sections and cap output. Reuse project commands. Run dependent steps in order.\";",
-        "return buildRuntimeContext(runtime).replace(",
-        "\"</runtime_info>\",",
-        "` ${AGENT_WORKFLOW_INSTRUCTIONS}</runtime_info>`,",
-        "); // Fork: put the general guidance in the runtime entry",
+        "export function withAgentWorkflowInstructions(instructions: string): string {",
+        "const end = \"</runtime_info>\";",
+        "const guidance = ` ${AGENT_WORKFLOW_INSTRUCTIONS}${end}`;",
+        "if (!instructions.startsWith(\"<runtime_info>\") || instructions.includes(guidance))",
+        "return instructions;",
+        "return instructions.replace(end, guidance);",
+        "} // Fork: share the runtime guidance with replay fixtures.",
+        "return withAgentWorkflowInstructions(buildRuntimeContext(runtime));",
         "} // Fork: runtime context wrapper",
         "function buildRuntimeContext(runtime: Parameters<typeof buildRuntimeInstructions>[0]): string {"
       ]
