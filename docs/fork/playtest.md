@@ -4,7 +4,7 @@ Fork only. A playtest session lets a person try an agent's unfinished work on a 
 (a test server, a staging site) while the agent changes it, round after round, without a pull
 request per round. T3 runs the session; the project's **adapter** does everything that touches the
 target. This page is what an adapter must do. The settings are
-[`server.playtest` and `projectOverride.playtest`](README.md#serverplaytest).
+[`server.playtest` and `projectOverride.playtest`](settings/server.playtest.md).
 
 Status: the settings, this contract, the session store, the worker (renew, the limits, ends for
 gone threads) and the agent's `playtest` tool exist. The thread controls come in a later pull

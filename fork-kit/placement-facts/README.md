@@ -1,6 +1,6 @@
 # placement-facts: example `factsCommand` scripts
 
-A machine's `placement.factsCommand` (Settings; [docs/fork/README.md](../../docs/fork/README.md#serverplacement))
+A machine's `placement.factsCommand` (Settings; [`server.placement`](../../docs/fork/settings/server.placement.md))
 is one program that says whether the machine is free for work now and what it has. T3 runs it for the machine's own
 facts read (`t3_environment_read`), which placement on a linked machine reads before it sends work. These are
 starting points, one per OS. Like the review kit, this kit has no installer: copy one, edit it, point the setting at it.

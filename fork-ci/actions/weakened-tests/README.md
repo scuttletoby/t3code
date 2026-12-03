@@ -144,4 +144,4 @@ and one level of nested parentheses, so a PR's own file cannot make the patterns
 ## Tests
 
 `weakened_tests.test.py` builds real git repositories and runs against a fake `gh`. It runs in the fork's CI
-(`.github/fork-ci-tests.txt`): `python3 fork-ci/actions/weakened-tests/weakened_tests.test.py`.
+(listed in `docs/fork/ci-tests/`): `python3 fork-ci/actions/weakened-tests/weakened_tests.test.py`.

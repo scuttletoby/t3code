@@ -13,10 +13,11 @@
     "  (.github/fork-pr-queue.json, weight critical: fork-ci/, fork-kit/gh-apps/, fork-kit/review/, ...); and every",
     "  repository path a workflow or action names (a new script a workflow runs counts the day it is added).",
     "always_rerun: the few other paths, in .github/fork-owned-paths.txt's syntax (folder/, a * within one name; no",
-    "  !exception: nothing takes a file out). Rust crates and the repository scripts the CI runs through package.json."
+    "  !exception: nothing takes a file out). Rust crates, the repository scripts the CI runs through package.json,",
+    "  and the script tests' entry files (docs/fork/ci-tests/: part of the test list, which was all under .github/)."
   ],
   "mode": "log",
   "max_merges_old": 2,
   "max_files": 100,
-  "always_rerun": ["native/*/Cargo.toml", "native/*/Cargo.lock", "scripts/"]
+  "always_rerun": ["native/*/Cargo.toml", "native/*/Cargo.lock", "scripts/", "docs/fork/ci-tests/"]
 }

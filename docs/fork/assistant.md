@@ -157,7 +157,7 @@ check, and a start on another machine is still refused (use `delegate_task` with
 ## Finding the orchestrators
 
 `t3_thread_roles` (a T3 tool, no input, changes nothing) lists this server's role pointers
-(`threadRoles`, [README.md](README.md#serverthreadroles)): the assistant first, then each project's
+(`threadRoles`, [`server.threadRoles`](settings/server.threadRoles.md)): the assistant first, then each project's
 orchestrator in the file's order. Each row has the role, the project id and title (none for the
 assistant), the thread id and title, and `problem`: `null` when the thread holds the role now,
 else why it does not, with the marks of **Settings → Fork → Calm sidebar**: `missing` (no such

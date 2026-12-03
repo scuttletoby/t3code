@@ -3731,12 +3731,12 @@ for label, mutate in {
 # Not checked here: what a step that is not a test step does to the next one's interpreter or files (beyond
 # GITHUB_ENV, GITHUB_PATH and BASH_ENV); a test that needs a switch it does not declare skips, which its record shows.
 
-# The tests .github/fork-ci-tests.txt lists, read by fork-ci-tests.cjs's own readList (which spells each `run by`
-# path one way: `./a/b` is `a/b`), and those it says this file runs.
+# The listed tests (.github/fork-ci-tests.txt and the entry files under docs/fork/ci-tests/), read by fork-ci-tests.cjs's
+# own readEntries (which spells each `run by` path one way: `./a/b` is `a/b`), and those it says this file runs.
 LISTED = json.loads(subprocess.run(
-    ["node", "-e", "const fs = require('fs'); const { readList } = require(process.argv[1]); "
-     "console.log(JSON.stringify(readList(fs.readFileSync(process.argv[2], 'utf8'))))",
-     str(scripts_dir / "fork-ci-tests.cjs"), str(root / ".github/fork-ci-tests.txt")],
+    ["node", "-e", "const { readEntries } = require(process.argv[1]); "
+     "console.log(JSON.stringify(readEntries(process.argv[2])))",
+     str(scripts_dir / "fork-ci-tests.cjs"), str(root)],
     check=True, capture_output=True, text=True).stdout)
 RUN_BY_HERE = [e["file"] for e in LISTED if e["runBy"] == ".github/workflows/fork-tests.yml"]
 LISTED_FILES = {e["file"] for e in LISTED}
@@ -3759,7 +3759,7 @@ _OWN = json.loads(subprocess.run(
     ["node", "-e", "const fs = require('fs'); const path = require('path'); const r = require(process.argv[1]); "
      "const read = (f) => { try { return fs.readFileSync(path.join(process.argv[2], f), 'utf8'); } "
      "catch { return null; } }; "
-     "console.log(JSON.stringify(r.readList(read('.github/fork-ci-tests.txt'))"
+     "console.log(JSON.stringify(r.readEntries(process.argv[2])"
      ".filter((e) => !e.runBy || e.runBy === '.github/workflows/fork-tests.yml')"
      ".map((e) => [e.file, r.ownRuns(e, read(e.file))])))",
      str(scripts_dir / "fork-ci-tests.cjs"), str(root)],
@@ -3956,11 +3956,11 @@ def part_problems(calls_by_job):
     wrong = json.loads(subprocess.run(
         ["node", "-e", "const fs = require('fs'); const r = require(process.argv[1]); "
          "const calls = JSON.parse(process.argv[3]); "
-         "const listed = r.readList(fs.readFileSync(process.argv[2], 'utf8')).map((e) => e.file); "
+         "const listed = r.readEntries(process.argv[2]).map((e) => e.file); "
          "const files = [...new Set([...listed, ...r.presentTests()])]; "
          "console.log(JSON.stringify(files.map((f) => [f, calls.filter((parts) => r.inPart(f, parts))])"
          ".filter(([, parts]) => parts.length !== 1)))",
-         str(scripts_dir / "fork-ci-tests.cjs"), str(root / ".github/fork-ci-tests.txt"), json.dumps(calls)],
+         str(scripts_dir / "fork-ci-tests.cjs"), str(root), json.dumps(calls)],
         check=True, capture_output=True, text=True).stdout)
     for file, parts in wrong:
         where = "; ".join(" ".join(p) or "all" for p in parts)
@@ -4086,6 +4086,9 @@ def check_script(run):
 # without the shim failed every Python test).
 RUNNER_FILES = [".github/fork-ci-tests.txt", RUNNER, ".github/scripts/fork-ci-unittest.py",
                 ".github/scripts/fork-ci-node-counts.cjs"]
+# A job that runs a part (RUNNER_PARTS) also reads the tests' entry files (#1390); a `--run`-only job reads only the
+# list file, which holds every `run by` test.
+PART_FILES = ["docs/fork/ci-tests/x.txt"]
 
 
 def checks_out(step, path):
@@ -4130,10 +4133,12 @@ def record_problems(wf, record_jobs):
                             f"pinned: {RECORD_UPLOAD}")
         elif uploads[0] < max(runner_steps):
             problems.append(f"fork-tests.yml/{j}: its records upload step comes before its last runner step")
-        missing = [f for f in RUNNER_FILES for st in job_steps if not checks_out(st, f)]
+        missing = [f for f in RUNNER_FILES + (PART_FILES if j in RUNNER_PARTS else []) for st in job_steps
+                   if not checks_out(st, f)]
         if missing:
             problems.append(f"fork-tests.yml/{j}: calls the runner, but its checkout leaves out {sorted(set(missing))} "
-                            "(the runner's own files: its list, itself, fork-ci-unittest.py and fork-ci-node-counts.cjs)")
+                            "(the runner's own files: its list, itself, fork-ci-unittest.py and fork-ci-node-counts.cjs; "
+                            "a job that runs a part, the entry files under docs/fork/ci-tests/ too)")
     result = jobs.get("fork_ci_result") or {}
     steps = result.get("steps") or []
     downloads = [i for i, st in enumerate(steps) if st == RECORD_DOWNLOAD]
@@ -4502,6 +4507,23 @@ for label, pairs in QUIET_TEXT_REFUSED.items():
     found = quiet_problems(yaml.safe_load(text))
     check(f"quiet: {label} fails", text != fork_tests_text and any("runner parts" in p for p in found),
           "; ".join(found))
+# A part job reads the entry files under docs/fork/ci-tests/ (#1390): its checkout without them is refused; the kit root
+# job (`--run` only, its tests `run by` lines in the list file) needs none.
+_ENTRIES = json.loads(subprocess.run(
+    ["node", "-e", "const r = require(process.argv[1]); console.log(JSON.stringify(r.entryFile?.('x') ?? null))",
+     str(scripts_dir / "fork-ci-tests.cjs")], check=True, capture_output=True, text=True).stdout)
+check("records: the entry files a part job's checkout must hold are where the runner reads them",
+      _ENTRIES == PART_FILES[0] and (root / "docs/fork/ci-tests/README.md").is_file(), json.dumps(_ENTRIES))
+check("records: every real runner job's checkout holds what it reads",
+      not [p for p in quiet_problems(fork_tests) if "checkout leaves out" in p])
+_KIT_SPARSE = "            /.github/\n            /.t3code/issues.json\n            /docs/fork/\n"
+_kit_job = fork_tests_text[fork_tests_text.index("\n  kit_tests:\n"):fork_tests_text.index("\n  kit_root_tests:\n")]
+check("records: the kit job's checkout is as the mutant expects", _kit_job.count(_KIT_SPARSE) == 1)
+_found = quiet_problems(yaml.safe_load(fork_tests_text.replace(
+    _kit_job, _kit_job.replace(_KIT_SPARSE, "            /.github/\n            /.t3code/issues.json\n"))))
+check("records: a part job whose checkout leaves out docs/fork/ci-tests/ fails",
+      any(p.startswith("fork-tests.yml/kit_tests: calls the runner, but its checkout leaves out "
+                       "['docs/fork/ci-tests/x.txt']") for p in _found), "; ".join(_found))
 check("quiet: the real runner calls are the pinned ones, read from the accepted lines",
       not part_problems(RUNNER_PARTS) and any(st.get("run", "").strip() == KIT
                                               for st in fork_tests["jobs"]["kit_tests"]["steps"]))
