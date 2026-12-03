@@ -1,0 +1,86 @@
+# `server.threadRoles`
+
+Default: `{"assistant":null,"orchestrators":{}}`, which leaves the machine as upstream's. Decided in [#138](https://github.com/scuttletoby/t3code/issues/138).
+
+Which threads hold a role, for the calm sidebar: the `assistant` thread (or `null`), and in
+`orchestrators` one thread per project (project id to thread id). A role is a pointer in the
+settings, not a tag on the thread, so a project has at most one orchestrator and the roles are a
+setting the person changes ([#138](https://github.com/scuttletoby/t3code/issues/138)). The default,
+no roles, changes nothing. The thread header shows a badge, Assistant or Orchestrator, on a thread
+that holds a role now; the calm sidebar (`client.calmSidebarEnabled`) puts those threads on top.
+The MCP profile check reads `assistant`: that thread never gets more than the profile `assistant`
+([assistant.md](../assistant.md)). Agents read the roles with the T3 tool `t3_thread_roles`, each
+marked as in Settings ([assistant.md](../assistant.md#finding-the-orchestrators)); it changes nothing.
+
+**Setting a role.** A thread's menu (the sidebar's and the thread title's) has **Role**: Make
+project orchestrator, Replace (naming the thread that holds it now) when another thread does, and
+Remove role, which clears every orchestrator pointer to that thread. A pick saves one pointer;
+the menu has no Role for a sub-agent, side chat, delegated task or deleted thread, nor on a
+connection without the right to change settings. The assistant is not set here: with
+[`server.assistant`](server.assistant.md) on, T3 makes and keeps its thread, which has no Role entry,
+and the server refuses a save that moves or clears `threadRoles.assistant`. A role the thread holds shows checked (and cannot
+be picked again). An archived thread can be given a role from its menu, but the role is paused (no
+role row, no badge) until the thread is unarchived. **Settings → Fork → Calm sidebar** lists the roles
+of the selected environment, each marked when it gives no role now (missing, deleted, archived, a
+sub-agent, or in another project; a missing or deleted thread by its id), with Remove for each.
+The sidebar, this list and the assistant's `t3_thread_roles` read one rule
+(`packages/contracts/src/threadRoles.ts`).
+
+**Assistant sender note.** A message an agent in the `assistant` thread sends to another thread
+here (`t3_thread_send`, `delegate_task`, its own sub-agents) reaches that agent with "the user's
+assistant (the agent in T3 thread ...) sent this message, not the user" in place of upstream's
+"agent in T3 thread" note ([#879](https://github.com/scuttletoby/t3code/issues/879)). It follows the
+same rule: an archived, deleted, missing or nested `assistant` thread gives upstream's note, and an
+unarchive gives the assistant's back. The server follows the setting and that thread's archive,
+unarchive and delete as they happen: for each pointer it reads where the thread's events stand, then
+the thread, then streams the thread's events from that point, so a change between the read and the
+start of the stream is not missed (at boot either). If it cannot read the thread, it gives
+upstream's note until the thread's next event; if it cannot read where the events stand, until
+`assistant` changes. If it loses the thread events, or the follow stops on an error, it gives
+upstream's note until it restarts. A message from a linked machine never gets the assistant's note. The note is chosen when a message is turned into a prompt, not
+stored with the message. So in a later handoff transcript, an old message is labelled by who holds
+the role then: after `assistant` moves, the old assistant's earlier messages read as upstream's
+note, and the new assistant's earlier messages read as the assistant's. Both notes say "not the
+user", so no message gains the user's trust. Storing the note with each message would need a new
+field in upstream's message record, so the fork leaves it.
+
+Only the person can change it; agents cannot (the settings tool refuses it as person-only), with
+one exception the owner chose ([#140](https://github.com/scuttletoby/t3code/issues/140)):
+
+**Passing the orchestrator role on (`role_pass {threadId}`).** A project's orchestrator can pass its
+own role to another top-level thread of its project without a click, for example to the thread
+that replaces it. The T3 tool is in the `orchestration` group of MCP profiles. Only the thread the
+pointer names may call it, and only while the calm sidebar would read that pointer as its role (the
+thread is not archived, a sub-agent, a delegated task, or work a linked machine paired below full
+access started: fenced link work never changes settings). The new thread must be a top-level, not
+archived thread of the same project, not the assistant and not fenced link work. Afterwards the
+caller holds no role. The save changes only that project's entry, and it is compare-and-set: inside
+the settings writer's lock it is refused, with nothing written, unless the settings still name the
+caller, neither thread is now the assistant, and both threads, read again, can still hold the role.
+So a person who moved the role, picked the assistant or archived either thread a moment earlier
+keeps their change. A repeat after a pass answers `already`.
+The assistant role cannot be passed: it also sets the assistant's tool limits, which a pass would
+lift from the old thread. Code: `apps/server/src/fork/threadRolePass.ts`.
+
+A save
+that sets a pointer anew is refused unless the thread exists and is not deleted, is a top-level
+thread (not a sub-agent, a side chat or a task delegated from a linked machine) and, for an
+orchestrator, belongs to the project its entry names. Where the server cannot read threads, such a
+save is refused too, never let through. A pointer the save leaves as it was is not checked again,
+so an old pointer to a thread deleted since blocks no other save; whoever reads the roles checks the
+thread and treats a failing one as no role. An archived thread can take a role, but readers treat an
+archived or deleted thread with a role as no role. An entry for a project removed since stays in the
+file (no sweep clears it) until a save removes it; readers skip it.
+
+A save changes the roles field by field: a left-out field keeps its value, `assistant: null`
+removes the assistant, and each `orchestrators` entry is set or (`null`) removed on its own, so two
+saves for different projects keep both. A save with a bad id is refused. The file is read leniently:
+a missing or non-object value reads as no roles, a bad `assistant` as none, and a bad orchestrator
+entry drops alone, so a hand edit never resets the other settings. A dropped entry is gone from the
+file after the next save of any setting, since the save writes the settings as read.
+
+```json
+{
+  "threadRoles": { "assistant": "<thread id>", "orchestrators": { "<project id>": "<thread id>" } }
+}
+```

@@ -124,5 +124,5 @@ Callers may import exactly these names; anything else may change in any release.
 python3 fork-ci/actions/gradle-cache/gradle_cache.test.py
 ```
 
-The fork's `workflows` job runs this test (`.github/fork-ci-tests.txt`). No test reaches GitHub or
+The fork's `workflows` job runs this test (listed in `docs/fork/ci-tests/`). No test reaches GitHub or
 runs `gh`.
