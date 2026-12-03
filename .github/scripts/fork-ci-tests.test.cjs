@@ -5,10 +5,35 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 
+// The list under `root` from one-file-style lines (`<test> <the rest>`, `#` comments), as the runner reads it: a
+// `run by` line in .github/fork-ci-tests.txt, every other test its own entry file (docs/fork/ci-tests/<test>.txt).
+function writeList(root, text) {
+  const runBy = [];
+  for (const line of String(text).split("\n")) {
+    const kept = line.replace(/#.*/, "").trim();
+    if (!kept) continue;
+    if (/\srun by\s/.test(kept)) {
+      runBy.push(kept);
+      continue;
+    }
+    const [test, ...rest] = kept.split(/\s+/);
+    const file = path.join(root, "docs/fork/ci-tests", `${test}.txt`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, rest.length ? `${rest.join(" ")}\n` : "");
+  }
+  fs.mkdirSync(path.join(root, ".github"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, ".github/fork-ci-tests.txt"),
+    runBy.map((line) => `${line}\n`).join(""),
+  );
+}
+
 const {
   plan,
   jsCode,
   readList,
+  readEntries,
+  entryFile,
   order,
   shard,
   readShard,
@@ -293,12 +318,137 @@ test("the list ignores comments and blank lines and reads `run by` and weights",
     );
 });
 
+test("the list: `run by` lines in one file, every other test its own entry file, in path order (#1390)", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "fork-ci-entries-"));
+  const dir = path.join(root, "docs/fork/ci-tests");
+  const put = (name, text) => {
+    fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+    fs.writeFileSync(path.join(dir, name), text);
+  };
+  const list = (text) => {
+    fs.mkdirSync(path.join(root, ".github"), { recursive: true });
+    fs.writeFileSync(path.join(root, ".github/fork-ci-tests.txt"), text);
+  };
+  try {
+    // A checkout without the folder (the kit root job's sparse one) reads the file alone.
+    list("# head\n.github/scripts/u.test.cjs run by ./.github/workflows/fork-tests.yml\n");
+    assert.deepEqual(
+      readEntries(root).map((e) => e.file),
+      [".github/scripts/u.test.cjs"],
+    );
+    put("README.md", "# what an entry holds\n");
+    put("fork-kit/k/tests/b.test.py.txt", "# why it is slow\n\n~40s unittest  # its usual time\n");
+    put("fork-kit/k/tests/a.test.sh.txt", "");
+    put(".github/scripts/fork-c.test.cjs.txt", "~12s\n");
+    assert.deepEqual(readEntries(root), [
+      {
+        file: ".github/scripts/u.test.cjs",
+        runBy: ".github/workflows/fork-tests.yml",
+        weight: null,
+        format: null,
+      },
+      { file: ".github/scripts/fork-c.test.cjs", runBy: null, weight: 12, format: null },
+      { file: "fork-kit/k/tests/a.test.sh", runBy: null, weight: null, format: null },
+      { file: "fork-kit/k/tests/b.test.py", runBy: null, weight: 40, format: "unittest" },
+    ]);
+    assert.equal(
+      entryFile("fork-kit/k/tests/a.test.sh"),
+      "docs/fork/ci-tests/fork-kit/k/tests/a.test.sh.txt",
+    );
+
+    // Each refusal names the entry it is about, and where it belongs.
+    const refused = (name, text, why) => {
+      put(name, text);
+      try {
+        assert.throws(() => readEntries(root), why, name);
+      } finally {
+        fs.rmSync(path.join(dir, name));
+      }
+    };
+    refused(
+      "fork-kit/k/tests/c.test.py.txt",
+      "~40s\n",
+      /^Error: docs\/fork\/ci-tests\/fork-kit\/k\/tests\/c\.test\.py\.txt: "fork-kit\/k\/tests\/c\.test\.py ~40s": a Python test says its format/,
+    );
+    refused(
+      "fork-kit/k/tests/c.test.sh.txt",
+      "~40s\n~50s\n",
+      /c\.test\.sh\.txt: one line \(the rest of the test's line\), not 2/,
+    );
+    refused(
+      "fork-kit/k/tests/c.test.sh.txt",
+      "fork-kit/k/tests/c.test.sh ~40s\n",
+      /c\.test\.sh\.txt: holds the rest of the test's line, without the test's path/,
+    );
+    refused(
+      "fork-kit/k/tests/c.test.sh",
+      "~40s\n",
+      /^Error: docs\/fork\/ci-tests\/fork-kit\/k\/tests\/c\.test\.sh: not an entry/,
+    );
+    refused(
+      "fork-kit/k/tests/c.test.sh.txt",
+      "run by .github/workflows/fork-tests.yml\n",
+      /c\.test\.sh\.txt: a test some file runs by name is listed in \.github\/fork-ci-tests\.txt \("fork-kit\/k\/tests\/c\.test\.sh run by \.github\/workflows\/fork-tests\.yml"\)/,
+    );
+    refused(
+      ".github/scripts/u.test.cjs.txt",
+      "",
+      /^Error: \.github\/scripts\/u\.test\.cjs is listed twice: in \.github\/fork-ci-tests\.txt and by docs\/fork\/ci-tests\/\.github\/scripts\/u\.test\.cjs\.txt/,
+    );
+    assert.equal(readEntries(root).length, 4);
+
+    // A pull request from before the split that adds a plain line to the file is told where it goes.
+    list(
+      ".github/scripts/u.test.cjs run by .github/workflows/fork-tests.yml\nfork-kit/k/tests/d.test.py ~40s unittest\n",
+    );
+    assert.throws(
+      () => readEntries(root),
+      /^Error: \.github\/fork-ci-tests\.txt: "fork-kit\/k\/tests\/d\.test\.py" has no "run by <file>": a test a part runs has its own entry file instead, docs\/fork\/ci-tests\/fork-kit\/k\/tests\/d\.test\.py\.txt, holding the rest of its line \(docs\/fork\/ci-tests\/README\.md\); move it there$/,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a plain line left in .github/fork-ci-tests.txt fails every part and `--run`", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "fork-ci-old-list-"));
+  try {
+    fs.mkdirSync(path.join(root, ".github/scripts"), { recursive: true });
+    fs.copyFileSync(
+      require.resolve("./fork-ci-tests.cjs"),
+      path.join(root, ".github/scripts/fork-ci-tests.cjs"),
+    );
+    fs.writeFileSync(path.join(root, ".github/scripts/fork-s.test.sh"), "");
+    fs.writeFileSync(
+      path.join(root, ".github/fork-ci-tests.txt"),
+      ".github/scripts/fork-s.test.sh\n",
+    );
+    const env = { ...process.env };
+    delete env.GITHUB_STEP_SUMMARY;
+    for (const args of [[], ["--run", ".github/scripts/fork-s.test.sh"]]) {
+      const run = childProcess.spawnSync("node", [".github/scripts/fork-ci-tests.cjs", ...args], {
+        cwd: root,
+        env,
+        encoding: "utf8",
+      });
+      assert.notEqual(run.status, 0, `${args}: ${run.stdout}`);
+      assert.match(
+        run.stderr,
+        /"\.github\/scripts\/fork-s\.test\.sh" has no "run by <file>": .* docs\/fork\/ci-tests\/\.github\/scripts\/fork-s\.test\.sh\.txt/,
+        `${args}`,
+      );
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // A Python test the runner never runs (upstream's, which a plain step runs) leaves no record, so the runner never reads
 // its format word: its word is checked here against its source instead.
 test("a listed Python test the runner does not judge says the format its source has", () => {
   const root = path.resolve(__dirname, "../..");
   const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
-  const entries = readList(read(".github/fork-ci-tests.txt"));
+  const entries = readEntries(root);
   const present = entries.map((e) => e.file).filter((file) => fs.existsSync(path.join(root, file)));
   const keys = expectedKeys(entries, present, read);
   const unjudged = entries.filter(
@@ -378,7 +528,7 @@ test("the kit shards: a matrix of shards, each handed to this script, each well 
   );
   const limit = Number(job.match(/\n {4}timeout-minutes: (\d+)\n/)[1]) * 60;
 
-  const entries = readList(fs.readFileSync(path.join(root, ".github/fork-ci-tests.txt"), "utf8"));
+  const entries = readEntries(root);
   const kit = entries.filter((entry) => !entry.runBy && entry.file.startsWith("fork-kit/"));
   const files = kit.map((entry) => entry.file);
   const shards = Array.from({ length: count }, (_, i) => shard(files, kit, i + 1, count));
@@ -584,7 +734,7 @@ test("an unlisted test under .github/scripts or fork-ci fails the run", () => {
     };
     const script = fs.readFileSync(require.resolve("./fork-ci-tests.cjs"));
     write(".github/scripts/fork-ci-tests.cjs", script);
-    write(".github/fork-ci-tests.txt", "# nothing listed\n");
+    writeList(root, "# nothing listed\n");
     write(".github/scripts/s.test.sh", "");
     write("fork-ci/actions/x/a.test.py", "");
     const env = { ...process.env };
@@ -597,7 +747,9 @@ test("an unlisted test under .github/scripts or fork-ci fails the run", () => {
     assert.equal(run.status, 1, run.stdout + run.stderr);
     for (const file of [".github/scripts/s.test.sh", "fork-ci/actions/x/a.test.py"])
       assert.ok(
-        run.stdout.includes(`${file} is not in .github/fork-ci-tests.txt`),
+        run.stdout.includes(
+          `${file} is not listed; add its entry file docs/fork/ci-tests/${file}.txt (`,
+        ),
         `${file} not reported: ${run.stdout}`,
       );
   } finally {
@@ -659,7 +811,7 @@ function runScript(tests, jobs, args = [], list = Object.keys(tests).join("\n"),
   );
   // require.resolve with a literal also lets knip trace the reporter, which node --test loads by path.
   write(NODE_COUNTS, fs.readFileSync(require.resolve("./fork-ci-node-counts.cjs")));
-  write(".github/fork-ci-tests.txt", list + "\n");
+  writeList(root, list);
   for (const [file, text] of Object.entries(tests)) write(file, text);
   const env = {
     ...process.env,
@@ -741,12 +893,15 @@ test("one part runs only its files, heaviest first; an unlisted file fails only 
     assert.equal(kit.run.status, 1, kit.run.stdout + kit.run.stderr);
     assert.match(
       kit.run.stdout,
-      /::error file=fork-kit\/heavy\.test\.sh::fork-kit\/heavy\.test\.sh took \d+ s, its weight is ~60s: make it "~1s" in \.github\/fork-ci-tests\.txt/,
+      /::error file=fork-kit\/heavy\.test\.sh::fork-kit\/heavy\.test\.sh took \d+ s, its weight is ~60s: make it "~1s" in docs\/fork\/ci-tests\/fork-kit\/heavy\.test\.sh\.txt/,
     );
     assert.doesNotMatch(kit.run.stdout, /::error file=fork-kit\/light/);
     assert.equal(rest.run.status, 1, rest.run.stdout + rest.run.stderr);
     assert.deepEqual(groups(rest.run.stdout), ["fork-ci/other.test.sh"]);
-    assert.match(rest.run.stdout, /::error file=fork-ci\/unlisted\.test\.sh::.* is not in /);
+    assert.match(
+      rest.run.stdout,
+      /::error file=fork-ci\/unlisted\.test\.sh::.* is not listed; add its entry file /,
+    );
   } finally {
     fs.rmSync(kit.root, { recursive: true, force: true });
     fs.rmSync(rest.root, { recursive: true, force: true });
@@ -809,7 +964,7 @@ async function mainTaking(seconds, list) {
   const script = path.join(root, ".github/scripts/fork-ci-tests.cjs");
   fs.mkdirSync(path.dirname(script), { recursive: true });
   fs.copyFileSync(require.resolve("./fork-ci-tests.cjs"), script);
-  fs.writeFileSync(path.join(root, ".github/fork-ci-tests.txt"), list.join("\n") + "\n");
+  writeList(root, list.join("\n"));
   for (const line of list) {
     fs.mkdirSync(path.join(root, path.dirname(line.split(" ")[0])), { recursive: true });
     fs.writeFileSync(path.join(root, line.split(" ")[0]), "exit 0\n");
@@ -1091,7 +1246,7 @@ test("a pipe into grep -q, grep -m or head is found; reading the whole output fi
 
 test("no listed shell test pipes into a reader that stops early", () => {
   const root = path.resolve(__dirname, "../..");
-  const shellTests = readList(fs.readFileSync(path.join(root, ".github/fork-ci-tests.txt"), "utf8"))
+  const shellTests = readEntries(root)
     .map(({ file }) => file)
     .filter((file) => file.endsWith(".sh") && fs.existsSync(path.join(root, file)));
   assert.ok(shellTests.length > 0);
@@ -2269,7 +2424,7 @@ test("a part's and an own run's record name the commit the checkout tests; outsi
         ".github/scripts/fork-ci-unittest.py",
         fs.readFileSync(path.join(__dirname, "fork-ci-unittest.py")),
       );
-      write(".github/fork-ci-tests.txt", list);
+      writeList(root, list);
       write(
         ".github/workflows/fork-tests.yml",
         "      - run: node .github/scripts/fork-ci-tests.cjs --run fork-ci/own.test.sh\n",
@@ -2311,7 +2466,7 @@ async function mainRecording(list, runTest) {
   const script = path.join(root, ".github/scripts/fork-ci-tests.cjs");
   fs.mkdirSync(path.dirname(script), { recursive: true });
   fs.copyFileSync(require.resolve("./fork-ci-tests.cjs"), script);
-  fs.writeFileSync(path.join(root, ".github/fork-ci-tests.txt"), list.join("\n") + "\n");
+  writeList(root, list.join("\n"));
   for (const line of list) {
     fs.mkdirSync(path.join(root, path.dirname(line.split(" ")[0])), { recursive: true });
     fs.writeFileSync(path.join(root, line.split(" ")[0]), "exit 0\n");
@@ -2475,10 +2630,7 @@ test("a Python test that prints ok lines is read by them only where the list say
   );
   assert.equal(status2, 1);
   assert.deepEqual([r2.format, r2.tests], ["unittest", null]);
-  assert.match(
-    r2.note,
-    /started no unittest run .* says "ok lines" in \.github\/fork-ci-tests\.txt/,
-  );
+  assert.match(r2.note, /started no unittest run .* says "ok lines" in its list entry/);
   // A unittest test said to print ok lines is refused too, not read by its ok lines.
   const [status3, r3] = recordOf(file, SKIPPING_PY, {}, `${file} ok lines`);
   assert.equal(status3, 1);
@@ -2554,7 +2706,7 @@ test("each listed Python test declares its format and is judged by it alone; non
       assert.equal(run.status, 1, line + run.stdout + run.stderr);
       assert.match(
         run.stderr,
-        /fork-ci-tests\.txt: ".*d\.test\.py.*": a Python test says its format at the end of its line: "unittest"/,
+        /(?:docs\/fork\/ci-tests\/fork-ci\/d\.test\.py\.txt|\.github\/fork-ci-tests\.txt): ".*d\.test\.py.*": a Python test says its format at the end of its line: "unittest"/,
         line,
       );
       assert.equal(fs.existsSync(path.join(root, "ran")), false, line);
@@ -2910,7 +3062,7 @@ test("--run refuses what it may not run, and an own run may skip no test", () =>
     [["fork-ci/own.test.sh", "extra"], /--run takes one listed test/],
     [
       ["fork-ci/unlisted.test.sh"],
-      /fork-ci\/unlisted\.test\.sh is not in \.github\/fork-ci-tests\.txt/,
+      /fork-ci\/unlisted\.test\.sh is not listed \(\.github\/fork-ci-tests\.txt, or its entry file docs\/fork\/ci-tests\/fork-ci\/unlisted\.test\.sh\.txt\)/,
     ],
     [["fork-ci/gone.test.sh"], /fork-ci\/gone\.test\.sh is not present/],
     [
@@ -2967,7 +3119,7 @@ async function mainWith(list, took, changes) {
   const script = path.join(root, ".github/scripts/fork-ci-tests.cjs");
   fs.mkdirSync(path.dirname(script), { recursive: true });
   fs.copyFileSync(require.resolve("./fork-ci-tests.cjs"), script);
-  fs.writeFileSync(path.join(root, ".github/fork-ci-tests.txt"), list.join("\n") + "\n");
+  writeList(root, list.join("\n"));
   for (const line of list) {
     fs.mkdirSync(path.join(root, path.dirname(line.split(" ")[0])), { recursive: true });
     fs.writeFileSync(path.join(root, line.split(" ")[0]), "exit 0\n");
@@ -3005,7 +3157,7 @@ const SLOW_RUNNER = (file) => ({
   seconds: file.includes("slow") ? "56.0" : "5.0",
 });
 const OVER =
-  /fork-ci\/slow\.test\.sh took 56 s, its weight is ~20s: make it "~56s" in \.github\/fork-ci-tests\.txt/;
+  /fork-ci\/slow\.test\.sh took 56 s, its weight is ~20s: make it "~56s" in docs\/fork\/ci-tests\/fork-ci\/slow\.test\.sh\.txt/;
 
 test("a weight note fails a push to main or a release run (no pull request changes)", async () => {
   const run = await mainWith(WEIGHTED, SLOW_RUNNER, null);
@@ -3029,7 +3181,12 @@ test("on a pull request that changes neither the test nor the list, a weight not
 });
 
 test("a pull request that changes the test or the weight list still fails on its weight note", async () => {
-  for (const changes of [["fork-ci/slow.test.sh"], [".github/fork-ci-tests.txt", "apps/a.ts"]]) {
+  for (const changes of [
+    ["fork-ci/slow.test.sh"],
+    ["docs/fork/ci-tests/fork-ci/slow.test.sh.txt", "apps/a.ts"],
+    ["docs/fork/ci-tests/fork-ci/other.test.sh.txt"],
+    [".github/fork-ci-tests.txt"],
+  ]) {
     const run = await mainWith(WEIGHTED, SLOW_RUNNER, changes);
     assert.equal(run.exitCode, 1, `${changes}: ${run.out}`);
     assert.match(
@@ -3063,6 +3220,13 @@ test("weightOnlyWarns: only with a pull request's changes that name neither the 
   assert.equal(weightOnlyWarns("fork-ci/a.test.sh", ["fork-ci/b.test.sh"]), true);
   assert.equal(weightOnlyWarns("fork-ci/a.test.sh", ["fork-ci/a.test.sh"]), false);
   assert.equal(weightOnlyWarns("fork-ci/a.test.sh", [".github/fork-ci-tests.txt"]), false);
+  // Any entry file counts as a change to the list, as any line of the one-file list did.
+  assert.equal(weightOnlyWarns("fork-ci/a.test.sh", [entryFile("fork-ci/a.test.sh")]), false);
+  assert.equal(weightOnlyWarns("fork-ci/a.test.sh", [entryFile("fork-ci/b.test.sh")]), false);
+  assert.equal(
+    weightOnlyWarns("fork-ci/a.test.sh", ["docs/fork/ci-tests-x/a.txt", "docs/fork/README.md"]),
+    true,
+  );
 });
 
 test("prChanges: a pull request's merge commit gives its paths; any other run, or no merge commit, gives null", () => {
