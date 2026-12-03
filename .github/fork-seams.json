@@ -145,7 +145,9 @@
     },
     "packages/client-runtime/package.json": {
       "why": "The calm sidebar's shared logic (fork file src/state/threadRoles.ts) is exported for the web and phone lists with one line, added with the web sidebar that first imports it. One line, since the four-line form's closing brace is a line upstream already has.",
-      "added": ["\"./state/thread-roles\": \"./src/state/threadRoles.ts\","]
+      "added": [
+        "\"./state/thread-roles\": \"./src/state/threadRoles.ts\","
+      ]
     },
     "packages/shared/src/serverSettings.ts": {
       "why": "A settings patch's fork fields are applied by forkSettingsPatch.ts, by the rules in forkSettings.ts.",
@@ -456,11 +458,15 @@
     },
     "apps/server/src/orchestration-v2/ProviderTurnStartService.ts": {
       "why": "MCP profiles part 2: a Claude turn its MCP profile refuses never reached Claude, like the other refusals in this list.",
-      "added": ["\"ClaudeMcpProfileError\","]
+      "added": [
+        "\"ClaudeMcpProfileError\","
+      ]
     },
     "packages/provider-core/src/server/failure.ts": {
       "why": "MCP profiles part 2: the refusal of a Claude turn by its MCP profile says why and how to fix it, so its message is shown.",
-      "added": ["case \"ClaudeMcpProfileError\":"]
+      "added": [
+        "case \"ClaudeMcpProfileError\":"
+      ]
     },
     "apps/web/src/components/settings/settingsSearch.ts": {
       "why": "The fork's Settings page \"Fork\" (/settings/fork) is one more SettingsPath, so it needs its label, its place in the nav (the Agents group) and its search scope here; its rows are the fork's own search items (forkSettingsSearchItems.ts), spread in at one place. The import and the spread predate the list (they were \"pending\").",
@@ -475,7 +481,10 @@
     },
     "apps/web/src/components/settings/SettingsSidebarNav.tsx": {
       "why": "The fork's Settings page \"Fork\" (/settings/fork) needs its icon in the nav's icon table, which every SettingsPath must have.",
-      "added": ["GitForkIcon,", "\"/settings/fork\": GitForkIcon, // Fork"]
+      "added": [
+        "GitForkIcon,",
+        "\"/settings/fork\": GitForkIcon, // Fork"
+      ]
     },
     "apps/server/src/peer/RemoteDelegation.test.ts": {
       "why": "#532: a remote delegate_task carries its parent's MCP profile in delegatedFrom, so the upstream test of what the launch there names as its parent expects it (all, as that test's parent has no profile). Tested in apps/server/src/fork/remoteMcpProfile.test.ts.",
@@ -595,7 +604,9 @@
       ],
       "announced": {
         "since": "2026-11-28",
-        "added": [".setParameters(BackgroundWait.Parameters) // Fork: background wait (F7)"]
+        "added": [
+          ".setParameters(BackgroundWait.Parameters) // Fork: background wait (F7)"
+        ]
       }
     },
     "apps/server/src/mcp/toolkits/attachment/handlers.ts": {
@@ -1302,7 +1313,8 @@
     "apps/web/src/components/settings/reviewRulesSettings*",
     "!scripts/scenarios/fork-title-follows-language.e2e.ts",
     "!scripts/scenarios/fork-title-regenerates-from-inherited-history.e2e.ts",
-    "!.repos/effect/packages/effect/test/utils/forkRegistration.ts"
+    "!.repos/effect/packages/effect/test/utils/forkRegistration.ts",
+    "!scripts/scenarios/fork-pr-checkout-uses-its-own-worktree.e2e.ts"
   ],
   "//lost": "Seam and pending files that lost upstream lines, counted from upstream (as fork-follow runs the check): \"lines\", the upstream lines not kept in order and indentation; \"gone\", those whose text is gone. Held exactly, like a ceiling; an unlisted file counts 0. Lower a count when a line comes back, and keep each one small: a count is not a set of lines, so a line counted here may move unseen, and in a pending file a pull request can put back one gone upstream line and delete another with both counts unchanged.",
   "lost": {
