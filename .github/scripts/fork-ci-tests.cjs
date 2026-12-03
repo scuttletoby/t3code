@@ -1,5 +1,5 @@
-// Fork only: every `*.test.*` under .github/scripts, fork-ci and fork-kit is listed in .github/fork-ci-tests.txt and
-// runs here by extension (RUNNER, Python through fork-ci-unittest.py), FORK_CI_TEST_JOBS at once, or `run by <file>`
+// Fork only: every `*.test.*` under .github/scripts, fork-ci and fork-kit is listed (LIST, or ENTRIES below) and runs
+// here by extension (RUNNER, Python through fork-ci-unittest.py), FORK_CI_TEST_JOBS at once, or `run by <file>`
 // (only fork-tests.yml, or as RUN_ELSEWHERE says). Unlisted, runner-less, or gone-once-listed tests fail.
 // Arguments pick a part by path prefix (`fork-kit/`, `!fork-kit/`; none: all), FORK_CI_TEST_SHARD one shard of it.
 const childProcess = require("node:child_process");
@@ -9,7 +9,13 @@ const os = require("node:os");
 const path = require("node:path");
 
 const ROOT = path.resolve(__dirname, "../..");
+// The list: the tests some file runs by name (`run by`) in LIST, every other test in its own entry file under
+// ENTRIES, so pull requests that add tests never edit the same lines. LIST stays where the kit root job's sparse
+// checkout reads it; ENTRIES is in every part job's checkout and, outside .github, not a gate path.
 const LIST = ".github/fork-ci-tests.txt";
+const ENTRIES = "docs/fork/ci-tests";
+const ENTRIES_README = `${ENTRIES}/README.md`;
+const entryFile = (test) => `${ENTRIES}/${test}.txt`;
 const TEST_DIRS = [".github/scripts", "fork-ci", "fork-kit"];
 const TEST_FILE = /\.test\.([^./]+)$/;
 const RUNNER = {
@@ -207,6 +213,71 @@ function readList(text) {
     });
 }
 
+// Every listed test: LIST's lines (each `run by` a file), then each entry file under ENTRIES in path order. An entry file
+// `<test>.txt` holds the rest of the test's line (its weight, then a Python test's format), `#` comments and blank
+// lines aside; an empty one says nothing more. A checkout without ENTRIES (the kit root job's) reads LIST alone: a
+// present test then counts as unlisted, and `--run` refuses one listed there.
+function readEntries(root = ROOT) {
+  const listed = readList(fs.readFileSync(path.join(root, LIST), "utf8"));
+  for (const entry of listed)
+    if (!entry.runBy)
+      throw new Error(
+        `${LIST}: "${entry.file}" has no "run by <file>": a test a part runs has its own entry file instead, ` +
+          `${entryFile(entry.file)}, holding the rest of its line (${ENTRIES_README}); move it there`,
+      );
+  const dir = path.join(root, ENTRIES);
+  const names = [];
+  const walk = (rel) => {
+    for (const entry of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+      const name = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(name);
+      else if (`${ENTRIES}/${name}` !== ENTRIES_README) names.push(name);
+    }
+  };
+  if (fs.existsSync(dir)) walk("");
+  const inList = new Set(listed.map((entry) => entry.file));
+  return listed.concat(
+    names.toSorted().flatMap((name) => {
+      if (!name.endsWith(".txt"))
+        throw new Error(
+          `${ENTRIES}/${name}: not an entry (one ${entryFile("<test>")} per test, and README.md)`,
+        );
+      const test = name.slice(0, -".txt".length);
+      const lines = fs
+        .readFileSync(path.join(dir, name), "utf8")
+        .split("\n")
+        .map((line) => line.replace(/#.*/, "").trim())
+        .filter(Boolean);
+      if (lines.length > 1)
+        throw new Error(
+          `${entryFile(test)}: one line (the rest of the test's line), not ${lines.length}`,
+        );
+      if (lines[0]?.split(/\s/)[0] === test)
+        throw new Error(
+          `${entryFile(test)}: holds the rest of the test's line, without the test's path`,
+        );
+      if (inList.has(test))
+        throw new Error(
+          `${test} is listed twice: in ${LIST} and by ${entryFile(test)} (one entry per test)`,
+        );
+      let entries;
+      try {
+        entries = readList(`${test} ${lines[0] ?? ""}`);
+      } catch (error) {
+        throw new Error(`${entryFile(test)}: ${error.message.replace(`${LIST}: `, "")}`, {
+          cause: error,
+        });
+      }
+      if (entries[0].runBy)
+        throw new Error(
+          `${entryFile(test)}: a test some file runs by name is listed in ${LIST} ("${test} run by ` +
+            `${entries[0].runBy}"), with the step that runs it, not by an entry file`,
+        );
+      return entries;
+    }),
+  );
+}
+
 // A test without a weight counts this much when shards are split: one over 30 s fails until it has one.
 const UNWEIGHTED = 10;
 
@@ -334,7 +405,11 @@ function gitHere(args) {
 // hold the pull request. Pushes to main and release runs (changes null) still fail on it, and so does a pull request
 // that changes the test or the weights, which is where the weight gets fixed.
 function weightOnlyWarns(file, changes) {
-  return Array.isArray(changes) && !changes.includes(file) && !changes.includes(LIST);
+  return (
+    Array.isArray(changes) &&
+    !changes.includes(file) &&
+    !changes.some((change) => change === LIST || change.startsWith(`${ENTRIES}/`))
+  );
 }
 
 // One shard's results: its failed tests, the passed ones whose weight must change (weightNote(), at the runner's
@@ -576,7 +651,7 @@ function countTests(file, stdout, stderr, lines = [], how = {}) {
   if (ext === "py" && format !== "unittest" && format !== "ok lines")
     return none(
       null,
-      `${LIST} declares no format for it ("unittest" or "ok lines"), so it cannot be read`,
+      `its list entry declares no format for it ("unittest" or "ok lines"), so it cannot be read`,
     );
   const shimEnd = ext === "py" && isEnd(lines.at(-1)) ? lines.at(-1) : null;
   if (format === "ok lines") {
@@ -585,12 +660,12 @@ function countTests(file, stdout, stderr, lines = [], how = {}) {
         "ok lines",
         lines.length === 0
           ? "it stopped before its end (a hard exit: fork-ci-unittest.py wrote no end line)"
-          : `${LIST} says it prints ok lines, but it ran unittest: remove "ok lines" there`,
+          : `its list entry says it prints ok lines, but it ran unittest: remove "ok lines" there`,
       );
     if (shimEnd.unloaded.length)
       return none(
         "ok lines",
-        `${LIST} says it prints ok lines, but it defines unittest tests no run loaded ` +
+        `its list entry says it prints ok lines, but it defines unittest tests no run loaded ` +
           `(${shimEnd.unloaded.slice(0, 5).join(", ")}): run them, or remove "ok lines" there`,
       );
   }
@@ -599,7 +674,7 @@ function countTests(file, stdout, stderr, lines = [], how = {}) {
       return none(
         "unittest",
         "fork-ci-unittest.py wrote no line: it stopped hard before its first unittest run (while it loads?) and " +
-          `never reached its end; a Python test that prints ok lines says "ok lines" in ${LIST}, not "unittest"`,
+          `never reached its end; a Python test that prints ok lines says "ok lines" in its list entry, not "unittest"`,
       );
     const runs = [];
     const open = [];
@@ -631,7 +706,7 @@ function countTests(file, stdout, stderr, lines = [], how = {}) {
       return none(
         "unittest",
         "it started no unittest run (an exit before unittest.main?); a Python test that prints ok lines says " +
-          `"ok lines" in ${LIST}, not "unittest"`,
+          `"ok lines" in its list entry, not "unittest"`,
       );
     // An own run's `only`: one class (its tests and its nested classes' count), or one test (that test only).
     const unloaded = how.only
@@ -1106,13 +1181,11 @@ function runTest(file, run = null, { limit = null } = {}) {
 async function runOwn(args, { runTest: run = runTest } = {}) {
   const to = recordsTo();
   const [file, ...extra] = args;
-  const entry = readList(fs.readFileSync(path.join(ROOT, LIST), "utf8")).find(
-    (e) => e.file === file,
-  );
+  const entry = readEntries().find((e) => e.file === file);
   const text = file ? readFile(file) : null;
   let why = null;
   if (!file || extra.length) why = "--run takes one listed test";
-  else if (!entry) why = `${file} is not in ${LIST}`;
+  else if (!entry) why = `${file} is not listed (${LIST}, or its entry file ${entryFile(file)})`;
   else if (text === null) why = `${file} is not present`;
   else if (entry.runBy && entry.runBy !== THIS_WORKFLOW)
     why = `${LIST} says ${entry.runBy} runs ${file}`;
@@ -1368,7 +1441,7 @@ async function main(
   if (parts[0] === "--run") return runOwn(parts.slice(1), { runTest: run });
   const to = recordsTo();
   const { index, count } = readShard();
-  const listed = readList(fs.readFileSync(path.join(ROOT, LIST), "utf8"));
+  const listed = readEntries();
   const entries = listed.filter((entry) => inPart(entry.file, parts));
   const everyPresent = presentTests();
   const present = everyPresent.filter((file) => inPart(file, parts));
@@ -1468,9 +1541,9 @@ async function main(
   for (const { file, note } of judged.stale)
     console.log(
       warned.some((each) => each.file === file)
-        ? `::warning file=${file}::${note} in ${LIST} (a warning only: this pull request changes neither ` +
-            `the test nor ${LIST}; a push to main still fails on it)`
-        : `::error file=${file}::${note} in ${LIST}`,
+        ? `::warning file=${file}::${note} in ${entryFile(file)} (a warning only: this pull request changes neither ` +
+            `the test nor the list; a push to main still fails on it)`
+        : `::error file=${file}::${note} in ${entryFile(file)}`,
     );
   const slow = slowNote(mine, weight, jobs, seconds);
   if (slow) console.log(`::warning::${slow}`);
@@ -1480,9 +1553,15 @@ async function main(
     );
   }
   for (const file of result.unlisted)
-    console.log(`::error file=${file}::${file} is not in ${LIST}; add it there`);
+    console.log(
+      `::error file=${file}::${file} is not listed; add its entry file ${entryFile(file)} (${ENTRIES_README} ` +
+        `says what it holds), or a "run by" line in ${LIST}`,
+    );
   for (const file of result.deleted)
-    console.log(`::error::${file} is listed in ${LIST} but was deleted; restore it or unlist it`);
+    console.log(
+      `::error::${file} is listed but was deleted; restore it or remove its entry (${entryFile(file)}, or its ` +
+        `line in ${LIST})`,
+    );
   for (const file of result.noRunner)
     console.log(
       `::error file=${file}::${file}: no runner for this extension (${Object.keys(RUNNER).join(", ")}); ` +
@@ -1504,7 +1583,7 @@ async function main(
     rows.push(`| \`${file}\` | run by \`${runBy}\` | | |`);
   for (const file of result.pending)
     rows.push(`| \`${file}\` | not present: its PR has not merged | | |`);
-  for (const file of result.unlisted) rows.push(`| \`${file}\` | **not in ${LIST}** | | |`);
+  for (const file of result.unlisted) rows.push(`| \`${file}\` | **not listed** | | |`);
   for (const file of result.deleted) rows.push(`| \`${file}\` | **deleted while listed** | | |`);
   for (const file of result.noRunner)
     rows.push(`| \`${file}\` | **no runner for its extension** | | |`);
@@ -1521,7 +1600,7 @@ async function main(
         ...(slow ? [`**Slow:** ${slow}.`, ""] : []),
         ...(stale.length
           ? [
-              `**Weights to update in \`${LIST}\`** (this runner's speed: ${speed.toFixed(2)}x the weights):`,
+              `**Weights to update in \`${ENTRIES}/\`** (this runner's speed: ${speed.toFixed(2)}x the weights):`,
               "",
               ...stale.map((note) => `- ${note}`),
               "",
@@ -1541,6 +1620,8 @@ module.exports = {
   fileLimit,
   jsCode,
   readList,
+  readEntries,
+  entryFile,
   order,
   shard,
   readShard,

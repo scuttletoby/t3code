@@ -20,7 +20,7 @@ One file per quarantined test, named `<issue>-<a-few-words>.json`, holding exact
 }
 ```
 
-- `test`: a Python test listed in `.github/fork-ci-tests.txt` as `unittest` (only those name each
+- `test`: a Python test listed in `docs/fork/ci-tests/` (or `.github/fork-ci-tests.txt`) as `unittest` (only those name each
   failed test).
 - `name`: the failed test as the run names it (`Class.test_name`; a subtest counts as its test).
 - `issue`: the issue that tracks the fix.
