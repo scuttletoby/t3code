@@ -1131,10 +1131,6 @@
         "Effect.uninterruptible, // Fork: forked and tracked as one step a cancel cannot split"
       ]
     },
-    "apps/web/src/components/CommandPaletteContent.tsx": {
-      "why": "A Command Palette view claims focus when it replaces another inside the open dialog (claimFocusInOpenDialog), but a disabled search input (file search with no project open) cannot take it. Focus then stayed on the body, and Base UI's dialog refocused its popup a frame later, taking focus from the root search a quick step back had just focused (the flaky \"ignores repeated Escape keydowns after stepping back from file search\" in CommandPalette.browser.test.tsx). One line after upstream's input.focus() gives a disabled input's focus to the dialog popup; components/fork/commandPaletteStepBackFocus.browser.test.tsx proves it. Upstream has the same code: drop the line when upstream fixes it.",
-      "added": ["if (input.disabled) input.closest<HTMLElement>('[role=\"dialog\"]')?.focus();"]
-    },
     "apps/server/src/provider/AgentContextBudget.test.ts": {
       "why": "MCP profiles PR 6 (#875): a fork field on an upstream tool's input (delegate_task narrowMcpProfile) is what agents see, so it costs tokens, but its bytes belong to the fork. Upstream's budget test measures each tool without the fields fork/forkToolInputFields.ts lists (one spread after upstream's inputSchema, on one import), so agentContextBudget.json stays upstream's; ForkAgentContextBudget.test.ts counts those fields' bytes in forkAgentContextBudget.json, so growth there still fails until that file is updated. A tool with no listed field is measured exactly as upstream measures it.",
       "added": [
@@ -1281,7 +1277,6 @@
     "packages/client-runtime/src/state/threadRoleList*",
     "packages/contracts/src/accountOrder*",
     "packages/contracts/src/assistant.*",
-    "packages/contracts/src/editor.test.ts",
     "packages/contracts/src/handoff.test.ts",
     "packages/contracts/src/handoff.ts",
     "packages/contracts/src/mcpProfile*",
