@@ -783,7 +783,11 @@ class ForkConfig(unittest.TestCase):
                     self.assertEqual(weight, 'normal', f'{path} is in OTHER_KITS but judged {weight}')
 
     def test_an_app_change_that_lists_a_test_needs_the_code_lens(self):   # the dry run's refusals
-        for extra in NOT_GATE:
+        # Since #1390 most tests are listed by their own entry file under docs/fork/ci-tests/ (outside .github, so no
+        # gate path), and the settings docs are one page per setting: an entry file or a page is the code lens's.
+        for extra in (*NOT_GATE, 'docs/fork/ci-tests/fork-kit/heavy/tests/facts.test.py.txt',
+                      'docs/fork/ci-tests/.github/scripts/fork-x.test.cjs.txt', 'docs/fork/ci-tests/README.md',
+                      'docs/fork/settings/server.lanes.md'):
             with self.subTest(extra):
                 j = rj.judge(self.review, [('M', ('apps/server/src/x.ts',)), ('M', (extra,))], FORK_CONFIG)
                 self.assertEqual((j.weight, j.lenses), ('normal', ('code',)))
