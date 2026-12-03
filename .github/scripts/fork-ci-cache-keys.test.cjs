@@ -10,7 +10,10 @@ const {
   parseYaml,
   cacheSteps,
   check,
+  hostedOnly,
+  hostedSaves,
   forkWorkflows,
+  forkFiles,
   main,
 } = require("./fork-ci-cache-keys.cjs");
 
@@ -336,4 +339,111 @@ test("Test, Test Web, Test Server and Lint (its Rust steps) restore their build 
     assert.ok(restore.path.split("\n").includes(cachePath), `${job}: restores ${cachePath}`);
     assert.match(save.if, /github\.event_name == 'push'/, `${job}: saves only on a push`);
   }
+});
+
+const HOSTED = "runner.environment == 'github-hosted'";
+
+// One job with one step, or a composite action with it.
+const oneStep = (step, { action = false } = {}) =>
+  action
+    ? `name: Setup\nruns:\n  using: composite\n  steps:\n${step.replace(/^/gm, "    ")}\n`
+    : `name: Fork tests\non: push\njobs:\n  lint:\n    runs-on: ubuntu-24.04\n    steps:\n${step.replace(/^/gm, "      ")}\n`;
+const SAVE = `- name: Save it
+  uses: actions/cache/save@abc # v6
+  with:
+    path: x
+    key: k`;
+
+test("only a condition that holds on GitHub-hosted runners alone counts as the fleet guard", () => {
+  for (const yes of [
+    HOSTED,
+    `\${{ ${HOSTED} }}`,
+    `github.event_name == 'push' && ${HOSTED}`,
+    `\${{ !cancelled() && (steps.a.outcome == 'success' && ${HOSTED}) }}`,
+    `(a && ${HOSTED}) || (b &&\n  ${HOSTED})`,
+  ])
+    assert.equal(hostedOnly(yes), true, yes);
+  for (const no of [
+    "",
+    undefined,
+    "github.event_name == 'push'",
+    `a || ${HOSTED}`,
+    `!(${HOSTED})`,
+    `runner.environment != 'github-hosted'`,
+    `contains('${HOSTED}', 'x')`,
+  ])
+    assert.equal(hostedOnly(no), false, String(no));
+});
+
+test("a cache save without the GitHub-hosted guard is a problem, in a workflow or a composite action", () => {
+  for (const action of [false, true]) {
+    const problems = hostedSaves(oneStep(SAVE, { action }), "f.yml");
+    assert.equal(problems.length, 1, problems.join("\n"));
+    assert.match(problems[0], /Save it: actions\/cache\/save saves on any runner/);
+    assert.deepEqual(
+      hostedSaves(
+        oneStep(`${SAVE}\n  if: github.event_name == 'push' && ${HOSTED}`, { action }),
+        "f",
+      ),
+      [],
+    );
+  }
+  // Spread over the lines of a folded if, as the store's save in fork-setup-ci-deps.
+  assert.deepEqual(
+    hostedSaves(oneStep(`${SAVE}\n  if: >-\n    a == 'b' &&\n    ${HOSTED} &&\n    c`), "f"),
+    [],
+  );
+  assert.equal(hostedSaves(oneStep(`${SAVE}\n  if: a || ${HOSTED}`), "f").length, 1);
+});
+
+test("actions/cache saves in its post step: guard it, or split it so a fleet job still restores", () => {
+  const both = `- name: Cache it
+  uses: actions/cache@abc # v6
+  with:
+    path: x
+    key: k`;
+  const [problem, ...more] = hostedSaves(oneStep(both), "f");
+  assert.deepEqual(more, []);
+  assert.match(
+    problem,
+    /Cache it: actions\/cache saves on any runner.*split it into actions\/cache\/restore/,
+  );
+  assert.deepEqual(hostedSaves(oneStep(`${both}\n  if: ${HOSTED}`), "f"), []);
+  // A restore saves nothing.
+  assert.deepEqual(
+    hostedSaves(oneStep(both.replace("actions/cache@", "actions/cache/restore@")), "f"),
+    [],
+  );
+});
+
+test("a setup action's own cache saves too, unless it is off or on for GitHub-hosted runners only", () => {
+  const setup = (cache) => `- name: Setup Vite+
+  uses: voidzero-dev/setup-vp@abc # v1
+  with:
+    node-version-file: package.json
+    cache: ${cache}`;
+  assert.equal(hostedSaves(oneStep(setup("true")), "f").length, 1);
+  assert.equal(
+    hostedSaves(oneStep(setup("pnpm").replace("voidzero-dev/setup-vp", "actions/setup-node")), "f")
+      .length,
+    1,
+  );
+  assert.deepEqual(hostedSaves(oneStep(setup("false")), "f"), []);
+  assert.deepEqual(hostedSaves(oneStep(setup(`\${{ ${HOSTED} }}`)), "f"), []);
+  assert.deepEqual(hostedSaves(oneStep(`${setup("true")}\n  if: ${HOSTED}`), "f"), []);
+  // A local action's input of that name is its own (pr-queue's is a folder).
+  assert.deepEqual(
+    hostedSaves(oneStep(setup("/x").replace("voidzero-dev/setup-vp@abc", "./toolkit/q")), "f"),
+    [],
+  );
+});
+
+test("the check reads every fork workflow and the local actions they use, so all a fleet job can run", () => {
+  const files = forkFiles().map((file) => path.relative(path.join(__dirname, "../.."), file));
+  const fleet = JSON.parse(fs.readFileSync(path.join(__dirname, "../fork-fleet.json"), "utf8"));
+  for (const workflow of fleet.trusted.workflows) assert.ok(files.includes(workflow), workflow);
+  assert.ok(files.includes(".github/actions/fork-setup-ci-deps/action.yml"));
+  // No fork file saves a cache from a fleet job (main([]) above runs this over the same files).
+  const problems = forkFiles().flatMap((file) => hostedSaves(fs.readFileSync(file, "utf8"), file));
+  assert.deepEqual(problems, []);
 });
