@@ -155,19 +155,29 @@ const byName = (name) => {
 const index = (name) => copySteps.findIndex((s) => s.name === name);
 const HIT = "steps.node_modules_cache.outputs.cache-hit != 'true'";
 
-// A step's text without comments and blank lines; the store steps' one fork clause (skip after a
-// node_modules hit) taken out, so everything else must be upstream's text.
+// A step's text without comments and blank lines; the steps' fork clauses (the store's: skip after a
+// node_modules hit; the saves': GitHub-hosted runners only) taken out, so everything else must be upstream's text.
+// Fork: a fleet job never saves a cache (fork-ci-cache-keys.cjs, hostedSaves), and the Vite+ entry links into
+// the home it was made in, so only GitHub-hosted runners restore it.
+const HOSTED = " && runner.environment == 'github-hosted'";
 const FORK_CLAUSE = {
-  "Restore pnpm store": [" && steps.node_modules_cache.outputs.cache-hit != 'true'", ""],
-  "Save pnpm store": ["\n        steps.node_modules_cache.outputs.cache-hit != 'true' &&", ""],
+  "Restore Vite+": [[HOSTED, ""]],
+  "Save Vite+": [[HOSTED, ""]],
+  "Restore pnpm store": [[" && steps.node_modules_cache.outputs.cache-hit != 'true'", ""]],
+  "Save lockfile verification": [[HOSTED, ""]],
+  "Save pnpm store": [
+    [
+      "\n        steps.node_modules_cache.outputs.cache-hit != 'true' &&\n        runner.environment == 'github-hosted' &&",
+      "",
+    ],
+  ],
 };
 const body = (step, fork = false) => {
   let text = step.text
     .split("\n")
     .filter((line) => !/^\s*(#.*)?$/.test(line))
     .join("\n");
-  if (fork && FORK_CLAUSE[step.name]) {
-    const [clause, none] = FORK_CLAUSE[step.name];
+  for (const [clause, none] of fork ? (FORK_CLAUSE[step.name] ?? []) : []) {
     assert.ok(text.includes(clause), `${step.name} lost its fork clause`);
     text = text.replace(clause, none);
   }

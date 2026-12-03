@@ -85,7 +85,10 @@ jobs:
         shell: pwsh
         run: '"path=$(vp pm cache dir)" >> $env:GITHUB_OUTPUT'
 
+      # Fork: GitHub-hosted runners only, as every cache save of the fork (fork-ci-cache-keys.cjs,
+      # hostedSaves); this job runs on no other runner, and its step names stay upstream's.
       - name: Cache packages
+        if: runner.environment == 'github-hosted'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.package_cache_path.outputs.path }}
