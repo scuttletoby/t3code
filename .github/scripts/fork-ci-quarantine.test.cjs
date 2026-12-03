@@ -348,11 +348,17 @@ async function mainWith({ ledger = {}, runs, oldEnough = () => true, changes = (
   const script = path.join(root, ".github/scripts/fork-ci-tests.cjs");
   fs.mkdirSync(path.dirname(script), { recursive: true });
   fs.copyFileSync(require.resolve("./fork-ci-tests.cjs"), script);
-  const list = ["fork-ci/a/x.test.py unittest", "fork-ci/a/y.test.py unittest"];
-  fs.writeFileSync(path.join(root, ".github/fork-ci-tests.txt"), list.join("\n") + "\n");
-  for (const line of list) {
-    fs.mkdirSync(path.join(root, path.dirname(line.split(" ")[0])), { recursive: true });
-    fs.writeFileSync(path.join(root, line.split(" ")[0]), "import unittest\n");
+  const list = [
+    ["fork-ci/a/x.test.py", "unittest"],
+    ["fork-ci/a/y.test.py", "unittest"],
+  ];
+  fs.writeFileSync(path.join(root, ".github/fork-ci-tests.txt"), "");
+  for (const [file, rest] of list) {
+    fs.mkdirSync(path.join(root, path.dirname(file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), "import unittest\n");
+    const entryPath = path.join(root, "docs/fork/ci-tests", `${file}.txt`);
+    fs.mkdirSync(path.dirname(entryPath), { recursive: true });
+    fs.writeFileSync(entryPath, `${rest}\n`);
   }
   if (Object.keys(ledger).length) {
     fs.mkdirSync(path.join(root, QUARANTINE_DIR), { recursive: true });

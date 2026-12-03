@@ -211,4 +211,4 @@ sys.exit(P.main(['--config', CONFIG, '--cache', CACHE, *sys.argv[1:]]))   # its 
 ## Tests
 
 `pinned.test.py` (no network: every fetch is served by the test). It runs in the fork's CI
-(`.github/fork-ci-tests.txt`): `python3 fork-ci/actions/pinned/pinned.test.py`.
+(listed in `docs/fork/ci-tests/`): `python3 fork-ci/actions/pinned/pinned.test.py`.
