@@ -6,12 +6,15 @@ with each "why" filled in plans to nothing, a refused read stops the run with no
   python3 -I -B fork-kit/adopt/tests/adopt.test.py
 """
 import contextlib, copy, io, json, os, subprocess, sys, tempfile, unittest
+from pathlib import Path
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True   # the CI runner has no -B; keep the kit folder free of __pycache__
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, KIT)
 import adopt  # noqa: E402
+import project  # noqa: E402
 
 EXAMPLE = os.path.join(KIT, 'github.example.json')
 R = 'owner/repo'
@@ -382,6 +385,203 @@ class Show(unittest.TestCase):
             code, out, _ = run(['github', 'plan', '--repo', R, '--template', path], gh)
         self.assertEqual(code, 0, out)
         self.assertEqual(out[1], 'left alone (not in the template): ruleset "no big files"')
+
+
+class ApplyingGh(FakeGh):
+    def __init__(self, *args, fail_method=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.writes = []
+        self.fail_method = fail_method
+
+    def __call__(self, *args, input=None):
+        if input is None:
+            return super().__call__(*args)
+        _, _, method, endpoint, _, stdin = args
+        assert stdin == '-'
+        self.writes.append((method, endpoint, json.loads(input)))
+        result = subprocess.CompletedProcess(args, 0, '', '')
+        if method == self.fail_method:
+            return subprocess.CompletedProcess(args, 1, '', 'temporary failure')
+        body = json.loads(input)
+        if endpoint.endswith('/actions/permissions/workflow'):
+            self.workflow.update(body)
+        elif endpoint.endswith('/actions/permissions'):
+            self.permissions.update(body)
+        elif method == 'POST':
+            rid = max([row['id'] for row in self.rulesets] or [0]) + 1
+            self.rulesets.append({'id': rid, **body})
+        else:
+            rid = int(endpoint.split('/')[-1])
+            row = next(row for row in self.rulesets if row['id'] == rid)
+            row.update(body)
+        return result
+
+
+class ApplyTests(unittest.TestCase):
+    def test_apply_preserves_unnamed_permissions_and_check_integration_on_rerun(self):
+        gh = ApplyingGh(weakened_main(matching_rulesets()),
+                        permissions={'enabled': False, 'allowed_actions': 'selected', 'sha_pinning_required': True})
+        argv = ['github', 'apply', '--repo', R, '--template', EXAMPLE]
+        code, out, err = run(argv, gh)
+        self.assertEqual((code, err), (0, []))
+        self.assertTrue(out[0].startswith('plan for '))
+        self.assertEqual(len(gh.writes), 2)
+        payload = gh.writes[0][2]
+        self.assertEqual(payload['bypass_actors'], [])
+        self.assertEqual(payload['rules'][2]['parameters']['required_status_checks'],
+                         [{'context': 'CI', 'integration_id': 15368}])
+        self.assertEqual(gh.permissions, {'enabled': True, 'allowed_actions': 'selected', 'sha_pinning_required': True})
+        self.assertEqual(run(argv, gh)[0], 0)
+        self.assertEqual(len(gh.writes), 2)
+
+    def test_apply_after_partial_write_does_not_create_the_ruleset_again(self):
+        gh = ApplyingGh(matching_rulesets()[1:], permissions={'enabled': False}, fail_method='PUT')
+        argv = ['github', 'apply', '--repo', R, '--template', EXAMPLE]
+        code, _, err = run(argv, gh)
+        self.assertEqual(code, 1)
+        self.assertIn('Rerun plan', err[0])
+        gh.fail_method = None
+        self.assertEqual(run(argv, gh)[0], 0)
+        self.assertEqual([method for method, _, _ in gh.writes], ['POST', 'PUT', 'PUT'])
+
+    def test_conflicting_target_refuses_all_writes(self):
+        old = matching_rulesets()[0]
+        old['target'] = 'push'
+        gh = ApplyingGh([old])
+        code, _, err = run(['github', 'apply', '--repo', R, '--template', EXAMPLE], gh)
+        self.assertEqual(code, 1)
+        self.assertIn('target differs', err[0])
+        self.assertEqual(gh.writes, [])
+
+
+class ProjectTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.index = project.parse_index({'version': 1, 'repository': R, 'commands': {'test': ['make', 'test']},
+                                          'forkCi': {'repo': 'owner/fork', 'sha': 'a' * 40, 'tag': 'ci/v2'}})
+
+    def test_setup_fresh_rerun_and_drift(self):
+        files, conflicts = project.setup_plan(self.root, self.index)
+        self.assertEqual(set(files), {project.INDEX, project.STARTER, project.PIN_WORKFLOW})
+        self.assertEqual(conflicts, [])
+        project.write_files(self.root, files, create=True)
+        self.assertEqual(project.setup_plan(self.root, self.index), ({}, []))
+        path = self.root / project.STARTER
+        path.write_text('custom CI\n')
+        self.assertEqual(project.setup_plan(self.root, self.index), ({}, [project.STARTER]))
+        self.assertEqual(path.read_text(), 'custom CI\n')
+
+    def test_setup_keeps_old_workflow_and_refuses_symlink(self):
+        workflow = '.github/workflows/ci.yml'
+        path = self.root / workflow
+        path.parent.mkdir(parents=True)
+        path.write_text('existing CI\n')
+        index = {**self.index, 'workflow': workflow}
+        self.assertNotIn(workflow, project.setup_plan(self.root, index)[0])
+        (self.root / '.t3code').symlink_to(path.parent, target_is_directory=True)
+        with self.assertRaisesRegex(adopt.TemplateError, 'symbolic link'):
+            project.setup_plan(self.root, index)
+
+    def test_pin_upgrade_preserves_unrelated_pins_and_updates_blob_ids(self):
+        new = {**self.index['forkCi'], 'tag': 'ci/v4', 'sha': 'b' * 40}
+        pin_file = self.root / project.PIN_FILE
+        old_pin = self.index['forkCi']
+        project.write_files(self.root, {project.PIN_FILE: project.file_text({**old_pin,
+                            'files': {'pinned/pinned.py': 'c' * 40}}),
+                            project.PIN_WORKFLOW: project.pin_workflow(old_pin)})
+        custom = self.root / '.github/workflows/custom.yml'
+        line = f'- uses: owner/fork/fork-ci/actions/doc-check@{old_pin["sha"]} # ci/v2\n'
+        unrelated = f'- uses: different/fork/fork-ci/actions/doc-check@{old_pin["sha"]} # ci/v2\n'
+        custom.write_text(line + unrelated)
+
+        def gh(*args):
+            self.assertIn('contents/fork-ci/actions/pinned/pinned.py?ref=' + new['sha'], args[1])
+            return subprocess.CompletedProcess(args, 0, json.dumps({'type': 'file', 'sha': 'd' * 40}), '')
+
+        updates = project.upgrade_files(self.root, self.index, new, gh)
+        self.assertEqual(updates[project.PIN_WORKFLOW], project.pin_workflow(new))
+        self.assertEqual(updates[custom.relative_to(self.root).as_posix()],
+                         line.replace(old_pin['sha'], new['sha']).replace('ci/v2', 'ci/v4') + unrelated)
+        self.assertEqual(json.loads(updates[project.PIN_FILE])['files'], {'pinned/pinned.py': 'd' * 40})
+        self.assertEqual(json.loads(pin_file.read_text())['sha'], old_pin['sha'])
+
+    def test_app_check_distinguishes_wrong_token_from_missing_installation(self):
+        index = {**self.index, 'apps': ['build-app']}
+        requests = []
+
+        def gh(*args):
+            requests.append(args[-1])
+            if args[-1] == 'app':
+                return subprocess.CompletedProcess(args, 0, '{"slug":"build-app"}', '')
+            return subprocess.CompletedProcess(args, 1, '', 'gh: Not Found (HTTP 404)')
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(project.apps(index, gh, 'build-app'), 2)
+        self.assertIn('https://github.com/apps/build-app/installations/new', out.getvalue())
+        self.assertEqual(requests, ['app', f'repos/{R}/installation'])
+        with self.assertRaisesRegex(adopt.ReadError, 'not the JWT'):
+            project.apps(index, lambda *args: subprocess.CompletedProcess(args, 0, '{"slug":"other"}', ''),
+                         'build-app')
+
+    def test_generated_github_template_reads_check_and_secret_requirements_from_index(self):
+        index = project.parse_index({**self.index, 'workflow': '.github/workflows/ci.yml',
+                                     'requiredChecks': ['Integration', 'Build']})
+        template = adopt.parse_template(project.github_template(index))
+        params = template['rulesets'][0]['rules'][2]['parameters']
+        self.assertEqual(params['required_status_checks'], [{'context': 'Integration'}, {'context': 'Build'}])
+        self.assertEqual([secret['name'] for secret in template['secrets']], ['FORK_ADOPT_TOKEN'])
+
+    def test_pin_pr_recovers_after_push_without_creating_a_second_branch(self):
+        files = {project.INDEX: 'planned index\n'}
+        git_calls = []
+        gh_calls = []
+
+        def git(_root, *args):
+            git_calls.append(args)
+            outputs = {
+                ('remote', 'get-url', 'origin'): f'https://github.com/{R}\n',
+                ('rev-parse', 'HEAD'): 'base\n', ('rev-parse', 'FETCH_HEAD'): 'base\n',
+                ('ls-remote', '--heads', 'origin', 'refs/heads/fork-ci/pin-v4'): 'branch\n',
+                ('diff', '--name-only', 'FETCH_HEAD^', 'FETCH_HEAD'): project.INDEX + '\n',
+                ('show', f'FETCH_HEAD:{project.INDEX}'): files[project.INDEX],
+            }
+            return subprocess.CompletedProcess(args, 0, outputs.get(args, ''), '')
+
+        def gh(*args):
+            gh_calls.append(args)
+            if args[:2] == ('api', f'repos/{R}'):
+                output = '{"default_branch":"main"}'
+            elif args[:2] == ('pr', 'list'):
+                output = '[{"url":"https://github.com/other/project/pull/1","isCrossRepository":true}]'
+            else:
+                self.assertEqual(args[:2], ('pr', 'create'))
+                output = f'https://github.com/{R}/pull/2'
+            return subprocess.CompletedProcess(args, 0, output, '')
+
+        with patch.object(project, 'git', git), contextlib.redirect_stdout(io.StringIO()) as out:
+            project.open_pin_pr(self.root, self.index, 'ci/v4', files, gh)
+        self.assertIn(f'https://github.com/{R}/pull/2', out.getvalue())
+        self.assertNotIn('push', [args[0] for args in git_calls])
+        self.assertEqual(gh_calls[-1][:2], ('pr', 'create'))
+
+    def test_verified_upgrade_skips_unprotected_tag(self):
+        old, good, stray = 'a' * 40, 'b' * 40, 'c' * 40
+
+        def gh(*args):
+            path = next(x for x in args if x.startswith('repos/'))
+            if '/matching-refs/' in path:
+                output = '"refs/tags/ci/v2"\n"refs/tags/ci/v4"\n"refs/tags/ci/v99"\n'
+            elif '/ref/tags/' in path:
+                sha = {'v2': old, 'v4': good, 'v99': stray}[path.split('/')[-1]]
+                output = json.dumps({'object': {'type': 'commit', 'sha': sha}})
+            else:
+                output = json.dumps({'status': 'diverged' if stray in path else 'ahead'})
+            return subprocess.CompletedProcess(args, 0, output, '')
+
+        latest, versions = project.find_upgrade(gh, self.index['forkCi'])
+        self.assertEqual((latest['tag'], latest['sha'], versions), ('ci/v4', good, 2))
 
 
 if __name__ == '__main__':
