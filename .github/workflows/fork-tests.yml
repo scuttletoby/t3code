@@ -7,7 +7,8 @@ name: Fork tests
 # private remote cache), Test splits over two runners and Test Web over three.
 # Test and Test Web also keep Vitest's module cache as upstream's Test Server does,
 # and Rust keeps cargo's build output; .github/scripts/fork-ci-cache-keys.cjs
-# checks every cache key here (lockfile hashes, push-only saves).
+# checks every cache key here (lockfile hashes, push-only saves), and that every
+# cache save runs on GitHub-hosted runners only: a fleet job restores, never saves.
 # Upstream's composite actions and change detector (.github/actions,
 # .github/scripts/ci-changes.cjs) are used as they are, so a rebase brings their
 # changes. One exception: setup-ci-deps runs as the fork's copy,
@@ -1006,14 +1007,24 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache Electron download
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: electron_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/electron
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/.pnpm/electron@*/node_modules/electron/package.json') }}
 
       - name: Ensure Electron runtime is installed
         run: vp run --filter @t3tools/desktop ensure:electron
+
+      - name: Save Electron download
+        if: steps.electron_cache.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/electron
+          key: ${{ steps.electron_cache.outputs.cache-primary-key }}
 
       - name: Check unused code
         run: vp run knip:check
@@ -1091,7 +1102,7 @@ jobs:
       # push runs these steps. No `!cancelled()` here, unlike the steps above: a cache is saved only when every Lint
       # step before it passed (fork-ci-cache-keys.cjs), so a red Lint saves nothing.
       - name: Save Cargo cache
-        if: ${{ steps.rust_test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'schedule') && steps.cargo.outputs.cache-hit != 'true' }}
+        if: ${{ steps.rust_test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'schedule') && steps.cargo.outputs.cache-hit != 'true' && runner.environment == 'github-hosted' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
@@ -1150,6 +1161,8 @@ jobs:
           # A fleet runner has no sudo: its host must have the packages already.
           if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
             if pkg-config --exists libsecret-1 && command -v xvfb-run >/dev/null; then
+              # The log first: the wait step prints it once the status is there.
+              echo "This fleet runner's host has libsecret-1-dev, pkg-config and xvfb already." > "$RUNNER_TEMP/apt.log"
               echo 0 > "$RUNNER_TEMP/apt-status"
             else
               echo "This fleet runner's host lacks some of: libsecret-1-dev pkg-config xvfb (.github/fork-fleet.md)" > "$RUNNER_TEMP/apt.log"
@@ -1172,8 +1185,11 @@ jobs:
           # Lint saves the pnpm store and node_modules; the others only restore them.
           save-pnpm-store: false
 
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache Electron download
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: electron_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/electron
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/.pnpm/electron@*/node_modules/electron/package.json') }}
@@ -1182,13 +1198,23 @@ jobs:
         id: electron
         run: vp run --filter @t3tools/desktop ensure:electron
 
+      - name: Save Electron download
+        if: steps.electron_cache.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/electron
+          key: ${{ steps.electron_cache.outputs.cache-primary-key }}
+
       # Upstream reads a private remote task cache (a secret the fork has not
       # got). Here vp's local task cache is kept between runs instead: vp
       # fingerprints each task's inputs, so a restored entry only replays a
       # task whose inputs are unchanged. A new lockfile starts a fresh cache.
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache vp tasks
+        id: vp_tasks
         if: needs.changes.outputs.typecheck != 'false'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vite/task-cache
           key: vp-tasks-v1-typecheck-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}-${{ github.sha }}
@@ -1259,17 +1285,27 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.changes.outputs.test_web != 'false' }}
         run: echo "version=$(node -p "require('./apps/web/node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
 
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache Chromium
         id: chromium_cache
         if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.changes.outputs.test_web != 'false' }}
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
 
       - name: Install Chromium for the built web client boot check
+        id: chromium_install
         if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.changes.outputs.test_web != 'false' && steps.chromium_cache.outputs.cache-hit != 'true' }}
         run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
+
+      - name: Save Chromium
+        if: ${{ !cancelled() && steps.chromium_install.outcome == 'success' && runner.environment == 'github-hosted' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.chromium_cache.outputs.cache-primary-key }}
 
       - name: Install missing Chromium system dependencies
         if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.changes.outputs.test_web != 'false' }}
@@ -1292,6 +1328,13 @@ jobs:
           until test -s "$RUNNER_TEMP/typecheck-status"; do sleep 1; done
           cat "$RUNNER_TEMP/typecheck.log"
           exit "$(cat "$RUNNER_TEMP/typecheck-status")"
+
+      - name: Save vp tasks
+        if: needs.changes.outputs.typecheck != 'false' && steps.vp_tasks.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: node_modules/.vite/task-cache
+          key: ${{ steps.vp_tasks.outputs.cache-primary-key }}
 
       # Last: the numbers since the start step in the log, and as a notice when the job did not succeed.
       - name: Note memory pressure at the end
@@ -1354,6 +1397,8 @@ jobs:
           # A fleet runner has no sudo: its host must have the packages already.
           if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
             if pkg-config --exists libsecret-1; then
+              # The log first: the wait step prints it once the status is there.
+              echo "This fleet runner's host has libsecret-1-dev and pkg-config already." > "$RUNNER_TEMP/apt.log"
               echo 0 > "$RUNNER_TEMP/apt-status"
             else
               echo "This fleet runner's host lacks some of: libsecret-1-dev pkg-config (.github/fork-fleet.md)" > "$RUNNER_TEMP/apt.log"
@@ -1377,9 +1422,12 @@ jobs:
           # Lint saves the pnpm store and node_modules; the others only restore them.
           save-pnpm-store: false
 
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache Electron download
+        id: electron_cache
         if: steps.shard.outputs.any == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/electron
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/.pnpm/electron@*/node_modules/electron/package.json') }}
@@ -1387,6 +1435,13 @@ jobs:
       - name: Ensure Electron runtime is installed
         if: steps.shard.outputs.any == 'true'
         run: vp run --filter @t3tools/desktop ensure:electron
+
+      - name: Save Electron download
+        if: steps.shard.outputs.any == 'true' && steps.electron_cache.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/electron
+          key: ${{ steps.electron_cache.outputs.cache-primary-key }}
 
       - name: Test preview artifact validation
         if: matrix.shard == 1
@@ -1471,7 +1526,7 @@ jobs:
       # Saved by a push to main and by Fork tests daily (a schedule, always on main, so pull requests read it too):
       # a push whose tree was already tested skips this job, so the daily run keeps main's entry at most a day old.
       - name: Save Vitest module cache
-        if: steps.shard.outputs.any == 'true' && (github.event_name == 'push' || github.event_name == 'schedule')
+        if: steps.shard.outputs.any == 'true' && (github.event_name == 'push' || github.event_name == 'schedule') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1530,9 +1585,11 @@ jobs:
         id: playwright_version
         run: echo "version=$(node -p "require('./apps/web/node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
 
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache Chromium
         id: chromium_cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
@@ -1540,6 +1597,13 @@ jobs:
       - name: Install Chromium for web browser tests
         if: steps.chromium_cache.outputs.cache-hit != 'true'
         run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
+
+      - name: Save Chromium
+        if: steps.chromium_cache.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.chromium_cache.outputs.cache-primary-key }}
 
       - name: Install missing Chromium system dependencies
         run: |
@@ -1580,7 +1644,7 @@ jobs:
 
       # A push to main or Fork tests daily saves (as the test job's step says).
       - name: Save Vitest module cache
-        if: github.event_name == 'push' || github.event_name == 'schedule'
+        if: (github.event_name == 'push' || github.event_name == 'schedule') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1643,8 +1707,11 @@ jobs:
       # got). Here vp's local task cache is kept between runs instead: vp
       # fingerprints each task's inputs, so a restored entry only replays a
       # task whose inputs are unchanged. A new lockfile starts a fresh cache.
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache vp tasks
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: vp_tasks
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vite/task-cache
           key: vp-tasks-v1-server-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}-${{ github.sha }}
@@ -1654,9 +1721,11 @@ jobs:
         id: playwright_version
         run: echo "version=$(node -p "require('./apps/server/node_modules/playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
 
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache Chromium
         id: chromium_cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
@@ -1664,6 +1733,13 @@ jobs:
       - name: Install Chromium for server browser integration tests
         if: steps.chromium_cache.outputs.cache-hit != 'true'
         run: node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
+
+      - name: Save Chromium
+        if: steps.chromium_cache.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.chromium_cache.outputs.cache-primary-key }}
 
       - name: Install missing Chromium system dependencies
         run: |
@@ -1702,11 +1778,18 @@ jobs:
 
       # A push to main or Fork tests daily saves (as the test job's step says).
       - name: Save Vitest module cache
-        if: github.event_name == 'push' || github.event_name == 'schedule'
+        if: (github.event_name == 'push' || github.event_name == 'schedule') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
           key: vitest-modules-server-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+
+      - name: Save vp tasks
+        if: steps.vp_tasks.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: node_modules/.vite/task-cache
+          key: ${{ steps.vp_tasks.outputs.cache-primary-key }}
 
       # integration/transferBudgetV2.integration.test.ts writes the report; exactly one shard
       # produces these files.
@@ -1770,7 +1853,8 @@ jobs:
         uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1
         with:
           node-version-file: package.json
-          cache: true
+          # Fork: a fleet job never saves a cache (fork-ci-cache-keys.cjs, hostedSaves).
+          cache: ${{ runner.environment == 'github-hosted' }}
           run-install: |
             args:
               - --filter=@t3tools/scripts...

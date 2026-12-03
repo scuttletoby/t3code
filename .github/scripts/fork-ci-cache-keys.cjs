@@ -1,5 +1,7 @@
 // Fork only: no stale cache may turn a red test green. Checks every cache key in .github/workflows/fork-*.yml
-// against its FAMILY (below); a key of no family fails. `node <this> [files...]` prints an ::error:: per problem.
+// against its FAMILY (below); a key of no family fails. And no fleet job writes the shared cache (hostedSaves):
+// every step of a fork workflow, or of a local action one uses, that saves a cache runs only on GitHub-hosted
+// runners. `node <this> [files...]` prints an ::error:: per problem.
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -163,6 +165,118 @@ function cacheSteps(text) {
   return steps;
 }
 
+// The steps of a workflow (each job's) or of a composite action (job "(action)").
+function stepsOf(doc) {
+  const out = [];
+  const add = (job, list) => {
+    if (Array.isArray(list)) list.forEach((step, index) => step && out.push({ job, index, step }));
+  };
+  for (const [job, spec] of Object.entries(doc?.jobs ?? {})) add(job, spec?.steps);
+  add("(action)", doc?.runs?.steps);
+  return out;
+}
+
+// A fleet job's paths (its copy's name, its home) differ from a GitHub-hosted runner's and from every other fleet
+// job's, and a fleet job's files are not the hosted image's: an entry it saved is either unreadable (the path is in
+// the entry's version) or lands in a hosted job. So a step that saves keeps this clause, at the top level of its if
+// (or, for a setup action, as its cache input), and a fleet job only restores.
+const HOSTED = "runner.environment == 'github-hosted'";
+const HOSTED_INPUT = `\${{ ${HOSTED} }}`;
+
+// The parts of an expression split at `op` (&& or ||) outside parentheses and quotes.
+function topLevel(text, op) {
+  const parts = [];
+  let depth = 0;
+  let quoted = false;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (char === "'") quoted = !quoted;
+    else if (quoted) continue;
+    else if (char === "(") depth++;
+    else if (char === ")") depth--;
+    else if (depth === 0 && text.startsWith(op, i)) {
+      parts.push(text.slice(start, i));
+      start = i + op.length;
+      i += op.length - 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts.map((part) => part.trim());
+}
+
+// The expression without parentheses that wrap all of it.
+function unwrap(text) {
+  while (text.startsWith("(") && text.endsWith(")")) {
+    const inner = text.slice(1, -1);
+    let depth = 0;
+    let quoted = false;
+    let whole = true;
+    for (const char of inner) {
+      if (char === "'") quoted = !quoted;
+      else if (quoted) continue;
+      else if (char === "(") depth++;
+      else if (char === ")" && --depth < 0) whole = false;
+    }
+    if (!whole) break;
+    text = inner.trim();
+  }
+  return text;
+}
+
+// True when the condition can hold only on a GitHub-hosted runner.
+function hostedOnly(condition) {
+  let text = String(condition ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const wrapped = text.match(/^\$\{\{(.*)\}\}$/);
+  if (wrapped) text = wrapped[1].trim();
+  text = unwrap(text);
+  if (!text) return false;
+  const alternatives = topLevel(text, "||");
+  if (alternatives.length > 1) return alternatives.every(hostedOnly);
+  return topLevel(text, "&&").some((part) => {
+    const inner = unwrap(part);
+    return inner === HOSTED || (inner !== part && hostedOnly(inner));
+  });
+}
+
+// How a step saves a cache, or null: actions/cache (in its post step) and actions/cache/save, and a published setup
+// action (setup-vp, setup-node, ...) whose cache input is on. A local action's own cache input means what it says
+// (pr-queue's is a folder); its steps are checked where they are (forkFiles).
+function cacheSave(step) {
+  const uses = typeof step.uses === "string" ? step.uses : "";
+  const kind = uses.match(CACHE_USES)?.[1];
+  if (CACHE_USES.test(uses)) return kind === "/restore" ? null : uses.split("@")[0];
+  const cache = step.with?.cache;
+  if (!uses || uses.startsWith("./") || cache === undefined || cache === null) return null;
+  const value = String(cache).trim();
+  return value === "" || value === "false" ? null : `${uses.split("@")[0]} with cache: ${value}`;
+}
+
+// Problems in one workflow's or action's text: each step that saves a cache on any runner.
+function hostedSaves(text, file = "workflow") {
+  const problems = [];
+  for (const { job, step } of stepsOf(parseYaml(text))) {
+    const saves = cacheSave(step);
+    if (!saves) continue;
+    const input = String(step.with?.cache ?? "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (hostedOnly(step.if) || (!CACHE_USES.test(step.uses) && input === HOSTED_INPUT)) continue;
+    problems.push(
+      `${file}: ${job} / ${step.name ?? step.uses}: ${saves} saves on any runner, so a fleet job writes the shared ` +
+        `cache: give the step "if: ... && ${HOSTED}"` +
+        (saves === "actions/cache"
+          ? " (split it into actions/cache/restore and an actions/cache/save step, so a fleet job still restores)"
+          : CACHE_USES.test(step.uses)
+            ? ""
+            : ` or "cache: ${HOSTED_INPUT}"`),
+    );
+  }
+  return problems;
+}
+
 const hashFilesCalls = (key) => key.match(/hashFiles\([^)]*\)/g) ?? [];
 
 // The lockfiles a hashFiles() call reads: each quoted argument whose last part is the lockfile's name.
@@ -281,22 +395,58 @@ function forkWorkflows() {
     .map((name) => path.join(dir, name));
 }
 
+// The fork's workflows and every local action they use (./.github/actions/<name>), and the ones those use: all a
+// fork workflow can run, so every file a fleet job reads its steps from (a fleet job is a fork-tests.yml job:
+// fork-fleet.json, trusted). Upstream's own workflows are not here, nor the actions only they use: they run on the
+// runners they name (release-desktop.yml, which fork-release.yml calls, on the runner its caller passes).
+function forkFiles() {
+  const files = forkWorkflows();
+  for (let i = 0; i < files.length; i++) {
+    for (const { step } of stepsOf(parseYaml(fs.readFileSync(files[i], "utf8")))) {
+      const local =
+        typeof step.uses === "string" && step.uses.match(/^\.\/(\.github\/actions\/[^@\s]+?)\/?$/);
+      if (!local) continue;
+      const dir = path.join(root, local[1]);
+      const file = ["action.yml", "action.yaml"]
+        .map((name) => path.join(dir, name))
+        .find((candidate) => fs.existsSync(candidate));
+      if (!file) throw new Error(`${path.relative(root, files[i])}: no action at ${local[1]}`);
+      if (!files.includes(file)) files.push(file);
+    }
+  }
+  return files;
+}
+
 function main(argv = process.argv.slice(2)) {
-  const files = argv.length ? argv.map((file) => path.resolve(file)) : forkWorkflows();
+  const files = argv.length ? argv.map((file) => path.resolve(file)) : forkFiles();
   const problems = [];
   for (const file of files) {
     try {
-      problems.push(...check(fs.readFileSync(file, "utf8"), path.relative(root, file)));
+      const text = fs.readFileSync(file, "utf8");
+      const where = path.relative(root, file);
+      problems.push(...check(text, where), ...hostedSaves(text, where));
     } catch (error) {
       problems.push(`${path.relative(root, file)}: cannot read: ${error.message}`);
     }
   }
   for (const problem of problems) console.log(`::error::${problem}`);
   if (!problems.length)
-    console.log(`fork-ci-cache-keys: ${files.length} workflows, every cache key keeps its rules`);
+    console.log(
+      `fork-ci-cache-keys: ${files.length} workflows and actions, every cache key keeps its rules and every cache save runs on GitHub-hosted runners only`,
+    );
   return problems.length ? 1 : 0;
 }
 
-module.exports = { FAMILIES, parseYaml, cacheSteps, check, forkWorkflows, main };
+module.exports = {
+  FAMILIES,
+  parseYaml,
+  cacheSteps,
+  check,
+  hostedOnly,
+  hostedSaves,
+  forkWorkflows,
+  forkFiles,
+  main,
+};
 
 if (require.main === module) process.exitCode = main();

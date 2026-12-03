@@ -665,13 +665,14 @@ class Wiring(unittest.TestCase):
     def test_fork_tests_daily_saves_the_caches_only_a_push_saved(self):
         # Almost no push to main runs its test jobs any more, so Fork tests daily (a schedule run of this workflow,
         # always on main, whose saves pull requests read) saves the per-commit Vitest caches and the Cargo cache
-        # (#1399 state lens, round 2). Every actions/cache/save step of the test jobs saves on a schedule too, and
-        # none on a pull request.
+        # (#1399 state lens, round 2). These caches save on a schedule or push, with their own event rule.
+        # Other cache families have separate save rules in fork-ci-cache-keys.test.cjs.
         saves = [(k, x) for k, j in self.jobs.items() for x in j.get('steps') or []
-                 if str(x.get('uses', '')).startswith('actions/cache/save@')]
+                 if x.get('name') in ('Save Cargo cache', 'Save Vitest module cache')]
         self.assertEqual(sorted(x['name'] for _, x in saves), ['Save Cargo cache'] + ['Save Vitest module cache'] * 3)
         for k, x in saves:
             with self.subTest(job=k, step=x['name']):
+                self.assertTrue(str(x.get('uses', '')).startswith('actions/cache/save@'))
                 self.assertIn("(github.event_name == 'push' || github.event_name == 'schedule')", f"({x['if']})")
                 self.assertNotIn('pull_request', x['if'])
         cargo = step('lint', 'Save Cargo cache')
