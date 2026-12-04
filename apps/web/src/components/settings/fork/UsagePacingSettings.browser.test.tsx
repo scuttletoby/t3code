@@ -5,14 +5,11 @@ import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../../test/render";
+import type { OnScopedSaveFailed } from "./scopedSaveFailure";
 
 type Settings = ServerSettings;
 type UpdateOptions = {
-  readonly onFailed?: (failure?: {
-    readonly failed: readonly string[];
-    readonly saved: readonly string[];
-    readonly reasons: readonly string[];
-  }) => void;
+  readonly onFailed?: OnScopedSaveFailed;
   readonly onSaved?: () => void;
 };
 
@@ -309,11 +306,9 @@ describe("Per-thread account rules", () => {
     setup({});
     state.shells = [threadShell("t-other", "Other thread")];
     state.update.mockImplementation((_patch, options) =>
-      options?.onFailed?.({
-        failed: ["env-a"],
-        saved: [],
-        reasons: ["accountThreadRules may hold at most 500 entries."],
-      }),
+      options?.onFailed?.({ failed: ["env-a"], saved: [] }, [
+        "accountThreadRules may hold at most 500 entries.",
+      ]),
     );
     await using screen = await render(<UsagePacingSettings />);
 
