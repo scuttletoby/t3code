@@ -39,6 +39,7 @@ import { issueEnvironment, useIssueList } from "~/state/issues";
 import { needsYou, needsYouCountText, needsYouMachines } from "./needsYou.logic";
 import { NeedsYouOnMachines } from "./NeedsYouOnMachines";
 import { NeedsYouPairing, usePairingWaits } from "./NeedsYouPairing";
+import { NeedsYouServerUpdates, useServerUpdatesNeedingYou } from "./NeedsYouServerUpdates";
 import { OwnerQuestionAnswer } from "./OwnerQuestionAnswer";
 
 import {
@@ -173,6 +174,7 @@ export function WaitingOnYouPage() {
   const readOf = new Map(candidates.map((candidate, index) => [candidate, reads[index]]));
   const view = waitingOnYou(candidates, (candidate) => readOf.get(candidate) ?? undefined, RULE);
   const environmentLabels = new Map(environments.map((e) => [e.environmentId, e.label] as const));
+  const serverUpdates = useServerUpdatesNeedingYou(environments);
   const showEnvironment = targets.all.length > 1;
   // Both listings read the same projects, so a project that failed fails in both.
   const errors = uniqueErrors(answers.flatMap(([, answer]) => answer.errors));
@@ -200,7 +202,7 @@ export function WaitingOnYouPage() {
         </EmptyMedia>
         <EmptyHeader>
           <EmptyTitle>
-            {onMachines.signedOut.length > 0 || pairing.count > 0
+            {onMachines.signedOut.length > 0 || serverUpdates.rows.length > 0 || pairing.count > 0
               ? "No owner question is waiting"
               : "Nothing is waiting on you"}
           </EmptyTitle>
@@ -304,6 +306,7 @@ export function WaitingOnYouPage() {
               </p>
             ))}
             <NeedsYouOnMachines view={onMachines} />
+            <NeedsYouServerUpdates view={serverUpdates} environments={environments} />
             <NeedsYouPairing view={pairing} />
             {body}
           </WorkspacePageContainer>

@@ -16,6 +16,7 @@ import {
   hostToolsOutsideInputMark,
   ProviderInstanceId,
   type ServerProvider,
+  setAssistantThreadId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -587,6 +588,41 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
         yield* profileOf(AS_ASSISTANT, baseDir, ThreadId.make("thread:other"), NARROW_PROJECT),
       ).toEqual({ name: "tiny", lineage: false, ownerRule: undefined });
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("the assistant itself starts work in a project on a wider profile", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* freshBase;
+      const file = yield* marksFile(baseDir);
+      const { launched, launch } = harness(AS_ASSISTANT, { baseDir });
+      // Not held now (its thread archived, or the role not read): the launch check as before.
+      expect(refusal(yield* launch({ projectId: PROJECT }))).toContain(
+        'capability_denied: This thread\'s MCP profile is "assistant"',
+      );
+      setAssistantThreadId(CALLER);
+      expect(refusal(yield* launch({ projectId: PROJECT }))).toBeUndefined();
+      const child = yield* madeId(launched);
+      expect(yield* profileOf(AS_ASSISTANT, baseDir, child, PROJECT)).toEqual({
+        name: "all",
+        lineage: true,
+        ownerRule: true,
+      });
+      expect((yield* readJson(file)).threads).toEqual([child]);
+      // A thread it started, narrowed, keeps the check: the role moved to it is not the role.
+      const moved = {
+        ...AS_ASSISTANT,
+        threadRoles: { assistant: "thread:new-assistant", orchestrators: {} },
+        ...pickFor("assistant"),
+      } as unknown as Settings;
+      yield* writeText(file, JSON.stringify({ version: 1, threads: [CALLER] }));
+      setAssistantThreadId("thread:new-assistant");
+      const started = harness(moved, { baseDir });
+      expect(refusal(yield* started.launch({ projectId: PROJECT }))).toContain("capability_denied");
+      expect(started.launched).toHaveLength(0);
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => setAssistantThreadId(null))),
+      Effect.provide(NodeServices.layer),
+    ),
   );
 
   it.effect("a thread off the assistant's lineage marks nothing", () =>

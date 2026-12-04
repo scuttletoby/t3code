@@ -188,7 +188,7 @@
       ]
     },
     "apps/server/src/serverSettings.ts": {
-      "why": "Every settings write goes through upstream's patch and write paths here. The fork swaps in its patch (fork/serverSettingsPatch.ts, under upstream's name, so a project's MCP profile a client left out is kept) and calls its save check (fork/serverSettingsWriteCheck.ts) once in each write path. The load decodes the file in fork/settingsFileRead.ts (old auto-update names renamed, an unusable interval left out so it reads as its default), in the server's fiber so what a lenient field drops is logged to the server's logger (#975); upstream's private settings schema is decoded there through the one exported decodePersistedSettings, which the fork report and the Claude MCP profile reader also pass to the silent copy of that decode. The lines from \"import { renameRetiredAutoUpdateKeys }\" on predate this list (#277): the load's decode of the file, which the fork report shares and which needs upstream's private decoders here, and the fallback when the file cannot be read. When the file fails to load, upstream runs on its defaults, whose model policy is off; the fork reads the policy from the file on its own and fails closed (enforce, nothing allowed) when the file does not parse, so a broken file never turns an enforced policy off (fork/modelPolicyFile.ts, #731). Each listed copy is one the fork adds over upstream; the run from upstream refuses a spare one (#311). Since v0.1.14 upstream decodes the file in its own pure decodeSettingsFile(): it reads through the fork's silent decode (decodeSettingsFileSilently, one changed line), and the load runs the fork's logSettingsFileRead() first, in its fiber, for the warnings; the fork's fallback values (automaticUpdates off, the model policy) are in upstream's fallback there.",
+      "why": "Every settings write goes through upstream's patch and write paths here. The fork swaps in its patch (fork/serverSettingsPatch.ts, under upstream's name, so a project's MCP profile a client left out is kept) and calls its save check (fork/serverSettingsWriteCheck.ts) once in each write path. The load decodes the file in fork/settingsFileRead.ts (old auto-update names renamed, an unusable interval left out so it reads as its default), in the server's fiber so what a lenient field drops is logged to the server's logger (#975); upstream's private settings schema is decoded there through the one exported decodePersistedSettings, which the fork report and the Claude MCP profile reader also pass to the silent copy of that decode. The lines from \"import { renameRetiredAutoUpdateKeys }\" on predate this list (#277): the load's decode of the file, which the fork report shares and which needs upstream's private decoders here, and the fallback when the file cannot be read. When the file fails to load, upstream runs on its defaults, whose model policy is off; the fork reads the policy from the file on its own and fails closed (enforce, nothing allowed) when the file does not parse, so a broken file never turns an enforced policy off (fork/modelPolicyFile.ts, #731). Each listed copy is one the fork adds over upstream; the run from upstream refuses a spare one (#311). Since v0.1.14 upstream decodes the file in its own pure decodeSettingsFile(): it reads through the fork's silent decode (decodeSettingsFileSilently, one changed line), and the load runs the fork's logSettingsFileRead() first, in its fiber, for the warnings; the fork's fallback values (automaticUpdates off, the model policy) are in upstream's fallback there. Announced (#1556): one line in writeSettingsAtomically calls ForkSettingsWrite.keepSparse(stripped, settings, managed, readStoredSettings) after stripDefaultServerSettings so fork settings whose fresh defaults differ from their legacy sparse-object field defaults (handoff, agentSlots) re-attach only fields that would otherwise change on reload, while preserving inherited managed policy defaults and keeping schema encoders pure.",
       "added": [
         "// Fork: upstream's patch keeping a project's MCP profile a client left out, and the save check.",
         "import { applyServerSettingsPatchKeepingForkProjectKeys as applyServerSettingsPatch } from \"./fork/serverSettingsPatch.ts\";",
@@ -239,7 +239,13 @@
         "(v) => managed.withDefaults(readInstanceBinaryPaths(readMcpServerSnippets(v))),",
         "decodePersistedSettings,",
         "yield* ForkPolicy.warnAfterLoadFailure(settings.modelPolicy); // Fork: model policy"
-      ]
+      ],
+      "announced": {
+        "since": "2026-12-02",
+        "added": [
+          "yield* ForkSettingsWrite.keepSparse(stripped, settings, managed, readStoredSettings);"
+        ]
+      }
     },
     "packages/shared/src/AgentScope.ts": {
       "why": "The slot observer (apps/server/src/slots/SlotObserver.ts) reads an agent's memory from its own systemd scope; one optional method on upstream's interface asks for it. A second, markKind (dynamic slots D5), lets the slot gate tell the scope service the kind of a thread's agent, which its own scope's unit name then carries (apps/server/src/process/agentScope.ts).",
@@ -1125,15 +1131,13 @@
         "Effect.uninterruptible, // Fork: forked and tracked as one step a cancel cannot split"
       ]
     },
-    "apps/web/src/components/CommandPaletteContent.tsx": {
-      "why": "A Command Palette view claims focus when it replaces another inside the open dialog (claimFocusInOpenDialog), but a disabled search input (file search with no project open) cannot take it. Focus then stayed on the body, and Base UI's dialog refocused its popup a frame later, taking focus from the root search a quick step back had just focused (the flaky \"ignores repeated Escape keydowns after stepping back from file search\" in CommandPalette.browser.test.tsx). One line after upstream's input.focus() gives a disabled input's focus to the dialog popup; components/fork/commandPaletteStepBackFocus.browser.test.tsx proves it. Upstream has the same code: drop the line when upstream fixes it.",
-      "added": ["if (input.disabled) input.closest<HTMLElement>('[role=\"dialog\"]')?.focus();"]
-    },
     "apps/server/src/provider/AgentContextBudget.test.ts": {
-      "why": "MCP profiles PR 6 (#875): a fork field on an upstream tool's input (delegate_task narrowMcpProfile) is what agents see, so it costs tokens, but its bytes belong to the fork. Upstream's budget test measures each tool without the fields fork/forkToolInputFields.ts lists (one spread after upstream's inputSchema, on one import), so agentContextBudget.json stays upstream's; ForkAgentContextBudget.test.ts counts those fields' bytes in forkAgentContextBudget.json, so growth there still fails until that file is updated. A tool with no listed field is measured exactly as upstream measures it.",
+      "why": "MCP profiles PR 6 (#875): a fork field on an upstream tool's input (delegate_task narrowMcpProfile) is what agents see, so it costs tokens, but its bytes belong to the fork. Upstream's budget test measures each tool without the fields fork/forkToolInputFields.ts lists (one spread after upstream's inputSchema, on one import), so agentContextBudget.json stays upstream's; ForkAgentContextBudget.test.ts counts those fields' bytes in forkAgentContextBudget.json, so growth there still fails until that file is updated. A tool with no listed field is measured exactly as upstream measures it. Account for the fork runtime workflow guidance in the fork context budget, keeping the upstream numbers unchanged.",
       "added": [
         "import * as ForkToolInputFields from \"../fork/forkToolInputFields.ts\"; // Fork: counted in forkAgentContextBudget.json",
-        "...ForkToolInputFields.withoutForkInputFields(tool), // Fork: their fork fields count in the fork budget"
+        "...ForkToolInputFields.withoutForkInputFields(tool), // Fork: their fork fields count in the fork budget",
+        "import * as ForkAgentWorkflowBudget from \"../fork/forkAgentWorkflowBudget.ts\";",
+        "ForkAgentWorkflowBudget.exclude(measured, claudeSystemAppend(), codexAdditionalContext());"
       ]
     },
     "apps/mobile/src/App.tsx": {
@@ -1176,6 +1180,45 @@
       "added": [
         "import * as ForkUpdate from \"../fork/perMachineUpdate/ForkBannerMachineUpdate\"; // Fork",
         "<ForkUpdate.Action machine={machine} environments={environments} />"
+      ]
+    },
+    "apps/server/src/orchestration-v2/testkit/ReplayRuntimeInstructions.ts": {
+      "why": "Replay current shared runtime guidance in ACP and Muse fixtures while preserving provider-specific request fields and partial text matchers.",
+      "added": [
+        "import { materializeMuseReplayRuntimeInstructions } from \"./forkMuseReplayRuntimeInstructions.ts\";",
+        "if (runtime.driver === \"muse\") return materializeMuseReplayRuntimeInstructions(transcript);",
+        "// Fork: refresh concrete recordings when shared runtime instructions change.",
+        "if (recordedNotes !== expected && recordedNotes?.includes(\"</runtime_info>\") === true) {",
+        "const refreshedPrompt = [...prompt.slice(0, -1), { type: \"text\", text: expected }];",
+        "const refreshedParams = { ...frame.params, prompt: refreshedPrompt };",
+        "return { ...entry, frame: { ...frame, params: refreshedParams } };",
+        "} // Fork: retain wildcard patterns for intentionally partial recordings."
+      ]
+    },
+    "packages/provider-core/src/server/runtimeInstructions.ts": {
+      "why": "Give T3-managed agents shared efficiency guidance through their existing runtime context.",
+      "added": [
+        "export const AGENT_WORKFLOW_INSTRUCTIONS =",
+        "\"Batch independent read-only tool calls. Read targeted sections and cap output. Reuse project commands. Run dependent steps in order.\";",
+        "export function withAgentWorkflowInstructions(instructions: string): string {",
+        "const end = \"</runtime_info>\";",
+        "const guidance = ` ${AGENT_WORKFLOW_INSTRUCTIONS}${end}`;",
+        "if (!instructions.startsWith(\"<runtime_info>\") || instructions.includes(guidance))",
+        "return instructions;",
+        "return instructions.replace(end, guidance);",
+        "} // Fork: share the runtime guidance with replay fixtures.",
+        "return withAgentWorkflowInstructions(buildRuntimeContext(runtime));",
+        "} // Fork: runtime context wrapper",
+        "function buildRuntimeContext(runtime: Parameters<typeof buildRuntimeInstructions>[0]): string {"
+      ]
+    },
+    "packages/provider-pi/src/server/mcpExtensionSource.ts": {
+      "why": "Give Pi the same agent efficiency guidance through the generated extension system prompt.",
+      "added": [
+        "import * as RuntimeInstructions from \"@t3tools/provider-core/server/runtimeInstructions\";",
+        "const AGENT_WORKFLOW_INSTRUCTIONS = ${JSON.stringify(RuntimeInstructions.AGENT_WORKFLOW_INSTRUCTIONS)};",
+        "sections.t3_code_agent_workflow = AGENT_WORKFLOW_INSTRUCTIONS;",
+        "event = { ...event, systemPrompt: event.systemPrompt + \"\\\\n\\\\n\" + AGENT_WORKFLOW_INSTRUCTIONS };"
       ]
     }
   },
@@ -1248,7 +1291,7 @@
     "apps/server/src/cli/server.holdWork.test.ts",
     "apps/server/src/cloud/autoUpdate*",
     "apps/server/src/cloud/holdWorkConnect*",
-    "apps/server/src/golive/activityProbeRead*",
+    "apps/server/src/golive/",
     "apps/server/src/holdWork.boot.test.ts",
     "apps/server/src/hostTools/",
     "apps/server/src/mcp/OrchestratorMcpService.slotGate.test.ts",
@@ -1275,7 +1318,6 @@
     "packages/client-runtime/src/state/threadRoleList*",
     "packages/contracts/src/accountOrder*",
     "packages/contracts/src/assistant.*",
-    "packages/contracts/src/editor.test.ts",
     "packages/contracts/src/handoff.test.ts",
     "packages/contracts/src/handoff.ts",
     "packages/contracts/src/mcpProfile*",
@@ -1301,7 +1343,9 @@
     "apps/web/src/components/settings/reviewRulesSettings*",
     "!scripts/scenarios/fork-title-follows-language.e2e.ts",
     "!scripts/scenarios/fork-title-regenerates-from-inherited-history.e2e.ts",
-    "!.repos/effect/packages/effect/test/utils/forkRegistration.ts"
+    "!.repos/effect/packages/effect/test/utils/forkRegistration.ts",
+    "!scripts/scenarios/fork-pr-checkout-uses-its-own-worktree.e2e.ts",
+    "!scripts/scenarios/fork-request-found-for-local-tracking-branch.e2e.ts"
   ],
   "//lost": "Seam and pending files that lost upstream lines, counted from upstream (as fork-follow runs the check): \"lines\", the upstream lines not kept in order and indentation; \"gone\", those whose text is gone. Held exactly, like a ceiling; an unlisted file counts 0. Lower a count when a line comes back, and keep each one small: a count is not a set of lines, so a line counted here may move unseen, and in a pending file a pull request can put back one gone upstream line and delete another with both counts unchanged.",
   "lost": {
