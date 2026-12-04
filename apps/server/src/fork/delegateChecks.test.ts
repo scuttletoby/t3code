@@ -569,6 +569,26 @@ describe("fork delegation checks: a child's own options", () => {
       );
     }).pipe(Effect.provide(settingsCounted(reads))),
   );
+
+  const dropReads = { count: 0 };
+  it.effect("create_threads reads settings once for its own options and the account order", () =>
+    Effect.gen(function* () {
+      const checks = yield* DelegateChecks.make(host);
+      // The call names its model but not the `agent` option, which could be dropped: the one read
+      // that serves the account order says the policy is off, so the option stays. The other reads
+      // are the MCP profile check, the outside input mark and the model policy.
+      const given = agentTarget([effort, agent]);
+      const created = yield* checks.beforeCreateThread({
+        isRetry: false,
+        child,
+        parent,
+        requested: { model: "big-pickle", options: [effort] },
+        target: given,
+      });
+      assert.strictEqual(created.target, given);
+      assert.strictEqual(dropReads.count, 4);
+    }).pipe(Effect.provide(settingsCounted(dropReads))),
+  );
 });
 
 describe("fork delegation checks: a sub-agent's MCP profile pick (narrowMcpProfile)", () => {
