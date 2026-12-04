@@ -2124,6 +2124,39 @@
       }
     },
     {
+      "name": "an unlearned piece owes its start cost, never a learned one",
+      "why": "Another user's agent: this user's learned 99999 MB writer (3072 MB) is no evidence about it. The learned writer owes 3072, the unlearned one its 768 start cost: owed 3840 (the clamped-up case's 6144 less 2304), free 5053 - 3840 = 1213, under the asked writer's 3072: budget.",
+      "facts": "measured-host-now",
+      "patch": {
+        "pieces": [
+          {
+            "kind": "agent-writer",
+            "demandMb": null
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": null,
+            "unlearned": true
+          }
+        ]
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 99999
+        }
+      },
+      "ask": {
+        "kind": "agent-writer"
+      },
+      "expect": {
+        "admit": false,
+        "reason": "budget",
+        "costMb": 3072,
+        "owedMb": 3840,
+        "freeMb": 1213
+      }
+    },
+    {
       "name": "learned cost is clamped down to half",
       "why": "A learned 10 MB writer counts as at least 50% of 768 = 384 MB.",
       "facts": "measured-host-now",

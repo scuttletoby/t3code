@@ -40,6 +40,7 @@ import {
   type SlotReservation,
   type StartingEntry,
 } from "@t3tools/shared/agentSlots";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import { CAPACITY_RULE } from "@t3tools/shared/capacityRule";
 import {
   ENFORCE_START,
@@ -691,6 +692,13 @@ const make = Effect.gen(function* () {
   /** The kinds of children the gate started, while they run or start; any other agent: a writer. */
   const kinds = new Map<string, string>();
   /**
+   * Where each kept kind is told to the child's agent scope (`markKind`), so its unit name carries
+   * it and the host kit learns each kind from the same runs (dynamic slots D5). None: nothing told.
+   */
+  const agentScope = Option.getOrUndefined(yield* Effect.serviceOption(AgentScope));
+  const markKind = (threadId: string, kind: string | undefined) =>
+    agentScope?.markKind?.(threadId, kind) ?? Effect.void;
+  /**
    * The highest memory demand read of each of those children while it runs (MB, by thread), and
    * when its demand was first and last read (ms).
    */
@@ -805,6 +813,7 @@ const make = Effect.gen(function* () {
     for (const [threadId, kind] of kinds) {
       if (named.has(threadId) || visible.has(threadId)) continue;
       kinds.delete(threadId);
+      yield* markKind(threadId, undefined);
       yield* runEnded(threadId, kind);
     }
   });
@@ -1836,7 +1845,10 @@ const make = Effect.gen(function* () {
               if (entry.kind !== undefined) kinds.set(childThreadId, entry.kind);
               return { ...entry, childThreadId };
             }),
-          ).pipe(Effect.andThen(observer.started(token, childThreadId))),
+          ).pipe(
+            Effect.andThen(Effect.suspend(() => markKind(childThreadId, kinds.get(childThreadId)))),
+            Effect.andThen(observer.started(token, childThreadId)),
+          ),
     ),
     release: Effect.fn("SlotGate.release")(function* (
       token: SlotToken | null,
