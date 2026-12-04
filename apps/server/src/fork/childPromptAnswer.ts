@@ -278,9 +278,9 @@ export const isLinkedTaskThread = (
 
 /**
  * There, in such a thread: the request is in an unended run the delegation started: the thread's
- * first run (the launch's own message), or one a message the link sent for that thread started.
- * Not a turn the owner, another thread here, a server wake or a client with no thread (a local MCP
- * credential, a link call that names no sender) started.
+ * first run by the launch's own message, or one a message the link sent for that thread started
+ * (only that link may name it: linkedSenderOwner.ts). Not a turn the owner, a thread here, a wake
+ * or a client with no thread (a local MCP credential, a link call naming no sender) started.
  */
 export const requestInLinkedTask = (
   records: Pick<
@@ -306,6 +306,9 @@ export const requestInLinkedTask = (
     );
   }
   // No sender named: only the launch's own message, the thread's first run, is the delegation's.
+  // t3_thread_launch gives that message the thread's own id (one launch command makes both), so a
+  // wake or a send with no sender that started the first run of a thread launched empty is not it.
+  if ((message.id as string) !== records.thread.id) return false;
   const first = records.runs.reduce<Run | undefined>(
     (earliest, candidate) =>
       earliest === undefined || candidate.ordinal < earliest.ordinal ? candidate : earliest,
