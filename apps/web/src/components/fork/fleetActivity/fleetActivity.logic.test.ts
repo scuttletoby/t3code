@@ -194,4 +194,18 @@ describe("fleetActivityView", () => {
     expect(unnamed.name).toBeNull();
     expect(gardenerRunText(unnamed, 0)).toMatch(/names this thread/u);
   });
+
+  it("says what the queue read left out: the server's caps and items past the list", () => {
+    const withQueue = (slotQueue: FleetMachineInput["slotQueue"]) =>
+      fleetActivityView({
+        open: { environmentId: here, threadId: ThreadId.make("lead") },
+        shells: SHELLS,
+        roles: ROLES,
+        machines: [{ environmentId: here, label: "home", online: true, slotQueue }],
+      })?.machines[0]?.queueNote;
+    expect(withQueue(queue([]))).toBeUndefined();
+    expect(withQueue({ ...queue([]), more: 4, note: "2 item files over 64 KB left out." })).toBe(
+      "2 item files over 64 KB left out. 4 more queued, not listed.",
+    );
+  });
 });

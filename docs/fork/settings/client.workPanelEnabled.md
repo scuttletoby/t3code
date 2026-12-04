@@ -40,7 +40,10 @@ each with the filler's own line for why it waits. An offline machine is named on
 read with the capacity read (`fork.workPanel` without a thread): the server reads the slot filler's
 config (`$SLOT_FILLER_CONFIG`, else `~/.config/slot-filler/config.json`), its `queueDir` and
 `backlogDir` items and `stateDir/notes.json` (fork-kit/slot-filler); a machine without that config
-sends no queue. It only reads. A sub-orchestrator's panel shows only what works under it.
+sends no queue. It only reads. A linked item file is read as what it points to, as the filler
+does. Each read takes at most 500 item files per folder (by name), skips an item file over 64 KB and
+a `notes.json` over 1 MB; the machine's row then says what was left out, as it does for items past
+the list's 100. A sub-orchestrator's panel shows only what works under it.
 An orchestrator's panel also shows its project's gardener thread ([#1548](https://github.com/scuttletoby/t3code/issues/1548))
 as its own row: the thread (one click opens it), the gardener project's name, its last run's result
 (ok, the number of findings, or failed with why) and age, and a link to the report issue once that

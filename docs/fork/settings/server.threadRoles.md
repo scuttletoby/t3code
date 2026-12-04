@@ -53,6 +53,12 @@ orchestrator's fleet activity shows it as its own row with the last run
 Make gardener, set the project's `thread` key in the machine file's `gardener` section to that
 thread's id (fork-kit/gardener README), and bind the project's scheduled relay to that thread.
 
+**Mixed versions.** A server keeps any `threadRoles` key it does not know as written, so its saves
+never drop a newer server's role. A server from before that (and before sub-orchestrators) cannot:
+it ignores a `subOrchestrators` change (the pick reports success and changes nothing) and its next
+roles save writes the file back without `subOrchestrators`. Its code cannot be changed after the
+fact, so after going back to such a server, set the sub-orchestrators again.
+
 **Assistant sender note.** A message an agent in the `assistant` thread sends to another thread
 here (`t3_thread_send`, `delegate_task`, its own sub-agents) reaches that agent with "the user's
 assistant (the agent in T3 thread ...) sent this message, not the user" in place of upstream's
