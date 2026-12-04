@@ -40,7 +40,10 @@ each with the filler's own line for why it waits. An offline machine is named on
 read with the capacity read (`fork.workPanel` without a thread): the server reads the slot filler's
 config (`$SLOT_FILLER_CONFIG`, else `~/.config/slot-filler/config.json`), its `queueDir` and
 `backlogDir` items and `stateDir/notes.json` (fork-kit/slot-filler); a machine without that config
-sends no queue. It only reads. A sub-orchestrator's panel shows only what works under it.
+sends no queue. It only reads. A linked item file is read as what it points to, as the filler
+does. Each read takes at most 500 item files per folder (by name), skips an item file over 64 KB and
+a `notes.json` over 1 MB; the machine's row then says what was left out, as it does for items past
+the list's 100. A sub-orchestrator's panel shows only what works under it.
 
 Above the CI part, the capacity bar: one bar for the fleet's agent sessions in use of those allowed
 (each machine's slot gate, as placement reads it on `t3_environment_read`), split per machine on
