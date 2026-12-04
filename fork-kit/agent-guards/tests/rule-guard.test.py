@@ -733,6 +733,62 @@ class Scripts(unittest.TestCase):
         fx.use_machine(fx.NO_MACHINE)
 
 
+class TestJobs(unittest.TestCase):
+    """#1538: where the machine file says heavy works for the agents (ruleGuard.testJobs), a Node or Python test run
+    runs only as a heavy job (`heavy --kind test`): queued for memory, learned per kind, capped in heavy.slice."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix='rule-guard-tests-')
+        with open(os.path.join(cls.tmp, 'package.json'), 'w') as f:
+            json.dump({'scripts': {'test': 'vitest run', 'test:job': 'heavy --kind test -- vitest run',
+                                   'lint': 'oxlint .'}}, f)
+        cls.g = fx.load_hook('rule-guard', fx.machine_file(cls.tmp, {'ruleGuard': {'testJobs': True, 'testMb': 1024}}))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+        fx.use_machine(fx.NO_MACHINE)
+
+    def test_a_bare_test_run_is_refused_with_the_heavy_command_to_run(self):
+        for cmd, run in (('vitest run a.test.ts', 'vitest run a.test.ts'),
+                         ('vp test run src/a.test.ts', 'vp test run src/a.test.ts'),
+                         ('npx vitest run', 'npx vitest run'), ('pnpm vitest run', 'pnpm vitest run'),
+                         ('python3 -B tools/x.test.py', 'python3 -B tools/x.test.py'),
+                         ('python3 -m pytest -q', 'python3 -m pytest -q'), ('node --test a.test.mjs', None),
+                         ('cd sub && timeout 600 pytest -x', 'timeout 600 pytest -x'),
+                         ("bash -c 'vitest run'", 'vitest run'), ('npm test', 'npm test'),
+                         ('heavy --mb 900 -- vitest run', 'vitest run')):
+            with self.subTest(cmd=cmd):
+                why = self.g.decide(cmd, self.tmp)
+                self.assertIsNotNone(why, cmd)
+                self.assertIn('test job', why)
+                self.assertIn('never run it bare', why)
+                if run:
+                    self.assertIn(f'`heavy --kind test --mb 1024 -- {run}`', why)
+        self.assertIn('without --kind is not enough', self.g.decide('heavy vitest run', self.tmp))
+        self.assertIn('"test" script of', self.g.decide('npm test', self.tmp))
+
+    def test_a_test_run_already_in_a_heavy_job_passes_so_nothing_is_wrapped_twice(self):
+        for cmd in ('heavy --kind test --mb 1024 -- vitest run a.test.ts', 'heavy --kind=test.unit pytest -q',
+                    'heavy --kind test --step unit --wait 600 -- timeout 600 python3 -B tools/x.test.py',
+                    't3-capacity 1536 && heavy --kind test -- vp test run src/a.test.ts',
+                    "heavy --kind test -- bash -c 'cd sub && vitest run'", 'pnpm run test:job', 'pnpm lint',
+                    'pytest --help', 'python3 tools/build.py', 'echo vitest', "ssh host 'vitest run'"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, self.tmp), cmd)
+
+    def test_off_unless_the_machine_file_says_heavy_works_here(self):
+        """A host where the agent has no systemd user manager (heavy cannot start a scope there) or no heavy kit:
+        the machine file leaves testJobs off, and a test run passes as before."""
+        self.assertFalse(fx.config.defaults('ruleGuard')['testJobs'])
+        g = fx.load_hook('rule-guard')
+        for cmd in ('vitest run a.test.ts', 'python3 -m pytest', 'npm test'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(g.decide(cmd, self.tmp), cmd)
+        fx.use_machine(fx.NO_MACHINE)
+
+
 class Hook(unittest.TestCase):
     """The hook as Claude Code runs it: exit 2 and the reason on stderr refuses; 0 and nothing passes."""
 
