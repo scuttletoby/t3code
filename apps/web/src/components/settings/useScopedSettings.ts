@@ -58,10 +58,12 @@ export function useScopedSettingSource(keys: readonly (keyof ServerSettings)[]) 
   return scopedSettingsSource(targets, keys);
 }
 
-/** Fork: where a save failed and where it saved; absent when nothing was sent. */
+/** Fork: where a save failed (with each server's reason) and where it saved; absent when nothing was sent. */
 interface ScopedSaveFailure {
   readonly failed: readonly string[];
   readonly saved: readonly string[];
+  /** One per `failed` entry, in the same order: the reason that server gave. */
+  readonly reasons: readonly string[];
 }
 
 function useRunScopedPlan() {
@@ -128,6 +130,7 @@ function useRunScopedPlan() {
       onFailed?.({
         failed: failedEnvironments.map(({ label }) => label),
         saved: savedEnvironments.map(({ label }) => label),
+        reasons: failedEnvironments.map(({ message }) => message),
       });
       toastManager.add({
         type: "error",
