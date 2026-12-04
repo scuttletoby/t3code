@@ -424,7 +424,7 @@ describe("the T3 tool filter on /mcp", () => {
         }
         // A name the server does not have: upstream's lookup refuses it, before the group rule.
         expect((yield* call("prs", "no_such_tool")).error?.code).toBe(-32602);
-        // A JSON-RPC batch: the transport (MCP 2025-06-18) refuses it whole, so no call in it runs.
+        // A JSON-RPC batch: the transport (MCP 2025-06-18) refuses it whole (Invalid Request), so no call in it runs.
         const batch = yield* rpc("prs", [
           {
             jsonrpc: "2.0",
@@ -439,7 +439,9 @@ describe("the T3 tool filter on /mcp", () => {
             params: { name: "task_list", arguments: {} },
           },
         ]);
-        expect(batch).toEqual({ status: 400 });
+        expect((batch as { readonly error?: { readonly code?: unknown } }).error?.code).toBe(
+          -32600,
+        );
         expect(listed).toBe(0);
       }),
     ),

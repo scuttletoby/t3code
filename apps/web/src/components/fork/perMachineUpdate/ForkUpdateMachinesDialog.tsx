@@ -9,7 +9,7 @@ import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { EnvironmentId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { ChevronRightIcon } from "lucide-react";
-import { msg, T, useGT, useMessages } from "gt-react";
+import { msg, part, plural, T, useGT, useMessages } from "gt-react";
 import { Fragment, type RefObject, useEffect, useRef, useState } from "react";
 
 import { APP_VERSION } from "~/branding";
@@ -1271,8 +1271,9 @@ function ForkUpdateMachinesDialogContent({
         : "Retry"
       : visibleRows.length > 1
         ? "Update all"
-        : gt("Update", { $context: "verb, confirms the update" }));
+        : gt({ context: "verb, confirms the update" })`Update`);
   const updateAllDisabled =
+    visibleRows.length === 0 ||
     disabledReason !== null ||
     busy ||
     anyIndividualRunning ||
@@ -1283,9 +1284,13 @@ function ForkUpdateMachinesDialogContent({
     <>
       <AlertDialogHeader className="shrink-0">
         <AlertDialogTitle>
-          {gt("{count, plural, one {Update {count} machine?} other {Update {count} machines?}}", {
-            count: visibleRows.length,
-          })}
+          {visibleRows.length === 0
+            ? checking
+              ? gt`Checking for updates…`
+              : skippedRows.length > 0
+                ? gt`Nothing to update`
+                : gt`Up to date`
+            : gt`${plural({ count: visibleRows.length }, { one: part`Update ${{ count: visibleRows.length }} machine?`, other: part`Update ${{ count: visibleRows.length }} machines?` })}`}
         </AlertDialogTitle>
         <AlertDialogDescription>
           {version !== null ? (
@@ -1295,13 +1300,10 @@ function ForkUpdateMachinesDialogContent({
           ) : null}
           {version !== null && providerCount > 0 ? " · " : null}
           {providerCount > 0
-            ? gt(
-                "{count, plural, one {{count} provider update} other {{count} provider updates}}",
-                { count: providerCount },
-              )
+            ? gt`${plural({ count: providerCount }, { one: part`${{ count: providerCount }} provider update`, other: part`${{ count: providerCount }} provider updates` })}`
             : null}
           {checking
-            ? `${version !== null || providerCount > 0 ? " · " : ""}${gt("Checking for more…")}`
+            ? `${version !== null || providerCount > 0 ? " · " : ""}${gt`Checking for more…`}`
             : null}
         </AlertDialogDescription>
       </AlertDialogHeader>
@@ -1339,148 +1341,149 @@ function ForkUpdateMachinesDialogContent({
             </div>
           ) : null}
           {/* Machine names truncate first. Provider lists wrap between names, never inside one. */}
-          <div
-            role="table"
-            className="grid grid-cols-[minmax(4rem,max-content)_max-content_minmax(min-content,1fr)_max-content_max-content] items-center gap-x-4 text-sm"
-          >
+          {rowEntries.length > 0 ? (
             <div
-              role="row"
-              className="col-span-full grid grid-cols-subgrid border-b pb-1.5 text-muted-foreground text-xs"
+              role="table"
+              className="grid grid-cols-[minmax(4rem,max-content)_max-content_minmax(min-content,1fr)_max-content_max-content] items-center gap-x-4 text-sm"
             >
-              <span role="columnheader">
-                <T>Machine</T>
-              </span>
-              <span role="columnheader">T3 Code</span>
-              <span role="columnheader">
-                <T>Providers</T>
-              </span>
-              <span role="columnheader" />
-              <span role="columnheader" className="sr-only">
-                Action
-              </span>
-            </div>
-            {rowEntries.map((entry) => {
-              const {
-                key,
-                row,
-                isUiHost,
-                serverUpdateState,
-                failedProvider,
-                failedServerMessage,
-                actionState,
-              } = entry;
-              const inlineFailureMessage =
-                serverUpdateState.status === "failed"
-                  ? null
-                  : (failedServerMessage ??
-                    failedProvider?.message ??
-                    (row.app === "this-app" ? localFailure : null));
-              return (
-                <div
-                  key={key}
-                  role="row"
-                  className="col-span-full grid grid-cols-subgrid items-center border-b border-border/50 py-1.5 last:border-b-0"
-                >
-                  <span role="cell" className="max-w-32 min-w-0">
-                    <span className="sr-only">{row.label}</span>
-                    <MiddleTruncate value={row.label} aria-hidden />
-                  </span>
-                  <span role="cell">
-                    {row.app !== null ? m(APP_LABELS[row.app]) : null}
-                    {row.app === null && row.skipped !== null ? (
-                      <span className="text-muted-foreground">
-                        <T>Skipped</T>
-                      </span>
-                    ) : null}
-                    {row.app === "this-app" ? (
-                      <span className="block text-muted-foreground text-xs">
-                        <T>restarts last</T>
-                      </span>
-                    ) : isUiHost ? (
-                      <span className="block text-muted-foreground text-xs">
-                        hosts this UI · restarts last
-                      </span>
-                    ) : null}
-                  </span>
-                  <span role="cell">
-                    {row.providers.map((provider, index) => (
-                      <Fragment key={provider}>
-                        <span className="whitespace-nowrap">{provider}</span>
-                        {index < row.providers.length - 1 ? ", " : null}
-                      </Fragment>
-                    ))}
-                  </span>
-                  <span role="cell" className="text-right">
-                    {row.environmentId !== null && restarting.has(row.environmentId) ? (
-                      <RunningThreads environmentId={row.environmentId} />
-                    ) : null}
-                  </span>
-                  <span role="cell" className="flex items-center justify-end gap-2">
-                    {actionState.kind === "running-local" ? (
-                      <span className="text-muted-foreground text-xs">
-                        {desktopState?.status === "downloading" &&
-                        desktopState.downloadPercent !== null
-                          ? `Downloading ${Math.floor(desktopState.downloadPercent)}%`
-                          : "Updating…"}
-                      </span>
-                    ) : actionState.kind === "running-providers" ? (
-                      <span className="text-muted-foreground text-xs">Updating providers…</span>
-                    ) : actionState.kind === "running-server" ? (
-                      serverUpdateState.status === "running" ? (
-                        <ServerUpdateProgress state={serverUpdateState} />
-                      ) : (
-                        <span className="text-muted-foreground text-xs">Updating…</span>
-                      )
-                    ) : actionState.kind === "done" ? (
-                      <span className="text-muted-foreground text-xs">Updated</span>
-                    ) : actionState.buttonLabel !== null ? (
-                      <>
-                        {actionState.kind === "failed" && serverUpdateState.status === "failed" ? (
+              <div
+                role="row"
+                className="col-span-full grid grid-cols-subgrid border-b pb-1.5 text-muted-foreground text-xs"
+              >
+                <span role="columnheader">
+                  <T>Machine</T>
+                </span>
+                <span role="columnheader">T3 Code</span>
+                <span role="columnheader">
+                  <T>Providers</T>
+                </span>
+                <span role="columnheader" />
+                <span role="columnheader" className="sr-only">
+                  Action
+                </span>
+              </div>
+              {rowEntries.map((entry) => {
+                const {
+                  key,
+                  row,
+                  isUiHost,
+                  serverUpdateState,
+                  failedProvider,
+                  failedServerMessage,
+                  actionState,
+                } = entry;
+                const inlineFailureMessage =
+                  serverUpdateState.status === "failed"
+                    ? null
+                    : (failedServerMessage ??
+                      failedProvider?.message ??
+                      (row.app === "this-app" ? localFailure : null));
+                return (
+                  <div
+                    key={key}
+                    role="row"
+                    className="col-span-full grid grid-cols-subgrid items-center border-b border-border/50 py-1.5 last:border-b-0"
+                  >
+                    <span role="cell" className="max-w-32 min-w-0">
+                      <span className="sr-only">{row.label}</span>
+                      <MiddleTruncate value={row.label} aria-hidden />
+                    </span>
+                    <span role="cell">
+                      {row.app !== null ? m(APP_LABELS[row.app]) : null}
+                      {row.app === null && row.skipped !== null ? (
+                        <span className="text-muted-foreground">
+                          <T>Skipped</T>
+                        </span>
+                      ) : null}
+                      {row.app === "this-app" ? (
+                        <span className="block text-muted-foreground text-xs">
+                          <T>restarts last</T>
+                        </span>
+                      ) : isUiHost ? (
+                        <span className="block text-muted-foreground text-xs">
+                          hosts this UI · restarts last
+                        </span>
+                      ) : null}
+                    </span>
+                    <span role="cell">
+                      {row.providers.map((provider, index) => (
+                        <Fragment key={provider}>
+                          <span className="whitespace-nowrap">{provider}</span>
+                          {index < row.providers.length - 1 ? ", " : null}
+                        </Fragment>
+                      ))}
+                    </span>
+                    <span role="cell" className="text-right">
+                      {row.environmentId !== null && restarting.has(row.environmentId) ? (
+                        <RunningThreads environmentId={row.environmentId} />
+                      ) : null}
+                    </span>
+                    <span role="cell" className="flex items-center justify-end gap-2">
+                      {actionState.kind === "running-local" ? (
+                        <span className="text-muted-foreground text-xs">
+                          {desktopState?.status === "downloading" &&
+                          desktopState.downloadPercent !== null
+                            ? `Downloading ${Math.floor(desktopState.downloadPercent)}%`
+                            : "Updating…"}
+                        </span>
+                      ) : actionState.kind === "running-providers" ? (
+                        <span className="text-muted-foreground text-xs">Updating providers…</span>
+                      ) : actionState.kind === "running-server" ? (
+                        serverUpdateState.status === "running" ? (
                           <ServerUpdateProgress state={serverUpdateState} />
-                        ) : actionState.kind === "failed" && inlineFailureMessage !== null ? (
-                          <SharedTooltipTrigger
-                            render={
-                              <span className="max-w-44 truncate text-xs text-destructive">
-                                {inlineFailureMessage}
-                              </span>
-                            }
-                            label={inlineFailureMessage}
-                          />
-                        ) : null}
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          disabled={busy || isRunningWebAll}
-                          aria-label={`${actionState.buttonLabel} ${row.label}`}
-                          onClick={() => handleRowButtonClick(entry)}
-                        >
-                          {actionState.buttonLabel}
-                        </Button>
-                      </>
-                    ) : actionState.kind === "failed" && serverUpdateState.status === "failed" ? (
-                      <ServerUpdateProgress state={serverUpdateState} />
-                    ) : actionState.kind === "failed" && inlineFailureMessage !== null ? (
-                      <SharedTooltipTrigger
-                        render={
-                          <span className="max-w-44 truncate text-xs text-destructive">
-                            {inlineFailureMessage}
-                          </span>
-                        }
-                        label={inlineFailureMessage}
-                      />
-                    ) : null}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
+                        ) : (
+                          <span className="text-muted-foreground text-xs">Updating…</span>
+                        )
+                      ) : actionState.kind === "done" ? (
+                        <span className="text-muted-foreground text-xs">Updated</span>
+                      ) : actionState.buttonLabel !== null ? (
+                        <>
+                          {actionState.kind === "failed" &&
+                          serverUpdateState.status === "failed" ? (
+                            <ServerUpdateProgress state={serverUpdateState} />
+                          ) : actionState.kind === "failed" && inlineFailureMessage !== null ? (
+                            <SharedTooltipTrigger
+                              render={
+                                <span className="max-w-44 truncate text-xs text-destructive">
+                                  {inlineFailureMessage}
+                                </span>
+                              }
+                              label={inlineFailureMessage}
+                            />
+                          ) : null}
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={busy || isRunningWebAll}
+                            aria-label={`${actionState.buttonLabel} ${row.label}`}
+                            onClick={() => handleRowButtonClick(entry)}
+                          >
+                            {actionState.buttonLabel}
+                          </Button>
+                        </>
+                      ) : actionState.kind === "failed" && serverUpdateState.status === "failed" ? (
+                        <ServerUpdateProgress state={serverUpdateState} />
+                      ) : actionState.kind === "failed" && inlineFailureMessage !== null ? (
+                        <SharedTooltipTrigger
+                          render={
+                            <span className="max-w-44 truncate text-xs text-destructive">
+                              {inlineFailureMessage}
+                            </span>
+                          }
+                          label={inlineFailureMessage}
+                        />
+                      ) : null}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
           {skippedRows.length > 0 ? (
             <Collapsible>
               <CollapsibleTrigger className="flex items-center gap-1 text-muted-foreground text-xs hover:text-foreground data-panel-open:[&_svg]:rotate-90">
                 <ChevronRightIcon className="size-3.5 transition-transform" aria-hidden />
-                {gt("{count, plural, one {{count} skipped} other {{count} skipped}}", {
-                  count: skippedRows.length,
-                })}
+                {gt`${plural({ count: skippedRows.length }, { one: part`${{ count: skippedRows.length }} skipped`, other: part`${{ count: skippedRows.length }} skipped` })}`}
               </CollapsibleTrigger>
               <CollapsiblePanel>
                 <div className="grid grid-cols-[minmax(0,max-content)_1fr_max-content] items-center gap-x-3 gap-y-1 pt-1.5 ps-4.5 text-muted-foreground text-xs">
@@ -1516,22 +1519,10 @@ function ForkUpdateMachinesDialogContent({
         ) : running > 0 ? (
           <p className="self-center text-muted-foreground text-sm max-sm:order-1 max-sm:text-center sm:flex-1">
             {stopped === 0
-              ? gt(
-                  "{count, plural, one {{count} running thread will be interrupted and can resume after the restart.} other {{count} running threads will be interrupted and can resume after the restart.}}",
-                  { count: running },
-                )
+              ? gt`${plural({ count: running }, { one: part`${{ count: running }} running thread will be interrupted and can resume after the restart.`, other: part`${{ count: running }} running threads will be interrupted and can resume after the restart.` })}`
               : continuing === 0
-                ? gt(
-                    "{count, plural, one {{count} running thread will be interrupted.} other {{count} running threads will be interrupted.}}",
-                    { count: running },
-                  )
-                : `${gt(
-                    "{count, plural, one {{count} running thread will be interrupted.} other {{count} running threads will be interrupted.}}",
-                    { count: running },
-                  )} ${gt(
-                    "{count, plural, one {{count} can resume after the restart.} other {{count} can resume after the restart.}}",
-                    { count: continuing },
-                  )}`}
+                ? gt`${plural({ count: running }, { one: part`${{ count: running }} running thread will be interrupted.`, other: part`${{ count: running }} running threads will be interrupted.` })}`
+                : `${gt`${plural({ count: running }, { one: part`${{ count: running }} running thread will be interrupted.`, other: part`${{ count: running }} running threads will be interrupted.` })}`} ${gt`${plural({ count: continuing }, { one: part`${{ count: continuing }} can resume after the restart.`, other: part`${{ count: continuing }} can resume after the restart.` })}`}`}
           </p>
         ) : null}
         <AlertDialogClose ref={cancelRef} render={<Button variant="outline" disabled={busy} />}>
@@ -1550,7 +1541,7 @@ function RunningThreads({ environmentId }: { readonly environmentId: Environment
   const gt = useGT();
   return count > 0 ? (
     <span className="whitespace-nowrap text-warning">
-      {gt("{count, plural, one {{count} running} other {{count} running}}", { count })}
+      {gt`${plural({ count: count }, { one: part`${{ count: count }} running`, other: part`${{ count: count }} running` })}`}
     </span>
   ) : null;
 }
