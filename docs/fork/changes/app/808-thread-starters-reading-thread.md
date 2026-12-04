@@ -1,0 +1,5 @@
+- Change: The server records which thread started a thread where upstream keeps no starter (`t3_thread_launch` and `create_threads`, here or from a linked machine's thread; a fork made with `t3_thread_transfer`; a scheduled run's new thread, as the thread that saved its task), and works out the thread a person reads for any thread: up the chain of starters, sub-orchestrator pointers, linked machines' `delegatedFrom`, lineage parents and lane starters, falling back to the project's orchestrator thread, then the assistant thread, then the "Waiting on you" list. Nothing reads it yet.
+- Why: A thread launched by an orchestrator, and that thread's own tasks, asked their questions where the owner does not read; the next part shows them in the thread the owner reads.
+- Setting: none
+- Default: always
+- PR: [#808](https://github.com/scuttletoby/t3code/issues/808)
