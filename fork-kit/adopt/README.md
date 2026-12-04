@@ -1,28 +1,82 @@
-# adopt: set a repository up for the fork kit from one template
+# Set up a project for the fork
 
-`fork-adopt` ([#850](https://github.com/scuttletoby/t3code/issues/850)) is meant to take the hand work out of
-starting a project on the fork. This first part covers the GitHub side and only reads: it lists what a repository
-has (rulesets, Actions settings, Actions secret names) and plans what a template would change. Applying the plan,
-the Apps checklist, the project's own files and the fork-ci pin bump come in later parts. Like the review and labels
-kits, it installs nothing: run it from a checkout of the fork.
+`fork-adopt` ([#850](https://github.com/scuttletoby/t3code/issues/850)) helps you start a new project or check an
+existing one against the same setup. Run it from a checkout of the fork. The project's index records its own
+commands, check names, Apps and policy file locations. Shared behavior comes from the fork.
 
-| Command        | What                                                                                                    |
-| -------------- | ------------------------------------------------------------------------------------------------------- |
-| `github show`  | prints the repository's setup in the template's form: the list to trim into a template                  |
-| `github plan`  | compares a template with the repository and prints each difference as one numbered line; writes nothing |
-| `github check` | checks a template and prints a summary (no GitHub access)                                               |
+## Set up the checkout
 
-```
-python3 -I fork-kit/adopt/adopt.py github show --repo owner/name > github.json
-python3 -I fork-kit/adopt/adopt.py github check --template github.json
-python3 -I fork-kit/adopt/adopt.py github plan --repo owner/name --template github.json
+From the project's root, point `ADOPT` at `fork-kit/adopt/adopt.py` in a fork checkout containing these commands.
+Set `PROJECT` and `FORK` to their GitHub `owner/name` values. The test command is an argument list. Add `commands.build`
+if CI needs a separate build step before tests. Commands run on GitHub-hosted Ubuntu in the starter workflow.
+
+```sh
+python3 -I "$ADOPT" project init --repo "$PROJECT" --fork "$FORK" --test-json '["make","test"]' > project-template.json
+python3 -I "$ADOPT" project plan --template project-template.json
+python3 -I "$ADOPT" project apply --template project-template.json
 ```
 
-`plan` exits 0 when nothing differs, 2 when something does, and 1 when the command line, the template or a read is
-refused (a usage error is 1 too, never 2). `gh` must be on PATH. `gh api` runs with the caller's token (`GH_TOKEN` or
-`gh auth`). Reading rulesets, Actions settings and secret names needs admin on the repository. Every read must succeed: when one is refused, the run stops with the read and GitHub's
-message, and no plan is printed. GitHub lists a ruleset's `bypass_actors` only for a caller with write access to it,
-so a ruleset read without them stops the run too: who may bypass is never guessed.
+For an existing project, pass `--workflow .github/workflows/ci.yml --required-check Tests` in place of `--test-json`.
+Repeat `--required-check` for each check. `init` imports an existing `.github/fork-ci.json` pin if present. For a project
+that pins releases only in its workflow, pass its current tag with `--pin-tag ci/vN`. The tag and SHA must match a
+commit on the fork's protected `ci-release` branch. Check the generated plan before committing it to the project.
+
+`project apply` creates the index and missing starter workflows. Existing files are checked for drift and kept if they
+differ. Resolve the differences in your template or keep your existing CI by naming it. The generated index is
+`.t3code/project.json`; delete the temporary input template after committing the index. `project check` validates the
+index offline and `project plan` checks the checkout. The index's optional `policies` map can point at the project's
+existing `review`, `capacity`, and `models` config files. Their consumers and defaults are the same
+[review kit](../review/README.md), [capacity kit](../heavy/README.md), and [model routing](../slot-filler/README.md)
+as before. Private host settings and credentials stay outside the project index.
+
+The last step validates and renders the project's [tool-fit kickoff report](../toolfit/SKILL.md). If there is no report
+at `.t3code/tool-fit.json` (or the `toolFitReport` path in your index), the command reports that the kickoff audit
+remains and exits 2. Run `project audit` again once an agent has collected evidence and written the report. An audit
+needs evidence from the project and its tools, so an empty project file never passes as a completed audit.
+
+## Set up or bring GitHub up to date
+
+After the project CI workflow exists on the default branch and reports the expected check, generate the GitHub
+template from the index. Review the template against `github show`, especially on an existing project. Then apply
+only the settings you want to manage. The starter template requires project CI, protects release branches and tags,
+and gives the workflow token read access by default.
+
+```sh
+python3 -I "$ADOPT" project github-template > github-template.json
+python3 -I "$ADOPT" github plan --repo "$PROJECT" --template github-template.json
+python3 -I "$ADOPT" github apply --repo "$PROJECT" --template github-template.json
+```
+
+`github apply` prints its plan, applies the named ruleset and Actions differences, then reads them again. GitHub App
+creation and secret values are owner steps. Put required App slugs in the index's `apps` list and run `project apps` for
+numbered links. Use `project apps --verify-app SLUG` with that App's JWT supplied via `GH_TOKEN` to verify repository
+access. Use `github plan` with your normal admin authentication to verify which secret names are present. No secret
+value is read, written or printed by adopt.
+
+| GitHub command | What it does                                                                                                          |
+| -------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `show`         | Prints the repository's rulesets, Actions settings, and existing secret names in template format.                     |
+| `check`        | Validates the template offline.                                                                                       |
+| `plan`         | Prints differences without writing.                                                                                   |
+| `apply`        | Re-reads the live state, prints its plan, changes what differs and verifies. Run it again after an interrupted apply. |
+
+`plan` and `apply` exit 0 when nothing remains, 2 when something differs or needs an owner step, and 1 on an error.
+Use an admin-authorized `gh` login for the target repository. Rulesets with an ambiguous matching name or a different
+target need reconciliation before applying. Unnamed rulesets, unrelated settings, and secret values stay with the owner.
+
+## Keep fork CI current
+
+The generated workflow opens one pin PR for the latest verified release and warns when the project's pin is more than
+`forkCi.warnAfter` versions behind (default three). Set the repository secret `FORK_ADOPT_TOKEN` to a token
+allowed to read the fork and push branches and open PRs on the project. Give the token Actions workflow write access
+when the bump changes workflow files. A token that can trigger the project's usual PR checks is required. Set
+`forkCi.scheduled` to `false` before generating files if another service owns pin updates. Generate the scheduled
+workflow with a pin that contains this adopter, or bump an older pin manually with `project pin --write` first.
+
+`project pin` shows the update plan. `project pin --write` updates the index, matching fork workflow pins, and the blob
+IDs in `.github/fork-ci.json` if the project uses that file. `project pin --open-pr` is the scheduled workflow's entry
+point. It uses the project checkout's Git credentials, and expects a clean checkout at the current default branch tip.
+An interrupted run can reuse its own already-pushed branch if it contains the same changes. A PR does not merge itself.
 
 ## Simplify first
 
