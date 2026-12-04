@@ -1,6 +1,6 @@
 # `client.workPanelEnabled`
 
-Default: `false`, which leaves the machine as upstream's. Decided in [#1136](https://github.com/scuttletoby/t3code/issues/1136).
+Default: `true`, which differs from upstream's. Decided in [#1556](https://github.com/scuttletoby/t3code/issues/1556).
 
 Turns on the work panel on this device
 ([#1136](https://github.com/scuttletoby/t3code/issues/1136)): in a thread's side panel, right
@@ -44,5 +44,5 @@ and free is always unknown, since GitHub does not report the hosted runners' cap
 starts a runner per job (#13). Under it, each provider account (by its label, no e-mail): session
 and weekly room left (the tightest window of each), from the provider status T3 already reads. A
 window it does not report, a window whose reset has passed since it was read, and limits read more
-than 30 minutes ago are unknown. Off (the default): upstream's side panel. A client settings
+than 30 minutes ago are unknown. Off: upstream's side panel. A client settings
 file without it reads as off.

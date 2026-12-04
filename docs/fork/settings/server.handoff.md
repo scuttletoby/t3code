@@ -1,6 +1,6 @@
 # `server.handoff`
 
-Default: `{"mode":"off"}`, which leaves the machine as upstream's. Decided in [#215](https://github.com/scuttletoby/t3code/issues/215).
+Default: `{"mode":"off","roles":"handoff","source":"agent"}`, which differs from upstream's. Decided in [#1556](https://github.com/scuttletoby/t3code/issues/1556).
 
 Handoff instead of compaction: when a long thread gets big, or sits idle while its prompt cache is
 about to run out, T3 starts a fresh session in the same thread with a written handoff, so the
