@@ -76,5 +76,6 @@ now), and a tool that comes back keeps its first proposal rather than a new id, 
 Every text field must say something and stays under 600 characters (names 80, titles 100): the report is a short
 read, and longer evidence belongs in a linked file.
 
-Not built yet (#859): running it as the last step of `fork-adopt` (G9, #850) and again on the "stuck" signals of the
-loop detector (G19, #860).
+The last step of [`fork-adopt project apply`](../adopt/README.md) checks and renders the kickoff report, or points
+the agent at the kickoff instructions when evidence still needs to be collected. Running it automatically on the
+"stuck" signals of the loop detector remains in [#860](https://github.com/scuttletoby/t3code/issues/860).
