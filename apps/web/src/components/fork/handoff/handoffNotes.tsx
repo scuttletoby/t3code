@@ -11,6 +11,7 @@ import { useAssistantMessageText, useQuietThreadProjection } from "../../../stat
 import type { ChatMessage } from "../../../types";
 import type { TimelineMinimapItem } from "../../chat/timelineMinimapItems";
 import { TimelineRowCtx } from "../../chat/timelineRowContext";
+import { slotFillerLine, slotFillerLineText } from "../slotFiller/slotFillerLine";
 import {
   findHandoffOwnerRowId,
   findWriteRequestText,
@@ -116,6 +117,13 @@ export function Meta({ message }: { readonly message: ChatMessage }) {
  */
 export function forkHandoffMinimapItem(items: TimelineMinimapItem[], row: MessageRow): void {
   if (items.length === 0) return;
+  // Fork: a slot filler message previews as its gray line.
+  const filler = slotFillerLine(row);
+  if (filler !== null) {
+    const last = items.at(-1)!;
+    items[items.length - 1] = { ...last, userText: slotFillerLineText(filler) };
+    return;
+  }
   if (isHandoffWrite(row)) {
     items.pop();
     return;
