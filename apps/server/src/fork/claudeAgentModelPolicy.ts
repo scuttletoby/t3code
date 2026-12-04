@@ -161,17 +161,18 @@ type SkillCall = {
 } & Pick<PreToolUseHookInput, "transcript_path" | "cwd">;
 
 /**
- * The folders T3's skill list reads for a skill without a plugin prefix, in its order
- * (`discoverClaudeSkills`: managed, the config folder's, the project's). The hook does not see the
- * instance's launch args, so their `--add-dir` folders are not read here either.
+ * Where T3 reads a skill without a plugin prefix: its skill list's folders in its order (managed,
+ * config, project), and the legacy command folders (`<name>.md` or `<name>/SKILL.md`, run as a skill
+ * of that name). The hook does not see launch args, so `--add-dir` folders are not read, nor are the
+ * folders above the project.
  */
-function claudeSkillFolders(
+function claudeSkillPlaces(
   path: Path.Path,
   platform: NodeJS.Platform,
   environment: NodeJS.ProcessEnv,
   configDir: string,
   cwd: string | undefined,
-): ReadonlyArray<string> {
+): { readonly skills: ReadonlyArray<string>; readonly commands: ReadonlyArray<string> } {
   // As `claudeManagedDirectory` in ClaudeSkills.ts (Windows keys read without case).
   const programFiles = Object.entries(environment)
     .find(([key]) => key.toLowerCase() === "programfiles")?.[1]
@@ -184,11 +185,12 @@ function claudeSkillFolders(
           ? path.join(programFiles, "ClaudeCode")
           : undefined
         : "/etc/claude-code";
-  return [
-    ...(managed === undefined ? [] : [path.join(managed, ".claude", "skills")]),
-    path.join(configDir, "skills"),
-    ...(cwd ? [path.join(cwd, ".claude", "skills")] : []),
+  const under = (folder: string) => [
+    ...(managed === undefined ? [] : [path.join(managed, ".claude", folder)]),
+    path.join(configDir, folder),
+    ...(cwd ? [path.join(cwd, ".claude", folder)] : []),
   ];
+  return { skills: under("skills"), commands: under("commands") };
 }
 
 /** One copy of a skill: what it runs (`undefined` inline on the session's model), or unreadable. */
@@ -226,10 +228,9 @@ const runsKey = (pick: ServerPick | undefined) =>
   pick === undefined ? "inline" : JSON.stringify([pick.model ?? null, pick.options ?? null]);
 
 /**
- * The pick a skill run makes (`undefined`: it runs inline on the session's model), found as T3's
- * skill list finds it (first name wins). Unreadable: a skill T3 cannot find or read, or a name in
- * more than one folder T3 reads whose copies do not all read and run the same, since the list passes
- * over a copy it cannot parse and Claude Code may run another copy than the one it lists.
+ * The pick a skill run makes (`undefined`: inline on the session's model): T3's listed skill, else a
+ * legacy command. Unreadable when not found or read, or when copies of the name in the places T3
+ * reads differ, since Claude Code may run another copy than the one T3 reads first.
  */
 const claudeSkillCallPick = Effect.fn("claudeSkillCallPick")(function* (
   catalog: ClaudeModelCatalog,
@@ -246,57 +247,74 @@ const claudeSkillCallPick = Effect.fn("claudeSkillCallPick")(function* (
   }
   const environment = yield* HostProcess.Environment;
   const skills = yield* discoverClaudeSkills({ homePath: configDir }, input.cwd, environment);
-  const skill = skills.find((candidate) => candidate.name === name);
-  if (skill === undefined) {
-    return unreadableSkill(
-      `T3 does not find the skill ${name} among Claude's skills it reads (managed, user, project and plugin skills): a skill bundled with Claude Code, an MCP server's, a command or one in another folder cannot be read`,
-    );
-  }
-  const first = yield* readSkillCopy(catalog, skill.path);
-  if (first.kind === "unreadable") {
-    return unreadableSkill(`T3 cannot read the frontmatter of the skill ${name}`);
-  }
+  const listed = skills.find((candidate) => candidate.name === name)?.path;
   // A plugin's skill is named with its plugin's prefix; a folder's by its folder, trimmed as the
-  // skill list does. A folder without a SKILL.md is not a skill.
-  const others: Array<string> = [];
+  // skill list does, and a command by its file name or its folder's. A folder without a SKILL.md is
+  // not a skill; a command in a subfolder is not read.
+  const found: Array<string> = listed === undefined ? [] : [listed];
   if (!name.includes(":")) {
-    const folders = claudeSkillFolders(
+    const places = claudeSkillPlaces(
       path,
       yield* HostProcess.Platform,
       environment,
       configDir,
       input.cwd,
     );
-    for (const folder of folders) {
-      const entries = yield* fileSystem
-        .readDirectory(folder)
-        .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
-      for (const entry of [...entries].sort()) {
+    const entriesOf = (folder: string) =>
+      fileSystem.readDirectory(folder).pipe(
+        Effect.map((entries) => [...entries].sort()),
+        Effect.orElseSucceed((): ReadonlyArray<string> => []),
+      );
+    const exists = (file: string) =>
+      fileSystem.exists(file).pipe(Effect.orElseSucceed(() => false));
+    for (const folder of places.skills) {
+      for (const entry of yield* entriesOf(folder)) {
         if (entry.trim() !== name) continue;
         const file = path.join(folder, entry, "SKILL.md");
-        if (file === skill.path) continue;
-        const exists = yield* fileSystem.exists(file).pipe(Effect.orElseSucceed(() => false));
-        if (exists) others.push(file);
+        if (!found.includes(file) && (yield* exists(file))) found.push(file);
+      }
+    }
+    // A command is `<name>.md`, or a folder `<name>` with a SKILL.md (its file name in any case).
+    for (const folder of places.commands) {
+      for (const entry of yield* entriesOf(folder)) {
+        if (entry === `${name}.md`) {
+          const file = path.join(folder, entry);
+          if (yield* exists(file)) found.push(file);
+        } else if (entry === name) {
+          for (const inner of yield* entriesOf(path.join(folder, entry))) {
+            if (inner.toLowerCase() !== "skill.md") continue;
+            const file = path.join(folder, entry, inner);
+            if (yield* exists(file)) found.push(file);
+          }
+        }
       }
     }
   }
-  const copies = [{ file: skill.path, copy: first }];
-  for (const file of others) {
+  const first = found[0];
+  if (first === undefined) {
+    return unreadableSkill(
+      `T3 does not find the skill ${name} among Claude's skills it reads (managed, user, project and plugin skills, and commands named ${name}.md or ${name}/SKILL.md): a skill bundled with Claude Code, an MCP server's, or one in another folder cannot be read`,
+    );
+  }
+  const copies: Array<{ readonly file: string; readonly copy: SkillCopy & { kind: "read" } }> = [];
+  for (const file of found) {
     const copy = yield* readSkillCopy(catalog, file);
     if (copy.kind === "unreadable") {
       return unreadableSkill(
-        `T3 cannot read the frontmatter of the skill ${name} at ${file} (T3's skill list passes it over for ${skill.path}, and Claude Code may run it)`,
+        file === first
+          ? `T3 cannot read the frontmatter of the skill ${name}`
+          : `T3 cannot read the frontmatter of the skill ${name} at ${file} (T3 reads ${first} first, and Claude Code may run it)`,
       );
     }
     copies.push({ file, copy });
   }
   if (new Set(copies.map(({ copy }) => runsKey(copy.pick))).size > 1) {
-    const listed = copies.map(({ file, copy }) => `${file} (${copy.text})`).join("; ");
+    const shown = copies.map(({ file, copy }) => `${file} (${copy.text})`).join("; ");
     return unreadableSkill(
-      `the skill ${name} is in more than one place T3 reads, and the copies run differently: ${listed}. Claude Code may run another copy than the first one T3 lists`,
+      `the skill ${name} is in more than one place T3 reads, and the copies run differently: ${shown}. Claude Code may run another copy than the first one T3 lists`,
     );
   }
-  return first.pick;
+  return copies[0]!.copy.pick;
 });
 
 const deny = (reason: string) => ({
@@ -399,8 +417,8 @@ export const makeClaudeAgentModelPolicyHook = Effect.gen(function* () {
     }
   };
 
-  // A slash command is read as the skill of its name, like a Skill call: one T3 does not find (a
-  // command bundled with Claude Code, a plugin's or a legacy command) is unreadable, so `enforce`
+  // A slash command is read as the skill of its name, like a Skill call (a legacy command too): one
+  // T3 does not find (a command bundled with Claude Code, a plugin's) is unreadable, so `enforce`
   // refuses it. An MCP server's prompt runs inline on the session's model and is not read.
   const expansionHook: HookCallback = async (input) => {
     try {
