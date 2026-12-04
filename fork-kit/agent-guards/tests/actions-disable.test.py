@@ -6375,6 +6375,23 @@ class ScriptRunnersTest(Case):
         self.check(["""sh -c 'mv "$1" "${1%.txt}.md"' _ a.txt""", """sh -c 'wc -l "$1"' _ ok.sh; bash ok.sh""",
                     """sh -c 'mv "$1" "${1%.txt}.md"' _ a.txt; git status"""], False, d)
 
+    def test_round3_a_wrapper_option_value_named_like_a_shell(self):
+        # PR #1429 round 3: `sudo -u bash` and `exec -a sh` give the wrapper an option value named like a shell. The
+        # -c text is still found (main's rule, -c right before the text, stays the floor), so a text that reads
+        # stdin or runs a file is refused, and so is a name handed to it off the allow-list
+        import base64
+        self.write('b64.txt', base64.b64encode(f'{self.DIS}\n'.encode()).decode() + '\n', 0o644)
+        self.refused_both_ways([
+            'base64 -d b64.txt | sudo -u bash bash -c sh', "base64 -d b64.txt | exec -a sh bash -c 'cat | sh'",
+            "base64 -d b64.txt | exec -a bash bash -c 'bash /dev/stdin'",
+            "base64 -d b64.txt > n.sh; exec -a sh bash -c 'bash n.sh'",
+            """sudo -u bash bash -c 'bash "$1"' _ off.sh""", """exec -a sh bash -c 'bash "$1"' _ off.sh""",
+            """sudo -u bash bash -c 'cp "$1" n.sh' _ off.sh; bash n.sh""",
+            r"""find . -name off.sh -exec sudo -u bash bash -c 'bash "$1"' _ {} \;""",
+            """ls | xargs -I{} sudo -u bash bash -c 'bash "$1"' _ {}"""])
+        self.check(["bash -c 'echo hi'", "sudo -u bash bash -c 'echo hi'", """exec -a sh bash -c 'echo "$1"' _ ok.sh""",
+                    "sudo -u sh sh -c 'git status'"], False)
+
     def test_round2_a_name_assigned_before_the_command(self):
         # BASH_ENV={} (also ENV, any NAME={}) before the command: the shell reads that file first
         self.refused_both_ways(['ls | xargs -I{} env BASH_ENV={} bash -c true',
