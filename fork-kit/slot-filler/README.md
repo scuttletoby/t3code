@@ -7,7 +7,9 @@ memory left, until nothing more fits ([Placement by memory](#placement-by-memory
 slots that stay idle with nothing ready for them make the filler tell the parent. A PR that items wait on and whose CI
 check failed gets one fix-red writer ([Red PRs](#red-prs)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
-One file, Python 3 standard library only: `bin/slot-filler`. Tests: `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
+Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or keep
+`common/t3_codex_usage.py` inside the kit next to `bin/` when copying it out.
+Run its tests with `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
 ## How it starts a task
 
@@ -25,6 +27,8 @@ uses):
   again never starts a second one. One whose start was refused for good answers `request_rejected` (use a new id).
   A remote start also needs a parent run, so an idle parent takes one short wake turn per start (this uses usage).
   With `lookupOnly: true` it only answers what the id started (`not_found` when nothing yet), and never starts.
+  `GET` on a gone parent answers 404 `parent_missing`; for an archived or deleted thread the answer still lists
+  its children, so their slots stay counted until each ends.
 - `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` sends the parent one message the way the
   wake is sent (queued after its run, once per request id and half hour, through the slot gate): `{state: "sent"}`
   or `{state: "refused", code, message}`. The idle alarm uses it.
@@ -139,11 +143,14 @@ per workstream, that each queue their own work and get their own children's resu
   places the items of all parents in the one order (priority, then age).
 - **Who is allowed:** with a `parents` list (`[{"id": "<thread id>", "name": "<workstream>"}]`) only the threads it
   names, and the config's, may be named; an item naming another is refused and kept ("its parent thread X is not
-  in the config's "parents" list"). Without the list any thread id is taken.
+  in the config's "parents" list"). Without the list any thread id is taken. A `parentThreadId` that is empty or
+  has spaces around it is refused and kept too, never asked of T3. A left-over start (marker) whose parent left
+  the list since is only looked up, never started.
 - **A parent settled by hand or gone** stops only its items: they stay in the queue with the reason in the log
   ("waiting `<id>`: its parent thread X was settled by hand ..." or "... is gone or archived ..."). The other
   parents' items start as before. A parent that answers `parent_missing` at a start is marked gone for the rest of
-  that run, so its other items are not asked.
+  that run, so its other items are not asked. Archiving a parent frees no slot: T3 still lists its children, and
+  they count until each ends.
 - **A parent on another machine** (`parentEnvironmentId` other than the config's `environmentId`): refused and kept.
   This T3 starts children only as its own threads; queue such an item in the filler of the machine that runs that
   thread.
@@ -283,7 +290,7 @@ on GitHub next sweep, and a lost or broken file starts again empty without queue
 - `repeat`: minutes. A repeating item stays in the folder and runs again: each run gets the id `<id>.r<n>`
   (its record `started/<id>.r<n>.json`), and a new run starts only when the last one is no longer live in T3 and
   `repeat` minutes have passed since it started. A last run started under another parent (before a handover) is
-  looked up under that parent; when that thread is gone or archived, its runs count as ended. Only the newest 5
+  looked up under that parent, also when that thread is gone or archived (T3 still lists its children). Only the newest 5
   run records per item are kept in `started/`. Without `repeat` the item is a one-off: it moves to
   `started/<id>.json` like a queue item.
 - `expires`: an ISO UTC time; after it the item is not started (logged once, kept: delete it).
@@ -483,6 +490,139 @@ checkout:
   [Several parent threads](#several-parent-threads)). Agents of other threads on the same machine are not seen
   here; the server's own slot gate still counts them and refuses a start over its limit.
 
+## Codex queue items
+
+Set `"provider": "codex"` on a queue or backlog item to use that machine's
+`machines.<name>.providers.codex` instance. Supply `model` and `effort` to choose a model and reasoning
+effort, or omit either to let T3 select it. A machine without a Codex mapping is skipped for that item.
+Items with no `provider` use the existing account selection.
+
+```json
+{
+  "id": "fix-login",
+  "title": "Fix the login retry",
+  "kind": "writer",
+  "brief": "/abs/path/brief.md",
+  "provider": "codex",
+  "model": "<codex model id>",
+  "effort": "high"
+}
+```
+
+Add these fields to the local filler config and replace the example instance IDs with the IDs for those
+environments. Keep the rest of each machine's config.
+
+```json
+{
+  "machines": {
+    "local": { "providers": { "codex": "codex_local_example" } },
+    "linked": {
+      "environmentId": "<linked environment id>",
+      "providers": { "codex": "codex_linked_example" }
+    }
+  },
+  "usage": { "guardConfig": "~/.config/usage-guard/config.json" }
+}
+```
+
+The [usage guard config](../agent-guards/README.md#usage-guard) supplies `unsupportedCooldownHours` (4 by
+default), the local meter and database paths, and `remoteCodexUsage` for linked environments. The same
+fields can be set directly in the filler's `usage` object. When the instance's cache reports unsupported
+usage with no windows, a typed usage-limit failure on that instance holds new starts until the cooldown
+expires. The cooldown uses the failed run's completion time and works without a reported reset time.
+
+A pending Codex start keeps its original target across filler restarts and mapping edits. While the
+instance is held, the filler can recover an already-started task by its request ID and waits to dispatch
+any start that T3 has yet to record.
+
+## Model tiers
+
+Set `"jobKind"` (or `"tier"`) on a queue or backlog item to route it through the ordered model-tier table instead
+of pinning one provider and model. The filler walks the job kind's allowed models best-first and picks the first
+entry whose provider is configured on a fitting machine and has usage room under both its cap (`maxUsedPercent` /
+`maxUsedPercentByAccount`) and its pace line (when `usage.pacing` or `usage.usagePacing` is configured). If no
+allowed model has room, the item waits (logged once; repeat runs stay quiet) and starts automatically on a later
+pass when usage returns — it is never downgraded to an unallowed model. Items without `jobKind`/`tier` keep
+existing behavior unchanged.
+
+Default kinds in the fork kit (`normal-review`, `critical-review-second`, `writer`, `mechanical`, `design`,
+`claude-refused`) match existing defaults. Projects override or add kinds in `modelTiers` in the filler config:
+
+```json
+{
+  "machines": {
+    "local": {
+      "providers": {
+        "claude": ["claudeAgent_a", "claudeAgent_b"],
+        "codex": "codex_local_example",
+        "antigravity": ["antigravity", "antigravity_alt"]
+      }
+    }
+  },
+  "modelTiers": {
+    "writer": [
+      { "provider": "claude", "model": "claude-opus-5-5", "effort": "high", "family": "claude" },
+      { "provider": "codex", "model": "gpt-6.2-sol", "effort": "high", "family": "openai" }
+    ],
+    "critical-review-second": {
+      "soleReviewer": false,
+      "requiresDifferentFamily": true,
+      "models": [
+        {
+          "provider": "antigravity",
+          "model": "gemini-4-neon",
+          "effort": "high",
+          "family": "google",
+          "soleReviewer": false
+        },
+        {
+          "provider": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high",
+          "family": "openai",
+          "soleReviewer": false
+        }
+      ]
+    }
+  },
+  "usage": {
+    "guardConfig": "~/.config/usage-guard/config.json",
+    "usageReadingsDir": "~/.t3/userdata/usage-readings",
+    "pacing": { "enabled": true, "reservePercent": 5 }
+  }
+}
+```
+
+- **Multiple instances per provider:** `machines.<name>.providers.<provider>` (`claude`, `codex`, `antigravity`)
+  accepts either one instance ID or a non-empty ordered list; when the first account is full or paced, the filler
+  tries the next instance on that machine. Outgoing tiered targets pin `providerInstanceId`, `driverKind`, `model`,
+  and `options`.
+- **Usage & pacing:** Claude, Codex, and Antigravity readings fail closed on missing, stale, future-dated,
+  corrupt, all-expired, or `probeFailed` data (preserving Codex's explicit `unsupported` cooldown fallback).
+  Antigravity reads T3's usage cache (`<cacheDir>/<meter>.json`) and/or history
+  (`<usageReadingsDir>/<meter>.jsonl`) and requires fresh matching bucket evidence for the requested model
+  (`gemini-*`, `gemini-argon-*`, `gemini-carbon-*`, or `3p-*`). Pace math matches T3's `UsagePacer` (no window
+  duration inference, `burnFirstWindows: []` applies even pace to all windows). Repeat runs stay quiet while held
+  even when usage or pace percentages tick under the same hold reason.
+- **Review seat rules:** families normalize to canonical names (`claude`, `openai`, `google`, accepting common
+  aliases such as `anthropic`, `chatgpt`/`codex`, and `gemini`/`antigravity`; unrecognized labels are rejected).
+  An item's `excludeFamilies` (list) or `otherReviewerFamily` (string) excludes matching families, and second-seat
+  critical tiers (`requiresDifferentFamily: true` / `critical-review-second`) require valid family evidence and
+  fail closed when it is missing. A tier's `"soleReviewer": true` requirement is non-overridable (items may tighten
+  to `true`, never relax to `false`), so an entry with `"soleReviewer": false` never fills a sole-reviewer seat.
+- **Crash recovery & isolation:** an in-flight start stores its complete `target` (`providerInstanceId`,
+  `driverKind`, `model`, `options`) and `tierChoice` in `stateDir/inflight/<id>.json` and retries with the same
+  target and request ID — never switching models mid-start. Incomplete or mismatched tiered markers are held for
+  recovery instead of falling back to the legacy builder. A malformed `modelTiers` override, queue item field, or
+  provider meter reading fails closed in isolation without stopping unrelated work in the pass.
+- **Run & finding ledger:** each started job records its effective `providerInstanceId`, `driverKind`, `model`, and
+  `options` in `started/<id>.json` (`chosenModel`) and idempotently appends a compact JSONL line (deduplicated by
+  `requestId`/`taskId` and guarded against torn final lines) to `<stateDir>/tier-runs.jsonl`, recovering the ledger
+  row if a stop happens right after writing `started/<id>.json`. Record confirmed findings against a run or reviewer
+  model for data-driven tuning with:
+  `slot-filler record-finding --config <config> --run-id <id> --severity blocker --summary "<short summary>"`
+  (cross-checked against recorded run metadata when `--run-id` or `--task-id` is given).
+
 ## The state question
 
 - **Runs again:** one run at a time (a lock in `stateDir`; a second run exits at once). A run with nothing new
@@ -518,7 +658,8 @@ checkout:
   the item again with the same request id, so a task the first try made is found, not started twice.
 - **A stop and then a handover:** the marker and request file keep their parent. A left-over start whose parent is
   not the configured one is only looked up there (`lookupOnly`). It is never started again: when it is not found,
-  the item waits with a note to check that thread's children and then delete the marker. If the started record was written before the stop, it only finishes the
+  the item waits with a note to check that thread's children and then delete the marker. When that old thread is
+  gone or archived and the lookup finds no task, the marker is dropped and the item starts under the current one. If the started record was written before the stop, it only finishes the
   move. The queue file moves only after T3 returned a task id. Every file it writes is written atomically.
 - **T3 down or the token bad:** the run stops at its first call, logs it once, and keeps everything. When T3 answers
   again it logs that and carries on.
@@ -577,8 +718,10 @@ checkout:
   slots until they end.
 - **A parent settled half-way:** an item started before is recorded as usual. A left-over start (marker) of that
   parent is only looked up (`lookupOnly`) on its machine with its request id: a task its first try made is found
-  and recorded in `started/`, and when none is found the marker stays and nothing starts under that parent. Its
-  queued items wait. When the parent is unsettled, or the items name another, they start. A marker of an item
+  and recorded in `started/`, and when none is found the marker stays and nothing starts under that parent (the
+  log line names the marker to delete). Its queued items wait. A parent gone or archived: when the lookup finds
+  no task, the marker is dropped ("dropped the intent for `<id>` ... is gone or archived") and the item waits in
+  its file, so giving it another `parentThreadId` starts it there. When the parent is unsettled, or the items name another, they start. A marker of an item
   without its own parent, after the config's `parentThreadId` changed, is only looked up, as after a handover.
 - **An old item without `parentThreadId`:** it reports to the config's `parentThreadId`, as before. Old markers,
   request files and started records without one are read as the config's.

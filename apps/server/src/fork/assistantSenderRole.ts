@@ -6,6 +6,7 @@
  */
 import {
   type OrchestrationV2DomainEvent,
+  type ServerSettings,
   setAssistantThreadId,
   type ThreadId,
   threadRoleProblem,
@@ -100,8 +101,12 @@ export const layer = Layer.effectDiscard(
         ),
       );
 
+    const activeAssistant = (
+      current: Pick<ServerSettings, "assistant" | "threadRoles">,
+    ): ThreadId | null => (current.assistant.enabled ? current.threadRoles.assistant : null);
+
     const first = settings.getSettings.pipe(
-      Effect.map((current) => current.threadRoles.assistant),
+      Effect.map(activeAssistant),
       Effect.catch((error) =>
         Effect.logWarning("Assistant role not read: sender notes stay upstream's", error).pipe(
           Effect.as(null),
@@ -110,7 +115,7 @@ export const layer = Layer.effectDiscard(
     );
 
     yield* Stream.fromEffect(first).pipe(
-      Stream.concat(changes.pipe(Stream.map((next) => next.threadRoles.assistant))),
+      Stream.concat(changes.pipe(Stream.map(activeAssistant))),
       Stream.changes,
       Stream.switchMap(follow),
       Stream.runDrain,
