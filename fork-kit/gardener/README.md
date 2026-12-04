@@ -166,9 +166,58 @@ All report only, and none needs root. Options as in each script's header.
   itself) is not "merged". Fix hints quote every name and keep a leading `~/` expandable. With `fix`, it runs
   `git worktree prune` (records of worktrees whose folder is gone) and nothing
   else; removing worktrees and branches is the [cleaner](../cleaner/README.md) kit's job, or a person's.
+- **units**: systemd units whose last run failed (`units.failed`, error: its result, exit status and since when), so
+  a timer's daily job that fails every day is in the daily report instead of only in its journal. `units` names the
+  services to check (the service a timer starts, not the timer; one the manager does not know is `units.missing`,
+  warn; a name without its suffix is a service and an alias is its unit, as systemctl reads them); without it, every
+  failed unit of `scopes` (`["user"]`, also `"system"`), leaving out the transient units `systemd-run` names
+  `run-u<N>` (`run-u<digits>.<suffix>` only: a failed one stays failed until `reset-failed`; `transient: true` counts
+  them). Other `systemd-run` names such as `run-r<hex>`, and `run-u9backup.service`, are still counted. `ignore`: unit
+  name patterns. `timeoutSeconds` (60): how long all the systemctl calls of one run may take together (one deadline,
+  up to four calls); keep it under the check's own `checks[].timeoutSeconds`, so its one-line message shows instead of
+  the runner's generic timeout. A oneshot job stays failed until its next run, and the next
+  good run clears the finding. A service manager that cannot answer, or hangs, fails the check, never "nothing
+  failed". Fix hints quote unit names. Findings have no `where`, so the issue only counts them; the local report
+  names each unit and how to read its log. Never fixes (no start, stop or reset).
 - **workflows-off**: GitHub Actions workflows of `repos` (default the project's `repo`) that are switched off, by
   hand or for inactivity; `ignore` lists workflow files meant to be off. One API call per repository. Never fixes:
   a workflow someone switched off is never switched on by a tool.
+  With `keepOnStatus` (the path of [schedule-kick](../schedule-kick/README.md#keep-on-turn-workflows-back-on)'s
+  `keep-on-status.json`, absolute or `~/...`; no API call for it) the report is the one place that shows each
+  keep-on entry of these repositories:
+  - a status that is missing, unreadable or of another version (`workflows.keep-on-unreadable`, warn), or whose last
+    pass is older than `keepOnMaxAgeMinutes` (1 to 10080, default 30: `workflows.keep-on-stale`, warn) or more
+    than 5 minutes in the future (a wrong clock: `workflows.keep-on-future`, warn): keep-on has stopped, or may
+    have, and a workflow switched off since then stays off;
+  - a last pass that failed as a whole (it broke, or the config was refused): one warning that quotes its error
+    (`workflows.keep-on-failed`), and the off workflows are reported as if keep-on were not configured;
+  - an entry's errors (`workflows.keep-on-error`, warn), pauses for the API budget and its warnings (notes);
+  - a repository with workflow files that keep-on has no entry for (`workflows.keep-on-none`, note);
+  - an off workflow its entry's `off` list names is a note with the reason (`workflows.off-meant`), not a warning;
+    one held since an `every` entry's first pass stays a warning that says keep-on holds it and why.
+
+  Targets of other repositories in the same status file are left to the project that reads them. Findings name
+  the status file by its base name only (the report may be a public issue).
+
+- **ci-cost**: what GitHub Actions spent on the project's own repository's pull requests merged in the last `days`
+  (7, from today's UTC date; `branch`: only those into one base branch). A pull request's cost is the job time of
+  the runs on its head branch from its opening to its merge (runs of its head repository only): every job of every
+  attempt, completed minus started, skipped jobs not counted. That is runner time, not billed minutes. Earlier
+  attempts of a re-run run are re-run time; the last attempt of a cancelled run is cancelled time.
+  `ci-cost.summary` (info) gives the pull requests, job minutes (total, median, most), runs, re-runs and cancelled
+  runs with their minutes. Thresholds, all off by default: `maxMinutesPerPr` (`ci-cost.pr-over`, warn, `#N`),
+  `maxRerunShare` and `maxCancelledShare` (a share of the window's runs, 0 to 1: `ci-cost.reruns`,
+  `ci-cost.cancelled`, warn). GitHub REST: `gh api rate_limit` (free), the closed pull requests newest first until
+  one was updated before the window, then per merged pull request its branch's runs and per run its jobs, at most
+  `maxCalls` (600) calls a run, none below `minRemaining` (1000) left this hour; give the check about half a second
+  a call in its `timeoutSeconds`. The cache (in `cacheDir`) keeps each finished run's job time and each pull request
+  whose runs were all finished, so a day's run reads only what was merged since, plus the runs listing of each pull
+  request merged in the last 2 days: a run re-run or updated after it was read is read again. A run still going is
+  read again next time, and the report says so (`ci-cost.partial`, warn: its pull request's minutes are of the
+  finished runs only). A run cut off by `maxCalls` or `minRemaining` reports what it read (`ci-cost.partial`) and the
+  next run goes on. A GitHub error fails the check and writes nothing; an old, broken or other-repository cache (one
+  holding a time that is not a valid time, too) is read as empty and rewritten, a newer one is not used and not
+  overwritten. Never fixes.
 - **install-drift**: each fork kit's install record (`/etc/<kit>/installed.tsv`) against the files and links on
   the machine, as the user that runs it (paths it cannot read are one note, not drift). With `release` (a commit),
   kits on another release.

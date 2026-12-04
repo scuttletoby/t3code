@@ -36,6 +36,20 @@ import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import { ThreadRolesToolResult } from "../../../fork/threadRolesTool.ts";
 import { LensArmToolInput, LensArmToolResult } from "../../../fork/reviewRules/lensArmTool.ts";
+import { RolePassToolInput, RolePassToolResult } from "../../../fork/threadRolePassTool.ts";
+import {
+  LaneBoardResult,
+  LaneClaimInput,
+  LaneClaimResult,
+  LaneReleaseInput,
+  LaneReleaseResult,
+  LaneStartInput,
+  LaneStartResult,
+  LaneStopInput,
+  LaneStopResult,
+  LaneToolsFailure,
+} from "../../../fork/lanes/laneTools.ts";
+import { LaneStore } from "../../../fork/lanes/LaneStore.ts";
 import { TaskListInput, TaskListResult } from "./taskList.ts";
 
 const dependencies = [
@@ -48,7 +62,7 @@ const WaitsToolFailure = Schema.Union([WaitToolFailure, OrchestratorMcpFailure])
 
 const WaitForTool = Tool.make("wait_for", {
   description:
-    'Wait without polling for: a pull request\'s checks or merge, a file, a systemd unit ending, a configured check, or a free agent slot. Set `kind` and its field. Returns at once. End your turn; one message starting with [wait <id>] wakes this thread when it is met, times out or fails; the deadline counts from registration. A unit systemd does not know is refused (it has not started, or ended and was forgotten); unit.missing "ended" counts it as ended at once.',
+    'Wait without polling for: a pull request\'s checks or merge, a file, a systemd unit ending, a configured check, or a free agent slot. Set `kind` and its field. Returns at once. End your turn; one message starting with [wait <id>] wakes this thread when it is met, times out or fails; the deadline counts from registration. A unit systemd does not know is refused (it has not started, or ended and was forgotten); unit.missing "ended" counts it as ended at once (a separate wait from one without it).',
   parameters: WaitForInput,
   success: WaitForResult,
   failure: WaitsToolFailure,
@@ -203,6 +217,29 @@ const ThreadRolesTool = Tool.make("t3_thread_roles", {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+// Fork (calm sidebar CAL6, an owner decision): a project's orchestrator passes its role on without
+// a person's click. Only the thread holding it; the save is compare-and-set (fork/threadRolePass.ts).
+const RolePassTool = Tool.make("role_pass", {
+  description:
+    "Pass this thread's role as its project's orchestrator to another top-level thread of the project, such as the one replacing it. Only the thread holding the role can; this thread then holds none.",
+  parameters: RolePassToolInput,
+  success: RolePassToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    ServerSettings.ServerSettingsService,
+  ],
+})
+  .annotate(Tool.Title, "Pass the orchestrator role")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  // A repeat after a pass changes nothing.
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 // Fork (review rules T5, issue 888): arm a PR head only if the gate would pass it; T3 posts its override once and
 // pins auto-merge to the head. In the orchestration group; hidden while review rules are off.
 const LensArmTool = Tool.make("lens_arm", {
@@ -223,6 +260,91 @@ const LensArmTool = Tool.make("lens_arm", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+// Fork (lanes, issue 1156): the lane tools, in their own group `lanes`; hidden while lanes are off.
+const laneDependencies = [
+  McpInvocationContext.McpInvocationContext,
+  ThreadManagementService.ThreadManagementService,
+  LaneStore,
+  ServerSettings.ServerSettingsService,
+];
+
+// Each lane tool repeats safely: the same start, stop, claim or release twice changes nothing.
+const LaneStartTool = Tool.make("lane_start", {
+  description:
+    "Start a settings-defined lane with a thread of this project acting for it. Returns the generation that thread passes to lane_claim and lane_release.",
+  parameters: LaneStartInput,
+  success: LaneStartResult,
+  failure: LaneToolsFailure,
+  failureMode: "return",
+  dependencies: laneDependencies,
+})
+  .annotate(Tool.Title, "Start a lane")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const LaneStopTool = Tool.make("lane_stop", {
+  description: "Stop a lane and release its claims.",
+  parameters: LaneStopInput,
+  success: LaneStopResult,
+  failure: LaneToolsFailure,
+  failureMode: "return",
+  dependencies: laneDependencies,
+})
+  .annotate(Tool.Title, "Stop a lane")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const LaneBoardTool = Tool.make("lane_board", {
+  description: "This project's lanes, their threads, claims, escalations and recent notes.",
+  // No `parameters`: an empty Schema.Struct serializes to a schema MCP clients reject (worktree/tools.ts).
+  success: LaneBoardResult,
+  failure: LaneToolsFailure,
+  failureMode: "return",
+  dependencies: laneDependencies,
+})
+  .annotate(Tool.Title, "Lane board")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const LaneClaimTool = Tool.make("lane_claim", {
+  description: "From a lane's thread: claim an item. One lane per item.",
+  parameters: LaneClaimInput,
+  success: LaneClaimResult,
+  failure: LaneToolsFailure,
+  failureMode: "return",
+  dependencies: laneDependencies,
+})
+  .annotate(Tool.Title, "Claim an item")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const LaneReleaseTool = Tool.make("lane_release", {
+  description: "From a lane's thread: release its claim on an item.",
+  parameters: LaneReleaseInput,
+  success: LaneReleaseResult,
+  failure: LaneToolsFailure,
+  failureMode: "return",
+  dependencies: laneDependencies,
+})
+  .annotate(Tool.Title, "Release an item")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const WaitsToolkit = Toolkit.make(
   WaitForTool,
   WaitListTool,
@@ -233,4 +355,10 @@ export const WaitsToolkit = Toolkit.make(
   LensReportTool,
   ThreadRolesTool,
   LensArmTool,
+  RolePassTool,
+  LaneStartTool,
+  LaneStopTool,
+  LaneBoardTool,
+  LaneClaimTool,
+  LaneReleaseTool,
 );

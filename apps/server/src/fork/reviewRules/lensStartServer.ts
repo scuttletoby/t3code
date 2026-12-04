@@ -7,7 +7,7 @@ import {
   effectiveReviewRules,
   OrchestratorMcpDelegateTaskInput,
   type EnvironmentId,
-  type ProjectId,
+  ProjectId,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -29,12 +29,14 @@ import * as ProcessRunner from "../../processRunner.ts";
 import * as ProjectEnrichmentService from "../../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import type { WaitDelivery } from "../../waits/WaitDelivery.ts";
 import type { WaitAction } from "../../waits/WaitService.ts";
 import * as LensArmOverrides from "./lensArmOverrides.ts";
 import {
   drivenByAnotherAgent,
   requiredCheckNames,
   requiredCheckRulesets,
+  readRoundStep,
   runLensArm,
   type LensArmRequest,
   type LensArmWorld,
@@ -46,12 +48,16 @@ import {
   READING_PAUSE,
 } from "./lensArmRerun.ts";
 import { planLensReport } from "./lensReport.ts";
+import { makeRoundRunner, type RoundPullWorld } from "./roundRun.ts";
+import * as RoundSends from "./roundSends.ts";
 import type { LensStartChild } from "./lensStart.ts";
 import * as LensChildren from "./lensStartChildren.ts";
 import {
   delegateInputOf,
   LensReadError,
+  afterCiReport,
   lensStartNamespace,
+  ownerLineMemory,
   runLensStart,
   type CheckoutState,
   type LensStartWorld,
@@ -116,6 +122,9 @@ const encodeCommentBody = (value: { readonly body: string }) =>
       () => new LensReadError({ message: "the report could not be written as JSON" }),
     ),
   );
+/** The most waits lens_start remembers giving the owner line of; the least recently asked go first. */
+const MAX_TOLD_OWNER = 500;
+
 /** How long the after-CI start waits for the thread's run (the wake starts it): 20 tries, 2 s apart. */
 const PARENT_RUN_TRIES = 20;
 
@@ -211,7 +220,21 @@ function changeOf(file: Record<string, unknown>): ReadonlyArray<string> | null {
 /** The compare API lists at most this many files: at this many lens_start cannot know it read them all. */
 const COMPARE_FILES_MAX = 300;
 
-export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* () {
+/** What the server needs to take a review round's next step after a lens report (roundRun.ts). */
+export interface LensStartRounds {
+  /** The waits' delivery (waits/WaitDelivery.ts): each message at most once, waiting for a slot. */
+  readonly deliver: WaitDelivery["deliver"];
+}
+
+/** The pause between two tries of a round message whose receiver waits for a slot. */
+const ROUND_SEND_PAUSE = Duration.seconds(5);
+/** How often a waiting round message reads its pull request's head from GitHub (the shared 5000-an-hour budget). */
+const ROUND_HEAD_READ_GAP = Duration.minutes(1);
+
+/** `rounds` absent: a lens report takes no round step (lens_arm and lens_start as before). */
+export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
+  rounds?: LensStartRounds,
+) {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const projects = yield* ProjectService.ProjectService;
   const enrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
@@ -219,6 +242,11 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
   const runner = yield* ProcessRunner.ProcessRunner;
   const config = yield* ServerConfig;
   const children = yield* LensChildren.make(config.stateDir);
+  /**
+   * The waits whose owner line an earlier answer gave (lens_start's `ownerLineGivenBefore`), the newest kept. Held in
+   * memory: after a restart a wait that still holds is told as new once more.
+   */
+  const ownerLineGivenBefore = ownerLineMemory(MAX_TOLD_OWNER);
   const postedOverrides = yield* LensArmOverrides.make(config.stateDir);
 
   const run = (
@@ -550,6 +578,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       children,
       childRunning,
       start: args.start,
+      ownerLineGivenBefore,
       ...(args.waitForCi === undefined ? {} : { waitForCi: args.waitForCi }),
       parentThreadId: args.threadId,
       now: Clock.currentTimeMillis.pipe(
@@ -644,8 +673,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
           start: startForWait(wait),
         });
         const result = yield* runLensStart(world, { pr: wait.spec.number, head: wait.spec.head });
-        if (result.refused.length === 0) return null;
-        return `lens_start for #${wait.spec.number} at ${wait.spec.head.slice(0, 7)} ${result.started.length > 0 ? `started ${result.started.map((s) => s.lens).join(", ")}, but` : "started nothing:"} ${result.refused.join("; ")}`;
+        return afterCiReport(wait.spec.number, wait.spec.head, result);
       },
       Effect.catchCause((cause) =>
         Effect.succeed(
@@ -654,6 +682,8 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       ),
     ),
   };
+
+  type LensWorld = Effect.Success<ReturnType<typeof worldFor>>;
 
   /**
    * One post at a time, lens_report's and lens_arm's alike: a repeat sent while the first is posting finds that
@@ -693,10 +723,13 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       );
     }
     const repo = world.repo;
-    return yield* reportLock
+    /** The stored children as the report read them: the reporter's parent, and the lens children to leave out. */
+    let stored: ReadonlyArray<StoredChild> = [];
+    const answer = yield* reportLock
       .withPermits(1)(
         Effect.gen(function* () {
           const children = yield* world.children.list;
+          stored = children;
           const pull = yield* world.readPull(args.pr);
           const plan = planLensReport({
             rules: world.rules,
@@ -732,22 +765,110 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
             }),
         }),
       );
+    const parent = stored.find((child) => child.childThreadId === args.threadId)?.parentThreadId;
+    if (
+      roundRunner !== null &&
+      parent !== undefined &&
+      (answer.type === "posted" || answer.type === "already")
+    ) {
+      // After the report's answer, never holding it up: a step that fails is logged, and the next report runs it.
+      // One pull request's steps take turns in the runner (roundRun.ts); other pull requests never wait on them.
+      yield* Effect.forkDetach(
+        roundRunner
+          .afterReport({
+            projectId: args.projectId,
+            pr: args.pr,
+            reporter: args.threadId,
+            parent: ThreadId.make(parent),
+            pull: roundPullOf(world, {
+              pr: args.pr,
+              projectId: args.projectId,
+              reporter: args.threadId,
+              parent: ThreadId.make(parent),
+              children: stored,
+            }),
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning(
+                `review rounds: #${args.pr} after a lens report: ${String(cause).slice(0, 300)}`,
+              ),
+            ),
+          ),
+      );
+    }
+    return answer;
   });
 
   /**
-   * lens_arm for an orchestrator (lensArmRun.ts): the same reads as lens_start; the override goes up as a new issue
-   * comment, and auto-merge is turned on with gh, pinned to the head the second plan read.
+   * One report's view of its pull request for the round step (roundRun.ts), read as the reporter. The writer is an
+   * open direct child of the parent, no lens child, that linked the pull request before the round's first lens
+   * started (a plain delegate_task lens links it later). Threads the parent did not start are never sent the fix.
    */
-  const arm = Effect.fn("LensStartServer.arm")(function* (
-    args: LensArmRequest & { readonly threadId: ThreadId; readonly projectId: ProjectId },
-  ) {
-    const world = yield* worldFor({
-      threadId: args.threadId,
-      projectId: args.projectId,
-      start: noStart,
-    });
+  const roundPullOf = (
+    world: LensWorld,
+    args: {
+      readonly pr: number;
+      readonly projectId: ProjectId;
+      readonly reporter: ThreadId;
+      readonly parent: ThreadId;
+      readonly children: ReadonlyArray<StoredChild>;
+    },
+  ): RoundPullWorld => {
+    const lenses = new Set<string>(
+      args.children.flatMap((child) => (child.childThreadId === null ? [] : [child.childThreadId])),
+    );
+    const repo = world.repo?.toLowerCase() ?? null;
+    // The round: the parent's lens children of this head, the reporter's; it began when the first of them started.
+    const head = args.children
+      .find((child) => child.childThreadId === args.reporter)
+      ?.prs.find((pull) => pull.number === args.pr)?.head;
+    const roundStarts = args.children
+      .filter(
+        (child) =>
+          child.parentThreadId === args.parent &&
+          child.prs.some((pull) => pull.number === args.pr && pull.head === head),
+      )
+      .map((child) => Date.parse(child.startedAt))
+      .filter((at) => !Number.isNaN(at));
+    const roundStart = roundStarts.length === 0 ? null : Math.min(...roundStarts);
+    const linkedBeforeRound = (linkedAt: string) =>
+      roundStart === null || Date.parse(linkedAt) < roundStart;
+    return {
+      step: readRoundStep(armWorldOf(world, args.reporter), args.pr),
+      writers:
+        repo === null
+          ? Effect.succeed(null)
+          : threads.getShellSnapshot({ projectId: args.projectId, unsettledOnly: true }).pipe(
+              Effect.map((snapshot) =>
+                snapshot.threads
+                  .filter(
+                    (shell) =>
+                      shell.lineage.relationshipToParent === "subagent" &&
+                      shell.lineage.parentThreadId === args.parent &&
+                      !lenses.has(shell.id) &&
+                      (shell.pullRequests ?? []).some(
+                        (link) =>
+                          link.number === args.pr &&
+                          link.source !== "stack-dismissed" &&
+                          link.repository.toLowerCase() === repo &&
+                          linkedBeforeRound(link.linkedAt),
+                      ),
+                  )
+                  .map((shell) => shell.id),
+              ),
+              Effect.orElseSucceed(() => null),
+            ),
+    };
+  };
+
+  /**
+   * lens_arm's reads and writes on `world` (lensArmRun.ts), for `threadId`: the caller lens_arm refuses when another
+   * agent drives it. The round step after a lens report (roundRun.ts) reads through it too.
+   */
+  const armWorldOf = (world: LensWorld, threadId: ThreadId): LensArmWorld => {
     const repo = world.repo;
-    const armWorld: LensArmWorld = {
+    return {
       rules: world.rules,
       repo,
       readPull: world.readPull,
@@ -755,7 +876,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       readChanges: world.readChanges,
       // From the calling thread's own record, never a list of children: a lens delegate_task started, a lens's
       // own sub-agent and a child no list kept are refused alike. A thread not found is refused too.
-      callerDelegated: threads.getThreadShell(args.threadId).pipe(
+      callerDelegated: threads.getThreadShell(threadId).pipe(
         Effect.map((shell) => shell === null || drivenByAnotherAgent(shell)),
         Effect.orElseSucceed(() => true),
       ),
@@ -943,12 +1064,60 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       // The arm one at a time with lens_report's posts; the re-run step's waits after it hold no lock.
       exclusive: reportLock.withPermits(1),
     };
-    return yield* runLensArm(armWorld, {
+  };
+
+  /**
+   * lens_arm for an orchestrator (lensArmRun.ts): the same reads as lens_start; the override goes up as a new issue
+   * comment, and auto-merge is turned on with gh, pinned to the head the second plan read.
+   */
+  const arm = Effect.fn("LensStartServer.arm")(function* (
+    args: LensArmRequest & { readonly threadId: ThreadId; readonly projectId: ProjectId },
+  ) {
+    const world = yield* worldFor({
+      threadId: args.threadId,
+      projectId: args.projectId,
+      start: noStart,
+    });
+    return yield* runLensArm(armWorldOf(world, args.threadId), {
       pr: args.pr,
       ...(args.head === undefined ? {} : { head: args.head }),
       ...(args.why === undefined ? {} : { why: args.why }),
     });
   });
+
+  /** The round runner (roundRun.ts) with its sends kept in the state folder; none without `rounds`. */
+  const roundRunner =
+    rounds === undefined
+      ? null
+      : makeRoundRunner({
+          store: yield* RoundSends.make(config.stateDir),
+          deliver: rounds.deliver,
+          pause: Effect.sleep(ROUND_SEND_PAUSE),
+          headEvery: Math.round(
+            Duration.toMillis(ROUND_HEAD_READ_GAP) / Duration.toMillis(ROUND_SEND_PAUSE),
+          ),
+          // Before a retry: the head as the reporter reads it (it may be settled; its project still reads).
+          headOf: (record) =>
+            worldFor({
+              threadId: ThreadId.make(record.reporter),
+              projectId: ProjectId.make(record.projectId),
+              start: noStart,
+            }).pipe(
+              Effect.flatMap((world) =>
+                armWorldOf(world, ThreadId.make(record.reporter)).pullHead(record.pr),
+              ),
+            ),
+        });
+  if (roundRunner !== null) {
+    // Sends a restart left half-way go out now, without a further report.
+    yield* Effect.forkDetach(
+      roundRunner.resume.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning(`review rounds: resuming sends: ${String(cause).slice(0, 300)}`),
+        ),
+      ),
+    );
+  }
 
   return {
     worldFor,

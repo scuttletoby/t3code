@@ -38,6 +38,12 @@ export const FILLER_NOTIFY_PATH = "/api/fork/delegate/notify";
 /** GET: each linked machine's status as T3 sees it (as t3_environment_links lists it), so the filler skips one
  * that is offline instead of asking it every pass. */
 export const FILLER_LINKS_PATH = "/api/fork/delegate/links";
+/** GET: each named linked machine's memory now, read over its link, for placing by memory. */
+export const FILLER_MEMORY_PATH = "/api/fork/delegate/memory";
+/** One machine's read; past it that machine answers an error and the filler skips it for that run. */
+const MEMORY_READ_TIMEOUT = Duration.seconds(3);
+/** At most this many machines in one ask. */
+const MEMORY_ENVIRONMENTS_MAX = 32;
 /** The longest notify text; a longer one is cut. */
 export const NOTIFY_TEXT_MAX = 1500;
 
@@ -142,8 +148,24 @@ export const FillerNotifyInput = Schema.Struct({
 export type FillerNotifyInput = typeof FillerNotifyInput.Type;
 const decodeNotify = Schema.decodeUnknownOption(Schema.fromJsonString(FillerNotifyInput));
 
+export interface ResolvedOption {
+  readonly id: string;
+  readonly value: string | boolean;
+}
+
+export interface ResolvedSelection {
+  readonly providerInstanceId?: string;
+  readonly driverKind?: string;
+  readonly model?: string | null;
+  readonly options?: ReadonlyArray<ResolvedOption>;
+}
+
 export type StartAnswer =
-  | { readonly type: "started"; readonly taskId: string; readonly childThreadId: string | null }
+  | ({
+      readonly type: "started";
+      readonly taskId: string;
+      readonly childThreadId: string | null;
+    } & ResolvedSelection)
   | { readonly type: "refused"; readonly code: string; readonly message: string };
 
 export interface FillerParent {
@@ -284,6 +306,51 @@ const FailureJson = Schema.fromJsonString(
 );
 const decodeFailureText = Schema.decodeUnknownOption(FailureJson);
 
+const parseResolvedOptions = (raw: unknown): ReadonlyArray<ResolvedOption> | undefined => {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Array<ResolvedOption> = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) return undefined;
+    const obj = item as Record<string, unknown>;
+    if (
+      typeof obj.id !== "string" ||
+      (typeof obj.value !== "string" && typeof obj.value !== "boolean")
+    ) {
+      return undefined;
+    }
+    out.push({ id: obj.id, value: obj.value });
+  }
+  return out;
+};
+
+const selectionOfSubagent = (task: {
+  readonly driver?: string | undefined;
+  readonly providerInstanceId?: string | undefined;
+  readonly model?: string | null | undefined;
+  readonly modelSelection?:
+    | {
+        readonly instanceId?: string | undefined;
+        readonly model?: string | undefined;
+        readonly options?:
+          | ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>
+          | undefined;
+      }
+    | undefined;
+}): ResolvedSelection => {
+  const sel = task.modelSelection;
+  const providerInstanceId = sel?.instanceId ?? task.providerInstanceId;
+  const driverKind =
+    typeof task.driver === "string" && task.driver !== "remote" ? task.driver : undefined;
+  const model = sel?.model ?? task.model;
+  const options = sel !== undefined ? parseResolvedOptions(sel.options ?? []) : undefined;
+  return {
+    ...(typeof providerInstanceId === "string" ? { providerInstanceId } : {}),
+    ...(driverKind === undefined ? {} : { driverKind }),
+    ...(typeof model === "string" || model === null ? { model } : {}),
+    ...(options === undefined ? {} : { options }),
+  };
+};
+
 /**
  * One `delegate_task` answer, read from its tool result. A refusal (its "return"-mode failure) carries no
  * structuredContent: the MCP server writes the encoded OrchestratorMcpFailure as the text content, so its code is
@@ -307,10 +374,23 @@ export function startAnswerOf(result: McpSchema.CallToolResult): StartAnswer {
     }
     return refused("orchestration_error", text || "delegate_task refused");
   }
+  const providerInstanceId =
+    typeof content.providerInstanceId === "string" ? content.providerInstanceId : undefined;
+  const driverKind =
+    typeof content.driverKind === "string" && content.driverKind !== "remote"
+      ? content.driverKind
+      : undefined;
+  const model =
+    typeof content.model === "string" || content.model === null ? content.model : undefined;
+  const options = parseResolvedOptions(content.options);
   return {
     type: "started",
     taskId: content.taskId,
     childThreadId: typeof content.childThreadId === "string" ? content.childThreadId : null,
+    ...(providerInstanceId === undefined ? {} : { providerInstanceId }),
+    ...(driverKind === undefined ? {} : { driverKind }),
+    ...(model === undefined ? {} : { model }),
+    ...(options === undefined ? {} : { options }),
   };
 }
 
@@ -411,6 +491,12 @@ const handleStart = Effect.fn("FillerDelegate.handleStart")(function* (
       state: "started",
       taskId: answer.taskId,
       childThreadId: answer.childThreadId,
+      ...(answer.providerInstanceId === undefined
+        ? {}
+        : { providerInstanceId: answer.providerInstanceId }),
+      ...(answer.driverKind === undefined ? {} : { driverKind: answer.driverKind }),
+      ...(answer.model === undefined ? {} : { model: answer.model }),
+      ...(answer.options === undefined ? {} : { options: answer.options }),
     });
   }
   return json(answer.code === "parent_missing" ? 404 : 409, {
@@ -484,12 +570,13 @@ const handleList = Effect.fn("FillerDelegate.handleList")(function* (
     return HttpServerResponse.text("parentThreadId is required", { status: 400 });
   const answer = yield* Effect.gen(function* () {
     const shell = yield* threads.getThreadShell(threadId.value);
-    if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) return null;
+    if (shell === null) return null;
     const records = yield* threads.getThreadRecords(threadId.value, ["subagents"]);
     // Settled by hand: a handover moved the work to a new orchestrator; the filler stops on it.
     return {
       children: childrenOf(records.subagents),
       settled: shell.settledOverride === "settled",
+      gone: shell.deletedAt !== null || shell.archivedAt !== null,
     };
   }).pipe(
     Effect.asSome,
@@ -497,14 +584,129 @@ const handleList = Effect.fn("FillerDelegate.handleList")(function* (
   );
   // A read that failed is no answer: the filler then starts nothing (it cannot count).
   if (Option.isNone(answer)) return HttpServerResponse.text("Unavailable", { status: 503 });
-  if (answer.value === null) {
-    return json(404, { state: "refused", code: "parent_missing", children: [] });
+  // A gone (archived or deleted) parent takes no start, but its children may still run: they are listed, so the
+  // filler keeps counting their slots until each ends.
+  if (answer.value === null || answer.value.gone) {
+    return json(404, {
+      state: "refused",
+      code: "parent_missing",
+      children: answer.value?.children ?? [],
+    });
   }
   return json(200, {
     state: "ok",
     children: answer.value.children,
     parentSettled: answer.value.settled,
   });
+});
+
+/** The MCP call scope of the parent thread: the filler's calls act as that thread's own. */
+const parentScope = (parent: FillerParent) =>
+  Effect.map(Clock.currentTimeMillis, (issuedAt): McpInvocationContext.McpInvocationScope => ({
+    environmentId: (environmentId ?? "local") as EnvironmentId,
+    requestNamespace: fillerNamespace(parent.threadId),
+    thread: {
+      threadId: parent.threadId,
+      providerSessionId: fillerNamespace(parent.threadId),
+      providerInstanceId: parent.providerInstanceId,
+    },
+    client: undefined,
+    capabilities: new Set(["orchestration"]),
+    issuedAt,
+  }));
+
+export interface MachineMemory {
+  readonly environmentId: string;
+  readonly availableMb?: number;
+  readonly totalMb?: number;
+  /** That machine's memory pressure level (`none`, `elevated`, `severe`), when it reads one. */
+  readonly pressure?: string;
+  /** Its placement labels (placement.labels and its factsCommand lines): e.g. a token scope it reports. */
+  readonly labels?: ReadonlyArray<string>;
+  readonly sampledAt?: number;
+  readonly error?: string;
+  /** Set with `error` when that machine answered but its read carries no memory (an older T3 there): the filler places
+   * it by its count cap, if it keeps one, instead of skipping it. */
+  readonly noMemory?: true;
+}
+
+const MB = 1024 * 1024;
+const record = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+const count = (value: unknown) =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+
+/**
+ * One machine's memory from its `t3_environment_read` answer: `hostResources` in bytes, else `machine`'s GB (0.1
+ * GB steps, an older build). A refusal is an error: the filler skips that machine. An answer without either is an
+ * older T3 there: an error marked `noMemory`, which the filler places by its count cap, if it has one.
+ */
+export function memoryOf(environmentId: string, result: McpSchema.CallToolResult): MachineMemory {
+  const content = record(result.structuredContent);
+  if (result.isError === true || content === undefined) {
+    const text = result.content
+      .flatMap((part) => (part.type === "text" ? [part.text] : []))
+      .join(" ");
+    return { environmentId, error: (text || "no answer").slice(0, 300) };
+  }
+  const host = record(content.hostResources);
+  const machine = record(content.machine);
+  const bytes = count(host?.availableMemoryBytes);
+  const gb = count(machine?.memoryAvailableGb);
+  const availableMb =
+    bytes !== undefined
+      ? Math.floor(bytes / MB)
+      : gb !== undefined
+        ? Math.floor(gb * 1000)
+        : undefined;
+  if (availableMb === undefined) {
+    return { environmentId, error: "no memory in its answer", noMemory: true };
+  }
+  const totalBytes = count(host?.totalMemoryBytes);
+  const totalGb = count(machine?.memoryTotalGb);
+  const pressure = record(machine?.pressure)?.memory;
+  const labels = record(content.placement)?.labels;
+  const sampledAt = count(host?.sampledAt);
+  return {
+    environmentId,
+    availableMb,
+    ...(totalBytes !== undefined
+      ? { totalMb: Math.floor(totalBytes / MB) }
+      : totalGb !== undefined
+        ? { totalMb: Math.floor(totalGb * 1000) }
+        : {}),
+    ...(typeof pressure === "string" ? { pressure } : {}),
+    ...(Array.isArray(labels)
+      ? { labels: labels.filter((label): label is string => typeof label === "string") }
+      : {}),
+    ...(sampledAt === undefined ? {} : { sampledAt }),
+  };
+}
+
+const handleMemory = Effect.fn("FillerDelegate.handleMemory")(function* (
+  auth: Auth,
+  world: Pick<FillerWorld, "parent">,
+  readMemory: MemoryReader,
+) {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const denied = yield* admitCaller(auth, request, AuthOrchestrationReadScope);
+  if (denied !== null) return denied;
+  const params = new URL(request.url, "http://local.invalid").searchParams;
+  const threadId = decodeThreadId(params.get("parentThreadId"));
+  if (Option.isNone(threadId))
+    return HttpServerResponse.text("parentThreadId is required", { status: 400 });
+  const environments = [...new Set(params.getAll("environmentId"))];
+  if (environments.length === 0 || environments.length > MEMORY_ENVIRONMENTS_MAX) {
+    const text = `environmentId is required, at most ${MEMORY_ENVIRONMENTS_MAX}`;
+    return HttpServerResponse.text(text, { status: 400 });
+  }
+  const parent = yield* world.parent(threadId.value);
+  if (parent === null) return json(404, { state: "refused", code: "parent_missing" });
+  const read = (environment: string) => readMemory(parent, environment);
+  const machines = yield* Effect.forEach(environments, read, { concurrency: "unbounded" });
+  return json(200, { machines });
 });
 
 /** The route's world: this server's delegate_task, its thread store, the slot gate for the wake. */
@@ -524,7 +726,12 @@ const makeWorld = (
       for (const { taskId } of commands) {
         const found = subagents.find((t) => t.id === taskId && t.origin === "app_owned");
         if (found !== undefined) {
-          return { type: "started", taskId: found.id, childThreadId: found.childThreadId } as const;
+          return {
+            type: "started",
+            taskId: found.id,
+            childThreadId: found.childThreadId,
+            ...selectionOfSubagent(found),
+          } as const;
         }
       }
       for (const { commandId } of commands) {
@@ -554,19 +761,8 @@ const makeWorld = (
     if (mcp === undefined) {
       return refused("orchestration_error", "this server's MCP tools are not ready yet");
     }
-    const scope: McpInvocationContext.McpInvocationScope = {
-      environmentId: (environmentId ?? "local") as EnvironmentId,
-      requestNamespace: fillerNamespace(parent.threadId),
-      thread: {
-        threadId: parent.threadId,
-        providerSessionId: fillerNamespace(parent.threadId),
-        providerInstanceId: parent.providerInstanceId,
-      },
-      client: undefined,
-      capabilities: new Set(["orchestration"]),
-      issuedAt: yield* Clock.currentTimeMillis,
-    };
-    return yield* mcp
+    const scope = yield* parentScope(parent);
+    const answer = yield* mcp
       .callTool({
         name: "delegate_task",
         arguments: encodeDelegate(task) as Record<string, unknown>,
@@ -584,6 +780,25 @@ const makeWorld = (
         Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
         Effect.provideService(McpSchema.McpServerClient, serverClient),
       );
+    if (
+      answer.type !== "started" ||
+      (answer.providerInstanceId !== undefined &&
+        answer.driverKind !== undefined &&
+        answer.model !== undefined &&
+        answer.options !== undefined)
+    ) {
+      return answer;
+    }
+    // Fill any resolved selection fields omitted by delegate_task (e.g. driverKind, or remote task options)
+    // from the parent's recorded subagent projection; keep delegate_task's own values when both are present.
+    return yield* threads.getThreadRecords(parent.threadId, ["subagents"]).pipe(
+      Effect.map(({ subagents }): StartAnswer => {
+        const found = subagents.find((t) => t.id === answer.taskId && t.origin === "app_owned");
+        if (found === undefined) return answer;
+        return { ...selectionOfSubagent(found), ...answer };
+      }),
+      Effect.orElseSucceed((): StartAnswer => answer),
+    );
   }),
   wake: Effect.fn("FillerDelegate.wake")(
     function* (parent: FillerParent, requestId: string, text: string) {
@@ -618,6 +833,37 @@ const makeWorld = (
   pause: Effect.sleep(Duration.seconds(2)),
 });
 
+type MemoryReader = (parent: FillerParent, environment: string) => Effect.Effect<MachineMemory>;
+
+/** A linked machine's memory through this server's own `t3_environment_read`, which forwards over the link. */
+const readMemory: MemoryReader = Effect.fn("readMemory")(function* (
+  parent: FillerParent,
+  environment: string,
+) {
+  const mcp = server;
+  if (mcp === undefined) {
+    return { environmentId: environment, error: "this server's MCP tools are not ready yet" };
+  }
+  const scope = yield* parentScope(parent);
+  return yield* mcp
+    .callTool({ name: "t3_environment_read", arguments: { environmentId: environment } })
+    .pipe(
+      Effect.map((result) => memoryOf(environment, result)),
+      Effect.timeoutOption(MEMORY_READ_TIMEOUT),
+      Effect.map(
+        Option.getOrElse((): MachineMemory => ({
+          environmentId: environment,
+          error: `no answer in ${Duration.format(MEMORY_READ_TIMEOUT)}`,
+        })),
+      ),
+      Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+      Effect.provideService(McpSchema.McpServerClient, serverClient),
+      Effect.catchCause(() =>
+        Effect.succeed<MachineMemory>({ environmentId: environment, error: "the read failed" }),
+      ),
+    );
+});
+
 /** The routes, given the receipt store and the gate (tests give fakes). */
 export const layerRoutes = Layer.unwrap(
   Effect.gen(function* () {
@@ -632,6 +878,7 @@ export const layerRoutes = Layer.unwrap(
       HttpRouter.add("GET", FILLER_DELEGATE_PATH, handleList(auth, threads)),
       HttpRouter.add("POST", FILLER_NOTIFY_PATH, handleNotify(auth, world)),
       HttpRouter.add("GET", FILLER_LINKS_PATH, handleLinks(auth, links)),
+      HttpRouter.add("GET", FILLER_MEMORY_PATH, handleMemory(auth, world, readMemory)),
     );
   }),
 );

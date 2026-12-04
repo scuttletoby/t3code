@@ -151,7 +151,7 @@ const refused = (code: ChildPromptAnswerRefusal, reason: string): ChildPromptAns
   reason,
 });
 
-const NOT_OWN_TASK: ChildPromptAnswerRefused = refused(
+export const NOT_OWN_TASK: ChildPromptAnswerRefused = refused(
   "notOwnTask",
   "Only an open task this thread delegated can be answered from here.",
 );
@@ -209,10 +209,33 @@ export const requestInLocalTask = (
   return runId !== null && openTaskRuns(task, child).has(runId);
 };
 
+type LinkCall = {
+  readonly sessionId: string;
+  readonly senderThread?: OrchestrationV2LinkedSender | undefined;
+};
+
 /**
  * On a linked task's machine, for a link's call made for `senderThread`: that link delegated the
- * thread from that thread (`delegatedFrom`; a fork or plain launch has none), and the request is
- * in an unended run its agent started (first message, or one the link sent), not the owner's.
+ * thread from that thread (`delegatedFrom`; a fork or plain launch has none).
+ */
+export const isLinkedTaskThread = (
+  thread: Pick<OrchestrationV2ThreadProjection["thread"], "linkOrigin" | "delegatedFrom">,
+  link: LinkCall,
+): boolean => {
+  const sender = link.senderThread;
+  const from = thread.delegatedFrom;
+  return (
+    sender !== undefined &&
+    thread.linkOrigin?.sessionId === link.sessionId &&
+    from != null &&
+    from.environmentId === sender.environmentId &&
+    from.threadId === sender.threadId
+  );
+};
+
+/**
+ * There, in such a thread: the request is in an unended run that thread's agent started (its
+ * first message, or one the link sent for it), not a turn the owner or another thread started.
  */
 export const requestInLinkedTask = (
   records: Pick<
@@ -220,19 +243,10 @@ export const requestInLinkedTask = (
     "thread" | "runs" | "nodes" | "runtimeRequests" | "messages"
   >,
   requestId: RuntimeRequestId,
-  link: { readonly sessionId: string; readonly senderThread?: OrchestrationV2LinkedSender },
+  link: LinkCall,
 ): boolean => {
   const sender = link.senderThread;
-  const from = records.thread.delegatedFrom;
-  if (
-    sender === undefined ||
-    records.thread.linkOrigin?.sessionId !== link.sessionId ||
-    from == null ||
-    from.environmentId !== sender.environmentId ||
-    from.threadId !== sender.threadId
-  ) {
-    return false;
-  }
+  if (sender === undefined || !isLinkedTaskThread(records.thread, link)) return false;
   const runId = runOfRequest(records, requestId);
   const run = records.runs.find((candidate) => candidate.id === runId);
   if (run === undefined || ThreadManagement.isTerminalRunStatus(run.status)) return false;
@@ -313,7 +327,7 @@ export const planChildPromptAnswer = (input: ChildPromptAnswerInput): ChildPromp
  * The rules that need the request, run where it lives: on its own machine for a linked task,
  * whose machine there checked the caller's task records before it sent the call.
  */
-const planRequestAnswer = (
+export const planRequestAnswer = (
   input: Omit<ChildPromptAnswerInput, "callerTasks">,
 ): ChildPromptAnswerPlan => {
   const request = input.request;

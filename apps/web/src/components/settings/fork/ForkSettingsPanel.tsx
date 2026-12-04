@@ -12,10 +12,12 @@ import { useSettingsScope } from "../SettingsScopeContext";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "../settingsLayout";
 import { useSearchableSetting } from "../settingsSearch";
 import { AgentSlotsSettings, WaitsSettings } from "../WaitsAndSlotsSettings";
+import { AssistantLookSettings } from "./AssistantLookSettings";
 import { AssistantSettings } from "./AssistantSettings";
 import { CalmSidebarSettings } from "./CalmSidebarSettings";
 import { forkFeatureStatuses } from "./forkStatus.logic";
 import { HandoffSettings } from "./HandoffSettings";
+import { HostToolsSettings } from "./HostToolsSettings";
 import { McpProfileSettings } from "./McpProfileSettings";
 import { OwnerQuestionsSettings } from "./OwnerQuestionsSettings";
 import { PlaytestSettings } from "./PlaytestSettings";
@@ -64,11 +66,13 @@ export function ForkSettingsPanel() {
       >
         {server(<ModelPolicySettings />)}
         <McpProfileSettings isProjectScope={isProjectScope} />
+        {server(<HostToolsSettings />)}
       </ForkGroup>
       {/* A group of one section shows no group heading: the section's own title names it. */}
       <HandoffSettings isProjectScope={isProjectScope} />
       <ReviewRulesSettings isProjectScope={isProjectScope} />
       {server(<AssistantSettings />)}
+      {server(<AssistantLookSettings />)}
       {server(<WorkPanelSettings />)}
       {server(<CalmSidebarSettings />)}
       <PlaytestSettings isProjectScope={isProjectScope} />

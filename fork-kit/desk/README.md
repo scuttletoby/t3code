@@ -44,7 +44,14 @@ The facts of this machine go in the `desk` section of `/etc/fork-kit/machine.jso
 runner user each), `reserveMb` (memory the launcher keeps free for the owner), `netBase` (`10.N`, the runners' network,
 default `10.204`: pick another when this machine's network already uses it), `freeCommand` (a free/v1 script,
 [FREE.md](../common/FREE.md): `fits` then also needs it to answer free; the kit installs an example as
-`/opt/fork-fleet/free-memory`; default none, the memory rule alone).
+`/opt/fork-fleet/free-memory`; default none, the memory rule alone), `jobMemoryMaxMb`, `jobMemoryHighMb` and
+`jobCpuQuota` (each job's MemoryMax, MemoryHigh and CPUQuota in percent, 100 = one CPU: the launcher's
+`JOB_MEMORY_MAX_MB`, `JOB_MEMORY_HIGH_MB` and `JOB_CPU_QUOTA`; default none, the launcher's own: MemoryMax is then
+(MemTotal - `reserveMb`) / `slots` and a job sees every CPU, so set them from a measured job's peak, not the slot count).
+Install checks them against this machine's MemTotal, read as the launcher reads it, and refuses by key name, writing
+nothing: a `reserveMb` under `slots` x max (a job may grow to its max, and the reserve covers that), a `reserveMb` +
+the biggest job's `memory_mb` (4096) above MemTotal (no job could start), or a high above the max each
+job gets (the given max, else the launcher's (MemTotal - `reserveMb`) / `slots`; `reserveMb` unset is the launcher's 2048).
 
 ## Install, check, uninstall
 
