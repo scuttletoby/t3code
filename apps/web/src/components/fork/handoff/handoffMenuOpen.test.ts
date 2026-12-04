@@ -36,7 +36,10 @@ vi.mock("../../../rpc/atomRegistry", () => ({
     get: () => (state.settings === null ? null : { settings: state.settings }),
   },
 }));
-vi.mock("../../../state/server", () => ({ primaryServerConfigAtom: "primary-config" }));
+vi.mock("../../../state/server", () => ({
+  serverEnvironment: { configValueAtom: vi.fn() },
+  primaryServerConfigAtom: "primary-config",
+}));
 vi.mock("../../CustomSnoozeDialog", () => ({ requestCustomSnooze: vi.fn() }));
 vi.mock("react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("react")>()),
@@ -61,6 +64,8 @@ vi.mock("../../../state/entities", () => ({
     worktreePath: null,
     runtime: null,
     latestRun: null,
+    handoff: null,
+    lineage: { relationshipToParent: null },
   }),
   useProjects: () => [{ id: "project", environmentId: "primary" }],
 }));
@@ -68,6 +73,10 @@ vi.mock("../../../state/environments", () => ({ usePrimaryEnvironmentId: () => "
 vi.mock("../../../state/threadHandoff", () => ({
   openThreadHandoffDialog: vi.fn(),
   readCanMoveThreads: () => false,
+}));
+vi.mock("../../../state/threadWorkspace", () => ({
+  openThreadWorkspaceDialog: vi.fn(),
+  readCanMoveThreadWorkspace: () => false,
 }));
 vi.mock("../../../state/threads", () => ({ threadEnvironment: { updateMetadata: "metadata" } }));
 vi.mock("../../../state/use-atom-command", () => ({
