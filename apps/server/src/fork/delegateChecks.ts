@@ -47,6 +47,7 @@ import * as PlacedWorktree from "./placedWorktree.ts";
 import * as PlacementAdvice from "./placementAdvice.ts";
 import { readPlacementForThisOs } from "./placementRead.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
+import * as SteerIn from "./steerIn.ts";
 
 /** A checked delegation target (the same shape as the service's resolved target). */
 export interface DelegateTarget {
@@ -181,12 +182,30 @@ export interface DelegateChecks {
   ) => Effect.Effect<PlacedWorktree.RemoteWorktreeSpread, OrchestratorMcpFailure>;
   /**
    * A remote task's status: what its thread on the linked machine waits on, read from that
-   * machine (fork/remoteTaskPrompts.ts). Spread over upstream's fixed `false`/`null`.
+   * machine (fork/remoteTaskPrompts.ts). Spread over upstream's fixed `false`/`null`. After a
+   * wait a person's steer ended it also says why, ahead of its own `next` (fork/steerIn.ts):
+   * upstream returns a remote task's read before the `steerNote` seat.
    */
   readonly remotePrompts: (
     task: OrchestrationV2Subagent,
     status: OrchestratorMcpDelegateTaskResult["status"],
   ) => Effect.Effect<Partial<RemoteTaskPrompts.StatusReport>>;
+  /**
+   * `delegate_task`'s blocking wait (upstream's `waitForTask`): ends as a timeout does once a
+   * person's steer arrives for the waiting thread, which reads it only after the call returns
+   * (fork/steerIn.ts).
+   */
+  readonly steerEndsWait: <A, E, R>(
+    scope: { readonly thread: { readonly threadId: ThreadId } },
+    taskId: string,
+    wait: Effect.Effect<Option.Option<A>, E, R>,
+  ) => Effect.Effect<Option.Option<A>, E, R>;
+  /** The read after a wait {@link steerEndsWait} ended says so in its `next`. */
+  readonly steerNote: <A extends { readonly next?: string | undefined }>(
+    scope: { readonly thread: { readonly threadId: ThreadId } },
+    taskId: string,
+    read: A,
+  ) => Effect.Effect<A>;
 }
 
 /**
@@ -345,6 +364,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   const remoteStatus = yield* RemoteTaskPrompts.makeStatusReport();
   const placementAdvice = yield* PlacementAdvice.make();
   const remoteWorktree = yield* PlacedWorktree.makeRemoteWorktree();
+  const steerCuts = SteerIn.makeTaskWaitCuts(threadManagement);
   const profileById = yield* makeThreadMcpProfilesById;
   const assistantMarks = yield* makeAssistantThreadMarks;
   /**
@@ -957,6 +977,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
           ),
         ),
       ),
+    steerEndsWait: (scope, taskId, wait) => steerCuts.ends(scope.thread.threadId, taskId, wait),
+    steerNote: (scope, taskId, read) => steerCuts.note(scope.thread.threadId, taskId, read),
     remotePrompts: (task, status) =>
       remoteStatus(
         task,
@@ -964,6 +986,13 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
           status === "failed" ||
           status === "cancelled" ||
           status === "interrupted",
+      ).pipe(
+        Effect.map((report) => {
+          // The steer note first, then the linked machine's own note (its questions), kept whole.
+          const { next } = steerCuts.remoteNote(task.threadId, task.id, status);
+          if (next === undefined) return report;
+          return { ...report, next: report.next === undefined ? next : `${next} ${report.next}` };
+        }),
       ),
   };
   return checks;
