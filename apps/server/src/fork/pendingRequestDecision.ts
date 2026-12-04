@@ -30,7 +30,7 @@ export const parameterFields = {
   decision: Schema.optional(
     ProviderApprovalDecision.annotate({
       description:
-        "respond: decide an approval (list's `approvals`) of a task this thread delegated, instead of `answers`: accept (from a full-access thread), decline or cancel. The owner answers the rest.",
+        "respond: decline or cancel an approval (list's `approvals`) of a task this thread delegated, instead of `answers`. Accept and the rest are the owner's.",
     }),
   ),
 };
@@ -39,9 +39,12 @@ const ListedApproval = Schema.Struct({
   requestId: RuntimeRequestId,
   kind: ProviderRequestKind,
   prompt: Schema.optional(Schema.String),
-  /** The decisions the approval offers. */
+  /** The decisions an agent may give it (decline, cancel), of those the approval offers. */
   decisions: Schema.Array(ProviderApprovalDecision),
-  /** Only the owner answers it: an approval the owner's rules or the provider keep for a person. */
+  /**
+   * Only the owner answers it: an approval the owner's rules or the provider keep for a person, or
+   * one that offers an agent nothing.
+   */
   ownerOnly: Schema.Boolean,
 });
 export type ListedApproval = typeof ListedApproval.Type;
@@ -53,7 +56,11 @@ export const ListSuccess = Schema.Struct({
 });
 
 const isApprovalKind = Schema.is(ProviderRequestKind);
-const ALL_DECISIONS = ProviderApprovalDecision.literals;
+/**
+ * What an agent may give (childPromptAnswer.ts): no adapter says yet that an agent may accept, so
+ * an accept is always the owner's. An approval that lists no options takes both.
+ */
+const AGENT_DECISIONS: ReadonlyArray<ProviderApprovalDecision> = ["decline", "cancel"];
 
 type ApprovalItem = Extract<OrchestrationV2TurnItem, { readonly type: "approval_request" }>;
 
@@ -74,16 +81,21 @@ const pendingApprovals = (projection: {
   projection.runtimeRequests.flatMap((request) => {
     if (request.status !== "pending" || !isApprovalKind(request.kind)) return [];
     const item = approvalItem(projection.turnItems, request.id);
+    const ownerOnly =
+      item === undefined ||
+      item.fullAccessOverride !== undefined ||
+      request.kind === "mcp-elicitation";
+    const offered = item?.options?.map((option) => option.decision);
+    const decisions = ownerOnly
+      ? []
+      : AGENT_DECISIONS.filter((decision) => offered === undefined || offered.includes(decision));
     return [
       {
         requestId: request.id,
         kind: request.kind,
         ...(item?.prompt === undefined ? {} : { prompt: item.prompt }),
-        decisions: item?.options?.map((option) => option.decision) ?? [...ALL_DECISIONS],
-        ownerOnly:
-          item === undefined ||
-          item.fullAccessOverride !== undefined ||
-          request.kind === "mcp-elicitation",
+        decisions,
+        ownerOnly: ownerOnly || decisions.length === 0,
       },
     ];
   });

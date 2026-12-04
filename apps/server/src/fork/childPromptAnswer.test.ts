@@ -444,11 +444,26 @@ describe("own task and own run, by the records", () => {
   const ownerNode = NodeId.make("node:owner-run");
   const ownerRequest = RuntimeRequestId.make("request-owner");
 
-  const childRecords = (
-    runs: ReadonlyArray<{ id: RunId; status: string; delegatedTaskId?: NodeId }>,
-  ) =>
+  const parentMessage = MessageId.make("message:from-parent");
+  const ownerTyped = MessageId.make("message:owner-typed");
+  const otherAgent = MessageId.make("message:other-agent");
+  const serverWake = MessageId.make("message:server-wake");
+
+  type LocalRun = {
+    id: RunId;
+    status: string;
+    delegatedTaskId?: NodeId;
+    userMessageId?: MessageId;
+    restartContinuationOfRunId?: RunId;
+    usageLimitContinuationOfRunId?: RunId;
+  };
+  const childRecords = (runs: ReadonlyArray<LocalRun>) =>
     ({
-      runs,
+      // The task's run starts from the parent's message, the owner's from the owner's.
+      runs: runs.map((run) => ({
+        userMessageId: run.id === ownerRun ? ownerTyped : parentMessage,
+        ...run,
+      })),
       nodes: [
         { id: taskNode, runId: taskRun },
         { id: ownerNode, runId: ownerRun },
@@ -456,6 +471,12 @@ describe("own task and own run, by the records", () => {
       runtimeRequests: [
         { id: requestId, nodeId: taskNode },
         { id: ownerRequest, nodeId: ownerNode },
+      ],
+      messages: [
+        { id: parentMessage, createdBy: "agent", senderThreadId: caller },
+        { id: ownerTyped, createdBy: "user" },
+        { id: otherAgent, createdBy: "agent", senderThreadId: ThreadId.make("another-agent") },
+        { id: serverWake, createdBy: "agent", creationSource: "server" },
       ],
       contextTransfers: [],
     }) as never as Parameters<typeof requestInLocalTask>[1];
@@ -490,6 +511,46 @@ describe("own task and own run, by the records", () => {
     assert.isFalse(requestInLocalTask(task, records, ownerRequest));
   });
 
+  it("here: is a run upstream marks with a new task of the parent, but someone else started, not the task's?", () => {
+    // The owner (or another agent, or a server wake) writes to a task's thread after its result:
+    // upstream opens a new task of the parent and marks that run with it.
+    for (const userMessageId of [ownerTyped, otherAgent, serverWake]) {
+      const records = childRecords([
+        { id: taskRun, status: "running", delegatedTaskId: task.id, userMessageId },
+      ]);
+      assert.isFalse(requestInLocalTask(task, records, requestId), userMessageId);
+    }
+  });
+
+  it("here: is a server restart or usage-limit continuation the run it continues?", () => {
+    const earlier = RunId.make("run:earlier");
+    for (const field of ["restartContinuationOfRunId", "usageLimitContinuationOfRunId"] as const) {
+      for (const [userMessageId, own] of [
+        [parentMessage, true],
+        [ownerTyped, false],
+      ] as const) {
+        const records = childRecords([
+          { id: earlier, status: "interrupted", delegatedTaskId: task.id, userMessageId },
+          {
+            id: taskRun,
+            status: "running",
+            delegatedTaskId: task.id,
+            userMessageId: serverWake,
+            [field]: earlier,
+          },
+        ]);
+        assert.strictEqual(requestInLocalTask(task, records, requestId), own, field);
+      }
+      // A continuation of a run that is gone, or of itself, fails closed.
+      for (const source of [RunId.make("run:gone"), taskRun]) {
+        const records = childRecords([
+          { id: taskRun, status: "running", delegatedTaskId: task.id, [field]: source },
+        ]);
+        assert.isFalse(requestInLocalTask(task, records, requestId), `${field} ${source}`);
+      }
+    }
+  });
+
   const here = EnvironmentId.make("env-here");
   const sender = { environmentId: here, threadId: caller, title: "orchestrator" };
   const link = { sessionId: "link-session", senderThread: sender };
@@ -498,14 +559,21 @@ describe("own task and own run, by the records", () => {
   const ownerMessage = MessageId.make("message:owner");
   const otherThreadMessage = MessageId.make("message:other-thread");
 
+  const noThreadMessage = MessageId.make("message:no-thread");
+  const wakeMessage = MessageId.make("message:wake");
+
   const linkedRecords = (
     fields: {
       thread?: Record<string, unknown>;
       runStatus?: string;
       message?: MessageId;
+      /** The request's run is the thread's second (its first is the delegation's), or continues it. */
+      later?: boolean | "restart" | "usageLimit";
     } = {},
-  ) =>
-    ({
+  ) => {
+    const first = RunId.make("run:first");
+    const later = fields.later;
+    return {
       thread: {
         id: remote,
         linkOrigin: { sessionId: "link-session" },
@@ -513,21 +581,31 @@ describe("own task and own run, by the records", () => {
         ...fields.thread,
       },
       runs: [
+        ...(later === undefined || later === false
+          ? []
+          : [{ id: first, ordinal: 1, status: "completed", userMessageId: firstMessage }]),
         {
           id: taskRun,
+          ordinal: later === undefined || later === false ? 1 : 2,
           status: fields.runStatus ?? "running",
           userMessageId: fields.message ?? firstMessage,
+          ...(later === "restart" ? { restartContinuationOfRunId: first } : {}),
+          ...(later === "usageLimit" ? { usageLimitContinuationOfRunId: first } : {}),
         },
       ],
       nodes: [{ id: taskNode, runId: taskRun }],
       runtimeRequests: [{ id: requestId, nodeId: taskNode }],
       messages: [
-        { id: firstMessage, createdBy: "agent" },
+        { id: firstMessage, createdBy: "agent", creationSource: "mcp" },
         { id: linkMessage, createdBy: "agent", linkedSender: sender },
         { id: ownerMessage, createdBy: "user" },
         { id: otherThreadMessage, createdBy: "agent", senderThreadId: ThreadId.make("t-here") },
+        // A local MCP client with no thread, or a link call that names no sender thread.
+        { id: noThreadMessage, createdBy: "agent", creationSource: "mcp" },
+        { id: wakeMessage, createdBy: "agent", creationSource: "server" },
       ],
-    }) as never as Parameters<typeof requestInLinkedTask>[0];
+    } as never as Parameters<typeof requestInLinkedTask>[0];
+  };
 
   it("there: is a run the delegating thread's agent started the task's, the owner's turn not?", () => {
     assert.isTrue(requestInLinkedTask(linkedRecords(), requestId, link));
@@ -537,6 +615,28 @@ describe("own task and own run, by the records", () => {
       requestInLinkedTask(linkedRecords({ message: otherThreadMessage }), requestId, link),
     );
     assert.isFalse(requestInLinkedTask(linkedRecords({ runStatus: "completed" }), requestId, link));
+  });
+
+  it("there: is only a run the delegation started the task's, not one a thread-less client started?", () => {
+    // The delegation's own first message, a later one the link sent for the sender, and a server
+    // continuation of either.
+    assert.isTrue(
+      requestInLinkedTask(linkedRecords({ later: true, message: linkMessage }), requestId, link),
+    );
+    for (const later of ["restart", "usageLimit"] as const) {
+      assert.isTrue(
+        requestInLinkedTask(linkedRecords({ later, message: wakeMessage }), requestId, link),
+        later,
+      );
+    }
+    // A later run from a message with no sender thread: a local MCP credential, a link call that
+    // names no sender, or a server wake.
+    for (const message of [noThreadMessage, wakeMessage, firstMessage]) {
+      assert.isFalse(
+        requestInLinkedTask(linkedRecords({ later: true, message }), requestId, link),
+        message,
+      );
+    }
   });
 
   it("there: is a thread the link did not delegate from this sender refused?", () => {
