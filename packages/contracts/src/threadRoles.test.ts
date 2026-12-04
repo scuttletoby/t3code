@@ -72,6 +72,17 @@ describe("threadRoles in the server's settings file", () => {
     });
   });
 
+  it("keeps a key it does not know as written, so a save here never drops a newer server's role", () => {
+    const threadRoles = {
+      assistant: "thread-a",
+      orchestrators: { "project-1": "thread-o" },
+      laterRoles: { "thread-l": { kind: "x" } },
+    };
+    const settings = decodeServer({ threadRoles });
+    expect(settings.threadRoles).toEqual(threadRoles);
+    expect(encodeServer(settings).threadRoles).toEqual(threadRoles);
+  });
+
   it("reads a bad assistant as none and keeps the orchestrators", () => {
     for (const assistant of [7, "", "  ", { id: "thread-a" }, ["thread-a"]]) {
       expect(decodeRoles({ assistant, orchestrators: { "project-1": "thread-o" } })).toEqual({
