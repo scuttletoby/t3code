@@ -590,13 +590,17 @@ const countingGate = (free: number) => {
   return { slots, layer };
 };
 
+/** The reset time a usage-limit failure gives in these tests: three hours from now. */
+const LIMIT_RESET_AT = DateTime.formatIso(at(3 * 60 * MINUTE_MS));
+
 /**
  * The thread's run-1 failed, its root error of `failureClass` (upstream's provider failure item,
- * as the event ingestor writes it with the run's end).
+ * as the event ingestor writes it with the run's end), with `resetAt` (null: none given).
  */
 const failedAt = (
   data: OrchestrationV2ThreadProjection,
   failureClass: "usage_limit" | "provider_error" = "usage_limit",
+  resetAt: string | null = LIMIT_RESET_AT,
 ): OrchestrationV2ThreadProjection => ({
   ...data,
   runs: data.runs.map((one) => (one.id === runId ? { ...one, status: "failed" } : one)),
@@ -611,7 +615,7 @@ const failedAt = (
       failure: {
         class: failureClass,
         message: "Plan limit reached.",
-        resetAt: DateTime.formatIso(at(3 * 60 * MINUTE_MS)),
+        resetAt,
         code: null,
         retryable: null,
       },
@@ -1376,6 +1380,36 @@ describe("HandoffService", () => {
           }),
       );
 
+      it.effect("the move it keeps holds until the limit error's reset time", () =>
+        Effect.gen(function* () {
+          const { sent, emit, moves } = yield* harness({ ...stoppedThread });
+          yield* emit(failedRun(), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          expect(messages(sent)).toHaveLength(1);
+          // The thread's reading shows room, so only the error says when the account resets: a
+          // later failure on the new account does not send the thread back before then.
+          expect(moves.get(threadId)).toMatchObject({
+            from: thread,
+            to: otherInstanceId,
+            until: LIMIT_RESET_AT,
+          });
+        }),
+      );
+
+      it.effect("a limit error with no reset time keeps a move with none (as before)", () =>
+        Effect.gen(function* () {
+          const { emit, moves } = yield* harness({
+            ...stoppedThread,
+            data: failedAt(projection({ usedTokens: 60_000 }), "usage_limit", null),
+          });
+          yield* emit(failedRun(), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          expect(moves.get(threadId)).toMatchObject({ from: thread, until: null });
+        }),
+      );
+
       it.effect("with upstream's auto-resume on, the new session carries the request on", () =>
         Effect.gen(function* () {
           const { sent, emit } = yield* harness({ ...stoppedThread, autoResume: true });
@@ -1425,6 +1459,16 @@ describe("HandoffService", () => {
         ],
         ["the other account turned off", { providerInstances: otherInstanceConfig(false) }],
         ["under 20K tokens", { data: failedAt(projection({ usedTokens: 19_000 })) }],
+        [
+          "the limit's reset time already passed (its account has room again)",
+          {
+            data: failedAt(
+              projection({ usedTokens: 60_000 }),
+              "usage_limit",
+              DateTime.formatIso(at(-MINUTE_MS)),
+            ),
+          },
+        ],
       ] as const)("%s: the failed run stays as it is", ([, over]) =>
         Effect.gen(function* () {
           const { sent, emit } = yield* harness({
@@ -1458,6 +1502,26 @@ describe("HandoffService", () => {
             yield* emit(null, "handOffWhenDue", 2);
             const sentIds = messages(sent).map((message) => message.commandId);
             expect(new Set(sentIds)).toEqual(new Set([`server:handoff:${threadId}:${runId}`]));
+          }),
+        SHORT_TIMEOUT_MS,
+      );
+      it.effect(
+        "a restart after the limit's reset time: the failed run is not read again",
+        () =>
+          Effect.gen(function* () {
+            const { sent, emit } = yield* harness({
+              ...stoppedThread,
+              data: failedAt(
+                projection({ usedTokens: 60_000 }),
+                "usage_limit",
+                DateTime.formatIso(at(-MINUTE_MS)),
+              ),
+              restart: { touchedAgoMs: MINUTE_MS },
+            });
+            yield* emit(null, "rearm", 1);
+            yield* emit(null, "readThread", 1);
+            yield* settle;
+            expect(sent).toEqual([]);
           }),
         SHORT_TIMEOUT_MS,
       );
