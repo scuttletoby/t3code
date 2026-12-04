@@ -257,10 +257,12 @@ class RuleContractTest(unittest.TestCase):
     def test_the_machines_names_are_words_too(self):
         with tempfile.TemporaryDirectory() as d:
             fx.use_machine(fx.machine_file(d, {'ruleGuard': {
-                't3Names': ['t3dev'], 'heavyCommands': [{'words': ['make'], 'scopedBy': [], 'why': 'all'}]}}))
+                't3Names': ['t3dev'], 'heavyCommands': [{'words': ['make'], 'scopedBy': [], 'why': 'all'}],
+                'testJobs': True}}))
             try:
                 self.assertFalse(fast.rule(event('t3dev serve'), {}))
                 self.assertFalse(fast.rule(event('make'), {}))
+                self.assertFalse(fast.rule(event('cd a && pytest -q'), {}))   # testJobs on: test runs go to the hook
                 self.assertTrue(fast.rule(event('ls'), {}))
                 fx.use_machine(fx.machine_file(d, text='{'))
                 self.assertFalse(fast.rule(event('ls'), {}))   # a machine file problem: the hook says so
