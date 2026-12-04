@@ -871,6 +871,7 @@ class Queue:
         self.repo, self.cfg, self.state, self.cache, self.lock, self.sleep = repo, cfg, state, cache, lock, sleep
         self.known = state + FSCK_KNOWN
         self.read_token, self.write_token, self.said = read_token, write_token, set()
+        self.rerun_asked = set()   # (head, run id) of each re-run this run asked for (old_red)
         self.remote = f'https://github.com/{repo}.git'
         self.later, self.fetch_error, self.fsck_said = None, '', ''   # check_later, fetch, objects_problem
         self.rebuilt = False   # this run downloaded the cache from scratch (fetch_again): never a second time
@@ -903,7 +904,11 @@ class Queue:
     def gh_write(self, *a):
         """A write, or the one read that must be the poster's (tell), with the caller's token."""
         r = self.run_gh(self.write_token, a, 'write')
-        if r.returncode != 0 and NO_PERMISSION_RE.search(r.stderr or ''):
+        if r.returncode != 0 and NO_PERMISSION_RE.search(r.stderr or '') and a[:2] == ('run', 'rerun'):
+            self.say_once('rerun', "::error::pr-queue: the queue's token (the `token` secret) may not re-run a "
+                                   'workflow run (run rerun): it needs actions: write to re-run an older failed run '
+                                   'that keeps a pull request blocked; without it that pull request is only told')
+        elif r.returncode != 0 and NO_PERMISSION_RE.search(r.stderr or ''):
             self.say_once('write', f"::error::pr-queue: the queue's token (the `token` secret) may not do this "
                                    f"({' '.join(a[:2])}): it needs contents, pull requests and issues: write, and "
                                    'workflows: write when the base brings changes to workflow files')
@@ -1419,45 +1424,145 @@ class Queue:
         return next(m for m in missing if m != gate), NEVER
 
     def old_reds(self, p):
-        """{name: failed rollup items} of each required check whose newest run passed while an older run of the same
-        name on the same head failed (RED_STATES), only when every required check's newest run passed and GitHub still
-        says BLOCKED: the old failed run keeps it blocked (issue 1608), and nothing the queue waits for ends that."""
+        """{name: failed runs} of each required check whose newest run passed while an older run of the same name on
+        the same head failed (RED_STATES), only when every required check's newest run passed and GitHub still says
+        BLOCKED: GitHub may keep it blocked on that old run (issue 1608), and nothing the queue waits for ends that. The
+        queue cannot tell this BLOCKED from another one (a review a ruleset wants): the notice says both. With
+        head_check_app the gate's runs come from its App (gate_reds: gate_rollup keeps only the newest); a history that
+        could not be read adds nothing, so with no other old red the PR holds the queue as before."""
         rollup = p.get('statusCheckRollup') or []
         now = self.required_now(rollup)
         if p.get('mergeStateStatus') != 'BLOCKED' or set(now) != set(self.cfg.required_checks) \
                 or any(state != 'ok' for state in now.values()):
             return {}
+        gate = self.cfg.head_check if self.cfg.head_check_app else None
         out = {}
         for c in rollup:
             name = c.get('name') or c.get('context')
-            if name in now and (c.get('conclusion') or c.get('state') or '').upper() in RED_STATES:
+            if name in now and name != gate and (c.get('conclusion') or c.get('state') or '').upper() in RED_STATES:
                 out.setdefault(name, []).append(c)
+        if gate in now:
+            if reds := self.gate_reds((p.get('headRefOid') or '').lower(), p.get('number')):
+                out[gate] = reds
         return out
 
+    def gate_reds(self, head, n):
+        """The gate App's failed runs of head_check on `head`, every one of them (gate_rollup reads only its newest), or
+        None when they could not be read (printed). They name no Actions run: the gate refuses a re-run (head_gate.py),
+        so old_red only tells them."""
+        app, name = self.cfg.head_check_app, self.cfg.head_check
+        if not SHA.fullmatch(head or ''):
+            return None
+        q = urllib.parse.urlencode({'check_name': name, 'app_id': app, 'filter': 'all', 'per_page': 100})
+        r = self.gh('api', f'repos/{self.repo}/commits/{head}/check-runs?{q}')
+        try:
+            runs = json.loads(r.stdout)['check_runs'] if r.returncode == 0 else None
+            if not isinstance(runs, list) or not all(isinstance(c, dict) for c in runs):
+                raise TypeError
+        except (ValueError, KeyError, TypeError):
+            print(f'#{n}: reading every {name} run of App {app} failed, so an older failed one is not known: '
+                  f'{r.stderr.strip()[:200] or "no check_runs"}')
+            return None
+        return [{'__typename': 'CheckRun', 'name': name, 'conclusion': (c.get('conclusion') or '').upper(),
+                 'startedAt': c.get('started_at'), 'gate': True} for c in runs
+                if c.get('name') == name and (c.get('app') or {}).get('id') == app
+                and (c.get('conclusion') or '').upper() in RED_STATES]
+
+    def failed_run(self, item, check, head, seen):
+        """(run id, None) when the Actions API (the read token's, never a URL alone) shows that the run `item` links is
+        a completed workflow run of this repository on `head` with a failed job `check` and no failed head_check job (a
+        re-run of the gate fails by design: head_gate.py), else (None, why). Only a link to this repository's own runs
+        is read at all: a check's detailsUrl is its poster's choice. seen: {run id: (run, jobs)} of this call."""
+        url = item.get('detailsUrl') or item.get('targetUrl') or ''
+        m = None if item.get('gate') else re.match(
+            rf'https://github\.com/{re.escape(self.repo)}/actions/runs/(\d+)(?:[/?#]|$)', url, re.I)
+        if not m:
+            return None, 'no run of this repository'
+        rid = m[1]
+        if rid not in seen:
+            seen[rid] = None
+            q = urllib.parse.urlencode({'filter': 'latest', 'per_page': 100})
+            r, j = self.gh('api', f'repos/{self.repo}/actions/runs/{rid}'), None
+            try:
+                run = json.loads(r.stdout) if r.returncode == 0 else None
+                if isinstance(run, dict):
+                    j = self.gh('api', f'repos/{self.repo}/actions/runs/{rid}/jobs?{q}')
+                    jobs = json.loads(j.stdout)['jobs'] if j.returncode == 0 else None
+                    if isinstance(jobs, list) and all(isinstance(x, dict) for x in jobs):
+                        seen[rid] = run, jobs
+            except (ValueError, KeyError, TypeError):
+                pass
+            if seen[rid] is None:
+                print(f'run {rid}: the Actions API did not show it: {((j or r).stderr or "no JSON").strip()[:200]}')
+        if seen[rid] is None:
+            return None, f'run {rid} not shown by the Actions API'
+        run, jobs = seen[rid]
+        failed = {x.get('name') for x in jobs if (x.get('conclusion') or '').upper() in RED_STATES}
+        if str(run.get('id')) != rid or (run.get('head_sha') or '').lower() != head \
+                or ((run.get('repository') or {}).get('full_name') or '').lower() != self.repo.lower():
+            return None, f'run {rid} is not a run of this repository on this head'
+        if run.get('status') != 'completed':
+            return None, f'run {rid} has not ended'
+        if check not in failed:
+            return None, f'run {rid} has no failed job {check}'
+        if self.cfg.head_check in failed:
+            return None, f'run {rid} also failed {self.cfg.head_check}, which a re-run fails'
+        return rid, None
+
     def old_red(self, n, head, reds, dry):
-        """An up-to-date PR that an older failed run keeps BLOCKED (old_reds) is passed over, never waited for: told
-        once per head and check, and only the call that posts that notice asks GitHub to re-run that check's failed
-        runs. The comment is the record, posted before the re-run: a second run, or one after a stop between the two,
-        re-runs nothing again (the comment says to re-run by hand). A re-run GitHub refuses is said in the log; the
-        notice already names the way out."""
+        """An up-to-date PR that an older failed run may keep BLOCKED (old_reds) is passed over, never waited for. Each
+        workflow run the Actions API vouches for (failed_run) is told once per head and run id, and only the call that
+        posts that notice, and only while the PR's head is still `head`, asks GitHub to re-run its failed jobs: once per
+        run, however many of its required jobs failed. The comment is the record, posted before the re-run: a second
+        run, or one after a stop between the two, re-runs nothing again (the comment says to re-run by hand). A check
+        with no such run (a status, another repository's link, a gone run, the gate's own) is only told, once per head
+        and check. A re-run GitHub refuses is said in the log; the notice already names the way out."""
+        runs, alone, seen = {}, {}, {}   # run id: its checks; check: why no run of it is re-run
         for check in sorted(reds):
-            runs = (re.search(r'/actions/runs/(\d+)', c.get('detailsUrl') or '') for c in reds[check])
-            ids = sorted({m[1] for m in runs if m})
-            print(f'skip #{n}: up to date and every required check passed, but GitHub still blocks it: an older run of '
-                  f'required check {check} on its head failed ({", ".join(ids) or "no Actions run to re-run"})')
-            if dry:
+            found = [self.failed_run(c, check, head, seen) for c in reds[check]]
+            for rid in {rid for rid, _ in found if rid}:
+                runs.setdefault(rid, []).append(check)
+            if not any(rid for rid, _ in found):
+                alone[check] = '; '.join(sorted({why for _, why in found}))
+        for check in sorted(alone):
+            print(f'skip #{n}: up to date and every required check passed, but GitHub still says BLOCKED and an older '
+                  f'run of required check {check} on its head failed (nothing to re-run: {alone[check]})')
+        for rid in sorted(runs, key=int):
+            print(f'skip #{n}: up to date and every required check passed, but GitHub still says BLOCKED and Actions '
+                  f'run {rid} on its head failed required check {", ".join(runs[rid])} before')
+        if dry:
+            return
+        may = ('GitHub may keep it blocked on that run. The queue cannot tell this from another merge requirement '
+               '(such as an approving review a ruleset wants)')
+        for check in sorted(alone):
+            how = ('The head gate refuses a re-run of its own run, so the queue re-runs nothing: push (the gate then '
+                   'judges the new head)' if check == self.cfg.head_check else
+                   'The queue finds no Actions run of it on this head to re-run: re-run it by hand (Actions, "Re-run '
+                   'failed jobs") or push')
+            self.tell_red(n, head, check, 'has an older failed run',
+                          f'Its newest run passed, but GitHub still says BLOCKED and an older run of {check} on this '
+                          f'head failed: {may}. {how}, and check its other merge requirements', kind='stuck')
+        for rid in sorted(runs, key=int):
+            checks = ', '.join(runs[rid])
+            link = f'https://github.com/{self.repo}/actions/runs/{rid}'
+            if not self.tell(n, head, f'older failed Actions run {rid}',
+                             f'Required check {checks} passed on its newest run, but GitHub still says BLOCKED and '
+                             f'Actions run {rid} failed {checks} on this head before: {may}. The queue asks GitHub '
+                             'once to re-run that run\'s failed jobs; if it stays blocked, re-run them by hand '
+                             '(Actions, "Re-run failed jobs") or push, and check its other merge requirements.',
+                             kind='stuck', link=link):
                 continue
-            link = reds[check][0].get('detailsUrl') or reds[check][0].get('targetUrl')
-            why = f'Its newest run passed, but GitHub still blocks it on an older failed run of {check} on this head'
-            fix = (f'{why}. The queue asks GitHub to re-run that run once ({", ".join(ids)}); if it stays blocked, '
-                   're-run the failed run by hand (Actions, "Re-run failed jobs") or push' if ids else
-                   f'{why}, and the queue finds no Actions run to re-run: re-run it by hand or push')
-            if not self.tell_red(n, head, check, 'has an older failed run', fix, kind='stuck', link=link):
+            if (head, rid) in self.rerun_asked:
                 continue
-            for run in ids:
-                r = self.gh_write('run', 'rerun', run, '--failed', '--repo', self.repo)
-                print(f'#{n}: re-run of run {run} ' + ('asked for' if r.returncode == 0 else
-                                                       f'refused, not tried again: {r.stderr.strip()[:200]}'))
+            now = ((self.view(n) or {}).get('headRefOid') or '').lower()
+            if now != head:
+                print(f'#{n}: its head moved from {head[:12]} (or could not be read) after the notice: the re-run of '
+                      f'run {rid} is not asked for')
+                continue
+            self.rerun_asked.add((head, rid))
+            r = self.gh_write('run', 'rerun', rid, '--failed', '--repo', self.repo)
+            print(f'#{n}: re-run of run {rid} ' + ('asked for' if r.returncode == 0 else
+                                                   f'refused, not tried again: {r.stderr.strip()[:200]}'))
 
     def stuck_fix(self, what, base):
         if what == GATE_NOT_YET:   # the head gate's App posts it from a run of the default branch, not of this head
@@ -1506,7 +1611,7 @@ class Queue:
             print(f'#{n}: could not comment: {r.stderr.strip()[:300]}')
             return
         self.notify(n, (pr.get('headRefOid') or '').lower(), kind, reason, link)
-        return True   # posted by this call: old_red's record that this head's re-run is asked for
+        return True   # posted by this call: old_red's record that this head's run is re-run
 
     def notify(self, n, head, kind, reason, link=None):
         """Run the config's notify_command for a notice tell() just posted, or for an unreadable plan report_bad() just

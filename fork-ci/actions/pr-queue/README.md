@@ -804,14 +804,27 @@ why on the pull request, once per head, check and reason, and passed over (with
   (one added or renamed since).
 - up to date, every required check's newest run passed, and GitHub still says
   `BLOCKED` while an older run of one of them on the same head failed (one that
-  failed before an override was posted, issue 1608): GitHub keeps it blocked
-  on that old run. The notice is posted first, and only the run that posts it
-  asks GitHub to re-run that check's failed Actions runs (`gh run rerun
-  --failed`), so each head's failed runs are re-run at most once, also after a
-  run stopped between the two. A re-run GitHub refuses (the token needs
-  `actions` write for it), or an old failure with no Actions run, is only said:
-  the notice tells to re-run it by hand or push. The re-run's own run then holds
-  the queue like any running check.
+  failed before an override was posted, issue 1608): GitHub may keep it blocked
+  on that old run. The queue cannot tell this `BLOCKED` from another one (an
+  approving review a ruleset wants, a ruleset check missing from
+  `required_checks`), so the notice says both, and the pull request is passed
+  over either way. With `head_check_app` the gate's older runs are read from
+  its App (every run of the check, not only the newest); when that read fails
+  nothing is decided on it. The queue re-runs only a workflow run the Actions
+  API shows (with the run's read token) is a completed run of this repository
+  on this head with a failed job of that check: a check's link alone is never
+  trusted (its poster chooses it), and only a link to this repository's
+  `https://github.com/<repo>/actions/runs/` is read at all. The gate's own
+  check, and a run that also failed it, is never re-run (the gate fails a
+  re-run on purpose: `../head-check/README.md`). Each such run gets one notice
+  per head, keyed by its run id, posted first; only the run that posts it, and
+  only while the head is still the same, asks GitHub to re-run its failed jobs
+  (`gh run rerun --failed`): one request per run, however many required jobs
+  of it failed, and none again after a run stopped between the two. A re-run
+  GitHub refuses (the token needs `actions: write` for it), or an old failure
+  with no such run, is only said: the notice tells to re-run it by hand or
+  push, and to check the pull request's other merge requirements. The re-run's
+  own run then holds the queue like any running check.
 
 A head with no check and no workflow run at all still holds the queue: nothing
 tells "not started yet" from "never starts" (every workflow filtered out by
@@ -1045,7 +1058,10 @@ stops one that is already updating or running its checks, and a plan in
   example a ruleset that wants an approving review) holds the queue whatever
   its age, where before it held only the younger ones. That is the in-flight
   rule above, on purpose: the queue cannot tell such a wait from checks that
-  have not reported yet. Merge it, or turn its auto-merge off.
+  have not reported yet. Merge it, or turn its auto-merge off. The one
+  exception: when an older run of a required check on its head failed, it is
+  told and passed over (section "The queue", issue 1608), since the queue
+  cannot tell whether that run or something else blocks it.
 
 ## Notify
 
