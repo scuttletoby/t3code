@@ -1481,6 +1481,8 @@ class Status(BackBase):
                     pass
                 raise RuntimeError('verify failed: a stray server held the home')
         journal.settle(self.m.state, 'fixed by hand')  # no forward: as the older kit wrote it
+        with journal.run(self.m.state, 'switch'):  # a later run that updated nothing (refused, nothing to do)
+            pass
         self.m.install(newer)
         self.m.write('home/runtime/service-state.json', json.dumps({'protocol': 3, 'activeVersion': newer}))
         self.m.spawn_server(newer)

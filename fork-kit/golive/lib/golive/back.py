@@ -216,7 +216,8 @@ def went_forward(cfg, adapter, run):
     """(version, None) when T3 runs, right now and steadily, the build `run` last updated to: the boot service
     active, enabled and serving this home, its server on that build with the service state naming it and nothing
     pending, no markers and no stray server, http answering, and the build's own report reading the home with no
-    pending or unknown migrations: settle records it as verified (journal.settle). (None, why) when not;
+    pending or unknown migrations, and (a switch) all of its verify's look against the stopped home's facts and
+    the build install-target checked: settle records it as verified (journal.settle). (None, why) when not;
     (None, None) when the run updated nothing. Never raises."""
     aimed = next((s['data'].get('version') for s in reversed(run['steps']) if (s['step'], s['phase']) ==
                   ('update', 'started') and isinstance(s.get('data'), dict)), None)
@@ -242,6 +243,15 @@ def went_forward(cfg, adapter, run):
         if report.get('ok') is not True or db.get('pendingMigrations') != [] or db.get('unknownMigrations') != []:
             return None, (f'its report is not clean (ok: {report.get("ok")}, pending migrations: '
                           f'{db.get("pendingMigrations")}, unknown: {db.get("unknownMigrations")})')
+        done = {s['step']: s['data'] for s in run['steps'] if s['phase'] == 'done' and isinstance(s.get('data'), dict)}
+        if 'before' in done:  # a switch: design 4.5 against the stopped home's facts, and the build it checked
+            from golive import switch as switch_mod  # here: switch imports this module
+            b = done['before']
+            before = {'counts': b.get('reportCounts'), 'providers': b.get('providers'), 'features': b.get('features')}
+            said = switch_mod._look(cfg, adapter, aimed, before, keptruntime.home_t3(cfg.home, aimed),
+                                    done.get('install-target'))
+            if said:
+                return None, '; '.join(said[:7])
     except Exception as e:  # noqa: BLE001  (settle never fails on this: it only does not record)
         return None, f'{type(e).__name__}: {e}'
     return aimed, None

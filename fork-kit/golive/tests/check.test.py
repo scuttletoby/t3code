@@ -327,8 +327,12 @@ class Refusals(CheckBase):
     def test_a_stray_server_on_the_home_refuses_with_the_fix(self):
         self.m.standard()
         stray = self.m.spawn_stray()
+        # another tool's `serve` (npm, mkdocs) that inherited T3CODE_HOME is never one: only t3 goes without --base-dir
+        other = self.m.spawn_stray(['serve'], env={**os.environ, 'T3CODE_HOME': self.m.home})
         failed = self.refused('no stray server', f'kill {stray.pid}')
         self.assertIn('desktop app connected over SSH', failed['no stray server'])
+        self.assertNotIn(f'pid {other.pid} ', failed['no stray server'])
+        self.assertNotIn(self.m.home, failed['no stray server'])  # the command without its values
         self.assertIsNone(stray.poll())  # check only names it
 
     def test_a_desktop_ssh_tunnel_to_the_port_refuses_unless_the_owner_says_it_may(self):

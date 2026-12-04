@@ -15,14 +15,17 @@ So:
   build or name alone: the boot service's own `t3 serve` is in t3code.service and is never one.
 - check refuses while one runs (it names pid and command, and the fix), and while SSH sessions of this user hold
   connections to the T3 port (they may launch one), unless the owner passes --ssh-clients-ok.
-- Watch: from just before a switch's stop until its verify (and its way back) ends, a stray that comes up is
-  stopped (SIGTERM, SIGKILL after TERM_WAIT) through a pidfd, so a pid reused in between is never signalled; the
-  switch journals each one at its next step. One that keeps coming back (COMEBACK_LIMIT stops) ends the switch the
-  normal way back.
+- Watch: from just before a switch's (or copy's) stop until its verify or restart (and its way back) ends, a
+  stray that comes up is stopped (SIGTERM, SIGKILL after TERM_WAIT) through a pidfd, so a pid reused in between is
+  never signalled; the run journals each one at its next step. One that keeps coming back (COMEBACK_LIMIT stops)
+  ends the run the normal way back. Where there is no pidfd (Linux before 5.3) a stray is never signalled: it is
+  recorded as 'unpinned' and the verify's foreign-server backstop fails the switch.
+- A process in another mount namespace (a container) sees other paths: its home is compared by the path it names,
+  so one there is only found when that path is this home on this machine too.
 
 Names only: pids, users and commands; never an address.
 """
-import datetime, os, pwd, select, signal, threading, time
+import datetime, os, pwd, select, signal, sys, threading, time
 
 from golive import handoff, osadapter
 
@@ -109,10 +112,14 @@ def _serves_home(pid, argv, home):
         elif a.startswith('--base-dir='):
             base = a.split('=', 1)[1]
     if base is None:
+        # no --base-dir: only a program named t3 itself (upstream's launch always passes --base-dir), so another
+        # tool's `serve` that inherited T3CODE_HOME (npm, mkdocs, ...) is never taken for one
+        if os.path.basename(argv[0]) != 't3' or at != 1:
+            return False
         base = _environ(pid, 'T3CODE_HOME')
-    if base is None and os.path.basename(argv[0]) == 't3' and at == 1:
-        user_home = _environ(pid, 'HOME')
-        base = os.path.join(user_home, '.t3') if user_home else None
+        if base is None:
+            user_home = _environ(pid, 'HOME')
+            base = os.path.join(user_home, '.t3') if user_home else None
     if not base:
         return False
     if not os.path.isabs(base):
@@ -144,7 +151,24 @@ def _is_stray(pid, home, own_unit):
     argv = _argv(pid)
     if len(argv) < 2 or not _serves_home(pid, argv, home) or not _outside(pid, own_unit):
         return None
-    return {'pid': pid, 'ppid': _ppid(pid), 'what': ' '.join(argv)[:200]}
+    return {'pid': pid, 'ppid': _ppid(pid), 'what': _what(argv)}
+
+
+def _what(argv):
+    """The command without its values (they may hold a path or an address): the program words' basenames, then
+    `serve` and its flag names; only --port keeps its value."""
+    at = argv.index('serve', 1)
+    words = [os.path.basename(a) for a in argv[:at]] + ['serve']
+    rest = iter(argv[at + 1:])
+    for a in rest:
+        if not a.startswith('-'):
+            continue
+        name, eq, value = a.partition('=')
+        if name == '--port':
+            words.append(f'--port {value}' if eq else f'--port {next(rest, "")}'.rstrip())
+        else:
+            words.append(name)
+    return ' '.join(words)[:200]
 
 
 def find(home, own_unit=None):
@@ -165,58 +189,74 @@ def problem(found):
             f'then {handoff.RESTART} and check again')
 
 
-def _signal(fd, pid, sig):
+def _signal(fd, sig):
+    """True when sent, 'gone' when the process had already exited, 'denied' when not allowed."""
     try:
-        if fd is not None:
-            signal.pidfd_send_signal(fd, sig)
-        else:
-            os.kill(pid, sig)
+        signal.pidfd_send_signal(fd, sig)
         return True
     except ProcessLookupError:
-        return False
-
-
-def _exited(fd, pid, seconds):
-    """True once the process has exited (a zombie included) within `seconds`."""
-    if fd is not None:
-        p = select.poll()
-        p.register(fd, select.POLLIN)
-        return bool(p.poll(int(seconds * 1000)))
-    end = time.monotonic() + seconds
-    while True:
-        try:
-            with open(os.path.join(PROC, str(pid), 'stat'), encoding='utf-8', errors='replace') as f:
-                stat = f.read()
-            if stat[stat.rindex(')') + 2:].split()[0] == 'Z':
-                return True
-        except (OSError, ValueError, IndexError):
-            return True
-        if time.monotonic() >= end:
-            return False
-        time.sleep(0.05)
-
-
-def stop(pid, home, own_unit=None):
-    """Stop the stray `pid`: 'TERM' or 'KILL' (the signal it exited on), 'gone' (no such stray any more: nothing
-    was sent) or 'alive' (it outlived SIGKILL's wait). The process is pinned first (a pidfd) and checked to be a
-    stray after that, so a pid reused since find() is never signalled."""
-    try:
-        fd = os.pidfd_open(pid)
-    except ProcessLookupError:
         return 'gone'
-    except (OSError, AttributeError):  # no pidfd here: the check right before the signal is the guard
-        fd = None
+    except PermissionError:
+        return 'denied'
+
+
+def _wait(fds, deadline):
+    """The pids of `fds` ({pid: fd}) that exited (a zombie included) by `deadline` (time.monotonic())."""
+    left, done = dict(fds), set()
+    while left:
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            break
+        p = select.poll()
+        for fd in left.values():
+            p.register(fd, select.POLLIN)
+        ready = {fd for fd, _ in p.poll(int(timeout * 1000) + 1)}
+        for pid, fd in list(left.items()):
+            if fd in ready:
+                done.add(pid)
+                del left[pid]
+    return done
+
+
+def stop_all(found, home, own_unit=None):
+    """Stop the strays `found` (find()) together: {pid: how}. how is 'TERM' or 'KILL' (the signal it exited on),
+    'gone' (no such stray any more: nothing was sent), 'alive' (it outlived SIGKILL's wait), 'denied' (not
+    allowed to signal it) or 'unpinned' (no pidfd here: it is never signalled, check names it). Each process is
+    pinned first (a pidfd) and checked to be a stray after that, so a pid reused since find() is never
+    signalled; all get SIGTERM at once and the ones left SIGKILL after TERM_WAIT, so a sweep of several never
+    takes longer than TERM_WAIT + KILL_WAIT."""
+    how, fds = {}, {}
     try:
-        if _is_stray(pid, home, own_unit) is None:
-            return 'gone'
+        for s in found:
+            pid = s['pid']
+            try:
+                fd = os.pidfd_open(pid)
+            except ProcessLookupError:
+                how[pid] = 'gone'
+                continue
+            except (OSError, AttributeError):
+                how[pid] = 'unpinned'
+                continue
+            fds[pid] = fd
+            if _is_stray(pid, home, own_unit) is None:
+                how[pid] = 'gone'
         for sig, wait in ((signal.SIGTERM, TERM_WAIT), (signal.SIGKILL, KILL_WAIT)):
-            if not _signal(fd, pid, sig):
-                return 'gone'
-            if _exited(fd, pid, wait):
-                return sig.name[3:]
-        return 'alive'
+            sent = {}
+            for pid, fd in fds.items():
+                if pid in how:
+                    continue
+                r = _signal(fd, sig)
+                if r is True:
+                    sent[pid] = fd
+                else:  # gone after TERM was sent: it exited on TERM
+                    how[pid] = 'TERM' if r == 'gone' and sig == signal.SIGKILL else r
+            for pid in _wait(sent, time.monotonic() + wait):
+                how[pid] = sig.name[3:]
+        for pid in fds:
+            how.setdefault(pid, 'alive')
+        return how
     finally:
-        if fd is not None:
+        for fd in fds.values():
             os.close(fd)
 
 
@@ -264,7 +304,7 @@ def ssh_clients(port):
     inodes = _client_sockets(int(port), uid)
     if not inodes:
         return None
-    sessions, owned, by_ssh = [], set(), 0
+    sessions, owned, by_ssh = [], set(), set()
     for pid in _pids():
         if _uid(pid) != uid:
             continue
@@ -282,10 +322,14 @@ def ssh_clients(port):
                 continue
             if link.startswith('socket:['):
                 inode = int(link[8:-1]) if link[8:-1].isdigit() else None
-                if inode in inodes and inode not in owned:
+                if inode in inodes:
                     owned.add(inode)
-                    by_ssh += ssh
-    count = by_ssh + (len(inodes - owned) if sessions else 0)
+                    if ssh:
+                        by_ssh.add(inode)
+    # read again: a connection that closed during the scan (a local client's short request, whose process was
+    # gone before the scan reached it) counts no more
+    still = _client_sockets(int(port), uid)
+    count = len(by_ssh & still) + (len((inodes & still) - owned) if sessions else 0)
     if not count:
         return None
     try:
@@ -315,6 +359,7 @@ class Watch:
     def __init__(self, home, own_unit=None, limit=COMEBACK_LIMIT, poll=None):
         self.home, self.own_unit, self.limit, self.poll = home, own_unit, limit, POLL if poll is None else poll
         self.stopped, self._taken, self._lock, self._end = [], 0, threading.Lock(), threading.Event()
+        self._left = set()  # pids recorded as not stopped: recorded once, not at every look
         self._thread = threading.Thread(target=self._loop, name='t3-golive-strays', daemon=True)
         self._thread.start()
 
@@ -328,11 +373,21 @@ class Watch:
                 return
 
     def sweep(self):
-        for s in find(self.home, self.own_unit):
-            how = stop(s['pid'], self.home, self.own_unit)
-            if how != 'gone':
-                with self._lock:
-                    self.stopped.append({**s, 'signal': how, 'at': _now()})
+        found = find(self.home, self.own_unit)
+        if not found:
+            return
+        how = stop_all(found, self.home, self.own_unit)
+        for s in found:
+            if how.get(s['pid'], 'gone') == 'gone' or s['pid'] in self._left:
+                continue
+            if how[s['pid']] not in STOPPED:
+                self._left.add(s['pid'])
+            record = {**s, 'signal': how[s['pid']], 'at': _now()}
+            # the unit log keeps it even if the run is killed before the journal does
+            print(f't3-golive: stray pid {s["pid"]} (parent {s["ppid"]}, {s["what"]}): {record["signal"]}',
+                  file=sys.stderr, flush=True)
+            with self._lock:
+                self.stopped.append(record)
 
     @property
     def too_many(self):
@@ -357,3 +412,46 @@ class Watch:
     def close(self):
         self._end.set()
         self._thread.join(TERM_WAIT + KILL_WAIT + 5)
+
+
+STOPPED = ('TERM', 'KILL')
+
+
+def stopped_facts(watch):
+    """The strays the watch stopped since the last take, as step facts ({} when none or no watch)."""
+    new = watch.take() if watch is not None else []
+    return {'straysStopped': new} if new else {}
+
+
+def journal_stops(run, watch, say):
+    """Journal (as a step of its own, between two steps) the strays the watch met since the last take; return
+    them ([] when none)."""
+    facts = stopped_facts(watch)
+    if not facts:
+        return []
+    for s in facts['straysStopped']:
+        did = f'stopped (SIG{s["signal"]})' if s['signal'] in STOPPED else f'NOT stopped ({s["signal"]})'
+        say(f'a T3 server outside {osadapter.UNIT} on this home, {did}: pid {s["pid"]} (parent {s["ppid"]}): '
+            f'{s["what"]}')
+    with run.step('stray-stopped') as f:
+        f.update(facts)
+    return facts['straysStopped']
+
+
+def checkpoint(run, watch, say, copied=False):
+    """Between two steps of a run with T3 stopped: journal what the watch met, then raise when the run must go
+    back: a stray it could not stop (it still holds the home), one that kept coming back, or (copied: the copy has
+    begun and the home is not yet the target's) one that ran on the home after the copy began, whose writes the
+    copy does not hold."""
+    met = journal_stops(run, watch, say)
+    left = [s for s in met if s['signal'] not in STOPPED]
+    if left:
+        raise RuntimeError(f'a T3 server outside {osadapter.UNIT} on this home could not be stopped ('
+                           f'{described(left)}: {", ".join(s["signal"] for s in left)}); stop it by hand: '
+                           f'{problem(left)}')
+    if watch is not None and watch.too_many:
+        raise RuntimeError(watch.why())
+    if copied and met:
+        raise RuntimeError(f'a T3 server outside {osadapter.UNIT} ran on this home after the copy began '
+                           f'({described(met)}), so the copy may not hold what it wrote; it was stopped. Quit or '
+                           f'disconnect the T3 desktop app connected over SSH and run again')

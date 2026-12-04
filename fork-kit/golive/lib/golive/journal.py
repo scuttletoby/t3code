@@ -416,10 +416,11 @@ def settle(state_dir, reason, then=None, forward=None):
 
     forward(run): the build that run went to if T3 runs it now and it is right (back.went_forward), else None. It
     is asked for the run being settled, and its answer goes on the settle line as `verified` (status then expects
-    that build). With nothing to settle, it is asked for the last run when that run was settled before without a
-    verified build (a journal from a kit before this one, settled by hand after the owner took T3 forward): a
-    second settle line records it, and ('forward', run) is returned. Older kits read that line as a plain settle
-    (they skip fields they do not know)."""
+    that build). With nothing to settle, it is asked for the newest run that updated (runs that updated nothing
+    in between are passed over) when that run was settled before without a verified build (a journal from a kit
+    before this one, settled by hand after the owner took T3 forward): a second settle line records it, and
+    ('forward', run) is returned. Older kits read that line as a plain settle (they skip fields they do not
+    know)."""
     reason = (reason or '').strip()
     if not reason:
         raise ValueError('settle needs a reason: what was done to put the T3 home right')
@@ -453,9 +454,8 @@ def _settle(state_dir, reason, forward=None):
         _fsync_dir(state_dir)
         return 'moved', aside
     if last is None:
-        runs = [r for r in read(state_dir)[0] if not r.get('scratch')]
-        old = runs[-1] if runs else None
-        if forward is None or old is None or old['settled'] is None or old['settled'].get('verified'):
+        old = _forward_candidate(read(state_dir)[0]) if forward is not None else None
+        if old is None:
             return None, None
         version = forward(old)
         if not version or version == verified_by(old):
@@ -464,6 +464,18 @@ def _settle(state_dir, reason, forward=None):
         return 'forward', old
     _append_settle(state_dir, last, reason, forward(last) if forward is not None else None)
     return 'settled', last
+
+
+def _forward_candidate(runs):
+    """The run settle may record as gone forward: newest first, past the runs that updated nothing (a refused
+    check, nothing to do, a copy that verified no build), the first that updated, when it was settled without a
+    verified build. None when a newer run verified a build, or the run that updated was not settled that way."""
+    for run in reversed([r for r in runs if not r.get('scratch')]):
+        if verified_by(run):
+            return None
+        if any((s['step'], s['phase']) == ('update', 'started') for s in run['steps']):
+            return run if run['settled'] is not None and not run['settled'].get('verified') else None
+    return None
 
 
 def _append_settle(state_dir, run, reason, verified):

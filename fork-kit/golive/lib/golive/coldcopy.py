@@ -12,7 +12,7 @@ again if the run left it stopped, so a killed copy cannot leave T3 down.
 """
 import datetime, hashlib, json, os, sqlite3, stat, subprocess, sys, time
 
-from golive import check as check_mod, handoff, journal, live, osadapter
+from golive import check as check_mod, handoff, journal, live, osadapter, strays
 
 KIT_BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), 'bin',
                        't3-golive')
@@ -1272,8 +1272,11 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
                 raise RuntimeError(f'{failed_hook}; T3 was not stopped; then a post hook failed: {again}')
             raise journal.Refused(f'{failed_hook}; T3 was not stopped')
         say(f'stopping {osadapter.UNIT} (t3 {server["version"]}, pid {server["pid"]}) for the copy')
-        error, lock, stopping = None, None, False
+        error, lock, stopping, watch = None, None, False, None
         try:
+            # From before the stop until T3 runs again: a server a desktop app's SSH launch starts on the home is
+            # stopped (strays.py); one that ran while the copy was made fails the copy (it may miss its writes).
+            watch = strays.Watch(cfg.home, adapter.own_unit())
             with run.step('stop-service', version=server['version'], pid=server['pid'], ownerSaysGo=owner_says_go,
                           marker=handoff.marker_path(cfg.home)):
                 stopping = True
@@ -1283,13 +1286,16 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
                 if handoff.adopt(cfg.home, lock):  # held until the start hands the home over
                     lock = None
                 _same_after_stop(cfg, server)
+            strays.checkpoint(run, watch, say)
             deadline = _clock() + cfg.stop_limit_seconds
             with run.step('cold-copy', dest=dest) as facts:
                 entries, total, left_out = copy_userdata(run, cfg.home, dest, deadline)
                 facts.update(files=sum(e['kind'] == 'file' for e in entries), bytes=total, leftOut=left_out)
+            strays.checkpoint(run, watch, say, copied=True)
             with run.step('read-back') as facts:
                 read_back(cfg.home, dest, entries, deadline)
                 facts['sha256'] = {e['path']: e['sha256'] for e in entries if e['path'] in _family(live.DATABASE)}
+            strays.checkpoint(run, watch, say, copied=True)
             with run.step('manifest') as facts:
                 write_manifest(run, dest, {
                     'manifestVersion': MANIFEST_VERSION, 'complete': True, 'createdAt': _stamp(), 'runId': run.id,
@@ -1312,6 +1318,12 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
                 errors.append(restart_error)
             elif updated:
                 error.add_note(f'T3 runs again, on t3 {again["version"]} (pid {again["pid"]})')
+        if watch is not None:  # it ran until T3 ran again: what it stopped since the last step is journalled now
+            watch.close()
+            try:
+                strays.journal_stops(run, watch, say)
+            except BaseException as e:
+                errors.append(e)
         try:  # a journal that cannot be written stops this too: the guard then runs the post hooks
             failed_hook = _hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
             if failed_hook:

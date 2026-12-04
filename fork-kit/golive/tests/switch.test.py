@@ -412,7 +412,23 @@ class Switch(SwitchBase):
         self.assertLess(self.names().index('stray-stopped'), self.names().index('verify'))
         self.assertTrue(any(f'pid {started[0].pid}' in line for line in self.said))
 
-    def test_a_stray_that_keeps_coming_back_goes_back_with_w1_and_says_why(self):
+    def test_a_stray_that_ran_on_the_home_after_the_copy_began_ends_the_switch(self):
+        # Its writes may be missing from the copy W1 restores: the switch goes back before the update.
+        self.rehearsed()
+        self.enterContext(mock.patch.object(strays, 'POLL', 0.05))
+        copy = coldcopy.copy_userdata
+
+        def copying(*a):
+            self.m.spawn_stray().wait(timeout=20)  # the switch's watch stops it
+            return copy(*a)
+        with mock.patch.object(coldcopy, 'copy_userdata', side_effect=copying):
+            with self.assertRaises(RuntimeError) as cm:
+                self.switch()
+        self.assertIn('ran on this home after the copy began', str(cm.exception))
+        self.assertNotIn('update', self.names('started'))
+        self.assertEqual(self.server()['version'], fx.LIVE)
+
+    def test_a_stray_that_keeps_coming_back_ends_the_switch_the_normal_way_back_and_says_why(self):
         self.rehearsed()
         self.stray_at_the_stop(times=strays.COMEBACK_LIMIT)
         with self.assertRaises(RuntimeError) as cm:

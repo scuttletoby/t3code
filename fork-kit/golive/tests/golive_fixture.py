@@ -211,11 +211,12 @@ class Machine:
             fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # a POSIX lock, as SQLite's
             self.serving = fd
 
-    def spawn_stray(self):
+    def spawn_stray(self, args=None, env=None):
         """A `serve` on this home outside the boot service, as a desktop app's SSH launch starts one: its argv
-        names `serve --base-dir <home>`, its cgroup a login session."""
+        names `serve --base-dir <home>` (or `args`), its cgroup a login session."""
         script = self.write('stray-serve.py', 'import time\ntime.sleep(600)\n')
-        proc = subprocess.Popen([sys.executable, script, 'serve', '--base-dir', self.home], stdin=subprocess.DEVNULL,
+        args = ['serve', '--base-dir', self.home] if args is None else args
+        proc = subprocess.Popen([sys.executable, script, *args], stdin=subprocess.DEVNULL, env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         self.strays.append(proc)
         self.in_unit(proc.pid, 'session-9.scope')

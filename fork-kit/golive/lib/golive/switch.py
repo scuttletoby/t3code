@@ -664,11 +664,9 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
     say(f'stopping {osadapter.UNIT} (t3 {old}) to switch to {cfg.target_version}')
     error, lock, noted, watch = None, None, 0, None
 
-    def checkpoint():  # between two steps: a noted signal, then the strays the watch stopped since the last one
+    def checkpoint(copied=False):  # between two steps: a noted signal, then the strays the watch met (strays.py)
         stops.check()
-        _strays_stopped(run, watch, say)
-        if watch.too_many:
-            raise RuntimeError(watch.why())
+        strays.checkpoint(run, watch, say, copied)
     try:
         # From before the stop until the verify (and any way back) ends: a server a desktop app's SSH launch starts
         # on the home is stopped (strays.py), never left to take the home.
@@ -688,20 +686,20 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
             entries, total, left_out = coldcopy.copy_userdata(run, cfg.home, dest, deadline)
             extras = _copy_extras(cfg, adapter.service()['unitPath'], dest, deadline)
             facts.update(bytes=total, leftOut=left_out, extras=len(extras))
-        checkpoint()
+        checkpoint(copied=True)
         with run.step('read-back'):
             coldcopy.read_back(cfg.home, dest, entries, deadline)
             for e in extras:
                 for side in (os.path.join(dest, 'extra', e['path']), e['from']):
                     if coldcopy._hash(side, deadline, drop_cache=True) != e['sha256']:
                         raise RuntimeError(f'read-back: {side} differs from what the copy read')
-        checkpoint()
+        checkpoint(copied=True)
         with run.step('manifest'):
             coldcopy.write_manifest(run, dest, {
                 'manifestVersion': coldcopy.MANIFEST_VERSION, 'complete': True, 'createdAt': coldcopy._stamp(),
                 'runId': run.id, 'home': cfg.home, 'liveVersion': old, 'bytes': total,
                 'files': entries, 'leftOut': left_out, 'extras': extras})
-        checkpoint()
+        checkpoint(copied=True)
         with run.step('old-preflight') as facts:
             with open(os.path.join(dest, 'extra', 'runtime', 'service-state.json'), encoding='utf-8') as f:
                 protocol = json.load(f)['protocol']
@@ -714,18 +712,18 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
             if said.get('status') != 'ready':
                 raise RuntimeError(f'the old build\'s preflight on the copy says {said.get("status")} (exit '
                                    f'{code}): {said.get("reason") or out.strip()[-200:]}')
-        checkpoint()
+        checkpoint(copied=True)
         with run.step('install-target', version=cfg.target_version, sha256=p['sha']) as facts:
             facts.update(_install_target(run, cfg, *build))
         installed = facts
-        checkpoint()
+        checkpoint(copied=True)
         # Read now, under the owner lock (nothing changed the home since the copy), with the target build just
         # installed and checked: never the stage, which nothing checked again since the prechecks.
         with run.step('before') as facts:
             facts.update(_before(cfg, keptruntime.home_t3(cfg.home, cfg.target_version), rehearsal['migrations'],
                                  p['features']))
         before = {'counts': facts['reportCounts'], 'providers': facts['providers'], 'features': facts['features']}
-        checkpoint()
+        checkpoint(copied=True)
         with run.step('update', version=cfg.target_version) as facts:
             _update(cfg, adapter, keptruntime.home_t3(cfg.home, cfg.target_version), cfg.target_version, limit)
             facts['links'] = _repoint(run, cfg.home, cfg.target_version)
@@ -733,7 +731,7 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
         with run.step('verify', version=cfg.target_version) as facts:  # done only when verified
             verified, found = verify(cfg, adapter, cfg.target_version, before, limit, installed, stops,
                                      old_pid=server['pid'], strays_watch=watch)
-            facts.update(_stopped_facts(watch))
+            facts.update(strays.stopped_facts(watch))
             if not verified:
                 facts.update(found)
                 raise RuntimeError(f'verify failed: {"; ".join(found["problems"])}')
@@ -746,7 +744,7 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
     if error is None:  # verified: what the watch stopped since is only told, never a reason to go back
         watch.close()
         try:
-            _strays_stopped(run, watch, say)
+            strays.journal_stops(run, watch, say)
         except Exception as e:  # noqa: BLE001
             say(f'the strays stopped after the verify could not be journalled: {type(e).__name__}: {e}')
     errors = [error] if error else []
@@ -764,7 +762,7 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
         if watch is not None:  # it ran through the way back too
             watch.close()
             try:
-                _strays_stopped(run, watch, say)
+                strays.journal_stops(run, watch, say)
             except Exception as e:  # noqa: BLE001  (the journal says what it can; the run's error comes first)
                 errors[0].add_note(f'the strays stopped could not be journalled: {type(e).__name__}: {e}')
     if error is not None and w1_holds(journal.read(cfg.state_dir)[0][-1]['steps']):
@@ -785,24 +783,6 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
         raise errors[0]
     say(f'verified: the live T3 runs {cfg.target_version}; the copy is {dest}')
     return {'verified': cfg.target_version, 'copy': dest}
-
-
-def _stopped_facts(watch):
-    """The strays the watch stopped since the last take, as step facts ({} when none)."""
-    new = watch.take() if watch is not None else []
-    return {'straysStopped': new} if new else {}
-
-
-def _strays_stopped(run, watch, say):
-    """Journal (as a step of its own, between two steps) the strays the watch stopped since the last take."""
-    facts = _stopped_facts(watch)
-    if not facts:
-        return
-    for s in facts['straysStopped']:
-        say(f'stopped a T3 server outside {osadapter.UNIT} on this home (SIG{s["signal"]}): pid {s["pid"]} (parent '
-            f'{s["ppid"]}): {s["what"]}')
-    with run.step('stray-stopped') as f:
-        f.update(facts)
 
 
 def _needs_consent(cfg, run, lose_work_since):
