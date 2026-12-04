@@ -151,8 +151,12 @@ started before it is made (below), so it gets the owner's rule. This is the owne
 [#158](https://github.com/scuttletoby/t3code/issues/158): the assistant may start work, an
 orchestrator too, without a tap. Only the thread that holds `threadRoles.assistant` now gets this:
 when its role cannot be read, or its thread is archived, deleted or not top-level, the launch check
-holds as for any thread. A thread it started, and a sub-agent of the assistant, keep the launch
-check, and a start on another machine is still refused (use `delegate_task` with `environmentId`).
+holds as for any thread. The role is read from the same settings read as the launcher's profile,
+so while the role moves the old thread is refused even if T3 has not caught up yet. A thread it
+started, and a delegated sub-agent (`delegate_task`, its own thread), keep the launch check; a
+provider's own sub-agent inside the assistant thread (Claude's Agent tool) acts as that thread for
+every tool, this one too. A new thread whose profile cannot be worked out is still refused up
+front, and a start on another machine is still refused (use `delegate_task` with `environmentId`).
 
 ## Finding the orchestrators
 
