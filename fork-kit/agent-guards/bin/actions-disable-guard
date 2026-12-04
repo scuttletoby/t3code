@@ -4932,10 +4932,14 @@ def nested_agent(toks, h, ctx):
 
 def sourced_files(toks):
     """The files a command reads as shell text into the shell that runs what follows: `. f`, `source f`, and a
-    shell's --rcfile/--init-file."""
+    shell's --rcfile/--init-file. A `.` or `source` counts only as the command word (head() reads it as a wrapper
+    before the file, also behind builtin/command/A=1), or right after a command word the guard cannot read (`$B . f`):
+    `jq -e . "$tmp"` and `find . -name x` read no file as shell text (11-30 false match: a `.` argument made an
+    unnamed sourced file, and every later `claude` in the script was refused)."""
     out = []
+    h, _ = head(toks)
     for i, t in enumerate(toks):
-        if t in ('.', 'source') and i + 1 < len(toks):
+        if t in ('.', 'source') and i + 1 < len(toks) and (h is None or i < h or (i == h + 1 and hidden(toks[h]))):
             out.append(toks[i + 1])
         elif t in ('--rcfile', '--init-file') and i + 1 < len(toks) and i and os.path.basename(toks[0]) in SHELLS:
             out.append(toks[i + 1])
