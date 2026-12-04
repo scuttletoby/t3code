@@ -148,6 +148,13 @@ interface World {
   readonly runStatus?: OrchestrationV2Run["status"];
   /** The request's run started from the owner's own message, not the task's. */
   readonly ownerTurn?: boolean;
+  /**
+   * The owner wrote to the task's thread after its result: upstream opened a new task of the
+   * parent and marked the owner's run with it.
+   */
+  readonly ownerAfterResult?: boolean;
+  /** There: the run started from a message with no sender thread (a local MCP credential). */
+  readonly noSenderThread?: boolean;
   readonly dispatchError?: OrchestratorV2Error;
 }
 
@@ -211,16 +218,30 @@ const run = <A, E>(
         turnItems: world.item === null ? [] : [world.item ?? approvalItem()],
         runs: [
           // An earlier run first, so an unmarked run is never an older task's original one.
-          { id: RunId.make("run:first"), status: "completed", userMessageId: taskMessage },
+          {
+            id: RunId.make("run:first"),
+            ordinal: 1,
+            status: "completed",
+            userMessageId: taskMessage,
+          },
           {
             id: taskRun,
+            ordinal: 2,
             status: world.runStatus ?? "running",
             userMessageId: taskMessage,
             ...(linked || world.ownerTurn === true ? {} : { delegatedTaskId: localTaskId }),
           },
         ],
         nodes: [{ id: NodeId.make("root"), runId: taskRun }],
-        messages: [{ id: taskMessage, createdBy: world.ownerTurn === true ? "user" : "agent" }],
+        messages: [
+          world.ownerTurn === true || world.ownerAfterResult === true
+            ? { id: taskMessage, createdBy: "user" }
+            : world.noSenderThread === true
+              ? { id: taskMessage, createdBy: "agent", creationSource: "mcp" }
+              : linked
+                ? { id: taskMessage, createdBy: "agent", linkedSender: sender }
+                : { id: taskMessage, createdBy: "agent", senderThreadId: orchestrator },
+        ],
         contextTransfers: [],
       })) as never,
     dispatch: (command) => {
@@ -298,13 +319,36 @@ it.effect("does list show a thread's pending approvals with their kind and decis
               requestId,
               kind: "command",
               prompt: "Run the tests?",
-              decisions: ["accept", "decline"],
+              decisions: ["decline"],
               ownerOnly: false,
             },
           ],
         });
       }),
   ),
+);
+
+it.effect("does list offer an agent only decline and cancel, never accept?", () =>
+  Effect.gen(function* () {
+    const cases: ReadonlyArray<readonly [OrchestrationV2TurnItem, unknown]> = [
+      // No options listed: both, and no accept or wider grant.
+      [approvalItem(), { decisions: ["decline", "cancel"], ownerOnly: false }],
+      // Only accepts offered: nothing for an agent, so the owner's.
+      [
+        approvalItem({ options: [{ decision: "accept", label: "Yes" }] }),
+        { decisions: [], ownerOnly: true },
+      ],
+      [approvalItem({ fullAccessOverride: "ask_rule" }), { decisions: [], ownerOnly: true }],
+    ];
+    for (const [item, expected] of cases) {
+      yield* run({ item }, () =>
+        Effect.gen(function* () {
+          const result = yield* call({ action: "list", threadId: child });
+          expect(result.structuredContent).toMatchObject({ approvals: [expected] });
+        }),
+      );
+    }
+  }),
 );
 
 it.effect("does list mark the owner's approvals (own ask rule, or no item read)?", () =>
@@ -441,7 +485,12 @@ it.effect(
   "is a request in the owner's own turn, or in an ended run, of the task's thread refused?",
   () =>
     Effect.gen(function* () {
-      for (const world of [{ ownerTurn: true }, { runStatus: "completed" as const }]) {
+      for (const world of [
+        { ownerTurn: true },
+        { ownerAfterResult: true },
+        { noSenderThread: true },
+        { runStatus: "completed" as const },
+      ]) {
         yield* run(world, ({ dispatched }) =>
           Effect.gen(function* () {
             const result = yield* call(decide("decline"));
@@ -625,6 +674,9 @@ it.effect(
         [{ childLinkSession: LINK_SESSION }, linkScope(LINK_SESSION, null)],
         // The owner's own turn in that thread, or a run that ended.
         [{ childLinkSession: LINK_SESSION, ownerTurn: true }, linkScope(LINK_SESSION)],
+        // A later run a client with no thread started (a local MCP credential, or a link call
+        // that names no sender thread), not the delegation.
+        [{ childLinkSession: LINK_SESSION, noSenderThread: true }, linkScope(LINK_SESSION)],
         [{ childLinkSession: LINK_SESSION, runStatus: "completed" }, linkScope(LINK_SESSION)],
       ];
       // Nothing about a request in a thread the link did not delegate, not even that it ended.
@@ -651,6 +703,28 @@ it.effect(
         );
       }
     }),
+);
+
+it.effect("is a linked accept from a full-access, default-mode caller still refused?", () =>
+  run(
+    {
+      childLinkSession: LINK_SESSION,
+      item: approvalItem({
+        options: [
+          { decision: "accept", label: "Yes" },
+          { decision: "decline", label: "No" },
+        ],
+      }),
+    },
+    ({ dispatched }) =>
+      Effect.gen(function* () {
+        // The link is full access and not narrowed: no adapter says an agent may accept yet.
+        const result = yield* call(decide("accept"), linkScope(LINK_SESSION));
+        expect(failure(result)).toMatchObject({ code: "capability_denied" });
+        expect(failure(result).message).toContain("unattested");
+        expect(dispatched).toEqual([]);
+      }),
+  ),
 );
 
 it.effect(

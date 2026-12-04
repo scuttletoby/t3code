@@ -196,17 +196,60 @@ const runOfRequest = (
     : (records.nodes.find((node) => node.id === nodeId)?.runId ?? null);
 };
 
-/** Here: the request waits in a run of `task` that has not ended (localTaskPrompts.ts's rule). */
+type Run = OrchestrationV2ThreadProjection["runs"][number];
+
+/**
+ * The run whose message started this work: a server's restart or usage-limit continuation counts
+ * as the run it continues. A continuation of a run that is gone, or a loop, has none (fails closed).
+ */
+const startingRun = (runs: ReadonlyArray<Run>, run: Run): Run | undefined => {
+  const seen = new Set<string>();
+  let current = run;
+  while (!seen.has(current.id)) {
+    seen.add(current.id);
+    const source = current.restartContinuationOfRunId ?? current.usageLimitContinuationOfRunId;
+    if (source === undefined) return current;
+    const next = runs.find((candidate) => candidate.id === source);
+    if (next === undefined) return undefined;
+    current = next;
+  }
+  return undefined;
+};
+
+const startingMessage = (
+  records: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+  run: Run,
+) => {
+  const start = startingRun(records.runs, run);
+  const message =
+    start === undefined
+      ? undefined
+      : records.messages.find((candidate) => candidate.id === start.userMessageId);
+  return start === undefined || message === undefined ? undefined : { run: start, message };
+};
+
+/**
+ * Here: the request waits in a run of `task` that has not ended (localTaskPrompts.ts's rule) and
+ * that the parent's own agent started. Upstream also marks with a task of the parent a run the
+ * owner, another agent or a server wake started after the task's result; that run is not the task's.
+ */
 export const requestInLocalTask = (
   task: TaskRef,
   child: Pick<
     OrchestrationV2ThreadProjection,
-    "runs" | "nodes" | "runtimeRequests" | "contextTransfers"
+    "runs" | "nodes" | "runtimeRequests" | "contextTransfers" | "messages"
   >,
   requestId: RuntimeRequestId,
 ): boolean => {
   const runId = runOfRequest(child, requestId);
-  return runId !== null && openTaskRuns(task, child).has(runId);
+  if (runId === null || !openTaskRuns(task, child).has(runId)) return false;
+  const run = child.runs.find((candidate) => candidate.id === runId);
+  const start = run === undefined ? undefined : startingMessage(child, run);
+  return (
+    start !== undefined &&
+    start.message.createdBy === "agent" &&
+    start.message.senderThreadId === task.threadId
+  );
 };
 
 type LinkCall = {
@@ -234,8 +277,10 @@ export const isLinkedTaskThread = (
 };
 
 /**
- * There, in such a thread: the request is in an unended run that thread's agent started (its
- * first message, or one the link sent for it), not a turn the owner or another thread started.
+ * There, in such a thread: the request is in an unended run the delegation started: the thread's
+ * first run (the launch's own message), or one a message the link sent for that thread started.
+ * Not a turn the owner, another thread here, a server wake or a client with no thread (a local MCP
+ * credential, a link call that names no sender) started.
  */
 export const requestInLinkedTask = (
   records: Pick<
@@ -250,15 +295,23 @@ export const requestInLinkedTask = (
   const runId = runOfRequest(records, requestId);
   const run = records.runs.find((candidate) => candidate.id === runId);
   if (run === undefined || ThreadManagement.isTerminalRunStatus(run.status)) return false;
-  const message = records.messages.find((candidate) => candidate.id === run.userMessageId);
-  return (
-    message !== undefined &&
-    message.createdBy === "agent" &&
-    message.senderThreadId === undefined &&
-    (message.linkedSender === undefined ||
-      (message.linkedSender.environmentId === sender.environmentId &&
-        message.linkedSender.threadId === sender.threadId))
+  const start = startingMessage(records, run);
+  if (start === undefined) return false;
+  const { message } = start;
+  if (message.createdBy !== "agent" || message.senderThreadId !== undefined) return false;
+  if (message.linkedSender !== undefined) {
+    return (
+      message.linkedSender.environmentId === sender.environmentId &&
+      message.linkedSender.threadId === sender.threadId
+    );
+  }
+  // No sender named: only the launch's own message, the thread's first run, is the delegation's.
+  const first = records.runs.reduce<Run | undefined>(
+    (earliest, candidate) =>
+      earliest === undefined || candidate.ordinal < earliest.ordinal ? candidate : earliest,
+    undefined,
   );
+  return first !== undefined && first.id === start.run.id && message.creationSource === "mcp";
 };
 
 /** JSON-like text with object keys sorted at every level, so equal answers give equal text. */
