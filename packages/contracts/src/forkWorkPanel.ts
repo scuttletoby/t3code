@@ -148,6 +148,8 @@ export const ForkSlotQueue = Schema.Struct({
   items: Schema.Array(ForkSlotQueueItem),
   /** Queued items left out past the list's cap. */
   more: NonNegativeInt,
+  /** Set when a read cap left files unread (too many, or too big): what was left out. */
+  note: Schema.optionalKey(Schema.String),
 });
 export type ForkSlotQueue = typeof ForkSlotQueue.Type;
 
