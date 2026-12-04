@@ -6501,7 +6501,7 @@ class MadeTextRunAsShellTest(Case):
         # Question: does output that is no script (an argument, data for a command, an allow-listed stage that
         # prints harmless text) still pass?
         self.check(['eval "$(cat ok.txt)"', 'source <(cat ok.sh)', 'bash -s <<< "$(cat ok.txt)"',
-                    'source <(echo echo hi)', 'eval "$(echo export A=1)"', "bash -c 'cd \"$1\" && ls' _ \"$(pwd)\"",
+                    'source <(echo echo hi)', 'eval "$(echo export A=1)"', "bash -c 'ls \"$1\"' _ \"$(pwd)\"",
                     'diff <(rev x.rev) <(cat ok.sh)', 'echo "$(rev x.rev)"', 'cat <(rev x.rev)',
                     'read -r a b <<< "$(rev x.rev)"', 'while read -r l; do echo "$l"; done < <(rev x.rev)',
                     'bash -n <(rev x.rev)', "eval 'echo \"$(date)\"'", 'X=$(rev x.rev); echo "$X"',
@@ -6568,7 +6568,7 @@ class MadeTextRunAsShellTest(Case):
         'glued and file flags': ['node --eval="$(rev px.rev)"', 'node --print="$(rev px.rev)"',
                                  'xargs -a <(rev x.rev) -I{} bash -c {}', 'xargs --arg-file=<(rev x.rev) sh -c'],
     }
-    ROUND2_PASS = ['taskset 1 make -C "$(pwd)"', 'strace -f ls "$(pwd)"', 'sudo -u x bash -c \'cd "$1"\' _ "$(pwd)"',
+    ROUND2_PASS = ['taskset 1 make -C "$(pwd)"', 'strace -f ls "$(pwd)"', 'sudo -u x bash -c \'ls "$1"\' _ "$(pwd)"',
                    'sudo -s \'ls\'', '{ cat; } < <(echo hi)',
                    'node --eval="console.log(1)"', 'xargs -a <(git ls-files) wc -l',
                    'files=(); while read -r f; do files+=("$f"); done < <(git ls-files)',
@@ -6593,6 +6593,13 @@ class MadeTextRunAsShellTest(Case):
     def test_round2_new_places_keep_everyday_forms(self):
         # Question: do the round 2 places leave launchers, groups, functions and flags with harmless words alone?
         self.check(self.ROUND2_PASS, False)
+
+    def test_cd_in_a_c_text_with_words_stays_refused(self):
+        # Question: does a -c text that holds cd and is handed words stay refused when one word is a $(..)? These
+        # two rows passed in this PR before main's #1429 rule (a -c text with words may hold only commands that
+        # read a name; cd is none); the rows contradict, so the refusal is kept. The same rows with `ls "$1"` pass
+        # above: a $(..) handed in as a word is no script.
+        self.check(["bash -c 'cd \"$1\" && ls' _ \"$(pwd)\"", 'sudo -u x bash -c \'cd "$1"\' _ "$(pwd)"'], True)
 
     def test_typed_plus_assign_from_input_is_refused(self):
         # Question: is `x+=$l` in a read loop refused when the text makes x integer (bash reads += as arithmetic,
