@@ -1,10 +1,12 @@
 /**
  * Fork: a thread started by a narrower thread (`t3_thread_launch`, `create_threads`, a
  * `schedule_task` whose runs start new threads, a `t3_thread_transfer` fork) is refused unless its
- * profile is within the starter's. The assistant's lineage, and one marked outside input
- * (`outsideInputMarks.ts`), mark what they start or are refused; `delegate_task` cuts to the parent.
+ * profile is within the starter's or the starter is the assistant. The assistant's lineage, and one
+ * marked outside input, mark what they start or are refused; `delegate_task` cuts to the parent.
  */
 import {
+  currentAssistantThreadId,
+  type EnvironmentId,
   OrchestratorMcpFailure,
   type OrchestrationV2ThreadShell,
   type ProjectId,
@@ -26,6 +28,7 @@ import {
   makeThreadMcpProfiles,
 } from "./claudeMcpProfile.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
+import * as PendingRequestDecision from "./pendingRequestDecision.ts";
 import {
   isEveryMcpTool,
   isWithinMcpProfile,
@@ -118,10 +121,24 @@ const markIfAssistant = (
       );
 
 /**
+ * The thread that holds `threadRoles.assistant` now (assistantSenderRole.ts; `null` when unread)
+ * may start work in any project here, as the owner decided. Only a launch whose new thread has an
+ * id, so it is marked first and gets the owner's rule; threads it started keep the check.
+ */
+const startsWorkAnywhere = (
+  launcher: LineageThread,
+  own: McpProfileResolved,
+  launched: Launched,
+): boolean =>
+  own.assistantLineage &&
+  launched.threadId !== undefined &&
+  launcher.id === currentAssistantThreadId();
+
+/**
  * Refuses a launch whose new top-level thread in `projectId` would get anything the launcher's
- * profile does not keep. No calling thread is not checked. The assistant's lineage, on any
- * profile, marks the new thread, so it gets the owner's rule though it has no parent; a lineage
- * marked outside input marks it too, so it gets the read host tools at most.
+ * profile does not keep, unless the launcher is the assistant; no calling thread is not checked.
+ * The assistant's lineage marks the new thread, so it gets the owner's rule though it has no
+ * parent; a lineage marked outside input marks it too, so it gets the read host tools at most.
  */
 export const makeLaunchMcpProfileCheck = Effect.gen(function* () {
   const reads = yield* makeThreadMcpProfileReads;
@@ -134,7 +151,9 @@ export const makeLaunchMcpProfileCheck = Effect.gen(function* () {
     if (launcher === undefined) return;
     const profileFor = yield* Effect.mapError(reads, launcherUnknown);
     const own = yield* Effect.mapError(profileFor(launcher), launcherUnknown);
-    if (!isEveryMcpTool(own.profile)) yield* checkWithin(profileFor, own, launched);
+    if (!isEveryMcpTool(own.profile) && !startsWorkAnywhere(launcher, own, launched)) {
+      yield* checkWithin(profileFor, own, launched);
+    }
     yield* markIfAssistant(marks, own, launched.threadId);
     yield* outsideInput.carry(launcher, launched.threadId, "the new thread");
   });
@@ -420,6 +439,7 @@ export const refuseUnlessHere = (caller: {
 const FORK_TOOL = "t3_thread_transfer" satisfies keyof (typeof ThreadToolkit)["tools"];
 const SCHEDULE_TOOL = "schedule_task" satisfies keyof (typeof OrchestratorToolkit)["tools"];
 const RUN_NOW_TOOL = "run_scheduled_task_now" satisfies keyof (typeof ThreadToolkit)["tools"];
+const PENDING_TOOL = "t3_pending_request" satisfies keyof (typeof ThreadToolkit)["tools"];
 type ForkParams = Tool.Parameters<(typeof ThreadToolkit)["tools"][typeof FORK_TOOL]>;
 type ScheduleParams = Tool.Parameters<(typeof OrchestratorToolkit)["tools"][typeof SCHEDULE_TOOL]>;
 const ACTION = "action" satisfies keyof ForkParams;
@@ -428,14 +448,16 @@ const TASK_ID = "scheduledTaskId" satisfies keyof ScheduleParams;
 
 /**
  * A call forwarded to another machine, checked before it is sent (the machine there sees no calling
- * thread): the model policy first ({@link ModelPolicyCheck.checkForwarded}), then a narrowed caller's
+ * thread): model policy, an approval's decision only for an own task there, then a narrowed caller's
  * call that may start a thread there (a fork, a scheduled task change or run). A refusal sends nothing.
  */
 export const checkForwarded = Effect.fn("LaunchMcpProfile.forwarded")(function* (
   tool: string,
   params: object,
+  environmentId: EnvironmentId | undefined,
 ) {
   yield* ModelPolicyCheck.checkForwarded(tool, params);
+  if (tool === PENDING_TOOL) yield* PendingRequestDecision.checkForwarded(params, environmentId);
   const input = params as { readonly [ACTION]?: unknown; readonly [TASK_ID]?: unknown };
   const done =
     tool === FORK_TOOL && input[ACTION] === FORK_ACTION
