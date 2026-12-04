@@ -257,12 +257,14 @@ export class SlotGate extends Context.Service<
     /** The dispatch named the child: its entry ends as soon as the child shows a run. */
     readonly started: (token: SlotToken | null, childThreadId: ThreadId) => Effect.Effect<void>;
     /**
-     * The dispatch ended, whichever way (call it from a finalizer). Without a started child the
-     * slot is free again at once; a started child that shows no run yet still counts for the
-     * start grace, and so does a message queued into a running thread (`intoThreadId`), while
-     * that thread shows no run. Calling it again does nothing more.
+     * The dispatch ended (call it from a finalizer): free at once without a started child or with
+     * `unused` (rejected, nothing queued); else counted for the start grace while it shows no run
+     * (a queued `intoThreadId` message too). Calling it again does nothing more.
      */
-    readonly release: (token: SlotToken | null) => Effect.Effect<void>;
+    readonly release: (
+      token: SlotToken | null,
+      options?: { readonly unused?: boolean },
+    ) => Effect.Effect<void>;
     /** The wait service gives the gate the slots its store holds (once, when it starts). */
     readonly attachReservations: (stored: StoredReservations) => Effect.Effect<void>;
     /**
@@ -1836,14 +1838,18 @@ const make = Effect.gen(function* () {
             }),
           ).pipe(Effect.andThen(observer.started(token, childThreadId))),
     ),
-    release: Effect.fn("SlotGate.release")(function* (token: SlotToken | null) {
+    release: Effect.fn("SlotGate.release")(function* (
+      token: SlotToken | null,
+      options?: { readonly unused?: boolean },
+    ) {
       if (token === null) return;
       const nowMs = yield* Clock.currentTimeMillis;
       yield* Ref.update(entries, (current) =>
         current.flatMap((entry) =>
           entry.token !== token
             ? [entry]
-            : entry.childThreadId === undefined && entry.queuedInto === undefined
+            : options?.unused === true ||
+                (entry.childThreadId === undefined && entry.queuedInto === undefined)
               ? []
               : [entry.endedAtMs === undefined ? { ...entry, endedAtMs: nowMs } : entry],
         ),

@@ -17,6 +17,7 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
@@ -126,13 +127,21 @@ export interface MachineLostOptions {
 }
 
 /**
+ * One notice of an episode. `rejected`: the engine refused its command (the parent was archived
+ * in between, say); that id is refused again for good, so it is final for that episode, never
+ * retried.
+ */
+type Told = "unsent" | "sent" | "rejected";
+
+/**
  * What is known to be sent for one task's current episode: read from the receipts the first time
- * it is seen. An episode whose back notice is sent is over: the next one starts unsent.
+ * it is seen. An episode is over once its back notice is sent or rejected, or once the machine
+ * answers after its lost notice was rejected: the next one starts unsent.
  */
 interface Sent {
   episode: number;
-  lost: boolean;
-  back: boolean;
+  lost: Told;
+  back: Told;
 }
 
 const commandsOf = (id: string, episode: number) => ({
@@ -154,24 +163,36 @@ export const make = Effect.fn("RemoteTaskMachineLost.make")(function* (
   /** Warned once until it works again, so a broken parent is not logged every tick. */
   const warned = new Set<string>();
 
-  const accepted = (commandId: CommandId) =>
+  const toldOf = (commandId: CommandId) =>
     receipts
       .getByCommandId(commandId)
-      .pipe(Effect.map((receipt) => Option.isSome(receipt) && receipt.value.status !== "rejected"));
+      .pipe(
+        Effect.map((receipt): Told =>
+          Option.isNone(receipt)
+            ? "unsent"
+            : receipt.value.status === "rejected"
+              ? "rejected"
+              : "sent",
+        ),
+      );
 
   /** Notices refused by the gate, whose places in its line are kept: place key -> task id. */
   let waiting = new Map<string, string>();
 
-  /** The first episode not told whole (lost and back): what the receipts say, else memory. */
+  /**
+   * The first episode not told whole (lost and back): what the receipts say, else memory. One
+   * whose lost notice was rejected stays current: the receipts cannot say whether its outage
+   * ended, so a restart sends nothing for it (it may miss telling the next outage, never doubles).
+   */
   const sentOf = Effect.fn("RemoteTaskMachineLost.sentOf")(function* (id: string) {
     const known = sentByTask.get(id);
     if (known !== undefined) return known;
     let episode = 1;
     while (true) {
       const commands = commandsOf(id, episode);
-      const lost = yield* accepted(commands.lost);
-      const back = lost && (yield* accepted(commands.back));
-      if (!back) {
+      const lost = yield* toldOf(commands.lost);
+      const back = lost === "sent" ? yield* toldOf(commands.back) : "unsent";
+      if (back === "unsent") {
         const sent: Sent = { episode, lost, back };
         sentByTask.set(id, sent);
         return sent;
@@ -181,8 +202,10 @@ export const make = Effect.fn("RemoteTaskMachineLost.make")(function* (
   });
 
   /**
-   * One notice into the parent, queued after its active run; false: no slot now, next tick. A
-   * refused notice is put in `asked`: its place is kept while it stays owed.
+   * One notice into the parent, queued after its active run; `unsent`: no slot now, next tick. A
+   * refused notice is put in `asked`: its place is kept while it stays owed. Its receipt is read
+   * before the gate is asked: one already there is final (sent, or rejected for good), so no slot
+   * is taken for a send that cannot happen. A dispatch the engine rejects ends its slot unspent.
    */
   const send = Effect.fn("RemoteTaskMachineLost.send")(function* (
     task: OrchestrationV2Subagent,
@@ -195,6 +218,8 @@ export const make = Effect.fn("RemoteTaskMachineLost.make")(function* (
       readonly summary: string;
     },
   ) {
+    const known = yield* toldOf(notice.commandId);
+    if (known !== "unsent") return known;
     const key = `${PLACE}${notice.commandId}`;
     const slot = yield* admitSend(gate, {
       callerThreadId: task.threadId,
@@ -204,28 +229,49 @@ export const make = Effect.fn("RemoteTaskMachineLost.make")(function* (
       // Asked again each tick (1 min) while refused: it keeps its place in line, but holds a free
       // slot only `SlotGate.LINE_HOLD` (15 s) without asking, as a pull request watch does.
       place: { key, staleAfter: NOTICE_PLACE_STALE },
+      // Ended below: queued into the parent, or nothing at all when the dispatch failed.
+      endsItself: true,
     });
     if (slot.type === "refuse") {
       asked.set(key, `${task.threadId}:${task.id}`);
-      return false;
+      return "unsent" as const;
     }
-    yield* threads.dispatch({
-      type: "message.dispatch",
-      commandId: notice.commandId,
-      threadId: task.threadId,
-      messageId: notice.messageId,
-      text: notice.text,
-      notification: {
-        source: { kind: "delegated_task", taskIds: [task.id] },
-        outcome: "updated",
-        summary: notice.summary,
-      },
-      attachments: [],
-      dispatchMode: { type: "queue_after_active" },
-      createdBy: "agent",
-      creationSource: "server",
-    });
-    return true;
+    const dispatched = yield* (
+      threads
+        .dispatch({
+          type: "message.dispatch",
+          commandId: notice.commandId,
+          threadId: task.threadId,
+          messageId: notice.messageId,
+          text: notice.text,
+          notification: {
+            source: { kind: "delegated_task", taskIds: [task.id] },
+            outcome: "updated",
+            summary: notice.summary,
+          },
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        })
+        // Stopped mid-dispatch (the server stops): it may have queued, so it counts as sent.
+        .pipe(
+          Effect.onInterrupt(() => slot.end(task.threadId)),
+          Effect.exit,
+        )
+    );
+    if (Exit.isSuccess(dispatched)) {
+      yield* slot.end(task.threadId);
+      return "sent" as const;
+    }
+    // Rejected (now, or before by another process): final for this episode, not retried, and
+    // its slot is free at once. Any other failure may have queued it: it counts as before.
+    if ((yield* toldOf(notice.commandId)) === "rejected") {
+      yield* slot.unused();
+      return "rejected" as const;
+    }
+    yield* slot.end(task.threadId);
+    return yield* Effect.failCause(dispatched.cause);
   });
 
   /** The open task, or null when it ended, was disposed, or its parent is gone. */
@@ -263,7 +309,7 @@ export const make = Effect.fn("RemoteTaskMachineLost.make")(function* (
     if (since === null && probed !== "answers") return true;
     const sent = yield* sentOf(id);
     const commands = commandsOf(id, sent.episode);
-    if (since !== null && !sent.lost) {
+    if (since !== null && sent.lost === "unsent") {
       sent.lost = yield* send(task, instanceId, asked, {
         commandId: commands.lost,
         messageId: MessageId.make(`${LOST_MESSAGE}${id}:${sent.episode}`),
@@ -271,15 +317,17 @@ export const make = Effect.fn("RemoteTaskMachineLost.make")(function* (
         summary: `Delegated task${quoted(task)}: ${remote.label} does not answer`,
       });
     }
-    if (probed === "answers" && sent.lost && !sent.back) {
+    if (probed === "answers" && sent.lost === "sent" && sent.back === "unsent") {
       sent.back = yield* send(task, instanceId, asked, {
         commandId: commands.back,
         messageId: MessageId.make(`${BACK_MESSAGE}${id}:${sent.episode}`),
         text: backText(task),
         summary: `Delegated task${quoted(task)}: ${remote.label} answers again`,
       });
-      // Told whole: a later outage is the next episode.
-      if (sent.back) sentByTask.set(id, { episode: sent.episode + 1, lost: false, back: false });
+    }
+    // Told whole (or as much as the engine takes): a later outage is the next episode.
+    if (probed === "answers" && (sent.lost === "rejected" || sent.back !== "unsent")) {
+      sentByTask.set(id, { episode: sent.episode + 1, lost: "unsent", back: "unsent" });
     }
     return true;
   });
