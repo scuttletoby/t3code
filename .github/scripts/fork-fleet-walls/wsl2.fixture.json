@@ -252,14 +252,8 @@
     ],
     "userns": [
       {
-        "proc/sys/user/max_user_namespaces": "15000\n"
-      },
-      {
-        "proc/sys/user/max_user_namespaces": null
-      },
-      {
         "proc/sys/user/max_user_namespaces": "15000\n",
-        "proc/sys/kernel/unprivileged_userns_clone": "1\n"
+        "proc/sys/kernel/seccomp/actions_avail": "kill_process kill_thread allow\n"
       }
     ],
     "resolv": [
