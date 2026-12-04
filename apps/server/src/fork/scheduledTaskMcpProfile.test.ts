@@ -58,6 +58,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as AgentSlotRoutes from "./agentSlotRoutes.ts";
 import * as ScheduledTaskMcpProfile from "./scheduledTaskMcpProfile.ts";
 import { type SlotWorld, slotGateOver, slotWorld } from "./slotWorld.testkit.ts";
+import * as ThreadStarters from "./threadStarters.ts";
 
 /** Written out, not imported, so these tests also run (and fail) on code without the record. */
 const FILE = "scheduled-task-mcp-profiles.json";
@@ -234,6 +235,7 @@ const serviceDependencies = (settings: object, world: World) => {
   return Layer.mergeAll(
     serverSettings,
     gate,
+    ThreadStarters.layer.pipe(Layer.provide(NodeCrypto.layer)),
     ManagedPolicy.layerTest(),
     Layer.mock(ThreadLaunchService.ThreadLaunchService)({
       launch: (input) =>
@@ -1969,6 +1971,30 @@ it.effect("a change that races the owner's move of the task's thread is refused,
           });
         }),
       );
+    }),
+  ),
+);
+
+it.effect("a run's new thread records the thread that saved its task as its starter (#808)", () =>
+  held(
+    Effect.gen(function* () {
+      const world = newWorld();
+      yield* withService(NARROWED, world, (service) =>
+        Effect.gen(function* () {
+          yield* asCaller(service.upsert(task("task:started")));
+          yield* service.runNow({ id: ScheduledTaskId.make("task:started") });
+        }),
+      );
+      expect(world.launched).toHaveLength(1);
+      const config = yield* ServerConfig.ServerConfig;
+      const path = yield* Path.Path;
+      const store = yield* ThreadStarters.make({
+        directory: path.join(config.stateDir, "thread-starters"),
+      });
+      expect(yield* store.startedBy(ThreadId.make("thread:launched-1"))).toEqual({
+        environmentId: null,
+        threadId: CALLER,
+      });
     }),
   ),
 );
