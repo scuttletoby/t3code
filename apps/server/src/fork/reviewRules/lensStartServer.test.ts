@@ -1153,8 +1153,10 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
               path.join(config.stateDir, "review-round-sends.json"),
               JSON.stringify({ version: 1, sends: [pending] }),
             );
-            yield* makeLensStartServer(rounds);
-            yield* Deferred.await(first);
+            // The server stops (its scope closes) before the state folder goes, as at a real shutdown.
+            yield* Effect.scoped(
+              makeLensStartServer(rounds).pipe(Effect.andThen(Deferred.await(first))),
+            );
           }).pipe(Effect.provide(scene({ current: gh.script }, orchestrator())));
           assert.deepStrictEqual(
             sent.map((message) => [message.threadId, message.messageId]),
@@ -1163,6 +1165,71 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
           // The head was read first: a send for a head that moved would be dropped.
           assert.isTrue(gh.asked.some((args) => args[1] === "repos/owner/repo/pulls/7"));
         }),
+      );
+
+      it.effect(
+        "a server stopped half-way through a pending send leaves it pending; the next start sends it",
+        () =>
+          Effect.gen(function* () {
+            const gh = github(HEAD);
+            const key = `review-round-arm:7:${HEAD}`;
+            const pending = {
+              key,
+              idKey: key,
+              projectId: PROJECT,
+              pr: 7,
+              head: HEAD,
+              reporter: CHILD_THREAD,
+              parent: THREAD,
+              role: "parent",
+              to: THREAD,
+              text: "Call lens_arm for #7",
+              fix: null,
+              state: "pending",
+            };
+            const { sent, first, rounds } = yield* roundsOf;
+            // The first server's send never answers: it is under way when the server stops.
+            const entered = yield* Deferred.make<void>();
+            let stopped = false;
+            const hanging: LensStartRounds = {
+              deliver: () =>
+                Deferred.succeed(entered, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.onInterrupt(() =>
+                    Effect.sync(() => {
+                      stopped = true;
+                    }),
+                  ),
+                ),
+            };
+            const stored = yield* Effect.gen(function* () {
+              const config = yield* ServerConfig;
+              const fs = yield* FileSystem.FileSystem;
+              const path = yield* Path.Path;
+              const file = path.join(config.stateDir, "review-round-sends.json");
+              yield* fs.makeDirectory(config.stateDir, { recursive: true });
+              yield* fs.writeFileString(file, JSON.stringify({ version: 1, sends: [pending] }));
+              yield* Effect.scoped(
+                makeLensStartServer(hanging).pipe(Effect.andThen(Deferred.await(entered))),
+              );
+              // Stopped: its send ended with it, and the record still waits.
+              assert.isTrue(stopped, "the stopped server's send was not stopped");
+              const left = JSON.parse(yield* fs.readFileString(file)).sends;
+              // It runs again on the same state folder: the send goes out, once.
+              yield* Effect.scoped(
+                makeLensStartServer(rounds).pipe(Effect.andThen(Deferred.await(first))),
+              );
+              return left;
+            }).pipe(Effect.provide(scene({ current: gh.script }, orchestrator())));
+            assert.deepStrictEqual(
+              stored.map((record: { state: string }) => record.state),
+              ["pending"],
+            );
+            assert.deepStrictEqual(
+              sent.map((message) => [message.threadId, message.messageId]),
+              [[THREAD, `${key}:${THREAD}`]],
+            );
+          }),
       );
 
       it.effect("a report no stored child made takes no step: nothing is read or sent", () =>
