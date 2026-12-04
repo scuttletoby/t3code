@@ -2409,7 +2409,12 @@ case "${1-}:$#" in
   stop:2)
     # The lane's sudoers rule allows `stop lane-*`: such a NAME must be a lane job's, all of it.
     if [[ $2 == lane-* ]]; then lane_name_ok "$2"; else name_ok "$2"; fi
-    "$SYSTEMCTL" stop -- "fork-fleet-$2.service"
+    # A lane job's unit that systemd no longer has (exit 5, not loaded) is stopped already: so a stop that died after
+    # systemctl stop, before lane_stopped kept gone, is mended by the next stop, which keeps it then (#1188).
+    rc=0
+    "$SYSTEMCTL" stop -- "fork-fleet-$2.service" || rc=$?
+    if ((rc == 5)) && [[ $2 =~ $LANE_NAME ]]; then rc=0; fi
+    ((rc == 0)) || exit "$rc"
     # A lane unit is not collected: one that had ended already stays failed until it is let go.
     if [[ $2 =~ $LANE_NAME ]]; then
       "$SYSTEMCTL" reset-failed -- "fork-fleet-$2.service" 2>/dev/null || true

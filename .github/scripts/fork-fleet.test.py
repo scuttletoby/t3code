@@ -1685,7 +1685,9 @@ class Launcher(unittest.TestCase):
                      f'else printf %s {shlex.quote(SHOWN)}; fi; }} | if [[ " $* " == *" --all "* ]]; then cat; '
                      'else grep -v "=$"; fi; exit 0; fi; '
                      'cat -- "$REC/user-${!#}" 2>/dev/null; exit 0 ;; '
-                     'stop) printf "%s\\n" "$*" >> "$REC/stopped" ;; '
+                     # $REC/stop-not-loaded: systemd no longer has the unit (exit 5, as systemctl says so).
+                     'stop) printf "%s\\n" "$*" >> "$REC/stopped"; [[ ! -e $REC/stop-not-loaded ]] || '
+                     '{ echo "Failed to stop ${!#}: Unit ${!#} not loaded." >&2; exit 5; } ;; '
                      # $REC/kill-leaves: the name of a file the kill makes (procs-UID: that user's processes
                      # stay; pgrep-fails); $REC/systemctl-hangs: kill and kill_unit's show never answer.
                      'kill) printf "%s\\n" "$*" >> "$REC/killed"; [[ ! -e $REC/systemctl-hangs ]] || exec sleep 60; '
@@ -3397,6 +3399,14 @@ class Launcher(unittest.TestCase):
         os.remove(os.path.join(self.rec, 'systemd-run'))
         self.assertEqual(self.launch('stop', self.LANE_NAME).returncode, 0)
         self.assertEqual(self.lane_result(), {'state': 'gone'})
+        # A stop that died after systemctl stop, before it kept gone: the next stop, which systemd answers not
+        # loaded (exit 5), keeps it then. A runner's NAME not loaded still fails.
+        os.remove(self.path(f'run/{self.LANE_NAME}.result'))
+        self.write('rec/stop-not-loaded', '', 0o644)
+        self.assertEqual(self.launch('stop', self.LANE_NAME).returncode, 0)
+        self.assertEqual(self.lane_result(), {'state': 'gone'})
+        self.assertEqual(self.launch('stop', self.NAME).returncode, 5)
+        os.remove(os.path.join(self.rec, 'stop-not-loaded'))
         os.remove(os.path.join(self.rec, 'units'))                         # let go: no unit of that name left
         self.assertEqual(self.launch('prune').returncode, 0)
         self.assertFalse(os.path.exists(self.path(f'var/runners/{self.LANE_NAME}')))
