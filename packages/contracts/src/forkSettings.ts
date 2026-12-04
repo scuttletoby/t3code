@@ -327,7 +327,13 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   placementNeeds: "replace",
   // One orchestrator per project entry, so two people setting different projects keep both; two
   // saves of the same project, the last one wins.
-  threadRoles: { fields: { assistant: "replace", orchestrators: { replaceEntries: {} } } },
+  threadRoles: {
+    fields: {
+      assistant: "replace",
+      orchestrators: { replaceEntries: {} },
+      subOrchestrators: { replaceEntries: {} },
+    },
+  },
   assistant: "merge-fields",
   stopFinishedChildren: "merge-fields",
   childPullRequestWatch: "replace",
