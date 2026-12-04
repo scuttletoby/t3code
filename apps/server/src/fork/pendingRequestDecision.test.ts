@@ -364,6 +364,40 @@ it.effect("does list mark the owner's approvals (own ask rule, or no item read)?
   }),
 );
 
+it.effect(
+  "does list offer nothing for an approval the caller cannot answer (an owner-started run, a thread it did not delegate)?",
+  () =>
+    Effect.gen(function* () {
+      const cases: ReadonlyArray<readonly [World, McpInvocationContext.McpInvocationScope]> = [
+        // The owner's own turn in the task's thread, here or there.
+        [{ ownerTurn: true }, threadScope()],
+        [{ childLinkSession: LINK_SESSION, ownerTurn: true }, linkScope(LINK_SESSION)],
+        // A thread this caller did not delegate: another link's, or a link call naming no thread.
+        [{ childLinkSession: "another-link" }, linkScope(LINK_SESSION)],
+        [{ childLinkSession: LINK_SESSION }, linkScope(LINK_SESSION, null)],
+      ];
+      for (const [world, scope] of cases) {
+        yield* run(world, () =>
+          Effect.gen(function* () {
+            const result = yield* call({ action: "list", threadId: child }, scope);
+            expect(result.structuredContent, JSON.stringify(world)).toMatchObject({
+              approvals: [{ decisions: [], ownerOnly: true }],
+            });
+          }),
+        );
+      }
+      // The delegation's own run, there, still offers both.
+      yield* run({ childLinkSession: LINK_SESSION }, () =>
+        Effect.gen(function* () {
+          const result = yield* call({ action: "list", threadId: child }, linkScope(LINK_SESSION));
+          expect(result.structuredContent).toMatchObject({
+            approvals: [{ decisions: ["decline", "cancel"], ownerOnly: false }],
+          });
+        }),
+      );
+    }),
+);
+
 const localCaller = { environmentId: null, threadId: orchestrator };
 const linkCaller = { environmentId: parentEnv, threadId: orchestrator };
 const childTarget = { environmentId: null, threadId: child };
