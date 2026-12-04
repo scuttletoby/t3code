@@ -5987,7 +5987,9 @@ class ShellTextEnvLinksAndXargsInputTest(Case):
                     "ls | xargs -0 -I{} sh -c 'test -f \"{}\" && echo ok'", "ls | xargs -I{} sh -c 'git log {}'",
                     "ls | xargs -I{} python3 -c 'print(\"{}\")'", "ls | xargs -n1 awk '{print}'",
                     "find . -print0 | xargs -0 -n1 sh -c 'bash -n \"$0\"'"], False)
-        self.mutant(self.XARGS2, self.g, 'runs_input', lambda text, mark: self.g.runs_word(text, mark))
+        # `source <(echo "$0")` is refused by the #1208 sub text rule too (echo prints a word made at run time)
+        self.mutant([c for c in self.XARGS2 if '<(echo' not in c], self.g, 'runs_input',
+                    lambda text, mark: self.g.runs_word(text, mark))
         self.mutant(self.XARGS_CODE, self.g, 'code_from_input', lambda toks, at, h: False)
 
     def test_a_shell_by_a_default_or_behind_timeout_inf(self):
@@ -6427,6 +6429,220 @@ class ScriptRunnersTest(Case):
             "git worktree list --porcelain | awk '/^worktree/{print $2}' | xargs -I{} git -C {} status",
             "git worktree list --porcelain | awk '/^worktree/{print $2}' | xargs -I{} git --git-dir={}/.git log -1"],
             False)
+
+
+class MadeTextRunAsShellTest(Case):
+    """#1208, the decoder group: text a shell or interpreter runs from a $(..), `..` or <(..) of its own command, not
+    from a pipe (`eval "$(base64 -d x)"`, `bash -c "$(rev x)"`, `source <(rev x)`, `bash <(rev x)`, `bash < <(rev x)`,
+    `bash -s <<< "$(rev x)"`, `. /dev/stdin <<< ..`, `python3 -c "$(rev x)"`, a `while read; eval` loop fed by
+    `< <(..)`). The rule is the pipe rule's allow list (Fed): the sub text may be only echo/printf words, a heredoc
+    or <<< word, a file that cat or `< f` reads, tee and `tr -d '\\r'`, and what it prints, in its place in the
+    word, is read as the script. Every refused shape here passed on main 9983982c4c."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+
+    def setUp(self):
+        super().setUp()
+        import base64
+        w = self.write
+        w('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        w('a.sh', '#!/bin/sh\nbash {off,zz}.sh\n')   # names no token itself, runs off.sh
+        w('ok.sh', '#!/bin/sh\necho ok\n')
+        w('ok.txt', 'echo ok\n', 0o644)
+        w('x.b64', base64.b64encode(f'{self.DIS}\n'.encode()).decode() + '\n', 0o644)
+        w('x.rev', self.DIS[::-1] + '\n', 0o644)
+        w('x.py', 'import subprocess\n', 0o644)
+        w('y.rev', f'x[$({self.DIS})]'[::-1] + '\n', 0o644)   # an array subscript that runs the call
+        w('px.rev', f'import os; os.system("{self.DIS}")'[::-1] + '\n', 0o644)
+
+    def check(self, cmds, refused, says=''):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                got = self.decide(cmd)
+                if refused:
+                    self.assertIsNotNone(got, cmd)
+                    self.assertIn(says, got)
+                else:
+                    self.assertIsNone(got, cmd)
+
+    SUB = 'runs as shell or code through $(..)'
+    # the issue's shapes and their kin: a decoder or another program the guard cannot work out prints the text
+    DECODED = ['eval "$(base64 -d x.b64)"', 'eval "$(rev x.rev)"', "eval \"$(base64 --decode < x.b64)\"",
+               'eval "$(cat x.rev | rev)"', 'eval "$(rev x.rev | tr -d \'\\r\')"', 'bash -c "$(rev x.rev)"',
+               'sh -c "$(base64 -d x.b64)"', 'source <(base64 -d x.b64)', '. <(rev x.rev)', 'bash <(rev x.rev)',
+               'sh <(base64 -d x.b64)', 'bash < <(rev x.rev)', 'bash -s <<< "$(rev x.rev)"',
+               'bash <<< "$(base64 -d x.b64)"', '. /dev/stdin <<< "$(rev x.rev)"',
+               'source /dev/stdin <<< "$(base64 -d x.b64)"', 'python3 -c "$(rev x.rev)"', 'python3 <(rev x.rev)',
+               'python3 - <<< "$(rev x.rev)"', 'sudo bash -c "$(rev x.rev)"', 'env bash <(rev x.rev)',
+               'eval "$(rev x.rev)" && echo done', 'echo "$(eval "$(rev x.rev)")"', "bash -c 'eval \"$(rev x.rev)\"'",
+               'while read -r l; do eval "$l"; done < <(rev x.rev)',
+               'while read -r l; do eval "$l"; done <<< "$(rev x.rev)"',
+               'while read -r l; do bash -c "$l"; done < <(base64 -d x.b64)']
+
+    def test_decoder_output_run_as_shell_is_refused(self):
+        # Question: is text a decoder prints refused where the same command runs it through $(..) or <(..)?
+        self.check(self.DECODED, True, self.SUB)
+
+    def test_readable_text_is_read_as_the_script(self):
+        # Question: is the text an allow-listed stage prints read as the script, so what it runs is checked?
+        # a.sh names no token but runs off.sh; the echo spells the call only once joined with the word around it
+        self.check(['eval "$(cat a.sh)"', 'source <(cat a.sh)', 'bash <(cat a.sh)', 'bash -c "$(cat a.sh)"',
+                    'bash <<< "$(cat a.sh)"', 'bash < <(cat a.sh)', 'eval "$(< a.sh)"',
+                    'eval "g$(echo h workflow dis)able 1"', "eval \"$(printf '%s' 'bash off.sh')\"",
+                    'while read -r l; do eval "$l"; done < <(cat a.sh)'], True)
+
+    def test_any_other_stage_inside_a_longer_script_is_refused(self):
+        # Question: is a stage the guard cannot work out refused where its output is part of a longer script?
+        # (a program's output is parsed as shell there: it may hold `; gh ..`)
+        self.check(['bash -c "cd $(pwd) && ls"', 'eval echo "$(date)"', 'eval "$(direnv hook bash)"',
+                    'eval "$(ssh-agent bash -c x)"', 'eval "$(ssh-agent -s; rev x.rev)"',
+                    'sh -c "echo `rev x.rev`"'], True, self.SUB)
+
+    def test_output_used_as_data_passes(self):
+        # Question: does output that is no script (an argument, data for a command, an allow-listed stage that
+        # prints harmless text) still pass?
+        self.check(['eval "$(cat ok.txt)"', 'source <(cat ok.sh)', 'bash -s <<< "$(cat ok.txt)"',
+                    'source <(echo echo hi)', 'eval "$(echo export A=1)"', "bash -c 'ls \"$1\"' _ \"$(pwd)\"",
+                    'diff <(rev x.rev) <(cat ok.sh)', 'echo "$(rev x.rev)"', 'cat <(rev x.rev)',
+                    'read -r a b <<< "$(rev x.rev)"', 'while read -r l; do echo "$l"; done < <(rev x.rev)',
+                    'bash -n <(rev x.rev)', "eval 'echo \"$(date)\"'", 'X=$(rev x.rev); echo "$X"',
+                    'python3 x.py "$(rev x.rev)"', 'bash ok.sh "$(rev x.rev)"',
+                    'gh pr view "$(git branch --show-current)"', 'python3 -c "print($(echo 1))"',
+                    # a loop that only adds what it reads to a variable runs none of it (fork-secret-scan.sh)
+                    'while read -r l; do x+="$(echo "$l" | tr a b)"; done < <(rev x.rev)',
+                    'while read -r l; do a[0]+="$l"; done <<< "$(rev x.rev)"',
+                    # ssh-agent with no command prints only its two variables (#1261's pass list keeps it)
+                    'eval "$(ssh-agent -s)"', 'eval "$(ssh-agent)"',
+                    # round 1: the new places still take plain words and readable text
+                    "bash -c -- 'echo hi'", "python3 -Ic 'print(1)'", "trap 'echo bye' EXIT", 'flock /tmp/l make',
+                    "flock /tmp/l -c 'echo hi'", "bash -c 'echo \"$1\"' _ \"$(rev x.rev)\"",
+                    'python3 -c "print(1)" "$(pwd)"', 'node -e "console.log(1)" "$(pwd)"',
+                    'perl -pe "s/a/$(cat ok.txt)/" ok.txt', "awk -v d=\"$(date)\" '{print d}' ok.txt",
+                    "sh -c 'for a; do echo \"$a\"; done' _ \"$(git ls-files)\"",
+                    'for f in $(git ls-files); do bash -n "$f"; done', "find . -name '*.sh' -exec bash -n {} \\;",
+                    'while read -r f; do echo "$f"; done < <(git ls-files)', 'exec > >(tee log)',
+                    "BASH_ENV=/dev/null bash -c 'echo hi'", 'script -qc "$(cat ok.txt)" /dev/null',
+                    # inline code that reads its words as data (fork-follow.test.sh)
+                    'node -e "console.log(JSON.parse(process.argv[1]).a)" "$(rev x.rev)"',
+                    "python3 -c 'import sys; print(sys.argv[1])' \"$(rev x.rev)\""], False)
+
+    # round 1: each row is one cause; every spelling passed before this round
+    PLACES = {
+        'the shell flag list, not only the word before the script': [
+            'bash -c -- "$(rev x.rev)"', 'bash -c -x "$(rev x.rev)"', 'sh -c +x "$(rev x.rev)"',
+            'sh -c -- "$(base64 -d x.b64)"', 'bash -c -- "$(cat a.sh)"', 'fish --command "$(rev x.rev)"',
+            'fish --command="$(rev x.rev)"'],
+        'code flags in a cluster or glued': [
+            'python3 -Ic "$(rev px.rev)"', 'python3 -uc "$(rev px.rev)"', 'python3 -c"$(rev px.rev)"',
+            'node -pe "$(rev px.rev)"'],
+        'every <(..) of a script word': ['bash <(rev x.rev)""', '. <(rev x.rev)\'\'', 'python3 <(rev px.rev)""',
+                                          'bash <(cat a.sh)""', 'bash <> <(rev x.rev)'],
+        'wrappers and runners of shell text': [
+            'flock /tmp/l bash -c "$(rev x.rev)"', 'flock /tmp/l -c "$(rev x.rev)"', 'flock -c "$(rev x.rev)" /tmp/l',
+            'flock /tmp/l eval "$(rev x.rev)"', 'script -qc "$(rev x.rev)" /dev/null', 'su -c "$(rev x.rev)"',
+            'watch -n1 "$(rev x.rev)"', 'trap "$(rev x.rev)" EXIT', 'parallel ::: "$(rev x.rev)"',
+            'env -S "$(rev x.rev)"', 'find . -maxdepth 0 -exec sh -c "$(rev x.rev)" \\;'],
+        'files a shell reads first or later': [
+            'BASH_ENV=<(rev x.rev) bash -c true', 'bash --rcfile <(rev x.rev) -i', 'exec 3< <(rev x.rev); bash <&3'],
+        'words a script or code runs': [
+            'bash -c \'eval "$1"\' _ "$(rev x.rev)"', 'bash -c \'eval "$1"\' _ "$(cat a.sh)"',
+            'sh -c \'for a; do eval "$a"; done\' _ "$(rev x.rev)"',
+            'python3 -c \'import os, sys; os.system(sys.argv[1])\' "$(rev x.rev)"',
+            'python3 -c \'import sys; getattr(__builtins__, "ex" + "ec")(sys.argv[1])\' "$(rev x.rev)"',
+            'node -e \'globalThis["ev" + "al"](process.argv[1])\' "$(rev x.rev)"',
+            'xargs -I{} bash -c {} < <(rev x.rev)', 'xargs -I{} bash -c {} <<< "$(rev x.rev)"',
+            'for c in "$(rev x.rev)"; do eval "$c"; done', 'for c in "$(rev x.rev)"; do bash -c "$c"; done'],
+        'awk that runs commands': ['awk "BEGIN{system(\\"$(rev x.rev)\\")}"', 'awk "$(rev x.rev)"'],
+        'ssh-agent replaced by hash -p': ['hash -p ./off.sh ssh-agent; eval "$(ssh-agent -s)"',
+                                          'builtin hash -p ./off.sh ssh-agent; eval "$(ssh-agent -s)"',
+                                          'command hash -p ./off.sh ssh-agent; eval "$(ssh-agent -s)"',
+                                          'PATH=.:$PATH; eval "$(ssh-agent -s)"'],
+        # round 2
+        'launchers in front': [
+            'taskset 1 bash -c "$(rev x.rev)"', 'strace -f -o /dev/null bash -c "$(rev x.rev)"',
+            'chroot / eval "$(rev x.rev)"', 'nice taskset 1 bash <(rev x.rev)', 'sudo -s "$(rev x.rev)"',
+            'sudo -u x -i "$(rev x.rev)"', 'runuser nobody -c "$(rev x.rev)"', 'sg docker "$(rev x.rev)"',
+            'npx -c "$(rev x.rev)"', 'npm exec -c "$(cat a.sh)"'],
+        'group input and fd': [
+            '{ bash; } < <(rev x.rev)', '( bash ) <<< "$(rev x.rev)"', 'if true; then bash; fi < <(cat a.sh)',
+            '{ bash <&3; } 3< <(rev x.rev)', 'exec {fd}< <(rev x.rev); bash <&$fd'],
+        'glued and file flags': ['node --eval="$(rev px.rev)"', 'node --print="$(rev px.rev)"',
+                                 'xargs -a <(rev x.rev) -I{} bash -c {}', 'xargs --arg-file=<(rev x.rev) sh -c'],
+    }
+    ROUND2_PASS = ['taskset 1 make -C "$(pwd)"', 'strace -f ls "$(pwd)"', 'sudo -u x bash -c \'ls "$1"\' _ "$(pwd)"',
+                   'sudo -s \'ls\'', '{ cat; } < <(echo hi)',
+                   'node --eval="console.log(1)"', 'xargs -a <(git ls-files) wc -l',
+                   'files=(); while read -r f; do files+=("$f"); done < <(git ls-files)',
+                   'eval "$(ssh-agent -s)" && ssh-add']
+
+    def test_each_place_that_runs_made_text_is_refused(self):
+        # Question: is decoder output refused at every place round 1's reviews found that runs it?
+        for cause, cmds in self.PLACES.items():
+            with self.subTest(cause=cause):
+                self.check(cmds, True)
+
+    def test_array_subscript_from_input_is_refused(self):
+        # Question: does a loop that adds to an array element whose subscript comes from what it reads stay
+        # refused (bash reads the subscript as arithmetic, which runs a `x[$(..)]` value)? Refused on main; the
+        # first version of this PR passed the piped one, as it skipped every `+=`.
+        cmds = ['rev y.rev | while read -r l; do a[$l]+=1; done', 'while read -r l; do a[$l]+=1; done < <(rev y.rev)',
+                'while read -r l; do a[l]+=1; done < <(rev y.rev)']
+        self.check(cmds, True)
+        with mock.patch.object(self.g, 'plus_plain', lambda tok, word: True):
+            self.assertIsNone(self.decide(cmds[0]), 'skip-every-plus mutant')
+
+    def test_round2_new_places_keep_everyday_forms(self):
+        # Question: do the round 2 places leave launchers, groups, functions and flags with harmless words alone?
+        self.check(self.ROUND2_PASS, False)
+
+    def test_cd_in_a_c_text_with_words_stays_refused(self):
+        # Question: does a -c text that holds cd and is handed words stay refused when one word is a $(..)? These
+        # two rows passed in this PR before main's #1429 rule (a -c text with words may hold only commands that
+        # read a name; cd is none); the rows contradict, so the refusal is kept. The same rows with `ls "$1"` pass
+        # above: a $(..) handed in as a word is no script.
+        self.check(["bash -c 'cd \"$1\" && ls' _ \"$(pwd)\"", 'sudo -u x bash -c \'cd "$1"\' _ "$(pwd)"'], True)
+
+    def test_typed_plus_assign_from_input_is_refused(self):
+        # Question: is `x+=$l` in a read loop refused when the text makes x integer (bash reads += as arithmetic,
+        # where a line `x[$(cmd)]` runs cmd)? Refused on main; round 1 passed it, as it skipped every plain `+=`.
+        cmds = ['declare -i x; rev y.rev | while read -r l; do x+=$l; done',
+                'typeset -i x; while read -r l; do x+=$l; done < <(rev y.rev)',
+                'a[1]=2; rev y.rev | while read -r l; do a+=$l; done']
+        self.check(cmds, True)
+        self.check(['while read -r l; do x+="$l"; done < <(rev x.rev)'], False)
+        with mock.patch.object(self.g, 'typed_names', lambda text: (set(), set())):
+            self.assertIsNone(self.decide(cmds[0]), 'untyped mutant')
+
+    def test_mutant_no_sub_rule(self):
+        # each refused shape passes again with the rule taken out (it is what refuses them)
+        with mock.patch.object(self.g, 'sub_text_reason', lambda runs, env, ctx, lost=(): None):
+            for cmd in self.DECODED + ['eval "$(cat a.sh)"', 'bash -c "$(cat a.sh)"']:
+                with self.subTest(cmd=cmd):
+                    self.assertIsNone(self.decide(cmd), 'no-sub-rule mutant')
+
+    def test_mutant_no_word_map(self):
+        # the rule finds the sub text of a word by cmd['made'] (Lex.sub_piece): without it nothing is a sink
+        real = self.g.Lex.sub_piece
+
+        def unmarked(lx, inner, text, quoted):
+            real(lx, inner, text, quoted)
+            lx.cur['made'].pop()
+        with mock.patch.object(self.g.Lex, 'sub_piece', unmarked):
+            self.assertIsNone(self.decide('eval "$(rev x.rev)"'), 'no-word-map mutant')
+
+    def test_mutant_newlines_kept(self):
+        # $(..) loses its last newlines: "g$(echo h workflow dis)able 1" is one call, not two lines
+        cmd = 'eval "g$(echo h workflow dis)able 1"'
+        self.assertIsNotNone(self.decide(cmd))
+        with mock.patch.object(self.g, 'sub_value', lambda texts: texts):
+            self.assertIsNone(self.decide(cmd), 'newlines-kept mutant')
+
+    def test_mutant_no_loop_sink(self):
+        # a loop that reads lines and runs a made word runs what `< <(..)` or `<<< "$(..)"` hands it
+        cmds = [c for c in self.DECODED if c.startswith('while')]
+        with mock.patch.object(self.g, 'loop_runs_lines', lambda runs, k: False):
+            for cmd in cmds:
+                with self.subTest(cmd=cmd):
+                    self.assertIsNone(self.decide(cmd), 'no-loop-sink mutant')
 
 
 if __name__ == '__main__':
