@@ -30,7 +30,9 @@ problem in its answer (systemMessage, and additionalContext where the event take
                        "readOnlyCommands": ["cat", "head", "tail", "sed", "grep", "ls", ...]},
     "ruleGuard":      {"off": [], "upstreamRepos": ["upstream-owner/repo"], "t3Names": ["t3"],
                        "t3Binaries": ["/opt/t3/bin/t3"],
-                       "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...]}
+                       "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...],
+                       "testJobs": false, "testKind": "test", "testMb": 768,
+                       "testCommands": [{"words": ["vitest"]}, {"words": ["python3", "-m", "pytest"]}, ...]}
   }
 
 The three speed hooks (pollLoop, readSize, batchNudge) differ in one way: a problem in their own part, or in the
@@ -148,6 +150,22 @@ HEAVY_COMMANDS = [
 ]
 
 
+# rule-guard's testCommands (#1538): Node and Python test runs. Where ruleGuard.testJobs is on (heavy works for this
+# machine's agents), each runs only as a heavy job (`heavy --kind <testKind> --mb <testMb> -- <command>`). A row's
+# "words" are read as heavyCommands' are (globs allowed after the first word; flags may stand between them)
+TEST_COMMANDS = [{'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', 'py.test')] + [
+    {'words': ['vp', 'test']}, {'words': ['bun', 'test']}, {'words': ['deno', 'test']}, {'words': ['node', '--test']},
+] + [{'words': [py, *rest]} for py in ('python', 'python3')
+     for rest in (['-m', 'pytest'], ['-m', 'unittest'], ['*.test.py'], ['*test_*.py'], ['*_test.py'])]
+KIND_RE = re.compile(r'^(?=.{1,40}\Z)[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)*\Z')   # heavy_queue.KIND_RE
+
+
+def _kind(value):
+    if not KIND_RE.match(value):
+        return f'must be a heavy kind (lower-case letters, digits, _ -, dotted segments; at most 40), not {value!r}'
+    return None
+
+
 def _rules(value):
     for v in value:
         if v not in RULES:
@@ -234,6 +252,10 @@ SPEC = {
         't3Names': (list, ['t3'], _commands),
         't3Binaries': (list, [], _paths),
         'heavyCommands': (list, HEAVY_COMMANDS, None),
+        'testJobs': (bool, False, None),
+        'testCommands': (list, TEST_COMMANDS, None),
+        'testKind': (str, 'test', _kind),
+        'testMb': (int, 768, _positive),
     },
     'batchNudge': {
         'enabled': (bool, True, None),
@@ -367,7 +389,7 @@ def _record_problem(k, v):
 
 
 ROW_CHECKS = {'refuseScripts': _row_problem, 'projects': _project_problem, 'records': _record_problem,
-              'heavyCommands': _heavy_problem}
+              'heavyCommands': _heavy_problem, 'testCommands': _heavy_problem}
 
 
 def _own(section, hook):

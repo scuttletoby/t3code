@@ -453,7 +453,8 @@ runs them (.github/workflows/fork-checks.yml at REF, with REF's scripts): the sc
 and the seam check, on the commits from the merge-base to HEAD (uncommitted changes are not in them); only a failing
 check's lines are printed. Then the test files the change touches (changed test files, and each changed source file's
 own NAME.test.* beside it, else in the nearest tests/ folder: its own folder's, then each one above) run, once the
-machine's capacity check (t3-capacity [--kind KIND], where it is installed) says OK. *.test.py: python3 -B;
+machine's capacity check (t3-capacity [--kind KIND], where it is installed) says OK, each as a heavy job (heavy
+--kind test) where the machine file's ruleGuard.testJobs is on. *.test.py: python3 -B;
 *.test.sh: bash;
 *.test.{js,cjs,mjs} under .github/, fork-ci/ or fork-kit/: node --test; other *.test.*: vp test run.
 --no-fork-checks skips the fork checks (a repository without them; a missing check otherwise fails).
@@ -636,6 +637,18 @@ def test_commands(tests, vp=('vp',)):
     return ([[*vp, 'test', 'run', *vitest]] if vitest else []) + cmds
 
 
+def test_job():
+    """The words before a test command (#1538): `heavy --kind K --mb N --` where the machine file's
+    ruleGuard.testJobs is on (heavy works for this machine's agents), [] where it is off, None where it is on and no
+    heavy is on PATH (the tests do not run: never bare)."""
+    from agent_guards import config
+    settings, _problem = config.load('ruleGuard')
+    if not settings['testJobs']:
+        return []
+    heavy = shutil.which('heavy')
+    return [heavy, '--kind', settings['testKind'], '--mb', str(settings['testMb']), '--'] if heavy else None
+
+
 def fetch_base(prog, top, base, push=False):
     """The default base, and --push's: fetched when it names a remote's branch (origin/main), so the merge-base, the
     fork checks' default branch and their scripts are the remote's now, as CI's are. A fetch that fails is a note
@@ -756,11 +769,18 @@ def precheck(argv):
             _say(prog, f'capacity check: {last}')
         else:
             _say(prog, 'note: no t3-capacity on this machine: the tests run without a capacity check')
-        for cmd in test_commands(tests, vp or ['vp']):
+        job = test_job()
+        if job is None:
+            failed.append(f'the {len(tests)} test file(s) did not run: this machine runs agents\' tests as heavy jobs '
+                          '(ruleGuard.testJobs) and no `heavy` is on PATH; they never run bare')
+        for cmd in test_commands(tests, vp or ['vp']) if job is not None else []:
+            cmd = job + cmd
             _say(prog, ' '.join(cmd))
             code, _, _ = _run(cmd, cwd=top, capture=False)
             if code != 0:
-                failed.append(f'{" ".join(cmd)} (exit {code})')
+                failed.append(f'{" ".join(cmd)} (exit {code}' + (': heavy gave up waiting for memory, heavy.slice is '
+                                                                 'full; run it again later' if job and code == 76
+                                                                 else '') + ')')
     elif tests_on:
         _say(prog, 'no test file is touched by the change')
     if failed:
