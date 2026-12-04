@@ -8,10 +8,7 @@ export interface ScopedSaveFailure {
  * Fork: runs when a scoped save fails: where it failed and saved (absent when nothing was sent),
  * then the reason each failed server gave, in `failed`'s order.
  */
-export type OnScopedSaveFailed = (
-  failure?: ScopedSaveFailure,
-  reasons?: readonly string[],
-) => void;
+export type OnScopedSaveFailed = (failure?: ScopedSaveFailure, reasons?: readonly string[]) => void;
 
 /** The arguments `OnScopedSaveFailed` gets for a save that reached the servers. */
 export function scopedSaveFailureArgs(
