@@ -1,10 +1,16 @@
+import { it as effectIt } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vite-plus/test";
+
+import agentLearning from "./capacity/agent-learning.json" with { type: "json" };
 
 import { CAPACITY_RULE, capacityLevel, type CapacityFacts } from "./capacityRule.ts";
 import {
   AGENT_PEAK_RUNS,
   AGENT_RUNS_TO_LOWER,
   type AgentPeaks,
+  agentUnitName,
+  makeAgentUnitKinds,
   ENFORCE_START,
   enforceCeilings,
   enforceCosts,
@@ -25,6 +31,7 @@ import {
   decodeAgentPeaks,
   encodeAgentPeaks,
   LIGHT_KIND,
+  readAgentUnit,
   MAX_AGENT_CEILING,
   maxRaises,
   OBSERVE_START_PRESSURE,
@@ -371,6 +378,53 @@ const runsOf = (kind: string, mb: number, count: number) => {
 };
 
 describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
+  it("reads every scope unit of agent-learning.json as the host kit does", () => {
+    for (const testCase of agentLearning.units) {
+      expect([testCase.unit, readAgentUnit(testCase.unit)]).toEqual([
+        testCase.unit,
+        testCase.expect,
+      ]);
+    }
+    for (const testCase of agentLearning.names) {
+      const name = agentUnitName(testCase.name, testCase.kind ?? undefined);
+      expect([testCase, name]).toEqual([testCase, testCase.expect]);
+      expect(readAgentUnit(`t3code-${name}-0a1b2c3d.scope`)).toEqual({
+        name: testCase.name,
+        kind: name === testCase.name ? null : testCase.kind,
+      });
+    }
+  });
+
+  effectIt.effect("names a kind only in a thread's own scope, until the gate forgets it", () =>
+    Effect.gen(function* () {
+      const kinds = makeAgentUnitKinds();
+      yield* kinds.markKind("w", WRITER_KIND);
+      expect(kinds.unitName("claude", "w", undefined)).toBe("claude-writer");
+      expect(kinds.unitName("claude", "w", false)).toBe("claude-writer");
+      // A shared scope serves threads of any kind; no thread, no kind; a terminal is never an agent.
+      expect(kinds.unitName("claude", "w", true)).toBe("claude");
+      expect(kinds.unitName("claude", undefined, undefined)).toBe("claude");
+      expect(kinds.unitName("terminal", "w", undefined)).toBe("terminal");
+      expect(kinds.unitName("claude", "other", undefined)).toBe("claude");
+      yield* kinds.markKind("w", undefined);
+      expect(kinds.unitName("claude", "w", undefined)).toBe("claude");
+      // Each service keeps its own.
+      expect(makeAgentUnitKinds().unitName("claude", "w", undefined)).toBe("claude");
+    }),
+  );
+
+  it("agrees with the host kit on every case of agent-learning.json", () => {
+    expect(agentLearning.format).toBe("agent-learning/1");
+    for (const testCase of agentLearning.cases) {
+      let peaks: AgentPeaks = {};
+      for (const run of testCase.runs) peaks = recordAgentPeak(peaks, testCase.kind, run);
+      expect([testCase.name, learnedAgentMb(CAPACITY_RULE, peaks, testCase.kind)]).toEqual([
+        testCase.name,
+        testCase.expectMb,
+      ]);
+    }
+  });
+
   it("no run yet: the start cost; then the highest peak x 1.15, rounded up to 128 MB", () => {
     expect(learnedAgentMb(CAPACITY_RULE, {}, LIGHT_KIND)).toBe(LIGHT_MB);
     // 1000 x 1.15 = 1150, up to 9 x 128 = 1152.
