@@ -12,6 +12,8 @@ import * as TestClock from "effect/testing/TestClock";
 import { GARDENER_LATE_MS, readGardenerRuns } from "./gardenerRuns.ts";
 
 const NOW = Date.parse("2026-12-04T12:00:00Z");
+/** Just over two days (GARDENER_LATE_MS) before NOW: a late run. */
+const LATE_RUN = "2026-12-02T11:59:59.999Z";
 const state = (changes: Record<string, unknown>) => ({
   version: 1,
   doneDay: "2026-12-04",
@@ -53,6 +55,7 @@ describe("readGardenerRuns", () => {
     () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW);
+        assert.strictEqual(NOW - Date.parse(LATE_RUN), GARDENER_LATE_MS + 1);
         const { home, path } = scratch(
           {
             version: 1,
@@ -74,7 +77,7 @@ describe("readGardenerRuns", () => {
             clean: state({}),
             busy: state({ findings: 12 }),
             pending: state({ findings: 3, reportPending: true }),
-            late: state({ lastRun: new Date(NOW - GARDENER_LATE_MS - 1).toISOString() }),
+            late: state({ lastRun: LATE_RUN }),
             broken: "{not json",
             moved: state({}),
           },

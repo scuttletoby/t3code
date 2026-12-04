@@ -14,7 +14,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 
 /** The most projects one answer lists. */
-export const MAX_GARDENER_RUNS = 50;
+const MAX_GARDENER_RUNS = 50;
 /** A daily run older than this missed at least one day: the row says failed. */
 export const GARDENER_LATE_MS = 48 * 60 * 60 * 1000;
 /** The state file version this reader knows (fork-kit/gardener cli.py `STATE_VERSION`). */
@@ -33,7 +33,7 @@ const count = (value: unknown): number =>
   typeof value === "number" && Number.isInteger(value) && value > 0 ? value : 0;
 
 /** The machine file's path, as fork-kit/common/machine_file.py fixes it per platform. */
-export const machineFilePath = (platform: NodeJS.Platform): string | null =>
+const machineFilePath = (platform: NodeJS.Platform): string | null =>
   platform === "linux"
     ? "/etc/fork-kit/machine.json"
     : platform === "darwin"
@@ -53,7 +53,7 @@ export interface GardenerProject {
  * The section's state folder and projects. A project without a usable `name` is left out; a bad
  * `thread` or `reportRepo` reads as none. `null`: no section here.
  */
-export function gardenerSection(
+function gardenerSection(
   machineFile: unknown,
   home: string,
 ): { readonly stateDir: string; readonly projects: ReadonlyArray<GardenerProject> } | null {
@@ -80,11 +80,7 @@ export function gardenerSection(
  * One project's row from its state file (`undefined`: no file, `null`: unreadable). The issue link
  * is given only while the state's `reportRepo` is the config's, as the gardener itself writes there.
  */
-export function gardenerRun(
-  project: GardenerProject,
-  state: unknown,
-  now: number,
-): ForkGardenerRun {
+function gardenerRun(project: GardenerProject, state: unknown, now: number): ForkGardenerRun {
   const base = {
     name: project.name,
     threadId: project.threadId as ForkGardenerRun["threadId"],
