@@ -26,6 +26,20 @@ sub-agent, or in another project; a missing or deleted thread by its id), with R
 The sidebar, this list and the assistant's `t3_thread_roles` read one rule
 (`packages/contracts/src/threadRoles.ts`).
 
+**Sub-orchestrators** ([#1533](https://github.com/scuttletoby/t3code/issues/1533)).
+`subOrchestrators` (optional) maps a thread to the orchestrator it works under (thread id to
+thread id), so one workstream's lead can sit under a project orchestrator. **Role → Make
+sub-orchestrator** (under the project's orchestrator) saves it; Remove role clears it; making the
+thread the orchestrator clears it in the same save. The server refuses one whose
+orchestrator is no project's orchestrator, is of another project, or that is a project
+orchestrator itself. A sub-orchestrator holds its role only while its orchestrator is the
+orchestrator of its own project; a stale entry gives no role and can still be removed. The thread
+header shows a Sub-orchestrator badge; the calm sidebar never lists it (also not when pinned): the
+left side shows only the assistant and the project orchestrators, and the orchestrator's side panel
+lists its sub-orchestrators ([`client.workPanelEnabled`](client.workPanelEnabled.md), fleet
+activity). Not done yet: Settings → Fork → Calm sidebar does not list sub-orchestrator entries,
+the mobile app keeps them under Other threads, and the role pass does not move them.
+
 **Assistant sender note.** A message an agent in the `assistant` thread sends to another thread
 here (`t3_thread_send`, `delegate_task`, its own sub-agents) reaches that agent with "the user's
 assistant (the agent in T3 thread ...) sent this message, not the user" in place of upstream's
@@ -81,6 +95,10 @@ file after the next save of any setting, since the save writes the settings as r
 
 ```json
 {
-  "threadRoles": { "assistant": "<thread id>", "orchestrators": { "<project id>": "<thread id>" } }
+  "threadRoles": {
+    "assistant": "<thread id>",
+    "orchestrators": { "<project id>": "<thread id>" },
+    "subOrchestrators": { "<thread id>": "<orchestrator thread id>" }
+  }
 }
 ```

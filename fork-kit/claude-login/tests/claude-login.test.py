@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of fork-kit/claude-login/bin/claude-login on a fake HOME with stand-in claude, gh and tmux (#937).
+"""Tests of fork-kit/claude-login/bin/claude-login on a fake HOME with stand-in claude, gh and tmux.
 
 Every credentials file here is made up (FAKE_TOKEN), and so is the code (CODE): each test that runs the tool checks
 that neither ever shows in its output, nor in the command lines it gave tmux and gh (the stand-ins log them). No
@@ -223,15 +223,6 @@ class CheckTest(Case):
         self.assertIn('Renew the Claude login of main on the test box (signed out)', titles)
         self.assertIn('Claude login of second on the test box is not refreshing', titles)
 
-    def test_check_while_a_sign_in_is_running_opens_no_issue(self):
-        """State: an agent is signing the account in right now; the hourly check must not open an issue for it."""
-        os.unlink(self.cred('main'))
-        self.touch('session-claude-login-main')
-        code, out, _ = self.run_it('check')
-        self.assertEqual(code, 0)
-        self.assertIn('a sign-in for it is running; no issue opened', out)
-        self.assertEqual(self.gh('create'), [])
-
     def test_a_file_of_an_older_claude_code_has_no_end_date(self):
         """State: a credentials file without refreshTokenExpiresAt: status says so, check fails loudly, no issue."""
         self.login('main', 20, end=False)
@@ -246,8 +237,7 @@ class CheckTest(Case):
 
 
 class UnreadableTest(Case):
-    """Finding 1 of #937: the "unreadable" issue said start then finish, but finish refuses a broken file every
-    time. The advice now leads to a working login, and this test follows it step by step."""
+    """The "unreadable" issue's advice, followed step by step, leads to a working login."""
 
     def test_the_unreadable_advice_leads_to_a_working_login(self):
         write(self.cred('main'), '{"claudeAiOauth": {"refreshTok')
@@ -290,8 +280,8 @@ def load_tool():
 
 
 class ReadAgainTest(Case):
-    """Finding 2 of #937: a credentials file is read again while it is unreadable (a refresh rewrites it), so a
-    file half-written for a moment is not reported as broken. Each test fails when only one read is made."""
+    """A credentials file is read again while it is unreadable (a refresh rewrites it), so a file half-written for a
+    moment is not reported as broken. Each test fails when only one read is made."""
 
     def setUp(self):
         super().setUp()
@@ -436,11 +426,32 @@ class StartTest(Case):
         os.unlink(os.path.join(self.tmp, 'config.json'))
         self.assertEqual(self.run_it('check')[0], 2)
 
+    def alike(self):
+        self.cfg['accounts'] = [{'name': 'a', 'configDir': ''}, {'name': 'a-2', 'configDir': '~/.claude-second'}]
+        self.save_config()   # a: the main files, a-2: the second's
+
+    def test_accounts_whose_names_start_alike_never_reach_each_others_sign_in(self):
+        self.alike()
+        self.sign_in('a-2')
+        os.unlink(self.cred('main'))   # a is signed out, and no sign-in for it runs
+        code, out, err = self.run_it('check')
+        self.assertEqual(code, 0, err)
+        self.assertNotIn('a sign-in for it is running', out)
+        self.assertIn('Renew the Claude login of a on the test box (signed out)', ' '.join(self.gh('create')))
+        f = self.sign_in('a-2')
+        code, _, err = self.run_it('finish', 'a', f)
+        self.assertEqual(code, 1)
+        self.assertIn('no sign-in for a is running', err)
+        self.assertEqual(self.typed(), 0, 'the code of a was typed into the sign-in of a-2')
+        self.login('main', 20)
+        self.assertEqual(self.run_it('start', 'a')[0], 0, 'the sign-in of a-2 is not the one of a')
+        self.assertEqual(self.run_it('start', 'a', '--again')[0], 0)
+        self.assertTrue(os.path.exists(os.path.join(self.state, 'session-claude-login-a-2')), 'a-2 was ended')
+
 
 class CodeOnStdinTest(Case):
-    """r1 blocker 1: the code went on tmux's command line (`send-keys -l CODE`), readable in ps and /proc/*/cmdline
-    by any local user, and a code starting with '-' was read as tmux options. run_it checks the logged command
-    lines of every test; these check the paste itself."""
+    """The code reaches tmux on stdin, never on a command line that ps shows any local user (run_it checks the
+    logged command lines of every test); these check the paste itself and what a stop half-way leaves."""
 
     def test_the_code_goes_to_tmux_on_stdin_and_a_dash_code_works(self):
         f = self.sign_in('main', self.new_login('main', 30), code='-' + CODE)
@@ -451,6 +462,50 @@ class CodeOnStdinTest(Case):
         self.assertEqual(self.typed(), 1)
         self.assertEqual([n for n in os.listdir(self.state) if n.startswith('buffer-')], [], 'no buffer left')
         self.assertFalse(os.path.exists(f))
+
+    def stopped(self, command, sig):
+        """finish, stopped by `sig` while the stand-in tmux hangs in `command`."""
+        if os.path.exists(os.path.join(self.state, 'tmux.log')):
+            os.unlink(os.path.join(self.state, 'tmux.log'))   # each row waits for its own command
+        f = self.sign_in('main')
+        self.touch('hang-' + command)
+        p = subprocess.Popen([sys.executable, '-I', '-B', TOOL, 'finish', 'main', f], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=self.env)
+        self.addCleanup(p.kill)
+        deadline = time.monotonic() + 20
+        while command not in self.log() or (command == 'load-buffer' and not self.buffers()):
+            self.assertLess(time.monotonic(), deadline, f'finish never reached {command}')
+            time.sleep(0.05)
+        time.sleep(0.3)   # the stand-in is in its sleep
+        os.unlink(os.path.join(self.state, 'hang-' + command))
+        p.send_signal(sig)
+        out, err = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 128 + sig, err)
+        self.assertIn(f'stopped by {signal.Signals(sig).name}', err)
+        self.assertNotIn('Traceback', err)
+        for secret in (CODE, FAKE_TOKEN):
+            self.assertNotIn(secret, out + err + self.log())
+        self.own_server_and_exact_targets()
+        self.assertEqual(self.buffers(), [], 'the code is left in a tmux buffer')
+        return f
+
+    def buffers(self):
+        return [n for n in os.listdir(self.state) if n.startswith('buffer-')]
+
+    def session_left(self):
+        return os.path.exists(os.path.join(self.state, 'session-claude-login-main'))
+
+    def test_a_finish_stopped_half_way_leaves_no_code_behind_and_never_types_it_twice(self):
+        """Stopped once the code may be typed: the sign-in and the code file are gone (a screen may keep the code).
+        Stopped before: both are kept for a retry and nothing was typed."""
+        for command, sig, kept in (('load-buffer', signal.SIGTERM, True), ('paste-buffer', signal.SIGTERM, False),
+                                   ('send-keys', signal.SIGHUP, False)):
+            with self.subTest(command=command, sig=sig):
+                f = self.stopped(command, sig)
+                self.assertEqual(self.session_left(), kept)
+                self.assertEqual(os.path.exists(f), kept)
+                if kept:
+                    self.assertEqual(self.typed(), 0)
 
     def test_an_enter_that_fails_ends_the_sign_in_so_a_retry_never_types_twice(self):
         f = self.sign_in('main')
@@ -466,8 +521,8 @@ class CodeOnStdinTest(Case):
 
 
 class LockTest(Case):
-    """r1 blocker 2: the start lock fell back to a shared /tmp, followed a link, ended in a traceback on another
-    user's file, and finish and set-aside took no lock at all."""
+    """The account lock: in a folder only the user can use, never through a link, and taken by start, finish,
+    set-aside and check."""
 
     def lock_path(self, base=None):
         return os.path.join(base or os.path.join(self.home, '.local', 'state'), 'claude-login', 'main.lock')
@@ -483,8 +538,7 @@ class LockTest(Case):
         self.assertEqual([os.path.exists(p) for p in planted], [False, False])
 
     def test_the_lock_is_in_the_state_folder_with_or_without_a_runtime_folder(self):
-        """r2 minor: with $XDG_RUNTIME_DIR the lock was there, without it (ssh, a timer) in ~/.local/state: two runs
-        of the same account could each hold "the" lock."""
+        """Runs with and without $XDG_RUNTIME_DIR (ssh, a timer) of the same account share one lock."""
         code, _, err = self.run_it('start', 'main')
         self.assertEqual(code, 0, err)
         lock = self.lock_path()
@@ -531,14 +585,26 @@ class LockTest(Case):
 
 
 class StaleSignInTest(Case):
-    """r1 major: a start nobody finished kept its session, and check skipped the account for as long as it was
-    left (the sleep after the sign-in only starts once claude exits)."""
+    """A start nobody finished is ended after 30 minutes, so check does not skip the account for as long as it is
+    left; a younger sign-in, or one whose age cannot be read, is kept."""
 
     def test_a_sign_in_left_for_long_is_ended_and_check_opens_the_issue(self):
+        """Not while another claude-login holds the account's lock: that run may be finishing it."""
         os.unlink(self.cred('main'))
         self.touch('session-claude-login-main')
         write(os.path.join(self.state, 'created-claude-login-main'), f'{int(time.time()) - 7200}\n')
-        code, _, err = self.run_it('check')
+        lock = os.path.join(self.home, '.local', 'state', 'claude-login', 'main.lock')
+        os.makedirs(os.path.dirname(lock), 0o700)
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        code, out, _ = self.run_it('check')
+        self.assertEqual(code, 0)
+        self.assertIn('a sign-in for it is running', out)
+        self.assertNotIn('kill-session', self.log())
+        self.assertEqual(self.gh('create'), [])
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        code, out, err = self.run_it('check')
         self.assertEqual(code, 0, err)
         self.assertIn('ended a sign-in older than 30 minutes', err)
         self.assertIn('(signed out)', ' '.join(self.gh('create')))
@@ -555,12 +621,20 @@ class StaleSignInTest(Case):
         write(os.path.join(self.state, 'created-claude-login-main'), f'{int(time.time()) - 7200}\n')
         self.assertEqual(self.run_it('start', 'main')[0], 0)
 
-    def test_check_opens_no_issue_of_any_kind_while_a_fresh_sign_in_runs(self):
-        self.login('second', 1, access_min=-120)
+    def test_check_opens_no_issue_of_any_kind_while_a_sign_in_runs_that_is_fresh_or_of_unknown_age(self):
+        os.unlink(self.cred('main'))
+        self.touch('session-claude-login-main')   # no start time written
         self.sign_in('second')
+        write(os.path.join(self.state, 'created-claude-login-second'), '?\n')
+        self.login('second', 1, access_min=-120)
         code, out, _ = self.run_it('check')
         self.assertEqual(code, 0)
+        self.assertIn('main: login=signed_out, but a sign-in for it is running; no issue opened', out)
         self.assertIn('second: login=ok, but a sign-in for it is running', out)
+        self.assertEqual(self.gh('create'), [])
+        self.assertTrue(os.path.exists(os.path.join(self.state, 'session-claude-login-second')), 'the sign-in is kept')
+        write(os.path.join(self.state, 'created-claude-login-second'), f'{int(time.time())}\n')
+        self.assertEqual(self.run_it('check')[0], 0)
         self.assertEqual(self.gh('create'), [])
 
     def test_a_start_whose_link_never_shows_leaves_no_session(self):
@@ -572,8 +646,7 @@ class StaleSignInTest(Case):
 
 
 class OneIssueTest(Case):
-    """r1 major: the open-issue lookup searched `Renew the Claude login of <account>` and trusted the count, so one
-    machine's issue hid another's, `work-2` hid `work`, and one kind hid another."""
+    """Only an open issue of the same machine, account and kind keeps check from opening one."""
 
     def test_issues_of_other_machines_accounts_and_kinds_hide_nothing(self):
         self.login('second', 1)
@@ -605,8 +678,8 @@ class OneIssueTest(Case):
 
 
 class FileReadTest(Case):
-    """r1 major: files were read with a plain open: a dangling link read as signed out, a FIFO hung every command,
-    set-aside could overwrite a backup, and Infinity, 1e30 or NaN crashed status or turned the warning off."""
+    """Files that are links, FIFOs or hold numbers that are no times: no hang, no crash, no warning turned off, and
+    set-aside overwrites no backup."""
 
     def status(self):
         code, out, err = self.run_it('status', timeout=20)
@@ -672,8 +745,8 @@ class FileReadTest(Case):
 
 
 class FinishEdgeTest(Case):
-    """r1 major and minors of finish: an unlink that fails, a path that is not UTF-8, a screen that is not UTF-8,
-    and a login redone within the hour or with no end date."""
+    """finish with an unlink that fails, a path or screen that is not UTF-8, and a login redone within the hour or
+    with no end date."""
 
     @unittest.skipIf(os.geteuid() == 0, 'root can delete from a read-only folder')
     def test_a_code_file_that_cannot_be_deleted_is_a_warning_and_the_login_is_still_checked(self):
@@ -697,11 +770,15 @@ class FinishEdgeTest(Case):
         self.assertIn(b'is missing', r.stderr)
         self.assertNotIn(b'Traceback', r.stderr)
 
-    def test_a_screen_that_is_not_utf8_is_read_not_a_traceback(self):
-        f = self.sign_in('main', 'printf \'\\377\\376 Invalid code\\n\' >> "$STATE/pane"\n')
-        code, _, err = self.run_it('finish', 'main', f)
-        self.assertEqual(code, 1)
-        self.assertIn('the screen says: invalid', err)
+    def test_an_error_on_a_screen_that_is_not_utf8_or_above_its_blank_rows_is_seen(self):
+        blank = 'printf "\\n\\n\\n\\n\\n\\n\\n\\n" >> "$STATE/pane"'   # a pane of 50 rows, mostly blank
+        for on_enter in ('printf \'\\377\\376 Invalid code\\n\' >> "$STATE/pane"\n',
+                         f'echo "Invalid code" >> "$STATE/pane"; {blank}\n'):
+            with self.subTest(on_enter=on_enter):
+                f = self.sign_in('main', on_enter)
+                code, _, err = self.run_it('finish', 'main', f)
+                self.assertEqual(code, 1)
+                self.assertIn('the screen says: invalid', err)
 
     def redo(self, end):
         path = os.path.join(self.tmp, 'redo.json')
@@ -727,117 +804,7 @@ class FinishEdgeTest(Case):
         self.assertIn('claude exited 1', err)
 
 
-class RoundTwoTest(Case):
-    """r2 (state and code): `-t claude-login-a` also matched `claude-login-a-2`; a sign-in of unknown age was ended;
-    check ended sign-ins without the account's lock; an error above the pane's blank rows was missed; and SIGTERM
-    or SIGHUP during finish left the buffer, the session and the code file."""
-
-    def alike(self):
-        self.cfg['accounts'] = [{'name': 'a', 'configDir': ''}, {'name': 'a-2', 'configDir': '~/.claude-second'}]
-        self.save_config()   # a: the main files, a-2: the second's
-
-    def test_accounts_whose_names_start_alike_never_reach_each_others_sign_in(self):
-        self.alike()
-        self.sign_in('a-2')
-        os.unlink(self.cred('main'))   # a is signed out, and no sign-in for it runs
-        code, out, err = self.run_it('check')
-        self.assertEqual(code, 0, err)
-        self.assertNotIn('a sign-in for it is running', out)
-        self.assertIn('Renew the Claude login of a on the test box (signed out)', ' '.join(self.gh('create')))
-        f = self.sign_in('a-2')
-        code, _, err = self.run_it('finish', 'a', f)
-        self.assertEqual(code, 1)
-        self.assertIn('no sign-in for a is running', err)
-        self.assertEqual(self.typed(), 0, 'the code of a was typed into the sign-in of a-2')
-        self.login('main', 20)
-        self.assertEqual(self.run_it('start', 'a')[0], 0, 'the sign-in of a-2 is not the one of a')
-        self.assertEqual(self.run_it('start', 'a', '--again')[0], 0)
-        self.assertTrue(os.path.exists(os.path.join(self.state, 'session-claude-login-a-2')), 'a-2 was ended')
-
-    def test_a_sign_in_whose_age_cannot_be_read_is_kept(self):
-        os.unlink(self.cred('main'))
-        self.sign_in('main')
-        write(os.path.join(self.state, 'created-claude-login-main'), '?\n')
-        code, out, _ = self.run_it('check')
-        self.assertEqual(code, 0)
-        self.assertIn('main: login=signed_out, but a sign-in for it is running', out)
-        self.assertTrue(os.path.exists(os.path.join(self.state, 'session-claude-login-main')))
-        self.assertEqual(self.gh('create'), [])
-
-    def test_check_ends_no_sign_in_while_another_claude_login_holds_the_lock(self):
-        os.unlink(self.cred('main'))
-        self.sign_in('main')
-        write(os.path.join(self.state, 'created-claude-login-main'), f'{int(time.time()) - 7200}\n')
-        lock = os.path.join(self.home, '.local', 'state', 'claude-login', 'main.lock')
-        os.makedirs(os.path.dirname(lock), 0o700)
-        fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
-        self.addCleanup(os.close, fd)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        code, out, _ = self.run_it('check')
-        self.assertEqual(code, 0)
-        self.assertIn('a sign-in for it is running', out)
-        self.assertNotIn('kill-session', self.log())
-        self.assertEqual(self.gh('create'), [])
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        code, _, err = self.run_it('check')   # the lock is free: the stale sign-in is ended, the issue opened
-        self.assertIn('ended a sign-in older than 30 minutes', err)
-        self.assertIn('(signed out)', ' '.join(self.gh('create')))
-
-    def test_an_error_above_the_blank_rows_of_the_pane_is_seen(self):
-        blank = 'printf "\\n\\n\\n\\n\\n\\n\\n\\n" >> "$STATE/pane"'   # a pane of 50 rows, mostly blank
-        f = self.sign_in('main', f'echo "Invalid code" >> "$STATE/pane"; {blank}\n')
-        code, _, err = self.run_it('finish', 'main', f)
-        self.assertEqual(code, 1)
-        self.assertIn('the screen says: invalid', err)
-
-    def stopped(self, command, sig):
-        """finish, stopped by `sig` while the stand-in tmux hangs in `command`."""
-        f = self.sign_in('main')
-        self.touch('hang-' + command)
-        p = subprocess.Popen([sys.executable, '-I', '-B', TOOL, 'finish', 'main', f], stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True, env=self.env)
-        self.addCleanup(p.kill)
-        deadline = time.monotonic() + 20
-        while command not in self.log() or (command == 'load-buffer' and not self.buffers()):
-            self.assertLess(time.monotonic(), deadline, f'finish never reached {command}')
-            time.sleep(0.05)
-        time.sleep(0.3)   # the stand-in is in its sleep
-        os.unlink(os.path.join(self.state, 'hang-' + command))
-        p.send_signal(sig)
-        out, err = p.communicate(timeout=60)
-        self.assertEqual(p.returncode, 128 + sig, err)
-        self.assertIn(f'stopped by {signal.Signals(sig).name}', err)
-        self.assertNotIn('Traceback', err)
-        for secret in (CODE, FAKE_TOKEN):
-            self.assertNotIn(secret, out + err + self.log())
-        self.own_server_and_exact_targets()
-        self.assertEqual(self.buffers(), [], 'the code is left in a tmux buffer')
-        return f
-
-    def buffers(self):
-        return [n for n in os.listdir(self.state) if n.startswith('buffer-')]
-
-    def session_left(self):
-        return os.path.exists(os.path.join(self.state, 'session-claude-login-main'))
-
-    def test_sigterm_while_pasting_ends_the_sign_in_and_deletes_the_buffer_and_the_code(self):
-        f = self.stopped('paste-buffer', signal.SIGTERM)
-        self.assertFalse(self.session_left(), 'a screen may keep the code')
-        self.assertFalse(os.path.exists(f))
-
-    def test_sighup_before_enter_ends_the_sign_in_and_deletes_the_code(self):
-        f = self.stopped('send-keys', signal.SIGHUP)
-        self.assertFalse(self.session_left())
-        self.assertFalse(os.path.exists(f))
-
-    def test_sigterm_while_the_buffer_loads_keeps_the_sign_in_and_the_code_for_a_retry(self):
-        f = self.stopped('load-buffer', signal.SIGTERM)
-        self.assertTrue(self.session_left(), 'nothing was typed')
-        self.assertTrue(os.path.exists(f))
-        self.assertEqual(self.typed(), 0)
-
-
-class MinorTest(Case):
+class StatusAndConfigTest(Case):
     def setUp(self):
         super().setUp()
         self.m = load_tool()
@@ -979,8 +946,8 @@ class RealTmux(unittest.TestCase):
         self.assertNotEqual(self.tmux('has-session', '-t', '=claude-login-a').returncode, 0, 'the sign-in is ended')
 
     def test_a_and_a_2_are_two_sign_ins_on_a_server_of_their_own(self):
-        """r2 major: `-t claude-login-a` is a prefix match in tmux, so with only a-2 signing in, a looked busy, and
-        `start a --again` or `finish a` would reach a-2. The sessions are on claude-login's own server."""
+        """`-t claude-login-a` is a prefix match in tmux: a and a-2 must stay two sign-ins, on claude-login's own
+        server."""
         self.assertEqual(self.run_it('start', 'a-2')[0], 0)
         code, out = self.run_it('start', 'a')
         self.assertEqual(code, 0, out)
