@@ -1,7 +1,8 @@
 /**
  * Fork: a remote task's record under a settled parent run while a background subagent of its instance
- * runs (also once the parent's next turn started during the launch), refused without one; a record
- * under an active run reads no shell. Harness: upstream's RemoteDelegatedTask.test.ts.
+ * runs (also once the parent's next turns started, or settled, during the launch, while a subagent of
+ * that run runs), refused without one; a record under an active run reads no shell. Harness:
+ * upstream's RemoteDelegatedTask.test.ts.
  */
 import { assert, it } from "@effect/vitest";
 import {
@@ -227,6 +228,8 @@ const settle = (
           id: EventId.make(`event:settle-provider-thread:${runId}`),
           type: "provider-thread.updated",
           threadId: parent.threadId,
+          // As an adapter's roster: a task new here is attributed to this run, a known one keeps its own.
+          runId,
           driver,
           providerInstanceId: instanceId,
           occurredAt: now,
@@ -247,6 +250,38 @@ const settle = (
           providerInstanceId: instanceId,
           occurredAt: now,
           payload: { ...run, status: "completed", completedAt: now },
+        },
+      ],
+    });
+  });
+
+/** The run `runId` (active) starts a native background subagent of its own on the parent's provider thread. */
+const startSubagent = (
+  parent: Effect.Success<ReturnType<typeof seedLiveParent>>,
+  runId: RunId,
+  taskId: string,
+) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const projection = yield* orchestrator.getThreadProjection(parent.threadId);
+    yield* sink.write({
+      commandId: CommandId.make(`command:subagent:${runId}:${taskId}`),
+      events: [
+        {
+          id: EventId.make(`event:subagent-provider-thread:${runId}:${taskId}`),
+          type: "provider-thread.updated",
+          threadId: parent.threadId,
+          runId,
+          driver,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            ...projection.providerThreads[0]!,
+            pendingBackgroundTasks: [{ taskId, kind: "subagent" as const }],
+            updatedAt: now,
+          },
         },
       ],
     });
@@ -386,18 +421,53 @@ it.layer(layerTest)("a remote task after its parent's run settled", (it) => {
     }),
   );
 
-  it.effect("is refused under an older run once a newer one has settled too", () =>
-    Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const parent = yield* seedLiveParent("settled-twice");
-      yield* settle(parent, true);
-      const next = yield* startNext(parent, 2);
-      yield* settle(parent, true, next);
-      yield* startNext(parent, 3);
-      const exit = yield* Effect.exit(orchestrator.dispatch(requestFor(parent)));
-      assert.isTrue(Exit.isFailure(exit));
-      assert.equal((yield* orchestrator.getThreadProjection(parent.threadId)).subagents.length, 0);
-    }),
+  // Lens round 2: the next turn starts and settles during the launch (a short reply to a woken
+  // parent), or a third one starts; the first run's subagent still runs, so the record still goes
+  // under that run. Replaces round 1's "is refused under an older run once a newer one has settled
+  // too", which pinned this refusal after the launch.
+  it.effect.each([
+    ["settled", false],
+    ["settled and a third one started", true],
+  ] as const)(
+    "is recorded under that run when the next turn %s while the task launched there",
+    ([name, third]) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const parent = yield* seedLiveParent(`settled-next-${third ? "third" : "settled"}`);
+        yield* settle(parent, true);
+        const next = yield* startNext(parent, 2);
+        yield* settle(parent, true, next);
+        if (third) yield* startNext(parent, 3);
+        const exit = yield* Effect.exit(orchestrator.dispatch(requestFor(parent)));
+        assert.isTrue(Exit.isSuccess(exit), `${name}: ${JSON.stringify(exit)}`);
+        const { subagents } = yield* orchestrator.getThreadProjection(parent.threadId);
+        assert.equal(subagents.length, 1);
+        assert.equal(subagents[0]?.runId, parent.runId);
+      }),
+  );
+
+  it.effect.each([
+    ["is still active", false],
+    ["settled", true],
+  ] as const)(
+    "is refused when only a subagent of the next turn runs and that turn %s",
+    ([, settleNext]) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const parent = yield* seedLiveParent(
+          `settled-next-own-${settleNext ? "settled" : "active"}`,
+        );
+        yield* settle(parent, false);
+        const next = yield* startNext(parent, 2);
+        yield* startSubagent(parent, next, "next-turn-agent");
+        if (settleNext) yield* settle(parent, true, next);
+        const exit = yield* Effect.exit(orchestrator.dispatch(requestFor(parent)));
+        assert.isTrue(Exit.isFailure(exit));
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(parent.threadId)).subagents.length,
+          0,
+        );
+      }),
   );
 });
 

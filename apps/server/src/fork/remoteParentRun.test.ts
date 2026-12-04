@@ -1,10 +1,12 @@
 /**
  * Fork: a remote `delegate_task` goes under the parent's settled latest run while a live
  * background subagent of the caller's provider instance still acts, as a local one does, and is
- * refused `parent_not_active` otherwise. The slot filler calls as the parent between its turns.
+ * refused `parent_not_active` otherwise. The slot filler calls as the parent between its turns. A
+ * record refused after the launch is `parent_not_active` too once that run is no longer active.
  */
 import { assert, it } from "@effect/vitest";
 import {
+  type CommandId,
   type EnvironmentId,
   NodeId,
   type OrchestratorMcpDelegateTaskInput,
@@ -22,7 +24,10 @@ import { HttpClient } from "effect/http";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
-import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
+import {
+  OrchestratorDispatchError,
+  OrchestratorProjectionError,
+} from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
@@ -78,6 +83,8 @@ interface Parent {
   readonly deleted?: boolean;
   /** The shell read fails. */
   readonly shellFails?: boolean;
+  /** The record here is refused after the launch, as when the parent moved on meanwhile. */
+  readonly recordRefused?: boolean;
 }
 
 const run = (id: RunId, ordinal: number, status: string, owner: ProviderInstanceId) => ({
@@ -94,6 +101,7 @@ const makeHarness = (parent: Parent) =>
     const owner = parent.owner ?? instanceId;
     const launches: Array<string> = [];
     const records: Array<RunId> = [];
+    const stops: Array<ThreadId> = [];
     const runs = [
       run(olderRunId, 1, "completed", owner),
       run(settledRunId, 2, parent.latestStatus, owner),
@@ -132,7 +140,8 @@ const makeHarness = (parent: Parent) =>
         }
         return Effect.die(`unexpected call ${tool.name}`);
       }) as never,
-      interruptThread: (() => Effect.succeed({})) as never,
+      interruptThread: ((_scope: unknown, _env: unknown, request: { threadId: ThreadId }) =>
+        Effect.sync(() => stops.push(request.threadId)).pipe(Effect.as({}))) as never,
     });
 
     const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
@@ -169,13 +178,26 @@ const makeHarness = (parent: Parent) =>
                   ? []
                   : [{ id: taskId, remoteChild: { threadId: childThreadId } }],
             })) as never,
-      dispatch: ((command: { readonly type: string; readonly parentRunId?: RunId }) =>
-        Effect.sync(() => {
-          if (command.type === "delegated_task.remote.request") records.push(command.parentRunId!);
-          return {
-            storedEvents: [{ event: { type: "subagent.updated", payload: { id: taskId } } }],
-          };
-        })) as never,
+      dispatch: ((command: {
+        readonly type: string;
+        readonly commandId: CommandId;
+        readonly parentRunId?: RunId;
+      }) =>
+        command.type === "delegated_task.remote.request" && parent.recordRefused
+          ? Effect.fail(
+              new OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause: `Parent run ${command.parentRunId} is not active.`,
+              }),
+            )
+          : Effect.sync(() => {
+              if (command.type === "delegated_task.remote.request")
+                records.push(command.parentRunId!);
+              return {
+                storedEvents: [{ event: { type: "subagent.updated", payload: { id: taskId } } }],
+              };
+            })) as never,
     });
 
     const remote = yield* Layer.build(
@@ -213,6 +235,7 @@ const makeHarness = (parent: Parent) =>
         remote.delegate(scopeOf(caller), input),
       launches,
       records,
+      stops,
       runs,
     };
   });
@@ -285,6 +308,32 @@ it.effect.each([
         assert.include(JSON.stringify(exit), "parent_not_active");
         assert.deepStrictEqual(harness.launches, []);
         assert.deepStrictEqual(harness.records, []);
+      }),
+    ),
+);
+
+// Lens round 2: a refusal after the launch (the task is stopped there) under a run that is no longer
+// active is parent_not_active, so the caller retries once woken; under a still-active run it stays
+// orchestration_error.
+it.effect.each([
+  ["no longer active", "parent_not_active", "completed"],
+  ["still active", "orchestration_error", "running"],
+] as const)(
+  "a record refused after the launch under a run %s is stopped there and fails %s",
+  ([, code, latestStatus]) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          latestStatus,
+          backgroundOf: instanceId,
+          recordRefused: true,
+        });
+        const exit = yield* Effect.exit(harness.delegate());
+        assert.isTrue(Exit.isFailure(exit));
+        assert.include(JSON.stringify(exit), `"code":"${code}"`);
+        assert.deepStrictEqual(harness.launches, [`delegate:${parentThreadId}:w-review-box:1`]);
+        assert.deepStrictEqual(harness.records, []);
+        assert.deepStrictEqual(harness.stops, [childThreadId]);
       }),
     ),
 );

@@ -452,6 +452,7 @@ const make = Effect.gen(function* () {
               Effect.ignoreCause({ log: true }),
             ),
           ),
+          Effect.catch(ForkRemoteParentRun.refusedRecord(threads, scope.thread.threadId, parentRun.id)), // Fork: refused after the launch
         );
       const taskEvent = recorded.storedEvents.find(
         (stored) => stored.event.type === "subagent.updated",
