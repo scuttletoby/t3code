@@ -140,6 +140,29 @@ class Idle(Case):
                 os.unlink(keep)
         self.assertDeletes(self.plan(cfg), one)
 
+    def test_a_root_inside_git_metadata_is_refused(self):
+        for kind in ('checkout', 'linked worktree', 'separate git dir'):
+            with self.subTest(kind=kind):
+                repo = self.mkdir(kind, 'repo')
+                gitdir = os.path.join(repo, '.git')
+                init = ['init', '-q', '-b', 'main']
+                if kind == 'separate git dir':
+                    gitdir = self.path(kind, 'metadata')
+                    init.extend(['--separate-git-dir', gitdir])
+                self.git(repo, *init)
+                self.git(repo, 'commit', '-qm', 'initial', '--allow-empty')
+                root = os.path.join(gitdir, 'refs', 'heads')
+                if kind == 'linked worktree':
+                    self.git(repo, 'worktree', 'add', '-qb', 'topic', self.path(kind, 'topic'))
+                    root = os.path.join(gitdir, 'worktrees', 'topic')
+                self.age(root, 30)
+                cfg = self.idle_cfg({'root': root, 'days': 14})
+                self.assertKept(self.plan(cfg), root, 'git folder')
+                before = sorted(os.listdir(root))
+                code, lines = self.run_cleaner(cfg)
+                self.assertEqual(code, 0, lines)
+                self.assertEqual(sorted(os.listdir(root)), before)
+
     def test_in_a_git_work_tree_only_what_git_ignores_goes(self):
         repo = self.mkdir('plugins')
         self.git(repo, 'init', '-q')
@@ -152,10 +175,32 @@ class Idle(Case):
         self.git(repo, 'add', '-f', os.path.join('a', '.local', 'three', 'server.properties'))
         self.git(repo, 'commit', '-qm', 'tracked')                       # clean: only ls-files sees it
         self.age(tracked, 30)
-        plan = self.plan(self.idle_cfg(self.servers()))
-        self.assertDeletes(plan, ignored, 'idle')
+        cfg = self.idle_cfg(self.servers())
+        plan = self.plan(cfg)
+        item = self.assertDeletes(plan, ignored, 'idle')
         self.assertKept(plan, untracked, 'git folder')
         self.assertKept(plan, tracked, 'git folder')
+
+        with self.subTest(checkout='redirected work tree'):
+            other = self.mkdir('elsewhere')
+            self.git(repo, 'config', 'core.worktree', other)
+            try:
+                plan = self.plan(cfg)
+                refusal = self.c.rules.recheck(cfg, self.facts(cfg), item)
+            finally:
+                self.git(repo, 'config', '--unset', 'core.worktree')
+            self.assertKept(plan, untracked, 'git folder')
+            self.assertIsNotNone(refusal)
+            self.assertEqual(refusal.code, 'git folder')
+
+        with self.subTest(checkout='symlinked Git directory'):
+            dotgit = os.path.join(repo, '.git')
+            metadata = self.path('metadata')
+            os.rename(dotgit, metadata)
+            os.symlink(metadata, dotgit)
+            plan = self.plan(cfg)
+            self.assertKept(plan, os.path.dirname(ignored), 'git folder')
+            self.assertNotCandidate(plan, ignored)
 
     def test_the_last_check_reads_it_all_again(self):
         root = self.mkdir('backups')
