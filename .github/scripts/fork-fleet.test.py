@@ -15,7 +15,7 @@ fork-fleet.yml and fork-release.yml. Run: python3 <this>. Linux only (the gate a
 # fork-ci: may skip LauncherAsRoot.test_the_real_job_unit_writes_its_copy_and_nothing_else
 # fork-ci: run as root with FORK_FLEET_ROOT_TESTS=1 only LauncherAsRoot
 import ast, copy, datetime, glob, grp, http.client, importlib.util, io, json, os, pwd, re, shutil, signal, socket, stat
-import shlex, subprocess, sys, tempfile, textwrap, time
+import posixpath, shlex, subprocess, sys, tempfile, textwrap, time
 import unittest, unittest.mock, urllib.error, urllib.parse
 from contextlib import redirect_stdout, suppress
 from functools import partial
@@ -982,7 +982,7 @@ class Dispatch(unittest.TestCase):
         self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')))
         self.dispatch()
         self.assertEqual(self.jits(), [{'name': self.name(11), 'runner_group_id': 1, 'labels': job_labels(WAITING, 'lint'),
-                                        'work_folder': '_work'}])
+                                        'work_folder': 'home/_work'}])
         jit = f'SklUc2VjcmV0{self.gh.runners[0]["id"]}=='
         self.assertEqual(self.fake[WAITING].started,
                          [(self.name(11), f'ACTIONS_RUNNER_INPUT_JITCONFIG={jit}\nFORK_FLEET_RUN=5\nFORK_FLEET_ATTEMPT=1\n')])
@@ -1685,7 +1685,9 @@ class Launcher(unittest.TestCase):
                      f'else printf %s {shlex.quote(SHOWN)}; fi; }} | if [[ " $* " == *" --all "* ]]; then cat; '
                      'else grep -v "=$"; fi; exit 0; fi; '
                      'cat -- "$REC/user-${!#}" 2>/dev/null; exit 0 ;; '
-                     'stop) printf "%s\\n" "$*" >> "$REC/stopped" ;; '
+                     # $REC/stop-not-loaded: systemd no longer has the unit (exit 5, as systemctl says so).
+                     'stop) printf "%s\\n" "$*" >> "$REC/stopped"; [[ ! -e $REC/stop-not-loaded ]] || '
+                     '{ echo "Failed to stop ${!#}: Unit ${!#} not loaded." >&2; exit 5; } ;; '
                      # $REC/kill-leaves: the name of a file the kill makes (procs-UID: that user's processes
                      # stay; pgrep-fails); $REC/systemctl-hangs: kill and kill_unit's show never answer.
                      'kill) printf "%s\\n" "$*" >> "$REC/killed"; [[ ! -e $REC/systemctl-hangs ]] || exec sleep 60; '
@@ -3397,6 +3399,14 @@ class Launcher(unittest.TestCase):
         os.remove(os.path.join(self.rec, 'systemd-run'))
         self.assertEqual(self.launch('stop', self.LANE_NAME).returncode, 0)
         self.assertEqual(self.lane_result(), {'state': 'gone'})
+        # A stop that died after systemctl stop, before it kept gone: the next stop, which systemd answers not
+        # loaded (exit 5), keeps it then. A runner's NAME not loaded still fails.
+        os.remove(self.path(f'run/{self.LANE_NAME}.result'))
+        self.write('rec/stop-not-loaded', '', 0o644)
+        self.assertEqual(self.launch('stop', self.LANE_NAME).returncode, 0)
+        self.assertEqual(self.lane_result(), {'state': 'gone'})
+        self.assertEqual(self.launch('stop', self.NAME).returncode, 5)
+        os.remove(os.path.join(self.rec, 'stop-not-loaded'))
         os.remove(os.path.join(self.rec, 'units'))                         # let go: no unit of that name left
         self.assertEqual(self.launch('prune').returncode, 0)
         self.assertFalse(os.path.exists(self.path(f'var/runners/{self.LANE_NAME}')))
@@ -5898,6 +5908,26 @@ class Runbook(unittest.TestCase):
             self.assertEqual(got, ['fleet-proof-t3code', f'{label}-a{attempt}'])
             read = ff.NONCE.fullmatch(got[1].removeprefix('fleet-proof-t3code-'))   # as the dispatcher reads it
             self.assertEqual((read['key'], read['attempt']), ('lint', str(attempt)))
+
+    def test_the_proofs_template_write_targets_the_copys_top_not_the_job_home(self):
+        """The walls proof's step that must fail writes the template through the job's copy. Its path climbs from the
+        workspace, which sits under the dispatcher's work folder (in the job's home), so it must climb out of that home
+        to the copy's top (the template's hard links). A path that lands in the job's own home makes a new file there,
+        the write succeeds and the proof fails though the template is safe. The hand-made runner of check 2 uses the
+        dispatcher's work folder too."""
+        proof = self.section('Real-runner check')
+        step = re.search(r"`! sh -c 'echo x >> \"\$GITHUB_WORKSPACE/([./]*)run\.sh\"' && "
+                         r"! touch \"\$GITHUB_WORKSPACE/([./]*)bin/proof\"`", proof)
+        self.assertTrue(step, 'the proof step changed: keep its paths checked here')
+        copy = '/var/lib/fork-fleet-proof/runners/fleet-proof-t3code-1'
+        workspace = posixpath.join(copy, ff.WORK_FOLDER, 't3code', 't3code')   # <work folder>/<repo>/<repo>
+        home = posixpath.join(copy, 'home')   # the launcher's HOME=$dir/home, which the runner user may write
+        self.assertTrue(workspace.startswith(home + '/'), 'the workspace sits in the job home, as on GitHub-hosted')
+        for climb, target in zip(step.groups(), ('run.sh', 'bin/proof')):
+            with self.subTest(target=target):
+                self.assertEqual(posixpath.normpath(posixpath.join(workspace, climb, target)),
+                                 posixpath.join(copy, target))
+        self.assertEqual(re.findall(r'-f work_folder=(\S+)', proof), [ff.WORK_FOLDER])
 
     def test_the_rollback_removes_every_pools_heartbeat_and_stops_every_dispatcher(self):
         """Fix 6: switched off, nothing of the fleet is left in the repository: each dispatched pool's FLEET_BEACON_*

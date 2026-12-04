@@ -6,8 +6,8 @@ its running child tasks, its watched pull requests and its waits: they all deliv
 session, because T3 sends them to the thread's active session, and the fresh start makes the new one
 active. Upstream's compaction rewrites the old session's context instead.
 
-It is off by default. The setting is [`server.handoff`](README.md#serverhandoff), and a project can
-have its own ([`projectOverride.handoff`](README.md#projectoverridehandoff)). Only the person can
+It is off by default. The setting is [`server.handoff`](settings/server.handoff.md), and a project can
+have its own ([`projectOverride.handoff`](settings/projectOverride.handoff.md)). Only the person can
 change it; agents cannot.
 
 ## When a thread hands off
@@ -93,7 +93,7 @@ The retry of a failed handoff run sends on that run's model, which the policy al
 ## On the account order
 
 A handoff follows the account order that applies to the thread's project
-([`server.accountOrder`](README.md#serveraccountorder), or the project's own), with the same rules
+([`server.accountOrder`](settings/server.accountOrder.md), or the project's own), with the same rules
 as a delegated task's: an account is at its limit when a window whose usage is current is at or
 over 100 minus its `usagePacing` reserve. There is no setting of its own: with no order (the
 default), a handoff runs as before.
@@ -164,6 +164,15 @@ account with room that lists the same model (the reason `limit`), at any size fr
 - **Its account counts as spent**, whatever its usage reading says (stale, not read yet, or room
   left): the failure is newer. The `Account order:` line then says `its last run stopped at the
   usage limit` where it would name the spent windows.
+- **Until the error's reset time.** When the limit error gives a reset time (`failure.resetAt`),
+  the failure counts only until then: a turn end that waited past it, or a restart after it, finds
+  the account with room again and hands off nothing for the failure. An error with no reset time
+  counts as before.
+- **The account that failed is remembered.** The move it causes is kept until the later of the
+  error's reset time and the reading's (see the once-per-window rule above), so a later failure on
+  the new account does not send the thread back to the failed one before it resets, even when the
+  failed account's reading shows room. An error with no reset time and a reading with none keep
+  the move only until that reading shows room, so the thread may then go back once.
 - **No write turn.** It would run on the spent account and fail too, so with the `agent` source the
   message says the old session wrote none and carries parts 1, 3 and 4. The `command` source still
   runs (it uses no account).
