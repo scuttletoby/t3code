@@ -91,9 +91,11 @@ has no row yet: set it in `settings.json` ([where settings live](README.md#where
   phone (Settings → General → Calm view).
 - **Waiting on you.** The Issues entry lists the open owner questions of every project on every
   connected server, each with its recommendation and an answer box, each connected machine's
-  signed-out provider with a button to its settings, and each connected machine whose T3 server is
+  signed-out provider with a button to its settings, each connected machine whose T3 server is
   behind this app or whose update failed, with an Update button (or the command to run there; the
-  row stays until the versions match). Everything that waits on you is in one inbox.
+  row stays until the versions match), and pairing steps that wait on you under **Pairing that needs
+  you** (a machine where this device waits for approval, and a machine link that expired or ends
+  soon). Everything that waits on you is in one inbox.
   **Post answer** posts the comment "Owner decision: ..." as the account the server signs in with
   and takes the label `status:needs-owner-decision` off. On by default; Settings → Fork → Issues
   page turns it off for upstream's Issues page. On the phone: _coming soon_
