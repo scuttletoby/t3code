@@ -5991,11 +5991,12 @@ class ShellTextEnvLinksAndXargsInputTest(Case):
 class ScriptRunnersTest(Case):
     """#1208, the runner group: a shell handed a script whose name only exists while the command runs passed every
     shape here on main (red there). `find .. -exec bash {} \\;` runs each file find names, `ls | xargs bash` each name
-    the listing prints, and `f() { bash "$1"; }; f off.sh` the word the call hands the function. The rule: the names
-    are worked out from what the command shows (the folders find walks and its -name tests, the folder ls lists,
-    the words echo, cat or a file give xargs, the words of the call) and each is read as the script, as `bash
-    off.sh` reads off.sh. Where the names cannot be worked out (a pipe from a program the guard does not know, more
-    files than it looks through) the command is refused."""
+    the listing prints. The rule: the names are worked out from what the command shows (the folders find walks and
+    its -name tests, the folder ls lists, the words echo, cat or a file give xargs) and each is read as the script,
+    as `bash off.sh` reads off.sh. Where the names cannot be worked out (a pipe from a program the guard does not
+    know, more files than it looks through) the command is refused.
+    Still open: a shell function that runs the word it gets (`f() { bash "$1"; }; f off.sh`) passes as on main
+    (#1208; the design that does not replay function bodies is #1595)."""
     DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
 
     def setUp(self):
@@ -6060,15 +6061,6 @@ class ScriptRunnersTest(Case):
                     'mytool | xargs -I{} bash {}', '{ ls; } | xargs bash'], True, d)
         self.assertIn('Name the script', self.g.decide('mytool | xargs bash', d, self.env) or '')
 
-    def test_a_function_that_runs_its_words(self):
-        self.write('sub/off3.sh', f'#!/bin/sh\n{self.DIS}\n')
-        self.refused_both_ways([
-            'f() { bash "$1"; }; f off.sh', 'f() { bash $1; }; f off.sh', 'function f { sh "$@"; }; f off.sh',
-            'f() { "$1"; }; f ./off.sh', 'f() { . "$1"; }; f off.sh', 'f() { source "$2"; }; f x off.sh',
-            'f() { bash "$1"; }\nf ok.sh\nf off.sh', 'f() { shift; bash "$1"; }; f x off.sh',
-            'g() { bash "$1"; }; f() { g "$1"; }; f off.sh', 'f() { bash "$1/off3.sh"; }; f sub',
-            'f() (bash "$1"); f off.sh'])
-
     def test_xargs_replace_into_a_shell_text_from_a_program_the_guard_cannot_follow(self):
         # the -c text decides: one that runs the name (also through $1, $0, eval, a nested shell) refuses, one that
         # only reads it as data passes, as on main (#1404's test_xargs_into_sh_c_is_judged_by_its_script)
@@ -6098,14 +6090,8 @@ class ScriptRunnersTest(Case):
         self.check(['echo ok.sh run.sh | xargs -n1 bash',
                     'cat half.txt | xargs bash', 'sort half.txt | xargs -n1 bash'], False, d)
 
-    def test_a_function_whose_shell_flag_hides_the_word(self):
-        # bash -e "$1": the flag reader may take "$1" as the flag's value; and a body that starts no command
-        self.refused_both_ways(['f() { bash -e "$1"; }; f off.sh', 'f() { x=1; bash "$1"; }; f off.sh'])
+    def test_a_function_body_that_only_reads_the_word(self):
         self.check(['f() { local x="$1"; echo "$x"; }; f off.sh', 'f() { x="$1"; }; f off.sh'], False)
-
-    def test_a_function_in_a_script_file(self):
-        self.write('run.sh', '#!/bin/sh\nrun() { bash "$1"; }\nrun off.sh\n')
-        self.refused_both_ways(['bash run.sh', './run.sh'])
 
     def test_harmless_runs_still_pass(self):
         d = self.clean()
@@ -6193,7 +6179,7 @@ class ScriptRunnersTest(Case):
         self.refused_both_ways(['cp off.sh n.sh; find . -name n.sh -exec bash {} \\;',
                                 w + 'find . -name n.sh -exec bash {} \\;',
                                 w + 'chmod +x n.sh; find . -name n.sh -exec {} \\;', w + 'echo n.sh | xargs bash',
-                                w + 'f() { bash "$1"; }; f n.sh', 'echo n.sh > l.txt; cat l.txt | xargs bash'])
+                                'echo n.sh > l.txt; cat l.txt | xargs bash'])
         # a written file no runner can name passes
         self.check(["echo hi > log.txt; find . -name ok.sh -exec bash {} \\;",
                     'echo hi > log.txt; echo ok.sh | xargs bash', 'echo hi > git; f() { "$@"; }; f git status'], False)
@@ -6245,15 +6231,8 @@ class ScriptRunnersTest(Case):
                     """find . -name ok.sh -exec sh -c 'bash "$1"' _ {} \\;"""], True)
 
     def test_a_shift_in_a_loop(self):
-        # code lens minor: a shift in a loop moves the words on each round, so every word may be "$1"
-        self.refused_both_ways([
-            'f() { while [ $# -gt 0 ]; do bash "$1"; shift; done; }; f ok.sh ok.sh off.sh',
-            'f() { for _ in 1 2 3; do bash "$1"; shift; done; }; f ok.sh ok.sh off.sh',
-            'f() { until [ $# -eq 0 ]; do sh "$1"; shift; done; }; f ok.sh off.sh',
-            # each word of the loop's list, not only the first; `for x; do` loops over "$@"
-            'f() { for x in "$@"; do bash "$x"; done; }; f ok.sh off.sh',
-            'f() { for x; do bash "$x"; done; }; f ok.sh off.sh',
-            """sh -c 'for f; do bash "$f"; done' _ ok.sh off.sh"""])
+        # a -c text's loop over its words runs each one: off the allow-list, refused (the function forms: #1595)
+        self.refused_both_ways(["""sh -c 'for f; do bash "$f"; done' _ ok.sh off.sh"""])
         self.check(['f() { while [ $# -gt 0 ]; do echo "$1"; shift; done; }; f off.sh',
                     'f() { for x in "$@"; do echo "$x"; done; }; f ok.sh off.sh', 'f() { bash "$@"; }; f ok.sh off.sh',
                     'f() { while [ $# -gt 0 ]; do bash "$1"; shift; done; }; f ok.sh ok.sh'], False)
@@ -6297,9 +6276,7 @@ class ScriptRunnersTest(Case):
             """sh -c 'set -- off.sh; bash "$1"' _""", """sh -c 'IFS=,; bash $1' _ off.sh""",
             """sh -c -- 'bash "$1"' _ off.sh""", """bash +x -c 'bash "$1"' _ off.sh""",
             """bash -O extglob -c 'bash "$1"' _ off.sh""", """sh -e -c 'bash "$1"' _ off.sh""",
-            """bash -o pipefail -c 'bash "$1"' _ off.sh""", """bash -c -- 'bash "$1"' _ off.sh""",
-            'f() { for f do bash "$f"; done; }; f ok.sh off.sh', 'f() { sh < "$1"; }; f off.sh',
-            'f() { eval "bash \\$1"; }; f off.sh'])
+            """bash -o pipefail -c 'bash "$1"' _ off.sh""", """bash -c -- 'bash "$1"' _ off.sh"""])
         # a harmless script handed in the same way is refused too now (the allow-list is the only proof); the
         # refusal names the allowed form
         d = self.clean()

@@ -65,10 +65,10 @@ How it reads a command (by parsing, not by pattern):
      bash {} \\;` (also -execdir, -ok, `-exec {} \\;`, an interpreter) every file find may name under D (its -name,
      -iname and -maxdepth followed when the expression has no -o, ! or ( )), `ls D | xargs bash` (also -I{}, -n1,
      an interpreter) each name ls, find, echo, plain printf '%s\n', cat/head/tail/sort of a file, `< file` or
-     `xargs -a file` hands it, and `f() { bash "$1"; }; f off.sh` the function's run of its words read with the
-     call's words. Names from anything else (`git ls-files | xargs bash`, `sed .. | xargs sh`, `< <(..)`), or more
-     than 4000 folder entries or 64 files, refuse. A listed name that holds a character xargs ends a name at (a
-     line end; without -I a blank; a quote; the -d character) refuses; -0 takes names whole. A shell's -c text
+     `xargs -a file` hands it. Names from anything else (`git ls-files | xargs bash`, `sed .. | xargs sh`,
+     `< <(..)`), or more than 4000 folder entries or 64 files, refuse. A listed name that holds a character xargs
+     ends a name at (a line end; without -I a blank; a quote; the -d character) refuses; -0 takes names whole. A
+     shell's -c text
      that gets words as its $0 $1 .. (`sh -c TEXT _ a b`, `xargs sh -c TEXT`, `xargs -I{} sh -c TEXT _ {}`, find
      -exec; its -c found after or before other flags: `bash -c -e`, `sh -e -c`, `+x`, `-O name`, `--`) passes
      only on an allow-list, whatever the words are: plain commands of cat wc head tail grep echo printf (no %b, no
@@ -85,9 +85,7 @@ How it reads a command (by parsing, not by pattern):
      way find or ls prints the name; find -L / -follow goes into linked folders; find -exec in a folder the guard
      cannot work out (`find * ..`, `find "$D" ..`, `find ~+ ..`), and a runner that may name a file the same
      command writes first (`cp x n.sh; find . -name n.sh -exec bash {} \\;`), refuse; find -exec with a writer
-     (`-exec cp {} n.sh`), uniq IN OUT and git --output=F write a file a later command may run. A function that
-     shifts its words in a loop is read with each word as "$1"; one that feeds them to a shell's input (`sh <
-     "$1"`) or to eval refuses when called with words.
+     (`-exec cp {} n.sh`), uniq IN OUT and git --output=F write a file a later command may run.
   5. Flow. Token text that goes on (a pipe into anything but a DATA word, a file, $(..), an exported variable, a
      file that names a token and gets another name with cp/mv/ln/install, dd of=, sed w or awk print >) in a
      command that also runs a word the guard cannot read is refused: `echo '<the command>' | at now`,
@@ -281,6 +279,8 @@ not covered (a review round; each needs a command built to hide the action; clos
     `bash "$(dirname "$PWD")/x.sh"`, `"$(git rev-parse --show-toplevel)/x.sh"`, `"$OLDPWD/x.sh"`, `bash $(ls)`; a
     hidden name that is no glob in $(..) (`eval "$(cat "$PWD/x.sh")"`, as `bash "$X"`); `xargs -a f` after a cd
     the guard cannot follow
+  - (#1208, #1595) a shell function that runs a word it gets as the command or as a shell's script: `f() { bash
+    "$1"; }; f off.sh` (also after shift, in a loop, through another function, `sh < "$1"`, in a script file)
   - protection writes that keep a check but weaken the rest: a PUT that replaces the checks with other ones, drops
     the review rules or enforce_admins, a ruleset whose conditions leave `main` out or that adds bypass actors (the
     guard cannot ask GitHub what is there now)
@@ -5027,10 +5027,10 @@ def codex_sub(args):
 
 
 # ---------- #1208: a shell handed a script name that only exists while the command runs
-# `find . -exec bash {} \;` runs each file find names, `ls | xargs bash` each name the listing prints, and
-# `f() { bash "$1"; }; f off.sh` the word the call hands the function. The names are worked out from what the command
-# shows and each file is read as the script, as `bash off.sh` reads off.sh. Where they cannot be worked out (a pipe
-# from a program the guard does not know) or there are too many to read, the command is refused.
+# `find . -exec bash {} \;` runs each file find names and `ls | xargs bash` each name the listing prints. The
+# names are worked out from what the command shows and each file is read as the script, as `bash off.sh` reads
+# off.sh. Where they cannot be worked out (a pipe from a program the guard does not know) or there are too many to
+# read, the command is refused. A shell function that runs the word it gets is not followed (#1595).
 LIST_SCAN = 4000   # folder entries a listing (find, ls) is looked through for the files it may hand a shell
 LIST_READ = 64     # files a listing or a list of names may hand a shell that are read as the script
 NAMES_HINT = ('Name the script: `bash path/to/x.sh`, or `for f in a.sh b.sh; do bash "$f"; done` with the names '
@@ -5778,15 +5778,6 @@ def spellings(p, ctx):
     return list(dict.fromkeys([p, os.path.basename(p)] + [os.path.relpath(p, d) for d in folders(ctx)]))
 
 
-# for f; do, for f do: a loop over "$@" (the function reading writes the list out)
-BARE_FOR = re.compile(r'((?:^|(?<=[\s;&|(){}]))for\s+[A-Za-z_]\w*)(\s*;|\s*\n|(?=\s+do\b))')
-
-
-def bare_for(text):
-    """`for f; do`, `for f do` as `for f in "$@"; do`."""
-    return BARE_FOR.sub(lambda m: m.group(1) + ' in "$@"' + (m.group(2) or ';'), text)
-
-
 def each_file_reason(files, stop, runs, ctx, loose, who, cwd_of=None, spell=False):
     """Each file read as the script of the command runs(file) makes; refused past LIST_SCAN or LIST_READ. spell:
     the name is only part of a word, so each of its spellings() is put in."""
@@ -5837,168 +5828,6 @@ def find_exec_reason(args, ctx, loose):
                              cwd_of=a in ('-execdir', '-okdir'), spell=any('{}' in t and t != '{}' for t in cmd))
         if r:
             return r
-    return None
-
-
-def fn_body_runs(name, texts, ctx):
-    """fn_run_reason's reading of a function's body, kept per function and texts: the body's commands that run one of
-    its words ("$1", "$@") as the command word or as a shell's script, hand them to another function or shift them;
-    whether the body loops; and how it hands its words to a shell other than as a word (fn_handed)."""
-    bodies = ctx.setdefault('memo', {}).setdefault('fn_runs', {})   # the command's memo: one per command
-    key = (name, texts, frozenset(ctx.get('funcs', ())))
-    if key not in bodies:
-        text = func_body(name, texts)
-        found = []
-        if text:
-            cmds, _, taint, _ = parse(bare_for(text))
-            env = variables(cmds, taint)
-            runs = [(c, readings(c, env)) for c in cmds if not c.get('pat') and not c.get('array')]
-            for t in (t for v in positional_readings(runs, env) for t in v if t):
-                b, via = head(t)
-                if b is None and 'shell' in via and any(POS.search(a) for a in t):   # bash -e "$1": a flag ate it
-                    found.append(t)
-                elif b is not None and (t[b] == 'shift' or POS.search(t[b]) or (
-                        t[b] in ctx.get('funcs', ()) and any(POS.search(a) for a in t[b + 1:]))):
-                    found.append(t)
-            handed = next((w for c in cmds for w in fn_handed(c, env)), None)
-        else:
-            handed = None
-        bodies[key] = found, bool(text and LOOP_RE.search(text)), handed
-    return bodies[key]
-
-
-def fn_hands_on(body, funcs):
-    """The function a body command of fn_body_runs hands the words to (`log "$@"`), or None: the command runs a
-    word itself (`bash "$1"`, `"$@" x`) or is a shift."""
-    b = head(body)[0]
-    if b is None or body[b] == 'shift' or POS.search(body[b]) or body[b] not in funcs:
-        return None
-    return body[b]
-
-
-def fn_runs_word(body, funcs):
-    """Whether a body command of fn_body_runs runs a word itself: no shift, no hand-on to a function."""
-    b = head(body)[0]
-    return (b is None or body[b] != 'shift') and fn_hands_on(body, funcs) is None
-
-
-def fn_word_runners(texts, ctx):
-    """The shell functions that may run a word they get: the body runs "$1" / "$@" as the command word or as a
-    shell's script, or hands its words to a shell another way (fn_handed), or hands them to such a function, also
-    through more of them. A call of any other function runs none of its words, so fn_run_reason does not read its
-    words there again: such a call only takes them as data, as `printf "$@"` does (#1429: a helper whose words went
-    through log, die and option loops was read once for each way its words could be shifted, 378 s for 27 calls).
-    Worked out once per texts and set of functions, as the least set that holds every function with a run of its
-    own and every function that hands its words to one in the set (a function that calls itself adds nothing)."""
-    funcs = frozenset(ctx.get('funcs', ()))
-    memo = ctx.setdefault('memo', {}).setdefault('fn_runners', {})
-    key = (texts, funcs)
-    if key not in memo:
-        runners, calls = set(), {}
-        for f in funcs:
-            found, _, handed = fn_body_runs(f, texts, ctx)
-            calls[f] = {fn_hands_on(t, funcs) for t in found} - {None}
-            if handed or any(fn_runs_word(t, funcs) for t in found):
-                runners.add(f)
-        more = True
-        while more:
-            more = {f for f, to in calls.items() if f not in runners and to & runners}
-            runners |= more
-        memo[key] = frozenset(runners)
-    return memo[key]
-
-
-FN_CACHES = frozenset({'cache', 'memo', 'fn_runs', 'fn_runners', 'fn_bodies', 'fn_calls', 'fn_memo'})
-
-
-def frozen(v):
-    """A value as a key: a dict, list or set by what it holds."""
-    if isinstance(v, dict):
-        return ('d', tuple(sorted((repr(k), frozen(x)) for k, x in v.items())))
-    if isinstance(v, (list, tuple)):
-        return ('l', tuple(frozen(x) for x in v))
-    if isinstance(v, (set, frozenset)):
-        return ('s', frozenset(frozen(x) for x in v))
-    return v
-
-
-def fn_call_key(toks, h, ctx, loose):
-    """What a call's reading in fn_run_reason depends on: its words, the context (a plain value as it is; a list,
-    set or dict by which object it is and how much it holds, since a reading may add to it) and the flow of the
-    command so far, which the reading reads and writes (flow['unknown'], ['ran'], ['free'] ..). The objects are
-    returned too: the memo keeps them alive, so no other object takes their id."""
-    parts, keep = [], []
-    for k in sorted(ctx):
-        if k in FN_CACHES or k == 'flow':
-            continue
-        v = ctx[k]
-        try:
-            hash(v)
-            parts.append((k, v))
-        except TypeError:
-            parts.append((k, id(v), len(v) if hasattr(v, '__len__') else -1))
-            keep.append(v)
-    return (tuple(toks), h, bool(loose), tuple(parts), frozen(ctx['flow'])), keep
-
-
-def fn_run_reason(toks, h, ctx, loose):
-    """A call of a shell function whose body runs one of its words ("$1", "$@") as the command word or as a
-    shell's script, or hands it to another function that may (`f() { bash "$1"; }; f off.sh`; fn_word_runners):
-    that command is read again with the words of this call written out. A function that calls itself is read once;
-    more than 8 functions deep refuses. A reading is kept for the calls it makes (fn_call_key): the same call in the
-    same context and flow is not read again, and the flow that reading left is put back."""
-    memo = ctx.get('fn_memo')
-    if memo is None:   # one memo per call the command makes; the calls read inside it share it
-        memo = {}
-        ctx = dict(ctx, fn_memo=memo)
-    flow = ctx.setdefault('flow', {})
-    key, keep = fn_call_key(toks, h, ctx, loose)
-    if key not in memo:
-        memo[key] = fn_run_reason_now(toks, h, ctx, loose), dict(flow), keep
-    r, after, _ = memo[key]
-    flow.clear()
-    flow.update(after)
-    return r
-
-
-def fn_run_reason_now(toks, h, ctx, loose):
-    """fn_run_reason, not kept."""
-    name, stack = toks[h], ctx.get('fn_stack', ())
-    if name in stack:
-        return None
-    texts = tuple(ctx.get('fn_texts', ())) or ((ctx.get('raw'),) if ctx.get('raw') else ())
-    found, looped, handed = fn_body_runs(name, texts, ctx)
-    if handed and len(toks) > h + 1:
-        return reason(f'a call of the shell function `{redact(name)}`, whose body hands the words it gets to a shell '
-                      f'through {handed}: the guard does not follow them there', NAMES_HINT)
-    funcs = frozenset(ctx.get('funcs', ()))
-    runners = fn_word_runners(texts, ctx)
-    found = [t for t in found if fn_hands_on(t, funcs) in runners or fn_hands_on(t, funcs) is None]
-    if not any(fn_runs_word(t, funcs) or fn_hands_on(t, funcs) for t in found):   # shifts alone run nothing
-        return None
-    if len(stack) >= 8:
-        return reason(f'a call of the shell function `{redact(name)}`, which runs the words it gets, through more '
-                      'functions than the guard follows', NAMES_HINT)
-    args = toks[h + 1:]
-    shifts = first_words(found, args, looped)
-    for body in found:
-        b = head(body)[0]
-        if b is not None and body[b] == 'shift':
-            n = body[b + 1] if len(body) > b + 1 else '1'
-            steps = [int(n)] if n.isdigit() else range(1, len(args) + 1)
-            shifts |= {o + d for o in shifts for d in steps if o + d <= len(args)}
-            continue
-        for bound in call_bindings(body, args, shifts, looped):
-            b, via = head(bound)
-            # echo .. > n.sh; f n.sh: a shell's script, or a command word with a folder (./n.sh; `git` is PATH's)
-            w = bound[b] if b is not None and c_script(bound) is None and bound[b] in args else ''
-            path = w and not hidden(w) and not re.search(r'\s', w)   # a file name, not eval text
-            if path and ('shell' in via or '/' in w and 'eval' not in via) and any(
-                    same_name(os.path.basename(t.rstrip('/')), os.path.basename(w)) for t in ctx.get('wrote', ())):
-                return written_reason(w, f'a call of the shell function `{redact(name)}`')
-            r = segment_reason(bound, dict(ctx, fn_stack=stack + (name,)), loose)
-            if r:
-                return r
     return None
 
 
@@ -6151,10 +5980,6 @@ def segment_reason(toks, ctx, loose):
     if (ctx.get('cmd') or {}).get('pat') and not own:   # a `case` pattern, not a command
         return None
     args = toks[h + 1:] + extra
-    if not gh_word and toks[h] in ctx.get('funcs', ()):   # #1208: f() { bash "$1"; }; f off.sh
-        r = fn_run_reason(toks, h, ctx, loose)
-        if r:
-            return r
     if not gh_word and (hidden(toks[h]) or toks[h] in ctx.get('funcs', ())):   # "$GH" .., g() { gh "$@"; }; g ..
         r = gh_reason([WILD] + args, ctx, sure=False) or net_reason('', args, ctx)
         if r:
@@ -8282,41 +8107,6 @@ def positional_readings(runs, env):
     return out
 
 
-POS_TEXT = re.compile(r'\$\{?[0-9@*#]')   # "$1", ${@}, $* as the shell writes them
-
-
-def fn_handed(cmd, env):
-    """How a function body command hands the function's words to a shell other than as a word: a shell that reads
-    its input from "$1" (`sh < "$1"`), or eval of text that names them (`eval "bash \\$1"`)."""
-    out = []
-    for t in (t for t in readings(cmd, env) if t):
-        h, via = head(t)
-        if 'eval' in via and any(POS_TEXT.search(a) for a in t[h or 0:]):
-            out.append('eval')
-        if stdin_sink(t) == 'shell' and any(op in ('<', '<>') and any(p[0] == 'H' and POS_TEXT.match(p[1]) for p in w)
-                                            for op, w in cmd['redirs']):
-            out.append('`< "$1"`')
-    return out
-
-
-LOOP_RE = re.compile(r'(?:^|[\s;&|(){}])(?:while|until|for|select)\s')
-
-
-def first_words(bodies, args, looped):
-    """Where the call's words may start when the body's first command runs: {0}; a `shift` in a loop moves them on
-    each round, so any word may be "$1" there (`while ..; do bash "$1"; shift; done`). After a `shift N` outside a
-    loop, the commands below see the words N later, or not (a shift in an if): both (the callers add those)."""
-    shifted = any(head(b)[0] is not None and b[head(b)[0]] == 'shift' for b in bodies)
-    return set(range(len(args) + 1)) if looped and shifted else {0}
-
-
-def bindings(body, args, shifts, looped):
-    """The readings of a body command with the call's words bound, from each word the shifts may start at; in a
-    loop each word also on its own (`for x in "$@"; do bash "$x"; done` runs every word as the script)."""
-    out = [bind_pos(body, args[o:]) for o in sorted(shifts)]
-    return out + [bind_pos(body, [a]) for a in args] if looped and len(args) > 1 else out
-
-
 def bind_pos(toks, args):
     """A reading with POS stand-ins, given the words a call hands the function: "$@" (or "${@:2}") alone is those
     words; inside a word they are hidden text."""
@@ -8329,33 +8119,13 @@ def bind_pos(toks, args):
         start = cut[0] - 1 if cut else 0
         return args[start:start + cut[1]] if len(cut) > 1 else args[start:]
     out = []
-    for kind, t in bind_plan(toks):
-        if kind == 1:
-            out += picked(t)
-        elif kind == 2:
-            out.append(POS.sub(lambda m: HID if m.group(1)[0] in '@*' else ''.join(picked(m.group(1))), t))
-        else:
-            out.append(t)
+    for t in toks:
+        m = POS.fullmatch(t)
+        if m and m.group(1)[0] in '@*':
+            out += picked(m.group(1))
+            continue
+        out.append(POS.sub(lambda m: HID if m.group(1)[0] in '@*' else ''.join(picked(m.group(1))), t))
     return out
-
-
-_PLANS = {}
-
-
-def bind_plan(toks):
-    """How bind_pos reads each word, kept per words: (0, word) as it is, (1, name) "$@" alone, (2, word) with "$1" or
-    "$*" inside."""
-    key = tuple(toks)
-    plan = _PLANS.get(key)
-    if plan is None:
-        if len(_PLANS) > 20_000:
-            _PLANS.clear()
-        plan = []
-        for t in toks:
-            m = POS.fullmatch(t)
-            plan.append((1, m.group(1)) if m and m.group(1)[0] in '@*' else (2, t) if POS.search(t) else (0, t))
-        plan = _PLANS[key] = tuple(plan)
-    return plan
 
 
 ASSIGNS = re.compile(r'[A-Za-z_]\w*(?:\[[^\]]*\]|' + HID + r')?\+?=')
@@ -8368,14 +8138,8 @@ def assigns(tok):
 
 def words_reason(toks, ctx):
     """Rule 1 for one reading of a command: gh whose command words are not written out (gh_words_reason), or a
-    program whose name is not written out, given a hidden word where a subcommand may stand (program_reason). The
-    words and the names gh has decide it, so the answer is kept for the command: call_reason reads the same words
-    again for each shift and each call (#1429)."""
-    memo = ctx.setdefault('memo', {}).setdefault('words', {})
-    key = (tuple(toks), frozenset(ctx.get('ghs', ())))
-    if key not in memo:
-        memo[key] = gh_words_reason(toks, ctx) or program_reason(toks)
-    return memo[key]
+    program whose name is not written out, given a hidden word where a subcommand may stand (program_reason)."""
+    return gh_words_reason(toks, ctx) or program_reason(toks)
 
 
 def program_reason(toks):
@@ -8416,23 +8180,8 @@ def func_body(name, texts):
     return None
 
 
-_SHELL_TEXT = {}
-
-
 def runs_as_shell(toks):
-    """Whether a command runs a hidden word as shell text: eval, a shell's -c text, ssh/su/trap/parallel. The words
-    alone decide it, so the answer is kept."""
-    key = tuple(toks)
-    got = _SHELL_TEXT.get(key)
-    if got is None:
-        if len(_SHELL_TEXT) > 20_000:
-            _SHELL_TEXT.clear()
-        got = _SHELL_TEXT[key] = runs_as_shell_now(toks)
-    return got
-
-
-def runs_as_shell_now(toks):
-    """runs_as_shell, not kept."""
+    """Whether a command runs a hidden word as shell text: eval, a shell's -c text, ssh/su/trap/parallel."""
     h, via = head(toks)
     if h is None:
         return False
@@ -8441,47 +8190,6 @@ def runs_as_shell_now(toks):
     if 'shell' in via:
         return hidden(toks[h]) and any(re.fullmatch(r'-[A-Za-z]*c[A-Za-z]*', t) for t in toks[:h])
     return os.path.basename(toks[h]) in TEXT_ARGS and any(hidden(a) for a in toks[h + 1:])
-
-
-def data_reading(body, texts, ctx):
-    """Whether call_reason passes a body command whatever words the call gives it: the command word is written out
-    before any of them (so it stays the command word, head() reading left to right), is a data word (DATA, not find,
-    gh or a name gh has, so gh_words_reason does not look at the other words) and not a function of the texts (so no
-    call is read), with no shell, eval or xargs around it and not ssh/su/trap/parallel (runs_as_shell). program_reason
-    passes it too: its name is written out. Such a command is not bound to the words at all (#1429)."""
-    h, via = head(body)
-    if h is None or via & {'shell', 'eval', 'xargs'} or any(POS.search(t) for t in body[:h + 1]):
-        return False
-    w = body[h]
-    base = os.path.basename(w)
-    if hidden(w) or base not in DATA - {'find'} or base in TEXT_ARGS or is_gh(w, ctx):
-        return False
-    names = ctx.setdefault('memo', {}).setdefault('fn_named', {})
-    if (w, texts) not in names:
-        names[w, texts] = func_body(w, texts) is not None
-    return not names[w, texts]
-
-
-def call_live(found, texts, ctx):
-    """A function body's commands for call_reason_now in their order: its shifts, and the commands it must bind to
-    the call's words (not data_reading). Kept per body, texts and names gh has; the body is kept with it, so no
-    other list takes its id."""
-    live = ctx.setdefault('memo', {}).setdefault('call_live', {})
-    key = (id(found), texts, frozenset(ctx.get('ghs', ())))
-    if key not in live:
-        live[key] = found, [t for t in found if (head(t)[0] is not None and t[head(t)[0]] == 'shift')
-                            or not data_reading(t, texts, ctx)]
-    return live[key][1]
-
-
-def call_bindings(body, args, shifts, looped):
-    """The different readings of a body command with the call's words bound (bindings), each once. A command that
-    takes none of them (no "$1", or only "$*" inside a word, which reads as hidden text) has one reading, whatever the
-    shifts (#1429)."""
-    if all(kind == 0 or kind == 2 and all(m.group(1)[0] in '@*' for m in POS.finditer(t))
-           for kind, t in bind_plan(body)):
-        return [bind_pos(body, args)]
-    return list(map(list, dict.fromkeys(map(tuple, bindings(body, args, shifts, looped)))))
 
 
 def call_reason(toks, env, ctx, texts, cue, stack=()):
@@ -8513,23 +8221,20 @@ def call_reason_now(toks, h, env, ctx, texts, cue, stack):
             cmds, _, taint, _ = parse(text, ctx.get('me'))
             runs = [(c, readings(c, env)) for c in cmds if not c.get('pat') and not c.get('array')]
             bodies[key] = [t for v in positional_readings(runs, env) for t in v if t]
-        bodies[key] = bodies[key], bool(text and LOOP_RE.search(text))
-    found, looped = bodies[key]
-    if not found:
+    if not bodies[key]:
         return None
     if len(stack) >= 8:   # functions calling functions this deep: fail closed
         return reason(f'a call of the shell function `{toks[h]}` with words made at run time, through more '
                       'functions than the guard follows', WORDS_HINT)
-    args = toks[h + 1:]
-    shifts = first_words(found, args, looped)
-    for body in call_live(found, texts, ctx):
+    args, shifts = toks[h + 1:], {0}   # after `shift N` the words start N later, or not (a shift in an if): both
+    for body in bodies[key]:
         b = head(body)[0]
         if b is not None and body[b] == 'shift':
             n = body[b + 1] if len(body) > b + 1 else '1'
             steps = [int(n)] if n.isdigit() else range(1, len(args) + 1)
             shifts |= {o + d for o in shifts for d in steps if o + d <= len(args)}
             continue
-        for bound in call_bindings(body, args, shifts, looped):
+        for bound in (bind_pos(body, args[o:]) for o in sorted(shifts)):
             if words_reason(bound, ctx) or (cue and runs_as_shell(bound)) or \
                     call_reason(bound, env, ctx, texts, cue, stack + (toks[h],)):
                 return reason(f'a call of the shell function `{toks[h]}` with words made at run time, where the '
