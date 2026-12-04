@@ -1771,6 +1771,9 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
             and any(cr.capacity_kind(rule, p['kind']) == ask_rk for p in facts_group['pieces'])):
         ask['declaredMb'] = cr.cost_of(rule, ask_rk, ask_learned, need_mb)['mb']
         ask_learned = {k: v for k, v in ask_learned.items() if k != ask_rk}
+    # Agent kinds are added back even where the branch above cleared the asked kind: that branch keeps a job kind's
+    # learned peak off its live pieces, but a live agent owes its kind's learned cost (as in T3's gate), and an agent
+    # ask then costs exactly what it costs with no live piece of its kind (its learned cost, below the start cost too)
     agent_costs = agent_learned(rule, learned)
     d = cr.decision(eval_rule, facts_group, ask, dict(ask_learned, **agent_costs), carry.get(group), now_ms)
     mine = own_piece(readings, group, job)

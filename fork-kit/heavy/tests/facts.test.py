@@ -2184,6 +2184,9 @@ class AgentCosts(Case):
         self.m.agent(None, 60, unit=self.unit(201))
         d = self.facts('--kind', self.LIGHT, '--fresh')[1]
         self.assertEqual(d['memory']['owedMb'], (light - 50) + (writer - 60))
+        # ...and a live light piece never changes what a light ask costs: its learned cost, below the start cost
+        self.assertLess(light, self.cost(self.LIGHT))
+        self.assertEqual(d['memory']['costMb'], light)
 
     def test_memory_peak_is_never_learned_only_anon_shmem_and_swap(self):
         # memory.peak counts page cache: an agent that used 300 MB but read 1.5 GB of files is a 320 MB run, and a
