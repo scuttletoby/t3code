@@ -851,6 +851,19 @@ export const makeLineageFindThread = (override?: FindThread) =>
 export const makeThreadMcpProfileReads = Effect.map(makeLineageReads, ({ reads }) => reads);
 
 /**
+ * {@link makeThreadMcpProfileReads} with the `threadRoles.assistant` of the same settings read, so a
+ * role check and the profiles it lets through never come from two reads.
+ */
+export const makeThreadMcpProfileRoleReads = Effect.map(
+  makeLineageReads,
+  ({ readBoth, forThread }) =>
+    Effect.map(readBoth, ([settings, marked]) => ({
+      profileFor: (thread: LineageThread) => forThread(settings, marked, thread),
+      assistantThreadId: settings.threadRoles.assistant,
+    })),
+);
+
+/**
  * A thread's resolved profile, or a refusal, from the settings {@link makeMcpProfileSettings}
  * reads on each call; see {@link makeThreadMcpProfileReads}.
  */

@@ -25,6 +25,7 @@ import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import {
   type LineageThread,
   makeThreadMcpProfileReads,
+  makeThreadMcpProfileRoleReads,
   makeThreadMcpProfiles,
 } from "./claudeMcpProfile.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
@@ -65,16 +66,14 @@ export interface Launched {
   readonly route?: "t3_thread_launch" | "create_threads";
 }
 
-/** The launch check proper, for a launcher narrower than `all`. */
-const checkWithin = Effect.fn("LaunchMcpProfile.within")(function* (
-  profileFor: (
-    thread: LineageThread,
-  ) => Effect.Effect<McpProfileResolved, { readonly reason: string }>,
-  own: McpProfileResolved,
-  launched: Launched,
-) {
+type ProfileFor = (
+  thread: LineageThread,
+) => Effect.Effect<McpProfileResolved, { readonly reason: string }>;
+
+/** The new thread's profile, or a refusal: one that cannot be worked out never starts. */
+const newThreadProfile = (profileFor: ProfileFor, launched: Launched) => {
   const threadId = launched.threadId ?? UNNAMED_NEW_THREAD;
-  const theirs = yield* profileFor({
+  return profileFor({
     id: threadId,
     projectId: launched.projectId,
     lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
@@ -87,6 +86,14 @@ const checkWithin = Effect.fn("LaunchMcpProfile.within")(function* (
         }),
     ),
   );
+};
+
+/** The launch check proper, for a launcher narrower than `all`. */
+const checkWithin = Effect.fn("LaunchMcpProfile.within")(function* (
+  own: McpProfileResolved,
+  theirs: McpProfileResolved,
+  launched: Launched,
+) {
   if (isWithinMcpProfile(theirs.profile, own.profile)) return;
   const instead =
     launched.route === "create_threads"
@@ -121,17 +128,19 @@ const markIfAssistant = (
       );
 
 /**
- * The thread that holds `threadRoles.assistant` now (assistantSenderRole.ts; `null` when unread)
- * may start work in any project here, as the owner decided. Only a launch whose new thread has an
- * id, so it is marked first and gets the owner's rule; threads it started keep the check.
+ * The thread holding `threadRoles.assistant` may start work in any project (the owner's yes), for a
+ * new thread with an id, marked first. The follower (`null` when unread) and `rolesAssistant`, the
+ * settings read `own` came from, must both name it: mid-move the follower lags behind.
  */
 const startsWorkAnywhere = (
   launcher: LineageThread,
   own: McpProfileResolved,
   launched: Launched,
+  rolesAssistant: string | null,
 ): boolean =>
   own.assistantLineage &&
   launched.threadId !== undefined &&
+  launcher.id === rolesAssistant &&
   launcher.id === currentAssistantThreadId();
 
 /**
@@ -141,7 +150,7 @@ const startsWorkAnywhere = (
  * parent; a lineage marked outside input marks it too, so it gets the read host tools at most.
  */
 export const makeLaunchMcpProfileCheck = Effect.gen(function* () {
-  const reads = yield* makeThreadMcpProfileReads;
+  const reads = yield* makeThreadMcpProfileRoleReads;
   const marks = yield* makeAssistantThreadMarks;
   const outsideInput = yield* makeOutsideInputCarry();
   return Effect.fn("LaunchMcpProfile.check")(function* (
@@ -149,10 +158,15 @@ export const makeLaunchMcpProfileCheck = Effect.gen(function* () {
     launched: Launched,
   ) {
     if (launcher === undefined) return;
-    const profileFor = yield* Effect.mapError(reads, launcherUnknown);
+    const { profileFor, assistantThreadId } = yield* Effect.mapError(reads, launcherUnknown);
     const own = yield* Effect.mapError(profileFor(launcher), launcherUnknown);
-    if (!isEveryMcpTool(own.profile) && !startsWorkAnywhere(launcher, own, launched)) {
-      yield* checkWithin(profileFor, own, launched);
+    if (!isEveryMcpTool(own.profile)) {
+      // Worked out for the assistant too: a new thread whose profile cannot be read is refused
+      // here with its reason, not only later when it is made.
+      const theirs = yield* newThreadProfile(profileFor, launched);
+      if (!startsWorkAnywhere(launcher, own, launched, assistantThreadId)) {
+        yield* checkWithin(own, theirs, launched);
+      }
     }
     yield* markIfAssistant(marks, own, launched.threadId);
     yield* outsideInput.carry(launcher, launched.threadId, "the new thread");
