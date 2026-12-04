@@ -1,0 +1,23 @@
+# `server.roleQuestionsWait`
+
+Default: `true`, which leaves the machine as upstream's. Decided in [#808](https://github.com/scuttletoby/t3code/issues/808).
+
+Whether a question from the assistant or a project's orchestrator thread (the threads
+[`threadRoles`](server.threadRoles.md) names) holds its turn until the owner answers
+([#808](https://github.com/scuttletoby/t3code/issues/808)). On (the default), it waits, as upstream's
+does. Off, the question is meant to be kept as an open owner question: the call returns "not answered
+yet" at once, so the thread can carry on, and the owner's answer arrives later as a message in that
+thread. Not wired yet: no provider reads this setting, so every question waits whatever it says.
+
+Only the person can change it. Anything but `false` in the file reads as on; a save with a value that
+is not `true` or `false` is refused.
+
+Each kept question is one record, one file under the server's state folder (`owner-questions/`): one
+per thread and tool call, so the same call seen again (a replay, a restart) finds the record it made
+and never opens the question again. The record is written before the "not answered yet" reply, and a
+record that cannot be written leaves the call waiting, so no question is lost. A record file that
+cannot be read is kept as it is and never overwritten.
+
+```json
+{ "roleQuestionsWait": false }
+```

@@ -60,6 +60,27 @@ const sameFields = (
   }
 };
 
+// Does a device's client settings file, old or new, draw the assistant's thread as texting, and
+// can a save turn it off?
+describe("assistantChatView", () => {
+  const decodeClient = Schema.decodeUnknownSync(ClientSettingsSchema);
+  const decodeClientPatch = Schema.decodeUnknownSync(ClientSettingsPatch);
+
+  it("is on for a device whose file never named it", () => {
+    expect(decodeClient({}).assistantChatView).toBe(true);
+  });
+
+  it("keeps a device's saved off", () => {
+    expect(decodeClient({ assistantChatView: false }).assistantChatView).toBe(false);
+  });
+
+  it("is a field a settings save may name, and a save without it leaves it out", () => {
+    expect(decodeClientPatch({ assistantChatView: false })).toEqual({ assistantChatView: false });
+    expect(decodeClientPatch({})).not.toHaveProperty("assistantChatView");
+    expect(() => decodeClientPatch({ assistantChatView: "no" })).toThrow();
+  });
+});
+
 // Does a device's client settings file, old or new, open the owner-questions page, and can a save
 // turn it off (fork issue 828)?
 describe("ownerQuestionsPage", () => {
@@ -77,6 +98,31 @@ describe("ownerQuestionsPage", () => {
   it("is a field a settings save may name", () => {
     expect(decodeClientPatch({ ownerQuestionsPage: false })).toEqual({ ownerQuestionsPage: false });
     expect(() => decodeClientPatch({ ownerQuestionsPage: "no" })).toThrow();
+  });
+});
+
+// Does a role thread's question wait (upstream) for a file that never named the setting, or named it
+// badly, and does a save refuse a bad value (fork issue 808)?
+describe("roleQuestionsWait", () => {
+  const decodeServer = Schema.decodeUnknownSync(ServerSettings);
+  const decodeServerPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
+
+  it("waits for a file that never named it, and keeps a saved false", () => {
+    expect(decodeServer({}).roleQuestionsWait).toBe(true);
+    expect(decodeServer({ roleQuestionsWait: false }).roleQuestionsWait).toBe(false);
+  });
+
+  it("reads anything but false as waiting, without failing the rest of the file", () => {
+    for (const value of ["no", null, 0, "false", {}]) {
+      const settings = decodeServer({ roleQuestionsWait: value, activityProbe: true });
+      expect(settings.roleQuestionsWait).toBe(true);
+      expect(settings.activityProbe).toBe(true);
+    }
+  });
+
+  it("is a field a save may name, strictly", () => {
+    expect(decodeServerPatch({ roleQuestionsWait: false })).toEqual({ roleQuestionsWait: false });
+    expect(() => decodeServerPatch({ roleQuestionsWait: "no" })).toThrow();
   });
 });
 

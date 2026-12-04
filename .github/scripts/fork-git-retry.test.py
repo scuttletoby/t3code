@@ -40,6 +40,8 @@ OWN_HANDLING = {
     ("fork-secret-scan.yml", 'if ! err="$(timeout 300 git fetch --quiet --no-tags --filter=blob:none origin "$tip" '
                              '2>&1)"; then'):
         "told apart by git's words already: a tip origin no longer has, else the job fails with a re-run hint",
+    ("fork-fleet-launch.sh", 'git fetch -q --no-tags --depth=1 origin "$FORK_LANE_SHA" || exit 1'):
+        "the lane job's checkout: a failed fetch exits LANE_SETUP, which the lane takes as lost, not failed",
     ("fork-checks.yml", 'git fetch -q --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$DEFAULT_SHA"'):
         "the schema check's own file (fork-schema-check.cjs CHECK_FILES): only the owner changes it",
     ("fork-checks.yml", 'git fetch -q --no-tags --no-recurse-submodules --filter=blob:none origin \\ "$DEFAULT_SHA" "$BASE_SHA"'):
@@ -103,8 +105,8 @@ class Copies(unittest.TestCase):
                 n += 1
                 with self.subTest(label):
                     self.assertEqual(copy, FUNCTION, f"{label}: git_retry differs from fork-git-retry.sh")
-        # The shared checkout (13 jobs), the secret scan's step and its script.
-        self.assertEqual(n, 15)
+        # The shared checkout (17 jobs), the secret scan's step and its script.
+        self.assertEqual(n, 19)
 
     def test_every_caller_has_it(self):
         for _, label, text in run_texts():

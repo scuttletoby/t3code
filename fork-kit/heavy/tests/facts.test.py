@@ -14,8 +14,8 @@ stopped half-way, a broken cost file), two callers at once, and a caller whose `
 never free). Expected numbers come from capacity-rule.json, never copied
 here. RedCheck takes fix lines out of a copy of lib/heavy_facts.py and shows their tests fail.
 """
-import contextlib, datetime, fcntl, importlib.machinery, importlib.util, io, json, os, shutil, stat, subprocess
-import math, pwd, re, sys, tempfile, time, types, unittest
+import ast, contextlib, datetime, fcntl, importlib.machinery, importlib.util, io, json, os, shutil, stat, subprocess
+import inspect, math, pwd, re, sys, tempfile, textwrap, time, types, unittest
 from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -226,6 +226,72 @@ class Ledger(Case):
         self.assertEqual(d['memory']['owedMb'], 3 * (self.cost(WRITER) - 100))
         self.assertTrue(any('t3code-b-0a1b2c3d.scope is not below an app-t3code slice' in n for n in d['notes']),
                         d['notes'])
+
+    def test_a_scope_with_no_process_left_counts_nothing_and_an_unreadable_one_still_counts(self):
+        """systemd 255 kept hundreds of tmux-spawn-*.scope folders active below one agent slice after their panes
+        ended (cgroup.events: populated 0, no process, 0 MB): each owed a whole agent and every start was refused.
+        Empty is gone, for this user's agents and plain heavy jobs and another user's alike; a missing, unreadable
+        or garbled cgroup.events still counts (fail closed), and so does a folder too young to be sure (systemd makes
+        it a moment before it moves the process in) or whose age cannot be read; a live ticket owes its cost however
+        its scope reads."""
+        def scope(folder, events, age=60):
+            self.m.write(folder + '/memory.stat', 'anon 0\nshmem 0\n')
+            if events is not None:
+                self.m.write(folder + '/cgroup.events', events)
+            then = time.time() - age
+            os.utime(self.m.root + folder, (then, then))
+        self.m.agent('live', 100)
+        self.m.write(f'{AGENTS}/t3code-live-0a1b2c3d.scope/cgroup.events', 'populated 1\nfrozen 0\n')
+        for i in range(40):                                                     # the leak: 40 empty pane scopes
+            scope(f'{AGENTS}/tmux-spawn-{i:08x}-0000-4000-8000-000000000000.scope', 'populated 0\nfrozen 0\n')
+        scope(MANAGER + '/heavy.slice/run-empty.scope', 'populated 0\nfrozen 0\n')          # a plain heavy job
+        self.m.write(MANAGER + '/heavy.slice/memory.pressure', CALM)
+        scope(OTHER + '/app.slice/app-t3code.slice/t3code-z-1.scope', 'populated 0\nfrozen 0\n')  # another user's
+        scope(OTHER + '/heavy.slice/run-x1.scope', 'populated 0\nfrozen 0\n')
+        self.m.write(OTHER + '/heavy.slice/memory.pressure', CALM)
+        code, d = self.facts('--kind', WRITER, '--fresh')
+        self.assertEqual(d['queue'], {'running': 0, 'waiting': 0, 'agents': 1}, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100)
+        self.assertTrue(any(n.startswith('43 empty scope(s) not counted') for n in d['notes']), d['notes'])
+        # fail closed: no file (an old kernel or a fake tree), a garbled one, an unreadable one each count in full
+        scope(f'{AGENTS}/run-none.scope', None)
+        scope(f'{AGENTS}/run-garbled.scope', 'populated\nfrozen 0\n')
+        scope(f'{AGENTS}/run-locked.scope', 'populated 0\n')
+        real = hf._read
+
+        def refused(path, limit=1 << 16):
+            if path.endswith('/run-locked.scope/cgroup.events'):
+                raise PermissionError(13, 'Permission denied')
+            return real(path, limit)
+        with mock.patch.object(hf, '_read', refused):
+            d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['queue']['agents'], 4, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100 + 3 * self.cost(WRITER))
+        # just made: systemd has not moved its process in yet, so populated 0 is not proof; nor is an unknown age
+        for name in ('run-none', 'run-garbled', 'run-locked'):
+            shutil.rmtree(f'{self.m.root}{AGENTS}/{name}.scope')
+        scope(f'{AGENTS}/run-starting.scope', 'populated 0\n', age=0)
+        scope(f'{AGENTS}/run-ageless.scope', 'populated 0\n')
+        real_stat = os.stat
+
+        def no_age(path, *a, **k):
+            if str(path).endswith('/run-ageless.scope'):
+                raise PermissionError(13, 'Permission denied')
+            return real_stat(path, *a, **k)
+        with mock.patch.object(hf.os, 'stat', no_age):
+            d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['queue']['agents'], 3, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100 + 2 * self.cost(WRITER))
+        self.assertTrue(any(n.startswith('43 empty scope(s) not counted') for n in d['notes']), d['notes'])
+        # a live ticket whose scope reads empty (it is between its start and its job) still owes its cost
+        for name in ('run-starting', 'run-ageless'):
+            shutil.rmtree(f'{self.m.root}{AGENTS}/{name}.scope')
+        build = 'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job']
+        self.m.job('build', BUILD_MB, seq=7)
+        scope(MANAGER + '/heavy.slice/run-j7.scope', 'populated 0\n')
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['queue']['running'], 1, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100 + self.cost(build))
 
     def test_heavy_jobs_live_waiting_stale_and_garbled(self):
         build = 'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job']
@@ -483,6 +549,88 @@ class Ledger(Case):
         code, d = self.facts('--mb', '64', '--fresh')
         self.assertEqual((code, d['tier']), (75, 'basic'))
         self.assertTrue(any('user 4000000002 has a session' in n for n in d['notes']), d['notes'])
+
+    def test_a_folder_the_machine_file_names_holds_a_person_s_reservations_when_their_home_is_closed(self):
+        # #844, #800 item 2: a CI runner's user cannot read the owner's home (750 is a common default), so the
+        # machine tier was "never free" there. The owner names an open folder in heavy.capacity.reserveDirs; it is
+        # read for that person in place of their home's, by every caller.
+        uid = 4000000001
+        self.m.write('/etc/login.defs', 'UID_MIN 1000\nUID_MAX 4294967294\n')
+        self.m.write('/etc/passwd', f'owner:x:{uid}:{uid}::/home/owner:/bin/sh\nme:x:{UID}:{UID}::/home/me:/bin/sh\n')
+        os.chmod(self.m.root + '/etc', 0o755)
+        game = os.path.join(self.tmp, 'game')
+        closed = self.m.root + '/home/owner/.config/t3-capacity/reserve.d'
+        self.m.write('/home/owner/.config/t3-capacity/reserve.d/game.conf', f'1536 {game}/\n')
+        listed = '/var/lib/t3-capacity/owner/reserve.d'
+        self.m.write(listed + '/game.conf', f'1536 {game}/\n')
+        os.makedirs(self.m.root + OTHER)
+        shutil.rmtree(self.m.root + MANAGER)        # the machine tier: a caller with no user manager
+        if os.geteuid() != 0:                       # root reads every folder: no closed home to show
+            os.chmod(closed, 0)
+            self.addCleanup(os.chmod, closed, 0o755)
+            code, d = self.facts('--mb', '64', '--fresh')
+            self.assertEqual((code, d['tier']), (75, 'basic'), 'before: a closed home is never free')
+        dirs = [{'user': 'owner', 'dir': listed}]
+        self.machine_file({'version': 1, 'heavy': {'capacity': {'reserveDirs': dirs}}})
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.m.cache)                 # other settings start "elevated" (#945): a first call here
+        os.makedirs(game)
+        code, d = self.facts('--mb', '64', '--fresh')
+        self.assertEqual((code, d['tier']), (0, 'machine'), (d.get('reason'), d['notes']))
+        self.assertEqual([(r['name'], r['mb']) for r in d['reservations']], [('owner:game', 1536)])
+        self.assertEqual(d['memory']['holdMb'], 1536)
+        self.assertFalse([n for n in d['notes'] if 'cannot be read' in n], d['notes'])
+        code, d = self.facts('--mb', str(d['memory']['freeMb'] + 1), '--fresh', cwd=game)
+        self.assertEqual(code, 0, 'a caller working in the reserved folder is the work it is kept for')
+        os.unlink(self.m.root + listed + '/game.conf')   # the folder is the person's: their home's is not read
+        self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['memory']['holdMb'], 0)
+        shutil.rmtree(self.m.root + '/var/lib/t3-capacity/owner')   # not there (yet): nothing held, still machine
+        self.assertEqual(self.facts('--mb', '64', '--fresh')[:1], (0,))
+        self.m.write(listed + '/game.conf', f'1536 {game}/\n')
+        if os.geteuid() != 0:                       # a named folder others cannot read: never free, as a home
+            os.chmod(self.m.root + listed, 0)
+            code, d = self.facts('--mb', '64', '--fresh')
+            os.chmod(self.m.root + listed, 0o755)
+            self.assertEqual((code, d['tier']), (75, 'basic'))
+            self.assertTrue(any('reservations of user owner cannot be read' in n for n in d['notes']), d['notes'])
+        # a name not in the password database: its folder still holds, with a note
+        self.machine_file({'version': 1, 'heavy': {'capacity': {'reserveDirs': [{'user': 'ghost', 'dir': listed}]}}})
+        os.chmod(closed, 0o755)
+        code, d = self.facts('--mb', '64', '--fresh')
+        self.assertEqual(sorted(r['name'] for r in d['reservations']), ['ghost:game', 'owner:game'], d['notes'])
+        self.assertIn('reserveDirs: user ghost is not known here: its reservations hold for everyone', d['notes'])
+
+    def test_the_caller_s_own_folder_in_the_machine_file_is_its_own_and_read_once(self):
+        # #844: the owner's own calls see their named folder as their own (a caller inside it is not held back), and
+        # a folder that is also their T3_CAPACITY_RESERVE_DIR is read once
+        game = os.path.join(self.tmp, 'game')
+        listed = '/srv/t3-capacity/me/reserve.d'      # in the fake machine
+        self.m.write(listed + '/game.conf', f'1536 {game}/\n')
+        os.makedirs(game)
+        self.machine_file({'version': 1, 'heavy': {'capacity': {
+            'reserveDirs': [{'user': hf.user_name(), 'dir': listed}]}}})
+        code, d = self.facts('--mb', '64', '--fresh')
+        self.assertEqual([(r['name'], r['mb'], r['own']) for r in d['reservations']], [('game', 1536, False)])
+        self.assertEqual(d['memory']['holdMb'], 1536)
+        code, d = self.facts('--mb', '64', '--fresh', cwd=game)
+        self.assertEqual([r['own'] for r in d['reservations']], [True])
+        code, d = self.facts('--mb', '64', '--fresh', env={'T3_CAPACITY_RESERVE_DIR': self.m.root + listed})
+        self.assertEqual([r['name'] for r in d['reservations']], ['game'], 'read once, not twice')
+
+    def test_reserve_dirs_that_are_broken_are_refused(self):
+        good = {'user': 'owner', 'dir': '/var/lib/t3-capacity/owner/reserve.d'}
+        self.machine_file({'version': 1, 'heavy': {'capacity': {'reserveDirs': [good]}}})
+        self.assertEqual(self.facts('--fresh')[0], 0)
+        for bad in ([dict(good, dir='relative/reserve.d')], [dict(good, dir='/a/../b')], [dict(good, dir='/')],
+                    [dict(good, dir='/a/')], [dict(good, dir='/a//b')], [dict(good, user='bad name')],
+                    [dict(good, user='')], [{'user': 'owner'}], [dict(good, more=1)], [good, good],
+                    [dict(good, user=f'u{i}') for i in range(9)], 'not a list'):
+            with self.subTest(bad=bad):
+                self.machine_file({'version': 1, 'heavy': {'capacity': {'reserveDirs': bad}}})
+                self.assertEqual(self.facts('--fresh'), (1, None))
+        self.machine_file({'version': 1, 'heavy': {'capacity': {
+            'reserveDirs': [dict(good, user=f'u{i}') for i in range(8)]}}})
+        self.assertEqual(self.facts('--fresh')[0], 0, 'at most 8')
 
     def test_a_home_behind_an_automount_is_read_only_for_a_person_with_a_session(self):
         # #951: the machine tier read every passwd home on every call, so an autofs /home mounted them all; a home
@@ -847,6 +995,21 @@ class Reservations(Case):
         self.reserve_line(f'tsc {folder}/')                  # a kind the rule does not know: the expensive job default
         self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['reservations'][0]['mb'],
                          self.cost(RULE['unknownKinds']['job']))
+        with open(os.path.join(state, 'peaks.json'), 'w') as f:
+            json.dump({'v': 1, 'kinds': {'test': [1718], 'test.light': [386], 'test.heavy': [1718],
+                                         'default': [4600]}}, f)
+        default_learned = hq.reservation('default', self.cost(RULE['unknownKinds']['job']), state,
+                                         out=lambda m: None)[0]
+        self.assertGreater(default_learned, self.cost(RULE['unknownKinds']['job']))
+        self.reserve_line(f'test.light {folder}/')
+        self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['reservations'][0]['mb'], self.cost('job-test'))
+        self.reserve_line(f'test.heavy {folder}/')
+        self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['reservations'][0]['mb'],
+                         hq.reservation('test.heavy', self.cost('job-test'), state, out=lambda m: None)[0])
+        # Legacy stored reservation names with malformed dots are kept (never dropped) and sized as unknown-job.
+        self.reserve_line(f'build. {folder}/')
+        res = self.facts('--mb', '64', '--fresh')[1]['reservations']
+        self.assertEqual([(r['name'], r['mb']) for r in res], [('r', default_learned)])
 
     def test_ttl_ends_a_reservation_its_writer_stopped_renewing(self):
         folder = os.path.join(self.tmp, 'game')
@@ -1340,6 +1503,44 @@ class Holds(Case):
         self.assertEqual(code, 0, out)
         self.assertIn('available=10192MB', out.splitlines()[0])
         self.assertEqual(out.splitlines()[1], 'reservations: ci-slice:4096MB(using 2000,holding 2096)')
+
+    def light_of(self, uid, anon_mb, limit=str(2048 * MB)):
+        """A "CI light" slice in user uid's own manager, using anon_mb (#949)."""
+        folder = f'/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/ci.slice/ci-light.slice'
+        self.m.write(folder + '/memory.stat', f'anon {anon_mb * MB}\nshmem 0\n')
+        self.m.write(folder + '/memory.max', f'{limit}\n')
+        self.m.write(folder + '/run-light.scope/memory.stat', f'anon {anon_mb * MB}\nshmem 0\n')   # the step
+        return folder[len('/sys/fs/cgroup/'):]
+
+    def test_a_slice_in_a_user_manager_holds_its_room_while_it_is_busy(self):
+        # #949: while a light step runs, every caller (its own user's builds too) keeps what the slice can still grow
+        # to, not just what it uses now
+        other = int(OTHER.split('user@')[1].split('.')[0])
+        for uid in (other, UID):
+            with self.subTest(uid=uid):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(self.m.cache)         # other settings start "elevated" (#945): a first call here
+                cgroup = self.light_of(uid, 1500)
+                self.holds({'label': 'ci-light', 'cgroup': cgroup})
+                code, d, held = self.held()
+                self.assertEqual((code, held), (0, {'ci-light': (2048, 1500)}), d and d['notes'])
+                self.assertEqual(d['memory']['holdMb'], 2048 - 1500)
+                self.assertEqual(d['memory']['owedMb'], 0, 'its step is not a heavy job: counted once, as the hold')
+                self.light_of(uid, 500)                # idle (at most inUseFromMb, 1024): holds nothing
+                self.assertEqual(self.held()[2], {})
+                self.light_of(uid, 1500)
+                code, out, _ = self.cli([T3CAP, '--long', '64'])   # t3-capacity, the callers' command, names it
+                self.assertEqual(code, 0, out)
+                self.assertEqual(out.splitlines()[1], 'reservations: ci-light:2048MB(using 1500,holding 548)')
+                self.holds({'label': 'ci-light', 'cgroup': cgroup, 'users': [hf.user_name()]})
+                self.assertEqual(self.held()[2], {}, 'users still leaves a hold\'s own users out')
+                shutil.rmtree(self.m.root + '/sys/fs/cgroup/' + cgroup)
+        shutil.rmtree(self.m.root + MANAGER)        # the machine tier (a CI runner's user) holds it too
+        os.unlink(self.m.cache)
+        cgroup = self.light_of(other, 1500)
+        self.holds({'label': 'ci-light', 'cgroup': cgroup})
+        code, d, held = self.held()
+        self.assertEqual((d['tier'], held), ('machine', {'ci-light': (2048, 1500)}), d['notes'])
 
     def test_the_example_machine_file_is_accepted(self):
         with open(os.path.join(os.path.dirname(KIT), 'common', 'machine.example.json')) as f:
@@ -2785,14 +2986,15 @@ class CpuBrake(Case):
 
 
 class AgentSlots(Case):
-    def hook(self, event, alive, heavy=None, active=False, max_alive=10):
+    def hook(self, event, alive, heavy=None, active=False, max_alive=10, t3_state=None):
         q, s, conf = (os.path.join(self.tmp, n) for n in ('q.md', 's.txt', 'c.json'))
         with open(q, 'w') as f:
             f.write('# Q\n## Ready\n- #1 a\n- #2 b\n## Waiting\n- #3 c\n')
         with open(s, 'w') as f:
             f.write('# orchestrators\nORCH\n')
         with open(conf, 'w') as f:
-            json.dump({'sessions_file': s, 'queue': q, 'max_alive': max_alive}, f)
+            json.dump(dict({'sessions_file': s, 'queue': q, 'max_alive': max_alive},
+                           **({'t3_server_state': t3_state} if t3_state else {})), f)
         env = self.m.env(AGENT_SLOTS_CONFIG=conf, AGENT_SLOTS_ALIVE=str(alive), PWD=self.work)
         if heavy:
             env['AGENT_SLOTS_HEAVY'] = heavy
@@ -2815,6 +3017,69 @@ class AgentSlots(Case):
         msg = self.hook('UserPromptSubmit', 2)['hookSpecificOutput']['additionalContext']
         self.assertIn('0 free (machine fits 0 more', msg)
         self.assertIsNone(self.hook('Stop', 2))
+
+    def fits(self, n):
+        """A heavy whose `facts` answers free/v1 with `n` more agent-writers fitting (no /proc needed)."""
+        return fake_heavy(self.tmp, 'printf \'{"v":1,"free":true,"at":"%s","kind":"%s","fits":{"%s":%d}}\' '
+                          f'"$(date -u +%Y-%m-%dT%H:%M:%SZ)" {WRITER} {WRITER} {n}')
+
+    def t3(self, slots, pid=4242, file_pid=None, age=0, runtime=True):
+        """A T3 home (#849): server-runtime.json for `pid` and the server's agent-slots.json beside it; the path
+        a t3_server_state names."""
+        home = os.path.join(self.tmp, 't3-home', 'userdata')
+        os.makedirs(home, exist_ok=True)
+        state, count = os.path.join(home, 'server-runtime.json'), os.path.join(home, 'agent-slots.json')
+        for path in (state, count):
+            if os.path.lexists(path):
+                os.unlink(path)
+        if runtime:
+            with open(state, 'w') as f:
+                json.dump({'version': 1, 'pid': pid, 'host': '127.0.0.1', 'port': 3773}, f)
+        written = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=age)
+        with open(count, 'w') as f:
+            json.dump({'version': 1, 'pid': pid if file_pid is None else file_pid,
+                       'writtenAt': written.strftime('%Y-%m-%dT%H:%M:%S.000Z'), 'slots': slots}, f)
+        return state
+
+    def context(self, alive, heavy, **kw):
+        return self.hook('UserPromptSubmit', alive, heavy, **kw)['hookSpecificOutput']['additionalContext']
+
+    def test_the_count_is_t3s_slot_gate_when_t3_server_state_names_it(self):
+        heavy = self.fits(5)
+        state = self.t3({'used': 2, 'max': 4})
+        msg = self.context(9, heavy, t3_state=state)                # processes would say 1 free
+        self.assertIn(f"Agent slots: 2/4 taken in T3's slot gate, 2 free (machine fits 5 more {WRITER})", msg)
+        self.assertEqual(self.hook('Stop', 9, heavy, t3_state=state)['decision'], 'block')
+        self.t3({'used': 4, 'max': 4})                              # full in T3: a stop passes, whatever pgrep says
+        self.assertIsNone(self.hook('Stop', 0, heavy, t3_state=state))
+
+    def test_a_finished_or_crashed_child_frees_its_slot_with_the_servers_next_count(self):
+        heavy = self.fits(5)
+        state = self.t3({'used': 4, 'max': 4})
+        self.assertIsNone(self.hook('Stop', 9, heavy, t3_state=state))
+        self.t3({'used': 3, 'max': 4})                              # the gate no longer counts the child
+        self.assertIn("3/4 taken in T3's slot gate, 1 free", self.context(9, heavy, t3_state=state))
+        self.assertEqual(self.hook('Stop', 9, heavy, t3_state=state)['decision'], 'block')
+
+    def test_the_machine_still_limits_t3s_count_and_no_t3_limit_uses_max_alive(self):
+        state = self.t3({'used': 1, 'max': 10})
+        self.assertIn("1/10 taken in T3's slot gate, 1 free (machine fits 1 more", self.context(0, self.fits(1),
+                                                                                                t3_state=state))
+        self.t3({'used': 1, 'max': None})
+        self.assertIn("1/4 taken in T3's slot gate (no machine limit there; max_alive here), 3 free",
+                      self.context(0, self.fits(5), max_alive=4, t3_state=state))
+
+    def test_a_count_it_cannot_trust_falls_back_to_processes_and_says_why(self):
+        heavy = self.fits(5)
+        for label, kw, why in (('no server', dict(runtime=False), 'T3 is not running (no server-runtime.json)'),
+                               ('another process', dict(file_pid=99), 'agent-slots.json is from another T3 process'),
+                               ('stale', dict(age=600), 'agent-slots.json is stale (60'),   # 600 or 601 s
+                               ('slots off', dict(slots=None), "T3's agent slots are off, or it could not count")):
+            with self.subTest(label):
+                state = self.t3(**dict({'slots': {'used': 1, 'max': 6}}, **kw))
+                msg = self.context(3, heavy, t3_state=state)
+                self.assertIn(f"Agent slots: 3/10 claude processes alive (T3's slot count not read: {why}", msg)
+                self.assertIn(', 5 free (machine fits 5 more', msg)
 
     def test_facts_that_do_not_answer_give_no_slot(self):
         for body in ('exit 1', 'exec sleep 60'):
@@ -2949,6 +3214,101 @@ class Kinds(Case):
         self.assertEqual(d['memory']['owedMb'], 5000 - 10 + self.cost(self.JOB) + 1000 - 10)
         code, d = self.facts('--kind', 'test', '--mb', '6000', '--fresh')
         self.assertEqual(d['memory']['costMb'], 6000, 'an ask that declares more costs that much')
+
+    def test_dotted_sub_kinds_resolve_to_their_base_job_kind_with_separate_peaks(self):
+        # A.B resolves to the job rule kind of A (never unknownKinds.job when A/job-A is known), and each sub-kind
+        # keeps its own peak history without inheriting its base kind's or a sibling sub-kind's peak.
+        state = os.path.join(self.m.home, '.local', 'state', 'heavy')
+        os.makedirs(state)
+        with open(os.path.join(state, 'peaks.json'), 'w') as f:
+            json.dump({'v': 1, 'kinds': {'test': [1718], 'test.light': [386], 'test.heavy': [1718],
+                                         'default': [4600], 'nosuch.big': [6000], 'nosuch.tiny': [3200],
+                                         'build': [4100], 'build.small': [1500],
+                                         'other.corrupt': [10 ** 400]}}, f)
+        light_mb = self.cost('job-test')
+        heavy_mb = hq.reservation('test.heavy', light_mb, state, out=lambda m: None)[0]
+        default_mb = hq.reservation('default', self.cost(self.JOB), state, out=lambda m: None)[0]
+        nosuch_big_mb = hq.reservation('nosuch.big', self.cost(self.JOB), state, out=lambda m: None)[0]
+        build_small_mb = self.cost('job-build')
+        build_learned_mb = hq.reservation('build', build_small_mb, state, out=lambda m: None)[0]
+        self.assertGreater(heavy_mb, light_mb)
+        self.assertGreater(default_mb, self.cost(self.JOB))
+        self.assertGreater(nosuch_big_mb, default_mb)
+        self.assertGreater(build_learned_mb, build_small_mb)
+
+        # Dotted sub-kinds map to job-test (multi-dot and job-prefixed too); unknown/agent/malformed fail safe and
+        # keep the learned job-default floor (matching flat unknown kinds); corrupt unused peaks do not break queries.
+        for name, want_kind, want_mb in (
+                ('test.light', 'job-test', light_mb),
+                ('test.unit.fast', 'job-test', light_mb),
+                ('job-test.unit', 'job-test', light_mb),
+                ('test.heavy', 'job-test', heavy_mb),
+                ('test', 'job-test', heavy_mb),
+                ('nosuch', self.JOB, default_mb),
+                ('nosuch.sub', self.JOB, default_mb),
+                ('nosuch.tiny', self.JOB, default_mb),
+                ('nosuch.big', self.JOB, nosuch_big_mb),
+                ('agent-writer.sub', self.JOB, default_mb)):
+            with self.subTest(ask=name):
+                code, d = self.facts('--kind', name, '--fresh')
+                self.assertEqual((code, d['kind'], d['memory']['costMb']), (0, want_kind, want_mb))
+
+        # Running test.light owes its own cost (not flat test's or test.heavy's), even when test.heavy asks.
+        self.m.job('test.light', light_mb, demand_mb=100)
+        code, d = self.facts('--kind', 'test.heavy', '--fresh')
+        self.assertEqual((code, d['kind'], d['memory']['costMb'], d['memory']['owedMb']),
+                         (0, 'job-test', heavy_mb, light_mb - 100))
+        code, d = self.facts('--kind', 'test.light', '--mb', str(light_mb), '--fresh')
+        self.assertEqual((code, d['kind'], d['memory']['costMb'], d['memory']['owedMb']),
+                         (0, 'job-test', light_mb, light_mb - 100))
+
+        # Shared rule limits (maxAtOnce on job-typecheck) still hold across sub-kinds of one rule kind.
+        self.m.job('typecheck.a', self.cost('job-typecheck'), demand_mb=10)
+        code, d = self.facts('--kind', 'typecheck.b', '--fresh')
+        self.assertEqual((code, d['free'], d['kind']), (75, False, 'job-typecheck'))
+        self.assertIn('kind-limit', d['reason'])
+
+        # Running build.small keeps its own live debt on agent-writer asks while flat build's peak still caps writers.
+        for name in os.listdir(os.path.join(self.m.queue, 'heavy.slice')):
+            os.unlink(os.path.join(self.m.queue, 'heavy.slice', name))
+        for name in os.listdir(self.m.root + MANAGER + '/heavy.slice'):
+            if name.endswith('.scope'):
+                shutil.rmtree(os.path.join(self.m.root + MANAGER + '/heavy.slice', name))
+        self.m.job('build.small', build_small_mb, demand_mb=100)
+        plain_d = self.facts('--mb', '64', '--fresh')[1]
+        writer_d = self.facts('--kind', 'agent-writer', '--fresh')[1]
+        self.assertEqual(plain_d['memory']['owedMb'], build_small_mb - 100)
+        self.assertEqual(writer_d['memory']['owedMb'], build_small_mb - 100)
+        # With 16 cores and 10 GB available, idle_free (~8461 MB) fits 1 learned flat build (4736 MB -> writer cap 2)
+        # vs 4 start builds (2048 MB -> cap 8): fits['agent-writer'] still uses flat build's peak while keeping
+        # build.small's own lower live debt (1948 MB).
+        self.m.write('/sys/devices/system/cpu/online', '0-15\n')
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 10000))
+        tight_d = self.facts('--kind', 'agent-writer', '--fresh')[1]
+        self.assertEqual(tight_d['memory']['owedMb'], build_small_mb - 100)
+        self.assertEqual(tight_d['fits']['agent-writer'], 2)
+        self.m.write('/sys/devices/system/cpu/online', '0-7\n')
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 12288))
+
+        # Invalid dotted names are refused on the CLI, and a malformed ticket on disk fails closed to unknownKinds.job.
+        for bad in ('.test', 'test.', 'test..a', 'test.-a'):
+            with self.subTest(bad_cli=bad):
+                self.assertEqual(self.facts('--kind', bad)[0], 2)
+        for name in os.listdir(os.path.join(self.m.queue, 'heavy.slice')):
+            os.unlink(os.path.join(self.m.queue, 'heavy.slice', name))
+        for name in os.listdir(self.m.root + MANAGER + '/heavy.slice'):
+            if name.endswith('.scope'):
+                shutil.rmtree(os.path.join(self.m.root + MANAGER + '/heavy.slice', name))
+        self.m.job('test.', 64, demand_mb=10)
+        self.m.job('test..a', 64, demand_mb=10)
+        d = self.facts('--kind', 'build', '--fresh')[1]
+        self.assertEqual(d['memory']['owedMb'], 2 * (default_mb - 10))
+
+        # Exact/longest configured dotted job kind wins over the shorter base prefix.
+        custom = dict(RULE, kinds=dict(RULE['kinds'], **{'job-test.gpu': {'group': 'job', 'startMb': 1536, 'startCentiCores': 170}}))
+        self.assertEqual(hf.ask_kind(custom, 'test.gpu'), 'job-test.gpu')
+        self.assertEqual(hf.ticket_kind(custom, 'test.gpu.fast'), 'job-test.gpu')
+        self.assertEqual(hf.ticket_kind(custom, 'test.cpu'), 'job-test')
 
 
 class OtherUsers(Case):
@@ -3094,6 +3454,50 @@ class OneRule(unittest.TestCase):
                              (True, True))
 
 
+class OneLoader(unittest.TestCase):
+    """#800 item 5: the kit's files load each other through one loader, lib/kit_load.py."""
+
+    def test_no_kit_file_has_a_loader_of_its_own(self):
+        own = []
+        for folder in ('bin', 'lib', 'sbin'):
+            for name in sorted(os.listdir(os.path.join(KIT, folder))):
+                path = os.path.join(KIT, folder, name)
+                if not os.path.isfile(path) or (folder, name) == ('lib', 'kit_load.py'):
+                    continue
+                with open(path, encoding='utf-8') as f:
+                    text = f.read()
+                own += [f'{folder}/{name}: {w}' for w in ('SourceFileLoader', 'spec_from_file_location',
+                                                          'exec_module') if w in text]
+        self.assertEqual(own, [])
+
+    def test_the_installer_ships_the_loader(self):
+        loader = importlib.machinery.SourceFileLoader('heavy_install', os.path.join(KIT, 'sbin', 'heavy-install'))
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader('heavy_install', loader))
+        loader.exec_module(m)
+        self.assertIn('lib/kit_load.py', m.SOURCE_FILES)
+
+    def test_a_copy_of_the_kit_loads_its_own_files(self):
+        # each copy runs its own kit_load (never the one another copy left in sys.modules) and loads its own files
+        tmp = tempfile.mkdtemp(prefix='kit-copy-')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        for part in ('heavy', 'common'):
+            shutil.copytree(os.path.join(os.path.dirname(KIT), part), os.path.join(tmp, part),
+                            ignore=shutil.ignore_patterns('tests', '__pycache__'))
+        copy = load_module('heavy_queue_copy', os.path.join(tmp, 'heavy', 'lib', 'heavy_queue.py'))
+        self.assertEqual(os.path.realpath(copy.machine_file.__file__),
+                         os.path.realpath(os.path.join(tmp, 'common', 'machine_file.py')))
+        self.assertEqual(os.path.realpath(hq.machine_file.__file__),
+                         os.path.realpath(os.path.join(os.path.dirname(KIT), 'common', 'machine_file.py')))
+        self.assertEqual(os.path.realpath(copy.kit_load.__file__),
+                         os.path.realpath(os.path.join(tmp, 'heavy', 'lib', 'kit_load.py')))
+        again = load_module('heavy_queue_again', os.path.join(KIT, 'lib', 'heavy_queue.py'))   # and back: its own
+        self.assertEqual(os.path.realpath(again.kit_load.__file__), os.path.realpath(os.path.join(KIT, 'lib',
+                                                                                                   'kit_load.py')))
+        os.unlink(os.path.join(tmp, 'common', 'machine_file.py'))    # gone from the copy: never the other kit's
+        with self.assertRaises(ImportError):
+            load_module('heavy_queue_copy2', os.path.join(tmp, 'heavy', 'lib', 'heavy_queue.py'))
+
+
 class OneScopeRule(unittest.TestCase):
     """#1334: one rule, "this cgroup is a scope heavy made", in two copies: bin/heavy heavy_scope_of (a nested run,
     which runs no start check) and lib/heavy_facts.py heavy_scope_of (its own job's credit). They agree on every
@@ -3116,6 +3520,18 @@ class OneScopeRule(unittest.TestCase):
         self.assertIn((f'{box}/heavy-sh-0a1b2c3d.scope', box, 'heavy-sh-0a1b2c3d.scope'), seen)
         self.assertIn((f'{box}/heavy-sh-0a1b2c3d.scope/sub', box, None), seen, 'below a scope: not it')
         self.assertIn((f'{box}/run-j2.scope', box, None), seen, 'a scope heavy did not make')
+
+    def test_the_two_copies_have_the_same_body(self):
+        """The table above holds a dozen shapes; an edit to one copy alone on a shape it lacks would pass it. The two
+        bodies, docstrings and comments left out, are the same code."""
+        heavy = load_module('heavy_bin', HEAVY)
+
+        def body(fn):
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0]
+            if isinstance(tree.body[0], ast.Expr) and isinstance(tree.body[0].value, ast.Constant):
+                tree.body = tree.body[1:]
+            return ast.dump(tree)
+        self.assertEqual(body(heavy.heavy_scope_of), body(hf.heavy_scope_of))
 
 
 class RedCheck(Case):
@@ -3153,6 +3569,17 @@ class RedCheck(Case):
             for name in names:
                 self.assertGreater(self.failing(Holds, name, mod), 0, name)
                 self.assertEqual(self.failing(Holds, name, hf), 0, name)
+
+    def test_without_the_empty_scope_check_or_with_it_failing_open_the_empty_scope_test_fails(self):
+        name = 'test_a_scope_with_no_process_left_counts_nothing_and_an_unreadable_one_still_counts'
+        for line, instead in (('    if empty_cgroup(folder):\n', '    if False:\n'),    # empty scopes owe an agent
+                              ("        return False\n    for line in text.splitlines():",      # unreadable = empty
+                               "        return True\n    for line in text.splitlines():"),
+                              ('            return age >= EMPTY_MIN_AGE_SECONDS\n',          # any age = empty
+                               '            return True\n')):
+            with self.subTest(line=line):
+                self.assertGreater(self.failing(Ledger, name, self.broken(line, instead)), 0)
+        self.assertEqual(self.failing(Ledger, name, hf), 0)
 
     def test_without_unknown_kinds_as_jobs_the_kinds_tests_fail(self):
         mod = self.broken("    return rule['unknownKinds']['job']\n\n\ndef folder_prefixes",

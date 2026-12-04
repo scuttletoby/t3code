@@ -121,6 +121,7 @@ describe("the assistant's owner rule (#980)", () => {
   it.effect("gives it by where the thread comes from: the assistant on its own narrower pick", () =>
     Effect.gen(function* () {
       const file = {
+        assistant: { enabled: true },
         mcpProfiles: { tiny: TINY },
         threadRoles: { assistant: "a1", orchestrators: {} },
         mcpThreadProfiles: { a1: "tiny", t2: "tiny" },
@@ -138,6 +139,7 @@ describe("the assistant's owner rule (#980)", () => {
   it.effect("gives it to every thread the assistant started, on any profile", () =>
     Effect.gen(function* () {
       const file = {
+        assistant: { enabled: true },
         mcpProfiles: { tiny: TINY },
         threadRoles: { assistant: "a1", orchestrators: {} },
         mcpSubagentProfile: "tiny",
@@ -162,6 +164,7 @@ describe("the assistant's owner rule (#980)", () => {
     () =>
       Effect.gen(function* () {
         const file = {
+          assistant: { enabled: true },
           mcpProfiles: { tiny: TINY },
           threadRoles: { assistant: "a1", orchestrators: {} },
           mcpThreadProfiles: { r1: "tiny", c1: "tiny" },
@@ -413,13 +416,16 @@ describe("makeClaudeMcpProfiles", () => {
         assert.deepStrictEqual(planned.servers, "all");
         assert.strictEqual(T3ToolSets.t3ToolSetFor("t"), before);
         // The new process opens: its options are read, and the new set applies from then.
-        // The lean profile adds no options of its own: only the model policy's Agent and Skill hook.
+        // The lean profile adds no options of its own: only the model policy's Agent and Skill
+        // hook, and its slash command hook.
         const options = planned.options;
         assert.deepStrictEqual(Object.keys(options), ["hooks"]);
         assert.deepStrictEqual(
           options.hooks?.PreToolUse?.map((matcher) => matcher.matcher),
-          ["^(Agent|Task|Skill)$"],
+          // The model policy's check, then the clean pause's, which reads every tool.
+          ["^(Agent|Task|Skill)$", undefined],
         );
+        assert.lengthOf(options.hooks?.UserPromptExpansion ?? [], 1);
         const set = T3ToolSets.t3ToolSetFor("t");
         assert.deepStrictEqual(set?._tag === "Groups" ? [...(set.groups as Set<string>)] : set, []);
       }).pipe(

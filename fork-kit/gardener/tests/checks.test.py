@@ -1251,6 +1251,33 @@ class ReviewTiers(Check):
         self.check(self.fake_gh([[]]), script=script)
         self.assertNotIn('updated:', self.queries()[0])                      # the whole window
 
+    def test_two_reviewers_of_one_lens_are_one_lens_as_the_gate_counts(self):   # #1287
+        """A critical change needs each lens its rules name: two reports of merge-path (two reviewers) are one lens,
+        and state is still missing, as the merge gate holds it."""
+        self.repo(queue=dict(QUEUE, review=REVIEW))
+
+        def by(name, who):
+            return post(f'Lens: {name} · reviewer: {who} · read at {SHA}\n\nNo findings.')
+        gh = self.fake_gh([[pr(1, ['ci/run.sh'], [by('merge-path', 'one'), by('merge-path', 'two (second lens)')])]])
+        got = self.by_pr(self.check(gh, {}))
+        self.assertIn('less review than critical asks: needs lens state', got['#1']['text'])
+
+    def test_the_lens_count_is_the_gates_own_function(self):   # #1287: one rule, never a copy
+        """The check asks the gate's review_judge.unread_lenses which lenses are missing: a gate whose rule says
+        otherwise changes this check's verdicts too."""
+        self.repo(queue=dict(QUEUE, review=REVIEW))
+        kit = os.path.join(self.tmp, 'kit')
+        shutil.copytree(gf.CHECKS, os.path.join(kit, 'checks'))
+        shutil.copytree(gf.LIB, os.path.join(kit, 'lib'), ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(os.path.join(os.path.dirname(os.path.dirname(gf.KIT)), 'fork-ci', 'actions', 'pr-queue'),
+                        os.path.join(kit, 'gate'), ignore=shutil.ignore_patterns('__pycache__'))
+        with open(os.path.join(kit, 'gate', 'review_judge.py'), 'a') as f:
+            f.write('\n\ndef unread_lenses(required, read_keys):   # a gate that counts no read\n'
+                    '    return list(dict.fromkeys(required))\n')
+        gh = self.fake_gh([[pr(1, ['ci/run.sh'], [lens_post('merge-path'), lens_post('state')])]])
+        got = self.by_pr(self.check(gh, {}, script=os.path.join(kit, 'checks', 'review-tiers')))
+        self.assertIn('needs lens merge-path, state', got['#1']['text'])
+
     def test_a_dry_run_and_no_cache_folder_write_nothing(self):
         self.check(self.fake_gh([[pr(1, ['mods/chat/C.java'])]]), dryRun=True)
         self.assertFalse(os.path.exists(self.cache))
@@ -1350,8 +1377,25 @@ args = sys.argv[1:]
 if os.environ.get('FAKE_SYSTEMCTL_FAIL'):
     sys.stderr.write('Failed to connect to bus: No medium found\n')
     sys.exit(1)
+if os.environ.get('FAKE_SYSTEMCTL_HANG'):
+    import time
+    time.sleep(30)
+if os.environ.get('FAKE_SYSTEMCTL_SLEEP'):
+    import time
+    time.sleep(float(os.environ['FAKE_SYSTEMCTL_SLEEP']))
 scope = 'user' if '--user' in args else 'system'
 units = json.load(open(os.environ['FAKE_UNITS'])).get(scope, {})
+
+
+def canonical(name):
+    """systemd's own lookup: a name without a unit suffix is a service, an alias is its unit."""
+    full = name if name.rsplit('.', 1)[-1] in ('service', 'timer', 'socket', 'mount', 'target', 'path', 'scope',
+                                               'slice', 'swap', 'device', 'automount') else name + '.service'
+    for unit, props in units.items():
+        if full == unit or full in props.get('Aliases', []):
+            return unit
+    return full
+
 with open(os.environ['FAKE_UNITS'] + '.calls', 'a') as f:
     f.write(' '.join(args) + '\n')
 if 'list-units' in args:
@@ -1365,8 +1409,10 @@ props = [a.split('=', 1)[1] for a in args if a.startswith('--property=')][0].spl
 names = [a for a in args if not a.startswith('-') and a != 'show']
 blocks = []
 for name in names:
+    name = canonical(name)
     have = dict({'Id': name, 'LoadState': 'loaded', 'ActiveState': 'inactive', 'Result': 'success',
                  'ExecMainStatus': '0', 'StateChangeTimestamp': ''}, **units.get(name, {}))
+    have['Names'] = ' '.join([name] + have.pop('Aliases', []))
     if name not in units:
         have.update(LoadState='not-found')
     blocks.append('\n'.join(f'{k}={have[k]}' for k in reversed(props)))   # systemd's own order, not the asked one
@@ -1432,10 +1478,56 @@ class Units(Check):
         self.check(code=1)
         self.assertIn('No medium found', self.last_stderr)
 
+    def test_a_listed_name_without_its_suffix_or_an_alias_is_the_unit_it_names(self):
+        """systemctl show answers with the canonical Id: "dbus" is dbus.service, an alias is its unit."""
+        self.given(user={'example-cleaner.service': FAILED, 'other.service': dict(FAILED, Aliases=['alias.service']),
+                         'fine.service': {}})
+        found = self.check(units=['example-cleaner', 'alias.service', 'fine', 'typo'])
+        self.assertEqual(sorted((f['id'], f['text'].split()[0]) for f in found),
+                         [('units.failed', 'alias.service'), ('units.failed', 'example-cleaner'),
+                          ('units.missing', 'typo')])
+        self.assertIn('journalctl --user -u other.service', [f for f in found if 'alias' in f['text']][0]['fix'])
+
+    def test_fix_hints_quote_unit_names(self):
+        name = r'systemd-fsck@dev-disk-by\x2duuid-1.service'
+        self.given(system={name: FAILED})
+        [f] = self.check(scopes=['system'])
+        self.assertIn(f"journalctl --system -u '{name}' -n 20", f['fix'])
+        self.assertIn(f"reset-failed '{name}'", f['fix'])
+
+    def test_transient_run_units_are_left_out_unless_asked_for(self):
+        """A failed systemd-run unit stays failed until reset-failed: it would come back every day."""
+        self.given(user={'run-u123.service': FAILED, 'a.service': FAILED, 'run-up.service': FAILED,
+                         'run-u9backup.service': FAILED, 'run-r0a1b2c.service': FAILED})
+        counted = ['a.service', 'run-r0a1b2c.service', 'run-u9backup.service', 'run-up.service']
+        self.assertEqual(sorted(f['text'].split()[0] for f in self.check()), counted)
+        self.assertEqual(sorted(f['text'].split()[0] for f in self.check(transient=True)),
+                         sorted(counted + ['run-u123.service']))
+        self.assertEqual(self.ids(self.check(units=['run-u123.service'])), ['units.failed'])
+
+    def test_a_hung_service_manager_is_a_one_line_failure_not_a_traceback(self):
+        self.given(user={'a.service': FAILED})
+        self.env = dict(self.env, FAKE_SYSTEMCTL_HANG='1')
+        self.check(code=1, timeoutSeconds=1)
+        self.assertNotIn('Traceback', self.last_stderr)
+        self.assertEqual(self.last_stderr.strip(),
+                         'systemctl --user list-units did not answer within the 1 s of timeoutSeconds')
+
+    def test_timeout_seconds_is_one_deadline_for_all_the_calls_of_a_run(self):
+        """Four calls of 0.8 s each are each under 2 s, but not together: the check stops itself, with its own
+        one-line message, before the runner's generic timeout would."""
+        self.given(user={'a.service': FAILED}, system={'b.service': FAILED})
+        self.env = dict(self.env, FAKE_SYSTEMCTL_SLEEP='0.8')
+        self.check(code=1, scopes=['user', 'system'], timeoutSeconds=2)
+        self.assertNotIn('Traceback', self.last_stderr)
+        self.assertRegex(self.last_stderr.strip(),
+                         r'^systemctl --system (list-units|show) did not answer within the 2 s of timeoutSeconds$')
+
     def test_bad_options_fail_the_check(self):
         self.given()
         for bad in ({'scopes': ['nobody']}, {'scopes': []}, {'units': 'a.service'}, {'units': ['-a']},
-                    {'ignore': [3]}, {'systemctl': 'systemctl'}):
+                    {'ignore': [3]}, {'systemctl': 'systemctl'}, {'transient': 'yes'}, {'timeoutSeconds': 0},
+                    {'timeoutSeconds': True}, {'timeoutSeconds': 601}):
             with self.subTest(bad=bad):
                 self.check(code=1, **bad)
 
@@ -1468,6 +1560,21 @@ MUTATIONS = {
     'units: an unknown listed unit is named': (
         'checks/units', "    if p.get('LoadState') == 'not-found':", "    if False:",
         'Units.test_listed_units_are_the_ones_checked_and_an_unknown_one_is_named'),
+    'units: a name is looked up as systemctl answers it': (
+        'checks/units', "        p = lookup(got, unit)\n", "        p = got.get(unit)\n",
+        'Units.test_a_listed_name_without_its_suffix_or_an_alias_is_the_unit_it_names'),
+    'units: names in hints are quoted': (
+        'checks/units', 'q = shlex.quote\n', 'q = str\n', 'Units.test_fix_hints_quote_unit_names'),
+    'units: transient run units are left out by default': (
+        'checks/units', "    if units is None and not transient:", "    if False:",
+        'Units.test_transient_run_units_are_left_out_unless_asked_for'),
+    'units: only run-u<digits>.<suffix> is a transient run unit': (
+        'checks/units', "TRANSIENT = re.compile(r'run-u[0-9]+\\.[a-z]+')", "TRANSIENT = re.compile(r'run-u[0-9].*')",
+        'Units.test_transient_run_units_are_left_out_unless_asked_for'),
+    'units: timeoutSeconds is one deadline for the whole run': (
+        'checks/units', "deadline = time.monotonic() + timeout   #",
+        "deadline = time.monotonic() + 4 * timeout   #",
+        'Units.test_timeout_seconds_is_one_deadline_for_all_the_calls_of_a_run'),
     'units: a manager that cannot answer fails the check': (
         'checks/units', "    if r.returncode != 0:", "    if False:",
         'Units.test_a_manager_that_cannot_answer_fails_the_check_never_all_fine'),

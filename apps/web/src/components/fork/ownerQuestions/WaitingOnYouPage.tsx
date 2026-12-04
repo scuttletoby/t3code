@@ -7,6 +7,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentIssueEntry } from "@t3tools/client-runtime/issue-list";
+import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
 import { DEFAULT_OWNER_QUESTION_RULE } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { CircleCheckIcon } from "lucide-react";
@@ -29,11 +30,15 @@ import {
   EmptyTitle,
 } from "~/components/ui/empty";
 import { SidebarInset } from "~/components/ui/sidebar";
+import { environmentCatalog } from "~/connection/catalog";
 import { isElectron } from "~/env";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
-import { useEnvironments, useIssuesSupported } from "~/state/environments";
+import { useEnvironmentProviders, useEnvironments, useIssuesSupported } from "~/state/environments";
 import { issueEnvironment, useIssueList } from "~/state/issues";
 
+import { needsYou, needsYouCountText, needsYouMachines } from "./needsYou.logic";
+import { NeedsYouOnMachines } from "./NeedsYouOnMachines";
+import { NeedsYouServerUpdates, useServerUpdatesNeedingYou } from "./NeedsYouServerUpdates";
 import { OwnerQuestionAnswer } from "./OwnerQuestionAnswer";
 
 import {
@@ -118,6 +123,12 @@ export function WaitingOnYouPage() {
   const { environments } = useEnvironments();
   const issuesSupported = useIssuesSupported();
   const openLink = useOpenLink(null);
+  const providersByEnvironment = useEnvironmentProviders();
+  const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
+  const onMachines = needsYou(
+    needsYouMachines(environments, enabledEnvironmentIds(catalog)),
+    (environmentId) => providersByEnvironment.get(environmentId),
+  );
 
   const targets = ownerQuestionTargets(
     environments
@@ -161,6 +172,7 @@ export function WaitingOnYouPage() {
   const readOf = new Map(candidates.map((candidate, index) => [candidate, reads[index]]));
   const view = waitingOnYou(candidates, (candidate) => readOf.get(candidate) ?? undefined, RULE);
   const environmentLabels = new Map(environments.map((e) => [e.environmentId, e.label] as const));
+  const serverUpdates = useServerUpdatesNeedingYou(environments);
   const showEnvironment = targets.all.length > 1;
   // Both listings read the same projects, so a project that failed fails in both.
   const errors = uniqueErrors(answers.flatMap(([, answer]) => answer.errors));
@@ -187,7 +199,11 @@ export function WaitingOnYouPage() {
           <CircleCheckIcon />
         </EmptyMedia>
         <EmptyHeader>
-          <EmptyTitle>Nothing is waiting on you</EmptyTitle>
+          <EmptyTitle>
+            {onMachines.signedOut.length > 0 || serverUpdates.rows.length > 0
+              ? "No owner question is waiting"
+              : "Nothing is waiting on you"}
+          </EmptyTitle>
           <EmptyDescription>
             No open owner question in any project's repository. {ruleText}
           </EmptyDescription>
@@ -244,9 +260,11 @@ export function WaitingOnYouPage() {
           <WorkspacePageContainer width="expanded" className="min-h-full gap-4">
             <div className="flex items-center gap-2">
               <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-                {view.waiting.length === 1
-                  ? "1 open owner question across your projects."
-                  : `${view.waiting.length} open owner questions across your projects.`}
+                {needsYouCountText(
+                  view.waiting.length,
+                  onMachines.signedOut.length,
+                  issuesSupported,
+                )}
               </p>
               <Button
                 size="icon"
@@ -285,6 +303,8 @@ export function WaitingOnYouPage() {
                 {error.projectTitle}: {error.message}
               </p>
             ))}
+            <NeedsYouOnMachines view={onMachines} />
+            <NeedsYouServerUpdates view={serverUpdates} environments={environments} />
             {body}
           </WorkspacePageContainer>
         </div>

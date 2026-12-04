@@ -1,6 +1,43 @@
 {
   "//": "Upstream files with fork lines, and every line the fork may add to each (indentation and blank lines ignored). Checked by .github/scripts/fork-seam-check.cjs against the base branch's copy of this file; see docs/fork/updates.md. A new line is first announced in its entry (\"announced\": {\"since\": day, \"added\": [lines]}), then added by a later pull request that moves it to \"added\" (docs/fork/updates.md, Adding a seam line).",
   "files": {
+    "apps/web/src/components/chat/ThreadDetailsMachineLoad.tsx": {
+      "why": "The thread details card's machine load covers the whole fleet (fork issue 1531): with two or more machines online it hands over to components/fork/fleetLoad/ForkFleetMachineLoad.tsx (one CPU bar and one memory bar for every online machine, a colored part and a legend entry per machine; the disk row stays the thread's machine's). One namespace import, and after upstream's hooks one read of the fleet atom and one early return; with one machine online upstream's card renders as before. Tested in components/fork/fleetLoad (fleetLoad.logic.test.ts, ForkFleetMachineLoad.browser.test.tsx).",
+      "added": [],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkFleet from \"../fork/fleetLoad/ForkFleetMachineLoad\"; // Fork (fleet machine load)",
+          "const fleet = useAtomValue(ForkFleet.loadAtom); // Fork: every online machine (fork issue 1531)",
+          "if (fleet.length > 1) return <ForkFleet.Card environmentId={environmentId} machines={fleet} />;"
+        ]
+      }
+    },
+    "packages/shared/src/usageLimits.ts": {
+      "why": "providerAccountIdentity (one account counted once, read by the usage pacing gate and the account order) and the exported paceOfShares (read by the UsagePacer) predate seam counting. Announced: new thread drafts follow the account order (#881): resolveNewThreadModelSelection asks fork/accountOrderSelection.ts first, so a default pick on a spent account starts on the first account in the order that applies (the project's own, else the server's) with room and the same model, and the composer's existing fallback banner names the move; the fork step returns null otherwise and upstream's single fallback runs as before.",
+      "added": [
+        "export function paceOfShares(usedPercent: number, elapsed: number): LimitPace {",
+        "/**",
+        " * The account a provider's limits belong to, in the parts the Limits UI keys accounts by: `base`",
+        " * (driver + email, or the credential fingerprint) and the workspace when reported; null when unknown.",
+        " */",
+        "export function providerAccountIdentity(",
+        "provider: ServerProvider,",
+        "): { readonly base: string; readonly workspaceId: string | undefined } | null {",
+        "const report = nativeReport(provider);",
+        "const base = accountKey(report.driver, report.email, report.usageLimits);",
+        "return base === null ? null : { base, workspaceId: report.workspaceId || undefined };",
+        "}"
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import { forkAccountOrderSelection } from \"./fork/accountOrderSelection.ts\"; // Fork (account order)",
+          "const forkOrdered = forkAccountOrderSelection(input, providerAccountIdentity); // Fork (account order)",
+          "if (forkOrdered !== null) return forkOrdered; // Fork (account order)"
+        ]
+      }
+    },
     "packages/contracts/src/settings.ts": {
       "why": "Fork settings live in forkSettings.ts; settings.ts takes them with one spread per struct (the client settings patch's spread saves the client fork settings: the owner-questions page switch, the calm sidebar's toggle and the work panel's switch). automaticUpdates stays inline: upstream's pending setting has the same name and place.",
       "added": [
@@ -30,7 +67,7 @@
       ]
     },
     "apps/mobile/src/features/threads/ThreadFeed.tsx": {
-      "why": "The assistant's thread is drawn as texting on the phone (#879 item 18; fork/assistantLook), as on the web (item 17): one import; one hook call in ThreadFeed, read with the other hooks; one prop through renderFeedEntry (its type field, and a spread after upstream's own props that also narrows the markdown width inside a bubble); one style and one face element on the assistant reply row; and at the top of renderFeedEntry a send_to_user row is drawn through the assistant reply row. While the thread does not hold the assistant role now or the device's switch is off, the hook returns the off look: the style is undefined, the face renders nothing, the spread adds only the prop and the send_to_user row is upstream's, so every row is upstream's. The user's own messages keep upstream's bubbles. Announced: the look joins the list's listAppearanceData (its extraData), so a switch flip or a role move redraws the rows already drawn.",
+      "why": "The assistant's thread is drawn as texting on the phone (#879 item 18; fork/assistantLook), as on the web (item 17): one import; one hook call in ThreadFeed, read with the other hooks; one prop through renderFeedEntry (its type field, and a spread after upstream's own props that also narrows the markdown width inside a bubble); one style and one face element on the assistant reply row; and at the top of renderFeedEntry a send_to_user row is drawn through the assistant reply row. While the thread does not hold the assistant role now or the device's switch is off, the hook returns the off look: the style is undefined, the face renders nothing, the spread adds only the prop and the send_to_user row is upstream's, so every row is upstream's. The user's own messages keep upstream's bubbles. Announced: the look joins the list's listAppearanceData (its extraData), so a switch flip or a role move redraws the rows already drawn. Announced (cards beside the face, #879 item 18's later part): in renderFeedEntry, after the send_to_user line, a card row the assistant shows (a visual, an MCP app, an open secret, link or feedback card) is drawn again through renderFeedEntry with the off look and the column's narrower width, inside a fork wrapper that sits it after the face; in getFixedItemSize, before upstream's html-render size, a visual's fixed height at that narrower width; and after upstream's size-cache effect, one fork hook that clears the list's size cache when the look flips while the feed holds a visual. Off, the card helper and the height helper return undefined and the hook clears nothing, so every row and size is upstream's.",
       "added": [
         "import * as ForkAssistantLook from \"../../fork/assistantLook/ForkAssistantLook\"; // Fork (assistant look)",
         "readonly forkAssistantLook: ForkAssistantLook.Look; // Fork (assistant look)",
@@ -42,8 +79,15 @@
         "<ForkAssistantLook.Face look={props.forkAssistantLook} />"
       ],
       "announced": {
-        "since": "2026-11-29",
-        "added": ["forkAssistantLook, // Fork (assistant look): a flip redraws drawn rows"]
+        "since": "2026-11-30",
+        "added": [
+          "forkAssistantLook, // Fork (assistant look): a flip redraws drawn rows",
+          "const forkCard = ForkAssistantLook.cardBesideFace(info, props); // Fork (assistant look)",
+          "if (forkCard) return <ForkAssistantLook.BesideFace row={renderFeedEntry(...forkCard)} />; // Fork (assistant look)",
+          "const forkHeight = ForkAssistantLook.cardRowHeight(entry, forkAssistantLook, contentWidth); // Fork (assistant look)",
+          "if (forkHeight !== undefined) return forkHeight; // Fork (assistant look)",
+          "ForkAssistantLook.useClearSizesOnLookChange(forkAssistantLook, hasHtmlRenders, listRef); // Fork (assistant look)"
+        ]
       }
     },
     "apps/mobile/vite.config.ts": {
@@ -120,7 +164,7 @@
       ]
     },
     "apps/server/src/server.ts": {
-      "why": "The fork's service layers are wired here in one place each, from fork/forkLayers.ts (#384), so this file keeps as few fork lines as it can. The ten lines in \"added\" were its pending lines (ceiling 10) when it moved here (#361). The last line in \"added\" gives the runtime's workers upstream's orchestrator with one change: an idle compaction send to a thread whose handoff mode is \"handoff\" is skipped, so the handoff service alone owns that thread (fork/handoff, #361). The line naming ForkLayers.mcpProfileTurnCheck gives the runtime upstream's provider instance registry with one change: a provider that cannot apply MCP profiles (all but Claude) refuses a turn whose thread's profile is narrower than \"all\", at turn start (fork/mcpProfileTurnCheck.ts, #672). Effect's pipe takes at most 20 steps and upstream's chain there has 20 (v0.1.14), so each fork step shares a step with the upstream line below it: the check's line carries upstream's task folders line in its own pipe, and the handoff skip shares a flow with upstream's orchestration application line (each upstream line re-indented, not changed).",
+      "why": "The fork's service layers are wired here in one place each, from fork/forkLayers.ts (#384), so this file keeps as few fork lines as it can. startThreadHandoff guards the linked thread move worker during a held boot, leaving pending and departing moves for a normal boot. The ten lines in \"added\" were its pending lines (ceiling 10) when it moved here (#361). The last line in \"added\" gives the runtime's workers upstream's orchestrator with one change: an idle compaction send to a thread whose handoff mode is \"handoff\" is skipped, so the handoff service alone owns that thread (fork/handoff, #361). The line naming ForkLayers.mcpProfileTurnCheck gives the runtime upstream's provider instance registry with one change: a provider that cannot apply MCP profiles (all but Claude) refuses a turn whose thread's profile is narrower than \"all\", at turn start (fork/mcpProfileTurnCheck.ts, #672). Effect's pipe takes at most 20 steps and upstream's chain there has 20 (v0.1.14), so each fork step shares a step with the upstream line below it: the check's line carries upstream's task folders line in its own pipe, and the handoff skip shares a flow with upstream's orchestration application line (each upstream line re-indented, not changed).",
       "added": [
         "import * as ForkLayers from \"./fork/forkLayers.ts\";",
         "// Fork (waits): the `pr` judge reads through the same pull request service and its caches.",
@@ -128,6 +172,7 @@
         "ForkLayers.holdWorkAgentActivity(AgentAwarenessRelay.layer),",
         "ForkLayers.layerRuntimeServices,",
         "Layer.effectDiscard(ForkLayers.startRemoteDelegation),",
+        "ThreadHandoff.ThreadHandoff.pipe(Effect.flatMap(ForkLayers.startThreadHandoff)),",
         "ForkLayers.layerRoutes,",
         "const layerWorkAdmission = yield* ForkLayers.makeWorkAdmissionLayer(config);",
         "Layer.provide(ForkLayers.holdWorkCloudLink(CloudLink.layer, ConnectReachability.layer)),",
@@ -143,7 +188,7 @@
       ]
     },
     "apps/server/src/serverSettings.ts": {
-      "why": "Every settings write goes through upstream's patch and write paths here. The fork swaps in its patch (fork/serverSettingsPatch.ts, under upstream's name, so a project's MCP profile a client left out is kept) and calls its save check (fork/serverSettingsWriteCheck.ts) once in each write path. The load decodes the file in fork/settingsFileRead.ts (old auto-update names renamed, an unusable interval left out so it reads as its default), in the server's fiber so what a lenient field drops is logged to the server's logger (#975); upstream's private settings schema is decoded there through the one exported decodePersistedSettings, which the fork report and the Claude MCP profile reader also pass to the silent copy of that decode. The lines from \"import { renameRetiredAutoUpdateKeys }\" on predate this list (#277): the load's decode of the file, which the fork report shares and which needs upstream's private decoders here, and the fallback when the file cannot be read. When the file fails to load, upstream runs on its defaults, whose model policy is off; the fork reads the policy from the file on its own and fails closed (enforce, nothing allowed) when the file does not parse, so a broken file never turns an enforced policy off (fork/modelPolicyFile.ts, #731). Each listed copy is one the fork adds over upstream; the run from upstream refuses a spare one (#311). Since v0.1.14 upstream decodes the file in its own pure decodeSettingsFile(): it reads through the fork's silent decode (decodeSettingsFileSilently, one changed line), and the load runs the fork's logSettingsFileRead() first, in its fiber, for the warnings; the fork's fallback values (automaticUpdates off, the model policy) are in upstream's fallback there.",
+      "why": "Every settings write goes through upstream's patch and write paths here. The fork swaps in its patch (fork/serverSettingsPatch.ts, under upstream's name, so a project's MCP profile a client left out is kept) and calls its save check (fork/serverSettingsWriteCheck.ts) once in each write path. The load decodes the file in fork/settingsFileRead.ts (old auto-update names renamed, an unusable interval left out so it reads as its default), in the server's fiber so what a lenient field drops is logged to the server's logger (#975); upstream's private settings schema is decoded there through the one exported decodePersistedSettings, which the fork report and the Claude MCP profile reader also pass to the silent copy of that decode. The lines from \"import { renameRetiredAutoUpdateKeys }\" on predate this list (#277): the load's decode of the file, which the fork report shares and which needs upstream's private decoders here, and the fallback when the file cannot be read. When the file fails to load, upstream runs on its defaults, whose model policy is off; the fork reads the policy from the file on its own and fails closed (enforce, nothing allowed) when the file does not parse, so a broken file never turns an enforced policy off (fork/modelPolicyFile.ts, #731). Each listed copy is one the fork adds over upstream; the run from upstream refuses a spare one (#311). Since v0.1.14 upstream decodes the file in its own pure decodeSettingsFile(): it reads through the fork's silent decode (decodeSettingsFileSilently, one changed line), and the load runs the fork's logSettingsFileRead() first, in its fiber, for the warnings; the fork's fallback values (automaticUpdates off, the model policy) are in upstream's fallback there. Announced (#1556): one line in writeSettingsAtomically calls ForkSettingsWrite.keepSparse(stripped, settings, managed, readStoredSettings) after stripDefaultServerSettings so fork settings whose fresh defaults differ from their legacy sparse-object field defaults (handoff, agentSlots) re-attach only fields that would otherwise change on reload, while preserving inherited managed policy defaults and keeping schema encoders pure.",
       "added": [
         "// Fork: upstream's patch keeping a project's MCP profile a client left out, and the save check.",
         "import { applyServerSettingsPatchKeepingForkProjectKeys as applyServerSettingsPatch } from \"./fork/serverSettingsPatch.ts\";",
@@ -176,10 +221,13 @@
         "logSettingsFileRead,",
         "prepareSettingsFile,",
         "} from \"./fork/settingsFileRead.ts\"; // Fork: load",
-        ");",
         "const parsed = decodeSettingsFileJsonExit(raw);",
         "? parsed",
-        ": decodeSettingsFileSilently(raw, managed.withDefaults, decodePersistedSettings); // Fork: read",
+        ": decodeSettingsFileSilently(",
+        "raw,",
+        "(v) => managed.withDefaults(readInstanceBinaryPaths(readMcpServerSnippets(v))),",
+        "decodePersistedSettings,",
+        "); // Fork: read",
         "automaticUpdates: false, // Fork: never update on a guess.",
         "modelPolicy: ForkPolicy.afterLoadFailure(decoded, raw, managed.defaults), // Fork: model policy",
         "* Fork: the load's decode of a settings file's text: parse, rename retired keys, fill policy",
@@ -188,22 +236,35 @@
         "// Fork: what the read renames or drops is logged through the server's logger.",
         "yield* logSettingsFileRead(",
         "yield* readRawConfig,",
-        "managed.withDefaults,",
+        "(v) => managed.withDefaults(readInstanceBinaryPaths(readMcpServerSnippets(v))),",
         "decodePersistedSettings,",
         "yield* ForkPolicy.warnAfterLoadFailure(settings.modelPolicy); // Fork: model policy"
-      ]
+      ],
+      "announced": {
+        "since": "2026-12-02",
+        "added": [
+          "yield* ForkSettingsWrite.keepSparse(stripped, settings, managed, readStoredSettings);"
+        ]
+      }
     },
     "packages/shared/src/AgentScope.ts": {
-      "why": "The slot observer (apps/server/src/slots/SlotObserver.ts) reads an agent's memory from its own systemd scope; one optional method on upstream's interface asks for it.",
+      "why": "The slot observer (apps/server/src/slots/SlotObserver.ts) reads an agent's memory from its own systemd scope; one optional method on upstream's interface asks for it. A second, markKind (dynamic slots D5), lets the slot gate tell the scope service the kind of a thread's agent, which its own scope's unit name then carries (apps/server/src/process/agentScope.ts).",
       "added": [
         "/** Fork: the thread's own systemd scope and slice, for reading its memory; none when shared. */",
         "readonly ownScope?: (",
         "threadId: string,",
         ") => Effect.Effect<{ unit: string; slice: string } | undefined>;"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-29",
+        "added": [
+          "/** Fork (dynamic slots D5): the slot gate's kind for a thread's agent, named by its own scope. */",
+          "readonly markKind?: (threadId: string, kind: string | undefined) => Effect.Effect<void>;"
+        ]
+      }
     },
     "apps/server/src/process/agentScope.ts": {
-      "why": "The scope map is private to upstream's make(); the fork's ownScope (see packages/shared/src/AgentScope.ts) is a 7-line lookup in it.",
+      "why": "The scope map is private to upstream's make(); the fork's ownScope (see packages/shared/src/AgentScope.ts) is a 7-line lookup in it. markKind (dynamic slots D5) keeps the slot gate's kind for each thread's agent in a fork helper (slotObserve.ts makeAgentUnitKinds), and one line before upstream's unit line gives an agent's own scope (a thread's, not shared) that kind in its unit name (`t3code-claude-writer-<8 hex>.scope`), so the host kit learns each kind from the same runs as the gate. Upstream's lines stay as they are.",
       "added": [
         "ownScope: (threadId) =>",
         "Effect.sync(() => {",
@@ -212,7 +273,16 @@
         "? undefined",
         ": { unit: tracked.unit, slice: ownedSlice };",
         "}),"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-29",
+        "added": [
+          "import { makeAgentUnitKinds } from \"@t3tools/shared/slotObserve\";",
+          "const unitKinds = makeAgentUnitKinds(); // Fork (dynamic slots D5): see markKind",
+          "name = unitKinds.unitName(name, threadId, shared); // Fork (D5): an own scope names its kind",
+          "markKind: unitKinds.markKind,"
+        ]
+      }
     },
     "apps/server/src/cli/connect.ts": {
       "why": "`serve --hold-work`: a held copy's home shares the live server's T3 Connect environment id and sign-in. The CLI's unlink path (disconnectCloud) and its turn-Connect-on check (requireConnectAllowed) each call the refusal in cloud/holdWorkConnect.ts once.",
@@ -234,7 +304,7 @@
       ]
     },
     "apps/server/src/peer/RemoteDelegation.ts": {
-      "why": "#386: a remote delegate_task interrupted after its launch there (the parent's turn moved on) still records and follows its task: the launch, record and follow run as one uninterruptible step. A launch recorded with no task here is stopped there with a warning, as a failed record is. Tested in apps/server/src/fork/remoteDelegationAbortSafe.test.ts. Upstream PR pingdotgg/t3code#30249 (record before launch) rewrites this block, and its intent differs: after an interrupted, uncertain launch it stops the child there, while this seam keeps the child and follows it. Whoever brings #30249 in through fork-follow must choose on purpose between stopping and keeping (and expect a merge conflict on this block), then drop this seam or keep it. Also #386: lastReply reads a task's reply through fork/remoteReplyRead.ts, which decodes the answer again without the thread's details when the full read does not decode, so a linked environment on another version (thread details missing a field this version requires) still delivers the reply. Tested in apps/server/src/fork/remoteReplyRead.test.ts. Also #532: a remote delegate_task carries its parent's resolved MCP profile in delegatedFrom (fork/remoteMcpProfile.ts), worked out before the uninterruptible launch so a refusal or an interrupt sends nothing; a profile narrower than all goes only to an environment whose GET /api/fork/features (fork/forkFeatures.ts, answered only to its link token) says mcpProfileCarry, and only to an instance there whose driver applies one (Claude; #661 asks that environment's orchestrator_capabilities for the launch's instance). Tested in apps/server/src/fork/remoteMcpProfile.test.ts. MCP profiles PR 6 (#875): the carry also gets the call's input, so a delegate_task to another machine that names a narrower `mcpProfile` carries that profile (checked within the parent's) instead of the parent's. Placement P7 (#883): the launch there takes the worktree at the parent's pushed commit that fork/placedWorktree.ts pinned for this call (a mark no agent input can carry), and nothing otherwise.",
+      "why": "#386: a remote delegate_task interrupted after its launch there (the parent's turn moved on) still records and follows its task: the launch, record and follow run as one uninterruptible step. A launch recorded with no task here is stopped there with a warning, as a failed record is. Tested in apps/server/src/fork/remoteDelegationAbortSafe.test.ts. Upstream PR pingdotgg/t3code#30249 (record before launch) rewrites this block, and its intent differs: after an interrupted, uncertain launch it stops the child there, while this seam keeps the child and follows it. Whoever brings #30249 in through fork-follow must choose on purpose between stopping and keeping (and expect a merge conflict on this block), then drop this seam or keep it. Also #386: lastReply reads a task's reply through fork/remoteReplyRead.ts, which decodes the answer again without the thread's details when the full read does not decode, so a linked environment on another version (thread details missing a field this version requires) still delivers the reply. Tested in apps/server/src/fork/remoteReplyRead.test.ts. Also #532: a remote delegate_task carries its parent's resolved MCP profile in delegatedFrom (fork/remoteMcpProfile.ts), worked out before the uninterruptible launch so a refusal or an interrupt sends nothing; a profile narrower than all goes only to an environment whose GET /api/fork/features (fork/forkFeatures.ts, answered only to its link token) says mcpProfileCarry, and only to an instance there whose driver applies one (Claude; #661 asks that environment's orchestrator_capabilities for the launch's instance). Tested in apps/server/src/fork/remoteMcpProfile.test.ts. MCP profiles PR 6 (#875): the carry also gets the call's input, so a delegate_task to another machine that names a narrower `mcpProfile` carries that profile (checked within the parent's) instead of the parent's. Placement P7 (#883): the launch there takes the worktree at the parent's pushed commit that fork/placedWorktree.ts pinned for this call (a mark no agent input can carry), and nothing otherwise. Also #1282: a remote delegate_task between the parent's turns goes under the parent's settled latest run while a live background subagent of the caller's provider instance runs, as a local one does (OrchestratorMcpService's backgroundSubagentRun); fork/remoteParentRun.ts keeps the local path's checks (not archived or deleted, the caller's instance owns the parent and the subagent, no active run, the latest run only) and gives nothing on any other case or a failed read, so parent_not_active stands. The slot filler calls as the parent between its turns. Tested in apps/server/src/fork/remoteParentRun.test.ts.",
       "added": [
         "// Fork: from the launch on, the task is recorded and followed even if this call is",
         "// interrupted (the parent's turn moved on), else the thread there runs with nothing here",
@@ -255,28 +325,36 @@
         "...carried, // Fork: the parent's MCP profile",
         "import * as ForkPlacedWorktree from \"../fork/placedWorktree.ts\"; // Fork: placement P7",
         "...ForkPlacedWorktree.launchWorkspace(input), // Fork: placement P7, the pinned worktree there"
-      ]
-    },
-    "apps/server/src/orchestration-v2/Orchestrator.ts": {
-      "why": "#881 (\"Sub-agents that hit a limit report once to the parent, not every turn\", part 2 after #1365): planDelegatedCompletionDelivery asks fork/limitReportDelivery.ts, after upstream's own checks (already delivered or disposed, an archived or deleted parent, a settled_only task under its live parent's blocking wait) and before any wake is planned, whether this task stopped on a usage limit of an account the parent was already told of in that reset window (fork/limitReport.ts planLimitReport, records kept per parent). Only then the task is marked delivered with no wake; every other stop, and the first limit stop per account and window, is delivered as upstream delivers it. The fork's service is read with Effect.serviceOption, so the Orchestrator layer needs nothing new, and a failed read or store write delivers as upstream does. This file is on fork-checks' UPSTREAM_FILES, so the change that adds these lines needs the owner. Tested in apps/server/src/fork/limitReportDelivery.test.ts.",
-      "added": [],
+      ],
       "announced": {
         "since": "2026-11-29",
         "added": [
-          "import * as ForkLimitReport from \"../fork/limitReportDelivery.ts\"; // Fork: a usage limit stop is reported once (#881)",
-          "const forkLimitReport = yield* ForkLimitReport.make; // Fork: a usage limit stop is reported once (#881)",
+          "import * as ForkRemoteParentRun from \"../fork/remoteParentRun.ts\"; // Fork: a settled run",
+          ".concat(yield* ForkRemoteParentRun.settledRun(threads, scope, parent.runs)) // Fork: as a local task"
+        ]
+      }
+    },
+    "apps/server/src/orchestration-v2/Orchestrator.ts": {
+      "why": "#881 (\"Sub-agents that hit a limit report once to the parent, not every turn\", part 2 after #1365): with limitReportOnce on (off by default), planDelegatedCompletionDelivery asks fork/limitReportDelivery.ts, after upstream's own checks (already delivered or disposed, an archived or deleted parent, a settled_only task under its live parent's blocking wait) and before any wake is planned, whether this task stopped on a usage limit of an account the parent was already told of in that reset window (fork/limitReport.ts planLimitReport, records kept per parent). Only then the task is marked delivered with no wake; every other stop, and the first limit stop per account and window, is delivered as upstream delivers it. The fork's service is read with Effect.serviceOption, so the Orchestrator layer needs nothing new, and a failed read or store write delivers as upstream does. This file is on fork-checks' UPSTREAM_FILES, so the change that adds these lines needs the owner. Tested in apps/server/src/fork/limitReportDelivery.test.ts. Also #1282: the record of a remote delegated task (dispatchRemoteDelegatedTaskRequest) accepts the parent's settled latest run while a live background subagent of its provider instance outlives it (upstream's backgroundSubagentOutlivesRun, which the local record already uses), so a remote delegate_task between the parent's turns is recorded as a local one is. The fork's test is one line of upstream's ternary under a prettier-ignore on the if, so upstream's lines, its refusal of an inactive run without such a subagent among them, stay as they are. This file is on fork-checks' UPSTREAM_FILES, so the change that adds these lines needs the owner. Tested in apps/server/src/fork/remoteParentRun.record.test.ts.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkLimitReport from \"../fork/limitReportDelivery.ts\"; // Fork: a usage limit stop is reported once",
+          "const forkLimitReport = yield* ForkLimitReport.make; // Fork: a usage limit stop is reported once",
           "const forkLimitQuiet = yield* forkLimitReport.quietPlan(input); // Fork: a stop on an account the parent was told of",
-          "if (forkLimitQuiet !== undefined) return forkLimitQuiet; // Fork: marked delivered, no wake"
+          "if (forkLimitQuiet !== undefined) return forkLimitQuiet; // Fork: marked delivered, no wake",
+          "// prettier-ignore",
+          ": (yield* backgroundSubagentOutlivesRun(parentRun)) ? false // Fork: under the settled run, as a local task"
         ]
       }
     },
     "apps/web/src/components/ComposerPromptEditorTiptap.input.browser.test.tsx": {
-      "why": "Fork CI flake: upstream's test \"keeps text a mouse drag selects still, and shows markers for a click on release\" presses an editor that has no focus, so the press focuses it and starts ProseMirror's 20ms focus timer. On a loaded runner that timer can rewrite the caret before ProseMirror reads the press, and a caret rewritten under a held button ends Chrome's native drag: the moves never extend the selection (\"expected 21 to be 19\"). The fork lines focus the editor at its end first with the file's focusAt, which flushes that timer. Drop this seam when upstream's test focuses the editor before it presses.",
+      "why": "Fork CI flake: upstream's test \"bolds $word after '$prefix' with Mod+B over a selection\" presses End and reads the editor at once, but ProseMirror sees End's caret move only in Chrome's later selectionchange, so on a loaded runner the shown markers were still there (\"expected [] to deeply equal [ 'word' ]\" for prefix '\\\\'). The fork lines wait for the collapsed caret first. Drop those when upstream's test waits for the caret after End.",
       "added": [
-        "// Fork: focus first. A press that focuses the editor starts ProseMirror's 20ms",
-        "// focus timer; on a slow runner it can rewrite the caret before ProseMirror",
-        "// reads the press, and Chrome then ends the drag under the held button.",
-        "await focusAt(editor, end);"
+        "// Fork: Chrome reports End's caret move in a later selectionchange, so wait",
+        "// until ProseMirror has read it before checking what leaving the markers did.",
+        "await vi.waitFor(() => expect(editor.state.selection.empty).toBe(true));"
       ]
     },
     "apps/web/src/components/files/AttachmentFilePreview.browser.test.tsx": {
@@ -288,6 +366,18 @@
         "// Fork: the retry boots a fresh large-text worker, which can outlast waitFor's 1 s too.",
         "const recovered = () => expect(screen.container.textContent).toContain(\"recovered text\");",
         "await vi.waitFor(recovered, 10_000);"
+      ]
+    },
+    "apps/web/src/components/files/FilePreviewPanel.browser.test.tsx": {
+      "why": "Fork CI flake: upstream's test \"highlights Jupyter kernel languages while keeping labels and raw cells plain\" loads each kernel grammar on first use, and C++'s grammar can take longer than waitFor's default 1 s on a slow Test Web runner. The fork lines give that waitFor a 5 s timeout. Drop this seam when upstream gives that wait a longer timeout.",
+      "added": [
+        "// Each kernel's grammar loads on first use, and C++'s is large: on a slow runner its colours",
+        "// take longer than the default second to show.",
+        "await vi.waitFor(",
+        "() => {",
+        "},",
+        "{ timeout: 5_000 },",
+        ");"
       ]
     },
     "apps/web/src/components/ChatView.browser.test.tsx": {
@@ -312,7 +402,7 @@
       ]
     },
     "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts": {
-      "why": "MCP profiles part 2: a Claude thread's MCP profile is applied to its session (strict MCP mode or an allowlist of outside servers, from apps/server/src/fork/claudeMcpProfile.ts), is part of the live-query key, refuses the turn when it cannot be applied, and adds a PreToolUse hook (merged into the adapter's hooks) that refuses a call to a server outside the profile. Additions only; tested in apps/server/src/fork/claudeMcpProfile.adapter.test.ts. Background wait (F7, #1094): each task_notification is recorded in the ended-task memory of apps/server/src/fork/backgroundWait.ts, so a later t3_background_wait on that task answers it under \"ended\"; tested in apps/server/src/fork/backgroundWait.test.ts.",
+      "why": "MCP profiles part 2: a Claude thread's MCP profile is applied to its session (strict MCP mode or an allowlist of outside servers, from apps/server/src/fork/claudeMcpProfile.ts), is part of the live-query key, refuses the turn when it cannot be applied, and adds a PreToolUse hook (merged into the adapter's hooks) that refuses a call to a server outside the profile. Additions only; tested in apps/server/src/fork/claudeMcpProfile.adapter.test.ts. Background wait (F7, #1094): each task_notification is recorded in the ended-task memory of apps/server/src/fork/backgroundWait.ts, so a later t3_background_wait on that task answers it under \"ended\"; tested in apps/server/src/fork/backgroundWait.test.ts. Announced, role-thread questions (fork issue 808): an AskUserQuestion call from a thread that holds a role now (the assistant or a project orchestrator) is kept as an open owner question and answered at once with \"not answered yet\" (apps/server/src/fork/roleQuestionSeat.ts, on roleQuestionKeep.ts), so the thread does not wait for the owner; with roleQuestionsWait on (the default), no role, or anything failing, the call waits as upstream's does. One import, the seat made beside mcpProfiles, and two lines first in the AskUserQuestion branch of canUseTool.",
       "added": [
         "import * as ClaudeMcpProfile from \"../../fork/claudeMcpProfile.ts\";",
         "readonly mcpProfileOptions?: ClaudeMcpProfile.ClaudeMcpProfilePlan[\"options\"];",
@@ -327,14 +417,32 @@
         "Effect.tap(({ querySession }) => checkMcpProfile(querySession)),",
         "import * as BackgroundWait from \"../../fork/backgroundWait.ts\"; // Fork: background wait (F7)",
         "yield* BackgroundWait.remember(input.nativeThreadId, message); // Fork: background wait (F7)"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as RoleQuestionSeat from \"../../fork/roleQuestionSeat.ts\"; // Fork: role-thread questions",
+          "const roleQuestions = yield* RoleQuestionSeat.make; // Fork: role-thread questions",
+          "const kept = yield* roleQuestions.claude(context, callbackOptions, toolInput); // Fork: role-thread questions",
+          "if (kept !== null) return kept; // Fork: role-thread questions"
+        ]
+      }
     },
     "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts": {
-      "why": "MCP profiles part 5: each Codex thread gets its profile's outside MCP servers switched off in its own per-thread config (mcp_servers.<name>.enabled = false for every server Codex's config/read lists for the thread's folder that the profile leaves out, launch-argument servers included; T3's own entries stay), and a turn is refused, saying why and the fix, when the thread's live servers (mcpServerStatus/list) still include one outside its profile. The adapter's app-server client factory is wrapped by apps/server/src/fork/codexMcpProfile.ts; the overrides travel per request, so other threads on the shared app-server keep their own sets. Additions only; tested in apps/server/src/fork/codexMcpProfile.test.ts.",
+      "why": "MCP profiles part 5: each Codex thread gets its profile's outside MCP servers switched off in its own per-thread config (mcp_servers.<name>.enabled = false for every server Codex's config/read lists for the thread's folder that the profile leaves out, launch-argument servers included; T3's own entries stay), and a turn is refused, saying why and the fix, when the thread's live servers (mcpServerStatus/list) still include one outside its profile. The adapter's app-server client factory is wrapped by apps/server/src/fork/codexMcpProfile.ts; the overrides travel per request, so other threads on the shared app-server keep their own sets. Additions only; tested in apps/server/src/fork/codexMcpProfile.test.ts. Announced, role-thread questions (fork issue 808): an item/tool/requestUserInput request from a thread that holds a role now is kept as an open owner question and answered at once with \"not answered yet\" (apps/server/src/fork/roleQuestionSeat.ts), as on Claude; otherwise it waits as upstream's does. One import, the seat made beside continuationRequests, and two lines in the handler after its turn check.",
       "added": [
         "import * as CodexMcpProfile from \"../../fork/codexMcpProfile.ts\"; // Fork: MCP profiles",
         "...(yield* CodexMcpProfile.profiledClientFactory(clientFactory)), // Fork: MCP profiles"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as RoleQuestionSeat from \"../../fork/roleQuestionSeat.ts\"; // Fork: role-thread questions",
+          "const roleQuestions = yield* RoleQuestionSeat.make; // Fork: role-thread questions",
+          "const kept = yield* roleQuestions.codex(context, payload); // Fork: role-thread questions",
+          "if (kept !== null) return kept; // Fork: role-thread questions"
+        ]
+      }
     },
     "apps/server/src/orchestration-v2/ThreadManagementService.ts": {
       "why": "An awaited t3_background_wait on a task that already ended answers with that task under a new \"ended\" field (its status and summary), read from the ended-task memory the Claude adapter fills (fork/backgroundWait.ts), instead of refusing it unmatched (#1094, F7). Additions only. The model policy backstop (fork issue 876, M4): every thread command an agent dispatches through an MCP call (a calling thread here, or a linked machine's agent) that names a model, or forks a thread onto its source's model, is checked against modelPolicy before it is dispatched, unless the call's own route already checked its picks. One import and one step in dispatch, beside upstream's own check of the target instance; the logic is in apps/server/src/fork/modelPolicyBackstop.ts.",
@@ -399,19 +507,13 @@
       ]
     },
     "apps/server/src/mcp/McpToolAccess.ts": {
-      "why": "A thread whose MCP profile is narrower than \"all\" cannot start a thread on another machine, which would get that machine's profile (#681). Upstream's caller check stays as it is: startsThreads' own path marks its caller (startsHere), and working out the modes refuses a narrowed caller nothing marked (refuseUnlessHere), so its remote check refuses; a forwarded fork, scheduled task change or run now from a narrowed caller is refused too (checkForwarded, #693); the logic is in fork/launchMcpProfile.ts. Announced (prompts row 4, fork issue 808): checkForwarded also gets the machine the call goes to, so an approval's decision is sent only for a task the calling thread delegated to that machine (fork/pendingRequestDecision.ts); the line replaces the two-argument one.",
+      "why": "A thread whose MCP profile is narrower than \"all\" cannot start a thread on another machine, which would get that machine's profile (#681). Upstream's caller check stays as it is: startsThreads' own path marks its caller (startsHere), and working out the modes refuses a narrowed caller nothing marked (refuseUnlessHere), so its remote check refuses; a forwarded fork, scheduled task change or run now from a narrowed caller is refused too (checkForwarded, #693); the logic is in fork/launchMcpProfile.ts. checkForwarded also gets the machine the call goes to, so an approval's decision is sent only for a task the calling thread delegated to that machine (prompts row 4, fork issue 808; fork/pendingRequestDecision.ts).",
       "added": [
         "import * as LaunchMcpProfile from \"../fork/launchMcpProfile.ts\"; // Fork: MCP profile launch",
         "yield* LaunchMcpProfile.refuseUnlessHere(caller); // Fork: MCP profile launch",
         "LaunchMcpProfile.startsHere(caller); // Fork: MCP profile launch",
-        "yield* LaunchMcpProfile.checkForwarded(name, params); // Fork: MCP profile launch"
-      ],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "yield* LaunchMcpProfile.checkForwarded(name, params, target); // Fork: MCP profile launch"
-        ]
-      }
+        "yield* LaunchMcpProfile.checkForwarded(name, params, target); // Fork: MCP profile launch"
+      ]
     },
     "apps/server/src/mcp/McpToolExposure.ts": {
       "why": "MCP profile design PR 4 (T3 tool groups): tool_search leaves out the T3 tools the calling thread's MCP profile leaves out (its t3Tools groups), before it ranks them, so a search never finds or loads a tool the thread cannot call. The filter is in fork/mcpT3ToolFilter.ts, which imports no toolkit, profile resolver or store (fork issue #812); the global rule that hides those tools from tools/list, refuses them on tools/call and installs the filter's check is in fork/mcpT3ToolRule.ts, installed in McpHttpServer's production `layer` (a pending file, no new line; its import names the rule's module). A server without the rule (upstream's tests) searches as upstream does. Tested in apps/server/src/fork/mcpT3ToolFilter.test.ts.",
@@ -421,24 +523,18 @@
       ]
     },
     "apps/server/src/mcp/toolkits/project/handlers.ts": {
-      "why": "t3_thread_launch from a thread whose MCP profile is narrower than \"all\" is refused when the new thread would get more than the launcher's profile (fork/launchMcpProfile.ts, #681); a launch that starts a run takes a slot from the agent slot gate, or is refused slots_full (fork/agentSlotRoutes.ts, #706); a delegated task a linked machine sends first passes this machine's usage pacing gate, and the launch runs with the model selection it gives back, its effort lowered by usagePacingLowerEffort (fork/linkedLaunchPacing.ts, #1081). An agent's t3_thread_launch (from a calling thread) is checked against the model policy once its model is known, before the slot gate: refused in enforce when the launch names no model, a model in no row, or an effort off its row (fork/modelPolicyCheck.ts, #731). Placement P7 (#883): a delegated task a linked machine sends (a call from its peer link, read from the call's McpInvocationContext; never the input's delegatedFrom alone), while placement is on here, with a worktree at a full commit id this checkout does not have fetches that commit from this checkout's own primary remote first (fork/placedWorktree.ts, in a quarantine: no tmp_pack left, no FETCH_HEAD written), so upstream's base check finds it; an unborn checkout, or a fetch that fails or takes over 60 seconds, refuses the launch naming the commit and the remote, with no thread made. Announced (#881, the account order for t3_thread_launch): an agent's launch (from a calling thread here) that names no model, on a spent account, starts on the first account in the order that applies (the project's own, else the server's) with room that lists the same model and options and can run the launch's started runtime mode (fork/launchAccountOrder.ts). The new forkLaunch line hands the fork the project, the started runtime mode and the attachments, and the launchGate line takes it in place of attachments; launchGate runs the order first, so linked pacing and the agent slot see the final account, and the model policy is asked again on a moved pick. A launch that names its model, a replayed launch, one a linked machine sends and one from outside a thread keep their account; an empty order (the default) moves nothing.",
+      "why": "t3_thread_launch from a thread whose MCP profile is narrower than \"all\" is refused when the new thread would get more than the launcher's profile (fork/launchMcpProfile.ts, #681); a launch that starts a run takes a slot from the agent slot gate, or is refused slots_full (fork/agentSlotRoutes.ts, #706); a delegated task a linked machine sends first passes this machine's usage pacing gate, and the launch runs with the model selection it gives back, its effort lowered by usagePacingLowerEffort (fork/linkedLaunchPacing.ts, #1081). An agent's t3_thread_launch (from a calling thread) is checked against the model policy once its model is known, before the slot gate: refused in enforce when the launch names no model, a model in no row, or an effort off its row (fork/modelPolicyCheck.ts, #731). Placement P7 (#883): a delegated task a linked machine sends (a call from its peer link, read from the call's McpInvocationContext; never the input's delegatedFrom alone), while placement is on here, with a worktree at a full commit id this checkout does not have fetches that commit from this checkout's own primary remote first (fork/placedWorktree.ts, in a quarantine: no tmp_pack left, no FETCH_HEAD written), so upstream's base check finds it; an unborn checkout, or a fetch that fails or takes over 60 seconds, refuses the launch naming the commit and the remote, with no thread made. The account order for t3_thread_launch (#881): an agent's launch (from a calling thread here) that names no model, on a spent account, starts on the first account in the order that applies (the project's own, else the server's) with room that lists the same model, takes the same options unchanged, is not turned off for the project and can run the launch's started runtime mode (fork/launchAccountOrder.ts, by the rule delegate_task and create_threads follow, usage/accountOrder.ts). The forkLaunch line hands the fork the resolved project, the started runtime mode and the attachments, and launchGate takes it in place of attachments; launchGate runs the order first, so linked pacing and the agent slot see the final account. The model policy line runs before it and reads a launch that names no model as no model, so under enforce such a launch is refused there and only one under a policy that is off or advise is moved; the moved pick keeps its driver, model and options, so it is not asked again. A launch that names its model, a replayed launch, one a linked machine sends and one from outside a thread keep their account; an empty order (the default) moves nothing.",
       "added": [
         "import * as LaunchMcpProfile from \"../../../fork/launchMcpProfile.ts\"; // Fork: MCP profile launch",
         "yield* LaunchMcpProfile.checkLaunchMcpProfile(caller, { threadId, projectId }); // Fork: MCP profile launch",
         "import { launchGate } from \"../../../fork/agentSlotRoutes.ts\"; // Fork: agent slots, linked pacing",
-        "...(yield* launchGate(caller, threadId, modelSelection, replaying, input, attachments)), // Fork: agent slots, linked pacing",
+        "const forkLaunch = { projectId, runtimeMode: startedRuntimeMode, attachments }; // Fork: account order",
+        "...(yield* launchGate(caller, threadId, modelSelection, replaying, input, forkLaunch)), // Fork: agent slots, linked pacing, account order",
         "import * as ModelPolicyCheck from \"../../../fork/modelPolicyCheck.ts\"; // Fork: model policy",
         "yield* ModelPolicyCheck.checkLaunch(caller, modelSelection, input, replaying); // Fork: model policy",
         "import * as PlacedWorktree from \"../../../fork/placedWorktree.ts\"; // Fork: placement P7",
         "yield* PlacedWorktree.fetchPinnedBase({ projectId, strategy, input, replaying }); // Fork: placement P7"
-      ],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "const forkLaunch = { projectId, runtimeMode: startedRuntimeMode, attachments }; // Fork: account order",
-          "...(yield* launchGate(caller, threadId, modelSelection, replaying, input, forkLaunch)), // Fork: agent slots, linked pacing, account order"
-        ]
-      }
+      ]
     },
     "apps/server/src/scheduledTasks/ScheduledTaskService.ts": {
       "why": "A scheduled run (on its schedule, run now, webhook) takes a slot from the agent slot gate delegate_task uses; refused, a run on its schedule stays due and is tried again at the next poll, run now fails, a webhook delivery waits for a slot (a direct one is stored for the stored-delivery worker on its first refusal, so a restart keeps it; one whose task is saved while it waits is not started on its old copy, and the stored-delivery worker keeps its row and runs it again on the task as saved, #719); a run that fails before its dispatch ends frees its slot (fork/agentSlotRoutes.ts, #706). A save records the MCP profile of the thread that made it, and refuses a narrower thread's change that would let the task's runs get more than its own profile; a run that starts a new thread is refused when that thread would get more than the recorded profile (fork/scheduledTaskMcpProfile.ts, #699). The stored-delivery worker names its own delivery to keepStored, and a delivery it removes before its run (payload not prepared, prompt too long) leaves its place in line at once rather than at the sweep (fork/agentSlotRoutes.ts, #941). A run refused by the model policy backstop records the refusal's text, not the launch error that wraps it (fork/modelPolicyBackstop.ts, #876 M4).",
@@ -459,8 +555,19 @@
         "if (refused !== undefined) return refused; // Fork: a policy refusal keeps its text"
       ]
     },
+    "apps/web/src/components/chat/QueuedRunsControl.tsx": {
+      "why": "Fork (#1499 part 3): each queued row in the composer says whether it steers into the running turn's next step (a person's steer parked for that step, upstream's steerWhenReadyRunId) or waits for the turn to end, and why (forkQueuedDeliveryNote.tsx, forkQueuedDelivery.ts): one import, and one line under each row's bubble.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import { ForkQueuedDeliveryNote } from \"./forkQueuedDeliveryNote\"; // Fork (steer in)",
+          "<ForkQueuedDeliveryNote entry={queued[item.serverIndex ?? -1]} />"
+        ]
+      }
+    },
     "apps/server/src/mcp/toolkits/orchestrator/handlers.ts": {
-      "why": "schedule_task from a thread whose MCP profile is narrower than \"all\" is refused when the task's runs would start a thread with more than the caller's profile, on create and on a change to a task whose runs start new threads (fork/launchMcpProfile.ts, #693). A change from such a thread to the prompt or thread of a task bound to a wider thread is refused there too, before the service uses up a webhook secretRef (#699). An agent's t3_thread_send that would start a run in an idle thread takes a slot from the agent slot gate, or is refused slots_full and nothing is sent; into a running thread it only queues and takes no slot (fork/agentSlotRoutes.ts, #711). Placement P8 (#883): with placement.mode enforce, delegate_task for a worktree child that names no machine goes through fork/placementEnforce.ts first: it picks the machine by the placement rules (most free room first, full-access links only, the parent commit pushed), stores the pick for the call so a retry goes to the same machine, sends the task there through the service's own delegate_task with target.environmentId set, and moves to the next candidate only on a typed refusal that started nothing (slots_full, usage_pacing_hold); a pick of this machine, or placement not enforcing, returns nothing and upstream's call runs as before.",
+      "why": "schedule_task from a thread whose MCP profile is narrower than \"all\" is refused when the task's runs would start a thread with more than the caller's profile, on create and on a change to a task whose runs start new threads (fork/launchMcpProfile.ts, #693). A change from such a thread to the prompt or thread of a task bound to a wider thread is refused there too, before the service uses up a webhook secretRef (#699). An agent's t3_thread_send that would start a run in an idle thread takes a slot from the agent slot gate, or is refused slots_full and nothing is sent; into a running thread it only queues and takes no slot (fork/agentSlotRoutes.ts, #711). Placement P8 (#883): with placement.mode enforce, delegate_task for a worktree child that names no machine goes through fork/placementEnforce.ts first: it picks the machine by the placement rules (most free room first, full-access links only, the parent commit pushed), stores the pick for the call so a retry goes to the same machine, sends the task there through the service's own delegate_task with target.environmentId set, and moves to the next candidate only on a typed refusal that started nothing (slots_full, usage_pacing_hold); a pick of this machine, or placement not enforcing, returns nothing and upstream's call runs as before. Announced (#1499 part 3): t3_thread_wait from a thread goes through fork/steerIn.ts's threadWait, which ends the wait as a timeout does once a person's steer arrives for the calling thread (the agent reads a steer only after the call returns), answers from a 1 ms wait on the same input and says why in `next`.",
       "added": [
         "import * as LaunchMcpProfile from \"../../../fork/launchMcpProfile.ts\"; // Fork: MCP profile launch",
         "yield* LaunchMcpProfile.checkScheduleMcpProfile(input); // Fork: MCP profile launch",
@@ -470,7 +577,15 @@
         "import * as PlacementEnforce from \"../../../fork/placementEnforce.ts\"; // Fork: placement P8",
         "const placed = yield* PlacementEnforce.delegate(scope, input, service.delegateTask); // Fork: placement P8",
         "if (placed !== undefined) return placed; // Fork: placement P8 chose the machine"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkSteerIn from \"../../../fork/steerIn.ts\"; // Fork: a person's steer ends a wait",
+          "if (scope.thread !== undefined)",
+          "return yield* ForkSteerIn.threadWait(input, (wait) => service.waitForThread(scope, wait));"
+        ]
+      }
     },
     "apps/server/src/mcp/toolkits/orchestrator/tools.ts": {
       "why": "t3_background_wait's result may carry the \"ended\" field: tasks that had already ended, with their status and summary (fork/backgroundWait.ts, #1094, F7). Still announced, not spent: the taskId alias of taskIds. Advertising it grows upstream's tool-list budget (agentContextBudget.json stays upstream's), and McpHttpServer refuses an argument it does not advertise. Additions only.",
@@ -491,7 +606,7 @@
       ]
     },
     "apps/server/src/mcp/toolkits/thread/handlers.ts": {
-      "why": "t3_thread_transfer's fork from a thread whose MCP profile is narrower than \"all\" is refused when the fork would get more than the caller's profile, and run_scheduled_task_now on a task whose runs would start such a thread (fork/launchMcpProfile.ts, #693); run_scheduled_task_now refused by the agent slot gate answers slots_full (fork/agentSlotRoutes.ts, #706; the prettier-ignore keeps upstream's run_scheduled_task_now lines as they are, since a second pipe step would make the formatter reflow them). An agent's t3_thread_configure that changes a thread's model is checked against the model policy before it is dispatched; the owner's client is not (fork/modelPolicyCheck.ts, #731). Announced (prompts row 4, fork issue 808): t3_pending_request's list adds the thread's pending approvals, and a respond with a decision goes to fork/pendingRequestDecision.ts, which answers it only by fork/childPromptAnswer.ts's rules (own delegated task, one request, accept only from full access, never the owner's approvals). Announced (calm sidebar, fork issue 1222): an agent's t3_thread_organize settle of its own thread is refused while that thread holds a role in threadRoles; the person's client and a settle of another thread are not checked (fork/roleThreadSettle.ts).",
+      "why": "t3_thread_transfer's fork from a thread whose MCP profile is narrower than \"all\" is refused when the fork would get more than the caller's profile, and run_scheduled_task_now on a task whose runs would start such a thread (fork/launchMcpProfile.ts, #693); run_scheduled_task_now refused by the agent slot gate answers slots_full (fork/agentSlotRoutes.ts, #706; the prettier-ignore keeps upstream's run_scheduled_task_now lines as they are, since a second pipe step would make the formatter reflow them). An agent's t3_thread_configure that changes a thread's model is checked against the model policy before it is dispatched; the owner's client is not (fork/modelPolicyCheck.ts, #731). Prompts row 4 (fork issue 808): t3_pending_request's list adds the thread's pending approvals, and a respond with a decision goes to fork/pendingRequestDecision.ts, which answers it only by fork/childPromptAnswer.ts's rules (own delegated task, one request, accept only from full access, never the owner's approvals). Announced (calm sidebar, fork issue 1222): an agent's t3_thread_organize settle of its own thread is refused while that thread holds a role in threadRoles; the person's client and a settle of another thread are not checked (fork/roleThreadSettle.ts).",
       "added": [
         "import * as LaunchMcpProfile from \"../../../fork/launchMcpProfile.ts\"; // Fork: MCP profile launch",
         "yield* LaunchMcpProfile.checkForkMcpProfile(projection.thread, targetThreadId); // Fork: MCP profile launch",
@@ -500,14 +615,14 @@
         "// prettier-ignore",
         "Effect.mapError(AgentSlotRoutes.runNowSlotRefusal), // Fork: agent slots",
         "import * as ModelPolicyCheck from \"../../../fork/modelPolicyCheck.ts\"; // Fork: model policy",
-        "yield* ModelPolicyCheck.checkConfigure(modelSelection); // Fork: model policy"
+        "yield* ModelPolicyCheck.checkConfigure(modelSelection); // Fork: model policy",
+        "import * as ForkApprovals from \"../../../fork/pendingRequestDecision.ts\"; // Fork: task approvals",
+        "...(yield* ForkApprovals.listApprovals(input.threadId)), // Fork: task approvals",
+        "if (input.decision !== undefined) return yield* ForkApprovals.decide(input); // Fork: task approvals"
       ],
       "announced": {
         "since": "2026-11-29",
         "added": [
-          "import * as ForkApprovals from \"../../../fork/pendingRequestDecision.ts\"; // Fork: task approvals",
-          "...(yield* ForkApprovals.listApprovals(input.threadId)), // Fork: task approvals",
-          "if (input.decision !== undefined) return yield* ForkApprovals.decide(input); // Fork: task approvals",
           "import * as RoleThreadSettle from \"../../../fork/roleThreadSettle.ts\"; // Fork: calm sidebar",
           "yield* RoleThreadSettle.refuseOwnRoleSettle(caller?.id, projection.thread); // Fork: calm sidebar"
         ]
@@ -515,15 +630,11 @@
     },
     "apps/server/src/mcp/toolkits/thread/tools.ts": {
       "why": "Prompts row 4 (fork issue 808): t3_pending_request takes the fork's decision field (one spread, counted in forkAgentContextBudget.json through fork/forkToolInputFields.ts, so upstream's tool-list budget stays as it is) and its list result may carry approvals (the fork's struct first in the union, so encoding keeps them; an older machine's result without them still decodes). Upstream's description stays for the same budget; the decision field's own description says what it does. Additions only.",
-      "added": [],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "import * as ForkApprovals from \"../../../fork/pendingRequestDecision.ts\"; // Fork: task approvals",
-          "...ForkApprovals.parameterFields, // Fork: task approvals",
-          "ForkApprovals.ListSuccess, // Fork: task approvals"
-        ]
-      }
+      "added": [
+        "import * as ForkApprovals from \"../../../fork/pendingRequestDecision.ts\"; // Fork: task approvals",
+        "...ForkApprovals.parameterFields, // Fork: task approvals",
+        "ForkApprovals.ListSuccess, // Fork: task approvals"
+      ]
     },
     "apps/server/src/mcp/toolkits/environment/handlers.ts": {
       "why": "t3_environment_read returns this machine's facts beside upstream's fields, for an agent choosing a machine (placement design row P3, facts out): hostResources (CPU, cores, memory; the result field of upstream PR #34293, closed there unmerged) and the fork's placement (declared labels, and running agents, slots free and the memory floor read from the agent slot gate's status, or available false with a reason when the gate cannot be read), all from fork/environmentFacts.ts. A linked machine's read is forwarded as before and returns that machine's facts.",
@@ -565,7 +676,16 @@
         "| ForkMcpMenu.McpProfileMenuId // Fork (MCP profile)",
         "readonly forkMcpProfile?: ForkMcpMenu.McpProfileMenuState | undefined; // Fork (MCP profile)",
         "...ForkMcpMenu.mcpProfileMenuItems(state.forkMcpProfile), // Fork (MCP profile)"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkAccountRuleMenu from \"./fork/accountRule/threadAccountRuleMenu.logic\"; // Fork (account order)",
+          "| ForkAccountRuleMenu.AccountRuleMenuId // Fork (account order)",
+          "readonly forkAccountRule?: ForkAccountRuleMenu.AccountRuleMenuState | undefined; // Fork (account order)",
+          "...ForkAccountRuleMenu.accountRuleMenuItems(state.forkAccountRule), // Fork (account order)"
+        ]
+      }
     },
     "apps/web/src/hooks/useThreadActionMenu.ts": {
       "why": "The thread menu's hook reads the handoff state for \"Hand off now\" when the menu opens (openMenu, before it builds the menu, and only for a thread on the app's own server, so a menu for any other thread still opens at once; the command palette's synchronous readMenu has no handoff entry) and runs the handoff when it is clicked (handoff, HO5; fork/handoff/handoffMenu.ts). The thread menu's hook fills the Role entry's state (read synchronously) and hands its picks to the fork, which saves one threadRoles pointer (calm sidebar, #878 CAL4; fork/calmSidebar/threadRoleMenu.ts).",
@@ -581,7 +701,15 @@
         "return void ForkHandoffMenu.handOffNow(threadRef); // Fork (HO5)",
         "if (threadRef.environmentId === primaryEnvironmentId)",
         "// Fork (HO5): only the app's own server hands off"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkAccountRule from \"../components/fork/accountRule/threadAccountRuleMenu\"; // Fork (account order)",
+          "forkAccountRule: ForkAccountRule.readAccountRuleMenuState(threadRef), // Fork (account order)",
+          "if (ForkAccountRule.runIfAccountRuleMenuAction(threadRef, action)) return; // Fork (account order)"
+        ]
+      }
     },
     "apps/web/src/components/Sidebar.tsx": {
       "why": "The sidebar builds its own thread menu: it reads the handoff state for \"Hand off now\" before the menu opens (the menu is built in a callback that does not await) and runs the handoff when it is clicked (handoff, HO5; fork/handoff/handoffMenu.ts). The sidebar builds its own thread menu: it reads the MCP profile entry's state before the menu opens (the profile the server applies needs the server's fork.mcpProfileFacts, so the read waits for them, at most 300 ms, then shows the profile as unknown) and hands the entry's clicks to the fork, which saves that one thread's pick (MCP profile design PR 3, fork issue 875; fork/mcpProfile/threadMcpProfileMenu.ts). The calm sidebar (#878 CAL3, CAL4, CAL7; fork/calmSidebar): one hook call; its list input spread after upstream's `threads:` (empty while calm is off); its top rows (role rows drawn with the list's own row, the Other threads group) spread into the rows after the draft rows, the order the jump keys count in; the role rows passed into the list's own data (the `forkTop` input: leading the ordered rows, their sections, their settled and snoozed keys; fork/calmSidebar/calmSidebarList.ts), so jump keys, shift-click ranges, the bulk-selection menu, swipes, the menu's Un-settle and Wake and the next thread after a settle all hold them; and the menu's Role entry, filled and run like the MCP profile entry's.",
@@ -610,10 +738,15 @@
         "if (ForkMcp.runIfMcpProfileMenuAction(threadRef, clicked.value)) return; // Fork (MCP profile)"
       ],
       "announced": {
-        "since": "2026-11-29",
+        "since": "2026-11-30",
         "added": [
           "...ForkCalmList.dragKeys(partition, input), // Fork (calm sidebar): role rows drag out",
-          "forkCalm.dragsOut(dragState?.activeKey) || // Fork (calm sidebar): role rows only drag out"
+          "forkCalm.dragsOut(dragState?.activeKey) || // Fork (calm sidebar): role rows only drag out",
+          "if (forkCalm.dragsOut(dragState?.activeKey)) return; // Fork (calm sidebar): a role row is drawn above the list, never leaves it",
+          "import * as ForkAccountRule from \"./fork/accountRule/threadAccountRuleMenu\"; // Fork (account order)",
+          "forkAccountRule: ForkAccountRule.readAccountRuleMenuState(threadRef), // Fork (account order)",
+          "if (ForkAccountRule.runIfAccountRuleMenuAction(threadRef, clicked.value)) return; // Fork (account order)",
+          "if (forkCalm.dragsOut(dragState?.activeKey)) return; // Fork (calm sidebar): a role row is drawn above the list, never leaves it"
         ]
       }
     },
@@ -625,7 +758,7 @@
       ]
     },
     "apps/web/src/components/ChatView.tsx": {
-      "why": "A thread whose handoff waits shows it in the composer's banners (handoff, HO5): one hook call and its items spread into both banner lists (fork/handoff/useForkHandoffWaitingItems.ts). A thread whose playtest session is on shows the Playtest chip with its End button in the composer's banners (playtest F5, #889): one hook call and its items spread into both banner lists (fork/playtest/usePlaytestChipItems.tsx). A thread whose next turn names no effort while the model policy is on shows a warning in the composer's banners (model policy, #876): one hook call and its items spread into both banner lists (fork/modelPolicy/useForkNoEffortItems.tsx). A parent thread shows what its open delegated tasks wait on as read-only banners the same way: one hook call reading GET /api/fork/prompt-mirror and its items spread into both lists (fork/promptMirror/useForkPromptMirrorItems.ts).",
+      "why": "A thread whose handoff waits shows it in the composer's banners (handoff, HO5): one hook call and its items spread into both banner lists (fork/handoff/useForkHandoffWaitingItems.ts). A thread whose playtest session is on shows the Playtest chip with its End button in the composer's banners (playtest F5, #889): one hook call and its items spread into both banner lists (fork/playtest/usePlaytestChipItems.tsx). A thread whose next turn names no effort while the model policy is on shows a warning in the composer's banners (model policy, #876): one hook call and its items spread into both banner lists (fork/modelPolicy/useForkNoEffortItems.tsx). A parent thread shows what its open delegated tasks wait on as read-only banners the same way: one hook call reading GET /api/fork/prompt-mirror and its items spread into both lists (fork/promptMirror/useForkPromptMirrorItems.ts). Announced (#879 item 17, quick replies): in the assistant thread's texting look, the buttons a reply offers send through the composer, so one import, one hook call after onComposerSendStable (the composer handle, the send, the thread key) and one fork context wrapped around ThreadTimeline (its open and close tags) hand the send to the timeline rows (fork/assistantLook/quickReplies.ts); with the look off the context holds null and the rows draw nothing. Also announced: a send the composer would refuse for a reason that passes on its own (the machine reconnecting, the previous message still sending, the messages loading or the thread catching up after a reconnect, the machine or worktree being prepared, a rewind or a feedback upload) is held and sent once that reason ends and no approval, question or other upstream state owns the send, in the mode a press would get then (send when ready, #1499): one hook call after onComposerSendStable that reads those reasons, the approval and question state and the follow-up setting, and returns composer props, spread last into ChatComposer (fork/sendWhenReady/useForkSendWhenReady.tsx).",
       "added": [
         "import { useForkPlaytestItems } from \"./fork/playtest/usePlaytestChipItems\"; // Fork (playtest)",
         "const forkPlaytestItems = useForkPlaytestItems(routeThreadRef); // Fork (playtest)",
@@ -643,22 +776,74 @@
         "const forkPromptMirrorItems = useForkPromptMirrorItems(routeThreadRef); // Fork (prompt mirror)",
         "...forkPromptMirrorItems, // Fork (prompt mirror)",
         "...forkPromptMirrorItems, // Fork (prompt mirror)"
-      ]
-    },
-    "apps/web/src/components/chat/MessagesTimeline.tsx": {
-      "why": "The assistant's thread is drawn as texting (#879 item 17): one import, one hook call after upstream's useOpenPrLink (with the other hooks, before the row context the compiler memoizes) and one data-fork-look attribute on the timeline's viewport, which is undefined, so the DOM is upstream's, unless the thread holds the assistant role now and the device's assistantChatView is on. The look is CSS only, scoped to that attribute (fork/assistantLook), so no upstream row changes.",
-      "added": [],
+      ],
       "announced": {
-        "since": "2026-11-29",
+        "since": "2026-11-30",
         "added": [
-          "import { useForkAssistantLook } from \"../fork/assistantLook/useForkAssistantLook\"; // Fork (assistant look)",
-          "const forkAssistantLook = useForkAssistantLook(routeThreadKey); // Fork (assistant look)",
-          "data-fork-look={forkAssistantLook}"
+          "import { ForkQuickReply, useForkQuickReply } from \"./fork/assistantLook/quickReplies\"; // Fork (quick replies)",
+          "const forkQuickReply = useForkQuickReply(routeThreadKey, composerRef, onComposerSendStable); // Fork (quick replies)",
+          "<ForkQuickReply value={forkQuickReply}>",
+          "</ForkQuickReply>",
+          "import { useForkSendWhenReady } from \"./fork/sendWhenReady/useForkSendWhenReady\"; // Fork (send when ready)",
+          "const forkSendProps = useForkSendWhenReady({",
+          "target: composerDraftTarget, // Fork (send when ready)",
+          "send: onComposerSendStable, // Fork (send when ready)",
+          "bannerItems: isDraftHeroState ? EMPTY_COMPOSER_BANNER_ITEMS : composerBannerItems, // Fork (send when ready)",
+          "disconnected: activeEnvironmentUnavailable, // Fork (send when ready)",
+          "environmentLabel: activeEnvironmentUnavailableLabel, // Fork (send when ready)",
+          "previousSend: isSendBusy && !sendQueuesBehindSetup, // Fork (send when ready)",
+          "syncPhase: threadSyncPhase, // Fork (send when ready)",
+          "preparingMachine: isEnvironmentChanging, // Fork (send when ready)",
+          "preparingWorktree: worktreeSetupBlocksSend, // Fork (send when ready)",
+          "rewinding: isRevertingCheckpoint, // Fork (send when ready)",
+          "sendingFeedback: feedbackUploading, // Fork (send when ready)",
+          "canOperate: canOperateThread, // Fork (send when ready)",
+          "approvalPending: activePendingApproval !== null, // Fork (send when ready)",
+          "questionPending: pendingUserInputs.length > 0, // Fork (send when ready)",
+          "editingQueued: queuedRunEdit.isEditing || queuedRunEdit.isSaving, // Fork (send when ready)",
+          "cloneBlocked: Boolean(projectCloneSendBlockReason), // Fork (send when ready)",
+          "busyElsewhere: isResuming || setupQueueSendThreadKey !== null, // Fork (send when ready)",
+          "running: phase === \"running\" || phase === \"connecting\", // Fork (send when ready)",
+          "canSteer, // Fork (send when ready)",
+          "followUpBehavior: settings.followUpBehavior, // Fork (send when ready)",
+          "}); // Fork (send when ready)",
+          "{...forkSendProps}"
         ]
       }
     },
+    "apps/web/src/components/chat/MessagesTimeline.tsx": {
+      "why": "The assistant's thread is drawn as texting (#879 item 17): one import, one hook call after upstream's useOpenPrLink (with the other hooks, before the row context the compiler memoizes) and one data-fork-look attribute on the timeline's viewport, which is undefined, so the DOM is upstream's, unless the thread holds the assistant role now and the device's assistantChatView is on. The look is CSS only, scoped to that attribute (fork/assistantLook), so no upstream row changes. Announced (#879 item 17, quick replies): one import and one element at the end of TimelineRowContent, after upstream's row parts, that draws the buttons of an assistant message's closing replies fence (fork/assistantLook/ForkQuickReplies.tsx); it draws nothing outside the assistant look, for any other row, or for a message with no such fence.",
+      "added": [
+        "import { useForkAssistantLook } from \"../fork/assistantLook/useForkAssistantLook\"; // Fork (assistant look)",
+        "const forkAssistantLook = useForkAssistantLook(routeThreadKey); // Fork (assistant look)",
+        "data-fork-look={forkAssistantLook}"
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import { ForkQuickReplies } from \"../fork/assistantLook/ForkQuickReplies\"; // Fork (quick replies)",
+          "{row.kind === \"message\" ? <ForkQuickReplies message={row.message} /> : null}"
+        ]
+      }
+    },
+    "apps/web/src/components/chat/TimelineAssistantRows.tsx": {
+      "why": "A handoff write turn's notes reply (an assistant message whose first line is \"[T3 handoff notes]\") shows as one gray line that opens its text, or nothing once its handoff's first message is in the thread (that line folds out the request, notes reply and handoff message). One fork element first in AssistantTimelineRow and one first in AssistantMetaTimelineRow hide their later siblings with CSS and mark them out of thread find (fork/handoff/handoffNotes.tsx), so no upstream line moves; any other message renders nothing there (#1529).",
+      "added": [
+        "import * as ForkHandoffNotes from \"../fork/handoff/handoffNotes\"; // Fork (handoff line)",
+        "{/* Fork (handoff line): a handoff's notes reply shows as one gray line. */}",
+        "<ForkHandoffNotes.Line row={row} />",
+        "<ForkHandoffNotes.Meta message={row.message} />"
+      ]
+    },
+    "apps/web/src/components/chat/timelineMinimapItems.ts": {
+      "why": "The minimap's hover preview shows a handoff's first message as its short label (\"Context handed off\" with token estimate) and leaves out the write turn's prompt and its notes reply, as the thread view does. One call after upstream's push replaces or drops the item it pushed (fork/handoff/handoffNotes.tsx), so no upstream line changes (#1529).",
+      "added": [
+        "import { forkHandoffMinimapItem } from \"../fork/handoff/handoffNotes\"; // Fork (handoff line)",
+        "forkHandoffMinimapItem(items, row); // Fork (handoff line)"
+      ]
+    },
     "apps/web/src/components/chat/TimelineUserMessageRow.tsx": {
-      "why": "A handoff's first message shows \"Handoff N\" in place of upstream's \"New session\" divider (handoff, HO5): one fork element just before upstream's fresh-session line renders the label for a handoff's message and hides its next sibling, upstream's divider, with CSS (fork/handoff/handoffDivider.tsx), so no upstream line moves or is re-indented. JSX children cannot end in a // comment, so a JSX comment line marks the element.",
+      "why": "A handoff shows as one gray line, not a page of text (handoff, HO5 and #1529): one fork element first in UserMessageRow renders, for a handoff's first message, the line \"Context handed off\" with its token estimate and a fold chevron (a click folds out the hidden request, notes reply and handoff message) and, for the write turn's prompt, nothing; for both it hides every later sibling (upstream's \"New session\" divider, a model switch line and the bubble) with CSS and keeps their text out of thread find with upstream's own `data-thread-find-ignore` (find cannot open a CSS-hidden element; the line's own panel is the one copy find counts and opens) (fork/handoff/handoffDivider.tsx), so no upstream line moves or is re-indented. Any other message renders nothing there. JSX children cannot end in a // comment, so a JSX comment line marks the element.",
       "added": [
         "import * as ForkHandoffDivider from \"../fork/handoff/handoffDivider\"; // Fork (HO5)",
         "{/* Fork (HO5): a handoff's first message shows \"Handoff N\" for the next divider. */}",
@@ -747,7 +932,7 @@
       ]
     },
     "apps/server/src/mcp/OrchestratorMcpService.ts": {
-      "why": "The fork's delegation checks (fork/delegateChecks.ts: usage pacing, agent slots, a child's own options, a linked child's prompts) at their seats in delegate_task, create_threads and a remote task's status, from before every upstream file was counted. A pending secret request of a linked child ends a blocking wait (#817): one call in upstream's endsTaskWait, on the module's existing DelegateChecks import. MCP profiles PR 6 (#875): seat 2 also gets the call's command id and input, so a sub-agent's narrower MCP profile (delegate_task `mcpProfile`) is checked against the caller's and recorded for the child thread (its id follows from the command id) before the dispatch, never after its first turn could start. Placement P7 (#883): seat 1 also gets the task's isolation, so placement advice speaks only of a worktree child; and a delegate_task to a linked machine with isolation \"worktree\" is checked first (fork/placedWorktree.ts): its parent's commit must be on its primary remote (else parent_not_pushed), and the child there gets a worktree at that commit; a retry with the same clientRequestId gets the first call's commit, unchecked (recorded per key in the state folder).",
+      "why": "The fork's delegation checks (fork/delegateChecks.ts: usage pacing, agent slots, a child's own options, a linked child's prompts) at their seats in delegate_task, create_threads and a remote task's status, from before every upstream file was counted. A pending secret request of a linked child ends a blocking wait (#817): one call in upstream's endsTaskWait, on the module's existing DelegateChecks import. MCP profiles PR 6 (#875): seat 2 also gets the call's command id and input, so a sub-agent's narrower MCP profile (delegate_task `mcpProfile`) is checked against the caller's and recorded for the child thread (its id follows from the command id) before the dispatch, never after its first turn could start. Placement P7 (#883): seat 1 also gets the task's isolation, so placement advice speaks only of a worktree child; and a delegate_task to a linked machine with isolation \"worktree\" is checked first (fork/placedWorktree.ts): its parent's commit must be on its primary remote (else parent_not_pushed), and the child there gets a worktree at that commit; a retry with the same clientRequestId gets the first call's commit, unchecked (recorded per key in the state folder). Announced (#1499 part 3): delegate_task's blocking wait (waitForTask) ends as a timeout does once a person's steer arrives for the waiting thread, through the module's existing DelegateChecks object (one pipeline step after upstream's timeout), and readTask's read after that wait says why in `next` (one line before its return).",
       "added": [
         "import * as DelegateChecks from \"../fork/delegateChecks.ts\";",
         "// Fork: the fork's delegation checks (pacing, slots, a child's own options) at their seats.",
@@ -788,7 +973,14 @@
         "request: { commandId, input }, // Fork: the sub-agent's narrower MCP profile, checked and recorded",
         "isolation: input.isolation, // Fork: placement advises only a worktree child",
         "...(yield* delegateChecks.remoteWorktree(scope, input)), // Fork: placement P7, a pushed worktree child"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "if (waitTimedOut) return yield* delegateChecks.steerNote(scope, taskId, response); // Fork: a wait a steer ended says so",
+          "(effect, waiting, taskId) => delegateChecks.steerEndsWait(waiting, taskId, effect), // Fork: a person's steer ends the wait"
+        ]
+      }
     },
     "apps/server/src/peer/PeerLinks.ts": {
       "why": "#959: a link the peer turned away ends here as an expired one (fork/peerLinkRevoke.ts makeLinkRevokes). recordRevoked moves expires_at to now, only for the linked_at the refused call resolved, so a link made again since keeps its end. A renewal that answers a call made before the refusal (recordExpiry) skips the ended link's linked_at, so it cannot bring that link back; a link made again renews as before. Tested in apps/server/src/fork/peerLinkRevoke.test.ts.",
@@ -881,7 +1073,7 @@
       ]
     },
     "apps/server/src/ws.ts": {
-      "why": "The work panel's `fork.workPanel` handler (fork issue 1136) is one line that hands the request to the fork file fork/workPanel/workPanel.ts, which reads its own service only if it is there, so upstream's handler requirements and ws tests do not change. The fleet usage handler `fork.fleetUsage` (fork issue 1146) is one line that hands the request to the fork file fork/fleetUsage/fleetUsage.ts, which reads each service it needs only if it is there, so upstream's handler requirements and ws tests do not change. The MCP profile facts handler `fork.mcpProfileFacts` (fork issue 875) is one line that hands the request to the fork file fork/mcpProfileFacts.ts, which reads each store it needs only if it is there, so upstream's handler requirements and ws tests do not change.",
+      "why": "The work panel's `fork.workPanel` handler (fork issue 1136) is one line that hands the request to the fork file fork/workPanel/workPanel.ts, which reads its own service only if it is there, so upstream's handler requirements and ws tests do not change. The fleet usage handler `fork.fleetUsage` (fork issue 1146) is one line that hands the request to the fork file fork/fleetUsage/fleetUsage.ts, which reads each service it needs only if it is there, so upstream's handler requirements and ws tests do not change. The MCP profile facts handler `fork.mcpProfileFacts` (fork issue 875) is one line that hands the request to the fork file fork/mcpProfileFacts.ts, which reads each store it needs only if it is there, so upstream's handler requirements and ws tests do not change. Announced (#1469, per-account thread rules): one import and one Layer.provide just before upstream's SqlClient line in the /ws connection layers wrap the settings service the handlers get, so each save first drops the rules of threads that no longer exist (fork/accountThreadRulesPrune.ts, one query on the projection's thread table through the route's own SQL client); upstream's settings handler does not change.",
       "added": [
         "import * as ForkWorkPanel from \"./fork/workPanel/workPanel.ts\"; // Fork (work panel)",
         "\"fork.workPanel\": (input) => ForkWorkPanel.read(input), // Fork (work panel)",
@@ -889,21 +1081,39 @@
         "\"fork.fleetUsage\": (input) => ForkFleetUsage.read(input), // Fork (fleet usage)",
         "import * as ForkMcpProfileFacts from \"./fork/mcpProfileFacts.ts\"; // Fork (MCP profile facts)",
         "\"fork.mcpProfileFacts\": (input) => ForkMcpProfileFacts.read(input), // Fork (MCP profile facts)"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as AccountThreadRulesPrune from \"./fork/accountThreadRulesPrune.ts\"; // Fork",
+          "Layer.provide(AccountThreadRulesPrune.layerPruningSettings), // Fork: settings saves"
+        ]
+      }
     },
     "apps/web/src/components/usage/UsageLimitsPooled.tsx": {
-      "why": "The Usage tab's limits (fork issue 1146) get the fork's fleet list first: one import and one element at the top of upstream's list, which renders nothing while the server it is connected to has no linked machine (components/fork/fleetUsage).",
+      "why": "The Usage tab's limits (fork issues 1146 & 1553) fold linked-machine readings into upstream's per-provider pooled bars (deduped, freshest reading wins, no separate card): one namespace import, one hook call and presentations binding before upstream's pool collection, and one quiet reading-notes element under each provider section; all inert while the server it is connected to has no linked machine (components/fork/fleetUsage).",
       "added": [
-        "import { ForkFleetUsage } from \"../fork/fleetUsage/ForkFleetUsage\"; // Fork (fleet usage)",
-        "<ForkFleetUsage now={now} />"
+        "import * as ForkFleetUsage from \"../fork/fleetUsage/ForkFleetUsage\"; // Fork (fleet usage)",
+        "const forkFleet = ForkFleetUsage.useFleetUsage(presentations, now); // Fork (fleet usage)",
+        "presentations = forkFleet.presentations; // Fork (fleet usage)",
+        "<ForkFleetUsage.ReadingNotes pool={pool} notes={forkFleet.notes} />"
       ]
     },
     "apps/web/src/components/chat/ThreadDetailsPanel.tsx": {
-      "why": "The work panel (fork issue 1136) sits in the thread's side panel right after its sub-agents (ThreadRelationshipsPanel): one import and one element, which renders nothing while the client fork setting workPanelEnabled is off (components/fork/workPanel).",
+      "why": "The work panel (fork issue 1136) sits in the thread's side panel right after its sub-agents (ThreadRelationshipsPanel): one import and one element, which renders nothing while the client fork setting workPanelEnabled is off (components/fork/workPanel). Fleet activity (fork issue 1533): in a project orchestrator's or sub-orchestrator's panel it takes the lineage list's place (side chats stay): one import, one hook call after upstream's first hook, one element before ThreadRelationshipsPanel, and one spread after its props that turns its lineage list off while the fleet view shows; all inert while workPanelEnabled is off (components/fork/fleetActivity).",
       "added": [
         "import { ForkWorkPanel } from \"../fork/workPanel/ForkWorkPanel\"; // Fork (work panel)",
         "<ForkWorkPanel {...props} density={density} />"
-      ]
+      ],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import * as ForkFleet from \"../fork/fleetActivity/ForkFleetActivity\"; // Fork (fleet activity)",
+          "const forkFleet = ForkFleet.useTakesLineage(props); // Fork (fleet activity)",
+          "<ForkFleet.ForkFleetActivity {...props} density={density} />",
+          "{...(forkFleet ? { showLineage: false } : {})} // Fork (fleet activity)"
+        ]
+      }
     },
     "apps/server/src/vcs/GitVcsDriver.ts": {
       "why": "A checkpoint restore (a thread rewind) writes the index while a new worktree's background index refresh may hold index.lock to swap its refreshed copy in, so a rewind right after its task folder was recreated failed with \"Git's index is locked\" (flaky CheckpointRollbackService.taskFolder test \"restores a task folder storage cleanup removed before rewinding it\"). restoreCheckpoint first stops the refresh of the worktree it restores in and waits for it, through fork/worktreeIndexRefreshes.ts (see the GitVcsDriverCore.ts entry). Tested in apps/server/src/fork/worktreeIndexRefreshes.test.ts. Drop these lines if upstream fixes it.",
@@ -921,16 +1131,25 @@
         "Effect.uninterruptible, // Fork: forked and tracked as one step a cancel cannot split"
       ]
     },
-    "apps/web/src/components/CommandPaletteContent.tsx": {
-      "why": "A Command Palette view claims focus when it replaces another inside the open dialog (claimFocusInOpenDialog), but a disabled search input (file search with no project open) cannot take it. Focus then stayed on the body, and Base UI's dialog refocused its popup a frame later, taking focus from the root search a quick step back had just focused (the flaky \"ignores repeated Escape keydowns after stepping back from file search\" in CommandPalette.browser.test.tsx). One line after upstream's input.focus() gives a disabled input's focus to the dialog popup; components/fork/commandPaletteStepBackFocus.browser.test.tsx proves it. Upstream has the same code: drop the line when upstream fixes it.",
-      "added": ["if (input.disabled) input.closest<HTMLElement>('[role=\"dialog\"]')?.focus();"]
-    },
     "apps/server/src/provider/AgentContextBudget.test.ts": {
-      "why": "MCP profiles PR 6 (#875): a fork field on an upstream tool's input (delegate_task narrowMcpProfile) is what agents see, so it costs tokens, but its bytes belong to the fork. Upstream's budget test measures each tool without the fields fork/forkToolInputFields.ts lists (one spread after upstream's inputSchema, on one import), so agentContextBudget.json stays upstream's; ForkAgentContextBudget.test.ts counts those fields' bytes in forkAgentContextBudget.json, so growth there still fails until that file is updated. A tool with no listed field is measured exactly as upstream measures it.",
+      "why": "MCP profiles PR 6 (#875): a fork field on an upstream tool's input (delegate_task narrowMcpProfile) is what agents see, so it costs tokens, but its bytes belong to the fork. Upstream's budget test measures each tool without the fields fork/forkToolInputFields.ts lists (one spread after upstream's inputSchema, on one import), so agentContextBudget.json stays upstream's; ForkAgentContextBudget.test.ts counts those fields' bytes in forkAgentContextBudget.json, so growth there still fails until that file is updated. A tool with no listed field is measured exactly as upstream measures it. Account for the fork runtime workflow guidance in the fork context budget, keeping the upstream numbers unchanged.",
       "added": [
         "import * as ForkToolInputFields from \"../fork/forkToolInputFields.ts\"; // Fork: counted in forkAgentContextBudget.json",
-        "...ForkToolInputFields.withoutForkInputFields(tool), // Fork: their fork fields count in the fork budget"
+        "...ForkToolInputFields.withoutForkInputFields(tool), // Fork: their fork fields count in the fork budget",
+        "import * as ForkAgentWorkflowBudget from \"../fork/forkAgentWorkflowBudget.ts\";",
+        "ForkAgentWorkflowBudget.exclude(measured, claudeSystemAppend(), codexAdditionalContext());"
       ]
+    },
+    "apps/mobile/src/App.tsx": {
+      "why": "The assistant's app-icon badge on the phone (#879 item 15 part 2; fork/assistantIconBadge): one import and one entry in the app's service list, beside upstream's own install calls, so it runs once for the app's life and is disposed with the others on a reload. The install reads the badge rule of the assistant card (calmHome.logic.ts) for the thread that holds the assistant role now, and sets the icon count to 1 while that thread has a new reply or waits on you, else 0. It changes the icon only when this device's Assistant chat view switch is on, the server's assistant role points at a thread and notifications may show a badge; otherwise it leaves the icon as upstream sets it, except that it clears a count it set itself.",
+      "added": [],
+      "announced": {
+        "since": "2026-11-30",
+        "added": [
+          "import { installForkAssistantIconBadge } from \"./fork/assistantIconBadge/installForkAssistantIconBadge\"; // Fork (assistant icon badge)",
+          "installForkAssistantIconBadge(appAtomRegistry), // Fork (assistant icon badge): fork/assistantIconBadge"
+        ]
+      }
     },
     "apps/mobile/src/features/home/HomeScreen.tsx": {
       "why": "The calm view on the phone (#878 CAL5; fork/calmSidebar): one hook call, read after the list's clock, and its list props spread after upstream's own on the home list. While the calm view is off the spread is empty and the list is upstream's. While it is on, the rows are the role rows on top (drawn with the list's own row), the Other threads group, then upstream's rows without the role rows and, while the group is closed, without the folded ones; search turns it off.",
@@ -946,6 +1165,60 @@
       "added": [
         "import { ForkCalmHomeSettings } from \"../../fork/calmSidebar/ForkCalmHomeSettings\"; // Fork (calm sidebar)",
         "<ForkCalmHomeSettings />"
+      ]
+    },
+    "apps/web/src/components/sidebar/UpdateEverythingDialog.tsx": {
+      "why": "Per-machine Update buttons in the sidebar update dialog alongside Update all (#1560; components/fork/perMachineUpdate/ForkUpdateMachinesDialog.tsx): one namespace import, one props object, and one early return when title is unset (track switches pass a title and stay upstream's). Keeps every upstream line intact.",
+      "added": [
+        "import * as ForkUpdate from \"../fork/perMachineUpdate/ForkUpdateMachinesDialog\"; // Fork",
+        "const forkProps = { open, onOpenChange, cancelRef, ...content }; // Fork: per-machine update",
+        "if (!content.title) return <ForkUpdate.Dialog {...forkProps} />; // Fork: per-machine update"
+      ]
+    },
+    "apps/web/src/components/chat/useAutoBalanceUpdateBanner.tsx": {
+      "why": "Per-machine Update/Retry button inside the auto-balance composer update banner popover alongside Update all (#1560; components/fork/perMachineUpdate/ForkBannerMachineUpdate.tsx): one namespace import and one element per machine row. Inert for manual, disconnected, or running machines; warns before restarting the web UI host.",
+      "added": [
+        "import * as ForkUpdate from \"../fork/perMachineUpdate/ForkBannerMachineUpdate\"; // Fork",
+        "<ForkUpdate.Action machine={machine} environments={environments} />"
+      ]
+    },
+    "apps/server/src/orchestration-v2/testkit/ReplayRuntimeInstructions.ts": {
+      "why": "Replay current shared runtime guidance in ACP and Muse fixtures while preserving provider-specific request fields and partial text matchers.",
+      "added": [
+        "import { materializeMuseReplayRuntimeInstructions } from \"./forkMuseReplayRuntimeInstructions.ts\";",
+        "if (runtime.driver === \"muse\") return materializeMuseReplayRuntimeInstructions(transcript);",
+        "// Fork: refresh concrete recordings when shared runtime instructions change.",
+        "if (recordedNotes !== expected && recordedNotes?.includes(\"</runtime_info>\") === true) {",
+        "const refreshedPrompt = [...prompt.slice(0, -1), { type: \"text\", text: expected }];",
+        "const refreshedParams = { ...frame.params, prompt: refreshedPrompt };",
+        "return { ...entry, frame: { ...frame, params: refreshedParams } };",
+        "} // Fork: retain wildcard patterns for intentionally partial recordings."
+      ]
+    },
+    "packages/provider-core/src/server/runtimeInstructions.ts": {
+      "why": "Give T3-managed agents shared efficiency guidance through their existing runtime context.",
+      "added": [
+        "export const AGENT_WORKFLOW_INSTRUCTIONS =",
+        "\"Batch independent read-only tool calls. Read targeted sections and cap output. Reuse project commands. Run dependent steps in order.\";",
+        "export function withAgentWorkflowInstructions(instructions: string): string {",
+        "const end = \"</runtime_info>\";",
+        "const guidance = ` ${AGENT_WORKFLOW_INSTRUCTIONS}${end}`;",
+        "if (!instructions.startsWith(\"<runtime_info>\") || instructions.includes(guidance))",
+        "return instructions;",
+        "return instructions.replace(end, guidance);",
+        "} // Fork: share the runtime guidance with replay fixtures.",
+        "return withAgentWorkflowInstructions(buildRuntimeContext(runtime));",
+        "} // Fork: runtime context wrapper",
+        "function buildRuntimeContext(runtime: Parameters<typeof buildRuntimeInstructions>[0]): string {"
+      ]
+    },
+    "packages/provider-pi/src/server/mcpExtensionSource.ts": {
+      "why": "Give Pi the same agent efficiency guidance through the generated extension system prompt.",
+      "added": [
+        "import * as RuntimeInstructions from \"@t3tools/provider-core/server/runtimeInstructions\";",
+        "const AGENT_WORKFLOW_INSTRUCTIONS = ${JSON.stringify(RuntimeInstructions.AGENT_WORKFLOW_INSTRUCTIONS)};",
+        "sections.t3_code_agent_workflow = AGENT_WORKFLOW_INSTRUCTIONS;",
+        "event = { ...event, systemPrompt: event.systemPrompt + \"\\\\n\\\\n\" + AGENT_WORKFLOW_INSTRUCTIONS };"
       ]
     }
   },
@@ -963,7 +1236,6 @@
     "apps/server/src/cloud/selfUpdate.ts": 4,
     "apps/server/src/config.ts": 2,
     "apps/server/src/mcp/McpHttpServer.ts": 14,
-    "apps/server/src/mcp/toolkits/environment/handlers.test.ts": 63,
     "apps/server/src/mcp/toolkits/project/handlers.test.ts": 48,
     "apps/server/src/orchestration-v2/EffectWorker.ts": 28,
     "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts": 127,
@@ -1001,13 +1273,11 @@
     "apps/web/vite.config.ts": 2,
     "packages/contracts/package.json": 8,
     "packages/contracts/src/editor.ts": 40,
-    "packages/provider-core/src/server/managedProvider.test.ts": 39,
     "packages/provider-core/src/server/managedProvider.ts": 8,
     "packages/provider-core/src/server/snapshot.ts": 2,
     "packages/shared/package.json": 32,
     "packages/shared/src/cliRelease.test.ts": 38,
     "packages/shared/src/cliRelease.ts": 11,
-    "packages/shared/src/usageLimits.ts": 12,
     "vite.config.ts": 2
   },
   "//forkFiles": "Files upstream does not have that are not named as fork files (a fork, fork-*, forkName or FORK_* folder or file). A pull request's run, which has no upstream commit, takes them for the fork's own. dir/ is everything under it, ** any folders, * any characters but /, !path never. A pattern that matches an upstream file fails the check from upstream.",
@@ -1021,6 +1291,7 @@
     "apps/server/src/cli/server.holdWork.test.ts",
     "apps/server/src/cloud/autoUpdate*",
     "apps/server/src/cloud/holdWorkConnect*",
+    "apps/server/src/golive/",
     "apps/server/src/holdWork.boot.test.ts",
     "apps/server/src/hostTools/",
     "apps/server/src/mcp/OrchestratorMcpService.slotGate.test.ts",
@@ -1041,9 +1312,12 @@
     "apps/server/src/workAdmission*",
     "apps/web/src/clientPersistenceStorage.removedKeys.test.ts",
     "apps/web/src/components/settings/WaitsAndSlotsSettings*",
+    "apps/web/src/components/settings/useScopedSettings.test.tsx",
     "apps/web/src/components/settings/waitsAndSlotsSettings*",
     "packages/client-runtime/src/state/threadRoles*",
-    "packages/contracts/src/editor.test.ts",
+    "packages/client-runtime/src/state/threadRoleList*",
+    "packages/contracts/src/accountOrder*",
+    "packages/contracts/src/assistant.*",
     "packages/contracts/src/handoff.test.ts",
     "packages/contracts/src/handoff.ts",
     "packages/contracts/src/mcpProfile*",
@@ -1051,12 +1325,14 @@
     "packages/contracts/src/placement*",
     "packages/contracts/src/playtest*",
     "packages/contracts/src/reviewRules*",
+    "packages/contracts/src/stopFinishedChildren*",
     "packages/contracts/src/threadRoles*",
     "packages/contracts/src/usagePacing.ts",
     "packages/contracts/src/waitFor*",
     "packages/shared/src/agentSlots*",
     "packages/shared/src/capacity/",
     "packages/shared/src/capacity*",
+    "packages/shared/src/placementSettings*",
     "packages/shared/src/slotObserve*",
     "packages/shared/src/waitFor*",
     "scripts/lib/release-repository.ts",
@@ -1065,8 +1341,11 @@
     "apps/web/src/routes/_chat.owner-questions.tsx",
     "apps/web/src/components/settings/ReviewRulesSettings*",
     "apps/web/src/components/settings/reviewRulesSettings*",
+    "!scripts/scenarios/fork-title-follows-language.e2e.ts",
     "!scripts/scenarios/fork-title-regenerates-from-inherited-history.e2e.ts",
-    "!.repos/effect/packages/effect/test/utils/forkRegistration.ts"
+    "!.repos/effect/packages/effect/test/utils/forkRegistration.ts",
+    "!scripts/scenarios/fork-pr-checkout-uses-its-own-worktree.e2e.ts",
+    "!scripts/scenarios/fork-request-found-for-local-tracking-branch.e2e.ts"
   ],
   "//lost": "Seam and pending files that lost upstream lines, counted from upstream (as fork-follow runs the check): \"lines\", the upstream lines not kept in order and indentation; \"gone\", those whose text is gone. Held exactly, like a ceiling; an unlisted file counts 0. Lower a count when a line comes back, and keep each one small: a count is not a set of lines, so a line counted here may move unseen, and in a pending file a pull request can put back one gone upstream line and delete another with both counts unchanged.",
   "lost": {
@@ -1079,8 +1358,8 @@
       "gone": 1
     },
     "apps/server/src/serverSettings.ts": {
-      "lines": 5,
-      "gone": 5
+      "lines": 7,
+      "gone": 6
     },
     "apps/server/src/cloud/CloudLink.ts": {
       "lines": 1,
@@ -1099,8 +1378,8 @@
       "gone": 3
     },
     "apps/server/src/mcp/McpHttpServer.ts": {
-      "lines": 1,
-      "gone": 1
+      "lines": 3,
+      "gone": 3
     },
     "apps/server/src/mcp/OrchestratorMcpService.ts": {
       "lines": 5,
@@ -1127,8 +1406,8 @@
       "gone": 1
     },
     "apps/server/src/server.ts": {
-      "lines": 8,
-      "gone": 5
+      "lines": 9,
+      "gone": 6
     },
     "apps/server/src/serverRuntimeStartup.ts": {
       "lines": 6,
@@ -1149,6 +1428,10 @@
     "apps/web/src/components/chat/MarkdownFileLink.tsx": {
       "lines": 1,
       "gone": 1
+    },
+    "apps/web/src/components/files/FilePreviewPanel.browser.test.tsx": {
+      "lines": 8,
+      "gone": 2
     },
     "apps/web/src/components/media/mediaContent.ts": {
       "lines": 1,
