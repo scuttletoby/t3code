@@ -1,0 +1,6 @@
+{
+  "format": "agent-units/1",
+  "//": "Which of T3's scopes are agents a learned cost may come from, and of which kind (dynamic slots D5). T3 names a scope `t3code-<name>-<8 hex>.scope` (process/agentScope.ts). Only an agent's own scope whose slot the gate started with a kind (delegate_task's role, kindOfRole) is named `t3code-<agent>-<tag>-<8 hex>.scope`; the server learns from those runs only, and the host kit learns from exactly those units. Any other scope (a terminal, the preview browser, a shared or untagged agent scope) is never a run. Read by packages/shared/src/slotObserve.ts (agentUnitName, readAgentUnit) and the host kit's heavy_facts.py; agent-learning.json `units` holds both to it.",
+  "agents": ["claude", "codex"],
+  "kinds": { "writer": "agent-writer", "light": "agent-light" }
+}
