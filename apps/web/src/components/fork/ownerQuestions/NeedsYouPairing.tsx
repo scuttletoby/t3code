@@ -9,6 +9,7 @@ import { connectionErrorText } from "@t3tools/client-runtime/connection";
 import { useNavigate } from "@tanstack/react-router";
 import * as DateTime from "effect/DateTime";
 import { LinkIcon, MonitorSmartphoneIcon } from "lucide-react";
+import { useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { useNowMinute } from "~/hooks/useNowMinute";
@@ -16,7 +17,7 @@ import { environmentIdsKey } from "~/state/environmentAtomList";
 import { useEnvironments } from "~/state/environments";
 import { peerLinkListsAtom, usePeerLinkHosts } from "~/state/peerLinks";
 
-import { type PairingHost, type PairingView, pairingWaits } from "./pairing.logic";
+import { type LastPeerLinks, type PairingView, pairingHosts, pairingWaits } from "./pairing.logic";
 
 export function usePairingWaits(): PairingView {
   const { environments } = useEnvironments();
@@ -25,6 +26,9 @@ export function usePairingWaits(): PairingView {
     peerLinkListsAtom(environmentIdsKey(hosts.map((host) => host.environmentId))),
   );
   const nowMinute = useNowMinute();
+  const [lastLinks, setLastLinks] = useState<LastPeerLinks>(() => new Map());
+  const paired = pairingHosts(hosts, lists, lastLinks);
+  if (paired.last !== lastLinks) setLastLinks(paired.last);
   return pairingWaits({
     machines: environments.map((environment) => ({
       environmentId: environment.environmentId,
@@ -34,19 +38,7 @@ export function usePairingWaits(): PairingView {
       awaitingApproval: environment.connection.awaitingApproval === true,
       detail: connectionErrorText(environment.connection),
     })),
-    hosts: hosts.map((host, index): PairingHost => {
-      const list = lists[index];
-      return {
-        environmentId: host.environmentId,
-        label: host.label,
-        links:
-          list?._tag === "Success"
-            ? list.value.links
-            : list?._tag === "Failure"
-              ? "failed"
-              : "loading",
-      };
-    }),
+    hosts: paired.hosts,
     now: DateTime.makeUnsafe(nowMinute),
   });
 }
@@ -79,10 +71,7 @@ export function NeedsYouPairing({ view }: { readonly view: PairingView }) {
           <MonitorSmartphoneIcon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
             <p className="text-sm">This device waits for approval on {row.machineLabel}</p>
-            <p className="text-xs text-muted-foreground">
-              {row.step}
-              {row.detail ? ` ${row.detail}` : null}
-            </p>
+            <p className="text-xs text-muted-foreground">{row.step}</p>
           </div>
           <ConnectionsButton />
         </div>

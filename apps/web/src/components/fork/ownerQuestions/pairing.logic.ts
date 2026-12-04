@@ -30,8 +30,8 @@ export interface PairingHost {
 export interface ApprovalWait {
   readonly environmentId: EnvironmentId;
   readonly machineLabel: string;
+  /** Where to approve: the connection's own words (with the code) when it gave some. */
   readonly step: string;
-  readonly detail: string | null;
 }
 
 export interface LinkWait {
@@ -53,17 +53,60 @@ export interface PairingView {
   readonly count: number;
 }
 
+/** One host's link list as read: a structural view of the atom's AsyncResult. */
+export type PeerLinkListRead =
+  | { readonly _tag: "Initial" | "Failure" }
+  | {
+      readonly _tag: "Success";
+      readonly value: { readonly links: ReadonlyArray<PeerLinkSummary> };
+    };
+
+/** The last list read per host, kept so a reload does not blank the rows. */
+export type LastPeerLinks = ReadonlyMap<EnvironmentId, ReadonlyArray<PeerLinkSummary> | "failed">;
+
+/**
+ * Pairs each host with its list read (same index). A host still loading keeps the list it had last
+ * time, so a machine connecting or disconnecting (which re-reads every list) does not make the
+ * rows blink. Returns the hosts and the lists to keep for the next render (`last` itself when
+ * nothing changed, so a caller can keep it in state without looping).
+ */
+export function pairingHosts(
+  hosts: ReadonlyArray<{ readonly environmentId: EnvironmentId; readonly label: string }>,
+  lists: ReadonlyArray<PeerLinkListRead | undefined>,
+  last: LastPeerLinks,
+): { readonly hosts: ReadonlyArray<PairingHost>; readonly last: LastPeerLinks } {
+  const next = new Map<EnvironmentId, ReadonlyArray<PeerLinkSummary> | "failed">();
+  const paired = hosts.map((host, index): PairingHost => {
+    const list = lists[index];
+    const read =
+      list?._tag === "Success"
+        ? list.value.links
+        : list?._tag === "Failure"
+          ? "failed"
+          : last.get(host.environmentId);
+    if (read !== undefined) next.set(host.environmentId, read);
+    return { environmentId: host.environmentId, label: host.label, links: read ?? "loading" };
+  });
+  const unchanged =
+    next.size === last.size && [...next].every(([id, read]) => last.get(id) === read);
+  return { hosts: paired, last: unchanged ? last : next };
+}
+
 const byText = (a: string, b: string) => a.localeCompare(b);
 
 function approvalWait(machine: PairingMachine): ApprovalWait | null {
   if (!machine.enabled || machine.phase !== "reconnecting" || !machine.awaitingApproval) {
     return null;
   }
+  const detail = machine.detail?.trim() || null;
   return {
     environmentId: machine.environmentId,
     machineLabel: machine.label,
-    step: `Approve this device on ${machine.label}, in its Settings → Connections, or from another device signed in to it.`,
-    detail: machine.detail?.trim() || null,
+    // The connection's own words already say "Approve this device on <machine>", so they replace
+    // that sentence instead of repeating it.
+    step: detail
+      ? `${detail} It is in ${machine.label}'s Settings → Connections, or on another device signed in to it.`
+      : `Approve this device on ${machine.label}, in its Settings → Connections, or from another device signed in to it.`,
   };
 }
 
