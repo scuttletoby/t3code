@@ -14,8 +14,8 @@ stopped half-way, a broken cost file), two callers at once, and a caller whose `
 never free). Expected numbers come from capacity-rule.json, never copied
 here. RedCheck takes fix lines out of a copy of lib/heavy_facts.py and shows their tests fail.
 """
-import contextlib, datetime, fcntl, importlib.machinery, importlib.util, io, json, os, shutil, stat, subprocess
-import math, pwd, re, sys, tempfile, time, types, unittest
+import ast, contextlib, datetime, fcntl, importlib.machinery, importlib.util, io, json, os, shutil, stat, subprocess
+import inspect, math, pwd, re, sys, tempfile, textwrap, time, types, unittest
 from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -226,6 +226,72 @@ class Ledger(Case):
         self.assertEqual(d['memory']['owedMb'], 3 * (self.cost(WRITER) - 100))
         self.assertTrue(any('t3code-b-0a1b2c3d.scope is not below an app-t3code slice' in n for n in d['notes']),
                         d['notes'])
+
+    def test_a_scope_with_no_process_left_counts_nothing_and_an_unreadable_one_still_counts(self):
+        """systemd 255 kept hundreds of tmux-spawn-*.scope folders active below one agent slice after their panes
+        ended (cgroup.events: populated 0, no process, 0 MB): each owed a whole agent and every start was refused.
+        Empty is gone, for this user's agents and plain heavy jobs and another user's alike; a missing, unreadable
+        or garbled cgroup.events still counts (fail closed), and so does a folder too young to be sure (systemd makes
+        it a moment before it moves the process in) or whose age cannot be read; a live ticket owes its cost however
+        its scope reads."""
+        def scope(folder, events, age=60):
+            self.m.write(folder + '/memory.stat', 'anon 0\nshmem 0\n')
+            if events is not None:
+                self.m.write(folder + '/cgroup.events', events)
+            then = time.time() - age
+            os.utime(self.m.root + folder, (then, then))
+        self.m.agent('live', 100)
+        self.m.write(f'{AGENTS}/t3code-live-0a1b2c3d.scope/cgroup.events', 'populated 1\nfrozen 0\n')
+        for i in range(40):                                                     # the leak: 40 empty pane scopes
+            scope(f'{AGENTS}/tmux-spawn-{i:08x}-0000-4000-8000-000000000000.scope', 'populated 0\nfrozen 0\n')
+        scope(MANAGER + '/heavy.slice/run-empty.scope', 'populated 0\nfrozen 0\n')          # a plain heavy job
+        self.m.write(MANAGER + '/heavy.slice/memory.pressure', CALM)
+        scope(OTHER + '/app.slice/app-t3code.slice/t3code-z-1.scope', 'populated 0\nfrozen 0\n')  # another user's
+        scope(OTHER + '/heavy.slice/run-x1.scope', 'populated 0\nfrozen 0\n')
+        self.m.write(OTHER + '/heavy.slice/memory.pressure', CALM)
+        code, d = self.facts('--kind', WRITER, '--fresh')
+        self.assertEqual(d['queue'], {'running': 0, 'waiting': 0, 'agents': 1}, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100)
+        self.assertTrue(any(n.startswith('43 empty scope(s) not counted') for n in d['notes']), d['notes'])
+        # fail closed: no file (an old kernel or a fake tree), a garbled one, an unreadable one each count in full
+        scope(f'{AGENTS}/run-none.scope', None)
+        scope(f'{AGENTS}/run-garbled.scope', 'populated\nfrozen 0\n')
+        scope(f'{AGENTS}/run-locked.scope', 'populated 0\n')
+        real = hf._read
+
+        def refused(path, limit=1 << 16):
+            if path.endswith('/run-locked.scope/cgroup.events'):
+                raise PermissionError(13, 'Permission denied')
+            return real(path, limit)
+        with mock.patch.object(hf, '_read', refused):
+            d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['queue']['agents'], 4, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100 + 3 * self.cost(WRITER))
+        # just made: systemd has not moved its process in yet, so populated 0 is not proof; nor is an unknown age
+        for name in ('run-none', 'run-garbled', 'run-locked'):
+            shutil.rmtree(f'{self.m.root}{AGENTS}/{name}.scope')
+        scope(f'{AGENTS}/run-starting.scope', 'populated 0\n', age=0)
+        scope(f'{AGENTS}/run-ageless.scope', 'populated 0\n')
+        real_stat = os.stat
+
+        def no_age(path, *a, **k):
+            if str(path).endswith('/run-ageless.scope'):
+                raise PermissionError(13, 'Permission denied')
+            return real_stat(path, *a, **k)
+        with mock.patch.object(hf.os, 'stat', no_age):
+            d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['queue']['agents'], 3, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100 + 2 * self.cost(WRITER))
+        self.assertTrue(any(n.startswith('43 empty scope(s) not counted') for n in d['notes']), d['notes'])
+        # a live ticket whose scope reads empty (it is between its start and its job) still owes its cost
+        for name in ('run-starting', 'run-ageless'):
+            shutil.rmtree(f'{self.m.root}{AGENTS}/{name}.scope')
+        build = 'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job']
+        self.m.job('build', BUILD_MB, seq=7)
+        scope(MANAGER + '/heavy.slice/run-j7.scope', 'populated 0\n')
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['queue']['running'], 1, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100 + self.cost(build))
 
     def test_heavy_jobs_live_waiting_stale_and_garbled(self):
         build = 'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job']
@@ -929,6 +995,21 @@ class Reservations(Case):
         self.reserve_line(f'tsc {folder}/')                  # a kind the rule does not know: the expensive job default
         self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['reservations'][0]['mb'],
                          self.cost(RULE['unknownKinds']['job']))
+        with open(os.path.join(state, 'peaks.json'), 'w') as f:
+            json.dump({'v': 1, 'kinds': {'test': [1718], 'test.light': [386], 'test.heavy': [1718],
+                                         'default': [4600]}}, f)
+        default_learned = hq.reservation('default', self.cost(RULE['unknownKinds']['job']), state,
+                                         out=lambda m: None)[0]
+        self.assertGreater(default_learned, self.cost(RULE['unknownKinds']['job']))
+        self.reserve_line(f'test.light {folder}/')
+        self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['reservations'][0]['mb'], self.cost('job-test'))
+        self.reserve_line(f'test.heavy {folder}/')
+        self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['reservations'][0]['mb'],
+                         hq.reservation('test.heavy', self.cost('job-test'), state, out=lambda m: None)[0])
+        # Legacy stored reservation names with malformed dots are kept (never dropped) and sized as unknown-job.
+        self.reserve_line(f'build. {folder}/')
+        res = self.facts('--mb', '64', '--fresh')[1]['reservations']
+        self.assertEqual([(r['name'], r['mb']) for r in res], [('r', default_learned)])
 
     def test_ttl_ends_a_reservation_its_writer_stopped_renewing(self):
         folder = os.path.join(self.tmp, 'game')
@@ -3134,6 +3215,101 @@ class Kinds(Case):
         code, d = self.facts('--kind', 'test', '--mb', '6000', '--fresh')
         self.assertEqual(d['memory']['costMb'], 6000, 'an ask that declares more costs that much')
 
+    def test_dotted_sub_kinds_resolve_to_their_base_job_kind_with_separate_peaks(self):
+        # A.B resolves to the job rule kind of A (never unknownKinds.job when A/job-A is known), and each sub-kind
+        # keeps its own peak history without inheriting its base kind's or a sibling sub-kind's peak.
+        state = os.path.join(self.m.home, '.local', 'state', 'heavy')
+        os.makedirs(state)
+        with open(os.path.join(state, 'peaks.json'), 'w') as f:
+            json.dump({'v': 1, 'kinds': {'test': [1718], 'test.light': [386], 'test.heavy': [1718],
+                                         'default': [4600], 'nosuch.big': [6000], 'nosuch.tiny': [3200],
+                                         'build': [4100], 'build.small': [1500],
+                                         'other.corrupt': [10 ** 400]}}, f)
+        light_mb = self.cost('job-test')
+        heavy_mb = hq.reservation('test.heavy', light_mb, state, out=lambda m: None)[0]
+        default_mb = hq.reservation('default', self.cost(self.JOB), state, out=lambda m: None)[0]
+        nosuch_big_mb = hq.reservation('nosuch.big', self.cost(self.JOB), state, out=lambda m: None)[0]
+        build_small_mb = self.cost('job-build')
+        build_learned_mb = hq.reservation('build', build_small_mb, state, out=lambda m: None)[0]
+        self.assertGreater(heavy_mb, light_mb)
+        self.assertGreater(default_mb, self.cost(self.JOB))
+        self.assertGreater(nosuch_big_mb, default_mb)
+        self.assertGreater(build_learned_mb, build_small_mb)
+
+        # Dotted sub-kinds map to job-test (multi-dot and job-prefixed too); unknown/agent/malformed fail safe and
+        # keep the learned job-default floor (matching flat unknown kinds); corrupt unused peaks do not break queries.
+        for name, want_kind, want_mb in (
+                ('test.light', 'job-test', light_mb),
+                ('test.unit.fast', 'job-test', light_mb),
+                ('job-test.unit', 'job-test', light_mb),
+                ('test.heavy', 'job-test', heavy_mb),
+                ('test', 'job-test', heavy_mb),
+                ('nosuch', self.JOB, default_mb),
+                ('nosuch.sub', self.JOB, default_mb),
+                ('nosuch.tiny', self.JOB, default_mb),
+                ('nosuch.big', self.JOB, nosuch_big_mb),
+                ('agent-writer.sub', self.JOB, default_mb)):
+            with self.subTest(ask=name):
+                code, d = self.facts('--kind', name, '--fresh')
+                self.assertEqual((code, d['kind'], d['memory']['costMb']), (0, want_kind, want_mb))
+
+        # Running test.light owes its own cost (not flat test's or test.heavy's), even when test.heavy asks.
+        self.m.job('test.light', light_mb, demand_mb=100)
+        code, d = self.facts('--kind', 'test.heavy', '--fresh')
+        self.assertEqual((code, d['kind'], d['memory']['costMb'], d['memory']['owedMb']),
+                         (0, 'job-test', heavy_mb, light_mb - 100))
+        code, d = self.facts('--kind', 'test.light', '--mb', str(light_mb), '--fresh')
+        self.assertEqual((code, d['kind'], d['memory']['costMb'], d['memory']['owedMb']),
+                         (0, 'job-test', light_mb, light_mb - 100))
+
+        # Shared rule limits (maxAtOnce on job-typecheck) still hold across sub-kinds of one rule kind.
+        self.m.job('typecheck.a', self.cost('job-typecheck'), demand_mb=10)
+        code, d = self.facts('--kind', 'typecheck.b', '--fresh')
+        self.assertEqual((code, d['free'], d['kind']), (75, False, 'job-typecheck'))
+        self.assertIn('kind-limit', d['reason'])
+
+        # Running build.small keeps its own live debt on agent-writer asks while flat build's peak still caps writers.
+        for name in os.listdir(os.path.join(self.m.queue, 'heavy.slice')):
+            os.unlink(os.path.join(self.m.queue, 'heavy.slice', name))
+        for name in os.listdir(self.m.root + MANAGER + '/heavy.slice'):
+            if name.endswith('.scope'):
+                shutil.rmtree(os.path.join(self.m.root + MANAGER + '/heavy.slice', name))
+        self.m.job('build.small', build_small_mb, demand_mb=100)
+        plain_d = self.facts('--mb', '64', '--fresh')[1]
+        writer_d = self.facts('--kind', 'agent-writer', '--fresh')[1]
+        self.assertEqual(plain_d['memory']['owedMb'], build_small_mb - 100)
+        self.assertEqual(writer_d['memory']['owedMb'], build_small_mb - 100)
+        # With 16 cores and 10 GB available, idle_free (~8461 MB) fits 1 learned flat build (4736 MB -> writer cap 2)
+        # vs 4 start builds (2048 MB -> cap 8): fits['agent-writer'] still uses flat build's peak while keeping
+        # build.small's own lower live debt (1948 MB).
+        self.m.write('/sys/devices/system/cpu/online', '0-15\n')
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 10000))
+        tight_d = self.facts('--kind', 'agent-writer', '--fresh')[1]
+        self.assertEqual(tight_d['memory']['owedMb'], build_small_mb - 100)
+        self.assertEqual(tight_d['fits']['agent-writer'], 2)
+        self.m.write('/sys/devices/system/cpu/online', '0-7\n')
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 12288))
+
+        # Invalid dotted names are refused on the CLI, and a malformed ticket on disk fails closed to unknownKinds.job.
+        for bad in ('.test', 'test.', 'test..a', 'test.-a'):
+            with self.subTest(bad_cli=bad):
+                self.assertEqual(self.facts('--kind', bad)[0], 2)
+        for name in os.listdir(os.path.join(self.m.queue, 'heavy.slice')):
+            os.unlink(os.path.join(self.m.queue, 'heavy.slice', name))
+        for name in os.listdir(self.m.root + MANAGER + '/heavy.slice'):
+            if name.endswith('.scope'):
+                shutil.rmtree(os.path.join(self.m.root + MANAGER + '/heavy.slice', name))
+        self.m.job('test.', 64, demand_mb=10)
+        self.m.job('test..a', 64, demand_mb=10)
+        d = self.facts('--kind', 'build', '--fresh')[1]
+        self.assertEqual(d['memory']['owedMb'], 2 * (default_mb - 10))
+
+        # Exact/longest configured dotted job kind wins over the shorter base prefix.
+        custom = dict(RULE, kinds=dict(RULE['kinds'], **{'job-test.gpu': {'group': 'job', 'startMb': 1536, 'startCentiCores': 170}}))
+        self.assertEqual(hf.ask_kind(custom, 'test.gpu'), 'job-test.gpu')
+        self.assertEqual(hf.ticket_kind(custom, 'test.gpu.fast'), 'job-test.gpu')
+        self.assertEqual(hf.ticket_kind(custom, 'test.cpu'), 'job-test')
+
 
 class OtherUsers(Case):
     """A caller running as another user (a CI runner) sees this user's work, and the other way round."""
@@ -3345,6 +3521,18 @@ class OneScopeRule(unittest.TestCase):
         self.assertIn((f'{box}/heavy-sh-0a1b2c3d.scope/sub', box, None), seen, 'below a scope: not it')
         self.assertIn((f'{box}/run-j2.scope', box, None), seen, 'a scope heavy did not make')
 
+    def test_the_two_copies_have_the_same_body(self):
+        """The table above holds a dozen shapes; an edit to one copy alone on a shape it lacks would pass it. The two
+        bodies, docstrings and comments left out, are the same code."""
+        heavy = load_module('heavy_bin', HEAVY)
+
+        def body(fn):
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0]
+            if isinstance(tree.body[0], ast.Expr) and isinstance(tree.body[0].value, ast.Constant):
+                tree.body = tree.body[1:]
+            return ast.dump(tree)
+        self.assertEqual(body(heavy.heavy_scope_of), body(hf.heavy_scope_of))
+
 
 class RedCheck(Case):
     """Each fix line taken out of a copy of lib/heavy_facts.py makes its test fail."""
@@ -3381,6 +3569,17 @@ class RedCheck(Case):
             for name in names:
                 self.assertGreater(self.failing(Holds, name, mod), 0, name)
                 self.assertEqual(self.failing(Holds, name, hf), 0, name)
+
+    def test_without_the_empty_scope_check_or_with_it_failing_open_the_empty_scope_test_fails(self):
+        name = 'test_a_scope_with_no_process_left_counts_nothing_and_an_unreadable_one_still_counts'
+        for line, instead in (('    if empty_cgroup(folder):\n', '    if False:\n'),    # empty scopes owe an agent
+                              ("        return False\n    for line in text.splitlines():",      # unreadable = empty
+                               "        return True\n    for line in text.splitlines():"),
+                              ('            return age >= EMPTY_MIN_AGE_SECONDS\n',          # any age = empty
+                               '            return True\n')):
+            with self.subTest(line=line):
+                self.assertGreater(self.failing(Ledger, name, self.broken(line, instead)), 0)
+        self.assertEqual(self.failing(Ledger, name, hf), 0)
 
     def test_without_unknown_kinds_as_jobs_the_kinds_tests_fail(self):
         mod = self.broken("    return rule['unknownKinds']['job']\n\n\ndef folder_prefixes",

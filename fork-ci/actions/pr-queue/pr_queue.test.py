@@ -6043,5 +6043,93 @@ class Notify(unittest.TestCase):
             config.parse(json.dumps({**CFG_RAW, 'notify_command': ['/x']}))
 
 
+class PriorityLabels(unittest.TestCase):
+    """`priority_labels` (README.md, "Priority"): an armed PR carrying an earlier one of the labels is updated before
+    one without, ties keep the queue's order (oldest first). Without the key the order and the list call are today's."""
+    PRIO = {**CFG_RAW, 'priority_labels': ['speed', 'usage']}
+    RUNNING = StuckUpToDate.checks(test='IN_PROGRESS')
+
+    def setUp(self):
+        d = tempfile.mkdtemp(prefix='pr-queue-priority-')
+        self.addCleanup(shutil.rmtree, d, True)
+        self.q = make_queue(d, sleeps=[])
+
+    @staticmethod
+    def pr(n, labels=(), state='BEHIND', rollup=None):
+        return {'number': n, 'title': 't', 'isDraft': False, 'autoMergeRequest': {'m': 1}, 'mergeStateStatus': state,
+                'createdAt': f'2026-11-07T00:00:0{n}Z', 'headRefOid': f'{n}' * 40, 'baseRefName': 'main',
+                'statusCheckRollup': StuckUpToDate.checks() if rollup is None else rollup,
+                'labels': [{'name': x, 'color': 'ededed', 'description': ''} for x in labels]}
+
+    def sweep(self, lists, raw, passed):
+        """The PRs one run tries to update, in order (each passed over when `passed`, so all are tried), and the
+        fields each list call asked for. `lists`: what each list call answers, the last one again after that."""
+        self.q.cfg = config.parse(json.dumps(raw))
+        self.q.tell_red = lambda *a, **k: None
+        updated, fields = [], []
+
+        def gh(*a):
+            if a[:2] == ('pr', 'list'):
+                fields.append(a[a.index('--json') + 1])
+                return ok(json.dumps(lists[min(len(fields), len(lists)) - 1]))
+            raise AssertionError(a)
+        self.q.gh = self.q.gh_write = gh
+        self.q.update = lambda n, d: updated.append(n) or (Q.PASSED if passed else 0)
+        code, out = run_quiet(self.q.run, False)
+        self.assertEqual(code, 0, out)
+        return updated, fields, out
+
+    def test_the_order(self):   # every PR behind and green, each passed over: the whole order of one run
+        pr, prio, today = self.pr, self.PRIO, CFG_RAW
+        for name, prs, raw, want in (
+                ('an earlier label first, ties oldest first', [pr(1), pr(2, ['usage']), pr(3, ['speed']),
+                                                                pr(4, ['speed']), pr(5, ['other'])], prio, [3, 4, 2, 1, 5]),
+                ('the earliest label a PR carries counts', [pr(1, ['usage']), pr(2, ['usage', 'speed'])], prio, [2, 1]),
+                ('both carry the earliest: oldest first', [pr(1, ['speed']), pr(2, ['usage', 'speed'])], prio, [1, 2]),
+                ('names match ignoring case, as GitHub compares them', [pr(1), pr(2, ['Speed'])], prio, [2, 1]),
+                ('a label removed (or never added): oldest first', [pr(1), pr(2)], prio, [1, 2]),
+                ('a label that does not exist never matches', [pr(1), pr(2)], {**CFG_RAW, 'priority_labels': ['x']},
+                 [1, 2]),
+                ('without the key: today\'s order', [pr(1), pr(2, ['speed'])], today, [1, 2]),
+                ('an empty list: today\'s order', [pr(1), pr(2, ['speed'])], {**CFG_RAW, 'priority_labels': []},
+                 [1, 2])):
+            with self.subTest(name):
+                order, fields, out = self.sweep([prs], raw, passed=True)
+                self.assertEqual(order, want, out)
+                self.assertEqual(fields, [Q.LIST + ',labels' if raw.get('priority_labels') else Q.LIST],
+                                 'the list asks for labels only when the key names one')
+
+    def test_a_pr_that_may_be_in_flight_holds_the_queue_whatever_its_labels(self):
+        """A behind priority PR is not updated while an older unlabelled one runs its checks, or may (UNKNOWN: GitHub
+        is still computing its state): two PRs in flight cost the second to merge a second CI run."""
+        pr, running = self.pr, self.RUNNING
+        red = StuckUpToDate.checks(test='FAILURE')
+        for name, lists, want in (
+                ('up to date, checks running', [[pr(1, state='BLOCKED', rollup=running), pr(2, ['speed'])]], []),
+                ('UNKNOWN, then up to date with checks running', [[pr(1, state='UNKNOWN', rollup=running),
+                                                                   pr(2, ['speed'])],
+                                                                  [pr(1, state='BLOCKED', rollup=running),
+                                                                   pr(2, ['speed'])]], []),
+                ('up to date but red: told and passed over', [[pr(1, state='BLOCKED', rollup=red), pr(2, ['speed']),
+                                                              pr(3)]], [2]),
+                # without the key the oldest behind PR goes first; with it a younger one in flight holds the queue
+                ('older behind, younger up to date running', [[pr(1), pr(2, state='BLOCKED', rollup=running)]],
+                 {'with': [], 'without': [1]})):
+            for raw in (self.PRIO, CFG_RAW):
+                key = 'with' if 'priority_labels' in raw else 'without'
+                with self.subTest(name, key=key):
+                    order, _, out = self.sweep(lists, raw, passed=False)
+                    self.assertEqual(order, want[key] if isinstance(want, dict) else want, out)
+
+    def test_the_key_is_checked(self):
+        self.assertEqual(CFG.priority_labels, ())
+        self.assertEqual(config.parse(json.dumps(self.PRIO)).priority_labels, ('speed', 'usage'))
+        self.assertEqual(config.parse(json.dumps({**CFG_RAW, 'priority_labels': []})).priority_labels, ())
+        for bad in ('speed', [''], [' speed'], ['a\nb'], [1], ['speed', 'speed'], ['Speed', 'speed'], {'speed': 1},
+                    None, ['x' * 51]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(config.ConfigError, 'priority_labels is'):
+                config.parse(json.dumps({**CFG_RAW, 'priority_labels': bad}))
+
+
 if __name__ == '__main__':
     unittest.main()

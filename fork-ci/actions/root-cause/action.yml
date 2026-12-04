@@ -1,0 +1,70 @@
+name: root-cause
+description: >-
+  Checks that a bug-fix pull request (a bug label on it, or a linked bug or flaky-test issue) says what really went
+  wrong: a Cause part with a real file:line, and a Regression test part naming the test file it adds or changes. Reads
+  the pull request, its linked issues, its changed files and the file a Cause names through the API (no checkout).
+  report mode never fails; require mode fails the step. Usage: README.md next to this file.
+inputs:
+  mode:
+    description: report (warns, never fails), require (fails when a part is missing or a read failed) or off.
+    required: false
+    default: report
+  labels:
+    description: The bug labels, comma-separated (case does not matter), on the pull request or a linked issue.
+    required: false
+    default: bug,type:bug
+  title:
+    description: A linked issue whose title matches this regular expression (case ignored) is a flaky-test issue.
+    required: false
+    default: \bflak(?:y|e|es|iness)\b
+  pr:
+    description: The pull request number.
+    required: false
+    default: ${{ github.event.pull_request.number }}
+  issue:
+    description: >-
+      On an issues labeled/unlabeled event, the issue number: then the action re-runs this workflow's newest finished
+      pull_request run for each open pull request that links it, instead of checking one pull request.
+    required: false
+    default: ${{ github.event_name == 'issues' && github.event.issue.number || '' }}
+  repo:
+    description: The repository, owner/name. Only its own issues count as linked.
+    required: false
+    default: ${{ github.repository }}
+  token:
+    description: >-
+      A token that can read the pull request, the repository's issues and contents (for the Cause file:line), and, for
+      issue, re-run workflow runs (actions write).
+    required: false
+    default: ${{ github.token }}
+outputs:
+  status:
+    description: not-a-fix, ok, lacking or could-not-read (with issue, rerun or could-not-read); empty when the step did not run.
+    value: ${{ steps.check.outputs.status }}
+  missing:
+    description: The parts the body lacks, a JSON array (cause, cause location, regression test, test file, test not changed).
+    value: ${{ steps.check.outputs.missing }}
+  issues:
+    description: The numbers that made it a bug fix (the pull request's own for its own label), a JSON array.
+    value: ${{ steps.check.outputs.issues }}
+  rerun:
+    description: With issue, the pull requests whose run was re-run, a JSON array.
+    value: ${{ steps.check.outputs.rerun }}
+  failed:
+    description: With issue, the pull requests whose re-run failed (a run older than 30 days, for one), a JSON array.
+    value: ${{ steps.check.outputs.failed }}
+runs:
+  using: composite
+  steps:
+    # Only code from this action's folder (the caller's pinned SHA) runs; the pull request's files are never read.
+    - id: check
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        MODE: ${{ inputs.mode }}
+        LABELS: ${{ inputs.labels }}
+        TITLE: ${{ inputs.title }}
+        PR: ${{ inputs.pr }}
+        ISSUE: ${{ inputs.issue }}
+        REPO: ${{ inputs.repo }}
+      run: exec python3 -I "$GITHUB_ACTION_PATH/root_cause.py" --repo "$REPO" --pr "$PR" --issue "$ISSUE" --mode "$MODE" --labels "$LABELS" --title "$TITLE"
