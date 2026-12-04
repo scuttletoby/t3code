@@ -28,8 +28,11 @@ import {
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as AssistantSenderRole from "./assistantSenderRole.ts";
 
-const withAssistant = (assistant: string | null) =>
-  ({ threadRoles: { assistant, orchestrators: {} } }) as unknown as ServerSettings;
+const withAssistant = (assistant: string | null, enabled = true) =>
+  ({
+    assistant: { enabled },
+    threadRoles: { assistant, orchestrators: {} },
+  }) as unknown as ServerSettings;
 
 /** Settings whose first read is `first` and whose changes are offered to the returned queue. */
 const settingsLayer = (
@@ -151,6 +154,12 @@ describe("AssistantSenderRole.layer", () => {
       const { changes, scope } = yield* build(Effect.succeed(withAssistant("a")));
       assert.strictEqual(currentAssistantThreadId(), "a");
       yield* Queue.offer(changes, withAssistant("b"));
+      yield* settle;
+      assert.strictEqual(currentAssistantThreadId(), "b");
+      yield* Queue.offer(changes, withAssistant("b", false));
+      yield* settle;
+      assert.strictEqual(currentAssistantThreadId(), null);
+      yield* Queue.offer(changes, withAssistant("b", true));
       yield* settle;
       assert.strictEqual(currentAssistantThreadId(), "b");
       yield* Queue.offer(changes, withAssistant(null));

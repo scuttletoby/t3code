@@ -37,12 +37,14 @@ import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadImportService from "../orchestration-v2/ThreadImportService.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as HandoffTestkit from "../peer/handoff/ThreadHandoff.testkit.ts";
 import { Playtest } from "../playtest/PlaytestLayer.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -232,6 +234,8 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
         }),
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
         Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+        Layer.mock(ThreadImportService.ThreadImportService)({}),
+        HandoffTestkit.layerUnused,
         Layer.mock(ThreadSearch.ThreadSearch)({}),
         Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
         Layer.mock(SecretRequests.SecretRequests)({}),
@@ -420,7 +424,7 @@ describe("the T3 tool filter on /mcp", () => {
         }
         // A name the server does not have: upstream's lookup refuses it, before the group rule.
         expect((yield* call("prs", "no_such_tool")).error?.code).toBe(-32602);
-        // A JSON-RPC batch: the transport (MCP 2025-06-18) refuses it whole, so no call in it runs.
+        // A JSON-RPC batch: the transport (MCP 2025-06-18) refuses it whole (Invalid Request), so no call in it runs.
         const batch = yield* rpc("prs", [
           {
             jsonrpc: "2.0",
@@ -435,7 +439,9 @@ describe("the T3 tool filter on /mcp", () => {
             params: { name: "task_list", arguments: {} },
           },
         ]);
-        expect(batch).toEqual({ status: 400 });
+        expect((batch as { readonly error?: { readonly code?: unknown } }).error?.code).toBe(
+          -32600,
+        );
         expect(listed).toBe(0);
       }),
     ),

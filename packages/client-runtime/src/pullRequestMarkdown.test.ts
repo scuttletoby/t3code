@@ -219,6 +219,115 @@ describe("pull request body segmentation", () => {
     ]);
   });
 
+  it("keeps a fence opened on a list marker in the list, closing it on its close or dedent", () => {
+    const actual = {
+      id: "attachment:1",
+      kind: "attachment",
+      url: "https://example.com/actual.mp4",
+      media: "video",
+    };
+    const listCode = "- ```text\n  https://example.com/sample.mp4\n  ```";
+    expect(split(`${listCode}\n\nhttps://example.com/actual.mp4`)).toEqual([
+      { id: "markdown:0", kind: "markdown", text: listCode, sourceOffset: 0 },
+      actual,
+    ]);
+    const unclosed = "1. ```text\n   https://example.com/sample.mp4";
+    expect(split(`${unclosed}\nhttps://example.com/actual.mp4`)).toEqual([
+      { id: "markdown:0", kind: "markdown", text: unclosed, sourceOffset: 0 },
+      actual,
+    ]);
+    const tabbed = "- ```text\n\tcode()\n  https://example.com/sample.mp4\n  ```";
+    expect(split(`${tabbed}\n\nhttps://example.com/actual.mp4`)).toEqual([
+      { id: "markdown:0", kind: "markdown", text: tabbed, sourceOffset: 0 },
+      actual,
+    ]);
+    const deepCloser = "- ```text\n\t\t```\n  https://example.com/sample.mp4\n  ```";
+    expect(split(`${deepCloser}\n\nhttps://example.com/actual.mp4`)).toEqual([
+      { id: "markdown:0", kind: "markdown", text: deepCloser, sourceOffset: 0 },
+      actual,
+    ]);
+    expect(split("- ```js`x\n\n  https://example.com/actual.mp4")).toEqual([
+      { id: "markdown:0", kind: "markdown", text: "- ```js`x", sourceOffset: 0 },
+      actual,
+    ]);
+    const shown = "```markdown\n- ```\nhttps://example.com/sample.mp4\n```";
+    expect(split(`${shown}\n\nhttps://example.com/actual.mp4`)).toEqual([
+      { id: "markdown:0", kind: "markdown", text: shown, sourceOffset: 0 },
+      actual,
+    ]);
+  });
+
+  it.each([
+    ["list marker", "\t- ~~~", "   "],
+    ["no list marker", "\t~~~", ""],
+    ["complete example", "Intro\n\n\t- ~~~\n\t  https://example.com/a.mp4\n\t  ~~~", ""],
+    ["BOM before prose", "\uFEFFIntro\n\n\t- ~~~", "   "],
+    ["BOM before example", "\uFEFF\t~~~", ""],
+    ["BOM before a large example", `\uFEFF\t~~~\n\t${"a".repeat(17_000)}`, ""],
+    ["a long setext heading", `${"a".repeat(17_000)}\n===\n\t~~~`, ""],
+    ["a long closed HTML comment", `<!--\n${"a".repeat(17_000)}\n-->\n\t~~~`, ""],
+    ["long description before example", `${"Release notes.\n\n".repeat(1100)}\t~~~`, ""],
+    ["long CRLF description", `${"Release notes.\r\n\r\n".repeat(1000)} \t- \`\`\``, "   "],
+    ["a single long paragraph", `${"a".repeat(17_000)}\n\n\t~~~`, ""],
+    ["a large closed fence", `\`\`\`\n${"a".repeat(17_000)}\n\`\`\`\n\n\t~~~`, ""],
+    [
+      "an example immediately after a large fence",
+      `\`\`\`\n${"a".repeat(17_000)}\n\`\`\`\n\t~~~`,
+      "",
+    ],
+    [
+      "two large examples",
+      [1, 2].map(() => `\t~~~\n\t${"a".repeat(8500)}`).join("\n\nIntro\n\n"),
+      "",
+    ],
+    ["a long list with a dedented example", `${"100. Item\n".repeat(1700)}\n\t~~~`, ""],
+  ])("lifts a video after a tab-indented example with %s", (_, code, indent) => {
+    const segments = splitPullRequestBody(
+      `${code}\n\n${indent}https://example.com/demo.mp4`,
+      () => [],
+    );
+    expect(segments.map((segment) => segment.kind)).toEqual(["markdown", "attachment"]);
+    expect(segments[0]).toMatchObject({ text: code });
+    expect(segments[1]).toMatchObject({ url: "https://example.com/demo.mp4", media: "video" });
+  });
+
+  it.each([
+    ["ordered parent", "1. Step\n\t- ```sh\n\t  run\n\t  ```"],
+    ["bullet parent", "- List\n\t- ~~~\n\t  code\n\t  ~~~"],
+    ["blank after parent", "- List\n\n\t- ~~~\n\t  code\n\t  ~~~"],
+  ])("lifts a video after a real tab-indented nested list fence (%s)", (_, code) => {
+    const segments = splitPullRequestBody(`${code}\n\nhttps://example.com/demo.mp4`, () => []);
+    expect(segments.map((segment) => segment.kind)).toEqual(["markdown", "attachment"]);
+    expect(segments[0]).toMatchObject({ text: code });
+    expect(segments[1]).toMatchObject({ url: "https://example.com/demo.mp4", media: "video" });
+  });
+
+  it("only lets a list starting at 1 open a fence inside prose", () => {
+    const splitSegments = (body: string) => splitPullRequestBody(body, () => []);
+    const body = "Intro\n2. ~~~\n   https://example.com/demo.mp4";
+    for (const candidate of [
+      body,
+      "Release notes.\n\n".repeat(1100) + body,
+      body.replace("Intro", "a".repeat(17_000)),
+      "a".repeat(17_000) + "\n\n" + "Intro\n2. ~~~\n\n".repeat(32) + body,
+    ]) {
+      const segments = splitSegments(candidate);
+      expect(segments.map((segment) => segment.kind)).toEqual(["markdown", "attachment"]);
+      expect(segments[1]).toMatchObject({ url: "https://example.com/demo.mp4", media: "video" });
+    }
+    for (const code of [
+      body.replace("2.", "1."),
+      body.replace("Intro\n", "Intro\n\n"),
+      body.replace("Intro", "# Intro"),
+      body.replace("Intro", "1. Item\ncontinuation"),
+      body.replace("Intro", "| Header |\n| --- |\n| Value |"),
+    ]) {
+      expect(splitSegments(code)).toEqual([
+        { id: "markdown:0", kind: "markdown", text: code, sourceOffset: 0 },
+      ]);
+    }
+  });
+
   it("does not let a different fence marker close an open fence", () => {
     const body = "```\n~~~\nhttps://example.com/demo.mp4\n```";
     expect(split(body)).toEqual([
@@ -497,6 +606,13 @@ describe("media on custom hosts", () => {
       "Recording",
     ],
     ["[Demo](https://example.com/demo(1).mp4)", "https://example.com/demo(1).mp4", "video", "Demo"],
+    [
+      "[Demo [v2]](https://example.com/demo.mp4)",
+      "https://example.com/demo.mp4",
+      "video",
+      "Demo [v2]",
+    ],
+    ["[`[`](https://example.com/demo.mp4)", "https://example.com/demo.mp4", "video", "`[`"],
     [
       "[Demo](https://example.com/demo\\(1\\).mp4)",
       "https://example.com/demo(1).mp4",

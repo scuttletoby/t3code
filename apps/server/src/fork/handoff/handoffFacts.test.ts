@@ -4,6 +4,7 @@ import {
   MessageId,
   type OrchestrationV2ThreadProjection,
   ProviderThreadId,
+  RunAttemptId,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -18,6 +19,7 @@ import {
   threadId,
 } from "./handoff.testkit.ts";
 import {
+  HANDOFF_ACCOUNT_SUFFIX,
   HANDOFF_FALLBACK_SUFFIX,
   HANDOFF_LOUD_SUFFIX,
   handoffBlockers,
@@ -26,6 +28,8 @@ import {
   parseHandoffMessageId,
   parseHandoffWrite,
   parseHandoffWriteMessageId,
+  recordsAtRunEnd,
+  runUnderWay,
 } from "./handoffFacts.ts";
 import { handoffMessageText } from "./handoffMessage.ts";
 
@@ -90,11 +94,13 @@ describe("parseHandoffWriteMessageId", () => {
       runId,
       loud: true,
       fallback: false,
+      account: false,
     });
     expect(parseHandoffWrite(threadId, ids.messageId)).toEqual({
       runId,
       loud: false,
       fallback: false,
+      account: false,
     });
     // The fallback follows its failure (any trigger but idle): before `:loud`, the same command id.
     const both = handoffWriteIds(threadId, runId, { loud: true, fallback: true });
@@ -106,13 +112,43 @@ describe("parseHandoffWriteMessageId", () => {
       runId,
       loud: true,
       fallback: true,
+      account: false,
     });
     expect(
       parseHandoffWrite(threadId, handoffWriteIds(threadId, runId, { fallback: true }).messageId),
-    ).toEqual({ runId, loud: false, fallback: true });
+    ).toEqual({ runId, loud: false, fallback: true, account: false });
+    // Account reason: before `:fallback` and `:loud`, keeping the same command id.
+    const accountAll = handoffWriteIds(threadId, runId, {
+      loud: true,
+      fallback: true,
+      account: true,
+    });
+    expect(accountAll).toEqual({
+      commandId: ids.commandId,
+      messageId: `${ids.messageId}${HANDOFF_ACCOUNT_SUFFIX}${HANDOFF_FALLBACK_SUFFIX}${HANDOFF_LOUD_SUFFIX}`,
+    });
+    expect(parseHandoffWrite(threadId, accountAll.messageId)).toEqual({
+      runId,
+      loud: true,
+      fallback: true,
+      account: true,
+    });
+    expect(
+      parseHandoffWrite(
+        threadId,
+        handoffWriteIds(threadId, runId, { fallback: true, account: true }).messageId,
+      ),
+    ).toEqual({ runId, loud: false, fallback: true, account: true });
     expect(parseHandoffWriteMessageId(threadId, loud.messageId)).toBe(runId);
+    expect(parseHandoffWriteMessageId(threadId, accountAll.messageId)).toBe(runId);
     expect(
       parseHandoffWrite(threadId, `handoff-write:${threadId}:${HANDOFF_LOUD_SUFFIX}`),
+    ).toBeNull();
+    expect(
+      parseHandoffWrite(
+        threadId,
+        `handoff-write:${threadId}:${HANDOFF_ACCOUNT_SUFFIX}${HANDOFF_FALLBACK_SUFFIX}`,
+      ),
     ).toBeNull();
   });
 });
@@ -218,6 +254,26 @@ describe("handoffThreadFacts", () => {
     expect(handoffThreadFacts(compacted).lastRun?.kind).toBe("compact");
     const handedOff = { ...base, runs: [run({ userMessageId: handoffMessageId })] };
     expect(handoffThreadFacts(handedOff).lastRun?.kind).toBe("handoff");
+    // The fresh session's start size: its handoff run's first turn; later turns give the size.
+    const attempt = RunAttemptId.make("attempt-handoff");
+    const startTurn = { ...base.providerTurns[0]!, runAttemptId: attempt };
+    const fresh = {
+      ...base,
+      runs: [run({ userMessageId: handoffMessageId, activeAttemptId: attempt })],
+      providerTurns: [
+        {
+          ...startTurn,
+          tokenUsage: {
+            ...startTurn.tokenUsage!,
+            usedTokens: 54_000,
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        },
+        ...base.providerTurns,
+      ],
+    };
+    expect(handoffThreadFacts(fresh)).toMatchObject({ usedTokens: 160_000, startTokens: 54_000 });
+    expect(handoffThreadFacts(base).startTokens).toBeUndefined();
     const written = {
       ...base,
       runs: [run({ userMessageId: MessageId.make(handoffWriteIds(threadId, runId).messageId) })],
@@ -239,6 +295,26 @@ describe("handoffThreadFacts", () => {
     expect(handoffThreadFacts(otherSession).usedTokens).toBeUndefined();
     const deleted = { ...base, thread: { ...base.thread, deletedAt: at() } };
     expect(handoffThreadFacts(deleted).threadAvailable).toBe(false);
+  });
+});
+
+describe("runUnderWay and recordsAtRunEnd (the clean pause's turn)", () => {
+  const running = run({ status: "running", completedAt: null });
+  const queued = run({ id: RunId.make("run-2"), ordinal: 2, status: "queued", startedAt: null });
+
+  it("a queued follow-up: the turn under way is the running one, not the newest", () => {
+    expect(runUnderWay([running, queued])?.id).toBe(runId);
+    expect(runUnderWay([run(), queued])?.id).toBe("run-2");
+  });
+
+  it("drops only that run's activity: a queued follow-up still blocks and is the newer run", () => {
+    expect(kinds(recordsAtRunEnd({ ...base, runs: [running] }, runId))).toEqual([]);
+    const withQueued = recordsAtRunEnd({ ...base, runs: [running, queued] }, runId);
+    expect(kinds(withQueued)).toEqual(["run-active"]);
+    expect(handoffThreadFacts(withQueued).lastRun?.id).toBe("run-2");
+    expect(
+      handoffThreadFacts(recordsAtRunEnd({ ...base, runs: [running] }, runId)).lastRun,
+    ).toMatchObject({ id: runId, state: "completed" });
   });
 });
 
