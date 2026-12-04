@@ -44,7 +44,22 @@ export interface HandoffAccountInput {
    * usage reading says (stale, not read yet, or a window the reading does not show).
    */
   readonly threadLimitHit?: boolean | undefined;
+  /**
+   * The limit error's reset time (`failure.resetAt`), with `threadLimitHit`: a move it causes
+   * holds until then (`accountMoveOf`), so a later failure elsewhere does not send the thread
+   * back to this account before it resets. Unset or null: none given.
+   */
+  readonly threadLimitResetAt?: string | null | undefined;
 }
+
+/**
+ * Whether a run that failed at the usage limit still counts its account as spent at `nowMs`:
+ * until the error's reset time. No reset time (or one that does not parse): it counts.
+ */
+export const limitFailureCounts = (resetAt: string | null | undefined, nowMs: number): boolean => {
+  const resetMs = resetAt == null ? Number.NaN : Date.parse(resetAt);
+  return Number.isNaN(resetMs) || nowMs < resetMs;
+};
 
 /** The thread's account after its last run failed at the limit, when no reading says spent. */
 const LIMIT_HIT: AccountState = { kind: "spent", windows: [] };
@@ -271,6 +286,15 @@ const spentUntil = (state: AccountState): string | null => {
   return times.length === 0 ? null : isoAt(Math.max(...times));
 };
 
+/** The later of two reset times; one that is missing or does not parse is skipped. */
+const laterOf = (a: string | null, b: string | null | undefined): string | null => {
+  const times = [a, b].flatMap((one) => {
+    const ms = one == null ? Number.NaN : Date.parse(one);
+    return Number.isNaN(ms) ? [] : [ms];
+  });
+  return times.length === 0 ? null : isoAt(Math.max(...times));
+};
+
 /**
  * The move to keep when this plan's handoff is sent: its new session leaves the thread's account.
  * Null when it stays (or no order applies). `until` is the reset of the spent account that caused
@@ -303,6 +327,9 @@ export function accountMoveOf(
     from: input.threadInstanceId,
     to,
     at: DateTime.formatIso(now.value),
-    until: spentUntil(cause),
+    until: laterOf(
+      spentUntil(cause),
+      cause === threadState && input.threadLimitHit === true ? input.threadLimitResetAt : null,
+    ),
   };
 }
