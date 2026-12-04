@@ -1132,11 +1132,18 @@
       ]
     },
     "apps/server/src/provider/AgentContextBudget.test.ts": {
-      "why": "MCP profiles PR 6 (#875): a fork field on an upstream tool's input (delegate_task narrowMcpProfile) is what agents see, so it costs tokens, but its bytes belong to the fork. Upstream's budget test measures each tool without the fields fork/forkToolInputFields.ts lists (one spread after upstream's inputSchema, on one import), so agentContextBudget.json stays upstream's; ForkAgentContextBudget.test.ts counts those fields' bytes in forkAgentContextBudget.json, so growth there still fails until that file is updated. A tool with no listed field is measured exactly as upstream measures it.",
+      "why": "MCP profiles PR 6 (#875): a fork field on an upstream tool's input (delegate_task narrowMcpProfile) is what agents see, so it costs tokens, but its bytes belong to the fork. Upstream's budget test measures each tool without the fields fork/forkToolInputFields.ts lists (one spread after upstream's inputSchema, on one import), so agentContextBudget.json stays upstream's; ForkAgentContextBudget.test.ts counts those fields' bytes in forkAgentContextBudget.json, so growth there still fails until that file is updated. A tool with no listed field is measured exactly as upstream measures it. Account for the fork runtime workflow guidance in the fork context budget, keeping the upstream numbers unchanged.",
       "added": [
         "import * as ForkToolInputFields from \"../fork/forkToolInputFields.ts\"; // Fork: counted in forkAgentContextBudget.json",
         "...ForkToolInputFields.withoutForkInputFields(tool), // Fork: their fork fields count in the fork budget"
-      ]
+      ],
+      "announced": {
+        "since": "2026-12-03",
+        "added": [
+          "import * as ForkAgentWorkflowBudget from \"../fork/forkAgentWorkflowBudget.ts\";",
+          "ForkAgentWorkflowBudget.exclude(measured, claudeSystemAppend(), codexAdditionalContext());"
+        ]
+      }
     },
     "apps/mobile/src/App.tsx": {
       "why": "The assistant's app-icon badge on the phone (#879 item 15 part 2; fork/assistantIconBadge): one import and one entry in the app's service list, beside upstream's own install calls, so it runs once for the app's life and is disposed with the others on a reload. The install reads the badge rule of the assistant card (calmHome.logic.ts) for the thread that holds the assistant role now, and sets the icon count to 1 while that thread has a new reply or waits on you, else 0. It changes the icon only when this device's Assistant chat view switch is on, the server's assistant role points at a thread and notifications may show a badge; otherwise it leaves the icon as upstream sets it, except that it clears a count it set itself.",
@@ -1179,6 +1186,57 @@
         "import * as ForkUpdate from \"../fork/perMachineUpdate/ForkBannerMachineUpdate\"; // Fork",
         "<ForkUpdate.Action machine={machine} environments={environments} />"
       ]
+    },
+    "apps/server/src/orchestration-v2/testkit/ReplayRuntimeInstructions.ts": {
+      "why": "Replay current shared runtime guidance in ACP and Muse fixtures while preserving provider-specific request fields and partial text matchers.",
+      "added": [],
+      "announced": {
+        "since": "2026-12-03",
+        "added": [
+          "import { materializeMuseReplayRuntimeInstructions } from \"./forkMuseReplayRuntimeInstructions.ts\";",
+          "if (runtime.driver === \"muse\") return materializeMuseReplayRuntimeInstructions(transcript);",
+          "// Fork: refresh concrete recordings when shared runtime instructions change.",
+          "if (recordedNotes !== expected && recordedNotes?.includes(\"</runtime_info>\") === true) {",
+          "const refreshedPrompt = [...prompt.slice(0, -1), { type: \"text\", text: expected }];",
+          "const refreshedParams = { ...frame.params, prompt: refreshedPrompt };",
+          "return { ...entry, frame: { ...frame, params: refreshedParams } };",
+          "} // Fork: retain wildcard patterns for intentionally partial recordings."
+        ]
+      }
+    },
+    "packages/provider-core/src/server/runtimeInstructions.ts": {
+      "why": "Give T3-managed agents shared efficiency guidance through their existing runtime context.",
+      "added": [],
+      "announced": {
+        "since": "2026-12-03",
+        "added": [
+          "export const AGENT_WORKFLOW_INSTRUCTIONS =",
+          "\"Batch independent read-only tool calls. Read targeted sections and cap output. Reuse project commands. Run dependent steps in order.\";",
+          "export function withAgentWorkflowInstructions(instructions: string): string {",
+          "const end = \"</runtime_info>\";",
+          "const guidance = ` ${AGENT_WORKFLOW_INSTRUCTIONS}${end}`;",
+          "if (!instructions.startsWith(\"<runtime_info>\") || instructions.includes(guidance))",
+          "return instructions;",
+          "return instructions.replace(end, guidance);",
+          "} // Fork: share the runtime guidance with replay fixtures.",
+          "return withAgentWorkflowInstructions(buildRuntimeContext(runtime));",
+          "} // Fork: runtime context wrapper",
+          "function buildRuntimeContext(runtime: Parameters<typeof buildRuntimeInstructions>[0]): string {"
+        ]
+      }
+    },
+    "packages/provider-pi/src/server/mcpExtensionSource.ts": {
+      "why": "Give Pi the same agent efficiency guidance through the generated extension system prompt.",
+      "added": [],
+      "announced": {
+        "since": "2026-12-03",
+        "added": [
+          "import * as RuntimeInstructions from \"@t3tools/provider-core/server/runtimeInstructions\";",
+          "const AGENT_WORKFLOW_INSTRUCTIONS = ${JSON.stringify(RuntimeInstructions.AGENT_WORKFLOW_INSTRUCTIONS)};",
+          "sections.t3_code_agent_workflow = AGENT_WORKFLOW_INSTRUCTIONS;",
+          "event = { ...event, systemPrompt: event.systemPrompt + \"\\\\n\\\\n\" + AGENT_WORKFLOW_INSTRUCTIONS };"
+        ]
+      }
     }
   },
   "//pending": "Upstream files whose fork lines predate counting every upstream file, each with its ceiling: the most fork lines it may hold against upstream (counted from upstream, as fork-follow runs the check). To move into fork files or pin as seams; lower a ceiling when lines move out and take a file off when none are left. A pull request may change them but not grow them.",
