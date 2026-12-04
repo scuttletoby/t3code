@@ -29,6 +29,7 @@
     "packages/shared/src/capacity/capacity-rule.json",
     "packages/shared/src/capacity/capacity-format.json",
     "packages/shared/src/capacity/capacity-vectors.json",
+    "packages/shared/src/capacity/agent-units.json",
     "scripts/install.sh"
   ]
 }
