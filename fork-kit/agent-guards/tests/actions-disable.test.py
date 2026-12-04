@@ -5976,7 +5976,7 @@ class ShellTextEnvLinksAndXargsInputTest(Case):
         self.heads_mutant(cmds[2:], self.g, 'DUR_RE', re.compile(r'^\d+(\.\d+)?[smhd]?$'))
 
 
-class Issue1208SubTextTest(Case):
+class MadeTextRunAsShellTest(Case):
     """#1208, the decoder group: text a shell or interpreter runs from a $(..), `..` or <(..) of its own command, not
     from a pipe (`eval "$(base64 -d x)"`, `bash -c "$(rev x)"`, `source <(rev x)`, `bash <(rev x)`, `bash < <(rev x)`,
     `bash -s <<< "$(rev x)"`, `. /dev/stdin <<< ..`, `python3 -c "$(rev x)"`, a `while read; eval` loop fed by
@@ -6071,7 +6071,7 @@ class Issue1208SubTextTest(Case):
                     "python3 -c 'import sys; print(sys.argv[1])' \"$(rev x.rev)\""], False)
 
     # round 1: each row is one cause; every spelling passed before this round
-    ROUND1 = {
+    PLACES = {
         'the shell flag list, not only the word before the script': [
             'bash -c -- "$(rev x.rev)"', 'bash -c -x "$(rev x.rev)"', 'sh -c +x "$(rev x.rev)"',
             'sh -c -- "$(base64 -d x.b64)"', 'bash -c -- "$(cat a.sh)"', 'fish --command "$(rev x.rev)"',
@@ -6100,9 +6100,9 @@ class Issue1208SubTextTest(Case):
         'ssh-agent replaced by hash -p': ['hash -p ./off.sh ssh-agent; eval "$(ssh-agent -s)"'],
     }
 
-    def test_round1_places_are_refused(self):
+    def test_each_place_that_runs_made_text_is_refused(self):
         # Question: is decoder output refused at every place round 1's reviews found that runs it?
-        for cause, cmds in self.ROUND1.items():
+        for cause, cmds in self.PLACES.items():
             with self.subTest(cause=cause):
                 self.check(cmds, True)
 
