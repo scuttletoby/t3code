@@ -2204,6 +2204,15 @@ class LensSecurityR2Test(Case):
         self.assert_passed(['. ./ok.env; claude -p x', '. ./venv/bin/activate && python3 -V',
                             'env -S \'A=1 claude -p x\'', 'source ./e.env && claude --version',
                             'bash -lc \'claude -p x\'', 'bash -ic \'ls\''])
+        # a `.` that is an argument sources nothing (11-30 false match: `jq -e . "$tmp"` in a chain refused the
+        # `claude` in a wrapper it runs); a script the agent can write that sources an unnamed file stays refused
+        self.agents()
+        self.write('wrap.sh', '#!/bin/sh\nexec claude -p "$@"\n')
+        self.write('src.sh', '#!/bin/sh\n. "$F"\nexec claude -p x\n')
+        self.write('chain.sh', 'put(){ jq -e . "$tmp" >/dev/null && find . -name x; }\nput\nbash ./wrap.sh hi\n')
+        self.assert_passed(['jq -e . "$F"; claude -p x', 'find . -name x; claude -p x', 'bash chain.sh'])
+        self.assert_refused(['bash src.sh', '$B . "$F"; claude -p x', 'builtin . "$F"; claude -p x'],
+                            'cannot name')
         # the agents' user's own shell start files: a session the Bash tool or `bash -l` starts may read them
         self.write('.bashrc', 'export CLAUDE_CODE_SIMPLE=1\n', 0o644)
         self.assert_refused(['claude -p x', 'bash -lc \'claude -p x\'', 'bash -ic \'claude -p x\''],
