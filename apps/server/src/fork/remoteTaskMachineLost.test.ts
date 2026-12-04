@@ -21,6 +21,10 @@ import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import {
+  OrchestratorCommandPreviouslyRejectedError,
+  OrchestratorDispatchError,
+} from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -63,6 +67,10 @@ const makeWorld = (
       result: null as string | null,
     },
     receipts: new Map<CommandId, Command>(),
+    /** The engine refuses new notices (the parent was archived in between, say). */
+    rejecting: false,
+    /** Command ids the engine rejected: refused again for good, as the real engine does. */
+    rejected: new Set<CommandId>(),
     /** Every command id sent, accepted again or not. */
     sent: [] as Array<CommandId>,
   };
@@ -102,19 +110,45 @@ const makeWorld = (
             }) as never,
         ),
       dispatch: ((command: Command) =>
-        Effect.sync(() => {
-          world.sent.push(command.commandId);
-          if (!world.receipts.has(command.commandId))
-            world.receipts.set(command.commandId, command);
-          return { sequence: 1 };
-        })) as never,
+        Effect.suspend(
+          (): Effect.Effect<
+            { readonly sequence: number },
+            OrchestratorCommandPreviouslyRejectedError | OrchestratorDispatchError
+          > => {
+            world.sent.push(command.commandId);
+            if (world.rejected.has(command.commandId)) {
+              return Effect.fail(
+                new OrchestratorCommandPreviouslyRejectedError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  detail: "Thread is archived.",
+                }),
+              );
+            }
+            if (!world.receipts.has(command.commandId)) {
+              if (world.rejecting) {
+                world.rejected.add(command.commandId);
+                return Effect.fail(
+                  new OrchestratorDispatchError({
+                    commandId: command.commandId,
+                    commandType: command.type,
+                  }),
+                );
+              }
+              world.receipts.set(command.commandId, command);
+            }
+            return Effect.succeed({ sequence: 1 });
+          },
+        )) as never,
     }),
     Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({
       getByCommandId: (commandId) =>
         Effect.succeed(
-          world.receipts.has(commandId)
-            ? Option.some({ status: "accepted" } as never)
-            : Option.none(),
+          world.rejected.has(commandId)
+            ? Option.some({ status: "rejected" } as never)
+            : world.receipts.has(commandId)
+              ? Option.some({ status: "accepted" } as never)
+              : Option.none(),
         ),
     }),
     options.gate === undefined ? Layer.empty : Layer.succeed(SlotGate.SlotGate, options.gate),
@@ -487,6 +521,88 @@ describe("a notice waits for an agent slot in the gate's one line", () => {
       yield* watcher.tick;
       assert.deepStrictEqual(yield* gate.line, []);
       assert.deepStrictEqual(notices(), []);
+    }),
+  );
+});
+
+describe("a notice the engine rejects", () => {
+  it.effect("is final for its outage: sent once, no gate slot spent, the next outage told", () =>
+    Effect.gen(function* () {
+      const gate = yield* oneSlotGate(slotWorld([]));
+      const { world, start, notices } = makeWorld({ gate });
+      const watcher = yield* start;
+      world.there = "silent";
+      yield* watcher.tick;
+      yield* minutes(10);
+      world.rejecting = true;
+      yield* watcher.tick;
+      assert.deepStrictEqual(world.sent, [lostId(1)]);
+      // Rejected: its slot is free again at once, not held for a send that did not happen.
+      assert.strictEqual((yield* gate.usage)?.machine.used, 0);
+      world.rejecting = false;
+      for (let tick = 0; tick < 3; tick += 1) {
+        yield* minutes(1);
+        yield* watcher.tick;
+      }
+      // A restart in the same outage sends nothing for it either.
+      const restarted = yield* start;
+      yield* restarted.tick;
+      yield* minutes(10);
+      yield* restarted.tick;
+      assert.deepStrictEqual(world.sent, [lostId(1)]);
+      assert.strictEqual((yield* gate.usage)?.machine.used, 0);
+      assert.deepStrictEqual(yield* gate.line, []);
+      // It answers: no back notice for an outage the parent was never told of.
+      world.there = "answers";
+      yield* restarted.tick;
+      assert.deepStrictEqual(world.sent, [lostId(1)]);
+      // The next outage has its own id, and is told once.
+      world.there = "silent";
+      yield* restarted.tick;
+      yield* minutes(10);
+      yield* restarted.tick;
+      yield* minutes(1);
+      yield* restarted.tick;
+      assert.deepStrictEqual(world.sent, [lostId(1), lostId(2)]);
+      assert.deepStrictEqual(
+        notices().map((notice) => notice.commandId),
+        [lostId(2)],
+      );
+    }),
+  );
+
+  it.effect("a rejected back notice ends its outage: the next one is told again", () =>
+    Effect.gen(function* () {
+      const { world, start, notices } = makeWorld();
+      const watcher = yield* start;
+      world.there = "silent";
+      yield* watcher.tick;
+      yield* minutes(10);
+      yield* watcher.tick;
+      world.there = "answers";
+      world.rejecting = true;
+      yield* watcher.tick;
+      yield* watcher.tick;
+      assert.deepStrictEqual(world.sent, [lostId(1), backId(1)]);
+      world.rejecting = false;
+      // A restart reads the rejected receipt as the end of that outage too.
+      for (const watching of [watcher, yield* start]) {
+        world.there = "silent";
+        yield* watching.tick;
+        yield* minutes(10);
+        yield* watching.tick;
+        world.there = "answers";
+        yield* watching.tick;
+      }
+      assert.deepStrictEqual(world.sent, [
+        lostId(1),
+        backId(1),
+        lostId(2),
+        backId(2),
+        lostId(3),
+        backId(3),
+      ]);
+      assert.strictEqual(notices().length, 5);
     }),
   );
 });
