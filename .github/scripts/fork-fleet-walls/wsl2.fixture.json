@@ -20,7 +20,7 @@
     "etc/": "",
     "etc/wsl.conf": "[boot]\nsystemd=true\n[automount]\nenabled=true\n[interop]\nenabled=false\nappendWindowsPath=false\n[network]\ngenerateResolvConf=false\n",
     "etc/binfmt.d/WSLInterop.conf": "",
-    "proc/sys/user/max_user_namespaces": "15000\n",
+    "proc/sys/user/max_user_namespaces": "0\n",
     "etc/resolv.conf": "nameserver 1.1.1.1\nnameserver 9.9.9.9\n",
     "usr/bin/wslinfo": {
       "text": "#!/bin/sh\n[ \"$1\" = --networking-mode ] || exit 2\necho nat\nexit 0\n",
@@ -252,6 +252,7 @@
     ],
     "userns": [
       {
+        "proc/sys/user/max_user_namespaces": "15000\n",
         "proc/sys/kernel/seccomp/actions_avail": "kill_process kill_thread allow\n"
       }
     ],
