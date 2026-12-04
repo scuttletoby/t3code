@@ -46,6 +46,8 @@ Each run (one at a time: a flock; a second run exits at once):
     (default: the config's parentThreadId; a settled or gone one is skipped) ONE message
     (POST /api/fork/delegate/notify), at most every idleAlarm.everyMinutes (15), and logs every alarm.
 `slot-filler status` prints the live counts from T3, the queue, backlog and in-flight starts, and an `idle` line.
+`slot-filler add FILE` (or `-`, `--backlog`, `--check`) checks one item with the same rules at once and writes it into
+the queue (never over a file), so a bad field is refused when the item is added, not later at a start.
 Every decision is one log line; a waiting item is logged again only when its reason changes, so a run with nothing
 new writes nothing. A broken, empty or incomplete queue file is refused (logged) and kept where it is.
 
@@ -1113,6 +1115,11 @@ class Filler:
             return None, f'not JSON ({e})'
         if not isinstance(it, dict):
             return None, 'not a JSON object'
+        return self.check_item(it, stem, backlog)
+
+    def check_item(self, it, stem, backlog=False):
+        """(item, None) or (None, why refused) for a parsed item object that is (or will be) `<stem>.json`. The one
+        set of rules for the timer's read and for `slot-filler add`. Fills defaults into `it`."""
         if it.get('id') != stem or not ID_RE.fullmatch(stem):
             return None, f'"id" must equal the file name ({stem}) and use only letters, digits, . _ -'
         if not isinstance(it.get('title'), str) or not it['title'].strip():
@@ -3520,6 +3527,9 @@ class Filler:
         rec = dict(it, taskId=ans['taskId'], childThreadId=ans.get('childThreadId'), machine=intent['machine'],
                    requestId=intent['requestId'], parentThreadId=intent.get('parentThreadId'),
                    startedAt=started_at, chosenModel=chosen)
+        # What the item itself asked for (before the picks below may replace it): `add` tells a retry of the same
+        # item from another one under that id by these (same_started).
+        rec[ITEM_ASKED] = {k: it[k] for k in ITEM_ASKED_FIELDS if k in it}
         if tc is not None or ans_inst is not None or ans_model is not None or ans_options is not None:
             rec['account'] = instance
             rec['provider'] = provider
@@ -3588,20 +3598,8 @@ class Filler:
         return self.queue_files(self.inflight_dir)
 
     def clean_tmp(self):
-        try:
-            names = os.listdir(self.inflight_dir)
-        except (FileNotFoundError, NotADirectoryError):
-            return
-        for n in sorted(names):
-            path = os.path.join(self.inflight_dir, n)
-            try:
-                # Exactly what write_json leaves (<id>.json.tmp-<pid>): an id may hold ".", so a marker such as
-                # pr-1.json.tmp-7.json (ends in .json) is never one.
-                if TMP_RE.search(n) and time.time() - os.stat(path).st_mtime > TMP_STALE_S:
-                    os.remove(path)
-                    self.log(f'removed a half-written marker {n} (a write a stop cut short)')
-            except OSError:
-                pass
+        for n in clean_stale_tmp(self.inflight_dir):
+            self.log(f'removed a half-written marker {n} (a write a stop cut short)')
 
     def recover(self):
         """Markers a stopped run (or an unclear answer) left: ask again on the same machine with the same request id
@@ -3735,6 +3733,13 @@ class Filler:
         an old one; looked up once per run). A gone or archived parent still shows the children T3 lists for it."""
         return rec.get('taskId') in self.live_of(rec.get('parentThreadId') or self.cfg['parentThreadId'])
 
+    def runs_named_like(self, bid, ids):
+        """The ids of `ids` named like the runs (<bid>.r<n>) of a repeating backlog item `bid`: such an item and a run
+        would share one started/ and requests/ record. The timer refuses that repeating item while one is there;
+        `slot-filler add` refuses either side before it is written, with this same rule."""
+        run = re.compile(re.escape(bid) + r'\.r\d+')
+        return sorted(i for i in ids if run.fullmatch(i))
+
     def collect_backlog(self, queue_ids):
         """The backlog's items that may start now, each as the run it would be: a one-off keeps its id and moves to
         started/ like a queue item; a repeating one stays and each run is <id>.r<n>, never two runs at once."""
@@ -3762,7 +3767,7 @@ class Filler:
                 self.note(key, f'not starting backlog/{name}: it expired at {it["expires"]}; delete it')
                 continue
             rep = it.get('repeat')
-            clash = sorted(i for i in others if rep is not None and re.fullmatch(re.escape(bid) + r'\.r\d+', i))
+            clash = self.runs_named_like(bid, others) if rep is not None else []
             if clash:
                 self.note(key, f'refused backlog/{name}: another item is named like its runs ({", ".join(clash)}), '
                           'so they would share one started/ record: rename that item; kept')
@@ -4583,10 +4588,272 @@ def record_finding(cfg, run_id=None, task_id=None, pr=None, severity='confirmed'
     return entry
 
 
+ADD_MAX_BYTES = 1_000_000
+ADD_LOCK_WAIT_S = 120
+# The fields `add` takes: the ones README.md documents for an item. The timer itself ignores any other field; `add`
+# refuses one, since a misspelt field (`machine`, `readywhen`) would be ignored without a word.
+ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'priority', 'readyWhen', 'machines', 'account', 'model', 'effort', 'role',
+              'isolation', 'capacityMb', 'pr', 'prs', 'needs', 'provider', 'jobKind', 'tier', 'excludeFamilies',
+              'otherReviewerFamily', 'soleReviewer') + PARENT_KEYS
+# What a start may record from T3's answer (or its own pick) in place of the item's value: a retry after a start
+# cannot tell these from the item's, so same_started does not compare them (account: only that it is one of the item's).
+START_PICKS = ('account', 'provider', 'model', 'effort')
+# ... but a start records what the item asked for of these in `itemAsked`, so a retry is compared with that.
+ITEM_ASKED, ITEM_ASKED_FIELDS = 'itemAsked', ('provider', 'model', 'effort')
+ADD_BACKLOG_FIELDS = ('repeat', 'expires')
+ISOLATIONS = ('shared', 'worktree')
+
+
+def add_problem(f, it, backlog):
+    """None when a checked item may go into the queue (or the backlog) now, else why not: what the timer would only
+    find out later, at a start or never (an id that is taken, a kind that no allowed machine takes)."""
+    iid, name = it['id'], it['id'] + '.json'
+    known = ADD_FIELDS + (ADD_BACKLOG_FIELDS if backlog else ())
+    odd = sorted(k for k in it if k not in known)
+    if odd:
+        return (f'unknown field{"s" if len(odd) > 1 else ""} {", ".join(odd)[:200]} (an item has '
+                f'{", ".join(known)}; the filler writes its own fields itself)')
+    for k in ('model', 'effort', 'role'):
+        if k in it and not (isinstance(it[k], str) and it[k].strip()):
+            return f'"{k}" must be a non-empty string'
+    if 'isolation' in it and it['isolation'] not in ISOLATIONS:
+        return f'"isolation" must be one of {", ".join(ISOLATIONS)} (delegate_task\'s)'
+    pool = it.get('machines') or list(f.cfg['machines'])
+    takers = [m for m in pool if f.takes(m, it['kind'])]
+    if not takers:
+        return (f'no machine of {", ".join(pool)} takes "{it["kind"]}" items (their "kinds" in the config): '
+                'name another kind or other machines')
+    runs = [m for m in takers if f.accounts_on(m, it)]
+    if not runs:
+        jk = job_kind_of(it)
+        what = (f'no model of jobKind "{jk}" it may use has an account there (modelTiers, providers)' if jk is not None
+                else f'no "{it["provider"]}" account there (their "providers")' if it.get('provider')
+                else f'none of its accounts runs there (their "accounts")')
+        return f'no machine of {", ".join(takers)} can run it: {what}: name other machines or another model'
+    if 'workflowPush' in (it.get('needs') or []) and all(lacks_workflow_known(f, m) for m in runs):
+        return (f'it needs workflowPush, and no machine of {", ".join(runs)} can push workflow files (their GitHub '
+                f'token scopes, as last measured in {f.caps_path})')
+    if os.path.exists(os.path.join(f.inflight_dir, name)):
+        return f'a start of {iid} is in flight ({os.path.join(f.inflight_dir, name)}): use a new id'
+    queue_ids = {os.path.basename(p)[:-5] for p in f.queue_files()}
+    backlog_paths = f.queue_files(f.backlog_dir)
+    backlog_ids = {os.path.basename(p)[:-5] for p in backlog_paths}
+    # The timer refuses a repeating backlog item while another queue or backlog item is named like its runs
+    # (collect_backlog, the same runs_named_like): refuse both sides here, so the timer never has to.
+    if backlog and it.get('repeat') is not None:
+        clash = f.runs_named_like(iid, queue_ids | backlog_ids)
+        if clash:
+            return (f'it repeats, and its runs would be named like {", ".join(clash)[:200]} (they would share one '
+                    'started/ record, so the timer would refuse it): use a new id, or rename that item')
+    for path in backlog_paths:
+        bid = os.path.basename(path)[:-5]
+        if bid == iid or bid in queue_ids or not f.runs_named_like(bid, {iid}):
+            continue
+        other, bad = f.read_item(path, backlog=True)
+        exp = parse_time((other or {}).get('expires'))
+        if bad or other.get('repeat') is None or (exp is not None and f.w.now() >= exp):
+            continue        # the timer never runs that one, so it checks no clash for it
+        return (f'{iid} is named like the runs of the repeating backlog item {bid} (backlog/{bid}.json): they would '
+                f'share one started/ record, and the timer would refuse {bid} from then on: use a new id')
+    if backlog:
+        if os.path.exists(os.path.join(f.q, name)):
+            return f'the queue has an item with the id {iid}: use a new id'
+        if it.get('repeat') is None and os.path.exists(os.path.join(f.started_dir, name)):
+            return f'started/{name} exists (a one-off ran already): use a new id, or give it "repeat"'
+    else:
+        if os.path.exists(os.path.join(f.started_dir, name)):
+            return f'started/{name} exists (already started): use a new id'
+        if os.path.exists(os.path.join(f.backlog_dir, name)):
+            return f'the backlog has an item with the id {iid}: use a new id'
+    return None
+
+
+def lacks_workflow_known(f, name):
+    """Whether the machine is known, without asking anything, to lack workflowPush: this machine's token scopes as
+    last measured (capabilities.json, while kept) have no workflow scope. A linked machine's facts are read only by
+    a run (from its T3), so add counts it as one that may have it."""
+    if f.cfg['machines'][name].get('environmentId'):
+        return False
+    try:
+        c = (read_json(f.caps_path) or {}).get(name)
+    except (OSError, ValueError, AttributeError):
+        return False
+    if not (isinstance(c, dict) and isinstance(c.get('scopes'), list) and isinstance(c.get('at'), (int, float))):
+        return False
+    return 0 <= f.w.now().timestamp() - c['at'] < CAPS_TTL_S and 'workflow' not in c['scopes']
+
+
+def same_item(path, item):
+    try:
+        return read_json(path) == item
+    except (OSError, ValueError):
+        return False
+
+
+def same_started(path, it):
+    """Whether started/<id>.json is the start of this checked item: every field an item has is as the timer read
+    it (defaults filled in), except those the start may have picked (START_PICKS: `account` must still be one of the
+    item's, or a default) and `parentThreadId` when the item gives none (the start records the config's). Of those
+    picks, `provider`, `model` and `effort` are compared with what the item asked for, which a start records
+    (ITEM_ASKED); only a record from before that skips them."""
+    try:
+        rec = read_json(path)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(rec, dict):
+        return False
+    gone = object()
+    if any(rec.get(k, gone) != it.get(k, gone) for k in ADD_FIELDS + ADD_BACKLOG_FIELDS
+           if k not in START_PICKS and (k != 'parentThreadId' or k in it)):
+        return False
+    asked = rec.get(ITEM_ASKED)
+    if isinstance(asked, dict) and any(asked.get(k, gone) != it.get(k, gone) for k in ITEM_ASKED_FIELDS):
+        return False
+    return it.get('account') is None or rec.get('account') in account_list(it['account'])
+
+
+def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, wait_s=ADD_LOCK_WAIT_S):
+    """`slot-filler add`: check one item with the timer's own rules and write it as <queueDir>/<id>.json (or the
+    backlog's), never over a file that is there. 0 queued (or the same item is queued already; --check: it would
+    be), 3 refused (nothing written), 4 a filler run held the lock for wait_s seconds (nothing written).
+
+    It holds the timer's run lock from the check to the write, so no run starts or moves an item of that id
+    in between (a run that finds the lock held exits and the next one goes on). --check takes no lock and creates
+    nothing (no stateDir, no lock file): it writes nothing, so a run in between can only make its answer stale."""
+    out, err = out or sys.stdout, err or sys.stderr
+    if check:
+        return add_locked(cfg, text, backlog, check, world, out, err)
+    os.makedirs(cfg['stateDir'], exist_ok=True)
+    fd = os.open(os.path.join(cfg['stateDir'], 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        end = time.monotonic() + wait_s
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= end:
+                    print(f'slot-filler add: a filler run held its lock for {wait_s:g} s; nothing written, try again',
+                          file=err)
+                    return 4
+                time.sleep(0.2)
+        return add_locked(cfg, text, backlog, check, world, out, err)
+    finally:
+        os.close(fd)
+
+
+def add_locked(cfg, text, backlog, check, world, out, err):
+    f = Filler(cfg, world or World(cfg))
+    where = 'backlog' if backlog else 'queue'
+
+    def refuse(why):
+        print(f'slot-filler add: refused: {why}; nothing written', file=err)
+        return 3
+
+    try:
+        raw = json.loads(text)
+    except ValueError as e:
+        return refuse(f'not JSON ({e})')
+    if not isinstance(raw, dict):
+        return refuse('not a JSON object')
+    iid = raw.get('id')
+    if not isinstance(iid, str) or not ID_RE.match(iid):
+        return refuse('"id" is required and uses only letters, digits, . _ - (at most 100)')
+    it, why = f.check_item(json.loads(text), iid, backlog=backlog)   # a copy: the file keeps what was given
+    done = os.path.join(f.started_dir, iid + '.json')
+    if not why and (not backlog or it.get('repeat') is None) and same_started(done, it):
+        # a retry after the timer started it (say after a timeout): the same item, nothing to do
+        print(f'{iid}: already started, the same item ({done})', file=out)
+        return 0
+    folder = f.backlog_dir if backlog else f.q
+    path = os.path.join(folder, iid + '.json')
+    marker = os.path.join(f.inflight_dir, iid + '.json')
+    if not why and os.path.exists(marker) and same_item(path, raw):
+        # a retry while its start is in flight (T3's answer was unclear): the same item, nothing to do
+        print(f'{iid}: a start of it is in flight, the same item ({path})', file=out)
+        return 0
+    why = why or add_problem(f, it, backlog)
+    if why:
+        return refuse(f'{iid}: {why}')
+    if os.path.exists(path):
+        if same_item(path, raw):
+            print(f'{iid}: already in the {where}, the same item ({path})', file=out)
+            return 0
+        return refuse(f'{iid}: {path} exists with other content: use a new id, or change that file')
+    if check:
+        print(f'{iid}: ok, would be added to the {where} ({path})', file=out)
+        return 0
+    os.makedirs(folder, exist_ok=True)
+    clean_stale_tmp(folder)
+    tmp = f'{path}.tmp-{os.getpid()}'
+    try:
+        with open(tmp, 'w') as fh:
+            json.dump(raw, fh, indent=1, sort_keys=True)
+            fh.write('\n')
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.link(tmp, path)       # never over a file: a writer that got there first wins
+        except FileExistsError:
+            if same_item(path, raw):
+                print(f'{iid}: already in the {where}, the same item ({path})', file=out)
+                return 0
+            return refuse(f'{iid}: {path} was written meanwhile with other content: use a new id')
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    print(f'{iid}: added to the {where} ({path})', file=out)
+    return 0
+
+
+def clean_stale_tmp(folder):
+    """Removes what a stopped write left in folder (write_json's or add's <id>.json.tmp-<pid>, which no reader takes
+    as a marker or an item) once it is TMP_STALE_S old; the names removed."""
+    try:
+        names = os.listdir(folder)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    gone = []
+    for n in sorted(names):
+        path = os.path.join(folder, n)
+        try:
+            # Exactly what write_json leaves (<id>.json.tmp-<pid>): an id may hold ".", so a marker such as
+            # pr-1.json.tmp-7.json (ends in .json) is never one.
+            if TMP_RE.search(n) and time.time() - os.stat(path).st_mtime > TMP_STALE_S:
+                os.remove(path)
+                gone.append(n)
+        except OSError:
+            pass
+    return gone
+
+
+def read_text(arg):
+    """The item text of FILE, or stdin for '-'; None when it cannot be read or is too big."""
+    try:
+        if arg == '-':
+            text = sys.stdin.read(ADD_MAX_BYTES + 1)
+        else:
+            with open(expand(arg)) as fh:
+                text = fh.read(ADD_MAX_BYTES + 1)
+    except (OSError, UnicodeDecodeError) as e:
+        print(f'slot-filler add: cannot read {arg} ({e})', file=sys.stderr)
+        return None
+    if len(text) > ADD_MAX_BYTES:
+        print(f'slot-filler add: {arg} is over {ADD_MAX_BYTES} bytes', file=sys.stderr)
+        return None
+    return text
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description='Fill free agent slots from a queue folder (one run), show the '
-                                             'state (status), or record a confirmed finding (record-finding).')
-    ap.add_argument('command', nargs='?', default='run', choices=('run', 'status', 'record-finding'))
+                                             'state (status), record a confirmed finding (record-finding), '
+                                             'or check and queue one item (add FILE, - for stdin).')
+    ap.add_argument('command', nargs='?', default='run', choices=('run', 'status', 'record-finding', 'add'))
+    ap.add_argument('file', nargs='?', help='add: the item JSON file, or - for stdin')
+    ap.add_argument('--backlog', action='store_true', help='add: into the backlog folder, not the queue')
+    ap.add_argument('--check', action='store_true', help='add: check only, write nothing')
     ap.add_argument('--config', default=os.environ.get('SLOT_FILLER_CONFIG', '~/.config/slot-filler/config.json'))
     ap.add_argument('--run-id')
     ap.add_argument('--task-id')
@@ -4600,6 +4867,8 @@ def main(argv=None):
     ap.add_argument('--family')
     ap.add_argument('--job-kind')
     a = ap.parse_args(argv)
+    if (a.command == 'add') != (a.file is not None) or (a.command != 'add' and (a.backlog or a.check)):
+        ap.error('add takes one FILE (or -); run, status and record-finding take none, and no --backlog or --check')
     try:
         cfg = load_config(expand(a.config))
     except ConfigError as e:
@@ -4615,6 +4884,9 @@ def main(argv=None):
             return 2
         print(json.dumps(entry, sort_keys=True))
         return 0
+    if a.command == 'add':
+        text = read_text(a.file)
+        return 2 if text is None else add(cfg, text, backlog=a.backlog, check=a.check)
     return status(cfg) if a.command == 'status' else run_once(cfg)
 
 

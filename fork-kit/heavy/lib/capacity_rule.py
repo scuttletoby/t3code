@@ -246,7 +246,8 @@ def _read_facts(rule, facts):
     for piece in facts['pieces']:
         rec = piece if isinstance(piece, dict) else {}
         pieces.append({'kind': rec['kind'] if isinstance(rec.get('kind'), str) else '',
-                       'demandMb': reading(rec.get('demandMb')), 'declaredMb': rec.get('declaredMb')})
+                       'demandMb': reading(rec.get('demandMb')), 'declaredMb': rec.get('declaredMb'),
+                       'unlearned': rec.get('unlearned') is True})
     reservations = facts.get('reservations')
     reservations = [] if reservations is None else reservations
     if not isinstance(reservations, list):
@@ -342,7 +343,8 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
     for p in r['pieces']:
         pk = capacity_kind(rule, p['kind'])
         live.append({'kind': pk, 'group': rule['kinds'][pk]['group'],
-                     'cost': cost_of(rule, pk, learned, p['declaredMb']), 'demandMb': p['demandMb']})
+                     'cost': cost_of(rule, pk, None if p['unlearned'] else learned, p['declaredMb']),
+                     'demandMb': p['demandMb']})
     owed = sum(max(0, p['cost']['mb'] - p['demandMb']) for p in live)
     free = r['availableMb'] - margin - owed - r['reservedMb']
     pressure = _pressure_of(rule, r, margin, previous, now_ms)
@@ -407,6 +409,36 @@ def fill(rule, facts, steps, learned=None, previous=None, now_ms=None):
         admitted.append(count)
         stopped.append(stop)
     return {'admitted': admitted, 'stoppedBy': stopped}
+
+
+# ---------- slotObserve.ts: learned agent costs (dynamic slots D5) ----------
+# The server's numbers, kept here as the server keeps them in its code; agent-learning.json holds both to them.
+
+AGENT_PEAK_RUNS = 20            # finished runs a kind's learned cost looks back on
+AGENT_RUNS_TO_LOWER = 10        # finished runs before a learned cost may go below the start cost
+PEAK_HEADROOM_PERCENT = 115     # a learned cost is the highest peak plus this much...
+PEAK_ROUND_MB = 128             # ...rounded up to this many MB
+
+
+def record_agent_peak(runs, peak_mb):
+    """recordAgentPeak for one kind: `runs` with one more finished run. A peak that is not a positive finite number
+    (an agent always uses memory) is no run, so it never counts toward AGENT_RUNS_TO_LOWER."""
+    if not (is_num(peak_mb) and peak_mb > 0):
+        return list(runs)
+    return (list(runs) + [math.ceil(peak_mb)])[-AGENT_PEAK_RUNS:]
+
+
+def learned_agent_mb(rule, runs, kind):
+    """learnedAgentMb: the highest of the kind's last runs x 1.15, rounded up to 128 MB, at most maxPercent of the
+    start cost. Below AGENT_RUNS_TO_LOWER runs the start cost is the floor (few runs only raise it); from then on
+    the rule's minPercent of it."""
+    start = rule['kinds'][kind]['startMb']
+    if not runs:
+        return start
+    learned = math.ceil((max(runs) * PEAK_HEADROOM_PERCENT) / (100 * PEAK_ROUND_MB)) * PEAK_ROUND_MB
+    lo, hi = rule['learnedBounds']['minPercent'], rule['learnedBounds']['maxPercent']
+    floor = math.ceil((start * lo) / 100) if len(runs) >= AGENT_RUNS_TO_LOWER else start
+    return min(math.floor((start * hi) / 100), learned if learned > floor else floor)
 
 
 # ---------- capacityVectors.ts ----------

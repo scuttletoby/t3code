@@ -77,6 +77,9 @@ describe("fork delegation checks: upstream seat calls", () => {
       remoteWorktree: [delegateTask, 1],
       // A remote task's status reads its prompts there, over upstream's fixed false/null.
       remotePrompts: [remoteReadBody(source), 1],
+      // delegate_task's blocking wait ends when a person's steer arrives, and says so (steerIn.ts).
+      steerEndsWait: [source, 1],
+      steerNote: [source, 1],
     } as const;
     for (const [seat, [body, expected]] of Object.entries(seats)) {
       assert.strictEqual(count(body, `delegateChecks.${seat}(`), expected, `seat ${seat}`);
@@ -114,10 +117,10 @@ describe("fork delegation checks: upstream seat calls", () => {
 
   it("the fork lines in the upstream file stay pinned", () => {
     // New fork lines go through fork/delegateChecks.ts; raise this only with a reason in the PR.
-    // 8: endsTaskWait's seat (a module function) is one call. 9: seat 2's command id and input
-    // (the sub-agent's MCP profile pick: the child's id follows from the command id). 11: placement
-    // P7, seat 1's isolation and the remote path's pushed worktree child.
-    assert.strictEqual(count(source, "// Fork:"), 11);
+    // 8: endsTaskWait's seat. 9: seat 2's command id and input (the sub-agent's MCP profile).
+    // 11: placement P7 (seat 1's isolation, the remote pushed worktree child). 13: a person's
+    // steer ends the task wait, and its read says so (fork/steerIn.ts).
+    assert.strictEqual(count(source, "// Fork:"), 13);
   });
 });
 
@@ -568,6 +571,26 @@ describe("fork delegation checks: a child's own options", () => {
         "a remote target reads settings once, for the model policy alone",
       );
     }).pipe(Effect.provide(settingsCounted(reads))),
+  );
+
+  const dropReads = { count: 0 };
+  it.effect("create_threads reads settings once for its own options and the account order", () =>
+    Effect.gen(function* () {
+      const checks = yield* DelegateChecks.make(host);
+      // The call names its model but not the `agent` option, which could be dropped: the one read
+      // that serves the account order says the policy is off, so the option stays. The other reads
+      // are the MCP profile check, the outside input mark and the model policy.
+      const given = agentTarget([effort, agent]);
+      const created = yield* checks.beforeCreateThread({
+        isRetry: false,
+        child,
+        parent,
+        requested: { model: "big-pickle", options: [effort] },
+        target: given,
+      });
+      assert.strictEqual(created.target, given);
+      assert.strictEqual(dropReads.count, 4);
+    }).pipe(Effect.provide(settingsCounted(dropReads))),
   );
 });
 
