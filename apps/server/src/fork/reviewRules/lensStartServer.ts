@@ -19,6 +19,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import { McpSchema } from "effect/ai";
 
@@ -239,6 +240,8 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
   const projects = yield* ProjectService.ProjectService;
   const enrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
   const settingsService = yield* ServerSettingsService;
+  // The server's own life: its background steps run in it and stop with it, never past a shutdown.
+  const scope = yield* Scope.Scope;
   const runner = yield* ProcessRunner.ProcessRunner;
   const config = yield* ServerConfig;
   const children = yield* LensChildren.make(config.stateDir);
@@ -773,7 +776,8 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
     ) {
       // After the report's answer, never holding it up: a step that fails is logged, and the next report runs it.
       // One pull request's steps take turns in the runner (roundRun.ts); other pull requests never wait on them.
-      yield* Effect.forkDetach(
+      // In the server's scope, not the request's: the step outlives the report, never the server.
+      yield* Effect.forkIn(
         roundRunner
           .afterReport({
             projectId: args.projectId,
@@ -795,6 +799,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
               ),
             ),
           ),
+        scope,
       );
     }
     return answer;
@@ -1109,13 +1114,14 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
             ),
         });
   if (roundRunner !== null) {
-    // Sends a restart left half-way go out now, without a further report.
-    yield* Effect.forkDetach(
+    // Sends a restart left half-way go out now, without a further report. A stop leaves them pending for the next start.
+    yield* Effect.forkIn(
       roundRunner.resume.pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning(`review rounds: resuming sends: ${String(cause).slice(0, 300)}`),
         ),
       ),
+      scope,
     );
   }
 
