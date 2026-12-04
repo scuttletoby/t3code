@@ -1,6 +1,7 @@
 /**
  * Fork: the one step in ThreadManagementService.dispatch. It refuses changes to the kept assistant's
- * thread (fork/assistantKeep.ts), then checks an agent's MCP command that names a model, or a fork,
+ * thread (fork/assistantKeep.ts) and a link's send naming a sender it does not own
+ * (fork/linkedSenderOwner.ts), then checks an agent's MCP command that names a model, or a fork,
  * against the model policy, unless its route checked its picks or it is a replay.
  */
 import type { ModelSelection, OrchestrationV2ServerCommand } from "@t3tools/contracts";
@@ -16,6 +17,7 @@ import {
 } from "../orchestration-v2/Orchestrator.ts";
 import type * as ServerSettings from "../serverSettings.ts";
 import { assistantCommandProblem } from "./assistantKeep.ts";
+import * as LinkedSenderOwner from "./linkedSenderOwner.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
 
 /** An agent's call: a thread bound to the session, or a linked machine's call naming its thread. */
@@ -156,6 +158,7 @@ export const check = Effect.fn("ModelPolicyBackstop.check")(function* (
 ) {
   yield* keptAssistantCheck(command, serverSettings);
   const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+  yield* LinkedSenderOwner.check(command, Option.getOrUndefined(scope), orchestrator);
   if (Option.isNone(scope) || !agentCall(scope.value)) return;
   if (ModelPolicyCheck.routeCheckedCall(scope.value)) return;
   const selection = selectionOf(command, orchestrator);

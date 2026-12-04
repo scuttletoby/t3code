@@ -476,7 +476,8 @@ describe("own task and own run, by the records", () => {
         { id: parentMessage, createdBy: "agent", senderThreadId: caller },
         { id: ownerTyped, createdBy: "user" },
         { id: otherAgent, createdBy: "agent", senderThreadId: ThreadId.make("another-agent") },
-        { id: serverWake, createdBy: "agent", creationSource: "server" },
+        // As a wait's wake writes it (waits/WaitDelivery.ts): no sender thread.
+        { id: serverWake, createdBy: "agent", creationSource: "mcp" },
       ],
       contextTransfers: [],
     }) as never as Parameters<typeof requestInLocalTask>[1];
@@ -554,7 +555,8 @@ describe("own task and own run, by the records", () => {
   const here = EnvironmentId.make("env-here");
   const sender = { environmentId: here, threadId: caller, title: "orchestrator" };
   const link = { sessionId: "link-session", senderThread: sender };
-  const firstMessage = MessageId.make("message:first");
+  // t3_thread_launch gives the launch's own message the thread's id.
+  const firstMessage = MessageId.make(remote);
   const linkMessage = MessageId.make("message:link");
   const ownerMessage = MessageId.make("message:owner");
   const otherThreadMessage = MessageId.make("message:other-thread");
@@ -602,7 +604,8 @@ describe("own task and own run, by the records", () => {
         { id: otherThreadMessage, createdBy: "agent", senderThreadId: ThreadId.make("t-here") },
         // A local MCP client with no thread, or a link call that names no sender thread.
         { id: noThreadMessage, createdBy: "agent", creationSource: "mcp" },
-        { id: wakeMessage, createdBy: "agent", creationSource: "server" },
+        // A wait's wake (waits/WaitDelivery.ts) writes the same shape as a send with no sender.
+        { id: wakeMessage, createdBy: "agent", creationSource: "mcp" },
       ],
     } as never as Parameters<typeof requestInLinkedTask>[0];
   };
@@ -637,6 +640,14 @@ describe("own task and own run, by the records", () => {
         message,
       );
     }
+  });
+
+  it("there: is the first run of a thread launched empty not the task's when a wake or a send with no sender started it?", () => {
+    // The launch sent no message, so the first run's message is not the launch's own.
+    for (const message of [noThreadMessage, wakeMessage]) {
+      assert.isFalse(requestInLinkedTask(linkedRecords({ message }), requestId, link), message);
+    }
+    assert.isTrue(requestInLinkedTask(linkedRecords({ message: firstMessage }), requestId, link));
   });
 
   it("there: is a thread the link did not delegate from this sender refused?", () => {
