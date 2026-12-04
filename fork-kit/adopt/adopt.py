@@ -1,4 +1,4 @@
-"""adopt: set a repository up for the fork kit from one template (#850). Part 1: the GitHub side, read only.
+"""adopt: set a repository up for the fork kit from one template (#850). Apply repository settings from a checked template.
 
   github show   print a repository's GitHub setup (its own rulesets, the Actions settings, the Actions secret
                 names) in the template's form: the list to trim into a template, each secret with an empty "why"
@@ -12,6 +12,7 @@ GitHub only, through `gh api` with the caller's token (reading rulesets, Actions
 admin on the repository). Python standard library only. Usage: README.md next to this file.
 """
 import argparse, difflib, json, re, subprocess, sys
+from pathlib import Path
 
 REPOSITORY = re.compile(r'^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$')
 SECRET_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
@@ -150,6 +151,15 @@ def parse_template(raw):
     return template
 
 
+def unique_keys(pairs):
+    unique = {}
+    for key, value in pairs:
+        if key in unique:
+            raise ValueError(f'key {key!r} is named twice')
+        unique[key] = value
+    return unique
+
+
 def load_template(path):
     try:
         with open(path, encoding='utf-8') as f:
@@ -159,7 +169,7 @@ def load_template(path):
     if not text.strip():
         raise TemplateError(f'template {path}: the file is empty')
     try:
-        raw = json.loads(text)
+        raw = json.loads(text, object_pairs_hook=unique_keys)
     except ValueError as e:
         raise TemplateError(f'template {path}: not JSON ({e})')
     return parse_template(raw)
@@ -167,9 +177,9 @@ def load_template(path):
 
 # Reading the repository.
 
-def gh_run(*args):
+def gh_run(*args, input=None):
     try:
-        return subprocess.run(['gh', *args], text=True, capture_output=True)
+        return subprocess.run(['gh', *args], text=True, capture_output=True, input=input)
     except FileNotFoundError:
         raise ReadError('gh (the GitHub CLI) is not on PATH: install it from https://cli.github.com and sign in'
                         ' with gh auth login')
@@ -210,13 +220,17 @@ def read_repo(gh, repo):
     """The repository's own rulesets (not an organisation's), its Actions settings and its Actions secret names.
     Every read must succeed: a refused one stops the run, nothing is guessed."""
     ids = _api(gh, f'repos/{repo}/rulesets?includes_parents=false&per_page=100', paginate=True, jq='.[] | .id')
+    if any(type(rid) is not int or rid <= 0 for rid in ids) or len(set(ids)) != len(ids):
+        raise ReadError('GitHub returned invalid or duplicate ruleset IDs')
     rulesets = [_repo_ruleset(_api(gh, f'repos/{repo}/rulesets/{i}')) for i in ids]
-    actions = {}
+    actions, action_settings = {}, {}
     for endpoint in dict.fromkeys(e for _, e in ACTIONS.values()):
         values = _api(gh, f'repos/{repo}/{endpoint}')
+        action_settings[endpoint] = values
         actions.update({k: values.get(k) for k, (_, e) in ACTIONS.items() if e == endpoint})
     secrets = _api(gh, f'repos/{repo}/actions/secrets?per_page=100', paginate=True, jq='.secrets[] | .name | @json')
-    return {'rulesets': rulesets, 'actions': actions, 'secrets': sorted(secrets)}
+    return {'rulesets': rulesets, 'rule_ids': ids, 'actions': actions,
+            'action_settings': action_settings, 'secrets': sorted(secrets)}
 
 
 def show(repo_state):
@@ -318,13 +332,88 @@ def plan(template, repo_state):
     return changes, left
 
 
+def _with_defaults(want, current):
+    """Overlay named parameters while keeping an existing check's integration and other unnamed fields."""
+    if isinstance(want, dict) and isinstance(current, dict):
+        return {**current, **{key: _with_defaults(value, current.get(key)) for key, value in want.items()}}
+    if isinstance(want, list) and isinstance(current, list):
+        remaining = list(current)
+        result = []
+        for item in want:
+            index = next((i for i, old in enumerate(remaining) if matches(item, old)), None)
+            result.append(item if index is None else _with_defaults(item, remaining.pop(index)))
+        return result
+    return want
+
+
+def _desired_ruleset(want, current):
+    old_rules = {rule['type']: rule for rule in current['rules']} if current else {}
+    rules = []
+    for rule in want['rules']:
+        kind = rule['type']
+        old = old_rules.get(kind, {}).get('parameters', {})
+        params = _with_defaults({**STRONG_DEFAULTS.get(kind, {}), **rule.get('parameters', {})}, old)
+        rules.append({'type': kind, **({'parameters': params} if params else {})})
+    return {**want, 'rules': rules}
+
+
+def write_plan(template, state):
+    """Validate the entire mutation plan before writing anything. Paths are relative to repos/<repo>."""
+    writes = []
+    for wanted in template['rulesets']:
+        name = wanted['name']
+        same = [(rid, rule) for rid, rule in zip(state['rule_ids'], state['rulesets']) if rule['name'] == name]
+        if len(same) > 1:
+            raise ReadError(f'ruleset "{name}": several rulesets have this name. Rename the duplicate first.')
+        if not same:
+            writes.append(('POST', 'rulesets', _desired_ruleset(wanted, None)))
+            continue
+        rid, current = same[0]
+        if current['target'] != wanted['target']:
+            raise ReadError(f'ruleset "{name}": target differs. Rename the existing ruleset before applying.')
+        if _ruleset_changes(wanted, current):
+            writes.append(('PUT', f'rulesets/{rid}', _desired_ruleset(wanted, current)))
+    for endpoint, current in state['action_settings'].items():
+        keys = [key for key, (_, path) in ACTIONS.items() if path == endpoint]
+        requested = {key: template['actions'][key] for key in keys if key in template['actions']}
+        if not requested or matches(requested, current):
+            continue
+        # GitHub requires enabled even if only allowed_actions changes. Carry forward known settings
+        # on each PUT, including the SHA pin requirement an earlier template couldn't configure.
+        keys += ['sha_pinning_required'] if endpoint == 'actions/permissions' else []
+        payload = {**{key: current[key] for key in keys if current.get(key) is not None}, **requested}
+        if endpoint == 'actions/permissions' and type(payload.get('enabled')) is not bool:
+            raise ReadError('GitHub did not report whether Actions is enabled')
+        writes.append(('PUT', endpoint, payload))
+    return writes
+
+
+def apply(template, state, gh, repo, out):
+    writes = write_plan(template, state)
+    for method, path, body in writes:
+        endpoint = f'repos/{repo}/{path}'
+        result = gh('api', '--method', method, endpoint, '--input', '-', input=json.dumps(body))
+        if result.returncode:
+            detail = (result.stderr or '').strip()[:300] or 'no message'
+            raise ReadError(f'{method} {endpoint} failed: {detail}. Rerun plan to see what remains.')
+        out(f'applied {method} {path}')
+    return plan(template, read_repo(gh, repo))[0] if writes else plan(template, state)[0]
+
+
 # The command line.
 
 def cli(argv=None, gh=None, out=print, err=None):
     gh = gh or gh_run
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ['project']:
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from project import main
+        return main(argv[1:], gh=gh)
     err = err or (lambda text: print(text, file=sys.stderr))
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     sub = p.add_subparsers(dest='area', required=True)
+    sub.add_parser('project', help='set up, check, and update a project checkout')
     g = sub.add_parser('github', help='the repository\'s GitHub side: rulesets, Actions settings, secrets')
     gsub = g.add_subparsers(dest='command', required=True)
     s = gsub.add_parser('show', help='print the repository\'s setup in the template\'s form')
@@ -332,6 +421,9 @@ def cli(argv=None, gh=None, out=print, err=None):
     pl = gsub.add_parser('plan', help='print what differs from the template (writes nothing)')
     pl.add_argument('--repo', required=True, help='owner/name')
     pl.add_argument('--template', required=True, help='the template file (JSON)')
+    ap = gsub.add_parser('apply', help='print and apply the plan, then verify the result')
+    ap.add_argument('--repo', required=True, help='owner/name')
+    ap.add_argument('--template', required=True, help='the template file (JSON)')
     c = gsub.add_parser('check', help='check a template (no GitHub access)')
     c.add_argument('--template', required=True, help='the template file (JSON)')
     try:
@@ -339,7 +431,7 @@ def cli(argv=None, gh=None, out=print, err=None):
     except SystemExit as e:   # a usage error (argparse's 2) is a refusal, not "something differs"
         return 0 if e.code in (0, None) else 1
     try:
-        if a.command in ('plan', 'check'):
+        if a.command in ('plan', 'apply', 'check'):
             template = load_template(a.template)
         if a.command == 'check':
             out(f'template {a.template}: {len(template["rulesets"])} rulesets, {len(template["actions"])} Actions'
@@ -365,6 +457,10 @@ def cli(argv=None, gh=None, out=print, err=None):
             out(f'plan for {a.repo} from {a.template}: nothing to change')
         if left:
             out(f'left alone (not in the template): {"; ".join(left)}')
+        if a.command == 'apply':
+            changes = apply(template, state, gh, a.repo, out)
+            for change in changes:
+                out(f'remaining: {change}')
         return 2 if changes else 0
     except (TemplateError, ReadError) as e:
         err(f'adopt: {e}')
