@@ -5547,8 +5547,13 @@ class PipedShellTextReadAsHandedOnTest(Case):
                 (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
 
     def mutant(self, cmds, target, name, value):
-        """Every cmd passes with `target.name` swapped for value (the fix taken out)."""
-        with mock.patch.object(target, name, value):
+        """Every cmd passes with `target.name` swapped for value (the fix taken out). The #1208 rules for names
+        handed to a shell (the allow-list of -c texts, xargs' names read as scripts) refuse many of these on their
+        own, so they are off here: each fix must hold without them."""
+        g = self.g
+        with mock.patch.object(target, name, value), mock.patch.object(g, 'name_text_reason', lambda t, w: None), \
+                mock.patch.object(g, 'xargs_names_reason', lambda toks, ctx, loose: None), \
+                mock.patch.object(g, 'handed_text_writes', lambda toks: False):
             for cmd in cmds:
                 with self.subTest(mutant=name, cmd=cmd):
                     self.assertIsNone(self.decide(cmd), f'{name} mutant')
@@ -5788,8 +5793,10 @@ class ShellWrappersLinksAndFoldersTest(Case):
 
     def test_a_shell_by_its_variable_or_its_own_words(self):
         self.check(self.SHELLS, True)
-        self.check(['echo $SHELL', '"$SHELL" -c "echo hi"', "bash -c 'exec \"$0\"' ok.sh", 'cat ok.sh | "$SHELL"'],
-                   False)
+        self.check(['echo $SHELL', '"$SHELL" -c "echo hi"', 'cat ok.sh | "$SHELL"'], False)
+        # a -c text that runs a word it is handed refuses even when the script is harmless: the #1208 allow-list is
+        # the only proof (PR #1429 round 2)
+        self.check(["bash -c 'exec \"$0\"' ok.sh"], True)
         self.mutant(self.SHELLS[:1], self.g, 'base_env', lambda home, shell=None: {'HOME': home})
         self.mutant(self.SHELLS[1:], self.g, 'c_bound', lambda toks, h, tail=None, rep=None: None)
 
@@ -5800,10 +5807,11 @@ class ShellWrappersLinksAndFoldersTest(Case):
 
     def test_a_written_file_named_by_a_parameter_or_from_another_folder(self):
         self.check(self.POSITIONAL + self.MOVED, True)
-        self.check(["sh -c 'sh \"$1\"' _ ok.sh", "echo 'echo hi' > y.sh; sh -c 'sh \"$1\"' _ y.sh",
-                    "bash -c 'cd /tmp; ls'", 'mkdir sub; env -C sub make',
+        self.check(["bash -c 'cd /tmp; ls'", 'mkdir sub; env -C sub make',
                     "rev x.rev > y.sh; sh -c 'echo \"$1\"' _ y.sh"],
                    False)
+        # harmless, but a -c text that runs a word it is handed passes only on the #1208 allow-list (PR #1429 round 2)
+        self.check(["sh -c 'sh \"$1\"' _ ok.sh", "echo 'echo hi' > y.sh; sh -c 'sh \"$1\"' _ y.sh"], True)
         self.mutant(self.POSITIONAL, self.g, 'c_bound', lambda toks, h, tail=None, rep=None: None)
         self.mutant(self.MOVED[1:], self.g, 'chdir_of', lambda toks, h: None)
 
@@ -5930,8 +5938,10 @@ class ShellTextEnvLinksAndXargsInputTest(Case):
 
     def test_a_written_file_named_by_moved_parameters(self):
         self.check(self.POS2, True)
-        self.check(["sh -c 'for f; do sh \"$f\"; done' _ ok.sh", "sh -c 'for f; do sh -n \"$f\"; done' _ ok.sh",
+        self.check(["sh -c 'for f; do sh -n \"$f\"; done' _ ok.sh",
                     "rev x.rev > y.txt; sh -c 'for f; do wc -l \"$f\"; done' _ ok.sh"], False)
+        # harmless, but off the #1208 allow-list of texts handed names (PR #1429 round 2)
+        self.check(["sh -c 'for f; do sh \"$f\"; done' _ ok.sh"], True)
         self.mutant(self.POS2[:2], self.g, 'moves_positionals', lambda text: False)
 
     STARTS = ['rev x.rev > y.sh; bash --init-file y.sh -i', 'rev x.rev > y.sh; BASH_ENV=y.sh ./ok.sh',
@@ -6340,6 +6350,15 @@ class ScriptRunnersTest(Case):
                                 'echo aqoff.shq | xargs -d q -n1 bash', """echo "o'f'f.sh" | xargs bash"""])
         # NUL-split names are whole, and a clean name passes
         self.check(['find nl -type f -print0 | xargs -0 -n1 bash', 'ls dq | xargs -n1 bash'], False)
+
+    def test_a_name_that_starts_with_a_dash_is_a_flag(self):
+        # xargs hands bash `-c` and then the next name: `bash -c TEXT` runs that name as shell text, which is no file
+        # the guard reads as a script (the names come from a file, a listing or a filter of it)
+        self.write('fl.txt', f'-c\n{self.DIS}\n', 0o644)
+        self.write('ls/-c', 'x\n', 0o644)
+        self.write('ls/ok.sh', 'echo ok\n', 0o644)
+        self.check(["cat fl.txt | xargs -d '\\n' bash", "sort fl.txt | xargs -d '\\n' bash",
+                    "xargs -d '\\n' bash < fl.txt", 'echo -c ok.sh | xargs bash', 'ls ls | xargs bash'], True)
 
     def test_round2_a_runner_that_writes_a_file_a_later_command_runs(self):
         # find -exec cp/mv/ln, uniq IN OUT and git --output=F write a file; a later `bash n.sh` must not pass

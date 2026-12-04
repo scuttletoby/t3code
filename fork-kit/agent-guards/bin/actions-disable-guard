@@ -5169,6 +5169,8 @@ def text_names(texts, ctx, split=''):
     words = name_words(texts, split)
     if len(words) > LIST_SCAN:
         return [], f'more names than the {LIST_SCAN} it looks through'
+    if any(w.startswith('-') for w in words):   # -c then eval "$(..)": bash -c runs the next name as shell text
+        return [], 'names that start with - (a flag such as -c, which runs the next name as shell text)'
     return [q for w in sorted(words) if w and not hidden(w) for d in folders(ctx) for q in [resolve_path(w, d)]
             if os.path.isfile(q)], None
 
@@ -5435,6 +5437,10 @@ def xargs_names_reason(toks, ctx, loose):
                       'blank, a quote, a backslash or the -d character), so xargs hands on parts of it that the '
                       'guard did not read', 'Use `find .. -print0 | xargs -0 ..`, or ' + NAMES_HINT[0].lower() +
                       NAMES_HINT[1:])
+    flag = next((n for p in files for n in printed_names(p, ctx) if n.startswith('-')), None)
+    if flag is not None:   # `-c` then `eval "$(..)"`: xargs hands bash -c TEXT, a flag, not a script's name
+        return reason(f'{who}, and the name {redact(flag)} starts with -, so `{redact(shell)}` takes it as a flag '
+                      '(-c runs the next name as shell text), not as the name of a script', NAMES_HINT)
     w = written_name(ctx, keep)
     if w:
         return written_reason(w, who)
@@ -5674,6 +5680,10 @@ def nt_word_why(word, loop):
 def nt_command_why(words, loop):
     """(what is not allowed in this command, whether it writes)."""
     cmd = nt_lit(words[0]) if words[0][2] else None
+    lits = [nt_lit(w) for w in words[1:]]
+    if cmd in SHELLS - {'busybox'} and len(lits) == 2 and lits[0] == '-n' and nt_names(words[2]):
+        why = nt_word_why(words[2], loop)   # bash -n "$0": reads the script, runs none of it (syntax_only)
+        return why, False
     if cmd not in NAME_TEXT_READERS:
         return (f'`{redact(cmd)}`' if cmd else 'a command word made at run time'), False
     args = words[1:]
@@ -7238,6 +7248,8 @@ def stdin_sink(toks, depth=0):
     h, via = head(toks)
     if 'xargs' in via:   # .. | xargs -0 sh -c, .. | xargs -I{} sh -c {}: what xargs reads is the script
         # .. | xargs -n4 env: no command word of xargs' own, so what it reads is the command (#1477)
+        if xargs_names_scripts(toks):   # ls | xargs bash: the names are scripts, read by xargs_names_reason
+            return ''
         return 'shell' if xargs_input_script(toks, h) or h is None and xargs_runs_words(toks, via) else ''
     if bare_shell(toks):
         return 'shell'
@@ -7258,6 +7270,15 @@ def stdin_sink(toks, depth=0):
             and stdin_runs(toks, '', False):
         return 'code'
     return ''
+
+
+def xargs_names_scripts(toks):
+    """xargs that runs a bare shell word (`ls | xargs bash`, `xargs -0 -n1 sh`): each word it reads is the name of
+    a script the shell runs, so its input is names, judged by xargs_names_reason, not shell text (#1208)."""
+    at = next(i for i, t in enumerate(toks) if os.path.basename(t) == 'xargs')
+    start, repl = xargs_command(toks, at)
+    return repl is None and start == len(toks) - 1 and not hidden(toks[start]) and \
+        os.path.basename(toks[start]) in SHELLS - {'busybox'}
 
 
 def xargs_input_script(toks, h):
