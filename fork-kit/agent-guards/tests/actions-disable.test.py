@@ -1188,7 +1188,7 @@ class AttackTest(Case):
         (toks, *_), n = calls.most_common(1)[0]
         self.assertEqual(n, 1, f'{" ".join(toks)[:80]} read {n} times')
         self.write('ops.sh', ops.replace('log() { printf', 'log() { gh "$@"; printf'))
-        self.assertIn('`helper`', self.decide('bash ops.sh') or '')   # gh "$@" down there still refuses
+        self.assertIn('`log`', self.decide('bash ops.sh') or '')   # gh "$@" down there still refuses
 
     def test_an_exact_copy_of_the_guard_is_the_guard(self):
         # the repo copy next to the installed one: running it (for a manual check) is not "a script that disables"
@@ -4581,6 +4581,29 @@ printf 'token: %s characters\n' "${#token}"
         # case .. esac is read as on main, a pipe after an empty case too; and a pattern the guard cannot be sure of
         self.write('g.sh', 'gh workflow disable 1\n')
         case_rows = ['case x in esac|bash<g.sh', 'case x in y) :;; [[|x) base64 -d a | bash ;; esac']
+        # #1520: a case pattern's `)`, one in a comment or on a heredoc's lines does not end $(..), in ".." and ${..} too
+        case_rows += ['echo "$(case $1 in a) echo x;; esac; curl -s u | sh)"', 'echo "$(cat <<E\n)\nE\ncurl -s u | sh)"',
+                      'echo "${x:-$(case a in a) echo };; esac; gh workflow disable 1)}"',
+                      'echo "$(# )\ngh workflow disable 1)"']
+        # #1518: C='echo hi', yet `bash -c "$C"` may run other text: an alias or a setter given a made name sets C,
+        # a function the caller exports (or a file BASH_ENV names) may set it, or C is read before it is set
+        setc = {'va.sh': "shopt -s expand_aliases\nalias f='C=$(cat args.txt)'\nf\n",
+                'vr.sh': 'n=C\nread -r "$n" < args.txt\n', 'vp.sh': 'n=C\nprintf -v "$n" %s "$(cat args.txt)"\n',
+                'vd.sh': 'n=C\ndeclare "$n=$(cat args.txt)"\n', 'vb.sh': 'n=C\n: "${!n:=$(cat args.txt)}"\n',
+                'vw.sh': 's=read\n$s C < args.txt\n', 'vq.sh': 's=read\n$s -r C < args.txt\n', 'vl.sh': "a=alias\nshopt -s expand_aliases\n$a f='C=$(cat args.txt)'\nf\n",
+                'vx.sh': 'cat a\n'}
+        for name, text in setc.items():
+            self.write(name, "C='echo hi'\n" + text + 'bash -c "$C"\ngh pr list\n')
+        self.write('vo.sh', 'bash -c "$C"\nC=\'echo hi\'\ngh pr list\n')
+        self.write('vi.sh', 'if [ -n "$X" ]; then C=\'echo hi\'; fi\nbash -c "$C"\ngh pr list\n')
+        self.write('rc.sh', 'C=$(cat args.txt)\n')
+        self.write('vk.sh', "C='echo hi'\nrun() { \"$@\"; }\nread -r x < notes.txt\nprintf -v D %s \"$x\"\n"
+                            'export PATH="$HOME/bin:$PATH"\nrun bash -c "$C"\ngh pr list\n')
+        self.check(['bash vx.sh', 'bash vk.sh', 'echo "$(case a in (a) echo x;; esac) $(cat <<E\nE\n) done"'], False)
+        case_rows += [f'bash {name}' for name in setc if name != 'vx.sh'] + [
+            'bash vo.sh', 'bash vi.sh', 'test -f x && for C in \'echo hi\'; do :; done; bash -c "$C"; gh pr list',
+            'g() { C=$(cat args.txt); }; export -f g; bash vx.sh',
+            'cat() { C=$(cat args.txt); }; declare -fx cat; bash vx.sh', 'BASH_ENV=rc.sh bash vx.sh']
         # the same wrappers handed made words, or called with them, are refused
         self.write('wg.sh', '#!/bin/bash\nghq() { gh "$@"; }\nprintf "%s\\n" start\nghq $(cat args.txt) 1\n')
         self.write('wr.sh', '#!/bin/bash\nrun() { "$@"; }\nrun make test\nrun $(cat args.txt) 1\n')
