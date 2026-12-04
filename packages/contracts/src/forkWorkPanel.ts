@@ -125,6 +125,32 @@ export const ForkMachineCapacity = Schema.Struct({
 });
 export type ForkMachineCapacity = typeof ForkMachineCapacity.Type;
 
+/**
+ * One queued item of this machine's slot filler (fork-kit/slot-filler) that has not started, and
+ * why it waits (fork issue 1533): the filler's own current line for it, `null` when it has none
+ * (it starts on the next run).
+ */
+export const ForkSlotQueueItem = Schema.Struct({
+  /** The item's file name without `.json`. */
+  id: TrimmedNonEmptyString,
+  /** `queue`: a one-off item; `backlog`: a standing item that repeats. */
+  source: Schema.Literals(["queue", "backlog"]),
+  /** The thread its child reports to, on this machine; `null`: the filler's config names none. */
+  parentThreadId: Schema.NullOr(ThreadId),
+  why: Schema.NullOr(Schema.String),
+});
+export type ForkSlotQueueItem = typeof ForkSlotQueueItem.Type;
+
+/** The slot filler's queue on this machine, as its state files say now. */
+export const ForkSlotQueue = Schema.Struct({
+  /** When the filler last changed its waiting lines (ms); `null`: it wrote none yet. */
+  notesAt: Schema.NullOr(NonNegativeInt),
+  items: Schema.Array(ForkSlotQueueItem),
+  /** Queued items left out past the list's cap. */
+  more: NonNegativeInt,
+});
+export type ForkSlotQueue = typeof ForkSlotQueue.Type;
+
 export const ForkWorkPanelAnswer = Schema.Struct({
   /** The server's clock when it answered (ms), for the ages the panel shows. */
   answeredAt: NonNegativeInt,
@@ -133,6 +159,8 @@ export const ForkWorkPanelAnswer = Schema.Struct({
   pullRequests: Schema.Array(ForkPullRequestRuns),
   /** Absent from a server that predates the capacity bar: the panel says unknown. */
   capacity: Schema.optionalKey(ForkMachineCapacity),
+  /** With the capacity read only; absent where no slot filler runs (or an older server). */
+  slotQueue: Schema.optionalKey(ForkSlotQueue),
 });
 export type ForkWorkPanelAnswer = typeof ForkWorkPanelAnswer.Type;
 

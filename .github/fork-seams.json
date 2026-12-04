@@ -1075,20 +1075,15 @@
       ]
     },
     "apps/web/src/components/chat/ThreadDetailsPanel.tsx": {
-      "why": "The work panel (fork issue 1136) sits in the thread's side panel right after its sub-agents (ThreadRelationshipsPanel): one import and one element, which renders nothing while the client fork setting workPanelEnabled is off (components/fork/workPanel). Fleet activity (fork issue 1533): in a project orchestrator's or sub-orchestrator's panel it takes the lineage list's place (side chats stay): one import, one hook call after upstream's first hook, one element before ThreadRelationshipsPanel, and one spread after its props that turns its lineage list off while the fleet view shows; all inert while workPanelEnabled is off (components/fork/fleetActivity).",
+      "why": "The work panel (fork issue 1136) sits in the thread's side panel right after its sub-agents (ThreadRelationshipsPanel): one import and one element, which renders nothing while the client fork setting workPanelEnabled is off (components/fork/workPanel). Fleet activity (fork issue 1533): in a project orchestrator's or sub-orchestrator's panel it takes the lineage list's place (side chats stay): one import, one hook call after upstream's first hook, one element right after the work panel's, below the ordered blocks, and one spread after ThreadRelationshipsPanel's props in the relationships block that turns its lineage list off while the fleet view shows; all inert while workPanelEnabled is off (components/fork/fleetActivity).",
       "added": [
         "import { ForkWorkPanel } from \"../fork/workPanel/ForkWorkPanel\"; // Fork (work panel)",
-        "<ForkWorkPanel {...props} density={density} />"
-      ],
-      "announced": {
-        "since": "2026-11-30",
-        "added": [
-          "import * as ForkFleet from \"../fork/fleetActivity/ForkFleetActivity\"; // Fork (fleet activity)",
-          "const forkFleet = ForkFleet.useTakesLineage(props); // Fork (fleet activity)",
-          "<ForkFleet.ForkFleetActivity {...props} density={density} />",
-          "{...(forkFleet ? { showLineage: false } : {})} // Fork (fleet activity)"
-        ]
-      }
+        "<ForkWorkPanel {...props} density={density} />",
+        "import * as ForkFleet from \"../fork/fleetActivity/ForkFleetActivity\"; // Fork (fleet activity)",
+        "const forkFleet = ForkFleet.useTakesLineage(props); // Fork (fleet activity)",
+        "<ForkFleet.ForkFleetActivity {...props} density={density} />",
+        "{...(forkFleet ? { showLineage: false } : {})} // Fork (fleet activity)"
+      ]
     },
     "apps/server/src/vcs/GitVcsDriver.ts": {
       "why": "A checkpoint restore (a thread rewind) writes the index while a new worktree's background index refresh may hold index.lock to swap its refreshed copy in, so a rewind right after its task folder was recreated failed with \"Git's index is locked\" (flaky CheckpointRollbackService.taskFolder test \"restores a task folder storage cleanup removed before rewinding it\"). restoreCheckpoint first stops the refresh of the worktree it restores in and waits for it, through fork/worktreeIndexRefreshes.ts (see the GitVcsDriverCore.ts entry). Tested in apps/server/src/fork/worktreeIndexRefreshes.test.ts. Drop these lines if upstream fixes it.",
