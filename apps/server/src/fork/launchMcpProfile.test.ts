@@ -608,6 +608,18 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
         ownerRule: true,
       });
       expect((yield* readJson(file)).threads).toEqual([child]);
+      // A new thread whose profile cannot be worked out is refused up front, with its reason.
+      const unreadable = harness(
+        {
+          ...AS_ASSISTANT,
+          projectSettingsOverrides: { [NARROW_PROJECT]: { mcpProfile: "deleted-profile" } },
+        } as unknown as Settings,
+        { baseDir },
+      );
+      expect(refusal(yield* unreadable.launch({ projectId: NARROW_PROJECT }))).toContain(
+        "invalid_request: The new thread's MCP profile cannot be worked out",
+      );
+      expect(unreadable.launched).toHaveLength(0);
       // A thread it started, narrowed, keeps the check: the role moved to it is not the role.
       const moved = {
         ...AS_ASSISTANT,
@@ -615,8 +627,10 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
         ...pickFor("assistant"),
       } as unknown as Settings;
       yield* writeText(file, JSON.stringify({ version: 1, threads: [CALLER] }));
-      setAssistantThreadId("thread:new-assistant");
       const started = harness(moved, { baseDir });
+      // The settings moved the role, the follower has not yet: refused all the same.
+      expect(refusal(yield* started.launch({ projectId: PROJECT }))).toContain("capability_denied");
+      setAssistantThreadId("thread:new-assistant");
       expect(refusal(yield* started.launch({ projectId: PROJECT }))).toContain("capability_denied");
       expect(started.launched).toHaveLength(0);
     }).pipe(

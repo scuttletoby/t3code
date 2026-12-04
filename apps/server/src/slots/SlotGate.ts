@@ -40,6 +40,7 @@ import {
   type SlotReservation,
   type StartingEntry,
 } from "@t3tools/shared/agentSlots";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import { CAPACITY_RULE } from "@t3tools/shared/capacityRule";
 import {
   ENFORCE_START,
@@ -269,12 +270,14 @@ export class SlotGate extends Context.Service<
     /** The dispatch named the child: its entry ends as soon as the child shows a run. */
     readonly started: (token: SlotToken | null, childThreadId: ThreadId) => Effect.Effect<void>;
     /**
-     * The dispatch ended, whichever way (call it from a finalizer). Without a started child the
-     * slot is free again at once; a started child that shows no run yet still counts for the
-     * start grace, and so does a message queued into a running thread (`intoThreadId`), while
-     * that thread shows no run. Calling it again does nothing more.
+     * The dispatch ended (call it from a finalizer): free at once without a started child or with
+     * `unused` (rejected, nothing queued); else counted for the start grace while it shows no run
+     * (a queued `intoThreadId` message too). Calling it again does nothing more.
      */
-    readonly release: (token: SlotToken | null) => Effect.Effect<void>;
+    readonly release: (
+      token: SlotToken | null,
+      options?: { readonly unused?: boolean },
+    ) => Effect.Effect<void>;
     /** The wait service gives the gate the slots its store holds (once, when it starts). */
     readonly attachReservations: (stored: StoredReservations) => Effect.Effect<void>;
     /**
@@ -703,6 +706,13 @@ const make = Effect.gen(function* () {
   /** The kinds of children the gate started, while they run or start; any other agent: a writer. */
   const kinds = new Map<string, string>();
   /**
+   * Where each kept kind is told to the child's agent scope (`markKind`), so its unit name carries
+   * it and the host kit learns each kind from the same runs (dynamic slots D5). None: nothing told.
+   */
+  const agentScope = Option.getOrUndefined(yield* Effect.serviceOption(AgentScope));
+  const markKind = (threadId: string, kind: string | undefined) =>
+    agentScope?.markKind?.(threadId, kind) ?? Effect.void;
+  /**
    * The highest memory demand read of each of those children while it runs (MB, by thread), and
    * when its demand was first and last read (ms).
    */
@@ -817,6 +827,7 @@ const make = Effect.gen(function* () {
     for (const [threadId, kind] of kinds) {
       if (named.has(threadId) || visible.has(threadId)) continue;
       kinds.delete(threadId);
+      yield* markKind(threadId, undefined);
       yield* runEnded(threadId, kind);
     }
   });
@@ -1847,16 +1858,23 @@ const make = Effect.gen(function* () {
               if (entry.kind !== undefined) kinds.set(childThreadId, entry.kind);
               return { ...entry, childThreadId };
             }),
-          ).pipe(Effect.andThen(observer.started(token, childThreadId))),
+          ).pipe(
+            Effect.andThen(Effect.suspend(() => markKind(childThreadId, kinds.get(childThreadId)))),
+            Effect.andThen(observer.started(token, childThreadId)),
+          ),
     ),
-    release: Effect.fn("SlotGate.release")(function* (token: SlotToken | null) {
+    release: Effect.fn("SlotGate.release")(function* (
+      token: SlotToken | null,
+      options?: { readonly unused?: boolean },
+    ) {
       if (token === null) return;
       const nowMs = yield* Clock.currentTimeMillis;
       yield* Ref.update(entries, (current) =>
         current.flatMap((entry) =>
           entry.token !== token
             ? [entry]
-            : entry.childThreadId === undefined && entry.queuedInto === undefined
+            : options?.unused === true ||
+                (entry.childThreadId === undefined && entry.queuedInto === undefined)
               ? []
               : [entry.endedAtMs === undefined ? { ...entry, endedAtMs: nowMs } : entry],
         ),
