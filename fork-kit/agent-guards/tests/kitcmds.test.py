@@ -429,7 +429,8 @@ class Clone(Base):
 # The fork checks fork-precheck runs: the real scripts and workflow, so the test breaks when CI's steps change shape.
 REPO_TOP = os.path.dirname(os.path.dirname(KIT))
 FORK_CHECK_FILES = ('.github/workflows/fork-checks.yml', '.github/scripts/fork-schema-check.cjs',
-                    '.github/scripts/fork-upstream-files-check.cjs', '.github/scripts/fork-seam-check.cjs')
+                    '.github/scripts/fork-upstream-files-check.cjs', '.github/scripts/fork-seam-check.cjs',
+                    '.github/scripts/fork-test-names-check.cjs')   # the upstream-files check requires it
 with open(os.path.join(REPO_TOP, FORK_CHECK_FILES[0])) as _f:   # the upstream-files check's list, as CI has it
     UPSTREAM_FILES = next(ln.split(':', 1)[1].strip() for ln in _f if ln.strip().startswith('UPSTREAM_FILES:'))
 ORCHESTRATOR = UPSTREAM_FILES.split()[0]   # one file it guards

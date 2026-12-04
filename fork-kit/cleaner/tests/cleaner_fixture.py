@@ -191,11 +191,11 @@ class Case(unittest.TestCase):
                                            'HOME': self.home})
         env.start()
         self.addCleanup(env.stop)
-        # A command (engine.main) reads the machine file with the user's home folder from the password database; in a
-        # test that is the fake home, so no test reads the real one (the report walks the whole home on a low disk).
-        if self.c is not None:
-            fake = types.SimpleNamespace(getpwuid=lambda uid: types.SimpleNamespace(pw_dir=self.home))
-            home = mock.patch.object(self.c.config, 'pwd', fake)
+        # A command reads its config from the machine file, and the home folder is then the running user's own: the
+        # report would measure (and on a low disk walk) the runner's real home. It is the test's own home instead.
+        kit = getattr(self, 'c', None)
+        if kit is not None:
+            home = mock.patch.object(kit.config, 'HOME', self.home)
             home.start()
             self.addCleanup(home.stop)
         # The runner's GIT_CONFIG_COUNT/KEY/VALUE and GIT_TEMPLATE_DIR stay: git's auto maintenance off (.github/scripts/fork-ci-tests.cjs).

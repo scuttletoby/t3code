@@ -5,15 +5,18 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import type { Tool } from "effect/ai";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { McpServer } from "effect/ai";
 
+import { bytesInRuntime } from "../fork/forkAgentWorkflowBudget.ts";
 import { FORK_INPUT_FIELDS, withoutForkInputFields } from "../fork/forkToolInputFields.ts";
 import { advertisedJsonSchema } from "../mcp/advertisedJsonSchema.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
+import { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { PeerForwarding } from "../peer/PeerForwarding.ts";
 import { RemoteDelegation } from "../peer/RemoteDelegation.ts";
@@ -21,6 +24,8 @@ import { Playtest } from "../playtest/PlaytestLayer.ts";
 import { ProjectService } from "../project/ProjectService.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { LaneStore } from "../fork/lanes/LaneStore.ts";
+import { LANE_TOOLS } from "../fork/lanes/laneToolsVisibility.ts";
 import { Waits } from "../waits/WaitWorker.ts";
 import budget from "./forkAgentContextBudget.json" with { type: "json" };
 
@@ -28,6 +33,7 @@ import budget from "./forkAgentContextBudget.json" with { type: "json" };
 const toolHandlerServices = Layer.mergeAll(
   Layer.mock(ThreadManagementService)({}),
   Layer.mock(Waits)({}),
+  Layer.mock(LaneStore)({}),
   Layer.mock(RemoteDelegation)({}),
   Layer.mock(PeerForwarding)({}),
   Layer.mock(Playtest)({ filePath: "unused" }),
@@ -46,29 +52,41 @@ const layerForkTools = McpHttpServer.layerForkTools.pipe(
 it.effect("fork tool context matches the fork's committed budget", () =>
   Effect.gen(function* () {
     const mcp = yield* McpServer.McpServer;
-    const measured = {
-      // The model sees these fields. outputSchema and annotations are protocol metadata.
-      mcpToolListJsonBytes: utf8Bytes(
+    // The model sees these fields. outputSchema and annotations are protocol metadata.
+    const bytesOf = (tools: typeof mcp.tools) =>
+      utf8Bytes(
         JSON.stringify(
-          mcp.tools.map(({ tool }) => ({
+          tools.map(({ tool }) => ({
             name: tool.name,
             description: tool.description,
             inputSchema: tool.inputSchema,
           })),
         ),
-      ),
+      );
+    // The lane tools are sent only while server.lanes.enabled is on (off by default): the T3 tool
+    // rule leaves them out of tools/list (mcpT3ToolFilter.test.ts), so they are counted apart.
+    const lanes = mcp.tools.filter(({ tool }) => LANE_TOOLS.has(tool.name));
+    expect(lanes.map(({ tool }) => tool.name).toSorted()).toEqual([...LANE_TOOLS].toSorted());
+    const measured = {
+      mcpToolListJsonBytes: bytesOf(mcp.tools.filter(({ tool }) => !LANE_TOOLS.has(tool.name))),
+      laneToolsJsonBytesWhenLanesOn: bytesOf(lanes),
     };
 
     expect(
       measured,
       "Set forkAgentContextBudget.json to the measured value. Before you cut text to fit, run the evals that cover it (evals/README.md).",
-    ).toEqual({ mcpToolListJsonBytes: budget.mcpToolListJsonBytes });
+    ).toEqual({
+      mcpToolListJsonBytes: budget.mcpToolListJsonBytes,
+      laneToolsJsonBytesWhenLanesOn: budget.laneToolsJsonBytesWhenLanesOn,
+    });
   }).pipe(Effect.provide(layerForkTools)),
 );
 
 /** The upstream tools the fork adds input fields to (fork/forkToolInputFields.ts), as advertised. */
 const upstreamTools: ReadonlyMap<string, Tool.Any> = new Map(
-  Object.values(OrchestratorToolkit.tools).map((tool) => [tool.name, tool as Tool.Any]),
+  [...Object.values(OrchestratorToolkit.tools), ...Object.values(ThreadToolkit.tools)].map(
+    (tool) => [tool.name, tool as Tool.Any],
+  ),
 );
 
 it("the fork's fields on upstream tools match the fork's committed budget", () => {
@@ -101,4 +119,9 @@ it("measures a tool with no fork fields as upstream measures it", () => {
   expect(withoutForkInputFields(delegate)).toEqual({
     inputSchema: { type: "object", properties: { task: {} }, required: ["task"] },
   });
+});
+
+it("the shared workflow guidance matches the fork's runtime context budget", () => {
+  const runtime = buildRuntimeInstructions({ harness: "Codex" });
+  expect(bytesInRuntime(runtime)).toBe(budget.workflowGuidanceBytes);
 });
