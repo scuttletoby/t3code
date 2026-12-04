@@ -17,6 +17,11 @@ export interface QueuedDelivery {
 export interface QueuedDeliveryContext {
   readonly activeRunId: RunId | null;
   readonly turns: OrchestrationV2ProviderCapabilities["turns"] | null;
+  /**
+   * The active run is one the server steers earlier rows into: preparing, starting or running,
+   * and not a compaction or sign-out (`/compact`, `/logout`), which takes no steer.
+   */
+  readonly takesEarlierSteers: boolean;
 }
 
 const UNTIL_TURN_ENDS = "Runs when the current turn ends.";
@@ -26,7 +31,8 @@ type Entry = Pick<QueuedThreadRun, "run" | "text" | "attachments" | "message">;
 /**
  * Whether the server steers this parked row in: upstream delivers a row parked for the running
  * run itself; one parked for an earlier run joins only if the server's fork/steerIn.ts takes it
- * (a person's message, not a scheduled task's, into a provider that steers without stopping tools).
+ * (a person's message, not a scheduled task's, into a run that takes it, on a provider seen to
+ * steer without stopping tools). Unseen (no projection or session) counts as not.
  */
 function steersIn(entry: Entry, context: QueuedDeliveryContext | null): boolean {
   const { run, message } = entry;
@@ -39,10 +45,11 @@ function steersIn(entry: Entry, context: QueuedDeliveryContext | null): boolean 
     message.notification === undefined &&
     message.delegatedCompletion === undefined &&
     !isSlashCommand(message) &&
-    // Not attached yet: the server reads the provider when it moves the row.
-    (context?.turns == null ||
-      (context.turns.supportsActiveSteering &&
-        context.turns.activeSteeringInterruptsTools !== true))
+    context !== null &&
+    context.takesEarlierSteers &&
+    context.turns !== null &&
+    context.turns.supportsActiveSteering &&
+    context.turns.activeSteeringInterruptsTools !== true
   );
 }
 
@@ -75,6 +82,11 @@ export function queuedDelivery(
     (entry.message.createdBy !== "user" || entry.message.scheduledTaskId !== undefined)
   ) {
     return queued(`It was sent as its own turn. ${UNTIL_TURN_ENDS}`);
+  }
+  if (run.steerWhenReadyRunId !== undefined) {
+    return queued(
+      `It was sent into the turn, but the running turn cannot be seen to take it now. It goes in at the agent's next step if it can; otherwise it ${UNTIL_TURN_ENDS.toLowerCase()}`,
+    );
   }
   return queued(
     `${UNTIL_TURN_ENDS} It was sent as Queue, or the agent cannot take a message mid-turn. Send into the current turn to steer it in now.`,

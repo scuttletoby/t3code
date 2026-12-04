@@ -20,6 +20,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -162,6 +163,7 @@ const callerScope = {
 interface TaskRead {
   readonly status?: string;
   readonly next?: string;
+  readonly hasPendingQuestion?: boolean;
 }
 interface ThreadWaitResult {
   readonly timedOut: boolean;
@@ -185,8 +187,18 @@ type Act =
       readonly next?: string | undefined;
       readonly readFails?: boolean;
     }
-  /** A linked machine's task after a wait a steer ended: the `next` its read gets. */
-  | { readonly act: "remote_task_wait"; readonly expect: string | undefined }
+  /**
+   * A linked machine's task after a wait a steer ended: the `next` its reads get, in turn
+   * (`sameCall`: a read in the call that waited, else a later status call's).
+   */
+  | {
+      readonly act: "remote_task_wait";
+      readonly reads: ReadonlyArray<{
+        readonly sameCall: boolean;
+        readonly hasPendingQuestion?: boolean;
+        readonly expect: string | undefined;
+      }>;
+    }
   /** `t3_thread_wait`: the `next` the agent reads after `snapshot` (upstream's 1 ms read). */
   | {
       readonly act: "thread_wait";
@@ -266,6 +278,14 @@ const rows: ReadonlyArray<{ readonly name: string; readonly world: World } & Act
     next: SteerIn.STEER_ARRIVED_CHECK_AGAIN,
   },
   {
+    name: "a task waiting on a question says to answer it",
+    world: { runs: [target], arrives: [steer({})] },
+    act: "task_wait",
+    expect: ["ended"],
+    read: { status: "running", hasPendingQuestion: true },
+    next: SteerIn.STEER_ARRIVED_ANSWER_NEEDED,
+  },
+  {
     name: "a task that finished as the steer won keeps its own answer",
     world: { runs: [target], arrives: [steer({})] },
     act: "task_wait",
@@ -277,7 +297,31 @@ const rows: ReadonlyArray<{ readonly name: string; readonly world: World } & Act
     name: "a linked machine's task says why too",
     world: { runs: [target], arrives: [steer({})] },
     act: "remote_task_wait",
-    expect: SteerIn.STEER_ARRIVED_CHECK_AGAIN,
+    reads: [
+      { sameCall: true, expect: SteerIn.STEER_ARRIVED_CHECK_AGAIN },
+      { sameCall: true, expect: undefined },
+    ],
+  },
+  {
+    name: "a linked machine's task waiting on a question says to answer it",
+    world: { runs: [target], arrives: [steer({})] },
+    act: "remote_task_wait",
+    reads: [
+      {
+        sameCall: true,
+        hasPendingQuestion: true,
+        expect: SteerIn.STEER_ARRIVED_ANSWER_NEEDED,
+      },
+    ],
+  },
+  {
+    name: "a later status call after a linked read failed says nothing and clears the cut",
+    world: { runs: [target], arrives: [steer({})] },
+    act: "remote_task_wait",
+    reads: [
+      { sameCall: false, expect: undefined },
+      { sameCall: true, expect: undefined },
+    ],
   },
   {
     name: "a cut wait whose read failed never marks the next wait",
@@ -531,8 +575,16 @@ it.effect.each(rows)("$name", (row) =>
           taskId,
           Deferred.await(drained).pipe(Effect.as(Option.some("child result"))),
         );
-        assert.equal(cuts.remoteNote(threadId, taskId, "running").next, row.expect);
-        assert.isUndefined(cuts.remoteNote(threadId, taskId, "running").next);
+        for (const [index, read] of row.reads.entries()) {
+          const note = cuts.remoteNote(threadId, taskId, "running", {
+            hasPendingQuestion: read.hasPendingQuestion ?? false,
+            pendingApproval: null,
+          });
+          const { next } = read.sameCall
+            ? yield* note
+            : yield* Fiber.join(yield* Effect.forkChild(note));
+          assert.equal(next, read.expect, `read ${index + 1}`);
+        }
         return;
       }
       case "thread_wait": {
@@ -600,4 +652,31 @@ it.effect.each(rows)("$name", (row) =>
       }
     }
   }),
+);
+
+it.effect(
+  "a thread's record of the waits a steer ended is forgotten after many other threads",
+  () =>
+    Effect.gen(function* () {
+      // The steer stays pending (a dropped Claude steer): it ends each thread's first wait only.
+      const world: World = { runs: [target], items: [steer({})] };
+      const waitOn = (waiter: ThreadId) =>
+        Effect.gen(function* () {
+          const drained = yield* Deferred.make<void>();
+          const cuts = SteerIn.makeTaskWaitCuts(threadsOf(world, drained, []));
+          const waited = yield* cuts.ends(
+            waiter,
+            "task:capped",
+            Deferred.await(drained).pipe(Effect.as(Option.some("child result"))),
+          );
+          return Option.isNone(waited) ? "ended" : "kept";
+        });
+      const first = ThreadId.make("thread:waited-long-ago");
+      assert.deepEqual([yield* waitOn(first), yield* waitOn(first)], ["ended", "kept"]);
+      for (let index = 0; index < SteerIn.MAX_WAITING_THREADS; index++) {
+        yield* waitOn(ThreadId.make(`thread:other-${index}`));
+      }
+      // Forgotten, as after a restart: one more early return, then once again.
+      assert.deepEqual([yield* waitOn(first), yield* waitOn(first)], ["ended", "kept"]);
+    }),
 );
