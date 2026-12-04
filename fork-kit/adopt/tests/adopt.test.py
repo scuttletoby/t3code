@@ -164,7 +164,7 @@ class Template(unittest.TestCase):
         self.refused(ruleset(name=' '), '"name" must be a non-empty string')
         self.refused(ruleset(target='file'), '"target" must be one of branch, tag')
         self.refused(ruleset(enforcement='on'), '"enforcement" must be one of')
-        self.refused(ruleset(conditions={'ref_name': {'include': []}}), 'must name at least one')
+        self.refused(ruleset(conditions={'ref_name': {'include': ['']}}), 'list of non-empty strings')
         self.refused(ruleset(conditions={'ref_name': {'include': ['x'], 'exclude': 'y'}}), 'list of non-empty strings')
         self.refused(ruleset(conditions={'repository_name': {}}), "unknown key 'repository_name'")
         self.refused(ruleset(rules=[]), '"rules" must be a non-empty list')
@@ -178,14 +178,44 @@ class Template(unittest.TestCase):
                      'rule max_file_size is for push rulesets, which adopt does not handle yet')
         self.refused(ruleset(target='push'), 'push rulesets are not handled yet')
         self.refused(ruleset(bypass_actors={}), '"bypass_actors" must be a list of objects')
+        # A bypass actor that leaves out who or how would match any actor, so it must name all three.
+        self.refused(ruleset(bypass_actors=[{}]), "bypass_actors[0]: missing 'actor_id'")
+        self.refused(ruleset(bypass_actors=[{'actor_type': 'Integration', 'bypass_mode': 'always'}]),
+                     "bypass_actors[0]: missing 'actor_id'")
+        self.refused(ruleset(bypass_actors=[{'actor_id': 5, 'actor_type': 'RepositoryRole'}]),
+                     "bypass_actors[0]: missing 'bypass_mode'")
+        self.refused(ruleset(bypass_actors=[{'actor_id': '5', 'actor_type': 'RepositoryRole',
+                                             'bypass_mode': 'always'}]),
+                     'bypass_actors[0]: "actor_id" must be a number or null')
+        self.refused(ruleset(bypass_actors=[{'actor_id': 5, 'actor_type': '', 'bypass_mode': 'always'}]),
+                     'bypass_actors[0]: "actor_type" must be a non-empty string')
+        self.refused(ruleset(bypass_actors=[{'actor_id': 5, 'actor_type': 'RepositoryRole', 'bypass_mode': ''}]),
+                     'bypass_actors[0]: "bypass_mode" must be a non-empty string')
+        # A pull_request rule that leaves the approval count out would match a ruleset that needs no approval.
+        self.refused(ruleset(rules=[{'type': 'pull_request'}]),
+                     'rule pull_request: "parameters" must name required_approving_review_count')
+        self.refused(ruleset(rules=[{'type': 'pull_request', 'parameters': {'dismiss_stale_reviews_on_push': True}}]),
+                     'rule pull_request: "parameters" must name required_approving_review_count')
         self.refused({'rulesets': [good, good]}, 'ruleset "main needs CI" is named twice')
         self.refused({'actions': {'enabled': 1}}, 'actions.enabled: must be one of true, false')
         self.refused({'actions': {'default_workflow_permissions': 'admin'}}, 'must be one of "read", "write"')
         self.refused({'actions': {'fork_pr_approval': 'all'}}, "unknown key 'fork_pr_approval'")
         self.refused({'secrets': [{'name': 'A-B', 'why': 'x'}]}, "name 'A-B' is not a secret name")
+        self.refused({'secrets': [{'name': 'TOKEN' + chr(10), 'why': 'x'}]}, 'is not a secret name')
         self.refused({'secrets': [{'name': 'TOKEN', 'why': ' '}]}, 'secret TOKEN: "why" is empty')
         self.refused({'secrets': [{'name': 'TOKEN'}]}, "missing 'why'")
         self.refused({'secrets': [{'name': 'TOKEN', 'why': 'a'}, {'name': 'token', 'why': 'b'}]}, 'named twice')
+
+    def test_named_weakening_settings_pass(self):
+        raw = example()
+        raw['rulesets'][0]['rules'].append({'type': 'pull_request',
+                                            'parameters': {'required_approving_review_count': 0}})
+        raw['rulesets'][0]['bypass_actors'] = [{'actor_id': None, 'actor_type': 'OrganizationAdmin',
+                                                'bypass_mode': 'pull_request'}]
+        raw['rulesets'][1]['conditions']['ref_name']['include'] = []   # GitHub allows a ruleset that targets nothing
+        t = adopt.parse_template(raw)
+        self.assertEqual(t['rulesets'][1]['conditions']['ref_name']['include'], [])
+        self.assertIn('include (none);', adopt._ruleset_summary(t['rulesets'][1]))
 
     def test_unreadable_files_are_refused_plainly(self):
         with tempfile.TemporaryDirectory() as d:
@@ -302,6 +332,18 @@ class Plan(unittest.TestCase):
                                FakeGh(rulesets))
         self.assertEqual(code, 0, out)
 
+    def test_fewer_approvals_than_the_template_asks_is_a_change(self):
+        rulesets = matching_rulesets()
+        rulesets[1]['rules'].append({'type': 'pull_request', 'parameters': {
+            'required_approving_review_count': 0, 'dismiss_stale_reviews_on_push': False,
+            'require_code_owner_review': False, 'require_last_push_approval': False,
+            'required_review_thread_resolution': False}})
+        raw = example()
+        raw['rulesets'][0]['rules'].append({'type': 'pull_request',
+                                            'parameters': {'required_approving_review_count': 1}})
+        changes, _ = adopt.plan(adopt.parse_template(raw), adopt.read_repo(FakeGh(rulesets), R))
+        self.assertEqual(changes, ['ruleset "main needs CI": rule pull_request required_approving_review_count 0 -> 1'])
+
     def test_a_ruleset_read_without_its_bypass_actors_stops_the_run(self):
         rulesets = matching_rulesets()
         del rulesets[1]['bypass_actors']   # GitHub leaves them out for a caller who cannot edit the ruleset
@@ -322,7 +364,7 @@ class Plan(unittest.TestCase):
         code, _, err = run(['github', 'show', '--repo', 'owner'], gh)
         self.assertEqual((code, gh.reads), (1, []))
         self.assertIn("--repo 'owner' is not owner/name", err[0])
-        for bad in ('../..', 'owner/..', 'owner/.', './repo', 'owner/repo/x', 'owner/re po'):
+        for bad in ('../..', 'owner/..', 'owner/.', './repo', 'owner/repo/x', 'owner/re po', 'owner/repo\n'):
             code, _, err = run(['github', 'show', '--repo', bad], gh)
             self.assertEqual((code, gh.reads), (1, []), bad)
             self.assertIn('is not owner/name', err[0])
@@ -385,6 +427,23 @@ class Show(unittest.TestCase):
             code, out, _ = run(['github', 'plan', '--repo', R, '--template', path], gh)
         self.assertEqual(code, 0, out)
         self.assertEqual(out[1], 'left alone (not in the template): ruleset "no big files"')
+
+
+    def test_show_then_check_and_plan_take_a_ruleset_that_targets_nothing(self):
+        rulesets = matching_rulesets()
+        rulesets[2]['conditions']['ref_name']['include'] = []   # GitHub allows it: the ruleset applies to no branch
+        gh = FakeGh(rulesets)
+        code, out, _ = run(['github', 'show', '--repo', R], gh)
+        self.assertEqual(code, 0)
+        shown = json.loads('\n'.join(out))
+        self.assertEqual(shown['rulesets'][2]['conditions']['ref_name']['include'], [])
+        with tempfile.TemporaryDirectory() as d:
+            path = template_file(d, shown)
+            code, out, err = run(['github', 'check', '--template', path])
+            self.assertEqual((code, err), (0, []), out)
+            self.assertIn('ruleset "release branches": branch, active, include (none); rules', out[3])
+            code, out, _ = run(['github', 'plan', '--repo', R, '--template', path], gh)
+        self.assertEqual((code, out), (0, [f'plan for {R} from {path}: nothing to change']))
 
 
 class ApplyingGh(FakeGh):
