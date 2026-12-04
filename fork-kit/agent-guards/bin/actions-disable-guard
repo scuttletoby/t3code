@@ -170,7 +170,14 @@ Refused:
     inline code that reads its words and may run code (`os.system(sys.argv[1])`, `eval(process.argv[1])`, a lookup
     by name: CODE_RUNS), awk whose program is made or runs commands, `for c in "$(..)"; do eval "$c"`, and
     a read loop that adds to an array element whose subscript is no number (`a[$l]+=1`: bash reads it as
-    arithmetic, which runs a `x[$(..)]` value)
+    arithmetic, which runs a `x[$(..)]` value). Round 2 adds: a read loop's `x+=$l` where the text declares x
+    integer, array or nameref (`declare -i`, `typeset -ia`, `local -n`) or sets an element of it; the command a
+    launcher runs (LAUNCHERS, sudo/doas/runuser/npx in front: `taskset 1 bash -c "$(..)"`, `strace -f eval ..`),
+    and the words of `sudo -s/-i`, `runuser U -c`, `sg G`, `npx -c`, `npm exec -c`; the input of a group, subshell
+    or `if` (`{ bash; } < <(..)`, `( bash ) <<< "$(..)"`, `{ bash <&3; } 3< <(..)`); `exec {fd}< <(..)`;
+    `node --eval=`/`--print=`; `xargs -a <(..)` /
+    `--arg-file=<(..)`. The `ssh-agent -s` stage is no longer read as ssh-agent's own output after a `hash` in any
+    spelling (`builtin hash -p`, `command hash -p`) or a PATH the text sets (`PATH=.:$PATH`)
   - `gh` with a word that is no gh command when the gh config holds YAML outside the small subset this reader
     follows (`!!str` tags, `? ` keys, anchors, flow maps ..), or sits in a folder the guard cannot read
     (GH_CONFIG_DIR, XDG_CONFIG_HOME or HOME from a variable): the word may be an alias
@@ -221,7 +228,13 @@ Known over-refusals (harmless, but not provable from the text; the message says 
     The same for the round 1 places (`watch "ls $(pwd)"`, `flock F -c "make -C $(pwd)"`, `trap "rm $(mktemp)"
     EXIT`, `python3 -c 'import os, sys; print(os.path.basename(sys.argv[1]))' "$(pwd)"`: code that reads its
     words and names a module or call that may run code, `exec 3< <(git ls-files)`, `while read k; do c["$k"]+=1;
-    done < <(git ls-files)`, also with `declare -A c`, as main already did for the piped form)
+    done < <(git ls-files)`, also with `declare -A c`, as main already did for the piped form). Round 1 and 2
+    add: inline code that reads its words and names `load` or `require` (`python3 -c 'import json, sys;
+    d=json.load(open(sys.argv[1]))' "$(ls *.json | head -1)"`, `node -e 'const fs=require("fs"); ..argv[1]..'
+    "$(pwd)/x"`), read loops that set an array element (`while read -r k v; do m[$k]=$v; done < <(git config
+    --list)`), `for i in $(seq 3); do a[$i]=x; done` (each a subscript bash reads as arithmetic), `x+=$l` in a read
+    loop when the text declares x with -i/-a/-A/-n or sets an element of it, and a group, subshell or `if` that
+    reads a `< <(..)` or `<<< "$(..)"` of such a stage (`{ read -r a; read -r b; } < <(git rev-parse A B)`)
   - (#1208) several files a glob joins into a shell (`cat *.sh | bash`) where one does not end whole (no newline
     at its end, an open quote, heredoc, group, loop or `|`): the shell's order (locale, GLOBSORT) is not in the
     text, and a line may run on into the next file. Name the files in the order they run (`cat a.sh b.sh | bash`)
@@ -287,8 +300,20 @@ not covered (a review round; each needs a command built to hide the action; clos
     (.shell))
   - (#1208 round 1) a decoder's $(..) where the text runs on another machine or later, or as arithmetic: `ssh host
     "$(rev x)"`, `tmux new "$(..)"`, GNU sed's `e` (`sed "1e $(..)"`, `s/../../e`), a git `!` alias, and
-    arithmetic that reads it (`$(( $(..) ))`, `let "$(..)"`, `(( .. ))`, `[[ $(..) -eq 1 ]]`, `declare -i`), where
-    a value `x[$(cmd)]` runs cmd
+    arithmetic that reads it (`$(( $(..) ))`, `let "$(..)"`, `(( .. ))`, `[[ $(..) -eq 1 ]]`, `declare -i`, a read
+    loop's `(( n += l ))` / `n=$((n + l))`, `x+=$l` where x was made integer in an earlier Bash call, a name word
+    that bash reads as an array element: `printf -v "$(..)" x`, `read`, `unset`, `[[ -v .. ]]`), where a value
+    `x[$(cmd)]` runs cmd
+  - (#1208 round 2) places where bash or a program runs a made word as shell, from settings or options:
+    `PS4="$(..)" bash -xc :`, `PROMPT_COMMAND=`, `env "BASH_FUNC_x%%=$(..)"`, `alias z="$(..)"` with
+    expand_aliases, `complete -C`, `git rebase --exec` / `git bisect run` / `git submodule foreach`,
+    `GIT_SSH_COMMAND=`, `git -c core.pager=` / `core.sshCommand=`, `PAGER=`, `rsync -e`, `ssh -o ProxyCommand=`,
+    `tar --to-command=` / `tar -I`, `vim -c '!..'`, `gdb -ex 'shell ..'`, `entr -s`, and code runners outside
+    INTERPRETERS: `php -B/-R/-E`, `Rscript -e`, `julia -e`, `deno eval`, `expect -c`; an unquoted heredoc with a
+    $(..) into an interpreter (`python3 <<X` + `$(rev x)` + `X`; the bash form is refused); a `"$(..)"` word handed
+    to a function of the text that runs it (`f() { eval "$1"; }; f "$(rev x)"`, `check NAME bash -c "$(..)"` where
+    check runs "$@"): telling these from the fork's own test helpers (`toml_mutant`, `report`, `work`) needs the
+    function's body read per command, which is more than this round
   - (#1208, after #1404) a writer whose output files the guard does not know, beside those above: `sponge y.sh`,
     `iconv -o y.sh`, `uniq in out`; `find -exec bash {}`, `ls | xargs bash`, `bash $(ls)`; xargs that puts what it
     reads inside a -c script of its own where only commands that do not run it use it (`xargs -I{} sh -c 'echo {}'`:
@@ -6322,13 +6347,38 @@ PLUS_ASSIGN = re.compile(r'[A-Za-z_]\w*(?:\[[^\]]*\]|' + HID + r')?\+=')   # x+=
 PLUS_PLAIN = re.compile(r'[A-Za-z_]\w*(?:\[\d+\])?\+=')
 
 
+# Names a text gives an attribute that makes `x+=$l` arithmetic or an array (`declare -i x`, `typeset -ia x`,
+# `local -n x`, `a[..]=`): there a value `x[$(cmd)]` runs cmd (#1208 round 2). Filled by decide_text from each text
+# it reads, emptied by decide(); a name in it is never a plain `+=` (plus_plain). ELEMENT_NAMES: arrays the text sets
+# an element of, whose plain `a+=` is not counted plain either (an element `a[0]+=` still is).
+TYPED_NAMES, ELEMENT_NAMES = set(), set()
+TYPED_DECL = re.compile(r'\b(?:declare|typeset|local)\b([^;&|\n)}]*)')
+
+
+def typed_names(text):
+    """The names a text declares integer, array or nameref (or with flags it cannot read), and the arrays it sets
+    an element of (`a[k]=`, `a[k]+=`)."""
+    out = set()
+    for m in TYPED_DECL.finditer(text):
+        words = [w.strip('\'"') for w in m.group(1).split()]
+        flags = [w for w in words if w[:1] in '-+' and w != '--']
+        if any(set(w[1:]) & set('iaAn') or '$' in w or '`' in w for w in flags) or \
+                any('$' in w or '`' in w for w in words):
+            out.update(re.match(r'[A-Za-z_]\w*', w).group(0) for w in words if re.match(r'[A-Za-z_]', w))
+    return out, set(re.findall(r'([A-Za-z_]\w*)\[[^\]]*\]\+?=', text))
+
+
 def plus_plain(tok, word):
     """Whether an assignment `x+=..` or `a[0]+=..` (its reading tok, its word as written) is no command word: a name,
     or an array element with a number as its subscript. Not a[$l]+=, a[k]+=, a["$k"]+=: bash reads an indexed
     array's subscript as arithmetic, where a value `x[$(cmd)]` runs cmd (#1208 round 1). A reading hides the [..],
-    so the word as written decides; without it, only a plain name counts."""
+    so the word as written decides; without it, only a plain name counts. Never a name of TYPED_NAMES (`declare -i
+    x; .. x+=$l` is arithmetic too, round 2)."""
+    name = re.match(r'[A-Za-z_]\w*', tok)
+    if name and name.group(0) in TYPED_NAMES:
+        return False
     if re.match(r'[A-Za-z_]\w*\+=', tok):
-        return True
+        return name.group(0) not in ELEMENT_NAMES
     raw = ''.join(p[1] if p[0] == 'L' else '\0' for p in word) if word else ''
     return bool(PLUS_PLAIN.match(raw))
 
@@ -6529,6 +6579,16 @@ def run_time_feed_reason(runs):
                           'shell: a script read through it is what comes in while the command runs',
                           'Write the text to a regular file, look at it, and run that file.')
     return None
+
+
+def agent_swapped(runs, ctx):
+    """Whether the text may run another program as `ssh-agent`: a `hash` in any spelling (`builtin hash -p F
+    ssh-agent`, `command hash ..`) or a PATH it sets (`PATH=.:$PATH`, `export PATH=..`, `read PATH`) anywhere in it
+    (#1208 round 2). Then SSH_AGENT_OUT is no longer what runs."""
+    if re.search(r'\bhash\b|\bPATH\+?=', ctx.get('all') or ''):
+        return True
+    return any(os.path.basename(a) == 'hash' or a == 'PATH' or re.match(r'PATH\+?=', a)
+               for _, v in runs for t in v if t for a in t)
 
 
 SSH_AGENT_OUT = ('SSH_AUTH_SOCK=/tmp/ssh-agent.sock; export SSH_AUTH_SOCK;\nSSH_AGENT_PID=1; export SSH_AGENT_PID;\n'
@@ -6871,8 +6931,7 @@ class Fed:
                 raise NotRead('a ( .. ) or { ..; } group, a loop or an `if`')
             if toks in (['ssh-agent'], ['ssh-agent', '-s']) and 'ssh-agent' not in self.ctx.get('funcs', ()) \
                     and 'ssh-agent' not in self.ctx.get('aliases', {}) and not path_script('ssh-agent', self.ctx) \
-                    and not any(core_toks(t)[:1] == ['hash'] and any(a[:1] == '-' and 'p' in a for a in core_toks(t))
-                                for _, v in self.runs for t in v if t):   # hash -p F ssh-agent: F runs (#1208 r1)
+                    and not agent_swapped(self.runs, self.ctx):   # hash -p F ssh-agent, PATH=.:$PATH (#1208 r1, r2)
                 opts.append(SSH_AGENT_OUT)   # eval "$(ssh-agent -s)": its own two variables (#1261 kept it passing)
                 continue
             h, via = head(toks)
@@ -7096,7 +7155,9 @@ def made_sinks(cmd, variants):
         if syntax_only(toks):
             continue
         kind = stdin_sink(toks)   # bash, sh -s, . /dev/stdin, python3 -: what it reads on stdin runs
-        alone = toks[:1] == ['exec'] and head(toks)[0] is None   # exec 3< <(..): a later `bash <&3` runs it
+        # exec 3< <(..), exec {fd}< <(..): a later `bash <&3` runs it
+        alone = toks[:1] == ['exec'] and (head(toks)[0] is None or
+                                          all(re.fullmatch(r'\{[A-Za-z_]\w*\}', t) for t in toks[1:]))
         for op, w in cmd['redirs'] if kind or alone else ():
             if op == '<<<' and kind:
                 out.append((kind, [w], 'stdin'))
@@ -7108,6 +7169,12 @@ def made_sinks(cmd, variants):
                 return [words[off + i] for i in idx if 0 <= off + i < len(words)]
             return [w for w in words if id(w) in made]
         made_scan(toks, 0, at, out)
+        if kind and 'xargs' in map(os.path.basename, toks):   # xargs -a <(..) sh -c {}: its input file (round 2)
+            for i, t in enumerate(toks):
+                if t in ('-a', '--arg-file'):
+                    out.append((kind, at(i + 1), 'file'))
+                elif t.startswith('--arg-file=') or re.match(r'-a.', t):
+                    out.append((kind, at(i), 'file'))
     return [(k, [w for w in ws if id(w) in made], how) for k, ws, how in out if any(id(w) in made for w in ws)]
 
 
@@ -7135,6 +7202,27 @@ def text_flag(t):
         return 0
     m = re.match(r'-[A-Za-z]*?c', t)
     return None if not m or t[:2] == '--' else 1 if m.end() == len(t) else 0
+
+
+SHELL_FLAG = re.compile(r'-[A-Za-z]*[sic][A-Za-z]*|--(?:shell|login|command)(?:=.*)?')   # sudo -s, runuser -c
+LOGIN_VALUE = {'-u', '-g', '-C', '-D', '-p', '-r', '-t', '-U', '-T', '-h', '-w', '--user', '--group'}
+
+
+def shell_flagged(rest, user_word):
+    """Whether the flags of sudo, doas or runuser (rest: the words after it) hold -s, -i or -c: then its words are
+    shell text. user_word: one word that is no flag may come first (runuser USER -c ..)."""
+    i = 0
+    while i < len(rest):
+        t = rest[i]
+        if t == '--' or t[:1] != '-':
+            if user_word and i == 0 and t != '--':
+                i += 1
+                continue
+            return False
+        if SHELL_FLAG.fullmatch(t):
+            return True
+        i += 2 if t in LOGIN_VALUE else 1
+    return False
 
 
 def made_scan(toks, base, at, out, depth=0):
@@ -7167,6 +7255,19 @@ def made_scan(toks, base, at, out, depth=0):
                 got = text_flag(t)
                 if got is not None:
                     out.append(('shell', at(base + i + got), 'word'))
+    for r in range(min(end + 1, len(toks))):   # taskset 1 bash -c "$(..)", sudo -s "$(..)", sg G "$(..)" (round 2)
+        word = os.path.basename(toks[r])
+        if word not in LAUNCHERS and word not in LOGIN_RUNNERS and word not in PKG_RUNNERS:
+            continue
+        rest = toks[r + 1:]
+        if word == 'sg' or word in LOGIN_RUNNERS and shell_flagged(rest, word == 'runuser') or \
+                word in PKG_RUNNERS and any(t in ('-c', '--call') or t.startswith('--call=') for t in rest):
+            out.append(('shell', at(*range(base + r + 1, base + len(toks))), 'eval'))   # its words are shell text
+        for i in range(r + 1, len(toks)) if depth < MAX_NEST else ():   # the command it runs, read the same way
+            w = os.path.basename(toks[i])
+            if w in SHELLS or w in AWKS or w in TEXT_RUNNERS or w in WRAPPERS or w in LAUNCHERS or \
+                    w in ('eval', 'source', '.', 'find') or INTERPRETERS.match(w):
+                made_scan(toks[i:], base + i, at, out, depth + 1)
     if h is None:
         return
     word = os.path.basename(toks[h])
@@ -7187,6 +7288,9 @@ def made_scan(toks, base, at, out, depth=0):
         args = toks[h + 1:]
         got = code_at(word, args)
         pos = positional(args, set())
+        for i, a in enumerate(args):   # node --eval="$(..)", --print=..: the flag's value glued to it (round 2)
+            if re.match(r'--(?:eval|print|command)=', a):
+                out.append(('code', at(base + h + 1 + i), 'word'))
         if got is not None and got[0] < len(args):
             out.append(('code', at(base + h + 1 + got[0]), 'word'))
             code = args[got[0]]   # python3 -c 'exec(sys.argv[1])' "$(..)": inline code that reads its words
@@ -7264,6 +7368,11 @@ def sub_text_reason(runs, env, ctx, lost=()):
         # for c in "$(..)"; do eval "$c"; done: the loop runs the words it goes over (#1208 round 1)
         if made and any(t[:1] in (['for'], ['select']) for t in variants) and loop_body_runs(runs, k):
             sinks.append((k, ('shell', [w for w in cmd['words'] if id(w) in made], 'eval')))
+        # { bash; } < <(..), ( bash ) <<< "$(..)", if ..; fi < <(..), { bash <&3; } 3< <(..): a group's input may
+        # be run by a command in it, which the guard does not follow (round 2; also refuses a group that only reads)
+        if made and (cmd.get('group_redir') or any(t[:1] and t[0] in CLOSERS - {'done'} for t in variants)):
+            sinks += [(k, ('shell', [w], 'stdin' if op == '<<<' else 'file')) for op, w in cmd['redirs']
+                      if op in ('<<<', '<', '<>') and id(w) in made]
     if not sinks:
         return None
     fed = Fed(runs, env, ctx, True, lost)
@@ -7848,6 +7957,9 @@ def decide_text(text, ctx, scan_raw=True):
     if nest > MAX_NEST:
         return stopped(text, 'shell text nested too deep to read', flow)
     cmds, plain, taint, rest = parse(text, ctx.get('me'))
+    typed, elements = typed_names(text)   # before any `x+=` of this text is read (plus_plain)
+    TYPED_NAMES.update(typed)
+    ELEMENT_NAMES.update(elements)
     if rest:   # more than 400 $(..) `..` <(..): what was not read is no harmless text
         r = stopped('\n'.join(rest) + '\n' + text, 'more than 400 $(..), `..` or <(..) in one text, more than the '
                     'guard reads', flow, 'Run it as smaller commands.')
@@ -8092,7 +8204,7 @@ def decide(cmd, cwd, env, budget=None, use_id=None, saves=None):
     (cache_save catches it) must not leave the marker's reads with no time limit."""
     if not cmd or (QUICK and quick_pass(cmd) and not quick_shadowed(cmd, cwd, env)):
         return None
-    for marks in (GLOBBED, GLOBSTAR, GLOB_VALUES, GLOB_NAMES, GLOB_OVER, GLOB_BY_NAME):   # which glob made which
+    for marks in (GLOBBED, GLOBSTAR, GLOB_VALUES, GLOB_NAMES, GLOB_OVER, GLOB_BY_NAME, TYPED_NAMES, ELEMENT_NAMES):   # which glob made which
         marks.clear()                                                                     # word: this command's only
     ctx = {'cwd': cwd or os.getcwd(), 'env': env, 'depth': 0, 'raw': cmd, 'all': cmd, 'memo': {}, 'flow': {},
            'stop_at': None if budget is None else time.monotonic() + budget, 'cache': {}, 'late': [],
@@ -8216,16 +8328,17 @@ CRASH_TEXT = re.compile(r'[<$`\\]|>\(')   # text the command gets at run time: <
 CRASH_KEYWORDS = {'if', 'then', 'else', 'elif', 'fi', 'while', 'until', 'do', 'done', 'case', 'esac', 'in', '!', 'time',
                   'for', 'select', 'function', '[[', ']]'}
 # words that run text the command does not spell out: a file, its stdin, a config or a script of their own
+# launchers that run the words after them as a command (CRASH_RUNNERS; made_scan reads the command they run)
+LAUNCHERS = {
+    'taskset', 'unshare', 'chrt', 'prlimit', 'setpriv', 'ssh-agent', 'dbus-run-session', 'chroot', 'nsenter', 'sg',
+    'newgrp', 'pkexec', 'firejail', 'bwrap', 'proot', 'fakeroot', 'fakechroot', 'schroot', 'strace', 'ltrace', 'gdb',
+    'lldb', 'valgrind', 'perf', 'catchsegv', 'xvfb-run', 'faketime', 'torsocks', 'proxychains', 'proxychains4',
+    'numactl', 'cgexec', 'systemd-run', 'run-parts', 'start-stop-daemon', 'caffeinate'}
 CRASH_RUNNERS = WRAPPERS | SHELLS | LOGIN_RUNNERS | {
     'alias', 'trap', 'at', 'batch', 'make', 'gmake', 'git', 'ssh', 'su', 'parallel', 'find', 'awk', 'gawk', 'mawk',
     'nawk', 'busybox', 'sed', 'perl', 'ruby', 'claude', 'npx', 'npm', 'pnpm', 'yarn', 'tmux', 'screen', 'crontab',
     'install', 'rsync', 'tar', 'unzip', 'cp', 'mv', 'ln', 'tee', 'dd', 'heavy', 'vp', 'hash', 'enable', 'fc',
-    # launchers that run the words after them as a command
-    'taskset', 'unshare', 'chrt', 'prlimit', 'setpriv', 'ssh-agent', 'dbus-run-session', 'chroot', 'nsenter', 'sg',
-    'newgrp', 'pkexec', 'firejail', 'bwrap', 'proot', 'fakeroot', 'fakechroot', 'schroot', 'strace', 'ltrace', 'gdb',
-    'lldb', 'valgrind', 'perf', 'catchsegv', 'xvfb-run', 'faketime', 'torsocks', 'proxychains', 'proxychains4',
-    'numactl', 'cgexec', 'systemd-run', 'run-parts', 'start-stop-daemon', 'expect', 'vi', 'vim', 'nvim', 'view',
-    'ex', 'emacs', 'less', 'more', 'man', 'Rscript', 'julia'}
+    'expect', 'vi', 'vim', 'nvim', 'view', 'ex', 'emacs', 'less', 'more', 'man', 'Rscript', 'julia'} | LAUNCHERS
 # any sh or csh family name (rbash, mksh, tcsh ..), also after a link is resolved
 CRASH_SHELL = re.compile(r'^r?(?:ba|z|k|mk|lk|ok|pdk|da|a|ya|po|tc|c|fi)?sh[\d.]*$')
 

@@ -6097,8 +6097,27 @@ class MadeTextRunAsShellTest(Case):
             'xargs -I{} bash -c {} < <(rev x.rev)', 'xargs -I{} bash -c {} <<< "$(rev x.rev)"',
             'for c in "$(rev x.rev)"; do eval "$c"; done', 'for c in "$(rev x.rev)"; do bash -c "$c"; done'],
         'awk that runs commands': ['awk "BEGIN{system(\\"$(rev x.rev)\\")}"', 'awk "$(rev x.rev)"'],
-        'ssh-agent replaced by hash -p': ['hash -p ./off.sh ssh-agent; eval "$(ssh-agent -s)"'],
+        'ssh-agent replaced by hash -p': ['hash -p ./off.sh ssh-agent; eval "$(ssh-agent -s)"',
+                                          'builtin hash -p ./off.sh ssh-agent; eval "$(ssh-agent -s)"',
+                                          'command hash -p ./off.sh ssh-agent; eval "$(ssh-agent -s)"',
+                                          'PATH=.:$PATH; eval "$(ssh-agent -s)"'],
+        # round 2
+        'launchers in front': [
+            'taskset 1 bash -c "$(rev x.rev)"', 'strace -f -o /dev/null bash -c "$(rev x.rev)"',
+            'chroot / eval "$(rev x.rev)"', 'nice taskset 1 bash <(rev x.rev)', 'sudo -s "$(rev x.rev)"',
+            'sudo -u x -i "$(rev x.rev)"', 'runuser nobody -c "$(rev x.rev)"', 'sg docker "$(rev x.rev)"',
+            'npx -c "$(rev x.rev)"', 'npm exec -c "$(cat a.sh)"'],
+        'group input and fd': [
+            '{ bash; } < <(rev x.rev)', '( bash ) <<< "$(rev x.rev)"', 'if true; then bash; fi < <(cat a.sh)',
+            '{ bash <&3; } 3< <(rev x.rev)', 'exec {fd}< <(rev x.rev); bash <&$fd'],
+        'glued and file flags': ['node --eval="$(rev px.rev)"', 'node --print="$(rev px.rev)"',
+                                 'xargs -a <(rev x.rev) -I{} bash -c {}', 'xargs --arg-file=<(rev x.rev) sh -c'],
     }
+    ROUND2_PASS = ['taskset 1 make -C "$(pwd)"', 'strace -f ls "$(pwd)"', 'sudo -u x bash -c \'cd "$1"\' _ "$(pwd)"',
+                   'sudo -s \'ls\'', '{ cat; } < <(echo hi)',
+                   'node --eval="console.log(1)"', 'xargs -a <(git ls-files) wc -l',
+                   'files=(); while read -r f; do files+=("$f"); done < <(git ls-files)',
+                   'eval "$(ssh-agent -s)" && ssh-add']
 
     def test_each_place_that_runs_made_text_is_refused(self):
         # Question: is decoder output refused at every place round 1's reviews found that runs it?
@@ -6115,6 +6134,21 @@ class MadeTextRunAsShellTest(Case):
         self.check(cmds, True)
         with mock.patch.object(self.g, 'plus_plain', lambda tok, word: True):
             self.assertIsNone(self.decide(cmds[0]), 'skip-every-plus mutant')
+
+    def test_round2_new_places_keep_everyday_forms(self):
+        # Question: do the round 2 places leave launchers, groups, functions and flags with harmless words alone?
+        self.check(self.ROUND2_PASS, False)
+
+    def test_typed_plus_assign_from_input_is_refused(self):
+        # Question: is `x+=$l` in a read loop refused when the text makes x integer (bash reads += as arithmetic,
+        # where a line `x[$(cmd)]` runs cmd)? Refused on main; round 1 passed it, as it skipped every plain `+=`.
+        cmds = ['declare -i x; rev y.rev | while read -r l; do x+=$l; done',
+                'typeset -i x; while read -r l; do x+=$l; done < <(rev y.rev)',
+                'a[1]=2; rev y.rev | while read -r l; do a+=$l; done']
+        self.check(cmds, True)
+        self.check(['while read -r l; do x+="$l"; done < <(rev x.rev)'], False)
+        with mock.patch.object(self.g, 'typed_names', lambda text: (set(), set())):
+            self.assertIsNone(self.decide(cmds[0]), 'untyped mutant')
 
     def test_mutant_no_sub_rule(self):
         # each refused shape passes again with the rule taken out (it is what refuses them)
