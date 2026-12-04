@@ -91,6 +91,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "accountThreadRules",
+    default: {},
+    off: true,
+    reason: "No thread has its own rule; with no account order nothing moves anyway.",
+    decidedIn: "#881",
+  },
+  {
+    scope: "server",
     key: "waitFor",
     default: { enabled: false },
     fields: true,
@@ -243,7 +251,7 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     key: "assistant",
     default: { enabled: false },
     off: true,
-    reason: 'Settings offers no "Make assistant"; no thread is made.',
+    reason: "T3 makes and keeps no assistant thread; one made before becomes an ordinary thread.",
     decidedIn: "#879",
   },
   {
@@ -258,12 +266,46 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "childPullRequestWatch",
+    default: false,
+    off: true,
+    reason:
+      "A pull request a delegated child links is not watched for its parent unless the parent calls watch_pull_request, as upstream.",
+    decidedIn: "#851",
+  },
+  {
+    scope: "server",
     key: "lanes",
     default: { enabled: false },
     fields: true,
     off: true,
     reason: "No lane can be switched on; the project's orchestrator works alone, as today.",
     decidedIn: "#1156",
+  },
+  {
+    scope: "server",
+    key: "hostTools",
+    default: { computers: {}, projects: [] },
+    off: true,
+    reason: "No project may use host tools, so no agent reaches a linked computer through them.",
+    decidedIn: "#885",
+  },
+  {
+    scope: "server",
+    key: "hostToolsOutsideInput",
+    default: {},
+    off: true,
+    reason: "No thread is marked outside input; host tools are still off for every project.",
+    decidedIn: "#885",
+  },
+  {
+    scope: "server",
+    key: "roleQuestionsWait",
+    default: true,
+    off: true,
+    reason:
+      "A question from the assistant or an orchestrator thread holds its turn until the owner answers, as upstream's does.",
+    decidedIn: "#808",
   },
   {
     scope: "projectOverride",
@@ -353,6 +395,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     off: true,
     reason: "Each device shows upstream's side panel until its owner turns the work panel on.",
     decidedIn: "#1136",
+  },
+  {
+    scope: "client",
+    key: "assistantChatView",
+    default: true,
+    off: true,
+    reason:
+      "On, but it changes only the thread holding the assistant role, and no thread holds it until server.assistant (off) is turned on; so an untouched machine looks as upstream's.",
+    decidedIn: "#879",
   },
 ];
 

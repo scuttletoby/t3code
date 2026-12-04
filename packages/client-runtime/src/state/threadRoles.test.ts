@@ -17,6 +17,9 @@ import {
   NO_THREAD_ROLES,
   type ResolvedThreadRoles,
   resolveThreadRoles,
+  roleCandidates,
+  type RoleListThread,
+  roleSlots,
   threadRole,
 } from "./threadRoles.ts";
 
@@ -403,7 +406,10 @@ it("isWaitingOnPerson follows the sidebar's approval, input and guest pills", ()
 });
 
 describe("createThreadRolesAtom", () => {
-  type Settings = { readonly threadRoles?: ThreadRoles } | null;
+  type Settings = {
+    readonly threadRoles?: ThreadRoles;
+    readonly assistant?: { readonly enabled?: boolean };
+  } | null;
 
   const catalog = (entries: ReadonlyArray<[EnvironmentId, boolean]>): EnvironmentCatalogState => ({
     isReady: true,
@@ -540,5 +546,65 @@ describe("createThreadRolesAtom", () => {
     );
     expect(registry.get(rolesAtom).get(linked)?.assistant).toBe(ThreadId.make("l"));
     registry.dispose();
+  });
+
+  it("hides the assistant pointer when assistant.enabled is false while keeping orchestrators", () => {
+    const { registry, rolesAtom, settingsAtoms } = setup();
+    registry.set(settingsAtoms.get(local)!, {
+      assistant: { enabled: false },
+      threadRoles: roles("assistant", { [game]: "orch" }),
+    });
+    expect(registry.get(rolesAtom).get(local)?.assistant).toBeNull();
+    expect(registry.get(rolesAtom).get(local)?.orchestrators.get(game)).toBe(orchestrator.id);
+    // With no orchestrators and assistant.enabled off, no roles are active.
+    registry.set(settingsAtoms.get(local)!, {
+      assistant: { enabled: false },
+      threadRoles: roles("assistant"),
+    });
+    expect(registry.get(rolesAtom).has(local)).toBe(false);
+    // Turning assistant.enabled back on restores the assistant role from the preserved pointer.
+    registry.set(settingsAtoms.get(local)!, {
+      assistant: { enabled: true },
+      threadRoles: roles("assistant"),
+    });
+    expect(registry.get(rolesAtom).get(local)?.assistant).toBe(assistant.id);
+    registry.dispose();
+  });
+});
+
+// The Settings list's other cases are in threadRoleList.test.ts.
+describe("roleSlots", () => {
+  it("a pointer the list does not offer (scratch, archived or unknown project) is a leftover: Remove only", () => {
+    const roles = {
+      assistant: null,
+      orchestrators: { "project-scratch": "helper", "project-old": "old-lead" },
+    } as unknown as ThreadRoles;
+    const lineage = { parentThreadId: null, relationshipToParent: null, rootThreadId: "t" };
+    const threads = [
+      ["helper", "project-scratch"],
+      ["scratch-two", "project-scratch"],
+      ["old-lead", "project-old"],
+      ["old-two", "project-old"],
+    ].map(
+      ([id, projectId]) =>
+        ({ id, projectId, title: id, lineage, delegatedFrom: null }) as unknown as RoleListThread,
+    );
+    const projects = [
+      { id: "project-game" },
+      { id: "project-old", archivedAt: "2026-11-01T00:00:00.000Z" },
+      { id: "project-scratch", isScratch: true },
+    ];
+    const slots = roleSlots(roles, threads, projects);
+    // A scratch project gets no orchestrator: its pointer trails the offered slots like any leftover.
+    expect(slots.map((slot) => [slot.key, slot.listed])).toEqual([
+      ["assistant", true],
+      ["orchestrator:project-game", true],
+      ["orchestrator:project-scratch", false],
+      ["orchestrator:project-old", false],
+    ]);
+    // A leftover offers no threads to pick, only Remove.
+    expect(
+      slots.filter((slot) => !slot.listed).map((slot) => roleCandidates(slot, threads)),
+    ).toEqual([[], []]);
   });
 });

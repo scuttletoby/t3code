@@ -36,6 +36,7 @@ import {
   makeClaudeMcpProfiles,
   planKeyFor,
 } from "./claudeMcpProfile.ts";
+import { CHILD_BACKGROUND_AGENT_REFUSAL } from "./claudeBackgroundAgents.ts";
 import { type McpProfileCarried } from "./mcpProfile.ts";
 import * as T3ToolSets from "./mcpT3ToolSets.ts";
 
@@ -120,6 +121,7 @@ describe("the assistant's owner rule (#980)", () => {
   it.effect("gives it by where the thread comes from: the assistant on its own narrower pick", () =>
     Effect.gen(function* () {
       const file = {
+        assistant: { enabled: true },
         mcpProfiles: { tiny: TINY },
         threadRoles: { assistant: "a1", orchestrators: {} },
         mcpThreadProfiles: { a1: "tiny", t2: "tiny" },
@@ -137,6 +139,7 @@ describe("the assistant's owner rule (#980)", () => {
   it.effect("gives it to every thread the assistant started, on any profile", () =>
     Effect.gen(function* () {
       const file = {
+        assistant: { enabled: true },
         mcpProfiles: { tiny: TINY },
         threadRoles: { assistant: "a1", orchestrators: {} },
         mcpSubagentProfile: "tiny",
@@ -161,6 +164,7 @@ describe("the assistant's owner rule (#980)", () => {
     () =>
       Effect.gen(function* () {
         const file = {
+          assistant: { enabled: true },
           mcpProfiles: { tiny: TINY },
           threadRoles: { assistant: "a1", orchestrators: {} },
           mcpThreadProfiles: { r1: "tiny", c1: "tiny" },
@@ -412,13 +416,16 @@ describe("makeClaudeMcpProfiles", () => {
         assert.deepStrictEqual(planned.servers, "all");
         assert.strictEqual(T3ToolSets.t3ToolSetFor("t"), before);
         // The new process opens: its options are read, and the new set applies from then.
-        // The lean profile adds no options of its own: only the model policy's Agent and Skill hook.
+        // The lean profile adds no options of its own: only the model policy's Agent and Skill
+        // hook, and its slash command hook.
         const options = planned.options;
         assert.deepStrictEqual(Object.keys(options), ["hooks"]);
         assert.deepStrictEqual(
           options.hooks?.PreToolUse?.map((matcher) => matcher.matcher),
-          ["^(Agent|Task|Skill)$"],
+          // The model policy's check, then the clean pause's, which reads every tool.
+          ["^(Agent|Task|Skill)$", undefined],
         );
+        assert.lengthOf(options.hooks?.UserPromptExpansion ?? [], 1);
         const set = T3ToolSets.t3ToolSetFor("t");
         assert.deepStrictEqual(set?._tag === "Groups" ? [...(set.groups as Set<string>)] : set, []);
       }).pipe(
@@ -458,9 +465,10 @@ describe("makeClaudeMcpProfiles", () => {
 
   // Does a delegated child keep upstream's foreground-only Agent rule? A child's woken run never
   // reports to its parent, so only a top-level thread may get the guidance, even
-  // when the child's query carries T3's MCP server too.
+  // when the child's query carries T3's MCP server too, and the child's background Agent call is
+  // refused.
   it.effect(
-    "a delegated child with T3's MCP server gets no background-Agent guidance; its root does",
+    "a delegated child with T3's MCP server gets no background-Agent guidance and a refusal; its root does not",
     () =>
       Effect.gen(function* () {
         T3ToolSets.__testing.clear();
@@ -480,6 +488,47 @@ describe("makeClaudeMcpProfiles", () => {
         assert.lengthOf((yield* plan(root, t3)).options.hooks?.UserPromptSubmit ?? [], 1);
         assert.isUndefined((yield* plan(child, t3)).options.hooks?.UserPromptSubmit);
         assert.isUndefined((yield* plan(remote, t3)).options.hooks?.UserPromptSubmit);
+        // Issue 1050: the child's background Agent call is refused; its root's is not.
+        const reasons = (options: { hooks?: Partial<Record<string, ReadonlyArray<unknown>>> }) =>
+          Effect.promise(async () => {
+            const input = {
+              session_id: "s",
+              transcript_path: "/dev/null",
+              cwd: "/repo",
+              hook_event_name: "PreToolUse",
+              tool_name: "Agent",
+              tool_input: { prompt: "Look", run_in_background: true },
+              tool_use_id: "call",
+            };
+            const found: Array<unknown> = [];
+            for (const matcher of (options.hooks?.PreToolUse ?? []) as ReadonlyArray<{
+              matcher?: string;
+              hooks: ReadonlyArray<(...args: ReadonlyArray<unknown>) => Promise<unknown>>;
+            }>) {
+              if (matcher.matcher !== undefined && !new RegExp(matcher.matcher).test("Agent")) {
+                continue;
+              }
+              for (const hook of matcher.hooks) {
+                const answer = (await hook(input, "call", {
+                  signal: new AbortController().signal,
+                })) as { hookSpecificOutput?: { permissionDecisionReason?: unknown } };
+                found.push(answer.hookSpecificOutput?.permissionDecisionReason);
+              }
+            }
+            return found;
+          });
+        assert.include(
+          yield* reasons((yield* plan(child, t3)).options),
+          CHILD_BACKGROUND_AGENT_REFUSAL,
+        );
+        assert.include(
+          yield* reasons((yield* plan(remote, {})).options),
+          CHILD_BACKGROUND_AGENT_REFUSAL,
+        );
+        assert.notInclude(
+          yield* reasons((yield* plan(root, t3)).options),
+          CHILD_BACKGROUND_AGENT_REFUSAL,
+        );
       }).pipe(
         // No settings and no store: every thread, a child too, plans with the all profile.
         Effect.provide(

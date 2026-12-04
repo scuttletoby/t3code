@@ -1,0 +1,58 @@
+name: deploy
+description: >-
+  The general deploy flow: build, migrate, install, smoke test and tag one version, where the project gives only its
+  adapter commands in a config file. A failed migrate, install or smoke test always runs the project's rollback; a run
+  stopped half-way leaves its rollback pending, and the next run (or `mode: recover`) runs it first. Usage: README.md
+  next to this file.
+inputs:
+  config:
+    description: >-
+      The project's deploy config (JSON, in its repository): the adapter command of each step.
+    required: true
+  state-dir:
+    description: >-
+      A folder on the machine that outlives the job (the journal and the lock): every deploy of one live system
+      passes the same. Made if missing.
+    required: true
+  version:
+    description: "mode run: the version to deploy (1 to 128 of A-Z a-z 0-9 . _ + -). Passed to every step."
+    required: false
+    default: ""
+  mode:
+    description: "'run' (default) deploys `version`; 'recover' only runs a rollback an earlier run left pending."
+    required: false
+    default: run
+outputs:
+  result:
+    description: >-
+      deployed, build-failed, rolled-back, rollback-failed, tag-failed, nothing (recover: none pending), busy,
+      step-running, journal-failed, interrupted, bad-input or bad-state. Empty when the step failed before the tool
+      ran.
+    value: ${{ steps.deploy.outputs.result }}
+  version:
+    description: "The version the result is about (for a pending rollback: the version rolled back)."
+    value: ${{ steps.deploy.outputs.version }}
+  reason:
+    description: One line saying what happened and what was rolled back.
+    value: ${{ steps.deploy.outputs.reason }}
+runs:
+  using: composite
+  steps:
+    # Python is the step's own process (exec), so the runner's cancel signal reaches it: it stops the running step's
+    # process group and leaves the rollback pending for the next run or a `recover` step. When the runner SIGKILLs it
+    # first, the journal names the step's group, and that next run stops the group before it rolls back.
+    - id: deploy
+      shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        STATE_DIR: ${{ inputs.state-dir }}
+        VERSION: ${{ inputs.version }}
+        MODE: ${{ inputs.mode }}
+      run: |
+        args=(--config "$CONFIG" --state-dir "$STATE_DIR" --github-output)
+        case "$MODE" in
+          run) args=(run "${args[@]}" --version "$VERSION") ;;
+          recover) args=(recover "${args[@]}") ;;
+          *) echo "::error::deploy: mode must be 'run' or 'recover', not '$MODE'"; exit 2 ;;
+        esac
+        exec python3 -I -B "$GITHUB_ACTION_PATH/deploy.py" "${args[@]}"

@@ -8,6 +8,7 @@ import { userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../../test/render";
+import { AppAtomRegistryProvider, appAtomRegistry } from "../../../rpc/atomRegistry";
 
 const local = EnvironmentId.make("local");
 const game = ProjectId.make("project-game");
@@ -32,20 +33,26 @@ const shell = (id: string, changes: Record<string, unknown> = {}): EnvironmentTh
   }) as unknown as EnvironmentThreadShell;
 
 const state = vi.hoisted(() => ({ shell: null as unknown, calm: false }));
+const assistantOnAtom = vi.hoisted(() => ({ current: null as unknown }));
 
-vi.mock(import("./threadRolesAtom"), () => ({
-  forkThreadRolesAtom: Atom.make(
-    new Map([
-      [
-        "local",
-        {
-          assistant: "helper",
-          orchestrators: new Map([["project-game", "lead"]]),
-        },
-      ],
-    ]),
-  ) as never,
-}));
+vi.mock(import("./threadRolesAtom"), () => {
+  const on = Atom.make(new Set<string>());
+  assistantOnAtom.current = on;
+  return {
+    forkThreadRolesAtom: Atom.make(
+      new Map([
+        [
+          "local",
+          {
+            assistant: "helper",
+            orchestrators: new Map([["project-game", "lead"]]),
+          },
+        ],
+      ]),
+    ) as never,
+    forkAssistantOnAtom: on as never,
+  };
+});
 vi.mock(import("../../../state/entities"), async (original) => ({
   ...(await original()),
   useThreadShell: (() => state.shell) as never,
@@ -58,7 +65,7 @@ vi.mock(import("../../../hooks/useSettings"), async (original) => ({
 }));
 
 import { CalmSidebarTop } from "./CalmSidebarTop";
-import { calmSidebarView, calmThreadKey } from "./calmSidebar.logic";
+import { calmSidebarView } from "./calmSidebar.logic";
 import { ForkThreadRoleBadge } from "./ForkThreadRoleBadge";
 import { CALM_OTHER_EXPANDED_KEY, useForkCalmSidebar } from "./useForkCalmSidebar";
 
@@ -185,26 +192,41 @@ describe("the sidebar's calm hook", () => {
             : input.threads.map((thread) => thread.id).join(",")}
         </p>
         <ul>{calm.topRows(renderRow)}</ul>
-        <p data-testid="role-thread">{calm.roleThread(calmThreadKey(LIST[1]!))?.id ?? "none"}</p>
+        <p data-testid="top">
+          {(input.forkTop ?? []).map((row) => `${row.thread.id}:${row.section}`).join(",") ||
+            "none"}
+        </p>
       </div>
     );
   }
 
   it("calm off: the sidebar's list input is left as it is and nothing is drawn on top", async () => {
     state.calm = false;
-    await using screen = await render(<Probe routeKey={null} />);
+    appAtomRegistry.set(assistantOnAtom.current as never, new Set());
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <Probe routeKey={null} />
+      </AppAtomRegistryProvider>,
+    );
     await expect.element(screen.getByTestId("input")).toHaveTextContent("upstream list");
+    expect(screen.getByTestId("top").element().textContent).toBe("none");
     await expect.element(screen.getByRole("button")).not.toBeInTheDocument();
   });
 
   it("calm on: role rows leave the list, and the folded threads too until the group is opened", async () => {
     state.calm = true;
+    appAtomRegistry.set(assistantOnAtom.current as never, new Set([local]));
     localStorage.removeItem(CALM_OTHER_EXPANDED_KEY);
-    await using screen = await render(<Probe routeKey={null} />);
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <Probe routeKey={null} />
+      </AppAtomRegistryProvider>,
+    );
     // Settled threads stay in upstream's own Settled shelf.
     await expect.element(screen.getByTestId("input")).toHaveTextContent("done");
     expect(screen.getByTestId("input").element().textContent).toBe("done");
-    await expect.element(screen.getByTestId("role-thread")).toHaveTextContent("lead");
+    // The role rows go to upstream's list data too, in drawn order with their sections.
+    expect(screen.getByTestId("top").element().textContent).toBe("helper:active,lead:active");
     await userEvent.click(screen.getByRole("button", { name: /Other threads/ }));
     await expect.element(screen.getByTestId("input")).toHaveTextContent("worker,done");
     localStorage.removeItem(CALM_OTHER_EXPANDED_KEY);

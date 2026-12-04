@@ -10,6 +10,7 @@ import {
   modelPolicyAliasTargets,
   type ModelPolicyFix,
   modelPolicyCatalogEffortIds,
+  modelPolicyListedEfforts,
   type ModelPolicyPick,
   modelPolicyPickEfforts,
   type ModelPolicyRow,
@@ -301,6 +302,29 @@ const withUltracodeDefault = (
     : options;
 
 /**
+ * Whether this instance lists the model with an effort to pick: a choice that sends one in the
+ * select its driver reads (OpenCode's `variant`, Pi's `thinking`, which no catalog marks as a
+ * reasoning control), else in the control the catalog marks, as Settings reads a new row
+ * (`modelPolicyListedEfforts`). An alias reads its model's. An instance not listed here has none.
+ */
+export function selectionHasEffortControl(
+  providers: ReadonlyArray<ServerProvider>,
+  selection: Pick<ModelSelection, "instanceId" | "model">,
+): boolean {
+  const provider = providers.find((candidate) => candidate.instanceId === selection.instanceId);
+  if (provider === undefined) return false;
+  const lists = modelLists(provider);
+  const model = aliasTarget(lists, selection.model) ?? selection.model;
+  return lists.some((list) =>
+    list.some(
+      (candidate) =>
+        candidate.slug === model &&
+        modelPolicyListedEfforts(provider.driver, candidate).efforts.length > 0,
+    ),
+  );
+}
+
+/**
  * A resolved selection as the policy reads it: its driver from the instance, the model as named
  * (an alias is not read as its model), its options with the model's ultracode default. `named:
  * false` (the call named no model, it inherits one) reads as no model.
@@ -506,7 +530,8 @@ const fromLinkedAgent = Effect.map(
 /**
  * `t3_thread_launch` once its model is known: an agent's launch (a calling thread here, or one on a
  * linked machine that sent it) is checked; the owner's client is not. A replay is checked again only
- * when it names a model (that model wins and can start a run). Advice goes to the log.
+ * when it names a model: the handler passes the effective selection, which keeps the already
+ * accepted model and options on a replay. Advice goes to the log.
  */
 export const checkLaunch = Effect.fn("ModelPolicyCheck.checkLaunch")(function* (
   caller: { readonly id: unknown } | undefined,

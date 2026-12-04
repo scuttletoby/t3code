@@ -12,7 +12,7 @@ from unittest import mock
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COMMON = os.path.join(os.path.dirname(KIT), 'common')
 LIB = os.path.join(KIT, 'lib', 'cleaner')
-MODULES = ('config', 'facts', 'guard', 'compress', 'dedupe', 'rules', 'engine', 'report', 'compare', 'daily')
+MODULES = ('config', 'facts', 'guard', 'compress', 'dedupe', 'idle', 'rules', 'engine', 'report', 'compare', 'daily')
 if COMMON not in sys.path:
     sys.path.insert(0, COMMON)
 
@@ -183,11 +183,24 @@ class Case(unittest.TestCase):
         with open(self.path('bin-ssh'), 'w') as f:
             f.write(STUB_SSH)
         os.chmod(self.path('bin-ssh'), 0o755)
+        if self.c is not None:
+            # The test hook of the worktrees rule: the fixture's stand-in root counts as https://github.com/.
+            self.c.rules.TEST_GITHUB_ROOT = f'ssh://github.invalid{self.dir}/gh/'
+            self.addCleanup(setattr, self.c.rules, 'TEST_GITHUB_ROOT', None)
         env = mock.patch.dict(os.environ, {'GIT_CONFIG_GLOBAL': self.path('gitconfig'), 'GIT_CONFIG_NOSYSTEM': '1',
                                            'HOME': self.home})
         env.start()
         self.addCleanup(env.stop)
-        for name in [n for n in os.environ if n.startswith('GIT_') and n not in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM')]:
+        # A command reads its config from the machine file, and the home folder is then the running user's own: the
+        # report would measure (and on a low disk walk) the runner's real home. It is the test's own home instead.
+        kit = getattr(self, 'c', None)
+        if kit is not None:
+            home = mock.patch.object(kit.config, 'HOME', self.home)
+            home.start()
+            self.addCleanup(home.stop)
+        # The runner's GIT_CONFIG_COUNT/KEY/VALUE and GIT_TEMPLATE_DIR stay: git's auto maintenance off (.github/scripts/fork-ci-tests.cjs).
+        for name in [n for n in os.environ if n.startswith('GIT_') and n not in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM')
+                     and not n.startswith(('GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_', 'GIT_CONFIG_VALUE_', 'GIT_TEMPLATE_DIR'))]:
             del os.environ[name]
         self.section = {'logFile': self.path('state', 'cleaner.log'), 'daily': {'outDir': self.path('state', 'daily')}}
         self.merged, self.closed, self.open = [], [], []

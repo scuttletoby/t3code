@@ -74,6 +74,10 @@ SHOW_UP = 120          # seconds the watch waits for every routed fleet job to b
 FAILED = ('failure', 'timed_out')
 MAX_TRIES = 3          # runners the dispatcher starts for one job before it leaves the job to the watch and the sweep
 RUNNER_GROUP = 1       # the repository's default runner group
+# The JIT runner's work folder, relative to its copy: in the job's home (the launcher's $dir/home), as on GitHub-hosted
+# runners (/home/runner/work). actions/cache keeps a ~ path relative to the workspace, so an entry restored there comes
+# back into this job's home, not one folder above it. The runbook's hand-made runners use the same folder.
+WORK_FOLDER = 'home/_work'
 WORKER = 'Runner.Worker'
 
 
@@ -1224,7 +1228,7 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
         try:
             got = gh.call('actions/runners/generate-jitconfig', 'POST',
                           {'name': name, 'runner_group_id': RUNNER_GROUP, 'labels': list(j['labels']),
-                           'work_folder': '_work'})
+                           'work_folder': WORK_FOLDER})
         except urllib.error.HTTPError as e:
             if e.code != 409:
                 raise
@@ -1315,11 +1319,40 @@ def file_marks(paths):
     return out
 
 
-def cmd_dispatch(cfg, args, sleep=time.sleep):
+def say_stopped(state, e, token_file, t):
+    """A pass stopped (e): said at once; while passes keep stopping for the same reason (a token GitHub refuses: it
+    expired or was revoked), again only every DOWN_EVERY s, with the count of passes in a row (#929 item 12). A
+    refusal by GitHub (401, 403) names the token file."""
+    why = f'{e.__class__.__name__}: {e}'
+    last = state.get('stopped')
+    if last and last['why'] == why:
+        last['passes'] += 1
+        if t - last['said'] >= DOWN_EVERY:
+            last['said'] = t
+            say(f'::warning::fork-fleet: this pass stopped ({why}); the dispatcher still stops every pass '
+                f'({last["passes"]} passes in a row)')
+        return
+    state['stopped'] = {'why': why, 'passes': (last or {}).get('passes', 0) + 1, 'said': t}
+    hint = ''
+    if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
+        hint = (f' (GitHub refused the token in {token_file}: expired, revoked, or without the permissions of owner '
+                'step 2 in .github/fork-fleet.md?)')
+    say(f'::warning::fork-fleet: this pass stopped ({why}){hint}; the next one starts over')
+
+
+def say_through(state):
+    """A pass went through: after stopped ones, said once, with how many stopped in a row."""
+    last = state.pop('stopped', None)
+    if last:
+        say(f'fork-fleet: passes go through again after {last["passes"]} stopped passes in a row')
+
+
+def cmd_dispatch(cfg, args, sleep=time.sleep, now=time.time):
     """Passes until stopped. A dispatcher reads its config, its token and this script once, at start: when any of
     them changes on disk (host step 3 installs new files, a new token), it exits 0 after the pass, and its unit's
     Restart=always starts it again with them. So a config change reaches every dispatcher unit on the host (the vm
-    pool's and each desk pool's) without a restart by hand, and no unit keeps an old slots or launch."""
+    pool's and each desk pool's) without a restart by hand, and no unit keeps an old slots or launch. A pass that
+    stops is said once per reason (say_stopped), and the first that goes through after it once (say_through)."""
     names = args.pool or [p['name'] for p in dispatched(cfg)]
     unknown = sorted(set(names) - {p['name'] for p in dispatched(cfg)})
     if unknown:
@@ -1335,9 +1368,11 @@ def cmd_dispatch(cfg, args, sleep=time.sleep):
         try:
             dispatch_pass(cfg, gh, hosts, state)
         except (*TROUBLE, HostError) as e:
-            say(f'::warning::fork-fleet: this pass stopped ({e.__class__.__name__}: {e}); the next one starts over')
+            say_stopped(state, e, args.token_file, now())
             if args.once:
                 return 1
+        else:
+            say_through(state)
         if args.once:
             for fd in locks:
                 os.close(fd)
