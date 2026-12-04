@@ -92,7 +92,8 @@ import * as ResourceTelemetry from "../resourceTelemetry/ResourceTelemetry.ts";
 import * as ReviewService from "../review/ReviewService.ts";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
-import * as ScratchThreadPromotion from "../project/ScratchThreadPromotion.ts";
+import * as ThreadWorkspaceService from "../project/ThreadWorkspaceService.ts";
+import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import * as SecretCheck from "../secrets/SecretCheck.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerBrowser from "../preview/ServerBrowser.ts";
@@ -144,6 +145,7 @@ const assetsCreateUrlOnly = WsRpcGroup.omit(
 );
 
 const layerStubbedServices = Layer.mergeAll(
+  Layer.mock(ThreadWorktreeRestore)({}),
   Layer.mock(DocumentText.DocumentText)({}),
   Layer.mock(ServerSecretStore.ServerSecretStore)({}),
   Layer.mock(SecretCheck.SecretCheck)({}),
@@ -273,7 +275,7 @@ it.effect(
         Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
         Layer.mock(DirectEndpoints.DirectEndpoints)({}),
         Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
-        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
         Layer.mock(ServerEnvironment.ServerEnvironment)({}),
         Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
         Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
