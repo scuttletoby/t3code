@@ -742,3 +742,44 @@ describe("handoff line (HO5)", () => {
     expect(handoffNumber({ ...row, message: undefined } as never)).toBe(3);
   });
 });
+
+describe("slot filler line (#1614)", () => {
+  const fillerId = `message:slot-filler:${THREAD}:req-1:4242`;
+  const startText =
+    '[slot filler] Starting "#1578 code lens round 2" (w-1578-lens) on mac as your child; nothing to do unless it fails.';
+
+  it("shows a slot filler message as one gray line whose fold holds the full text, upstream's bubble hidden", async () => {
+    await using screen = await renderRow(
+      messageRow({ id: fillerId, text: startText, item: { freshContext: false } }),
+    );
+    const line = 'Slot filler · starting "#1578 code lens round 2" on mac';
+    expect(visibleText(screen.container)).toBe(line);
+    expect(screen.container.querySelector("[data-fork-slot-filler-line]")).not.toBeNull();
+    expect(screen.container.querySelector(".text-destructive")).toBeNull();
+    // The stored text is still rendered by upstream (only hidden), so nothing it holds is lost.
+    expect(screen.container.textContent).toContain("nothing to do unless it fails");
+
+    await page.getByRole("button", { name: "Show the slot filler's message" }).click();
+    expect(visibleText(screen.container)).toBe(`${line} ${startText}`);
+    await page.getByRole("button", { name: "Hide the slot filler's message" }).click();
+    expect(visibleText(screen.container)).toBe(line);
+  });
+
+  it("draws a refusal in the danger tone, and leaves the same text under another id to upstream", async () => {
+    const refusal = "[slot filler] w-1600 refused on rift-wsl: slots_full; nothing started";
+    {
+      await using screen = await renderRow(
+        messageRow({ id: fillerId, text: refusal, item: { freshContext: false } }),
+      );
+      expect(visibleText(screen.container)).toBe(
+        "Slot filler · w-1600 refused on rift-wsl: slots_full; nothing started",
+      );
+      expect(screen.container.querySelector(".text-destructive")).not.toBeNull();
+    }
+    await using typed = await renderRow(
+      messageRow({ id: "message-typed", text: refusal, item: { freshContext: false } }),
+    );
+    expect(typed.container.querySelector("[data-fork-slot-filler-line]")).toBeNull();
+    expect(visibleText(typed.container)).toContain(refusal);
+  });
+});

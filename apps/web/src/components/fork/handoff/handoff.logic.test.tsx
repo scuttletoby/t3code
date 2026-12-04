@@ -11,6 +11,7 @@ import {
   threadActionRequiresOperate,
   type ThreadActionMenuState,
 } from "../../threadActionMenu.logic";
+import { slotFillerLine, slotFillerLineText } from "../slotFiller/slotFillerLine";
 import { handoffLineSummary } from "./handoffDivider";
 import { answerToast, HAND_OFF_NOW, handOffNowItems } from "./handoffMenu";
 import { handoffWaitingItem } from "./useForkHandoffWaitingItems";
@@ -227,5 +228,128 @@ describe("handoff minimap preview (HO5)", () => {
     expect(handoffPreview?.userText).toBe(handoffLineSummary(handoffText));
     expect(handoffPreview?.userText).not.toContain("Recent conversation");
     expect(handoffPreview?.assistantText).toBe("Ready.");
+  });
+});
+
+describe("slot filler messages as one gray line (#1614)", () => {
+  const createdAt = "2026-12-04T09:00:00.000Z";
+  const threadId = "thread-orch";
+  type MessageRow = Extract<TimelineRow, { kind: "message" }>;
+
+  /** A user message row as the timeline holds it; the id is the server's `fillerDelegate.ts` wake id. */
+  function row(text: string, id = `message:slot-filler:${threadId}:req-1:4242`): MessageRow {
+    const item = {
+      type: "user_message",
+      id: `item:${id}`,
+      threadId,
+      runId: "run-1",
+      messageId: id,
+      text,
+      attachments: [],
+      freshContext: false,
+      createdAt,
+    };
+    return {
+      kind: "message",
+      id,
+      createdAt,
+      message: {
+        id: MessageId.make(id),
+        role: "user",
+        text,
+        runId: RunId.make("run-1"),
+        streaming: false,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      projectedItem: { item },
+      showAssistantMeta: false,
+      showAssistantCopyButton: false,
+      assistantCopyStreaming: false,
+    } as never;
+  }
+
+  const startText =
+    '[slot filler] Starting "#1578 code lens round 2" (w-1578-lens) on mac as your child; nothing to do unless it fails.';
+  const idleText =
+    "[slot filler] slots idle: mac 4/4 agents (2/2 writers) free since 2026-12-04T08:00:00Z; " +
+    "rift-wsl room for 3 agents (1 writers) by memory free since 2026-12-04T08:10:00Z" +
+    "; queue+backlog empty for those machines. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.";
+
+  it("shows a start's wake as one line naming the task and machine, the full text kept for the fold", () => {
+    const line = slotFillerLine(row(startText));
+    expect(line).toEqual({
+      kind: "start",
+      summary: 'starting "#1578 code lens round 2" on mac',
+      failure: false,
+      text: startText,
+    });
+    // The server's own default wake (no item id, no machine) reads the same way.
+    expect(
+      slotFillerLine(
+        row(
+          '[slot filler] Starting "Fix the "quoted" title" as your child; no action needed unless it fails.',
+        ),
+      )?.summary,
+    ).toBe('starting "Fix the "quoted" title"');
+  });
+
+  it("shows the idle alarm as one line listing each idle machine's free slots", () => {
+    const line = slotFillerLine(
+      row(idleText, `message:slot-filler:${threadId}:idle-alarm:1764838800:4242`),
+    );
+    expect(line?.kind).toBe("idle");
+    expect(line?.summary).toBe("idle: mac 4/4, rift-wsl room for 3");
+    expect(line?.failure).toBe(false);
+    expect(line?.text).toBe(idleText);
+  });
+
+  it("keeps a failure visibly marked: stopped markers in an idle alarm, and a refusal", () => {
+    const stopped = slotFillerLine(
+      row(
+        `${idleText} 2 stopped (a person looks): w-1 on mac, retry refused slots_full; delete /q/w-1.stopped; w-2 on mac, retry refused bad_request; delete /q/w-2.stopped.`,
+      ),
+    );
+    expect(stopped?.failure).toBe(true);
+    expect(stopped?.summary).toBe("idle: mac 4/4, rift-wsl room for 3 · 2 stopped");
+    const refusal = slotFillerLine(
+      row("[slot filler] w-1600 refused on rift-wsl: slots_full; nothing started\nDetails follow."),
+    );
+    expect(refusal).toMatchObject({
+      kind: "other",
+      summary: "w-1600 refused on rift-wsl: slots_full; nothing started",
+      failure: true,
+    });
+    expect(slotFillerLineText(refusal!)).toBe(
+      "Slot filler · w-1600 refused on rift-wsl: slots_full; nothing started",
+    );
+  });
+
+  it("falls back to a plain line with the first line for an unknown kind, and to the bare name when empty", () => {
+    const unknownText = "[slot filler] queue reordered by the owner\nmac: 3 items";
+    const unknown = slotFillerLine(row(unknownText));
+    expect(unknown).toMatchObject({
+      kind: "other",
+      summary: "queue reordered by the owner",
+      failure: false,
+    });
+    expect(unknown?.text).toBe(unknownText);
+    const empty = slotFillerLine(row(""));
+    expect(empty).toMatchObject({ kind: "other", summary: "", failure: false });
+    expect(slotFillerLineText(empty!)).toBe("Slot filler");
+  });
+
+  it("leaves every other message untouched, even one with the filler's text or another thread's filler id", () => {
+    expect(slotFillerLine(row(startText, "message:user-typed-1"))).toBeNull();
+    expect(
+      slotFillerLine(row(startText, "message:slot-filler:thread-other:req-1:4242")),
+    ).toBeNull();
+    const plain = row("Check status", "message:user-typed-2");
+    const filler = row(startText);
+    const items = deriveTimelineMinimapItems([plain, filler]);
+    expect(items.map((item) => item.userText)).toEqual([
+      "Check status",
+      'Slot filler · starting "#1578 code lens round 2" on mac',
+    ]);
   });
 });
