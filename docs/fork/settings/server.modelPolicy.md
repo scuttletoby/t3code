@@ -37,11 +37,16 @@ Skill tool: a skill whose frontmatter says `context: fork`, or names `model` or 
 model from the rows in `model` (and its effort in `effort`), read like an Agent call (an alias or a
 full id); a skill that runs inline and names neither runs on the session's model and is not checked.
 T3 finds the skill as it lists Claude's skills (managed, the config folder's, the project's, and
-plugin skills; first name wins). A skill it cannot find or read (one bundled with Claude Code, an MCP
-server's, a command, one in another folder or with frontmatter it cannot parse) is refused in
+plugin skills; first name wins), else as a legacy command of that name (`<name>.md` or `<name>/SKILL.md` in
+the managed folder's `.claude/commands`, the config folder's `commands` or the project's
+`.claude/commands`, which Claude Code runs as a skill with the same frontmatter; one in a subfolder
+is not read, nor are the `.claude/commands` folders above the project or in `--add-dir` folders, so
+a same-name copy there is not compared, #987 item 2). A skill it cannot find or read (one bundled with
+Claude Code, an MCP server's, one in another folder or with frontmatter it cannot parse) is refused in
 `enforce` and runs with a note in `advise`. So is a name in more than one of the managed, config
-and project folders unless every copy reads and runs the same model and effort (#987): T3's list
-passes over a copy it cannot parse, and Claude Code may run another copy than the first one T3 lists. A slash command that expands a skill (`/name` in a turn's
+and project skill or command folders unless every copy reads and runs the same model and effort
+(#987): T3's list passes over a copy it cannot parse, and Claude Code may run another copy than the
+first one T3 reads. A slash command that expands a skill (`/name` in a turn's
 text, which a `$name` mention becomes) runs it without a Skill call, so its expansion
 (`UserPromptExpansion`) is read the same way and refused before it runs (#987); a command T3 does not
 find, such as a built-in prompt command (`/init`) or a bundled skill, is refused in `enforce` too.
