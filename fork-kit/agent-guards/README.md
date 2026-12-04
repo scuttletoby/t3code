@@ -77,6 +77,12 @@ Exit 0 with nothing on stdout means pass. The messages and exit codes are the sa
 moved into this kit, so an agent sees no change. Each hook's file says what it reads and what it does not, and where
 its tests are.
 
+**Command output that runs** (#1208). `actions-disable-guard` holds the same allow list for a `$(..)`, `` `..` `` or
+`<(..)` whose output the command runs as shell or code: `eval`, a shell or `-c`/`-e` code word, `watch`, `trap`,
+`su -c`, `flock -c`, `script -c`, `env -S`, `BASH_ENV=<(..)`, `find -exec`, a word a `-c` script runs, and
+`while`/`for` loops, also inside a longer script. Output handed on as data (an argument, a file to read) passes.
+What it cannot judge yet is listed in the guard's header under "Not covered".
+
 **Why two fail closed and the others open.** `actions-disable-guard` guards against a step that cannot be undone
 by an agent (Actions turned off on a repo), and `leak-guard` against one that cannot be taken back at all (a
 personal detail posted to a public repo keeps its edit history). If one is gone or broken, refusing every Bash command is the safe answer,
