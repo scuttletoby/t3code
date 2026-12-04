@@ -63,6 +63,8 @@ import { ProviderRegistry } from "./ProviderRegistry.ts";
 import budget from "./agentContextBudget.json" with { type: "json" };
 import * as ForkToolInputFields from "../fork/forkToolInputFields.ts"; // Fork: counted in forkAgentContextBudget.json
 
+import * as ForkAgentWorkflowBudget from "../fork/forkAgentWorkflowBudget.ts";
+
 // Registration only stores tool definitions, so the handlers' services are never called.
 const toolHandlerServices = Layer.mergeAll(
   Layer.mock(AnalyticsService)({}),
@@ -188,6 +190,7 @@ it.effect("agent context matches the committed budget", () =>
       ),
     };
 
+    ForkAgentWorkflowBudget.exclude(measured, claudeSystemAppend(), codexAdditionalContext());
     expect(
       measured,
       "Set agentContextBudget.json to the measured values. Before you cut text to fit, run the evals that cover it (evals/README.md).",
