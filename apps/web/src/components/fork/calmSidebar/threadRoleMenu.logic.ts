@@ -71,7 +71,8 @@ export function threadRoleMenuState(input: {
   }
   const orchestrators: Readonly<Record<string, string>> = roles.orchestrators ?? {};
   const projectHolder = orchestrators[thread.projectId] ?? null;
-  const subParent = roles.subOrchestrators?.[thread.id] ?? null;
+  const subOrchestrators: Readonly<Record<string, string>> = roles.subOrchestrators ?? {};
+  const subParent = subOrchestrators[thread.id] ?? null;
   return {
     isOrchestrator: projectHolder === thread.id,
     holdsOtherProjectRole: Object.entries(orchestrators).some(
@@ -149,17 +150,17 @@ export function threadRolePatch(
   thread: Pick<RoleMenuThread, "id" | "projectId">,
   roles: ThreadRoles,
 ): ServerSettingsPatch | null {
+  const orchestrators: Readonly<Record<string, string>> = roles.orchestrators ?? {};
+  const subOrchestrators: Readonly<Record<string, string>> = roles.subOrchestrators ?? {};
   const clearsSub =
-    roles.subOrchestrators?.[thread.id] === undefined
-      ? {}
-      : { subOrchestrators: { [thread.id]: null } };
+    subOrchestrators[thread.id] === undefined ? {} : { subOrchestrators: { [thread.id]: null } };
   switch (pick) {
     case MAKE_ORCHESTRATOR:
       return {
         threadRoles: { orchestrators: { [thread.projectId]: thread.id }, ...clearsSub },
       } as ServerSettingsPatch;
     case MAKE_SUB_ORCHESTRATOR: {
-      const lead = roles.orchestrators?.[thread.projectId];
+      const lead = orchestrators[thread.projectId];
       if (lead === undefined || lead === thread.id) return null;
       return {
         threadRoles: { subOrchestrators: { [thread.id]: lead } },
@@ -167,7 +168,7 @@ export function threadRolePatch(
     }
     case REMOVE_ROLE: {
       const cleared = Object.fromEntries(
-        Object.entries(roles.orchestrators ?? {}).flatMap(([projectId, threadId]) =>
+        Object.entries(orchestrators).flatMap(([projectId, threadId]) =>
           threadId === thread.id ? [[projectId, null]] : [],
         ),
       );

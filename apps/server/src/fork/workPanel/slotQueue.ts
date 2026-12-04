@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - reads the slot filler's own files outside the server's state, as fork-kit/slot-filler writes them.
 /**
  * Fork (work panel, fork issue 1533): this machine's slot filler queue and why each item waits,
  * read only from the filler's config, queue folders and `stateDir/notes.json` (fork-kit/slot-filler

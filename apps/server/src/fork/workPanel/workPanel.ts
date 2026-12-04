@@ -89,10 +89,9 @@ export const makeRead = (
     const family = input.threadId === undefined ? null : yield* readFamily(input.threadId);
     const [capacity, slotQueue] =
       input.threadId === undefined
-        ? yield* Effect.all(
-            [readCapacity ?? Effect.succeed(undefined), readQueue ?? Effect.succeed(undefined)],
-            { concurrency: "unbounded" },
-          )
+        ? yield* Effect.all([readCapacity ?? Effect.undefined, readQueue ?? Effect.undefined], {
+            concurrency: "unbounded",
+          })
         : [undefined, undefined];
     const shells = family ?? [];
     const links = input.threadId === undefined ? [] : subtreeLinks(input.threadId, shells);

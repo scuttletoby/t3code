@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - real scratch files, laid out as the slot filler writes them.
 // Fork (work panel): the slot filler's queue for the fleet activity view. Each test names the
 // question it answers.
 import * as NodeFS from "node:fs";
@@ -5,6 +6,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { assert, describe, it } from "@effect/vitest";
+import { ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import {
@@ -43,21 +45,21 @@ describe("slotQueueFromFiles", () => {
         {
           id: "lens-1",
           source: "queue",
-          parentThreadId: "thread-sub",
+          parentThreadId: ThreadId.make("thread-sub"),
           why: "PR #1 fork-ci-result not green on abc1234",
         },
         {
           id: "bad",
           source: "queue",
-          parentThreadId: "thread-lead",
+          parentThreadId: ThreadId.make("thread-lead"),
           why: "refused bad.json: needs a brief; kept",
         },
         // No line yet: it starts on the next run.
-        { id: "fresh", source: "queue", parentThreadId: "thread-lead", why: null },
+        { id: "fresh", source: "queue", parentThreadId: ThreadId.make("thread-lead"), why: null },
         {
           id: "bl-a",
           source: "backlog",
-          parentThreadId: "thread-lead",
+          parentThreadId: ThreadId.make("thread-lead"),
           why: "repeats every 90 min, next after 10:00",
         },
       ],
@@ -113,7 +115,12 @@ describe("readSlotQueue", () => {
       );
       const queue = yield* readSlotQueue(env, root);
       assert.deepStrictEqual(queue?.items, [
-        { id: "w-1", source: "queue", parentThreadId: "thread-lead", why: "no machine has room" },
+        {
+          id: "w-1",
+          source: "queue",
+          parentThreadId: ThreadId.make("thread-lead"),
+          why: "no machine has room",
+        },
       ]);
       assert.isNumber(queue?.notesAt);
       NodeFS.rmSync(root, { recursive: true, force: true });

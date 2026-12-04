@@ -133,12 +133,7 @@ describe("the work panel's two reads", () => {
           slotQueue,
         });
         // No filler here: no queue key at all.
-        const noFiller = makeRead(
-          () => Effect.succeed([]),
-          cache,
-          undefined,
-          Effect.succeed(undefined),
-        );
+        const noFiller = makeRead(() => Effect.succeed([]), cache, undefined, Effect.undefined);
         assert.deepStrictEqual(yield* noFiller({}), {
           answeredAt: 5,
           repoQueues: [],

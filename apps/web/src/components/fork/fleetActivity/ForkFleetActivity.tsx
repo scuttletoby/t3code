@@ -65,7 +65,7 @@ function FleetActivityBody(props: {
       projectId: shell.projectId,
       title: shell.title,
       lineage: shell.lineage,
-      delegatedFrom: shell.delegatedFrom,
+      delegatedFrom: shell.delegatedFrom ?? null,
       running: threadRuntimeIsActive(shell.runtime),
     })),
     roles,
