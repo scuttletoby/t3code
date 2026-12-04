@@ -160,6 +160,45 @@ per workstream, that each queue their own work and get their own children's resu
 - **Ids:** the queue is one folder and the id is the file name, so ids must be unique across parents: start each
   with the workstream's short name (`rev-`, `ops-`).
 
+## Adding an item: `slot-filler add`
+
+```
+slot-filler add ITEM.json        # or - for stdin
+slot-filler add --backlog ITEM.json
+slot-filler add --check ITEM.json
+```
+
+Checks one item at once with the rules the timer applies when it reads the queue, so a bad field is refused when the
+item is added, not minutes later in the log (or never: a kind no machine takes just waits). On top of those rules it
+refuses what the timer would only find out later:
+
+- a field the README does not list for an item (a misspelt `machine` or `readywhen` is otherwise ignored without a
+  word), and the fields the filler writes itself (`fixRed`, `autostep`, `backlog`); `repeat` and `expires` only with
+  `--backlog`;
+- `model`, `effort` or `role` that is not a non-empty string, and an `isolation` other than `shared` or `worktree`;
+- a `kind` that no allowed machine takes (`machines`, else every machine, and their `kinds`);
+- a `provider`, `jobKind` or `account` that none of those machines has an account for (their `providers` and
+  `accounts`, and `modelTiers`), and `needs: ["workflowPush"]` when each of them is known not to have it: this
+  machine's token scopes as last measured (`<stateDir>/capabilities.json`, while kept). A linked machine's facts are
+  read only by a run, so `add` counts a linked machine as one that may have it;
+- an id that is taken: in `started/` with other content (already started: use a new id), a start in flight
+  (`stateDir/inflight/`) of another item, an item of the other folder with the same id (queue and backlog), or a file of that id with
+  other content;
+- an id that clashes with a repeating backlog item's run ids (`<id>.r<n>`), both ways, by the same rule the timer
+  uses: an item `foo.r3` (queue or backlog) while the backlog has a repeating `foo`, and a repeating backlog `bar`
+  while a queue or backlog item `bar.r<n>` is there. Both would share one `started/` record, and the timer refuses
+  that repeating item for as long as the other is there.
+
+It writes the item as given (not with the defaults filled in) to `<queueDir>/<id>.json`, or the backlog folder with
+`--backlog`, and prints the path. `--check` checks only and writes nothing: it takes no lock and creates no folder or
+file (not `stateDir` nor `filler.lock`), so a run at the same moment can make its answer stale. Exit codes: 0 added
+(or the same item is there already, its start is in flight, or it already started: `started/<id>.json` is that
+item, apart from the `account`, `provider`, `model` and `effort` the start recorded from T3's answer and the config's
+`parentThreadId` for an item without one, so a retry after a timeout is not a refusal; the `provider`, `model` and
+`effort` the item itself asked for, which a start keeps in the record's `itemAsked`, must be the same, so an item that
+asks for another model under that id is refused: use a new id; with `--check`: it would be added), 3 refused (the reason on stderr; nothing written), 4 a filler run
+held the lock for 120 s (nothing written: try again), 2 a bad config, command line or unreadable file.
+
 ## Red PRs
 
 A red PR never waits silently. When a queue item with `readyWhen` `pr-green` (or a lens-watch file) waits for PR
@@ -625,9 +664,16 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 
 ## The state question
 
-- **Runs again:** one run at a time (a lock in `stateDir`; a second run exits at once). A run with nothing new
+- **Runs again:** one run at a time (a lock in `stateDir`; a second run exits at once). `slot-filler add` takes the same lock from its
+  check to its write (waiting up to 120 s for a run), so no run starts or moves an item of that id in between; a run
+  that finds the lock held by an add exits and the next one goes on. Adding the same item again prints that it is
+  there (or its start is in flight, or it already started) and changes nothing; an item with other content under a taken id is refused, never written over. A run with nothing new
   writes nothing: a waiting or refused item is logged once and again only when its reason changes
   (`stateDir/notes.json`).
+- **`add` stops half-way:** it writes `<id>.json.tmp-<pid>` whole, then links it to `<id>.json` (a link never replaces a
+  file, so a file someone wrote meanwhile wins and the add is refused). A stop before the link leaves only the
+  `.tmp-<pid>` file, which no run reads as an item; the next `add` into that folder removes it once it is 5 minutes
+  old. A stop after the link leaves the whole item. A missing queue or backlog folder is made.
 - **Stops half-way:** each queue item gets one request id, kept in `stateDir/requests/<id>.json` and reused on
   every run until the item started or left the queue. Before asking T3 it writes `stateDir/inflight/<id>.json`
   with that id (written whole or not at all: a stop inside the write leaves only `<id>.json.tmp-<pid>`, which no
