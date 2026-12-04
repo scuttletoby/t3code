@@ -1,10 +1,10 @@
 # `client.workPanelEnabled`
 
-Default: `false`, which leaves the machine as upstream's. Decided in [#1136](https://github.com/scuttletoby/t3code/issues/1136);
-trimmed to the fleet view and one capacity line per machine in [#1572](https://github.com/scuttletoby/t3code/issues/1572).
+Default: `false`, which leaves the machine as upstream's. Decided in [#1136](https://github.com/scuttletoby/t3code/issues/1136).
 
 Turns on the fleet activity view on this device
-([#1533](https://github.com/scuttletoby/t3code/issues/1533)). In the side panel of a project
+([#1533](https://github.com/scuttletoby/t3code/issues/1533); trimmed to the fleet view and one
+capacity line per machine in [#1572](https://github.com/scuttletoby/t3code/issues/1572)). In the side panel of a project
 orchestrator or a sub-orchestrator ([`server.threadRoles`](server.threadRoles.md)), a Fleet
 activity part takes the place of the lineage list (side chats stay; it follows the "lineage" item of
 the side panel's menu). Other threads keep upstream's lineage list. The part holds:
