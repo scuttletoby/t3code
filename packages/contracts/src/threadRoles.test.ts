@@ -34,10 +34,18 @@ describe("threadRoles in the server's settings file", () => {
   });
 
   it("reads a good value as written, and writes it back the same", () => {
-    const roles = { assistant: "thread-a", orchestrators: { "project-1": "thread-o" } };
-    const settings = decodeServer({ threadRoles: roles });
-    expect(settings.threadRoles).toEqual(roles);
-    expect(encodeServer(settings).threadRoles).toEqual(roles);
+    for (const roles of [
+      { assistant: "thread-a", orchestrators: { "project-1": "thread-o" } },
+      {
+        assistant: null,
+        orchestrators: { "project-1": "thread-o" },
+        subOrchestrators: { "thread-s": "thread-o" },
+      },
+    ]) {
+      const settings = decodeServer({ threadRoles: roles });
+      expect(settings.threadRoles).toEqual(roles);
+      expect(encodeServer(settings).threadRoles).toEqual(roles);
+    }
   });
 
   it("drops a bad entry alone and keeps the rest of the file", () => {
@@ -53,12 +61,14 @@ describe("threadRoles in the server's settings file", () => {
           "": "thread-x",
           "project-5": null,
         },
+        subOrchestrators: { "thread-s": "thread-o", "thread-t": 9, " ": "thread-o" },
       },
     });
     expect(settings.enableAgentBrowserAccess).toBe(false);
     expect(settings.threadRoles).toEqual({
       assistant: "thread-a",
       orchestrators: { "project-1": "thread-o" },
+      subOrchestrators: { "thread-s": "thread-o" },
     });
   });
 
@@ -92,6 +102,11 @@ describe("threadRoles in a save's patch", () => {
         threadRoles: { orchestrators: { "project-1": "thread-o", "project-2": null } },
       }).threadRoles,
     ).toEqual({ orchestrators: { "project-1": "thread-o", "project-2": null } });
+    expect(
+      decodePatch({
+        threadRoles: { subOrchestrators: { "thread-s": "thread-o", "thread-t": null } },
+      }).threadRoles,
+    ).toEqual({ subOrchestrators: { "thread-s": "thread-o", "thread-t": null } });
   });
 
   it("refuses a bad id instead of dropping it", () => {
@@ -101,6 +116,7 @@ describe("threadRoles in a save's patch", () => {
       { orchestrators: { "project-1": "" } },
       { orchestrators: { "project-1": 7 } },
       { orchestrators: { "": "thread-o" } },
+      { subOrchestrators: { "thread-s": "" } },
       "thread-a",
     ]) {
       expect(() => decodePatch({ threadRoles })).toThrow();

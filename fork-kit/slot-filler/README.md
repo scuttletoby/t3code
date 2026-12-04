@@ -669,7 +669,9 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   that finds the lock held by an add exits and the next one goes on. Adding the same item again prints that it is
   there (or its start is in flight, or it already started) and changes nothing; an item with other content under a taken id is refused, never written over. A run with nothing new
   writes nothing: a waiting or refused item is logged once and again only when its reason changes
-  (`stateDir/notes.json`).
+  (`stateDir/notes.json`). The T3 fork's side panel (fleet activity) reads that file, keyed `item/<name>.json`
+  and `backlog/<name>.json` with lines `waiting <id>: <why>`, and the queue files, to show why queued work waits:
+  keep those keys and that line form.
 - **`add` stops half-way:** it writes `<id>.json.tmp-<pid>` whole, then links it to `<id>.json` (a link never replaces a
   file, so a file someone wrote meanwhile wins and the add is refused). A stop before the link leaves only the
   `.tmp-<pid>` file, which no run reads as an item; the next `add` into that folder removes it once it is 5 minutes

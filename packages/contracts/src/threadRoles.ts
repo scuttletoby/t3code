@@ -13,12 +13,15 @@ import { isListedThreadLineage, type OrchestrationV2AppThreadLineage } from "./o
 /**
  * The role pointers: the assistant thread, and one orchestrator thread per project. Each field has
  * its default, since the settings writer saves the value sparse (a field at its default left out).
+ * `subOrchestrators` (fork issue 1533): a sub-orchestrator thread to the orchestrator thread it works
+ * under; absent in a file that never set one, so an older reader sees the same value.
  */
 export const ThreadRoles = Schema.Struct({
   assistant: Schema.NullOr(ThreadId).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   orchestrators: Schema.Record(ProjectId, ThreadId).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  subOrchestrators: Schema.optionalKey(Schema.Record(ThreadId, ThreadId)),
 });
 export type ThreadRoles = typeof ThreadRoles.Type;
 
@@ -40,16 +43,19 @@ const isIdText = (value: unknown): value is string =>
 function readThreadRoles(raw: unknown): {
   readonly assistant: string | null;
   readonly orchestrators: { readonly [projectId: string]: string };
+  readonly subOrchestrators?: { readonly [threadId: string]: string };
 } {
   if (!isRecord(raw)) return { assistant: null, orchestrators: {} };
-  const orchestrators = isRecord(raw.orchestrators) ? raw.orchestrators : {};
-  return {
-    assistant: isIdText(raw.assistant) ? raw.assistant : null,
-    orchestrators: Object.fromEntries(
-      Object.entries(orchestrators).filter(
+  const idPairs = (value: unknown) =>
+    Object.fromEntries(
+      Object.entries(isRecord(value) ? value : {}).filter(
         (entry): entry is [string, string] => isIdText(entry[0]) && isIdText(entry[1]),
       ),
-    ),
+    );
+  return {
+    assistant: isIdText(raw.assistant) ? raw.assistant : null,
+    orchestrators: idPairs(raw.orchestrators),
+    ...(isRecord(raw.subOrchestrators) ? { subOrchestrators: idPairs(raw.subOrchestrators) } : {}),
   };
 }
 
@@ -68,12 +74,14 @@ export const ThreadRolesFromSettingsFile = Schema.Unknown.pipe(
 /**
  * A save's change to the roles. A field left out keeps its value. `assistant: null` removes the
  * assistant; an orchestrator entry is set or (`null`) removed on its own, so two people changing
- * different projects at once keep both. Strict: a bad id is refused. The server also refuses a
+ * different projects at once keep both (a sub-orchestrator entry the same way). Strict: a bad id is refused. The server also refuses a
  * pointer to a thread that cannot hold the role (fork/threadRoleTargets.ts).
  */
 export const ThreadRolesPatch = Schema.Struct({
   assistant: Schema.optionalKey(Schema.NullOr(ThreadId)),
   orchestrators: Schema.optionalKey(Schema.Record(ProjectId, Schema.NullOr(ThreadId))),
+  /** A sub-orchestrator thread to its orchestrator thread, set or (`null`) removed on its own. */
+  subOrchestrators: Schema.optionalKey(Schema.Record(ThreadId, Schema.NullOr(ThreadId))),
 });
 export type ThreadRolesPatch = typeof ThreadRolesPatch.Type;
 
