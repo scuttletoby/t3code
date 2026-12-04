@@ -28,6 +28,8 @@ import { defaultIs } from "./forkDefaultText.logic";
 import { ForkRow } from "./ForkRow";
 
 const MIXED = "The selected environments have different values. Select one environment to edit it.";
+const ONE_SERVER =
+  "A rule names one thread, which lives on one server. Select one environment to edit its rules.";
 
 function RuleSelect({
   value,
@@ -65,6 +67,8 @@ export function AccountThreadRulesRow() {
   const rules = useScopedSettings((settings) => settings.accountThreadRules);
   const { targets, environment } = useSettingsScope();
   const mixed = targetsDiffer(targets, (settings) => settings.accountThreadRules);
+  // Editing writes to every selected server, but the thread list is one server's: so only one.
+  const editable = !mixed && targets.length === 1;
   const shells = useThreadShells().filter(
     (shell) => shell.environmentId === environment?.environmentId,
   );
@@ -77,8 +81,11 @@ export function AccountThreadRulesRow() {
 
   const rows = accountThreadRuleRows(rules, shells);
   const candidates = accountThreadRuleCandidates(rules, shells);
-  const save = (threadId: string, rule: StoredAccountThreadRule | null, onSaved?: () => void) =>
-    updateSettings(accountThreadRulePatch(threadId, rule), onSaved ? { onSaved } : undefined);
+  const save = (
+    threadId: string,
+    rule: StoredAccountThreadRule | null,
+    options?: Parameters<typeof updateSettings>[1],
+  ) => updateSettings(accountThreadRulePatch(threadId, rule), options);
   const add = () => {
     if (draft?.threadId == null) {
       setProblem("Choose a thread first.");
@@ -86,7 +93,16 @@ export function AccountThreadRulesRow() {
     }
     const refused = accountThreadRuleAddProblem(rules, draft.threadId);
     setProblem(refused);
-    if (refused === null) save(draft.threadId, draft.rule, () => setDraft(null));
+    if (refused === null)
+      save(draft.threadId, draft.rule, {
+        onSaved: () => setDraft(null),
+        onFailed: (_failure, reasons) =>
+          setProblem(
+            reasons && reasons.length > 0
+              ? `Not saved: ${reasons.join(" ")}`
+              : "Not saved. Try again.",
+          ),
+      });
   };
   const draftTitle =
     draft?.threadId == null
@@ -104,10 +120,12 @@ export function AccountThreadRulesRow() {
       description={
         mixed
           ? MIXED
-          : `A thread follows the account order unless it has a rule here. A pinned or paused thread is never moved off its account by the order, so its handoff starts the new session on the same account. New work (sub-agents, threads an agent creates) starts on a new thread, so a parent's rule does not reach it. ${defaultIs("accountThreadRules")}`
+          : !editable
+            ? ONE_SERVER
+            : `A thread follows the account order unless it has a rule here. A pinned or paused thread is never moved off its account by the order, so its handoff starts the new session on the same account. New work (sub-agents, threads an agent creates) starts on a new thread, so a parent's rule does not reach it. ${defaultIs("accountThreadRules")}`
       }
     >
-      {mixed ? null : (
+      {!editable ? null : (
         <div className="grid gap-2 pb-2 text-xs">
           {rows.length === 0 ? null : (
             <ul aria-label="Per-thread account rules" className="grid gap-1">
