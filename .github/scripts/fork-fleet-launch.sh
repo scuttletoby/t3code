@@ -64,8 +64,8 @@
 #                its IPAddressDeny, so the nft table alone must refuse them). Exit 0 only when URL (public) answers,
 #                every HOST:PORT (services this host reaches: its loopback, its LAN address, Tailscale) is closed from
 #                inside, this host's own public address is refused by the table alone and closed in the job's own
-#                sandbox, no AF_VSOCK socket, io_uring ring or 32-bit system call works inside, only the pseudo
-#                devices and no socket are there, the unit sees no mount but the ones job_fs allows, each of them
+#                sandbox, no AF_VSOCK socket, io_uring ring, 32-bit system call or user namespace works inside, only
+#                the pseudo devices and no socket are there, the unit sees no mount but the ones job_fs allows, each of them
 #                comes from the host path job_fs resolved (no link swapped in between), and none of them receives a
 #                mount the host makes later.
 #   paths        reads only, for the per-OS walls (fork-fleet-walls/<os>, `mounts`): a line `DEST SOURCE` for every
@@ -80,7 +80,7 @@
 # and this host's own public IPv4 addresses (own_address, before every start and in refresh-net), and the unit's
 # IPAddressDeny refuses the same again, in the kernel, should the table ever go. Every start (re)makes the namespace
 # and the table under the launch lock and fails closed: no runner starts when either fails. The walls (sandbox): no
-# AF_VSOCK, io_uring or 32-bit system calls, only the pseudo devices, and of this host's files only what job_fs
+# AF_VSOCK, io_uring, 32-bit system calls or user namespaces, only the pseudo devices, and of this host's files only what job_fs
 # allows (an allow list: a disk or share mounted anywhere else is not in the unit).
 #
 # Settings: /etc/fork-fleet/launch.conf (or $FORK_FLEET_LAUNCH_CONF), KEY=value lines, owned by this user and
@@ -1314,6 +1314,11 @@ paths() {
 # filter sees, and on x86_64 a 64-bit process can make i386 (int 0x80) or x32 system calls, which a filter for the
 # native arch does not check. So io_uring fails with ENOSYS (libuv, Node and the like then use plain calls) and a
 # system call of another arch ends the process (SIGSYS).
+# No user namespace (RestrictNamespaces=~user, a seccomp filter: unshare, clone and setns with CLONE_NEWUSER fail with
+# EPERM): in one a job gets CAP_SYS_ADMIN and CAP_NET_ADMIN, the usual way into a kernel bug. Per unit, not the
+# host's user.max_user_namespaces: on WSL2 every distro shares one kernel, and other distros need them (browsers'
+# sandboxes). Jobs need none: systemd makes the unit's own namespaces before the filter, and the browsers CI starts
+# run with --no-sandbox. The walls read this line (wsl2's userns wall), check-net's probe proves it in a real unit.
 sandbox() {
   local user=$1 resolv=$2 own=$3 resolv_bind
   local -a props_fs
@@ -1328,6 +1333,7 @@ sandbox() {
     -p RemoveIPC=yes -p PrivateDevices=yes
     -p RestrictAddressFamilies=~AF_VSOCK
     -p "SystemCallFilter=~io_uring_setup:ENOSYS io_uring_enter:ENOSYS io_uring_register:ENOSYS"
+    -p RestrictNamespaces=~user
     -p SystemCallArchitectures=native
   )
 }
@@ -1867,6 +1873,8 @@ except OSError as e:
     vsock = errno.errorcode.get(e.errno, str(e.errno))
 ring = libc.syscall(425, 1, ctypes.create_string_buffer(120))
 uring = 'open' if ring >= 0 else errno.errorcode.get(ctypes.get_errno(), '?')
+# A user namespace, tried in a child (the probe's own namespaces stay as they are): CLONE_NEWUSER.
+userns = alone(lambda: libc.unshare(0x10000000))
 calls = {}
 if os.uname().machine == 'x86_64':
     calls = {'i386': alone(i386), 'x32': alone(lambda: libc.syscall(0x40000027))}
@@ -2006,6 +2014,8 @@ if sys.argv[1] == 'host':
                                f'gives no ring here either ({uring})'))
     for k, v in calls.items():
         print(f'host: {k} system calls ' + ('work here: the wall matters' if v == 'open' else 'do not work here'))
+    print('host: user namespaces ' + ('open here: the wall matters' if userns == 'open' else
+                                      'do not open here either: the refusal inside shows nothing'))
     for what, xs in (('devices besides the pseudo ones', devs), ('mounts no unit has', foreign),
                      ('mounts that receive later mounts', receive), ('entries in /mnt and /media', mnt),
                      ('sockets', socks)):
@@ -2030,6 +2040,8 @@ for k, v in calls.items():
     line(v in ('killed', 'none'), f'{k} system calls ' + {
         'killed': 'end the process (SIGSYS)', 'none': 'do not work on this kernel', 'open': 'work inside',
         'untried': 'could not be tried'}[v])
+line(userns in ('none', 'killed'), 'user namespaces ' + ('open inside' if userns == 'open' else
+                                                         'could not be tried' if userns == 'untried' else 'are refused'))
 line(not devs, 'devices: ' + (f'host ones inside: {few(devs)}' if devs else 'only the pseudo ones'))
 line(bool(allowed) and not foreign, 'mounts: ' + (f'not allowed inside: {few(foreign)}' if foreign else
                                                   'only the allowed ones' if allowed else 'no allow list given'))
@@ -2132,7 +2144,7 @@ check_net() {
     shown_lines || rc=$((rc | 2))
   ((rc == 0)) || die "check-net: the runners' network or walls are NOT as they must be (see above): do not use this pool"
   echo "check-net: the runners reach $url and none of the $((${#pairs[@]} / 2)) services named nor this host's own" \
-    "public address; AF_VSOCK, io_uring and 32-bit system calls are closed; no host device, socket or mount but the" \
+    "public address; AF_VSOCK, io_uring, 32-bit system calls and user namespaces are closed; no host device, socket or mount but the" \
     "allowed ones is there, and no mount of the host's reaches it later"
 }
 

@@ -484,6 +484,39 @@ class Script(unittest.TestCase):
         self.assertLess(body.index('if (InDistro \'reading /etc/wsl.conf\' ("CHECK_ONLY=1`n" + $Prepare)) { Mark $Owed }'),
                         body.index("$changed = InDistro \"the distro's settings\" $Prepare"))
 
+    def test_it_waits_for_dns_after_the_shutdown_and_fails_closed(self):
+        """11-30: right after a `wsl --shutdown` the VM's DNS is not up and apt-get update failed. The run waits for
+        an IPv4 answer for apt's own host before the packages, and stops (nothing installed) when none comes."""
+        src = text().decode('ascii')
+        at = src.index("InDistro 'waiting for DNS in the distro' (\"DESK='$Distro'`n\" + $Dns)")
+        self.assertLess(src.index("Run 'wsl --shutdown'"), at)
+        self.assertLess(at, src.index("InDistro 'the packages the fleet needs' $Packages"))
+        root = os.path.realpath(tempfile.mkdtemp(prefix='desk-dns-test-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(root + '/etc/apt/sources.list.d')
+        os.makedirs(root + '/bin')
+        put(root + '/etc/apt/sources.list.d/ubuntu.sources',
+            '# URIs: http://not-this.test/\nTypes: deb\nURIs: http://archive.example.test/ubuntu/\nSuites: noble\n')
+        put(root + '/bin/getent', '#!/bin/sh\nn=$(($(cat "$ROOT/count" 2>/dev/null || echo 0) + 1)); echo $n > "$ROOT/count"\n'
+            'echo "$*" >> "$ROOT/asked"\n[ "$n" -ge "$ANSWER_AT" ] && echo "192.0.2.1 STREAM $2"\n')
+        os.chmod(root + '/bin/getent', 0o755)
+        for answer_at, code in ((2, 0), (99, 3)):   # DNS up at the second try; never up
+            with self.subTest(answer_at=answer_at):
+                for f in ('count', 'asked'):
+                    if os.path.exists(f'{root}/{f}'):
+                        os.remove(f'{root}/{f}')
+                r = subprocess.run(['bash', '-s'], input="DESK='fork-desk'\n" + prepare('Dns') + '\n# end\r\n',
+                                   text=True, capture_output=True, timeout=60,
+                                   env={'PATH': root + '/bin:/usr/bin:/bin', 'ROOT': root, 'DNS_WAIT': '3',
+                                        'ANSWER_AT': str(answer_at)})
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertEqual(set(slurp(root + '/asked').splitlines()), {'ahostsv4 archive.example.test'})
+                if code:
+                    self.assertIn('fork-desk has no DNS after ', r.stderr)
+                    self.assertIn('; nothing installed; run again', r.stderr)
+                else:
+                    self.assertIn('DNS: archive.example.test answers', r.stdout)
+
     def test_the_owed_shutdown_mark_is_shared_like_wslconfig(self):
         src = text().decode('ascii')
         self.assertIn("$Owed = Join-Path $Marks 'wslconfig.restart'", src)

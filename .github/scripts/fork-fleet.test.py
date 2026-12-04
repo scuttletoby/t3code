@@ -1732,7 +1732,7 @@ class Launcher(unittest.TestCase):
     OWN_URLS = 'https://own-a.test/,https://own-b.test/'
     WALL_PROPS = ('RestrictAddressFamilies=~AF_VSOCK',
                   'SystemCallFilter=~io_uring_setup:ENOSYS io_uring_enter:ENOSYS io_uring_register:ENOSYS',
-                  'SystemCallArchitectures=native')
+                  'RestrictNamespaces=~user', 'SystemCallArchitectures=native')
     USERS = ('nobody', 'daemon')   # two slots: two users of their own (in CI and here, each in its own group only)
     # A job unit's own limits with no JOB_* settings: (16000 MB MemTotal - 2048 RESERVE_MB) / 2 RUNNER_USERS.
     LIMITS = ('-p', 'MemoryMax=6976M', '-p', 'MemoryHigh=6278M', '-p', 'MemorySwapMax=0M', '-p', 'CPUWeight=50',
@@ -1823,7 +1823,7 @@ class Launcher(unittest.TestCase):
         too, of this host's files only the allow list (job_fs: its own root, the system paths read-only
         and one mount each, its copy, no mount of the host's later), its own /run, /dev/shm, /tmp and /var/tmp (so
         root never cleans a shared one), no /home, no other user's processes, its own IPC, only the pseudo devices,
-        and the walls (no AF_VSOCK, io_uring or 32-bit system calls)."""
+        and the walls (no AF_VSOCK, io_uring, 32-bit system calls or user namespaces)."""
         deny = f'{self.PRIVATE4} {self.OWN} ::/0' if own else f'{self.PRIVATE4} ::/0'
         props = (f'NetworkNamespacePath=/run/netns/fork-fleet-{user}', f'IPAddressDeny={deny}',
                  'IPAddressAllow=localhost', f'RootDirectory={root}', 'MountAPIVFS=yes', 'MountFlags=private',
@@ -3947,7 +3947,8 @@ class Launcher(unittest.TestCase):
         got = self.check_net(f'127.0.0.1:{port}')
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertIn('the runners reach https://example.com/ and none of the 1 services named nor this host\'s own '
-                      'public address; AF_VSOCK, io_uring and 32-bit system calls are closed', got.stdout)
+                      'public address; AF_VSOCK, io_uring, 32-bit system calls and user namespaces are closed',
+                      got.stdout)
         self.assertIn('host: io_uring ', got.stdout)   # the control, outside: what this host has
         args = self.waited('fork-fleet-check-net')
         dash = args.index('--')
@@ -4571,7 +4572,8 @@ class Launcher(unittest.TestCase):
 
     def test_the_walls_hold_in_a_real_systemd_unit(self):
         """The walls' probe in a real unit of this user's systemd, with the walls check-net gives it: AF_VSOCK,
-        io_uring and 32-bit system calls are closed. Without them (the red check) the probe fails on this host."""
+        io_uring, 32-bit system calls and user namespaces are closed. Without them (the red check) the probe fails on
+        this host."""
         port = self.server()
         self.write('rec/probe-exit', '0', 0o644)
         self.assertEqual(self.check_net(f'127.0.0.1:{port}').returncode, 0)
@@ -4593,15 +4595,16 @@ def real_walls(test, args, systemd_run, *more, full=False):
     mount the host makes after the unit started does not reach it (the red check: without MountFlags=private it does).
     With full, the canaries are the launcher's own (make_canaries for the unit's user), and canaries_read proves on
     the host that this user reads both, the second through its group alone, before the probe finds neither inside.
-    Then without the walls: where this host has io_uring, the probe fails."""
+    Then without the walls: where this host has io_uring or user namespaces, the probe fails."""
     if subprocess.run([*systemd_run, '--wait', '--quiet', '--collect', '--', '/bin/true'], capture_output=True,
                       timeout=60).returncode != 0:
         test.skipTest(f'no systemd to run a unit with: {" ".join(systemd_run)}')
     dash = args.index('--')
     props = [args[i + 1] for i in range(dash) if args[i] == '-p']
     walls = [p for p in props if p.split('=')[0] in
-             ('RestrictAddressFamilies', 'SystemCallFilter', 'SystemCallArchitectures', 'NoNewPrivileges')]
-    test.assertEqual(len(walls), 4, walls)
+             ('RestrictAddressFamilies', 'SystemCallFilter', 'RestrictNamespaces', 'SystemCallArchitectures',
+              'NoNewPrivileges')]
+    test.assertEqual(len(walls), 5, walls)
     if full:
         walls = [p for p in props if p.split('=')[0] not in ('NetworkNamespacePath', 'IPAddressDeny', 'IPAddressAllow')]
     unit = [*systemd_run, '--wait', '--pipe', '--quiet', '--collect', *more, *(a for w in walls for a in ('-p', w))]
@@ -4616,10 +4619,11 @@ def real_walls(test, args, systemd_run, *more, full=False):
     got = subprocess.run([*unit, '--', *probe], capture_output=True, text=True, timeout=120)
     test.assertRegex(got.stdout, r'ok    AF_VSOCK is refused')
     test.assertIn('ok    io_uring is refused (ENOSYS)', got.stdout)
+    test.assertIn('ok    user namespaces are refused', got.stdout)
     if os.uname().machine == 'x86_64':
         test.assertRegex(got.stdout, r'ok    i386 system calls (end the process \(SIGSYS\)|do not work on this kernel)')
         test.assertRegex(got.stdout, r'ok    x32 system calls (end the process \(SIGSYS\)|do not work on this kernel)')
-    test.assertNotRegex(got.stdout, r'FAIL  (AF_VSOCK|io_uring|i386|x32)')
+    test.assertNotRegex(got.stdout, r'FAIL  (AF_VSOCK|io_uring|i386|x32|user namespaces)')
     if full:
         test.assertEqual(got.returncode, 0, got.stdout + got.stderr)
         test.assertNotIn('FAIL', got.stdout)
@@ -4638,9 +4642,12 @@ def real_walls(test, args, systemd_run, *more, full=False):
         hidden_from_job(test, unit, walls)
     bare = subprocess.run([*systemd_run, '--wait', '--pipe', '--quiet', '--collect', *more, '-p', 'NoNewPrivileges=yes',
                            '--', *probe], capture_output=True, text=True, timeout=120)
-    if 'io_uring gives a ring' in subprocess.run(probe, capture_output=True, text=True, timeout=60).stdout:
+    outside = subprocess.run(probe, capture_output=True, text=True, timeout=60).stdout
+    if 'io_uring gives a ring' in outside:
         test.assertEqual(bare.returncode, 1, bare.stdout + bare.stderr)
         test.assertIn('FAIL  io_uring gives a ring inside', bare.stdout)
+    if 'FAIL  user namespaces open inside' in outside:   # this host allows them: without the wall, so does the unit
+        test.assertIn('FAIL  user namespaces open inside', bare.stdout)
 
 
 LATE = """import json, os, sys
