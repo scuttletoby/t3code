@@ -21,7 +21,13 @@ describe("thread menu Role entry module", () => {
   });
 
   it("once installed: reads and runs go to the runtime; other menu ids stay the caller's", () => {
-    const state = { isOrchestrator: false, holdsOtherProjectRole: false, orchestratorHolder: null };
+    const state = {
+      isOrchestrator: false,
+      holdsOtherProjectRole: false,
+      orchestratorHolder: null,
+      hasSubOrchestratorEntry: false,
+      isSubOrchestrator: false,
+    };
     const run = vi.fn();
     installThreadRoleMenuRuntime({ read: () => state, run });
     expect(readThreadRoleMenuState(ref)).toBe(state);

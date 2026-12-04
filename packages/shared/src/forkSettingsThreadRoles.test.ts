@@ -49,6 +49,13 @@ describe("threadRoles patch", () => {
       assistant: "thread-a",
       orchestrators: { "project-1": "thread-1" },
     });
+    // A sub-orchestrator entry the same way, and the orchestrators are left alone.
+    const subs = save(start, {
+      threadRoles: { subOrchestrators: { "thread-s": "thread-1", "thread-t": "thread-1" } },
+    });
+    expect(
+      save(subs, { threadRoles: { subOrchestrators: { "thread-s": null } } }).threadRoles,
+    ).toEqual({ ...start.threadRoles, subOrchestrators: { "thread-t": "thread-1" } });
   });
 
   it("replaces or removes the assistant without touching the orchestrators", () => {

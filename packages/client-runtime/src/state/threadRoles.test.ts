@@ -86,6 +86,7 @@ const index = (...threads: ReadonlyArray<Row>) =>
 const roles = (
   assistant: string | null,
   orchestrators: Record<string, string> = {},
+  subOrchestrators?: Record<string, string>,
 ): ThreadRoles => ({
   assistant: assistant === null ? null : ThreadId.make(assistant),
   orchestrators: Object.fromEntries(
@@ -94,21 +95,42 @@ const roles = (
       ThreadId.make(threadId),
     ]),
   ),
+  ...(subOrchestrators === undefined
+    ? {}
+    : {
+        subOrchestrators: Object.fromEntries(
+          Object.entries(subOrchestrators).map(([id, parent]) => [
+            ThreadId.make(id),
+            ThreadId.make(parent),
+          ]),
+        ),
+      }),
 });
 
 const byLocal = (resolved: ResolvedThreadRoles) => new Map([[local, resolved]]);
 
 /** The calm view's rows as short text: role rows first, then the folded ones. */
+interface Shown {
+  readonly kind: string;
+  readonly top?: ReadonlyArray<string>;
+  readonly other?: ReadonlyArray<string>;
+  readonly left?: ReadonlyArray<string>;
+  readonly waiting?: number;
+}
+
 const shown = (
   threads: ReadonlyArray<Row>,
   resolved: ReadonlyMap<EnvironmentId, ResolvedThreadRoles>,
-) => {
+): Shown => {
   const partition = calmPartition(threads, resolved, true);
   if (partition.kind !== "calm") return { kind: partition.kind };
   return {
     kind: partition.kind,
     top: partition.roleRows.map(({ thread, role }) => `${role}:${thread.id}`),
     other: partition.otherThreads.map((thread) => String(thread.id)),
+    ...(partition.subOrchestrators.length === 0
+      ? {}
+      : { left: partition.subOrchestrators.map((thread) => String(thread.id)) }),
     waiting: partition.otherThreads.filter(isWaitingOnPerson).length,
   };
 };
@@ -118,6 +140,7 @@ const decodeOldSettingsFile = Schema.decodeSync(
 );
 
 const orchestrator = row("orch", game);
+const subOrchestrator = row("sub-orch", game);
 const assistant = row("assistant", site);
 const plain = row("plain", game);
 const subagent = child("sub", orchestrator);
@@ -153,6 +176,22 @@ describe("resolveThreadRoles", () => {
     );
     expect(resolved.assistant).toBe(assistant.id);
     expect([...resolved.orchestrators]).toEqual([[game, orchestrator.id]]);
+    // A sub-orchestrator only under a live orchestrator of its own project, never one itself.
+    const subs = resolveThreadRoles(
+      roles(
+        "assistant",
+        { [game]: "orch" },
+        {
+          "sub-orch": "orch",
+          "site-sub": "orch",
+          "orch-2": "assistant",
+          orch: "orch",
+          assistant: "orch",
+        },
+      ),
+      index(orchestrator, assistant, subOrchestrator, row("site-sub", site), row("orch-2", game)),
+    );
+    expect([...(subs.subOrchestrators ?? [])]).toEqual([[subOrchestrator.id, orchestrator.id]]);
   });
 
   it("drops a bad hand-edited entry alone", () => {
@@ -205,13 +244,14 @@ describe("resolveThreadRoles", () => {
 
 describe("threadRole", () => {
   const resolved = resolveThreadRoles(
-    roles("assistant", { [game]: "orch" }),
-    index(orchestrator, assistant),
+    roles("assistant", { [game]: "orch" }, { "sub-orch": "orch" }),
+    index(orchestrator, assistant, subOrchestrator),
   );
 
   it("names each kind of thread", () => {
     expect(threadRole(assistant, resolved)).toBe("assistant");
     expect(threadRole(orchestrator, resolved)).toBe("orchestrator");
+    expect(threadRole(subOrchestrator, resolved)).toBe("subOrchestrator");
     expect(threadRole(plain, resolved)).toBe("plain");
     expect(threadRole(subagent, resolved)).toBe("child");
     expect(threadRole(sideChat, resolved)).toBe("child");
@@ -254,9 +294,12 @@ describe("threadRole", () => {
 });
 
 describe("calmPartition", () => {
-  const list = [plain, orchestrator, assistant, row("site-plain", site)];
+  const list = [plain, orchestrator, subOrchestrator, assistant, row("site-plain", site)];
   const resolved = byLocal(
-    resolveThreadRoles(roles("assistant", { [game]: "orch" }), index(...list)),
+    resolveThreadRoles(
+      roles("assistant", { [game]: "orch" }, { "sub-orch": "orch" }),
+      index(...list),
+    ),
   );
 
   it("is upstream's list, the same array, while calm is off", () => {
@@ -264,11 +307,12 @@ describe("calmPartition", () => {
     expect((calmPartition(list, resolved, false) as { threads: unknown }).threads).toBe(list);
   });
 
-  it("puts the assistant, then orchestrators, on top and folds the rest in list order", () => {
+  it("puts the assistant, then orchestrators, on top, leaves sub-orchestrators out and folds the rest in list order", () => {
     expect(shown(list, resolved)).toEqual({
       kind: "calm",
       top: ["assistant:assistant", "orchestrator:orch"],
       other: ["plain", "site-plain"],
+      left: ["sub-orch"],
       waiting: 0,
     });
   });
@@ -297,6 +341,7 @@ describe("calmPartition", () => {
     const ids = [
       ...partition.roleRows.map(({ thread }) => thread.id),
       ...partition.otherThreads.map((thread) => thread.id),
+      ...partition.subOrchestrators.map((thread) => thread.id),
     ];
     expect(ids.toSorted()).toEqual(list.map((thread) => thread.id).toSorted());
     expect(input).toEqual(list);

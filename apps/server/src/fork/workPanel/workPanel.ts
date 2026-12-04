@@ -6,6 +6,7 @@
 import {
   type ForkHostKit,
   type ForkMachineCapacity,
+  type ForkSlotQueue,
   type ForkWorkPanelAnswer,
   type ForkWorkPanelInput,
   type OrchestrationV2ThreadShell,
@@ -36,6 +37,7 @@ import {
   repoQueueKey,
 } from "./repoQueue.ts";
 import { capacityFromFacts } from "./capacity.ts";
+import { readSlotQueue } from "./slotQueue.ts";
 
 /** The most repositories one read shows: those with the most linked pull requests first. */
 const MAX_REPOSITORIES_PER_READ = 3;
@@ -71,7 +73,8 @@ const subtreeLinks = (threadId: string, shells: ReadonlyArray<OrchestrationV2Thr
 
 /**
  * The answer: with `threadId`, CI for its family, given its shells and the shared cache; without
- * it, this machine's capacity (when `readCapacity` is given).
+ * it, this machine's capacity (when `readCapacity` is given) and slot filler queue (when
+ * `readQueue` is given and a filler runs here).
  */
 export const makeRead = (
   readFamily: (
@@ -79,12 +82,17 @@ export const makeRead = (
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2ThreadShell> | null>,
   cache: Effect.Success<ReturnType<typeof makeRepoQueueCache>>,
   readCapacity?: Effect.Effect<ForkMachineCapacity>,
+  readQueue?: Effect.Effect<ForkSlotQueue | undefined>,
 ) =>
   Effect.fn("ForkWorkPanel.read")(function* (input: ForkWorkPanelInput) {
     // CI with a thread, capacity without one: never both, so neither waits on the other.
     const family = input.threadId === undefined ? null : yield* readFamily(input.threadId);
-    const capacity =
-      input.threadId === undefined && readCapacity !== undefined ? yield* readCapacity : undefined;
+    const [capacity, slotQueue] =
+      input.threadId === undefined
+        ? yield* Effect.all([readCapacity ?? Effect.undefined, readQueue ?? Effect.undefined], {
+            concurrency: "unbounded",
+          })
+        : [undefined, undefined];
     const shells = family ?? [];
     const links = input.threadId === undefined ? [] : subtreeLinks(input.threadId, shells);
     const byRepo = new Map<string, { host: string; repository: string; count: number }>();
@@ -113,6 +121,7 @@ export const makeRead = (
       repoQueues: lines,
       pullRequests,
       ...(capacity === undefined ? {} : { capacity }),
+      ...(slotQueue === undefined ? {} : { slotQueue }),
     } satisfies ForkWorkPanelAnswer;
   });
 
@@ -212,7 +221,9 @@ export const layer = Layer.effect(
         // The thread cannot be read: no lines, which the panel shows as unknown.
         Effect.orElseSucceed(() => null),
       );
-    return ForkWorkPanel.of({ read: makeRead(readFamily, cache, readCapacity) });
+    return ForkWorkPanel.of({
+      read: makeRead(readFamily, cache, readCapacity, readSlotQueue()),
+    });
   }),
 );
 
