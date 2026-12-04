@@ -2,7 +2,7 @@ import { EnvironmentId, type PeerLinkSummary } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { type PairingHost, type PairingMachine, pairingWaits } from "./pairing.logic";
+import { type PairingHost, type PairingMachine, pairingHosts, pairingWaits } from "./pairing.logic";
 
 const laptop = EnvironmentId.make("laptop");
 const server = EnvironmentId.make("server");
@@ -17,7 +17,7 @@ const machine = (overrides: Partial<PairingMachine> = {}): PairingMachine => ({
   enabled: true,
   phase: "reconnecting",
   awaitingApproval: true,
-  detail: "Approve this device on Server: Settings → Connections. Code 4821.",
+  detail: "Approve this device on Server. It shows code 4821.",
   ...overrides,
 });
 
@@ -42,14 +42,13 @@ const host = (links: PairingHost["links"], overrides: Partial<PairingHost> = {})
 });
 
 describe("pairingWaits: a device waiting for approval", () => {
-  it("lists a saved machine where this device waits for approval, with where and the code", () => {
+  it("lists a saved machine where this device waits for approval, saying it once with the code", () => {
     const view = pairingWaits({ machines: [machine()], hosts: [], now: NOW });
     expect(view.approvals).toEqual([
       {
         environmentId: server,
         machineLabel: "Server",
-        step: "Approve this device on Server, in its Settings → Connections, or from another device signed in to it.",
-        detail: "Approve this device on Server: Settings → Connections. Code 4821.",
+        step: "Approve this device on Server. It shows code 4821. It is in Server's Settings → Connections, or on another device signed in to it.",
       },
     ]);
     expect(view.count).toBe(1);
@@ -76,7 +75,9 @@ describe("pairingWaits: a device waiting for approval", () => {
 
   it("keeps the step when the connection gives no words of its own", () => {
     const view = pairingWaits({ machines: [machine({ detail: "  " })], hosts: [], now: NOW });
-    expect(view.approvals[0]?.detail).toBeNull();
+    expect(view.approvals[0]?.step).toBe(
+      "Approve this device on Server, in its Settings → Connections, or from another device signed in to it.",
+    );
   });
 });
 
@@ -188,5 +189,39 @@ describe("pairingWaits: a machine link that needs a new pairing code", () => {
       "Server>Laptop",
     ]);
     expect(view.count).toBe(4);
+  });
+});
+
+describe("pairingHosts: feeding each host's link list into the rows", () => {
+  const hosts = [
+    { environmentId: server, label: "Server" },
+    { environmentId: laptop, label: "Laptop" },
+  ];
+  const success = (links: ReadonlyArray<PeerLinkSummary>) =>
+    ({ _tag: "Success", value: { links } }) as const;
+
+  it("pairs each host with its own list by position, and names a failed or loading one", () => {
+    const paired = pairingHosts(hosts, [success([link()]), { _tag: "Failure" }], new Map());
+    expect(paired.hosts).toEqual([
+      host([link()]),
+      host("failed", { environmentId: laptop, label: "Laptop" }),
+    ]);
+    const loading = pairingHosts(hosts, [{ _tag: "Initial" }], new Map());
+    expect(loading.hosts.map((row) => row.links)).toEqual(["loading", "loading"]);
+  });
+
+  it("keeps a host's last list while it reloads, so its rows do not blink", () => {
+    const first = pairingHosts(hosts, [success([link()]), { _tag: "Failure" }], new Map());
+    // A machine connected: the key changed and every list starts loading again.
+    const reloading = pairingHosts(
+      [...hosts, { environmentId: desktop, label: "Desktop" }],
+      [{ _tag: "Initial" }, undefined, { _tag: "Initial" }],
+      first.last,
+    );
+    expect(reloading.hosts.map((row) => row.links)).toEqual([[link()], "failed", "loading"]);
+    const fresh = pairingHosts(hosts, [success([]), success([link()])], reloading.last);
+    expect(fresh.hosts.map((row) => row.links)).toEqual([[], [link()]]);
+    // Nothing new: the same kept lists come back, so state holding them settles.
+    expect(pairingHosts(hosts, [{ _tag: "Initial" }, undefined], fresh.last).last).toBe(fresh.last);
   });
 });
