@@ -8,6 +8,8 @@ import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server
 import { SKILL_TRAILING_PUNCTUATION } from "@t3tools/shared/composerInlineTokens";
 import { SCRIPT_PUNCTUATION } from "@t3tools/shared/markdownLinks";
 
+import * as RuntimeInstructions from "@t3tools/provider-core/server/runtimeInstructions";
+
 export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
 
 export const T3_MCP_BROWSER_TOOLS_ENV = "T3_MCP_BROWSER_TOOLS";
@@ -116,6 +118,7 @@ const BROWSER_INSTRUCTIONS = ${JSON.stringify(T3_CODE_BROWSER_TOOL_INSTRUCTIONS.
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
 const DELEGATE_ONLY_INSTRUCTIONS = ${JSON.stringify(t3CodeOrchestrationSections(false).join("\n\n"))};
 const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_INSTRUCTIONS)};
+const AGENT_WORKFLOW_INSTRUCTIONS = ${JSON.stringify(RuntimeInstructions.AGENT_WORKFLOW_INSTRUCTIONS)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
 const PREPARED_COMPACTION_COMMAND = ${JSON.stringify(PI_T3_PREPARED_COMPACTION_COMMAND)};
 const COMPACTION_POINT_STATUS = ${JSON.stringify(PI_T3_COMPACTION_POINT_STATUS)};
@@ -877,9 +880,11 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     const sections = event.systemPromptOptions?.sections;
     if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
       // A full prompt override bypasses Pi's later section rendering.
+      sections.t3_code_agent_workflow = AGENT_WORKFLOW_INSTRUCTIONS;
       sections.t3_code_orchestration = instructions;
       return undefined;
     }
+    event = { ...event, systemPrompt: event.systemPrompt + "\\n\\n" + AGENT_WORKFLOW_INSTRUCTIONS };
     return { systemPrompt: event.systemPrompt + "\\n\\n" + instructions };
   });
 }

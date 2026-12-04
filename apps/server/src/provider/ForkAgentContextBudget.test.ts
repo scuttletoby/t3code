@@ -5,11 +5,13 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import type { Tool } from "effect/ai";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { McpServer } from "effect/ai";
 
+import { bytesInRuntime } from "../fork/forkAgentWorkflowBudget.ts";
 import { FORK_INPUT_FIELDS, withoutForkInputFields } from "../fork/forkToolInputFields.ts";
 import { advertisedJsonSchema } from "../mcp/advertisedJsonSchema.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
@@ -117,4 +119,9 @@ it("measures a tool with no fork fields as upstream measures it", () => {
   expect(withoutForkInputFields(delegate)).toEqual({
     inputSchema: { type: "object", properties: { task: {} }, required: ["task"] },
   });
+});
+
+it("the shared workflow guidance matches the fork's runtime context budget", () => {
+  const runtime = buildRuntimeInstructions({ harness: "Codex" });
+  expect(bytesInRuntime(runtime)).toBe(budget.workflowGuidanceBytes);
 });
