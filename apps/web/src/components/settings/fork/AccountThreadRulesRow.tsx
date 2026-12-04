@@ -96,10 +96,10 @@ export function AccountThreadRulesRow() {
     if (refused === null)
       save(draft.threadId, draft.rule, {
         onSaved: () => setDraft(null),
-        onFailed: (failure) =>
+        onFailed: (_failure, reasons) =>
           setProblem(
-            failure && failure.reasons.length > 0
-              ? `Not saved: ${failure.reasons.join(" ")}`
+            reasons && reasons.length > 0
+              ? `Not saved: ${reasons.join(" ")}`
               : "Not saved. Try again.",
           ),
       });

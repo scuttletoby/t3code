@@ -36,6 +36,7 @@ import {
   type ProjectOverrideEntry,
   type ScopedSettingsPatch,
 } from "./scopedSettings";
+import { scopedSaveFailureArgs, type OnScopedSaveFailed } from "./fork/scopedSaveFailure";
 
 const readSettings = (environmentId: EnvironmentId) =>
   readEnvironment(environmentId)?.serverConfig?.settings ?? null;
@@ -58,20 +59,12 @@ export function useScopedSettingSource(keys: readonly (keyof ServerSettings)[]) 
   return scopedSettingsSource(targets, keys);
 }
 
-/** Fork: where a save failed (with each server's reason) and where it saved; absent when nothing was sent. */
-interface ScopedSaveFailure {
-  readonly failed: readonly string[];
-  readonly saved: readonly string[];
-  /** One per `failed` entry, in the same order: the reason that server gave. */
-  readonly reasons: readonly string[];
-}
-
 function useRunScopedPlan() {
   const persistServer = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
   return (
     environments: Parameters<typeof writeScopedSettings>[0],
     planner: Parameters<typeof writeScopedSettings>[1],
-    onFailed?: (failure?: ScopedSaveFailure) => void,
+    onFailed?: OnScopedSaveFailed,
     onSaved?: () => void,
   ) => {
     const plan = planner(environments);
@@ -127,11 +120,7 @@ function useRunScopedPlan() {
         onSaved?.();
         return;
       }
-      onFailed?.({
-        failed: failedEnvironments.map(({ label }) => label),
-        saved: savedEnvironments.map(({ label }) => label),
-        reasons: failedEnvironments.map(({ message }) => message),
-      });
+      onFailed?.(...scopedSaveFailureArgs(failedEnvironments, savedEnvironments));
       toastManager.add({
         type: "error",
         title:
@@ -165,7 +154,7 @@ export function useUpdateScopedSettings() {
   return (
     patch: ScopedSettingsPatch,
     options?: {
-      readonly onFailed?: (failure?: ScopedSaveFailure) => void;
+      readonly onFailed?: OnScopedSaveFailed;
       readonly onSaved?: () => void;
     },
   ) =>
