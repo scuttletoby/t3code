@@ -1,0 +1,539 @@
+/**
+ * Fork: the supervisor judge (#1627 part 3). From one snapshot of records it works out each
+ * thread's state (`working`, `waiting-on`, `silent`, `dead`, `ended`) and the typed events the
+ * records prove, each with a dedupe key of subject + condition + episode. Pure: no I/O, no clock,
+ * no delivery. The episode is always read from a record (a run id, a link's or thread's `since`
+ * marker, the tick of the last progress), so the same snapshot gives the same keys and a condition
+ * that clears and comes back gives a new one.
+ */
+
+export interface ThreadRecord {
+  readonly id: string;
+  /** The thread's role, e.g. `writer`, `lens`, `orchestrator`; picks its silence threshold. */
+  readonly kind: string;
+  readonly status: "open" | "archived" | "stopped";
+  /** A provider session is open for the thread. */
+  readonly session: boolean;
+  /** Opaque marker of the last change of `status` or `session`; the episode of what they cause. */
+  readonly since: string;
+  /** The machine the thread runs on; absent: this machine, which never loses its own link. */
+  readonly machine?: string;
+}
+
+/** One turn run of a thread. A thread's runs are in start order; its newest is the last. */
+export interface RunRecord {
+  readonly id: string;
+  readonly thread: string;
+  readonly status: "running" | "completed" | "failed" | "cancelled" | "interrupted";
+  /** The run stored a final message: its report, deliverable again. */
+  readonly finalMessage: boolean;
+}
+
+/** A delegated task: the parent expects the child thread's report. */
+export interface TaskRecord {
+  readonly id: string;
+  readonly parent: string;
+  readonly child: string;
+}
+
+export type TargetKind = "task" | "thread" | "wait" | "pr" | "shell" | "prompt" | "slot" | "usage";
+
+export interface WaitTarget {
+  readonly kind: TargetKind;
+  readonly id: string;
+}
+
+/** An open wait; a delivered or cancelled wait is not in the snapshot. */
+export interface WaitRecord {
+  readonly id: string;
+  readonly waiter: string;
+  readonly target: WaitTarget;
+}
+
+/** An open PR watch: a wait on a PR by another record. */
+export interface PrWatchRecord {
+  readonly id: string;
+  readonly watcher: string;
+  readonly pr: string;
+}
+
+export interface CheckRun {
+  readonly name: string;
+  readonly head: string;
+  /** Start order among runs of the same check; a re-run has a higher one. */
+  readonly order: number;
+  readonly status: "pending" | "success" | "failure" | "cancelled";
+}
+
+export interface PullRequestRecord {
+  readonly id: string;
+  /** The thread that pushed it, if known; named in that thread's evidence. */
+  readonly owner?: string;
+  readonly state: "open" | "closed" | "merged";
+  readonly head: string;
+  /** The forge reports the PR blocked from merging. */
+  readonly blocked: boolean;
+  readonly checks: ReadonlyArray<CheckRun>;
+}
+
+/** A target the judge cannot read itself (a shell, an owner prompt, a slot, a usage reset). */
+export interface OtherTarget {
+  readonly kind: "shell" | "prompt" | "slot" | "usage";
+  readonly id: string;
+  readonly state: "open" | "done" | "failed";
+}
+
+/** The parent holds the result of this run of this task. */
+export interface ReceiptRecord {
+  readonly task: string;
+  readonly run: string;
+}
+
+export interface LinkRecord {
+  readonly machine: string;
+  readonly state: "reachable" | "unreachable" | "expired";
+  /** Opaque marker of the last state change: one outage is one episode. */
+  readonly since: string;
+}
+
+/** One supervisor tick's reading of a run's session; counters only grow. */
+export interface ProgressSample {
+  readonly run: string;
+  readonly tick: number;
+  /** The machine was awake for this tick; a tick it slept through neither counts nor breaks. */
+  readonly awake: boolean;
+  readonly providerEvents: number;
+  readonly cpuMs: number;
+  readonly outputBytes: number;
+  /** The checkout's head commit. */
+  readonly head?: string;
+}
+
+export interface SupervisorSnapshot {
+  readonly threads: ReadonlyArray<ThreadRecord>;
+  readonly runs: ReadonlyArray<RunRecord>;
+  readonly tasks: ReadonlyArray<TaskRecord>;
+  readonly waits: ReadonlyArray<WaitRecord>;
+  readonly prWatches: ReadonlyArray<PrWatchRecord>;
+  readonly pullRequests: ReadonlyArray<PullRequestRecord>;
+  readonly targets: ReadonlyArray<OtherTarget>;
+  readonly receipts: ReadonlyArray<ReceiptRecord>;
+  readonly links: ReadonlyArray<LinkRecord>;
+  readonly samples: ReadonlyArray<ProgressSample>;
+  /**
+   * Flat awake ticks after which a running thread of a kind is silent, from that kind's measured
+   * history. A kind with no whole number of at least 1 here is never silent.
+   */
+  readonly silenceTicks: Readonly<Record<string, number>>;
+}
+
+export type SubjectState =
+  | { readonly kind: "working" }
+  | { readonly kind: "waiting-on"; readonly on: ReadonlyArray<WaitTarget> }
+  | { readonly kind: "silent"; readonly flatTicks: number }
+  | { readonly kind: "dead"; readonly why: string }
+  | {
+      readonly kind: "ended";
+      readonly status: Exclude<RunRecord["status"], "running">;
+      readonly report: boolean;
+    };
+
+export type SupervisorEventKind =
+  | "target_failed"
+  | "target_gone"
+  | "ended_no_report"
+  | "report_undelivered"
+  | "child_dead"
+  | "child_silent"
+  | "wait_orphaned"
+  | "wait_cycle";
+
+export interface SupervisorEvent {
+  readonly kind: SupervisorEventKind;
+  /** `thread:<id>`, `wait:<id>`, `watch:<id>` or `cycle:<ids>`. */
+  readonly subject: string;
+  /** The thread to wake; absent: nobody below the next level up (the ladder decides). */
+  readonly notify?: string;
+  /** What the records show, in plain words. */
+  readonly evidence: string;
+  /** `<kind>:<subject>:<episode>`; one delivery per key. */
+  readonly key: string;
+}
+
+export interface SupervisorJudgment {
+  /** By thread id, for every thread with at least one run. */
+  readonly states: ReadonlyMap<string, SubjectState>;
+  /** Sorted by key. */
+  readonly events: ReadonlyArray<SupervisorEvent>;
+}
+
+type Verdict = {
+  readonly kind: "target_failed" | "target_gone";
+  readonly episode: string;
+  readonly why: string;
+};
+
+interface Edge {
+  readonly subject: string;
+  readonly id: string;
+  readonly waiter: string;
+  readonly target: WaitTarget;
+}
+
+function byId<T extends { readonly id: string }>(records: ReadonlyArray<T>): Map<string, T> {
+  return new Map(records.map((record) => [record.id, record]));
+}
+
+/** The newest run of each check on the PR's head; older runs of the same head apart. */
+function headChecks(pr: PullRequestRecord) {
+  const newest = new Map<string, CheckRun>();
+  const older: CheckRun[] = [];
+  for (const run of pr.checks.filter((entry) => entry.head === pr.head)) {
+    const seen = newest.get(run.name);
+    if (seen === undefined || run.order > seen.order) {
+      if (seen !== undefined) older.push(seen);
+      newest.set(run.name, run);
+    } else older.push(run);
+  }
+  return { newest: [...newest.values()], older };
+}
+
+const red = (run: CheckRun) => run.status === "failure" || run.status === "cancelled";
+
+function judgePullRequest(id: string, pr: PullRequestRecord | undefined): Verdict | undefined {
+  if (pr === undefined)
+    return { kind: "target_gone", episode: `${id}@missing`, why: `PR ${id} has no record` };
+  const { newest, older } = headChecks(pr);
+  const failing = newest
+    .filter(red)
+    .map((run) => run.name)
+    .toSorted();
+  if (pr.state === "closed") {
+    return { kind: "target_gone", episode: `${id}@${pr.head}:closed`, why: `PR ${id} is closed` };
+  }
+  if (pr.state === "merged") {
+    return failing.length > 0
+      ? {
+          kind: "target_failed",
+          episode: `${id}@${pr.head}:merged-red`,
+          why: `PR ${id} merged with ${failing.join(", ")} red on ${pr.head}`,
+        }
+      : { kind: "target_gone", episode: `${id}@${pr.head}:merged`, why: `PR ${id} is merged` };
+  }
+  if (newest.some((run) => run.status === "pending")) return undefined;
+  if (failing.length > 0) {
+    return {
+      kind: "target_failed",
+      episode: `${id}@${pr.head}:red`,
+      why: `${failing.join(", ")} ${failing.length === 1 ? "is" : "are"} red on PR ${id} head ${pr.head}`,
+    };
+  }
+  // #1608: the newest run of every check passed, yet an older failed run of the same head keeps
+  // the forge blocking the PR; nothing will move on its own.
+  const stale = [...new Set(older.filter(red).map((run) => run.name))].toSorted();
+  if (pr.blocked && stale.length > 0) {
+    return {
+      kind: "target_failed",
+      episode: `${id}@${pr.head}:stale-failed-run`,
+      why: `PR ${id} is blocked by an older failed run of ${stale.join(", ")} on head ${pr.head}; the newest passed`,
+    };
+  }
+  return undefined;
+}
+
+function runVerdict(label: string, id: string, run: RunRecord | undefined): Verdict | undefined {
+  if (run === undefined)
+    return { kind: "target_gone", episode: `${id}@missing`, why: `${label} has no run` };
+  if (run.status === "running") return undefined;
+  return run.status === "completed"
+    ? { kind: "target_gone", episode: `${id}@${run.id}`, why: `${label} ended (run ${run.id})` }
+    : {
+        kind: "target_failed",
+        episode: `${id}@${run.id}`,
+        why: `${label} ${run.status} (run ${run.id})`,
+      };
+}
+
+function plural(count: number, one: string, many: string) {
+  return count === 1 ? one : many;
+}
+
+export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgment {
+  const threads = byId(snapshot.threads);
+  const tasks = byId(snapshot.tasks);
+  const pullRequests = byId(snapshot.pullRequests);
+  const others = new Map(snapshot.targets.map((target) => [`${target.kind}:${target.id}`, target]));
+  const links = new Map(snapshot.links.map((link) => [link.machine, link]));
+  const receipts = new Set(snapshot.receipts.map((receipt) => `${receipt.task}\n${receipt.run}`));
+  const openWaits = new Set(snapshot.waits.map((wait) => wait.id));
+
+  const lastRun = new Map<string, RunRecord>();
+  for (const run of snapshot.runs) lastRun.set(run.thread, run);
+
+  const edges: Edge[] = [
+    ...snapshot.waits.map((wait) => ({
+      subject: `wait:${wait.id}`,
+      id: wait.id,
+      waiter: wait.waiter,
+      target: wait.target,
+    })),
+    ...snapshot.prWatches.map((watch) => ({
+      subject: `watch:${watch.id}`,
+      id: watch.id,
+      waiter: watch.watcher,
+      target: { kind: "pr" as const, id: watch.pr },
+    })),
+  ];
+  const edgesOf = new Map<string, Edge[]>();
+  for (const edge of edges) edgesOf.set(edge.waiter, [...(edgesOf.get(edge.waiter) ?? []), edge]);
+
+  /** The thread a task or thread target stands for; other kinds stand for none. */
+  const targetThread = (target: WaitTarget) =>
+    target.kind === "thread"
+      ? target.id
+      : target.kind === "task"
+        ? tasks.get(target.id)?.child
+        : undefined;
+
+  const events: SupervisorEvent[] = [];
+  const emit = (
+    kind: SupervisorEventKind,
+    subject: string,
+    episode: string,
+    evidence: string,
+    notify?: string,
+  ) => {
+    const key = `${kind}:${subject}:${episode}`;
+    events.push(
+      notify === undefined
+        ? { kind, subject, evidence, key }
+        : { kind, subject, notify, evidence, key },
+    );
+  };
+
+  // Targets: a waiter still waits on something that has ended, failed or is gone.
+  for (const edge of edges) {
+    const { kind, id } = edge.target;
+    let verdict: Verdict | undefined;
+    if (kind === "pr") verdict = judgePullRequest(id, pullRequests.get(id));
+    else if (kind === "task" || kind === "thread") {
+      const child = targetThread(edge.target);
+      const record = child === undefined ? undefined : threads.get(child);
+      verdict =
+        record?.status === "archived"
+          ? {
+              kind: "target_gone",
+              episode: `${id}@${record.since}`,
+              why: `thread ${record.id} is archived`,
+            }
+          : runVerdict(`${kind} ${id}`, id, child === undefined ? undefined : lastRun.get(child));
+    } else if (kind === "wait") {
+      verdict = openWaits.has(id)
+        ? undefined
+        : { kind: "target_gone", episode: `${id}@closed`, why: `wait ${id} is no longer open` };
+    } else {
+      const other = others.get(`${kind}:${id}`);
+      if (other === undefined || other.state !== "open") {
+        verdict = {
+          kind: other?.state === "failed" ? "target_failed" : "target_gone",
+          episode: `${id}@${other?.state ?? "missing"}`,
+          why: `${kind} ${id} ${other === undefined ? "has no record" : other.state === "failed" ? "failed" : "is done"}`,
+        };
+      }
+    }
+    if (verdict !== undefined) {
+      emit(
+        verdict.kind,
+        edge.subject,
+        verdict.episode,
+        `${edge.waiter} still waits: ${verdict.why}.`,
+        edge.waiter,
+      );
+    }
+
+    const waiter = threads.get(edge.waiter);
+    if (waiter === undefined || waiter.status !== "open" || !waiter.session) {
+      const why =
+        waiter === undefined
+          ? "has no record"
+          : waiter.status !== "open"
+            ? `is ${waiter.status}`
+            : "has no provider session";
+      emit(
+        "wait_orphaned",
+        edge.subject,
+        `${edge.waiter}@${waiter?.since ?? "missing"}`,
+        `Nobody can receive ${edge.subject}: thread ${edge.waiter} ${why}.`,
+      );
+    }
+  }
+
+  // Cycles: strongly connected waiters over task and thread targets (Tarjan).
+  const index = new Map<string, number>();
+  const low = new Map<string, number>();
+  const stack: string[] = [];
+  const onStack = new Set<string>();
+  let counter = 0;
+  const visit = (node: string) => {
+    index.set(node, counter);
+    low.set(node, counter);
+    counter += 1;
+    stack.push(node);
+    onStack.add(node);
+    for (const edge of edgesOf.get(node) ?? []) {
+      const next = targetThread(edge.target);
+      if (next === undefined) continue;
+      if (!index.has(next)) {
+        visit(next);
+        low.set(node, Math.min(low.get(node)!, low.get(next)!));
+      } else if (onStack.has(next)) low.set(node, Math.min(low.get(node)!, index.get(next)!));
+    }
+    if (low.get(node) !== index.get(node)) return;
+    const members: string[] = [];
+    let member: string;
+    do {
+      member = stack.pop()!;
+      onStack.delete(member);
+      members.push(member);
+    } while (member !== node);
+    const inCycle = new Set(members);
+    const cycleWaits = members
+      .flatMap((waiter) => edgesOf.get(waiter) ?? [])
+      .filter((edge) => {
+        const next = targetThread(edge.target);
+        return next !== undefined && inCycle.has(next);
+      })
+      .map((edge) => edge.id)
+      .toSorted();
+    if (cycleWaits.length === 0) return;
+    const names = members.toSorted();
+    emit(
+      "wait_cycle",
+      `cycle:${names.join(",")}`,
+      cycleWaits.join(","),
+      `${names.join(", ")} wait on each other (${cycleWaits.join(", ")}); none can end.`,
+    );
+  };
+  for (const node of [...edgesOf.keys()].toSorted()) if (!index.has(node)) visit(node);
+
+  // States, and the events a thread's own state proves.
+  const states = new Map<string, SubjectState>();
+  const parentOf = new Map<string, TaskRecord[]>();
+  for (const task of snapshot.tasks)
+    parentOf.set(task.child, [...(parentOf.get(task.child) ?? []), task]);
+  const samplesOf = new Map<string, ProgressSample[]>();
+  for (const entry of snapshot.samples)
+    samplesOf.set(entry.run, [...(samplesOf.get(entry.run) ?? []), entry]);
+
+  for (const record of [...threads.values()].toSorted((a, b) =>
+    a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+  )) {
+    const run = lastRun.get(record.id);
+    if (run === undefined) continue;
+    const notify = parentOf.get(record.id)?.[0]?.parent;
+    const subject = `thread:${record.id}`;
+    const link = record.machine === undefined ? undefined : links.get(record.machine);
+    const waitsOn = (edgesOf.get(record.id) ?? []).map((edge) => edge.target);
+
+    if (run.status === "running" && record.machine !== undefined && link?.state !== "reachable") {
+      const why = `machine ${record.machine} is ${link?.state ?? "not linked"}`;
+      states.set(record.id, { kind: "dead", why });
+      emit(
+        "child_dead",
+        subject,
+        `${record.machine}@${link?.since ?? "missing"}`,
+        `Run ${run.id} is open but ${why}.`,
+        notify,
+      );
+      continue;
+    }
+    if (run.status === "running" && !record.session) {
+      states.set(record.id, { kind: "dead", why: "no provider session" });
+      emit(
+        "child_dead",
+        subject,
+        `${run.id}@${record.since}`,
+        `Run ${run.id} is open but has no provider session.`,
+        notify,
+      );
+      continue;
+    }
+    if (waitsOn.length > 0) {
+      states.set(record.id, { kind: "waiting-on", on: waitsOn });
+      continue;
+    }
+    if (run.status === "running") {
+      const threshold = snapshot.silenceTicks[record.kind];
+      const silent =
+        threshold !== undefined && Number.isInteger(threshold) && threshold >= 1
+          ? flatSince(samplesOf.get(run.id) ?? [])
+          : undefined;
+      if (silent !== undefined && silent.flat >= threshold!) {
+        states.set(record.id, { kind: "silent", flatTicks: silent.flat });
+        emit(
+          "child_silent",
+          subject,
+          `${run.id}@${silent.lastChange}`,
+          `Run ${run.id}: no provider event, CPU time, output or commit for ${silent.flat} awake ${plural(silent.flat, "tick", "ticks")} since tick ${silent.lastChange}, and no wait.`,
+          notify,
+        );
+      } else states.set(record.id, { kind: "working" });
+      continue;
+    }
+
+    states.set(record.id, { kind: "ended", status: run.status, report: run.finalMessage });
+    for (const task of parentOf.get(record.id) ?? []) {
+      if (receipts.has(`${task.id}\n${run.id}`)) continue;
+      const prs = snapshot.pullRequests
+        .filter((pr) => pr.owner === record.id)
+        .map((pr) => `PR ${pr.id} is ${pr.state} at ${pr.head}`);
+      const tail = prs.length > 0 ? ` ${prs.join("; ")}.` : "";
+      if (run.finalMessage) {
+        emit(
+          "report_undelivered",
+          subject,
+          run.id,
+          `Run ${run.id} ${run.status} with a stored final message; ${task.parent} holds no receipt of it.${tail}`,
+          task.parent,
+        );
+      } else {
+        emit(
+          "ended_no_report",
+          subject,
+          run.id,
+          `Run ${run.id} ${run.status} with no final message; ${task.parent} holds no receipt of it.${tail}`,
+          task.parent,
+        );
+      }
+    }
+  }
+
+  return {
+    states,
+    events: events.toSorted((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)),
+  };
+}
+
+/** Trailing awake ticks with no change in any counter, and the tick of the last change. */
+function flatSince(samples: ReadonlyArray<ProgressSample>) {
+  let previous: ProgressSample | undefined;
+  let flat = 0;
+  let lastChange = 0;
+  for (const entry of samples
+    .filter((sample) => sample.awake)
+    .toSorted((a, b) => a.tick - b.tick)) {
+    const same =
+      previous !== undefined &&
+      entry.providerEvents === previous.providerEvents &&
+      entry.cpuMs === previous.cpuMs &&
+      entry.outputBytes === previous.outputBytes &&
+      entry.head === previous.head;
+    if (same) flat += 1;
+    else {
+      flat = 0;
+      lastChange = entry.tick;
+    }
+    previous = entry;
+  }
+  return previous === undefined ? undefined : { flat, lastChange };
+}
