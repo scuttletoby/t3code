@@ -1151,13 +1151,15 @@ class AttackTest(Case):
         self.assertLessEqual(self.g.BUDGET, 5.0)   # #1752: well under the 10 s limit the hook is registered with
 
     def test_a_script_is_read_once_however_often_it_is_run(self):
-        # a script that runs its helper two hundred times (and itself) must not take two hundred reads
-        import time
+        # a script that runs its helper two hundred times (and itself) must not take two hundred reads. Counted, not
+        # timed: a fixed time bound failed on a slow runner (1.52 s against 1.5 s) for code it does not touch
+        import collections
         self.write('helper.sh', '#!/bin/sh\n' + 'gh pr view "$1" --json state\n' * 40)
         self.write('big.sh', '#!/bin/sh\n' + './helper.sh 1\n' * 200 + './big.sh again\n')
-        t = time.monotonic()
-        self.assertIsNone(self.decide('./big.sh'))
-        self.assertLess(time.monotonic() - t, 4)   # timing: one read per script; 200 reads would take far longer
+        real, files = self.g.file_reason_now, collections.Counter()
+        with mock.patch.object(self.g, 'file_reason_now', lambda p, *a: files.update([p]) or real(p, *a)):
+            self.assertIsNone(self.decide('./big.sh'))
+        self.assertEqual(files[os.path.join(self.dir, 'helper.sh')], 1, 'helper.sh read for each of its 200 runs')
         self.write('helper.sh', '#!/bin/sh\ngh workflow disable "$1"\n')
         why = self.decide('./big.sh')
         self.assertIn('big.sh', why)
@@ -1174,9 +1176,17 @@ class AttackTest(Case):
         ops = '\n'.join(['#!/bin/bash'] + [f'{f}() {{ {b}; }}' for f, b in fns.items()] +
                         [f'helper step{i} -n "$(date +%s)" "$(hostname)" a b' for i in range(27)]) + '\n'
         self.write('ops.sh', ops)
-        t = time.process_time()   # CPU time: a busy runner does not count
-        self.assertIsNone(self.decide('bash ops.sh'))
-        self.assertLess(time.process_time() - t, 1.5)   # timing: 0.4 s here; the same reading of each call, kept
+        real, calls = self.g.call_reason_now, collections.Counter()   # one reading of a function with a call's words
+
+        def spy(toks, h, env, ctx, texts, cue, stack):
+            calls.update([(tuple(toks), texts, cue, stack)])
+            return real(toks, h, env, ctx, texts, cue, stack)
+        with mock.patch.object(self.g, 'call_reason_now', spy):
+            self.assertIsNone(self.decide('bash ops.sh'))
+        # the same call (words, texts, cue, the functions it runs through) is read once: ~12700 readings, none twice;
+        # read again for each call, it was ~270000 readings, one of them 14580 times
+        (toks, *_), n = calls.most_common(1)[0]
+        self.assertEqual(n, 1, f'{" ".join(toks)[:80]} read {n} times')
         self.write('ops.sh', ops.replace('log() { printf', 'log() { gh "$@"; printf'))
         self.assertIn('`helper`', self.decide('bash ops.sh') or '')   # gh "$@" down there still refuses
 
