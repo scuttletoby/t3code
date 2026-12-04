@@ -987,12 +987,14 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
           status === "cancelled" ||
           status === "interrupted",
       ).pipe(
-        Effect.map((report) => {
+        Effect.flatMap((report) =>
           // The steer note first, then the linked machine's own note (its questions), kept whole.
-          const { next } = steerCuts.remoteNote(task.threadId, task.id, status);
-          if (next === undefined) return report;
-          return { ...report, next: report.next === undefined ? next : `${next} ${report.next}` };
-        }),
+          Effect.map(steerCuts.remoteNote(task.threadId, task.id, status, report), ({ next }) =>
+            next === undefined
+              ? report
+              : { ...report, next: report.next === undefined ? next : `${next} ${report.next}` },
+          ),
+        ),
       ),
   };
   return checks;
