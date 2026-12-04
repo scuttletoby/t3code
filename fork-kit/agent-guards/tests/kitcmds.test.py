@@ -60,8 +60,10 @@ class Base(unittest.TestCase):
     def fake(self, name, body=''):
         write(os.path.join(self.bin, name), f'#!{sys.executable}\n{LOGGER}{body}\n', 0o755)
 
-    def run_cmd(self, name, *args, cwd=None, env=None):
-        return subprocess.run([sys.executable, '-I', '-B', os.path.join(KIT, 'bin', name), *args],
+    def run_cmd(self, name, *args, cwd=None, env=None, machine=fx.NO_MACHINE):
+        """bin/<name> with the machine file `machine` (by default none: the kit's defaults, not this machine's)."""
+        return subprocess.run([sys.executable, '-I', '-B', '-c', fx.RUNNER, fx.LIB, machine, str(os.geteuid()),
+                               os.path.join(KIT, 'bin', name), *args],
                               cwd=cwd or self.tmp, env=dict(self.env, **(env or {})), text=True, capture_output=True,
                               timeout=120)
 
@@ -478,8 +480,8 @@ class Precheck(Base):
                                  'print("available=9000MB"); print("OK" if code == 0 else "NOT OK: busy"); '
                                  'sys.exit(code)')
 
-    def precheck(self, *args, env=None):
-        return self.run_cmd('fork-precheck', *args, cwd=os.path.join(self.repo, 'src'), env=env)
+    def precheck(self, *args, env=None, machine=fx.NO_MACHINE):
+        return self.run_cmd('fork-precheck', *args, cwd=os.path.join(self.repo, 'src'), env=env, machine=machine)
 
     def words(self, name):
         return [c[2:] for c in self.calls(name)]
@@ -566,6 +568,26 @@ class Precheck(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('note: no t3-capacity on this machine', r.stdout)
         self.assertIn(['test', 'run', 'src/a.test.ts'], self.words('vp'))
+
+    def test_where_test_runs_are_heavy_jobs_the_touched_tests_run_through_heavy_and_never_bare(self):
+        """#1538: the machine file's ruleGuard.testJobs is on, so each test runs as `heavy --kind test --mb N --`;
+        with no heavy on PATH they do not run (a failure, not a bare run)."""
+        machine = fx.machine_file(self.tmp, {'ruleGuard': {'testJobs': True, 'testMb': 1024}})
+        self.only_these_tools()
+        r = self.precheck('--no-fork-checks', machine=machine)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('never run bare', r.stdout)
+        self.assertNotIn(['test', 'run', 'src/a.test.ts'], self.words('vp'))
+        self.assertNotIn('x ok 2', r.stdout)
+        self.fake('heavy', 'import subprocess\n'
+                           'sys.exit(subprocess.run(sys.argv[sys.argv.index("--") + 1:]).returncode)')
+        r = self.precheck('--no-fork-checks', machine=machine)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        jobs = self.words('heavy')
+        self.assertEqual([j[:5] for j in jobs], [['--kind', 'test', '--mb', '1024', '--']] * 2)
+        self.assertEqual(sorted(j[5:][-1] for j in jobs), ['src/a.test.ts', 'tools/x.test.py'])
+        self.assertIn(['test', 'run', 'src/a.test.ts'], self.words('vp'))
+        self.assertIn('x ok 2', r.stdout)
 
     def test_a_lint_failure_still_runs_the_tests_and_fails_at_the_end(self):
         r = self.precheck(env={'FAKE_LINT_FAIL': '1'})
