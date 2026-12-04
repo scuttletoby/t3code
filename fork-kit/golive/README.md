@@ -90,6 +90,13 @@ found in `PATH`. It writes only the kit's own lock file. It refuses, with every 
 
 - the boot service (`t3code.service`) is installed, enabled, running and serves this home;
 - the running server is this home's own runtime (`runtime/versions/<v>/t3`), started by that service;
+- no stray server: no `serve` on this home (by `--base-dir`, else `T3CODE_HOME`) of this user runs outside the
+  boot service's cgroup (a T3 desktop app connected over SSH starts one whenever the T3 port is down; the refusal
+  names its pid and parent and says how to clear it);
+- no desktop SSH clients: no SSH session of this user holds a connection to the T3 port on loopback (a desktop
+  app's tunnel, which can start such a stray the moment T3 stops). `--ssh-clients-ok` (check, copy, switch) lets
+  the owner say they may stay, as the switch then stops strays itself (below). It names pids and the user, never
+  addresses;
 - no update is pending and there is no restart, stop or restore marker;
 - the target version is newer than the live one;
 - the target release is staged: `SHA256SUMS` lists the archive, the archive matches, and the extracted
@@ -474,7 +481,12 @@ start: the new launcher then idled and verify waited for minutes.
     put back. The target is installed, its service waits for the home, never verified, and the copy is kept. The
     switch says so, and the remedy ends with `t3-golive back --way w1 --lose-work-since <the copy's time>`.
 
-  The kit never stops a server it did not start.
+- **The switch stops strays.** Between the switch's stop and its verify, a watch looks every 0.5 s for a `serve`
+  on this home of this user outside the boot service's cgroup (and outside the run's own unit), by cgroup, never
+  by build name. It stops each one (SIGTERM, SIGKILL after 5 s; by pidfd, so a reused pid is never signalled),
+  journals it as a `stray-stopped` step between two steps and goes on. When strays came up 3 times in one switch,
+  the switch goes back the normal way (W1, or a restart of the old build before the update) with the reason: quit
+  or disconnect the desktop app first. Outside the switch window the kit never stops a server it did not start.
 
 ## Failure table
 
