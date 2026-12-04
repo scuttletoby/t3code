@@ -86,19 +86,23 @@ export const make = Effect.fn("RoundSends.make")(function* (stateDir: string) {
     return file.value.sends;
   });
 
+  // A put that started finishes even when interrupted: a closing server waits for it rather than leave a half-made
+  // write in a folder being removed.
   const put = (record: RoundSendRecord) =>
     lock.withPermits(1)(
-      Effect.gen(function* () {
-        const sends = [...(yield* read).filter((r) => r.key !== record.key), record];
-        yield* encodeFile({ version: 1, sends: trimmed(sends) }).pipe(
-          Effect.flatMap((contents) => writeFileStringAtomically({ filePath, contents })),
-          Effect.provideService(FileSystem.FileSystem, fs),
-          Effect.provideService(Path.Path, path),
-          Effect.catch((error) =>
-            Effect.logWarning(`review rounds: ${ROUND_SENDS_FILE} not written: ${String(error)}`),
-          ),
-        );
-      }),
+      Effect.uninterruptible(
+        Effect.gen(function* () {
+          const sends = [...(yield* read).filter((r) => r.key !== record.key), record];
+          yield* encodeFile({ version: 1, sends: trimmed(sends) }).pipe(
+            Effect.flatMap((contents) => writeFileStringAtomically({ filePath, contents })),
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+            Effect.catch((error) =>
+              Effect.logWarning(`review rounds: ${ROUND_SENDS_FILE} not written: ${String(error)}`),
+            ),
+          );
+        }),
+      ),
     );
 
   return { list: lock.withPermits(1)(read), put } satisfies RoundSendStore;

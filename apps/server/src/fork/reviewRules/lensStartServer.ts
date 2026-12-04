@@ -241,6 +241,8 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
   const settingsService = yield* ServerSettingsService;
   const runner = yield* ProcessRunner.ProcessRunner;
   const config = yield* ServerConfig;
+  // The server's life: its background sends end with it, never writing on into a state folder being torn down.
+  const life = yield* Effect.scope;
   const children = yield* LensChildren.make(config.stateDir);
   /**
    * The waits whose owner line an earlier answer gave (lens_start's `ownerLineGivenBefore`), the newest kept. Held in
@@ -773,7 +775,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
     ) {
       // After the report's answer, never holding it up: a step that fails is logged, and the next report runs it.
       // One pull request's steps take turns in the runner (roundRun.ts); other pull requests never wait on them.
-      yield* Effect.forkDetach(
+      yield* Effect.forkIn(
         roundRunner
           .afterReport({
             projectId: args.projectId,
@@ -795,6 +797,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
               ),
             ),
           ),
+        life,
       );
     }
     return answer;
@@ -1110,12 +1113,13 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
         });
   if (roundRunner !== null) {
     // Sends a restart left half-way go out now, without a further report.
-    yield* Effect.forkDetach(
+    yield* Effect.forkIn(
       roundRunner.resume.pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning(`review rounds: resuming sends: ${String(cause).slice(0, 300)}`),
         ),
       ),
+      life,
     );
   }
 

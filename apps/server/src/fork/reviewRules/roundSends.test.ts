@@ -1,10 +1,12 @@
 /**
  * Fork: the review round's sends (roundSends.ts) on a temp folder: kept across a restart (a new store on the same
- * folder), replaced by key, cut to the newest 500 (never a pending one), and a missing, unreadable or older-version file read as none.
+ * folder), replaced by key, cut to the newest 500 (never a pending one), a missing, unreadable or older-version file read as none,
+ * and a put that started finishes when interrupted (a closing server waits for it, never leaving a half-made write).
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
@@ -103,5 +105,26 @@ it.layer(NodeServices.layer)("the review round's stored sends", (it) => {
           }
         }),
       ),
+  );
+
+  it.effect("a put interrupted after it started still writes: the interrupt waits for it", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* folder;
+        const store = yield* RoundSends.make(dir);
+        // Started at once: it runs until its first file read, then the interrupt comes.
+        const put = yield* Effect.forkChild(store.put(record(4, "sent")), {
+          startImmediately: true,
+        });
+        yield* Fiber.interrupt(put);
+        assert.deepStrictEqual(
+          (yield* (yield* RoundSends.make(dir)).list).map((r) => [r.pr, r.state]),
+          [[4, "sent"]],
+        );
+        // Nothing of the write is left behind for the folder's removal to trip on.
+        assert.deepStrictEqual(yield* fs.readDirectory(dir), ["review-round-sends.json"]);
+      }),
+    ),
   );
 });

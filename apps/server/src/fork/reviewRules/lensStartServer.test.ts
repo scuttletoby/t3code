@@ -95,7 +95,12 @@ const make = (script: Script, shells = new Map<string, unknown>(), rounds?: Lens
   const current = { current: script };
   return {
     current,
-    server: makeLensStartServer(rounds).pipe(Effect.provide(scene(current, shells))),
+    // The scene lives for the test's scope: its temp folder goes after the server's work ends, never before it.
+    server: Layer.build(scene(current, shells)).pipe(
+      Effect.flatMap((services) =>
+        makeLensStartServer(rounds).pipe(Effect.provideContext(services)),
+      ),
+    ),
   };
 };
 
@@ -1153,8 +1158,10 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
               path.join(config.stateDir, "review-round-sends.json"),
               JSON.stringify({ version: 1, sends: [pending] }),
             );
-            yield* makeLensStartServer(rounds);
-            yield* Deferred.await(first);
+            // The server's life ends before its folder is removed: its send's save is never cut off by the removal.
+            yield* Effect.scoped(
+              makeLensStartServer(rounds).pipe(Effect.andThen(Deferred.await(first))),
+            );
           }).pipe(Effect.provide(scene({ current: gh.script }, orchestrator())));
           assert.deepStrictEqual(
             sent.map((message) => [message.threadId, message.messageId]),
@@ -1163,6 +1170,82 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
           // The head was read first: a send for a head that moved would be dropped.
           assert.isTrue(gh.asked.some((args) => args[1] === "repos/owner/repo/pulls/7"));
         }),
+      );
+
+      it.effect(
+        "closing the server stops its sends: a resumed send or a round step never outlives it",
+        () =>
+          Effect.gen(function* () {
+            const gh = github(HEAD);
+            const key = `review-round-arm:7:${HEAD}`;
+            const pending = {
+              key,
+              idKey: key,
+              projectId: PROJECT,
+              pr: 7,
+              head: HEAD,
+              reporter: CHILD_THREAD,
+              parent: THREAD,
+              role: "parent",
+              to: THREAD,
+              text: "Call lens_arm for #7",
+              fix: null,
+              state: "pending",
+            };
+            gh.checkRuns.push({
+              id: 801,
+              name: "head_check",
+              status: "completed",
+              conclusion: "success",
+              app: { slug: "github-actions" },
+              check_suite: { id: 4 },
+              details_url: "https://github.com/owner/repo/actions/runs/4/job/801",
+            });
+            for (const resumed of [true, false]) {
+              const started = yield* Deferred.make<void>();
+              let stopped = false;
+              // A delivery that never ends: only the server's closing stops it.
+              const rounds: LensStartRounds = {
+                deliver: () =>
+                  Deferred.succeed(started, undefined).pipe(
+                    Effect.andThen(Effect.never),
+                    Effect.onInterrupt(() =>
+                      Effect.sync(() => {
+                        stopped = true;
+                      }),
+                    ),
+                  ),
+              };
+              yield* Effect.gen(function* () {
+                const config = yield* ServerConfig;
+                const fs = yield* FileSystem.FileSystem;
+                const path = yield* Path.Path;
+                if (resumed) {
+                  yield* fs.makeDirectory(config.stateDir, { recursive: true });
+                  yield* fs.writeFileString(
+                    path.join(config.stateDir, "review-round-sends.json"),
+                    JSON.stringify({ version: 1, sends: [pending] }),
+                  );
+                }
+                // The server's life: it ends before its folder is removed.
+                yield* Effect.scoped(
+                  Effect.gen(function* () {
+                    const built = yield* makeLensStartServer(rounds);
+                    if (!resumed) {
+                      yield* (yield* worldOf(built)).children.add(lensChild);
+                      const answer = yield* report(
+                        built,
+                        "state: fine\nblocker: none\nmajor: none",
+                      );
+                      assert.strictEqual(answer.type, "posted");
+                    }
+                    yield* Deferred.await(started);
+                  }),
+                );
+                assert.isTrue(stopped, resumed ? "the resumed send" : "the round step");
+              }).pipe(Effect.provide(scene({ current: gh.script }, orchestrator())));
+            }
+          }),
       );
 
       it.effect("a report no stored child made takes no step: nothing is read or sent", () =>
