@@ -110,6 +110,7 @@ import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 import budget from "./agentContextBudget.json" with { type: "json" };
 import * as ForkToolInputFields from "../fork/forkToolInputFields.ts"; // Fork: counted in forkAgentContextBudget.json
+import * as ForkAgentWorkflowBudget from "../fork/forkAgentWorkflowBudget.ts";
 
 const layerOfflineHttpClient = Layer.succeed(
   HttpClient.HttpClient,
@@ -390,6 +391,7 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
         ),
       };
 
+      ForkAgentWorkflowBudget.exclude(measured, claudeSystemAppend(), codexAdditionalContext());
       expect(
         measured,
         "Set agentContextBudget.json to the measured values. Before you cut text to fit, run the evals that cover it (evals/README.md).",
