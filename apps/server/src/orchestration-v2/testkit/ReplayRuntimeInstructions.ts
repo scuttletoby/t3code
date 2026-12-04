@@ -1,11 +1,13 @@
 import type { ProviderDriverKind, ProviderReplayTranscript } from "@t3tools/contracts";
 
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import { materializeMuseReplayRuntimeInstructions } from "./forkMuseReplayRuntimeInstructions.ts";
 
 export function materializeReplayTranscriptRuntimeInstructions(
   transcript: ProviderReplayTranscript,
   runtime: { readonly driver: ProviderDriverKind; readonly model: string },
 ): ProviderReplayTranscript {
+  if (runtime.driver === "muse") return materializeMuseReplayRuntimeInstructions(transcript);
   const harness =
     runtime.driver === "cursor"
       ? "Cursor"
@@ -305,6 +307,12 @@ export function materializeReplayTranscriptRuntimeInstructions(
           notes: recordedNotes !== undefined || resend ? expected : undefined,
           compactionsAtSend: compactionCounts.get(promptSessionId) ?? 0,
         };
+        // Fork: refresh concrete recordings when shared runtime instructions change.
+        if (recordedNotes !== expected && recordedNotes?.includes("</runtime_info>") === true) {
+          const refreshedPrompt = [...prompt.slice(0, -1), { type: "text", text: expected }];
+          const refreshedParams = { ...frame.params, prompt: refreshedPrompt };
+          return { ...entry, frame: { ...frame, params: refreshedParams } };
+        } // Fork: retain wildcard patterns for intentionally partial recordings.
         if (!resend) return entry;
         return {
           ...entry,
