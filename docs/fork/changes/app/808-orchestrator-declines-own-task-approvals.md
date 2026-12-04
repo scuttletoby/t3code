@@ -1,4 +1,4 @@
-- Change: An orchestrator may decline or cancel, never accept, an approval its own open delegated task waits on, here or on a linked machine (`t3_pending_request` respond with `decision`; `list` shows each approval's `decisions` an agent may give and `ownerOnly`), only in a run the delegation itself started; design notes in [task-approvals.md](../../task-approvals.md).
+- Change: An orchestrator may decline or cancel, never accept, an approval its own open delegated task waits on, here or on a linked machine (`t3_pending_request` respond with `decision`; `list` shows each approval's `decisions` the caller may give, none and `ownerOnly` outside its own task's run), only in a run the delegation itself started; only the link that launched a thread may name its delegating thread as a message's sender; design notes in [task-approvals.md](../../task-approvals.md).
 - Why: A task blocked on a tool it should not run waited for the owner even when its parent could say no.
 - Setting: none
 - Default: always
