@@ -103,10 +103,12 @@ is read-only by default and cannot approve pull requests.
 | `secrets`  | Actions secrets the repository needs: `name` and `why`; their values are never read or written (`plan` says which ones to add by hand)                                                                                                                                                 |
 
 Every key may be left out. A template is refused with a plain message when it has an unknown key at any level
-(except inside a rule's `parameters`, which are GitHub's own), a wrong type, an empty include list or rule list, a
-ruleset or rule type named twice, a rule type that is not one of GitHub's (with the nearest one named) or that
-belongs to push rulesets, a push ruleset, a secret name GitHub would refuse, a secret named twice (case does not
-count), or a secret with an empty `why`.
+(except inside a rule's `parameters`, which are GitHub's own), a wrong type, an empty rule list, a ruleset or rule
+type named twice, a rule type that is not one of GitHub's (with the nearest one named) or that belongs to push
+rulesets, a push ruleset, a `pull_request` rule that does not name `required_approving_review_count`, a bypass actor
+that does not name all of `actor_id` (a number, or `null` for organisation admins and deploy keys), `actor_type` and
+`bypass_mode`, a secret name GitHub would refuse, a secret named twice (case does not count), or a secret with an
+empty `why`. An empty include list is allowed, as GitHub allows it (the ruleset then applies to nothing).
 
 ## How plan compares
 
@@ -117,10 +119,17 @@ count), or a secret with an empty `why`.
   differences. A list (such as `required_status_checks`) must have the same length, and each item must match a
   different item in GitHub's list, in any order. Fields GitHub adds to an item (such as a check's `integration_id`)
   do not count.
-- A setting that weakens a rule is never left alone because the template leaves it out. `bypass_actors` are always
-  compared: left out, they mean `[]` (nobody may bypass, GitHub's own default), so a ruleset that lets admins,
-  organisation admins or an App bypass is a change. A `required_status_checks` or `workflows` rule's
-  `do_not_enforce_on_create` left out means `false` (the check holds when a branch is created). The example names
-  both.
+- Three settings that weaken a rule are never left alone because the template leaves them out:
+  - `bypass_actors` are always compared: left out, they mean `[]` (nobody may bypass, GitHub's own default), so a
+    ruleset that lets admins, organisation admins or an App bypass is a change. Each actor the template names must
+    name who and how, so it cannot match any actor.
+  - A `required_status_checks` or `workflows` rule's `do_not_enforce_on_create` left out means `false` (the check
+    holds when a branch is created).
+  - A `pull_request` rule must name `required_approving_review_count`, so a ruleset that needs fewer approvals is a
+    change.
+
+  Any other rule parameter the template leaves out is not compared, whatever its value (for example a
+  `pull_request` rule's `require_code_owner_review`): name it to hold it. The example names the first two.
+
 - Rulesets inherited from an organisation are not read. Only the repository's own rulesets count.
 - Secret names match without regard to case, as GitHub's do.
