@@ -290,8 +290,9 @@ function WslVersion([string[]]$lines, [string]$name) {   # the WSL version of on
 }
 # --- end wslconfig ---
 # DNS before the first download: right after a `wsl --shutdown` (or a new distro) the VM's resolver is not up for some
-# seconds, and apt-get update fails at once (11-30). Waits up to DNS_WAIT seconds (60) for an IPv4 answer for apt's
-# own host (the first http(s) URI of the distro's apt sources; GitHub's raw host if it has none), then fails closed:
+# seconds, and apt-get update fails at once (11-30). Waits about DNS_WAIT seconds (60; the last try can add 12) for an
+# IPv4 answer for apt's own host (an http(s) URI host, no user:password@, of the first deb or URIs: line of the
+# distro's apt sources; GitHub's raw host if it has none), then fails closed:
 # nothing is installed and the run stops. Run as root in the distro (stdin: no quotes cross wsl.exe); DESK is the
 # distro's name (-Distro: letters, digits, . _ -), ROOT a test's fake root.
 $Dns = @'
@@ -299,7 +300,7 @@ set -u
 wait=${DNS_WAIT:-60}
 host=$(cat "${ROOT:-}"/etc/apt/sources.list "${ROOT:-}"/etc/apt/sources.list.d/*.list \
   "${ROOT:-}"/etc/apt/sources.list.d/*.sources 2>/dev/null |
-  sed -n -E 's,^[[:space:]]*(deb|URIs:)[^#]*https?://([^/:[:space:]]+).*,\2,p' | head -n 1)
+  sed -n -E 's,^[[:space:]]*(deb|URIs:)[^#]*https?://([^/@[:space:]]*@)?([^/:@[:space:]]+).*,\3,p' | head -n 1)
 host=${host:-raw.githubusercontent.com}
 SECONDS=0
 until timeout 10 getent ahostsv4 "$host" >/dev/null 2>&1; do

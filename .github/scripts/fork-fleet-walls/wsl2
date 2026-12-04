@@ -544,9 +544,9 @@ def userns_wall():
         return None
     values = props_after_reset(launcher_props().get('RestrictNamespaces'))
     words = [v.split() for v in values]
-    if values and (all(v.strip().lower() in ('yes', 'true', 'on', '1') for v in values)
+    if values and (all(v.strip().lower() in ('1', 'yes', 'y', 'true', 't', 'on') for v in values)
                    or all(w[0].startswith('~') and 'user' in [w[0][1:]] + w[1:] for w in words)
-                   or all(not w[0].startswith('~') and w[0].lower() not in ('no', 'false', 'off', '0')
+                   or all(not w[0].startswith('~') and w[0].lower() not in ('0', 'no', 'n', 'false', 'f', 'off')
                           and 'user' not in w for w in words)):
         why = LINUX.seccomp_wall()
         if why is None:

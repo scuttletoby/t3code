@@ -800,7 +800,7 @@ class HostSettings(Case):
         on = {'proc/sys/user/max_user_namespaces': '15000\n'}
         no_seccomp = {'proc/sys/kernel/seccomp/actions_avail': None}
         launcher = slurp(LAUNCHER).replace(USERNS, '')   # the launcher without its own refusal
-        self.assertNotIn('RestrictNamespaces', launcher)
+        self.assertNotIn('-p RestrictNamespaces', launcher)
         cases = [   # (fake machine, the launcher's text: None the real one) -> holds
             (on, None, True), (on, launcher, False),   # the kit's launcher refuses them; without that line, not
             ({**on, **no_seccomp}, None, False),   # systemd skips RestrictNamespaces with no seccomp, silently
@@ -812,7 +812,7 @@ class HostSettings(Case):
         ]
         for value, holds in (('yes', True), ('~user', True), ('"~net user"', True), ('"net mnt"', True),
                              ("'~user net'", True), ('~"net user"', True),
-                             ('"net user"', False), ('~net', False), ('no', False)):
+                             ('"net user"', False), ('~net', False), ('no', False), ('N', False)):   # systemd's booleans
             cases.append((on, launcher.replace(ARCH, ARCH + f'    -p RestrictNamespaces={value}\n'), holds))
         for changes, text, holds in cases:
             with self.subTest(changes=changes, text=text and text[text.index(ARCH):][:120]):
