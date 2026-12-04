@@ -42,6 +42,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as SlotGate from "../slots/SlotGate.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
@@ -211,6 +212,13 @@ const delegate = (input: {
   readonly runtimeMode?: RuntimeMode;
   /** The tool called: `delegate_task` (default) or `create_threads` (one thread with a prompt). */
   readonly tool?: "delegate_task" | "create_threads";
+  /** `create_threads`: how many threads with a prompt the call makes (1 by default). */
+  readonly threads?: number;
+  /**
+   * Per-account agent slot limits: the free slots of each account (an account not named has
+   * none). Absent: no slot gate. A start counts on its account until the test ends.
+   */
+  readonly accountSlots?: Partial<Record<ProviderInstanceId, number>>;
   readonly settingsUnreadable?: boolean;
   /** The parent project's folder; without it the project is not found. */
   readonly workspaceRoot?: string;
@@ -264,6 +272,37 @@ const delegate = (input: {
     const enabled = (instanceId: ProviderInstanceId) =>
       input.disabledForProject?.includes(instanceId) !== true;
     const pacer = input.pacer ?? "real";
+    const running = new Map<ProviderInstanceId, number>();
+    const slotGate =
+      input.accountSlots === undefined
+        ? Layer.empty
+        : Layer.mock(SlotGate.SlotGate)({
+            // Allowed only when every start of the call fits its account's free slots.
+            acquire: ({ targetInstanceId, alsoNeeds }) =>
+              Effect.sync(() => {
+                const needs = new Map<ProviderInstanceId, number>();
+                for (const id of [targetInstanceId, ...(alsoNeeds ?? [])]) {
+                  needs.set(id, (needs.get(id) ?? 0) + 1);
+                }
+                const fits = [...needs].every(
+                  ([id, count]) =>
+                    (running.get(id) ?? 0) + count <= (input.accountSlots?.[id] ?? 0),
+                );
+                if (!fits) {
+                  return {
+                    type: "refuse",
+                    message: "No free agent slot on that account.",
+                    refusal: { type: "unread", problem: "error" },
+                  } as const;
+                }
+                running.set(targetInstanceId, (running.get(targetInstanceId) ?? 0) + 1);
+                return { type: "allow", token: 1 } as const;
+              }),
+            // Every thread here has a prompt: each grant is a start that keeps counting (its run
+            // shows), so neither call gives the slot back.
+            started: () => Effect.void,
+            release: () => Effect.void,
+          });
     const layerPacer =
       pacer === "absent"
         ? Layer.empty
@@ -402,6 +441,7 @@ const delegate = (input: {
           })
         : ServerSettings.layerTest(input.settings ?? {}),
       layerPacer,
+      slotGate,
     );
     const results = yield* Effect.gen(function* () {
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
@@ -421,15 +461,13 @@ const delegate = (input: {
               ? // Its reply has no note: the pick is read from the created thread.
                 service
                   .createThreads(scope, {
-                    threads: [
-                      {
-                        prompt: "Review the change.",
-                        ...(input.target === undefined ? {} : { target: input.target }),
-                        ...(input.runtimeMode === undefined
-                          ? {}
-                          : { runtimeMode: input.runtimeMode }),
-                      },
-                    ],
+                    threads: Array.from({ length: input.threads ?? 1 }, () => ({
+                      prompt: "Review the change.",
+                      ...(input.target === undefined ? {} : { target: input.target }),
+                      ...(input.runtimeMode === undefined
+                        ? {}
+                        : { runtimeMode: input.runtimeMode }),
+                    })),
                     clientRequestId: `usage-gate-${index + 1}`,
                   })
                   .pipe(Effect.as({}))
@@ -1893,6 +1931,60 @@ describe("OrchestratorMcpService account order, create_threads", () => {
         providers: [main(100), second(10), third(50)],
       });
       assert.deepStrictEqual(created(dispatched), { instanceId: THIRD, model: MODEL });
+    }),
+  );
+
+  // The whole-batch slot check counts every thread with a prompt on the account the order moves
+  // it to, decided once before the check (per-account slot limits; the parent's account is spent).
+  it.effect("a batch the order moves fits its slots there: every thread is created", () =>
+    Effect.gen(function* () {
+      const { result, dispatched } = yield* create({
+        settings: order(MAIN, SECOND),
+        providers: [main(100), second(10)],
+        threads: 2,
+        accountSlots: { [SECOND]: 2 },
+      });
+      assert.strictEqual(result._tag, "Success");
+      assert.deepStrictEqual(
+        dispatched.map((command) => command.modelSelection.instanceId),
+        [SECOND, SECOND],
+      );
+    }),
+  );
+
+  it.effect("a batch the order moves that does not fit there: no thread is created", () =>
+    Effect.gen(function* () {
+      const { result, dispatched } = yield* create({
+        settings: order(MAIN, SECOND),
+        providers: [main(100), second(10)],
+        threads: 2,
+        accountSlots: { [MAIN]: 1, [SECOND]: 1 },
+      });
+      assert.strictEqual(result._tag, "Failure");
+      assert.include(textOf(result), "No thread was created");
+      assert.strictEqual(dispatched.length, 0, "nothing is created half-way");
+    }),
+  );
+
+  it.effect("no order: a batch is counted where it asks to run, as before", () =>
+    Effect.gen(function* () {
+      const fits = yield* create({
+        providers: [main(100), second(10)],
+        threads: 2,
+        accountSlots: { [MAIN]: 2 },
+      });
+      assert.strictEqual(fits.result._tag, "Success");
+      assert.deepStrictEqual(
+        fits.dispatched.map((command) => command.modelSelection.instanceId),
+        [MAIN, MAIN],
+      );
+      const full = yield* create({
+        providers: [main(100), second(10)],
+        threads: 2,
+        accountSlots: { [MAIN]: 1, [SECOND]: 2 },
+      });
+      assert.include(textOf(full.result), "No thread was created");
+      assert.strictEqual(full.dispatched.length, 0);
     }),
   );
 
