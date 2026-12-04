@@ -133,7 +133,8 @@ RULE_WORDS = ('git', 'gh', 'curl', 'wget', 'npx', 'bunx', 'pnpm', 'npm', 'bun', 
 
 def rule(data, env):
     """rule-guard's own first step, as a word search: a Bash or Monitor command that names none of the programs its
-    rules read (git, gh, curl, wget, a T3 name, a heavy command, a package runner) and holds no heredoc."""
+    rules read (git, gh, curl, wget, a T3 name, a heavy command, a package runner; with testJobs on, a test command)
+    and holds no heredoc."""
     from agent_guards import config
     settings, problem = config.load('ruleGuard')
     if problem:   # the guard says so in its answer
@@ -147,6 +148,8 @@ def rule(data, env):
     if not isinstance(cmd, str):
         return True
     words = set(RULE_WORDS) | set(settings['t3Names']) | {r['words'][0] for r in settings['heavyCommands']}
+    if settings['testJobs']:   # #1538: test runs are read only where they must run as heavy jobs
+        words |= {r['words'][0] for r in settings['testCommands']}
     plain = cmd.replace('\\\n', '').replace('\\', '').replace("'", '').replace('"', '')
     found = re.compile(r'(?<![A-Za-z0-9_.-])(' + '|'.join(re.escape(w) for w in sorted(words)) + r')(?![A-Za-z0-9_-])')
     return '<<' not in plain and not found.search(plain)
