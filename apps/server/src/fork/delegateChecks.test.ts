@@ -77,6 +77,9 @@ describe("fork delegation checks: upstream seat calls", () => {
       remoteWorktree: [delegateTask, 1],
       // A remote task's status reads its prompts there, over upstream's fixed false/null.
       remotePrompts: [remoteReadBody(source), 1],
+      // delegate_task's blocking wait ends when a person's steer arrives, and says so (steerIn.ts).
+      steerEndsWait: [source, 1],
+      steerNote: [source, 1],
     } as const;
     for (const [seat, [body, expected]] of Object.entries(seats)) {
       assert.strictEqual(count(body, `delegateChecks.${seat}(`), expected, `seat ${seat}`);
@@ -114,10 +117,10 @@ describe("fork delegation checks: upstream seat calls", () => {
 
   it("the fork lines in the upstream file stay pinned", () => {
     // New fork lines go through fork/delegateChecks.ts; raise this only with a reason in the PR.
-    // 8: endsTaskWait's seat (a module function) is one call. 9: seat 2's command id and input
-    // (the sub-agent's MCP profile pick: the child's id follows from the command id). 11: placement
-    // P7, seat 1's isolation and the remote path's pushed worktree child.
-    assert.strictEqual(count(source, "// Fork:"), 11);
+    // 8: endsTaskWait's seat. 9: seat 2's command id and input (the sub-agent's MCP profile).
+    // 11: placement P7 (seat 1's isolation, the remote pushed worktree child). 13: a person's
+    // steer ends the task wait, and its read says so (fork/steerIn.ts).
+    assert.strictEqual(count(source, "// Fork:"), 13);
   });
 });
 
