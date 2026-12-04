@@ -488,9 +488,10 @@ class ProjectTests(unittest.TestCase):
         new = {**self.index['forkCi'], 'tag': 'ci/v4', 'sha': 'b' * 40}
         pin_file = self.root / project.PIN_FILE
         old_pin = self.index['forkCi']
+        schedule = lambda pin: project.pin_workflow(pin).replace('41 5 * * 2', '45 6 * * 3')
         project.write_files(self.root, {project.PIN_FILE: project.file_text({**old_pin,
                             'files': {'pinned/pinned.py': 'c' * 40}}),
-                            project.PIN_WORKFLOW: project.pin_workflow(old_pin)})
+                            project.PIN_WORKFLOW: schedule(old_pin)})
         custom = self.root / '.github/workflows/custom.yml'
         line = f'- uses: owner/fork/fork-ci/actions/doc-check@{old_pin["sha"]} # ci/v2\n'
         unrelated = f'- uses: different/fork/fork-ci/actions/doc-check@{old_pin["sha"]} # ci/v2\n'
@@ -501,7 +502,7 @@ class ProjectTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, json.dumps({'type': 'file', 'sha': 'd' * 40}), '')
 
         updates = project.upgrade_files(self.root, self.index, new, gh)
-        self.assertEqual(updates[project.PIN_WORKFLOW], project.pin_workflow(new))
+        self.assertEqual(updates[project.PIN_WORKFLOW], schedule(new))
         self.assertEqual(updates[custom.relative_to(self.root).as_posix()],
                          line.replace(old_pin['sha'], new['sha']).replace('ci/v2', 'ci/v4') + unrelated)
         self.assertEqual(json.loads(updates[project.PIN_FILE])['files'], {'pinned/pinned.py': 'd' * 40})
@@ -511,19 +512,59 @@ class ProjectTests(unittest.TestCase):
         index = {**self.index, 'apps': ['build-app']}
         requests = []
 
-        def gh(*args):
-            requests.append(args[-1])
-            if args[-1] == 'app':
-                return subprocess.CompletedProcess(args, 0, '{"slug":"build-app"}', '')
-            return subprocess.CompletedProcess(args, 1, '', 'gh: Not Found (HTTP 404)')
+        def request(method, path, *, headers):
+            self.assertEqual(method, 'GET')
+            self.assertEqual(headers['Authorization'], 'Bearer test.jwt.signature')
+            requests.append(path)
 
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(project.apps(index, gh, 'build-app'), 2)
+        app = io.StringIO('{"slug":"build-app"}')
+        app.status = 200
+        installation = io.StringIO('')
+        installation.status = 404
+        with patch.dict(os.environ, {'GH_TOKEN': 'test.jwt.signature'}), \
+                patch.object(project, 'HTTPSConnection') as connect, contextlib.redirect_stdout(io.StringIO()) as out:
+            connect.return_value.request.side_effect = request
+            connect.return_value.getresponse.side_effect = [app, installation]
+            self.assertEqual(project.apps(index, 'build-app'), 2)
+            connect.assert_called_with('api.github.com', timeout=20)
         self.assertIn('https://github.com/apps/build-app/installations/new', out.getvalue())
-        self.assertEqual(requests, ['app', f'repos/{R}/installation'])
-        with self.assertRaisesRegex(adopt.ReadError, 'not the JWT'):
-            project.apps(index, lambda *args: subprocess.CompletedProcess(args, 0, '{"slug":"other"}', ''),
-                         'build-app')
+        self.assertEqual(requests, ['/app', f'/repos/{R}/installation'])
+        with patch.object(project, 'app_api', return_value={'slug': 'other'}):
+            with self.assertRaisesRegex(adopt.ReadError, 'not the JWT'):
+                project.apps(index, 'build-app')
+
+    def test_interrupted_local_pin_retries_the_same_release(self):
+        project.git(self.root, 'init')
+        old = self.index['forkCi']
+        new = {**old, 'tag': 'ci/v4', 'sha': 'b' * 40}
+        legacy = {**old, 'files': {}}
+        project.write_files(self.root, {
+            project.INDEX: project.file_text(self.index),
+            project.PIN_WORKFLOW: project.pin_workflow(old),
+            project.PIN_FILE: project.file_text(legacy),
+        })
+        write = project.write_files
+
+        def interrupted(root, files, **kwargs):
+            if project.INDEX in files:
+                self.assertEqual(list(files)[-1], project.INDEX)
+                write(root, {name: value for name, value in files.items() if name != project.INDEX})
+                raise OSError('interrupted before updating the index')
+            write(root, files, **kwargs)
+
+        with patch.object(project, 'find_upgrade', return_value=(new, 2)) as find, \
+                patch.object(project, 'verified_release', return_value=new['sha']), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(project, 'write_files', side_effect=interrupted):
+                with self.assertRaisesRegex(OSError, 'interrupted'):
+                    project.local_pin_update(self.root, None)
+            self.assertEqual(project.load_json(self.root / project.INDEX)['forkCi'], old)
+            self.assertEqual(project.local_pin_update(self.root, None), 0)
+            find.assert_called_once()
+        self.assertEqual(project.load_json(self.root / project.INDEX)['forkCi'], new)
+        self.assertEqual(project.load_json(self.root / project.PIN_FILE)['tag'], new['tag'])
+        self.assertEqual((self.root / project.PIN_WORKFLOW).read_text(), project.pin_workflow(new))
+        self.assertFalse((self.root / '.git/fork-adopt-pin.json').exists())
 
     def test_generated_github_template_reads_check_and_secret_requirements_from_index(self):
         index = project.parse_index({**self.index, 'workflow': '.github/workflows/ci.yml',
@@ -543,6 +584,7 @@ class ProjectTests(unittest.TestCase):
             outputs = {
                 ('remote', 'get-url', 'origin'): f'https://github.com/{R}\n',
                 ('rev-parse', 'HEAD'): 'base\n', ('rev-parse', 'FETCH_HEAD'): 'base\n',
+                ('rev-parse', '--is-shallow-repository'): 'true\n',
                 ('ls-remote', '--heads', 'origin', 'refs/heads/fork-ci/pin-v4'): 'branch\n',
                 ('diff', '--name-only', 'FETCH_HEAD^', 'FETCH_HEAD'): project.INDEX + '\n',
                 ('show', f'FETCH_HEAD:{project.INDEX}'): files[project.INDEX],
@@ -564,6 +606,8 @@ class ProjectTests(unittest.TestCase):
             project.open_pin_pr(self.root, self.index, 'ci/v4', files, gh)
         self.assertIn(f'https://github.com/{R}/pull/2', out.getvalue())
         self.assertNotIn('push', [args[0] for args in git_calls])
+        self.assertIn(('fetch', '--unshallow', '--no-tags', 'origin', 'refs/heads/main',
+                       'refs/heads/fork-ci/pin-v4'), git_calls)
         self.assertEqual(gh_calls[-1][:2], ('pr', 'create'))
 
     def test_verified_upgrade_skips_unprotected_tag(self):
