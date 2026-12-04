@@ -60,6 +60,8 @@ export interface FleetMachineView {
   readonly running: number;
   readonly groups: ReadonlyArray<FleetGroup>;
   readonly queued: ReadonlyArray<FleetQueued>;
+  /** What the queue read left out (the server's read caps, items past the list's cap). */
+  readonly queueNote?: string;
 }
 
 export interface FleetActivityView {
@@ -173,6 +175,7 @@ export function fleetActivityView(input: {
       running: groups.reduce((sum, group) => sum + group.threads.length, 0),
       groups,
       queued: queuedAll,
+      ...queueNoteOf(machine.slotQueue),
     });
   }
   const busy = (m: FleetMachineView) => m.running + m.queued.length;
@@ -192,6 +195,14 @@ export function fleetActivityView(input: {
     running: machines.reduce((sum, m) => sum + m.running, 0),
     queued: machines.reduce((sum, m) => sum + m.queued.length, 0),
   };
+}
+
+function queueNoteOf(queue: ForkSlotQueue | undefined): { queueNote?: string } {
+  const parts = [
+    ...(queue?.note === undefined ? [] : [queue.note]),
+    ...(queue !== undefined && queue.more > 0 ? [`${queue.more} more queued, not listed.`] : []),
+  ];
+  return parts.length === 0 ? {} : { queueNote: parts.join(" ") };
 }
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
