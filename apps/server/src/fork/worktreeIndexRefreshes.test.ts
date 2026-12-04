@@ -37,7 +37,7 @@ const makeSuccessfulHandle = (onExit: () => void = () => {}) =>
     pid: ChildProcessSpawner.ProcessId(1),
     exitCode: Effect.sync(onExit).pipe(Effect.as(ChildProcessSpawner.ExitCode(0))),
     exitStatus: Effect.sync(onExit).pipe(
-      Effect.as({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+      Effect.as({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) } as const),
     ),
     isRunning: Effect.succeed(false),
     kill: () => Effect.void,
