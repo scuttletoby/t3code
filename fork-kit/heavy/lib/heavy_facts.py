@@ -65,7 +65,8 @@ heavy's peaks, the highest demand (anon + shmem + swap) of each live agent scope
 the units the server's slot gate learns from; a terminal, the preview browser or a shared scope never is); a scope
 that is surely gone becomes one finished run of its kind, and each agent kind then costs what the server's agent
 learning gives for its own runs (capacity_rule.learned_agent_mb, the same cases as agent-learning.json): the start
-cost until 10 runs, never above 4x it. Other users' agents never cost less than the start cost. A missing, broken,
+cost until 10 runs, never above 4x it; a run read over less than 30 s only raises it. A live agent scope owes its
+unit's kind (none named: a writer). Other users' agents cost the start cost, never a learned one. A missing, broken,
 older or newer file is no runs (the start cost); a busy file lock skips learning once.
 """
 import datetime, errno, fcntl, fnmatch, hashlib, json, math, os, pwd, re, select, signal, stat, subprocess, sys, time
@@ -972,6 +973,7 @@ def scope_pids(folder):
 
 def debt(rule, learned, piece, total_mb):
     """What a piece still owes the rule: its cost less its demand (capacity_rule.decision's owed part for it)."""
+    learned = None if piece.get('unlearned') is True else learned
     cost = cr.cost_of(rule, cr.capacity_kind(rule, piece['kind']), learned, piece.get('declaredMb'))['mb']
     d = piece['demandMb']
     d = math.floor(d) if cr.is_num(d) and total_mb is not None and 0 <= d <= total_mb else 0
@@ -1057,9 +1059,8 @@ def other_users(rule, host, uid, heavy_rel, owners, base, empty=None):
             demand = scope_demand(host, s, empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(s), base + len(pieces)))
-                # #882 D5: this user's runs are no evidence about another's agents: never below the start cost
-                pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand,
-                               'declaredMb': rule['kinds'][rule['unknownKinds']['other']]['startMb']})
+                # #882 D5: this user's runs are no evidence about another's agents: the start cost, never learned
+                pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand, 'unlearned': True})
                 agents += 1
     return pieces, jobs, agents, blind, notes
 
@@ -1179,20 +1180,22 @@ AGENT_RUNS_VERSION = 2                          # v2: runs and live scopes by ki
 AGENT_LIVE_MAX = 256                            # live scopes kept at most (more: the newest stay, a note)
 AGENT_STEP_MB = 32                              # a live peak is kept rounded up to this: fewer writes, never lower
 AGENT_LOCK_SECONDS = 0.5                        # another caller writing the same readings: skip, never wait long
+AGENT_RUN_SECONDS = 30                          # a run read over less than this only raises a cost (SlotGate.runEnded)
 SCOPE_UNIT_RE = re.compile(r'^t3code-(.+)-[0-9a-f]{8}\.scope\Z')
 _AGENT_UNITS = []
 
 
 def agent_units():
     """capacity/agent-units.json (the server's slotObserve.ts reads the same file): which units are agents' own.
-    Missing or broken: no agent names (nothing is learned, every agent costs its start value)."""
+    Missing or broken: no agent names (nothing is learned, every agent costs its start value) and `problem` says why
+    (read_machine notes it once per reading)."""
     if not _AGENT_UNITS:
         try:
             units = cr.load('agent-units.json')
             if not (isinstance(units.get('agents'), list) and isinstance(units.get('kinds'), dict)):
                 raise ValueError('another shape')
-        except (OSError, ValueError, AttributeError):
-            units = {'agents': [], 'kinds': {}}
+        except (OSError, ValueError, AttributeError) as e:
+            units = {'agents': [], 'kinds': {}, 'problem': str(e) or e.__class__.__name__}
         _AGENT_UNITS.append(units)
     return _AGENT_UNITS[0]
 
@@ -1228,9 +1231,10 @@ def _scope_gone(rel):
 
 
 def read_agent_runs(rule, path, notes):
-    """(runs {kind: [peak MB]}, live {scope: {kind, mb}}, writable) from the agent runs file. Missing, broken, another
-    shape or an older version: no runs (the start cost; the next write starts it again). A newer kit's: no runs and
-    never written (as the server's agent-peaks.json). Bad entries are dropped: a run goes through record_agent_peak
+    """(runs {kind: [peak MB]}, live {scope: {kind, mb, first, last}}, writable) from the agent runs file (first,
+    last: the epoch seconds of the scope's first and last reading; None when the entry has none). Missing, broken,
+    another shape or an older version: no runs (the start cost; the next write starts it again). A newer kit's: no
+    runs and never written (as the server's agent-peaks.json). Bad entries are dropped: a run goes through record_agent_peak
     again, a kind must be one of the rule's agent kinds."""
     try:
         with open(path, encoding='utf-8') as f:
@@ -1259,7 +1263,8 @@ def read_agent_runs(rule, path, notes):
         mb = rec.get('mb')
         if (isinstance(scope, str) and scope.startswith('/') and rec.get('kind') in kinds and cr.is_num(mb)
                 and 0 < mb <= MAX_LIVE_MB):
-            live[scope] = {'kind': rec['kind'], 'mb': math.ceil(mb)}
+            first, last = (rec.get(k) if cr.is_num(rec.get(k)) and rec[k] > 0 else None for k in ('first', 'last'))
+            live[scope] = {'kind': rec['kind'], 'mb': math.ceil(mb), 'first': first, 'last': last}
     return {k: r for k, r in runs.items() if r}, live, True
 
 
@@ -1285,15 +1290,18 @@ def _write_agent_runs(path, runs, live):
     os.replace(tmp, path)
 
 
-def learn_agents(rule, path, seen, notes):
+def learn_agents(rule, path, seen, notes, now_s=None):
     """#882 D5, the kit's half: this user's agents cost what agents here really use, learned as the server's slot
     gate learns them (cr.learned_agent_mb), each kind from its own runs. `seen`: {scope folder: {kind, mb}} of this
     read, only scopes whose unit names their kind (agent_unit: the units the gate learns from), mb the scope's
     demand (anon + shmem + swap from memory.stat; never memory.peak, which counts page cache). Each live scope's
     highest is kept (rounded up to AGENT_STEP_MB); once its cgroup is surely gone that is one finished run of its
-    kind. Returns the learned costs by kind ({} while there are no runs: the start cost). Never blocks the answer: a
-    busy lock or a file that cannot be written learns nothing this time."""
+    kind. As the server's gate (SlotGate.runEnded): a run whose readings span less than AGENT_RUN_SECONDS (read once,
+    a failed start) only counts when it raises its kind's cost. now_s: this reading's epoch seconds. Returns the
+    learned costs by kind ({} while there are no runs: the start cost). Never blocks the answer: a busy lock or a
+    file that cannot be written learns nothing this time."""
     runs, live, writable = read_agent_runs(rule, path, notes)
+    now_s = math.floor(time.time() if now_s is None else now_s)
     if writable and (seen or live):
         try:
             os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
@@ -1323,11 +1331,20 @@ def learn_agents(rule, path, seen, notes):
                     if scope not in live and _scope_gone(scope):
                         continue
                     step = math.ceil(rec['mb'] / AGENT_STEP_MB) * AGENT_STEP_MB
-                    old = live.get(scope, {}).get('mb', 0)
-                    live[scope] = {'kind': rec['kind'], 'mb': max(old, step)}
+                    old = live.get(scope, {})
+                    first, last = min(old.get('first') or now_s, now_s), old.get('last')
+                    if last is None or last - first < AGENT_RUN_SECONDS:     # once it lasted: no write per reading
+                        last = max(last or now_s, now_s)
+                    live[scope] = {'kind': rec['kind'], 'mb': max(old.get('mb', 0), step), 'first': first,
+                                   'last': last}
                 for scope in sorted(s for s in live if s not in seen and _scope_gone(s)):
                     rec = live.pop(scope)
-                    runs[rec['kind']] = cr.record_agent_peak(runs.get(rec['kind'], []), rec['mb'])
+                    kind, before = rec['kind'], runs.get(rec['kind'], [])
+                    after = cr.record_agent_peak(before, rec['mb'])
+                    lasted = rec['first'] is not None and rec['last'] is not None and \
+                        rec['last'] - rec['first'] >= AGENT_RUN_SECONDS
+                    if lasted or cr.learned_agent_mb(rule, after, kind) > cr.learned_agent_mb(rule, before, kind):
+                        runs[kind] = after
                 if len(live) > AGENT_LIVE_MAX:          # only scopes still there can be this many: keep this read's
                     keep = sorted(live, key=lambda s: (s not in seen, s))[:AGENT_LIVE_MAX]
                     notes.append(f'{len(live)} live agent scopes: only {AGENT_LIVE_MAX} are followed')
@@ -1395,16 +1412,22 @@ def read_machine(rule, where, carry, now):
     if mine:
         scopes, agent_box, more = agent_scopes(manager)
         notes += more
+        if agent_units().get('problem'):
+            notes.append(f"agent-units.json cannot be read ({agent_units()['problem']}): agent costs are not learned "
+                         '(each agent kind costs its start value)')
         for s in scopes:
             demand = scope_demand(host, s, empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(s), len(pieces)))
-                pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand})   # no kind label: a writer
-                agents += 1
-                # #882 D5: learned only from units that name their kind (the gate's runs), from their real use
-                # (anon + shmem + swap, memory.stat). Never memory.peak: it counts page cache, so one agent that
-                # read files learns a writer near the cap. No memory.stat: nothing learned (the cost stays).
+                # #882 D5: a unit that names its kind costs that kind's cost (a light agent its learned light cost);
+                # any other agent scope (untagged, shared, a terminal) a writer, the safe side
                 unit = agent_unit(os.path.basename(s))
+                kind = unit[1] if unit and unit[1] in rule['kinds'] else rule['unknownKinds']['other']
+                pieces.append({'kind': kind, 'demandMb': demand})
+                agents += 1
+                # Learned only from units that name their kind (the gate's runs), from their real use (anon + shmem
+                # + swap, memory.stat). Never memory.peak: it counts page cache, so one agent that read files learns
+                # a writer near the cap. No or an unreadable memory.stat: nothing learned (the cost stays).
                 if unit and unit[1] and cr.is_num(demand) and demand > 0:
                     seen[s] = {'kind': unit[1], 'mb': demand}
     if full:
@@ -1424,7 +1447,7 @@ def read_machine(rule, where, carry, now):
     learned_notes = []
     learned = where['learned'](learned_notes)
     if mine and where.get('agentRuns'):         # #882 D5: what this user's agents really use (their own scopes)
-        learned = dict(learned, **learn_agents(rule, where['agentRuns'], seen, learned_notes))
+        learned = dict(learned, **learn_agents(rule, where['agentRuns'], seen, learned_notes, now.timestamp()))
     def size(kind):        # a reservation by kind (#861): the rule's cost of one piece of it, learned from peaks
         return cr.cost_of(rule, ask_kind(rule, kind), learned, None)['mb']
     res, more, _ = reservation_files(where['reserveDir'], now, size=size)

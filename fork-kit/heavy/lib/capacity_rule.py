@@ -246,7 +246,8 @@ def _read_facts(rule, facts):
     for piece in facts['pieces']:
         rec = piece if isinstance(piece, dict) else {}
         pieces.append({'kind': rec['kind'] if isinstance(rec.get('kind'), str) else '',
-                       'demandMb': reading(rec.get('demandMb')), 'declaredMb': rec.get('declaredMb')})
+                       'demandMb': reading(rec.get('demandMb')), 'declaredMb': rec.get('declaredMb'),
+                       'unlearned': rec.get('unlearned') is True})
     reservations = facts.get('reservations')
     reservations = [] if reservations is None else reservations
     if not isinstance(reservations, list):
@@ -342,7 +343,8 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
     for p in r['pieces']:
         pk = capacity_kind(rule, p['kind'])
         live.append({'kind': pk, 'group': rule['kinds'][pk]['group'],
-                     'cost': cost_of(rule, pk, learned, p['declaredMb']), 'demandMb': p['demandMb']})
+                     'cost': cost_of(rule, pk, None if p['unlearned'] else learned, p['declaredMb']),
+                     'demandMb': p['demandMb']})
     owed = sum(max(0, p['cost']['mb'] - p['demandMb']) for p in live)
     free = r['availableMb'] - margin - owed - r['reservedMb']
     pressure = _pressure_of(rule, r, margin, previous, now_ms)

@@ -679,15 +679,17 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   which counts file cache) of each live agent scope whose unit names its kind: `t3code-claude-writer-<8 hex>.scope` or `...-light-...`. T3 names a unit so only
   for an agent's own scope whose slot its gate started with a kind (`delegate_task`'s role), which are the runs
   the server learns from; `packages/shared/src/capacity/agent-units.json` is the one list of agent names and tags
-  both read. A terminal, the preview browser, a shared (Codex) or untagged agent scope still owes as a writer but
-  is never a run. A scope that is surely gone becomes one finished run of its kind, and writers and light agents
-  are learned apart, so light runs never lower the writer cost. Each kind costs what T3's own agent learning
+  both read. A live tagged scope owes its own kind's cost (a light agent the learned light cost); a terminal, the
+  preview browser, a shared (Codex) or untagged agent scope owes as a writer but is never a run. A scope that is surely gone becomes one finished run of its kind, and writers and light agents
+  are learned apart, so light runs never lower the writer cost. As in T3's gate, a run whose readings span less
+  than 30 s (read once, a failed start) counts only when it raises its kind's cost. Each kind costs what T3's own agent learning
   gives for its runs (the highest of the last 20 runs x 1.15, rounded up to 128 MB; the start cost until 10 runs,
   then never below half of it, never above 4x it; one shared case file, `agent-learning.json`, checks both). Two
   readers at once record a run once: under the file lock a scope that is no longer followed is followed again
   only while its cgroup is still there. Growth between two readings, or after a scope's last one, is not seen; a
-  scope whose `memory.stat` cannot be read teaches nothing, so the cost stays as it was. Other users' agents never cost less
-  than the start cost: this user's runs are no evidence about theirs. A fresh machine, a missing, broken, older
+  scope whose `memory.stat` cannot be read teaches nothing, so the cost stays as it was. Other users' agents cost
+  the start cost, never a learned one (the rule's `unlearned` piece): this user's runs are no evidence about
+  theirs. A missing or broken `agent-units.json` learns nothing and says so in one note. A fresh machine, a missing, broken, older
   or newer file all cost the start value; a newer file is never overwritten; a run that stopped half-way leaves
   the old file whole; a busy lock skips one reading's learning.
 - **Unreadable signals** (PSI, a box with a live piece but without its `memory.pressure`, or with no folder at
