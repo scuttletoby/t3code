@@ -752,7 +752,7 @@ describe("slot filler line (#1614)", () => {
     await using screen = await renderRow(
       messageRow({ id: fillerId, text: startText, item: { freshContext: false } }),
     );
-    const line = 'Slot filler · started "#1578 code lens round 2" on mac';
+    const line = 'Slot filler · starting "#1578 code lens round 2" on mac';
     expect(visibleText(screen.container)).toBe(line);
     expect(screen.container.querySelector("[data-fork-slot-filler-line]")).not.toBeNull();
     expect(screen.container.querySelector(".text-destructive")).toBeNull();

@@ -812,7 +812,7 @@ function HandoffWrite({ row }: { readonly row: MessageRow }) {
 }
 
 /**
- * Fork: a slot filler message as one gray line ("Slot filler · started ... on mac"), its whole text in the
+ * Fork: a slot filler message as one gray line ("Slot filler · starting ... on mac"), its whole text in the
  * fold for reading and thread find; a failure or a stopped marker keeps the danger tone and a warning icon.
  */
 function SlotFillerFold({

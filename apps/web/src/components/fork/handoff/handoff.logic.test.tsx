@@ -280,7 +280,7 @@ describe("slot filler messages as one gray line (#1614)", () => {
     const line = slotFillerLine(row(startText));
     expect(line).toEqual({
       kind: "start",
-      summary: 'started "#1578 code lens round 2" on mac',
+      summary: 'starting "#1578 code lens round 2" on mac',
       failure: false,
       text: startText,
     });
@@ -291,7 +291,7 @@ describe("slot filler messages as one gray line (#1614)", () => {
           '[slot filler] Starting "Fix the "quoted" title" as your child; no action needed unless it fails.',
         ),
       )?.summary,
-    ).toBe('started "Fix the "quoted" title"');
+    ).toBe('starting "Fix the "quoted" title"');
   });
 
   it("shows the idle alarm as one line listing each idle machine's free slots", () => {
@@ -349,7 +349,7 @@ describe("slot filler messages as one gray line (#1614)", () => {
     const items = deriveTimelineMinimapItems([plain, filler]);
     expect(items.map((item) => item.userText)).toEqual([
       "Check status",
-      'Slot filler · started "#1578 code lens round 2" on mac',
+      'Slot filler · starting "#1578 code lens round 2" on mac',
     ]);
   });
 });

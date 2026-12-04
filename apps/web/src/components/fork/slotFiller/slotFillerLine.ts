@@ -27,7 +27,7 @@ type MessageRow = Extract<TimelineRow, { kind: "message" }>;
 
 export interface SlotFillerLine {
   readonly kind: "start" | "idle" | "other";
-  /** The gray line's detail after "Slot filler", e.g. `started "#1578 code lens" on mac`; "" for an empty text. */
+  /** The gray line's detail after "Slot filler", e.g. `starting "#1578 code lens" on mac`; "" for an empty text. */
   readonly summary: string;
   /** Something went wrong or waits for a person: the line is drawn in the danger tone. */
   readonly failure: boolean;
@@ -82,7 +82,7 @@ export function slotFillerLine(row: MessageRow | null | undefined): SlotFillerLi
   const start = START.exec(first);
   if (start) {
     const on = start[2] !== undefined ? ` on ${start[2]}` : "";
-    return { kind: "start", summary: `started "${start[1]}"${on}`, failure: false, text };
+    return { kind: "start", summary: `starting "${start[1]}"${on}`, failure: false, text };
   }
   const idle = IDLE.exec(first);
   if (idle) {
