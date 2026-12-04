@@ -40,6 +40,19 @@ lists its sub-orchestrators ([`client.workPanelEnabled`](client.workPanelEnabled
 activity). Not done yet: Settings → Fork → Calm sidebar does not list sub-orchestrator entries,
 the mobile app keeps them under Other threads, and the role pass does not move them.
 
+**Gardener** ([#1548](https://github.com/scuttletoby/t3code/issues/1548)). `gardeners` (optional)
+maps a project's gardener thread to its orchestrator (thread id to thread id), as
+`subOrchestrators` does: the thread where the project's scheduled gardener relay runs. **Role →
+Make gardener** (or Replace gardener, naming the thread that holds it now) saves it and clears the
+old one in the same save; Remove role clears it; making the thread the orchestrator or a
+sub-orchestrator clears it. The server refuses the same refusals as for a sub-orchestrator, and also
+a second gardener under one orchestrator and a thread that is both a sub-orchestrator and a
+gardener. The thread header shows a Gardener badge; the calm sidebar never lists it; the
+orchestrator's fleet activity shows it as its own row with the last run
+([`client.workPanelEnabled`](client.workPanelEnabled.md)). Set up per project: pick the thread with
+Make gardener, set the project's `thread` key in the machine file's `gardener` section to that
+thread's id (fork-kit/gardener README), and bind the project's scheduled relay to that thread.
+
 **Assistant sender note.** A message an agent in the `assistant` thread sends to another thread
 here (`t3_thread_send`, `delegate_task`, its own sub-agents) reaches that agent with "the user's
 assistant (the agent in T3 thread ...) sent this message, not the user" in place of upstream's

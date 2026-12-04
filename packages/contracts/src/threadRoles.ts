@@ -22,6 +22,11 @@ export const ThreadRoles = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
   subOrchestrators: Schema.optionalKey(Schema.Record(ThreadId, ThreadId)),
+  /**
+   * `gardeners` (fork issue 1548): a gardener thread to its project's orchestrator thread, one per
+   * project; absent in a file that never set one.
+   */
+  gardeners: Schema.optionalKey(Schema.Record(ThreadId, ThreadId)),
 });
 export type ThreadRoles = typeof ThreadRoles.Type;
 
@@ -44,6 +49,7 @@ function readThreadRoles(raw: unknown): {
   readonly assistant: string | null;
   readonly orchestrators: { readonly [projectId: string]: string };
   readonly subOrchestrators?: { readonly [threadId: string]: string };
+  readonly gardeners?: { readonly [threadId: string]: string };
 } {
   if (!isRecord(raw)) return { assistant: null, orchestrators: {} };
   const idPairs = (value: unknown) =>
@@ -56,6 +62,7 @@ function readThreadRoles(raw: unknown): {
     assistant: isIdText(raw.assistant) ? raw.assistant : null,
     orchestrators: idPairs(raw.orchestrators),
     ...(isRecord(raw.subOrchestrators) ? { subOrchestrators: idPairs(raw.subOrchestrators) } : {}),
+    ...(isRecord(raw.gardeners) ? { gardeners: idPairs(raw.gardeners) } : {}),
   };
 }
 
@@ -82,6 +89,8 @@ export const ThreadRolesPatch = Schema.Struct({
   orchestrators: Schema.optionalKey(Schema.Record(ProjectId, Schema.NullOr(ThreadId))),
   /** A sub-orchestrator thread to its orchestrator thread, set or (`null`) removed on its own. */
   subOrchestrators: Schema.optionalKey(Schema.Record(ThreadId, Schema.NullOr(ThreadId))),
+  /** A gardener thread to its orchestrator thread, set or (`null`) removed on its own. */
+  gardeners: Schema.optionalKey(Schema.Record(ThreadId, Schema.NullOr(ThreadId))),
 });
 export type ThreadRolesPatch = typeof ThreadRolesPatch.Type;
 
