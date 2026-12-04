@@ -24,8 +24,10 @@ source, a quote), so any other launcher cannot be told. On top, what only WSL2 h
   check-net's probe proves it in a real unit;
 - windows-path: WSL appends Windows' PATH to the distro's, so a tool finds Windows programs first;
 - userns: a job that can make a user namespace gets CAP_SYS_ADMIN and CAP_NET_ADMIN in it, the usual way into a
-  kernel bug, and a kernel bug here is root on the PC. Off for every user (user.max_user_namespaces=0), or for job
-  units (RestrictNamespaces in the launcher's job units' properties);
+  kernel bug, and a kernel bug here is root on the PC. Off for job units (RestrictNamespaces in the launcher's job
+  units' properties, the kit's way: a seccomp filter, so seccomp must work), or for every user
+  (user.max_user_namespaces=0: but every WSL2 distro on the PC shares this one kernel, so that turns them off for the
+  other distros too);
 - resolv: WSL makes /etc/resolv.conf a link to /mnt/wsl/resolv.conf; the launcher binds the jobs' resolv.conf where
   that link leads, so job units would get a /mnt. A file of the distro's own, and WSL told not to make the link again;
 - networking: mirrored mode puts Windows' localhost and the home network's interfaces into the distro; NAT only.
@@ -48,7 +50,6 @@ OWN_DIRS = ('/run', '/tmp')
 WSL_ONLY = ('/init', '/run', '/tmp', '/mnt')
 SHUTDOWN = 'then wsl --shutdown from Windows'
 USERNS_OFF = (('/proc/sys/user/max_user_namespaces', '0'), ('/proc/sys/kernel/unprivileged_userns_clone', '0'))
-SYSCTL = '/etc/sysctl.d/90-fork-fleet.conf'
 RESOLV = '/etc/resolv.conf'
 NOT_RESOLV = ('/mnt', '/media', '/srv', '/home', '/root', '/usr/lib/wsl')   # never where the jobs' resolv.conf goes
 # systemd-run's options in start() that set no property: flags, and options with a value (--unit X, --unit=X). Any
@@ -535,21 +536,28 @@ def sockets_wall():
 
 def userns_wall():
     """Jobs make no user namespace: the host allows none (a knob of USERNS_OFF), or the launcher's job units refuse
-    them (RestrictNamespaces, as systemd merges it: every assignment since the last empty one says so). AppArmor's
-    restriction does not count: it has known ways around it."""
+    them (RestrictNamespaces, as systemd merges it: every assignment since the last empty one says so), with seccomp
+    to enforce it (systemd skips its seccomp walls, this one too, without an error where the kernel has none). What
+    is read is the installed launcher, so what the next job unit gets: a unit started before still has what its
+    launcher gave it. AppArmor's restriction does not count: it has known ways around it."""
     if any(read(path) == off for path, off in USERNS_OFF):
         return None
     values = props_after_reset(launcher_props().get('RestrictNamespaces'))
     words = [v.split() for v in values]
-    if values and (all(v.strip().lower() in ('yes', 'true', 'on', '1') for v in values)
+    if values and (all(v.strip().lower() in ('1', 'yes', 'y', 'true', 't', 'on') for v in values)
                    or all(w[0].startswith('~') and 'user' in [w[0][1:]] + w[1:] for w in words)
-                   or all(not w[0].startswith('~') and w[0].lower() not in ('no', 'false', 'off', '0')
+                   or all(not w[0].startswith('~') and w[0].lower() not in ('0', 'no', 'n', 'false', 'f', 'off')
                           and 'user' not in w for w in words)):
-        return None
+        why = LINUX.seccomp_wall()
+        if why is None:
+            return None
+        return (f'jobs can make user namespaces: the job units of {LINUX.LAUNCHER} refuse them with RestrictNamespaces, '
+                f'but {why}')
     now = read(USERNS_OFF[0][0])
     return (f'jobs can make user namespaces ({USERNS_OFF[0][0]} is {now or "not readable"}, no RestrictNamespaces '
-            f'that refuses user for the job units of {LINUX.LAUNCHER}): echo user.max_user_namespaces=0 > {SYSCTL}; '
-            'sysctl --system')
+            f'that refuses user for the job units of {LINUX.LAUNCHER}): install the kit whole from a release whose '
+            'launcher gives job units RestrictNamespaces=~user (not the sysctl: every WSL2 distro on this PC shares '
+            'the kernel)')
 
 
 def resolve(path):
