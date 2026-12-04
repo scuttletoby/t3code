@@ -1659,6 +1659,79 @@ class AddItem(Base):
         self.assertIn('a start of w2 is in flight', err)
         self.assertEqual(self.queue_names(), ['started'])
 
+    def test_a_retry_while_its_start_is_in_flight_is_the_same_item(self):
+        # Q: is a retried add of the same item fine (exit 0, nothing written) while its start is in flight, and
+        # other content under that id still refused?
+        it = self.spec('w9')
+        self.assertEqual(self.add(it)[0], 0)
+        self.write('state/inflight/w9.json', '{}')         # T3's answer was unclear: queue file and marker both stay
+        before = self.snapshot()
+        rc, out, err = self.add(it)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('w9: a start of it is in flight, the same item', out)
+        self.assertEqual(self.snapshot(), before)
+        rc, out, err = self.add(dict(it, title='Another task'))
+        self.assertEqual((rc, out), (3, ''))
+        self.assertIn('a start of w9 is in flight', err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_retry_after_its_start_must_ask_for_the_same_provider_model_and_effort(self):
+        # Q: after a start, is an add that asks for another model or effort under that id refused, while the same
+        # item is still fine when T3 answered with a model and effort of its own?
+        it = self.spec('w8', model='claude-opus-5-5', effort='high')
+        self.assertEqual(self.add(it)[0], 0)
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.w.api.resolved_override = lambda _body: {
+            'providerInstanceId': 'claudeAgent', 'driverKind': 'claudeAgent', 'model': 'claude-opus-5-5-resolved',
+            'options': [{'id': 'effort', 'value': 'medium'}]}
+        self.run_filler()
+        self.w.api.resolved_override = None
+        self.assertEqual(self.started_ids(), ['w8'])
+        done = os.path.join(self.q, 'started', 'w8.json')
+        rec = sf.read_json(done)
+        self.assertEqual((rec['model'], rec['effort']), ('claude-opus-5-5-resolved', 'medium'))  # T3's picks
+        before = self.snapshot()
+        rc, out, err = self.add(it)                                # the same item: T3's picks are not its own
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('w8: already started, the same item', out)
+        other = {k: v for k, v in it.items() if k != 'effort'}
+        for changed in (dict(it, model='other-model'), dict(it, effort='low'), other, dict(it, provider='claude')):
+            with self.subTest(item=changed):
+                rc, out, err = self.add(changed)
+                self.assertEqual((rc, out), (3, ''), err)
+                self.assertIn('started/w8.json exists (already started): use a new id', err)
+        self.assertEqual(self.snapshot(), before)
+        rec.pop('itemAsked')                                       # a record from before itemAsked: picks skipped
+        sf.write_json(done, rec)
+        self.assertEqual(self.add(dict(it, model='other-model'))[0], 0)
+
+    def test_an_item_no_allowed_machine_can_run_is_refused(self):
+        # Q: is an item refused at add when its provider, jobKind or needs leave no allowed machine that could run
+        # it (the timer would wait for ever), and taken once one machine could?
+        rc, out, err = self.add(self.spec('p1', provider='codex'))
+        self.assertEqual((rc, out), (3, ''))
+        self.assertIn('no machine of local, north can run it: no "codex" account there', err)
+        self.cfg['machines']['north']['providers'] = {'codex': 'codex_north'}
+        self.assertEqual(self.add(self.spec('p2', provider='codex'))[0], 0)
+        rc, _, err = self.add(self.spec('p3', provider='codex', machines=['local']))
+        self.assertIn('no machine of local can run it', err)
+        self.cfg['modelTiers'] = {'cx': [{'provider': 'codex', 'model': 'gpt-test-codex', 'effort': 'high',
+                                          'family': 'openai'}]}
+        rc, _, err = self.add(self.spec('j1', jobKind='cx', machines=['local']))
+        self.assertEqual(rc, 3)
+        self.assertIn('no model of jobKind "cx" it may use has an account there', err)
+        self.assertEqual(self.add(self.spec('j2', jobKind='cx'))[0], 0)            # north has a codex account
+        self.write('state/capabilities.json', json.dumps({'local': {'scopes': ['repo'],
+                                                                    'at': self.w.now().timestamp()}}))
+        rc, _, err = self.add(self.spec('n1', needs=['workflowPush'], machines=['local']))
+        self.assertEqual(rc, 3)
+        self.assertIn('it needs workflowPush, and no machine of local can push workflow files', err)
+        self.assertEqual(self.add(self.spec('n2', needs=['workflowPush']))[0], 0)   # north's facts: not read here
+        self.write('state/capabilities.json', json.dumps({'local': {'scopes': ['repo', 'workflow'],
+                                                                    'at': self.w.now().timestamp()}}))
+        self.assertEqual(self.add(self.spec('n3', needs=['workflowPush'], machines=['local']))[0], 0)
+        self.assertEqual(self.queue_names(), ['j2.json', 'n2.json', 'n3.json', 'p2.json'])
+
     def test_check_writes_nothing(self):
         it = self.spec('w1')
         before = self.snapshot()
@@ -4046,6 +4119,21 @@ MUTATIONS = {
     'add of the same item after its start is fine': (
         "is None) and same_started(done, it):", "is None) and False:",
         'AddItem.test_an_id_that_is_taken_is_refused_and_the_same_item_again_is_fine'),
+    'add of the same item while its start is in flight is fine': (
+        "if not why and os.path.exists(marker) and same_item(path, raw):", "if False:",
+        'AddItem.test_a_retry_while_its_start_is_in_flight_is_the_same_item'),
+    'add after a start compares what the item asked for': (
+        "    if isinstance(asked, dict) and any(", "    if False and any(",
+        'AddItem.test_a_retry_after_its_start_must_ask_for_the_same_provider_model_and_effort'),
+    'a start records what the item asked for': (
+        "        rec[ITEM_ASKED] = {k: it[k] for k in ITEM_ASKED_FIELDS if k in it}\n", "",
+        'AddItem.test_a_retry_after_its_start_must_ask_for_the_same_provider_model_and_effort'),
+    'add refuses an item no allowed machine has an account for': (
+        "    runs = [m for m in takers if f.accounts_on(m, it)]\n", "    runs = takers\n",
+        'AddItem.test_an_item_no_allowed_machine_can_run_is_refused'),
+    'add refuses workflowPush no allowed machine has': (
+        "and all(lacks_workflow_known(f, m) for m in runs):", "and False:",
+        'AddItem.test_an_item_no_allowed_machine_can_run_is_refused'),
     'add --check takes no lock': (
         "    if check:\n        return add_locked(", "    if False:\n        return add_locked(",
         'AddItem.test_check_writes_nothing'),

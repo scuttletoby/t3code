@@ -3527,6 +3527,9 @@ class Filler:
         rec = dict(it, taskId=ans['taskId'], childThreadId=ans.get('childThreadId'), machine=intent['machine'],
                    requestId=intent['requestId'], parentThreadId=intent.get('parentThreadId'),
                    startedAt=started_at, chosenModel=chosen)
+        # What the item itself asked for (before the picks below may replace it): `add` tells a retry of the same
+        # item from another one under that id by these (same_started).
+        rec[ITEM_ASKED] = {k: it[k] for k in ITEM_ASKED_FIELDS if k in it}
         if tc is not None or ans_inst is not None or ans_model is not None or ans_options is not None:
             rec['account'] = instance
             rec['provider'] = provider
@@ -4595,6 +4598,8 @@ ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'priority', 'readyWhen', 'machines
 # What a start may record from T3's answer (or its own pick) in place of the item's value: a retry after a start
 # cannot tell these from the item's, so same_started does not compare them (account: only that it is one of the item's).
 START_PICKS = ('account', 'provider', 'model', 'effort')
+# ... but a start records what the item asked for of these in `itemAsked`, so a retry is compared with that.
+ITEM_ASKED, ITEM_ASKED_FIELDS = 'itemAsked', ('provider', 'model', 'effort')
 ADD_BACKLOG_FIELDS = ('repeat', 'expires')
 ISOLATIONS = ('shared', 'worktree')
 
@@ -4614,9 +4619,20 @@ def add_problem(f, it, backlog):
     if 'isolation' in it and it['isolation'] not in ISOLATIONS:
         return f'"isolation" must be one of {", ".join(ISOLATIONS)} (delegate_task\'s)'
     pool = it.get('machines') or list(f.cfg['machines'])
-    if not any(f.takes(m, it['kind']) for m in pool):
+    takers = [m for m in pool if f.takes(m, it['kind'])]
+    if not takers:
         return (f'no machine of {", ".join(pool)} takes "{it["kind"]}" items (their "kinds" in the config): '
                 'name another kind or other machines')
+    runs = [m for m in takers if f.accounts_on(m, it)]
+    if not runs:
+        jk = job_kind_of(it)
+        what = (f'no model of jobKind "{jk}" it may use has an account there (modelTiers, providers)' if jk is not None
+                else f'no "{it["provider"]}" account there (their "providers")' if it.get('provider')
+                else f'none of its accounts runs there (their "accounts")')
+        return f'no machine of {", ".join(takers)} can run it: {what}: name other machines or another model'
+    if 'workflowPush' in (it.get('needs') or []) and all(lacks_workflow_known(f, m) for m in runs):
+        return (f'it needs workflowPush, and no machine of {", ".join(runs)} can push workflow files (their GitHub '
+                f'token scopes, as last measured in {f.caps_path})')
     if os.path.exists(os.path.join(f.inflight_dir, name)):
         return f'a start of {iid} is in flight ({os.path.join(f.inflight_dir, name)}): use a new id'
     queue_ids = {os.path.basename(p)[:-5] for p in f.queue_files()}
@@ -4652,6 +4668,21 @@ def add_problem(f, it, backlog):
     return None
 
 
+def lacks_workflow_known(f, name):
+    """Whether the machine is known, without asking anything, to lack workflowPush: this machine's token scopes as
+    last measured (capabilities.json, while kept) have no workflow scope. A linked machine's facts are read only by
+    a run (from its T3), so add counts it as one that may have it."""
+    if f.cfg['machines'][name].get('environmentId'):
+        return False
+    try:
+        c = (read_json(f.caps_path) or {}).get(name)
+    except (OSError, ValueError, AttributeError):
+        return False
+    if not (isinstance(c, dict) and isinstance(c.get('scopes'), list) and isinstance(c.get('at'), (int, float))):
+        return False
+    return 0 <= f.w.now().timestamp() - c['at'] < CAPS_TTL_S and 'workflow' not in c['scopes']
+
+
 def same_item(path, item):
     try:
         return read_json(path) == item
@@ -4662,7 +4693,9 @@ def same_item(path, item):
 def same_started(path, it):
     """Whether started/<id>.json is the start of this checked item: every field an item has is as the timer read
     it (defaults filled in), except those the start may have picked (START_PICKS: `account` must still be one of the
-    item's, or a default) and `parentThreadId` when the item gives none (the start records the config's)."""
+    item's, or a default) and `parentThreadId` when the item gives none (the start records the config's). Of those
+    picks, `provider`, `model` and `effort` are compared with what the item asked for, which a start records
+    (ITEM_ASKED); only a record from before that skips them."""
     try:
         rec = read_json(path)
     except (OSError, ValueError):
@@ -4672,6 +4705,9 @@ def same_started(path, it):
     gone = object()
     if any(rec.get(k, gone) != it.get(k, gone) for k in ADD_FIELDS + ADD_BACKLOG_FIELDS
            if k not in START_PICKS and (k != 'parentThreadId' or k in it)):
+        return False
+    asked = rec.get(ITEM_ASKED)
+    if isinstance(asked, dict) and any(asked.get(k, gone) != it.get(k, gone) for k in ITEM_ASKED_FIELDS):
         return False
     return it.get('account') is None or rec.get('account') in account_list(it['account'])
 
@@ -4729,9 +4765,14 @@ def add_locked(cfg, text, backlog, check, world, out, err):
         # a retry after the timer started it (say after a timeout): the same item, nothing to do
         print(f'{iid}: already started, the same item ({done})', file=out)
         return 0
-    why = why or add_problem(f, it, backlog)
     folder = f.backlog_dir if backlog else f.q
     path = os.path.join(folder, iid + '.json')
+    marker = os.path.join(f.inflight_dir, iid + '.json')
+    if not why and os.path.exists(marker) and same_item(path, raw):
+        # a retry while its start is in flight (T3's answer was unclear): the same item, nothing to do
+        print(f'{iid}: a start of it is in flight, the same item ({path})', file=out)
+        return 0
+    why = why or add_problem(f, it, backlog)
     if why:
         return refuse(f'{iid}: {why}')
     if os.path.exists(path):
