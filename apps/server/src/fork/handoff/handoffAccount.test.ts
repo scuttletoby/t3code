@@ -21,6 +21,7 @@ import {
   accountMoveOf,
   type HandoffAccountInput,
   handoffAccountPlan,
+  limitFailureCounts,
 } from "./handoffAccount.ts";
 
 const CLAUDE = ProviderDriverKind.make("claudeAgent");
@@ -531,5 +532,85 @@ describe("accountMoveOf", () => {
       at: at(0),
       until: at(3.5 * DAY),
     });
+  });
+});
+
+describe("a run that failed at the usage limit", () => {
+  it("counts its account spent only until the limit error's reset time", () => {
+    assert.isTrue(limitFailureCounts(at(MINUTE), NOW_MS));
+    assert.isFalse(limitFailureCounts(at(0), NOW_MS));
+    assert.isFalse(limitFailureCounts(at(-MINUTE), NOW_MS));
+    // No reset time, or one that does not parse: the failure counts (as before).
+    for (const resetAt of [null, undefined, "not a time"]) {
+      assert.isTrue(limitFailureCounts(resetAt, NOW_MS));
+    }
+  });
+
+  const failedOn = (
+    providers: ReadonlyArray<ServerProvider>,
+    over: Partial<HandoffAccountInput> = {},
+  ): HandoffAccountInput => ({
+    order: [MAIN, SECOND],
+    threadInstanceId: MAIN,
+    selection: onMain,
+    providers,
+    stateOf: stateOf(providers),
+    blocked: new Set<ProviderInstanceId>(),
+    threadLimitHit: true,
+    ...over,
+  });
+
+  it("the move it causes holds until the error's reset time, when the reading gives none", () => {
+    // MAIN's reading still shows room: only the error says when it resets.
+    const input = failedOn([provider(MAIN, 40), provider(SECOND, 10)], {
+      threadLimitResetAt: at(3 * 60 * MINUTE),
+    });
+    assert.deepStrictEqual(accountMoveOf(input, handoffAccountPlan(input), NOW_MS), {
+      from: MAIN,
+      to: SECOND,
+      at: at(0),
+      until: at(3 * 60 * MINUTE),
+    });
+    // No reset time given: none kept, as before.
+    const noReset = failedOn([provider(MAIN, 40), provider(SECOND, 10)]);
+    assert.strictEqual(accountMoveOf(noReset, handoffAccountPlan(noReset), NOW_MS)?.until, null);
+  });
+
+  it("a reading that says spent and an error reset: the later of the two", () => {
+    const providers = [provider(MAIN, 100), provider(SECOND, 10)];
+    const sooner = failedOn(providers, { threadLimitResetAt: at(MINUTE) });
+    assert.strictEqual(
+      accountMoveOf(sooner, handoffAccountPlan(sooner), NOW_MS)?.until,
+      at(3.5 * DAY),
+    );
+    const later = failedOn(providers, { threadLimitResetAt: at(5 * DAY) });
+    assert.strictEqual(accountMoveOf(later, handoffAccountPlan(later), NOW_MS)?.until, at(5 * DAY));
+  });
+
+  it("a later failure on the account it moved to does not send it back within that window", () => {
+    // MAIN failed and the thread moved to SECOND; MAIN's reading shows room (the reading the
+    // failure overrode). Now SECOND fails at the limit too.
+    const first = failedOn([provider(MAIN, 40), provider(SECOND, 10)], {
+      threadLimitResetAt: at(3 * 60 * MINUTE),
+    });
+    const move = accountMoveOf(first, handoffAccountPlan(first), NOW_MS)!;
+    const providers = [provider(MAIN, 40), provider(SECOND, 40)];
+    const onSecond: ModelSelection = { instanceId: SECOND, model: MODEL };
+    const later = (nowMs: number) =>
+      handoffAccountPlan(
+        failedOn(providers, {
+          threadInstanceId: SECOND,
+          selection: onSecond,
+          lastMove: { move, nowMs },
+        }),
+      );
+    const held = later(NOW_MS + 60 * MINUTE);
+    assert.isUndefined(held?.moved);
+    assert.isFalse(held?.due);
+    assert.deepStrictEqual(held?.selection, onSecond);
+    // Past MAIN's reset it has room again, and the thread may go back.
+    const after = later(NOW_MS + 3 * 60 * MINUTE + MINUTE);
+    assert.deepStrictEqual(after?.moved, { from: SECOND, to: MAIN });
+    assert.isTrue(after?.due);
   });
 });
