@@ -37,17 +37,30 @@ export const STEER_ARRIVED_NEXT =
 export const STEER_ARRIVED_CHECK_AGAIN =
   "A message from the person arrived and is shown right after this result. Read it and act on it first. Nothing was stopped: the work keeps running, but its end does not wake this thread. Wait again with the same ids, or check its status, if you still need its result.";
 
+/** The same, for work that waits on an answer: a question or approval shown in the same result. */
+export const STEER_ARRIVED_ANSWER_NEEDED =
+  "A message from the person arrived and is shown right after this result. Read it and act on it first. Nothing was stopped: the work is waiting for an answer to the question or approval in this result.";
+
 const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted"]);
+
+/** What a task read says that `steerNext` needs; a thread wait's snapshot has only the first two. */
+interface CutRead {
+  readonly status?: string | undefined;
+  readonly next?: string | undefined;
+  readonly hasPendingQuestion?: boolean | undefined;
+  readonly pendingApproval?: unknown;
+}
 
 /**
  * The `next` after a wait a steer ended: unchanged when the work already ended (its result is in
- * the read), the wake promise only where upstream made it, else "check again".
+ * the read), "answer it" when it waits on a question or approval (upstream sets no wake `next`
+ * then), the wake promise only where upstream made it, else "check again".
  */
-const steerNext = (read: {
-  readonly status?: string | undefined;
-  readonly next?: string | undefined;
-}): string | undefined => {
+const steerNext = (read: CutRead): string | undefined => {
   if (read.status !== undefined && TERMINAL.has(read.status)) return read.next;
+  if (read.hasPendingQuestion === true || (read.pendingApproval ?? null) !== null) {
+    return STEER_ARRIVED_ANSWER_NEEDED;
+  }
   return read.next === ORCHESTRATOR_MCP_RUNNING_TASK_NEXT
     ? STEER_ARRIVED_NEXT
     : STEER_ARRIVED_CHECK_AGAIN;
@@ -174,15 +187,23 @@ const unreadSteers = Effect.fn("SteerIn.unreadSteers")(function* (
 
 /**
  * The steers that already ended a wait, per thread: steer item id -> the wait keys it ended. A
- * steer the provider drops stays `pending` for the rest of its run (Claude), so without this
- * every later wait would end at once on it. In memory: a restart costs one more early return.
+ * steer the provider drops stays `pending` for its run (Claude): without this every later wait
+ * ends at once on it. In memory, for the threads that waited last; a restart or a forgotten
+ * thread costs one more early return.
  */
 const endedWaits = new Map<ThreadId, Map<string, Set<string>>>();
+export const MAX_WAITING_THREADS = 256;
 
 /** Records that `itemId` ended the wait `waitKey`; false when it already ended that wait once. */
 const firstCut = (threadId: ThreadId, itemId: string, waitKey: string): boolean => {
-  let byItem = endedWaits.get(threadId);
-  if (byItem === undefined) endedWaits.set(threadId, (byItem = new Map()));
+  // Re-inserted on each use, so the oldest entry is the thread that waited longest ago.
+  const byItem = endedWaits.get(threadId) ?? new Map<string, Set<string>>();
+  endedWaits.delete(threadId);
+  endedWaits.set(threadId, byItem);
+  for (const oldest of endedWaits.keys()) {
+    if (endedWaits.size <= MAX_WAITING_THREADS) break;
+    endedWaits.delete(oldest);
+  }
   let keys = byItem.get(itemId);
   if (keys === undefined) byItem.set(itemId, (keys = new Set()));
   if (keys.has(waitKey)) return false;
@@ -242,13 +263,14 @@ const MAX_OPEN_CUTS = 256;
  * timeout: `note` (a local task's read) and `remoteNote` (a linked machine's) say why in `next`.
  */
 export const makeTaskWaitCuts = (threads: ThreadManagement.ThreadManagementServiceShape) => {
-  // In memory, as the wait itself is. Every new wait of the same task first drops its old entry,
-  // so a read that failed after a cut never marks a later, ordinary timeout.
-  const cut = new Set<string>();
+  // In memory, as the wait itself is: entry -> the fiber (the tool call) that waited. Every new
+  // wait of the same task first drops its old entry, so a read that failed after a cut never
+  // marks a later, ordinary timeout.
+  const cut = new Map<string, number>();
   const key = (threadId: ThreadId, taskId: string) => `${threadId}\u0000${taskId}`;
-  const mark = (entry: string) => {
-    cut.add(entry);
-    for (const oldest of cut) {
+  const mark = (entry: string, waiter: number) => {
+    cut.set(entry, waiter);
+    for (const oldest of cut.keys()) {
       if (cut.size <= MAX_OPEN_CUTS) break;
       cut.delete(oldest);
     }
@@ -259,36 +281,40 @@ export const makeTaskWaitCuts = (threads: ThreadManagement.ThreadManagementServi
       taskId: string,
       wait: Effect.Effect<Option.Option<A>, E, R>,
     ): Effect.Effect<Option.Option<A>, E, R> =>
-      Effect.suspend(() => {
+      Effect.flatMap(Effect.fiberId, (waiter) => {
         cut.delete(key(threadId, taskId));
         return Effect.raceFirst(
           wait,
           untilPersonSteer(threads, threadId, `task:${taskId}`).pipe(
-            Effect.andThen(Effect.sync(() => mark(key(threadId, taskId)))),
+            Effect.andThen(Effect.sync(() => mark(key(threadId, taskId), waiter))),
             Effect.as(Option.none<A>()),
           ),
         );
       }),
-    note: <A extends { readonly status?: string | undefined; readonly next?: string | undefined }>(
-      threadId: ThreadId,
-      taskId: string,
-      read: A,
-    ): Effect.Effect<A> =>
+    note: <A extends CutRead>(threadId: ThreadId, taskId: string, read: A): Effect.Effect<A> =>
       Effect.sync(() => {
         if (!cut.delete(key(threadId, taskId))) return read;
         const next = steerNext(read);
         return next === undefined ? read : { ...read, next };
       }),
-    /** A linked machine's task: upstream's read sets no `next` of its own. */
+    /**
+     * A linked machine's task: upstream's read sets no `next` of its own, and reads there on every
+     * status call. Each read takes the entry; only one in the call that waited says why, so a
+     * status call after a failed read drops it unsaid. `prompts`: what that machine waits on.
+     */
     remoteNote: (
       threadId: ThreadId,
       taskId: string,
       status: string,
-    ): { readonly next?: string } => {
-      if (!cut.delete(key(threadId, taskId))) return {};
-      const next = steerNext({ status });
-      return next === undefined ? {} : { next };
-    },
+      prompts: Pick<CutRead, "hasPendingQuestion" | "pendingApproval">,
+    ): Effect.Effect<{ readonly next?: string }> =>
+      Effect.map(Effect.fiberId, (reader) => {
+        const waiter = cut.get(key(threadId, taskId));
+        cut.delete(key(threadId, taskId));
+        if (waiter !== reader) return {};
+        const next = steerNext({ ...prompts, status });
+        return next === undefined ? {} : { next };
+      }),
   };
 };
 

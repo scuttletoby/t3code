@@ -11,6 +11,8 @@ import { useQuietThreadProjection } from "~/state/entities";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { queuedDelivery, type QueuedDeliveryContext } from "./forkQueuedDelivery";
 
+const STEERED_RUN_STATUSES = new Set(["preparing", "starting", "running"]);
+
 /** The open thread's running run and its provider's steering, when this row is of that thread. */
 function useDeliveryContext(entry: QueuedThreadRun | undefined): QueuedDeliveryContext | null {
   const route = useThreadRouteRef();
@@ -24,7 +26,20 @@ function useDeliveryContext(entry: QueuedThreadRun | undefined): QueuedDeliveryC
   const session = projection.providerSessions.find(
     (candidate) => candidate.id === providerThread?.providerSessionId,
   );
-  return { activeRunId: activeRun?.id ?? null, turns: session?.capabilities.turns ?? null };
+  const runMessage = projection.messages.find((message) => message.id === activeRun?.userMessageId);
+  return {
+    activeRunId: activeRun?.id ?? null,
+    turns: session?.capabilities.turns ?? null,
+    // As the server's fork/steerIn.ts picks its target (CommandPolicy.isNativeMaintenanceCommand).
+    takesEarlierSteers:
+      activeRun !== null &&
+      STEERED_RUN_STATUSES.has(activeRun.status) &&
+      runMessage !== undefined &&
+      !(
+        runMessage.attachments.length === 0 &&
+        ["/compact", "/logout"].includes(runMessage.text.trim().toLowerCase())
+      ),
+  };
 }
 
 export function ForkQueuedDeliveryNote({ entry }: { readonly entry: QueuedThreadRun | undefined }) {
