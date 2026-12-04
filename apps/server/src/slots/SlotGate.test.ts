@@ -1827,6 +1827,32 @@ describe("a message into an existing thread (`intoThreadId`, #711)", () => {
     }),
   );
 
+  it.effect("a send the engine rejected, released unused: its slot is free at once", () =>
+    Effect.gen(function* () {
+      const world = newWorld();
+      world.threads = [{ id: other, instanceId: MAIN }];
+      yield* run(
+        world,
+        on({ maxPerMachine: 2, startGraceSeconds: 30 }),
+        Effect.gen(function* () {
+          const gate = yield* SlotGate.SlotGate;
+          // Into an idle thread: it is named for that thread at once.
+          const rejected = yield* gate.acquire({
+            callerThreadId: caller,
+            targetInstanceId: MAIN,
+            intoThreadId: bound,
+          });
+          if (rejected.type !== "allow") return assert.fail("expected allow");
+          assert.deepStrictEqual(yield* types(1), ["refuse"]);
+          // Rejected: nothing was queued or started, so nothing counts for the start grace.
+          yield* gate.release(rejected.token, { unused: true });
+          yield* gate.release(rejected.token, { unused: true });
+          assert.deepStrictEqual(yield* types(1), ["allow"]);
+        }),
+      );
+    }),
+  );
+
   it.effect(
     "the race: its run ends before the message lands, so the message starts one; it counts for the start grace",
     () =>
