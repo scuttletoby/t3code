@@ -48,6 +48,7 @@ import * as OutsideInputMarks from "./outsideInputMarks.ts";
 import * as SteerIn from "./steerIn.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
+import * as ThreadStarters from "./threadStarters.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
 import * as WorkPanel from "./workPanel/workPanel.ts";
 
@@ -72,7 +73,7 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
  * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer and history, slot gate, usage
  * refresher, handoff, run records, result reminder, finished children's session stop, parked
  * person steers, `threadRoles` (save check, sender note, the assistant's keeper), `factsCommand`
- * runs, shared runs read, fleet usage round and orchestrator effort notice.
+ * runs, shared runs read, fleet usage round, orchestrator effort notice and thread starters.
  */
 export const layerRuntimeServices = Layer.mergeAll(
   UsagePacer.layer.pipe(Layer.provideMerge(UsageReadingsHistory.layer)),
@@ -108,6 +109,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   ModelPolicyRoutesMarker.layer,
   // An orchestrator turn that names no effort: one notice in its thread (fork issue 876).
   OrchestratorEffortNotice.layer,
+  // Which thread started a launched, created, forked or scheduled thread (fork issue 808).
+  ThreadStarters.layer,
 );
 
 /**

@@ -39,6 +39,7 @@ import {
 import { boundToWiderRefusal } from "./scheduledTaskMcpProfile.ts";
 import { type AssistantThreadMarks, makeAssistantThreadMarks } from "./assistantThreadMarks.ts";
 import { makeOutsideInputCarry } from "./outsideInputMarks.ts";
+import * as ThreadStarters from "./threadStarters.ts";
 
 type Refusal = { readonly reason: string };
 
@@ -157,7 +158,7 @@ export const makeLaunchMcpProfileCheck = Effect.gen(function* () {
     launcher: LineageThread | undefined,
     launched: Launched,
   ) {
-    if (launcher === undefined) return;
+    if (launcher === undefined) return yield* ThreadStarters.recordStarted(launched.threadId);
     const { profileFor, assistantThreadId } = yield* Effect.mapError(reads, launcherUnknown);
     const own = yield* Effect.mapError(profileFor(launcher), launcherUnknown);
     if (!isEveryMcpTool(own.profile)) {
@@ -170,6 +171,7 @@ export const makeLaunchMcpProfileCheck = Effect.gen(function* () {
     }
     yield* markIfAssistant(marks, own, launched.threadId);
     yield* outsideInput.carry(launcher, launched.threadId, "the new thread");
+    yield* ThreadStarters.recordStarted(launched.threadId, launcher.id);
   });
 });
 
@@ -221,6 +223,7 @@ const checkStarted = Effect.fn("LaunchMcpProfile.checkStarted")(function* (
   if ("mark" in assistant) {
     yield* markIfAssistant(yield* makeAssistantThreadMarks, own, started.id);
     yield* outsideInput.carry(launcher, started.id, what);
+    yield* ThreadStarters.recordStarted(started.id, launcher.id);
   } else {
     yield* outsideInput.refuse(launcher, what, assistant.unmarked);
   }

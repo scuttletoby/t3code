@@ -36,6 +36,7 @@ import * as SlotGate from "../slots/SlotGate.ts";
 import { type ForkLaunch, orderLaunch } from "./launchAccountOrder.ts";
 import { checkLinkedLaunchPacing } from "./linkedLaunchPacing.ts";
 import { makeScheduledTaskMcpProfiles } from "./scheduledTaskMcpProfile.ts";
+import * as ThreadStarters from "./threadStarters.ts";
 
 type Refused = Extract<SlotGate.SlotAcquire, { readonly type: "refuse" }>;
 type FullDecision = Extract<SlotDecision, { readonly type: "refuse" }>;
@@ -534,6 +535,7 @@ export const makeScheduledRunSlots = Effect.fnUntraced(function* <W>(
   // Who saved each task, and the run check on it: built here, where the service's one fork
   // line already builds the slots, so the service needs no second build line.
   const profiles = yield* makeScheduledTaskMcpProfiles(threads);
+  const starters = yield* Effect.serviceOption(ThreadStarters.ThreadStarters);
 
   /**
    * The slot each running task holds until its dispatch ends (one run per task at a time), so
@@ -1053,8 +1055,27 @@ export const makeScheduledRunSlots = Effect.fnUntraced(function* <W>(
     ),
   );
 
+  /** A run's new thread records the thread that saved its task as its starter (threadStarters.ts). */
+  const admitRecorded: typeof admitRun = (task, ...rest) =>
+    Effect.map(admitRun(task, ...rest), (slot) =>
+      task.threadId !== null || slot.skipped !== null
+        ? slot
+        : {
+            ...slot,
+            end: (threadId) =>
+              Effect.andThen(
+                slot.end(threadId),
+                Effect.flatMap(profiles.savedByThread(task), (savedBy) =>
+                  savedBy === null || threadId === null
+                    ? Effect.void
+                    : ThreadStarters.recordStartedIn(starters, threadId, savedBy),
+                ),
+              ),
+          },
+    );
+
   return {
-    admit: admitRun,
+    admit: admitRecorded,
     ended,
     directDelivery,
     keepStored,
