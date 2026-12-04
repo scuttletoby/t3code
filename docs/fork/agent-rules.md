@@ -36,7 +36,9 @@ enforces a rule, the tool is the authority.
 - Before a build, a test server or several agents, run the capacity check with the job's size. On no: do not start,
   do lighter work, check again on the next wake. Gate with `check && cmd`, never pipe it.
   _Why: overload kills agents; a pipe hides the no._
-- Builds and test servers only through the project's build slot and the capped slice (`heavy`). _Why: one cap._
+- Builds and test servers only through the project's build slot and the capped slice (`heavy`). Node and Python test
+  runs too, as a test job: `heavy --kind test --mb 768 -- <command>` (rule-guard refuses a bare one where the machine
+  turns on `ruleGuard.testJobs`). _Why: one cap; one test run once took 3.9 GB outside it._
 - Stop every server, watcher, daemon and browser tab you started; list what is left to prove it.
   _Why: leftovers starve the next job._
 - Deletes: guarded variables (`rm -rf "${DIR:?}/${NAME:?}"`) or literal paths; look at the target first.
