@@ -43,11 +43,14 @@ config (`$SLOT_FILLER_CONFIG`, else `~/.config/slot-filler/config.json`), its `q
 sends no queue. It only reads. A sub-orchestrator's panel shows only what works under it.
 An orchestrator's panel also shows its project's gardener thread ([#1548](https://github.com/scuttletoby/t3code/issues/1548))
 as its own row: the thread (one click opens it), the gardener project's name, its last run's result
-(ok, the number of findings, or failed with why) and age, and a link to the report issue. The
+(ok, the number of findings, or failed with why) and age, and a link to the report issue once that
+run's report is written. The
 capacity read sends each gardener project of that machine (the machine file's `gardener` section and
 each project's `state.json`, fork-kit/gardener); the row takes the project whose `thread` key names
-the gardener thread. Failed: the state file cannot be read, the report issue was not written yet,
-or no run for over two days. It only reads; the gardener runs as before.
+the gardener thread. Failed: the state file cannot be read or does not say whether the report
+issue was written, the report issue was not written yet (a failed write with tries left) or not at
+all (the gardener gave up after its tries), or no run for over two days. While the run writes its
+report issue the row shows the run's result without a link. It only reads; the gardener runs as before.
 
 Above the CI part, the capacity bar: one bar for the fleet's agent sessions in use of those allowed
 (each machine's slot gate, as placement reads it on `t3_environment_read`), split per machine on

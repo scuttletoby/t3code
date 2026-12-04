@@ -65,6 +65,10 @@ describe("readGardenerRuns", () => {
                 project("clean", { thread: "thread-g" }),
                 project("busy"),
                 project("pending"),
+                project("writing"),
+                project("given-up"),
+                project("no-report-part"),
+                project("local", { reportRepo: null }),
                 project("late"),
                 project("broken"),
                 project("moved", { reportRepo: "owner/other" }),
@@ -76,7 +80,15 @@ describe("readGardenerRuns", () => {
           {
             clean: state({}),
             busy: state({ findings: 12 }),
-            pending: state({ findings: 3, reportPending: true }),
+            // A failed write with tries left today.
+            pending: state({ findings: 3, reportPending: true, reportTries: 1 }),
+            // Saved by the run just before its own issue write.
+            writing: state({ findings: 2, reportPending: true }),
+            // Three failed writes: cli.py gives up, saves reportPending false and keeps the old issue.
+            "given-up": state({ findings: 2, reportPending: false, reportTries: 3 }),
+            "no-report-part": state({ reportPending: undefined, reportTries: undefined }),
+            // No report repository: no report part is due.
+            local: state({ reportRepo: "", reportPending: undefined, reportTries: undefined }),
             late: state({ lastRun: LATE_RUN }),
             broken: "{not json",
             moved: state({}),
@@ -93,7 +105,12 @@ describe("readGardenerRuns", () => {
         assert.deepStrictEqual(short, [
           ["clean", "ok", 0, "thread-g", "https://github.com/owner/repo/issues/7"],
           ["busy", "findings", 12, null, "https://github.com/owner/repo/issues/7"],
-          ["pending", "failed", 3, null, "https://github.com/owner/repo/issues/7"],
+          // Until today's report is written, `issue` is an older day's: no link.
+          ["pending", "failed", 3, null, null],
+          ["writing", "findings", 2, null, null],
+          ["given-up", "failed", 2, null, null],
+          ["no-report-part", "failed", 0, null, null],
+          ["local", "ok", 0, null, null],
           ["late", "failed", 0, null, "https://github.com/owner/repo/issues/7"],
           ["broken", "failed", 0, null, null],
           // The state's report went to another repository than the config names now: no link.
@@ -103,7 +120,10 @@ describe("readGardenerRuns", () => {
         ]);
         assert.strictEqual(runs?.[0]?.lastRunAt, Date.parse("2026-12-04T05:00:00Z"));
         assert.match(runs?.[2]?.why ?? "", /report issue was not written/u);
-        assert.match(runs?.[3]?.why ?? "", /no run for over two days/u);
+        assert.isNull(runs?.[3]?.why);
+        assert.match(runs?.[4]?.why ?? "", /could not be written \(3 tries\)/u);
+        assert.match(runs?.[5]?.why ?? "", /does not say whether its report issue was written/u);
+        assert.match(runs?.[7]?.why ?? "", /no run for over two days/u);
       }),
   );
 

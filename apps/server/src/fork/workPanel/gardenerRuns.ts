@@ -76,9 +76,33 @@ function gardenerSection(
   return { stateDir: dir.replace(/^~(?=$|\/)/u, home), projects };
 }
 
+/** A count the gardener saved: an integer, 0 or more; `null`: anything else. */
+const savedCount = (value: unknown): number | null =>
+  typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
+
+/**
+ * Why the report issue counts as not written (`null`: written, being written, or none due), per
+ * cli.py `send_report`: written = not pending, 0 tries; given up = not pending with tries left as
+ * they were (old `issue` kept); the run's own write starts at pending with 0 tries.
+ */
+function reportProblem(project: GardenerProject, state: Readonly<Record<string, unknown>>) {
+  const due = project.reportRepo !== null || idText(state.reportRepo) !== null;
+  if (!due) return null;
+  const pending = state.reportPending;
+  const tries = savedCount(state.reportTries);
+  if (typeof pending !== "boolean" || tries === null) {
+    return "its state file does not say whether its report issue was written.";
+  }
+  if (tries === 0) return null;
+  return pending
+    ? "its report issue was not written yet; the gardener tries again on its next ticks."
+    : `its report issue could not be written (${tries} tries); the next day's run tries again.`;
+}
+
 /**
  * One project's row from its state file (`undefined`: no file, `null`: unreadable). The issue link
- * is given only while the state's `reportRepo` is the config's, as the gardener itself writes there.
+ * is given only while the state's `reportRepo` is the config's, as the gardener itself writes there,
+ * and only once this run's report is written: until then `issue` is an older day's.
  */
 function gardenerRun(project: GardenerProject, state: unknown, now: number): ForkGardenerRun {
   const base = {
@@ -100,20 +124,20 @@ function gardenerRun(project: GardenerProject, state: unknown, now: number): For
   }
   const at = typeof state.lastRun === "string" ? Date.parse(state.lastRun) : Number.NaN;
   const lastRunAt = Number.isFinite(at) && at >= 0 ? at : null;
+  const report = reportProblem(project, state);
+  const written = report === null && state.reportPending !== true;
   const issue = count(state.issue);
   const reportUrl =
-    project.reportRepo !== null && state.reportRepo === project.reportRepo && issue > 0
+    written && project.reportRepo !== null && state.reportRepo === project.reportRepo && issue > 0
       ? `https://github.com/${project.reportRepo}/issues/${issue}`
       : null;
   const findings = count(state.findings);
   const why =
     lastRunAt === null
       ? null
-      : state.reportPending === true
-        ? "its report issue was not written yet; the gardener tries again on its next ticks."
-        : now - lastRunAt > GARDENER_LATE_MS
-          ? "no run for over two days: its daily run failed or did not start."
-          : null;
+      : now - lastRunAt > GARDENER_LATE_MS
+        ? "no run for over two days: its daily run failed or did not start."
+        : report;
   return {
     ...base,
     findings,
