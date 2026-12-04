@@ -154,6 +154,9 @@ function FleetActivityList({ view }: { readonly view: FleetActivityView }) {
                 ))}
               </ul>
             ) : null}
+            {machine.queueNote === undefined ? null : (
+              <p className="text-2xs text-muted-foreground">{machine.queueNote}</p>
+            )}
             {machine.running === 0 && machine.queued.length === 0 ? (
               <p className="text-muted-foreground">Nothing running or queued here.</p>
             ) : null}
