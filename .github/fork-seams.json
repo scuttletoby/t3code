@@ -1233,7 +1233,7 @@
     "apps/web/src/components/media/mediaContent.ts": 8,
     "apps/web/src/components/settings/scopedSettings.test.ts": 153,
     "apps/web/src/components/settings/scopedSettings.ts": 9,
-    "apps/web/src/components/settings/useScopedSettings.ts": 27,
+    "apps/web/src/components/settings/useScopedSettings.ts": 20,
     "apps/web/src/index.css": 2,
     "apps/web/src/markdown-links.test.ts": 1,
     "apps/web/src/markdownFileHostPath.ts": 1,
