@@ -116,11 +116,16 @@ if (!shipped.ok) throw new Error(`capacity-rule.json: ${shipped.errors.join("; "
 /** The rule this build ships (checked when the module loads). */
 export const CAPACITY_RULE: CapacityRule = shipped.rule;
 
-/** A live piece. `demandMb`: anon + shmem + swap now; `null` while not measured (owes its full cost). */
+/**
+ * A live piece. `demandMb`: anon + shmem + swap now; `null` while not measured (owes its full cost).
+ * `unlearned`: its kind's start cost, never a learned one (another user's agent: this user's runs
+ * are no evidence about it).
+ */
 export interface CapacityPiece {
   readonly kind: string;
   readonly demandMb: number | null;
   readonly declaredMb?: number;
+  readonly unlearned?: boolean;
 }
 
 /** MB held for a folder or a name; `useMb` is what the holder uses now (`null`: unknown, holds all). */
@@ -162,6 +167,7 @@ interface Readings extends PressureReadings {
     readonly kind: string;
     readonly demandMb: number;
     readonly declaredMb: unknown;
+    readonly unlearned: boolean;
   }>;
   readonly demandSumMb: number;
   readonly reservedMb: number;
@@ -192,6 +198,7 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
       // An impossible demand (negative, larger than the machine) is not trusted: it owes in full.
       demandMb: isFiniteNumber(demand) && demand >= 0 && demand <= totalMb ? floorMb(demand) : 0,
       declaredMb: record.declaredMb,
+      unlearned: record.unlearned === true,
     };
   });
   const reservations: unknown = facts.reservations ?? [];
@@ -399,7 +406,8 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
   const marginMb = marginOf(rule, readings, input.facts.pieceCaps === true);
   const live = readings.pieces.map((piece) => {
     const pieceKind = capacityKind(rule, piece.kind);
-    const pieceCost = costOf(rule, pieceKind, input.learned, piece.declaredMb);
+    const learned = piece.unlearned ? undefined : input.learned;
+    const pieceCost = costOf(rule, pieceKind, learned, piece.declaredMb);
     return {
       kind: pieceKind,
       group: rule.kinds[pieceKind]!.group,

@@ -9,6 +9,11 @@ runner [../capacityVectors.ts](../capacityVectors.ts)) and the host kit's Python
 (`fork-kit/heavy/lib/capacity_rule.py`), which runs the same vectors from this folder (its installer copies the
 three files).
 
+[agent-units.json](agent-units.json) names the agents whose scope units carry their capacity kind
+(`t3code-claude-writer-<8 hex>.scope`): the units both the server's slot gate and the host kit learn agent costs
+from (dynamic slots D5; heavy-install copies it). [agent-learning.json](agent-learning.json) holds the cases both
+sides answer the same way (learned costs, unit names). Tests only.
+
 [free-fixtures.json](free-fixtures.json) holds the cases every free/v1 reader (`fork-kit/common/FREE.md`, the answer
 of `heavy facts`) must judge the same way: the kit's `fork-kit/common/free_contract.py` and the server's
 `apps/server/src/slots/freeAnswer.ts` both run them. Tests only: no installer copies it.
@@ -42,7 +47,8 @@ Kinds: unknown names are expensive, never cheap: a name starting with `unknownKi
 the size the piece declares (`declaredFallbackMb` when missing or impossible). Learned costs are clamped to
 `learnedBounds` percent of the start cost; a broken one is the start cost. Any other kind's cost is at least the
 size the piece declares (a floor, not clamped by `learnedBounds`; a missing or impossible one is no floor), so a
-job whose own tool reserved more than its kind's cost (heavy's `--mb` or learned peak) owes that.
+job whose own tool reserved more than its kind's cost (heavy's `--mb` or learned peak) owes that. A piece
+marked `unlearned: true` (another user's agent) costs as if nothing were learned: the start cost.
 
 **Pressure level.** `severe` or `elevated` when any of its limits is met (PSI, available against the margin,
 swap under `swapFreeBelowPercent` free that is also filling; the OS level where there is no PSI). Swap
@@ -92,7 +98,7 @@ numbers. A rule without it has no brake.
 | ------------------------------------ | ---------------------------------------------------------------------------------------- | ---------------------------------------------- |
 | `totalMb`, `availableMb`, `cpuCores` | numbers                                                                                  | unreadable: nothing admitted                   |
 | `pieceCaps`                          | each piece runs under its own memory cap                                                 | `false`: wider margin                          |
-| `pieces`                             | `[{kind, demandMb, declaredMb?}]`, `demandMb` `null` while not measured                  | unreadable                                     |
+| `pieces`                             | `[{kind, demandMb, declaredMb?, unlearned?}]`, `demandMb` `null` while not measured      | unreadable                                     |
 | `reservations`                       | `[{mb, useMb}]`                                                                          | absent or `null`: none; not a list: unreadable |
 | `swap`                               | `{totalMb, freeMb}`; `null` or `totalMb` 0: no swap                                      | `"unreadable"`: elevated + wider margin        |
 | `psi`                                | the machine's memory PSI `{someAvg10Pct, fullAvg10Pct}` (0-100); `null`: the OS has none | `"unreadable"`: elevated                       |
