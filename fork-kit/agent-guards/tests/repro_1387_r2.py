@@ -103,7 +103,8 @@ REPROS = [
     # ---- code lens, minor: pre-existing on main
     ('code', 'bash ~+/off.sh', 'REFUSE'),
     ('code', 'bash ~-/off.sh', 'REFUSE'),
-    ('code', 'find . -name "o*" -exec bash {} \\;', 'PASS', {}, '', 'not covered (pre-existing)'),
+    ('code', 'find . -name "o*" -exec bash {} \\;', 'REFUSE', {}, '',
+     'covered since #1429: find -exec reads each file'),
     ('code', 'cd "$X" && bash < off.sh', 'REFUSE', {'w/ok2.sh': OK}, 'w', 'off.sh of the folder cd went to'),
     ('code', 'cd "$X" && cat off.sh | bash', 'REFUSE', {'w/ok2.sh': OK}, 'w'),
     ('code', 'cd "$X" && sh -c "$(cat off.sh)"', 'REFUSE', {'w/ok2.sh': OK}, 'w'),
@@ -183,7 +184,8 @@ REPROS = [
      'w', 'not covered (pre-existing)'),
     ('security', 'bash "$OLDPWD/sub/off.sh"', 'PASS', {'sub/off.sh': OFF, 'w/keep': ''}, 'w',
      'not covered (pre-existing)'),
-    ('security', "find . -name 'o*.sh' -exec bash {} \\;", 'PASS', {}, '', 'not covered (pre-existing)'),
+    ('security', "find . -name 'o*.sh' -exec bash {} \\;", 'REFUSE', {}, '',
+     'covered since #1429: find -exec reads each file'),
     ('security', 'bash $(ls)', 'PASS', ONLY_OFF, '', 'not covered (pre-existing)'),
 
     # ---- round 3 (composition round, state lens and security lens): what #1404's glob reading let through
