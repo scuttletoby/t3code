@@ -22,6 +22,7 @@ import { HttpClient } from "effect/http";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
@@ -138,7 +139,7 @@ const makeHarness = (parent: Parent) =>
       getThreadEventSequence: () => Effect.succeed(0) as never,
       getThreadShell: (() =>
         parent.shellFails
-          ? Effect.fail(new Error("the shell read failed"))
+          ? Effect.fail(new OrchestratorProjectionError({ threadId: parentThreadId }))
           : Effect.succeed(shell)) as never,
       getThreadRecords: ((
         threadId: ThreadId,
@@ -212,7 +213,6 @@ const makeHarness = (parent: Parent) =>
         remote.delegate(scopeOf(caller), input),
       launches,
       records,
-      threads: Context.get(yield* Layer.build(threads), ThreadManagement.ThreadManagementService),
       runs,
     };
   });
@@ -289,12 +289,12 @@ it.effect.each([
     ),
 );
 
-it.effect("settledRun gives nothing while a run is active, so an active run is never doubled", () =>
+it.effect("settledRun skips the shell read while a run is active", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const harness = yield* makeHarness({ latestStatus: "running", backgroundOf: instanceId });
       const found = yield* ForkRemoteParentRun.settledRun(
-        harness.threads,
+        { getThreadShell: () => assert.fail("An active run does not need a shell read") },
         scopeOf(instanceId),
         harness.runs as never,
       );

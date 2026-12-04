@@ -9,15 +9,18 @@ import * as Effect from "effect/Effect";
 
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { isLiveCallerShell } from "../mcp/threadAccess.ts";
-import type * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 
 /** The settled latest run a live background subagent of the caller's instance still acts under: [] or [run]. */
 export const settledRun = (
   threads: Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadShell">,
   scope: McpInvocationContext.McpThreadInvocationScope,
   runs: ReadonlyArray<OrchestrationV2Run>,
-): Effect.Effect<ReadonlyArray<OrchestrationV2Run>> =>
-  threads.getThreadShell(scope.thread.threadId).pipe(
+): Effect.Effect<ReadonlyArray<OrchestrationV2Run>> => {
+  if (runs.some(ThreadManagement.isActiveRun)) {
+    return Effect.succeed([]);
+  }
+  return threads.getThreadShell(scope.thread.threadId).pipe(
     Effect.map((shell) => {
       if (
         shell === null ||
@@ -33,3 +36,4 @@ export const settledRun = (
     }),
     Effect.orElseSucceed(() => []),
   );
+};
