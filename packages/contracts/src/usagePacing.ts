@@ -155,6 +155,28 @@ export const UsagePacingLowerEffort = Schema.Record(TrimmedNonEmptyString, Trimm
 export type UsagePacingLowerEffort = typeof UsagePacingLowerEffort.Type;
 
 /**
+ * Fork (#1638): starts the usage pacing gate lets through while their account is ahead of pace,
+ * still counted in the pace. `lenses`: a lens reviewer `lens_start` starts for an open pull
+ * request's current head. `issueLabels`: a task the slot filler starts for an issue or pull request
+ * that carries one of these labels (read from GitHub; an unreadable label is not exempt). Both off
+ * by default: every start is paced as before.
+ */
+export const UsagePacingExempt = Schema.Struct({
+  lenses: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  issueLabels: Schema.Array(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+});
+export type UsagePacingExempt = typeof UsagePacingExempt.Type;
+
+/** A save names the fields it changes; a field left out keeps its value. */
+export const UsagePacingExemptPatch = Schema.Struct({
+  lenses: Schema.optionalKey(Schema.Boolean),
+  issueLabels: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+});
+export type UsagePacingExemptPatch = typeof UsagePacingExemptPatch.Type;
+
+/**
  * Fork: the accounts new delegated work moves through, in order, when the account it would
  * run on is spent. Empty (the default) moves nothing. A save is strict: an id that is not an
  * instance id, or one listed twice, is refused.
