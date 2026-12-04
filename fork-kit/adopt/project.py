@@ -1,0 +1,605 @@
+"""The project index, starter workflows, and fork-ci pin updates for fork-adopt."""
+import argparse
+from http.client import HTTPSConnection, HTTPException
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import sys
+import tempfile
+from urllib.parse import quote
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from adopt import REPOSITORY, ReadError, TemplateError, _api, _keys, gh_run, unique_keys  # noqa: E402
+
+INDEX = '.t3code/project.json'
+STARTER = '.github/workflows/fork-project-ci.yml'
+PIN_WORKFLOW = '.github/workflows/fork-pin-bump.yml'
+PIN_FILE = '.github/fork-ci.json'
+CHECKOUT = 'actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803'  # v6
+SHA = re.compile(r'[0-9a-f]{40}')
+TAG = re.compile(r'ci/v([1-9][0-9]*)')
+WORKFLOW = re.compile(r'\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml')
+APP_SLUG = re.compile(r'[a-z0-9][a-z0-9-]*')
+POLICY = ('review', 'capacity', 'models')
+
+
+def repo_name(value):
+    if not isinstance(value, str) or not REPOSITORY.fullmatch(value) or value.split('/')[1] in ('.', '..'):
+        raise TemplateError(f'{value!r} is not a GitHub owner/name')
+    return value
+
+
+def relative_path(value):
+    if not isinstance(value, str) or not value or '\\' in value or any(ord(char) < 32 for char in value):
+        raise TemplateError(f'{value!r} is not a project-relative path')
+    p = PurePosixPath(value)
+    if p.is_absolute() or '..' in p.parts or '.git' in p.parts or str(p) != value or value == '.':
+        raise TemplateError(f'{value!r} is not a project-relative path')
+    return value
+
+
+def load_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=unique_keys)
+    except (OSError, ValueError) as error:
+        raise TemplateError(f'cannot read {path}: {error}') from error
+
+
+def parse_index(raw):
+    _keys('project', raw, ('version', 'repository', 'commands', 'workflow', 'forkCi', 'policies', 'apps',
+                           'toolFitReport', 'requiredChecks'), ('version', 'repository', 'forkCi'))
+    if type(raw['version']) is not int or raw['version'] != 1:
+        raise TemplateError('project version must be 1')
+    repo_name(raw['repository'])
+    commands = raw.get('commands', {})
+    _keys('commands', commands, ('build', 'test'))
+    for key, command in commands.items():
+        if (not isinstance(command, list) or not command or not all(isinstance(arg, str) and '\0' not in arg
+                                                                    for arg in command) or not command[0]):
+            raise TemplateError(f'commands.{key} must be a nonempty argument list')
+    workflow = raw.get('workflow', STARTER)
+    if not isinstance(workflow, str) or not WORKFLOW.fullmatch(workflow) or workflow == PIN_WORKFLOW:
+        raise TemplateError('workflow must name a CI workflow under .github/workflows')
+    if workflow == STARTER and 'test' not in commands:
+        raise TemplateError('the starter workflow needs commands.test')
+    pin = raw['forkCi']
+    _keys('forkCi', pin, ('repo', 'tag', 'sha', 'warnAfter', 'scheduled'), ('repo', 'tag', 'sha'))
+    repo_name(pin['repo'])
+    if not isinstance(pin['tag'], str) or not TAG.fullmatch(pin['tag']):
+        raise TemplateError('forkCi.tag must be ci/vN')
+    if not isinstance(pin['sha'], str) or not SHA.fullmatch(pin['sha']):
+        raise TemplateError('forkCi.sha must be a full lowercase commit SHA')
+    if type(pin.get('warnAfter', 3)) is not int or pin.get('warnAfter', 3) < 0:
+        raise TemplateError('forkCi.warnAfter must be a nonnegative integer')
+    if type(pin.get('scheduled', True)) is not bool:
+        raise TemplateError('forkCi.scheduled must be a boolean')
+    policies = raw.get('policies', {})
+    _keys('policies', policies, POLICY)
+    for path in policies.values():
+        relative_path(path)
+    checks = raw.get('requiredChecks', ['CI'])
+    if (not isinstance(checks, list) or not checks or any(not isinstance(check, str) or not check.strip()
+                                                        for check in checks) or len(set(checks)) != len(checks)):
+        raise TemplateError('requiredChecks must list distinct nonempty check names')
+    if workflow == STARTER and checks != ['CI']:
+        raise TemplateError('the starter workflow reports the CI check; use an existing workflow for other names')
+    apps = raw.get('apps', [])
+    if (not isinstance(apps, list) or any(not isinstance(slug, str) or not APP_SLUG.fullmatch(slug) for slug in apps)
+            or len(set(apps)) != len(apps)):
+        raise TemplateError('apps must list distinct GitHub App slugs')
+    relative_path(raw.get('toolFitReport', '.t3code/tool-fit.json'))
+    return raw
+
+
+def location(root, name):
+    candidate = root / relative_path(name)
+    # Do not let a project redirect generated files, or a pin update, through symlinks.
+    if candidate.resolve() != candidate:
+        raise TemplateError(f'{name} goes through a symbolic link')
+    return candidate
+
+
+def file_text(value):
+    return json.dumps(value, indent=2, ensure_ascii=False) + '\n'
+
+
+def starter():
+    return f'''# Generated by fork-adopt. Agent and CI policies live in the fork.
+name: Project CI
+on: [pull_request, push]
+permissions:
+  contents: read
+jobs:
+  ci:
+    name: CI
+    if: github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: {CHECKOUT}
+        with:
+          persist-credentials: false
+      - name: Run project tests
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import subprocess
+
+          with open("{INDEX}", encoding="utf-8") as file:
+              commands = json.load(file)["commands"]
+          for step in ("build", "test"):
+              if step in commands:
+                  subprocess.run(commands[step], check=True)
+          PYTHON
+'''
+
+
+def pin_workflow(pin):
+    return f'''# Generated by fork-adopt. This workflow only runs from the default branch.
+name: Update fork CI pin
+on:
+  schedule:
+    - cron: '41 5 * * 2'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fork-ci-pin-bump
+  cancel-in-progress: false
+jobs:
+  pin:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: {CHECKOUT}
+        with:
+          persist-credentials: false
+      - uses: {CHECKOUT}
+        with:
+{pin_checkout(pin)}
+          sparse-checkout: fork-kit/adopt
+          persist-credentials: false
+      - name: Plan upgrade and open a pull request if needed
+        env:
+          GH_TOKEN: ${{{{ secrets.FORK_ADOPT_TOKEN }}}}
+        run: |
+          gh auth setup-git
+          python3 -I .fork-adopt-runtime/fork-kit/adopt/project.py pin --open-pr
+'''
+
+
+def pin_checkout(pin):
+    return (f'          repository: {pin["repo"]}\n'
+            f'          ref: \'{pin["sha"]}\' # {pin["tag"]}\n'
+            '          path: .fork-adopt-runtime')
+
+
+def setup_plan(root, index):
+    existing_workflow = index.get('workflow', STARTER)
+    files = {INDEX: file_text(index)}
+    if existing_workflow == STARTER:
+        files[STARTER] = starter()
+    elif not location(root, existing_workflow).is_file():
+        raise TemplateError(f'configured workflow {existing_workflow} does not exist')
+    if index['forkCi'].get('scheduled', True):
+        files[PIN_WORKFLOW] = pin_workflow(index['forkCi'])
+    for key, name in index.get('policies', {}).items():
+        if not location(root, name).is_file():
+            raise TemplateError(f'policies.{key}: {name} does not exist')
+    create, conflicts = {}, []
+    for name, value in files.items():
+        path = location(root, name)
+        if not path.exists():
+            create[name] = value
+        elif path.read_text(encoding='utf-8') != value:
+            if name != INDEX or load_json(path) != index:
+                conflicts.append(name)
+    return create, conflicts
+
+
+def write_files(root, files, *, create=False):
+    for name, value in files.items():
+        path = location(root, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as handle:
+            temp = Path(handle.name)
+            try:
+                handle.write(value)
+                handle.close()
+                if path.exists():
+                    temp.chmod(path.stat().st_mode & 0o777)
+                else:
+                    temp.chmod(0o644)
+                if create:
+                    path.hardlink_to(temp)
+                else:
+                    temp.replace(path)
+            finally:
+                temp.unlink(missing_ok=True)
+
+
+def git(root, *args):
+    result = subprocess.run(['git', *args], cwd=root, text=True, capture_output=True)
+    if result.returncode:
+        raise ReadError(f'git {args[0]} failed: {result.stderr.strip()[:300]}')
+    return result
+
+
+def verified_release(gh, repo, tag):
+    obj = _api(gh, f'repos/{repo}/git/ref/tags/{quote(tag, safe="/")}')['object']
+    # Annotated tags resolve to tag objects. Follow only the declared GitHub object type.
+    for _ in range(8):
+        if not isinstance(obj.get('sha'), str) or not SHA.fullmatch(obj['sha']):
+            break
+        if obj.get('type') == 'commit':
+            sha = obj['sha']
+            relation = _api(gh, f'repos/{repo}/compare/{sha}...ci-release?per_page=1')
+            return sha if relation.get('status') in ('ahead', 'identical') else None
+        if obj.get('type') != 'tag':
+            break
+        obj = _api(gh, f'repos/{repo}/git/tags/{obj["sha"]}')['object']
+    raise ReadError(f'{repo} {tag} does not resolve to a commit')
+
+
+def find_upgrade(gh, pin):
+    repo = pin['repo']
+    if verified_release(gh, repo, pin['tag']) != pin['sha']:
+        raise ReadError('the configured fork-ci tag and SHA do not identify a commit on ci-release')
+    current = int(TAG.fullmatch(pin['tag'])[1])
+    release = latest_release(gh, repo, after=current)
+    if release is None:
+        return pin, 0
+    tag, sha, number = release
+    return {**pin, 'tag': tag, 'sha': sha}, number - current
+
+
+def latest_release(gh, repo, *, after=0):
+    versions = _api(gh, f'repos/{repo}/git/matching-refs/tags/ci/v?per_page=100', paginate=True,
+                    jq='.[] | .ref | @json')
+    numerals = sorted({int(m[1]) for ref in versions if isinstance(ref, str)
+                       and (m := TAG.fullmatch(ref.removeprefix('refs/tags/')))}, reverse=True)
+    for number in numerals:
+        if number <= after:
+            break
+        tag = f'ci/v{number}'
+        if sha := verified_release(gh, repo, tag):
+            return tag, sha, number
+    return None
+
+
+def workflow_pins(root, repo):
+    source = re.escape(repo)
+    refs = re.compile(rf'(^[ \t]*(?:-\s+)?uses:\s*["\']?{source}/(?:fork-ci/|\.github/workflows/)'
+                      r'[^@\s"\']+@)([0-9a-f]{40})(["\']?(?:[ \t]+#[ \t]*ci/v[1-9][0-9]*\b)?)', re.M)
+    for path in sorted((root / '.github/workflows').glob('*.y*ml')):
+        name = path.relative_to(root).as_posix()
+        yield name, location(root, name).read_text(encoding='utf-8'), refs
+
+
+def upgrade_files(root, index, new, gh):
+    old = index['forkCi']
+    files = {}
+    for name, original, refs in workflow_pins(root, old['repo']):
+        if any(match[2] not in (old['sha'], new['sha']) for match in refs.finditer(original)):
+            raise TemplateError(f'{name} has a different fork CI pin. Reconcile it before updating the index.')
+        updated = original
+        if name == PIN_WORKFLOW and old.get('scheduled', True):
+            old_checkout, new_checkout = pin_checkout(old), pin_checkout(new)
+            if original.count(old_checkout) + original.count(new_checkout) != 1:
+                raise TemplateError(f'{name} has a different runtime checkout. Reconcile it before updating the pin.')
+            updated = original.replace(old_checkout, new_checkout, 1)
+        updated = refs.sub(lambda m: m[1] + new['sha'] + m[3].replace(old['tag'], new['tag']), updated)
+        if original != updated:
+            files[name] = updated
+    if location(root, PIN_FILE).exists():
+        cfg = load_json(root / PIN_FILE)
+        identity = ('repo', 'tag', 'sha')
+        if not isinstance(cfg, dict) or not any(all(cfg.get(key) == pin[key] for key in identity)
+                                               for pin in (old, new)):
+            raise TemplateError(f'{PIN_FILE} disagrees with the project index')
+        blobs = cfg.get('files', {})
+        if not isinstance(blobs, dict):
+            raise TemplateError(f'{PIN_FILE}: files must be a map')
+        for name in blobs:
+            relative_path(name)
+        updated = {}
+        for name in blobs:
+            endpoint = f'repos/{new["repo"]}/contents/fork-ci/actions/{quote(name)}?ref={new["sha"]}'
+            remote = _api(gh, endpoint)
+            oid = remote.get('sha', '')
+            if remote.get('type') != 'file' or not SHA.fullmatch(oid):
+                raise ReadError(f'{name} did not resolve to a regular Git blob at {new["tag"]}')
+            updated[name] = oid
+        contents = file_text({**cfg, 'sha': new['sha'], 'tag': new['tag'], 'files': updated})
+        if (root / PIN_FILE).read_text(encoding='utf-8') != contents:
+            files[PIN_FILE] = contents
+    files[INDEX] = file_text({**index, 'forkCi': new})
+    return files
+
+
+def local_pin_update(root, gh):
+    # Keep one verified target through partial writes, even if a newer release appears before a retry.
+    state = Path(git(root, 'rev-parse', '--path-format=absolute', '--git-path', 'fork-adopt-pin.json')
+                 .stdout.strip()).resolve()
+    with state.with_suffix('.lock').open('a+b') as lock:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise ReadError('another local fork pin update holds the checkout lock') from error
+        index = parse_index(load_json(location(root, INDEX)))
+        old = index['forkCi']
+        pending = load_json(state) if state.exists() else None
+        if pending is None:
+            new, gap = find_upgrade(gh, old)
+            if not gap:
+                print(f'Current: {old["tag"]}')
+                return 0
+        else:
+            source, new = pending['from'], pending['to']
+            if (old not in (source, new) or new['repo'] != old['repo']
+                    or not TAG.fullmatch(new['tag']) or verified_release(gh, new['repo'], new['tag']) != new['sha']):
+                raise ReadError('pending fork pin update disagrees with the checkout or verified release')
+            if old == new:
+                state.unlink()
+                print(f'Current: {old["tag"]}')
+                return 0
+            gap = int(TAG.fullmatch(new['tag'])[1]) - int(TAG.fullmatch(old['tag'])[1])
+        files = show_pin_upgrade(root, index, new, gap, gh)
+        if pending is None:
+            write_files(state.parent, {state.name: file_text({'from': old, 'to': new})}, create=True)
+        write_files(root, files)
+        state.unlink()
+        return 0
+
+
+def show_pin_upgrade(root, index, latest, gap, gh):
+    print(f'{index["forkCi"]["tag"]} -> {latest["tag"]} ({gap} versions behind)')
+    if gap > latest.get('warnAfter', 3):
+        print('::warning title=Fork CI pin is behind::Review the fork CI upgrade pull request.')
+    files = upgrade_files(root, index, latest, gh)
+    for name in files:
+        print(f'update {name}')
+    return files
+
+
+def open_pin_pr(root, index, tag, files, gh):
+    repo = index['repository']
+    remote = git(root, 'remote', 'get-url', 'origin').stdout.strip()
+    if remote not in (f'https://github.com/{repo}', f'https://github.com/{repo}.git'):
+        raise ReadError('origin does not match the project index GitHub repository')
+    branch = f'fork-ci/pin-{tag.removeprefix("ci/")}'
+    base = _api(gh, f'repos/{repo}')['default_branch']
+    prs = gh('pr', 'list', '--repo', repo, '--head', branch, '--base', base, '--json', 'url,isCrossRepository')
+    if prs.returncode:
+        raise ReadError(prs.stderr.strip() or 'could not check for an existing pin pull request')
+    if existing := next((row for row in json.loads(prs.stdout) if row.get('isCrossRepository') is False), None):
+        print(existing['url'])
+        return
+    if git(root, 'status', '--porcelain', '--untracked-files=no').stdout:
+        raise ReadError('pin pull requests require a clean checkout')
+    git(root, 'ls-files', '--error-unmatch', '--', *files)
+    git(root, 'fetch', '--no-tags', 'origin', f'refs/heads/{base}')
+    if git(root, 'rev-parse', 'HEAD').stdout != git(root, 'rev-parse', 'FETCH_HEAD').stdout:
+        raise ReadError('the checkout is no longer at the default branch tip')
+    remote_branch = git(root, 'ls-remote', '--heads', 'origin', f'refs/heads/{branch}').stdout
+    if remote_branch:
+        # A previous run may have pushed and stopped before creating the PR. Only reuse the
+        # exact intended changes on a parent still in the default branch history.
+        if git(root, 'rev-parse', '--is-shallow-repository').stdout.strip() == 'true':
+            git(root, 'fetch', '--unshallow', '--no-tags', 'origin', f'refs/heads/{base}', f'refs/heads/{branch}')
+        git(root, 'fetch', '--no-tags', 'origin', f'refs/heads/{branch}')
+        git(root, 'merge-base', '--is-ancestor', 'FETCH_HEAD^', 'HEAD')
+        changed = git(root, 'diff', '--name-only', 'FETCH_HEAD^', 'FETCH_HEAD').stdout.splitlines()
+        if set(changed) != set(files) or any(git(root, 'show', f'FETCH_HEAD:{name}').stdout != value
+                                               for name, value in files.items()):
+            raise ReadError(f'{branch} already contains different changes')
+    else:
+        git(root, 'switch', '-c', branch)
+        write_files(root, files)
+        git(root, 'add', '--', *files)
+        git(root, '-c', 'user.name=github-actions[bot]', '-c',
+            'user.email=41898282+github-actions[bot]@users.noreply.github.com',
+            'commit', '-m', f'Update fork CI pin to {tag}')
+        git(root, 'push', 'origin', f'HEAD:refs/heads/{branch}')
+    result = gh('pr', 'create', '--repo', repo, '--head', branch, '--base', base,
+                '--title', f'Update fork CI pin to {tag}',
+                '--body', f'Pins the verified fork CI release {tag}. Review the release notes before merging.')
+    if result.returncode:
+        raise ReadError(result.stderr.strip() or 'could not open the pin pull request')
+    print(result.stdout.strip())
+
+
+def github_template(index):
+    template = load_json(Path(__file__).with_name('github.example.json'))
+    rule = next(rule for rule in template['rulesets'][0]['rules'] if rule['type'] == 'required_status_checks')
+    rule['parameters']['required_status_checks'] = [{'context': check} for check in index.get('requiredChecks', ['CI'])]
+    if index['forkCi'].get('scheduled', True):
+        template['secrets'].append({'name': 'FORK_ADOPT_TOKEN',
+                                    'why': 'The scheduled fork CI pin workflow pushes a branch and opens a PR.'})
+    return template
+
+
+def app_api(endpoint):
+    jwt = os.environ.get('GH_TOKEN')
+    if not jwt or not re.fullmatch(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', jwt):
+        raise ReadError('GH_TOKEN must contain the GitHub App JWT')
+    connection = HTTPSConnection('api.github.com', timeout=20)
+    try:
+        connection.request('GET', '/' + endpoint, headers={
+            'Accept': 'application/vnd.github+json',
+            'Authorization': f'Bearer {jwt}',
+            'User-Agent': 'fork-adopt',
+        })
+        response = connection.getresponse()
+        if response.status == 404:
+            return None
+        if response.status != 200:
+            raise ReadError(f'GitHub App verification returned HTTP {response.status}')
+        result = json.load(response)
+        if not isinstance(result, dict):
+            raise ReadError('GitHub App verification returned an unexpected response')
+        return result
+    except (OSError, HTTPException, ValueError):
+        raise ReadError('could not read GitHub App verification response') from None
+    finally:
+        connection.close()
+
+
+def apps(index, verify):
+    repo = index['repository']
+    configured = index.get('apps', [])
+    if verify:
+        if verify not in configured:
+            raise TemplateError(f'{verify!r} is not in the project index apps list')
+        if (app_api('app') or {}).get('slug') != verify:
+            raise ReadError('GH_TOKEN is not the JWT for the app being checked')
+        result = app_api(f'repos/{repo}/installation')
+        if result is None:
+            print(f'{verify}: install or grant access to {repo} at https://github.com/apps/{verify}/installations/new')
+            return 2
+        if result.get('app_slug') != verify or not result.get('id'):
+            raise ReadError('GitHub returned an unrelated installation')
+        if result.get('suspended_at'):
+            print(f'{verify}: the installation is suspended')
+            return 2
+        print(f'{verify}: installed on {repo} (installation {result["id"]})')
+        return 0
+    for number, slug in enumerate(configured, 1):
+        print(f'{number}. Install {slug} on {repo}: https://github.com/apps/{slug}/installations/new')
+        print(f"   Confirm access with `project.py apps --verify-app {slug}` using that app's JWT in GH_TOKEN.")
+    if index['forkCi'].get('scheduled', True):
+        print(f'{len(configured) + 1}. Add FORK_ADOPT_TOKEN: https://github.com/{repo}/settings/secrets/actions')
+        print('   Verify its presence with `adopt.py github plan` using a template that lists that secret.')
+    return 0
+
+
+def audit(root, index):
+    path = location(root, index.get('toolFitReport', '.t3code/tool-fit.json'))
+    tool = Path(__file__).resolve().parents[1] / 'toolfit'
+    if not path.is_file():
+        print(f'Tool-fit kickoff remains. Follow {tool / "SKILL.md"} and save the findings to {path}.')
+        return 2
+    report = load_json(path)
+    if not isinstance(report, dict) or report.get('project') != index['repository'] or report.get('trigger') != 'kickoff':
+        raise TemplateError('the tool-fit report must describe this repository and have trigger kickoff')
+    return subprocess.run([sys.executable, '-I', str(tool / 'toolfit.py'), 'render', str(path)]).returncode
+
+
+def main(argv=None, gh=gh_run):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('command', choices=('init', 'check', 'plan', 'apply', 'github-template', 'pin', 'apps', 'audit'))
+    p.add_argument('--root', default='.', help='the project checkout')
+    p.add_argument('--template', help='project index template (default: checkout index)')
+    p.add_argument('--write', action='store_true', help='update the local pin instead of printing its plan')
+    p.add_argument('--open-pr', action='store_true', help='open a pin PR from a clean default-branch checkout')
+    p.add_argument('--verify-app', help='verify this app with its JWT in GH_TOKEN')
+    p.add_argument('--repo', help='init: project repository, owner/name')
+    p.add_argument('--fork', help='init: source fork repository, owner/name')
+    p.add_argument('--workflow', help='init: keep an existing CI workflow')
+    p.add_argument('--test-json', help='init: JSON argument list for the starter test command')
+    p.add_argument('--pin-tag', help='init: import an existing ci/vN pin')
+    p.add_argument('--required-check', action='append', help='init: required check from an existing workflow')
+    a = p.parse_args(argv)
+    try:
+        if (a.write or a.open_pr) and (a.command != 'pin' or a.template or (a.write and a.open_pr)):
+            raise TemplateError('--write and --open-pr are alternatives and apply only to pin on the checkout index')
+        if a.verify_app and a.command != 'apps':
+            raise TemplateError('--verify-app applies only to apps')
+        if a.command == 'init':
+            repo, fork = repo_name(a.repo), repo_name(a.fork)
+            if bool(a.workflow) == bool(a.test_json):
+                raise TemplateError('init needs either --workflow or --test-json')
+            root = Path(a.root).resolve(strict=True)
+            path = location(root, PIN_FILE)
+            existing = load_json(path) if path.is_file() else None
+            if existing is not None and (not isinstance(existing, dict) or existing.get('repo') != fork):
+                raise TemplateError(f'{PIN_FILE} names a different fork')
+            tag = a.pin_tag or (existing.get('tag') if existing is not None else None)
+            if tag is not None:
+                if not isinstance(tag, str) or not TAG.fullmatch(tag):
+                    raise TemplateError('the existing pin tag must be ci/vN')
+                sha = verified_release(gh, fork, tag)
+                if sha is None or (existing is not None and (existing.get('sha'), existing.get('tag')) != (sha, tag)):
+                    raise ReadError('the existing pin does not match a verified ci-release tag')
+            else:
+                release = latest_release(gh, fork)
+                if release is None:
+                    raise ReadError(f'{fork} has no verified ci-release tag')
+                tag, sha, _ = release
+            for name, body, refs in workflow_pins(root, fork):
+                if any(match[2] != sha for match in refs.finditer(body)):
+                    raise TemplateError(f'{name} pins a different release. Import its tag with --pin-tag first.')
+            index = {'version': 1, 'repository': repo, 'forkCi': {'repo': fork, 'tag': tag, 'sha': sha}}
+            if a.workflow:
+                index['workflow'] = a.workflow
+                if a.required_check:
+                    index['requiredChecks'] = a.required_check
+            else:
+                if a.required_check:
+                    raise TemplateError('--required-check needs --workflow')
+                index['commands'] = {'test': json.loads(a.test_json)}
+            print(file_text(parse_index(index)), end='')
+            return 0
+        if any((a.repo, a.fork, a.workflow, a.test_json, a.pin_tag, a.required_check)):
+            raise TemplateError('--repo, --fork, --workflow, --test-json, --pin-tag and --required-check apply only to init')
+        root = Path(a.root).resolve(strict=True)
+        if a.write:
+            return local_pin_update(root, gh)
+        index = parse_index(load_json(a.template or location(root, INDEX)))
+        if a.command == 'check':
+            return 0
+        if a.command == 'apps':
+            return apps(index, a.verify_app)
+        if a.command == 'github-template':
+            print(file_text(github_template(index)), end='')
+            return 0
+        if a.command == 'audit':
+            return audit(root, index)
+        if a.command == 'pin':
+            if a.open_pr and not index['forkCi'].get('scheduled', True):
+                print('Scheduled fork CI updates are disabled in the project index.')
+                return 0
+            latest, gap = find_upgrade(gh, index['forkCi'])
+            if not gap:
+                print(f'Current: {latest["tag"]}')
+                return 0
+            files = show_pin_upgrade(root, index, latest, gap, gh)
+            if a.open_pr:
+                open_pin_pr(root, index, latest['tag'], files, gh)
+            return 0 if a.open_pr else 2
+        files, conflicts = setup_plan(root, index)
+        for name in files:
+            print(f'create {name}')
+        for name in conflicts:
+            print(f'needs reconciliation: {name}')
+        if a.command == 'apply' and not conflicts:
+            pin = index['forkCi']
+            if files and verified_release(gh, pin['repo'], pin['tag']) != pin['sha']:
+                raise ReadError('the configured fork-ci tag and SHA do not identify a commit on ci-release')
+            if PIN_WORKFLOW in files:
+                try:
+                    endpoint = f'repos/{pin["repo"]}/contents/fork-kit/adopt/project.py?ref={pin["sha"]}'
+                    if _api(gh, endpoint).get('type') != 'file':
+                        raise ReadError('the pin updater is not a regular file')
+                except ReadError as error:
+                    raise ReadError(f'{pin["tag"]} could not supply the scheduled pin updater. Use a newer release '
+                                    f'or set forkCi.scheduled to false and update manually. {error}') from error
+            write_files(root, files, create=True)
+            apps(index, None)
+            return audit(root, index)
+        return 2 if conflicts or files else 0
+    except (ReadError, TemplateError, OSError, ValueError, KeyError, RuntimeError) as error:
+        print(f'adopt: {error}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
