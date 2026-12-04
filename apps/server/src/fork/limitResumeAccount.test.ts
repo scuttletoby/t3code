@@ -20,14 +20,18 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ActiveRunShells from "../slots/ActiveRunShells.ts";
+import * as SlotGate from "../slots/SlotGate.ts";
 import { type AccountState, accountStateOf } from "../usage/accountOrder.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
 import { adapterRegistry } from "./handoff/handoff.testkit.ts";
@@ -37,6 +41,7 @@ import {
   earlyResumeDue,
   type LimitMoveInput,
   limitMoveCommand,
+  limitMovePlace,
   limitMovePlan,
   make,
   RESUME_TEXT,
@@ -262,6 +267,23 @@ describe("limitMoveCommand", () => {
   });
 });
 
+describe("limitMovePlace", () => {
+  it("waits from the run's stop, and stays in line and keeps a slot over the gap between sweeps", () => {
+    const place = limitMovePlace("key", armed());
+    assert.strictEqual(place.sinceMs, NOW_MS - MINUTE);
+    const staleMs = Duration.toMillis(Duration.fromInputUnsafe(place.staleAfter!));
+    const holdMs = Duration.toMillis(Duration.fromInputUnsafe(place.holdFor!));
+    // Longer than one sweep's gap (a minute), so a sweep that comes a little late still finds both.
+    assert.isAbove(holdMs, MINUTE);
+    assert.isAbove(staleMs, holdMs);
+    // No stop time (an old row): it waits from its first ask.
+    assert.strictEqual(
+      limitMovePlace("key", armed({ latestRunCompletedAt: null })).sinceMs,
+      undefined,
+    );
+  });
+});
+
 interface World {
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly settings?: Partial<ServerSettingsValue>;
@@ -274,6 +296,10 @@ interface World {
   readonly run?: Partial<OrchestrationV2Run>;
   /** From this read of the thread's runs on (0-based), a newer run is the thread's latest. */
   readonly newerRunFromRead?: number;
+  /** A real agent-slot gate over these running threads (none: no gate). */
+  readonly running?: Array<{ readonly id: string; readonly instanceId: ProviderInstanceId }>;
+  /** Before each sweep (0-based), with the gate: other starts that ask, the clock moved. */
+  readonly beforeSweep?: (sweep: number) => Effect.Effect<void, never, SlotGate.SlotGate>;
 }
 
 const runSweeps = (world: World, sweeps: number, gapMs = 0) => {
@@ -286,7 +312,7 @@ const runSweeps = (world: World, sweeps: number, gapMs = 0) => {
     readonly autoResume: boolean;
     readonly snooze: boolean;
   }> = [];
-  const layer = Layer.mergeAll(
+  const services = Layer.mergeAll(
     Layer.mock(ProjectionStore.ProjectionStoreV2)({
       getLimitRecoveryCandidates: (options) =>
         Effect.sync(() => {
@@ -360,15 +386,55 @@ const runSweeps = (world: World, sweeps: number, gapMs = 0) => {
       keep: (_threadId, move) => Effect.sync(() => void kept.push(move)),
     }),
   );
-  return Effect.gen(function* () {
-    yield* TestClock.setTime(NOW_MS);
+  const running = world.running;
+  const layer =
+    running === undefined
+      ? services
+      : SlotGate.layerOver.pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              services,
+              Layer.mock(ActiveRunShells.ActiveRunShells)({
+                read: Effect.sync(() => ({
+                  schemaVersion: 1,
+                  snapshotSequence: 1,
+                  threads: running.map((one) => ({
+                    id: ThreadId.make(one.id),
+                    providerInstanceId: one.instanceId,
+                    activeRunId: `run:${one.id}`,
+                  })),
+                  archivedThreads: [],
+                })) as never,
+              }),
+              Layer.mock(HostResources.HostResources)({
+                read: Effect.succeed({
+                  sampledAt: 0,
+                  cpuUtilization: null,
+                  cpuCount: 4,
+                  availableMemoryBytes: 16_000 * 1024 * 1024,
+                  totalMemoryBytes: 32_000 * 1024 * 1024,
+                }),
+              }),
+            ),
+          ),
+        );
+  // The clock is set before the layer is built: a gate's own timers never see the jump.
+  const body = Effect.gen(function* () {
     const sweep = yield* make;
     for (let index = 0; index < sweeps; index++) {
       if (index > 0 && gapMs > 0) yield* TestClock.adjust(gapMs);
+      if (world.beforeSweep !== undefined) {
+        const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
+        if (gate._tag === "Some")
+          yield* world
+            .beforeSweep(index)
+            .pipe(Effect.provideService(SlotGate.SlotGate, gate.value));
+      }
       yield* sweep();
     }
     return { sent, kept, reads, attempts };
   }).pipe(Effect.provide(layer));
+  return TestClock.setTime(NOW_MS).pipe(Effect.andThen(body));
 };
 
 const INSTANCES = Object.fromEntries(
@@ -605,5 +671,57 @@ describe("the sweep", () => {
       );
       assert.strictEqual(attempts, 2);
     }),
+  );
+
+  it.effect(
+    "slots full on two sweeps, then one frees: it goes to this thread, ahead of a later asker",
+    () =>
+      Effect.gen(function* () {
+        const running = [{ id: "busy", instanceId: MAIN }];
+        const later: Array<SlotGate.SlotAcquire["type"]> = [];
+        // Another start that asks every 5 s from its first ask, after the run stopped.
+        const laterAsks = (count: number) =>
+          Effect.gen(function* () {
+            const gate = yield* SlotGate.SlotGate;
+            for (let ask = 0; ask < count; ask++) {
+              if (ask > 0) yield* TestClock.adjust(5_000);
+              const answer = yield* gate.acquire({
+                callerThreadId: ThreadId.make("later"),
+                targetInstanceId: SECOND,
+                intoThreadId: ThreadId.make("later"),
+                keepsHeld: true,
+                place: { key: "later" },
+              });
+              later.push(answer.type);
+            }
+          });
+        const { sent } = yield* runSweeps(
+          {
+            providers: spentMain,
+            settings: {
+              agentSlots: {
+                ...DEFAULT_SERVER_SETTINGS.agentSlots,
+                enabled: true,
+                maxPerMachine: 1,
+              },
+            },
+            running,
+            beforeSweep: (sweep) =>
+              Effect.gen(function* () {
+                // 0: the later start asks first; 1: still full; 2: the busy run ends at once.
+                if (sweep === 2) running.length = 0;
+                yield* laterAsks(sweep === 0 ? 1 : 12);
+                if (sweep > 0) yield* TestClock.adjust(5_000);
+              }),
+          },
+          3,
+        );
+        // Refused each time (full, then the freed slot kept for this thread between sweeps).
+        assert.deepStrictEqual(new Set(later), new Set(["refuse"]));
+        assert.strictEqual(sent.length, 1);
+        const command = sent[0]!;
+        if (command.type !== "message.dispatch") return assert.fail("expected a send");
+        assert.deepStrictEqual(command.modelSelection, { instanceId: SECOND, model: MODEL });
+      }),
   );
 });
