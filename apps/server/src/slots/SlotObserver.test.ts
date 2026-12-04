@@ -75,6 +75,8 @@ interface World {
   noScopes?: boolean;
   /** The next this many scope lookups crash (a defect, not a failure). */
   scopeDies?: number;
+  /** What the gate told the agent scopes (`markKind`), in order. */
+  marks?: Array<readonly [string, string | undefined]>;
 }
 
 /** 16 GB, 12 GB available, swap unused, no pressure: everything fits once the level is calm. */
@@ -128,6 +130,10 @@ const scopesOf = (world: World): AgentScopeShape => ({
   kill: () => Effect.succeed(false),
   controlGroups: Effect.undefined,
   clear: () => Effect.void,
+  markKind: (threadId, kind) =>
+    Effect.sync(() => {
+      (world.marks ??= []).push([threadId, kind]);
+    }),
   ...(world.noScopes === true
     ? {}
     : {
@@ -1643,6 +1649,29 @@ describe("SlotGate enforce mode (the default)", () => {
           assert.deepStrictEqual(saves, [{ [LIGHT_KIND]: [1000] }]);
         }),
         memoryPeaksFile(saves),
+      );
+    }),
+  );
+
+  it.effect("tells a started child's agent scope its kind, and forgets it once the run ended", () =>
+    Effect.gen(function* () {
+      const world = enforceWorld(3_800);
+      world.threads = [...TWO_RUNNING];
+      yield* run(
+        world,
+        {},
+        Effect.gen(function* () {
+          yield* warmUp;
+          yield* lightRun(world, "l1", 1000);
+          // The host kit learns each kind from the units named so (agent-units.json).
+          assert.deepStrictEqual(world.marks, [["l1", LIGHT_KIND]]);
+          yield* TestClock.adjust(Duration.seconds(30));
+          yield* settle;
+          assert.deepStrictEqual(world.marks, [
+            ["l1", LIGHT_KIND],
+            ["l1", undefined],
+          ]);
+        }),
       );
     }),
   );

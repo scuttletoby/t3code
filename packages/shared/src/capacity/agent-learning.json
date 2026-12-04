@@ -1,0 +1,178 @@
+{
+  "format": "agent-learning/1",
+  "//": "Cases of a learned agent cost (packages/shared/src/slotObserve.ts recordAgentPeak + learnedAgentMb, and the host kit's twin of them). Each case feeds `runs` one by one through recordAgentPeak (a peak that is not a positive finite number is no run; the last 20 are kept) and expects learnedAgentMb of `kind` against capacity-rule.json. slotObserve.test.ts and the host kit's rule tests both run every case. `units`: what a scope unit's name says (slotObserve.ts readAgentUnit, heavy_facts.agent_unit, both against agent-units.json): `name`, and `kind` only for a tagged agent unit (null: never a learned run); `expect` null: not a T3 scope unit. `names`: the unit name part the server gives an agent of `kind` (agentUnitName; kind null: none known); both sides read each back.",
+  "cases": [
+    {
+      "name": "no runs: the start cost",
+      "kind": "agent-writer",
+      "runs": [],
+      "expectMb": 768
+    },
+    {
+      "name": "9 small runs keep the start cost (few runs only raise)",
+      "kind": "agent-writer",
+      "runs": [200, 200, 200, 200, 200, 200, 200, 200, 200],
+      "expectMb": 768
+    },
+    {
+      "name": "10 runs at 500 MB lower a writer to 640 MB",
+      "kind": "agent-writer",
+      "runs": [500, 500, 500, 500, 500, 500, 500, 500, 500, 500],
+      "expectMb": 640
+    },
+    {
+      "name": "10 small runs lower a writer no further than half its start cost",
+      "kind": "agent-writer",
+      "runs": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200],
+      "expectMb": 384
+    },
+    {
+      "name": "10 runs at 200 MB lower a light agent to 256 MB",
+      "kind": "agent-light",
+      "runs": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200],
+      "expectMb": 256
+    },
+    {
+      "name": "one big run raises a lowered cost again at once",
+      "kind": "agent-writer",
+      "runs": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 1000],
+      "expectMb": 1152
+    },
+    {
+      "name": "a few big runs raise the start cost",
+      "kind": "agent-writer",
+      "runs": [1000, 400],
+      "expectMb": 1152
+    },
+    {
+      "name": "a huge run is capped at maxPercent of the start cost",
+      "kind": "agent-writer",
+      "runs": [5000],
+      "expectMb": 3072
+    },
+    {
+      "name": "only the last 20 runs count: an old big run ages out",
+      "kind": "agent-writer",
+      "runs": [
+        2000, 2000, 2000, 2000, 2000, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300,
+        300, 300, 300, 300, 300, 300, 300, 300
+      ],
+      "expectMb": 384
+    },
+    {
+      "name": "zero, negative and infinite peaks are no runs and never lower a cost",
+      "kind": "agent-writer",
+      "runs": [300, 300, 300, 300, 300, 300, 300, 300, 300, 0, -5, 1e400, 0, 0],
+      "expectMb": 768
+    },
+    {
+      "name": "a peak with a fraction counts as the next whole MB",
+      "kind": "agent-writer",
+      "runs": [556.1, 556.1, 556.1, 556.1, 556.1, 556.1, 556.1, 556.1, 556.1, 556.1],
+      "expectMb": 768
+    }
+  ],
+  "units": [
+    {
+      "unit": "t3code-claude-writer-0a1b2c3d.scope",
+      "expect": {
+        "name": "claude",
+        "kind": "agent-writer"
+      }
+    },
+    {
+      "unit": "t3code-claude-light-0a1b2c3d.scope",
+      "expect": {
+        "name": "claude",
+        "kind": "agent-light"
+      }
+    },
+    {
+      "unit": "t3code-codex-writer-0a1b2c3d.scope",
+      "expect": {
+        "name": "codex",
+        "kind": "agent-writer"
+      }
+    },
+    {
+      "unit": "t3code-claude-0a1b2c3d.scope",
+      "expect": {
+        "name": "claude",
+        "kind": null
+      }
+    },
+    {
+      "unit": "t3code-terminal-0a1b2c3d.scope",
+      "expect": {
+        "name": "terminal",
+        "kind": null
+      }
+    },
+    {
+      "unit": "t3code-preview-browser-0a1b2c3d.scope",
+      "expect": {
+        "name": "preview-browser",
+        "kind": null
+      }
+    },
+    {
+      "unit": "t3code-terminal-writer-0a1b2c3d.scope",
+      "expect": {
+        "name": "terminal-writer",
+        "kind": null
+      }
+    },
+    {
+      "unit": "t3code-claude-heavy-0a1b2c3d.scope",
+      "expect": {
+        "name": "claude-heavy",
+        "kind": null
+      }
+    },
+    {
+      "unit": "t3code-claude-writer.scope",
+      "expect": null
+    },
+    {
+      "unit": "run-j1.scope",
+      "expect": null
+    }
+  ],
+  "names": [
+    {
+      "name": "claude",
+      "kind": "agent-writer",
+      "expect": "claude-writer"
+    },
+    {
+      "name": "claude",
+      "kind": "agent-light",
+      "expect": "claude-light"
+    },
+    {
+      "name": "codex",
+      "kind": "agent-writer",
+      "expect": "codex-writer"
+    },
+    {
+      "name": "claude",
+      "kind": null,
+      "expect": "claude"
+    },
+    {
+      "name": "claude",
+      "kind": "job-build",
+      "expect": "claude"
+    },
+    {
+      "name": "terminal",
+      "kind": "agent-writer",
+      "expect": "terminal"
+    },
+    {
+      "name": "preview-browser",
+      "kind": "agent-light",
+      "expect": "preview-browser"
+    }
+  ]
+}
