@@ -20,14 +20,30 @@ const active = RunId.make("run:active");
 const earlierRun = RunId.make("run:earlier");
 const steering = { supportsActiveSteering: true } as never;
 const noSteering = { supportsActiveSteering: false } as never;
-const thread = (turns: unknown) => ({ activeRunId: active, turns: turns as never });
+const thread = (turns: unknown, takesEarlierSteers = true) => ({
+  activeRunId: active,
+  turns: turns as never,
+  takesEarlierSteers,
+});
 
 it.each([
   [
-    "a steer parked for the next step",
-    entry({ steerWhenReadyRunId: RunId.make("run:1") }),
+    "a steer parked for an earlier run, with the thread not at hand, is not promised",
+    entry({ steerWhenReadyRunId: earlierRun }),
     null,
-    "steering_in",
+    "queued",
+  ],
+  [
+    "a steer parked for an earlier run, with the provider not seen, is not promised",
+    entry({ steerWhenReadyRunId: earlierRun }),
+    thread(null),
+    "queued",
+  ],
+  [
+    "a steer parked for an earlier run waits out a compaction, sign-out or no active run",
+    entry({ steerWhenReadyRunId: earlierRun }),
+    thread(steering, false),
+    "queued",
   ],
   [
     "an agent's message parked for the running run (upstream delivers it)",
