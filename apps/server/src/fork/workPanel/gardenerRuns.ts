@@ -32,14 +32,14 @@ const idText = (value: unknown): string | null =>
 const count = (value: unknown): number =>
   typeof value === "number" && Number.isInteger(value) && value > 0 ? value : 0;
 
-/** The machine file's path, as fork-kit/common/machine_file.py fixes it per platform. */
+/** The machine file's path, as fork-kit/common/machine_file.py fixes it per platform (Node takes `/` on Windows). */
 const machineFilePath = (platform: NodeJS.Platform): string | null =>
   platform === "linux"
     ? "/etc/fork-kit/machine.json"
     : platform === "darwin"
       ? "/Library/Application Support/fork-kit/machine.json"
       : platform === "win32"
-        ? "C:\\ProgramData\\fork-kit\\machine.json"
+        ? "C:/ProgramData/fork-kit/machine.json"
         : null;
 
 /** A project of the `gardener` section as this reader needs it. */
