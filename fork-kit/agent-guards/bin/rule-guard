@@ -55,6 +55,14 @@ written with an unquoted heredoc each happened once). One pattern each, every re
   heredoc   an unquoted heredoc (`<<EOF`, not `<<'EOF'`) whose text holds a backtick that is not escaped: the shell
             runs what is between backticks as a command and writes its output instead (a brief's code spans).
             `$(..)` in it passes (that is asked for on purpose).
+  testJobs  only where the machine file turns ruleGuard.testJobs on (heavy works for the agent there: the heavy kit
+            is installed and the agent has a systemd user manager; #1538): a Node or Python test run
+            (ruleGuard.testCommands: vitest, `vp test`, `node --test`, pytest, `python3 -m pytest`, `python3
+            x.test.py`, ...; through the same runners as t3Cli; a package script judged as the command it runs) that
+            is not inside a `heavy --kind K` job. Any kind passes (the job is queued, learned and capped either way);
+            `heavy` with no --kind does not (3072 MB, learned as nothing); a test already in a job passes, so a fixed
+            command is never wrapped twice. The fix: `heavy --kind <testKind> --mb <testMb> -- <the command>`.
+            `--help`/`-h` pass. Not judged in text that runs on another machine.
 
 How it reads a command (the shell reader of capacity-pipe-guard, collecting instead of stopping): quotes,
 backslashes, comments, `&& || ; & |` and newlines; wrappers (sudo, env, timeout, nice, ...) and NAME=value before
@@ -105,7 +113,13 @@ FALLBACK = {'off': [], 'upstreamRepos': [], 't3Names': ['t3'], 't3Binaries': [],
     {'words': ['vp', 'run', '--recursive', 'test'], 'scopedBy': ['--filter'], 'why': 'the whole test suite'},
     {'words': ['vp', 'run', '-r', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
     {'words': ['vp', 'run', '--recursive', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
-    {'words': ['vp', 'check'], 'scopedBy': [], 'why': 'a whole-repo check'}]}
+    {'words': ['vp', 'check'], 'scopedBy': [], 'why': 'a whole-repo check'}],
+    'testJobs': False, 'testKind': 'test', 'testMb': 768,
+    'testCommands': [{'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', 'py.test')] + [
+        {'words': ['vp', 'test']}, {'words': ['bun', 'test']}, {'words': ['deno', 'test']},
+        {'words': ['node', '--test']}] + [
+        {'words': [py, *rest]} for py in ('python', 'python3')
+        for rest in (['-m', 'pytest'], ['-m', 'unittest'], ['*.test.py'], ['*test_*.py'], ['*_test.py'])]}
 
 
 def _settings():
@@ -137,7 +151,7 @@ WRAPPERS = {   # a command follows them; value: their one-letter flags that take
     'time': 'fo', 'command': '', 'builtin': '', 'nohup': '', 'setsid': '', 'chrt': 'TPD', 'taskset': '',
     'flock': 'wEc', 'numactl': 'CNmpiu', 'doas': 'uCa', 'runuser': 'ugGwsc', 'systemd-run': 'puEMH', 'unbuffer': '',
     'chronic': '', 'heavy': '', 'xargs': 'adEILnPs'}
-LONG_VALUES = {'heavy': {'--wait', '--kind', '--mb', '--measure'}, 'env': {'--unset', '--chdir'}}
+LONG_VALUES = {'heavy': {'--wait', '--kind', '--mb', '--measure', '--stall', '--step'}, 'env': {'--unset', '--chdir'}}
 POSITIONAL = {'chrt': 1, 'taskset': 1, 'flock': 1}
 KEYWORDS = {'!', '{', 'if', 'then', 'elif', 'else', 'while', 'until', 'do'}
 OPENERS = {'{', 'if', 'while', 'until'}
@@ -248,17 +262,19 @@ class Cmd:
     redirections ((op, target)), the command piped into it, whether it runs on another machine (ssh text), whether
     its folder is unknown (a `cd` to a variable), the command it was read from (an alias), and the variables an
     `export NAME=value` or `unset NAME` that reaches it set ({name: value, None: unset, or UNSURE: set or unset by
-    one that may not reach it}), as they were when it was read."""
-    __slots__ = ('words', 'raws', 'docs', 'pipe_in', 'cwd', 'redirs', 'prev', 'remote', 'unknown', 'origin', 'env')
+    one that may not reach it}), as they were when it was read, and whether it runs inside a heavy job (a child shell
+    of `heavy --kind K bash -c '..'`)."""
+    __slots__ = ('words', 'raws', 'docs', 'pipe_in', 'cwd', 'redirs', 'prev', 'remote', 'unknown', 'origin', 'env',
+                 'job')
 
     def __init__(self, words, raws, pipe_in, cwd, remote=False, unknown=False, env=None):
         self.words, self.raws, self.docs, self.pipe_in, self.cwd = words, raws, [], pipe_in, cwd
         self.redirs, self.prev, self.remote, self.unknown, self.origin = [], None, remote, unknown, None
-        self.env = dict(env or {})
+        self.env, self.job = dict(env or {}), False
 
     def copy(self, words, raws):
         c = Cmd(words, raws, self.pipe_in, self.cwd, self.remote, self.unknown, self.env)
-        c.docs, c.redirs, c.prev, c.origin = self.docs, self.redirs, self.prev, self.origin or self
+        c.docs, c.redirs, c.prev, c.origin, c.job = self.docs, self.redirs, self.prev, self.origin or self, self.job
         return c
 
 
@@ -324,6 +340,7 @@ class Reader:
         self.cmds, self.heredocs, self.cwd, self.remote, self.unknown = [], [], cwd, remote, unknown
         self.env = dict(env or {})
         self.sure = True   # whether the text being read runs for sure in the shell it is read for (eval: its place)
+        self.job = False   # whether the text being read runs inside a heavy job (`heavy --kind K bash -c '..'`)
         self.frames = []   # the groups of this shell open around what is read (an eval's text is read inside them)
         # {variable: how many exports may set it}; the function bodies' commands ((start, stop, their own counts))
         self.touched, self.bodies = {}, []
@@ -351,7 +368,15 @@ class Reader:
     def handed_on(self, ws, depth, sure=True):
         """Read the shell text a simple command hands on (sure: whether the command runs for sure in this shell, which
         an eval's exports need to count). (whether its stdin is read as shell text, whether that text runs on another
-        machine)."""
+        machine). Text a heavy job's command hands on runs inside that job."""
+        saved = self.job
+        self.job = saved or heavy_job(*command_at(ws)) == 'kind'
+        try:
+            return self._handed_on(ws, depth, sure)
+        finally:
+            self.job = saved
+
+    def _handed_on(self, ws, depth, sure):
         ws, k = command_at(ws)
         if k < len(ws) and base(ws[k]) == 'ssh':   # ssh joins its words after the host into the remote shell's text
             args, j = ws[k + 1:], 0
@@ -397,6 +422,7 @@ class Reader:
                         if j > i + 1:
                             self.cmds.append(Cmd(args[i + 1:j], raws[i + 1:j], '', self.cwd, self.remote,
                                                  self.unknown, self.env))
+                            self.cmds[-1].job = self.job
                             self.handed_on(args[i + 1:j], depth + 1)
                         i = j
                     i += 1
@@ -667,7 +693,7 @@ class Reader:
                 else:
                     pipe_in = s[state['pipe']:start] if start is not None and start > state['pipe'] else ''
                     c = Cmd(cmd, rs, pipe_in, self.cwd, self.remote, self.unknown, self.env)
-                    c.redirs, c.prev = mine.get('redirs', []), state['from']
+                    c.redirs, c.prev, c.job = mine.get('redirs', []), state['from'], self.job
                     self.cmds.append(c)
                     mine['cmd'] = c
                     mine['shell'], mine['remote'] = self.handed_on(cmd, depth, place(sep) == 'sure')
@@ -1140,6 +1166,80 @@ def heavy(words, cwd, depth=0, unknown=False):
     return None
 
 
+def heavy_job(ws, k):
+    """How the command word ws[k] runs under heavy, read from the wrappers before it: 'kind' (a `heavy --kind K` job:
+    queued, learned per kind, capped in heavy.slice), 'plain' (`heavy` without --kind) or None (not under heavy)."""
+    found = None
+    for i in range(k):
+        if base(ws[i]) == 'heavy' and not ws[i].startswith('-'):
+            found = found or 'plain'
+            j = i + 1
+            while j < k and ws[j].startswith('-') and ws[j] != '--':
+                if ws[j] == '--kind' or ws[j].startswith('--kind='):
+                    return 'kind'
+                j += 2 if ws[j] in LONG_VALUES['heavy'] else 1
+    return found
+
+
+def test_row(words):
+    """The testCommands row that words are (match_row; flags may stand between its words), or None."""
+    return next((row for row in SETTINGS['testCommands'] if match_row(row['words'], words)), None)
+
+
+def test_run(words, cwd, depth=0, unknown=False):
+    """('', ) when `words` (from the program word on) are a test run (testCommands), (' (the script ..)',) when a
+    package script they run holds one (its text read as heavy() reads it; a command of the script that runs as a
+    heavy job passes), else None. pnpm and yarn run a program of that name when no script has it (`pnpm vitest`)."""
+    if any(w in HELP for w in words[1:]):
+        return None
+    if test_row(words):
+        return ('',)
+    sc = script_of(words)
+    if not sc or depth >= MAX_SCRIPT:
+        return None
+    name, extra, root = sc
+    scripts, path = package_scripts(workspace_root(cwd) if root or unknown else cwd) if cwd else (None, None)
+    text = (scripts or {}).get(name)
+    if not isinstance(text, str):
+        return ('',) if base(words[0]) in ('pnpm', 'yarn') and test_row([name, *extra]) else None
+    r = Reader(os.path.dirname(path))
+    r.read(text + ''.join(' ' + shlex.quote(a) for a in extra))
+    for c in r.cmds:
+        ws, k = command_at(c.words)
+        if k < len(ws) and not c.job and heavy_job(ws, k) != 'kind':
+            p, runner = program(ws, k)
+            if test_run(ws[p:] if runner else ws[k:], c.cwd, depth + 1, c.unknown):
+                return (f' (the "{name}" script of {path}: `{text}`)',)
+    return None
+
+
+def test_reason(cmd, ws, k, p, runner):
+    """The refusal reason when ws (a simple command, its command word at k) is a test run (#1538) that does not run
+    as a heavy job, else None. Only where ruleGuard.testJobs is on: heavy works for this machine's agents."""
+    if cmd.job or heavy_job(ws, k) == 'kind':
+        return None
+    hit = test_run(ws[p:] if runner else ws[k:], cmd.cwd, 0, cmd.unknown)
+    if not hit:
+        return None
+    first = next((i for i, w in enumerate(ws) if not ASSIGN.match(w)), k)   # its wrappers too (`timeout 60 ..`)
+    shown, plain = ' '.join(ws[first:]), ''
+    if heavy_job(ws, k) == 'plain':   # the fix replaces that heavy (and its flags), it does not wrap it again
+        first = next(i for i in range(k) if base(ws[i]) == 'heavy' and not ws[i].startswith('-')) + 1
+        while first < k and ws[first].startswith('-') and ws[first] != '--':
+            first += 2 if ws[first] in LONG_VALUES['heavy'] else 1
+        first += first < k and ws[first] == '--'
+        plain = '`heavy` without --kind is not enough: it is not queued or learned as a test job. '
+    run = shlex.join(ws[first:]) if not any(HID in w for w in ws[first:]) else '<the command>'
+    fix = f'heavy --kind {SETTINGS["testKind"]} --mb {SETTINGS["testMb"]} -- {run}'
+    return (f'Refused by {NAME}: `{shown}`{hit[0]} is a test run, and on this machine an agent\'s test run goes '
+            f'through heavy as a test job (ruleGuard.testJobs). {plain}One agent\'s tests grew to 3.9 GB inside its '
+            'own session, '
+            'which is why every agent holds a large memory reserve; as a heavy job it waits for memory in the queue, '
+            f'its size is learned, and heavy.slice caps it. Run it as `{fix}` (a VAR=value goes before `heavy`; '
+            'in `cd DIR && ..` wrap only the test command). If heavy waits or gives up (exit 76: heavy.slice is '
+            'full), wait and run it through heavy again; never run it bare.')
+
+
 def upstream(repo):
     """The ruleGuard.upstreamRepos pattern `repo` (owner/name, any case) is, or None."""
     if not repo:
@@ -1596,6 +1696,10 @@ def reasons(cmd, ctx, depth=0):
                     'local whole-repo knip run used 3.4 GB for 14 minutes and filled a machine shared by other '
                     'agents. Run what you changed (`vp test run <file>`, `knip --workspace <dir>`, '
                     '`vp run check:changed`) and leave the whole run to CI.')
+    if SETTINGS['testJobs']:
+        why = ctx.run(test_reason, cmd, ws, k, p, runner)
+        if why:
+            return why
     return None
 
 

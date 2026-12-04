@@ -107,7 +107,15 @@
       "heavyCommands": [
         { "words": ["knip"], "scopedBy": ["--workspace", "-W"], "why": "a whole-repo knip run" },
         { "words": ["vp", "test"], "scopedBy": [], "why": "the whole test suite" }
-      ]
+      ],
+      "testJobs": true,
+      "testCommands": [
+        { "words": ["vitest"] },
+        { "words": ["vp", "test"] },
+        { "words": ["python3", "*.test.py"] }
+      ],
+      "testKind": "test",
+      "testMb": 768
     },
     "harnessEnv": [
       { "name": "API_TIMEOUT_MS", "value": "300000" },
