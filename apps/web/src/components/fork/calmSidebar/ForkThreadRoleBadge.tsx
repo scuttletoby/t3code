@@ -1,5 +1,6 @@
 /**
- * Fork (calm sidebar): the role badge in the thread header, "Assistant" or "Orchestrator", for a
+ * Fork (calm sidebar): the role badge in the thread header, "Assistant", "Orchestrator" or
+ * "Sub-orchestrator", for a
  * thread that holds a role now (the same rule as the sidebar's role rows). Shown whether the calm
  * view is on or off: the role is the server's, the view only this device's.
  */
@@ -22,6 +23,10 @@ const TEXT = {
     label: "Orchestrator",
     hint: "This thread is its project's orchestrator (threadRoles in the settings).",
   },
+  subOrchestrator: {
+    label: "Sub-orchestrator",
+    hint: "This thread works under its project's orchestrator (threadRoles in the settings); the orchestrator's side panel lists it.",
+  },
 } as const;
 
 export function ForkThreadRoleBadge(props: { readonly threadRef: ScopedThreadRef }) {
@@ -29,7 +34,7 @@ export function ForkThreadRoleBadge(props: { readonly threadRef: ScopedThreadRef
   const roles = useAtomValue(forkThreadRolesAtom);
   if (thread === null) return null;
   const role = threadRole(thread, roles.get(props.threadRef.environmentId));
-  if (role !== "assistant" && role !== "orchestrator") return null;
+  if (role !== "assistant" && role !== "orchestrator" && role !== "subOrchestrator") return null;
   return (
     <Tooltip>
       <TooltipTrigger
