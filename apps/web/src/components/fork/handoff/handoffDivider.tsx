@@ -8,7 +8,13 @@ import type { LegendListRef } from "@legendapp/list/react";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import { formatTokens } from "@t3tools/shared/usageFormat";
-import { ChevronDownIcon, EraserIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  EraserIcon,
+  LayersIcon,
+  TriangleAlertIcon,
+  type LucideIcon,
+} from "lucide-react";
 import { use, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { cn } from "~/lib/utils";
@@ -19,6 +25,7 @@ import { findRevealRef } from "../../chat/markdownFindContext";
 import { ThreadFindTimelineContext } from "../../chat/ThreadFindProvider";
 import { TimelineRowCtx, type TimelineRow } from "../../chat/timelineRowContext";
 import { TimelineSystemDivider } from "../../chat/TimelineSystemDivider";
+import { slotFillerLine, type SlotFillerLine } from "../slotFiller/slotFillerLine";
 
 /** The server's handoff message id: `handoff:<thread>:<run>`, then optional `:loud` and `:retry1`. */
 const HANDOFF_MESSAGE_PREFIX = "handoff:";
@@ -578,7 +585,7 @@ export function useHiddenSiblingsOutOfFind() {
   return ref;
 }
 
-/** Shared gray system line with chevron and single findable fold panel. */
+/** Shared gray system line with chevron and single findable fold panel (handoffs, and the slot filler's lines). */
 export function HandoffFoldDivider({
   markerAttr,
   label,
@@ -586,13 +593,17 @@ export function HandoffFoldDivider({
   showLabel,
   hideLabel,
   sections,
+  icon = EraserIcon,
+  tone = "neutral",
 }: {
-  readonly markerAttr: "line" | "notes";
+  readonly markerAttr: "line" | "notes" | "slot-filler";
   readonly label: string;
   readonly tokenLabel: string | null;
   readonly showLabel: string;
   readonly hideLabel: string;
   readonly sections: ReadonlyArray<HandoffFoldSection>;
+  readonly icon?: LucideIcon;
+  readonly tone?: "neutral" | "danger";
 }) {
   const ctx = use(TimelineRowCtx);
   const [open, setOpen] = useState(false);
@@ -619,6 +630,7 @@ export function HandoffFoldDivider({
       ref={ref}
       data-fork-handoff-line={markerAttr === "line" ? "" : undefined}
       data-fork-handoff-notes-line={markerAttr === "notes" ? "" : undefined}
+      data-fork-slot-filler-line={markerAttr === "slot-filler" ? "" : undefined}
       className="[&~*]:hidden"
     >
       <TimelineSystemDivider
@@ -626,7 +638,7 @@ export function HandoffFoldDivider({
         detail={
           tokenLabel !== null ? (
             <>
-              <span>{tokenLabel}</span>
+              <span className="min-w-0 truncate">{tokenLabel}</span>
               {chevron}
             </>
           ) : (
@@ -634,7 +646,8 @@ export function HandoffFoldDivider({
           )
         }
         showDetailSeparator={tokenLabel !== null}
-        icon={EraserIcon}
+        icon={icon}
+        tone={tone}
         actionLabel={open ? hideLabel : showLabel}
         onAction={() => setOpen((value) => !value)}
       />
@@ -798,10 +811,37 @@ function HandoffWrite({ row }: { readonly row: MessageRow }) {
   return <div ref={ref} data-fork-handoff-write="" className="[&~*]:hidden" />;
 }
 
-/** The handoff's line for its first message; nothing for the write turn's prompt; else nothing. */
+/**
+ * Fork: a slot filler message as one gray line ("Slot filler · starting ... on mac"), its whole text in the
+ * fold for reading and thread find; a failure or a stopped marker keeps the danger tone and a warning icon.
+ */
+function SlotFillerFold({
+  rowId,
+  line,
+}: {
+  readonly rowId: string;
+  readonly line: SlotFillerLine;
+}) {
+  return (
+    <HandoffFoldDivider
+      markerAttr="slot-filler"
+      label="Slot filler"
+      tokenLabel={line.summary === "" ? null : line.summary}
+      showLabel="Show the slot filler's message"
+      hideLabel="Hide the slot filler's message"
+      sections={[{ key: `slot-filler:${rowId}`, title: "Slot filler", text: line.text }]}
+      icon={line.failure ? TriangleAlertIcon : LayersIcon}
+      tone={line.failure ? "danger" : "neutral"}
+    />
+  );
+}
+
+/** The handoff's line for its first message; nothing for the write turn's prompt; the slot filler's line; else nothing. */
 export function Label({ row }: { readonly row: MessageRow }) {
   const handoff = handoffFirstMessage(row);
   if (handoff !== null) return <HandoffLine rowId={row.id} handoff={handoff} />;
   if (isHandoffWrite(row)) return <HandoffWrite row={row} />;
+  const filler = slotFillerLine(row);
+  if (filler !== null) return <SlotFillerFold rowId={row.id} line={filler} />;
   return null;
 }
