@@ -55,6 +55,7 @@ import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as ThreadStarters from "./threadStarters.ts";
 
 const PROJECT = ProjectId.make("project:wide");
 const NARROW_PROJECT = ProjectId.make("project:narrow");
@@ -203,6 +204,8 @@ const withToolkits = <A, E>(
     readonly runNow: (taskId: string, params?: object) => Effect.Effect<string | undefined>;
     /** The `hostToolsOutsideInput` setting now (the calls' saves included). */
     readonly marks: Effect.Effect<Readonly<Record<string, true>>>;
+    /** The starter recorded for a thread (threadStarters.ts). */
+    readonly starterOf: (threadId: ThreadId) => Effect.Effect<ThreadStarters.ThreadStarter | null>;
   }) => Effect.Effect<A, E>,
   options: {
     readonly caller?: boolean;
@@ -283,6 +286,7 @@ const withToolkits = <A, E>(
     Layer.mock(PeerLinks.PeerLinks)({}),
     Layer.mock(RemoteDelegation.RemoteDelegation)({}),
     Layer.mock(ThreadSearch.ThreadSearch)({}),
+    ThreadStarters.layer,
   ).pipe(
     Layer.provideMerge(
       ServerConfig.layerTest(process.cwd(), { prefix: "t3-schedule-fork-mcp-profile-" }).pipe(
@@ -357,7 +361,12 @@ const withToolkits = <A, E>(
         Effect.provide(context),
         Effect.orDie,
       );
-      return yield* body({ recorded, schedule, fork, runNow, marks });
+      const starterOf = (threadId: ThreadId) =>
+        ThreadStarters.ThreadStarters.pipe(
+          Effect.flatMap((store) => store.startedBy(threadId)),
+          Effect.provide(context),
+        );
+      return yield* body({ recorded, schedule, fork, runNow, marks, starterOf });
     }),
   ).pipe(Effect.orDie);
 };
@@ -873,3 +882,17 @@ describe("a thread marked outside input keeps host tools to reading in what it s
     ),
   );
 });
+
+it.effect("a fork another thread makes records that thread as its starter (#808)", () =>
+  withToolkits({}, ({ recorded, fork, starterOf }) =>
+    Effect.gen(function* () {
+      expect(yield* fork(WIDE)).toBeUndefined();
+      const made = recorded.dispatched[0] as { readonly targetThreadId?: ThreadId } | undefined;
+      expect(made?.targetThreadId).toBeDefined();
+      expect(yield* starterOf(made!.targetThreadId!)).toEqual({
+        environmentId: null,
+        threadId: CALLER,
+      });
+    }),
+  ),
+);
