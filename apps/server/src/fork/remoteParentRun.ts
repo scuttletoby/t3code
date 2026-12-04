@@ -2,7 +2,7 @@
  * Fork: the parent run a remote `delegate_task` goes under when the parent has no active run: its
  * settled latest run while a live background subagent of the caller's instance runs, as a local
  * `delegate_task` does. Same checks: not archived or deleted, the caller's instance owns it; any
- * other case or a failed read gives nothing, so `parent_not_active` stands.
+ * other case or a failed read gives nothing, so `parent_not_active` stands. Record: remoteParentRunRecord.ts.
  */
 import type { OrchestrationV2Run } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";

@@ -1,8 +1,7 @@
 /**
- * Fork: the record here of a remote delegated task whose parent run has settled while a
- * native background subagent of its instance still runs, as a local task's record is
- * (`backgroundSubagentOutlivesRun`). Without one, the record is refused as before. The harness
- * is upstream's RemoteDelegatedTask.test.ts's.
+ * Fork: a remote task's record under a settled parent run while a background subagent of its instance
+ * runs (also once the parent's next turn started during the launch), refused without one; a record
+ * under an active run reads no shell. Harness: upstream's RemoteDelegatedTask.test.ts.
  */
 import { assert, it } from "@effect/vitest";
 import {
@@ -56,6 +55,8 @@ const layerOffers = Layer.effect(
   Offers,
   Ref.make<ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>>([]),
 );
+/** Set by a test: the parent's shell cannot be read. */
+let shellFails = false;
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerTest = Layer.mergeAll(
   layerDatabase,
@@ -63,7 +64,17 @@ const layerTest = Layer.mergeAll(
   ProviderReplayHarness.layerWithRegistry(
     { name: "remote-delegated-task" },
     ProviderAdapterRegistry.layerFromAdapters([adapter]),
-    { databaseLayer: layerDatabase, runEffectWorker: false },
+    {
+      databaseLayer: layerDatabase,
+      runEffectWorker: false,
+      wrapProjectionStore: (store) => ({
+        ...store,
+        getThreadShell: (threadId) =>
+          shellFails
+            ? Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }))
+            : store.getThreadShell(threadId),
+      }),
+    },
   ),
 ).pipe(
   Layer.provide(
@@ -198,18 +209,22 @@ const remoteChild = {
 };
 
 /** Ends the parent's run; `background`: a native background subagent of its instance still runs. */
-const settle = (parent: Effect.Success<ReturnType<typeof seedLiveParent>>, background: boolean) =>
+const settle = (
+  parent: Effect.Success<ReturnType<typeof seedLiveParent>>,
+  background: boolean,
+  runId: RunId = parent.runId,
+) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const sink = yield* EventSink.EventSinkV2;
     const now = yield* DateTime.now;
     const projection = yield* orchestrator.getThreadProjection(parent.threadId);
-    const run = projection.runs.find((candidate) => candidate.id === parent.runId)!;
+    const run = projection.runs.find((candidate) => candidate.id === runId)!;
     yield* sink.write({
-      commandId: CommandId.make(`command:settle:${parent.threadId}`),
+      commandId: CommandId.make(`command:settle:${runId}`),
       events: [
         {
-          id: EventId.make(`event:settle-provider-thread:${parent.threadId}`),
+          id: EventId.make(`event:settle-provider-thread:${runId}`),
           type: "provider-thread.updated",
           threadId: parent.threadId,
           driver,
@@ -224,17 +239,82 @@ const settle = (parent: Effect.Success<ReturnType<typeof seedLiveParent>>, backg
           },
         },
         {
-          id: EventId.make(`event:settle-run:${parent.threadId}`),
+          id: EventId.make(`event:settle-run:${runId}`),
           type: "run.updated",
           threadId: parent.threadId,
-          runId: parent.runId,
-          nodeId: parent.rootNodeId,
+          runId,
+          nodeId: run.rootNodeId!,
           providerInstanceId: instanceId,
           occurredAt: now,
           payload: { ...run, status: "completed", completedAt: now },
         },
       ],
     });
+  });
+
+/** The parent starts its next turn (a user message, or another child's result, woke it). */
+const startNext = (parent: Effect.Success<ReturnType<typeof seedLiveParent>>, ordinal: number) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const projection = yield* orchestrator.getThreadProjection(parent.threadId);
+    const first = projection.runs.find((candidate) => candidate.id === parent.runId)!;
+    const runId = RunId.make(`${parent.runId}:${ordinal}`);
+    const rootNodeId = NodeId.make(`${parent.rootNodeId}:${ordinal}`);
+    yield* sink.write({
+      commandId: CommandId.make(`command:start:${runId}`),
+      events: [
+        {
+          id: EventId.make(`event:start-node:${runId}`),
+          type: "node.updated",
+          threadId: parent.threadId,
+          runId,
+          nodeId: rootNodeId,
+          driver,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: rootNodeId,
+            threadId: parent.threadId,
+            runId,
+            parentNodeId: null,
+            rootNodeId,
+            kind: "root_turn",
+            status: "running",
+            countsForRun: true,
+            providerThreadId: first.providerThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            runtimeRequestId: null,
+            checkpointScopeId: null,
+            startedAt: now,
+            completedAt: null,
+          },
+        },
+        {
+          id: EventId.make(`event:start-run:${runId}`),
+          type: "run.updated",
+          threadId: parent.threadId,
+          runId,
+          nodeId: rootNodeId,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            ...first,
+            id: runId,
+            ordinal,
+            userMessageId: MessageId.make(`message:start-user:${runId}`),
+            rootNodeId,
+            status: "running",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: null,
+          },
+        },
+      ],
+    });
+    return runId;
   });
 
 const requestFor = (parent: Effect.Success<ReturnType<typeof seedLiveParent>>) => ({
@@ -272,6 +352,91 @@ it.layer(layerTest)("a remote task after its parent's run settled", (it) => {
       const parent = yield* seedLiveParent("settled-idle");
       yield* settle(parent, false);
       const exit = yield* Effect.exit(orchestrator.dispatch(requestFor(parent)));
+      assert.isTrue(Exit.isFailure(exit));
+      assert.equal((yield* orchestrator.getThreadProjection(parent.threadId)).subagents.length, 0);
+    }),
+  );
+
+  it.effect(
+    "is recorded under that run when the parent started its next turn while the task launched there",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const parent = yield* seedLiveParent("settled-then-next-turn");
+        yield* settle(parent, true);
+        // delegate chose the settled run, then the parent woke before the record arrived.
+        const next = yield* startNext(parent, 2);
+        yield* orchestrator.dispatch(requestFor(parent));
+        const { subagents, runs } = yield* orchestrator.getThreadProjection(parent.threadId);
+        assert.equal(subagents.length, 1);
+        assert.equal(subagents[0]?.runId, parent.runId);
+        assert.equal(runs.find((run) => run.id === next)?.status, "running");
+      }),
+  );
+
+  it.effect("is refused when the next turn started and nothing of its instance runs", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const parent = yield* seedLiveParent("settled-idle-next-turn");
+      yield* settle(parent, false);
+      yield* startNext(parent, 2);
+      const exit = yield* Effect.exit(orchestrator.dispatch(requestFor(parent)));
+      assert.isTrue(Exit.isFailure(exit));
+      assert.equal((yield* orchestrator.getThreadProjection(parent.threadId)).subagents.length, 0);
+    }),
+  );
+
+  it.effect("is refused under an older run once a newer one has settled too", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const parent = yield* seedLiveParent("settled-twice");
+      yield* settle(parent, true);
+      const next = yield* startNext(parent, 2);
+      yield* settle(parent, true, next);
+      yield* startNext(parent, 3);
+      const exit = yield* Effect.exit(orchestrator.dispatch(requestFor(parent)));
+      assert.isTrue(Exit.isFailure(exit));
+      assert.equal((yield* orchestrator.getThreadProjection(parent.threadId)).subagents.length, 0);
+    }),
+  );
+});
+
+it.layer(layerTest)("a remote task during its parent's turn", (it) => {
+  it.effect("is recorded under the active run", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const parent = yield* seedLiveParent("active");
+      yield* orchestrator.dispatch(requestFor(parent));
+      const { subagents } = yield* orchestrator.getThreadProjection(parent.threadId);
+      assert.equal(subagents.length, 1);
+      assert.equal(subagents[0]?.runId, parent.runId);
+    }),
+  );
+
+  it.effect(
+    "is recorded under the active run without a shell read, so a failed read does not refuse it",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const parent = yield* seedLiveParent("active-shell-fails");
+        shellFails = true;
+        const exit = yield* Effect.exit(orchestrator.dispatch(requestFor(parent)));
+        shellFails = false;
+        assert.isTrue(Exit.isSuccess(exit), JSON.stringify(exit));
+        const { subagents } = yield* orchestrator.getThreadProjection(parent.threadId);
+        assert.equal(subagents.length, 1);
+        assert.equal(subagents[0]?.runId, parent.runId);
+      }),
+  );
+
+  it.effect("after its run settled is refused when the parent's shell cannot be read", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const parent = yield* seedLiveParent("settled-shell-fails");
+      yield* settle(parent, true);
+      shellFails = true;
+      const exit = yield* Effect.exit(orchestrator.dispatch(requestFor(parent)));
+      shellFails = false;
       assert.isTrue(Exit.isFailure(exit));
       assert.equal((yield* orchestrator.getThreadProjection(parent.threadId)).subagents.length, 0);
     }),
