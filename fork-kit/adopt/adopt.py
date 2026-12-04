@@ -14,8 +14,8 @@ admin on the repository). Python standard library only. Usage: README.md next to
 import argparse, difflib, json, re, subprocess, sys
 from pathlib import Path
 
-REPOSITORY = re.compile(r'^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$')
-SECRET_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+REPOSITORY = re.compile(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+')
+SECRET_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 TOP_KEYS = ('rulesets', 'actions', 'secrets')
 RULESET_KEYS = ('name', 'target', 'enforcement', 'conditions', 'rules', 'bypass_actors')
 TARGETS = ('branch', 'tag')
@@ -32,6 +32,11 @@ PUSH_RULE_TYPES = ('file_path_restriction', 'max_file_path_length', 'file_extens
 # out wants the strong value, so it is compared like a named one (and GitHub leaving it out reads as that value).
 STRONG_DEFAULTS = {'required_status_checks': {'do_not_enforce_on_create': False},
                    'workflows': {'do_not_enforce_on_create': False}}
+# Rule parameters a template must name: left out, any value would match, including one that weakens the rule (no
+# approval needed).
+NAMED_PARAMETERS = {'pull_request': ('required_approving_review_count',)}
+# What a bypass actor must name: left out, it would match any actor (who) or any mode (always or pull_request).
+BYPASS_ACTOR_KEYS = ('actor_id', 'actor_type', 'bypass_mode')
 # The Actions settings a template may name: key -> (allowed values, the endpoint under repos/<repo>/ that holds it).
 ACTIONS = {
     'enabled': ((True, False), 'actions/permissions'),
@@ -86,7 +91,7 @@ def _ruleset(where, raw):
     _keys(f'{where} conditions', raw['conditions'], ('ref_name',), ('ref_name',))
     ref = raw['conditions']['ref_name']
     _keys(f'{where} conditions.ref_name', ref, ('include', 'exclude'), ('include',))
-    include = _strings(f'{where} conditions.ref_name.include', ref['include'], empty_ok=False)
+    include = _strings(f'{where} conditions.ref_name.include', ref['include'], empty_ok=True)   # GitHub allows []
     exclude = _strings(f'{where} conditions.ref_name.exclude', ref.get('exclude', []), empty_ok=True)
     if not isinstance(raw['rules'], list) or not raw['rules']:
         raise TemplateError(f'{where}: "rules" must be a non-empty list')
@@ -107,12 +112,22 @@ def _ruleset(where, raw):
         seen.add(rule['type'])
         if 'parameters' in rule and not isinstance(rule['parameters'], dict):
             raise TemplateError(f'{where} rule {rule["type"]}: "parameters" must be an object')
+        unnamed = [k for k in NAMED_PARAMETERS.get(rule['type'], ()) if k not in rule.get('parameters', {})]
+        if unnamed:
+            raise TemplateError(f'{where} rule {rule["type"]}: "parameters" must name {unnamed[0]}')
         rules.append({'type': rule['type'], **({'parameters': rule['parameters']} if 'parameters' in rule else {})})
     out = {'name': name, 'target': raw['target'], 'enforcement': enforcement,
            'conditions': {'ref_name': {'include': include, 'exclude': exclude}}, 'rules': rules}
     actors = raw.get('bypass_actors', [])   # left out: nobody may bypass (GitHub's own default)
     if not isinstance(actors, list) or not all(isinstance(a, dict) for a in actors):
         raise TemplateError(f'{where}: "bypass_actors" must be a list of objects')
+    for i, actor in enumerate(actors):
+        _keys(f'{where} bypass_actors[{i}]', actor, BYPASS_ACTOR_KEYS, BYPASS_ACTOR_KEYS)
+        if actor['actor_id'] is not None and type(actor['actor_id']) is not int:
+            raise TemplateError(f'{where} bypass_actors[{i}]: "actor_id" must be a number or null')
+        for key in ('actor_type', 'bypass_mode'):
+            if not isinstance(actor[key], str) or not actor[key]:
+                raise TemplateError(f'{where} bypass_actors[{i}]: "{key}" must be a non-empty string')
     out['bypass_actors'] = actors
     return out
 
@@ -141,7 +156,7 @@ def parse_template(raw):
     for i, secret in enumerate(secrets):
         _keys(f'secrets[{i}]', secret, ('name', 'why'), ('name', 'why'))
         name, why = secret['name'], secret['why']
-        if not isinstance(name, str) or not SECRET_NAME.match(name):
+        if not isinstance(name, str) or not SECRET_NAME.fullmatch(name):
             raise TemplateError(f'secrets[{i}]: name {name!r} is not a secret name (letters, digits, _)')
         if not isinstance(why, str) or not why.strip():
             raise TemplateError(f'secret {name}: "why" is empty (say what needs it, or drop the secret)')
@@ -271,7 +286,7 @@ def _short(value):
 
 def _ruleset_summary(r):
     ref = r['conditions']['ref_name']
-    return (f'{r["target"]}, {r["enforcement"]}, include {", ".join(ref["include"])}'
+    return (f'{r["target"]}, {r["enforcement"]}, include {", ".join(ref["include"]) or "(none)"}'
             + (f', exclude {", ".join(ref["exclude"])}' if ref['exclude'] else '')
             + f'; rules {", ".join(x["type"] for x in r["rules"])}')
 
@@ -439,7 +454,7 @@ def cli(argv=None, gh=None, out=print, err=None):
             for r in template['rulesets']:
                 out(f'ruleset "{r["name"]}": {_ruleset_summary(r)}')
             return 0
-        if not REPOSITORY.match(a.repo) or a.repo.split('/')[1] in ('.', '..'):
+        if not REPOSITORY.fullmatch(a.repo) or a.repo.split('/')[1] in ('.', '..'):
             raise TemplateError(f'--repo {a.repo!r} is not owner/name')
         state = read_repo(gh, a.repo)
         if a.command == 'show':
