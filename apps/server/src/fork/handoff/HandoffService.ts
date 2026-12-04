@@ -47,6 +47,7 @@ import {
   accountMoveOf,
   type HandoffAccountInput,
   handoffAccountPlan,
+  limitFailureCounts,
 } from "./handoffAccount.ts";
 import * as HandoffAccountMoves from "./handoffAccountMoves.ts";
 import { handoffModelPlan, handoffModelPolicyOn } from "./handoffModel.ts";
@@ -286,7 +287,7 @@ export const make = Effect.gen(function* () {
       current: Effect.Success<typeof serverSettings.getSettings>,
       thread: Effect.Success<ReturnType<typeof projections.getThread>>,
       selection: Effect.Success<ReturnType<typeof projections.getThread>>["modelSelection"],
-      threadLimitHit = false,
+      limitHit?: { readonly resetAt: string | null },
     ) {
       const order = AccountOrder.orderThatApplies(current, thread.projectId);
       if (order === undefined || order.length === 0 || Option.isNone(pacer)) return null;
@@ -318,7 +319,8 @@ export const make = Effect.gen(function* () {
         blocked,
         rule: accountThreadRuleOf(current.accountThreadRules, thread.id),
         ...(lastMove === null ? {} : { lastMove: { move: lastMove, nowMs } }),
-        threadLimitHit,
+        threadLimitHit: limitHit !== undefined,
+        threadLimitResetAt: limitHit?.resetAt,
       };
       return { input, nowMs };
     },
@@ -338,9 +340,9 @@ export const make = Effect.gen(function* () {
       current: Effect.Success<typeof serverSettings.getSettings>,
       thread: Effect.Success<ReturnType<typeof projections.getThread>>,
       selection: Effect.Success<ReturnType<typeof projections.getThread>>["modelSelection"],
-      threadLimitHit: boolean,
+      limitHit: { readonly resetAt: string | null } | undefined,
     ) {
-      const read = yield* accountInput(current, thread, selection, threadLimitHit);
+      const read = yield* accountInput(current, thread, selection, limitHit);
       if (read === null) return null;
       const plan = handoffAccountPlan(read.input);
       return plan === null ? null : { ...plan, keep: accountMoveOf(read.input, plan, read.nowMs) };
@@ -515,7 +517,8 @@ export const make = Effect.gen(function* () {
 
   /**
    * The thread's latest run, when it failed at its account's usage limit (its root error's class,
-   * as upstream's limit recovery reads it); undefined for any other run or none.
+   * as upstream's limit recovery reads it) and the error's reset time, when it gives one, has not
+   * passed (`limitFailureCounts`); undefined for any other run or none.
    */
   const lastRunLimitHit = Effect.fn("HandoffService.lastRunLimitHit")(function* (
     threadId: ThreadId,
@@ -527,9 +530,13 @@ export const make = Effect.gen(function* () {
       turnItemRunIds: [latest.id],
       turnItemTypes: ["error"],
     });
-    return latestRootProviderFailure(latest, turnItems)?.class === "usage_limit"
-      ? latest.id
-      : undefined;
+    const failure = latestRootProviderFailure(latest, turnItems);
+    if (failure?.class !== "usage_limit") return undefined;
+    const resetAt = failure.resetAt ?? null;
+    if (!limitFailureCounts(resetAt, DateTime.toEpochMillis(yield* DateTime.now))) {
+      return undefined;
+    }
+    return { runId: latest.id, resetAt };
   });
 
   // The cause last logged for a thread whose handoff cannot run; cleared when it can again.
@@ -558,12 +565,13 @@ export const make = Effect.gen(function* () {
       return null;
     }
     const records = yield* withStores(readHandoffRecords(threadId));
-    const limitHitRunId = yield* lastRunLimitHit(threadId, records.runs);
+    const limitHit = yield* lastRunLimitHit(threadId, records.runs);
+    const limitHitRunId = limitHit?.runId;
     const account = yield* accountPlan(
       current,
       thread,
       resolved.settings.modelSelection ?? thread.modelSelection,
-      limitHitRunId !== undefined,
+      limitHit,
     );
     return {
       ...resolved,
