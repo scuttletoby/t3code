@@ -18,3 +18,12 @@ update failed while the server is still not on that version. Each row has the st
 own button: **Update** (or **Retry**) when the machine updates itself, the copy-the-command button
 when it cannot. The rows stay until the versions match, also after upstream's banner was dismissed.
 A machine not connected now lists nothing, as its last version may be stale.
+
+The page also lists, under **Pairing that needs you**
+([#808](https://github.com/scuttletoby/t3code/issues/808) row 7, part 3), the pairing steps that
+wait on you: a saved machine where this device waits for approval (with where to approve it and the
+code, as the connection status gives them), and a machine link that expired or ends within 5 days
+(the same rule as Settings → Connections: link it again with a new pairing code from the linked
+machine). Each row has a **Connections** button. The links come from each connected machine's link
+list, asked once when the page opens; a link that is only unreachable or failing is not listed, since
+no pairing step fixes it, and a machine whose list could not be read is named. No server change.

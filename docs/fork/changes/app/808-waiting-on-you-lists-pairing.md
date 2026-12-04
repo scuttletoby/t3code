@@ -1,0 +1,5 @@
+- Change: **Pairing that needs you**, a new part of Waiting on you, lists each saved machine where this device waits for approval (with where to approve and the code) and each machine link that expired or ends within 5 days (link it again with a new pairing code), each with a **Connections** button; read from the connection statuses the app holds and each connected machine's link list.
+- Why: A pending approval or an expired link waits on the owner but showed only in Settings → Connections, so agents on one machine silently stopped reaching another (#808 row 7, part 3).
+- Setting: `client.ownerQuestionsPage`
+- Default: on (owner decision)
+- PR: [#808](https://github.com/scuttletoby/t3code/issues/808)
