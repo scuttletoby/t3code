@@ -122,6 +122,9 @@ describe("agent turn start paths stay behind the work gate", () => {
         // Fork: only hands the registry to the handoff checks above; its resume is a
         // `message.dispatch` command (an outbox effect) from a scheduler sweep.
         "fork/limitResumeAccount.ts",
+        // Fork: only reads the target run's turn capabilities; it moves parked steers into a run
+        // that is already starting or running by `queued-message.promote-to-steer` commands.
+        "fork/steerIn.ts",
         // Lists provider instances.
         "mcp/OrchestratorMcpService.ts",
         // Reads capabilities; turns are outbox effects.
