@@ -55,6 +55,12 @@ test("a large vitest package is sliced on every shard, the rest stay whole", () 
   assert.deepEqual(whole(shards), [["script"], ["a"]]);
 });
 
+test("slices the CLI-heavy scripts package even below the file-count threshold", () => {
+  const shards = assign([pkg("@t3tools/scripts", SPLIT_AT - 1), pkg("small", 3)], 2);
+  assert.deepEqual(split(shards), [["@t3tools/scripts"], ["@t3tools/scripts"]]);
+  assert.deepEqual(whole(shards), [["small"], []]);
+});
+
 test("every package lands on exactly one shard, and spare shards stay empty", () => {
   assert.deepEqual(whole(assign([pkg("only", 3)], 3)), [["only"], [], []]);
 });
