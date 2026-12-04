@@ -488,7 +488,9 @@ class ProjectTests(unittest.TestCase):
         new = {**self.index['forkCi'], 'tag': 'ci/v4', 'sha': 'b' * 40}
         pin_file = self.root / project.PIN_FILE
         old_pin = self.index['forkCi']
-        schedule = lambda pin: project.pin_workflow(pin).replace('41 5 * * 2', '45 6 * * 3')
+        def schedule(pin):
+            step = f'      - uses: owner/fork/fork-ci/actions/doc-check@{pin["sha"]} # {pin["tag"]}\n'
+            return project.pin_workflow(pin).replace('41 5 * * 2', '45 6 * * 3') + step
         project.write_files(self.root, {project.PIN_FILE: project.file_text({**old_pin,
                             'files': {'pinned/pinned.py': 'c' * 40}}),
                             project.PIN_WORKFLOW: schedule(old_pin)})
@@ -565,6 +567,11 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(project.load_json(self.root / project.PIN_FILE)['tag'], new['tag'])
         self.assertEqual((self.root / project.PIN_WORKFLOW).read_text(), project.pin_workflow(new))
         self.assertFalse((self.root / '.git/fork-adopt-pin.json').exists())
+
+    def test_verify_app_flag_cannot_start_a_pin_write(self):
+        with patch.object(project, 'local_pin_update') as write, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(project.main(['pin', '--write', '--verify-app', 'build-app']), 1)
+            write.assert_not_called()
 
     def test_generated_github_template_reads_check_and_secret_requirements_from_index(self):
         index = project.parse_index({**self.index, 'workflow': '.github/workflows/ci.yml',

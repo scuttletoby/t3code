@@ -284,13 +284,13 @@ def upgrade_files(root, index, new, gh):
     for name, original, refs in workflow_pins(root, old['repo']):
         if any(match[2] not in (old['sha'], new['sha']) for match in refs.finditer(original)):
             raise TemplateError(f'{name} has a different fork CI pin. Reconcile it before updating the index.')
+        updated = original
         if name == PIN_WORKFLOW and old.get('scheduled', True):
             old_checkout, new_checkout = pin_checkout(old), pin_checkout(new)
             if original.count(old_checkout) + original.count(new_checkout) != 1:
                 raise TemplateError(f'{name} has a different runtime checkout. Reconcile it before updating the pin.')
             updated = original.replace(old_checkout, new_checkout, 1)
-        else:
-            updated = refs.sub(lambda m: m[1] + new['sha'] + m[3].replace(old['tag'], new['tag']), original)
+        updated = refs.sub(lambda m: m[1] + new['sha'] + m[3].replace(old['tag'], new['tag']), updated)
         if original != updated:
             files[name] = updated
     if location(root, PIN_FILE).exists():
@@ -511,6 +511,8 @@ def main(argv=None, gh=gh_run):
     try:
         if (a.write or a.open_pr) and (a.command != 'pin' or a.template or (a.write and a.open_pr)):
             raise TemplateError('--write and --open-pr are alternatives and apply only to pin on the checkout index')
+        if a.verify_app and a.command != 'apps':
+            raise TemplateError('--verify-app applies only to apps')
         if a.command == 'init':
             repo, fork = repo_name(a.repo), repo_name(a.fork)
             if bool(a.workflow) == bool(a.test_json):
@@ -554,8 +556,6 @@ def main(argv=None, gh=gh_run):
         index = parse_index(load_json(a.template or location(root, INDEX)))
         if a.command == 'check':
             return 0
-        if a.verify_app and a.command != 'apps':
-            raise TemplateError('--verify-app applies only to apps')
         if a.command == 'apps':
             return apps(index, a.verify_app)
         if a.command == 'github-template':
