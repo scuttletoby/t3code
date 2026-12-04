@@ -99,8 +99,9 @@ class Sizer:
 class Sized:
     """One class of the report: bytes per device, what could not be read, or why it was not measured."""
 
-    def __init__(self, name):
+    def __init__(self, name, unread_noun):
         self.name, self.by_dev, self.problems, self.note = name, {}, [], None
+        self.unread_noun = unread_noun
         self.unread = []        # entries it could not tell are this class's: named, and the rest still counts
 
     def add(self, sized):
@@ -159,7 +160,7 @@ def expand(cfg, text):
 
 def measure(cfg, sizer, name, source, docker):
     """One class, measured. `docker` gives (sizes, folder) of Docker's volumes."""
-    sized = Sized(name)
+    sized = Sized(name, 'worktree' if source == 'rule:worktrees' else 'folder')
     if source is None:
         sized.note = 'no rule yet'
     elif source == 'rule:worktrees':
@@ -199,9 +200,22 @@ def measure(cfg, sizer, name, source, docker):
                         sized.add(sizer.size(os.path.join(folder, entry)))
     elif source == 'rule:idle':
         for root in sorted(cfg.idle_roots):     # without folders the rule looks at nothing
+            if os.path.realpath(root) != root:
+                continue
             for entry in _names(root, sized):
-                if idle.folder_of(cfg, root, entry) is not None:
-                    sized.add(sizer.size(os.path.join(root, entry)))
+                folder = idle.folder_of(cfg, root, entry)
+                if folder is None:
+                    continue
+                path = os.path.join(root, entry)
+                try:
+                    if folder.holds and not idle.matches_holds(path, folder, os.lstat(path)):
+                        continue
+                except FileNotFoundError:
+                    continue
+                except OSError as ex:
+                    sized.unread.append(f'{ex.filename or path}: {ex.strerror}')
+                    continue
+                sized.add(sizer.size(path))
     elif source == 'rule:docker':
         if not cfg.docker_enabled:
             sized.note = 'off'              # as in a plan: Docker is not even asked
@@ -492,7 +506,7 @@ def _report(cfg, say, docker, host, disk_of, mounts, locked, out=None, mark=True
             elsewhere = home_dev is not None and any(dev != home_dev for dev, n in sized.by_dev.items() if n)
             text = f'{sized.name} {gb(sized.total)}' + (' (on another disk)' if elsewhere else '')
             if sized.unread:
-                text += f' (could not read {count(len(sized.unread), "worktree")}: {_problems(sized.unread)})'
+                text += f' (could not read {count(len(sized.unread), sized.unread_noun)}: {_problems(sized.unread)})'
             parts.append(text)
     if disk_problem is None:
         counted = sum(s.by_dev.get(home_dev, 0) for s in classes)
