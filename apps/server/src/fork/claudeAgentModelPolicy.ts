@@ -162,8 +162,9 @@ type SkillCall = {
 
 /**
  * Where T3 reads a skill without a plugin prefix: its skill list's folders in its order (managed,
- * config, project), and the legacy command folders (`<name>.md`, run as a skill of that name). The
- * hook does not see launch args, so `--add-dir` folders are not read.
+ * config, project), and the legacy command folders (`<name>.md` or `<name>/SKILL.md`, run as a skill
+ * of that name). The hook does not see launch args, so `--add-dir` folders are not read, nor are the
+ * folders above the project.
  */
 function claudeSkillPlaces(
   path: Path.Path,
@@ -248,8 +249,8 @@ const claudeSkillCallPick = Effect.fn("claudeSkillCallPick")(function* (
   const skills = yield* discoverClaudeSkills({ homePath: configDir }, input.cwd, environment);
   const listed = skills.find((candidate) => candidate.name === name)?.path;
   // A plugin's skill is named with its plugin's prefix; a folder's by its folder, trimmed as the
-  // skill list does, and a command by its file name. A folder without a SKILL.md is not a skill;
-  // a command in a subfolder is not read.
+  // skill list does, and a command by its file name or its folder's. A folder without a SKILL.md is
+  // not a skill; a command in a subfolder is not read.
   const found: Array<string> = listed === undefined ? [] : [listed];
   if (!name.includes(":")) {
     const places = claudeSkillPlaces(
@@ -273,18 +274,26 @@ const claudeSkillCallPick = Effect.fn("claudeSkillCallPick")(function* (
         if (!found.includes(file) && (yield* exists(file))) found.push(file);
       }
     }
+    // A command is `<name>.md`, or a folder `<name>` with a SKILL.md (its file name in any case).
     for (const folder of places.commands) {
       for (const entry of yield* entriesOf(folder)) {
-        if (entry !== `${name}.md`) continue;
-        const file = path.join(folder, entry);
-        if (yield* exists(file)) found.push(file);
+        if (entry === `${name}.md`) {
+          const file = path.join(folder, entry);
+          if (yield* exists(file)) found.push(file);
+        } else if (entry === name) {
+          for (const inner of yield* entriesOf(path.join(folder, entry))) {
+            if (inner.toLowerCase() !== "skill.md") continue;
+            const file = path.join(folder, entry, inner);
+            if (yield* exists(file)) found.push(file);
+          }
+        }
       }
     }
   }
   const first = found[0];
   if (first === undefined) {
     return unreadableSkill(
-      `T3 does not find the skill ${name} among Claude's skills it reads (managed, user, project and plugin skills, and commands named ${name}.md): a skill bundled with Claude Code, an MCP server's, or one in another folder cannot be read`,
+      `T3 does not find the skill ${name} among Claude's skills it reads (managed, user, project and plugin skills, and commands named ${name}.md or ${name}/SKILL.md): a skill bundled with Claude Code, an MCP server's, or one in another folder cannot be read`,
     );
   }
   const copies: Array<{ readonly file: string; readonly copy: SkillCopy & { kind: "read" } }> = [];

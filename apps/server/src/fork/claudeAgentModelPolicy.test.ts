@@ -462,6 +462,16 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
     yield* command(userCommands, "dropped-cmd", opusHigh);
     // A command in a subfolder is not read.
     yield* command(path.join(userCommands, "frontend"), "nested", opusHigh);
+    // A command written as a folder (`commands/<name>/SKILL.md`, the file name in any case) is a
+    // command of the folder's name, one more copy of it.
+    const folderCommand = (dir: string, name: string, file: string, text: string) =>
+      Effect.gen(function* () {
+        yield* fileSystem.makeDirectory(path.join(dir, name), { recursive: true });
+        yield* fileSystem.writeFileString(path.join(dir, name, file), text);
+      });
+    yield* folderCommand(ownCommands, "cmd-folder", "skill.md", opusHigh);
+    yield* command(userCommands, "cmd-folder-diff", opusHigh);
+    yield* folderCommand(ownCommands, "cmd-folder-diff", "SKILL.md", sonnetFork);
     return {
       programFiles: path.join(root, "pf"),
       session: { transcript: path.join(config, "projects", "-p", "s.jsonl"), cwd: project },
@@ -591,7 +601,14 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
       Effect.gen(function* () {
         const { session, subagent } = yield* fixture;
         // Inside the rows (the config folder's or the project's), or inline naming no model: runs.
-        for (const name of ["cmd-opus", "/cmd-opus", "cmd-alias", "cmd-twice-same", "both-same"]) {
+        for (const name of [
+          "cmd-opus",
+          "/cmd-opus",
+          "cmd-alias",
+          "cmd-twice-same",
+          "both-same",
+          "cmd-folder",
+        ]) {
           for (const place of [session, subagent]) {
             assert.isUndefined(decision(yield* skill(ENFORCE, name, place)), name);
             assert.isUndefined(blocked(yield* expansionAnswer(ENFORCE, name, place)), name);
@@ -615,6 +632,7 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
           ["cmd-late", "T3 cannot read the frontmatter of the skill cmd-late"],
           ["cmd-twice", "the skill cmd-twice is in more than one place T3 reads"],
           ["both-diff", "the skill both-diff is in more than one place T3 reads"],
+          ["cmd-folder-diff", "the skill cmd-folder-diff is in more than one place T3 reads"],
           ["dropped-cmd", "T3 cannot read the frontmatter of the skill dropped-cmd"],
           ["nested", "T3 does not find the skill nested"],
           ["frontend:nested", "T3 does not find the skill frontend:nested"],
@@ -632,6 +650,10 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
         const both = reason(yield* skill(ENFORCE, "both-diff", session));
         assert.include(both, "skills/both-diff/SKILL.md (context: fork, model opus, effort high)");
         assert.include(both, "commands/both-diff.md (context: fork, model sonnet, effort high)");
+        assert.include(
+          reason(yield* skill(ENFORCE, "cmd-folder-diff", session)),
+          "commands/cmd-folder-diff/SKILL.md (context: fork, model sonnet, effort high)",
+        );
         // The refusal names where commands are read.
         assert.include(
           reason(yield* skill(ENFORCE, "nested", session)),
