@@ -802,6 +802,16 @@ why on the pull request, once per head, check and reason, and passed over (with
   to push or merge the base: a re-run repeats the jobs of the workflow files
   the head was built with, so it cannot add a check those files do not have
   (one added or renamed since).
+- up to date, every required check's newest run passed, and GitHub still says
+  `BLOCKED` while an older run of one of them on the same head failed (one that
+  failed before an override was posted, issue 1608): GitHub keeps it blocked
+  on that old run. The notice is posted first, and only the run that posts it
+  asks GitHub to re-run that check's failed Actions runs (`gh run rerun
+  --failed`), so each head's failed runs are re-run at most once, also after a
+  run stopped between the two. A re-run GitHub refuses (the token needs
+  `actions` write for it), or an old failure with no Actions run, is only said:
+  the notice tells to re-run it by hand or push. The re-run's own run then holds
+  the queue like any running check.
 
 A head with no check and no workflow run at all still holds the queue: nothing
 tells "not started yet" from "never starts" (every workflow filtered out by
@@ -823,8 +833,9 @@ answers `Resource not accessible by personal access token`). The caller's
 token (`PR_QUEUE_WRITE_TOKEN`) is used only for what needs it: the branch
 update (one by `GITHUB_TOKEN` starts no workflow), auto-merge on (the merge
 it makes must start the base branch's push workflows) and off, the queue's
-comments, and the one read that asks whether the queue already posted a
-notice (`viewerDidAuthor` means that token's own login). A read GitHub
+comments, the re-run of an older failed run that keeps a head blocked, and
+the one read that asks whether the queue already posted a notice
+(`viewerDidAuthor` means that token's own login). A read GitHub
 refuses stops that step as any failed read does: nothing is decided on it,
 and the run names the permissions the job needs. Git fetches into the
 queue's own bare repository (`--cache`) and gets its login from
@@ -1054,7 +1065,7 @@ section "The queue"), with six arguments after the ones in the config:
 | `repo`   | `owner/name`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `pr`     | The pull request number; `0` for `bad-plan` (which pull request the lost plan named is not known).                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `head`   | The full 40-hex head sha the notice is for; empty for `bad-plan`.                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `kind`   | `conflict` (merge state `DIRTY`), `red` (a required check failed), `stuck` (one ended without passing, or never reported), `base-red` (it failed as on its base, and the queue updates it by itself once the base is green), `unicode` (its lens comments hold code points the runner's Python reads otherwise than the review rules) or `bad-plan` (an unreadable plan was kept beside `STATE`: a pull request may still have auto-merge off).                                                    |
+| `kind`   | `conflict` (merge state `DIRTY`), `red` (a required check failed), `stuck` (one ended without passing, or never reported, or an older failed run keeps it blocked), `base-red` (it failed as on its base, and the queue updates it by itself once the base is green), `unicode` (its lens comments hold code points the runner's Python reads otherwise than the review rules) or `bad-plan` (an unreadable plan was kept beside `STATE`: a pull request may still have auto-merge off).           |
 | `reason` | The notice's own words, such as `required check build is red`.                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `link`   | The repository's pull request list (`https://github.com/<repo>/pulls`) for `bad-plan`. Otherwise the page of the check's newest run, or the pull request's page when there is none (a conflict, a check that never reported) or it is not plainly a page of the repository on `https://github.com/` (a status can link any host): printable ASCII only, and no backslash, `.` or `..` path segment (also percent-encoded) or encoded `/` or `\` that a browser would follow to another repository. |
 
@@ -1197,7 +1208,9 @@ The queue needs:
 - a token that can update branches, comment and merge (a fine-grained personal
   access token or a GitHub App token with contents, pull requests and issues
   write, plus workflows write so a branch update can bring in the base's
-  workflow file changes), used only for those writes. Not the run's `GITHUB_TOKEN`: a branch
+  workflow file changes, and actions write so it can re-run an older failed run
+  that keeps an up-to-date pull request blocked: without it that pull request is
+  only told), used only for those writes. Not the run's `GITHUB_TOKEN`: a branch
   update pushed with it starts no workflow, so the updated pull request would
   never get its checks. The action refuses it;
 - read permissions for the run's `GITHUB_TOKEN`, which does every read:

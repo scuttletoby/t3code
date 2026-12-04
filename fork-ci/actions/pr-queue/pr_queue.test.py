@@ -2147,9 +2147,9 @@ class StuckUpToDate(unittest.TestCase):
             out.append(run)
         return out
 
-    def sweep(self, first, comments=(), runs='[]', runs_fail=False, dry=False):
+    def sweep(self, first, comments=(), runs='[]', runs_fail=False, dry=False, rerun_fail=False):
         """#1 (oldest): up to date (BLOCKED) with rollup `first`; #2: BEHIND and green."""
-        self.posted, self.updated, self.asked = [], [], []
+        self.posted, self.updated, self.asked, self.reruns = [], [], [], []
         listed = [{'number': 1, 'title': 't', 'isDraft': False, 'autoMergeRequest': {'m': 1}, 'mergeStateStatus': 'BLOCKED',
                    'createdAt': '2026-11-07T00:00:01Z', 'statusCheckRollup': first, 'headRefOid': self.H1,
                    'baseRefName': 'main'},
@@ -2168,6 +2168,9 @@ class StuckUpToDate(unittest.TestCase):
             if a[:2] == ('run', 'list'):
                 self.asked.append(a[a.index('--commit') + 1])
                 return failed('boom') if runs_fail else ok(runs)
+            if a[:2] == ('run', 'rerun'):
+                self.reruns.append(a[2:])
+                return failed('HTTP 403: Resource not accessible') if rerun_fail else ok()
             if a[0] == 'api' and '/check-runs?' in a[1] and self.q.cfg.head_check_app:   # the gate App's: none
                 return ok('{"total_count": 0, "check_runs": []}')
             raise AssertionError(a)
@@ -2270,6 +2273,49 @@ class StuckUpToDate(unittest.TestCase):
         code, out = self.sweep(self.checks(build='CANCELLED'), dry=True)
         self.assertEqual((self.posted, self.updated), ([], [2]))
         self.assertIn('skip #1: up to date, but required check build ended CANCELLED', out)
+
+    # Issue 1608: GitHub keeps a head BLOCKED on an older failed run of a required check although a newer run of the
+    # same check on the same head passed (one that failed before an override was posted).
+    OLD_RED = {'__typename': 'CheckRun', 'workflowName': 'ci', 'name': 'build', 'startedAt': '2026-11-10T01:00:00Z',
+               'status': 'COMPLETED', 'conclusion': 'FAILURE',
+               'detailsUrl': 'https://github.com/o/r/actions/runs/77/job/7701'}
+
+    def test_an_older_failed_run_under_a_green_one_is_re_run_once_and_does_not_hold_the_queue(self):
+        # Does an up-to-date PR that GitHub blocks on an older failed run stall the queue? (the old code: "waiting")
+        code, out = self.sweep(self.checks() + [self.OLD_RED])
+        self.assertEqual((code, self.updated, self.reruns, len(self.posted)),
+                         (0, [2], [('77', '--failed', '--repo', REPO)], 1), out)
+        self.assertNotIn('#1 is up to date and waiting', out)
+        self.assertIn(f'required check build has an older failed run on {self.H1[:12]}', self.posted[0])
+        self.assertIn('re-run the failed run by hand', self.posted[0])
+        # Runs again, or ran again after a stop right after the re-run was asked for: the notice is the record, so
+        # nothing is re-run twice for one head, and the queue still moves on.
+        first = self.posted[0]
+        code, out = self.sweep(self.checks() + [self.OLD_RED], comments=[first])
+        self.assertEqual((code, self.updated, self.reruns, self.posted), (0, [2], [], []), out)
+
+    def test_an_older_failed_run_that_cannot_be_re_run_is_told_and_passed_over(self):
+        # A refused re-run, or an old red with no Actions run (a commit status): told once, never held for.
+        code, out = self.sweep(self.checks() + [self.OLD_RED], rerun_fail=True)
+        self.assertEqual((code, self.updated, len(self.reruns), len(self.posted)), (0, [2], 1, 1), out)
+        self.assertIn('re-run of run 77 refused, not tried again', out)
+        status = {**self.OLD_RED, 'detailsUrl': None}
+        code, out = self.sweep(self.checks() + [status])
+        self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], [], 1), out)
+        self.assertIn('finds no Actions run to re-run', self.posted[0])
+        code, out = self.sweep(self.checks() + [self.OLD_RED], dry=True)
+        self.assertEqual((self.updated, self.reruns, self.posted), ([2], [], []), out)
+
+    def test_only_a_blocked_head_whose_newest_runs_all_passed_counts_as_held_by_an_older_red(self):
+        # A newest red is still red (its author fixes it), nothing re-runs it; an older red while another check runs,
+        # or while GitHub does not say BLOCKED, is no stall: the PR holds the queue as before.
+        newest_red = {**self.OLD_RED, 'startedAt': '2026-11-12T01:00:00Z'}
+        code, out = self.sweep(self.checks() + [newest_red])
+        self.assertEqual((self.updated, self.reruns, len(self.posted)), ([2], [], 1), out)
+        self.assertIn('required check build is red', self.posted[0])
+        code, out = self.sweep(self.checks(test='IN_PROGRESS') + [self.OLD_RED])
+        self.assertEqual((self.updated, self.reruns, self.posted), ([], [], []), out)
+        self.assertIn('#1 is up to date and waiting', out)
 
 
 class UnknownMergeState(unittest.TestCase):
@@ -4748,7 +4794,7 @@ class GitVersion(unittest.TestCase):
 class OnlyWritesUseTheCallersToken(unittest.TestCase):
     """The caller's token (a fine-grained PAT) cannot read check results: a read moved to it fails quietly (the queue
     waits behind a PR it can no longer judge). So every call made with it is one of these, by its source."""
-    WRITES = {('pr', 'comment'), ('pr', 'merge'), ('pr', 'update-branch')}
+    WRITES = {('pr', 'comment'), ('pr', 'merge'), ('pr', 'update-branch'), ('run', 'rerun')}
 
     def test_every_call_with_the_callers_token_is_a_write_or_the_one_view(self):
         import ast
@@ -4776,7 +4822,8 @@ class OnlyWritesUseTheCallersToken(unittest.TestCase):
 PAT_CANNOT = ('GraphQL: Resource not accessible by personal access token (repository.pullRequests.nodes.0.'
               'statusCheckRollup.contexts.nodes.0)')
 RUN_CANNOT = 'GraphQL: Resource not accessible by integration (enablePullRequestAutoMerge)'
-WRITES = (('pr', 'merge'), ('pr', 'comment'), ('pr', 'update-branch'), ('pr', 'edit'), ('pr', 'close'))
+WRITES = (('pr', 'merge'), ('pr', 'comment'), ('pr', 'update-branch'), ('pr', 'edit'), ('pr', 'close'),
+          ('run', 'rerun'))
 
 
 def reads_checks(a):

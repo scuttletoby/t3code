@@ -1418,6 +1418,47 @@ class Queue:
             return gate, GATE_NOT_YET
         return next(m for m in missing if m != gate), NEVER
 
+    def old_reds(self, p):
+        """{name: failed rollup items} of each required check whose newest run passed while an older run of the same
+        name on the same head failed (RED_STATES), only when every required check's newest run passed and GitHub still
+        says BLOCKED: the old failed run keeps it blocked (issue 1608), and nothing the queue waits for ends that."""
+        rollup = p.get('statusCheckRollup') or []
+        now = self.required_now(rollup)
+        if p.get('mergeStateStatus') != 'BLOCKED' or set(now) != set(self.cfg.required_checks) \
+                or any(state != 'ok' for state in now.values()):
+            return {}
+        out = {}
+        for c in rollup:
+            name = c.get('name') or c.get('context')
+            if name in now and (c.get('conclusion') or c.get('state') or '').upper() in RED_STATES:
+                out.setdefault(name, []).append(c)
+        return out
+
+    def old_red(self, n, head, reds, dry):
+        """An up-to-date PR that an older failed run keeps BLOCKED (old_reds) is passed over, never waited for: told
+        once per head and check, and only the call that posts that notice asks GitHub to re-run that check's failed
+        runs. The comment is the record, posted before the re-run: a second run, or one after a stop between the two,
+        re-runs nothing again (the comment says to re-run by hand). A re-run GitHub refuses is said in the log; the
+        notice already names the way out."""
+        for check in sorted(reds):
+            runs = (re.search(r'/actions/runs/(\d+)', c.get('detailsUrl') or '') for c in reds[check])
+            ids = sorted({m[1] for m in runs if m})
+            print(f'skip #{n}: up to date and every required check passed, but GitHub still blocks it: an older run of '
+                  f'required check {check} on its head failed ({", ".join(ids) or "no Actions run to re-run"})')
+            if dry:
+                continue
+            link = reds[check][0].get('detailsUrl') or reds[check][0].get('targetUrl')
+            why = f'Its newest run passed, but GitHub still blocks it on an older failed run of {check} on this head'
+            fix = (f'{why}. The queue asks GitHub to re-run that run once ({", ".join(ids)}); if it stays blocked, '
+                   're-run the failed run by hand (Actions, "Re-run failed jobs") or push' if ids else
+                   f'{why}, and the queue finds no Actions run to re-run: re-run it by hand or push')
+            if not self.tell_red(n, head, check, 'has an older failed run', fix, kind='stuck', link=link):
+                continue
+            for run in ids:
+                r = self.gh_write('run', 'rerun', run, '--failed', '--repo', self.repo)
+                print(f'#{n}: re-run of run {run} ' + ('asked for' if r.returncode == 0 else
+                                                       f'refused, not tried again: {r.stderr.strip()[:200]}'))
+
     def stuck_fix(self, what, base):
         if what == GATE_NOT_YET:   # the head gate's App posts it from a run of the default branch, not of this head
             return ('The head gate posts it as its App, from a run of the default branch: on the next push, '
@@ -1439,7 +1480,8 @@ class Queue:
         Once the comment is posted, notify_command runs (notify) with `kind` and `link`: the comment is the record that
         this head and reason were told, on GitHub, so a later run, a restart or another runner never runs it again.
         So while a notify_command is set and this run's NOTIFY_BUDGET is spent, nothing is posted: the next run, with a
-        fresh budget, posts it and runs the command. No notice is lost, and none runs twice."""
+        fresh budget, posts it and runs the command. No notice is lost, and none runs twice. True only when this call
+        posted the comment."""
         pr = self.view(n, gh=self.gh_write)   # viewerDidAuthor: the login that posts the queue's comments
         if not pr:
             print(f'#{n}: could not read it to say why it waits')
@@ -1464,6 +1506,7 @@ class Queue:
             print(f'#{n}: could not comment: {r.stderr.strip()[:300]}')
             return
         self.notify(n, (pr.get('headRefOid') or '').lower(), kind, reason, link)
+        return True   # posted by this call: old_red's record that this head's re-run is asked for
 
     def notify(self, n, head, kind, reason, link=None):
         """Run the config's notify_command for a notice tell() just posted, or for an unreadable plan report_bad() just
@@ -1547,7 +1590,7 @@ class Queue:
         also = '.'
         if check == self.cfg.head_check and what == 'is red':
             also = f', or if a new lens read or override covers this head: `{self.cfg.ready(n)}`.'
-        self.tell(n, head, f'required check {check} {what}', fix + also, kind=kind, link=link)
+        return self.tell(n, head, f'required check {check} {what}', fix + also, kind=kind, link=link)
 
     @staticmethod
     def check_link(p, check):
@@ -2231,6 +2274,9 @@ class Queue:
                         self.tell_red(n, head, why[0], why[1],
                                       self.stuck_fix(why[1], p.get('baseRefName') or 'its base'),
                                       kind='stuck', link=self.check_link(p, why[0]))
+                    continue
+                if reds := self.old_reds(p):
+                    self.old_red(n, head, reds, dry)
                     continue
                 print(f'#{n} is up to date and waiting for its checks: queue is moving')
                 return 0
