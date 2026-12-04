@@ -2421,6 +2421,7 @@ const make = Effect.gen(function* () {
         );
     }
     if (resultRunIds.length > 0) observe?.("taskResultLookup", resultRecords.turnItems);
+    if (waitTimedOut) return yield* delegateChecks.steerNote(scope, taskId, response); // Fork: a wait a steer ended says so
     return response;
   });
 
@@ -2626,6 +2627,7 @@ const make = Effect.gen(function* () {
     },
     (effect, _scope, _taskId, timeoutMs) =>
       effect.pipe(Effect.timeoutOption(Duration.millis(timeoutMs)), Effect.map(Option.flatten)),
+    (effect, waiting, taskId) => delegateChecks.steerEndsWait(waiting, taskId, effect), // Fork: a person's steer ends the wait
   );
 
   const refExists = (cwd: string, revision: string) =>
