@@ -855,9 +855,11 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       event.systemPromptOptions?.forceSystemPrompt === undefined
     ) {
       // A full prompt override bypasses Pi's later section rendering.
+      sections.t3_code_agent_workflow = piMcpConfig.AGENT_WORKFLOW_INSTRUCTIONS;
       sections.t3_code_orchestration = instructions;
       return undefined;
     }
-    return { systemPrompt: event.systemPrompt + "\n\n" + instructions };
+    const systemPrompt = event.systemPrompt + "\n\n" + piMcpConfig.AGENT_WORKFLOW_INSTRUCTIONS;
+    return { systemPrompt: systemPrompt + "\n\n" + instructions };
   });
 }
