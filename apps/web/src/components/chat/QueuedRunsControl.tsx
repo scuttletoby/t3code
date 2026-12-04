@@ -56,6 +56,7 @@ import { GuestMessageName } from "./guestMessageStyle";
 import { TimelineRowTimestamp } from "./TimelineRowParts";
 import { FoldedMessageHeader, useScheduledTaskTitle } from "./TimelineUserMessageRow";
 import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
+import { ForkQueuedDeliveryNote } from "./forkQueuedDeliveryNote"; // Fork (steer in)
 
 export interface EditQueuedRunRequest {
   readonly runId: RunId;
@@ -439,6 +440,7 @@ export function QueuedRunsControl({
                   </>
                 )}
               </QueuedMessage>
+              <ForkQueuedDeliveryNote entry={queued[item.serverIndex ?? -1]} />
             </li>
           );
         })}
