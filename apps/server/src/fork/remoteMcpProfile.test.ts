@@ -686,6 +686,7 @@ describe("a thread the assistant started, on the owner's pick of all (#980)", ()
       return baseDir;
     }).pipe(Effect.provide(NodeServices.layer));
   const PICKED_ALL = {
+    assistant: { enabled: true },
     mcpThreadProfiles: { [parentThreadId]: "all" },
     threadRoles: { assistant: "thread:assistant", orchestrators: {} },
   };

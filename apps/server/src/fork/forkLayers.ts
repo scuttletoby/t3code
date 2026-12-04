@@ -11,6 +11,7 @@ import * as HoldWorkConnect from "../cloud/holdWorkConnect.ts";
 import type * as ServerConfig from "../config.ts";
 import type * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import type * as ThreadHandoff from "../peer/handoff/ThreadHandoff.ts";
 import * as PlaytestRoutes from "../playtest/playtestRoutes.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as HeadlessUsageRefresher from "../usage/HeadlessUsageRefresher.ts";
@@ -19,6 +20,7 @@ import * as UsageReadingsHistory from "../usage/UsageReadingsHistory.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as ActivityProbe from "./activityProbe.ts";
 import * as AgentSlotsCountFile from "./agentSlotsCountFile.ts";
+import * as AssistantKeeper from "./assistantKeeper.ts";
 import * as AssistantSenderRole from "./assistantSenderRole.ts";
 import * as ChildPullRequestWatch from "./childPullRequestWatch.ts";
 import * as DelegatedOrphanScan from "./delegatedResults/DelegatedOrphanScan.ts";
@@ -31,6 +33,7 @@ import * as HandoffOwner from "./handoff/handoffOwner.ts";
 import * as HandoffRoutes from "./handoff/handoffRoutes.ts";
 import * as HandoffService from "./handoff/HandoffService.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
+import * as LimitResumeAccount from "./limitResumeAccount.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
 import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
@@ -66,8 +69,8 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
 
 /**
  * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer and history, slot gate, usage
- * refresher, handoff service (beside upstream's idle compaction worker), run records, result
- * reminder, finished children's session stop, `threadRoles` (save check, assistant sender note),
+ * refresher, handoff service (beside upstream's idle compaction), run records, result reminder,
+ * finished children's session stop, `threadRoles` (save check, sender note, the assistant's keeper),
  * `factsCommand` runs, shared runs read, fleet usage round and orchestrator effort notice.
  */
 export const layerRuntimeServices = Layer.mergeAll(
@@ -80,6 +83,9 @@ export const layerRuntimeServices = Layer.mergeAll(
   ),
   HeadlessUsageRefresher.layer,
   HandoffService.layer,
+  // A thread stopped at its account's limit, its resume armed, resumes now on the next account
+  // in the order with room (issue 881), instead of waiting for the reset.
+  LimitResumeAccount.layer,
   // The lane store tells run records which lane a run worked for, and serves the lane tools
   // (issue 1156; off by default). One store, so one lock, for both.
   RunRecorder.layer.pipe(Layer.provideMerge(LaneStore.layer)),
@@ -87,9 +93,11 @@ export const layerRuntimeServices = Layer.mergeAll(
   StopFinishedChildren.layer,
   // Host tools: the outside input marks of deleted threads move to their live children (issue 885).
   OutsideInputMarks.layer,
-  ThreadRoleTargets.layer,
   // A message the threadRoles.assistant thread sent says the user's assistant sent it.
   AssistantSenderRole.layer,
+  // With assistant.enabled on, T3 makes and keeps the assistant's thread; provided ThreadRoleTargets
+  // so its pointer save passes `threadRolesSaveProblem`, and merged so the routes still read it.
+  AssistantKeeper.layer.pipe(Layer.provideMerge(ThreadRoleTargets.layer)),
   FactsCommands.layer,
   // fork.fleetUsage: the fleet's usage round, shared by every reader for a minute (fork issue 1146).
   FleetUsage.layer,
@@ -101,10 +109,12 @@ export const layerRuntimeServices = Layer.mergeAll(
 
 /**
  * For the runtime's own workers only (first in server.ts's `layerRuntimeCoreDependenciesBase`):
- * idle compaction skips a thread the handoff service owns, then a run into an idle thread from a
- * pull request watch, idle compaction or a delegated task's question takes an agent slot.
+ * idle compaction skips a thread the handoff service owns, automatic settlement skips the kept
+ * assistant thread, and a run into an idle thread from a pull request watch, idle compaction or a
+ * delegated task's question takes an agent slot.
  */
 export const handoffThreadsSkipIdleCompaction = PullRequestWatchSlot.layer.pipe(
+  Layer.provide(AssistantKeeper.skipAutoSettleLayer),
   Layer.provide(HandoffOwner.layer),
   Layer.provide(WorkerWakeSlots.layer),
 );
@@ -170,6 +180,16 @@ export const startRemoteDelegation = Effect.gen(function* () {
     return yield* Effect.logInfo("Remote delegated task follower held (--hold-work)");
   }
   yield* remote.start();
+});
+
+/** Leave pending and departing thread moves for the next boot without `--hold-work`. */
+export const startThreadHandoff = Effect.fnUntraced(function* (
+  handoff: ThreadHandoff.ThreadHandoff["Service"],
+) {
+  if ((yield* WorkAdmission.WorkAdmission).heldFromBoot) {
+    return yield* Effect.logInfo("Thread handoff worker held (--hold-work)");
+  }
+  yield* handoff.start_();
 });
 
 /**

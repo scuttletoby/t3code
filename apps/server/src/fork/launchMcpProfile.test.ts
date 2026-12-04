@@ -16,6 +16,7 @@ import {
   hostToolsOutsideInputMark,
   ProviderInstanceId,
   type ServerProvider,
+  setAssistantThreadId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -488,6 +489,7 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
   const TINY = { servers: [], t3Tools: ["read"], builtinTools: "none" };
   /** The role thread launches; the narrow project is on `tiny`, within `assistant`. */
   const AS_ASSISTANT = {
+    assistant: { enabled: true },
     mcpProfiles: { tiny: TINY },
     threadRoles: { assistant: CALLER, orchestrators: {} },
     projectSettingsFolded: true,
@@ -586,6 +588,55 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
         yield* profileOf(AS_ASSISTANT, baseDir, ThreadId.make("thread:other"), NARROW_PROJECT),
       ).toEqual({ name: "tiny", lineage: false, ownerRule: undefined });
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("the assistant itself starts work in a project on a wider profile", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* freshBase;
+      const file = yield* marksFile(baseDir);
+      const { launched, launch } = harness(AS_ASSISTANT, { baseDir });
+      // Not held now (its thread archived, or the role not read): the launch check as before.
+      expect(refusal(yield* launch({ projectId: PROJECT }))).toContain(
+        'capability_denied: This thread\'s MCP profile is "assistant"',
+      );
+      setAssistantThreadId(CALLER);
+      expect(refusal(yield* launch({ projectId: PROJECT }))).toBeUndefined();
+      const child = yield* madeId(launched);
+      expect(yield* profileOf(AS_ASSISTANT, baseDir, child, PROJECT)).toEqual({
+        name: "all",
+        lineage: true,
+        ownerRule: true,
+      });
+      expect((yield* readJson(file)).threads).toEqual([child]);
+      // A new thread whose profile cannot be worked out is refused up front, with its reason.
+      const unreadable = harness(
+        {
+          ...AS_ASSISTANT,
+          projectSettingsOverrides: { [NARROW_PROJECT]: { mcpProfile: "deleted-profile" } },
+        } as unknown as Settings,
+        { baseDir },
+      );
+      expect(refusal(yield* unreadable.launch({ projectId: NARROW_PROJECT }))).toContain(
+        "invalid_request: The new thread's MCP profile cannot be worked out",
+      );
+      expect(unreadable.launched).toHaveLength(0);
+      // A thread it started, narrowed, keeps the check: the role moved to it is not the role.
+      const moved = {
+        ...AS_ASSISTANT,
+        threadRoles: { assistant: "thread:new-assistant", orchestrators: {} },
+        ...pickFor("assistant"),
+      } as unknown as Settings;
+      yield* writeText(file, JSON.stringify({ version: 1, threads: [CALLER] }));
+      const started = harness(moved, { baseDir });
+      // The settings moved the role, the follower has not yet: refused all the same.
+      expect(refusal(yield* started.launch({ projectId: PROJECT }))).toContain("capability_denied");
+      setAssistantThreadId("thread:new-assistant");
+      expect(refusal(yield* started.launch({ projectId: PROJECT }))).toContain("capability_denied");
+      expect(started.launched).toHaveLength(0);
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => setAssistantThreadId(null))),
+      Effect.provide(NodeServices.layer),
+    ),
   );
 
   it.effect("a thread off the assistant's lineage marks nothing", () =>
@@ -969,32 +1020,32 @@ describe("the model policy on t3_thread_launch (#731)", () => {
     }),
   );
 
-  it.effect("a retry with the same key that names a new model is checked again", () =>
+  it.effect("a retry with the same key keeps the original model and effort", () =>
     Effect.gen(function* () {
       const { launched, launch } = harness(policy("enforce"));
-      // An idle launch (no message, so no run) with an allowed model.
+      const modelSelection = opus("high");
       expect(
-        refusal(
-          yield* launch({ clientRequestId: "same", message: null, modelSelection: opus("high") }),
-        ),
+        refusal(yield* launch({ clientRequestId: "same", message: null, modelSelection })),
       ).toBeUndefined();
       expect(launched).toHaveLength(1);
-      // The retry adds a message (it would start the run) and names a model off the rows.
-      for (const modelSelection of [{ instanceId: INSTANCE, model: "claude-other" }, opus("max")]) {
-        expect(refusal(yield* launch({ clientRequestId: "same", modelSelection }))).toContain(
-          "Model policy refused this pick",
-        );
+      expect(launched[0]?.initialMessage).toBeUndefined();
+
+      // A retry can add the first message, but upstream reuses the already accepted selection.
+      for (const requested of [
+        { instanceId: INSTANCE, model: "claude-other" },
+        opus("max"),
+        null,
+      ]) {
+        expect(
+          refusal(yield* launch({ clientRequestId: "same", modelSelection: requested })),
+        ).toBeUndefined();
+        expect(launched.at(-1)?.initialMessage?.text).toBe("Do the work");
       }
-      expect(launched).toHaveLength(1);
-      // Runs again with the allowed model, or naming none (it keeps the checked first one): starts.
-      expect(
-        refusal(yield* launch({ clientRequestId: "same", modelSelection: opus("high") })),
-      ).toBeUndefined();
-      expect(
-        refusal(yield* launch({ clientRequestId: "same", modelSelection: null })),
-      ).toBeUndefined();
-      expect(launched).toHaveLength(3);
-      expect(launched.every((launch) => launch.threadId === launched[0]!.threadId)).toBe(true);
+      expect(launched).toHaveLength(4);
+      for (const replay of launched.slice(1)) {
+        expect(replay.threadId).toBe(launched[0]?.threadId);
+        expect(replay.modelSelection).toEqual(modelSelection);
+      }
     }),
   );
 });

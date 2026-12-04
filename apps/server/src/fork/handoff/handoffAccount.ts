@@ -39,7 +39,48 @@ export interface HandoffAccountInput {
   readonly rule?: AccountThreadRule;
   /** The thread's last move off an account (`accountMoveOf`, kept when its handoff was sent), and now. */
   readonly lastMove?: { readonly move: AccountMove; readonly nowMs: number };
+  /**
+   * The thread's last run failed at its usage limit: its account counts as spent whatever its
+   * usage reading says (stale, not read yet, or a window the reading does not show).
+   */
+  readonly threadLimitHit?: boolean | undefined;
+  /**
+   * The limit error's reset time (`failure.resetAt`), with `threadLimitHit`: a move it causes
+   * holds until then (`accountMoveOf`), so a later failure elsewhere does not send the thread
+   * back to this account before it resets. Unset or null: none given.
+   */
+  readonly threadLimitResetAt?: string | null | undefined;
 }
+
+/**
+ * Whether a run that failed at the usage limit still counts its account as spent at `nowMs`:
+ * until the error's reset time. No reset time (or one that does not parse): it counts.
+ */
+export const limitFailureCounts = (resetAt: string | null | undefined, nowMs: number): boolean => {
+  const resetMs = resetAt == null ? Number.NaN : Date.parse(resetAt);
+  return Number.isNaN(resetMs) || nowMs < resetMs;
+};
+
+/** The thread's account after its last run failed at the limit, when no reading says spent. */
+const LIMIT_HIT: AccountState = { kind: "spent", windows: [] };
+
+/** "Weekly 100% used", or the failed run when no window shows it. */
+const spentWhy = (state: AccountState) =>
+  state.kind === "spent" && state.windows.length > 0
+    ? describeSpent(state.windows)
+    : "its last run stopped at the usage limit";
+
+/** The input with the thread's account read as spent when its last run failed at the limit. */
+const withLimitHit = (raw: HandoffAccountInput): HandoffAccountInput =>
+  raw.threadLimitHit === true
+    ? {
+        ...raw,
+        stateOf: (id) => {
+          const state = raw.stateOf(id);
+          return id === raw.threadInstanceId && state.kind !== "spent" ? LIMIT_HIT : state;
+        },
+      }
+    : raw;
 
 /** A thread's move off its account by the order, kept so it moves once per reset window. */
 export interface AccountMove {
@@ -66,17 +107,23 @@ const LONGEST_WINDOW_MS = 7 * 24 * 60 * 60_000;
  * left is not open again. A move time that does not parse counts as ended: at worst one extra
  * move, never a thread stuck on a spent account.
  */
-const moveHeld = (input: HandoffAccountInput): boolean => {
-  if (input.lastMove === undefined) return false;
-  const { move, nowMs } = input.lastMove;
+export const accountMoveHeld = (
+  lastMove: HandoffAccountInput["lastMove"],
+  stateOf: HandoffAccountInput["stateOf"],
+): boolean => {
+  if (lastMove === undefined) return false;
+  const { move, nowMs } = lastMove;
   const atMs = Date.parse(move.at);
   if (Number.isNaN(atMs) || !(nowMs < atMs + LONGEST_WINDOW_MS)) return false;
   const untilMs = move.until === null ? Number.NaN : Date.parse(move.until);
   if (!Number.isNaN(untilMs)) return nowMs < untilMs;
-  return input.stateOf(move.from).kind !== "open";
+  return stateOf(move.from).kind !== "open";
 };
 
-const heldNote = (move: AccountMove) =>
+const moveHeld = (input: HandoffAccountInput): boolean =>
+  accountMoveHeld(input.lastMove, input.stateOf);
+
+export const heldNote = (move: AccountMove) =>
   `this thread moved from ${move.from} to ${move.to} at ${move.at} and moves once per reset window (again after ${move.until ?? `${move.from} has room again`})`;
 
 export interface HandoffAccountPlan {
@@ -94,7 +141,7 @@ export interface HandoffAccountPlan {
 }
 
 /** The provider lists the model (its slug, or an alias as the pickers accept it). */
-const listsModel = (provider: ServerProvider, model: string) =>
+export const listsModel = (provider: ServerProvider, model: string) =>
   provider.models.some(
     (candidate) =>
       candidate.slug === model ||
@@ -102,8 +149,10 @@ const listsModel = (provider: ServerProvider, model: string) =>
   );
 
 /** Null when no order applies: the handoff runs as it did before the order. */
-export function handoffAccountPlan(input: HandoffAccountInput): HandoffAccountPlan | null {
-  if (input.order === undefined || input.order.length === 0) return null;
+export function handoffAccountPlan(raw: HandoffAccountInput): HandoffAccountPlan | null {
+  const order = raw.order;
+  if (order === undefined || order.length === 0) return null;
+  const input = withLimitHit(raw);
   if (input.rule === "pin" || input.rule === "pause") return keptOnAccount(input, input.rule);
   const providerOf = (id: ProviderInstanceId) =>
     input.providers.find((provider) => provider.instanceId === id);
@@ -137,22 +186,21 @@ export function handoffAccountPlan(input: HandoffAccountInput): HandoffAccountPl
     }
     const due = wouldBeDue;
     if (!due) return { selection: input.selection, due };
-    const spent = input.stateOf(input.threadInstanceId);
     return {
       selection: input.selection,
       due,
-      note: `${input.threadInstanceId} is at its limit (${spent.kind === "spent" ? describeSpent(spent.windows) : "spent"}), so the new session runs on ${from}, the handoff's model setting, which has room.`,
+      note: `${input.threadInstanceId} is at its limit (${spentWhy(input.stateOf(input.threadInstanceId))}), so the new session runs on ${from}, the handoff's model setting, which has room.`,
     };
   }
   const current = providerOf(from);
-  const full = `${from} is at its limit (${describeSpent(fromState.windows)})`;
+  const full = `${from} is at its limit (${spentWhy(fromState)})`;
   if (current === undefined) {
     return { selection: input.selection, due: false, note: `${full}; T3 does not list it now` };
   }
   const skipped: Array<string> = [];
   let heldBack = false;
   for (const id of orderCandidateIds({
-    order: input.order,
+    order,
     current,
     providers: input.providers,
   })) {
@@ -163,7 +211,11 @@ export function handoffAccountPlan(input: HandoffAccountInput): HandoffAccountPl
     }
     const state = input.stateOf(id);
     if (state.kind !== "open") {
-      skipped.push(describeSkipped({ instanceId: id, state }));
+      skipped.push(
+        state === LIMIT_HIT
+          ? `${id} is at its limit (${spentWhy(state)})`
+          : describeSkipped({ instanceId: id, state }),
+      );
       continue;
     }
     if (input.blocked.has(id)) {
@@ -210,7 +262,7 @@ function keptOnAccount(input: HandoffAccountInput, rule: "pin" | "pause"): Hando
   const spent = [from, input.threadInstanceId].find((id) => input.stateOf(id).kind === "spent");
   if (spent === undefined) return { selection: input.selection, due: false };
   const state = input.stateOf(spent);
-  const full = `${spent} is at its limit (${state.kind === "spent" ? describeSpent(state.windows) : "spent"})`;
+  const full = `${spent} is at its limit (${spentWhy(state)})`;
   const why =
     rule === "pin"
       ? "the thread is pinned to its account (accountThreadRules)"
@@ -234,17 +286,27 @@ const spentUntil = (state: AccountState): string | null => {
   return times.length === 0 ? null : isoAt(Math.max(...times));
 };
 
+/** The later of two reset times; one that is missing or does not parse is skipped. */
+const laterOf = (a: string | null, b: string | null | undefined): string | null => {
+  const times = [a, b].flatMap((one) => {
+    const ms = one == null ? Number.NaN : Date.parse(one);
+    return Number.isNaN(ms) ? [] : [ms];
+  });
+  return times.length === 0 ? null : isoAt(Math.max(...times));
+};
+
 /**
  * The move to keep when this plan's handoff is sent: its new session leaves the thread's account.
  * Null when it stays (or no order applies). `until` is the reset of the spent account that caused
  * the move: the thread's own, else the one the plan moved off.
  */
 export function accountMoveOf(
-  input: HandoffAccountInput,
+  raw: HandoffAccountInput,
   plan: HandoffAccountPlan | null,
   nowMs: number,
 ): AccountMove | null {
   if (plan === null) return null;
+  const input = withLimitHit(raw);
   const now = DateTime.make(nowMs);
   if (Option.isNone(now)) return null;
   const to = plan.selection.instanceId;
@@ -265,6 +327,9 @@ export function accountMoveOf(
     from: input.threadInstanceId,
     to,
     at: DateTime.formatIso(now.value),
-    until: spentUntil(cause),
+    until: laterOf(
+      spentUntil(cause),
+      cause === threadState && input.threadLimitHit === true ? input.threadLimitResetAt : null,
+    ),
   };
 }

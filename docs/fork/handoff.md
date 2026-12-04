@@ -6,8 +6,8 @@ its running child tasks, its watched pull requests and its waits: they all deliv
 session, because T3 sends them to the thread's active session, and the fresh start makes the new one
 active. Upstream's compaction rewrites the old session's context instead.
 
-It is off by default. The setting is [`server.handoff`](README.md#serverhandoff), and a project can
-have its own ([`projectOverride.handoff`](README.md#projectoverridehandoff)). Only the person can
+It is off by default. The setting is [`server.handoff`](settings/server.handoff.md), and a project can
+have its own ([`projectOverride.handoff`](settings/projectOverride.handoff.md)). Only the person can
 change it; agents cannot.
 
 ## When a thread hands off
@@ -22,10 +22,20 @@ settings first: with a mode other than `handoff` it reads nothing more and sends
   run has finished since, that newer run decides instead. A late update of an older run (a child
   of an earlier run settling, say) does not lose the timer: the service takes over the latest
   completed run, as upstream's idle compaction does.
+- **Growth after a handoff.** A fresh session starts at about 54,000 tokens (system prompt, tools,
+  instructions and the handoff text). Its size and idle handoffs are due only once it is at least
+  30,000 tokens past that start (`HANDOFF_MIN_GROWTH_TOKENS`), whatever the thresholds: below it,
+  a handoff's own cost (the note turn and a fresh cache write) is not won back. The start is the
+  handoff run's first reading in the active session; a thread never handed off has none.
 - **Before the account runs out.** With an [account order](#on-the-account-order) set, at the end
   of a turn on an account that is at its limit, a thread hands off at any size from 20,000 when an
   account in the order has room for the new session.
-- Never after a failed or interrupted run, after a `/compact`, or after a handoff run.
+- **After a run that stopped at the usage limit.** With an account order set, a run that failed
+  at its account's usage limit (upstream's `usage_limit` failure) hands off at its end when an
+  account in the order has room for the new session. See
+  [A run that already stopped at the limit](#a-run-that-already-stopped-at-the-limit).
+- Never after any other failed run or an interrupted one, after a `/compact`, or after a handoff
+  run.
 - Under 20,000 tokens never.
 
 Token counts are the provider's own last reading for the active session. A provider that reports
@@ -38,6 +48,13 @@ roles) can have their own mode: `roles` in the handoff settings, for example `ha
 stays `off`, so only the long-running role threads hand off. A thread's own entry in `threads`
 still wins, and a project's value replaces the server's whole, its `roles` too. A role pointer to an
 archived or deleted thread changes nothing: that thread is not handed off anyway.
+
+The assistant (`threadRoles.assistant`) hands off by default: with no mode of its own and no
+`roles`, its mode is `handoff`, whatever `mode` says. It runs for months, so its backstops are
+small: `sizeTokens` at most 60,000 and `idleTokens` at most 30,000 (a lower value in the settings
+stands, and `idleTokens` `0` still means never). It never runs the `agent` source, which costs a
+write turn: with `source: agent` its handoff uses `none` (T3's state only); a `command` stands.
+To stop it, set `roles` or the thread's own entry in `threads` to `off` or `compact`.
 
 Rolling back to a build without `roles` after setting it turns handoff off for every thread, not only
 the role threads: an older build reads handoff settings with a field it does not know as off, and
@@ -76,7 +93,7 @@ The retry of a failed handoff run sends on that run's model, which the policy al
 ## On the account order
 
 A handoff follows the account order that applies to the thread's project
-([`server.accountOrder`](README.md#serveraccountorder), or the project's own), with the same rules
+([`server.accountOrder`](settings/server.accountOrder.md), or the project's own), with the same rules
 as a delegated task's: an account is at its limit when a window whose usage is current is at or
 over 100 minus its `usagePacing` reserve. There is no setting of its own: with no order (the
 default), a handoff runs as before.
@@ -101,9 +118,7 @@ default), a handoff runs as before.
 - A thread the person pinned (or set to `pause`) in
   [`server.accountThreadRules`](README.md#serveraccountthreadrules) is never moved by the order and
   never handed off for its account; the `Account order:` line says so when an account is spent.
-- A run that already failed at the limit is not handed off (as every failed run); the thread waits
-  for a person or a later part of
-  [#877](https://github.com/scuttletoby/t3code/issues/877).
+- A run that already failed at the limit moves the thread too: see below.
 
 - A thread moves off an account once per reset window. When a sent handoff moved the new session
   off a spent account, T3 keeps that move (from, to, when, and when the spent account's full
@@ -141,6 +156,38 @@ Apart from the kept move, nothing is stored for it: each read of the thread (the
 settle, the send) reads the paces again, so a restart or a second trigger decides from the usage of
 its own moment, and the handoff's per-run ids still send it at most once.
 
+### A run that already stopped at the limit
+
+When a turn fails because its account hit its usage limit, its end hands off when the order has an
+account with room that lists the same model (the reason `limit`), at any size from 20,000:
+
+- **Its account counts as spent**, whatever its usage reading says (stale, not read yet, or room
+  left): the failure is newer. The `Account order:` line then says `its last run stopped at the
+  usage limit` where it would name the spent windows.
+- **Until the error's reset time.** When the limit error gives a reset time (`failure.resetAt`),
+  the failure counts only until then: a turn end that waited past it, or a restart after it, finds
+  the account with room again and hands off nothing for the failure. An error with no reset time
+  counts as before.
+- **The account that failed is remembered.** The move it causes is kept until the later of the
+  error's reset time and the reading's (see the once-per-window rule above), so a later failure on
+  the new account does not send the thread back to the failed one before it resets, even when the
+  failed account's reading shows room. An error with no reset time and a reading with none keep
+  the move only until that reading shows room, so the thread may then go back once.
+- **No write turn.** It would run on the spent account and fail too, so with the `agent` source the
+  message says the old session wrote none and carries parts 1, 3 and 4. The `command` source still
+  runs (it uses no account).
+- **Its request is not done**, and part 1 says so. What the new session does with it follows
+  upstream's `autoResumeLimitedThreads`: on, the rules tell it to carry the request on; off (the
+  default), it replies with one line saying the request is not done and waits for a person, as the
+  thread would have waited for the reset.
+- **It alerts.** The relay shows the run's failure, not a finish, so the handoff run is loud.
+- **No room, another failure, an interrupted run, or no order:** nothing changes; upstream's limit
+  recovery (a wait for the reset) goes on as before. After a handoff, that recovery no longer applies:
+  the thread's latest run is the handoff run, not the failed one.
+- **A restart before the send** reads the thread again at start (within the same lookback as the
+  idle timer) and decides as the run's end would, with the same per-run ids, so at most one
+  handoff is sent.
+
 ## Hand off now
 
 A person can hand a thread off at once: **Hand off now** in the thread's menu (the sidebar's and the
@@ -160,13 +207,31 @@ for the thread; off, the menu opens at once.
 When a due handoff waits on a busy thread, a chip above the composer says "Handoff waiting on …"
 and goes once it no longer waits.
 
-The handoff's first message shows a "Handoff N" divider (N counts the thread's handoffs, from 1) in
-place of upstream's "New session" one. The app knows that message by its id
-(`handoff:<thread>:<run>`, with `:loud` or `:retry1` after it) and by the `[T3 handoff N]` header
-its text starts with, and it starts a fresh session. Any other message keeps upstream's divider. The
-label is one fork element just before upstream's fresh-session line in `UserMessageRow`; it hides
-upstream's divider, its next sibling, with CSS, so no upstream line changes
-(`apps/web/src/components/fork/handoff/handoffDivider.tsx`).
+A handoff shows in the thread as one gray line, not a page of text (#1529). The handoff's first
+message shows "Context handed off" with its estimated token count and a fold chevron in place of
+upstream's "New session" divider and the message's bubble; a click folds out the hidden items
+(the write turn's request prompt, the old session's `[T3 handoff notes]` reply, and the handoff
+message with its handoff number), and a second click folds them back. The `agent` source's write
+turn prompt shows nothing, and its `[T3 handoff notes]` reply (with its meta bar) shows nothing
+once the handoff's first message is in the thread (or one gray "Handoff notes" line before then),
+and an identical `:retry1` handoff row collapses into the first handoff row so request + notes +
+handoff message + retry are one gray line in total. The minimap's hover preview drops
+the write turn, collapses an identical retry, and shows the short "Context handed off" label instead
+of the raw handoff text.
+The app knows the first message by its id (`handoff:<thread>:<run>`, with `:loud` or `:retry1`
+after it), by the `[T3 handoff N]` header its text starts with and by its fresh session, the write
+turn's prompt by its id (`handoff-write:<thread>:<run>`, with its marks) and the line that asks for
+the `[T3 handoff notes]` marker, and the notes reply by its `[T3 handoff notes]` first line inside
+a confirmed write turn (partial history without the run or write prompt stays visible). Any other message keeps upstream's look. Display only: the stored items keep their
+full text, so `t3_thread_read`, the handoff itself and exports read it all; whether the line is
+open is the row's own state and is not kept. Each fork element sits first in its upstream row and
+hides its later siblings with CSS while marking them out of thread find; when thread find selects a
+hidden request, notes, or identical `:retry1` row, the hidden row redirects the virtual list to the
+visible fold owner (if offscreen) and the fold opens and highlights under the selected row id
+(upstream server `ThreadFind.ts` stays untouched and still counts an identical retry record in its
+total until a server seam is added)
+(`apps/web/src/components/fork/handoff/handoffDivider.tsx`, `handoffNotes.tsx`). The calm sidebar
+shows no message text, so it needs nothing.
 
 The app reads `GET /api/fork/handoff/state?threadId=` (read access) and presses with `POST
 /api/fork/handoff/now` and `{ "threadId": ... }` (operate access). A thread that cannot be read
@@ -397,11 +462,14 @@ The new session's first message has these parts:
      - **Quiet.** A write turn that completes is marked quiet as the handoff run is (same rule,
        same `:loud` suffix when the settle saw the relay not show the person's finish), so its end
        does not alert. A write turn started where the fallback follows its failure (the size
-       backstop, or a person asking) has `:fallback` in its message id, before `:loud`; it is quiet
+       backstop, account order, or a person asking) has `:fallback` in its message id, before
+       `:loud` (and `:account` before `:fallback` when the account order started it, so a restart
+       still runs the send-time account guard); it is quiet
        when it fails too, as the fallback, with the reason, follows at once. At the idle trigger
        nothing follows a failed write turn, so it has no `:fallback` and its failure alerts as
        upstream's failed run, besides the server log's "handoff write turn did not count". Found
-       after a restart, a `:fallback` write turn gets the fallback. One the person steered into
+       after a restart, an `:account` write turn keeps the `account` reason and a `:fallback` write
+       turn gets the fallback. One the person steered into
        alerts. Upstream's alerts for a failed run (the relay's in
        `packages/shared/src/agentAwareness.ts`, the browser's in
        `ThreadNotificationCoordinator.tsx`) honour the mark once their announced seam lines are in

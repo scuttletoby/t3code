@@ -18,6 +18,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
   RuntimeRequestId,
@@ -77,6 +78,8 @@ import {
   fenceLine,
   HANDOFF_AGENT_FENCE,
   HANDOFF_COMMAND_FENCE,
+  HANDOFF_LIMIT_RESUME_RULES,
+  HANDOFF_LIMIT_WAIT_RULES,
   HANDOFF_RULES,
 } from "./handoffMessage.ts";
 import { HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
@@ -168,6 +171,7 @@ const harness = (state: {
   missing?: Set<string>;
   /** The server's role pointers (none: no roles). */
   threadRoles?: ServerSettingsValue["threadRoles"];
+  assistant?: ServerSettingsValue["assistant"];
   /** The server's agent slot gate (none: a server without one). */
   gate?: Layer.Layer<SlotGate.SlotGate>;
   /** The server's account order (none: no order, the default). */
@@ -181,6 +185,8 @@ const harness = (state: {
    * the instance is not listed).
    */
   threadModels?: ReadonlyArray<string>;
+  /** Upstream's `autoResumeLimitedThreads` (none: its default, off). */
+  autoResume?: boolean;
   /**
    * Each listed account's weekly usage in percent, or `stale`; read at each pace. None: a server
    * without a usage pacer (and no providers listed).
@@ -384,10 +390,13 @@ const harness = (state: {
           providerInstances: state.providerInstances ?? {},
           handoff: { ...DEFAULT_HANDOFF_SETTINGS, ...state.settings },
           threadRoles: state.threadRoles ?? DEFAULT_SERVER_SETTINGS.threadRoles,
+          assistant: state.assistant ?? DEFAULT_SERVER_SETTINGS.assistant,
           accountOrder: state.accountOrder ?? DEFAULT_SERVER_SETTINGS.accountOrder,
           accountThreadRules:
             state.accountThreadRules ?? DEFAULT_SERVER_SETTINGS.accountThreadRules,
           modelPolicy: state.modelPolicy ?? DEFAULT_SERVER_SETTINGS.modelPolicy,
+          autoResumeLimitedThreads:
+            state.autoResume ?? DEFAULT_SERVER_SETTINGS.autoResumeLimitedThreads,
           projectSettingsOverrides:
             state.project === undefined && state.projectProviderInstances === undefined
               ? {}
@@ -581,11 +590,72 @@ const countingGate = (free: number) => {
   return { slots, layer };
 };
 
+/** The reset time a usage-limit failure gives in these tests: three hours from now. */
+const LIMIT_RESET_AT = DateTime.formatIso(at(3 * 60 * MINUTE_MS));
+
+/**
+ * The thread's run-1 failed, its root error of `failureClass` (upstream's provider failure item,
+ * as the event ingestor writes it with the run's end), with `resetAt` (null: none given).
+ */
+const failedAt = (
+  data: OrchestrationV2ThreadProjection,
+  failureClass: "usage_limit" | "provider_error" = "usage_limit",
+  resetAt: string | null = LIMIT_RESET_AT,
+): OrchestrationV2ThreadProjection => ({
+  ...data,
+  runs: data.runs.map((one) => (one.id === runId ? { ...one, status: "failed" } : one)),
+  turnItems: [
+    ...data.turnItems,
+    {
+      ...turnItem(runId, 9, { type: "assistant_message", text: "unused" }),
+      nodeId: run().rootNodeId,
+      status: "failed",
+      title: "Usage limit reached",
+      type: "error",
+      failure: {
+        class: failureClass,
+        message: "Plan limit reached.",
+        resetAt,
+        code: null,
+        retryable: null,
+      },
+    } as unknown as OrchestrationV2ThreadProjection["turnItems"][number],
+  ],
+});
+
 /** A late `completed` update of the older run-1, as a child's settlement or a wake re-emits. */
 const lateRun1 = () => ({
   ...runUpdated(run()),
   id: EventId.make(`event:late:${(changes += 1)}`),
 });
+
+/** A fresh session that started at 140K and is now at 160K: above the 150K backstop, below 170K growth. */
+const freshPastBackstop = () => {
+  const attempt = RunAttemptId.make("attempt-handoff");
+  const base160 = projection({ usedTokens: 160_000 });
+  return {
+    ...base160,
+    runs: [
+      run({
+        id: RunId.make("run-0"),
+        ordinal: 1,
+        userMessageId: MessageId.make(`handoff:${threadId}:run-0`),
+        activeAttemptId: attempt,
+      }),
+      run({ ordinal: 2 }),
+    ],
+    providerTurns: [
+      {
+        ...base160.providerTurns[0]!,
+        id: ProviderTurnId.make("provider-turn-0"),
+        runAttemptId: attempt,
+        ordinal: 1,
+        tokenUsage: { usedTokens: 140_000, updatedAt: "2026-01-01T00:00:00.000Z" },
+      },
+      { ...base160.providerTurns[0]!, ordinal: 2 },
+    ],
+  };
+};
 
 describe("HandoffService", () => {
   it.effect("default off reads no records and sends nothing", () =>
@@ -1118,16 +1188,20 @@ describe("HandoffService", () => {
         });
 
     it.effect.each([
-      ["at its limit", 100],
-      ["unread (stale)", "stale"],
+      ["at its limit", 100, undefined],
+      ["unread (stale)", "stale", undefined],
+      ["at its limit on a fresh session past the raw backstop", 100, freshPastBackstop],
     ] as const)(
       "the other account %s by the send: the old session carries on, no fresh session on the spent one",
-      ([, other]) =>
+      ([, other, data]) =>
         Effect.gen(function* () {
-          const state: Parameters<typeof harness>[0] = { ...spentThread };
+          const state: Parameters<typeof harness>[0] = {
+            ...spentThread,
+            ...(data === undefined ? {} : { data: data() }),
+          };
           state.onDispatch = duringWrite(state)({ [thread]: 100, [otherInstanceId]: other });
           const { sent, emit, moves } = yield* harness(state);
-          yield* emit(runUpdated(run()), "readThread", 1);
+          yield* emit(runUpdated(state.data.runs.at(-1)!), "readThread", 1);
           yield* settle;
           yield* emit(null, "handOffWhenDue", 1);
           expect(writes(sent)).toHaveLength(1);
@@ -1263,6 +1337,195 @@ describe("HandoffService", () => {
         );
       }),
     );
+
+    describe("a run that already failed at the usage limit", () => {
+      // The thread's own reading still shows room: the failure is the newer word.
+      const stoppedThread = {
+        ...spentThread,
+        data: failedAt(projection({ usedTokens: 60_000 })),
+        accounts: { [thread]: 40, [otherInstanceId]: 10 } as Record<string, number | "stale">,
+      };
+      const failedRun = () => runUpdated(run({ status: "failed" }));
+
+      it.effect(
+        "its turn end hands off to the next account with room, with no write turn on the spent one",
+        () =>
+          Effect.gen(function* () {
+            const { sent, emit } = yield* harness({ ...stoppedThread });
+            yield* emit(failedRun(), "readThread", 1);
+            yield* settle;
+            yield* emit(null, "handOffWhenDue", 1);
+            const [message, ...rest] = messages(sent);
+            expect(rest).toEqual([]);
+            // Loud: the relay shows the run's failure, not a finish, so the handoff run alerts.
+            expect(message).toMatchObject({
+              commandId: `server:handoff:${threadId}:${runId}`,
+              messageId: `${handoffMessageId}:loud`,
+              freshContext: true,
+              modelSelection: { ...modelSelection, instanceId: otherInstanceId },
+            });
+            expect(message?.text).toContain(
+              `Account order: ${thread} is at its limit (its last run stopped at the usage limit), so the new session runs on ${otherInstanceId}, the first account in the order with room.`,
+            );
+            expect(message?.text).toContain(
+              `Run ${runId} stopped at its account's usage limit before it finished: its request is not done.`,
+            );
+            expect(message?.text).toContain(
+              "The old session's handoff did not count (the old session's account is at its usage limit, so it wrote none)",
+            );
+            // Auto-resume off (upstream's default): the new session says so and waits.
+            expect(message?.text.endsWith(HANDOFF_LIMIT_WAIT_RULES)).toBe(true);
+            // A write turn would run on the spent account and fail too.
+            expect(writes(sent)).toEqual([]);
+          }),
+      );
+
+      it.effect("the move it keeps holds until the limit error's reset time", () =>
+        Effect.gen(function* () {
+          const { sent, emit, moves } = yield* harness({ ...stoppedThread });
+          yield* emit(failedRun(), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          expect(messages(sent)).toHaveLength(1);
+          // The thread's reading shows room, so only the error says when the account resets: a
+          // later failure on the new account does not send the thread back before then.
+          expect(moves.get(threadId)).toMatchObject({
+            from: thread,
+            to: otherInstanceId,
+            until: LIMIT_RESET_AT,
+          });
+        }),
+      );
+
+      it.effect("a limit error with no reset time keeps a move with none (as before)", () =>
+        Effect.gen(function* () {
+          const { emit, moves } = yield* harness({
+            ...stoppedThread,
+            data: failedAt(projection({ usedTokens: 60_000 }), "usage_limit", null),
+          });
+          yield* emit(failedRun(), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          expect(moves.get(threadId)).toMatchObject({ from: thread, until: null });
+        }),
+      );
+
+      it.effect("with upstream's auto-resume on, the new session carries the request on", () =>
+        Effect.gen(function* () {
+          const { sent, emit } = yield* harness({ ...stoppedThread, autoResume: true });
+          yield* emit(failedRun(), "readThread", 1);
+          yield* settle;
+          yield* emit(null, "handOffWhenDue", 1);
+          const [message] = messages(sent);
+          expect(message?.text.endsWith(HANDOFF_LIMIT_RESUME_RULES)).toBe(true);
+        }),
+      );
+
+      it.effect(
+        "the `command` source still runs (it uses no account), and a failure sends parts 1, 3 and 4",
+        () =>
+          Effect.gen(function* () {
+            const { sent, emit, commandRuns } = yield* harness({
+              ...stoppedThread,
+              settings: { mode: "handoff", source: "command", command: ["notes"] },
+            });
+            yield* emit(failedRun(), "readThread", 1);
+            yield* settle;
+            yield* emit(null, "handOffWhenDue", 1);
+            expect(commandRuns).toHaveLength(1);
+            const [message] = messages(sent);
+            expect(message?.modelSelection).toEqual({
+              ...modelSelection,
+              instanceId: otherInstanceId,
+            });
+            expect(message?.text).toContain("The handoff command failed");
+          }),
+      );
+
+      it.effect.each([
+        [
+          "another failure (not the usage limit)",
+          { data: failedAt(projection({ usedTokens: 60_000 }), "provider_error") },
+        ],
+        ["no order (the default)", { accountOrder: [] }],
+        ["no usage pacer", { accounts: undefined }],
+        [
+          "the other account at its limit too",
+          { accounts: { [thread]: 40, [otherInstanceId]: 100 } },
+        ],
+        [
+          "the other account's usage unread (stale)",
+          { accounts: { [thread]: 40, [otherInstanceId]: "stale" } },
+        ],
+        ["the other account turned off", { providerInstances: otherInstanceConfig(false) }],
+        ["under 20K tokens", { data: failedAt(projection({ usedTokens: 19_000 })) }],
+        [
+          "the limit's reset time already passed (its account has room again)",
+          {
+            data: failedAt(
+              projection({ usedTokens: 60_000 }),
+              "usage_limit",
+              DateTime.formatIso(at(-MINUTE_MS)),
+            ),
+          },
+        ],
+      ] as const)("%s: the failed run stays as it is", ([, over]) =>
+        Effect.gen(function* () {
+          const { sent, emit } = yield* harness({
+            ...stoppedThread,
+            ...over,
+          } as typeof stoppedThread);
+          yield* emit(failedRun(), "handOffWhenDue", 1);
+          yield* settle;
+          expect(sent).toEqual([]);
+        }),
+      );
+
+      it.effect(
+        "a restart before the send: the turn end decides again, once, with the same ids",
+        () =>
+          Effect.gen(function* () {
+            const { sent, emit } = yield* harness({
+              ...stoppedThread,
+              restart: { touchedAgoMs: MINUTE_MS },
+            });
+            yield* emit(null, "rearm", 1);
+            // The restart's own read of the thread, then the turn end's loop.
+            yield* emit(null, "readThread", 2);
+            yield* settle;
+            yield* emit(null, "handOffWhenDue", 1);
+            expect(messages(sent)).toHaveLength(1);
+            // A second event for the same failed run (a late update): the same per-run ids, which
+            // upstream's command log takes once.
+            yield* emit(failedRun(), "readThread", 4);
+            yield* settle;
+            yield* emit(null, "handOffWhenDue", 2);
+            const sentIds = messages(sent).map((message) => message.commandId);
+            expect(new Set(sentIds)).toEqual(new Set([`server:handoff:${threadId}:${runId}`]));
+          }),
+        SHORT_TIMEOUT_MS,
+      );
+      it.effect(
+        "a restart after the limit's reset time: the failed run is not read again",
+        () =>
+          Effect.gen(function* () {
+            const { sent, emit } = yield* harness({
+              ...stoppedThread,
+              data: failedAt(
+                projection({ usedTokens: 60_000 }),
+                "usage_limit",
+                DateTime.formatIso(at(-MINUTE_MS)),
+              ),
+              restart: { touchedAgoMs: MINUTE_MS },
+            });
+            yield* emit(null, "rearm", 1);
+            yield* emit(null, "readThread", 1);
+            yield* settle;
+            expect(sent).toEqual([]);
+          }),
+        SHORT_TIMEOUT_MS,
+      );
+    });
 
     it.effect("a size handoff with no account to move to stays and says why", () =>
       Effect.gen(function* () {
@@ -1418,7 +1681,8 @@ describe("HandoffService", () => {
   );
 
   it.effect.each([
-    { holds: "assistant", settings: { roles: "handoff" }, sends: 1 },
+    { holds: "assistant", assistantEnabled: true, settings: { roles: "handoff" }, sends: 1 },
+    { holds: "assistant", assistantEnabled: false, settings: { roles: "handoff" }, sends: 0 },
     { holds: "orchestrator", settings: { roles: "handoff" }, sends: 1 },
     { holds: "no role", settings: { roles: "handoff" }, sends: 0 },
     { holds: "another project's orchestrator", settings: { roles: "handoff" }, sends: 0 },
@@ -1430,11 +1694,12 @@ describe("HandoffService", () => {
     },
   ] as ReadonlyArray<{
     holds: string;
+    assistantEnabled?: boolean;
     settings: Partial<HandoffSettings>;
     sends: number;
   }>)(
     "a thread holding a role takes the roles mode, its own mode first (HO6: $holds, sends $sends)",
-    ({ holds, settings, sends }) =>
+    ({ holds, assistantEnabled, settings, sends }) =>
       Effect.gen(function* () {
         const data = projection({ usedTokens: 400_000 });
         const projectId = data.thread.projectId;
@@ -1447,7 +1712,12 @@ describe("HandoffService", () => {
                 ? { [ProjectId.make("project-other")]: threadId }
                 : {},
         };
-        const state = { data, settings, threadRoles };
+        const state = {
+          data,
+          settings,
+          threadRoles,
+          ...(assistantEnabled === undefined ? {} : { assistant: { enabled: assistantEnabled } }),
+        };
         const { sent, emit } = yield* harness(state);
         yield* emit(runUpdated(run()), "readThread", 1);
         yield* settle;
@@ -3009,51 +3279,118 @@ describe("HandoffService, agent source", () => {
   );
 
   it.effect.each([
-    ["marked `:fallback` (the size backstop or a person asked)", true],
-    ["not marked (the idle trigger)", false],
-  ] as const)(
-    "found after a restart, a failed write turn %s: only the marked one gets the fallback (#973)",
-    ([, fallback]) =>
+    {
+      name: "failed, marked `:fallback` (older write, size backstop or asked)",
+      mode: "marker" as const,
+      fallback: true,
+      endStatus: "failed" as const,
+      expectedPart2: [notCounted("the write turn failed")],
+      expectedInstance: undefined,
+    },
+    {
+      name: "failed, not marked (the idle trigger)",
+      mode: "marker" as const,
+      fallback: false,
+      endStatus: "failed" as const,
+      expectedPart2: [] as ReadonlyArray<string>,
+      expectedInstance: undefined,
+    },
+    {
+      name: "account write past the raw backstop whose target lost room before completion",
+      mode: "account" as const,
+      targetAfterRestart: 100,
+      endStatus: "completed" as const,
+      expectedPart2: [] as ReadonlyArray<string>,
+      expectedInstance: undefined,
+    },
+    {
+      name: "failed account write past the raw backstop whose target still has room",
+      mode: "account" as const,
+      targetAfterRestart: 10,
+      endStatus: "failed" as const,
+      expectedPart2: [notCounted("the write turn failed")],
+      expectedInstance: otherInstanceId,
+    },
+  ])(
+    "found after a restart, a write turn ($name): recovers its reason and fallback",
+    (row) =>
       Effect.gen(function* () {
-        // Below the size backstop now: only the mark says the fallback follows its failure.
-        const data = projection(usage.idle);
-        const write = run({
-          id: RunId.make("write-2"),
-          ordinal: 2,
-          userMessageId: MessageId.make(
-            `handoff-write:${threadId}:${runId}${fallback ? HANDOFF_FALLBACK_SUFFIX : ""}`,
-          ),
-          status: "running",
-          requestedAt: at(),
-          startedAt: at(),
-          completedAt: null,
-        });
-        const state = {
-          data: {
-            ...data,
-            runs: [...data.runs, write],
-            turnItems: [
-              turnItem(write.id, 1, {
-                type: "user_message",
-                messageId: write.userMessageId,
-                text: "Write it.",
-              }),
-            ],
-          },
-          settings: on,
-        };
-        const { sent, emit, events } = yield* harness(state);
+        const state: Parameters<typeof harness>[0] =
+          row.mode === "marker"
+            ? (() => {
+                // Below the size backstop now: only the mark says the fallback follows its failure.
+                const data = projection(usage.idle);
+                const write = run({
+                  id: RunId.make("write-2"),
+                  ordinal: 2,
+                  userMessageId: MessageId.make(
+                    `handoff-write:${threadId}:${runId}${row.fallback ? HANDOFF_FALLBACK_SUFFIX : ""}`,
+                  ),
+                  status: "running",
+                  requestedAt: at(),
+                  startedAt: at(),
+                  completedAt: null,
+                });
+                return {
+                  data: {
+                    ...data,
+                    runs: [...data.runs, write],
+                    turnItems: [
+                      turnItem(write.id, 1, {
+                        type: "user_message",
+                        messageId: write.userMessageId,
+                        text: "Write it.",
+                      }),
+                    ],
+                  },
+                  settings: on,
+                };
+              })()
+            : {
+                data: freshPastBackstop(),
+                settings: on,
+                providerInstances: otherInstanceConfig(true),
+                accountOrder: [modelSelection.instanceId, otherInstanceId],
+                accounts: { [modelSelection.instanceId]: 100, [otherInstanceId]: 10 },
+                write: { status: "running" as const },
+              };
+
+        if (row.mode === "account") {
+          // First server starts the account write turn, then stops (restart) before it ends.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const first = yield* harness(state);
+              yield* first.emit(runUpdated(state.data.runs.at(-1)!), "readThread", 1);
+              yield* settle;
+              yield* first.emit(null, "HandoffDispatch.dispatch", 1);
+              expect(writes(first.sent)).toHaveLength(1);
+            }),
+          );
+          state.accounts = {
+            [modelSelection.instanceId]: 100,
+            [otherInstanceId]: row.targetAfterRestart,
+          };
+        }
+
+        const write = writeOf(state);
+        const { sent, emit, events, moves } = yield* harness(state);
         // The new server sees the running write turn reported again: no loop had it.
         yield* emit(runUpdated(write), "readThread", 1);
-        const failed = { ...write, status: "failed" as const, completedAt: at() };
+        const finished = { ...write, status: row.endStatus, completedAt: at() };
         state.data = {
           ...state.data,
-          runs: state.data.runs.map((one) => (one.id === failed.id ? failed : one)),
+          runs: state.data.runs.map((one) => (one.id === finished.id ? finished : one)),
         };
-        yield* Queue.offer(events, runUpdated(failed));
+        yield* Queue.offer(events, runUpdated(finished));
         yield* emit(null, "finishWrite", 1);
-        expect(part2(sent)).toEqual(fallback ? [notCounted("the write turn failed")] : []);
+        expect(part2(sent)).toEqual(row.expectedPart2);
         expect(writes(sent)).toEqual([]);
+        if (row.expectedInstance !== undefined) {
+          expect(messages(sent)[0]?.modelSelection?.instanceId).toBe(row.expectedInstance);
+        } else if (row.expectedPart2.length === 0) {
+          expect(messages(sent)).toEqual([]);
+          expect(moves.size).toBe(0);
+        }
       }),
     SHORT_TIMEOUT_MS,
   );
