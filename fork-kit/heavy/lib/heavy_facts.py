@@ -1742,6 +1742,16 @@ def _writer_rule(rule, learned):
                 writers=dict(rule['writers'], buildKind=alias))
 
 
+def agent_learned(rule, learned):
+    """The learned costs of the agent kinds (#882 D5): every live agent piece owes its own kind's learned cost, whatever
+    is asked (kind_learned narrows `learned` to the ask's kind, which would cost a live light agent a writer's start
+    cost when a writer is asked, and the reverse)."""
+    if not isinstance(learned, dict):
+        return {}
+    return {k: v for k, v in learned.items()
+            if isinstance(v, dict) and rule['kinds'].get(k, {}).get('group') == 'agent'}
+
+
 def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
     """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job)."""
     now_ms, learned, carry = readings['atMs'], readings['learned'], readings['carry'] or {}
@@ -1761,11 +1771,12 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
             and any(cr.capacity_kind(rule, p['kind']) == ask_rk for p in facts_group['pieces'])):
         ask['declaredMb'] = cr.cost_of(rule, ask_rk, ask_learned, need_mb)['mb']
         ask_learned = {k: v for k, v in ask_learned.items() if k != ask_rk}
-    d = cr.decision(eval_rule, facts_group, ask, ask_learned, carry.get(group), now_ms)
+    agent_costs = agent_learned(rule, learned)
+    d = cr.decision(eval_rule, facts_group, ask, dict(ask_learned, **agent_costs), carry.get(group), now_ms)
     mine = own_piece(readings, group, job)
     if mine is not None:
         # what the rule owed for it (its cost less its use) is room it still holds: back in freeMb for its own ask
-        with_it = cr.decision(rule, facts_for(readings, group, cwds), ask, {}, carry.get(group), now_ms)
+        with_it = cr.decision(rule, facts_for(readings, group, cwds), ask, agent_costs, carry.get(group), now_ms)
         held_mb = None if with_it['owedMb'] is None or d['owedMb'] is None else with_it['owedMb'] - d['owedMb']
     basic = readings['tier'] not in ('full', 'machine')
     # with a kind the rule alone decides (its floor too: a declared size is already a floor of the cost); MB alone
@@ -1789,7 +1800,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
                 and any(cr.capacity_kind(rule, p['kind']) == k for p in fg['pieces'])):
             step['declaredMb'] = cr.cost_of(rule, k, fl, None)['mb']
             fl = {}
-        fits[k] = cr.fill(step_rule, fg, [step], fl, carry.get(g), now_ms)['admitted'][0]
+        fits[k] = cr.fill(step_rule, fg, [step], dict(fl, **agent_costs), carry.get(g), now_ms)['admitted'][0]
     facts, swap = readings['facts'], readings['facts']['swap']
     swap = swap if isinstance(swap, dict) and swap['totalMb'] > 0 else None
     avail = None if facts['availableMb'] is None else math.floor(facts['availableMb'])

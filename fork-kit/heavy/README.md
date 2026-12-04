@@ -690,7 +690,7 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   which counts file cache) of each live agent scope whose unit names its kind: `t3code-claude-writer-<8 hex>.scope` or `...-light-...`. T3 names a unit so only
   for an agent's own scope whose slot its gate started with a kind (`delegate_task`'s role), which are the runs
   the server learns from; `packages/shared/src/capacity/agent-units.json` is the one list of agent names and tags
-  both read. A live tagged scope owes its own kind's cost (a light agent the learned light cost); a terminal, the
+  both read. A live tagged scope owes its own kind's cost whatever is asked (a light agent the learned light cost); a terminal, the
   preview browser, a shared (Codex) or untagged agent scope owes as a writer but is never a run. A scope that is surely gone becomes one finished run of its kind, and writers and light agents
   are learned apart, so light runs never lower the writer cost. As in T3's gate, a run whose readings span less
   than 30 s (read once, a failed start) counts only when it raises its kind's cost. Each kind costs what T3's own agent learning

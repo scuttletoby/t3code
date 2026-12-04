@@ -2220,10 +2220,8 @@ class AgentCosts(Case):
     def test_a_scope_that_is_still_there_never_ends_even_when_its_demand_cannot_be_read(self):
         # memory.stat gone: the scope is not counted at all; unreadable (EACCES) or broken: it owes its full cost.
         # Either way its folder is still there, so it is no finished run and its last good reading stays.
-        def unreadable(path):
-            os.chmod(path, 0)
-            self.addCleanup(os.chmod, path, 0o600)
-        for i, (how, spoil, owed) in enumerate((('gone', os.unlink, 0), ('unreadable', unreadable, self.cost(WRITER)),
+        for i, (how, spoil, owed) in enumerate((('gone', os.unlink, 0),
+                                                ('unreadable', lambda p: os.chmod(p, 0), self.cost(WRITER)),
                                                 ('broken', lambda p: open(p, 'w').write('x'), self.cost(WRITER)))):
             if how == 'unreadable' and os.geteuid() == 0:
                 continue                                        # root reads a mode-0 file
@@ -2243,7 +2241,8 @@ class AgentCosts(Case):
         # Then it runs again: later readings record nothing more.
         unit = self.unit(1)
         self.m.agent(None, 300, unit=unit)
-        self.facts('--kind', WRITER, '--fresh', now=LATER)
+        for at in (NOW, LATER):
+            self.facts('--kind', WRITER, '--fresh', now=at)
         real = fcntl.flock
         reader_b = []
 
@@ -3837,8 +3836,8 @@ class RedCheck(Case):
         return len(result.failures) + len(result.errors)
 
     def test_without_the_agent_scope_count_the_agent_test_fails(self):
-        mod = self.broken("                pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand})"
-                          "   # no kind label: a writer\n", '                pass\n')
+        mod = self.broken("                pieces.append({'kind': kind, 'demandMb': demand})\n",
+                          '                pass\n')
         self.assertGreater(self.failing(Ledger, 'test_agent_scopes_count_as_writers', mod), 0)
         self.assertEqual(self.failing(Ledger, 'test_agent_scopes_count_as_writers', hf), 0)
 
