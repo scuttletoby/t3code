@@ -22,6 +22,9 @@ const OWN_JOB = new Set(["t3", "@t3tools/web", "@t3tools/monorepo"]);
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 // One vitest run of this many files outlasts the rest of a shard.
 const SPLIT_AT = 100;
+// This package spawns CLI processes, including multiple cold Knip runs. Its
+// slices run after the parallel whole-package tests, away from their CPU load.
+const SPLIT_PACKAGES = new Set(["@t3tools/scripts"]);
 
 const round = (value) => Math.round(value * 100) / 100;
 
@@ -102,7 +105,9 @@ function weigh(pkg, table, count) {
 }
 
 function assign(packages, count) {
-  const split = packages.filter((pkg) => pkg.splittable && pkg.files >= SPLIT_AT);
+  const split = packages.filter(
+    (pkg) => pkg.splittable && (pkg.files >= SPLIT_AT || SPLIT_PACKAGES.has(pkg.name)),
+  );
   const shards = Array.from({ length: count }, (_, i) => ({
     weight: round(
       split.reduce((total, pkg) => total + (pkg.slices ? pkg.slices[i] : pkg.weight / count), 0),
