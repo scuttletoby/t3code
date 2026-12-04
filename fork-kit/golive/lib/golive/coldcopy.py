@@ -1369,11 +1369,14 @@ def guard(cfg, adapter, run_id):
                     did.append(f'{osadapter.UNIT} is not enabled: left stopped (a back W1 that stopped may hold it)')
                 elif not svc['active']:
                     open_gap(cfg.home)  # a marker that runs out by itself: this guard does not wait for T3
-                    try:  # a holder some run left (#530) lets go to the launcher, as the kit's own lock does
-                        handoff.starting(cfg.home, adapter.start, None, adapter.service)
-                    finally:
-                        handoff.close(cfg.home)
+                    # the killed run's stray watch died with it: one of the guard's own until T3 is started
+                    with strays.watching(cfg.home, adapter.own_unit()) as watch:
+                        try:  # a holder some run left (#530) lets go to the launcher, as the kit's own lock does
+                            handoff.starting(cfg.home, adapter.start, None, adapter.service)
+                        finally:
+                            handoff.close(cfg.home)
                     did.append(f'started {osadapter.UNIT}')
+                    did += [f'stopped a stray server: {strays.described(watch.all())}'] if watch.all() else []
             except osadapter.AdapterError as e:
                 did.append(f'could not start {osadapter.UNIT}: {e}')
         if paused:

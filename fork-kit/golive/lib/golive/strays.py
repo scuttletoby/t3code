@@ -25,7 +25,7 @@ So:
 
 Names only: pids, users and commands; never an address.
 """
-import datetime, os, pwd, select, signal, sys, threading, time
+import contextlib, datetime, os, pwd, select, signal, sys, threading, time
 
 from golive import handoff, osadapter
 
@@ -158,14 +158,15 @@ def _what(argv):
     """The command without its values (they may hold a path or an address): the program words' basenames, then
     `serve` and its flag names; only --port keeps its value."""
     at = argv.index('serve', 1)
-    words = [os.path.basename(a) for a in argv[:at]] + ['serve']
+    words = [a.partition('=')[0] if a.startswith('-') else os.path.basename(a) for a in argv[:at]] + ['serve']
     rest = iter(argv[at + 1:])
     for a in rest:
         if not a.startswith('-'):
             continue
         name, eq, value = a.partition('=')
         if name == '--port':
-            words.append(f'--port {value}' if eq else f'--port {next(rest, "")}'.rstrip())
+            value = value if eq else next(rest, '')
+            words.append(f'--port {value}' if value.isdigit() else name)
         else:
             words.append(name)
     return ' '.join(words)[:200]
@@ -347,6 +348,13 @@ def ssh_problem(found, port):
             f'or close those SSH sessions, and check again; or pass --ssh-clients-ok to go on with them open')
 
 
+def _log(line):
+    try:
+        print(line, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def _now():
     return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
@@ -360,6 +368,7 @@ class Watch:
         self.home, self.own_unit, self.limit, self.poll = home, own_unit, limit, POLL if poll is None else poll
         self.stopped, self._taken, self._lock, self._end = [], 0, threading.Lock(), threading.Event()
         self._left = set()  # pids recorded as not stopped: recorded once, not at every look
+        self._sweeping = threading.Lock()  # held from a look until what it stopped is recorded
         self._thread = threading.Thread(target=self._loop, name='t3-golive-strays', daemon=True)
         self._thread.start()
 
@@ -367,27 +376,37 @@ class Watch:
         while True:
             try:
                 self.sweep()
-            except Exception:  # noqa: BLE001  (a look that failed is tried again at the next one)
-                pass
+            except Exception as e:  # noqa: BLE001  (a look that failed is tried again at the next one)
+                _log(f't3-golive: a look for stray servers failed: {type(e).__name__}: {e}')
             if self._end.wait(self.poll):
                 return
 
     def sweep(self):
-        found = find(self.home, self.own_unit)
-        if not found:
-            return
-        how = stop_all(found, self.home, self.own_unit)
-        for s in found:
-            if how.get(s['pid'], 'gone') == 'gone' or s['pid'] in self._left:
-                continue
-            if how[s['pid']] not in STOPPED:
-                self._left.add(s['pid'])
-            record = {**s, 'signal': how[s['pid']], 'at': _now()}
-            # the unit log keeps it even if the run is killed before the journal does
-            print(f't3-golive: stray pid {s["pid"]} (parent {s["ppid"]}, {s["what"]}): {record["signal"]}',
-                  file=sys.stderr, flush=True)
-            with self._lock:
-                self.stopped.append(record)
+        with self._sweeping:
+            found = find(self.home, self.own_unit)
+            if not found:
+                return
+            how = {}
+            try:
+                how = stop_all(found, self.home, self.own_unit)
+            finally:  # what was found is recorded even when stopping failed half-way
+                for s in found:
+                    if s['pid'] in self._left:
+                        continue
+                    # gone before a signal: it ran on the home all the same ('exited')
+                    signal_ = {'gone': 'exited'}.get(how.get(s['pid'], 'gone'), how.get(s['pid'], 'gone'))
+                    if signal_ not in RAN:
+                        self._left.add(s['pid'])
+                    record = {**s, 'signal': signal_, 'at': _now()}
+                    with self._lock:
+                        self.stopped.append(record)
+                    # the unit log keeps it even if the run is killed before the journal does
+                    _log(f't3-golive: stray pid {s["pid"]} (parent {s["ppid"]}, {s["what"]}): {signal_}')
+
+    def settled(self):
+        """Wait until a look under way has recorded what it stopped."""
+        with self._sweeping:
+            pass
 
     @property
     def too_many(self):
@@ -415,6 +434,7 @@ class Watch:
 
 
 STOPPED = ('TERM', 'KILL')
+RAN = STOPPED + ('exited',)  # ran on the home and is gone now
 
 
 def stopped_facts(watch):
@@ -430,7 +450,8 @@ def journal_stops(run, watch, say):
     if not facts:
         return []
     for s in facts['straysStopped']:
-        did = f'stopped (SIG{s["signal"]})' if s['signal'] in STOPPED else f'NOT stopped ({s["signal"]})'
+        did = (f'stopped (SIG{s["signal"]})' if s['signal'] in STOPPED else
+               'gone by itself' if s['signal'] == 'exited' else f'NOT stopped ({s["signal"]})')
         say(f'a T3 server outside {osadapter.UNIT} on this home, {did}: pid {s["pid"]} (parent {s["ppid"]}): '
             f'{s["what"]}')
     with run.step('stray-stopped') as f:
@@ -443,8 +464,10 @@ def checkpoint(run, watch, say, copied=False):
     back: a stray it could not stop (it still holds the home), one that kept coming back, or (copied: the copy has
     begun and the home is not yet the target's) one that ran on the home after the copy began, whose writes the
     copy does not hold."""
+    if watch is not None:
+        watch.settled()
     met = journal_stops(run, watch, say)
-    left = [s for s in met if s['signal'] not in STOPPED]
+    left = [s for s in met if s['signal'] not in RAN]
     if left:
         raise RuntimeError(f'a T3 server outside {osadapter.UNIT} on this home could not be stopped ('
                            f'{described(left)}: {", ".join(s["signal"] for s in left)}); stop it by hand: '
@@ -455,3 +478,13 @@ def checkpoint(run, watch, say, copied=False):
         raise RuntimeError(f'a T3 server outside {osadapter.UNIT} ran on this home after the copy began '
                            f'({described(met)}), so the copy may not hold what it wrote; it was stopped. Quit or '
                            f'disconnect the T3 desktop app connected over SSH and run again')
+
+
+@contextlib.contextmanager
+def watching(home, own_unit=None):
+    """A Watch for a guard's way back (the killed run's watch died with it); closed on the way out."""
+    watch = Watch(home, own_unit)
+    try:
+        yield watch
+    finally:
+        watch.close()

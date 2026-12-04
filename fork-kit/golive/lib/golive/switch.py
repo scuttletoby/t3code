@@ -762,7 +762,10 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
         if watch is not None:  # it ran through the way back too
             watch.close()
             try:
-                strays.journal_stops(run, watch, say)
+                steps = journal.read(cfg.state_dir)[0][-1]['steps']
+                if strays.journal_stops(run, watch, say) and 'restore' in _started(steps):
+                    errors[0].add_note('a stray server ran during the way back, which restored the copy: the '
+                                       'restored home may hold its writes; look before you settle')
             except Exception as e:  # noqa: BLE001  (the journal says what it can; the run's error comes first)
                 errors[0].add_note(f'the strays stopped could not be journalled: {type(e).__name__}: {e}')
     if error is not None and w1_holds(journal.read(cfg.state_dir)[0][-1]['steps']):
@@ -848,12 +851,15 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
             elif mine is not None:
                 r = journal.Run(cfg.state_dir, 'switch')
                 r.id = run_id
+                watch = None
                 try:
                     if not final(mine):
                         if not adapter.service()['active']:  # the killed run's marker runs out: a fresh one
                             coldcopy.open_gap(cfg.home)
-                        did.append(_put_back(r, cfg, adapter, mine['steps'], say, lose_work_since)
-                                   or 'T3 was never stopped')
+                        # the killed run's stray watch died with it: one of the guard's own while it puts T3 back
+                        with strays.watching(cfg.home, adapter.own_unit()) as watch:
+                            did.append(_put_back(r, cfg, adapter, mine['steps'], say, lose_work_since)
+                                       or 'T3 was never stopped')
                 except HomeHeld as e:
                     did.append(str(e))
                 except Exception as e:
@@ -861,6 +867,11 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
                     did.append(f'putting T3 back failed: {type(e).__name__}: {e}{notes}')
                 finally:
                     handoff.close(cfg.home)
+                try:
+                    met = strays.journal_stops(r, watch, say)
+                    did += [f'stopped {len(met)} stray server(s) while putting T3 back'] if met else []
+                except Exception as e:  # noqa: BLE001
+                    did.append(f'the strays stopped could not be journalled: {type(e).__name__}: {e}')
                 steps = journal.read(cfg.state_dir)[0][-1]['steps']
                 if w1_holds(steps):
                     did.append(f'no post hook ran: {W1_HOLDS}')
