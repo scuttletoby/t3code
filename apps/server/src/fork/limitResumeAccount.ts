@@ -19,6 +19,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -183,6 +184,25 @@ function keptOnUpstream(
   return null;
 }
 
+/**
+ * The sweep's place in the agent-slot gate's line. It asks once every `CHECK_EVERY_MS`, so it
+ * stays in line, and a slot kept for it is held, across the gap to its next ask; it waits from
+ * when the run stopped, not from its latest ask.
+ */
+export function limitMovePlace(
+  key: string,
+  candidate: Pick<ProjectionStore.ProjectionLimitRecoveryCandidate, "latestRunCompletedAt">,
+): SlotGate.SlotPlace {
+  const { staleMs, holdMs } = SlotGate.askedEvery(CHECK_EVERY_MS);
+  const stopped = candidate.latestRunCompletedAt;
+  return {
+    key,
+    staleAfter: Duration.millis(staleMs),
+    holdFor: Duration.millis(holdMs),
+    ...(stopped == null ? {} : { sinceMs: DateTime.toEpochMillis(stopped) }),
+  };
+}
+
 /** The resume on the new account; one id per stopped run and reset, so a repeat stores nothing. */
 export function limitMoveCommand(
   threadId: ThreadId,
@@ -305,7 +325,7 @@ export const make = Effect.gen(function* () {
       threadId: thread.id,
       instanceId: plan.selection.instanceId,
       keepsHeld: true,
-      place: { key: command.commandId },
+      place: limitMovePlace(command.commandId, candidate),
     });
     if (slot.type === "refuse") return yield* tellOnce(thread.id, reasonHere(slot.refusal));
     // Read again last: a message the person sent since the first read already started a run.
