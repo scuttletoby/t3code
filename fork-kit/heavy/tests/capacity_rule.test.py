@@ -28,6 +28,7 @@ FORMAT = cr.load('capacity-format.json', SHARED)
 RULE_JSON = cr.load('capacity-rule.json', SHARED)
 VECTORS = cr.load('capacity-vectors.json', SHARED)
 READINGS = cr.load('capacity-readings.json', SHARED)
+AGENT_LEARNING = cr.load('agent-learning.json', SHARED)
 
 
 def failing(rule):
@@ -244,6 +245,24 @@ class Readings(unittest.TestCase):
         self.assertEqual([rd.file_error(e) for e in (errno.ENOENT, errno.ENOTDIR, errno.EOPNOTSUPP, errno.EACCES,
                                                      errno.EIO)],
                          ['missing', 'missing', 'unsupported', 'unreadable', 'unreadable'])
+
+
+class AgentLearning(unittest.TestCase):
+    """The kit learns agent costs with the server's numbers (slotObserve.ts learnedAgentMb): agent-learning.json."""
+
+    def test_every_case(self):
+        self.assertEqual(AGENT_LEARNING['format'], 'agent-learning/1')
+        rule = cr.shipped_rule(SHARED)
+        for case in AGENT_LEARNING['cases']:
+            runs = []
+            for peak in case['runs']:
+                runs = cr.record_agent_peak(runs, peak)
+            with self.subTest(case['name']):
+                self.assertEqual(cr.learned_agent_mb(rule, runs, case['kind']), case['expectMb'])
+
+    def test_a_bool_or_text_is_no_run(self):
+        self.assertEqual(cr.record_agent_peak([5], True), [5])
+        self.assertEqual(cr.record_agent_peak([5], '700'), [5])
 
 
 if __name__ == '__main__':
