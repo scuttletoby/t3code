@@ -1,13 +1,35 @@
 // Fork (issue 1499 part 3): one line under a queued row saying whether it steers into the running
 // turn's next step or waits for the turn to end, and why (forkQueuedDelivery.ts).
-import type { QueuedThreadRun } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  resolveActiveThreadRun,
+  type QueuedThreadRun,
+} from "@t3tools/client-runtime/state/thread-workflows";
 
+import { useThreadRouteRef } from "~/hooks/useThreadRouteTarget";
 import { cn } from "~/lib/utils";
+import { useQuietThreadProjection } from "~/state/entities";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { queuedDelivery } from "./forkQueuedDelivery";
+import { queuedDelivery, type QueuedDeliveryContext } from "./forkQueuedDelivery";
+
+/** The open thread's running run and its provider's steering, when this row is of that thread. */
+function useDeliveryContext(entry: QueuedThreadRun | undefined): QueuedDeliveryContext | null {
+  const route = useThreadRouteRef();
+  const ref = entry !== undefined && route?.threadId === entry.run.threadId ? route : null;
+  const projection = useQuietThreadProjection(ref)?.projection;
+  if (projection == null) return null;
+  const activeRun = resolveActiveThreadRun(projection);
+  const providerThread = projection.providerThreads.find(
+    (thread) => thread.id === activeRun?.providerThreadId,
+  );
+  const session = projection.providerSessions.find(
+    (candidate) => candidate.id === providerThread?.providerSessionId,
+  );
+  return { activeRunId: activeRun?.id ?? null, turns: session?.capabilities.turns ?? null };
+}
 
 export function ForkQueuedDeliveryNote({ entry }: { readonly entry: QueuedThreadRun | undefined }) {
-  const delivery = entry === undefined ? null : queuedDelivery(entry);
+  const context = useDeliveryContext(entry);
+  const delivery = entry === undefined ? null : queuedDelivery(entry, context);
   if (delivery === null) return null;
   return (
     <SharedTooltipTrigger

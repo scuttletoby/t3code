@@ -182,7 +182,9 @@ export interface DelegateChecks {
   ) => Effect.Effect<PlacedWorktree.RemoteWorktreeSpread, OrchestratorMcpFailure>;
   /**
    * A remote task's status: what its thread on the linked machine waits on, read from that
-   * machine (fork/remoteTaskPrompts.ts). Spread over upstream's fixed `false`/`null`.
+   * machine (fork/remoteTaskPrompts.ts). Spread over upstream's fixed `false`/`null`. After a
+   * wait a person's steer ended it also says why, ahead of its own `next` (fork/steerIn.ts):
+   * upstream returns a remote task's read before the `steerNote` seat.
    */
   readonly remotePrompts: (
     task: OrchestrationV2Subagent,
@@ -984,6 +986,13 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
           status === "failed" ||
           status === "cancelled" ||
           status === "interrupted",
+      ).pipe(
+        Effect.map((report) => {
+          // The steer note first, then the linked machine's own note (its questions), kept whole.
+          const { next } = steerCuts.remoteNote(task.threadId, task.id, status);
+          if (next === undefined) return report;
+          return { ...report, next: report.next === undefined ? next : `${next} ${report.next}` };
+        }),
       ),
   };
   return checks;

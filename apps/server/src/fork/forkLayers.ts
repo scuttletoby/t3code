@@ -70,10 +70,9 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
 
 /**
  * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer and history, slot gate, usage
- * refresher, handoff service (beside upstream's idle compaction), run records, result reminder,
- * finished children's session stop, parked person steers, `threadRoles` (save check, sender note,
- * the assistant's keeper),
- * `factsCommand` runs, shared runs read, fleet usage round and orchestrator effort notice.
+ * refresher, handoff, run records, result reminder, finished children's session stop, parked
+ * person steers, `threadRoles` (save check, sender note, the assistant's keeper), `factsCommand`
+ * runs, shared runs read, fleet usage round and orchestrator effort notice.
  */
 export const layerRuntimeServices = Layer.mergeAll(
   UsagePacer.layer.pipe(Layer.provideMerge(UsageReadingsHistory.layer)),
