@@ -6931,10 +6931,15 @@ def c_script(toks):
     """The index of the text of `bash -c TEXT` (also -lc, -ec ..), else None. The shell's options are read as the
     shell reads them (#1208): -c may come after or before other flags (`bash -c -e TEXT`, `sh -e -c TEXT`, `bash +x
     -c TEXT`), -o/-O/+o/+O and --rcfile take the next word (`bash -O extglob -c TEXT`), and `--` or `-` ends them
-    (`sh -c -- TEXT`): the text is the first word after the options."""
+    (`sh -c -- TEXT`): the text is the first word after the options. main's rule (-c right before the text) wins
+    wherever it fires: a wrapper's option value named like a shell (`sudo -u bash bash -c ..`, `exec -a sh bash -c
+    ..`) stops the scan at the wrong word, and a wrapper flag with a c in it (`exec -a sh -c bash -c ..`, exec's -c
+    clears the environment) makes it land on the shell's name (PR #1429 round 3)."""
     h, via = head(toks)
     if 'shell' not in via:
         return None
+    if h and re.fullmatch(r'-[a-zA-Z]*c[a-zA-Z]*', toks[h - 1]):
+        return h
     end = len(toks) if h is None else h
     at = next((i for i in range(end) if os.path.basename(toks[i]) in SHELLS - {'busybox'}), None)
     if at is None:
@@ -6952,11 +6957,7 @@ def c_script(toks):
             break
         has_c = has_c or (t[0] == '-' and 'c' in t)
         i += 1 + sum(ch in 'oO' for ch in t[1:])   # -o pipefail, -O extglob, -eo pipefail: each takes a word
-    if has_c and i < len(toks):
-        return i
-    # main's rule as a floor: a wrapper's option value named like a shell (`sudo -u bash bash -c ..`, `exec -a sh
-    # bash -c ..`) stops the scan above at the wrong word; -c right before the text still finds it (PR #1429 round 3)
-    return h if h and re.fullmatch(r'-[a-zA-Z]*c[a-zA-Z]*', toks[h - 1]) else None
+    return i if has_c and i < len(toks) else None
 
 
 PLAIN_WORD = re.compile(r'[\w./@%+,:=-]+')

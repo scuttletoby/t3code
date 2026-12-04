@@ -6388,9 +6388,21 @@ class ScriptRunnersTest(Case):
             """sudo -u bash bash -c 'bash "$1"' _ off.sh""", """exec -a sh bash -c 'bash "$1"' _ off.sh""",
             """sudo -u bash bash -c 'cp "$1" n.sh' _ off.sh; bash n.sh""",
             r"""find . -name off.sh -exec sudo -u bash bash -c 'bash "$1"' _ {} \;""",
-            """ls | xargs -I{} sudo -u bash bash -c 'bash "$1"' _ {}"""])
+            """ls | xargs -I{} sudo -u bash bash -c 'bash "$1"' _ {}""",
+            # the wrapper also takes a flag with a c in it (exec -c: clear the environment), so the scan finds a -c
+            # in the wrong place and lands on the shell's name
+            "base64 -d b64.txt | exec -a sh -c bash -c 'cat | sh'",
+            """exec -a sh -c bash -c 'bash "$1"' _ off.sh"""])
         self.check(["bash -c 'echo hi'", "sudo -u bash bash -c 'echo hi'", """exec -a sh bash -c 'echo "$1"' _ ok.sh""",
                     "sudo -u sh sh -c 'git status'"], False)
+        # the text itself, not only the decision: main's rule (-c right before the text) wins wherever it fires, the
+        # option scan only where it does not (`bash -c -e TEXT`); at a57bf9d6 `exec -a sh -c bash -c TEXT` gave `bash`
+        for cmd in ["exec -a sh -c bash -c 'x y'", "sudo -u bash bash -c 'x y'", "exec -a sh bash -c 'x y'",
+                    "bash -lc 'x y'", "bash -c -e 'x y'", "sh -e -c 'x y'", "bash +x -c 'x y'",
+                    "bash -O extglob -c 'x y'", "sh -c -- 'x y'"]:
+            with self.subTest(cmd=cmd):
+                toks = shlex.split(cmd)
+                self.assertEqual(toks[self.g.c_script(toks)], 'x y')
 
     def test_round2_a_name_assigned_before_the_command(self):
         # BASH_ENV={} (also ENV, any NAME={}) before the command: the shell reads that file first
