@@ -130,5 +130,6 @@ empty `why`. An empty include list is allowed, as GitHub allows it (the ruleset 
 
   Any other rule parameter the template leaves out is not compared, whatever its value (for example a
   `pull_request` rule's `require_code_owner_review`): name it to hold it. The example names the first two.
+
 - Rulesets inherited from an organisation are not read. Only the repository's own rulesets count.
 - Secret names match without regard to case, as GitHub's do.
