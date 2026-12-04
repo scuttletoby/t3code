@@ -393,8 +393,9 @@ function RemoteSubagentRow(props: {
         >
           <ThreadRelationshipIcon
             // The task's own driver here is only a "remote" label.
-            driver={forkLook.driver} // Fork (fork issue 1599): else from the task record
+            driver={props.provider?.driver}
             provider={props.provider}
+            {...(forkLook.driver ? { driver: forkLook.driver } : {})} // Fork (fork issue 1599): else from the task record
             anyInstanceBadge={props.anyInstanceBadge}
             fallbackIcon={BotIcon}
             status={status}

@@ -6,7 +6,7 @@
       "added": [
         "import * as ForkRemoteChild from \"../fork/remoteChild/ForkRemoteChildLook\"; // Fork (remote child look)",
         "const forkLook = ForkRemoteChild.useRemoteChildLook(props); // Fork (fork issue 1599)",
-        "driver={forkLook.driver} // Fork (fork issue 1599): else from the task record",
+        "{...(forkLook.driver ? { driver: forkLook.driver } : {})} // Fork (fork issue 1599): else from the task record",
         "{forkLook.offline ? <ForkRemoteChild.OfflineMark /> : null}"
       ]
     },
