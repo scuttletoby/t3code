@@ -110,10 +110,18 @@ const roles = (
 const byLocal = (resolved: ResolvedThreadRoles) => new Map([[local, resolved]]);
 
 /** The calm view's rows as short text: role rows first, then the folded ones. */
+interface Shown {
+  readonly kind: string;
+  readonly top?: ReadonlyArray<string>;
+  readonly other?: ReadonlyArray<string>;
+  readonly left?: ReadonlyArray<string>;
+  readonly waiting?: number;
+}
+
 const shown = (
   threads: ReadonlyArray<Row>,
   resolved: ReadonlyMap<EnvironmentId, ResolvedThreadRoles>,
-) => {
+): Shown => {
   const partition = calmPartition(threads, resolved, true);
   if (partition.kind !== "calm") return { kind: partition.kind };
   return {
@@ -183,7 +191,7 @@ describe("resolveThreadRoles", () => {
       ),
       index(orchestrator, assistant, subOrchestrator, row("site-sub", site), row("orch-2", game)),
     );
-    expect([...subs.subOrchestrators]).toEqual([[subOrchestrator.id, orchestrator.id]]);
+    expect([...(subs.subOrchestrators ?? [])]).toEqual([[subOrchestrator.id, orchestrator.id]]);
   });
 
   it("drops a bad hand-edited entry alone", () => {
