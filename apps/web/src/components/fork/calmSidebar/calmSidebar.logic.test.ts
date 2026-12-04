@@ -46,6 +46,7 @@ const shell = (
 const roles = (
   assistant: string | null,
   orchestrators: Record<string, string> = {},
+  subOrchestrators: Record<string, string> = {},
 ): ReadonlyMap<EnvironmentId, ResolvedThreadRoles> =>
   new Map([
     [
@@ -58,6 +59,12 @@ const roles = (
             ThreadId.make(thread),
           ]),
         ),
+        subOrchestrators: new Map(
+          Object.entries(subOrchestrators).map(([sub, lead]) => [
+            ThreadId.make(sub),
+            ThreadId.make(lead),
+          ]),
+        ),
       },
     ],
   ]);
@@ -68,14 +75,16 @@ const worker = shell("worker", game);
 const waiting = shell("waiting", game, { hasPendingApprovals: true });
 const settled = shell("settled", game, { settledOverride: "settled", hasPendingUserInput: true });
 const snoozed = shell("snoozed", site, { snoozedUntil: "2026-11-28T00:00:00.000Z" });
-const LIST = [worker, gameLead, waiting, assistant, settled, snoozed];
+// A pinned sub-orchestrator: still left out of the list.
+const subLead = shell("sub-lead", game, { pinnedAt: "2026-11-27T10:00:00.000Z" });
+const LIST = [worker, gameLead, waiting, assistant, settled, snoozed, subLead];
 
 const view = (
   changes: Partial<Parameters<typeof calmSidebarView>[0]> = {},
 ): ReturnType<typeof calmSidebarView> =>
   calmSidebarView({
     visible: LIST,
-    roles: roles("assistant", { [game]: "game-lead" }),
+    roles: roles("assistant", { [game]: "game-lead" }, { "sub-lead": "game-lead" }),
     enabled: true,
     searching: false,
     now: NOW,
@@ -151,18 +160,20 @@ describe("calm sidebar view", () => {
     expect(calmGroupText(quiet)).toEqual({ label: "Other threads (1)", waiting: null });
   });
 
-  it("a closed group leaves out the role rows and the folded threads, but never the open thread", () => {
+  it("a closed group leaves out the role rows, sub-orchestrators and the folded threads, but never the open thread", () => {
     const hidden = calmHiddenKeys(view(), false, calmThreadKey(waiting));
     expect([...hidden].toSorted()).toEqual(
-      [assistant, gameLead, worker].map(calmThreadKey).toSorted(),
+      [assistant, gameLead, worker, subLead].map(calmThreadKey).toSorted(),
     );
     expect(hidden.has(calmThreadKey(settled))).toBe(false);
     expect(hidden.has(calmThreadKey(snoozed))).toBe(false);
   });
 
-  it("an open group leaves out only the role rows, which are drawn on top", () => {
+  it("an open group leaves out only the role rows, which are drawn on top, and sub-orchestrators", () => {
     const hidden = calmHiddenKeys(view(), true, null);
-    expect([...hidden].toSorted()).toEqual([assistant, gameLead].map(calmThreadKey).toSorted());
+    expect([...hidden].toSorted()).toEqual(
+      [assistant, gameLead, subLead].map(calmThreadKey).toSorted(),
+    );
   });
 
   it("a snooze that has passed folds the thread like any other", () => {
