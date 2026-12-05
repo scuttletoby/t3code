@@ -7,6 +7,7 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import { type AutoUpdateActivity, activityReason } from "../cloud/autoUpdate.ts";
 import {
   ACTIVITY_PROBE_PATH,
   ACTIVITY_PROBE_VERSION,
@@ -65,6 +66,28 @@ const ACTIVITY_COUNTS = [
   "terminalCommands",
 ] as const;
 
+/** The counts a thread's entry in `busyThreads` carries; its sums must be the answer's counts. */
+const THREAD_COUNTS = ["activeRuns", "queuedRuns", "pendingRequests", "backgroundTasks"] as const;
+
+/** `busyThreads` absent (an older build), or entries that add up to the answer's counts. */
+function busyThreadsAgree(activity: Record<string, unknown>): boolean {
+  const threads = activity.busyThreads;
+  if (threads === undefined) return true;
+  if (!Array.isArray(threads)) return false;
+  const valid = threads.every(
+    (thread) =>
+      isRecord(thread) &&
+      typeof thread.threadId === "string" &&
+      THREAD_COUNTS.every((key) => isCount(thread[key])),
+  );
+  if (!valid || new Set(threads.map((thread) => thread.threadId)).size !== threads.length) {
+    return false;
+  }
+  return THREAD_COUNTS.every(
+    (key) => threads.reduce((sum, thread) => sum + (thread[key] as number), 0) === activity[key],
+  );
+}
+
 /** The answer, if it is one this reader knows and it agrees with itself; else null. */
 function decodeAnswer(body: unknown): ActivityProbeAnswer | null {
   if (!isRecord(body) || body.probeVersion !== ACTIVITY_PROBE_VERSION) return null;
@@ -74,7 +97,11 @@ function decodeAnswer(body: unknown): ActivityProbeAnswer | null {
   if (!Number.isInteger(pid) || typeof serverVersion !== "string") return null;
   if (
     activity !== null &&
-    !(isRecord(activity) && ACTIVITY_COUNTS.every((key) => isCount(activity[key])))
+    !(
+      isRecord(activity) &&
+      ACTIVITY_COUNTS.every((key) => isCount(activity[key])) &&
+      busyThreadsAgree(activity)
+    )
   ) {
     return null;
   }
@@ -165,9 +192,58 @@ async function fetchWithin(
 export const formatActivityReading = (reading: ActivityProbeReading): string =>
   JSON.stringify(reading);
 
+export interface ActivityProbeReadOptions {
+  /**
+   * Threads that are always on (an orchestrator that answers the owner): their running, queued and
+   * waiting turns and pending requests do not make T3 busy. Their background tasks and every
+   * terminal command still do: those are builds and tests that a stop would kill.
+   */
+  readonly alwaysOnThreads?: ReadonlyArray<string>;
+}
+
+/** The busy answer with the always-on threads' turns left out: quiet when nothing else works. */
+function withoutAlwaysOn(
+  answer: ActivityProbeAnswer,
+  alwaysOn: ReadonlySet<string>,
+  pid: number,
+): ActivityProbeReading {
+  const activity = answer.activity;
+  if (answer.state !== "running" || activity === null) {
+    return notQuiet("busy", answer.reason ?? "busy", pid, answer);
+  }
+  if (activity.busyThreads === undefined) {
+    return notQuiet(
+      "busy",
+      `${answer.reason ?? "busy"} (this T3 does not say which threads, so the always-on ones cannot be left out)`,
+      pid,
+      answer,
+    );
+  }
+  const left = activity.busyThreads.filter((thread) => alwaysOn.has(thread.threadId));
+  const minus = (key: "activeRuns" | "queuedRuns" | "pendingRequests") =>
+    activity[key] - left.reduce((sum, thread) => sum + thread[key], 0);
+  const rest: AutoUpdateActivity = {
+    activeRuns: minus("activeRuns"),
+    queuedRuns: minus("queuedRuns"),
+    pendingRequests: minus("pendingRequests"),
+    backgroundTasks: activity.backgroundTasks,
+    terminalCommands: activity.terminalCommands,
+  };
+  const reason = activityReason(rest);
+  if (reason !== null) return notQuiet("busy", reason, pid, answer);
+  return {
+    quiet: true,
+    reason: `only always-on threads are working (${answer.reason ?? "busy"})`,
+    state: "quiet",
+    pid,
+    answer,
+  };
+}
+
 export async function readActivityProbe(
   baseDir: string,
   deps: ActivityProbeReadDeps = defaultActivityProbeReadDeps,
+  options: ActivityProbeReadOptions = {},
 ): Promise<ActivityProbeReading> {
   const home = NodePath.resolve(baseDir);
   const read = readRuntimeRecord(home);
@@ -220,5 +296,7 @@ export async function readActivityProbe(
   }
   if (answer.quiet)
     return { quiet: true, reason: "nothing is running", state: "quiet", pid, answer };
+  const alwaysOn = new Set(options.alwaysOnThreads ?? []);
+  if (alwaysOn.size > 0) return withoutAlwaysOn(answer, alwaysOn, pid);
   return notQuiet("busy", answer.reason ?? "busy", pid, answer);
 }
