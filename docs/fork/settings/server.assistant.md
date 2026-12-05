@@ -1,13 +1,13 @@
 # `server.assistant`
 
-Default: `{"enabled":false}`, which leaves the machine as upstream's. Decided in [#879](https://github.com/scuttletoby/t3code/issues/879).
+Default: `{"enabled":true}`, which differs from upstream's. Decided in [#1556](https://github.com/scuttletoby/t3code/issues/1556).
 
 With `enabled` on, T3 makes and keeps the assistant's thread itself (**Settings → Fork**, section
 Assistant, shows which one and opens it): it picks the built-in MCP profile `assistant` for a thread
 id, makes the thread "Assistant" in the Scratch project, and points `threadRoles.assistant` at it,
 in that order, and makes it again if it is ever missing. While it is on, that thread sits at the top
 of the sidebar, and it cannot be archived, deleted, settled or renamed, nor its pointer moved or
-cleared (the server refuses each). Off (the default): T3 makes nothing; a thread already named the
+cleared (the server refuses each). Off: T3 makes nothing; a thread already named the
 assistant stays as it is, as an ordinary thread. Only the person can change it. Anything but
 `{"enabled": true}` in the file reads as off; a save with a bad value is refused. The thread
 `threadRoles.assistant` names never gets more than the profile `assistant`, whatever its pick (a

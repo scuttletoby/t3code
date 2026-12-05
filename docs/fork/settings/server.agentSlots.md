@@ -1,6 +1,6 @@
 # `server.agentSlots`
 
-Default: `{"enabled":false}`, which differs from upstream's. Decided in [#84](https://github.com/scuttletoby/t3code/issues/84).
+Default: `{"enabled":true,"mode":"observe","maxPerMachine":10,"minFreeMemoryMb":1024}`, which differs from upstream's. Decided in [#1556](https://github.com/scuttletoby/t3code/issues/1556).
 
 Limits on running agents: a new agent is refused above `maxPerMachine` agents on this server,
 above `maxPerAccount` per provider account, or below `minFreeMemoryMb` of free memory. With
@@ -306,7 +306,11 @@ never ask the kit. Asked under the gate's lock: a kit that hangs delays one deci
 5 seconds, then the 30 seconds without asks keep the starts after it at full speed. Answers are free/v1 (`fork-kit/common/FREE.md`), read by
 `apps/server/src/slots/freeAnswer.ts`, which passes the kit's own fixtures.
 
-Typed limits (`maxPerMachine`, ...) still apply while `enabled`. Without `mode`, a
-switched-on gate is `"fixed"` (a file from an older build decides exactly as before) and a
-switched-off one is `"enforce"`; a mode this build does not know (from a newer build) is `"fixed"`.
-`"mode": "fixed"` turns the rule off and stops the memory reads at each `delegate_task`.
+On fresh installs (when `agentSlots` is absent from `settings.json`), it defaults to
+`enabled: true`, `mode: "observe"`, `maxPerMachine: 10`, and `minFreeMemoryMb: 1024`: those typed
+limits refuse new starts when reached, while the capacity rule only observes without refusing.
+Typed limits (`maxPerMachine`, ...) still apply while `enabled`. On a saved `agentSlots` block
+without `mode`, a switched-on gate stays `"fixed"` with `0` for omitted limits (a file from an
+older build decides exactly as before) and a switched-off one stays `"enforce"`; a mode this build
+does not know (from a newer build) is `"fixed"`. `"mode": "fixed"` turns the rule off and stops the
+memory reads at each `delegate_task`.

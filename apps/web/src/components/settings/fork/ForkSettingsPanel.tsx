@@ -1,35 +1,102 @@
 /**
- * Fork: the Settings page "Fork" (/settings/fork), every fork setting in one place, grouped by what a
- * person wants to do. Each group mounts the fork's own panels; a project screen shows only the
- * settings a project may override, and a group with nothing to show is left out.
+ * Fork: the Settings page "Fork" (/settings/fork), grouped into a few scannable sections with
+ * rarely changed settings and tuning folded under one collapsed "Advanced" section. A project
+ * screen shows only the settings a project may override.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
-import { Children, type ReactNode, useId } from "react";
+import { ChevronRightIcon, CircleAlertIcon } from "lucide-react";
+import { type ReactNode, useState } from "react";
 
-import { ReviewRulesSettings } from "../ReviewRulesSettings";
+import { cn } from "~/lib/utils";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../ui/collapsible";
+import { ReviewRulesRow } from "../ReviewRulesSettings";
+import { SettingsGroup } from "../SettingsGroup";
 import { useSettingsScope } from "../SettingsScopeContext";
-import { SettingsPageContainer, SettingsRow, SettingsSection } from "../settingsLayout";
+import {
+  SettingsPageContainer,
+  SettingsRow,
+  SettingsSection,
+  useSettingsSearchTargetId,
+} from "../settingsLayout";
 import { useSearchableSetting } from "../settingsSearch";
-import { AgentSlotsSettings, WaitsSettings } from "../WaitsAndSlotsSettings";
-import { AssistantLookSettings } from "./AssistantLookSettings";
-import { AssistantSettings } from "./AssistantSettings";
-import { CalmSidebarSettings } from "./CalmSidebarSettings";
+import {
+  AgentSlotsAdvancedRows,
+  AgentSlotsPrimaryRow,
+  WaitChecksSettingsSection,
+  WaitForAdvancedRows,
+  WaitForPrimaryRow,
+} from "../WaitsAndSlotsSettings";
+import { AGENT_SLOTS_NUMBER_FIELDS, WAIT_FOR_NUMBER_FIELDS } from "../waitsAndSlotsSettings.logic";
+import { AssistantLookRow } from "./AssistantLookSettings";
+import { AssistantRows } from "./AssistantSettings";
+import { CalmSidebarRow, ThreadRolesRow } from "./CalmSidebarSettings";
 import { forkFeatureStatuses } from "./forkStatus.logic";
-import { HandoffSettings } from "./HandoffSettings";
+import { HandoffAdvancedRows, HandoffPrimaryRows } from "./HandoffSettings";
+import { handoffSourceProblem } from "./handoffSettings.logic";
 import { HostToolsSettings } from "./HostToolsSettings";
+import { hostToolsUnreadableText } from "./hostToolsSettings.logic";
 import { McpProfileSettings } from "./McpProfileSettings";
-import { OwnerQuestionsSettings } from "./OwnerQuestionsSettings";
+import { ModelPolicySettings } from "./ModelPolicySettings";
+import { unreadableModelPolicyText } from "./modelPolicySettings.logic";
+import { OwnerQuestionsRow } from "./OwnerQuestionsSettings";
 import { PlacementSettings } from "./PlacementSettings";
+import { unreadablePlacementText } from "./placementSettings.logic";
 import { PlaytestSettings } from "./PlaytestSettings";
 import { StopFinishedChildrenSettings } from "./StopFinishedChildrenSettings";
-import { UpdatesSettings } from "./UpdatesSettings";
-import { ModelPolicySettings } from "./ModelPolicySettings";
-import { AccountOrderSettings, UsagePacingSettings } from "./UsagePacingSettings";
-import { WorkPanelSettings } from "./WorkPanelSettings";
+import { AutomaticUpdatesQuietCommandRow, AutomaticUpdatesRow } from "./UpdatesSettings";
+import {
+  AccountOrderProjectRow,
+  UsagePacingAdvancedRows,
+  UsagePacingPrimaryRows,
+} from "./UsagePacingSettings";
+import { WorkPanelRow } from "./WorkPanelSettings";
+
+const PROJECT_ADVANCED_TARGET_IDS: ReadonlyArray<string> = [
+  "mcp-profiles",
+  "mcp-profile-default",
+  "mcp-subagent-profile",
+  "wait-checks",
+  "handoff-threads",
+  "handoff-size",
+  "handoff-idle",
+  "handoff-source",
+  "handoff-instructions",
+  "playtest",
+  "playtest-steps",
+  "playtest-renew-minutes",
+  "playtest-idle-minutes",
+  "playtest-max-hours",
+  "placement-needs",
+];
+
+const SERVER_ADVANCED_TARGET_IDS: ReadonlyArray<string> = [
+  ...PROJECT_ADVANCED_TARGET_IDS,
+  "usage-pacing",
+  "usage-pacing-account-thread-rules",
+  "usage-pacing-lower-effort",
+  ...AGENT_SLOTS_NUMBER_FIELDS.map((field) => `agentSlots-${field.key}`),
+  ...WAIT_FOR_NUMBER_FIELDS.map((field) => `waitFor-${field.key}`),
+  "stop-finished-children",
+  "stop-finished-children-grace",
+  "model-policy",
+  "model-policy-allow",
+  "model-policy-picks",
+  "mcp-thread-picks",
+  "host-tools",
+  "host-tools-computers",
+  "host-tools-projects",
+  "placement",
+  "placement-labels",
+  "placement-facts-command",
+  "placement-never",
+  "placement-weights",
+  "thread-roles",
+  "automatic-updates-quiet-command",
+];
 
 export function ForkSettingsPanel() {
-  const { connectedEnvironments, scope } = useSettingsScope();
+  const { connectedEnvironments, scope, targets } = useSettingsScope();
   const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
   if (connectedEnvironments.length === 0) {
     return (
@@ -43,45 +110,113 @@ export function ForkSettingsPanel() {
       </SettingsPageContainer>
     );
   }
-  const server = (node: ReactNode) => (isProjectScope ? null : node);
+
+  const advancedProblems = collectAdvancedProblems(targets, isProjectScope);
+
+  if (isProjectScope) {
+    return (
+      <SettingsPageContainer>
+        <ForkStatusSection />
+        <SettingsSection id="fork-project-section" title="Project overrides">
+          <AccountOrderProjectRow />
+          <HandoffPrimaryRows isProjectScope />
+          <ReviewRulesRow isProjectScope compactDetails />
+        </SettingsSection>
+        <ForkAdvancedSection
+          summary="Tool profiles, custom wait checks, playtests, placement needs & handoff tuning"
+          targetIds={PROJECT_ADVANCED_TARGET_IDS}
+          problems={advancedProblems}
+        >
+          <McpProfileSettings isProjectScope />
+          <WaitChecksSettingsSection />
+          <SettingsSection id="handoff-advanced-section" title="Handoff overrides & tuning">
+            <HandoffAdvancedRows isProjectScope />
+          </SettingsSection>
+          <PlaytestSettings isProjectScope />
+          <PlacementSettings isProjectScope />
+        </ForkAdvancedSection>
+      </SettingsPageContainer>
+    );
+  }
+
   return (
     <SettingsPageContainer>
       <ForkStatusSection />
-      <ForkGroup
-        title="Plan usage and machine load"
-        description="Keep part of each plan for yourself, stop agents from crowding a machine, and pick the machine work runs on."
+      <SettingsSection id="fork-agents-section" title="Agents & capacity">
+        <UsagePacingPrimaryRows />
+        <AgentSlotsPrimaryRow />
+        <WaitForPrimaryRow />
+      </SettingsSection>
+      <SettingsSection id="fork-workflow-section" title="Threads, reviews & updates">
+        <HandoffPrimaryRows isProjectScope={false} />
+        <ReviewRulesRow isProjectScope={false} compactDetails />
+        <AssistantRows />
+        <AutomaticUpdatesRow />
+      </SettingsSection>
+      <SettingsSection id="fork-interface-section" title="Interface">
+        <OwnerQuestionsRow />
+        <WorkPanelRow />
+        <CalmSidebarRow />
+        <AssistantLookRow />
+      </SettingsSection>
+      <ForkAdvancedSection
+        summary="Models, tool profiles, host tools, placement, playtests, reserves, waits & tuning"
+        targetIds={SERVER_ADVANCED_TARGET_IDS}
+        problems={advancedProblems}
       >
-        {isProjectScope ? <AccountOrderSettings /> : <UsagePacingSettings />}
-        {server(<AgentSlotsSettings />)}
-        {server(<StopFinishedChildrenSettings />)}
-        <PlacementSettings isProjectScope={isProjectScope} />
-      </ForkGroup>
-      <ForkGroup
-        title="Waiting instead of polling"
-        description="Agents end their turn and are woken when something they wait for happens."
-      >
-        <WaitsSettings isProjectScope={isProjectScope} />
-      </ForkGroup>
-      <ForkGroup
-        title="Models and tools agents get"
-        description="Which models agents may pick and which tools each thread sees."
-      >
-        {server(<ModelPolicySettings />)}
-        <McpProfileSettings isProjectScope={isProjectScope} />
-        {server(<HostToolsSettings />)}
-      </ForkGroup>
-      {/* A group of one section shows no group heading: the section's own title names it. */}
-      <HandoffSettings isProjectScope={isProjectScope} />
-      <ReviewRulesSettings isProjectScope={isProjectScope} />
-      {server(<AssistantSettings />)}
-      {server(<AssistantLookSettings />)}
-      {server(<WorkPanelSettings />)}
-      {server(<CalmSidebarSettings />)}
-      <PlaytestSettings isProjectScope={isProjectScope} />
-      {server(<UpdatesSettings />)}
-      {server(<OwnerQuestionsSettings />)}
+        <ModelPolicySettings />
+        <McpProfileSettings isProjectScope={false} />
+        <HostToolsSettings />
+        <SettingsSection id="usage-pacing-advanced-section" title="Plan usage reserves & tuning">
+          <UsagePacingAdvancedRows />
+        </SettingsSection>
+        <SettingsSection id="agent-slots-advanced-section" title="Agent slot limits & tuning">
+          <AgentSlotsAdvancedRows />
+        </SettingsSection>
+        <StopFinishedChildrenSettings />
+        <PlacementSettings isProjectScope={false} />
+        <SettingsSection id="wait-for-advanced-section" title="Agent wait tuning">
+          <WaitForAdvancedRows />
+        </SettingsSection>
+        <WaitChecksSettingsSection />
+        <SettingsSection id="handoff-advanced-section" title="Handoff overrides & tuning">
+          <HandoffAdvancedRows isProjectScope={false} />
+        </SettingsSection>
+        <SettingsSection id="thread-roles-section" title="Thread roles">
+          <ThreadRolesRow />
+        </SettingsSection>
+        <PlaytestSettings isProjectScope={false} />
+        <SettingsSection id="updates-advanced-section" title="Automatic updates">
+          <AutomaticUpdatesQuietCommandRow />
+        </SettingsSection>
+      </ForkAdvancedSection>
     </SettingsPageContainer>
   );
+}
+
+function collectAdvancedProblems(
+  targets: ReturnType<typeof useSettingsScope>["targets"],
+  isProjectScope: boolean,
+): ReadonlyArray<string> {
+  const problems: Array<string> = [];
+  const first = targets[0]?.settings;
+  if (first === undefined) return problems;
+  if (!isProjectScope && unreadableModelPolicyText(first.modelPolicy) !== null) {
+    problems.push(
+      "The stored model policy cannot be read and fails closed (Enforce, none allowed).",
+    );
+  }
+  if (!isProjectScope && hostToolsUnreadableText(first.hostTools) !== null) {
+    problems.push(
+      "The stored host tools value cannot be read (every computer reads as off, no project allowed).",
+    );
+  }
+  if (!isProjectScope && unreadablePlacementText(first.placement) !== null) {
+    problems.push("The stored placement cannot be read (it reads as Off).");
+  }
+  const handoffProblem = handoffSourceProblem(first.handoff.source, first.handoff.command);
+  if (handoffProblem !== null) problems.push(handoffProblem);
+  return problems;
 }
 
 function ForkStatusSection() {
@@ -94,7 +229,7 @@ function ForkStatusSection() {
     <SettingsSection id="fork-status-section" title="Overview">
       <SettingsRow
         {...searchableSetting("fork-status")}
-        description="Features this fork adds. All start off, so untouched settings work like upstream T3 Code. You change them here or in the settings file. Below: what is on (a project or thread turning one on counts)."
+        description="Features this fork adds. Change them here or in the settings file. Below: what is on (a project or thread turning one on counts)."
       >
         <ul className="grid gap-x-8 gap-y-1 pb-2 text-xs sm:grid-cols-2">
           {statuses.map((status) => (
@@ -111,38 +246,58 @@ function ForkStatusSection() {
   );
 }
 
-/** A heading for related sections, left out when its sections have nothing to show here. */
-function ForkGroup({
-  title,
-  description,
+function ForkAdvancedSection({
+  summary,
+  targetIds,
+  problems,
   children,
 }: {
-  readonly title: string;
-  readonly description: string;
+  readonly summary: string;
+  readonly targetIds: ReadonlyArray<string>;
+  readonly problems: ReadonlyArray<string>;
   readonly children: ReactNode;
 }) {
-  const titleId = useId();
-  const descriptionId = useId();
-  if (Children.toArray(children).length === 0) return null;
+  const [open, setOpen] = useState(false);
+  const searchTargetId = useSettingsSearchTargetId();
+  const [seenSearchTargetId, setSeenSearchTargetId] = useState<string | null>(null);
+  if (seenSearchTargetId !== searchTargetId) {
+    setSeenSearchTargetId(searchTargetId);
+    if (searchTargetId !== null && targetIds.includes(searchTargetId)) setOpen(true);
+  }
+
   return (
-    <div
-      role="group"
-      aria-labelledby={titleId}
-      aria-describedby={descriptionId}
-      className="flex flex-col gap-8"
-    >
-      <div className="-mb-4 px-3 sm:px-4">
-        <p
-          id={titleId}
-          className="text-xs font-medium uppercase tracking-wide text-muted-foreground"
-        >
-          {title}
-        </p>
-        <p id={descriptionId} className="text-xs text-muted-foreground">
-          {description}
-        </p>
-      </div>
-      {children}
-    </div>
+    <section id="fork-advanced-section" className="outline-none">
+      <Collapsible open={open} onOpenChange={setOpen}>
+        <SettingsGroup divided={false}>
+          <CollapsibleTrigger className="flex min-h-11 w-full items-center gap-2 rounded-xl px-3 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-4">
+            <ChevronRightIcon
+              aria-hidden
+              className={cn(
+                "size-4 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none",
+                open && "rotate-90",
+              )}
+            />
+            <span className="shrink-0 text-sm font-medium">Advanced</span>
+            <span className="min-w-0 truncate text-xs text-muted-foreground">{summary}</span>
+          </CollapsibleTrigger>
+          {problems.length > 0 ? (
+            <div
+              role="status"
+              className="grid gap-1 border-t border-border/50 px-3 py-2 text-xs text-warning-foreground sm:px-4"
+            >
+              {problems.map((problem) => (
+                <p key={problem} className="flex items-start gap-1.5">
+                  <CircleAlertIcon aria-hidden className="mt-px size-3.5 shrink-0" />
+                  <span>Under Advanced: {problem}</span>
+                </p>
+              ))}
+            </div>
+          ) : null}
+        </SettingsGroup>
+        <CollapsiblePanel>
+          <div className="mt-6 flex flex-col gap-6">{children}</div>
+        </CollapsiblePanel>
+      </Collapsible>
+    </section>
   );
 }
