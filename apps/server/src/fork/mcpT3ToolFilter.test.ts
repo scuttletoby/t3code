@@ -689,38 +689,38 @@ describe("lens_start, lens_report and lens_arm: off means off (review rules, for
       (reply.result?.structuredContent as { tools?: ReadonlyArray<{ name: string }> })?.tools ?? []
     ).map((tool) => tool.name);
 
-  it.effect("review rules off (the default): not listed, refused, not found by tool_search", () =>
-    withServer(({ list, call }) =>
-      Effect.gen(function* () {
-        LensStartVisibility.__testing.clear();
-        for (const lens of LENSES) {
-          expect(yield* list("all")).not.toContain(lens.name);
-          const refused = yield* call("all", lens.name, lens.input);
-          expect(refused.error?.message).toBe(lens.off);
-          expect(
-            found(yield* call("all", "tool_search", { query: `${lens.name} review lens` })),
-          ).not.toContain(lens.name);
-        }
-      }),
-    ),
-  );
-
-  it.effect("review rules on: listed in the orchestration group only", () =>
+  it.effect("review rules off: not listed, refused, not found by tool_search", () =>
     withServer(
       ({ list, call }) =>
         Effect.gen(function* () {
           LensStartVisibility.__testing.clear();
           for (const lens of LENSES) {
-            expect(yield* list("all")).toContain(lens.name);
+            expect(yield* list("all")).not.toContain(lens.name);
+            const refused = yield* call("all", lens.name, lens.input);
+            expect(refused.error?.message).toBe(lens.off);
             expect(
               found(yield* call("all", "tool_search", { query: `${lens.name} review lens` })),
-            ).toContain(lens.name);
-            // A profile without `orchestration` (lens_start starts delegated children; its children carry the
-            // profile that had it) does not keep either.
-            expect(yield* list("waits")).not.toContain(lens.name);
+            ).not.toContain(lens.name);
           }
         }),
-      { ...SETTINGS, reviewRules: { preset: "recommended" } },
+      { ...SETTINGS, reviewRules: { preset: "off" } },
+    ),
+  );
+
+  it.effect("review rules on (the default): listed in the orchestration group only", () =>
+    withServer(({ list, call }) =>
+      Effect.gen(function* () {
+        LensStartVisibility.__testing.clear();
+        for (const lens of LENSES) {
+          expect(yield* list("all")).toContain(lens.name);
+          expect(
+            found(yield* call("all", "tool_search", { query: `${lens.name} review lens` })),
+          ).toContain(lens.name);
+          // A profile without `orchestration` (lens_start starts delegated children; its children carry the
+          // profile that had it) does not keep either.
+          expect(yield* list("waits")).not.toContain(lens.name);
+        }
+      }),
     ),
   );
 

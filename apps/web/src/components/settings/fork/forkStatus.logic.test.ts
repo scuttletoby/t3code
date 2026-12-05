@@ -10,26 +10,26 @@ const lines = (...targets: ReadonlyArray<ForkStatusTarget>) =>
   forkFeatureStatuses(targets).map((status) => `${status.label}: ${status.detail}`);
 
 describe("forkFeatureStatuses", () => {
-  it("lists every feature the fork report counts, each off from an empty settings file", () => {
+  it("lists every feature the fork report counts, matching defaults from an empty settings file", () => {
     expect(
       forkFeatureStatuses([server({})])
         .map((status) => status.key)
         .toSorted(),
     ).toEqual([...FORK_FEATURES].toSorted());
     expect(lines(server({}))).toEqual([
-      "Plan usage pacing: Off",
+      "Plan usage pacing: On: advise",
       "Account order: Off",
-      "Limit on running agents: Off",
+      "Limit on running agents: On",
       "Stop finished sub-agents: Off",
       "Watch sub-agents' pull requests (settings file only): Off",
-      "Agent waits: Off",
+      "Agent waits: On",
       "Armed pull request sweep: Off",
       "Models agents may use: Off",
       "Handoff instead of compaction: Off",
-      "Review rules: Off",
+      "Review rules: On",
       "Playtest sessions: Off",
       "Automatic updates: Off",
-      "Busy check (settings file only): Off",
+      "Busy check (settings file only): On",
     ]);
   });
 
@@ -69,6 +69,7 @@ describe("forkFeatureStatuses", () => {
 
   it("counts a project's override as the fork report does, and a project reads its own value", () => {
     const settings = fromFile({
+      reviewRules: { preset: "off" },
       projectSettingsOverrides: {
         "project-1": { handoff: { mode: "handoff" }, reviewRules: { preset: "recommended" } },
         "project-2": { handoff: { mode: "compact", threads: { "thread-9": "handoff" } } },
@@ -92,10 +93,10 @@ describe("forkFeatureStatuses", () => {
   });
 
   it("shows Mixed when the selected servers read differently", () => {
-    expect(lines(server({ waitFor: { enabled: true } }), server({}))).toContain(
-      "Agent waits: Mixed: on for 1 of 2",
-    );
-    expect(lines(server({}), server({}))).toContain("Agent waits: Off");
+    expect(
+      lines(server({ waitFor: { enabled: true } }), server({ waitFor: { enabled: false } })),
+    ).toContain("Agent waits: Mixed: on for 1 of 2");
+    expect(lines(server({}), server({}))).toContain("Agent waits: On");
   });
 
   it("reads an unreadable hand-edited value as the load does, never half on", () => {

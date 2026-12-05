@@ -335,25 +335,32 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
       }).pipe(Effect.provide(Layer.merge(layerServerSettings(), targets()))),
     );
 
+    // The assistant is on by default, and while it is on only its keeper moves its pointer
+    // (assistantKeep.ts). A person picks the assistant's thread with the assistant switched off.
+    const ASSISTANT_OFF = { assistant: { enabled: false } };
+
     it.effect("refuses a role for a sub-agent, and writes nothing", () =>
       Effect.gen(function* () {
         const error = yield* loadThenSave(
-          { enableAgentBrowserAccess: false },
+          { ...ASSISTANT_OFF, enableAgentBrowserAccess: false },
           { threadRoles: { assistant: "thread-subagent" }, enableAgentBrowserAccess: true },
         ).pipe(Effect.flip);
         assert.instanceOf(error, ServerSettingsError);
         assert.strictEqual(error.operation, "normalize");
         assert.instanceOf(error.cause, ForkSettingsWriteError);
         assert.match((error.cause as Error).message, /sub-agent or side chat/u);
-        assert.deepStrictEqual(yield* readFile, { enableAgentBrowserAccess: false });
+        assert.deepStrictEqual(yield* readFile, {
+          ...ASSISTANT_OFF,
+          enableAgentBrowserAccess: false,
+        });
       }).pipe(Effect.provide(Layer.merge(layerServerSettings(), targets()))),
     );
 
     it.effect("refuses a new role where the server cannot read threads", () =>
       Effect.gen(function* () {
-        const error = yield* loadThenSave({}, { threadRoles: { assistant: "thread-top" } }).pipe(
-          Effect.flip,
-        );
+        const error = yield* loadThenSave(ASSISTANT_OFF, {
+          threadRoles: { assistant: "thread-top" },
+        }).pipe(Effect.flip);
         assert.instanceOf(error.cause, ForkSettingsWriteError);
         assert.match((error.cause as Error).message, /cannot be checked here/u);
       }).pipe(Effect.provide(layerServerSettings())),

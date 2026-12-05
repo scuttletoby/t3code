@@ -50,7 +50,13 @@ const BUTTON_LABELS: Record<ReviewRulesPresetChoice, string> = {
   off: "Turn off",
 };
 
-export function ReviewRulesSettings({ isProjectScope }: { readonly isProjectScope: boolean }) {
+export function ReviewRulesRow({
+  isProjectScope,
+  compactDetails = false,
+}: {
+  readonly isProjectScope: boolean;
+  readonly compactDetails?: boolean;
+}) {
   const { targets } = useSettingsScope();
   const updateSettings = useUpdateScopedSettings();
   const clearScopedSettings = useClearScopedSettings();
@@ -60,6 +66,7 @@ export function ReviewRulesSettings({ isProjectScope }: { readonly isProjectScop
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<PendingConfirm | null>(null);
+  const [showDetails, setShowDetails] = useState(!compactDetails);
 
   // The value each target shows: in a project, its override when it has one, else the environment's.
   const shown: ReviewRules | undefined = targets[0]?.settings.reviewRules;
@@ -134,7 +141,7 @@ export function ReviewRulesSettings({ isProjectScope }: { readonly isProjectScop
   const rows = mixed ? [] : effectiveReviewRulesRows(shown);
 
   return (
-    <SettingsSection id="review-rules-section" title="Review rules">
+    <>
       <SettingsRow
         serverScoped
         id="review-rules"
@@ -172,7 +179,19 @@ export function ReviewRulesSettings({ isProjectScope }: { readonly isProjectScop
             <code className="mt-1 block break-all text-muted-foreground">{unreadableText}</code>
           </div>
         ) : null}
-        {rows.length > 0 ? (
+        {rows.length > 0 && compactDetails ? (
+          <div className="pb-2">
+            <Button
+              size="xs"
+              variant="ghost"
+              aria-expanded={showDetails}
+              onClick={() => setShowDetails((open) => !open)}
+            >
+              {showDetails ? "Hide effective rules" : "Show effective rules"}
+            </Button>
+          </div>
+        ) : null}
+        {rows.length > 0 && showDetails ? (
           <dl role="group" aria-label="Effective review rules" className="mb-2 grid gap-2 text-xs">
             {rows.map((row) => (
               <div key={row.key} className="grid gap-0.5">
@@ -218,6 +237,14 @@ export function ReviewRulesSettings({ isProjectScope }: { readonly isProjectScop
           </AlertDialogPopup>
         ) : null}
       </AlertDialog>
+    </>
+  );
+}
+
+export function ReviewRulesSettings({ isProjectScope }: { readonly isProjectScope: boolean }) {
+  return (
+    <SettingsSection id="review-rules-section" title="Review rules">
+      <ReviewRulesRow isProjectScope={isProjectScope} />
     </SettingsSection>
   );
 }
