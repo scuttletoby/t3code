@@ -67,20 +67,20 @@ interface Edge {
   readonly threadId: ThreadId;
 }
 
-/** Who started `thread`, the owner's pointer first; `null`: it is a top thread. */
-function startEdge(thread: ChainThread, world: ReadingWorld): Edge | null {
+/** Who started `thread`, the owner's pointer first; none: it is a top thread. */
+function startEdges(thread: ChainThread, world: ReadingWorld): ReadonlyArray<Edge> {
   const here = (threadId: ThreadId | null | undefined) =>
     threadId == null ? null : { environmentId: world.here, threadId };
   const starter = world.startedBy(thread.id);
-  return (
-    here(world.roles.subOrchestrators?.[thread.id]) ??
-    (starter === null
+  return [
+    here(world.roles.subOrchestrators?.[thread.id]),
+    starter === null
       ? null
-      : { environmentId: starter.environmentId ?? world.here, threadId: starter.threadId }) ??
-    thread.delegatedFrom ??
-    here(thread.parentThreadId) ??
-    here(world.laneStartedBy(thread.id))
-  );
+      : { environmentId: starter.environmentId ?? world.here, threadId: starter.threadId },
+    thread.delegatedFrom,
+    here(thread.parentThreadId),
+    here(world.laneStartedBy(thread.id)),
+  ].filter((edge) => edge !== null);
 }
 
 const live = (world: ReadingWorld, threadId: ThreadId | null | undefined) => {
@@ -118,8 +118,8 @@ export function readingThread(asking: ChainThread, world: ReadingWorld): Reading
   const seen = new Set<ThreadId>([asking.id]);
   let current = asking;
   for (;;) {
-    const edge = startEdge(current, world);
-    if (edge === null) {
+    const edges = startEdges(current, world);
+    if (edges.length === 0) {
       return {
         type: "thread",
         environmentId: world.here,
@@ -128,18 +128,54 @@ export function readingThread(asking: ChainThread, world: ReadingWorld): Reading
         broken: null,
       };
     }
-    if (edge.environmentId !== world.here) {
-      return world.linked(edge.environmentId)
-        ? { type: "thread", ...edge, via: "chain", broken: null }
-        : fallback(asking, world, "unknown_machine");
+    // A dead edge (an archived or deleted thread) gives way to the next one: a stale pointer must
+    // not hide a live starter or parent. Only when all are dead does the chain break.
+    let dead: "deleted" | "archived" | null = null;
+    let next: ChainThread | null = null;
+    for (const edge of edges) {
+      if (edge.environmentId !== world.here) {
+        return world.linked(edge.environmentId)
+          ? { type: "thread", ...edge, via: "chain", broken: null }
+          : fallback(asking, world, "unknown_machine");
+      }
+      if (seen.has(edge.threadId)) return fallback(asking, world, "loop");
+      if (seen.size > READING_CHAIN_MAX) return fallback(asking, world, "too_deep");
+      const target = world.thread(edge.threadId);
+      if (target === null) return fallback(asking, world, "missing");
+      if (target.deleted || target.archived) {
+        dead ??= target.deleted ? "deleted" : "archived";
+        continue;
+      }
+      next = target;
+      break;
     }
-    if (seen.has(edge.threadId)) return fallback(asking, world, "loop");
-    if (seen.size > READING_CHAIN_MAX) return fallback(asking, world, "too_deep");
-    const next = world.thread(edge.threadId);
-    if (next === null) return fallback(asking, world, "missing");
-    if (next.deleted) return fallback(asking, world, "deleted");
-    if (next.archived) return fallback(asking, world, "archived");
+    if (next === null) return fallback(asking, world, dead ?? "missing");
     seen.add(next.id);
     current = next;
   }
+}
+
+/**
+ * The thread a person reads for a linked machine's prompt whose chain enters this machine at
+ * `threadId`: the walk on from there. That thread archived or deleted falls back as a broken
+ * chain does; one not here, with no project to fall back in, reads the assistant or the list.
+ */
+export function readingFrom(threadId: ThreadId, world: ReadingWorld): Reading {
+  const entry = world.thread(threadId);
+  if (entry === null) {
+    const assistant = live(world, world.roles.assistant);
+    return assistant === null
+      ? { type: "waiting_list", broken: "missing" }
+      : {
+          type: "thread",
+          environmentId: world.here,
+          threadId: assistant,
+          via: "assistant",
+          broken: "missing",
+        };
+  }
+  if (entry.deleted || entry.archived) {
+    return fallback(entry, world, entry.deleted ? "deleted" : "archived");
+  }
+  return readingThread(entry, world);
 }

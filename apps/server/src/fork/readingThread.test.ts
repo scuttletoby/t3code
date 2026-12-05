@@ -10,6 +10,7 @@ import {
   READING_CHAIN_MAX,
   type Reading,
   type ReadingWorld,
+  readingFrom,
   readingThread,
 } from "./readingThread.ts";
 import type { ThreadStarter } from "./threadStarters.ts";
@@ -145,6 +146,23 @@ const CASES: ReadonlyArray<Case> = [
     expected: toOrchestrator("archived"),
   },
   {
+    name: "an archived sub-orchestrator pointer is skipped for the live starter record",
+    threads: [thread(ASKING), thread(LAUNCHER), thread(ORCHESTRATOR, { archived: true })],
+    starters: { [ASKING]: local(LAUNCHER) },
+    roles: { orchestrators: {}, subOrchestrators: { [ASKING]: ORCHESTRATOR } },
+    expected: chain(LAUNCHER),
+  },
+  {
+    name: "a deleted starter is skipped for the live lineage parent",
+    threads: [
+      thread(ASKING, { parentThreadId: TOP }),
+      thread(LAUNCHER, { deleted: true }),
+      thread(TOP),
+    ],
+    starters: { [ASKING]: local(LAUNCHER) },
+    expected: chain(TOP),
+  },
+  {
     name: "a starter that is not here: the project's orchestrator",
     threads: [thread(ASKING), ...FALLBACK_THREADS],
     starters: { [ASKING]: local(LAUNCHER) },
@@ -212,5 +230,32 @@ const worldOf = (row: Case): ReadingWorld => ({
 describe("readingThread", () => {
   it.each(CASES)("$name", (row) => {
     expect(readingThread(row.threads[0]!, worldOf(row))).toEqual(row.expected);
+  });
+});
+
+describe("readingFrom (a linked machine's prompt entering here)", () => {
+  const row = (threads: ReadonlyArray<ChainThread>): Case => ({
+    name: "",
+    threads,
+    roles: ROLES,
+    expected: chain(ASKING),
+  });
+  it("walks on from the thread it enters at", () => {
+    const world = worldOf(row([thread(LAUNCHER, { parentThreadId: TOP }), thread(TOP)]));
+    expect(readingFrom(LAUNCHER, world)).toEqual(chain(TOP));
+  });
+  it("a deleted entry thread: the project's orchestrator", () => {
+    const world = worldOf(row([thread(LAUNCHER, { deleted: true }), ...FALLBACK_THREADS]));
+    expect(readingFrom(LAUNCHER, world)).toEqual(toOrchestrator("deleted"));
+  });
+  it("an entry thread not here: the assistant, with no project to fall back in", () => {
+    const world = worldOf(row(FALLBACK_THREADS));
+    expect(readingFrom(LAUNCHER, world)).toEqual({
+      type: "thread",
+      environmentId: HERE,
+      threadId: ASSISTANT,
+      via: "assistant",
+      broken: "missing",
+    });
   });
 });
