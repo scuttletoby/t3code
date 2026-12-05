@@ -1,7 +1,6 @@
 // Usage: [--config-ref <rev>] [--upstream <url> | --no-upstream] <base> <head> | --from-upstream [--after-rebase [--lowered-list <path>]] <upstream> <head>.
 // Refuses <head>'s upstream-file changes beyond the list (.github/fork-seams.json, docs/fork/seams/): a PR uses
-// <base>'s list, and holds each entry its own list changes to upstream (--upstream, else the "upstream" of
-// .github/fork-follow.json).
+// <base>'s list, and holds each entry its own list changes to upstream (--upstream, else .github/fork-follow.json's "upstream").
 // --lowered-list writes the list as one JSON text; --write-list <path> writes one back and prints each path.
 
 const { execFileSync } = require("node:child_process");
