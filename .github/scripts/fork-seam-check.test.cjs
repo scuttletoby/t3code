@@ -4136,7 +4136,7 @@ test("a malformed upstream file on the list's commit refuses a move to files, an
   });
 });
 
-// The follow config is the one place a fork names upstream (#854); UPSTREAM_FILE is read only on a
+// The follow config is the one place a fork names upstream; UPSTREAM_FILE is read only on a
 // commit from before it, as the test above reads it.
 test("the follow config's upstream is the one counted from; beside the old file, with none or refused, a move is refused", () => {
   withUpstream(({ upDir, git, commit, runBare, main, move, ref }) => {
