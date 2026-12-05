@@ -12,7 +12,7 @@ again if the run left it stopped, so a killed copy cannot leave T3 down.
 """
 import datetime, hashlib, json, os, sqlite3, stat, subprocess, sys, time
 
-from golive import check as check_mod, handoff, journal, live, osadapter
+from golive import check as check_mod, handoff, journal, live, osadapter, strays
 
 KIT_BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), 'bin',
                        't3-golive')
@@ -1208,18 +1208,18 @@ def _blind(cfg, adapter, server):
     return handoff.handover_blind(cfg.home, [server['version'], handoff.ANY_BUILD], server['version'], adapter.service)
 
 
-def run_copy(cfg, adapter, owner_says_go=False, say=print):
+def run_copy(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=False):
     """The practice stop, in this process. Returns the result dict; raises journal.Refused (nothing changed or
     all undone), journal.Busy / Unfinished, or the error that ended a run (it then needs settling). When more
     than one thing failed, the first error is raised with the others as notes. From just before the stop until T3
     is verified again, upstream's update marker is kept and the home stays owned (handoff.py)."""
     with handoff.run_scope(cfg.home):  # a run that did not verify T3 leaves the marker to run out (60 s)
-        return _run_copy(cfg, adapter, owner_says_go, say)
+        return _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok)
 
 
-def _run_copy(cfg, adapter, owner_says_go, say):
+def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
     with journal.run(cfg.state_dir, 'copy') as run:
-        code, result = check_mod.run_check(cfg, adapter, own_run=run)
+        code, result = check_mod.run_check(cfg, adapter, own_run=run, ssh_clients_ok=ssh_clients_ok)
         failed = [f'{c["name"]}: {c["detail"]}' for c in result['checks'] if not c['ok']]
         if code != 0 or result.get('nothing'):
             raise journal.Refused('; '.join(failed + result['info']) or 'check refused')
@@ -1272,8 +1272,11 @@ def _run_copy(cfg, adapter, owner_says_go, say):
                 raise RuntimeError(f'{failed_hook}; T3 was not stopped; then a post hook failed: {again}')
             raise journal.Refused(f'{failed_hook}; T3 was not stopped')
         say(f'stopping {osadapter.UNIT} (t3 {server["version"]}, pid {server["pid"]}) for the copy')
-        error, lock, stopping = None, None, False
+        error, lock, stopping, watch = None, None, False, None
         try:
+            # From before the stop until T3 runs again: a server a desktop app's SSH launch starts on the home is
+            # stopped (strays.py); one that ran while the copy was made fails the copy (it may miss its writes).
+            watch = strays.Watch(cfg.home, adapter.own_unit())
             with run.step('stop-service', version=server['version'], pid=server['pid'], ownerSaysGo=owner_says_go,
                           marker=handoff.marker_path(cfg.home)):
                 stopping = True
@@ -1283,13 +1286,16 @@ def _run_copy(cfg, adapter, owner_says_go, say):
                 if handoff.adopt(cfg.home, lock):  # held until the start hands the home over
                     lock = None
                 _same_after_stop(cfg, server)
+            strays.checkpoint(run, watch, say)
             deadline = _clock() + cfg.stop_limit_seconds
             with run.step('cold-copy', dest=dest) as facts:
                 entries, total, left_out = copy_userdata(run, cfg.home, dest, deadline)
                 facts.update(files=sum(e['kind'] == 'file' for e in entries), bytes=total, leftOut=left_out)
+            strays.checkpoint(run, watch, say, copied=True)
             with run.step('read-back') as facts:
                 read_back(cfg.home, dest, entries, deadline)
                 facts['sha256'] = {e['path']: e['sha256'] for e in entries if e['path'] in _family(live.DATABASE)}
+            strays.checkpoint(run, watch, say, copied=True)
             with run.step('manifest') as facts:
                 write_manifest(run, dest, {
                     'manifestVersion': MANIFEST_VERSION, 'complete': True, 'createdAt': _stamp(), 'runId': run.id,
@@ -1312,6 +1318,12 @@ def _run_copy(cfg, adapter, owner_says_go, say):
                 errors.append(restart_error)
             elif updated:
                 error.add_note(f'T3 runs again, on t3 {again["version"]} (pid {again["pid"]})')
+        if watch is not None:  # it ran until T3 ran again: what it stopped since the last step is journalled now
+            watch.close()
+            try:
+                strays.journal_stops(run, watch, say)
+            except BaseException as e:
+                errors.append(e)
         try:  # a journal that cannot be written stops this too: the guard then runs the post hooks
             failed_hook = _hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
             if failed_hook:
@@ -1357,11 +1369,14 @@ def guard(cfg, adapter, run_id):
                     did.append(f'{osadapter.UNIT} is not enabled: left stopped (a back W1 that stopped may hold it)')
                 elif not svc['active']:
                     open_gap(cfg.home)  # a marker that runs out by itself: this guard does not wait for T3
-                    try:  # a holder some run left (#530) lets go to the launcher, as the kit's own lock does
-                        handoff.starting(cfg.home, adapter.start, None, adapter.service)
-                    finally:
-                        handoff.close(cfg.home)
+                    # the killed run's stray watch died with it: one of the guard's own until T3 is started
+                    with strays.watching(cfg.home, adapter.own_unit()) as watch:
+                        try:  # a holder some run left (#530) lets go to the launcher, as the kit's own lock does
+                            handoff.starting(cfg.home, adapter.start, None, adapter.service)
+                        finally:
+                            handoff.close(cfg.home)
                     did.append(f'started {osadapter.UNIT}')
+                    did += [f'stopped a stray server: {strays.described(watch.all())}'] if watch.all() else []
             except osadapter.AdapterError as e:
                 did.append(f'could not start {osadapter.UNIT}: {e}')
         if paused:
@@ -1373,10 +1388,11 @@ def guard(cfg, adapter, run_id):
         return did
 
 
-def main_copy(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr):
+def main_copy(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr, ssh_clients_ok=False):
     if not here:
         unit = f't3-golive-copy-{_stamp().lower()}'
-        argv = [KIT_BIN, 'copy', '--here'] + (['--owner-says-go'] if owner_says_go else [])
+        argv = ([KIT_BIN, 'copy', '--here'] + (['--owner-says-go'] if owner_says_go else [])
+                + (['--ssh-clients-ok'] if ssh_clients_ok else []))
         try:
             adapter.run_detached(unit, argv)
         except osadapter.AdapterError as e:
@@ -1391,7 +1407,8 @@ def main_copy(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr)
               '`t3-golive copy` without --here (it runs detached).', file=err)
         return 1
     try:
-        result = run_copy(cfg, adapter, owner_says_go, say=lambda line: print(line, file=out, flush=True))
+        result = run_copy(cfg, adapter, owner_says_go, say=lambda line: print(line, file=out, flush=True),
+                          ssh_clients_ok=ssh_clients_ok)
     except journal.Refused as e:
         print(f'Refused: {e}', file=err)
         return 1
