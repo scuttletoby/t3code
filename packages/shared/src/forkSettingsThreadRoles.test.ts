@@ -2,17 +2,15 @@
 
 // Fork (calm sidebar): a save's `threadRoles` patch changes the roles field by field, and each
 // project's orchestrator entry on its own, so two saves for different projects keep both.
-import {
-  DEFAULT_SERVER_SETTINGS,
-  ServerSettingsPatch,
-  type ServerSettings,
-} from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, ServerSettings, ServerSettingsPatch } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import { applyServerSettingsPatch } from "./serverSettings.ts";
 
 const decodePatch = Schema.decodeUnknownSync(ServerSettingsPatch);
+const decodeSettings = Schema.decodeUnknownSync(ServerSettings);
+const encodeSettings = Schema.encodeSync(ServerSettings);
 const save = (current: ServerSettings, json: unknown): ServerSettings =>
   applyServerSettingsPatch(current, decodePatch(json));
 
@@ -30,6 +28,18 @@ describe("threadRoles patch", () => {
     expect(start.threadRoles).toEqual({
       assistant: "thread-a",
       orchestrators: { "project-1": "thread-1", "project-2": "thread-2" },
+    });
+  });
+
+  it("keeps a role key it does not know through a save of another field", () => {
+    const stored = decodeSettings({
+      threadRoles: { assistant: "thread-a", orchestrators: {}, laterRoles: { "thread-l": "x" } },
+    });
+    const next = save(stored, { threadRoles: { orchestrators: { "project-1": "thread-1" } } });
+    expect(encodeSettings(next).threadRoles).toEqual({
+      assistant: "thread-a",
+      orchestrators: { "project-1": "thread-1" },
+      laterRoles: { "thread-l": "x" },
     });
   });
 
@@ -56,6 +66,12 @@ describe("threadRoles patch", () => {
     expect(
       save(subs, { threadRoles: { subOrchestrators: { "thread-s": null } } }).threadRoles,
     ).toEqual({ ...start.threadRoles, subOrchestrators: { "thread-t": "thread-1" } });
+    // A gardener entry too (one per project: the menu's pick clears the old one in the same save).
+    const gardened = save(start, { threadRoles: { gardeners: { "thread-g": "thread-1" } } });
+    expect(
+      save(gardened, { threadRoles: { gardeners: { "thread-g": null, "thread-h": "thread-1" } } })
+        .threadRoles,
+    ).toEqual({ ...start.threadRoles, gardeners: { "thread-h": "thread-1" } });
   });
 
   it("replaces or removes the assistant without touching the orchestrators", () => {

@@ -82,6 +82,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "usagePacingExempt",
+    default: { lenses: false, issueLabels: [] },
+    off: true,
+    reason: "The pacing gate paces every delegated task; none is let through as exempt.",
+    decidedIn: "#1638",
+  },
+  {
+    scope: "server",
     key: "accountOrder",
     default: [],
     off: true,
@@ -281,6 +289,16 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     off: true,
     reason: "No lane can be switched on; the project's orchestrator works alone, as today.",
     decidedIn: "#1156",
+  },
+  {
+    scope: "server",
+    key: "armedSweep",
+    default: { mode: "off" },
+    fields: true,
+    off: true,
+    reason:
+      "No armed pull request is listed or judged; a red or conflicted one wakes no thread by itself.",
+    decidedIn: "#880",
   },
   {
     scope: "server",

@@ -11,6 +11,10 @@ that holds a role now; the calm sidebar (`client.calmSidebarEnabled`) puts those
 The MCP profile check reads `assistant`: that thread never gets more than the profile `assistant`
 ([assistant.md](../assistant.md)). Agents read the roles with the T3 tool `t3_thread_roles`, each
 marked as in Settings ([assistant.md](../assistant.md#finding-the-orchestrators)); it changes nothing.
+An agent cannot settle its own thread while that thread holds a role (assistant, project orchestrator or sub-orchestrator): `t3_thread_organize`'s
+`settle` refuses it and says to leave the thread active
+([#1222](https://github.com/scuttletoby/t3code/issues/1222)). The person settles a role thread as
+any other, and an agent that settles another thread is not checked.
 
 **Setting a role.** A thread's menu (the sidebar's and the thread title's) has **Role**: Make
 project orchestrator, Replace (naming the thread that holds it now) when another thread does, and
@@ -39,6 +43,25 @@ left side shows only the assistant and the project orchestrators, and the orches
 lists its sub-orchestrators ([`client.workPanelEnabled`](client.workPanelEnabled.md), fleet
 activity). Not done yet: Settings → Fork → Calm sidebar does not list sub-orchestrator entries,
 the mobile app keeps them under Other threads, and the role pass does not move them.
+
+**Gardener** ([#1548](https://github.com/scuttletoby/t3code/issues/1548)). `gardeners` (optional)
+maps a project's gardener thread to its orchestrator (thread id to thread id), as
+`subOrchestrators` does: the thread where the project's scheduled gardener relay runs. **Role →
+Make gardener** (or Replace gardener, naming the thread that holds it now) saves it and clears the
+old one in the same save; Remove role clears it; making the thread the orchestrator or a
+sub-orchestrator clears it. The server refuses the same refusals as for a sub-orchestrator, and also
+a second gardener under one orchestrator and a thread that is both a sub-orchestrator and a
+gardener. The thread header shows a Gardener badge; the calm sidebar never lists it; the
+orchestrator's fleet activity shows it as its own row with the last run
+([`client.workPanelEnabled`](client.workPanelEnabled.md)). Set up per project: pick the thread with
+Make gardener, set the project's `thread` key in the machine file's `gardener` section to that
+thread's id (fork-kit/gardener README), and bind the project's scheduled relay to that thread.
+
+**Mixed versions.** A server keeps any `threadRoles` key it does not know as written, so its saves
+never drop a newer server's role. A server from before that (and before sub-orchestrators) cannot:
+it ignores a `subOrchestrators` change (the pick reports success and changes nothing) and its next
+roles save writes the file back without `subOrchestrators`. Its code cannot be changed after the
+fact, so after going back to such a server, set the sub-orchestrators again.
 
 **Assistant sender note.** A message an agent in the `assistant` thread sends to another thread
 here (`t3_thread_send`, `delegate_task`, its own sub-agents) reaches that agent with "the user's

@@ -86,9 +86,13 @@ describe("slotQueueFromFiles", () => {
 });
 
 describe("readSlotQueue", () => {
+  const tempRoot = Effect.acquireRelease(
+    Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "slot-queue-"))),
+    (root) => Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
+  );
   it.effect("reads the filler's files; no config, or one without folders, is no queue", () =>
     Effect.gen(function* () {
-      const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "slot-queue-"));
+      const root = yield* tempRoot;
       const env = { SLOT_FILLER_CONFIG: NodePath.join(root, "config.json") };
       assert.strictEqual(yield* readSlotQueue(env, root), undefined);
       NodeFS.writeFileSync(env.SLOT_FILLER_CONFIG, JSON.stringify({ queueDir: "~/q" }));
@@ -123,7 +127,72 @@ describe("readSlotQueue", () => {
         },
       ]);
       assert.isNumber(queue?.notesAt);
-      NodeFS.rmSync(root, { recursive: true, force: true });
+    }),
+  );
+
+  it.effect("reads a linked item as the filler does (a link to a folder is no item)", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const env = { SLOT_FILLER_CONFIG: NodePath.join(root, "config.json") };
+      NodeFS.writeFileSync(
+        env.SLOT_FILLER_CONFIG,
+        JSON.stringify({ queueDir: "~/q", stateDir: "~/s" }),
+      );
+      NodeFS.mkdirSync(NodePath.join(root, "q"));
+      NodeFS.mkdirSync(NodePath.join(root, "briefs", "dir.json"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(root, "briefs", "w-9.json"), "{}");
+      NodeFS.symlinkSync(
+        NodePath.join(root, "briefs", "w-9.json"),
+        NodePath.join(root, "q", "w-9.json"),
+      );
+      NodeFS.symlinkSync(
+        NodePath.join(root, "briefs", "dir.json"),
+        NodePath.join(root, "q", "dir.json"),
+      );
+      const queue = yield* readSlotQueue(env, root);
+      assert.deepStrictEqual(
+        queue?.items.map((item) => item.id),
+        ["w-9"],
+      );
+    }),
+  );
+
+  it.effect("reads at most the capped files and sizes, and says what it left out", () =>
+    Effect.gen(function* () {
+      const root = yield* tempRoot;
+      const env = { SLOT_FILLER_CONFIG: NodePath.join(root, "config.json") };
+      NodeFS.writeFileSync(
+        env.SLOT_FILLER_CONFIG,
+        JSON.stringify({ queueDir: "~/q", stateDir: "~/s" }),
+      );
+      NodeFS.mkdirSync(NodePath.join(root, "q"));
+      NodeFS.mkdirSync(NodePath.join(root, "s"));
+      NodeFS.writeFileSync(NodePath.join(root, "q", "a.json"), "{}");
+      NodeFS.writeFileSync(
+        NodePath.join(root, "q", "b.json"),
+        JSON.stringify({ pad: "x".repeat(2048) }),
+      );
+      NodeFS.writeFileSync(NodePath.join(root, "q", "c.json"), "{}");
+      NodeFS.writeFileSync(NodePath.join(root, "q", "d.json"), "{}");
+      NodeFS.writeFileSync(
+        NodePath.join(root, "s", "notes.json"),
+        JSON.stringify({ "item/a.json": "x".repeat(2048) }),
+      );
+      const limits = { files: 3, itemBytes: 1024, notesBytes: 1024 };
+      const queue = yield* readSlotQueue(env, root, limits);
+      assert.deepStrictEqual(
+        queue?.items.map((item) => [item.id, item.why]),
+        [
+          ["a", null],
+          ["c", null],
+        ],
+      );
+      assert.strictEqual(
+        queue?.note,
+        "1 item file not read (over 3 in a folder). 1 item file over 1 KB left out. The filler's notes are over 1 KB: no reasons shown.",
+      );
+      // Under every cap: no note.
+      assert.isUndefined((yield* readSlotQueue(env, root))?.note);
     }),
   );
 });

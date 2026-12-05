@@ -11,18 +11,27 @@ import { ProjectId, ThreadId } from "./baseSchemas.ts";
 import { isListedThreadLineage, type OrchestrationV2AppThreadLineage } from "./orchestrationV2.ts";
 
 /**
- * The role pointers: the assistant thread, and one orchestrator thread per project. Each field has
- * its default, since the settings writer saves the value sparse (a field at its default left out).
- * `subOrchestrators` (fork issue 1533): a sub-orchestrator thread to the orchestrator thread it works
- * under; absent in a file that never set one, so an older reader sees the same value.
+ * The role pointers: the assistant thread, one orchestrator per project, and (fork issue 1533) each
+ * sub-orchestrator's orchestrator, absent in a file that never set one. Each field has its default
+ * (the writer saves sparse). A key not known here (a newer server's role) is kept, so a save never
+ * drops it; the type stays closed to catch misspellings.
  */
-export const ThreadRoles = Schema.Struct({
+const ThreadRolesFields = Schema.Struct({
   assistant: Schema.NullOr(ThreadId).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   orchestrators: Schema.Record(ProjectId, ThreadId).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
   subOrchestrators: Schema.optionalKey(Schema.Record(ThreadId, ThreadId)),
+  /**
+   * `gardeners` (fork issue 1548): a gardener thread to its project's orchestrator thread, one per
+   * project; absent in a file that never set one.
+   */
+  gardeners: Schema.optionalKey(Schema.Record(ThreadId, ThreadId)),
 });
+export const ThreadRoles: Schema.Codec<
+  typeof ThreadRolesFields.Type,
+  typeof ThreadRolesFields.Encoded
+> = Schema.StructWithRest(ThreadRolesFields, [Schema.Record(Schema.String, Schema.Unknown)]);
 export type ThreadRoles = typeof ThreadRoles.Type;
 
 /** No roles: upstream's behaviour, and what an old settings file reads as. */
@@ -38,12 +47,14 @@ const isIdText = (value: unknown): value is string =>
 /**
  * The settings file's `threadRoles`, read leniently like `hiddenThreadTags`: a bad entry drops
  * alone, so a hand edit never resets the other settings. Not an object (or missing): no roles. A bad
- * `assistant` reads as none; an orchestrator entry whose key or value is not an id is dropped.
+ * `assistant` reads as none; an orchestrator entry whose key or value is not an id is dropped. Any
+ * other key is kept as written (a newer server's role, see {@link ThreadRoles}).
  */
 function readThreadRoles(raw: unknown): {
   readonly assistant: string | null;
   readonly orchestrators: { readonly [projectId: string]: string };
   readonly subOrchestrators?: { readonly [threadId: string]: string };
+  readonly gardeners?: { readonly [threadId: string]: string };
 } {
   if (!isRecord(raw)) return { assistant: null, orchestrators: {} };
   const idPairs = (value: unknown) =>
@@ -52,10 +63,13 @@ function readThreadRoles(raw: unknown): {
         (entry): entry is [string, string] => isIdText(entry[0]) && isIdText(entry[1]),
       ),
     );
+  const known = new Set(["assistant", "orchestrators", "subOrchestrators", "gardeners"]);
   return {
+    ...Object.fromEntries(Object.entries(raw).filter(([key]) => !known.has(key))),
     assistant: isIdText(raw.assistant) ? raw.assistant : null,
     orchestrators: idPairs(raw.orchestrators),
     ...(isRecord(raw.subOrchestrators) ? { subOrchestrators: idPairs(raw.subOrchestrators) } : {}),
+    ...(isRecord(raw.gardeners) ? { gardeners: idPairs(raw.gardeners) } : {}),
   };
 }
 
@@ -82,6 +96,8 @@ export const ThreadRolesPatch = Schema.Struct({
   orchestrators: Schema.optionalKey(Schema.Record(ProjectId, Schema.NullOr(ThreadId))),
   /** A sub-orchestrator thread to its orchestrator thread, set or (`null`) removed on its own. */
   subOrchestrators: Schema.optionalKey(Schema.Record(ThreadId, Schema.NullOr(ThreadId))),
+  /** A gardener thread to its orchestrator thread, set or (`null`) removed on its own. */
+  gardeners: Schema.optionalKey(Schema.Record(ThreadId, Schema.NullOr(ThreadId))),
 });
 export type ThreadRolesPatch = typeof ThreadRolesPatch.Type;
 

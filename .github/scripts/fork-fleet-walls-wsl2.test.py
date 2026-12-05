@@ -355,6 +355,7 @@ def walls_with(test, root, launcher_text=None):
 ARCH = '    -p SystemCallArchitectures=native\n'
 TMPFS = '    -p "TemporaryFileSystem=/run /dev/shm:size=1G,mode=1777 /tmp:size=1G,mode=1777 /var/tmp:size=1G,mode=1777"\n'
 FAMILIES = '    -p RestrictAddressFamilies=~AF_VSOCK\n'
+USERNS = '    -p RestrictNamespaces=~user\n'   # the kit's way: job units refuse user namespaces, not the shared kernel
 DEVICES = '    -p RemoveIPC=yes -p PrivateDevices=yes\n'
 RESOLV_BIND = '    -p "BindReadOnlyPaths=$resolv_bind"\n'
 FS_RO = '-p "BindReadOnlyPaths=${ro[*]}")'
@@ -406,6 +407,7 @@ OPENS = [
     ('sockets', RESOLV_BIND, RESOLV_BIND + '    -p RootDirectory=/\n', 'RootDirectory=/ beside'),
     ('sockets', RESOLV_BIND, RESOLV_BIND + '    -p EnvironmentFile=/etc/environment\n', 'EnvironmentFile=/etc/environment'),
     ('sockets', START, START.replace(' -p "Read', ' -p ReadWritePaths=/mnt/c -p "Read'), 'ReadWritePaths=/mnt/c beside'),
+    ('userns', USERNS, '', 'jobs can make user namespaces'),
     ('userns', ARCH, ARCH + '    -p RestrictNamespaces=~net\n', 'jobs can make user namespaces'),
     ('userns', ARCH, ARCH + '    -p "RestrictNamespaces=net user"\n', 'jobs can make user namespaces'),
     ('userns', ARCH, ARCH + '    -p RestrictNamespaces=yes\n    -p RestrictNamespaces=\n', 'jobs can make user namespaces'),
@@ -447,7 +449,7 @@ class Launcher(Case):
         """Each change, on the real launcher, FAILs its wall with its reason (not "cannot tell": `paths` still works),
         directly and as the only FAIL; the real launcher passes them all."""
         real = slurp(LAUNCHER)
-        on = {'proc/sys/user/max_user_namespaces': '15000\n'}   # userns: off on the host, so the units must refuse it
+        on = {'proc/sys/user/max_user_namespaces': '15000\n'}   # userns: on in the kernel, so the units must refuse it
         for wall, old, new, why in OPENS + UNREADABLE:
             with self.subTest(wall=wall, new=new):
                 self.assertEqual(real.count(old), 1, f'the launcher no longer has {old!r}: update this test')
@@ -462,10 +464,8 @@ class Launcher(Case):
                 self.assertEqual(p.returncode, 1, p.stderr)
                 self.assertEqual([line.split()[1] for line in p.stdout.splitlines()], [wall], p.stdout)
                 self.assertIn(why, p.stdout)
-        for run in (self.run_wsl2, self.run_dispatcher):
-            p = run(self.copy(), self.fake(on), 'check')
-            self.assertEqual(p.returncode, 1, p.stderr)   # the real launcher: only the host's own userns setting fails
-            self.assertEqual([line.split()[1] for line in p.stdout.splitlines()], ['userns'], p.stdout)
+        for run in (self.run_wsl2, self.run_dispatcher):   # the real launcher holds them all, user namespaces too
+            self.assertEqual(run(self.copy(), self.fake(on), 'check').returncode, 0)
             self.assertEqual(run(self.copy(), self.fake(), 'check').returncode, 0)
 
     def test_the_launcher_it_reads_is_the_kits_and_safe(self):
@@ -798,17 +798,21 @@ class HostSettings(Case):
 
     def test_user_namespaces_off_another_way(self):
         on = {'proc/sys/user/max_user_namespaces': '15000\n'}
-        launcher = slurp(LAUNCHER)
+        no_seccomp = {'proc/sys/kernel/seccomp/actions_avail': None}
+        launcher = slurp(LAUNCHER).replace(USERNS, '')   # the launcher without its own refusal
+        self.assertNotIn('-p RestrictNamespaces', launcher)
         cases = [   # (fake machine, the launcher's text: None the real one) -> holds
-            ({}, None, True), (on, None, False),
-            ({**on, 'proc/sys/kernel/unprivileged_userns_clone': '0\n'}, None, True),   # Debian's knob
-            ({**on, 'proc/sys/kernel/apparmor_restrict_unprivileged_userns': '1\n'}, None, False),   # ways around it
+            (on, None, True), (on, launcher, False),   # the kit's launcher refuses them; without that line, not
+            ({**on, **no_seccomp}, None, False),   # systemd skips RestrictNamespaces with no seccomp, silently
+            ({'proc/sys/user/max_user_namespaces': '0\n', **no_seccomp}, launcher, True),   # the kernel's knob
+            ({**on, 'proc/sys/kernel/unprivileged_userns_clone': '0\n'}, launcher, True),   # Debian's knob
+            ({**on, 'proc/sys/kernel/apparmor_restrict_unprivileged_userns': '1\n'}, launcher, False),   # ways around
             (on, launcher.replace(ARCH, ARCH + '    -p RestrictNamespaces=no\n'
                 '    -p RestrictNamespaces= -p RestrictNamespaces=yes\n'), True),   # an empty one drops the no
         ]
         for value, holds in (('yes', True), ('~user', True), ('"~net user"', True), ('"net mnt"', True),
                              ("'~user net'", True), ('~"net user"', True),
-                             ('"net user"', False), ('~net', False), ('no', False)):
+                             ('"net user"', False), ('~net', False), ('no', False), ('N', False)):   # systemd's booleans
             cases.append((on, launcher.replace(ARCH, ARCH + f'    -p RestrictNamespaces={value}\n'), holds))
         for changes, text, holds in cases:
             with self.subTest(changes=changes, text=text and text[text.index(ARCH):][:120]):
