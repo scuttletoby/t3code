@@ -381,6 +381,7 @@ class Caps(Base):
 
     def test_the_start_names_the_items_issue_or_pr_for_the_pacing_gate(self):
         # fork issue #1638: T3's pacing gate reads that issue's labels; nothing is guessed from the brief.
+        self.w.prs[41] = green()        # its files are readable: no workflow change, so any machine may take it
         self.item('w1', issue=1638, pr=41)
         self.item('w2', pr=41)
         self.item('w3', issue='1638')        # not a number, and no pr: nothing sent
