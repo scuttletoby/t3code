@@ -1,4 +1,10 @@
 {
   "version": 1,
-  "flakes": []
+  "flakes": [
+    {
+      "test": "apps/web/src/components/ComposerPromptEditorTiptap.input.browser.test.tsx",
+      "issue": 1678,
+      "note": "Listed 2026-12-05: 'bolds word after '*' with Mod+B over a selection' failed in Test Web 3 on PR #1566, which does not touch it (selection still not empty after End)."
+    }
+  ]
 }
