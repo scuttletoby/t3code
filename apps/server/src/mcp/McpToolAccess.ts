@@ -24,6 +24,7 @@ import {
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as ToolFailures from "./ToolFailures.ts";
 import {
   assertFullAccessNamingLink,
   assertNotLinked,
@@ -484,7 +485,7 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         if (target === undefined) return yield* here(params);
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
         yield* (remote as RemoteCheck<typeof params>)(params);
-        yield* LaunchMcpProfile.checkForwarded(name, params); // Fork: MCP profile launch
+        yield* LaunchMcpProfile.checkForwarded(name, params, target); // Fork: MCP profile launch
         if (Option.isNone(forwarding)) return yield* linksUnavailable;
         const result = yield* forwarding.value.call(scope, tool, target, {
           ...params,
@@ -492,6 +493,21 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         });
         return forwarded === undefined ? result : yield* forwarded(params, target, result);
       });
+  }
+  // The MCP result of a declared failure is its message, so its code is noted here for analytics.
+  for (const [name, handle] of Object.entries(handlers)) {
+    handlers[name] = (params: unknown) =>
+      (handle as (params: unknown) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>)(
+        params,
+      ).pipe(
+        Effect.tapError(
+          Effect.fnUntraced(function* (error) {
+            const failure = yield* ToolFailures.ToolCallFailure;
+            const code = ToolFailures.declaredFailureCode(error);
+            if (failure !== undefined && code !== undefined) failure.code = code;
+          }),
+        ),
+      );
   }
   return handlers as Toolkit.HandlersFrom<Tools>;
 });
