@@ -21,6 +21,7 @@ import {
   type LensStartPlan,
   type LensStartPost,
 } from "./lensStart.ts";
+import type { PacingTie } from "../pacingExemption.ts";
 import type { ReviewBlock } from "./plan.ts";
 import { reviewBlockProblems } from "./reviewConfig.ts";
 
@@ -320,6 +321,15 @@ export function delegateInputOf(child: LensStartChild): OrchestratorMcpDelegateT
     },
   } as OrchestratorMcpDelegateTaskInput;
 }
+
+/**
+ * Fork: what a lens child is for, as the usage pacing gate reads it (`usagePacingExempt.lenses`): a reviewer
+ * of the pull request heads lens_start confirmed open just before the start. Set by the server, never by the agent.
+ */
+export const pacingTieOf = (child: LensStartChild): PacingTie => ({
+  kind: "lens",
+  prs: child.prs.map(({ number, head }) => ({ number, head })),
+});
 
 /**
  * The delegate_task request namespace of lens_start's children: one per orchestrator thread, not per provider session,

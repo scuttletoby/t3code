@@ -68,6 +68,8 @@ import {
   UsagePacingFromSettingsFile,
   UsagePacingGateMode,
   UsagePacingInstanceSettingsPatch,
+  UsagePacingExempt,
+  UsagePacingExemptPatch,
   UsagePacingLowerEffort,
 } from "./usagePacing.ts";
 import {
@@ -131,6 +133,10 @@ export const ForkServerSettingsFields = {
   /** Effort levels the gate may lower to; empty never lowers one. */
   usagePacingLowerEffort: UsagePacingLowerEffort.pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Starts the gate lets through while ahead of pace; both off by default. */
+  usagePacingExempt: UsagePacingExempt.pipe(
+    Schema.withDecodingDefault(Effect.succeed({ lenses: false, issueLabels: [] })),
   ),
   /** Accounts new delegated work moves through when its own is spent; empty moves nothing. */
   accountOrder: AccountOrderFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
@@ -224,6 +230,7 @@ export const ForkServerSettingsPatchFields = {
   ),
   usagePacingGate: Schema.optionalKey(UsagePacingGateMode),
   usagePacingLowerEffort: Schema.optionalKey(UsagePacingLowerEffort),
+  usagePacingExempt: Schema.optionalKey(UsagePacingExemptPatch),
   /** Strict: a save refuses an id that is not an instance id, or one listed twice. */
   accountOrder: Schema.optionalKey(AccountOrder),
   /** Strict: a save refuses a value that is not a rule; `null` removes a thread's rule. */
@@ -294,6 +301,8 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   usagePacingGate: "replace",
   // A level left out of the patch is removed.
   usagePacingLowerEffort: "replace",
+  // A field left out keeps its value; the label list is one field, replaced whole.
+  usagePacingExempt: "merge-fields",
   // The order is one list: a save replaces it whole.
   accountOrder: "replace",
   // One rule per thread, so two saves for different threads keep both; a save past the cap is refused.

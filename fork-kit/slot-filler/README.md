@@ -18,8 +18,10 @@ be a thread with an active run (the parent). The fork adds one small route that 
 `delegate_task` as the parent thread (`apps/server/src/fork/fillerDelegate.ts`, the same path the lens starter
 uses):
 
-- `POST /api/fork/delegate` `{parentThreadId, requestId, wake?, task}` where `task` is `delegate_task`'s input
-  (task text, title, `target: {environmentId?, providerInstanceId, model, options}`, role, isolation). It returns
+- `POST /api/fork/delegate` `{parentThreadId, requestId, wake?, issue?, task}` where `task` is `delegate_task`'s input
+  (task text, title, `target: {environmentId?, providerInstanceId, model, options}`, role, isolation). `issue`: the
+  issue or pull request number the task is for, which T3's pacing gate reads labels of
+  ([`usagePacingExempt`](../../docs/fork/settings/server.usagePacingExempt.md)). It returns
   `{state: "started", taskId, childThreadId}` or `{state: "refused", code, message}`. When the parent has no run,
   the route sends it one short queued message (once per parent, request id and half hour) so it gets one, then
   starts the task in that run. All of `delegate_task`'s checks apply (slot gate, environments, providers). The route looks the
@@ -104,6 +106,9 @@ without printing it).
   rule (...) does not end in an MB number to replace"); a machine with no capacity rule checks nothing, for this
   item as for every other. A bad value (0, a negative or fractional number, a string) refuses the item when it is
   read (logged once, kept). Items without it are checked with the kind's rule as before.
+- `issue` (optional, a whole number above 0): the issue or pull request the item is for, in the parent's project's
+  repository; without it, the item's `pr`. It is sent as the start's `issue`, so T3's pacing gate lets the task through
+  while its account is ahead of pace when that issue carries a `usagePacingExempt.issueLabels` label (fork issue #1638).
 - `parentThreadId` (optional): the thread the child reports to (see [Several parent threads](#several-parent-threads)).
   Default: the config's `parentThreadId`. `parentEnvironmentId` (optional): the environment that thread lives on;
   only this T3's own (the config's `environmentId`) is taken.
