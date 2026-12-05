@@ -1,0 +1,55 @@
+# `server.armedSweep`
+
+Default: `{"mode":"off"}`, which leaves the machine as upstream's. Decided in [#880](https://github.com/scuttletoby/t3code/issues/880).
+
+The armed pull request sweep: a red or conflicted pull request with auto-merge on wakes the thread
+that owns it within 10 minutes, once per head, with nothing registered.
+
+- Every `intervalSeconds` (default 300, at least 60) T3 makes one GitHub request (`gh api graphql`
+  on the server, with its login): the open pull requests by that login (`author:@me`) of each
+  repository it knows (each repository a thread links a pull request of; with `scope: "all"` also
+  each project's own), one search per repository, and, by id, each one the last sweep followed.
+  Never every open pull request, so a linked repository with thousands (an upstream one) costs no
+  more. Another request only while a search has another page or more than 100 are followed, at
+  most 4. A repository with more than 200 of ours, or whose search GitHub refuses, is read in part
+  or left out alone (logged, and said in `wait_list`'s `armedSweep.error`); the rest are judged.
+- It follows a pull request while auto-merge is on, and wakes for:
+  - `conflict`: GitHub says it conflicts with its base (it gets no CI runs, so it never goes green);
+  - `red`: every check ended and one failed, `rerunGraceMinutes` (default 12) after the last failure
+    ended, so the fork-ci re-run ([fork-ci-rerun.md](../../../.github/fork-ci-rerun.md), every 10
+    minutes) has had its one try ([#160](https://github.com/scuttletoby/t3code/issues/160)); a
+    re-run starts the checks again, which is not red. Use 0 in a project without that re-run;
+  - `stalled`: not green (checks pending, or none) for `stallMinutes` (default 30) on one head; a
+    re-run after a failure gets its own `stallMinutes`, counted from the sweep that first saw it
+    running, so a flaky first run is never `stalled` while its one re-run runs;
+  - `disarmed`: auto-merge off for 15 minutes (the merge queue turns it off for a moment itself);
+  - `closed`: closed without merging. A merge is forgotten without a word.
+- The owner: the newest thread that links the pull request (`link_pull_request`), up the parent
+  chain to its top-level thread. When that thread is archived, the project's orchestrator
+  ([`server.threadRoles`](server.threadRoles.md)) gets it. With `scope: "all"`, a pull request no
+  thread links (armed by hand) goes to the orchestrator too
+  ([#162](https://github.com/scuttletoby/t3code/issues/162)); with `linked` (default) it is left out.
+- Delivery: one message per thread per sweep, all its pull requests in it, queued after the
+  thread's current run and through the agent slot gate. Once per pull request, head and reason, and
+  at most `maxWakesPerHead` (default 3) per head; a new head starts again. No slot, a send error, or
+  no thread to send to: asked again next sweep. A `closed` or `disarmed` pull request stays followed
+  until that wake is sent (or the cap holds it), so it is never lost. A send the engine rejected is
+  sent again with a new id, at most 3 tries, then given up (logged).
+- `wait_list` shows, while the sweep is `dry` or `on`, its last sweep's armed pull requests that are
+  not green (`armedSweep.pullRequests`: pull request, head, reason or the failing checks, since
+  when, the thread, and whether a wake was sent): scope `thread` those that wake the caller,
+  `project` every one of the caller's project.
+- `dry`: the same lists and a log line for each wake it would send; it sends nothing and marks
+  nothing sent, so turning it `on` sends what is due then.
+- State: `fork-armed-sweep.json` in the server's state directory, written atomically. A wake is
+  written as pending before its send and settled from the engine's receipt after, so a sweep that
+  stops half-way neither loses nor repeats one. A missing or unreadable file starts empty (a red
+  already there wakes once); a file of a newer T3 stops the sweep and is never overwritten. A
+  GitHub error sends nothing and leaves the file as it was (the log says GitHub's reason, for
+  example a rate limit or a login). A followed pull request GitHub no longer resolves (a deleted
+  repository) is kept, nothing said, and forgotten after 7 days missing. A held server
+  (`serve --hold-work`) does not sweep.
+
+In `settings.json`: `"armedSweep": { "mode": "dry", "scope": "linked" }`. A mode other than `dry`
+or `on` reads as off, a scope other than `all` as `linked`, a bad number as its default; a save
+with a bad value is refused.
