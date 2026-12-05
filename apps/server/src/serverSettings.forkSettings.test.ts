@@ -150,6 +150,7 @@ const SAVED_FULL_FILE: Record<string, unknown> = {
     "project-2": { waitChecks: {} },
   },
   idleCompaction: "onReturn",
+  providerDisplayNamesMigrated: true,
   headlessUsageRefreshInterval: 300_000,
 };
 
@@ -174,6 +175,7 @@ const CASES: ReadonlyArray<{
       usagePacing: { "claude-a": { reservePercent: 10, burnFirst: false, noLimits: false } },
       waitFor: { enabled: false },
       idleCompaction: "onReturn",
+      providerDisplayNamesMigrated: true,
     },
   },
   {
@@ -185,6 +187,7 @@ const CASES: ReadonlyArray<{
       automaticUpdatesQuietCommand: "/usr/local/bin/quiet-check",
       usagePacingGate: "enforce",
       idleCompaction: "onReturn",
+      providerDisplayNamesMigrated: true,
     },
   },
   {
