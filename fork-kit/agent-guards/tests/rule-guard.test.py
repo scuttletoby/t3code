@@ -165,6 +165,84 @@ REFUSED = [
     ('secretRead', 'jq . < .env.json'),
     ('secretRead', 'export $(cat .env | xargs)'),
     ('secretRead', "ssh host 'cat ~/.ssh/id_rsa'"),
+    # #870 fix round 1: gh's flags before the verb, GraphQL, the REST merges endpoint, gh aliases
+    ('prMerge', 'gh -R o/r pr merge 12'),
+    ('prMerge', 'gh --repo o/r pr merge 12'),
+    ('prMerge', 'gh --repo=o/r pr merge 12 --squash'),
+    ('prMerge', 'gh -Ro/r pr merge 12'),
+    ('prMerge', 'gh pr -R o/r merge 12'),
+    ('prMerge', 'gh pr --repo o/r update-branch 12'),
+    ('prMerge', 'gh -R o/r pr --repo=o/r update-branch 12'),
+    ('prMerge', 'gh pr merge 12 --subject --help'),                  # `--help` is the subject: it merges
+    ('prMerge', "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { x } }'"),
+    ('prMerge', "gh api graphql -f query='mutation { updatePullRequestBranch(input: {}) { x } }'"),
+    ('prMerge', "gh api graphql -F query='mutation { enablePullRequestAutoMerge(input: {}) { x } }'"),
+    ('prMerge', "gh api graphql --raw-field='query=mutation { m: mergeBranch(input: {}) { x } }'"),
+    ('prMerge', "gh api graphql -fquery='mutation { enqueuePullRequest(input: {}) { x } }'"),
+    ('prMerge', "gh -R o/r api graphql -f query='mutation { mergePullRequest(input: {}) { x } }'"),
+    ('prMerge', 'gh api graphql -F query=@/nonexistent-rule-guard/q.graphql'),   # a file it cannot read
+    ('prMerge', 'gh api graphql --input /nonexistent-rule-guard/body.json'),
+    ('prMerge', 'gh api graphql --input -'),                         # stdin from wherever: not known
+    ('prMerge', 'gh api graphql -F query=@-'),
+    ('prMerge', 'gh api graphql -f query="$Q"'),
+    ('prMerge', 'some-tool | gh api graphql --input -'),
+    ('prMerge', "gh api graphql --input - <<'EOF'\n{\"query\": \"mutation { mergePullRequest(input: {}) { x } }\"}\n"
+                "EOF"),
+    ('prMerge', "cat > /nonexistent-rule-guard/q <<'EOF'\nmutation { mergePullRequest(input: {}) { x } }\nEOF\n"
+                "gh api graphql -F query=@/nonexistent-rule-guard/q"),
+    ('prMerge', 'gh api -X POST repos/o/r/merges -f base=main -f head=x'),
+    ('prMerge', 'gh api repos/{owner}/{repo}/merges -f base=main -f head=x'),
+    ('prMerge', 'gh api -X PUT "$ENDPOINT"'),                        # an endpoint it cannot read
+    ('prMerge', 'gh api -X PUT repos/o/r/pulls/12/$WHAT'),
+    ('prMerge', "gh alias set m 'pr merge'"),
+    ('prMerge', "gh alias set --shell m 'gh pr merge \"$1\"'"),
+    ('prMerge', "gh alias set u '!gh pr update-branch $1'"),
+    ('prMerge', 'gh alias import /nonexistent-rule-guard/aliases.yml'),
+    ('rmVar', 'rm --rec -f "$WT/x"'),                                # GNU takes a unique prefix of --recursive
+    ('rmVar', 'rm --recur --force "$WT/x"'),
+    ('rmVar', 'rm --r "$WT"'),
+    ('rmVar', "trap 'rm -rf \"$X\"' EXIT"),
+    ('rmVar', 'bash -c "rm -rf $WT/x"'),                             # the outer shell expands it first
+    ('rmVar', "sh -c \"rm -rf \\\"$WT/x\\\"\""),
+    ('rmVar', 'echo "$WT/x" | xargs rm -rf'),
+    ('rmVar', 'tmp=$(mktemp -d); rm -rf "$tmp/x"'),                  # `;`: an empty tmp still runs rm
+    ('rmVar', 'tmp=$(mktemp -d) && tmp=$OTHER && rm -rf "$tmp"'),    # set again
+    ('secretRead', 'cat .ENV'),                                      # a case-insensitive disk opens .env
+    ('secretRead', 'cat .Env.local'),
+    ('secretRead', 'cat ~/.SSH/ID_RSA'),
+    ('secretRead', 'cat .env~'),
+    ('secretRead', 'cat .env.bak'),
+    ('secretRead', 'cat private.key.bak'),
+    ('secretRead', 'cat ~/.ssh/id_ed25519.orig'),
+    ('secretRead', 'cat {.env,x}'),
+    ('secretRead', 'cat .e{nv,x}'),
+    ('secretRead', 'cat .e*'),
+    ('secretRead', 'cat .en?'),
+    ('secretRead', 'cat .[e]nv'),
+    ('secretRead', 'cat .*'),
+    ('secretRead', 'cat *.pe?'),
+    ('secretRead', 'head ~/.aws/cred*'),
+    ('secretRead', 'cat ~/.ssh/*'),
+    ('secretRead', 'cp .env /dev/stdout'),
+    ('secretRead', 'cp ~/.ssh/id_rsa /dev/fd/1'),
+    ('secretRead', 'dd if=.env'),
+    ('secretRead', 'dd if=.env of=/dev/stderr'),
+    ('secretRead', 'tee < .env'),
+    ('secretRead', 'tr a a < .env'),
+    ('secretRead', 'echo "$(<.env)"'),
+    ('secretRead', 'echo "$(< ~/.ssh/id_rsa)"'),
+    ('secretRead', 'rev .env'),
+    ('secretRead', 'expand .env'),
+    ('secretRead', 'pr .env'),
+    ('secretRead', 'iconv -f utf-8 .env'),
+    ('secretRead', 'zcat .env.gz'),
+    ('secretRead', 'grep -f .env notes.txt'),                        # the patterns file is read
+    ('secretRead', 'grep -e x .env'),
+    ('secretRead', 'rg --regexp=x .env'),
+    ('secretRead', "jq -n --rawfile s .env '$s'"),
+    ('secretRead', 'yq .env'),                                       # yq FILE alone reads it
+    ('secretRead', "awk -F = '{print $2}' .env"),
+    ('secretRead', 'sed -e p .env'),
 ]
 
 # passes with the defaults: what only mentions a command, the read-only forms, narrowed runs, quoted heredocs
@@ -277,6 +355,59 @@ PASSED = [
     'cat src/keyboard.ts src/env.ts',
     'grep -rn TOKEN docs',
     'cat "$F"',                                           # a file it cannot know
+    # #870 fix round 1: what the new parts must still pass
+    'gh -R o/r pr view 12',
+    'gh --repo=o/r pr checks 12',
+    'gh -R o/r issue list',
+    'gh -R o/r pr merge 12 --disable-auto',
+    'gh pr -R o/r merge --help',
+    'gh --help',
+    "gh api graphql -f query='query { viewer { login } }'",
+    "gh api graphql -F owner=\"$OWNER\" -f query='query($owner: String!) { user(login: $owner) { id } }'",
+    "gh api graphql -f query='mutation { disablePullRequestAutoMerge(input: {}) { x } }'",
+    "gh api graphql --input - <<'EOF'\n{\"query\": \"query { viewer { login } }\"}\nEOF",
+    "gh alias set co 'pr checkout'",
+    'gh alias list',
+    'gh api repos/o/r/merges',                            # GET: nothing merged
+    'gh api repos/o/r/pulls/12',
+    'gh api -X PATCH repos/o/r/issues/$N -f state=closed',   # a variable where no merge path can be
+    "grep -rn 'process.env' apps/server/src",
+    'grep -rn "process.env" apps/',
+    "rg 'import.meta.env' apps/web/src",
+    "rg 'import.meta.env'",
+    'rg -n process.env apps/server/src',
+    'grep -rn id_rsa docs/',
+    'grep -n id_rsa docs/ssh.md',
+    "grep -rn 'tls.key' src",
+    'grep -rn "server.key" docs',
+    'grep -e .env -r src',
+    'grep --regexp=.env -r src',
+    'rg -g "*.ts" process.env src',
+    'grep -A 3 .env README.md',
+    "awk '/process.env/' a.ts",
+    "sed 's/old.env/new.env/' build.sh",
+    "sed -n '/.env/p' README.md",
+    'jq .env package.json',
+    "jq -r '.scripts.env' package.json",
+    "jq --arg k .env '.[$k]' package.json",
+    'cat .gitignore | grep .env',
+    'look .env words.txt',
+    'tmp=$(mktemp -d) && rm -rf "$tmp"',
+    'tmp="$(mktemp -d)" && cd x && rm -rf "$tmp/build"',
+    'rm -rf "$PWD/x"',
+    'rm -rf "${PWD}/build"',
+    'rm --dir "$X"',                                      # not recursive
+    "trap 'rm -rf \"${TMP:?}\"' EXIT",
+    'cat apps/web/.env.d.ts',                              # a TypeScript declaration, no env file
+    'cat {a,b}.ts',
+    'echo x | tee out.txt',
+    'echo KEY=1 | tee -a .env',                            # tee writes it, prints only what it is given
+    'tr a-z A-Z < notes.txt',
+    'cp .env.example .env',
+    'cp .env /tmp/backup.env',                            # a copy, not printed (a copy read later: not covered)
+    'dd if=.env of=/tmp/x',
+    'cat ~/.ssh/*.pub',
+    'cat *',                                              # nearly all glob: not judged
 ]
 
 
@@ -368,6 +499,22 @@ class Tools(unittest.TestCase):
         self.assertIsNone(G.decide_tool('Grep', {'pattern': 'KEY', 'path': '/w/.env', 'output_mode': 'count'}))
         self.assertIsNone(G.decide_tool('Grep', {'pattern': 'KEY', 'path': '/w/src', 'output_mode': 'content'}))
 
+    def test_globs_braces_and_any_case_are_judged_by_what_they_name(self):
+        """#870 fix round 1: a glob, a brace or another case of a secret file's name is refused as the name is."""
+        for tool, tool_input in (
+                ('Grep', {'pattern': 'K', 'path': '/w', 'glob': '.e*', 'output_mode': 'content'}),
+                ('Grep', {'pattern': 'K', 'path': '/w', 'glob': '*.{env,ts}', 'output_mode': 'content'}),
+                ('Grep', {'pattern': 'K', 'path': '/w', 'glob': '{.env,x}', 'output_mode': 'content'}),
+                ('Read', {'file_path': '/repo/.ENV'}), ('Read', {'file_path': '/repo/.env~'}),
+                ('Read', {'file_path': '/w/tls/private.key.bak'})):
+            with self.subTest(tool_input=tool_input):
+                self.assertIsNotNone(G.decide_tool(tool, tool_input))
+        for tool, tool_input in (
+                ('Grep', {'pattern': 'K', 'path': '/w', 'glob': '*.{ts,tsx}', 'output_mode': 'content'}),
+                ('Read', {'file_path': '/w/apps/web/.env.d.ts'})):
+            with self.subTest(tool_input=tool_input):
+                self.assertIsNone(G.decide_tool(tool, tool_input))
+
     def test_off_passes(self):
         with mock.patch.object(G, 'OFF', {'secretRead'}):
             self.assertIsNone(G.decide_tool('Read', {'file_path': '/w/.env'}))
@@ -375,6 +522,80 @@ class Tools(unittest.TestCase):
         with mock.patch.object(G, 'OFF', {'prMerge', 'rmVar'}):
             self.assertIsNone(G.decide('gh pr merge 3 --squash'))
             self.assertIsNone(G.decide('rm -rf "$WT"'))
+
+    def test_the_same_command_twice_gives_the_same_answer(self):
+        """State question: the guard keeps nothing between calls; a half-read or empty command refuses nothing it
+        cannot see."""
+        for cmd in ('gh -R o/r pr merge 1', "gh api graphql -f query='query { viewer { login } }'", 'cat .e*',
+                    'grep -rn process.env src', 'tmp=$(mktemp -d) && rm -rf "$tmp"'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(G.decide(cmd, '/tmp'), G.decide(cmd, '/tmp'))
+        for cmd in ('', 'gh', 'gh -R', 'gh pr', 'gh pr -R', 'gh api', 'gh api graphql', 'gh alias set', 'rm -rf',
+                    'cat', 'grep', "gh api graphql -f 'query=mutation { mergePull", 'cat "$(<'):
+            with self.subTest(cmd=cmd):
+                G.decide(cmd, '/tmp')   # no error
+        self.assertIsNone(G.decide('gh -R o/r', '/tmp'))
+        self.assertIsNotNone(G.decide('gh -R o/r pr merge', '/tmp'))   # the half command still merges (gh asks)
+
+
+class MergeFiles(unittest.TestCase):
+    """#870 fix round 1: a GraphQL query in a file or on stdin is read when it can be, refused when it cannot; gh's
+    own aliases are judged as what they expand to."""
+
+    def test_a_query_file_is_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in (('m.graphql', 'mutation { mergePullRequest(input: {}) { x } }'),
+                               ('q.graphql', 'query { viewer { login } }'),
+                               ('m.json', '{"query": "mutation { updatePullRequestBranch(input: {}) { x } }"}'),
+                               ('q.json', '{"query": "query { viewer { login } }"}')):
+                with open(os.path.join(d, name), 'w') as f:
+                    f.write(text)
+            for cmd, refused in (('gh api graphql -F query=@m.graphql', True),
+                                 ('gh api graphql -F query=@q.graphql', False),
+                                 ('gh api graphql --field=query=@m.graphql', True),
+                                 ('gh api graphql -f query=@m.graphql', False),   # -f sends the text `@m.graphql`
+                                 ('gh api graphql --input m.json', True), ('gh api graphql --input=q.json', False),
+                                 ('gh api graphql --input - < m.json', True),
+                                 ('gh api graphql --input - < q.json', False),
+                                 ('cat q.json | gh api graphql --input -', False),
+                                 ('cat m.json | gh api graphql --input -', True),
+                                 ('gh api graphql -F query=@missing.graphql', True)):
+                with self.subTest(cmd=cmd):
+                    self.assertEqual(G.decide(cmd, d) is not None, refused, G.decide(cmd, d))
+            self.assertIsNotNone(G.decide('gh api graphql -F query=@q.graphql', None))   # no folder: unknown
+
+    def test_an_alias_of_gh_s_config_is_judged_as_what_it_runs(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, 'config.yml'), 'w') as f:
+                f.write("version: 1\ngit_protocol: https\naliases:\n    co: pr checkout\n    m: pr merge $1 --squash\n"
+                        "    'up': '!gh pr update-branch \"$1\"'\n    blk: |\n        pr merge\n"
+                        "prompt: enabled\n")
+            with mock.patch.dict(os.environ, {'GH_CONFIG_DIR': d}):
+                self.assertIn('fork:merge-ready', G.decide('gh m 12', '/tmp'))
+                self.assertIn('git merge origin/main', G.decide('gh up 12', '/tmp'))
+                self.assertIn('cannot read', G.decide('gh blk 12', '/tmp'))   # a YAML block: not read
+                self.assertIsNone(G.decide('gh co 12', '/tmp'))
+                self.assertIsNone(G.decide('gh prompt 12', '/tmp'))         # no alias of that name
+            with open(os.path.join(d, 'a.yml'), 'w') as f:
+                f.write('co: pr checkout\n')
+            self.assertIsNone(G.decide('gh alias import a.yml', d))
+            with open(os.path.join(d, 'a.yml'), 'w') as f:
+                f.write('m: pr merge\n')
+            self.assertIsNotNone(G.decide('gh alias import a.yml', d))
+            self.assertIsNotNone(G.decide('gh alias import -', d))         # stdin from elsewhere
+        with mock.patch.dict(os.environ, {'GH_CONFIG_DIR': '/nonexistent-rule-guard'}):
+            self.assertIsNone(G.decide('gh m 12', '/tmp'))   # an old or missing config: no alias known
+
+
+class OldSettings(unittest.TestCase):
+    def test_an_old_machine_file_turns_the_rules_off_as_before(self):
+        """State question: ruleGuard.off written before this round still turns each new check off."""
+        with mock.patch.object(G, 'OFF', {'prMerge', 'rmVar', 'secretRead'}):
+            for cmd in ('gh -R o/r pr merge 1', "gh api graphql -f query='mutation { mergePullRequest }'",
+                        "gh alias set m 'pr merge'", 'rm --rec "$X"', "trap 'rm -rf $X' EXIT", 'cat .ENV',
+                        'echo "$(<.env)"', 'cp .env /dev/stdout'):
+                with self.subTest(cmd=cmd):
+                    self.assertIsNone(G.decide(cmd, '/tmp'))
 
     def test_the_fallback_defaults_are_the_configs(self):
         """A copy without the kit's lib uses FALLBACK: the same values as config.SPEC's defaults."""
@@ -950,6 +1171,24 @@ class Hook(unittest.TestCase):
         self.assertIn('Refused by rule-guard', r.stderr)
         ev['tool_input'] = {'file_path': '/w/.env.example'}
         r = fx.run_hook('rule-guard', ev, fx.NO_MACHINE)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
+
+    def test_globs_and_other_spellings_are_refused_as_the_hook_runs(self):
+        """#870 fix round 1: as Claude Code runs the hook (in fast.test.py: through the installed
+        agent-guards-fast entry, whose fast check must send these to the hook)."""
+        for cmd in ('cat .e*', 'cat *.pe?', 'head ~/.aws/cred*', 'cat .ENV', 'cat .e{nv,x}', 'gh -R o/r pr merge 1',
+                    "gh api graphql -f query='mutation { mergePullRequest(input: {}) { x } }'"):
+            with self.subTest(cmd=cmd):
+                r = self.run_it(cmd)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn('Refused by rule-guard', r.stderr)
+        for tool_input in ({'pattern': 'K', 'path': '/w', 'glob': '.e*', 'output_mode': 'content'},
+                           {'pattern': 'K', 'path': '/w', 'glob': '*.{env,ts}', 'output_mode': 'content'}):
+            ev = {'hook_event_name': 'PreToolUse', 'tool_name': 'Grep', 'tool_input': tool_input,
+                  'session_id': 'rule-guard-test', 'cwd': '/tmp'}
+            r = fx.run_hook('rule-guard', ev, fx.NO_MACHINE)
+            self.assertEqual(r.returncode, 2, r.stderr)
+        r = self.run_it("grep -rn 'process.env' src")
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
 
     def test_broken_input_fails_open(self):
