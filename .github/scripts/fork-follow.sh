@@ -199,14 +199,15 @@ schema_check() { # schema_check BASE WHAT: fails with the check's output, a refu
 }
 schema_check "$base" "The series"
 
-# Fork lines in upstream files (.github/fork-seams.json): only the pinned seams, so every fork
-# setting stays in the fork's own files. Exit 1 is a refusal; anything else is a crash. BASE is an
-# upstream commit, which --from-upstream says (the series' own list judges it, even when upstream
-# is a fork with a list of its own). After a rebase (--after-rebase), a "pending" ceiling or "lost"
-# count above the file's lines is only a note: upstream taking a fork line drops it in the rebase,
-# and the next run (from the new base) would refuse it. So the series gets a commit that lowers each
-# one (#325), and excludes in "forkFiles" each upstream file a pull request's run would take for the
-# fork's own (#432); a count that rose is still refused, as raising one is the owner's review.
+# Fork lines in upstream files (the seam list: .github/fork-seams.json and its entry files under
+# docs/fork/seams/): only the pinned seams, so every fork setting stays in the fork's own files.
+# Exit 1 is a refusal; anything else is a crash. BASE is an upstream commit, which --from-upstream
+# says (the series' own list judges it, even when upstream is a fork with a list of its own). After
+# a rebase (--after-rebase), a "pending" ceiling or "lost" count above the file's lines is only a
+# note: upstream taking a fork line drops it in the rebase, and the next run (from the new base)
+# would refuse it. So the series gets a commit that lowers each one (#325), and excludes in
+# "forkFiles" each upstream file a pull request's run would take for the fork's own (#432); a count
+# that rose is still refused, as raising one is the owner's review.
 seam_refusal="Fork changes to upstream files must stay within the seam lines"
 # What a lowering commit changed, for the run's summary: written only once the plan has finished,
 # as a later check can still stop it and then nothing is pushed.
@@ -229,14 +230,16 @@ seam_check() { # seam_check BASE WHAT [--after-rebase]
     local written status_write=0
     written="$(node .github/scripts/fork-seam-check.cjs --write-list "$logs/seam-lowered.json")" || status_write=$?
     if ((status_write != 0)) || [[ -z "$written" ]]; then
-      fail "$2 needed a lower seam list, and the seam check could not write it into the checkout (exit $status_write):" \
+      local why="exit $status_write"
+      ((status_write != 0)) || why="it wrote no file"
+      fail "$2 needed a lower seam list, and the seam check could not write it into the checkout ($why):" \
         "$(quoted "$lowered")" "" "The series was left as it is."
     fi
     local written_files
     mapfile -t written_files <<< "$written"
     git add -A -- "${written_files[@]}"
     as_fork commit -q -m "fork seams: lower counts after the rebase onto $target_tag" -m "$lowered"
-    printf '%s\n' "$2 lowered the seam list (.github/fork-seams.json) in a commit of its own:" "$lowered" >&2
+    printf '%s\n' "$2 lowered the seam list in a commit of its own (${written_files[*]}):" "$lowered" >&2
     lowered_summary=("### Seam list lowered: $2" "" "$lowered" "" \
       "Committed on top of the rebased series (the candidate); the fork lines or upstream lines these counted are gone, and each excluded file is upstream's." "")
     # The lowered list is judged again: it must pass and lower nothing more.
@@ -262,7 +265,7 @@ seam_check() { # seam_check BASE WHAT [--after-rebase]
     return 0
   fi
   if ((status == 1)) && grep -qF "$seam_refusal" "$logs/seam-check.log"; then
-    fail "$2 does not fit the seam list (.github/fork-seams.json):" "$(quoted "$(cat "$logs/seam-check.log")")" "" \
+    fail "$2 does not fit the seam list (.github/fork-seams.json and docs/fork/seams/):" "$(quoted "$(cat "$logs/seam-check.log")")" "" \
       "The series was left as it is."
   fi
   fail "The seam check crashed (exit $status), so it did not say whether the series stays within the seams:" \

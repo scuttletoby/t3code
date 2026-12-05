@@ -668,12 +668,13 @@ NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/for
 # other kits run machines and agents (adopt: shows and plans a repository's GitHub setup from a template, read only;
 # placement-facts: example scripts a machine runs for its facts; slot-filler: starts queued agent tasks into free
 # slots; labels: makes the issue labels and sets them from links and claims, the conveyor's two by name only;
-# claude-settings: merges one config's keys into each user's Claude Code settings.json), and the merge gate reads
-# none of them.
+# claude-settings: merges one config's keys into each user's Claude Code settings.json; blindspot: checks the
+# blind-spot explorer's findings and files them as labelled issues), and the merge gate reads none of them.
 GATE_KITS = ('gh-apps', 'review')
-OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'ci-lane', 'claude-login', 'claude-settings',
-              'cleaner', 'common', 'desk', 'gardener', 'golive', 'heartbeat', 'heavy', 'homelab', 'labels',
-              'model-guard', 'pc-agents', 'placement-facts', 'schedule-kick', 'slot-filler', 'toolfit', 'update-policy')
+OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blindspot', 'ci-lane', 'claude-login',
+              'claude-settings', 'cleaner', 'common', 'desk', 'gardener', 'golive', 'heartbeat', 'heavy', 'homelab',
+              'labels', 'model-guard', 'pc-agents', 'placement-facts', 'schedule-kick', 'slot-filler', 'toolfit',
+              'update-policy')
 # toolfit (#859): a report format, its checker and a skill for project tool fit; it neither decides what the gate checks
 # nor holds its keys, so it stays normal with the code lens.
 
@@ -709,7 +710,10 @@ class ForkConfig(unittest.TestCase):
                      '.github/fork-actions-policies.json', '.github/scripts/fork-contracts.test.py',
                      '.github/workflows/new.yml', '.github/new-folder/x.json', '.github/new.md', 'fork-ci/new.txt',
                      'fork-kit/review/lib/review_kit.py', 'fork-kit/gh-apps/libexec/x', 'fork-kit/review/SKILL.md',
-                     'docs/fork/gate-trust.md'):
+                     'docs/fork/gate-trust.md',
+                     # the follow config names upstream for fork-follow and the seam count (#854); the old upstream
+                     # file is gone, and re-added beside it every seam count is refused, so adding it back is gated too
+                     '.github/fork-follow.json', '.github/fork-upstream.json'):
             with self.subTest(path):
                 j = self.judge(path)
                 self.assertEqual((j.weight, j.lenses), ('critical', self.critical.lenses))
