@@ -24,13 +24,27 @@ the side panel's menu). Other threads keep upstream's lineage list. The part hol
   that have not finished, each with its provider icon from the task record
   ([#1599](https://github.com/scuttletoby/t3code/issues/1599)): a stuck child stays visible while
   its machine cannot be read.
+- In an orchestrator's panel, its project's gardener thread
+  ([#1548](https://github.com/scuttletoby/t3code/issues/1548)) as its own row: the thread (one click
+  opens it), the gardener project's name, its last run's result (ok, the number of findings, or
+  failed with why) and age, and a link to the report issue once that run's report is written. The
+  capacity read sends each gardener project of that machine (the machine file's `gardener` section
+  and each project's `state.json`, fork-kit/gardener); the row takes the project whose `thread` key
+  names the gardener thread. Failed: the state file cannot be read or does not say whether the
+  report issue was written, the report issue was not written yet (a failed write with tries left) or
+  not at all (the gardener gave up after its tries), or no run for over two days. While the run
+  writes its report issue the row shows the run's result without a link. It only reads; the
+  gardener runs as before.
 
 Every machine the device knows is asked with one `fork.workPanel` read (without a thread), once a
 minute while the view shows; a machine that is not connected is not asked. The queue comes with
 it: the server reads the slot filler's config (`$SLOT_FILLER_CONFIG`, else
 `~/.config/slot-filler/config.json`), its `queueDir` and `backlogDir` items and
 `stateDir/notes.json` (fork-kit/slot-filler); a machine without that config sends no queue. It only
-reads. A sub-orchestrator's panel shows only what works under it.
+reads. A linked item file is read as what it points to, as the filler does. Each read takes at most
+500 item files per folder (by name), skips an item file over 64 KB and a `notes.json` over 1 MB; the
+machine's row then says what was left out, as it does for items past the list's 100. A
+sub-orchestrator's panel shows only what works under it.
 
 The server still answers `fork.workPanel` with a thread (its pull requests' CI, read from GitHub at
 most once a minute) for clients of older versions; this version's panel no longer asks it.

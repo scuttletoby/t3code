@@ -55,7 +55,7 @@ const SOURCE_NONE = "No answer from this machine.";
 const ANSWER_STALE_MS = 3 * 60_000;
 
 /** "12 min", "2 h 5 min", "less than a minute". */
-function formatAge(ms: number): string {
+export function formatAge(ms: number): string {
   const minutes = Math.floor(Math.max(0, ms) / 60_000);
   if (minutes < 1) return "less than a minute";
   if (minutes < 60) return `${minutes} min`;

@@ -6,8 +6,9 @@
 # It prints this PC's facts and asks before it changes anything. Safe to run again: every step checks what is there.
 # Steps: the distro (Ubuntu 24.04); .wslconfig's [wsl2] memory cap and NAT (a dated copy of the old file is kept;
 # other keys stay); the distro's own settings (the WSL walls: no interop, no Windows PATH or drives, its own
-# resolv.conf, systemd); one `wsl --shutdown`; the machine file; the desk kit (bootstrap.sh, in the distro); a logon
-# task that keeps the distro running; then `desk-install check` and this side's checks.
+# resolv.conf, systemd); one `wsl --shutdown`; a wait for DNS; the packages; the machine file; the desk kit
+# (bootstrap.sh, in the distro); a logon task that keeps the distro running; then `desk-install check` and this
+# side's checks.
 param(
   [ValidatePattern('^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')][string]$Repo,   # both required, except with -Uninstall
   [ValidateScript({ $_ -cmatch '^[0-9a-f]{40}$' })][string]$Sha,   # -cmatch: ValidatePattern ignores case
@@ -288,6 +289,29 @@ function WslVersion([string[]]$lines, [string]$name) {   # the WSL version of on
   0
 }
 # --- end wslconfig ---
+# DNS before the first download: right after a `wsl --shutdown` (or a new distro) the VM's resolver is not up for some
+# seconds, and apt-get update fails at once (11-30). Waits about DNS_WAIT seconds (60; the last try can add 12) for an
+# IPv4 answer for apt's own host (an http(s) URI host, no user:password@, of the first deb or URIs: line of the
+# distro's apt sources; GitHub's raw host if it has none), then fails closed:
+# nothing is installed and the run stops. Run as root in the distro (stdin: no quotes cross wsl.exe); DESK is the
+# distro's name (-Distro: letters, digits, . _ -), ROOT a test's fake root.
+$Dns = @'
+set -u
+wait=${DNS_WAIT:-60}
+host=$(cat "${ROOT:-}"/etc/apt/sources.list "${ROOT:-}"/etc/apt/sources.list.d/*.list \
+  "${ROOT:-}"/etc/apt/sources.list.d/*.sources 2>/dev/null |
+  sed -n -E 's,^[[:space:]]*(deb|URIs:)[^#]*https?://([^/@[:space:]]*@)?([^/:@[:space:]]+).*,\3,p' | head -n 1)
+host=${host:-raw.githubusercontent.com}
+SECONDS=0
+until timeout 10 getent ahostsv4 "$host" >/dev/null 2>&1; do
+  if [ "$SECONDS" -ge "$wait" ]; then
+    echo "$DESK has no DNS after $SECONDS s; nothing installed; run again (no IPv4 answer for $host)" >&2
+    exit 3
+  fi
+  sleep 2
+done
+echo "DNS: $host answers (after $SECONDS s)"
+'@
 $Packages = 'set -eu; export DEBIAN_FRONTEND=noninteractive; need=; for p in python3 nftables iproute2 curl ca-certificates openssh-client tar; do dpkg -s $p >/dev/null 2>&1 || need="$need $p"; done; [ -z "$need" ] || { apt-get update -q && apt-get install -y -q $need; }'
 
 try {
@@ -383,6 +407,7 @@ try {
     Run 'wsl --shutdown' { wsl.exe --shutdown }
     Remove-Item -LiteralPath $Owed -ErrorAction SilentlyContinue
   }
+  InDistro 'waiting for DNS in the distro' ("DESK='$Distro'`n" + $Dns)
   InDistro 'the packages the fleet needs' $Packages
 
   Head 'the machine file and the desk kit'
