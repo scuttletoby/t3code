@@ -496,10 +496,11 @@ function gitTemplateConfig(text) {
   return out;
 }
 
-// `env` with the template and QUIET_GIT as GIT_CONFIG_KEY_n/VALUE_n after the caller's entries. A count git would
-// refuse ("x", "1e1", "2.0") is not added to: its entries are replaced, so git does not reject the whole environment.
+// A copy of `env` with the template and QUIET_GIT as GIT_CONFIG_KEY_n/VALUE_n after the caller's entries. A count git
+// would refuse ("x", "1e1", "2.0") is not added to: its entries are replaced, so git does not reject the whole
+// environment. Always a copy, with no template too: command() sets a test's TMPDIR on it, never on this runner's own.
 function quietGit(env) {
-  if (!HAS_GIT_TEMPLATE) return env;
+  if (!HAS_GIT_TEMPLATE) return { ...env };
   const have = env.GIT_CONFIG_COUNT ?? "";
   const start = /^\d{1,6}$/.test(have) ? Number(have) : 0;
   const out = {

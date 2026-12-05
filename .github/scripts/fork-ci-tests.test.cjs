@@ -62,6 +62,7 @@ const {
   recordsTo,
   writeRecords,
   command,
+  quietGit,
   GIT_TEMPLATE,
   QUIET_GIT,
   gitTemplateConfig,
@@ -1013,6 +1014,56 @@ test("a shard over twice its expected time and by over a minute warns in the log
     assert.equal(usual.exitCode, undefined, usual.out);
     assert.doesNotMatch(usual.out, /::warning::/);
     assert.doesNotMatch(usual.summary, /Slow/);
+  }
+});
+
+// command() builds the child's environment on a copy: the runner's own (process.env) keeps its TMPDIR, also in a tree
+// with no git template (where quietGit() once handed back the same object), so the next test's folder is made there.
+test("command: the environment it is given is never changed, with no git template too (#1604)", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "fork-ci-no-template-"));
+  try {
+    const script = path.join(root, ".github/scripts/fork-ci-tests.cjs");
+    fs.mkdirSync(path.dirname(script), { recursive: true });
+    fs.copyFileSync(require.resolve("./fork-ci-tests.cjs"), script);
+    const bare = require(script);
+    for (const made of [bare, { command, quietGit }]) {
+      const env = {
+        TMPDIR: "/t",
+        FORK_CI_TEST_RECORDS: "/r",
+        FORK_CI_TEST_COUNTS: "/n",
+        NODE_TEST_CONTEXT: "c",
+      };
+      const before = { ...env };
+      assert.notEqual(made.quietGit(env), env);
+      for (const file of ["fork-ci/a.test.sh", "fork-ci/a.test.py"])
+        assert.equal(made.command(file, null, env, "/c/n.jsonl", "/c/tmp").env.TMPDIR, "/c/tmp");
+      assert.deepEqual(env, before);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Each test file gets its own TMPDIR, there while it runs and gone after; one file's TMPDIR is never the next one's
+// (#1604). The scratch copy has no git template, the case where the runner once set TMPDIR on its own environment.
+test("each test file runs in its own TMPDIR, removed after it; the next file gets a new one", () => {
+  const body = (name) =>
+    `[ -d "$TMPDIR" ] || { echo "${name}: no TMPDIR $TMPDIR"; exit 1; }\n` +
+    `echo "${name}-tmp=$TMPDIR"; : > "$TMPDIR/left"\n`;
+  const { root, run } = runScript(
+    { "fork-ci/a.test.sh": body("a"), "fork-ci/b.test.sh": body("b") },
+    1,
+  );
+  try {
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    const tmps = ["a", "b"].map(
+      (name) => run.stdout.match(new RegExp(`^${name}-tmp=(.+)$`, "m"))?.[1],
+    );
+    assert.ok(tmps.every(Boolean), run.stdout);
+    assert.notEqual(tmps[0], tmps[1], run.stdout);
+    for (const tmp of tmps) assert.equal(fs.existsSync(tmp), false, `${tmp} left behind`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
