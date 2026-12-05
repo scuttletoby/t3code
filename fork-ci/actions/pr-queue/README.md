@@ -809,22 +809,32 @@ why on the pull request, once per head, check and reason, and passed over (with
   approving review a ruleset wants, a ruleset check missing from
   `required_checks`), so the notice says both, and the pull request is passed
   over either way. With `head_check_app` the gate's older runs are read from
-  its App (every run of the check, not only the newest); when that read fails
-  nothing is decided on it. The queue re-runs only a workflow run the Actions
-  API shows (with the run's read token) is a completed run of this repository
-  on this head with a failed job of that check: a check's link alone is never
-  trusted (its poster chooses it), and only a link to this repository's
-  `https://github.com/<repo>/actions/runs/` is read at all. The gate's own
-  check, and a run that also failed it, is never re-run (the gate fails a
-  re-run on purpose: `../head-check/README.md`). Each such run gets one notice
-  per head, keyed by its run id, posted first; only the run that posts it, and
-  only while the head is still the same, asks GitHub to re-run its failed jobs
-  (`gh run rerun --failed`): one request per run, however many required jobs
-  of it failed, and none again after a run stopped between the two. A re-run
-  GitHub refuses (the token needs `actions: write` for it), or an old failure
-  with no such run, is only said: the notice tells to re-run it by hand or
-  push, and to check the pull request's other merge requirements. The re-run's
-  own run then holds the queue like any running check.
+  its App (every run of the check on every page, not only the newest); when
+  that read fails nothing is decided on it, the log says so, and with no other
+  older failed run the pull request holds the queue as before. The queue
+  re-runs only a workflow run the Actions API shows (with the run's read token)
+  is a completed run of this repository on this head, whose latest attempt has
+  the failed job the check's own link names (`.../actions/runs/<run>/job/<job>`,
+  and that job's `check_run_url` is that check run), and no failed gate job on
+  any page of its jobs: a check's link alone is never trusted (its poster
+  chooses it), only a link to this repository's
+  `https://github.com/<repo>/actions/runs/` is read at all, and a link that
+  names no job, a jobs list that cannot all be read, or a job of the same name
+  that is another check run is notice only. The gate's own check, and a run
+  that also failed it, is never re-run (the gate fails a re-run on purpose:
+  `../head-check/README.md`). Each such run gets one notice per head, keyed by
+  its run id, posted first; only the run that posts it, and only while the head
+  is still the same, asks GitHub to re-run its failed jobs (`gh run rerun
+  --failed`): one request per run, however many required jobs of it failed.
+  Before the request the run is added to `STATE.reruns` (repository and run
+  id, under the queue's lock), so no later run, restart or other pull request
+  at that head ever asks for it again, whatever GitHub answered; a record that
+  cannot be read or written asks for nothing. A re-run GitHub refuses (the
+  token needs `actions: write` for it), or an old failure with no such run, is
+  only said: the notice tells to re-run it by hand or push, and to check the
+  pull request's other merge requirements. An old failure whose run the queue
+  already re-ran is not told again. The re-run's own run then holds the queue
+  like any running check.
 
 A head with no check and no workflow run at all still holds the queue: nothing
 tells "not started yet" from "never starts" (every workflow filtered out by
@@ -958,7 +968,7 @@ is `/` or ends in `..`, a config error, or a git older than 2.43
 (`merge-tree --write-tree` that honours `GIT_ATTR_SOURCE`). A `/` or `/.` at
 the end of `--state-file`, `--cache` or `--lock-file` is dropped: the queue
 names its other files (`CACHE.merge`, `CACHE.new`, `CACHE.old-*`, `STATE.lock`,
-`STATE.fsck-known`, `STATE.bad`, `STATE.bad-*`, `STATE.told-bad`) by adding to those paths, and they belong beside the cache
+`STATE.fsck-known`, `STATE.bad`, `STATE.bad-*`, `STATE.told-bad`, `STATE.reruns`) by adding to those paths, and they belong beside the cache
 and the plan, not inside.
 
 `--state-file` (`STATE`) holds the plan of the run that turned auto-merge off:

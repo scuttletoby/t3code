@@ -42,7 +42,7 @@ def _gh_never_ran():
 atexit.register(_gh_never_ran)
 
 import argparse, contextlib, fcntl, io, json, re, stat, subprocess, threading, time  # noqa: E402
-import unittest, unittest.mock, zlib  # noqa: E402
+import unittest, unittest.mock, urllib.parse, zlib  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -2129,9 +2129,17 @@ class StuckUpToDate(unittest.TestCase):
     H1, H2 = 'e1' * 20, 'f2' * 20
 
     def setUp(self):
-        d = tempfile.mkdtemp(prefix='pr-queue-stuck-')
-        self.addCleanup(shutil.rmtree, d, True)
-        self.q = make_queue(d)
+        self.d = tempfile.mkdtemp(prefix='pr-queue-stuck-')
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.q = make_queue(self.d)
+
+    @staticmethod
+    def paged(items, key, path, fail_page=None):   # the REST API's pages: per_page items each, with total_count
+        q = urllib.parse.parse_qs(path.split('?', 1)[1])
+        per, page = int(q.get('per_page', ['30'])[0]), int(q.get('page', ['1'])[0])
+        if page == fail_page:
+            return failed('gh: HTTP 502')
+        return ok(json.dumps({'total_count': len(items), key: items[(page - 1) * per:page * per]}))
 
     @staticmethod
     def checks(**states):   # every required check green, except the ones named (None: the check never reported)
@@ -2148,10 +2156,11 @@ class StuckUpToDate(unittest.TestCase):
         return out
 
     def sweep(self, first, comments=(), runs='[]', runs_fail=False, dry=False, rerun_fail=False, actions=None,
-              gate_all=(), gate_fails=False, moved=None):
+              gate_all=(), gate_fails=False, moved=None, fail_page=None):
         """#1 (oldest): up to date (BLOCKED) with rollup `first`; #2: BEHIND and green. actions: {run id: run} as the
         Actions API shows it (None: gone; default ACTIONS); gate_all: the gate App's every run of its check on #1's head
-        (gate_fails: that read fails); moved: #1's head once the queue has posted a notice."""
+        (gate_fails: that read fails); moved: #1's head once the queue has posted a notice; fail_page: the page of a
+        run's jobs or of the gate history that fails."""
         self.posted, self.updated, self.asked, self.reruns = [], [], [], []
         actions = self.ACTIONS if actions is None else actions
         listed = [{'number': 1, 'title': 't', 'isDraft': False, 'autoMergeRequest': {'m': 1}, 'mergeStateStatus': 'BLOCKED',
@@ -2180,10 +2189,12 @@ class StuckUpToDate(unittest.TestCase):
                 run = actions.get(m[1])
                 if run is None:
                     return failed('gh: Not Found (HTTP 404)')
-                return ok(json.dumps({'jobs': run['jobs']} if m[2] else {k: v for k, v in run.items() if k != 'jobs'}))
+                if m[2]:
+                    return self.paged(run['jobs'], 'jobs', a[1], fail_page)
+                return ok(json.dumps({k: v for k, v in run.items() if k != 'jobs'}))
             if a[0] == 'api' and '/check-runs?' in a[1] and self.q.cfg.head_check_app:
                 if 'filter=all' in a[1]:
-                    return failed('boom') if gate_fails else ok(json.dumps({'check_runs': gate_all}))
+                    return failed('boom') if gate_fails else self.paged(list(gate_all), 'check_runs', a[1], fail_page)
                 return ok(json.dumps({'check_runs': [c for c in gate_all if c.get('newest')]}))
             raise AssertionError(a)
         self.q.run_gh = lambda token, a, which: gh(*a)   # gh and gh_write as they are: their refusal notes print
@@ -2292,9 +2303,14 @@ class StuckUpToDate(unittest.TestCase):
                'status': 'COMPLETED', 'conclusion': 'FAILURE',
                'detailsUrl': f'https://github.com/{REPO}/actions/runs/77/job/7701'}
     OLD_TEST = {**OLD_RED, 'name': 'test', 'detailsUrl': f'https://github.com/{REPO}/actions/runs/77/job/7702'}
+    @staticmethod
+    def job(jid, name, conclusion, run=77):   # a job of the Actions API, and the check run it is (same id)
+        return {'id': jid, 'run_id': run, 'name': name, 'conclusion': conclusion,
+                'check_run_url': f'https://api.github.com/repos/{REPO}/check-runs/{jid}'}
+
     ACTIONS = {'77': {'id': 77, 'head_sha': H1, 'repository': {'full_name': REPO}, 'status': 'completed',
-                      'jobs': [{'name': 'build', 'conclusion': 'failure'}, {'name': 'test', 'conclusion': 'failure'},
-                               {'name': 'lint', 'conclusion': 'success'}]}}
+                      'jobs': [job(7701, 'build', 'failure'), job(7702, 'test', 'failure'),
+                               job(7703, 'lint', 'success')]}}
     RERUN_77 = [('77', '--failed', '--repo', REPO)]
 
     def test_an_older_failed_run_under_a_green_one_is_re_run_once_and_does_not_hold_the_queue(self):
@@ -2310,6 +2326,19 @@ class StuckUpToDate(unittest.TestCase):
         first = self.posted[0]
         code, out = self.sweep(self.checks() + [self.OLD_RED], comments=[first])
         self.assertEqual((code, self.updated, self.reruns, self.posted), (0, [2], [], []), out)
+        # A new process (a restart, the same --state-file) and a PR with no notice yet at the same head (another PR,
+        # or the notice deleted): is run 77 asked for again? Never: STATE.reruns keeps it, by repository and run id.
+        self.q = make_queue(self.d)
+        code, out = self.sweep(self.checks() + [self.OLD_RED])
+        self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], [], 1), out)
+        self.assertIn('the queue asked for it before', out)
+        # The re-run passed (its latest attempt has new jobs, all green) and GitHub still says BLOCKED: is the PR told
+        # a second time that there is "no Actions run to re-run"? No: that run is one the queue re-ran.
+        rerun = {'77': {**self.ACTIONS['77'], 'jobs': [self.job(7801, 'build', 'success'),
+                                                       self.job(7802, 'test', 'success')]}}
+        code, out = self.sweep(self.checks() + [self.OLD_RED], comments=[first], actions=rerun)
+        self.assertEqual((code, self.updated, self.reruns, self.posted), (0, [2], [], []), out)
+        self.assertIn('already asked to re-run: not told again', out)
 
     def test_two_failed_required_jobs_of_one_run_ask_one_re_run(self):
         # Two required checks failed in one old workflow run: is that run re-run once (one request, one notice), and
@@ -2338,10 +2367,23 @@ class StuckUpToDate(unittest.TestCase):
                                                                                    'conclusion': 'success'}]}}),
             'still running': (self.OLD_RED, {'77': {**run, 'status': 'in_progress'}}),
             'run gone': (self.OLD_RED, {}),
+            # The run's failed job of that name is another check run than the one in the rollup (a second job of
+            # that name), or the link names no job: which job made the check is not proven, so notice only.
+            'a same-name failed job that is not this check run': (self.OLD_RED, {'77': {**run, 'jobs': [
+                self.job(7801, 'build', 'failure'), self.job(7701, 'build', 'success')]}}),
+            'a link to the run, not to a job': ({**self.OLD_RED, 'detailsUrl': f'https://github.com/{REPO}/actions/runs/77'},
+                                                None),
+            # More than one page of jobs: the gate's failed job on page 2 forbids the re-run; a page that fails, or a
+            # list shorter than its count, is not known.
+            'a failed gate job on the second page': (self.OLD_RED, {'77': {**run, 'jobs': [
+                self.job(7701, 'build', 'failure')] + [self.job(9000 + i, f'shard {i}', 'success') for i in range(100)]
+                + [self.job(7799, 'review-check', 'failure')]}}),
+            'the second page of jobs fails': (self.OLD_RED, {'77': {**run, 'jobs': run['jobs'] + [
+                self.job(9000 + i, f'shard {i}', 'success') for i in range(100)]}}, 2),
         }
-        for case, (red, actions) in cases.items():
+        for case, (red, actions, *fail_page) in cases.items():
             with self.subTest(case=case):
-                code, out = self.sweep(self.checks() + [red], actions=actions)
+                code, out = self.sweep(self.checks() + [red], actions=actions, fail_page=(fail_page or [None])[0])
                 self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], [], 1), out)
                 self.assertIn(f'required check build has an older failed run on {self.H1[:12]}', self.posted[0])
                 self.assertIn('re-run it by hand', self.posted[0])
@@ -2378,6 +2420,14 @@ class StuckUpToDate(unittest.TestCase):
         self.assertEqual((code, self.updated, self.posted), (0, [], []), out)
         code, out = self.sweep(rollup, gate_all=gate, gate_fails=True)
         self.assertEqual((code, self.updated, self.posted), (0, [], []), out)
+        self.assertIn('the PR holds the queue as before', out)
+        # The older failure on the second page of the App's history: found. A second page that fails: held as before.
+        many = [{**gate[1], 'newest': False} for _ in range(100)] + gate
+        code, out = self.sweep(rollup, gate_all=many)
+        self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], [], 1), out)
+        code, out = self.sweep(rollup, gate_all=many, fail_page=2)
+        self.assertEqual((code, self.updated, self.posted), (0, [], []), out)
+        self.assertIn('the PR holds the queue as before', out)
 
     def test_an_older_failed_run_with_a_dry_run_says_it_and_does_nothing(self):
         code, out = self.sweep(self.checks() + [self.OLD_RED], dry=True)
