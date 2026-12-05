@@ -56,6 +56,10 @@ def _positive(value):
     return None if value > 0 else 'must be a whole number > 0'
 
 
+def _at_least_one(value):
+    return None if value >= 1 else 'must be a whole number >= 1 (the copy W1 restores always stays)'
+
+
 def _absolute_list(value):
     bad = [v for v in value if not (isinstance(v, str) and os.path.isabs(v))]
     return f'every entry must be an absolute path (not {bad[0]!r})' if bad else None
@@ -76,6 +80,7 @@ SPEC = {
     'quietWaitSeconds': (int, 7200, _quiet_wait),    # how long to wait for a quiet point, then give up
     'stopLimitSeconds': (int, 1800, _positive),      # longest T3 stays stopped for a copy; then it starts again
     'rehearsalMaxAgeHours': (int, 72, _positive),    # switch refuses a rehearsal older than this
+    'keepCopies': (int, 2, _at_least_one),           # known-good copies a verified switch keeps (prune.py)
 }
 # The kit's own folders; none may be the T3 home or inside it (check promises to write nothing there).
 OWN_FOLDERS = ('stateDir', 'backupDir', 'stageDir')
@@ -100,6 +105,7 @@ class Config:
         self.quiet_wait_seconds = values['quietWaitSeconds']
         self.stop_limit_seconds = values['stopLimitSeconds']
         self.rehearsal_max_age_hours = values['rehearsalMaxAgeHours']
+        self.keep_copies = values['keepCopies']
         for key in OWN_FOLDERS:
             if _inside(values[key], self.home):
                 raise machine_file.MachineFileError(

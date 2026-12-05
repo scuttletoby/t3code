@@ -24,7 +24,8 @@ Every change is made inside a journalled step (journal.py); the refusals all com
 """
 import datetime, hashlib, json, math, os, re, shutil, signal, sys, time, urllib.error, urllib.request
 
-from golive import back as back_mod, check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter
+from golive import back as back_mod, check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter, \
+    prune
 from golive import strays
 
 MIN_LIMIT = 600     # verify's time limit: 3 x the rehearsal's time, at least this (seconds)
@@ -785,7 +786,11 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
             errors[0].add_note(f'then: {type(later).__name__}: {later}')
         raise errors[0]
     say(f'verified: the live T3 runs {cfg.target_version}; the copy is {dest}')
-    return {'verified': cfg.target_version, 'copy': dest}
+    if stops.got:  # a stop was asked: the switch finished, and nothing more is done
+        say('old copies: not pruned, as a stop was asked')
+        return {'verified': cfg.target_version, 'copy': dest, 'pruned': []}
+    pruned = prune.after_switch(run, cfg, dest, say, stopped=lambda: bool(stops.got))  # the last steps (#1628)
+    return {'verified': cfg.target_version, 'copy': dest, 'pruned': pruned}
 
 
 def _needs_consent(cfg, run, lose_work_since):

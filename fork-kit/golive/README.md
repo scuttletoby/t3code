@@ -16,6 +16,7 @@ fork build), with a cold copy of the data first and a way back. It is built in s
 | `back`, `status`  | `lib/golive/back.py`        | the way back (W1-W3); read only: is T3 up and right?         |
 | kept runtime      | `lib/golive/keptruntime.py` | the old build's runtime, kept for W1 (upstream prunes it)    |
 | strays            | `lib/golive/strays.py`      | servers the boot service did not start; their SSH clients    |
+| prune             | `lib/golive/prune.py`       | old copies beyond `keepCopies`, one journaled step each      |
 | `switch`, verify  | `lib/golive/switch.py`      | the move itself, verify, the automatic way back, the guard   |
 | installer         | `sbin/t3-golive-install`    | the version folder, the links, the install record            |
 
@@ -194,7 +195,8 @@ terminal included; `--here` runs it in the calling process and is refused inside
    notes (also in the journal's end line).
 
 **A copy folder without a finished manifest is incomplete and is never used** (`coldcopy.read_manifest`,
-`verify_copy`). The kit deletes no data: each copy names the incomplete copy folders it finds
+`verify_copy`). `copy` deletes no data (old copies go only after a verified switch: see "Backups and disk"); each
+copy names the incomplete copy folders it finds
 (`coldcopy.incomplete_copies`) and the files earlier restores kept (`coldcopy.kept_files`, each as big as what
 it kept), and a refusal for free disk counts and names both, so the owner can remove them. The database link
 and the restore record are looked at again after the quiet wait and at the last look before the stop. A
@@ -361,6 +363,8 @@ migrate plus ready, rounded up. Then, each a journalled step:
    is still byte for byte what step 6 recorded (checked first and when all else holds: a mismatch fails at once, it
    cannot heal; a restaged archive does not matter any more).
 10. `post-hooks`. Exit 0: verified.
+11. `prune`, one step per removal, only now: old copies beyond `keepCopies` go (see "Backups and disk" below). A
+    removal that fails is journalled and said, and the switch still ends ok and verified.
 
 A failure or a late verify goes back on its own. From step 8 on (its `update` started) that is #397's W1,
 `back.restore_and_downgrade(..., automatic=True)`, once (its downgrade too runs with the fixed environment): its steps `plan`, `runtime` (the kept old runtime put
@@ -389,6 +393,49 @@ copy over it. It says so and changes nothing (no end line); the owner runs `t3-g
 switch-guard --run <id> --lose-work-since <copy time>` (or `t3-golive back --way w1 --lose-work-since <copy
 time>`), as `back` asks: a wrong time refuses. Starting the old build again (the run was stopped before its update)
 needs no consent on any boot. Then `settle`.
+
+## Backups and disk (`keepCopies`, `lib/golive/prune.py`)
+
+Every `copy` and every `switch` writes a whole cold copy of `userdata/` into `backupDir` (a T3 home of 12-14 GB
+makes copies of that size), and `rehearse` leaves its clone in `<backupDir>/t3-rehearsal/`. So that the disk does
+not fill, a switch whose verify passed keeps the newest `keepCopies` (default 2) known-good copies and removes the
+rest, as its last steps, after its post hooks (#1628). Nothing else removes a copy: `copy`, `back`, `rehearse`,
+`settle` and a switch that failed, went back, was refused or was asked to stop (SIGINT, SIGTERM, SIGHUP) prune
+nothing.
+
+- **A copy** is a `t3-copy-*` or `t3-switch-*` folder with a whole manifest of this home, in the order `back`
+  takes them (newest first). **Known good**: the journal run its manifest names made that folder and finished its
+  copy steps (`copy`: cold-copy, read-back, manifest and its verify; `switch`: cold-copy, read-back and manifest).
+  Only known-good copies are counted. Once `keepCopies` of them are counted, every older copy goes, known good or
+  not, except these, which always stay: the copy the live server was last switched from (the newest verified switch's),
+  and the copy `t3-golive back` names for W1 (the newest), and the copy the switch just made.
+- **Never removed here**: a folder without a whole manifest (unfinished, or a manifest this kit cannot read), a copy
+  of another home, a link, a folder on another disk than `backupDir` or with a mount point in it, the live home,
+  and any other name in `backupDir`. They are not counted either.
+- **Marked first**: a copy is renamed `.removing-<name>`, then removed. A `.removing-*` folder is no copy to `back`,
+  `rehearse` or the count, even with its manifest still in it. `status` lists it; the next prune finishes it first.
+- **`*.tar.zst` archives** (hand copies from before the kit) go once `keepCopies` known-good copies are counted, and
+  only those older than the oldest of them.
+- **`t3-rehearsal/`** goes through rehearse's own guard and removal (its mark, no mount, no link, no server on it;
+  the mark goes last). The next rehearsal makes it again.
+- **Journal**: each removal is its own `prune` step: `{path, bytes, kind}` before, `removed` or `error` after.
+
+| Situation                                                                                            | What happens                                                                                                                                                              |
+| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Runs again with nothing older than the kept copies                                                   | Nothing removed, no `prune` step                                                                                                                                          |
+| Stopped half-way (killed, machine down) mid-removal                                                  | A `.removing-*` folder is left, never counted; the run needs `settle` as any stopped switch; the guard puts nothing back (verified); the next verified switch finishes it |
+| A removal fails (permission, busy)                                                                   | Journalled (`error`) and said; the switch still ends ok; the folder is whole or `.removing-*`                                                                             |
+| Old folders from older kits (a manifest whose run this journal does not hold, a journal moved aside) | Never counted; removed only when older than `keepCopies` known-good copies                                                                                                |
+| An old copy whose copy run never verified                                                            | Never counted; removed only when older than the kept known-good copies                                                                                                    |
+| `.tar.zst` archives                                                                                  | Kept until `keepCopies` known-good copies are counted, and while newer than the oldest of them                                                                            |
+| Empty or missing `backupDir`                                                                         | Nothing to do                                                                                                                                                             |
+| Fewer than `keepCopies` known-good copies                                                            | Nothing removed but `.removing-*` and `t3-rehearsal/`                                                                                                                     |
+| `keepCopies` missing, or 0, negative, a fraction, text                                               | Missing: 2. Out of range or the wrong type: every command refuses with the machine file named                                                                             |
+| A restore stopped half-way (its record names a copy)                                                 | Nothing removed                                                                                                                                                           |
+| The journal or the mount list cannot be read                                                         | Nothing removed                                                                                                                                                           |
+
+Kept files of restores (`*.golive-aside-*` in `userdata/`), incomplete copy folders and kept runtimes are never
+removed by the kit: `status` lists them, and a refusal for free disk names them, for the owner to remove by hand.
 
 ## The gap: T3 stopped while a desktop app is connected (`lib/golive/handoff.py`)
 
@@ -825,8 +872,8 @@ the server recorded (never another host its `origin` may name); the t3 launcher 
 (`runtime/launchers`) lead to that version; and the live fork build's report: read cleanly, no pending or unknown
 migration, project and thread counts not below the newest `reportCounts` in the journal (the newest run that
 journalled any: a copy after the switch replaces the switch's). It lists the fork features that are on (each with where: server, policy, project or thread), the provider
-instances, the copies on disk with their sizes (complete, incomplete, kept files) and the kept runtimes (and whether
-each is usable): the kit deletes none. A kept runtime that is there but damaged is a failed check ("way back W1: not
+instances, the copies on disk with their sizes (complete, incomplete, a removal stopped half-way, kept files) and the
+kept runtimes (and whether each is usable): only a verified switch removes copies (see "Backups and disk"). A kept runtime that is there but damaged is a failed check ("way back W1: not
 available"), so T3 reads up but not right. The first line is one of **T3 is up:**, **T3 is up but not right**, **T3 is
 restarting or starting** (a golive run holds the lock, a marker, the service activating or stopping, or no server
 yet), **T3 is DOWN**, or **T3 state unknown** (the service manager did not answer, or status itself failed); exit 0
@@ -880,7 +927,8 @@ outside the T3 home (check writes nothing there). `freeFloorMb` is optional (def
 `quietCommand` (optional; without it `copy` needs `--owner-says-go`), `preHooks` and `postHooks` (optional
 lists of absolute paths, run with no arguments; each must be safe to run twice), `quietWaitSeconds` (default
 7200, at least 60: two samples 60 s apart) and `stopLimitSeconds` (default 1800). For `switch`:
-`rehearsalMaxAgeHours` (default 72). An unknown key, a
+`rehearsalMaxAgeHours` (default 72) and `keepCopies` (default 2, at least 1: the known-good copies a verified
+switch keeps; 0, a negative number, a fraction, text or `true` is refused by name, never clamped). An unknown key, a
 missing key, a wrong type or a newer `version` is refused by name (the shared loader, `fork-kit/common`).
 
 ## Lock and journal
