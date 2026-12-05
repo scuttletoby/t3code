@@ -263,14 +263,12 @@ export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
   const delegate = () =>
     issue === undefined
       ? world.delegate(parent, task)
-      : world
-          .delegate(parent, task)
-          .pipe(
-            Effect.provideService(PacingExemption.CurrentPacingTie, {
-              kind: "issue",
-              number: issue,
-            }),
-          );
+      : world.delegate(parent, task).pipe(
+          Effect.provideService(PacingExemption.CurrentPacingTie, {
+            kind: "issue",
+            number: issue,
+          }),
+        );
   let answer = yield* delegate();
   if (answer.type === "started" || answer.code !== "parent_not_active")
     return yield* settle(answer);
