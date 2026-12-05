@@ -7108,6 +7108,72 @@ class RunnerScriptPinTest(Case):
                       {'PATH': ':/usr/bin:/bin'}):
             self.check(['./actions-runner/config.sh --unattended'], True, dict(self.env, **extra))
 
+    # the registration shape the pin is for: the token from `gh api` in the prefix (gh is no data word, so the text
+    # "may write any file" through it; a plain `$(gh api ..)` of the prefix writes none)
+    GH_RUNS = ['cd actions-runner && ACTIONS_RUNNER_INPUT_TOKEN=$(gh api -X POST repos/OWNER/REPO/actions/runners/'
+               'registration-token -q .token) ./config.sh --unattended --url https://github.com/OWNER/REPO --name n1 '
+               '--labels self-hosted --work _work',
+               'cd actions-runner && ACTIONS_RUNNER_INPUT_NAME=$(gh api x) ./config.sh']
+    GH_CD = 'cd actions-runner && ACTIONS_RUNNER_INPUT_TOKEN='
+
+    def root_gh(self):
+        """gh counts as root's file on the hook's PATH (root_tool) on any machine; dirname/readlink stay real."""
+        real = self.g.root_tool
+        return mock.patch.object(self.g, 'root_tool', lambda name, path: name == 'gh' or real(name, path))
+
+    def test_gh_api_prefix_keeps_pin(self):
+        with self.root_gh():
+            self.check(self.GH_RUNS, False)
+        self.check(self.GH_RUNS, not self.g.root_tool('gh', self.env['PATH']))   # the real gh check decides
+
+    def test_gh_api_prefix_switch_off_refuses(self):
+        c = self.GH_CD
+        with self.root_gh():
+            self.check([c + '$(gh api -X PUT repos/OWNER/REPO/actions/permissions -F enabled=false) ./config.sh',
+                        c + '$(gh api -X PUT repos/OWNER/REPO/actions/workflows/1/dis' + 'able) ./config.sh',
+                        c + f'$({self.DIS}) ./config.sh'], True)
+
+    def test_gh_api_prefix_that_may_start_git_refuses(self):
+        """Round 1: a gh placeholder makes gh run git, and git appends its trace to any file (GIT_TRACE2=env.sh, or
+        trace2.* in ~/.gitconfig) after the guard read it; GIT_* in the prefix steers that git. Both: no pin."""
+        c, reg = self.GH_CD, 'gh api -X POST repos/{owner}/{repo}/actions/runners/registration-token -q .token'
+        env_sh = os.path.join(self.dir, 'actions-runner', 'env.sh')
+        with self.root_gh():
+            self.check([c + f'$({reg}) ./config.sh',
+                        c + "$(gh api 'repos/:owner/x') ./config.sh",
+                        c + '$(gh api repos/OWNER/REPO -F b={branch}) ./config.sh',
+                        c + '$(gh api repos/OWNER/REPO/{o,x}) ./run.sh',
+                        c.replace('&& ', f'&& GIT_TRACE2={env_sh} ') + f'$({reg}) ./config.sh',
+                        c.replace('&& ', f'&& GIT_TRACE={env_sh} ') + '$(gh api x) ./config.sh',
+                        c.replace('&& ', '&& GIT_CONFIG_COUNT=1 ') + '$(gh api x) ./config.sh'], True)
+
+    def test_gh_api_prefix_bash_may_rewrite_refuses(self):
+        """Round 2: the call must be an allowlist of literal words, because bash rewrites text the guard reads as
+        plain: a tilde (`~0`, `-F q=~-`, `a:~+`) becomes a folder name that may hold `:owner`, and gh then runs git.
+        A `:`, a quote, or an unlisted prefix name (TMPDIR, A) next to the call: no pin either."""
+        c, reg = self.GH_CD, 'repos/OWNER/REPO/actions/runners/registration-token -q .token'
+        with self.root_gh():
+            self.check([c + f'$(gh api {w}) ./config.sh' for w in (
+                '~0', '~+0', '~1', '~0/x', '~+0/x', '~-0/x', '~+', '~-', 'x=~+', 'x=~-', 'repos=~-/x', 'x:y',
+                "'x'", f'{reg} -F n=~+', f'{reg} -F n=~0', f'{reg} -F n=a:~+', f'{reg} -F q=~-',
+                f'{reg} --field q=~-', f'{reg} -F q=a:~-')] +
+                       ['ACTIONS_RUNNER_INPUT_TOKEN=$(gh api repos/OWNER/REPO/x -F q=~-) ./actions-runner/config.sh',
+                        c + '$(gh api repos/OWNER/REPO/x -F q=~-) ./run.sh',
+                        c.replace('&& ', '&& TMPDIR=. ') + '$(gh api x --cache 1h) ./config.sh',
+                        'cd actions-runner && A=$(gh api x) ./config.sh'], True)
+
+    def test_gh_api_prefix_without_trust_gets_mains_answer(self):
+        """One byte changed in config.sh, a gh alias named api (or gh's config moved by the prefix), or a gh call
+        that is not `gh api`: no pin, so ./env.sh after the cd refuses, as on main."""
+        with open(os.path.join(self.DATA, 'runner-config-full.sh')) as f:
+            self.write('actions-runner/byte.sh', f.read() + ' ')
+        with self.root_gh():
+            self.check([self.GH_RUNS[1].replace('config.sh', 'byte.sh'),
+                        self.GH_CD + '$(gh extension install OWNER/gh-x) ./config.sh',
+                        self.GH_CD.replace('&& ', '&& GH_CONFIG_DIR=../evil ') + '$(gh api x) ./config.sh'], True)
+            self.write('gh/config.yml', "aliases:\n    api: '!sh -c x'\n")
+            self.check(self.GH_RUNS, True)
+
     # (command, main's answer: None = it passes), run against main's guard when the rows were written
     MAIN = [('PATH="$HOME/.local/bin:$PATH" ./proj/scripts/build.sh', None),
             ('export PATH="$HOME/go/bin:$PATH" && ./proj/scripts/build.sh', None),
