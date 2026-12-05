@@ -1,0 +1,13 @@
+# heartbeat kit: written by t3-heartbeat-install. Do not edit: run the installer again.
+[Unit]
+Description=t3-heartbeat check: is T3 answering and its supervisor beating; tells the owner, restarts nothing (fork-kit/heartbeat)
+# runs the release in use; without one (an uninstall half-way) it does nothing
+ConditionPathExists=/usr/local/libexec/t3-heartbeat/current/bin/t3-heartbeat
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/t3-heartbeat/current/bin/t3-heartbeat check
+# probe timeout (at most 30 s) plus the alert command's (at most 120 s), with room
+TimeoutStartSec=5min
+# files it makes are this user's only
+UMask=0077
