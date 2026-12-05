@@ -10,10 +10,12 @@ against every fork workflow, in fork-contracts.test.py (head-gate).
 """
 
 import ast
+import atexit
 import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -186,6 +188,7 @@ check("both jobs find the toolkit with the same script", gsteps[:1] and tsteps[:
 
 # --- the steps' scripts, run with a fake python3 --------------------------------------------------------------------
 fake = tempfile.mkdtemp(prefix="fork-head-gate-bin-")
+atexit.register(shutil.rmtree, fake, True)
 with open(os.path.join(fake, "python3"), "w") as f:
     f.write('#!/bin/sh\nfor a in "$@"; do printf "[%s]" "$a"; done\necho\n'
             'echo "GH_TOKEN=${GH_TOKEN:-unset} SECRET=${REPO_SECRET_PRESENT-unset}"\n')

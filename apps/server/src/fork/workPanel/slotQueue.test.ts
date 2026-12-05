@@ -86,9 +86,13 @@ describe("slotQueueFromFiles", () => {
 });
 
 describe("readSlotQueue", () => {
+  const tempRoot = Effect.acquireRelease(
+    Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "slot-queue-"))),
+    (root) => Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
+  );
   it.effect("reads the filler's files; no config, or one without folders, is no queue", () =>
     Effect.gen(function* () {
-      const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "slot-queue-"));
+      const root = yield* tempRoot;
       const env = { SLOT_FILLER_CONFIG: NodePath.join(root, "config.json") };
       assert.strictEqual(yield* readSlotQueue(env, root), undefined);
       NodeFS.writeFileSync(env.SLOT_FILLER_CONFIG, JSON.stringify({ queueDir: "~/q" }));
@@ -123,13 +127,12 @@ describe("readSlotQueue", () => {
         },
       ]);
       assert.isNumber(queue?.notesAt);
-      NodeFS.rmSync(root, { recursive: true, force: true });
     }),
   );
 
   it.effect("reads a linked item as the filler does (a link to a folder is no item)", () =>
     Effect.gen(function* () {
-      const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "slot-queue-"));
+      const root = yield* tempRoot;
       const env = { SLOT_FILLER_CONFIG: NodePath.join(root, "config.json") };
       NodeFS.writeFileSync(
         env.SLOT_FILLER_CONFIG,
@@ -151,13 +154,12 @@ describe("readSlotQueue", () => {
         queue?.items.map((item) => item.id),
         ["w-9"],
       );
-      NodeFS.rmSync(root, { recursive: true, force: true });
     }),
   );
 
   it.effect("reads at most the capped files and sizes, and says what it left out", () =>
     Effect.gen(function* () {
-      const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "slot-queue-"));
+      const root = yield* tempRoot;
       const env = { SLOT_FILLER_CONFIG: NodePath.join(root, "config.json") };
       NodeFS.writeFileSync(
         env.SLOT_FILLER_CONFIG,
@@ -191,7 +193,6 @@ describe("readSlotQueue", () => {
       );
       // Under every cap: no note.
       assert.isUndefined((yield* readSlotQueue(env, root))?.note);
-      NodeFS.rmSync(root, { recursive: true, force: true });
     }),
   );
 });

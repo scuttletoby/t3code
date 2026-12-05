@@ -25,6 +25,10 @@ def load(source=None):
 
 mf = load()
 GOOD = {'version': 1, 'heavy': {'sweep': {'stop': True}}, 'homelab': {'anything': [1, 2]}}
+# The tests' folders go in /tmp (root-owned, sticky), not TMPDIR: a test that reads as another uid names the first
+# folder that uid may not use, and that must be the test's own. A TMPDIR in a folder this user owns (the fork CI
+# runner gives each test one) would be named first instead.
+ROOT_TMP = os.path.realpath('/tmp')
 
 
 class MachineFile(unittest.TestCase):
@@ -32,7 +36,7 @@ class MachineFile(unittest.TestCase):
 
     def setUp(self):
         self.umask = os.umask(0o022)
-        self.dir = tempfile.mkdtemp(prefix='machine-file-test-')
+        self.dir = tempfile.mkdtemp(prefix='machine-file-test-', dir=ROOT_TMP)
         os.chmod(self.dir, 0o755)
         self.path = os.path.join(self.dir, 'machine.json')
         self.addCleanup(self.close)
@@ -277,7 +281,7 @@ class ProtectedText(unittest.TestCase):
 
     def setUp(self):
         self.umask = os.umask(0o022)
-        self.dir = os.path.realpath(tempfile.mkdtemp(prefix='protected-text-test-'))
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix='protected-text-test-', dir=ROOT_TMP))
         os.chmod(self.dir, 0o755)
         self.path = os.path.join(self.dir, 'policy.json')
         self.addCleanup(self.close)
