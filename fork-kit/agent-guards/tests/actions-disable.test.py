@@ -4664,7 +4664,7 @@ printf 'token: %s characters\n' "${#token}"
             'echo "$(cat <<"$(x)"\n)\n$(x)\nbash g.sh)"', 'cat <<E\nE\\\n\nbash g.sh\nE\n',
             # the backstop: `case WORD in` the reader takes as no case, then an esac: it does not guess (round 2:
             # without `WORD in` after it, `grep case f` is no case, so a later esac no longer refuses)
-            'echo "$(echo case x in x) :;; esac; bash g.sh)"',
+            'echo "$(echo case x in x) :;; esac; bash g.sh)"', 'echo "$(echo case x # c\nin x) :;; esac; bash g.sh)"',
             # a M1, b major 2: export -f, declare -fx, set -a and BASH_ENV in other spellings
             *[x3 + e + '; bash s3.sh' for e in (
                 'export "-f" cat', 'export -\\f cat', 'declare "-fx" cat', "ex''port -f cat", 'e\\xport -f cat',

@@ -1338,6 +1338,9 @@ class Lex:
             if t[j] in ' \t' or t.startswith('\\\n', j) or (words and t[j] == '\n'):   # newlines may come before in
                 j += 2 if t[j] == '\\' else 1
                 continue
+            if words and t[j] == '#':   # case x # note, then in on the next line: bash reads it so
+                j = t.find('\n', j) if '\n' in t[j:] else n
+                continue
             if t[j] in '\n#;&|<>()':
                 return False
             k = self.word_end(j)
