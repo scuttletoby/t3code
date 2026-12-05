@@ -669,7 +669,7 @@ describe("a thread the assistant started, on the owner's pick of all (#980)", ()
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectory({ prefix: "t3-remote-marks-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-remote-marks-" });
       const stateDir = yield* Effect.map(
         ServerConfig.ServerConfig,
         (config) => config.stateDir,
@@ -686,6 +686,7 @@ describe("a thread the assistant started, on the owner's pick of all (#980)", ()
       return baseDir;
     }).pipe(Effect.provide(NodeServices.layer));
   const PICKED_ALL = {
+    assistant: { enabled: true },
     mcpThreadProfiles: { [parentThreadId]: "all" },
     threadRoles: { assistant: "thread:assistant", orchestrators: {} },
   };

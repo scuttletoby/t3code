@@ -86,6 +86,8 @@ const index = (...threads: ReadonlyArray<Row>) =>
 const roles = (
   assistant: string | null,
   orchestrators: Record<string, string> = {},
+  subOrchestrators?: Record<string, string>,
+  gardeners?: Record<string, string>,
 ): ThreadRoles => ({
   assistant: assistant === null ? null : ThreadId.make(assistant),
   orchestrators: Object.fromEntries(
@@ -94,21 +96,56 @@ const roles = (
       ThreadId.make(threadId),
     ]),
   ),
+  ...(subOrchestrators === undefined
+    ? {}
+    : {
+        subOrchestrators: Object.fromEntries(
+          Object.entries(subOrchestrators).map(([id, parent]) => [
+            ThreadId.make(id),
+            ThreadId.make(parent),
+          ]),
+        ),
+      }),
+  ...(gardeners === undefined
+    ? {}
+    : {
+        gardeners: Object.fromEntries(
+          Object.entries(gardeners).map(([id, parent]) => [
+            ThreadId.make(id),
+            ThreadId.make(parent),
+          ]),
+        ),
+      }),
 });
 
 const byLocal = (resolved: ResolvedThreadRoles) => new Map([[local, resolved]]);
 
 /** The calm view's rows as short text: role rows first, then the folded ones. */
+interface Shown {
+  readonly kind: string;
+  readonly top?: ReadonlyArray<string>;
+  readonly other?: ReadonlyArray<string>;
+  readonly left?: ReadonlyArray<string>;
+  readonly waiting?: number;
+}
+
 const shown = (
   threads: ReadonlyArray<Row>,
   resolved: ReadonlyMap<EnvironmentId, ResolvedThreadRoles>,
-) => {
+): Shown => {
   const partition = calmPartition(threads, resolved, true);
   if (partition.kind !== "calm") return { kind: partition.kind };
   return {
     kind: partition.kind,
     top: partition.roleRows.map(({ thread, role }) => `${role}:${thread.id}`),
     other: partition.otherThreads.map((thread) => String(thread.id)),
+    ...(partition.subOrchestrators.length + partition.gardeners.length === 0
+      ? {}
+      : {
+          left: [...partition.subOrchestrators, ...partition.gardeners].map((thread) =>
+            String(thread.id),
+          ),
+        }),
     waiting: partition.otherThreads.filter(isWaitingOnPerson).length,
   };
 };
@@ -118,6 +155,8 @@ const decodeOldSettingsFile = Schema.decodeSync(
 );
 
 const orchestrator = row("orch", game);
+const subOrchestrator = row("sub-orch", game);
+const gardener = row("gardener", game);
 const assistant = row("assistant", site);
 const plain = row("plain", game);
 const subagent = child("sub", orchestrator);
@@ -153,6 +192,33 @@ describe("resolveThreadRoles", () => {
     );
     expect(resolved.assistant).toBe(assistant.id);
     expect([...resolved.orchestrators]).toEqual([[game, orchestrator.id]]);
+    // A sub-orchestrator only under a live orchestrator of its own project, never one itself.
+    const subs = resolveThreadRoles(
+      roles(
+        "assistant",
+        { [game]: "orch" },
+        {
+          "sub-orch": "orch",
+          "site-sub": "orch",
+          "orch-2": "assistant",
+          orch: "orch",
+          assistant: "orch",
+        },
+      ),
+      index(orchestrator, assistant, subOrchestrator, row("site-sub", site), row("orch-2", game)),
+    );
+    expect([...(subs.subOrchestrators ?? [])]).toEqual([[subOrchestrator.id, orchestrator.id]]);
+    // A gardener the same way, one per orchestrator (the first by id), and never a sub-orchestrator.
+    const gardeners = resolveThreadRoles(
+      roles(
+        null,
+        { [game]: "orch" },
+        { "sub-orch": "orch" },
+        { gardener: "orch", "plain-2": "orch", "sub-orch": "orch", "site-g": "orch" },
+      ),
+      index(orchestrator, subOrchestrator, gardener, row("plain-2", game), row("site-g", site)),
+    );
+    expect([...(gardeners.gardeners ?? [])]).toEqual([[gardener.id, orchestrator.id]]);
   });
 
   it("drops a bad hand-edited entry alone", () => {
@@ -205,13 +271,15 @@ describe("resolveThreadRoles", () => {
 
 describe("threadRole", () => {
   const resolved = resolveThreadRoles(
-    roles("assistant", { [game]: "orch" }),
-    index(orchestrator, assistant),
+    roles("assistant", { [game]: "orch" }, { "sub-orch": "orch" }, { gardener: "orch" }),
+    index(orchestrator, assistant, subOrchestrator, gardener),
   );
 
   it("names each kind of thread", () => {
     expect(threadRole(assistant, resolved)).toBe("assistant");
     expect(threadRole(orchestrator, resolved)).toBe("orchestrator");
+    expect(threadRole(subOrchestrator, resolved)).toBe("subOrchestrator");
+    expect(threadRole(gardener, resolved)).toBe("gardener");
     expect(threadRole(plain, resolved)).toBe("plain");
     expect(threadRole(subagent, resolved)).toBe("child");
     expect(threadRole(sideChat, resolved)).toBe("child");
@@ -254,9 +322,12 @@ describe("threadRole", () => {
 });
 
 describe("calmPartition", () => {
-  const list = [plain, orchestrator, assistant, row("site-plain", site)];
+  const list = [plain, orchestrator, subOrchestrator, gardener, assistant, row("site-plain", site)];
   const resolved = byLocal(
-    resolveThreadRoles(roles("assistant", { [game]: "orch" }), index(...list)),
+    resolveThreadRoles(
+      roles("assistant", { [game]: "orch" }, { "sub-orch": "orch" }, { gardener: "orch" }),
+      index(...list),
+    ),
   );
 
   it("is upstream's list, the same array, while calm is off", () => {
@@ -264,11 +335,12 @@ describe("calmPartition", () => {
     expect((calmPartition(list, resolved, false) as { threads: unknown }).threads).toBe(list);
   });
 
-  it("puts the assistant, then orchestrators, on top and folds the rest in list order", () => {
+  it("puts the assistant, then orchestrators, on top, leaves sub-orchestrators and gardeners out and folds the rest in list order", () => {
     expect(shown(list, resolved)).toEqual({
       kind: "calm",
       top: ["assistant:assistant", "orchestrator:orch"],
       other: ["plain", "site-plain"],
+      left: ["sub-orch", "gardener"],
       waiting: 0,
     });
   });
@@ -297,6 +369,8 @@ describe("calmPartition", () => {
     const ids = [
       ...partition.roleRows.map(({ thread }) => thread.id),
       ...partition.otherThreads.map((thread) => thread.id),
+      ...partition.subOrchestrators.map((thread) => thread.id),
+      ...partition.gardeners.map((thread) => thread.id),
     ];
     expect(ids.toSorted()).toEqual(list.map((thread) => thread.id).toSorted());
     expect(input).toEqual(list);
@@ -406,7 +480,10 @@ it("isWaitingOnPerson follows the sidebar's approval, input and guest pills", ()
 });
 
 describe("createThreadRolesAtom", () => {
-  type Settings = { readonly threadRoles?: ThreadRoles } | null;
+  type Settings = {
+    readonly threadRoles?: ThreadRoles;
+    readonly assistant?: { readonly enabled?: boolean };
+  } | null;
 
   const catalog = (entries: ReadonlyArray<[EnvironmentId, boolean]>): EnvironmentCatalogState => ({
     isReady: true,
@@ -542,6 +619,29 @@ describe("createThreadRolesAtom", () => {
       ]),
     );
     expect(registry.get(rolesAtom).get(linked)?.assistant).toBe(ThreadId.make("l"));
+    registry.dispose();
+  });
+
+  it("hides the assistant pointer when assistant.enabled is false while keeping orchestrators", () => {
+    const { registry, rolesAtom, settingsAtoms } = setup();
+    registry.set(settingsAtoms.get(local)!, {
+      assistant: { enabled: false },
+      threadRoles: roles("assistant", { [game]: "orch" }),
+    });
+    expect(registry.get(rolesAtom).get(local)?.assistant).toBeNull();
+    expect(registry.get(rolesAtom).get(local)?.orchestrators.get(game)).toBe(orchestrator.id);
+    // With no orchestrators and assistant.enabled off, no roles are active.
+    registry.set(settingsAtoms.get(local)!, {
+      assistant: { enabled: false },
+      threadRoles: roles("assistant"),
+    });
+    expect(registry.get(rolesAtom).has(local)).toBe(false);
+    // Turning assistant.enabled back on restores the assistant role from the preserved pointer.
+    registry.set(settingsAtoms.get(local)!, {
+      assistant: { enabled: true },
+      threadRoles: roles("assistant"),
+    });
+    expect(registry.get(rolesAtom).get(local)?.assistant).toBe(assistant.id);
     registry.dispose();
   });
 });

@@ -132,12 +132,16 @@ const toolsLayer = (
     ) => Effect.Effect<void>;
     /** The project's orchestrator when the test starts. */
     readonly orchestrator?: ThreadId;
+    /** The assistant pointer when the test starts. */
+    readonly assistant?: ThreadId | null;
+    readonly assistantEnabled?: boolean;
   } = {},
 ) => {
   archived.clear();
   const holder = options.orchestrator ?? ORCH;
   const settingsLayer = ServerSettingsService.layerTest({
-    threadRoles: { assistant: null, orchestrators: { [PROJECT]: holder } },
+    assistant: { enabled: options.assistantEnabled ?? false },
+    threadRoles: { assistant: options.assistant ?? null, orchestrators: { [PROJECT]: holder } },
   });
   return McpHttpServer.layerForkTools.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
@@ -295,6 +299,31 @@ describe("role_pass (calm sidebar CAL6)", () => {
       }).pipe(Effect.provide(Layer.merge(toolsLayer(), targetsLayer))),
   );
 
+  it.effect(
+    "allows passing orchestrator to the retained assistant thread while assistant.enabled is off",
+    () =>
+      Effect.gen(function* () {
+        const passed = answered(yield* call({ threadId: NEXT }));
+        assert.strictEqual(passed.state, "passed");
+        assert.strictEqual(passed.to, NEXT);
+        const settings = yield* (yield* ServerSettingsService).getSettings;
+        assert.strictEqual(settings.threadRoles.assistant, NEXT);
+        assert.strictEqual(settings.threadRoles.orchestrators[PROJECT], NEXT);
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            toolsLayer({
+              onRead: (settings) =>
+                settings
+                  .updateSettings({ threadRoles: { assistant: NEXT } })
+                  .pipe(Effect.provide(targetsLayer), Effect.orDie, Effect.asVoid),
+            }),
+            targetsLayer,
+          ),
+        ),
+      ),
+  );
+
   it.effect("keeps a person's assistant pick of the target made while the tool was reading", () =>
     Effect.gen(function* () {
       const refused = answered(yield* call({ threadId: NEXT }));
@@ -309,9 +338,11 @@ describe("role_pass (calm sidebar CAL6)", () => {
       Effect.provide(
         Layer.merge(
           toolsLayer({
+            assistant: NEXT,
+            assistantEnabled: false,
             onRead: (settings) =>
               settings
-                .updateSettings({ threadRoles: { assistant: NEXT } })
+                .updateSettings({ assistant: { enabled: true } })
                 .pipe(Effect.provide(targetsLayer), Effect.orDie, Effect.asVoid),
           }),
           targetsLayer,
