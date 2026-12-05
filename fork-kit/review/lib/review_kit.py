@@ -254,11 +254,13 @@ def git_dir(root):
     return os.fsdecode(r.stdout.rstrip(b'\n'))
 
 
-def changes_from(root, base=None, changes=None):
-    """[(status, paths)] as the gate reads them: with `base` (a full sha), the gate's own head_check.changed_paths from
-    `base` to HEAD (every merge base, git's safe flags and no global config), after the gate's own Checkout.problem()
-    (a repository whose grafts, shallow file, alternates or attributes change what git reads is refused, as the gate
-    refuses it): never fewer paths than the gate sees. Else a file of `git diff --name-status -z -M` output."""
+def changes_from(root, base=None, changes=None, review=None):
+    """([(status, paths)], sides) as the gate reads them: with `base` (a full sha), the gate's own
+    head_check.changed_paths from `base` to HEAD (every merge base, git's safe flags and no global config), after the
+    gate's own Checkout.problem() (a repository whose grafts, shallow file, alternates or attributes change what git
+    reads is refused, as the gate refuses it): never fewer paths than the gate sees; and, when `review` has the
+    pin-only class, the gate's own head_check.pin_sides. Else a file of `git diff --name-status -z -M` output, with no
+    sides: a name-status file cannot show a pin-only change, so the plan judges it by path."""
     if base:
         head = commit_of(root, 'HEAD')
         checkout = head_check.Checkout(git_dir(root), bare=(base, head))
@@ -269,7 +271,8 @@ def changes_from(root, base=None, changes=None):
         found, why = head_check.changed_paths(checkout, base, head)
         if found is None:
             raise Problem(why)
-        return found
+        pinned = review is not None and review.pin_only is not None
+        return found, head_check.pin_sides(checkout, base, head, found) if pinned else None
     try:
         if changes == '-':
             text = sys.stdin.buffer.read().decode('utf-8', 'surrogateescape')
@@ -279,7 +282,7 @@ def changes_from(root, base=None, changes=None):
     except OSError as e:
         raise Problem(f'the changes file {changes} cannot be read: {e.strerror}') from None
     try:
-        return review_judge.parse_name_status(text)
+        return review_judge.parse_name_status(text), None
     except review_judge.JudgeError as e:
         raise Problem(str(e)) from None
 
@@ -290,7 +293,7 @@ def runner_text(settings, name, weight):
     return f'{r["model"]} {r["effort"]}'
 
 
-def plan(root, settings, cfg, note, changes):
+def plan(root, settings, cfg, note, changes, sides=None):
     """The plan as text lines: which lenses, run by whom, with which question, for how many rounds."""
     out = ['review plan']
     if note:
@@ -300,7 +303,7 @@ def plan(root, settings, cfg, note, changes):
         weight, lenses, why, prompts = 'normal', (FALLBACK_LENS,), 'no review rules', {}
     else:
         try:
-            j = review_judge.judge(review, changes, settings['queue_config'])
+            j = review_judge.judge(review, changes, settings['queue_config'], sides)
         except review_judge.JudgeError as e:
             raise Problem(f'the gate cannot judge this change: {e}') from None
         weight, lenses, why = j.weight, j.lenses, j.text()
@@ -527,8 +530,8 @@ def main(argv, out=sys.stdout):
         code, text = check(body, cfg.override_prefix if cfg else '\0', opts.get('--head'))
         print(text, file=out)
         return code
-    changes = changes_from(root, base, opts.get('--changes'))
-    for line in plan(root, settings, cfg, '; '.join(x for x in (note, cfg_note) if x), changes):
+    changes, sides = changes_from(root, base, opts.get('--changes'), cfg.review if cfg else None)
+    for line in plan(root, settings, cfg, '; '.join(x for x in (note, cfg_note) if x), changes, sides):
         print(line, file=out)
     return 0
 

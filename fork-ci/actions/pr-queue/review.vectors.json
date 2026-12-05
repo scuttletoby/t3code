@@ -7353,6 +7353,292 @@
       "name": "the block is a list",
       "review": [],
       "refused": true
+    },
+    {
+      "name": "pin_only with a declared lens parses (issue #1714)",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"]
+          },
+          {
+            "name": "docs",
+            "weight": "light",
+            "paths": ["docs/**", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true,
+        "pin_only": {
+          "lenses": ["code"]
+        }
+      },
+      "refused": false
+    },
+    {
+      "name": "pin_only naming a lens with no entry in lenses",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"]
+          },
+          {
+            "name": "docs",
+            "weight": "light",
+            "paths": ["docs/**", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true,
+        "pin_only": {
+          "lenses": ["gate-ops"]
+        }
+      },
+      "refused": true
+    },
+    {
+      "name": "pin_only with no lens",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"]
+          },
+          {
+            "name": "docs",
+            "weight": "light",
+            "paths": ["docs/**", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true,
+        "pin_only": {
+          "lenses": []
+        }
+      },
+      "refused": true
+    },
+    {
+      "name": "pin_only naming one lens twice",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"]
+          },
+          {
+            "name": "docs",
+            "weight": "light",
+            "paths": ["docs/**", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true,
+        "pin_only": {
+          "lenses": ["code", "code"]
+        }
+      },
+      "refused": true
+    },
+    {
+      "name": "pin_only with an unknown key",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"]
+          },
+          {
+            "name": "docs",
+            "weight": "light",
+            "paths": ["docs/**", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true,
+        "pin_only": {
+          "lenses": ["code"],
+          "weight": "light"
+        }
+      },
+      "refused": true
     }
   ],
   "round_configs": [

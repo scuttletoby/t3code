@@ -242,6 +242,25 @@ class Plan(Project):
         self.assertEqual(self.run_plan('--base', 'main'), first)
         self.assertEqual(self.cli('plan', '--base', 'main'), first)
 
+    def test_base_reads_a_pin_bump_as_the_gate_does(self):   # #1714: the pin-only class needs the files, not names
+        self.config({**REVIEW, 'pin_only': {'lenses': ['code']}})
+        pin = '      - uses: owner/ci/fork-ci/actions/docs-scope@{} # {}\n'
+        self.put('.github/workflows/ci.yml', 'on: push\njobs:\n  a:\n    steps:\n' + pin.format('a1' * 20, 'ci/v40'))
+        self.put('.github/fork-ci.json', {'repo': 'owner/ci', 'sha': 'a1' * 20, 'tag': 'ci/v40'})   # names the fork
+        self.git('init', '-q')
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'base')
+        self.git('checkout', '-q', '-b', 'topic')
+        self.put('.github/workflows/ci.yml', 'on: push\njobs:\n  a:\n    steps:\n' + pin.format('b2' * 20, 'ci/v49'))
+        self.git('commit', '-q', '-am', 'bump')
+        code, out, err = self.run_plan('--base', 'main')
+        self.assertEqual(code, 0, err)
+        self.assertIn('lenses: code (one read-only agent)', out)
+        self.assertIn('why: pin-only, lenses code (every changed line moves the fork CI pin from ci/v40 to ci/v49', out)
+        code, out, err = self.plan(changes(('M', '.github/workflows/ci.yml')))   # names only: judged by path
+        self.assertIn('weight: critical', out)
+        self.assertIn('not pin-only: the gate could not read both sides', out)
+
     def test_a_base_that_is_no_commit(self):
         self.git('init', '-q')
         self.assertIn('nosuch is not a commit', self.plain(self.cli('plan', '--base', 'nosuch')))
