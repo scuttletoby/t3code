@@ -727,9 +727,10 @@ it.layer(NodeServices.layer)("wait tools", (it) => {
               "lane_board",
               "lane_claim",
               "lane_release",
+              "handoff_now",
             ],
           );
-          // task_list, playtest, the lens tools, t3_thread_roles, role_pass and the lane tools share the toolkit; their budget is ForkAgentContextBudget's.
+          // task_list, playtest, the lens tools, t3_thread_roles, role_pass, the lane tools and handoff_now share the toolkit; their budget is ForkAgentContextBudget's.
           const listed = all.filter((tool) => tool.name.startsWith("wait_"));
           const total = listed.reduce((sum, tool) => sum + tool.description.length, 0);
           assert.isAtMost(total, 900);

@@ -237,6 +237,30 @@ The app reads `GET /api/fork/handoff/state?threadId=` (read access) and presses 
 /api/fork/handoff/now` and `{ "threadId": ... }` (operate access). A thread that cannot be read
 answers as off.
 
+## An agent's own handoff
+
+An agent can ask for its own thread's handoff with the T3 tool `handoff_now` (no arguments; in the
+`waits` tool group). It acts only on the calling thread, which the server knows from the agent's
+MCP credential, and only where a person turned handoff on for that thread. The tool answers at once:
+
+- `queued`: the request is made in the agent's running turn. When that turn completes, the thread
+  hands off as a press of Hand off now does (no size backstop, no idle wait), with the turn's own
+  ids. Unlike a press, a thread that is busy at the turn end (a question open, a child's result on
+  its way in, background work) is waited for, and hands off once it is quiet; the "Handoff waiting
+  on …" chip shows what it waits on. Calling it again in the same turn asks for the same handoff.
+- `started`: no turn was running; the thread hands off once it is quiet.
+- `already`: no turn was running and a handoff of the thread is under way (a person's press, or an
+  earlier request); no second one starts. A press then waits out a busy thread as a request does,
+  instead of ending, so the agent's request is not dropped.
+- `off`: handoff is off for the thread, or its handoff model cannot run (see "A handoff that cannot
+  run"); nothing happens.
+- `skipped` with a reason: under 20,000 tokens (`too-small`), in or just after a handoff
+  (`last-run-handoff`), or just compacted (`last-run-compact`); nothing happens.
+
+A turn that fails or is interrupted drops the request. So does a newer run: a message from the
+person or a child that starts a turn before the handoff is sent wins, and that turn's own end
+decides as usual. The request lives in memory (see Limits).
+
 ## One owner per thread
 
 With handoff on for a thread (mode `handoff`, from the server, its project or the thread's own
@@ -524,10 +548,13 @@ model](#the-new-sessions-model)). The message says when no effort is set.
   active thread with handoff on whose last turn completed less than an hour before (no prompt cache lasts
   longer): as the idle timer, not as a turn end, so it sleeps to the window, hands off at a quiet thread
   while the cache is warm, and skips a cold one. A size backstop's handoff, or a wait on a busy thread, that
-  a restart cut short waits for the next turn end. A thread with a loop by then (a turn end, a press) keeps it. A crash between the send and the cancel leaves a queued handoff
-  queued; it runs after the newer run.
+  a restart cut short waits for the next turn end. A thread with a loop by then (a turn end, a press,
+  an agent's `handoff_now`) keeps it, and a press or a `handoff_now` after the start takes the re-set
+  idle timer's place. A crash between the send and the cancel leaves a queued handoff queued; it runs
+  after the newer run.
 - A press of Hand off now lives in memory too: a restart before its settle ends forgets it, and
-  the person presses again.
+  the person presses again. So does an agent's `handoff_now`: a restart before its turn ends, or
+  before the handoff is sent, forgets it, and the turn end decides as any other.
 - The same run never hands off twice: the check before the send drops a second trigger, and every
   trigger for one run uses the same ids, so one that got past would replay the first. A cancelled
   handoff spends that run's ids; the next run's turn end decides. After a restart, a write turn
@@ -546,7 +573,10 @@ model](#the-new-sessions-model)). The message says when no effort is set.
   `handoffQuiet.ts`,
   `handoffShell.ts`, `handoffRelayView.ts`, `handoffRoutes.ts`). Settings and the routes' shapes:
   `packages/contracts/src/handoff.ts`. The app's parts: `apps/web/src/components/fork/handoff/`
-  (the menu item and the chip), each joined to upstream's files by seam lines.
+  (the menu item and the chip), each joined to upstream's files by seam lines. The agent tool
+  `handoff_now` is in the fork's own toolkit (`apps/server/src/mcp/toolkits/waits/handoffNow.ts`,
+  registered in `layerForkTools`); it reads the service with `Effect.serviceOption`, so a server
+  without it answers `off`.
 - `Orchestrator.ts` stays upstream's (the fork check refuses edits to it). Every handoff send goes
   through `dispatchHandoff` (`handoffDispatch.ts`), and a test checks that. The service starts from
   `ForkLayers.layerRuntimeServices` (`apps/server/src/fork/forkLayers.ts`), which `server.ts`
