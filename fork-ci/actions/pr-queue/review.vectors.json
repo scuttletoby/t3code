@@ -4094,9 +4094,9 @@
           ]
         ],
         "problems": [
-          "lens x reported a blocker that no later round cleared (issue #99): 'the report says NOT SAFE: The change is not safe to merge: a re-run loses data.'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+          "lens x reported a blocker that no later round cleared (issue #99): 'the report says NOT SAFE: The change is not safe to merge: a re-run loses data.'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 0 of 4; lens x reported a blocker that no later round cleared (issue #99): 'the report says NOT SAFE: The change is not safe to merge: a re-run loses data.'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+        "text": "round 0 of 4; lens x reported a blocker that no later round cleared (issue #99): 'the report says NOT SAFE: The change is not safe to merge: a re-run loses data.'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     },
     {
@@ -4112,9 +4112,9 @@
         "over_cap": false,
         "findings": [["x", "blocker", "the report says NOT SAFE: NOT SAFE: a re-run loses data."]],
         "problems": [
-          "lens x reported a blocker that no later round cleared (issue #99): 'the report says NOT SAFE: NOT SAFE: a re-run loses data.'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+          "lens x reported a blocker that no later round cleared (issue #99): 'the report says NOT SAFE: NOT SAFE: a re-run loses data.'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 0 of 4; lens x reported a blocker that no later round cleared (issue #99): 'the report says NOT SAFE: NOT SAFE: a re-run loses data.'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or a person's override comment, but no one is listed in review.override_authors yet, so no override is accepted (issue #78: until agents no longer post as the person's login, an override is not proof of a person)"
+        "text": "round 0 of 4; lens x reported a blocker that no later round cleared (issue #99): 'the report says NOT SAFE: NOT SAFE: a re-run loses data.'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     },
     {
