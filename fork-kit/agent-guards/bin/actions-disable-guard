@@ -1096,11 +1096,11 @@ class Lex:
         it), and `cd "$(dirname "$0")/.." && pwd`. bash sets $0 to the path the script was run by, and
         ${BASH_SOURCE[0]} to the file being read (a sourced one too), so the guard knows both (me). None for any
         other text, outside a script, or for a folder name with blanks or glob letters in it (#1208)."""
-        if not self.me or '$' not in inner:
+        if not self.me or '$' not in inner or len(self.me) > 5 and self.me[5]:   # CDPATH may be set (#1716)
             return None
         m = SELF_DIR.fullmatch(inner) or SELF_CD.fullmatch(inner)
         if not m:
-            return None
+            return self.link_dir(inner)
         cd = m.re is SELF_CD
         src = m.group('src') or m.group('rsrc') or (m.group('cut') if cd else None)
         k = 0 if src in ('$0', '${0}', '0') else 1
@@ -1111,6 +1111,17 @@ class Lex:
             d = os.path.normpath(d + '/' + (m.group('rest') or ''))
             d = os.path.realpath(d) if m.group('phys') else d
         return d if d and PLAIN_DIR.fullmatch(d) else None
+
+    def link_dir(self, inner):
+        """`cd -P "$( dirname "$SOURCE" )" && pwd` where SOURCE is a name self_links found (me[4]): the folder of
+        the real file the script's path leads to (#1716). None for any other name or text."""
+        m = SELF_LINK_CD.fullmatch(inner) if len(self.me) > 4 and self.me[4] else None
+        k = dict(self.me[4]).get(m.group('v') or m.group('bv')) if m else None
+        path = self.me[k + 2] if k is not None else None
+        if not path or not os.path.isfile(path):
+            return None
+        d = os.path.dirname(os.path.realpath(path))
+        return d if PLAIN_DIR.fullmatch(d) else None
 
     def close(self, i, opener, closer):
         """Index of the bracket that closes the one at i (quotes and backslashes respected); the end if none does."""
@@ -1200,6 +1211,76 @@ SELF_CD = re.compile(rf'\s*cd\s+(?:-[PL]\s+)?(?:--\s+)?"?(?:\$\(\s*dirname\s+(?:
                      r'pwd(?:\s+(?P<phys>-P)|\s+-L)?\s*')
 SELF_CUT = re.compile(r'(?:0|BASH_SOURCE(?:\[0\])?)%/\*')
 PLAIN_DIR = re.compile(r'/[\w./@+:,%=-]*')
+
+# The symlink loop GitHub's runner scripts (config.sh, run.sh) and many others take from a well-known answer to find
+# their own real folder (#1716), with the line after it that every copy has:
+#   SOURCE="${BASH_SOURCE[0]}"
+#   while [ -h "$SOURCE" ]; do
+#     DIR="$( cd -P "$( dirname "$SOURCE" )" && pwd )"
+#     SOURCE="$(readlink "$SOURCE")"
+#     [[ $SOURCE != /* ]] && SOURCE="$DIR/$SOURCE"
+#   done
+#   DIR="$( cd -P "$( dirname "$SOURCE" )" && pwd )"
+# The loop ends at the file the links lead to, so the last line is the script's real folder (bash sets
+# ${BASH_SOURCE[0]} to the file it reads; $0 is the path it was run by). Line ends may hold comments; blank and
+# comment lines may sit between the lines; nothing else may. Its assignments must be commands of the script
+# itself (self_links): not lines of a heredoc, a quoted `bash -c "..."` text or a $(..), where $0, BASH_SOURCE
+# and the name are another shell's or are filled in by this one.
+_EOL = r'[ \t]*(?:#[^\n]*)?\n(?:[ \t]*(?:#[^\n]*)?\n)*'
+_LV = r'"?\$(?:(?P=v)|\{(?P=v)\})"?'
+_LCD = (r'\$\([ \t]*cd[ \t]+-P[ \t]+(?:--[ \t]+)?"?\$\([ \t]*dirname[ \t]+(?:--[ \t]+)?' + _LV +
+        r'[ \t]*\)"?[ \t]*(?:>[ \t]*/dev/null[ \t]*)?(?:2>[ \t]*&1[ \t]*)?&&[ \t]*pwd(?:[ \t]+-P)?[ \t]*\)')
+SELF_LINK = re.compile(
+    rf'(?m)^[ \t]*(?P<v>[A-Za-z_]\w*)="?(?P<src>{_ME})"?{_EOL}'
+    rf'[ \t]*while[ \t]+(?:\[\[|\[)[ \t]+-[hL][ \t]+{_LV}[ \t]+(?:\]\]|\])[ \t]*;[ \t]*do{_EOL}'
+    rf'[ \t]*(?P<d>[A-Za-z_]\w*)="?{_LCD}"?{_EOL}'
+    rf'[ \t]*(?P=v)="?\$\([ \t]*readlink[ \t]+{_LV}[ \t]*\)"?{_EOL}'
+    rf'[ \t]*\[\[[ \t]+{_LV}[ \t]+!=[ \t]+/\*[ \t]+\]\][ \t]*&&[ \t]*(?P=v)="?\$(?:(?P=d)|\{{(?P=d)\}})/'
+    rf'\$(?:(?P=v)|\{{(?P=v)\}})"?{_EOL}'
+    rf'[ \t]*done{_EOL}'
+    rf'[ \t]*(?P<fin>)(?P=d)="?{_LCD}"?[ \t]*(?:#[^\n]*)?$')
+# what self_dir takes for such a variable: only that last line's cd -P .. && pwd (no /.. after it)
+SELF_LINK_CD = re.compile(r'\s*cd\s+-P\s+(?:--\s+)?"?\$\(\s*dirname\s+(?:--\s+)?"?\$(?:(?P<v>[A-Za-z_]\w*)|'
+                          r'\{(?P<bv>[A-Za-z_]\w*)\})"?\s*\)"?\s*(?:>\s*/dev/null\s*)?(?:2>\s*&1\s*)?&&\s*'
+                          r'pwd(?:\s+-P)?\s*')
+
+
+CDPATH_RE = re.compile(r'C(?:["\'\\]*)D(?:["\'\\]*)P(?:["\'\\]*)A(?:["\'\\]*)T(?:["\'\\]*)H')
+
+
+def cdpath_named(text):
+    """Whether a text may set CDPATH (its name, also with quotes and backslashes in it): then `cd sub` and
+    `cd "$(dirname "$0")"` with a relative $0 may go to a folder under a CDPATH entry, not the one named (#1716)."""
+    return CDPATH_RE.search(text) is not None
+
+
+def cdpath_free(word):
+    """Whether bash's cd goes to the folder this word names whatever CDPATH holds: an absolute path, ~, or one that
+    starts with . or .. as its first part."""
+    return word.startswith(('/', '~')) or bool(re.match(r'\.\.?(?:/|$)', word))
+
+
+def self_links(text):
+    """The names a script's text sets to its own path and follows to the real file with SELF_LINK, as ((name, 0
+    for $0 or 1 for ${BASH_SOURCE[0]}), ..). A name counts only when the text has one such block for it and names
+    it nowhere else (no other assignment, read, for, export, function or sourced text in this file can change it
+    between the loop and the line after it). Only for script files the guard reads (file_reason_now): a command
+    that runs no script never gets here."""
+    if 'readlink' not in text or 'dirname' not in text:
+        return ()
+    out, starts = [], None
+    for m in SELF_LINK.finditer(text):
+        v = m.group('v')
+        if v in ('BASH_SOURCE', 'PWD', 'OLDPWD', 'CDPATH', 'HOME') or any(v == n for n, _ in out):
+            return ()
+        word = re.compile(rf'\b{v}\b')
+        if len(word.findall(text)) != len(word.findall(m.group())):
+            continue
+        if starts is None:   # where the script's own one-word commands start (read once, only for a match)
+            starts = {c.get('at') for c in Lex(text).cmds if len(c['words']) == 1}
+        if {m.start('v'), m.start('d'), m.start('fin')} <= starts:
+            out.append((v, 0 if m.group('src') in ('$0', '${0}') else 1))
+    return tuple(out)
 
 
 def parse(text, me=None):
@@ -3058,7 +3139,7 @@ def file_reason(path, ctx, force_shell=False, source_at_limit=False):
     memo = ctx.setdefault('memo', {})
     key = (path, force_shell, ctx['depth'], tuple(folders(ctx)), tuple(ctx.get('cfg', ())),
            bool(ctx.get('cfg_hidden')), repr(ctx.get('gh_set', ())), bool(ctx.get('built_args')),
-           ctx.get('fn_texts', ()), bool(ctx.get('cwd_lost')), bool(ctx.get('sourcing')),
+           ctx.get('fn_texts', ()), bool(ctx.get('cwd_lost')), bool(ctx.get('sourcing')), bool(ctx.get('cdpath')),
            ctx.get('me') if ctx.get('sourcing') else None, source_at_limit,
            ctx.get('chain') if ctx['depth'] == MAX_DEPTH - 1 else None)   # its sourced globs: who wrote around it
     if key not in memo:
@@ -3158,10 +3239,13 @@ def file_reason_now(path, ctx, force_shell):
     if text is None:
         return unread(path, any_file=force_shell)
     # $0 and ${BASH_SOURCE[0]} in it (Lex.self_dir): the script's own path; a sourced script keeps its caller's $0
+    # and the names it sets to its own path through a symlink loop (self_links); none of these when CDPATH may be
+    # set by the command, a script that runs this one or this one (cdpath_named, #1716)
+    cdpath = bool(ctx.get('cdpath') or cdpath_named(text))
     me = ctx.get('me') or (None, None, None, None)
-    me = (me[0], os.path.dirname(path), me[2], path) if ctx.get('sourcing') else \
-        (os.path.dirname(path), os.path.dirname(path), path, path)
-    sub_ctx = dict(ctx, depth=ctx['depth'] + 1, raw=text, nest=0, script=os.path.basename(path), me=me,
+    me = (me[0], os.path.dirname(path), me[2], path, self_links(text), cdpath) if ctx.get('sourcing') else \
+        (os.path.dirname(path), os.path.dirname(path), path, path, self_links(text), cdpath)
+    sub_ctx = dict(ctx, depth=ctx['depth'] + 1, raw=text, nest=0, script=os.path.basename(path), me=me, cdpath=cdpath,
                    sourcing=False, file_text_nest=1 if ctx.get('sourcing') else None,
                    chain=ctx.get('chain', ()) + (os.path.realpath(path),))
     inner = decide_text(text, sub_ctx, scan_raw=False)
@@ -9155,6 +9239,8 @@ def decide_text(text, ctx, scan_raw=True):
     # it (pushed, in text order; one never popped holds for the whole text). A cd inside $(..) moves only that shell.
     cwd_lost, lost_shells, pushed, in_push = ctx.get('cwd_lost', False), set(), [], {}
     every = cwds[-1]   # the folder after every `cd` so far worked
+    # CDPATH may be set: `cd sub` may go to a folder under one of its entries, not known (#1716)
+    cdpath = bool(ctx.get('cdpath') or cdpath_named(text))
     for cmd, (toks, *_) in ((c, r) for c, r in runs if r[0]):
         h, _ = head(toks)
         if h is not None and toks[h] in ('pushd', 'popd') and not cmd.get('sub') and not cmd.get('shells'):
@@ -9162,11 +9248,17 @@ def decide_text(text, ctx, scan_raw=True):
                 pushed = pushed[:-1]
             else:
                 to = [a for a in toks[h + 1:] if not a.startswith('-')][:1]
-                pushed = pushed + [bool(to) and hidden(to[0]) and name_files(
-                    to[0], dict(ctx, cwds=cwds, cmd=cmd), dirs=True)[0] is None]
+                pushed = pushed + [bool(to) and (cdpath and not cdpath_free(to[0]) or hidden(to[0]) and name_files(
+                    to[0], dict(ctx, cwds=cwds, cmd=cmd), dirs=True)[0] is None)]
         in_push[id(cmd)] = any(pushed)
         if h is not None and toks[h] in ('cd', 'pushd', 'popd'):
             to = [a for a in toks[h + 1:] if not a.startswith('-')][:1]
+            if to and toks[h] != 'popd' and cdpath and not cdpath_free(to[0]):
+                if cmd.get('shells') and not cmd.get('sub'):
+                    lost_shells.add(cmd['shells'])
+                elif toks[h] != 'pushd' and not cmd.get('sub'):
+                    cwd_lost = True
+                continue
             if to and hidden(to[0]):   # cd s*: each folder the glob can be; cd "$X": not known
                 found, _ = name_files(to[0], dict(ctx, cwds=cwds, cmd=cmd), dirs=True)
                 if found is None or len(cwds) + len(found) > 16:
@@ -9203,7 +9295,7 @@ def decide_text(text, ctx, scan_raw=True):
         return any(cmd.get('shells', ())[:len(sh)] == sh for sh in lost_shells)
 
     c = dict(ctx, raw=plain if scan_raw else ctx.get('raw', text), scan_raw=scan_raw, nest=nest + 1, funcs=funcs,
-             aliases=aliases, cfg=cfg, cfg_hidden=cfg_hidden, cwds=cwds, cwd_lost=cwd_lost)
+             aliases=aliases, cfg=cfg, cfg_hidden=cfg_hidden, cwds=cwds, cwd_lost=cwd_lost, cdpath=cdpath)
     gh_set = list(ctx.get('gh_set', ()))
     for cmd, variants in runs:
         for toks in variants:
@@ -9363,6 +9455,7 @@ def decide(cmd, cwd, env, budget=None, use_id=None, saves=None):
     for marks in (GLOBBED, GLOBSTAR, GLOB_VALUES, GLOB_NAMES, GLOB_OVER, GLOB_BY_NAME, TYPED_NAMES, ELEMENT_NAMES):   # which glob made which
         marks.clear()                                                                     # word: this command's only
     ctx = {'cwd': cwd or os.getcwd(), 'env': env, 'depth': 0, 'raw': cmd, 'all': cmd, 'memo': {}, 'flow': {},
+           'cdpath': bool(env.get('CDPATH')) or cdpath_named(cmd),
            'stop_at': None if budget is None else time.monotonic() + budget, 'cache': {}, 'late': [],
            'listings': {}, 'names': {}}   # folder listings and name_files answers, for this command only
     try:   # late: built_reason's made program words, said only when nothing more exact refuses (see built_reason)
