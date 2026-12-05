@@ -34,6 +34,7 @@ const thread = (threadId: ThreadId, fields: Partial<ChainThread> = {}): ChainThr
   delegatedFrom: null,
   deleted: false,
   archived: false,
+  linkSessionId: null,
   ...fields,
 });
 
@@ -53,6 +54,8 @@ const chain = (threadId: ThreadId, environmentId = HERE): Reading => ({
   threadId,
   via: "chain",
   broken: null,
+  // Leaving this machine, the chain names the thread it leaves from (the asking one here).
+  ...(environmentId === HERE ? {} : { leaving: ASKING }),
 });
 const ROLES = { orchestrators: { [PROJECT]: ORCHESTRATOR }, assistant: ASSISTANT };
 const FALLBACK_THREADS = [thread(ORCHESTRATOR), thread(ASSISTANT)];

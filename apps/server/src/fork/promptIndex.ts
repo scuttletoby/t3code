@@ -383,6 +383,7 @@ const walkSources = (input: {
                     },
               deleted: shell.deletedAt !== null,
               archived: shell.archivedAt !== null,
+              linkSessionId: shell.linkOrigin?.sessionId ?? null,
             },
       ),
       // Read as missing: the walk falls back, never nowhere.
@@ -521,6 +522,40 @@ const peerMemory = (read: ReadPeer, fresh: Duration.Input = PEER_FRESH) => {
     });
 };
 
+type PeerPrompts = ReadonlyArray<PeerAnswer["prompts"][number]>;
+
+/**
+ * The prompts here a linked machine's index gets: those whose chain leads to `caller`. The caller
+ * names itself, so a chain counts only where it leaves here from a thread the asking link
+ * session's work started (`linkOrigin`, as childPromptAnswer.ts ties a link to its tasks).
+ */
+const peerPrompts = (
+  index: ReadonlyArray<IndexEntry>,
+  world: ReadingWorld,
+  caller: EnvironmentId,
+  sessionId: string,
+): PeerPrompts =>
+  index.flatMap(({ entry, reading }) =>
+    entry.machine === null &&
+    entry.kind !== null &&
+    entry.promptId !== null &&
+    reading.type === "thread" &&
+    reading.environmentId === caller &&
+    reading.leaving !== undefined &&
+    world.thread(reading.leaving)?.linkSessionId === sessionId
+      ? [
+          {
+            threadId: entry.childThreadId,
+            title: entry.task ?? "",
+            kind: entry.kind,
+            promptId: entry.promptId,
+            label: entry.label,
+            readingThreadId: reading.threadId,
+          },
+        ]
+      : [],
+  );
+
 export interface PromptIndexReader {
   readonly here: EnvironmentId;
   /** The whole index with the world it was resolved in. */
@@ -605,30 +640,16 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
     SHARED_READ,
   );
 
-  /** This machine's own prompts whose chain leads to `caller`, for that machine's index. */
-  const forPeer = (caller: EnvironmentId) =>
-    resolve(caller, []).pipe(
-      Effect.map(({ index }) =>
-        index.flatMap(({ entry, reading }) =>
-          entry.machine === null &&
-          entry.kind !== null &&
-          entry.promptId !== null &&
-          reading.type === "thread" &&
-          reading.environmentId === caller
-            ? [
-                {
-                  threadId: entry.childThreadId,
-                  title: entry.task ?? "",
-                  kind: entry.kind,
-                  promptId: entry.promptId,
-                  label: entry.label,
-                  readingThreadId: reading.threadId,
-                },
-              ]
-            : [],
-        ),
-      ),
-    );
+  /**
+   * This machine's own prompts whose chain leads to `caller`, for that machine's index, asked over
+   * the link session `sessionId`; `null` (refused): the caller named this machine.
+   */
+  const forPeer = (caller: EnvironmentId, sessionId: string): Effect.Effect<PeerPrompts | null> =>
+    caller === here
+      ? Effect.succeed(null)
+      : resolve(caller, []).pipe(
+          Effect.map(({ index, world }) => peerPrompts(index, world, caller, sessionId)),
+        );
 
   return { reader: { here, read } satisfies PromptIndexReader, forPeer };
 });
@@ -641,7 +662,7 @@ const decodeEnvironmentId = Schema.decodeUnknownOption(Schema.String);
 /** `GET /api/fork/prompt-index-peer`: a browser (it sends an Origin) or a non-link token gets 404. */
 export const handlePeer = Effect.fn("fork.promptIndex.handlePeer")(function* (
   auth: Pick<EnvironmentAuth.EnvironmentAuth["Service"], "authenticateMcpClient">,
-  forPeer: (caller: EnvironmentId) => Effect.Effect<ReadonlyArray<PeerAnswer["prompts"][number]>>,
+  forPeer: PromptIndexService["Service"]["forPeer"],
 ) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   if (request.headers.origin !== undefined) return text("Not Found", 404);
@@ -653,11 +674,12 @@ export const handlePeer = Effect.fn("fork.promptIndex.handlePeer")(function* (
   if (Option.isNone(caller) || !PROMPT_ID.test(caller.value)) {
     return text("environmentId is required", 400);
   }
-  const prompts = yield* forPeer(caller.value as EnvironmentId).pipe(
+  const prompts = yield* forPeer(caller.value as EnvironmentId, client.value.sessionId).pipe(
     Effect.asSome,
     Effect.catchCause(() => Effect.succeedNone),
   );
   if (Option.isNone(prompts)) return text("Unavailable", 503);
+  if (prompts.value === null) return text("environmentId names this machine", 400);
   return HttpServerResponse.jsonUnsafe({ prompts: prompts.value } satisfies PeerAnswer, {
     headers: { "cache-control": "no-store" },
   });
@@ -685,9 +707,11 @@ export class PromptIndexService extends Context.Service<
   PromptIndexService,
   {
     readonly reader: PromptIndexReader;
+    /** `sessionId`: the link session asking; `null`: refused (the caller named this machine). */
     readonly forPeer: (
       caller: EnvironmentId,
-    ) => Effect.Effect<ReadonlyArray<PeerAnswer["prompts"][number]>>;
+      sessionId: string,
+    ) => Effect.Effect<PeerPrompts | null>;
   }
 >()("t3/fork/promptIndex/PromptIndexService") {}
 

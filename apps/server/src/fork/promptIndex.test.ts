@@ -43,6 +43,8 @@ const SUBAGENT = ThreadId.make("thread:launched-subagent");
 const BOX_THREAD = ThreadId.make("thread:box-launched");
 const RUN = RunId.make("run:open");
 const NODE = NodeId.make("node:open");
+/** The link session the linked machine asks over; it started the delegated thread here. */
+const BOX_SESSION = "session:box-link";
 
 interface World {
   /** Open prompts per thread here: the records a read finds. */
@@ -232,10 +234,11 @@ describe("the prompt index", () => {
       SHELLS[delegated] = {
         lineage: { parentThreadId: null },
         delegatedFrom: { environmentId: BOX, threadId: BOX_THREAD, title: "Box parent" },
+        linkOrigin: { sessionId: BOX_SESSION, label: "box" },
       };
       world.questions[delegated] = ["request:delegated-question"];
       const { forPeer } = yield* reader(world);
-      expect(yield* forPeer(BOX)).toEqual([
+      expect(yield* forPeer(BOX, BOX_SESSION)).toEqual([
         {
           threadId: delegated,
           title: `Title of ${delegated}`,
@@ -245,9 +248,30 @@ describe("the prompt index", () => {
           readingThreadId: BOX_THREAD,
         },
       ]);
-      expect(yield* forPeer(EnvironmentId.make("environment-other"))).toEqual([]);
+      expect(yield* forPeer(EnvironmentId.make("environment-other"), BOX_SESSION)).toEqual([]);
       delete SHELLS[delegated];
     }),
+  );
+
+  it.effect(
+    "a link naming this machine is refused; one naming the box over another session gets none",
+    () =>
+      Effect.gen(function* () {
+        const world = makeWorld();
+        const delegated = ThreadId.make("thread:delegated-here");
+        SHELLS[delegated] = {
+          lineage: { parentThreadId: null },
+          delegatedFrom: { environmentId: BOX, threadId: BOX_THREAD, title: "Box parent" },
+          linkOrigin: { sessionId: BOX_SESSION, label: "box" },
+        };
+        world.questions[delegated] = ["request:delegated-question"];
+        const { forPeer } = yield* reader(world);
+        // Not the owner's own prompts (thread ids, titles, secret labels) to a self-named caller.
+        expect(yield* forPeer(HERE, "session:any-link")).toBeNull();
+        // Another link calling itself the box: the delegated thread is not its session's work.
+        expect(yield* forPeer(BOX, "session:other-link")).toEqual([]);
+        delete SHELLS[delegated];
+      }),
   );
 
   it.effect("the peer route answers a link's token only, never a browser", () =>
@@ -257,7 +281,9 @@ describe("the prompt index", () => {
         const auth = {
           authenticateMcpClient: (incoming: HttpServerRequest.HttpServerRequest) => {
             const authorization = incoming.headers.authorization;
-            if (authorization === "Bearer link") return Effect.succeed({ peerLink: true } as never);
+            if (authorization === "Bearer link") {
+              return Effect.succeed({ peerLink: true, sessionId: "session:link" } as never);
+            }
             if (authorization === "Bearer agent")
               return Effect.succeed({ peerLink: false } as never);
             return Effect.fail(new EnvironmentAuth.ServerAuthMissingCredentialError({}));
@@ -266,9 +292,9 @@ describe("the prompt index", () => {
         const route = HttpRouter.add(
           "GET",
           PromptIndex.PROMPT_INDEX_PEER_PATH,
-          PromptIndex.handlePeer(auth, (caller) => {
-            asked.push(caller);
-            return Effect.succeed([]);
+          PromptIndex.handlePeer(auth, (caller, sessionId) => {
+            asked.push(`${caller} over ${sessionId}`);
+            return Effect.succeed(caller === HERE ? null : []);
           }),
         );
         const services = yield* Layer.build(
@@ -277,7 +303,7 @@ describe("the prompt index", () => {
           ),
         );
         const client = Context.get(services, HttpClient.HttpClient);
-        const get = (headers: Record<string, string>, query = `?environmentId=${HERE}`) =>
+        const get = (headers: Record<string, string>, query = `?environmentId=${BOX}`) =>
           client
             .execute(
               HttpClientRequest.get(`${PromptIndex.PROMPT_INDEX_PEER_PATH}${query}`, { headers }),
@@ -290,7 +316,8 @@ describe("the prompt index", () => {
           404,
         );
         expect(yield* get({ authorization: "Bearer link" }, "")).toBe(400);
-        expect(asked).toEqual([HERE]);
+        expect(yield* get({ authorization: "Bearer link" }, `?environmentId=${HERE}`)).toBe(400);
+        expect(asked).toEqual([`${BOX} over session:link`, `${HERE} over session:link`]);
       }),
     ),
   );

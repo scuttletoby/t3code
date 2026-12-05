@@ -23,6 +23,8 @@ export interface ChainThread {
   } | null;
   readonly deleted: boolean;
   readonly archived: boolean;
+  /** The link session whose work this thread is (`linkOrigin`); `null`: no link started it. */
+  readonly linkSessionId: string | null;
 }
 
 export interface ReadingWorld {
@@ -58,6 +60,8 @@ export type Reading =
       readonly threadId: ThreadId;
       readonly via: "chain" | "orchestrator" | "assistant";
       readonly broken: ChainBreak | null;
+      /** On another machine: the thread here whose edge names it (the chain leaves from there). */
+      readonly leaving?: ThreadId;
     }
   /** No thread to read: the "Waiting on you" list. */
   | { readonly type: "waiting_list"; readonly broken: ChainBreak };
@@ -135,7 +139,7 @@ export function readingThread(asking: ChainThread, world: ReadingWorld): Reading
     for (const edge of edges) {
       if (edge.environmentId !== world.here) {
         return world.linked(edge.environmentId)
-          ? { type: "thread", ...edge, via: "chain", broken: null }
+          ? { type: "thread", ...edge, via: "chain", broken: null, leaving: current.id }
           : fallback(asking, world, "unknown_machine");
       }
       if (seen.has(edge.threadId)) return fallback(asking, world, "loop");
