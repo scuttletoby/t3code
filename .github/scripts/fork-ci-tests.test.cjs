@@ -2477,7 +2477,7 @@ test("a selection runs only its tests of the part; records keep every test and t
   );
   try {
     assert.equal(unlisted.run.status, 1, unlisted.run.stdout + unlisted.run.stderr);
-    assert.match(unlisted.run.stdout, /fork-ci\/new\.test\.sh is not in/);
+    assert.match(unlisted.run.stdout, /fork-ci\/new\.test\.sh is not listed/);
   } finally {
     unlisted.cleanup();
   }
