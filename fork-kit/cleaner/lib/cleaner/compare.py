@@ -65,6 +65,20 @@ def read_plan(lines):
     return would, kept
 
 
+def unread(lines):
+    """The plan's own list of what made its exit code 1 (engine.py names each such path at its end, with the rule
+    and why): that block of lines, or [] when the plan printed none."""
+    for i, line in enumerate(lines):
+        if line.startswith('exit 1: '):
+            block = [line]
+            for more in lines[i + 1:]:
+                if not more.startswith('  '):
+                    break
+                block.append(more)
+            return block
+    return []
+
+
 def old_paths(source, run=subprocess.run):
     """(set of paths, problem or None) of one old tool's dry run."""
     try:
@@ -124,5 +138,9 @@ def compare(cfg, facts, say=print, run=subprocess.run, plan_lines=None):
     for problem in problems:
         say(f'incomplete: {problem}')
     if plan_code:
-        say(f'incomplete: the plan ended with exit code {plan_code} (something could not be read)')
+        named = unread(plan_lines)
+        say(f'incomplete: the plan ended with exit code {plan_code}: '
+            + (named[0][len('exit 1: '):] if named else plan_lines[-1] if plan_lines else 'it printed nothing'))
+        for line in named[1:]:
+            say(line)
     return 1 if problems or plan_code else NEW_ONLY if new_only else 0

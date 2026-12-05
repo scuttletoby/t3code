@@ -1,4 +1,5 @@
-"""The rules: `worktrees`, `docker`, `tmp` and `agent-scratch` here, `compress-cold`, `dedupe` and `idle` in their own modules. A rule only names what it wants gone and why; whether a path
+"""The rules: `worktrees`, `clones`, `docker`, `tmp` and `agent-scratch` here, `compress-cold`, `dedupe`, `idle` and
+`pack-backups` in their own modules. A rule only names what it wants gone and why; whether a path
 may go at all is the guard's answer (guard.py), and every rule asks it.
 
 `plan` reads and decides, and changes nothing. `recheck` reads everything about one item again, just before its
@@ -8,7 +9,7 @@ import calendar, errno, fnmatch, hashlib, json, os, re, shutil, stat, sys, time
 
 import branch_work  # fork-kit/common, on the path beside machine_file
 
-from . import compress, dedupe, guard, idle
+from . import compress, dedupe, guard, idle, pack
 from .config import matches, must_keep_match
 from .facts import (DELETED, Unreadable, Untouched, default_branch, elsewhere, git, git_code, local_branches, local_tags,
                     lonely, merged_seconds, origin_url, orphaned_worktree, present, reflog, remote_refs, remote_urls,
@@ -686,6 +687,32 @@ def finish_scratch(cfg, facts, entry):
     return item
 
 
+def finish_tmp(cfg, facts, entry):
+    """A temp entry an earlier run began to delete: an Item to finish it, a Kept with the reason it stays, or None
+    when the rule does not take what is left (yet): its pattern's days count again from the newest change in it.
+    The whole entry was judged deletable then; what is left is judged again now, by every check of the rule."""
+    path = entry['path']
+    if entry.get('kind') != 'path' or not cfg.tmp_patterns or os.path.dirname(path) != cfg.tmp_root:
+        return None
+    answer = tmp_answer(cfg, facts, path)
+    if answer is None:
+        return None
+    why, look = answer
+    if look.refusal is not None:
+        return Kept(path, 'tmp', look.refusal.code, look.refusal.detail)
+    return Item('path', path, 'tmp', why + '; an earlier run began its delete', look.size, look)
+
+
+FINISH = {SCRATCH: finish_scratch, 'tmp': finish_tmp}   # the rules whose half-deleted paths are judged again
+
+
+def finish(cfg, facts, entry):
+    """finish_scratch or finish_tmp for a journal line of their rule; None for every other rule (it stays half
+    deleted until a person looks: engine.HALF)."""
+    again = FINISH.get(entry.get('rule'))
+    return None if again is None else again(cfg, facts, entry)
+
+
 # --- deleting -----------------------------------------------------------------------------------------------------
 # Every delete goes through descriptors, one name at a time, and never through a link: a name that is a link now is
 # removed as a link, and a folder is entered only when it is the folder the name showed a moment before.
@@ -735,11 +762,12 @@ def _clear(top, names, look, shown):
             if not stat.S_ISDIR(st.st_mode):
                 os.unlink(name, dir_fd=here)
                 continue
-            sub = os.open(name, DIR_FLAGS, dir_fd=here)
+            sub = open_folder(name, here, st)
             sst = os.fstat(sub)
             if (sst.st_dev, sst.st_ino) != (st.st_dev, st.st_ino):
                 os.close(sub)
                 raise Unreadable(f'{where}/{name}: changed while it was deleted: the delete stopped')
+            writable(sub, sst)
             stack.append((sub, sorted(os.listdir(sub), reverse=True), (here, name), f'{where}/{name}'))
     finally:
         for here, _, done, _ in stack:
@@ -763,6 +791,39 @@ def clock():
     return time.time() - 0.1
 
 
+def writable(fd, st):
+    """Gives an open folder of this user's that its owner may not read, enter or write (a test's or a build's
+    read-only folder, `dr-x------`, `dr--------`) its owner's read, enter and write bits (u+rwx), so the names in it
+    can be stat'ed and removed: without them the delete stopped half way (EACCES) and the folder stayed "half
+    deleted" for good. It runs in every rule's delete (_clear, remove_tree: tmp, clones, agent-scratch, pack), inside
+    a tree the guard already judged (the guard's walk refuses up front a folder it cannot read or enter). Only the
+    folder the descriptor holds (never through a name, so never through a link), only this user's own, and only
+    after its identity was checked. A delete that stops half way leaves the folders it touched with the new mode."""
+    if st.st_uid == os.geteuid() and st.st_mode & stat.S_IRWXU != stat.S_IRWXU:
+        os.fchmod(fd, stat.S_IMODE(st.st_mode) | stat.S_IRWXU)
+
+
+def open_folder(name, dir_fd, st):
+    """A reading descriptor of the folder `name` in the open folder `dir_fd`, never through a link. A folder its
+    owner may not read (`d-wx------`, `d---------`: its mode changed after the last check) cannot be opened that way;
+    when it is this user's and still the folder `st` describes, it gets u+rwx first, through an O_PATH descriptor of
+    that folder itself (never through a name), so the delete does not stop half way. Anything else raises as before."""
+    try:
+        return os.open(name, DIR_FLAGS, dir_fd=dir_fd)
+    except PermissionError:
+        if st.st_uid != os.geteuid():
+            raise
+    held = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        now = os.fstat(held)
+        if (now.st_dev, now.st_ino, now.st_uid) != (st.st_dev, st.st_ino, os.geteuid()):
+            raise PermissionError(errno.EACCES, f'{name}: changed while it was opened')
+        os.chmod(f'/proc/self/fd/{held}', stat.S_IMODE(now.st_mode) | stat.S_IRWXU)   # the inode `held` holds
+        return os.open('.', DIR_FLAGS, dir_fd=held)
+    finally:
+        os.close(held)
+
+
 def remove_tree(path, look, last=None):
     """Removes the file or folder at `path` if it is still what the last check judged (`look.ident`); else raises
     Untouched and removes nothing. A folder is emptied through its descriptor, `last` (a name in it) after
@@ -783,7 +844,7 @@ def remove_tree(path, look, last=None):
             if not stat.S_ISDIR(st.st_mode):
                 os.unlink(name, dir_fd=parent)
                 return
-            top = os.open(name, DIR_FLAGS, dir_fd=parent)
+            top = open_folder(name, parent, st)
         except Untouched:
             raise
         except OSError as ex:
@@ -792,6 +853,7 @@ def remove_tree(path, look, last=None):
             tst = os.fstat(top)
             if (tst.st_dev, tst.st_ino) != look.ident:
                 raise Untouched(f'{path} changed as it was opened: nothing removed')
+            writable(top, tst)
             names = os.listdir(top)
             _clear(top, [n for n in names if n != last], look, path)
             _clear(top, [n for n in names if n == last], look, path)
@@ -1072,64 +1134,9 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
         if refusal is not None:
             return refusal
 
-    changed, ignored = [], []
-    fields = git(path, 'status', '--porcelain', '-z', '--untracked-files=normal', '--ignored=matching').split('\0')
-    while fields:
-        field = fields.pop(0)
-        if len(field) < 4:
-            continue
-        if field[0] in 'RC':
-            fields.pop(0)               # a rename or copy is followed by the name it came from
-        (ignored if field[:2] == '!!' else changed).append(field[3:])
-    if changed:
-        return Refusal('uncommitted or untracked', some(changed))
-    precious = [name for name in ignored if not regenerable(repo, path, name)]
-    if precious:
-        return Refusal('ignored files', some(precious))
-    # `git status` does not show a change in a file marked skip-worktree (S) or assume-unchanged (lower case).
-    tags = [field.split(' ', 1) for field in git(path, 'ls-files', '-v', '-z').split('\0') if field]
-    hidden = [field[1] for field in tags if len(field) == 2 and (field[0] == 'S' or field[0].islower())]
-    if hidden:
-        return Refusal('hidden from git status', some(hidden))
-    git_dir = git(path, 'rev-parse', '--absolute-git-dir').strip()
-    marks = [mark for mark in MARKS if os.path.lexists(os.path.join(git_dir, mark))]
-    if marks:
-        return Refusal('unfinished git operation', some(marks))
-    own = git(path, 'for-each-ref', '--format=%(refname)', 'refs/worktree', 'refs/bisect', 'refs/rewritten').split()
-    if own:
-        return Refusal('refs of its own', some(own))
-    # A submodule's history is in the git folder (a worktree's own one too), and stays there after `git submodule
-    # deinit`: removing the clone or the worktree removes it.
-    modules = guard.modules_refusal(path, git_dir)
-    if modules is not None:
-        return modules
-
-    if kind == 'worktree':
-        # Removing a worktree removes its own HEAD log and nothing else of git's: branches, their logs and every
-        # other ref stay in the clone. So only a commit that nothing but this HEAD log names would be lost.
-        mine = reflog(path, 'HEAD')
-        stays = ['--branches', '--tags', '--remotes', *reflog(path, '--branches')]
-        alone = lonely(path, mine, stays) if mine else ''
-        if alone:  # reflog
-            return Refusal('commits only in its reflog', f'{alone[:10]} (made with no branch checked out)')
-    else:
-        if git_code(path, 'rev-parse', '-q', '--verify', 'refs/stash') == 0:
-            return Refusal('stash entries', 'git stash list')
-        # Removing a clone removes every branch, tag and log in it. GitHub has a commit when a branch or tag there
-        # holds it right now (`git ls-remote`) or a pull request does; the clone's own remote-tracking refs may be
-        # stale and do not count.
-        here_refusal = origin_here(path)
-        if here_refusal is not None:  # origin here
-            return here_refusal
-        refs = remote_refs(path, 'origin', '--heads', '--tags')
-        has = sorted(here | present(path, refs.values()))
-        alone = lonely(path, ['--all', '--reflog'], has)
-        if alone:  # clone
-            return Refusal('commits GitHub does not have', f'{alone[:10]} (git log --all --reflog)')
-        # A tag is more than its commit: an annotated tag has its own message and signature.
-        missing = sorted(ref[len('refs/tags/'):] for ref, oid in local_tags(path).items() if refs.get(ref) != oid)
-        if missing:
-            return Refusal('tags GitHub does not have', some(missing))
+    refusal, git_dir = only_here(cfg, facts, repo, path, kind, here)
+    if refusal is not None:
+        return refusal
 
     look = guard.examine(cfg, facts, path, kind)
     out['look'] = look
@@ -1142,6 +1149,73 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
     if age < cfg.used_hours * 3600:
         return Refusal(f'used under {cfg.used_hours} h ago', f'{what} changed {int(max(age, 0) // 3600)} h ago')
     return None
+
+
+def only_here(cfg, facts, repo, path, kind, here):
+    """(refusal, git_dir): why the folder holds something that is only here (a change, an ignored file that is no
+    build output, a hidden change, an unfinished git operation, refs of its own, a submodule's history; for a clone
+    also a stash, a local origin, a commit or tag GitHub does not have); refusal None when it holds nothing of that.
+    `here`: the pull request heads this folder has as objects (they count as on GitHub). `repo.regenerable` names
+    its build output. Raises Unreadable when git cannot answer. The worktrees rule and the clones rule share it."""
+    changed, ignored = [], []
+    fields = git(path, 'status', '--porcelain', '-z', '--untracked-files=normal', '--ignored=matching').split('\0')
+    while fields:
+        field = fields.pop(0)
+        if len(field) < 4:
+            continue
+        if field[0] in 'RC':
+            fields.pop(0)               # a rename or copy is followed by the name it came from
+        (ignored if field[:2] == '!!' else changed).append(field[3:])
+    if changed:
+        return Refusal('uncommitted or untracked', some(changed)), None
+    precious = [name for name in ignored if not regenerable(repo, path, name)]
+    if precious:
+        return Refusal('ignored files', some(precious)), None
+    # `git status` does not show a change in a file marked skip-worktree (S) or assume-unchanged (lower case).
+    tags = [field.split(' ', 1) for field in git(path, 'ls-files', '-v', '-z').split('\0') if field]
+    hidden = [field[1] for field in tags if len(field) == 2 and (field[0] == 'S' or field[0].islower())]
+    if hidden:
+        return Refusal('hidden from git status', some(hidden)), None
+    git_dir = git(path, 'rev-parse', '--absolute-git-dir').strip()
+    marks = [mark for mark in MARKS if os.path.lexists(os.path.join(git_dir, mark))]
+    if marks:
+        return Refusal('unfinished git operation', some(marks)), git_dir
+    own = git(path, 'for-each-ref', '--format=%(refname)', 'refs/worktree', 'refs/bisect', 'refs/rewritten').split()
+    if own:
+        return Refusal('refs of its own', some(own)), git_dir
+    # A submodule's history is in the git folder (a worktree's own one too), and stays there after `git submodule
+    # deinit`: removing the clone or the worktree removes it.
+    modules = guard.modules_refusal(path, git_dir)
+    if modules is not None:
+        return modules, git_dir
+
+    if kind == 'worktree':
+        # Removing a worktree removes its own HEAD log and nothing else of git's: branches, their logs and every
+        # other ref stay in the clone. So only a commit that nothing but this HEAD log names would be lost.
+        mine = reflog(path, 'HEAD')
+        stays = ['--branches', '--tags', '--remotes', *reflog(path, '--branches')]
+        alone = lonely(path, mine, stays) if mine else ''
+        if alone:  # reflog
+            return Refusal('commits only in its reflog', f'{alone[:10]} (made with no branch checked out)'), git_dir
+    else:
+        if git_code(path, 'rev-parse', '-q', '--verify', 'refs/stash') == 0:
+            return Refusal('stash entries', 'git stash list'), git_dir
+        # Removing a clone removes every branch, tag and log in it. GitHub has a commit when a branch or tag there
+        # holds it right now (`git ls-remote`) or a pull request does; the clone's own remote-tracking refs may be
+        # stale and do not count.
+        here_refusal = origin_here(path)
+        if here_refusal is not None:  # origin here
+            return here_refusal, git_dir
+        refs = remote_refs(path, 'origin', '--heads', '--tags')
+        has = sorted(here | present(path, refs.values()))
+        alone = lonely(path, ['--all', '--reflog'], has)
+        if alone:  # clone
+            return Refusal('commits GitHub does not have', f'{alone[:10]} (git log --all --reflog)'), git_dir
+        # A tag is more than its commit: an annotated tag has its own message and signature.
+        missing = sorted(ref[len('refs/tags/'):] for ref, oid in local_tags(path).items() if refs.get(ref) != oid)
+        if missing:
+            return Refusal('tags GitHub does not have', some(missing)), git_dir
+    return None, git_dir
 
 
 def last_used(path, git_dir, look):
@@ -1256,8 +1330,11 @@ def plan_clone_branches(cfg, facts, repo, clone, plan):
 
 
 def other_clone_refusal(repo, clone):
-    """Why the branches of a clone `clones` names are not looked at: it is not a full clone (missing, a worktree,
-    a plain folder), git cannot read it, or its origin is another repository. None when they are."""
+    """Why the branches of a clone `clones` names are not looked at: it is, or is reached through, a link, it is not
+    a full clone (missing, a worktree, a plain folder), git cannot read it, or its origin is another repository. None
+    when they are."""
+    if os.path.realpath(clone) != clone:        # a link is never followed: git would act on what it points at
+        return Refusal('symbolic link', 'clones names it, but it is, or is reached through, a link')
     try:
         if tree_kind(clone) != 'clone':
             return Refusal('not a clone', 'no .git folder there (gone, a worktree or a plain folder)')
@@ -1485,20 +1562,230 @@ def delete_branch(item):
     remove_branch(item.path, item.branch, item.oid)
 
 
+# --- clones: loose clones in a folder such as ~/work ----------------------------------------------------------------
+# A clone of any GitHub repository directly in a `clones` root goes when nothing in it is only here (the checks the
+# worktrees rule makes of a clone: only_here), no live T3 thread or project names it as its workspace, no other clone
+# of a root borrows its objects (objects/info/alternates), and either its branch is finished (a pull request of it
+# merged or closed with HEAD in it, or the remote branch it tracks is gone)
+# and nothing changed in it for finishedHours, or nothing changed in it for usedHours. guard.examine still has the
+# last word (a process in it, a KEEP file, a mount, another owner, another git folder inside).
+CLONES = 'clones'
+# The git files a clone, a fetch, a checkout or a commit writes. One that changed under finishedHours says somebody
+# is at work in it (a clone still being made, a fetch half done): it is kept before git is asked anything.
+GIT_FRESH = ('', 'HEAD', 'index', 'FETCH_HEAD', 'ORIG_HEAD', 'config', 'packed-refs', 'shallow', 'objects',
+             'objects/pack', 'refs', 'refs/heads', 'refs/remotes', 'refs/remotes/origin')
+
+
+def git_fresh(path):
+    """(time, name) of the newest change to the clone's own git files GIT_FRESH names."""
+    newest, what = 0.0, ''
+    for name in GIT_FRESH:
+        try:
+            when = guard.changed(os.lstat(os.path.join(path, '.git', name)))
+        except FileNotFoundError:
+            continue
+        except OSError as ex:
+            raise Unreadable(f'{ex.filename}: {ex.strerror}') from None
+        if when > newest:
+            newest, what = when, f'.git/{name}'.rstrip('/')
+    return newest, what
+
+
+def workspace_refusal(facts, path):
+    """A Refusal when a live T3 thread or project names this clone, or a folder in it, as its workspace. Both sides
+    are matched as stored and with their links resolved (a workspace stored through a link to the root counts)."""
+    try:
+        spaces = facts.workspaces()
+    except Unreadable as ex:
+        return Refusal('could not read', f'the workspaces of the T3 threads ({ex})')
+    forms = {space: space for space in spaces}
+    forms.update({os.path.realpath(space): space for space in spaces if os.path.realpath(space) not in forms})
+    for form in dict.fromkeys((path, os.path.realpath(path))):
+        named = sorted(stored for space, stored in forms.items() if space == form or space.startswith(form + '/'))
+        if named:
+            return Refusal('agent workspace', f'a live T3 thread or project works in {named[0]}')
+    return None
+
+
+def borrowed_from(cfg):
+    """{the object folder another clone borrows, with its links resolved: [the borrowing clones]}, read from
+    objects/info/alternates (git clone --reference or --shared) of every clone directly in a clones root. Raises
+    Unreadable when an alternates file there cannot be read: which clone it borrows from is then not known."""
+    out = {}
+    for croot in cfg.clone_roots:
+        try:
+            names = sorted(os.listdir(croot.root))
+        except OSError:
+            continue                # the root itself is reported by plan_clones
+        for name in names:
+            path = os.path.join(croot.root, name)
+            objects = os.path.join(path, '.git', 'objects')
+            alternates = os.path.join(objects, 'info', 'alternates')
+            if os.path.islink(path) or not os.path.lexists(alternates):
+                continue
+            try:
+                with open(alternates, encoding='utf-8', errors='surrogateescape') as f:
+                    lines = f.read().splitlines()
+            except OSError as ex:
+                raise Unreadable(f'{alternates}: {ex.strerror}') from None
+            for line in lines:
+                line = line.strip()
+                if line and not line.startswith('#'):
+                    out.setdefault(os.path.realpath(os.path.join(objects, line)), []).append(path)
+    return out
+
+
+def borrow_refusal(cfg, path):
+    """A Refusal when another clone of a root borrows this clone's objects (it would break if this one went)."""
+    try:
+        borrowed = borrowed_from(cfg)
+    except Unreadable as ex:
+        return Refusal('could not read', f'the alternates of the clones ({ex})')
+    mine = os.path.realpath(os.path.join(path, '.git', 'objects'))
+    users = sorted(user for objects, users in borrowed.items() if objects == mine or objects.startswith(mine + '/')
+                   for user in users if os.path.realpath(user) != os.path.realpath(path))
+    if users:
+        return Refusal('objects borrowed', f'{len(users)} clone(s) borrow its objects: {some([os.path.basename(u) for u in users])}')
+    return None
+
+
+def clone_finished(path, branch, head, prs, github):
+    """What finishes the clone's branch ('' when nothing does): a pull request of this repository from the branch,
+    merged or closed, whose head holds HEAD; or the remote branch its upstream names is no longer on GitHub. Raises
+    Unreadable when git cannot answer."""
+    if not branch:
+        return ''
+    if prs is not None:
+        rows = [(row, word) for word in ('merged', 'closed') for row in prs[word]
+                if row['headRefName'] == branch and not row['isCrossRepository']]
+        here = present(path, [row['headRefOid'] for row, _ in rows])
+        for row, word in rows:
+            oid = row['headRefOid']
+            if oid == head or (oid in here and git_code(path, 'merge-base', '--is-ancestor', head, oid) == 0):
+                return f'#{row["number"]} of {github} {word}'
+    upstream = git_code(path, 'config', '--local', '--get', f'branch.{branch}.merge')
+    if upstream != 0:
+        return ''                   # it never tracked a remote branch: "gone" cannot be told
+    merge = git(path, 'config', '--local', '--get', f'branch.{branch}.merge').strip()
+    remote = git(path, 'config', '--local', '--get', f'branch.{branch}.remote').strip() \
+        if git_code(path, 'config', '--local', '--get', f'branch.{branch}.remote') == 0 else ''
+    if remote != 'origin' or not merge.startswith('refs/heads/'):
+        return ''
+    if merge not in remote_refs(path, 'origin', '--heads'):
+        return f'its remote branch {merge[len("refs/heads/"):]} is gone from {github}'
+    return ''
+
+
+def clone_answer(cfg, facts, croot, path):
+    """(refusal, why, look) for one entry of a clones root: refusal None when it may go."""
+    try:
+        kind = tree_kind(path)
+    except Unreadable as ex:
+        return Refusal('could not read', str(ex)), '', None
+    if kind != 'clone':
+        what = ('a symbolic link' if os.path.islink(path) else 'a worktree' if kind == 'worktree'
+                else 'a folder without a .git folder' if os.path.isdir(path) else 'no folder')
+        return Refusal('not a clone', f'{what}: this rule takes only clones'), '', None
+    try:
+        fresh, what = git_fresh(path)
+    except Unreadable as ex:
+        return Refusal('could not read', str(ex)), '', None
+    age = facts.now - fresh
+    if age < cfg.clone_finished_hours * 3600:
+        return Refusal(f'used under {cfg.clone_finished_hours} h ago', f'{what} changed {int(max(age, 0) // 60)} min ago '
+                       '(a clone, fetch or commit may be running)'), '', None
+    refusal = workspace_refusal(facts, path) or borrow_refusal(cfg, path)
+    if refusal is not None:
+        return refusal, '', None
+    try:
+        url = origin_url(path)
+        if not url:
+            return Refusal('no remote', 'it has no origin: what it holds is only here'), '', None
+        found = GITHUB_URL.match(url.strip())
+        if found is None:
+            return Refusal('no remote', 'its origin is no GitHub repository: what it has does not count as pushed'), '', None
+        github = found.group(1)
+        entries = worktree_list(path)
+        if not entries or os.path.realpath(entries[0]['worktree']) != os.path.realpath(path) or 'bare' in entries[0]:
+            raise Unreadable('worktree list: does not name this folder as expected (was it moved?)')
+        others = [e['worktree'] for e in entries[1:] if e.get('locked') is not None or os.path.lexists(e['worktree'])]
+        if others:
+            return Refusal('worktrees hang off it', f'{len(others)}: {some([os.path.basename(o) for o in others])}'), '', None
+        head = entries[0].get('HEAD', '')
+        branch = entries[0].get('branch', '')
+        branch = branch[len('refs/heads/'):] if branch.startswith('refs/heads/') else ''
+        if not head.strip('0'):
+            return Refusal('no commit', 'HEAD has no commit: what is in it is in no commit anywhere'), '', None
+        try:
+            prs = facts.prs(github)
+        except Unreadable:
+            prs = None              # GitHub cannot say: not finished, and only the long wait can take it
+        here = present(path, [row['headRefOid'] for word in ('merged', 'closed', 'open') for row in (prs or EMPTY_PRS)[word]])
+        refusal, git_dir = only_here(cfg, facts, croot, path, 'clone', here)
+        if refusal is not None:
+            return refusal, '', None
+        finished = clone_finished(path, branch, head, prs, github)
+    except Unreadable as ex:
+        return Refusal('could not read', f'git: {ex}'), '', None
+    look = guard.examine(cfg, facts, path, 'clone')
+    if look.refusal is not None:
+        return look.refusal, '', look
+    try:
+        used, what = last_used(path, git_dir, look)
+    except Unreadable as ex:
+        return Refusal('could not read', f'git: {ex}'), '', look
+    hours = cfg.clone_finished_hours if finished else cfg.clone_used_hours
+    age = facts.now - used
+    if age < hours * 3600:
+        return Refusal(f'used under {hours} h ago', f'{what} changed {int(max(age, 0) // 3600)} h ago'
+                       + (f' ({finished})' if finished else '')), '', look
+    on = f'on {branch}' if branch else 'HEAD detached'
+    why = (f'{finished}, unused for {int(age // 3600)} h' if finished else f'{on}, unused for {int(age // 3600)} h') \
+        + ', nothing in it that is only here'
+    return None, why, look
+
+
+def plan_clones(cfg, facts, plan, measure):
+    for croot in cfg.clone_roots:
+        names, problem = _entries(croot.root)
+        if problem:
+            plan.kept.append(Kept(croot.root, CLONES, problem.code, problem.detail))
+        for name in names or ():
+            path = os.path.join(croot.root, name)
+            refusal, why, look = clone_answer(cfg, facts, croot, path)
+            if refusal is not None:
+                plan.kept.append(Kept(path, CLONES, refusal.code, refusal.detail, guard.measure(path) if measure else None))
+            else:
+                plan.items.append(Item('clone', path, CLONES, why, look.size, look))
+
+
+def recheck_clone(cfg, facts, item):
+    for croot in cfg.clone_roots:
+        if croot.root == os.path.dirname(item.path):
+            refusal, why, look = clone_answer(cfg, facts, croot, item.path)
+            if refusal is None:
+                item.look, item.why = look, why
+            return refusal
+    return Refusal('not a candidate', 'no clones root in the machine file has this folder')
+
+
 # --- all rules ----------------------------------------------------------------------------------------------------
 # The rules, by the name each one writes on what it plans: the one list of them. The disk report (report.py) needs
 # a class for each (config.CLASSES), and report.test.py fails for a rule here that has none.
-RULES = {'worktrees': plan_worktrees, 'docker': plan_docker, 'tmp': plan_tmp, SCRATCH: plan_scratch,
-         compress.RULE: compress.plan_compress, dedupe.RULE: dedupe.plan_dedupe, idle.RULE: idle.plan_idle}
+RULES = {'worktrees': plan_worktrees, CLONES: plan_clones, 'docker': plan_docker, 'tmp': plan_tmp, SCRATCH: plan_scratch,
+         compress.RULE: compress.plan_compress, dedupe.RULE: dedupe.plan_dedupe, idle.RULE: idle.plan_idle,
+         pack.RULE: pack.plan_pack}
 # Kinds whose step never leaves a path half gone (compress.py: the original or its checked copy is always there;
 # dedupe.py: every name holds a whole file, one rename replaces a duplicate by its link, and a part is one more name
 # of a file; a branch: one git step on a ref, and its clone stays), so the journal of deletes in progress does not
 # name them. WORDS: what the engine says of them (plan, run, done) and NOUNS what it counts them as. KEEPS_CONTENT:
 # kinds that delete no content (they are not counted as deletes).
-UNJOURNALED = ('compress', 'part', 'branch', 'dedupe', 'link-part')
-WORDS = {'compress': ('would compress', 'compressing', 'compressed'), 'dedupe': ('would link', 'linking', 'linked')}
-NOUNS = {'compress': 'file', 'part': 'part file', 'branch': 'branch', 'dedupe': 'file', 'link-part': 'link part'}
-KEEPS_CONTENT = ('compress', 'dedupe')
+UNJOURNALED = ('compress', 'part', 'branch', 'dedupe', 'link-part', 'pack')
+WORDS = {'compress': ('would compress', 'compressing', 'compressed'), 'dedupe': ('would link', 'linking', 'linked'),
+         'pack': ('would pack', 'packing', 'packed')}
+NOUNS = {'compress': 'file', 'part': 'part file', 'branch': 'branch', 'dedupe': 'file', 'link-part': 'link part',
+         'pack': 'folder'}
+KEEPS_CONTENT = ('compress', 'dedupe', 'pack')
 
 
 def plan(cfg, facts, measure=False):
@@ -1513,6 +1800,10 @@ def recheck(cfg, facts, item):
     """Everything about one item, read again just before its delete: None when it may still go."""
     if item.kind == 'volume':
         return recheck_volume(cfg, facts, item)
+    if item.rule == pack.RULE:
+        return pack.recheck(cfg, facts, item)
+    if item.rule == CLONES:
+        return recheck_clone(cfg, facts, item)
     if item.kind in ('worktree', 'clone'):
         return recheck_tree(cfg, facts, item)
     if item.kind == 'branch':
@@ -1543,4 +1834,4 @@ def recheck(cfg, facts, item):
 def delete(item):
     {'path': delete_path, 'session': delete_path, 'worktree': delete_worktree, 'clone': delete_clone, 'branch': delete_branch,
      'volume': lambda i: remove_volume(i.path), 'compress': compress.compress, 'part': compress.remove_part,
-     'dedupe': dedupe.link, 'link-part': dedupe.remove_part}[item.kind](item)
+     'dedupe': dedupe.link, 'link-part': dedupe.remove_part, 'pack': pack.pack}[item.kind](item)

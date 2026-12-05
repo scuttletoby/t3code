@@ -151,6 +151,13 @@ More than 200 findings are cut to 200 and one `gardener.more-findings`.
 
 All report only, and none needs root. Options as in each script's header.
 
+- **cleaner-daily**: the last daily run of the [cleaner](../cleaner/README.md) (`fork-cleaner daily`), from its status
+  file (`statusFile`, default `~/.local/state/fork-cleaner/daily/last.json`). A run that ended 1 (something failed or
+  could not be read: the paths are named) or 2 (it refused to run, for example while an old timer is on) is
+  `cleaner-daily.failed`, an error; a status older than `maxAgeHours` (30) is `cleaner-daily.late`; a broken one is
+  `cleaner-daily.unreadable`. No status file where the cleaner's command (`installed`, default
+  `/usr/local/bin/fork-cleaner`) is installed is a warning; no cleaner, no finding. This is how a failed run reaches
+  the orchestrator on a machine whose machine.json has no alert channel. Never fixes.
 - **context-budget**: instruction files (`files`: `{path: bytes}`), memory indexes (`memoryIndexes`: size,
   `indexMaxChars` 6000, lines over `indexMaxLine` 160, entries whose file is missing, files the index does not
   list) and skills (`skillDirs`: each `*/SKILL.md` against `skillMaxBytes` 8000; a missing or broken one is a
