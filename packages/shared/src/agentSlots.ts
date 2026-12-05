@@ -52,7 +52,7 @@ export const ENFORCE_COUNT_LIMIT = 64;
  * account is also no limit). To keep an account from starting agents, turn it off for the project.
  */
 export function effectiveSlotLimits(settings: AgentSlotsSettings): SlotLimits | null {
-  // `enforce` (the default) limits while switched off too; switched on, the typed limits also apply.
+  // `enforce` limits while switched off too; switched on, the typed limits also apply.
   const enforce = agentSlotsMode(settings) === "enforce";
   if (!settings.enabled && !enforce) return null;
   const typed = settings.enabled;
@@ -83,10 +83,9 @@ export function effectiveSlotLimits(settings: AgentSlotsSettings): SlotLimits | 
 }
 
 /**
- * The gate's mode (`AgentSlotsMode`). A file without `mode` that is switched on with typed numbers
- * keeps its old behaviour, `fixed` (exactly those numbers); switched off (the default) is `enforce`:
- * the capacity rule decides (owner decision: on by default). Any other text, such as a mode of a
- * newer build, is `fixed`. To turn the gate off: `mode: "fixed"` while switched off.
+ * The gate's mode (`AgentSlotsMode`). Saved files without `mode`: `fixed` while `enabled`,
+ * `enforce` while off. Fresh installs default to `observe` (typed limits refuse starts while
+ * `enabled`). Any unknown text is `fixed`. Off: `enabled: false` with `fixed` or `observe`.
  */
 export function agentSlotsMode(
   settings: Pick<AgentSlotsSettings, "enabled" | "mode">,
