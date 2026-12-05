@@ -55,6 +55,8 @@ interface World {
   boxAsks: number;
   /** Whether this machine is linked to the box now. */
   boxLinked: boolean;
+  /** How often the threads with open prompts were listed: once per index resolve. */
+  listed: number;
 }
 
 const SHELLS: Record<string, object> = {
@@ -130,11 +132,12 @@ const layers = (world: World) =>
 
 const reader = (world: World) =>
   PromptIndex.makeReader({
-    candidates: Effect.sync(() =>
-      [...new Set([...Object.keys(world.questions), ...Object.keys(world.secrets)])].map((id) =>
-        ThreadId.make(id),
-      ),
-    ),
+    candidates: Effect.sync(() => {
+      world.listed += 1;
+      return [...new Set([...Object.keys(world.questions), ...Object.keys(world.secrets)])].map(
+        (id) => ThreadId.make(id),
+      );
+    }),
     readPeer: () =>
       Effect.sync(() => {
         world.boxAsks += 1;
@@ -163,6 +166,7 @@ const makeWorld = (): World => ({
   box: [],
   boxAsks: 0,
   boxLinked: true,
+  listed: 0,
 });
 
 describe("the prompt index", () => {
@@ -330,6 +334,20 @@ describe("the prompt index", () => {
         expect(yield* forPeer(BOX, "session:other-link")).toEqual([]);
         delete SHELLS[delegated];
       }),
+  );
+
+  it.effect("a link's asks within a moment share one read of the records", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      const { forPeer } = yield* reader(world);
+      yield* forPeer(BOX, BOX_SESSION);
+      yield* forPeer(BOX, BOX_SESSION);
+      expect(world.listed).toBe(1);
+      // Past the moment, the records are read again: an answer there drops its prompt.
+      yield* TestClock.adjust("3 seconds");
+      yield* forPeer(BOX, BOX_SESSION);
+      expect(world.listed).toBe(2);
+    }),
   );
 
   it.effect("the peer route answers a link's token only, never a browser", () =>

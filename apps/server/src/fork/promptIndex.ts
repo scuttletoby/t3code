@@ -665,16 +665,30 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
     SHARED_READ,
   );
 
+  // A link asks as often as it likes: asks of one caller and session within a moment share one.
+  const peerReads = new Map<string, { readonly at: number; readonly prompts: PeerPrompts }>();
+  const sharedMs = Duration.toMillis(SHARED_READ);
   /**
    * This machine's own prompts whose chain leads to `caller`, for that machine's index, asked over
    * the link session `sessionId`; `null` (refused): the caller named this machine.
    */
-  const forPeer = (caller: EnvironmentId, sessionId: string): Effect.Effect<PeerPrompts | null> =>
-    caller === here
-      ? Effect.succeed(null)
-      : resolve(caller, []).pipe(
-          Effect.map(({ index, world }) => peerPrompts(index, world, caller, sessionId)),
-        );
+  const forPeer = Effect.fn("PromptIndex.forPeer")(function* (
+    caller: EnvironmentId,
+    sessionId: string,
+  ): Effect.fn.Return<PeerPrompts | null> {
+    if (caller === here) return null;
+    const now = yield* Clock.currentTimeMillis;
+    const key = `${caller}\u0000${sessionId}`;
+    const kept = peerReads.get(key);
+    if (kept !== undefined && now - kept.at < sharedMs) return kept.prompts;
+    const { index, world } = yield* resolve(caller, []);
+    const prompts = peerPrompts(index, world, caller, sessionId);
+    for (const [held, read] of peerReads) {
+      if (now - read.at >= sharedMs) peerReads.delete(held);
+    }
+    peerReads.set(key, { at: now, prompts });
+    return prompts;
+  });
 
   return { reader: { here, read } satisfies PromptIndexReader, forPeer };
 });
