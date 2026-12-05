@@ -14,6 +14,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -108,17 +109,23 @@ type Terminal = Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "turn.te
 
 /**
  * Runs one turn per entry of `turns` on one thread, each sending its frames; returns each turn's
- * terminal event, the processes opened and the models T3 set live. The stop is never confirmed,
- * so a turn settles on its result and the live process stays for the next turn.
+ * terminal event, the processes opened, their closes and the models T3 set live. By default the
+ * stop is never confirmed, so a turn settles on its result and the live process stays for the
+ * next turn. `beforeResult` runs after a turn's frames, before its result.
  */
 const runTurns = (
   turns: ReadonlyArray<{
     readonly frames: ReadonlyArray<SDKMessage>;
     readonly model?: ModelSelection;
   }>,
+  options: {
+    readonly interrupt?: Effect.Effect<void>;
+    readonly beforeResult?: (turn: number) => Effect.Effect<void>;
+  } = {},
 ) =>
   Effect.gen(function* () {
     const processes: Array<Queue.Queue<SDKMessage>> = [];
+    let closes = 0;
     const setModels: Array<string | undefined> = [];
     const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
       instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
@@ -152,8 +159,12 @@ const runTurns = (
               callMcpTool: () => Effect.die("unused"),
               listPermissionRules: Effect.die("unused"),
               stopTask: () => Effect.void,
-              interrupt: Effect.never,
-              close: Effect.void,
+              interrupt: options.interrupt ?? Effect.never,
+              // A closed process ends its stream, as the CLI's exit does.
+              close: Effect.suspend(() => {
+                closes++;
+                return Queue.shutdown(messages);
+              }),
             };
           }),
         forkSession: () => Effect.die("unused"),
@@ -194,12 +205,12 @@ const runTurns = (
           ordinal: index + 1,
         }),
       );
-      for (const message of [...turn.frames, result()]) {
-        yield* Queue.offer(processes.at(-1)!, message);
-      }
+      for (const message of turn.frames) yield* Queue.offer(processes.at(-1)!, message);
+      yield* options.beforeResult?.(index) ?? Effect.void;
+      yield* Queue.offer(processes.at(-1)!, result());
       settled.push(yield* Queue.take(terminals));
     }
-    return { settled, processes: processes.length, setModels };
+    return { settled, processes: processes.length, closes, setModels };
   }).pipe(
     Effect.scoped,
     Effect.provide(
@@ -247,6 +258,31 @@ describe("Claude model downgrade refusal", () => {
       assert.equal(run.processes, 1);
       assert.deepEqual(run.setModels, ["claude-sonnet-4-6"]);
       assert.equal(run.settled[1]?.status, "completed");
+    }),
+  );
+
+  it.effect("a refused turn's late stop leaves the next turn on the same process running", () =>
+    Effect.gen(function* () {
+      // Claude answers the stop only after the refused turn settled and the next one started.
+      const answer = yield* Deferred.make<void>();
+      const run = yield* runTurns(
+        [
+          { frames: [reply("claude-sonnet-4-6", "refusal"), fallbackNotice] },
+          { frames: [reply("claude-sonnet-4-6")] },
+        ],
+        {
+          interrupt: Deferred.await(answer),
+          // Each result waits until the stop has run as far as it can.
+          beforeResult: (turn) =>
+            Effect.gen(function* () {
+              if (turn === 1) yield* Deferred.succeed(answer, undefined);
+              for (let step = 0; step < 50; step++) yield* Effect.yieldNow;
+            }),
+        },
+      );
+      assert.equal(failureOf(run.settled[0])?.code, "model_downgrade_refused");
+      assert.equal(run.settled[1]?.status, "completed");
+      assert.equal(run.closes, 0);
     }),
   );
 

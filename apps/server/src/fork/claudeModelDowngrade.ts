@@ -9,6 +9,7 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as Effect from "effect/Effect";
 import * as Ref from "effect/Ref";
 
+import type { ClaudeAgentSdkQueryRunnerError } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import {
   type ClaudeModelCatalog,
   resolveClaudeCatalogModel,
@@ -114,13 +115,21 @@ interface TurnLike {
 /** The adapter's live query; `selection` is what T3 last set on the process. */
 interface LiveLike {
   selection: { readonly queryIdentity: string; readonly apiModelId: string };
+  readonly query: {
+    readonly interrupt: Effect.Effect<void, ClaudeAgentSdkQueryRunnerError>;
+    readonly close: Effect.Effect<void, ClaudeAgentSdkQueryRunnerError>;
+  };
 }
+
+/** How long the stop waits for Claude to answer an interrupt, and for a closed process to end. */
+const STOP_WAIT = "10 seconds";
 
 type TurnStatus = "completed" | "interrupted" | "failed" | "cancelled";
 
 /**
- * One adapter's downgrade guard. `stop` is the adapter's stalled-turn stop: it interrupts the
- * turn, and when Claude does not confirm, closes the process and settles the turn.
+ * One adapter's downgrade guard. `stop` is the adapter's stalled-turn stop, the last resort for
+ * a turn that neither an interrupt nor a closed process settled: it closes the process whatever
+ * turn runs there by then, so it runs only while the refused turn is still the active one.
  */
 export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends TurnLike, E>(
   catalog: ClaudeModelCatalog,
@@ -141,6 +150,28 @@ export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends 
   >();
   // Processes that had a refusal: their later replies from an unasked model are downgrades.
   const refusedProcesses = new WeakSet<LiveLike>();
+  // Turns this guard sent an interrupt; any other interrupted turn was a user Stop.
+  const stopped = new WeakSet<C>();
+
+  /**
+   * Interrupts the refused turn, and closes its process only while that turn is still the
+   * active one: once it settled, the process may already run the next turn.
+   */
+  const stopTurn = Effect.fn("ClaudeModelDowngrade.stopTurn")(function* (
+    context: C,
+    live: LiveLike,
+    failure: OrchestrationV2ProviderFailure,
+  ) {
+    const stillRunning = Effect.map(Ref.get(activeTurn), (active) => active === context);
+    stopped.add(context);
+    yield* live.query.interrupt.pipe(Effect.timeoutOption(STOP_WAIT), Effect.ignore);
+    if (!(yield* stillRunning)) return;
+    yield* live.query.close.pipe(Effect.timeoutOption(STOP_WAIT), Effect.ignore);
+    // A closed process ends its stream, and the adapter settles the turn from there.
+    yield* Effect.sleep(STOP_WAIT);
+    if (!(yield* stillRunning)) return;
+    yield* stop(context, failure, stillRunning);
+  });
 
   const refuse = Effect.fn("ClaudeModelDowngrade.refuse")(function* (
     context: C,
@@ -157,11 +188,14 @@ export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends 
     });
     if ((yield* Ref.get(activeTurn)) !== context) return;
     // The stop waits on frames the caller's handler reads, so it runs on its own fiber.
-    const stillRunning = Effect.map(Ref.get(activeTurn), (active) => active === context);
-    yield* stop(context, failure, stillRunning).pipe(Effect.forkIn(scope));
+    yield* stopTurn(context, live, failure).pipe(Effect.forkIn(scope));
   });
 
-  /** Reads one SDK frame of `context`'s turn; history replayed on resume is skipped. */
+  /**
+   * Reads one SDK frame of `context`'s turn. `replayed` frames (held subagent frames the adapter
+   * releases late) are skipped: the frames this reads, root replies and fallback notices, are
+   * never held.
+   */
   const observe = (
     context: C,
     live: LiveLike,
@@ -210,7 +244,7 @@ export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends 
 
   /**
    * The turn's settlement: a downgraded turn never completes, and a refused one that would
-   * complete is blocked. A cancelled turn stays cancelled.
+   * complete is blocked. A cancelled turn and a user Stop keep their outcome.
    */
   const settle = <
     T extends {
@@ -222,6 +256,8 @@ export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends 
     requested: T,
   ): T => {
     if (requested.status === "cancelled") return requested;
+    // A user Stop keeps its outcome; only a turn this guard stopped settles failed.
+    if (requested.status === "interrupted" && !stopped.has(requested.context)) return requested;
     const refusal = refused.get(requested.context);
     const failure =
       downgraded.get(requested.context) ??
