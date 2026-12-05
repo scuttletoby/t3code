@@ -1,0 +1,8 @@
+{
+  "why": "A handoff shows as one gray line, not a page of text (handoff, HO5 and #1529): one fork element first in UserMessageRow renders, for a handoff's first message, the line \"Context handed off\" with its token estimate and a fold chevron (a click folds out the hidden request, notes reply and handoff message) and, for the write turn's prompt, nothing; for both it hides every later sibling (upstream's \"New session\" divider, a model switch line and the bubble) with CSS and keeps their text out of thread find with upstream's own `data-thread-find-ignore` (find cannot open a CSS-hidden element; the line's own panel is the one copy find counts and opens) (fork/handoff/handoffDivider.tsx), so no upstream line moves or is re-indented. Any other message renders nothing there. JSX children cannot end in a // comment, so a JSX comment line marks the element.",
+  "added": [
+    "import * as ForkHandoffDivider from \"../fork/handoff/handoffDivider\"; // Fork (HO5)",
+    "{/* Fork (HO5): a handoff's first message shows \"Handoff N\" for the next divider. */}",
+    "<ForkHandoffDivider.Label row={row} />"
+  ]
+}

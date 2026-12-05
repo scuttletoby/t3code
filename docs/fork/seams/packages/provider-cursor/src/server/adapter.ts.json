@@ -1,0 +1,7 @@
+{
+  "why": "Fix for #846, the same race as the ACP adapter: at a turn's end the Cursor adapter caches the provider thread as active, and background-shell updates after the turn re-send it session-scoped. The cached snapshot is settled (idle) like the server's final write. One override line after upstream's status line, so no upstream line changes.",
+  "added": [
+    "// Fork: settled like the run's final write, since later shell updates re-send this.",
+    "...(input.threadDisposition === \"broken\" ? {} : { status: \"idle\" as const }),"
+  ]
+}

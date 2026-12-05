@@ -1,0 +1,7 @@
+{
+  "why": "Waiting on you applies the owner-question re-ask rule (fork file packages/contracts/src/forkOwnerQuestions.ts): a person's label after the last decision asks again, a bot's does not. Upstream's issue read already asks GitHub for each actor's __typename but drops it, so the page cannot tell a bot's label from a person's. The fork's line marks a bot actor with isBot, as upstream's pull request read does (gitHubPullRequestJson.ts toActor). Drop this seam when upstream's issue actors carry isBot.",
+  "added": [
+    "// Fork: a bot actor is marked, as on pull requests (owner questions' re-ask rule).",
+    "...(raw != null && \"__typename\" in raw && raw.__typename === \"Bot\" ? { isBot: true } : {}),"
+  ]
+}

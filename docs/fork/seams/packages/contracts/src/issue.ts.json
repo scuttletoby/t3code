@@ -1,0 +1,6 @@
+{
+  "why": "Waiting on you counts an owner decision only from the repository's owner, a member or a collaborator, as the owner-questions action does (fork file packages/contracts/src/forkOwnerQuestions.ts). An issue comment carries GitHub's author association in one optional field, read by the fork's own query (fork file packages/source-control-github/src/server/forkIssueCommentAuthors.ts); a tracker that does not say leaves it out. Drop this seam when upstream's comments carry an author association.",
+  "added": [
+    "authorAssociation: Schema.optionalKey(Schema.NullOr(Schema.String)), // Fork: owner questions"
+  ]
+}

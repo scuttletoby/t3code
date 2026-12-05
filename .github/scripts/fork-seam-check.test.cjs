@@ -1914,6 +1914,8 @@ test("a pull request's own list with a duplicate key is refused", () => {
     assert.equal(ownListProblem(text), undefined, text);
   }
   assert.equal(ownListProblem(realList().text), undefined);
+  // Main keeps one file per entry (#1390), so two changes to different entries never conflict.
+  assert.equal(realList().split, true);
 });
 const OWN = "this change's own .github/fork-seams.json";
 
