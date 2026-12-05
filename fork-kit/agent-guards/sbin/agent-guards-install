@@ -9,7 +9,7 @@ install copies bin/ (the six hooks, agent-guards-fast, agent-guards, facts, fork
 lib/agent_guards/, README.md, FACTS.md, COMMANDS.md and
 fork-kit/common/{machine_file,kit_install}.py of one release into /usr/local/libexec/agent-guards/versions/<sha>/
 (with MANIFEST.sha256 and the bytecode of BYTECODE, see kit_install.bytecode_files), checks the copy, switches the link `current` to it and links /usr/local/bin/<hook> and
-/usr/local/bin/{agent-guards,facts,fork-lens-packet,fork-ci-why,fork-clone,fork-precheck} to it. With --settings it also writes the hooks' Claude Code managed settings drop-in
+/usr/local/bin/{agent-guards,facts,fork-lens-packet,fork-ci-why,fork-clone,fork-precheck,fork-quickfix} to it. With --settings it also writes the hooks' Claude Code managed settings drop-in
 (/etc/claude-code/managed-settings.d/agent-guards.json), which every session of every user on the machine reads
 and only root can change, with the speed variables of the machine file's "agent-guards"."harnessEnv" as its "env"
 (defaults in agent_guards.config.HARNESS_ENV; a variable another managed settings file sets is left to it); --no-settings removes it. The choice is kept in /etc/agent-guards/config.json, so a run
@@ -44,7 +44,7 @@ except ImportError as e:     # a copy with a part missing: the bootstrap makes i
 
 HOOKS = wiring.HOOKS
 # Commands people and agents run, linked beside the hooks (the fork-* ones: COMMANDS.md, lib/agent_guards/kitcmds.py).
-COMMANDS = ('agent-guards', 'facts', 'fork-lens-packet', 'leak-scan', 'fork-ci-why', 'fork-clone', 'fork-precheck')
+COMMANDS = ('agent-guards', 'facts', 'fork-lens-packet', 'leak-scan', 'fork-ci-why', 'fork-clone', 'fork-precheck', 'fork-quickfix')
 HELPERS = (wiring.FAST, 'usage-guard')   # usage-guard is wired separately with its own account config
 
 
