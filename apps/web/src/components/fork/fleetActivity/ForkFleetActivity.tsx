@@ -10,6 +10,7 @@ import { threadRole } from "@t3tools/client-runtime/state/thread-roles";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { Link } from "@tanstack/react-router";
 
+import { useNowMinute } from "../../../hooks/useNowMinute";
 import { useClientSettings } from "../../../hooks/useSettings";
 import { useThreadShell, useThreadShells } from "../../../state/entities";
 import { ThreadDetailsSection } from "../../chat/ThreadDetailsSection";
@@ -21,6 +22,7 @@ import {
   type FleetThreadRef,
   fleetActivityView,
   fleetCountsText,
+  gardenerRunText,
 } from "./fleetActivity.logic";
 
 interface ForkFleetActivityProps {
@@ -74,6 +76,7 @@ function FleetActivityBody(props: {
       label: machine.label,
       online: machine.status.kind !== "unreachable",
       slotQueue: machine.status.kind === "answered" ? machine.status.answer.slotQueue : undefined,
+      gardeners: machine.status.kind === "answered" ? machine.status.answer.gardeners : undefined,
     })),
   });
   if (view === null) return null;
@@ -102,6 +105,7 @@ function ThreadLink(props: { readonly thread: FleetThreadRef; readonly className
 }
 
 function FleetActivityList({ view }: { readonly view: FleetActivityView }) {
+  const now = Date.parse(`${useNowMinute()}:00Z`);
   return (
     <div className="flex flex-col gap-1.5 px-2.5 text-xs">
       <p data-testid="fork-fleet-activity-counts">{fleetCountsText(view)}</p>
@@ -116,6 +120,36 @@ function FleetActivityList({ view }: { readonly view: FleetActivityView }) {
             </li>
           ))}
         </ul>
+      ) : null}
+      {view.gardener !== null ? (
+        <div className="flex min-w-0 flex-col" data-testid="fork-fleet-activity-gardener">
+          <span className="flex min-w-0 gap-1.5">
+            <span className="shrink-0 text-muted-foreground">Gardener</span>
+            <ThreadLink thread={view.gardener} />
+            {view.gardener.name !== null ? (
+              <span className="shrink-0 text-muted-foreground">{view.gardener.name}</span>
+            ) : null}
+            {view.gardener.reportUrl !== null ? (
+              <a
+                href={view.gardener.reportUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="shrink-0 underline-offset-2 hover:underline"
+              >
+                report
+              </a>
+            ) : null}
+          </span>
+          <span
+            className={
+              view.gardener.result === "failed"
+                ? "text-2xs text-destructive"
+                : "text-2xs text-muted-foreground"
+            }
+          >
+            {gardenerRunText(view.gardener, now)}
+          </span>
+        </div>
       ) : null}
       {view.machines.map((machine) => (
         <details

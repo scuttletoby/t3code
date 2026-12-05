@@ -2,9 +2,18 @@
  * Fork (fleet activity, fork issue 1533): an orchestrator's sub-orchestrators, then per online
  * machine the running threads under them, grouped by the nearest lead, and the slot filler's
  * queued items for them with why each waits. From thread shells, roles and `fork.workPanel`.
+ * Fork issue 1548: an orchestrator also shows its project's gardener thread and its last run.
  */
 import type { ResolvedThreadRoles } from "@t3tools/client-runtime/state/thread-roles";
-import type { EnvironmentId, ForkSlotQueue, ProjectId, ThreadId } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  ForkGardenerRun,
+  ForkSlotQueue,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
+
+import { formatAge } from "../workPanel/workPanel.logic";
 
 /** A thread as this view reads it. */
 export interface FleetThread {
@@ -27,6 +36,8 @@ export interface FleetMachineInput {
   readonly online: boolean;
   /** The machine's slot filler queue; absent where none runs or it has not answered. */
   readonly slotQueue?: ForkSlotQueue | undefined;
+  /** The machine's gardener runs (machine file `gardener` section); absent where none is set up. */
+  readonly gardeners?: ReadonlyArray<ForkGardenerRun> | undefined;
 }
 
 export interface FleetThreadRef {
@@ -39,6 +50,18 @@ export interface FleetSubOrchestrator extends FleetThreadRef {
   readonly running: boolean;
   /** Running threads under it, on every machine. */
   readonly runningUnder: number;
+}
+
+/** The project's gardener thread and, where its machine names that thread, its last run. */
+export interface FleetGardener extends FleetThreadRef {
+  readonly running: boolean;
+  /** The gardener project's name in the machine file; `null`: no project there names this thread. */
+  readonly name: string | null;
+  readonly lastRunAt: number | null;
+  readonly result: ForkGardenerRun["result"];
+  readonly findings: number;
+  readonly why: string | null;
+  readonly reportUrl: string | null;
 }
 
 export interface FleetGroup {
@@ -66,6 +89,8 @@ export interface FleetMachineView {
 
 export interface FleetActivityView {
   readonly subOrchestrators: ReadonlyArray<FleetSubOrchestrator>;
+  /** The project's gardener (an orchestrator's view only). */
+  readonly gardener: FleetGardener | null;
   /** Online machines, those with work first, then by name. */
   readonly machines: ReadonlyArray<FleetMachineView>;
   readonly offline: ReadonlyArray<string>;
@@ -116,6 +141,31 @@ export function fleetActivityView(input: {
       if (leaderId !== open.id || sub === undefined || sub.projectId !== open.projectId) continue;
       subs.push(sub);
       leads.set(key(sub.environmentId, sub.id), sub);
+    }
+  }
+
+  // The gardener: one per orchestrator, a thread of the same project on the same machine; its run
+  // comes from that machine's answer, matched by the thread the machine file names.
+  let gardener: FleetGardener | null = null;
+  if (isOrchestrator) {
+    for (const [gardenerId, leaderId] of roles.gardeners ?? []) {
+      const shell = byKey.get(key(open.environmentId, gardenerId));
+      if (leaderId !== open.id || shell === undefined || shell.projectId !== open.projectId)
+        continue;
+      const run = input.machines
+        .find((machine) => machine.environmentId === open.environmentId)
+        ?.gardeners?.find((candidate) => candidate.threadId === gardenerId);
+      gardener = {
+        ...refOf(shell),
+        running: shell.running,
+        name: run?.name ?? null,
+        lastRunAt: run?.lastRunAt ?? null,
+        result: run?.result ?? null,
+        findings: run?.findings ?? 0,
+        why: run?.why ?? null,
+        reportUrl: run?.reportUrl ?? null,
+      };
+      break;
     }
   }
 
@@ -190,6 +240,7 @@ export function fleetActivityView(input: {
         runningUnder: runningUnder.get(key(sub.environmentId, sub.id)) ?? 0,
       }))
       .toSorted((a, b) => a.title.localeCompare(b.title)),
+    gardener,
     machines,
     offline: offline.toSorted((a, b) => a.localeCompare(b)),
     running: machines.reduce((sum, m) => sum + m.running, 0),
@@ -217,4 +268,23 @@ export function fleetCountsText(view: FleetActivityView): string {
     `${view.queued} queued`,
   ];
   return parts.join(" · ");
+}
+
+/** The gardener row's second line: its last run's result and age, or why it shows none. */
+export function gardenerRunText(gardener: FleetGardener, now: number): string {
+  if (gardener.name === null) {
+    return "no gardener project on this machine names this thread (machine file `thread` key)";
+  }
+  if (gardener.result === null || gardener.lastRunAt === null) {
+    if (gardener.result !== "failed") return "no run yet";
+    return gardener.why === null ? "failed" : `failed: ${gardener.why}`;
+  }
+  const result =
+    gardener.result === "findings"
+      ? plural(gardener.findings, "finding", "findings")
+      : gardener.result === "failed"
+        ? "failed"
+        : "ok";
+  const line = `${result} · last run ${formatAge(now - gardener.lastRunAt)} ago`;
+  return gardener.result === "failed" && gardener.why !== null ? `${line} · ${gardener.why}` : line;
 }
