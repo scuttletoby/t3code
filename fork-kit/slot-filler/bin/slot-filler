@@ -4802,7 +4802,8 @@ def add_problem(f, it, backlog):
 
 def lacks_workflow_known(f, name):
     """Whether the machine is known, without asking anything, to lack workflowPush: this machine's token scopes as
-    last measured (capabilities.json, while kept) have no workflow scope. A linked machine's facts are read only by
+    last measured (capabilities.json, while kept, for the token gh gives now) have no workflow scope. A linked
+    machine's facts are read only by
     a run (from its T3), so add counts it as one that may have it."""
     if f.cfg['machines'][name].get('environmentId'):
         return False
@@ -4811,6 +4812,8 @@ def lacks_workflow_known(f, name):
     except (OSError, ValueError, AttributeError):
         return False
     if not (isinstance(c, dict) and isinstance(c.get('at'), (int, float))):
+        return False
+    if c.get('token') is not None and c.get('token') != f.w.fingerprint():   # measured for another token
         return False
     can = c.get('canPushWorkflows', ('workflow' in c['scopes']) if isinstance(c.get('scopes'), list) else None)
     return 0 <= f.w.now().timestamp() - c['at'] < CAPS_TTL_S and can is False
@@ -4983,7 +4986,8 @@ def probe_workflows(path, machine=None, label=False, world=None, out=None):
     """`slot-filler probe-workflows`: this machine's workflow-push record (workflow_record), measured again when
     stale, as one line; 0 when it can push workflow files, 1 when not or unknown. `--label` never measures (a
     factsCommand must answer within 5 seconds): it prints the placement labels for a facts script, LABEL_TOKEN with
-    the token's fingerprint, and LABEL_WORKFLOW while the record says yes for that same token. Needs only `stateDir`
+    the token's fingerprint, and LABEL_WORKFLOW while the record says yes for that same token and is kept (younger
+    than CAPS_TTL_S, no newer refused push), so a yes is never advertised past its age. Needs only `stateDir`
     and `repo` of the config, so a linked machine without a queue runs it too."""
     out = out or sys.stdout
     try:
@@ -5001,13 +5005,11 @@ def probe_workflows(path, machine=None, label=False, world=None, out=None):
     state = expand(cfg['stateDir'])
     caps = os.path.join(state, 'capabilities.json')
     if label:
-        c, _ = workflow_record(caps, name, w, ask=False)
+        c, fresh = workflow_record(caps, name, w, ask=False)   # fresh: this token, kept (CAPS_TTL_S), not refused
         fp = w.fingerprint()
-        refused = c.get('refusedAt')
         if fp:
             print(LABEL_TOKEN + fp, file=out)
-        if (fp and c.get('canPushWorkflows') is True and c.get('token') == fp
-                and not (isinstance(refused, (int, float)) and refused >= (c.get('at') or 0))):
+        if fp and fresh and c.get('canPushWorkflows') is True:
             print(LABEL_WORKFLOW, file=out)
         return 0
     os.makedirs(state, exist_ok=True)

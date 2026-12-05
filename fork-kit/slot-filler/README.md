@@ -365,9 +365,12 @@ nobody measured counts as "cannot".
 - **A linked machine:** the placement label `github-scope:workflow` its T3 reports. Its `factsCommand` (see
   [placement-facts](../placement-facts/README.md)) prints it with one line: `slot-filler probe-workflows --label`.
   That needs only a config with `stateDir` (and `repo`) there, prints `github-token:<fingerprint>`, and adds
-  `github-scope:workflow` while that machine's record says yes for that same token. It measures nothing (a facts
-  read must answer within 5 seconds), so measure on that machine with `slot-filler probe-workflows` (once, after a
-  token change, and from its timer if you like): one line, exit 0 when it can, 1 when not or unknown.
+  `github-scope:workflow` while that machine's record says yes for that same token and is kept (under 6 hours old,
+  no newer refused push). It measures nothing (a facts read must answer within 5 seconds), so run
+  `slot-filler probe-workflows` on that machine from its timer, more often than every 6 hours (a record past its age
+  drops the label until it is measured again; a fine-grained token keeps its fingerprint when its workflow
+  permission is taken away, so only a new measurement sees that): one line, exit 0 when it can, 1 when not or
+  unknown.
 - **The machine list:** `slot-filler status` shows each machine's answer: `workflow push yes (push probe, token
   sha256:…, measured …)` here (from the record, measuring nothing), `workflow push no (its facts)` on a linked one.
 

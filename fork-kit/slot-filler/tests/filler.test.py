@@ -1740,7 +1740,10 @@ class AddItem(Base):
         self.write('state/capabilities.json', json.dumps({'local': {'scopes': ['repo', 'workflow'],
                                                                     'at': self.w.now().timestamp()}}))
         self.assertEqual(self.add(self.spec('n3', needs=['workflowPush'], machines=['local']))[0], 0)
-        self.assertEqual(self.queue_names(), ['j2.json', 'n2.json', 'n3.json', 'p2.json'])
+        self.write('state/capabilities.json', json.dumps({'local': {         # a no for another token: not known
+            'canPushWorkflows': False, 'how': 'push probe', 'token': 'sha256:0000ffff0000', 'at': self.w.now().timestamp()}}))
+        self.assertEqual(self.add(self.spec('n4', needs=['workflowPush'], machines=['local']))[0], 0)
+        self.assertEqual(self.queue_names(), ['j2.json', 'n2.json', 'n3.json', 'n4.json', 'p2.json'])
 
     def test_check_writes_nothing(self):
         it = self.spec('w1')
@@ -4915,6 +4918,9 @@ class Memory(Base):
         self.assertEqual(probe(label=True)[1], 'github-token:sha256:aaaaaaaaaaaa\ngithub-scope:workflow\n')
         self.w.token_fp = 'sha256:bbbbbbbbbbbb'             # a new token: no scope label until measured again
         self.assertEqual(probe(label=True)[1], 'github-token:sha256:bbbbbbbbbbbb\n')
+        self.w.token_fp = 'sha256:aaaaaaaaaaaa'
+        self.w.now = lambda: NOW + datetime.timedelta(hours=7)   # the same token's yes, past its age: no scope label
+        self.assertEqual(probe(label=True)[1], 'github-token:sha256:aaaaaaaaaaaa\n')
 
     def test_an_item_written_while_a_pass_runs_gets_another_pass_at_once(self):
         self.item('w1')
