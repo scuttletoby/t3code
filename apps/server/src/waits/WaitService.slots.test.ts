@@ -562,7 +562,7 @@ describe("WaitService slot waits", () => {
       }),
   );
 
-  it.effect("waits off (the default): no store read or written, its held slots do not count", () =>
+  it.effect("waits off: no store read or written, its held slots do not count", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW);
       const world = newWorld();
@@ -592,7 +592,10 @@ describe("WaitService slot waits", () => {
       );
       const before = store.files.get(FILE);
       const send = fakeDelivery();
-      const settings = { agentSlots: { enabled: true, maxPerMachine: 1 } };
+      const settings = {
+        waitFor: { enabled: false },
+        agentSlots: { enabled: true, mode: "fixed", maxPerMachine: 1, minFreeMemoryMb: 0 },
+      };
       yield* Effect.gen(function* () {
         const { delegate, service } = yield* startService(store.fs, send.delivery);
         assert.strictEqual(yield* delegate(OUTSIDER), "allow");
@@ -600,11 +603,9 @@ describe("WaitService slot waits", () => {
         assert.deepStrictEqual(store.counts, { reads: 0, writes: 0 });
         assert.strictEqual(store.files.get(FILE), before);
       }).pipe(Effect.provide(serverLayer(world, settings)));
-      // Slots off too: nothing is counted at all (fixed mode; the default enforces the capacity
-      // rule, see SlotObserver.test.ts).
+      // Slots off too: nothing is counted at all (fixed mode).
       for (const off of [
-        { agentSlots: { mode: "fixed" } },
-        { agentSlots: { enabled: false, mode: "fixed" } },
+        { waitFor: { enabled: false }, agentSlots: { enabled: false, mode: "fixed" } },
       ]) {
         world.snapshotReads = 0;
         yield* Effect.gen(function* () {

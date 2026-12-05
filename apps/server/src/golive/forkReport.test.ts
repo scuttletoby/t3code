@@ -301,12 +301,12 @@ describe("__fork-report writes nothing", () => {
         },
         fork: {
           features: {
-            agentSlots: "off",
+            agentSlots: "on",
             waitFor: "off",
-            usagePacingGate: "off",
+            usagePacingGate: "advise",
             automaticUpdates: "off",
           },
-          featuresOn: [],
+          featuresOn: ["agentSlots", "usagePacingGate", "reviewRules", "activityProbe"],
           keysInFile: ["waitFor"],
         },
       });
@@ -528,7 +528,13 @@ describe("__fork-report on old, newer and empty state", () => {
       expect(report.home.exists).toBe(false);
       expect(report.database.state).toBe("missing");
       expect(report.settings.state).toBe("missing");
-      expect(report.fork.featuresOn).toEqual([]);
+      expect(report.fork.featuresOn).toEqual([
+        "agentSlots",
+        "waitFor",
+        "usagePacingGate",
+        "reviewRules",
+        "activityProbe",
+      ]);
       expect(report.problems.map((problem: { code: string }) => problem.code)).toEqual([
         "home-missing",
       ]);
@@ -697,16 +703,16 @@ describe("__fork-report on old, newer and empty state", () => {
     expect(report.settings.state).toBe("missing");
     expect(report.settings.parseWarning).toBeNull();
     expect(report.fork.features).toEqual({
-      agentSlots: "off",
-      waitFor: "off",
-      usagePacingGate: "off",
+      agentSlots: "on",
+      waitFor: "on",
+      usagePacingGate: "advise",
       accountOrder: "off",
       automaticUpdates: "off",
-      reviewRules: "off",
+      reviewRules: "on",
       handoff: "off",
       playtest: "off",
       modelPolicy: "off",
-      activityProbe: "off",
+      activityProbe: "on",
       stopFinishedChildren: "off",
       childPullRequestWatch: "off",
       armedSweep: "off",
@@ -990,16 +996,31 @@ describe("__fork-report on a home a start could not write", () => {
 });
 
 describe("__fork-report settings", () => {
-  const settingsReport = (settings: unknown) =>
-    readForkReport(makeHome({ settings: JSON.stringify(settings) }));
+  const ALL_OFF = {
+    agentSlots: { enabled: false },
+    waitFor: { enabled: false },
+    usagePacingGate: "off",
+    reviewRules: { preset: "off" },
+    activityProbe: false,
+  };
+  const settingsReport = (settings: Record<string, unknown>, { raw = false } = {}) =>
+    readForkReport(
+      makeHome({ settings: JSON.stringify(raw ? settings : { ...ALL_OFF, ...settings }) }),
+    );
 
   it("names each fork feature that is on, including a retired key the load renames", () => {
-    const report = settingsReport({
-      agentSlots: { enabled: true, maxPerMachine: 4 },
-      usagePacingGate: "advise",
-      autoUpdateServer: true,
-      automaticUpdatesQuietCommand: "/secret/path quiet",
-    });
+    const report = settingsReport(
+      {
+        agentSlots: { enabled: true, maxPerMachine: 4 },
+        waitFor: { enabled: false },
+        usagePacingGate: "advise",
+        reviewRules: { preset: "off" },
+        activityProbe: false,
+        autoUpdateServer: true,
+        automaticUpdatesQuietCommand: "/secret/path quiet",
+      },
+      { raw: true },
+    );
 
     expect(report.fork.featuresOn).toEqual(["agentSlots", "usagePacingGate", "automaticUpdates"]);
     expect(report.fork.featuresWhere).toEqual({
@@ -1010,8 +1031,11 @@ describe("__fork-report settings", () => {
     expect(report.fork.keysInFile).toEqual([
       "autoUpdateServer",
       "automaticUpdatesQuietCommand",
+      "activityProbe",
       "usagePacingGate",
+      "waitFor",
       "agentSlots",
+      "reviewRules",
     ]);
     expect(report.fork.settings).toMatchObject({
       automaticUpdatesQuietCommandSet: true,
@@ -1229,7 +1253,13 @@ describe("__fork-report settings", () => {
 
     expect(report.settings.parseWarning).not.toBeNull();
     expect(report.problems.map((problem) => problem.code)).toEqual(["settings-unreadable"]);
-    expect(report.fork.featuresOn).toEqual([]);
+    expect(report.fork.featuresOn).toEqual([
+      "agentSlots",
+      "waitFor",
+      "usagePacingGate",
+      "reviewRules",
+      "activityProbe",
+    ]);
     expect(report.settings.providerInstances).toEqual([]);
 
     // Every interval is then at its default anyway, so none is named, whether the decode or the
@@ -1275,7 +1305,14 @@ describe("__fork-report settings", () => {
       expect(report.settings.parseWarning).not.toBeNull();
       expect(report.problems.map((problem) => problem.code)).toEqual(["settings-unreadable"]);
       // As the load's fallback: a file that does not parse may hold a policy, so it fails closed.
-      expect(report.fork.featuresOn).toEqual(["modelPolicy"]);
+      expect(report.fork.featuresOn).toEqual([
+        "agentSlots",
+        "waitFor",
+        "usagePacingGate",
+        "reviewRules",
+        "modelPolicy",
+        "activityProbe",
+      ]);
       expect(report.ok).toBe(false);
     }
   });
@@ -1287,7 +1324,13 @@ describe("__fork-report settings", () => {
 
     expect(report.settings.parseWarning).toBeNull();
     expect(report.fork.keysInFile).toEqual(["agentSlots"]);
-    expect(report.fork.featuresOn).toEqual(["agentSlots"]);
+    expect(report.fork.featuresOn).toEqual([
+      "agentSlots",
+      "waitFor",
+      "usagePacingGate",
+      "reviewRules",
+      "activityProbe",
+    ]);
   });
 
   it("reports a settings.json it cannot read instead of failing", () => {
@@ -1400,7 +1443,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer))(
         } as const;
         const home = tempDir();
         NodeFS.mkdirSync(NodePath.join(home, "userdata"));
-        NodeFS.writeFileSync(settingsPathOf(home), '{ "agentSlots": { "enabled": false } }');
+        NodeFS.writeFileSync(
+          settingsPathOf(home),
+          JSON.stringify({
+            agentSlots: { enabled: false },
+            usagePacingGate: "off",
+            reviewRules: { preset: "off" },
+            activityProbe: false,
+          }),
+        );
         const managed = managedOf(document.settings);
 
         const report = readForkReport(home, managed);
@@ -1421,7 +1472,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer))(
         // Through the real command, which reads the policy a start would.
         const policyPath = NodePath.join(tempDir(), "policy.json");
         NodeFS.writeFileSync(policyPath, JSON.stringify(document));
-        NodeFS.writeFileSync(settingsPathOf(home), '{ "agentSlots": { "enabled": false } }');
+        NodeFS.writeFileSync(
+          settingsPathOf(home),
+          JSON.stringify({
+            agentSlots: { enabled: false },
+            usagePacingGate: "off",
+            reviewRules: { preset: "off" },
+            activityProbe: false,
+          }),
+        );
         const viaCli = yield* reportThroughCli(home, policyPath);
         expect(viaCli.exitCode).toBe(0);
         expect(viaCli.report.fork.featuresWhere).toEqual({
@@ -1443,6 +1502,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer))(
         NodeFS.writeFileSync(
           settingsPathOf(home),
           JSON.stringify({
+            agentSlots: { enabled: false },
+            waitFor: { enabled: false },
+            usagePacingGate: "off",
+            activityProbe: false,
+            reviewRules: { preset: "off" },
             projectSettingsOverrides: { "project-1": { reviewRules: { preset: "off" } } },
           }),
         );

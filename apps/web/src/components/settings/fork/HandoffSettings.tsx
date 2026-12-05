@@ -17,7 +17,7 @@ import { useThreadShells } from "../../../state/entities";
 import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../../ui/select";
-import { SettingResetButton, SettingsSection } from "../settingsLayout";
+import { SettingResetButton } from "../settingsLayout";
 import { useSearchableSetting } from "../settingsSearch";
 import {
   useClearScopedSettings,
@@ -27,7 +27,7 @@ import {
   useUpdateScopedSettings,
 } from "../useScopedSettings";
 import { CommitTextField } from "./CommitTextField";
-import { BoundedNumberField, ForkAdvanced, ForkRow, OptionLines, useSubRowReset } from "./ForkRow";
+import { BoundedNumberField, ForkRow, useSubRowReset } from "./ForkRow";
 import {
   HANDOFF_MODE_OPTIONS,
   HANDOFF_ROLES_INHERIT_LABEL,
@@ -120,21 +120,13 @@ function ModeSelect({
   );
 }
 
-export function HandoffSettings({ isProjectScope }: { readonly isProjectScope: boolean }) {
+export function HandoffPrimaryRows({ isProjectScope }: { readonly isProjectScope: boolean }) {
   const searchableSetting = useSearchableSetting();
   const updateSettings = useUpdateScopedSettings();
   const clearScopedSettings = useClearScopedSettings();
   const source = useScopedSettingSource(["handoff"]);
   const mixed = useScopedSettingsMixed(["handoff"]) || source === "mixed";
   const shown = useScopedSettings((settings) => settings.handoff);
-  const titles = new Map(useThreadShells().map((thread) => [thread.id as string, thread.title]));
-  const [threadDraft, setThreadDraft] = useState<{ id: string; mode: HandoffMode }>({
-    id: "",
-    mode: "compact",
-  });
-  const [threadError, setThreadError] = useState<string | null>(null);
-  const [sourceError, setSourceError] = useState<string | null>(null);
-
   const save = (next: HandoffValue, options?: { onFailed?: () => void; onSaved?: () => void }) =>
     updateSettings({ handoff: next }, options);
   const subRowReset = useSubRowReset(
@@ -148,51 +140,29 @@ export function HandoffSettings({ isProjectScope }: { readonly isProjectScope: b
     : source === "project"
       ? " This project's value replaces the environment's whole."
       : " A change here gives this project its own copy of the environment's value.";
-  const rows = handoffThreadRows(shown.threads, titles);
-  const addThread = () => {
-    const problem = threadModeProblem(shown, threadDraft.id);
-    if (problem !== null) {
-      setThreadError(problem);
-      return;
-    }
-    setThreadError(null);
-    const id = threadDraft.id;
-    // The typed id stays until the save is through, so a refused save keeps it to try again.
-    save(withThreadMode(shown, id.trim(), threadDraft.mode), {
-      onSaved: () => setThreadDraft((draft) => (draft.id === id ? { ...draft, id: "" } : draft)),
-    });
-  };
 
   if (mixed) {
     return (
-      <SettingsSection id="handoff-section" title="Handoff instead of compaction">
-        <ForkRow
-          serverScoped
-          {...searchableSetting("handoff")}
-          settingKeys={["handoff"]}
-          lockPaths={["handoff"]}
-          mixed
-          description={MIXED}
-        />
-      </SettingsSection>
+      <ForkRow
+        serverScoped
+        {...searchableSetting("handoff")}
+        settingKeys={["handoff"]}
+        lockPaths={["handoff"]}
+        mixed
+        description={MIXED}
+      />
     );
   }
 
   return (
-    <SettingsSection id="handoff-section" title="Handoff instead of compaction">
+    <>
       <ForkRow
         serverScoped
         {...searchableSetting("handoff")}
         settingKeys={["handoff"]}
         lockPaths={["handoff"]}
         onResetOverride={() => clearScopedSettings(["handoff"])}
-        description={
-          <OptionLines
-            options={HANDOFF_MODE_OPTIONS}
-            selected={shown.mode}
-            tail={`${defaultIs("handoff")}${scopeNote}`}
-          />
-        }
+        description={`Move long threads to a fresh session with a written handoff instead of compacting. ${defaultIs("handoff")}${scopeNote}`}
         resetAction={
           !isProjectScope && shown.mode !== DEFAULT_HANDOFF_SETTINGS.mode ? (
             <SettingResetButton
@@ -214,8 +184,18 @@ export function HandoffSettings({ isProjectScope }: { readonly isProjectScope: b
         // Not settingKeys: upstream's reset there would clear the project's whole override.
         managedPaths={["handoff"]}
         lockPaths={["handoff"]}
-        resetAction={subRowReset(["roles"], "Reset the role threads' mode to the environment's")}
-        description="The assistant and each project's orchestrator (the calm sidebar's roles) take this mode. A thread's own choice below still wins."
+        resetAction={
+          subRowReset(["roles"], "Reset the role threads' mode to the environment's") ??
+          (!isProjectScope && shown.roles !== DEFAULT_HANDOFF_SETTINGS.roles ? (
+            <SettingResetButton
+              ariaLabel="Reset role threads handoff mode to default"
+              onClick={() =>
+                save(withRolesMode(shown, DEFAULT_HANDOFF_SETTINGS.roles ?? "inherit"))
+              }
+            />
+          ) : null)
+        }
+        description={`Mode for the assistant and each project's orchestrator. A thread's own choice still wins. ${defaultIs("handoffRoles")}`}
         control={
           <RolesSelect
             value={shown.roles ?? "inherit"}
@@ -223,9 +203,50 @@ export function HandoffSettings({ isProjectScope }: { readonly isProjectScope: b
           />
         }
       />
+    </>
+  );
+}
+
+export function HandoffAdvancedRows({ isProjectScope }: { readonly isProjectScope: boolean }) {
+  const searchableSetting = useSearchableSetting();
+  const updateSettings = useUpdateScopedSettings();
+  const source = useScopedSettingSource(["handoff"]);
+  const mixed = useScopedSettingsMixed(["handoff"]) || source === "mixed";
+  const shown = useScopedSettings((settings) => settings.handoff);
+  const titles = new Map(useThreadShells().map((thread) => [thread.id as string, thread.title]));
+  const [threadDraft, setThreadDraft] = useState<{ id: string; mode: HandoffMode }>({
+    id: "",
+    mode: "compact",
+  });
+  const [threadError, setThreadError] = useState<string | null>(null);
+  const [sourceError, setSourceError] = useState<string | null>(null);
+
+  const save = (next: HandoffValue, options?: { onFailed?: () => void; onSaved?: () => void }) =>
+    updateSettings({ handoff: next }, options);
+  const subRowReset = useSubRowReset(
+    "handoff",
+    shown,
+    isProjectScope && source === "project",
+    save,
+  );
+  if (mixed) return null;
+  const rows = handoffThreadRows(shown.threads, titles);
+  const addThread = () => {
+    const problem = threadModeProblem(shown, threadDraft.id);
+    if (problem !== null) {
+      setThreadError(problem);
+      return;
+    }
+    setThreadError(null);
+    const id = threadDraft.id;
+    save(withThreadMode(shown, id.trim(), threadDraft.mode), {
+      onSaved: () => setThreadDraft((draft) => (draft.id === id ? { ...draft, id: "" } : draft)),
+    });
+  };
+  return (
+    <>
       <ForkRow
         {...searchableSetting("handoff-threads")}
-        // Not settingKeys: upstream's reset there would clear the project's whole override.
         managedPaths={["handoff"]}
         lockPaths={["handoff"]}
         resetAction={subRowReset(["threads"], "Reset thread modes to the environment's")}
@@ -290,140 +311,131 @@ export function HandoffSettings({ isProjectScope }: { readonly isProjectScope: b
           ) : null}
         </div>
       </ForkRow>
-      <ForkAdvanced
-        targetIds={["handoff-size", "handoff-idle", "handoff-source", "handoff-instructions"]}
-        problem={handoffSourceProblem(shown.source, shown.command)}
+      <ForkRow
+        {...searchableSetting("handoff-size")}
+        managedPaths={["handoff"]}
+        lockPaths={["handoff"]}
+        resetAction={subRowReset(["sizeTokens"], "Reset handoff size to the environment's")}
+        description={`A turn that ends with the thread at this size hands off. Default: ${DEFAULT_HANDOFF_SETTINGS.sizeTokens.toLocaleString("en")} tokens.`}
+        control={
+          <div className="flex items-center gap-2">
+            <BoundedNumberField
+              labels={{
+                decrease: "Decrease handoff size",
+                input: "Handoff size in tokens",
+                increase: "Increase handoff size",
+              }}
+              value={shown.sizeTokens}
+              min={HANDOFF_MIN_TOKENS}
+              step={10_000}
+              bound={(value) => boundHandoffTokens(value, false)}
+              onCommit={(value, options) => save({ ...shown, sizeTokens: value }, options)}
+            />
+            <span className="text-xs text-muted-foreground">tokens</span>
+          </div>
+        }
+      />
+      <ForkRow
+        {...searchableSetting("handoff-idle")}
+        managedPaths={["handoff"]}
+        lockPaths={["handoff"]}
+        resetAction={subRowReset(["idleTokens"], "Reset idle handoff size to the environment's")}
+        description={`An idle thread at least this big hands off before its prompt cache runs out. 0: never; otherwise at least ${HANDOFF_MIN_TOKENS.toLocaleString("en")}. Default: ${DEFAULT_HANDOFF_SETTINGS.idleTokens.toLocaleString("en")} tokens.`}
+        control={
+          <div className="flex items-center gap-2">
+            <BoundedNumberField
+              labels={{
+                decrease: "Decrease idle handoff size",
+                input: "Idle handoff size in tokens",
+                increase: "Increase idle handoff size",
+              }}
+              value={shown.idleTokens}
+              min={0}
+              step={5_000}
+              bound={(value) => boundHandoffTokens(value, true)}
+              onCommit={(value, options) => save({ ...shown, idleTokens: value }, options)}
+            />
+            <span className="text-xs text-muted-foreground">tokens</span>
+          </div>
+        }
+      />
+      <ForkRow
+        {...searchableSetting("handoff-source")}
+        managedPaths={["handoff"]}
+        lockPaths={["handoff"]}
+        resetAction={subRowReset(
+          ["source", "command"],
+          "Reset the handoff writer to the environment's",
+        )}
+        description="Who writes the note: no one (the new session gets T3's state and the recent conversation only), the old session in one last turn, or a read-only program (one argument per line, its full path first)."
+        control={
+          <Select
+            value={shown.source}
+            onValueChange={(next) => {
+              if (next === null || next === shown.source) return;
+              const problem = handoffSourceProblem(next as HandoffSource, shown.command);
+              setSourceError(problem);
+              if (problem === null) save({ ...shown, source: next as HandoffSource });
+            }}
+          >
+            <SelectTrigger size="sm" className="w-full sm:w-40" aria-label="Handoff written by">
+              <SelectValue>{SOURCE_LABELS[shown.source]}</SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              {(Object.keys(SOURCE_LABELS) as HandoffSource[]).map((value) => (
+                <SelectItem hideIndicator key={value} value={value}>
+                  {SOURCE_LABELS[value]}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        }
       >
-        <ForkRow
-          {...searchableSetting("handoff-size")}
-          // Not settingKeys: upstream's reset there would clear the project's whole override.
-          managedPaths={["handoff"]}
-          lockPaths={["handoff"]}
-          resetAction={subRowReset(["sizeTokens"], "Reset handoff size to the environment's")}
-          description={`A turn that ends with the thread at this size hands off. Default: ${DEFAULT_HANDOFF_SETTINGS.sizeTokens.toLocaleString("en")} tokens.`}
-          control={
-            <div className="flex items-center gap-2">
-              <BoundedNumberField
-                labels={{
-                  decrease: "Decrease handoff size",
-                  input: "Handoff size in tokens",
-                  increase: "Increase handoff size",
-                }}
-                value={shown.sizeTokens}
-                min={HANDOFF_MIN_TOKENS}
-                step={10_000}
-                bound={(value) => boundHandoffTokens(value, false)}
-                onCommit={(value, options) => save({ ...shown, sizeTokens: value }, options)}
-              />
-              <span className="text-xs text-muted-foreground">tokens</span>
-            </div>
-          }
-        />
-        <ForkRow
-          {...searchableSetting("handoff-idle")}
-          // Not settingKeys: upstream's reset there would clear the project's whole override.
-          managedPaths={["handoff"]}
-          lockPaths={["handoff"]}
-          resetAction={subRowReset(["idleTokens"], "Reset idle handoff size to the environment's")}
-          description={`An idle thread at least this big hands off before its prompt cache runs out. 0: never; otherwise at least ${HANDOFF_MIN_TOKENS.toLocaleString("en")}. Default: ${DEFAULT_HANDOFF_SETTINGS.idleTokens.toLocaleString("en")} tokens.`}
-          control={
-            <div className="flex items-center gap-2">
-              <BoundedNumberField
-                labels={{
-                  decrease: "Decrease idle handoff size",
-                  input: "Idle handoff size in tokens",
-                  increase: "Increase idle handoff size",
-                }}
-                value={shown.idleTokens}
-                min={0}
-                step={5_000}
-                bound={(value) => boundHandoffTokens(value, true)}
-                onCommit={(value, options) => save({ ...shown, idleTokens: value }, options)}
-              />
-              <span className="text-xs text-muted-foreground">tokens</span>
-            </div>
-          }
-        />
-        <ForkRow
-          {...searchableSetting("handoff-source")}
-          // Not settingKeys: upstream's reset there would clear the project's whole override.
-          managedPaths={["handoff"]}
-          lockPaths={["handoff"]}
-          resetAction={subRowReset(
-            ["source", "command"],
-            "Reset the handoff writer to the environment's",
-          )}
-          description="Who writes the note: no one (the new session gets T3's state and the recent conversation only), the old session in one last turn, or a read-only program (one argument per line, its full path first)."
-          control={
-            <Select
-              value={shown.source}
-              onValueChange={(next) => {
-                if (next === null || next === shown.source) return;
-                const problem = handoffSourceProblem(next as HandoffSource, shown.command);
-                setSourceError(problem);
-                if (problem === null) save({ ...shown, source: next as HandoffSource });
-              }}
-            >
-              <SelectTrigger size="sm" className="w-full sm:w-40" aria-label="Handoff written by">
-                <SelectValue>{SOURCE_LABELS[shown.source]}</SelectValue>
-              </SelectTrigger>
-              <SelectPopup align="end" alignItemWithTrigger={false}>
-                {(Object.keys(SOURCE_LABELS) as HandoffSource[]).map((value) => (
-                  <SelectItem hideIndicator key={value} value={value}>
-                    {SOURCE_LABELS[value]}
-                  </SelectItem>
-                ))}
-              </SelectPopup>
-            </Select>
-          }
-        >
-          <div className="grid gap-1 pb-2">
-            <CommitTextField
-              multiline
-              value={formatArgvLines(shown.command)}
-              ariaLabel="Handoff command, one argument per line"
-              placeholder={"/usr/local/bin/write-handoff\n--thread"}
-              onCommit={(text, revert) => {
-                const command = parseArgvLines(text);
-                const problem = handoffSourceProblem(shown.source, command);
-                if (problem !== null) return problem;
-                const { command: _old, ...rest } = shown;
-                save(command === undefined ? rest : { ...rest, command }, { onFailed: revert });
-                return null;
-              }}
-            />
-            {sourceError !== null ? (
-              <p role="alert" className="text-xs text-destructive-foreground">
-                {sourceError}
-              </p>
-            ) : null}
-          </div>
-        </ForkRow>
-        <ForkRow
-          {...searchableSetting("handoff-instructions")}
-          // Not settingKeys: upstream's reset there would clear the project's whole override.
-          managedPaths={["handoff"]}
-          lockPaths={["handoff"]}
-          resetAction={subRowReset(
-            ["instructions"],
-            "Reset handoff instructions to the environment's",
-          )}
-          description={`What the old session is asked to write, when it writes the note. Empty: T3's built-in text. ${defaultIs("handoffInstructions")}`}
-        >
-          <div className="pb-2">
-            <CommitTextField
-              multiline
-              value={shown.instructions}
-              ariaLabel="Handoff instructions"
-              onCommit={(text, revert) => {
-                if (text.trim().length > 8000) return "At most 8000 characters.";
-                save({ ...shown, instructions: text.trim() }, { onFailed: revert });
-                return null;
-              }}
-            />
-          </div>
-        </ForkRow>
-      </ForkAdvanced>
-    </SettingsSection>
+        <div className="grid gap-1 pb-2">
+          <CommitTextField
+            multiline
+            value={formatArgvLines(shown.command)}
+            ariaLabel="Handoff command, one argument per line"
+            placeholder={"/usr/local/bin/write-handoff\n--thread"}
+            onCommit={(text, revert) => {
+              const command = parseArgvLines(text);
+              const problem = handoffSourceProblem(shown.source, command);
+              if (problem !== null) return problem;
+              const { command: _old, ...rest } = shown;
+              save(command === undefined ? rest : { ...rest, command }, { onFailed: revert });
+              return null;
+            }}
+          />
+          {sourceError !== null ? (
+            <p role="alert" className="text-xs text-destructive-foreground">
+              {sourceError}
+            </p>
+          ) : null}
+        </div>
+      </ForkRow>
+      <ForkRow
+        {...searchableSetting("handoff-instructions")}
+        managedPaths={["handoff"]}
+        lockPaths={["handoff"]}
+        resetAction={subRowReset(
+          ["instructions"],
+          "Reset handoff instructions to the environment's",
+        )}
+        description={`What the old session is asked to write, when it writes the note. Empty: T3's built-in text. ${defaultIs("handoffInstructions")}`}
+      >
+        <div className="pb-2">
+          <CommitTextField
+            multiline
+            value={shown.instructions}
+            ariaLabel="Handoff instructions"
+            onCommit={(text, revert) => {
+              if (text.trim().length > 8000) return "At most 8000 characters.";
+              save({ ...shown, instructions: text.trim() }, { onFailed: revert });
+              return null;
+            }}
+          />
+        </div>
+      </ForkRow>
+    </>
   );
 }
