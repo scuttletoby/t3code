@@ -103,6 +103,7 @@ class Sized:
         self.name, self.by_dev, self.problems, self.note = name, {}, [], None
         self.unread_noun = unread_noun
         self.unread = []        # entries it could not tell are this class's: named, and the rest still counts
+        self.unsized = 0        # entries of this class it did not size (a cap): its total is a lower bound
 
     def add(self, sized):
         size, dev, problems = sized
@@ -189,10 +190,11 @@ def measure(cfg, sizer, name, source, docker):
         if cfg.backup_folder and os.path.lexists(cfg.backup_folder):    # its folders and the archives beside them
             sized.add(sizer.size(cfg.backup_folder))
     elif source == 'rule:tmp':
-        if cfg.tmp_patterns:                # without a pattern the rule looks at nothing
-            for entry in _names(cfg.tmp_root, sized):
-                if rules.tmp_match(cfg, entry) is not None:
-                    sized.add(sizer.size(os.path.join(cfg.tmp_root, entry)))
+        if cfg.tmp_patterns or cfg.tmp_tests:   # without a pattern the rule looks at nothing
+            taken = [entry for entry in _names(cfg.tmp_root, sized) if rules.tmp_match(cfg, entry) is not None]
+            for entry in taken[:cfg.tmp_max_entries]:   # a temp folder of 100,000 test folders is not walked daily
+                sized.add(sizer.size(os.path.join(cfg.tmp_root, entry)))
+            sized.unsized = max(len(taken) - cfg.tmp_max_entries, 0)
     elif source == 'rule:compress-cold':
         for folder in cfg.cold_folders:     # without folders the rule looks at nothing
             if os.path.lexists(folder.path):
@@ -518,14 +520,19 @@ def _report(cfg, say, docker, host, disk_of, mounts, locked, out=None, mark=True
             parts.append(f'{sized.name} could not read ({_problems(sized.problems)})')
         else:
             elsewhere = home_dev is not None and any(dev != home_dev for dev, n in sized.by_dev.items() if n)
-            text = f'{sized.name} {gb(sized.total)}' + (' (on another disk)' if elsewhere else '')
+            text = f'{sized.name} ' + ('at least ' if sized.unsized else '') + gb(sized.total) \
+                + (' (on another disk)' if elsewhere else '')
+            if sized.unsized:
+                text += f' ({sized.unsized} more entries not sized: tmp.maxEntries)'
             if sized.unread:
                 text += f' (could not read {count(len(sized.unread), sized.unread_noun)}: {_problems(sized.unread)})'
             parts.append(text)
     if disk_problem is None:
         counted = sum(s.by_dev.get(home_dev, 0) for s in classes)
         unread = any(s.problems or s.unread for s in classes)
+        unsized = any(s.unsized for s in classes)
         parts.append(f'everything else {gb(max(used - counted, 0))}' + (' (with what could not be read)' if unread else '')
+                     + (' (with what was not sized)' if unsized else '')
                      + f' ({gb(used)} of {gb(size)} used)')
     else:
         parts.append(f'everything else could not read ({disk_problem})')
