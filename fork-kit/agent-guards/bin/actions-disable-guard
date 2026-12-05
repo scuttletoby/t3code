@@ -405,7 +405,7 @@ refusals, default ~/.local/state/actions-disable-guard) and actionsDisable.refus
 machine file or section gives those defaults; a broken one too, with one line on stderr: the guard never weakens.
 Tests: fork-kit/agent-guards/tests/actions-disable.test.py
 """
-import fnmatch, glob, itertools, json, os, re, shlex, signal, sys, time
+import fnmatch, glob, hashlib, itertools, json, os, re, shlex, signal, sys, time
 from stat import S_ISDIR, S_ISLNK, S_ISREG
 from urllib.parse import unquote
 
@@ -424,6 +424,20 @@ def _settings():
 
 SETTINGS, SETTINGS_PROBLEM = _settings()
 REFUSE_SCRIPTS = tuple(SETTINGS['refuseScripts'])
+# Fork code that names a guarded endpoint and still runs (trusted_code): matched by its whole content (sha256; the
+# fork's copy, kept in step by tests/actions-disable.test.py, so a changed or planted copy is read as before), with
+# the argument lists that only read GitHub or set up a checkout. adopt.py `github apply` PUTs the Actions
+# permissions and rulesets a template file asks for (Actions off included): refused as before, the owner's to run.
+# 'with': the modules beside it that it imports, matched the same way and no links; its real folder holds no other
+# file Python could import in place of a module (a planted json.py) and no __pycache__ (bytecode run instead).
+TRUSTED_CODE = {
+    'adopt.py': {'sha256': ('608835363726ed45a75cd43fdc8fb0bf8a69159656c004f29acbe182c7ec6362',),
+                 'with': {'project.py': ('591191d1c700a6331a77b5eb0e855185d0ae97e7b66f27497044e43c089cf589',)},
+                 # not `project audit` or `project apply` (it audits after it writes): they run
+                 # ../toolfit/toolfit.py, which no hash here pins
+                 'runs': tuple(('project', c) for c in ('init', 'check', 'plan', 'github-template', 'pin', 'apps'))
+                 + (('github', 'show'), ('github', 'plan'), ('github', 'check'))},
+}
 
 MARK_CMD = '#owner-approved:actions-disable:'   # + the owner's code (agent_guards.approval)
 # Marks inside a word (private-use characters; the same characters in a command read as hidden text too):
@@ -663,6 +677,7 @@ class Lex:
         self.groups = []   # the ( .. ) and { ..; } groups around the current command, by id
         self.shells = []   # the ( .. ) groups alone: a subshell, where a `cd` ends with the group (#1208)
         self.closed = False   # a ( .. ) group ended just now: a | or > after it is the group's (#1208)
+        self.pat_from = None   # where the open `case` pattern list starts (after `in` or `;;`), else None
         self.subscript = 0   # NAME[ .. ]= before the command word: blanks and operators before here are the word's
         if run:
             self.run()
@@ -765,6 +780,12 @@ class Lex:
             self.groups.pop()
         if self.cur['words'] or self.cur['redirs'] or any(c is self.cur for _, c, _ in self.pending):
             self.cmds.append(self.cur)
+            plain = [w[0][1] if len(w) == 1 and w[0][0] == 'L' and not w[0][2] else None for w in self.cur['words']]
+            k = next((k for k, w in enumerate(plain) if w not in RESERVED), len(plain))
+            if plain[k:k + 1] == ['case'] and plain[k + 2:k + 3] == ['in']:
+                self.pat_from = len(self.cmds) - 1   # `case W in a|b)`: the list starts in this command
+            elif plain[k:k + 1] == ['esac']:
+                self.pat_from = None
         self.cur = self.new()
 
     def run(self):
@@ -844,6 +865,8 @@ class Lex:
                 i += 2 if nxt in ('|', '&') else 1
             elif c == ';':
                 self.end_cmd()
+                if nxt in (';', '&'):   # `;;`, `;&`, `;;&`: the next pattern list of a `case` starts here
+                    self.pat_from = len(self.cmds)
                 i += 1
                 while t[i:i + 1] in (';', '&') and t[i:i + 1]:
                     i += 1
@@ -885,6 +908,15 @@ class Lex:
                 else:
                     self.cur['pat'] = True
                     self.end_cmd()
+                    # `*/*|*\\*)`: the alternatives before the last are patterns too, not a pipe into it (a pnpm
+                    # bin shim's `case` ran `*/*` as a command: every executable file below the folder). Only
+                    # back to where the list starts (`case W in`, `;;`): `./x.sh | case $y in a)` runs ./x.sh
+                    k = len(self.cmds) - 2
+                    while self.pat_from is not None and k >= self.pat_from and self.cmds[k].get('pipe') and \
+                            not self.cmds[k].get('pat'):
+                        self.cmds[k]['pat'], self.cmds[k]['pipe'] = True, False
+                        k -= 1
+                    self.pat_from = None
                 i += 1
         self.end_cmd()
 
@@ -3038,6 +3070,54 @@ def file_reason(path, ctx, force_shell=False, source_at_limit=False):
     return memo[key]
 
 
+def trusted_code(path, cwd, script, toks, ctx):
+    """Whether the code file an interpreter runs (toks: the command) is TRUSTED_CODE run with one of its argument
+    lists: the script word names this file, the words after it start with a listed list, none is made at run time,
+    no other command of the text may write the file first (one that names it, or one that may write any file: the
+    run itself, also behind a wrapper such as `heavy .. --`, is no other), and its bytes are the listed ones. So are
+    the bytes of the modules it imports from its folder ('with'); the folder holds no other file Python could import
+    first, and nothing the text writes may land there (a name of the folder's path, `.`, a hidden name, *.py)."""
+    row = TRUSTED_CODE.get(os.path.basename(path))
+    if not row or not script or hidden(script) or resolve_path(script, cwd) != path or script not in toks:
+        return False
+    after = toks[toks.index(script) + 1:]
+    if any(hidden(a) for a in toks) or not any(tuple(after[:len(r)]) == r for r in row['runs']) or \
+            written_here(script, ctx, precise=True) or any(w[-len(toks):] != toks for w in ctx.get('wrote_by', ())):
+        return False
+    # bytecode read in place of the source: a cache folder elsewhere (-X pycache_prefix, PYTHONPYCACHEPREFIX)
+    if ctx['env'].get('PYTHONPYCACHEPREFIX') or any(re.search(r'pycache', t or '', re.I) for t in
+                                                     (ctx.get('all'), ctx.get('raw'), *toks)):
+        return False
+    # Python imports from the script's real folder (sys.path[0]), not the folder as typed (a link to adopt.py)
+    typed, folder = os.path.dirname(path), os.path.dirname(os.path.realpath(path))
+    want = {os.path.basename(path): row['sha256'], **row.get('with', {})}
+    # each pinned module is that file in that folder, no link out of it: project.py puts its own real folder on
+    # sys.path and imports adopt from there, so a linked project.py would bring in the adopt.py beside its target
+    if os.path.realpath(path) != os.path.join(folder, os.path.basename(path)) or \
+            any(os.path.realpath(os.path.join(folder, n)) != os.path.join(folder, n) for n in want):
+        return False
+    near = set(want) | {p for f in (typed, os.path.realpath(typed), folder) for p in f.split(os.sep) if p}
+    for w in ctx.get('wrote', ()):   # a file the same text writes may be one of these, or land in that folder
+        b = os.path.basename(w.rstrip('/'))
+        if not visible(b) or b in near or b in ('', '.', '..', '~') or re.search(r'\.(py[cdw]?|so)$', b):
+            return False
+    try:
+        # what `import x` could find here first: x.py, x.pyc, x.so, a package x/, __pycache__/x.<tag>.pyc (the
+        # kit writes no bytecode, so a __pycache__ beside it is none of its own)
+        with os.scandir(folder) as it:
+            if any(e.name == '__pycache__' or e.name not in want and (re.search(r'\.(py[cdw]?|so)$', e.name) or
+                   os.path.isfile(os.path.join(e.path, '__init__.py'))) for e in it):
+                return False
+        for name, sums in want.items():   # the files that run (the script is the one its link points at, above)
+            with open(os.path.join(folder, name), 'rb') as f:
+                data = f.read(1 << 20)   # TRUSTED_CODE files are small: a bigger one is no listed one
+            if hashlib.sha256(data).hexdigest() not in sums:
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def deep_reason(path, ctx):
     """A script too deep to read as shell: it and the scripts it names are read for tokens only; anything further
     counts as a program the guard does not know. A file it names that cannot be opened is no script here."""
@@ -3064,9 +3144,16 @@ def file_reason_now(path, ctx, force_shell):
         if not f['text']:   # changed under the guard since it was cached
             return unread(path, any_file=force_shell)
         tok = f['named']
+        trusted = os.path.basename(path) in TRUSTED_CODE and (
+            f' {os.path.basename(path)} runs only as the fork\'s copy byte for byte (the one this guard was released '
+            'with, its modules unlinked in its real folder with no other Python files and no __pycache__, which the '
+            'same command does not write to, and no bytecode cache set elsewhere), '
+            'with ' + ', '.join('`' + ' '.join(r) + ' ..`' for r in TRUSTED_CODE[os.path.basename(path)]['runs'])
+            + '; anything else it does is the owner\'s to run.') or ''
         return tok and reason(f'{redact(os.path.basename(path))}: a script that names {tok}. The guard reads shell '
                               'scripts only, not code in other languages, so it cannot prove this one is harmless',
-                              CODE_HINT + ' Run tests of this guard through a test runner that is handed their folder.')
+                              CODE_HINT + ' Run tests of this guard through a test runner that is handed their folder.'
+                              + trusted)
     text = body(path, ctx)
     if text is None:
         return unread(path, any_file=force_shell)
@@ -4391,7 +4478,7 @@ def arg_scripts_reason(word, args, ctx):
                 if r:
                     return r
             elif (a.endswith(CODE_EXT) or f['bang'] is not None or os.access(p, os.X_OK)) and \
-                    facts(p, ctx, ('named',)).get('named'):
+                    facts(p, ctx, ('named',)).get('named') and not trusted_code(p, d, a, args, ctx):
                 return unproven(facts(p, ctx)['named'], f'in `{redact(os.path.basename(a))}`, a code file that is handed to '
                                              f'`{word}`, which may run it (the guard cannot follow what that word '
                                              'does with its arguments)',
@@ -6153,7 +6240,7 @@ def segment_reason(toks, ctx, loose):
             flow['inline_text'] = flow.get('inline_text', '') + '\n'.join(
                 [a for a in args if not hidden(a)] + list((ctx.get('cmd') or {}).get('docs') or ()))
         for p, d in dict.fromkeys(files):
-            r = file_reason(p, dict(ctx, cwd=d))
+            r = not trusted_code(p, d, script, toks, ctx) and file_reason(p, dict(ctx, cwd=d))
             if r:
                 return r
         return None
@@ -8088,6 +8175,15 @@ def fed_reason(e, how):
                   'call (`bash out.sh`): the guard reads the file there.')
 
 
+def unread_reason(e, how, ctx):
+    """fed_reason, but in a script file (not the command an agent types) text the guard cannot work out is refused
+    only when the script may reach GitHub (may_reach_github); else it counts as a word the guard cannot read."""
+    if ctx.get('depth') and not may_reach_github(ctx):
+        ctx['flow']['unknown'] = 'text a script makes at run time and runs'
+        return None
+    return fed_reason(e, how)
+
+
 def fed_texts_reason(kind, texts, ctx):
     """The texts a shell (kind 'shell'; 'exec' by the `#!` line) or an interpreter ('code') gets, read as such."""
     for text in dict.fromkeys(t for t in texts if t):
@@ -8118,7 +8214,10 @@ def stdin_text_reason(runs, env, ctx, wrote, lost=()):
             try:
                 texts = fed.piped(span[0])
             except NotRead as e:
-                return fed_reason(e, 'pipe')
+                r = unread_reason(e, 'pipe', ctx)
+                if r:
+                    return r
+                continue
             r = fed_texts_reason(kind, texts, ctx)
             if r:
                 return r
@@ -8130,7 +8229,10 @@ def stdin_text_reason(runs, env, ctx, wrote, lost=()):
             texts = [t for f in files if not hidden(f) for t in fed.file(f, j, disk=False)]
             wrote = fed.wrote(j) if how else []
         except NotRead as e:
-            return fed_reason(e, 'file')
+            r = unread_reason(e, 'file', ctx)
+            if r:
+                return r
+            continue
         r = fed_texts_reason(kind, texts, ctx) or fed_texts_reason(how, wrote, ctx)
         if r:
             return r
@@ -8408,7 +8510,10 @@ def sub_text_reason(runs, env, ctx, lost=()):
                 parts.append(fed_all(opts))
                 parts.append([' '])
         except NotRead as e:
-            return fed_reason(e, 'sub')
+            r = unread_reason(e, 'sub', ctx)
+            if r:
+                return r
+            continue
         texts = fed_all(parts[:-1] if how != 'file' else parts)
         if how == 'stdin':
             texts = [t + '\n' for t in texts]
@@ -8901,6 +9006,12 @@ def built_reason(runs, env, text, ctx, hows, feeds_at, loose, tgts):
             if r:
                 return in_script(r, script_line(text, cmd) if top else '') if in_file else r
             r = not later and not data and not braced and program_reason(toks)
+            made = next((w for w in itertools.dropwhile(split_assign, cmd['words']) if any(q[0] != 'L' for q in w)),
+                        [])   # the program word: `X=$V $(..) ..` is no variable program word
+            if r and in_file and not any(q[0] == 'H' for q in made) and not may_reach_github(ctx):
+                # `exec "$JAVACMD" "$@"` (Gradle) passes; `$(echo ghx | tr -d x) ..` stays refused in a script
+                ctx['flow']['unknown'] = 'a command word a script makes at run time'
+                r = None
             if r:
                 later = in_script(r, script_line(text, cmd) if top else '', ctx.get('script')) if in_file else r
                 ctx.setdefault('late', []).append(later)
@@ -8933,11 +9044,49 @@ def built_reason(runs, env, text, ctx, hows, feeds_at, loose, tgts):
                     any(hidden(t) for t in toks[h + 1:]) or (k and runs[k - 1][0].get('pipe'))) and (
                     not in_file or not copy and runs_written(cmd, runs, tgts[k], toks, h, ctx)):
                 what = 'a file the command writes from text made at run time, and runs'
+        if what and in_file and not may_reach_github(ctx):
+            ctx['flow']['unknown'] = f'text a script makes at run time and runs ({what})'
+            return None
         if what:
             r = reason(f'a command that runs text made at run time ({what}), and that also makes words '
                        f'({cue}): the guard cannot read what runs', RUN_HINT)
             return in_script(r, script_line(text, cmd) if top else '') if in_file else r
     return None
+
+
+def may_reach_github(ctx):
+    """Rule 2 and a made program word (built_reason) and text the #1208 rules cannot work out (unread_reason), in a
+    script file (not the command an agent types): the text the script runs is not read, so the script is judged the
+    way a code file in another language is, by what it shows. It is refused only when the script (its whole text and
+    the files it sources) or a file it names names a guarded token, or it calls gh or the GitHub API outside a
+    comment. The Gradle wrapper's `eval "set -- $(..)"` and a pnpm shim's `"$@"` show none of these and run;
+    `eval "$(printf 'gh workflow dis%sable')"` in a script still refuses (gh). Not covered, as for code files: a
+    script that spells gh itself from pieces, names no file that holds a token and has no `gh` in it. One answer
+    per script (ctx memo)."""
+    sourced = tuple(ctx.get('sourced', ()))
+    me = ctx.get('me') or (None,)
+    memo = ctx.setdefault('memo', {})
+    key = ('reach', hash(ctx.get('raw') or ''), sourced, tuple(folders(ctx)), me[0])
+    if key not in memo:
+        text = '\n'.join([ctx.get('raw') or ''] + [t for f in sourced for t in [read_named(f, ctx)] if t])
+        memo[key] = bool(LOOSE_RE.search(text) or named(text) or
+                         GH_CUE.search(re.sub(r'["\'\\]', '', shell_uncomment(text))) or
+                         named_token_file(text, ctx))
+    return memo[key]
+
+
+def named_token_file(text, ctx):
+    """A file a script's text names, in the folders the command runs in or the script's own, that names a guarded
+    token (deep_reason reads the same way): the made text may run it. The first 2000 distinct words only."""
+    me = ctx.get('me') or (None,)
+    dirs = list(dict.fromkeys(list(folders(ctx)) + ([me[0]] if me[0] else [])))
+    words = list(dict.fromkeys(w for w in re.findall(r'[\w.~/+-]+', text) if re.search(r'[A-Za-z]', w)))[:2000]
+    for w in words:
+        for d in dirs:
+            q = resolve_path(w, d)
+            if os.path.isfile(q) and os.path.realpath(q) != SELF and script_like(q, unopened=False) and file_token(q):
+                return True
+    return False
 
 
 def pwd_base(ctx, plain, nest):
