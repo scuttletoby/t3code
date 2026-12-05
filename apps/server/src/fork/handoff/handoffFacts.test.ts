@@ -23,6 +23,7 @@ import {
   HANDOFF_FALLBACK_SUFFIX,
   HANDOFF_LOUD_SUFFIX,
   handoffBlockers,
+  handoffDispatchDropped,
   handoffThreadFacts,
   handoffWriteIds,
   parseHandoffMessageId,
@@ -240,6 +241,32 @@ describe("handoffBlockers", () => {
   });
 });
 
+describe("handoffDispatchDropped: the send's own check", () => {
+  it("drops a handoff on any blocker, but not on one its size handoff goes past", () => {
+    const command = { threadId, messageId: handoffMessageId };
+    const landing = {
+      ...base,
+      runs: [
+        run({
+          delegatedCompletion: {
+            disposition: "open",
+            nextGeneration: 2,
+            delivery: { generation: 1, messageId: MessageId.make("due"), taskIds: [] },
+          },
+        }),
+      ],
+    } as Records;
+    expect(handoffDispatchDropped(command, landing)).toBe(true);
+    expect(
+      handoffDispatchDropped(
+        command,
+        landing,
+        (blocker) => blocker.kind !== "child-result-waiting",
+      ),
+    ).toBe(false);
+  });
+});
+
 describe("handoffThreadFacts", () => {
   it("reads the latest run's kind and the active session's last usage", () => {
     expect(handoffThreadFacts(base)).toMatchObject({
@@ -293,6 +320,24 @@ describe("handoffThreadFacts", () => {
       thread: { ...base.thread, activeProviderThreadId: ProviderThreadId.make("new-session") },
     };
     expect(handoffThreadFacts(otherSession).usedTokens).toBeUndefined();
+    // Claude's compact point: the reported threshold, else 33K under the model's window.
+    const usage = base.providerTurns[0]!.tokenUsage!;
+    const withUsage = (tokenUsage: typeof usage) => ({
+      ...base,
+      providerTurns: [{ ...base.providerTurns[0]!, tokenUsage }],
+    });
+    expect(
+      handoffThreadFacts(withUsage({ ...usage, autoCompactThreshold: 167_000 })).compactAtTokens,
+    ).toBe(167_000);
+    expect(
+      handoffThreadFacts(
+        withUsage({ ...usage, autoCompactThreshold: undefined, maxTokens: 200_000 }),
+      ).compactAtTokens,
+    ).toBe(167_000);
+    expect(
+      handoffThreadFacts(withUsage({ ...usage, autoCompactThreshold: undefined, maxTokens: null }))
+        .compactAtTokens,
+    ).toBeUndefined();
     const deleted = { ...base, thread: { ...base.thread, deletedAt: at() } };
     expect(handoffThreadFacts(deleted).threadAvailable).toBe(false);
   });
@@ -383,5 +428,22 @@ describe("handoffMessageText", () => {
     expect(message).toContain("Open child tasks: none.");
     expect(message).toContain("Watched PRs: none.");
     expect(message).toContain("no effort set (warning)");
+  });
+
+  it("names what a size handoff went past: background work ended, a child result still landing", () => {
+    const message = handoffMessageText({
+      records: base,
+      sourceRunId: runId,
+      number: 2,
+      nowIso: "2026-11-15T12:00:00.000Z",
+      modelSelection,
+      passed: [{ kind: "background-work", detail: "Monitor CI" }, { kind: "child-result-waiting" }],
+    });
+    expect(message).toContain(
+      "Not waited for: background work Monitor CI. It ended with the old session; start it again if it is still needed.",
+    );
+    expect(message).toContain(
+      "Not waited for: a child result still landing; it arrives in this thread.",
+    );
   });
 });

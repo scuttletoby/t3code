@@ -231,12 +231,47 @@ export function handoffBlockers(
   return blockers;
 }
 
+/** The active session's newest size reading; undefined when it has none yet. */
+export function newestTokenUsage(
+  providerTurns: HandoffRecords["providerTurns"],
+  activeProviderThreadId: string | null,
+) {
+  return providerTurns
+    .flatMap((turn) =>
+      turn.providerThreadId !== activeProviderThreadId || turn.tokenUsage === undefined
+        ? []
+        : [turn.tokenUsage],
+    )
+    .toSorted((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))[0];
+}
+
+/** Claude compacts this far under its window (upstream's `CLAUDE_AUTO_COMPACT_RESERVE_TOKENS`). */
+const COMPACT_RESERVE_TOKENS = 33_000;
+
+/**
+ * Where Claude compacts the session: the reported threshold (a set `autoCompactWindow`), else the
+ * reserve under the model's window; undefined when neither is known.
+ */
+export function compactAtTokens(usage: ReturnType<typeof newestTokenUsage>): number | undefined {
+  if (usage?.autoCompactThreshold !== undefined) return usage.autoCompactThreshold;
+  const window = usage?.maxTokens;
+  return typeof window === "number" && window > COMPACT_RESERVE_TOKENS
+    ? window - COMPACT_RESERVE_TOKENS
+    : undefined;
+}
+
 /** The decision's facts, less the settings and the trigger, which the service adds. */
 export function handoffThreadFacts(
   records: HandoffRecords,
 ): Pick<
   HandoffFacts,
-  "threadAvailable" | "lastRun" | "usedTokens" | "startTokens" | "cacheExpiresAtMs" | "blockers"
+  | "threadAvailable"
+  | "lastRun"
+  | "usedTokens"
+  | "compactAtTokens"
+  | "startTokens"
+  | "cacheExpiresAtMs"
+  | "blockers"
 > {
   const { thread } = records;
   const run = latestStartedRun(records.runs);
@@ -244,9 +279,7 @@ export function handoffThreadFacts(
   const active = records.providerTurns.filter(
     (turn) => turn.providerThreadId === thread.activeProviderThreadId,
   );
-  const usage = active
-    .flatMap((turn) => (turn.tokenUsage === undefined ? [] : [turn.tokenUsage]))
-    .toSorted((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))[0];
+  const usage = newestTokenUsage(records.providerTurns, thread.activeProviderThreadId);
   // The fresh session's start size: its handoff run's first measured turn in the active session.
   const startAttempt = sessionStartRun(records.runs)?.activeAttemptId ?? null;
   const start =
@@ -273,6 +306,7 @@ export function handoffThreadFacts(
               run.status === "completed" || run.status === "failed" ? run.status : "interrupted",
           },
     usedTokens: usage?.usedTokens,
+    compactAtTokens: compactAtTokens(usage),
     startTokens: start?.usedTokens,
     cacheExpiresAtMs:
       usage?.promptCacheExpiresAt === undefined
@@ -284,18 +318,18 @@ export function handoffThreadFacts(
 
 /**
  * The busy check: true drops a handoff message for a thread no longer quiet, or no longer at the
- * run it was made from (a newer turn ran first). `dispatchHandoff` asks it right before the send;
- * a message that lands after that is caught by its cancel of a queued handoff. Any other message
- * passes untouched.
+ * run it was made from. `dispatchHandoff` asks it right before the send; other messages pass.
+ * `holds`: which blockers count (a size handoff goes past some, `sizeHandoffHolds`); default all.
  */
 export function handoffDispatchDropped(
   command: { readonly threadId: ThreadId; readonly messageId: string },
   projection: Omit<HandoffRecords, "providerTurns">,
+  holds: (blocker: HandoffBlocker) => boolean = () => true,
 ): boolean {
   const handoff = parseHandoffMessageId(command.threadId, command.messageId);
   const write = parseHandoffWriteMessageId(command.threadId, command.messageId);
   if (handoff === null && write === null) return false;
-  if (handoffBlockers(projection).length > 0) return true;
+  if (handoffBlockers(projection).some(holds)) return true;
   const latest = latestStartedRun(projection.runs);
   // A write turn starts only at its source run.
   if (handoff === null) return latest?.id !== write;
