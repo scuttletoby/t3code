@@ -230,6 +230,13 @@ class Classes(Case):
         self.assertGreaterEqual(sized.total, 2 * MB)
         self.assertLess(sized.total, 3 * MB)
         self.assertEqual(self.classes(self.cfg())['temp'].total, 0)    # no pattern: the rule looks at nothing
+        self.big(self.path('tmp', 'job-2', 'a.bin'), 2)                # more than tmp.maxEntries: a lower bound, said
+        cfg = self.cfg(tmp={'root': self.tmp, 'patterns': {'job-*': 7}, 'maxEntries': 1})
+        sized = self.classes(cfg)['temp']
+        self.assertEqual((sized.unsized, sized.total >= 2 * MB, sized.total < 3 * MB), (1, True, True))
+        code, lines = self.report(cfg)
+        self.assertIn('temp at least 0.0 GB (1 more entries not sized: tmp.maxEntries)', lines[-1])
+        self.assertIn('everything else 100.0 GB (with what was not sized)', lines[-1])
 
     def test_agent_transcripts_and_t3_data_are_the_must_keep_groups(self):
         self.big(self.path('home', '.claude', 'projects', 'a.jsonl'), 1)
@@ -724,7 +731,7 @@ MUTATIONS = {
     'one class list': ('report', 'for name, source in CLASSES]', "for name, source in CLASSES[:1]]",
                        Classes, 'test_the_classes_are_the_cleaners_own_list'),
     'worktrees: the rule\'s own folders': ('report', 'if kind is not None:', 'if True:', Classes, 'test_worktrees_are_the_folders_the_rule_looks_at'),
-    'temp: the rule\'s own entries': ('report', 'if rules.tmp_match(cfg, entry) is not None:', 'if True:',
+    'temp: the rule\'s own entries': ('report', 'if rules.tmp_match(cfg, entry) is not None]', 'if True]',
                                       Classes, 'test_temp_is_the_entries_a_pattern_takes'),
     'docker: off is not asked': ('report', 'if not cfg.docker_enabled:', 'if False:',
                                  Classes, 'test_docker_volumes_are_dockers_own_measure_and_off_unless_turned_on'),
