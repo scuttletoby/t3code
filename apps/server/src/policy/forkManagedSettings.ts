@@ -12,6 +12,7 @@ const WHOLE_ONLY = [
   "assistant",
   "handoff",
   "hostTools",
+  "hostToolsOutsideInput",
   "lanes",
   "mcpCarriedProfiles",
   "mcpProfile",
@@ -23,6 +24,7 @@ const WHOLE_ONLY = [
   "placementNeeds",
   "playtest",
   "reviewRules",
+  "roleQuestionsWait",
   "stopFinishedChildren",
   "threadRoles",
 ] as const satisfies ReadonlyArray<ForkServerSettingKey>;

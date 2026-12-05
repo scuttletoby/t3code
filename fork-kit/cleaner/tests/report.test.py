@@ -5,7 +5,7 @@ RedCheck breaks each rule in a copy of the code and shows its test then fails.
 
   python3 -I -B fork-kit/cleaner/tests/report.test.py
 """
-import contextlib, fcntl, json, os, shutil, stat, sys, time, types, unittest
+import contextlib, errno, fcntl, json, os, shutil, stat, sys, time, types, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -146,6 +146,32 @@ class Classes(Case):
         self.assertLess(sized.total, 3 * MB)
         self.assertEqual(self.classes(self.cfg())['idle folders'].total, 0)
 
+        marked = self.mkdir('backups', 'marked')
+        self.big(os.path.join(marked, 'data'), 2)
+        self.file(os.path.join(marked, 'run', 'marker'))
+        self.big(self.path('backups', 'unmarked', 'data'), 4)
+        self.big(self.path('backups', 'loose-file'), 4)
+        self.big(self.path('backups', 'too-deep', 'data'), 4)
+        self.file(self.path('backups', 'too-deep', 'run', 'nested', 'marker'))
+        cfg = self.cfg(idle={'folders': [{'root': self.path('backups'), 'holds': ['marker'], 'depth': 2, 'days': 7}]})
+        sized = self.classes(cfg)['idle folders']
+        self.assertEqual(sized.total, self.c.report.Sizer().size(marked)[0])
+        self.assertEqual(sized.unread, [])
+
+        locked = self.mkdir('backups', 'locked')
+        scan = os.scandir
+
+        def scandir(path):
+            if path == locked:
+                raise PermissionError(errno.EACCES, 'Permission denied', path)
+            return scan(path)
+
+        with mock.patch.object(os, 'scandir', side_effect=scandir):
+            code, lines = self.report(cfg)
+        self.assertEqual(code, 1, lines)
+        self.assertIn(f'could not read 1 folder: {locked}: Permission denied', self.part(lines[0], 'idle folders'))
+        self.assertIn('(with what could not be read)', self.part(lines[0], 'everything else'))
+
     def test_worktrees_are_the_folders_the_rule_looks_at(self):
         clone = self.clone('base')
         tree = self.worktree(clone, 'fix-1')
@@ -284,6 +310,17 @@ class Sizes(Case):
         os.makedirs(self.path('elsewhere', 'userdata'))
         self.big(self.path('elsewhere', 'userdata', 'db'), 4)
         self.assertLess(self.classes(self.cfg())['T3 data'].total, MB)
+
+        self.big(self.path('elsewhere', 'backups', 'data'), 4)
+        for link, target, root in (
+            (self.path('backups'), self.path('elsewhere', 'backups'), self.path('backups')),
+            (self.path('alias'), self.path('elsewhere'), self.path('alias', 'backups')),
+        ):
+            with self.subTest(root=root):
+                os.symlink(target, link)
+                cfg = self.cfg(idle={'folders': [{'root': root, 'days': 7}]})
+                self.assertIn(root, cfg.idle_roots)
+                self.assertEqual(self.classes(cfg)['idle folders'].total, 0)
 
     def test_hard_links_count_once_in_a_class_and_across_classes(self):
         one = self.big(self.path('home', '.claude', 'a.bin'), 4)
@@ -650,6 +687,20 @@ class Command(Case):
             self.assertEqual(self.c.engine.main(['report', '--no-mark', '--out', out], say=lines.append), 0)
             with open(out) as f:
                 self.assertEqual(f.read(), lines[-1] + '\n')
+
+    def test_the_command_measures_the_tests_own_home_and_not_the_runners(self):
+        # under the warning level the report walks the whole home folder: on a runner with less free disk than the
+        # default 60 GB this test measured the runner's real home for many minutes
+        self.big(self.path('home', 'work', 'a.bin'), 1)
+        path = self.path('machine.json')
+        with open(path, 'w') as f:
+            json.dump({'version': 1, 'cleaner': {**self.section, 'report': {'warnFreeGB': 10 ** 9}}}, f)
+        lines = []
+        with mock.patch.object(self.c.config, 'MACHINE_FILE', path), \
+                mock.patch.object(self.c.config, 'MACHINE_OWNER', os.getuid()):
+            self.assertEqual(self.c.config.load().home, self.home)
+            self.assertEqual(self.c.engine.main(['report', '--no-mark'], say=lines.append), 0, lines)
+        self.assertTrue(lines[-1].endswith(f'largest folders in {self.home}: work 1.0 MB'), lines)
 
 
 MUTATIONS = {

@@ -8,6 +8,13 @@ import * as McpToolAccess from "../../McpToolAccess.ts";
 import { assertTargetWithinLimits, type Caller, unavailable } from "../../threadAccess.ts";
 import { armedRowsFor } from "../../../fork/armedSweep/armedRows.ts";
 import { lensArmCall } from "../../../fork/reviewRules/lensArmTool.ts";
+import {
+  laneBoardCall,
+  laneClaimCall,
+  laneReleaseCall,
+  laneStartCall,
+  laneStopCall,
+} from "../../../fork/lanes/laneTools.ts";
 import { lensReportCall } from "../../../fork/reviewRules/lensReportTool.ts";
 import { lensStartCall } from "../../../fork/reviewRules/lensStartTool.ts";
 import { threadRolesCall } from "../../../fork/threadRolesTool.ts";
@@ -108,6 +115,15 @@ const handlers = {
   t3_thread_roles: McpToolAccess.reads(() => threadRolesCall()),
   lens_arm: McpToolAccess.actsAsCaller((input) => lensArmCall(input)),
   role_pass: McpToolAccess.actsAsCaller((input) => rolePassCall(input)),
+  // Fork (lanes): the lane thread is checked as the thread tools check a thread they change.
+  lane_start: McpToolAccess.writesThreads(
+    (input) => [input.threadId],
+    (input) => laneStartCall(input),
+  ),
+  lane_stop: McpToolAccess.actsAsCaller((input) => laneStopCall(input)),
+  lane_board: McpToolAccess.readsAsCaller(() => laneBoardCall()),
+  lane_claim: McpToolAccess.actsAsCaller((input) => laneClaimCall(input)),
+  lane_release: McpToolAccess.actsAsCaller((input) => laneReleaseCall(input)),
 } satisfies McpToolAccess.Handlers<typeof WaitsToolkit.tools>;
 
 export const layer = McpToolAccess.toLayer(WaitsToolkit, handlers);

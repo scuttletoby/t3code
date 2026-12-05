@@ -21,11 +21,51 @@ succeed leaves the numbers as the notice the one automatic re-run reads. It neve
 warning that starts `fork-ci-pressure:`, so the re-run then reads no note of that job. `time-limit` (default 40) must
 be the re-run config's `probe_limit_seconds`. Nothing changes for a project that does not use it.
 
+### root-cause: a new action for bug-fix pull request bodies (#864)
+
+[root-cause](actions/root-cause/README.md) reads a pull request that carries a bug label or links a bug or flaky-test
+issue of its repository, and names what its body lacks: a **Cause:** part that points at a real `file:line` (a file
+the pull request changes or one at its head, and a line within it), and a **Regression test:** part that names a test
+file the pull request adds or changes. `mode: report` (the default) only warns; `mode: require` fails the step. Its
+caller example also runs on a linked issue's label change and re-runs the linking pull requests' checks (`issue`
+input, `actions: write`; one failed re-run, such as a run older than 30 days, does not stop the others). New, so
+nothing changes for a project that does not add it.
+
+### git-clean: `heal`, a job-started hook mode that keeps a checkout only after a trusted job (#1460)
+
+`git_clean.py heal` is for a long-lived runner's job-started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED`). It checks the
+workspace as the action does. It keeps the reused checkout only when the host's record says the job that last ran on
+the runner was a `push` or `schedule` run (or a dispatch of a listed workflow) of a trusted ref of the same
+repository, which used this workspace and finished. `git_clean.py record`, run by the hooks as a separate user, writes
+that record. It asks the GitHub API for those facts and for the id of the job on this runner, which it trusts once
+only. The job-started hook records a job only when heal passed. Any other job, no record, or dirt (sparse or partial-clone state, a hook, `.git/modules`, a
+wipe that stopped half-way) empties the workspace. So jobs after trusted runs do not fetch everything again. The
+action (`prepare`) is unchanged, except that a wipe now writes `.<workspace>.git-clean-wiping` next to the workspace
+until everything else is removed (where that folder cannot be written, the wipe goes on without it).
+
+**Upgrade:** nothing for the action. To use the hook, set it up as
+[git-clean's README](actions/git-clean/README.md#as-a-job-started-hook-heal) says, and drop the `git-clean` step from
+the jobs of those runners.
+
+### pr-queue: `priority_labels`, a merge priority by label (#862)
+
+New optional config key `priority_labels`: an ordered list of label names. Among armed pull requests that are behind,
+one carrying an earlier label is updated first; ties keep the old order (oldest first). An up-to-date pull request
+(or one in merge state `UNKNOWN`) still holds the queue while its checks run whatever its labels, so a priority pull
+request never costs another one a second CI run. Labels are read from the pull request list each run: a label added
+or removed counts from the next run.
+Without the key (or with `[]`) the order and the `gh pr list` call are exactly as before.
+
+**Upgrade:** move the pin first, then add the key: a release before this one refuses the unknown key (exit 2, no pull
+request touched). The config has no version number; nothing else changes.
+
 ### owner-questions: the owner-question template check (#868)
 
 Each waiting question's body is checked against the owner-question template (`docs/fork/owner-questions.md`): the
 job summary's table gets a Template column, the log a `template: owner/repo#N lacks ...` line per question that lacks
 parts, and a new output `incomplete` lists them. It only reports; nothing fails and nothing is written to an issue.
+Indented code blocks are not read (as fenced ones are not), and a paragraph after the options list does not count as
+part of the last option.
 
 **Upgrade:** nothing. A caller that reads the summary table sees a third column; `template: off` keeps the old
 summary.

@@ -3,6 +3,8 @@ import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  formatExemptLabels,
+  parseExemptLabels,
   accountOrderAddable,
   accountOrderRows,
   accountOrderSummary,
@@ -199,5 +201,22 @@ describe("account order", () => {
     expect(moveInAccountOrder(order, 1, 1)).toEqual(["claude_a", "claude_c", "claude_b"]);
     expect(moveInAccountOrder(order, 0, -1)).toBe(order);
     expect(moveInAccountOrder(order, 2, 1)).toBe(order);
+  });
+});
+
+const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
+
+describe("exempt issue labels field", () => {
+  it("splits on commas, trims, and drops empty and repeated labels", () => {
+    expect(parseExemptLabels(" speed-first, ,CI,ci , speed-first")).toEqual(["speed-first", "CI"]);
+    expect(parseExemptLabels("")).toEqual([]);
+    expect(formatExemptLabels(["speed-first", "ci"])).toBe("speed-first, ci");
+  });
+
+  it("old settings without the key read as off", () => {
+    const settings = decodeServerSettings({});
+    expect(settings.usagePacingExempt).toEqual({ lenses: false, issueLabels: [] });
+    const partial = decodeServerSettings({ usagePacingExempt: { lenses: true } });
+    expect(partial.usagePacingExempt).toEqual({ lenses: true, issueLabels: [] });
   });
 });
