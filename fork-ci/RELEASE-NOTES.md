@@ -17,8 +17,9 @@ nothing.
 
 With the optional `review.pin_only` key (`{"lenses": [...]}`), a pull request whose every changed line moves the fork
 CI pin (a job's or step's `uses: ...@<sha> # ci/vN`, the pin workflow's runtime checkout `ref:`,
-`.github/fork-ci.json`, `.t3code/project.json`; sha and tag only, one move up for all, of the fork CI repository the
-base names) takes those lenses instead of the critical lenses its workflow files need; a rule of the project's own
+`.github/fork-ci.json`, `.t3code/project.json`, and the `uses` of a `reusable` or `actions` entry in
+`.github/checkout-state.json`, moved to the pin file's new sha (#1719); sha and tag only, one move up for all, of the
+fork CI repository the base names) takes those lenses instead of the critical lenses its workflow files need; a rule of the project's own
 that matches the files keeps its lenses. The gate reads both sides of each such file and where each line sits in the
 workflow's YAML; anything it cannot prove is a pin swap, or a file the base changed since the branch point, is judged
 by path as before, and the summary says why. The gate does not check that the sha is the tag's release commit: the
