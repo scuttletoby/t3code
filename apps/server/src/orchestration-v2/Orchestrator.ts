@@ -273,6 +273,7 @@ import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
+import * as ForkRemoteParentRunRecord from "../fork/remoteParentRunRecord.ts"; // Fork: a remote task under the settled run
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -12300,10 +12301,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         task.remoteChild?.environmentId === command.remoteChild.environmentId &&
         task.remoteChild.threadId === command.remoteChild.threadId,
     );
+    // prettier-ignore
     if (
       parentRun === undefined ||
       (followsUp
         ? parentRun.id !== followUpOwnerRun(parentProjection.runs)?.id
+        : !isActiveRun(parentRun) && (yield* ForkRemoteParentRunRecord.recordsUnderSettledRun(projectionStore, parentRun, parentProjection.runs)) ? false // Fork: under the settled run, as a local task
         : !isActiveRun(parentRun)) ||
       parentRun.rootNodeId === null
     ) {
