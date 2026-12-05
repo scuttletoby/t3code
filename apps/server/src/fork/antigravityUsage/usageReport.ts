@@ -57,7 +57,13 @@ const failed = (message: string, stop?: boolean): UsageOutcome =>
   stop ? { _tag: "failed", message, stop } : { _tag: "failed", message };
 
 export const MESSAGES = {
+  /** Only for a report the CLI printed that T3 cannot read; a run that never got there says why. */
   unreadable: "Antigravity's /usage report could not be read. Refresh limits to retry.",
+  noProfile:
+    "T3 could not find this instance's Antigravity profile, so it does not ask it for limits.",
+  notPrepared:
+    "T3 could not prepare this Antigravity instance for its /usage report. Refresh limits to retry.",
+  notStarted: "T3 could not start Antigravity's /usage report. Refresh limits to retry.",
   noLimits: "Antigravity's /usage report had no limits.",
   signedOut: "Antigravity says it is not signed in. Sign in again to see limits.",
   spentTurn: "This Antigravity CLI answers /usage with a model turn, so T3 stopped asking it.",
