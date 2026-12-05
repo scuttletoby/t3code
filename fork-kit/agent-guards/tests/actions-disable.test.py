@@ -4620,6 +4620,7 @@ printf 'token: %s characters\n' "${#token}"
         gr = os.path.join(self.dir, 'gr.sh')   # BASH_ENV by its full path: a relative one is refused (round 2)
         self.write('d/okrc.sh', 'bash ../g.sh\n')   # a harmless okrc.sh here, a harmful one in d/
         self.write('d/ok.sh', 'echo hi\n')
+        self.write('be.sh', f'for BASH_ENV in {gr}; do :; done\nbash ok.sh\n')   # sets it; exported by the caller
         self.check(['echo "$(f() case x in x) :;; esac; f; echo hi)"', 'echo "$(function f case x in x) :;; esac)"',
                     'echo "$(coproc c case x in x) :;; esac)"', 'echo "$(time -p -- case x in x) :;; esac; echo hi)"',
                     'echo "$(\\\ncase a in a) :;; esac; echo hi)"', 'echo "$(cat <<E\na\\\nb\nE\n)"',
@@ -4638,7 +4639,11 @@ printf 'token: %s characters\n' "${#token}"
                     'echo "$(echo use case)"; echo esac',
                     # round 2 (lens b): BASH_ENV taken away, or a harmless file under ~ (HOME is the test folder)
                     'unset BASH_ENV; bash ok.sh', 'export BASH_ENV=~/okrc.sh; bash ok.sh',
-                    f'export BASH_ENV={os.path.join(self.dir, "okrc.sh")}; cd d && bash ok.sh'], False)
+                    f'export BASH_ENV={os.path.join(self.dir, "okrc.sh")}; cd d && bash ok.sh',
+                    # round 2 (lens b): BASH_ENV set by a loop or ${..:=} but not exported; exported, and only read
+                    f'for BASH_ENV in {gr}; do :; done; bash ok.sh', f': ${{BASH_ENV:={gr}}}; bash ok.sh',
+                    'export BASH_ENV=/dev/null; echo "$BASH_ENV" ${BASH_ENV:-none}; bash ok.sh',
+                    'set -a; X=1; for f in a; do :; done; bash ok.sh', 'bash be.sh'], False)
         case_rows += [
             # blocker (both lenses): past 100 nested $(..) (also a decoy) or 400 pieces, the rest is not skipped
             'echo ' + '$(' * 101 + ':' + ')' * 101 + '; bash g.sh', 'echo ' + '$(echo ' * 101 + 'x' + ')' * 101 +
@@ -4667,6 +4672,12 @@ printf 'token: %s characters\n' "${#token}"
             # round 2 (lens b): a relative BASH_ENV is looked for where each bash starts, after a cd
             'export BASH_ENV=okrc.sh; cd d && bash ok.sh', 'cd d; export BASH_ENV=okrc.sh; bash ok.sh',
             'export BASH_ENV=okrc.sh; (cd d && bash ok.sh)',
+            # round 2 (lens b): BASH_ENV exported (export, set -a) and set other than by a BASH_ENV=f word
+            f'for BASH_ENV in {gr}; do :; done; export BASH_ENV; bash ok.sh',
+            f': ${{BASH_ENV:={gr}}}; export BASH_ENV; bash ok.sh', f'export BASH_ENV; : ${{BASH_ENV={gr}}}; bash ok.sh',
+            f'set -a; : ${{BASH_ENV:={gr}}}; bash ok.sh', f'set -a; for BASH_ENV in {gr}; do :; done; bash ok.sh',
+            f'n=BASH_ENV; set -a; : ${{!n:={gr}}}; bash ok.sh',
+            f'export BASH_ENV=/dev/null; for BASH_ENV in {gr}; do :; done; bash ok.sh', 'export BASH_ENV; bash be.sh',
             # b major 3: a piped or backgrounded for loop sets nothing for the caller
             'C=$(cat ga.txt) bash sw.sh', 'C=$(cat ga.txt) bash sk.sh',
             # a M5, b major 4: PWD/OLDPWD set in the text, or a cd to a folder whose name is code

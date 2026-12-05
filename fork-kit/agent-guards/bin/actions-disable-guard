@@ -9325,14 +9325,23 @@ def fn_exports(text):
 
 EXPORTERS = {'export', 'declare', 'typeset', 'local', 'readonly'}
 START_NAME = re.compile(r'(?:BASH_ENV|ENV|BASH_FUNC_.*)', re.S)   # what a shell it starts runs or defines first
+# a word that may set BASH_ENV: NAME=, a for/select loop, ${NAME:=}, arithmetic (x op= y), NAME[k]=, ${!n:=} (round 2)
+BASH_ENV_SET = re.compile(r'(?<![\w$])(?:for|select)\s+BASH_ENV(?!\w)|\$\{![^}]*?:?=|(?<![\w$])BASH_ENV'
+                          r'(?:\s*\[[^]]*\])?\s*:?\s*(?:[-+*/%^|&]|<<|>>)?=(?!=)')
 
 
-def hands_on(runs):
+def hands_on(runs, text, exported=False):
     """(whether a command exports a function or sets what the shells it starts run first, the BASH_ENV values it
     sets: None for one the guard cannot know), read from the words as the shell makes them, so every spelling
     counts (#1602 round 1): `"export" -f`, `s=export; $s -f`, `builtin $s -f`, `set "$o"`, `set -o "allexport"`,
-    `export "$n=f"` with n=BASH_ENV or made, `export BASH_ENV+=f`, `printf -v BASH_ENV`, `env B""ASH_ENV=f`."""
-    fn, envs = False, []
+    `export "$n=f"` with n=BASH_ENV or made, `export BASH_ENV+=f`, `printf -v BASH_ENV`, `env B""ASH_ENV=f`.
+    exported: BASH_ENV may be exported already, by the caller's environment or the text that started this shell
+    (fn_open). Then, as after `export BASH_ENV` or `set -a`, a value set other than by a NAME=value word read here,
+    such as `for BASH_ENV in f` or `${BASH_ENV:=f}`, is one the guard cannot know (round 2)."""
+    fn, envs, seen = False, [], 0   # seen: the BASH_ENV=value words read
+
+    def counted(t):   # a BASH_ENV=value word, for the text's count below
+        return int(t.partition('=')[0].rstrip('+') == 'BASH_ENV' and '=' in t)
 
     def may_start(name):   # a name with made parts that may spell BASH_ENV, ENV or BASH_FUNC_x (not GIT_X_$i)
         pat = ''.join('.*' if ch in (HID, WILD) else re.escape(ch) for ch in name)
@@ -9353,8 +9362,10 @@ def hands_on(runs):
     for c, variants in runs:
         if c.get('pat') or c.get('array'):
             continue
+        most = 0
         for toks in (t for t in variants if t):
             i, mine = 0, len(envs)
+            most = max(most, sum(counted(t) for t in toks))
             while i < len(toks):   # NAME=v prefixes and the wrappers that run the word after them
                 t = toks[i]
                 if ASSIGN.match(t):
@@ -9395,26 +9406,36 @@ def hands_on(runs):
                     else:
                         assigned(a, True)
                         envs += [None] if 'n' in flags and 'BASH_ENV' in a else []   # declare -n r=BASH_ENV
+                        exported = exported or a.partition('=')[0].rstrip('+') == 'BASH_ENV' and (
+                            word == 'export' or 'x' in flags)
                 fn = fn or 'f' in flags and (word == 'export' or 'x' in flags)
             elif word == 'set':
                 k = 0
                 while k < len(args):
                     a = args[k]
                     if hidden(a):
-                        fn = True   # set $o: may be -a
+                        fn = exported = True   # set $o: may be -a
                         break
                     if a in ('-', '--') or not a.startswith(('-', '+')):
                         break
                     if a[0] == '-' and 'a' in a[1:]:
-                        fn = True
+                        fn = exported = True
                     if 'o' in a[1:]:
                         k += 1
-                        fn = fn or k < len(args) and (args[k] == 'allexport' or hidden(args[k]))
+                        if k < len(args) and (args[k] == 'allexport' or hidden(args[k])):
+                            fn = exported = True
                     k += 1
             elif word in TAINTERS - {'unset'} and any(re.fullmatch(r'(?:-v)?BASH_ENV(?:\[.*)?', a, re.S)
                                                      for a in args):   # unset BASH_ENV: none runs (round 2)
                 fn = True   # printf -v BASH_ENV f, read BASH_ENV: a value the guard does not know
                 envs.append(None)
+        seen += most
+    if exported:   # set and exported: each word that may set it is one read above, or its value is not known
+        for t in (text, re.sub(r'[\'"]', '', re.sub(r'\\(.)', r'\1', text.replace('\\\n', ''), flags=re.S))):
+            words = [m.group() for m in BASH_ENV_SET.finditer(t)]
+            if len(words) > seen or any(w not in ('BASH_ENV=', 'BASH_ENV+=') for w in words):
+                envs.append(None)
+                break
     return fn, envs
 
 
@@ -9501,7 +9522,7 @@ def decide_text(text, ctx, scan_raw=True):
             env['vals'].pop(name, None)
             env['set'].add(name)
         runs = [(c, file_sub(c, env) or readings(c, env)) for c in cmds]
-    exports, bash_envs = hands_on(runs)
+    exports, bash_envs = hands_on(runs, text, 'BASH_ENV' in ctx['env'] or bool(ctx.get('fn_open')))
     if exports or fn_exports(plain):
         ctx['fn_open'] = True   # for the shells it starts (#1518)
     for value in bash_envs:   # BASH_ENV=f: f runs first in every bash it starts (#1602 round 1)
