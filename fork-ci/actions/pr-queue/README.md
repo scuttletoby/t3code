@@ -70,7 +70,7 @@ made-up paths; a test parses it. Real paths, lens names and prompt files belong
 in the project's own config (below, "Turning it on: release, pin, then
 config").
 
-Every key is required except `override_authors`, and an unknown key is an
+Every key is required except `override_authors` and `pin_only`, and an unknown key is an
 error, as in the rest of the config. A wrong block makes the whole config invalid, naming every problem at
 once.
 
@@ -84,6 +84,7 @@ once.
 | `rounds`           | `{"approach_at", "max", "approach_lens"}`: from round `approach_at` the approach lens is required too; after round `max` no more rounds start and a person decides: the owner closes the pull request or decides it (an owner question); only a login in `override_authors` decides with an override comment, and with `[]` no override does. `max` is not below `approach_at`. `approach_at` `null`: no round requires the approach lens, and `approach_lens` may be left out. |
 | `findings`         | `true` or `false`: lens comments carry a findings section (`blocker:` and `major:` lines, or headings), and a blocker or major at the head fails the gate.                                                                                                                                                                                                                                                                                                                      |
 | `override_authors` | Optional, default `[]`: the GitHub logins whose override comment is a person's decision (clears a finding, passes the round cap). `[]`: no override is a person's, so none does that (issue #78). The change that first lists a login must make the gate ignore that login's overrides posted before the listing (agents have posted overrides as the owner's login).                                                                                                           |
+| `pin_only`         | Optional: `{"lenses": [...]}`, the lenses of a pin-only change (below, "How the gate judges"), names from `lenses`, at least one, each lens once; `min_lenses` does not apply. Left out: no such class, and a pin bump is judged by its paths (a workflow file: critical).                                                                                                                                                                                                      |
 | `state_line`       | `true` or `false`: a required lens comment needs a `state:` line to count. Not enforced yet.                                                                                                                                                                                                                                                                                                                                                                                    |
 
 The config is refused when:
@@ -126,7 +127,8 @@ means the same thing on both sides.
 `.github/workflows/**` always count as critical, whatever the rules say, with the
 lenses of the first critical rule. So a pull request that weakens the rules needs
 the critical lenses, and it is judged by the old rules: the gate reads the config
-from the base tip only. The config file is named as git names a changed file
+from the base tip only. The one exception is the optional pin-only class (below):
+a change of nothing but fork CI pin swaps takes the `pin_only` lenses instead. The config file is named as git names a changed file
 (one leading `./` aside; no empty, `.` or `..` segment): any other character is
 part of its name, glob characters too (`queue[main].json`), as the protected
 paths are compared exactly, never matched as globs.
@@ -154,7 +156,55 @@ whole). Then (`review_judge.py`, `review_glob.py`):
 - an empty diff (the head adds nothing to its merge base) counts as the catch-all
   rule, never as "no lens needed";
 - with more than one merge base (criss-cross merges), the paths changed against
-  each one count together: more paths, never fewer.
+  each one count together: more paths, never fewer;
+- pin-only ([issue 1714](https://github.com/scuttletoby/t3code/issues/1714)),
+  only with the `pin_only` key: when every changed path is an edit of a
+  workflow file (`.github/workflows/<name>.yml`), the pin file
+  (`.github/fork-ci.json`) or the project index (`.t3code/project.json`), the
+  gate reads both sides of each file (from the one merge base and the head, as
+  bytes, at most 256 KiB a file and 1 MiB in all) and the base tip's pin file
+  and index, and the change takes the `pin_only` lenses instead of those the
+  catch-all rule and the protected paths would add when every line that
+  differs moves the fork CI pin where GitHub reads one: a
+  `uses: <owner>/<repo>/(fork-ci|.github/workflows)/<path>@<40-hex> # ci/vN`
+  line that is a job's or a step's `uses` key, a `ref: '<40-hex>' # ci/vN`
+  line (the sha quoted: bare, a sha of digits is a YAML number) that is the
+  `with.ref` input of an `actions/checkout` step whose own
+  `with.repository` line (unchanged) names `<owner>/<repo>`, or a pin value of
+  the pin file or the index (sha, tag, the pin file's blob ids), with only the
+  sha and the tag changed. The gate reads each workflow's YAML structure for
+  this and refuses what it does not read exactly (a tab, an anchor, alias or
+  tag, quoted or flow text over several lines, a plain value that runs on, a
+  duplicate key, a line break other than `\n`, text that is not UTF-8); a
+  pin-shaped line in block scalar text (`run: |`) is text. All of them name the
+  fork CI repository the base names (`repo` of its pin file, `forkCi.repo` of
+  its index; a base with neither, or with two that differ, has no pin-only
+  change) and make one move to a higher `ci/vN` (one old sha and tag to one new
+  sha and tag), both JSON files parse with nothing else changed, no line is
+  added or removed, no mode changes, and neither the config nor a lens prompt
+  is among the files. The sides must be what the merge changes: when the base
+  tip holds a changed file otherwise than the merge base (the base changed it
+  since the branch point, and a clean merge would put the head's lines into
+  the base's new text), the change is not pin-only. A rule of the consumer's
+  own whose globs match one of the files (a deploy workflow's rule, not the
+  catch-all) keeps its lenses: they are required with the `pin_only` lenses.
+  Only a rule whose every glob matches every path counts as the catch-all here:
+  a rule that lists a workflow beside `**` keeps its lenses.
+  Anything else (an added, deleted or renamed file, another line, a line
+  ending, more than one merge base, a side git cannot read) is judged by path
+  as before. The weight stays the path rules' and the summary says
+  `pin-only, lenses ... (... by path: ...)`, or, for a change of pin files
+  only that fails a test, `not pin-only: <why>`. These are the files fork-kit's
+  `project pin --open-pr` moves; one that also moves other copies of the sha
+  (issue 1707) is not pin-only.
+
+  What the gate cannot check without the network, the `pin_only` lens must:
+  that the new sha is the commit the new `ci/vN` tag names in the fork CI
+  repository, on its release branch (`ci-release`), and not an untagged commit
+  or a commit of a fork of that repository; and that the pin file's new blob
+  ids are those of the release's files (fork-kit's `project pin` checks both
+  when it opens the pull request; `pinned.verified` checks the blob ids at run
+  time). With fewer lenses than critical, that lens is the only read of it.
 
 `review.vectors.json` holds the shared cases (globs, rule sets, changed paths with
 their status, and the expected weight and lenses; lens report bodies and the
