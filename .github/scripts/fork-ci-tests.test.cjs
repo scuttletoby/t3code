@@ -1044,8 +1044,8 @@ test("command: the environment it is given is never changed, with no git templat
   }
 });
 
-// Each test file gets its own TMPDIR, there while it runs and gone after; one file's TMPDIR is never the next one's
-// (#1604). The scratch copy has no git template, the case where the runner once set TMPDIR on its own environment.
+// Each test file gets its own TMPDIR, there while it runs and gone after; one file's TMPDIR is never the next one's.
+// The scratch copy has no git template, the case where the runner once set TMPDIR on its own environment.
 test("each test file runs in its own TMPDIR, removed after it; the next file gets a new one", () => {
   const body = (name) =>
     `[ -d "$TMPDIR" ] || { echo "${name}: no TMPDIR $TMPDIR"; exit 1; }\n` +
@@ -1869,7 +1869,7 @@ test("command: Python through the counting shim; an own run as root through sudo
     "L",
   ]);
   assert.equal(root.env.FORK_CI_TEST_RECORDS, undefined);
-  // The test's own TMPDIR (#1604), removed with what it leaves; not as root, whose files this user cannot remove.
+  // The test's own TMPDIR, removed with what it leaves; not as root, whose files this user cannot remove.
   for (const [run, want] of [
     [null, "/c/tmp"],
     [{ root: false, vars: [], only: null }, "/c/tmp"],

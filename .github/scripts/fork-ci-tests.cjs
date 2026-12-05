@@ -1080,7 +1080,7 @@ const KILL_GRACE_MS = 5000;
 
 // Runs one test file (`run`: one of its own runs), its output shown as one group when it ends and each stream kept
 // (countTests()), with its counts (`unittest`, readCounts()) from a file in a new folder made here (so a run as root
-// adds to a file this user owns) that also holds its TMPDIR, then removed with what the test left there (#1604).
+// adds to a file this user owns) that also holds its TMPDIR, then removed with what the test left there.
 // `limit`: seconds (fileLimit()) after which the test is stopped and fails as timed out; none without one.
 function runTest(file, run = null, { limit = null } = {}) {
   const countsDir = fs.mkdtempSync(path.join(os.tmpdir(), "fork-ci-counts-"));
