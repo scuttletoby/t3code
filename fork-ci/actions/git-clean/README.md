@@ -54,17 +54,108 @@ checked.
 `fetch-depth: 0`, the whole history), as a GitHub-hosted job does.
 
 Long-lived runners can keep the `.git` a trusted job left instead: see [As a job-started hook](#as-a-job-started-hook-heal).
+Or keep only the object store, after any job: see [Keep the object store](#keep-the-object-store).
 
 **Where it is not needed:** a runner whose disk does not outlive the job. In this fork that is every GitHub-hosted
 job and the fleet runners `fork-tests.yml` routes jobs to: one-job (JIT) runners of trusted runs, each started from a
 fresh copy that is removed afterwards (`.github/fork-fleet.md`). `fork-pr-queue.yml`'s `queue` job does reuse its
 disk, but it takes no `pull_request` job and its git runs only in its own checked cache (`../pr-queue/README.md`).
 
-| Input  | Default | Meaning                                                              |
-| ------ | ------- | -------------------------------------------------------------------- |
-| `path` | `.`     | the checkout path or paths (actions/checkout's `path`), one per line |
+| Input          | Default | Meaning                                                              |
+| -------------- | ------- | -------------------------------------------------------------------- |
+| `path`         | `.`     | the checkout path or paths (actions/checkout's `path`), one per line |
+| `keep-objects` | empty   | `true`: keep the git object store ([below](#keep-the-object-store))  |
 
 No outputs. A refusal fails the step, so the checkout and every later step do not run.
+
+## Keep the object store
+
+Opt-in. With `keep-objects: true`, or `FORK_CI_GIT_CLEAN_KEEP_OBJECTS=true` in the runner's environment (its `.env`:
+to try it on one runner; the input wins when it is set), the wipe keeps each checkout path's git object store and
+removes everything else. actions/checkout then reuses the objects and fetches only what is new.
+
+- **Kept:** in `<path>/.git/objects`, loose objects (`xx/<rest of the id>`) and each `pack/pack-<id>.pack` with its
+  `.idx`, plain files only.
+- **Removed:** every other file of the workspace (tracked, untracked, ignored), and in `.git` everything else: config,
+  hooks (the samples too), info (exclude, attributes, sparse-checkout, grafts), refs and packed-refs, index, every
+  lock file, logs, worktrees, modules, `objects/info` (alternates, commit-graph), multi-pack-index, bitmaps, `.rev`,
+  `.promisor`, `.keep`, temporary packs, symlinks.
+- **Written new:** a `config` with `core` (format version, `filemode`, `bare`, `logallrefupdates`; the sha256 object
+  format when the old one had it) and `remote.origin` (the old url, which must be one checkout writes, and the default
+  fetch refspec); `HEAD` detached at the old HEAD's commit; and `refs/git-clean/<commit>` for HEAD and each old
+  `refs/remotes/*` tip. A fetch offers only refs as what it already has (not a detached HEAD), so without them the
+  checkout would fetch everything again. They are no branch, tag or remote-tracking ref, but `git log --all` and
+  `git for-each-ref` list them.
+
+actions/checkout finds a `.git` with its own url and takes its reuse path: `git clean -ffdx`, `git reset --hard HEAD`
+(it writes the old commit's files once more), the fetch (only what is new), `git sparse-checkout disable` (when its
+`sparse-checkout` input is empty; it writes the index) and the checkout of the new commit.
+
+**Wiped whole instead** (the next checkout fetches everything, as without the input): a `.git` that is not a folder;
+a shallow clone (checkout's default `fetch-depth: 1`: the mode gains only with `fetch-depth: 0`); a partial clone
+(`filter`); one with `commondir`, grafts, alternates or `info/attributes`; one without `HEAD`, `config` or `objects`
+(half deleted); an origin url checkout does not write; a HEAD that is no commit it holds, or whose trees git cannot
+all read; a `.git` no checkout has completed on ([below](#broken-objects)); a clone a job's own `--filter` or
+`--depth` fetch made partial or shallow ([below](#gain-nothing)); and every `.git` while
+`.<workspace>.git-clean-wiping` is there (a wipe that stopped half-way). A `.git` on no checkout path goes too.
+
+<a id="broken-objects"></a>**Broken objects heal on the next run.** An object a job deleted, or a loose object file a
+crash or power loss left empty or cut short, makes the checkout fail (a missing or broken object); it does not write
+other files. The wipe cannot see it without hashing every object, so it keeps a `.git` only when a checkout has
+completed on it (since git-clean last kept it, when it did). The wipe leaves no index and HEAD detached at a
+`refs/git-clean/*` commit. Completed means:
+
+- there is an index;
+- every file it lists is in the work tree. A `git checkout` that fails on a broken blob still writes the index and
+  moves HEAD, but not that file. git reads a copy of the index in an empty repository, never this one's config;
+- HEAD has left git-clean's commit (loose or packed `refs/git-clean/<it>`). A checkout that fails on a broken tree or
+  commit moves no HEAD and writes no file, and the steps around it write the index anyway (checkout's own
+  `sparse-checkout disable` before it, a `git status` in an `if: always()` step after it). So no file's age tells a
+  failed checkout from a completed one of the same commit, and HEAD on git-clean's commit counts as not completed.
+
+Then, for a `.git` it keeps, the wipe checks that git can read every tree of HEAD's commit (`git ls-tree -r`, no
+blobs): git 2.43's `checkout --force` that cannot read a tree prints `error:`, exits 0, moves HEAD onto it and leaves
+the work tree empty. Otherwise the `.git` is wiped whole and the next checkout fetches everything, so a broken object
+fails one checkout, not every later one (with `clean: true`, the default, a checkout that failed and was kept anyway
+has moved HEAD onto the broken object: the next checkout's `reset --hard HEAD` fails, and actions/checkout then
+empties the folder and fetches everything itself). A broken object the checkout does not read (one deep in the
+history) is kept, and fails only the later step that reads it (`git log`, `git merge-base`); run once with
+`keep-objects: false` (or empty the workspace) to start again.
+
+<a id="gain-nothing"></a>**Job shapes that gain nothing.** Each of these costs the next checkout on that runner one
+full fetch (with `fetch-depth: 0`, the whole history, as without `keep-objects`; nothing worse):
+
+- a job that checks out the same commit again, detached, as the job before it on that runner: a re-run of a pull
+  request job, or a second job of the same pull request run that lands on the same runner (the job itself fetches
+  nothing; the one after it fetches everything). A checkout of the same commit onto a branch (`push` runs: `-B
+  main`) moves HEAD and is kept;
+- a job that runs its own `git fetch` with `--filter` or `--depth` after its checkout: that makes the clone partial
+  (`remote.origin.promisor`, `.promisor` packs) or shallow, so the next wipe throws the whole store away. Keeping
+  such a store would not be sound: its refs reach commits whose blobs or parents it does not hold, and the next fetch
+  would take them as had. In this repository: fork-checks (`--depth=1 --filter=blob:none`, `--filter=blob:none`),
+  fork-tests' head run (`--depth=2`), and fork-secret-scan, whose `fetch-depth: 0` checkout is partial already
+  (`filter: blob:none`) and whose own fetches use `--filter=blob:none`. The jobs that make their own clone (`git
+  init`, then a `--filter=blob:none` fetch, `--depth=1` too for `tip`: fork-release, fork-follow, fork-ci-release,
+  fork-mobile-android, fork-tests) are partial from the start. `keep-objects` gains nothing in any of them;
+- a job that runs git-clean but no checkout, whose checkout fails (a broken object, a network error), or that deletes
+  a tracked file.
+
+**Accepted risk: the kept objects are trusted as they are.** git does not hash an object again when it reads one. A
+job can change what the next checkout writes without touching its work tree: it rewrites an object file (the blob of
+a file of the default branch, say), or it only adds files and changes none: a loose object under a name that is not
+its hash, or a new pack and index that hold other content under a name the store already has (git looks in packs, the
+newest first, before loose objects). The fetch does not notice either: it fetches only what the kept refs do not reach
+already. Only `git fsck` (which hashes every object) would see it, and that costs most of what the mode saves. So
+keep-objects removes what an ordinary job leaves (a hook, a config key, a file, a ref, a lock, an index flag), not
+what a job that sets out to attack the next one writes. Such a job can do as much without it: it runs as the runner
+user, who owns the runner folder (see "Not a boundary against a malicious job" under heal). Use it where pull request
+jobs come from people with write access only, as for heal.
+
+**Kept objects survive into the next job.** Whatever a job fetched (another branch, a pull request's commits) or
+wrote into the store (a file it `git add`ed, a commit, a stash; objects stay when no ref reaches them any more) is
+still there for the next job on that runner, which can read it with `git cat-file`. So every job that shares a
+runner's object store needs the same data-access rule: use keep-objects only where each of those jobs may read what
+any other fetched or wrote, never where a job handles data the next one must not see.
 
 ## As a job-started hook (`heal`)
 
@@ -210,6 +301,14 @@ The refusal says what to do either way: a key an earlier job left needs git-clea
   mount, a subvolume) repeats on every run until a person fixes it; it never removes anything it refused.
 - **Stops half-way:** a delete that fails stops the step red, so no checkout runs on a half-empty workspace. The next
   run removes what is left, at any depth.
+- **keep-objects, runs again:** with no completed checkout in between, the `.git` is wiped whole (its objects may
+  hold the broken one that stopped the checkout: see [Broken objects](#broken-objects)); after one, its objects stay
+  with HEAD at the commit checked out. **Stops half-way:** the wiping file stays until the new `.git` is written, so
+  the next run wipes everything. Without it (the folder above the workspace not writable), a `.git` cut off half-way
+  lacks its `config` or `HEAD` (or, rebuilt before, the index or work tree of a completed checkout) and is wiped whole,
+  or is kept again, once: the run after that keeps it only when a checkout has completed on it.
+- **keep-objects, another repository** at a checkout path: its objects stay, and actions/checkout, seeing another
+  url, empties the folder itself and fetches from nothing.
 - **Old workspace** (from before git-clean, or any earlier job): emptied like any other; a `.git` in it never reaches
   a checkout.
 - **Empty workspace:** passes; the actions' own check (`--require`) then refuses a missing `.git`.
