@@ -1222,11 +1222,11 @@ describe("UsagePacingGate settings", () => {
   const decode = Schema.decodeUnknownSync(ServerSettings);
   const decodePatch = Schema.decodeUnknownSync(ServerSettingsPatch);
 
-  it("a settings file from before the gate: off, and no effort listed", () => {
+  it("defaults to advise and no lower-effort map when absent from the file", () => {
     const settings = decode({});
-    assert.strictEqual(settings.usagePacingGate, "off");
+    assert.strictEqual(settings.usagePacingGate, "advise");
     assert.deepStrictEqual(settings.usagePacingLowerEffort, {});
-    assert.strictEqual(DEFAULT_SERVER_SETTINGS.usagePacingGate, "off");
+    assert.strictEqual(DEFAULT_SERVER_SETTINGS.usagePacingGate, "advise");
   });
 
   it("a mode that is not one of the three is refused, not read as on", () => {

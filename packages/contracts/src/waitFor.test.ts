@@ -13,7 +13,6 @@ import {
   ServerSettingsPatch,
 } from "./settings.ts";
 import {
-  AgentSlotsSettings,
   WaitCheck,
   WaitChecks,
   WaitForInput,
@@ -30,7 +29,6 @@ const decodeStore = Schema.decodeUnknownSync(WaitStoreFile);
 const decodeRecord = Schema.decodeUnknownSync(WaitRecord);
 const decodeInput = Schema.decodeUnknownSync(WaitForInput);
 const decodeWaitFor = Schema.decodeSync(WaitForSettings);
-const decodeAgentSlots = Schema.decodeSync(AgentSlotsSettings);
 
 const record = {
   id: "w_abcdefgh23",
@@ -46,22 +44,51 @@ const record = {
 };
 
 describe("wait settings", () => {
-  it("decodes an old settings file without the keys to defaults that are off", () => {
+  it("decodes a missing settings block to the working-setup defaults", () => {
     const settings = decodeServerSettings({});
     expect(settings.waitFor).toEqual(decodeWaitFor({}));
-    expect(settings.waitFor.enabled).toBe(false);
+    expect(settings.waitFor.enabled).toBe(true);
     expect(settings.waitChecks).toEqual({});
-    expect(settings.agentSlots).toEqual(decodeAgentSlots({}));
-    expect(settings.agentSlots.enabled).toBe(false);
-    expect(DEFAULT_SERVER_SETTINGS.waitFor.enabled).toBe(false);
-    expect(DEFAULT_SERVER_SETTINGS.agentSlots.enabled).toBe(false);
+    expect(settings.agentSlots.enabled).toBe(true);
+    expect(settings.agentSlots.mode).toBe("observe");
+    expect(settings.agentSlots.maxPerMachine).toBe(10);
+    expect(settings.agentSlots.minFreeMemoryMb).toBe(1024);
+    expect(DEFAULT_SERVER_SETTINGS.waitFor.enabled).toBe(true);
+    expect(DEFAULT_SERVER_SETTINGS.agentSlots.enabled).toBe(true);
+    expect(DEFAULT_SERVER_SETTINGS.agentSlots.mode).toBe("observe");
+    expect(DEFAULT_SERVER_SETTINGS.agentSlots.maxPerMachine).toBe(10);
+    expect(DEFAULT_SERVER_SETTINGS.agentSlots.minFreeMemoryMb).toBe(1024);
+  });
+
+  it("preserves legacy omitted mode and zero limit defaults for saved sparse agentSlots blocks", () => {
+    const legacyFixed = decodeServerSettings({
+      agentSlots: { enabled: true, maxPerMachine: 4 },
+    }).agentSlots;
+    expect(legacyFixed.enabled).toBe(true);
+    expect(legacyFixed.mode).toBeUndefined();
+    expect(legacyFixed.maxPerMachine).toBe(4);
+    expect(legacyFixed.minFreeMemoryMb).toBe(0);
+
+    const legacyOffEnforce = decodeServerSettings({
+      agentSlots: { enabled: false },
+    }).agentSlots;
+    expect(legacyOffEnforce.enabled).toBe(false);
+    expect(legacyOffEnforce.mode).toBeUndefined();
+    expect(legacyOffEnforce.maxPerMachine).toBe(0);
+    expect(legacyOffEnforce.minFreeMemoryMb).toBe(0);
+
+    const legacyObserve = decodeServerSettings({
+      agentSlots: { enabled: true, mode: "observe", maxPerMachine: 4 },
+    }).agentSlots;
+    expect(legacyObserve.mode).toBe("observe");
+    expect(legacyObserve.minFreeMemoryMb).toBe(0);
   });
 
   it("keeps an agentSlots mode of a newer build when reading and when sent back as a patch", () => {
     expect(decodeServerSettings({ agentSlots: { mode: "dynamic" } }).agentSlots.mode).toBe(
       "dynamic",
     );
-    expect("mode" in decodeServerSettings({}).agentSlots).toBe(false);
+    expect(decodeServerSettings({}).agentSlots.mode).toBe("observe");
     expect(decodePatch({ agentSlots: { mode: "observe" } }).agentSlots?.mode).toBe("observe");
     expect(decodePatch({ agentSlots: { mode: "dynamic" } }).agentSlots?.mode).toBe("dynamic");
   });
