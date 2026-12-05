@@ -247,7 +247,8 @@ The optional `queue` object in the machine file's `heavy` section; without the f
       "swapFreeMinMb": 1024,
       "admitCommand": [],
       "admitTimeoutSeconds": 20,
-      "capacityCheck": true
+      "capacityCheck": true,
+      "classes": {}
     }
   }
 }
@@ -259,6 +260,33 @@ does not ask the capacity rule before a job starts; `admitCommand` `[]` means no
 `["/usr/local/bin/my-check", "--need", "{mb}"]`). An unknown key or a bad value is refused (heavy then runs no
 queued job; the message names the key). Install the release with the queue before you add the key: an older sweep
 refuses it.
+
+**Classes: N jobs of a kind at once.** `classes` lets the machine say how many jobs of a group of kinds run at once
+and how much memory each starts with, so a project can drop its own build-slot lock and run its builds as
+`heavy --kind <kind> -- <build>`:
+
+```json
+"classes": {
+  "build": { "kinds": ["gradle", "npm-build"], "maxJobs": 2, "mb": 6144 },
+  "e2e": { "kinds": ["browser-test"], "maxJobs": 1 }
+}
+```
+
+- `kinds` (required): the `--kind` names in the class; a kind is in one class at most. Jobs without `--kind`, and
+  kinds in no class, are not counted. A dotted sub-kind (`gradle.app`) is in its longest listed prefix's class
+  (`gradle`) unless it is listed itself.
+- `maxJobs` (default 0, no count cap): a job of the class starts only while fewer than `maxJobs` jobs of the class
+  run or wait ahead of it and fit. Memory still decides too: a class with room left waits when memory is short.
+  A waiter whose class is full keeps no room and holds nobody (not even past the pass limit): jobs of other
+  classes pass it, and it goes first among its class once a place frees.
+- `mb` (default 0, the job's own `--mb`): the start reservation of the class's kinds on this machine, used instead
+  of `--mb`. A measured run still raises it, as for any kind.
+- No `classes` key, or `{}`: no count cap, the queue works as before. A bad entry (an unknown key, a kind in two
+  classes, `maxJobs` not a whole number) is refused in one line naming it, and no queued job runs.
+- `heavy queue` prints one line per class (running, waiting, the cap); `--json` has them under `classes`.
+- The count comes from the live tickets, so a job that dies, is killed or ends with a reboot frees its place at
+  the next look, and a rerun counts again from what runs now. Lowering `maxJobs` stops nothing that runs: new jobs
+  of the class wait until fewer run. A garbled ticket counts in no class (its memory still counts).
 
 ### The queue runs again, stops half-way, or meets old or empty state
 
