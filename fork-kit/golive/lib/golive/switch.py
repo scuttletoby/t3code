@@ -25,6 +25,7 @@ Every change is made inside a journalled step (journal.py); the refusals all com
 import datetime, hashlib, json, math, os, re, shutil, signal, sys, time, urllib.error, urllib.request
 
 from golive import back as back_mod, check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter
+from golive import strays
 
 MIN_LIMIT = 600     # verify's time limit: 3 x the rehearsal's time, at least this (seconds)
 GUARD_MARGIN = 600  # the guard timer fires this long after the latest the run should have ended
@@ -273,12 +274,13 @@ def _look(cfg, adapter, version, before, binary, build=None):
     return said
 
 
-def verify(cfg, adapter, version, before, seconds, build=None, stops=None, old_pid=None):
+def verify(cfg, adapter, version, before, seconds, build=None, stops=None, old_pid=None, strays_watch=None):
     """Look until all of design 4.5 holds or `seconds` pass: (True, facts) or (False, {'problems', 'foreign'?}).
     build: install-target's record; the installed runtime is checked against it first and once all else holds, and a
     mismatch fails at once (it cannot heal). stops: the run's _Stops; a noted signal fails at once. old_pid: the
     server the switch stopped (still exiting, it is no foreign server). A server the boot service did not start that
-    holds the home fails it within handoff.FOREIGN_GRACE ('foreign': that server)."""
+    holds the home fails it within handoff.FOREIGN_GRACE ('foreign': that server). strays_watch: the run's strays.Watch;
+    once it stopped too many strays, verify fails."""
     binary = keptruntime.home_t3(cfg.home, version)  # the installed target: build= checks it is that build
     wrong = _installed_changed(cfg, version, build) if build is not None else []
     if wrong:
@@ -287,6 +289,8 @@ def verify(cfg, adapter, version, before, seconds, build=None, stops=None, old_p
     while True:
         if stops is not None and stops.got:
             return False, {'problems': [f'stopped by {stops.names()}']}
+        if strays_watch is not None and strays_watch.too_many:
+            return False, {'problems': [strays_watch.why()]}
         said = _look(cfg, adapter, version, before, binary)
         if not said:
             wrong = _installed_changed(cfg, version, build) if build is not None else []
@@ -495,9 +499,9 @@ def _blind(cfg, adapter, server):
                                   server['version'], adapter.service)
 
 
-def _prechecks(cfg, adapter, owner_says_go, say, run):
+def _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok=False):
     """Every refusal before the first step. Returns what the switch needs."""
-    code, result = check_mod.run_check(cfg, adapter, own_run=run)
+    code, result = check_mod.run_check(cfg, adapter, own_run=run, ssh_clients_ok=ssh_clients_ok)
     if code == 0 and result.get('nothing') == 'already-on-target':
         return None
     if code != 0 or result.get('nothing'):
@@ -544,7 +548,7 @@ def _prechecks(cfg, adapter, owner_says_go, say, run):
     if os.path.lexists(dest):
         raise journal.Refused(f'{dest} already exists; a copy never goes over another: try again in a second')
     return {'server': server, 'binary': binary, 'archive': archive, 'sha': sha, 'rehearsal': rehearsal, 'dest': dest,
-            'features': result['features']}
+            'features': result['features'], 'sshClientsOk': ssh_clients_ok}
 
 
 def features_changed(cfg, binary, server, features):
@@ -586,16 +590,16 @@ def _before(cfg, binary, migrations, features):
     return facts
 
 
-def run_switch(cfg, adapter, owner_says_go=False, say=print):
+def run_switch(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=False):
     """From just before the stop until a build is verified again, upstream's update marker is kept and the home
     stays owned (handoff.py); a run that dies leaves the marker to run out by itself (60 s)."""
     with handoff.run_scope(cfg.home):
-        return _run_switch(cfg, adapter, owner_says_go, say)
+        return _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok)
 
 
-def _run_switch(cfg, adapter, owner_says_go, say):
+def _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
     with journal.run(cfg.state_dir, 'switch') as run:
-        p = _prechecks(cfg, adapter, owner_says_go, say, run)
+        p = _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok)
         if p is None:
             say(f'the live T3 already runs {cfg.target_version}: nothing to do')
             return {'nothing': 'already-on-target'}
@@ -645,7 +649,8 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
     failed = failed or check_mod.server_changed(cfg, adapter, server)
     # Read beside the running T3 only, as check's (fork #180): the server is checked again after the read.
     failed = (failed or features_changed(cfg, p['binary'], server, p['features'])
-              or check_mod.server_changed(cfg, adapter, server) or coldcopy._home_problem(cfg))
+              or check_mod.server_changed(cfg, adapter, server) or coldcopy._home_problem(cfg)
+              or check_mod.clients_problem(cfg, server, p.get('sshClientsOk'), lambda *_: True))
     if failed is None and not coldcopy._guard_alive(adapter, unit):
         failed = f'the guard {unit} is not running any more'
     if failed is None and stops.got:
@@ -657,8 +662,15 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
             raise RuntimeError(f'{failed}; T3 was not stopped; then a post hook failed: {again}')
         raise journal.Refused(f'{failed}; T3 was not stopped')
     say(f'stopping {osadapter.UNIT} (t3 {old}) to switch to {cfg.target_version}')
-    error, lock, noted = None, None, 0
+    error, lock, noted, watch = None, None, 0, None
+
+    def checkpoint(copied=False):  # between two steps: a noted signal, then the strays the watch met (strays.py)
+        stops.check()
+        strays.checkpoint(run, watch, say, copied)
     try:
+        # From before the stop until the verify (and any way back) ends: a server a desktop app's SSH launch starts
+        # on the home is stopped (strays.py), never left to take the home.
+        watch = strays.Watch(cfg.home, adapter.own_unit())
         with run.step('stopping', **rec, marker=handoff.marker_path(cfg.home)) as facts:
             adapter.stop()
             coldcopy._wait_stopped(adapter, server['pid'])
@@ -668,26 +680,26 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
             if handoff.adopt(cfg.home, lock):  # held until the update's restart hands the home over
                 lock = None
             coldcopy._same_after_stop(cfg, server)
-        stops.check()
+        checkpoint()
         deadline = coldcopy._clock() + cfg.stop_limit_seconds
         with run.step('cold-copy', dest=dest, copy=dest) as facts:
             entries, total, left_out = coldcopy.copy_userdata(run, cfg.home, dest, deadline)
             extras = _copy_extras(cfg, adapter.service()['unitPath'], dest, deadline)
             facts.update(bytes=total, leftOut=left_out, extras=len(extras))
-        stops.check()
+        checkpoint(copied=True)
         with run.step('read-back'):
             coldcopy.read_back(cfg.home, dest, entries, deadline)
             for e in extras:
                 for side in (os.path.join(dest, 'extra', e['path']), e['from']):
                     if coldcopy._hash(side, deadline, drop_cache=True) != e['sha256']:
                         raise RuntimeError(f'read-back: {side} differs from what the copy read')
-        stops.check()
+        checkpoint(copied=True)
         with run.step('manifest'):
             coldcopy.write_manifest(run, dest, {
                 'manifestVersion': coldcopy.MANIFEST_VERSION, 'complete': True, 'createdAt': coldcopy._stamp(),
                 'runId': run.id, 'home': cfg.home, 'liveVersion': old, 'bytes': total,
                 'files': entries, 'leftOut': left_out, 'extras': extras})
-        stops.check()
+        checkpoint(copied=True)
         with run.step('old-preflight') as facts:
             with open(os.path.join(dest, 'extra', 'runtime', 'service-state.json'), encoding='utf-8') as f:
                 protocol = json.load(f)['protocol']
@@ -700,25 +712,26 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
             if said.get('status') != 'ready':
                 raise RuntimeError(f'the old build\'s preflight on the copy says {said.get("status")} (exit '
                                    f'{code}): {said.get("reason") or out.strip()[-200:]}')
-        stops.check()
+        checkpoint(copied=True)
         with run.step('install-target', version=cfg.target_version, sha256=p['sha']) as facts:
             facts.update(_install_target(run, cfg, *build))
         installed = facts
-        stops.check()
+        checkpoint(copied=True)
         # Read now, under the owner lock (nothing changed the home since the copy), with the target build just
         # installed and checked: never the stage, which nothing checked again since the prechecks.
         with run.step('before') as facts:
             facts.update(_before(cfg, keptruntime.home_t3(cfg.home, cfg.target_version), rehearsal['migrations'],
                                  p['features']))
         before = {'counts': facts['reportCounts'], 'providers': facts['providers'], 'features': facts['features']}
-        stops.check()
+        checkpoint(copied=True)
         with run.step('update', version=cfg.target_version) as facts:
             _update(cfg, adapter, keptruntime.home_t3(cfg.home, cfg.target_version), cfg.target_version, limit)
             facts['links'] = _repoint(run, cfg.home, cfg.target_version)
-        stops.check()
+        checkpoint()
         with run.step('verify', version=cfg.target_version) as facts:  # done only when verified
             verified, found = verify(cfg, adapter, cfg.target_version, before, limit, installed, stops,
-                                     old_pid=server['pid'])
+                                     old_pid=server['pid'], strays_watch=watch)
+            facts.update(strays.stopped_facts(watch))
             if not verified:
                 facts.update(found)
                 raise RuntimeError(f'verify failed: {"; ".join(found["problems"])}')
@@ -728,6 +741,12 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
     finally:
         if lock is not None:
             lock.close()
+    if error is None:  # verified: what the watch stopped since is only told, never a reason to go back
+        watch.close()
+        try:
+            strays.journal_stops(run, watch, say)
+        except Exception as e:  # noqa: BLE001
+            say(f'the strays stopped after the verify could not be journalled: {type(e).__name__}: {e}')
     errors = [error] if error else []
     if error is not None:
         try:
@@ -740,6 +759,15 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
             notes = ''.join(f'; {n}' for n in getattr(e, '__notes__', ()))
             errors[0] = RuntimeError(f'{error}; then putting T3 back failed: {type(e).__name__}: {e}{notes}')
         errors[0].__cause__ = error
+        if watch is not None:  # it ran through the way back too
+            watch.close()
+            try:
+                steps = journal.read(cfg.state_dir)[0][-1]['steps']
+                if strays.journal_stops(run, watch, say) and 'restore' in _started(steps):
+                    errors[0].add_note('a stray server ran during the way back, which restored the copy: the '
+                                       'restored home may hold its writes; look before you settle')
+            except Exception as e:  # noqa: BLE001  (the journal says what it can; the run's error comes first)
+                errors[0].add_note(f'the strays stopped could not be journalled: {type(e).__name__}: {e}')
     if error is not None and w1_holds(journal.read(cfg.state_dir)[0][-1]['steps']):
         errors[0].add_note(f'no post hook ran: {W1_HOLDS}')
     else:
@@ -823,12 +851,15 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
             elif mine is not None:
                 r = journal.Run(cfg.state_dir, 'switch')
                 r.id = run_id
+                watch = None
                 try:
                     if not final(mine):
                         if not adapter.service()['active']:  # the killed run's marker runs out: a fresh one
                             coldcopy.open_gap(cfg.home)
-                        did.append(_put_back(r, cfg, adapter, mine['steps'], say, lose_work_since)
-                                   or 'T3 was never stopped')
+                        # the killed run's stray watch died with it: one of the guard's own while it puts T3 back
+                        with strays.watching(cfg.home, adapter.own_unit()) as watch:
+                            did.append(_put_back(r, cfg, adapter, mine['steps'], say, lose_work_since)
+                                       or 'T3 was never stopped')
                 except HomeHeld as e:
                     did.append(str(e))
                 except Exception as e:
@@ -836,6 +867,11 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
                     did.append(f'putting T3 back failed: {type(e).__name__}: {e}{notes}')
                 finally:
                     handoff.close(cfg.home)
+                try:
+                    met = strays.journal_stops(r, watch, say)
+                    did += [f'stopped {len(met)} stray server(s) while putting T3 back'] if met else []
+                except Exception as e:  # noqa: BLE001
+                    did.append(f'the strays stopped could not be journalled: {type(e).__name__}: {e}')
                 steps = journal.read(cfg.state_dir)[0][-1]['steps']
                 if w1_holds(steps):
                     did.append(f'no post hook ran: {W1_HOLDS}')
@@ -868,12 +904,13 @@ def _said_to(out):
     return say
 
 
-def main_switch(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr):
+def main_switch(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr, ssh_clients_ok=False):
     if not here:
         unit = f't3-golive-switch-{coldcopy._stamp().lower()}'
         try:  # a stop of the unit: SIGTERM to the run only, and time to put T3 back before the unit is killed
             adapter.run_detached(unit, [coldcopy.KIT_BIN, 'switch', '--here']
-                                 + (['--owner-says-go'] if owner_says_go else []),
+                                 + (['--owner-says-go'] if owner_says_go else [])
+                                 + (['--ssh-clients-ok'] if ssh_clients_ok else []),
                                  properties=(f'TimeoutStopSec={stop_grace(cfg)}', 'KillMode=mixed'))
         except osadapter.AdapterError as e:
             print(f't3-golive: {e}', file=err)
@@ -891,7 +928,7 @@ def main_switch(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stder
               'to put T3 back. Run `t3-golive switch` without --here.', file=err)
         return 1
     try:
-        result = run_switch(cfg, adapter, owner_says_go, say=_said_to(out))
+        result = run_switch(cfg, adapter, owner_says_go, say=_said_to(out), ssh_clients_ok=ssh_clients_ok)
     except (journal.Refused, journal.Busy, journal.Unfinished, journal.Damaged) as e:
         print(f't3-golive: {e}', file=err)
         return 1
