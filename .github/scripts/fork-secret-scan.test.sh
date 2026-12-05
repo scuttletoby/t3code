@@ -747,11 +747,12 @@ OLD_HEADS="" OLD_HEADS_FILE="$root/no-such-list" EVENT_NAME=pull_request BEFORE=
 # them, and origin did not serve them) are gone without a fetch: one by one, the fetches of over a
 # hundred of them made every sweep slower. Each is still a gone tip: a warning only when SCANNED_GONE
 # (or the reviewed list) names it. One this clone has is scanned all the same.
-deleted_fetches() { grep -cE "built-in: git fetch .*$1" "$root/deleted-trace" || true; }
+# The packet trace's wants: the fetches pass the ids on stdin (#1655), so a command line would not show them.
+deleted_fetches() { grep -cE "fetch> want $1" "$root/deleted-trace" || true; }
 upper_id=ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD
 printf '%s\n' "$gone4" > "$root/deleted-four"
 rm -f "$root/deleted-trace"
-GIT_TRACE="$root/deleted-trace" DELETED_TIPS_FILE="$root/deleted-four" SCANNED_GONE_FILE="$root/gone-four" \
+GIT_TRACE_PACKET="$root/deleted-trace" DELETED_TIPS_FILE="$root/deleted-four" SCANNED_GONE_FILE="$root/gone-four" \
   OLD_HEADS="$gone4" EVENT_NAME=schedule \
   check "daily sweep: a deleted tip a scan read (DELETED_TIPS_FILE, SCANNED_GONE_FILE) warns, and passes" 0 \
   "$gone_scanned_warning.*444444444444" "::error"
@@ -763,7 +764,7 @@ else
 fi
 # The state question: the same run again in the same clone passes the same way, still unfetched.
 rm -f "$root/deleted-trace"
-GIT_TRACE="$root/deleted-trace" DELETED_TIPS_FILE="$root/deleted-four" SCANNED_GONE_FILE="$root/gone-four" \
+GIT_TRACE_PACKET="$root/deleted-trace" DELETED_TIPS_FILE="$root/deleted-four" SCANNED_GONE_FILE="$root/gone-four" \
   OLD_HEADS="$gone4" EVENT_NAME=schedule \
   check "daily sweep: the same run again (a deleted tip a scan read) passes the same way" 0 "$gone_scanned_warning" "::error"
 if [[ "$(deleted_fetches "$gone4")" != 0 ]]; then
@@ -779,9 +780,15 @@ DELETED_TIPS_FILE="$root/deleted-vanished" SCANNED_GONE="$vanished" OLD_HEADS="$
   check "daily sweep: a tip DELETED_TIPS_FILE names that this clone has is still scanned (its key found)" 1 \
   "1 tip\\(s\\) no ref holds" "GitHub has deleted them" "leaks found: [1-9]"
 : > "$root/deleted-empty"
-DELETED_TIPS_FILE="$root/deleted-empty" OLD_HEADS="$gone4" EVENT_NAME=schedule \
+rm -f "$root/deleted-trace"
+GIT_TRACE_PACKET="$root/deleted-trace" DELETED_TIPS_FILE="$root/deleted-empty" OLD_HEADS="$gone4" EVENT_NAME=schedule \
   check "daily sweep: an empty DELETED_TIPS_FILE (a first run, or none deleted): the gone tip is fetched, and fails" 2 \
   "$gone_error.*$gone4"
+# The control for the trace checks above: a fetch of the tip shows in it.
+if [[ "$(deleted_fetches "$gone4")" == 0 ]]; then
+  echo "FAIL daily sweep: the packet trace shows no fetch of a tip DELETED_TIPS_FILE does not name, so the checks that one is not fetched prove nothing"
+  failures=$((failures + 1))
+fi
 DELETED_TIPS_FILE="$root/no-such-list" OLD_HEADS="$gone4" EVENT_NAME=schedule \
   check "daily sweep: a DELETED_TIPS_FILE that cannot be read fails the job" 2 \
   "::error::Secret scan: cannot read DELETED_TIPS_FILE"
@@ -943,6 +950,62 @@ OLD_HEADS="" EVENT_NAME=schedule \
 git rm -q "$gone_list"
 GIT_AUTHOR_DATE="@$date" GIT_COMMITTER_DATE="@$date" git commit -qm "no list"
 git push -q origin main
+# #1655: the sweep named its tips to gitleaks on the command line (--log-opts, which gitleaks hands
+# to git as arguments). The activity record outgrew what the kernel lets one argument hold (128 KiB)
+# and then a whole command line (ARG_MAX): "Argument list too long", gitleaks never started, and
+# nothing was scanned. Here origin serves 12000 commits no ref holds, each a child of main of its
+# own (so no tip reaches another), all listed; the stack limit is lowered so that ARG_MAX is the
+# kernel's floor (128 KiB), and the list is several times that. Every tip is scanned: the key in
+# the last one listed is found, and gitleaks' count must match the range's (or the scan fails).
+many=12000
+main_tip="$(git rev-parse main)"
+for ((n = 1; n <= many; n++)); do
+  if [[ $n -eq $many ]]; then content="aws_access_key_id=$key"; else content="many $n"; fi
+  printf 'commit refs/scan-test/many\nmark :%d\ncommitter test <test@example.invalid> %d +0000\ndata <<END\nmany %d\nEND\nfrom %s\nM 100644 inline many.txt\ndata <<END\n%s\nEND\n\n' \
+    "$n" "$date" "$n" "$main_tip" "$content"
+done | git --git-dir="$root/sweep.git" fast-import --quiet --export-marks="$root/many-marks"
+git --git-dir="$root/sweep.git" update-ref -d refs/scan-test/many
+cut -d ' ' -f 2 "$root/many-marks" > "$root/many-list"
+cat > "$root/low-arg-max" <<LOW
+#!/usr/bin/env bash
+ulimit -S -s 512 || exit 3
+exec "$script" "\$@"
+LOW
+chmod +x "$root/low-arg-max"
+arg_max="$(ulimit -S -s 512 && getconf ARG_MAX)"
+if [[ $(wc -l < "$root/many-list") -ne $many || $(wc -c < "$root/many-list") -le $((3 * arg_max)) ]]; then
+  echo "FAIL the list of $many tips is not over 3 times ARG_MAX ($arg_max) with the stack limit lowered"
+  failures=$((failures + 1))
+fi
+fresh_sweep
+script="$root/low-arg-max" OLD_HEADS="" OLD_HEADS_FILE="$root/many-list" EVENT_NAME=schedule \
+  check "daily sweep: a list of tips several times ARG_MAX is all scanned (the key in its last tip found)" 1 \
+  "$many tip\\(s\\) no ref holds" "::error" "leaks found: [1-9]"
+# Scanning nothing never passes as "no leaks": a gitleaks that reads no commit (as 8.30.1 does when
+# its git fails) or cannot start at all (exit 126, "Argument list too long") fails the sweep.
+cat > "$root/blind-gitleaks" <<BLIND
+#!/usr/bin/env bash
+if [[ "\$1" == git ]]; then echo "INF 0 commits scanned."; echo "INF no leaks found"; exit 0; fi
+exec "$gitleaks" "\$@"
+BLIND
+cat > "$root/unstartable-gitleaks" <<UNSTARTABLE
+#!/usr/bin/env bash
+if [[ "\$1" == git ]]; then echo "/usr/bin/env: '$gitleaks': Argument list too long" >&2; exit 126; fi
+exec "$gitleaks" "\$@"
+UNSTARTABLE
+chmod +x "$root/blind-gitleaks" "$root/unstartable-gitleaks"
+gitleaks="$root/blind-gitleaks" OLD_HEADS="$vanished" EVENT_NAME=schedule \
+  check "daily sweep: gitleaks scans no commit of a non-empty list: fails" 2 \
+  "::error::Secret scan: gitleaks scanned 0 commit\\(s\\), but [1-9][0-9]* commit\\(s\\) in range have changes"
+gitleaks="$root/unstartable-gitleaks" OLD_HEADS="$vanished" EVENT_NAME=schedule \
+  check "daily sweep: gitleaks cannot start (exit 126, Argument list too long): fails" 2 \
+  "::error::Secret scan: gitleaks could not start \\(exit 126\\), so nothing was checked: .*Argument list too long"
+# Old or empty state: no tip listed and every commit upstream's, so the range is empty: an explicit
+# line says so, and the sweep passes.
+UPSTREAM=up/same UPSTREAM_URL="file://$root/sweep.git" OLD_HEADS="" EVENT_NAME=schedule \
+  check "daily sweep: no listed tip and an empty range: says there is nothing to scan, and passes" 0 \
+  "^Nothing to scan: the range holds no commit \\(every ref of origin .*: 0 commit\\(s\\)\\)\\.$" "::error" \
+  "GitHub's activity record lists no tip"
 clone="$root/sweep-clone-2"
 OLD_HEADS="--all" EVENT_NAME=schedule check "daily sweep: an OLD_HEADS word that is not a commit id fails" 2 "not a commit id"
 rm -rf "${root:?}/sweep.git"
