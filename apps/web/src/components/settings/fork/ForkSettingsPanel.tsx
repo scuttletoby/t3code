@@ -40,6 +40,8 @@ import { McpProfileSettings } from "./McpProfileSettings";
 import { ModelPolicySettings } from "./ModelPolicySettings";
 import { unreadableModelPolicyText } from "./modelPolicySettings.logic";
 import { OwnerQuestionsRow } from "./OwnerQuestionsSettings";
+import { PlacementSettings } from "./PlacementSettings";
+import { unreadablePlacementText } from "./placementSettings.logic";
 import { PlaytestSettings } from "./PlaytestSettings";
 import { StopFinishedChildrenSettings } from "./StopFinishedChildrenSettings";
 import { AutomaticUpdatesQuietCommandRow, AutomaticUpdatesRow } from "./UpdatesSettings";
@@ -65,6 +67,7 @@ const PROJECT_ADVANCED_TARGET_IDS: ReadonlyArray<string> = [
   "playtest-renew-minutes",
   "playtest-idle-minutes",
   "playtest-max-hours",
+  "placement-needs",
 ];
 
 const SERVER_ADVANCED_TARGET_IDS: ReadonlyArray<string> = [
@@ -83,6 +86,11 @@ const SERVER_ADVANCED_TARGET_IDS: ReadonlyArray<string> = [
   "host-tools",
   "host-tools-computers",
   "host-tools-projects",
+  "placement",
+  "placement-labels",
+  "placement-facts-command",
+  "placement-never",
+  "placement-weights",
   "thread-roles",
   "automatic-updates-quiet-command",
 ];
@@ -115,7 +123,7 @@ export function ForkSettingsPanel() {
           <ReviewRulesRow isProjectScope compactDetails />
         </SettingsSection>
         <ForkAdvancedSection
-          summary="Tool profiles, custom wait checks, playtests & handoff tuning"
+          summary="Tool profiles, custom wait checks, playtests, placement needs & handoff tuning"
           targetIds={PROJECT_ADVANCED_TARGET_IDS}
           problems={advancedProblems}
         >
@@ -125,6 +133,7 @@ export function ForkSettingsPanel() {
             <HandoffAdvancedRows isProjectScope />
           </SettingsSection>
           <PlaytestSettings isProjectScope />
+          <PlacementSettings isProjectScope />
         </ForkAdvancedSection>
       </SettingsPageContainer>
     );
@@ -151,7 +160,7 @@ export function ForkSettingsPanel() {
         <AssistantLookRow />
       </SettingsSection>
       <ForkAdvancedSection
-        summary="Models, tool profiles, host tools, playtests, reserves, waits & tuning"
+        summary="Models, tool profiles, host tools, placement, playtests, reserves, waits & tuning"
         targetIds={SERVER_ADVANCED_TARGET_IDS}
         problems={advancedProblems}
       >
@@ -165,6 +174,7 @@ export function ForkSettingsPanel() {
           <AgentSlotsAdvancedRows />
         </SettingsSection>
         <StopFinishedChildrenSettings />
+        <PlacementSettings isProjectScope={false} />
         <SettingsSection id="wait-for-advanced-section" title="Agent wait tuning">
           <WaitForAdvancedRows />
         </SettingsSection>
@@ -200,6 +210,9 @@ function collectAdvancedProblems(
     problems.push(
       "The stored host tools value cannot be read (every computer reads as off, no project allowed).",
     );
+  }
+  if (!isProjectScope && unreadablePlacementText(first.placement) !== null) {
+    problems.push("The stored placement cannot be read (it reads as Off).");
   }
   const handoffProblem = handoffSourceProblem(first.handoff.source, first.handoff.command);
   if (handoffProblem !== null) problems.push(handoffProblem);
