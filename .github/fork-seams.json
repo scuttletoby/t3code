@@ -3,16 +3,12 @@
   "files": {
     "apps/web/src/components/chat/ThreadRelationshipsControl.tsx": {
       "why": "A lineage row for a task delegated to a linked machine (RemoteSubagentRow, fork issue 1599) drew a plain robot icon while that machine could not be reached, as its provider came only from the machine there, and looked like a normal running row. One import, one hook call after upstream's connected read, one spread after the icon's provider prop that sets its driver from the hook when it finds one (the machine there's provider while known, else the parent machine's provider with the task record's instance, else that instance's own driver name), and an \"offline\" mark after the machine's label while that machine's connection is down or failing (components/fork/remoteChild). Tested in remoteChildLook.logic.test.ts. Drop these lines if upstream keeps the record's provider for remote rows.",
-      "added": [],
-      "announced": {
-        "since": "2026-12-04",
-        "added": [
-          "import * as ForkRemoteChild from \"../fork/remoteChild/ForkRemoteChildLook\"; // Fork (remote child look)",
-          "const forkLook = ForkRemoteChild.useRemoteChildLook(props); // Fork (fork issue 1599)",
-          "{...(forkLook.driver ? { driver: forkLook.driver } : {})} // Fork (fork issue 1599): else from the task record",
-          "{forkLook.offline ? <ForkRemoteChild.OfflineMark /> : null}"
-        ]
-      }
+      "added": [
+        "import * as ForkRemoteChild from \"../fork/remoteChild/ForkRemoteChildLook\"; // Fork (remote child look)",
+        "const forkLook = ForkRemoteChild.useRemoteChildLook(props); // Fork (fork issue 1599)",
+        "{...(forkLook.driver ? { driver: forkLook.driver } : {})} // Fork (fork issue 1599): else from the task record",
+        "{forkLook.offline ? <ForkRemoteChild.OfflineMark /> : null}"
+      ]
     },
     "apps/web/src/components/chat/ThreadDetailsMachineLoad.tsx": {
       "why": "The thread details card's machine load covers the whole fleet (fork issue 1531): with two or more machines online it hands over to components/fork/fleetLoad/ForkFleetMachineLoad.tsx (one CPU bar and one memory bar for every online machine, a colored part and a legend entry per machine; the disk row stays the thread's machine's). One namespace import, and after upstream's hooks one read of the fleet atom and one early return; with one machine online upstream's card renders as before. Tested in components/fork/fleetLoad (fleetLoad.logic.test.ts, ForkFleetMachineLoad.browser.test.tsx).",
@@ -1080,10 +1076,8 @@
       ]
     },
     "apps/web/src/components/chat/ThreadDetailsPanel.tsx": {
-      "why": "The work panel (fork issue 1136) sits in the thread's side panel right after its sub-agents (ThreadRelationshipsPanel): one import and one element, which renders nothing while the client fork setting workPanelEnabled is off (components/fork/workPanel). Fleet activity (fork issue 1533): in a project orchestrator's or sub-orchestrator's panel it takes the lineage list's place (side chats stay): one import, one hook call after upstream's first hook, one element right after the work panel's, below the ordered blocks, and one spread after ThreadRelationshipsPanel's props in the relationships block that turns its lineage list off while the fleet view shows; all inert while workPanelEnabled is off (components/fork/fleetActivity).",
+      "why": "Fleet activity (fork issue 1533): in a project orchestrator's or sub-orchestrator's panel it takes the lineage list's place (side chats stay), with each machine's capacity on its line (fork issue 1572, which removed the separate work panel): one import, one hook call after upstream's first hook, one element below the ordered blocks, and one spread after ThreadRelationshipsPanel's props in the relationships block that turns its lineage list off while the fleet view shows; all inert while workPanelEnabled is off (components/fork/fleetActivity).",
       "added": [
-        "import { ForkWorkPanel } from \"../fork/workPanel/ForkWorkPanel\"; // Fork (work panel)",
-        "<ForkWorkPanel {...props} density={density} />",
         "import * as ForkFleet from \"../fork/fleetActivity/ForkFleetActivity\"; // Fork (fleet activity)",
         "const forkFleet = ForkFleet.useTakesLineage(props); // Fork (fleet activity)",
         "<ForkFleet.ForkFleetActivity {...props} density={density} />",
