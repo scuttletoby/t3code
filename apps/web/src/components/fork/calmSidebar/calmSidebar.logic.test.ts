@@ -5,7 +5,13 @@ import type { ResolvedThreadRoles } from "@t3tools/client-runtime/state/thread-r
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { calmGroupText, calmHiddenKeys, calmSidebarView, calmThreadKey } from "./calmSidebar.logic";
+import {
+  calmGroupText,
+  calmHiddenKeys,
+  calmSidebarView,
+  calmThreadKey,
+  includeKeptAssistants,
+} from "./calmSidebar.logic";
 
 const local = EnvironmentId.make("local");
 const game = ProjectId.make("project-game");
@@ -40,6 +46,7 @@ const shell = (
 const roles = (
   assistant: string | null,
   orchestrators: Record<string, string> = {},
+  subOrchestrators: Record<string, string> = {},
 ): ReadonlyMap<EnvironmentId, ResolvedThreadRoles> =>
   new Map([
     [
@@ -52,6 +59,12 @@ const roles = (
             ThreadId.make(thread),
           ]),
         ),
+        subOrchestrators: new Map(
+          Object.entries(subOrchestrators).map(([sub, lead]) => [
+            ThreadId.make(sub),
+            ThreadId.make(lead),
+          ]),
+        ),
       },
     ],
   ]);
@@ -62,14 +75,16 @@ const worker = shell("worker", game);
 const waiting = shell("waiting", game, { hasPendingApprovals: true });
 const settled = shell("settled", game, { settledOverride: "settled", hasPendingUserInput: true });
 const snoozed = shell("snoozed", site, { snoozedUntil: "2026-11-28T00:00:00.000Z" });
-const LIST = [worker, gameLead, waiting, assistant, settled, snoozed];
+// A pinned sub-orchestrator: still left out of the list.
+const subLead = shell("sub-lead", game, { pinnedAt: "2026-11-27T10:00:00.000Z" });
+const LIST = [worker, gameLead, waiting, assistant, settled, snoozed, subLead];
 
 const view = (
   changes: Partial<Parameters<typeof calmSidebarView>[0]> = {},
 ): ReturnType<typeof calmSidebarView> =>
   calmSidebarView({
     visible: LIST,
-    roles: roles("assistant", { [game]: "game-lead" }),
+    roles: roles("assistant", { [game]: "game-lead" }, { "sub-lead": "game-lead" }),
     enabled: true,
     searching: false,
     now: NOW,
@@ -81,6 +96,18 @@ describe("calm sidebar view", () => {
     expect(view({ enabled: false })).toEqual({ kind: "off" });
     expect(view({ searching: true })).toEqual({ kind: "off" });
     expect(calmHiddenKeys(view({ searching: true }), false, null).size).toBe(0);
+    // A server that keeps its assistant: with calm off its thread alone goes on top, and
+    // nothing folds. Not during a search, and not for a server whose assistant is off.
+    const kept = view({ enabled: false, assistantOn: new Set([local]) });
+    expect(kept.kind === "assistant" && kept.roleRows.map((row) => row.thread.id)).toEqual([
+      "assistant",
+    ]);
+    expect([...calmHiddenKeys(kept, false, null)]).toEqual([calmThreadKey(assistant)]);
+    expect(view({ enabled: false, searching: true, assistantOn: new Set([local]) })).toEqual({
+      kind: "off",
+    });
+    const elsewhere = new Set([EnvironmentId.make("other")]);
+    expect(view({ enabled: false, assistantOn: elsewhere })).toEqual({ kind: "off" });
   });
 
   it("calm on with no role held: the whole list stays, with the hint", () => {
@@ -97,6 +124,30 @@ describe("calm sidebar view", () => {
       ["game-lead", "orchestrator"],
     ]);
     expect(calm.folded.map((thread) => thread.id)).toEqual(["worker", "waiting"]);
+    // With assistant.enabled off (pointer preserved), calm on folds the assistant as a plain thread.
+    const assistantOff = view({ assistantOn: new Set() });
+    if (assistantOff.kind !== "calm") throw new Error("expected the calm view");
+    expect(assistantOff.roleRows.map((row) => [row.thread.id, row.role])).toEqual([
+      ["game-lead", "orchestrator"],
+    ]);
+    expect(assistantOff.folded.map((thread) => thread.id)).toEqual([
+      "worker",
+      "waiting",
+      "assistant",
+    ]);
+    // Under a project scope that excludes the assistant's project, calm-on still keeps it on top.
+    const scoped = includeKeptAssistants(
+      [gameLead, worker],
+      LIST,
+      roles("assistant", { [game]: "game-lead" }),
+      new Set([local]),
+    );
+    expect(scoped.map((thread) => thread.id)).toEqual(["assistant", "game-lead", "worker"]);
+    expect(
+      includeKeptAssistants([gameLead, worker], LIST, roles("assistant"), new Set()).map(
+        (thread) => thread.id,
+      ),
+    ).toEqual(["game-lead", "worker"]);
   });
 
   it("the waiting count counts the folded threads that wait on the person, not the shelves'", () => {
@@ -109,18 +160,20 @@ describe("calm sidebar view", () => {
     expect(calmGroupText(quiet)).toEqual({ label: "Other threads (1)", waiting: null });
   });
 
-  it("a closed group leaves out the role rows and the folded threads, but never the open thread", () => {
+  it("a closed group leaves out the role rows, sub-orchestrators and the folded threads, but never the open thread", () => {
     const hidden = calmHiddenKeys(view(), false, calmThreadKey(waiting));
     expect([...hidden].toSorted()).toEqual(
-      [assistant, gameLead, worker].map(calmThreadKey).toSorted(),
+      [assistant, gameLead, worker, subLead].map(calmThreadKey).toSorted(),
     );
     expect(hidden.has(calmThreadKey(settled))).toBe(false);
     expect(hidden.has(calmThreadKey(snoozed))).toBe(false);
   });
 
-  it("an open group leaves out only the role rows, which are drawn on top", () => {
+  it("an open group leaves out only the role rows, which are drawn on top, and sub-orchestrators", () => {
     const hidden = calmHiddenKeys(view(), true, null);
-    expect([...hidden].toSorted()).toEqual([assistant, gameLead].map(calmThreadKey).toSorted());
+    expect([...hidden].toSorted()).toEqual(
+      [assistant, gameLead, subLead].map(calmThreadKey).toSorted(),
+    );
   });
 
   it("a snooze that has passed folds the thread like any other", () => {

@@ -33,8 +33,10 @@ import { encodePendingTask } from "../scheduledTasks/webhookDedupe.ts";
 import type { WebhookRequest } from "../scheduledTasks/webhookTemplate.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
+import { type ForkLaunch, orderLaunch } from "./launchAccountOrder.ts";
 import { checkLinkedLaunchPacing } from "./linkedLaunchPacing.ts";
 import { makeScheduledTaskMcpProfiles } from "./scheduledTaskMcpProfile.ts";
+import * as ThreadStarters from "./threadStarters.ts";
 
 type Refused = Extract<SlotGate.SlotAcquire, { readonly type: "refuse" }>;
 type FullDecision = Extract<SlotDecision, { readonly type: "refuse" }>;
@@ -50,6 +52,11 @@ export type RouteSlot =
        * call more than once.
        */
       readonly end: (childThreadId: ThreadId | null) => Effect.Effect<void>;
+      /**
+       * The dispatch was refused before it queued or started anything (the engine rejected it):
+       * the slot is free at once, not counted for the start grace. Instead of `end`.
+       */
+      readonly unused: () => Effect.Effect<void>;
     };
 
 export interface RouteStart {
@@ -70,7 +77,7 @@ export interface RouteStart {
   readonly place?: SlotGate.SlotPlace | undefined;
 }
 
-const ENDED: RouteSlot = { type: "allow", end: () => Effect.void };
+const ENDED: RouteSlot = { type: "allow", end: () => Effect.void, unused: () => Effect.void };
 
 /**
  * Takes a slot for one start, or says why not. No gate (a host that runs none) allows at once.
@@ -100,7 +107,9 @@ const admit = (
             (childThreadId === null ? Effect.void : slots.started(token, childThreadId)).pipe(
               Effect.andThen(slots.release(token)),
             );
-          if (start.childThreadId === undefined) return { type: "allow", end } satisfies RouteSlot;
+          const unused = () => slots.release(token, { unused: true });
+          if (start.childThreadId === undefined)
+            return { type: "allow", end, unused } satisfies RouteSlot;
           yield* end(start.childThreadId);
           return ENDED;
         }),
@@ -168,20 +177,23 @@ interface LaunchInput {
 }
 
 /**
- * `t3_thread_launch`: a launch that starts a run takes a slot, or is refused `slots_full`; a replay
- * is not counted again. A linked machine's delegated task is paced first (`linkedLaunchPacing.ts`);
- * the result, spread over the launch, carries the effort the owner's setting lowered.
+ * `t3_thread_launch`: the account order first (`launchAccountOrder.ts`; a launch without a message
+ * keeps the moved account for its first run), then a linked task's pacing, then a slot on the final
+ * account (`slots_full` when refused). A replay is not counted again. The result spreads over the launch.
  */
 export const launchGate = Effect.fn("AgentSlotRoutes.launchGate")(function* (
   caller: { readonly id: ThreadId } | undefined,
   threadId: ThreadId,
-  modelSelection: ModelSelection,
+  inherited: ModelSelection,
   replaying: boolean,
   input: LaunchInput,
-  attachments: ReadonlyArray<unknown>,
+  launch: ForkLaunch,
 ): Effect.fn.Return<{ readonly modelSelection?: ModelSelection }, OrchestratorMcpFailure> {
   if (replaying) return {};
-  if (input.message === undefined && attachments.length === 0) return {};
+  const moved = yield* orderLaunch(caller, threadId, inherited, input, launch);
+  const modelSelection = moved ?? inherited;
+  const started = moved === undefined ? {} : { modelSelection };
+  if (input.message === undefined && launch.attachments.length === 0) return started;
   const lowered = yield* checkLinkedLaunchPacing({
     modelSelection,
     delegatedFrom: input.delegatedFrom,
@@ -192,7 +204,7 @@ export const launchGate = Effect.fn("AgentSlotRoutes.launchGate")(function* (
     targetInstanceId: modelSelection.instanceId,
     childThreadId: threadId,
   });
-  return lowered === undefined ? {} : { modelSelection: lowered };
+  return lowered === undefined ? started : { modelSelection: lowered };
 });
 
 /** A message into an existing thread, as the gate is asked about it. */
@@ -285,6 +297,11 @@ export interface CreateThreadSlot {
   readonly targetInstanceId: ProviderInstanceId;
   /** The instance a later thread without its own target is counted on (the parent's). */
   readonly defaultInstanceId: ProviderInstanceId;
+  /**
+   * Later threads the account order moves, by index: the instance each is counted on, as the order
+   * decided it once before the batch check. A thread not in it counts where it asks to run.
+   */
+  readonly plannedInstanceIds?: ReadonlyMap<number, ProviderInstanceId> | undefined;
   /** A retry of an accepted creation: `hasRun` says whether its run already started. */
   readonly retry: { readonly hasRun: Effect.Effect<boolean> } | null;
 }
@@ -303,10 +320,15 @@ export const admitCreateThread = Effect.fn("AgentSlotRoutes.admitCreateThread")(
   if (Option.isNone(gate)) return;
   const own = input.batch[input.index];
   if (own === undefined) return;
-  const later = input.batch
-    .slice(input.index + 1)
-    .filter(startsRun)
-    .map((request) => request.target?.providerInstanceId ?? input.defaultInstanceId);
+  const later = input.batch.flatMap((request, index) =>
+    index > input.index && startsRun(request)
+      ? [
+          input.plannedInstanceIds?.get(index) ??
+            request.target?.providerInstanceId ??
+            input.defaultInstanceId,
+        ]
+      : [],
+  );
   const created = Array.from({ length: input.index }, (_, index) =>
     String(input.threadId).replace(/\d+$/, String(index)),
   );
@@ -513,6 +535,7 @@ export const makeScheduledRunSlots = Effect.fnUntraced(function* <W>(
   // Who saved each task, and the run check on it: built here, where the service's one fork
   // line already builds the slots, so the service needs no second build line.
   const profiles = yield* makeScheduledTaskMcpProfiles(threads);
+  const starters = yield* Effect.serviceOption(ThreadStarters.ThreadStarters);
 
   /**
    * The slot each running task holds until its dispatch ends (one run per task at a time), so
@@ -1032,8 +1055,27 @@ export const makeScheduledRunSlots = Effect.fnUntraced(function* <W>(
     ),
   );
 
+  /** A run's new thread records the thread that saved its task as its starter (threadStarters.ts). */
+  const admitRecorded: typeof admitRun = (task, ...rest) =>
+    Effect.map(admitRun(task, ...rest), (slot) =>
+      task.threadId !== null || slot.skipped !== null
+        ? slot
+        : {
+            ...slot,
+            end: (threadId) =>
+              Effect.andThen(
+                slot.end(threadId),
+                Effect.flatMap(profiles.savedByThread(task), (savedBy) =>
+                  savedBy === null || threadId === null
+                    ? Effect.void
+                    : ThreadStarters.recordStartedIn(starters, threadId, savedBy),
+                ),
+              ),
+          },
+    );
+
   return {
-    admit: admitRun,
+    admit: admitRecorded,
     ended,
     directDelivery,
     keepStored,

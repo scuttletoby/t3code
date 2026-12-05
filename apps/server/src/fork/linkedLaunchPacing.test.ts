@@ -9,6 +9,7 @@ import {
   EnvironmentId,
   type ModelSelection,
   OrchestratorMcpFailure,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
@@ -198,7 +199,7 @@ const launch = (
         modelSelection,
         ...(options.delegated === false ? {} : { delegatedFrom }),
       },
-      [],
+      { projectId: ProjectId.make("project:here"), runtimeMode: "full-access", attachments: [] },
     ).pipe(Effect.result, Effect.provide(layers));
     return outcome._tag === "Failure"
       ? { failure: outcome.failure, asks, started: undefined }

@@ -57,7 +57,8 @@ SOURCE_FILES = ('bin/heavy', 'sbin/heavy-install', 'README.md', 'lib/heavy_sweep
                 'systemd/heavy-sweep.timer', 'lib/heavy_facts.py', 'lib/capacity_rule.py', 'lib/capacity_readings.py',
                 'bin/t3-capacity', 'bin/agent-slots', 'common/free_contract.py', 'common/t3_slot_count.py',
                 'capacity/capacity-rule.json',
-                'capacity/capacity-format.json', 'capacity/capacity-vectors.json')
+                'capacity/capacity-format.json', 'capacity/capacity-vectors.json',
+                'capacity/agent-units.json')
 SWEEP_UNITS = ('heavy-sweep.service', 'heavy-sweep.timer')
 UNIT_HEADER = '# heavy kit: written by heavy-install.'
 EXECUTABLE = {'bin/heavy', 'sbin/heavy-install', 'bin/t3-capacity', 'bin/agent-slots'}
