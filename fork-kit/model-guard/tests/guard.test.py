@@ -111,9 +111,21 @@ class Guard(unittest.TestCase):
         return out['permissionDecisionReason']
 
     def passed(self, tool, tool_input=None):
+        """Passes as given: no refusal, and no updatedInput (only the ultracode fill-in changes a call, filled)."""
         out = self.hook(tool, tool_input)
         self.assertNotIn('permissionDecision', out or {}, out)
+        self.assertNotIn('updatedInput', out or {}, out)
         return (out or {}).get('additionalContext')
+
+    def filled(self, tool, tool_input, *wheres):
+        """Passes with "ultracode": false filled in on each target named in wheres (#1630): the updatedInput is the
+        whole call, and a call that already names the option passes as given (filling in is idempotent)."""
+        out = self.hook(tool, tool_input)
+        self.assertNotIn('permissionDecision', out or {}, out)
+        self.assertIn('updatedInput', out or {}, out)
+        self.assertIn(f'model-guard filled in "ultracode": false on {", ".join(wheres)}:', out['additionalContext'])
+        self.passed(tool, out['updatedInput'])
+        return out['updatedInput']
 
     def delegate(self, target):
         return {'task': 'x', 'target': target} if target is not None else {'task': 'x'}
@@ -672,8 +684,9 @@ class Guard(unittest.TestCase):
             with self.subTest(path=path, agree=True):
                 self.passed(tool, wrap({'instanceId': 'a', 'model': 'example-large-1',
                                         'options': {'effort': 'high', 'ultracode': False}}))
-                self.refused(tool, wrap({'instanceId': 'a', 'model': 'example-large-1',
-                                         'options': {'effort': 'high'}}), 'must name ultracode')
+                self.filled(tool, wrap({'instanceId': 'a', 'model': 'example-large-1',
+                                        'options': {'effort': 'high'}}), 'defaultModelSelection'
+                            if 'project' in path else 'modelSelection')
                 self.refused(tool, wrap({'instanceId': 'a', 'model': 'example-large-1', 'driverKind': 'otherDriver',
                                          'options': {'effort': 'high', 'ultracode': False}}), 'T3 ignores it')
         # delegate_task and create_threads keep driverKind: T3 refuses an instance of another driver there
@@ -960,15 +973,20 @@ const c = log("agent(") || items.map(i => i.agent)
                 self.refused(t, {'defaultModelSelection': 'example-large-1'}, 'defaultModelSelection is missing')
                 self.passed(t, {'projectId': 'p', 'defaultModelSelection': dict(GOOD_TARGET, instanceId='a')})
 
-    def test_t3_picks_must_name_ultracode_unless_the_row_allows_it(self):
+    def test_t3_picks_get_ultracode_false_unless_the_row_allows_it(self):
         """T3 takes a Claude model's catalog default for ultracode when a call leaves it out (on, where the default
-        effort is ultracode), so a pick whose row does not allow ultracode says ultracode: false itself."""
+        effort is ultracode), so a pick whose row does not allow ultracode runs with ultracode: false. #1630: the
+        guard fills it in (updatedInput, in the shape the call used) instead of refusing the pick."""
         t = 'mcp__t3-code__delegate_task'
         plain = {'model': 'example-large-1', 'options': {'effort': 'high'}}
-        self.refused(t, self.delegate(plain), "options must name ultracode (false): without it 'example-large-1' can "
-                     'run ultracode (inherited from the parent thread', '"ultracodeOption": false')
-        self.refused(t, self.delegate(dict(plain, options=[{'id': 'effort', 'value': 'high'}])), 'must name ultracode')
-        self.refused(t, self.delegate(dict(plain, driverKind='claudeAgent')), 'must name ultracode')
+        self.assertEqual(self.filled(t, self.delegate(plain), 'target'), self.delegate(GOOD_TARGET))
+        self.assertEqual(self.filled(t, self.delegate(dict(plain, options=[{'id': 'effort', 'value': 'high'}])),
+                                     'target'),
+                         self.delegate(dict(plain, options=[{'id': 'effort', 'value': 'high'}, NO_ULTRA])))
+        self.assertEqual(self.filled(t, self.delegate(dict(plain, driverKind='claudeAgent')), 'target'),
+                         self.delegate(dict(GOOD_TARGET, driverKind='claudeAgent')))
+        # a call that names the option, true or false, is never rewritten: false passes as given (runs again: no
+        # change), true is checked as the effort it runs
         self.passed(t, self.delegate(GOOD_TARGET))
         self.passed(t, self.delegate(dict(plain, options=[{'id': 'effort', 'value': 'high'}, NO_ULTRA])))
         self.refused(t, self.delegate(dict(plain, options={'effort': 'high', 'ultracode': True})), "effort 'ultracode'")
@@ -979,17 +997,76 @@ const c = log("agent(") || items.map(i => i.agent)
         self.policy({'mode': 'enforce', 'allow': [LARGE, {'driver': 'otherDriver', 'model': 'example-large-1'}]})
         self.assertIsNone(self.hook(t, self.delegate({'model': 'example-large-1', 'driverKind': 'otherDriver'})))
         self.policy(POLICY)
-        # every T3 tool that picks a model
-        for tool, args in (('create_threads', {'threads': [{'target': plain}]}),
-                           ('t3_thread_launch', {'modelSelection': plain}),
-                           ('t3_thread_configure', {'modelSelection': plain}),
-                           ('t3_project_update', {'defaultModelSelection': plain})):
+        # every T3 tool that picks a model; create_threads fills only the threads that leave it out
+        for tool, args, where, want in (
+                ('create_threads', {'threads': [{'title': 'a', 'target': GOOD_TARGET}, {'title': 'b', 'target': plain},
+                                                {'target': plain}]}, 'threads[1].target, threads[2].target',
+                 {'threads': [{'title': 'a', 'target': GOOD_TARGET}, {'title': 'b', 'target': GOOD_TARGET},
+                              {'target': GOOD_TARGET}]}),
+                ('t3_thread_launch', {'title': 'x', 'modelSelection': plain}, 'modelSelection',
+                 {'title': 'x', 'modelSelection': GOOD_TARGET}),
+                ('t3_thread_configure', {'threadId': 't', 'modelSelection': plain}, 'modelSelection',
+                 {'threadId': 't', 'modelSelection': GOOD_TARGET}),
+                ('t3_project_update', {'projectId': 'p', 'defaultModelSelection': plain}, 'defaultModelSelection',
+                 {'projectId': 'p', 'defaultModelSelection': GOOD_TARGET})):
             with self.subTest(tool):
-                self.refused('mcp__t3-code__' + tool, args, 'must name ultracode')
+                self.assertEqual(self.filled('mcp__t3-code__' + tool, args, where), want)
+        self.assertEqual(self.records[-1], 'enforce: model-guard filled in "ultracode": false on defaultModelSelection'
+                         ': its row does not allow ultracode, which a pick that leaves the option out can run '
+                         '(inherited from the parent thread, or the model\'s default)')
         # a row that allows ultracode needs no word on it; Claude Code's Agent tool has no ultracode option
         self.passed('Agent', {'model': 'large', 'effort': 'high'})
         self.policy({'mode': 'enforce', 'allow': [dict(LARGE, efforts=['high', 'ultracode'])]})
         self.passed(t, self.delegate(plain))
+
+    def test_the_ultracode_fill_in_never_weakens_a_refusal(self):
+        """#1630: the guard checks the call as given and fills in only what it would otherwise refuse for ultracode
+        alone. A refused call carries no updatedInput (a deny runs nothing); the model and the effort stay the
+        agent's to name; a pick that asks for ultracode, by the option or the old effort value, is never rewritten."""
+        t = 'mcp__t3-code__delegate_task'
+        for target, why in (({'model': 'example-large-1'}, 'names no effort'),
+                            ({'model': 'example-large-1', 'options': {}}, 'names no effort'),
+                            ({'model': 'example-large-1', 'options': []}, 'names no effort'),
+                            ({'options': {'effort': 'high'}}, 'names no model'),
+                            ({'model': 'example-large-1', 'options': {'effort': 'max'}}, "effort 'max' is not allowed"),
+                            ({'model': 'example-large-1', 'options': {'effort': 'ultracode'}},
+                             'must name ultracode (false)'),
+                            ({'model': 'example-large-1', 'options': {'effort': 'high', 'ultracode': True}},
+                             "effort 'ultracode' is not allowed")):
+            with self.subTest(target=target):
+                self.refused(t, self.delegate(target), why)
+                self.assertNotIn('updatedInput', self.hook(t, self.delegate(target)))
+        # one thread that breaks a rule refuses the whole create_threads call, the filled ones too, and the record
+        # says refused, not filled
+        self.assertNotIn('updatedInput', self.hook('mcp__t3-code__create_threads', {'threads': [
+            {'target': {'model': 'example-large-1', 'options': {'effort': 'high'}}},
+            {'target': {'model': 'example-large-1', 'options': {'effort': 'max'}}}]}))
+        self.assertFalse([r for r in self.records if 'filled in' in r], self.records)
+        # advise: the old effort value runs ultracode, and the note says so; the call is not turned into xhigh
+        self.policy(dict(POLICY, mode='advise'))
+        out = self.hook(t, self.delegate({'model': 'example-large-1', 'options': {'effort': 'ultracode'}}))
+        self.assertNotIn('updatedInput', out)
+        self.assertIn('enforce would refuse', out['additionalContext'])
+
+    def test_the_ultracode_fill_in_in_each_mode(self):
+        """#1630: enforce and advise fill the option in and say so (advise also notes what enforce would refuse,
+        and fills in the targets it can); off does nothing."""
+        t = 'mcp__t3-code__delegate_task'
+        plain = {'model': 'example-large-1', 'options': {'effort': 'high'}}
+        self.policy(dict(POLICY, mode='advise'))
+        self.assertEqual(self.filled(t, self.delegate(plain), 'target'), self.delegate(GOOD_TARGET))
+        self.assertTrue(self.records[-1].startswith('advise: model-guard filled in "ultracode": false on target'))
+        out = self.hook('mcp__t3-code__create_threads', {'threads': [
+            {'target': plain}, {'target': {'model': 'example-large-1', 'options': {'effort': 'max'}}}]})
+        self.assertNotIn('permissionDecision', out)
+        self.assertIn('enforce would refuse', out['additionalContext'])
+        self.assertIn('filled in "ultracode": false on threads[0].target, threads[1].target', out['additionalContext'])
+        self.assertTrue(self.records[-1].startswith('advise: model-guard filled in "ultracode": false on threads[0]'))
+        self.assertEqual(out['updatedInput'], {'threads': [
+            {'target': GOOD_TARGET},
+            {'target': {'model': 'example-large-1', 'options': {'effort': 'max', 'ultracode': False}}}]})
+        self.policy(dict(POLICY, mode='off'))
+        self.assertIsNone(self.hook(t, self.delegate(plain)))
 
     def test_a_row_without_the_ultracode_option_needs_none(self):
         """#589 review: T3 offers some Claude models no ultracode option and refuses one named for them ("Unknown
@@ -1012,8 +1089,7 @@ const c = log("agent(") || items.map(i => i.agent)
             with self.subTest(options=options):
                 self.refused(t, self.delegate(dict(plain, options=options)), 'is not allowed')
         # the other rows keep the rule
-        self.refused(t, self.delegate({'model': 'example-large-1', 'options': {'effort': 'high'}}),
-                     'must name ultracode')
+        self.filled(t, self.delegate({'model': 'example-large-1', 'options': {'effort': 'high'}}), 'target')
         self.assertIn('no ultracode option', self.refused(t, self.delegate({'model': 'x'})))
         # the key is checked: only Claude rows, never with the effort ultracode, true/false only
         for row, why in ((dict(PLAIN, ultracodeOption=False), 'only claudeAgent rows have an ultracode option'),
@@ -1023,7 +1099,7 @@ const c = log("agent(") || items.map(i => i.agent)
                 self.policy({'mode': 'enforce', 'allow': [row]})
                 self.refused(t, self.delegate(plain), why)
         self.policy({'mode': 'enforce', 'allow': [dict(DEEP, ultracodeOption=True)]})
-        self.refused(t, self.delegate(plain), 'must name ultracode')
+        self.filled(t, self.delegate(plain), 'target')
 
     def test_options_are_read_the_way_t3_reads_them(self):
         """#589 review: T3 trims option ids and text values (packages/contracts/src/model.ts) and takes the first
@@ -2666,11 +2742,25 @@ MUTATIONS = {
     'project default model checked': ("    elif kind in ('t3_project_create', 't3_project_update') and",
                                       '    elif False and', 'test_project_default_model_is_checked_when_given'),
     'ultracode must be named': ('and ULTRACODE_OPTION_ID not in (key for key, _ in pairs)', 'and False',
-                                'test_t3_picks_must_name_ultracode_unless_the_row_allows_it'),
+                                'test_t3_picks_get_ultracode_false_unless_the_row_allows_it'),
     'only rows without ultracode': ("and ULTRACODE_EFFORT not in (r['efforts'] or ())", '',
-                                    'test_t3_picks_must_name_ultracode_unless_the_row_allows_it'),
+                                    'test_t3_picks_get_ultracode_false_unless_the_row_allows_it'),
     'only Claude picks need ultracode': ('        if driver in (None, CLAUDE_DRIVER) and', '        if',
-                                         'test_t3_picks_must_name_ultracode_unless_the_row_allows_it'),
+                                         'test_t3_picks_get_ultracode_false_unless_the_row_allows_it'),
+    # #1630: the fill-in
+    'the fill keeps the list shape': ('                if isinstance(options, list):\n',
+                                      '                if False:\n',
+                                      'test_t3_picks_get_ultracode_false_unless_the_row_allows_it'),
+    'the fill is sent as updatedInput': ("        out['updatedInput'] = updated", '        pass',
+                                         'test_t3_picks_get_ultracode_false_unless_the_row_allows_it'),
+    'an asked-for ultracode is not rewritten': ('            if ULTRACODE_EFFORT not in _efforts_in(pairs):',
+                                                '            if True:',
+                                                'test_the_ultracode_fill_in_never_weakens_a_refusal'),
+    'a refusal carries no fill': ("        return _out('deny', f'model-guard refused {tool}: {why}')",
+                                  "        return _out('deny', f'model-guard refused {tool}: {why}', updated=updated)",
+                                  'test_the_ultracode_fill_in_never_weakens_a_refusal'),
+    'advise fills in too': ("                        f'{fill}', updated=updated)", "                        f'{fill}')",
+                            'test_the_ultracode_fill_in_in_each_mode'),
     # #589 review: rows without T3's ultracode option, and options read the way T3 reads them
     'a row without the ultracode option needs none': ("r['model'] == js_trim(model) and r['ultracodeOption']",
                                                        "r['model'] == js_trim(model) and True",
