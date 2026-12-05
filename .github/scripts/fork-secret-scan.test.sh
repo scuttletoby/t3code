@@ -46,7 +46,7 @@ else
 # on a line of the input fails, with each line in the --report-path JSON as "StartLine". A finding of
 # `gitleaks git` goes in the --report-path JSON (RuleID, File, StartLine, Commit). --verbose prints
 # each finding as gitleaks 8.30.1 does with --redact: the value redacted, but the commit's author and
-# message (git) or the matched line (stdin) as they are.
+# message (git) or the matched line (stdin) as they are. Log lines carry gitleaks' levels (INF, WRN, ERR, FTL).
 set -uo pipefail
 opts="" config="" ignore_path="." source="." mode=git report="" verbose=""
 while [[ $# -gt 0 ]]; do
@@ -90,8 +90,8 @@ if [[ "$mode" == stdin ]]; then
   if [[ -n "$report" ]]; then
     { echo "["; sed 's/.*/ {\n  "StartLine": &,\n  "RuleID": "aws-access-token"\n },/' <<< "$lines"; echo "]"; } > "$report"
   fi
-  if [[ -n "$lines" ]]; then echo "leaks found: $(wc -l <<< "$lines")"; exit 1; fi
-  echo "no leaks found"
+  if [[ -n "$lines" ]]; then echo "WRN leaks found: $(wc -l <<< "$lines")"; exit 1; fi
+  echo "INF no leaks found"
   exit 0
 fi
 # Into a file first: `grep -q` stops reading early, and pipefail would read git's SIGPIPE as no match.
@@ -99,7 +99,7 @@ fi
 if ! git log -p -U0 $opts > "$TMPDIR/fake-gitleaks.log" 2> "$TMPDIR/fake-gitleaks.err"; then
   echo "ERR [git] $(head -n 1 "$TMPDIR/fake-gitleaks.err")"
   echo "INF 0 commits scanned."
-  echo "no leaks found"
+  echo "INF no leaks found"
   exit 0
 fi
 # Like gitleaks 8.30.1: any stderr line from git is logged as an error, and the scan goes on.
@@ -145,8 +145,8 @@ if [[ -n "$report" ]]; then
     echo "]"
   } > "$report"
 fi
-if [[ ${#found[@]} -gt 0 ]]; then echo "leaks found: ${#found[@]}"; exit 1; fi
-echo "no leaks found"
+if [[ ${#found[@]} -gt 0 ]]; then echo "WRN leaks found: ${#found[@]}"; exit 1; fi
+echo "INF no leaks found"
 FAKE
   chmod +x "$gitleaks"
 fi
@@ -500,7 +500,7 @@ BEFORE="$old_series" AFTER="$rebased_leaky" \
 BEFORE="$old_series" AFTER="$stable" \
   check "force push onto an upstream tag off its default branch: the tag's commits are left out" 0
 BEFORE="0000000000000000000000000000000000000000" AFTER="$(git -C "$root/up" rev-parse v1.1.0-nightly.1~1)" \
-  check "push of a new branch whose tip is upstream's commit with a key: left out" 0 "::warning.*new branch"
+  check "push with no earlier tip whose whole history is upstream's (a key there): left out" 0 "::warning.*no earlier tip.*whole history"
 BEFORE="$rebased" AFTER="$rebased_leaky" check "push after the rebase: the fork's new commit is scanned" 1 "pushed after"
 # Fail closed: no upstream, nothing left out, even in a clone where an earlier run fetched upstream.
 UPSTREAM_URL="file://$root/no-such-upstream.git" BEFORE="$old_series" AFTER="$rebased" \
