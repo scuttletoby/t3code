@@ -54,7 +54,7 @@ new writes nothing. A broken, empty or incomplete queue file is refused (logged)
 The state question (what happens when it runs again, stops half-way, or meets old, empty or missing state) is
 answered in README.md. Config: README.md. Tests: tests/filler.test.py.
 """
-import argparse, datetime, errno, fcntl, json, math, os, re, shutil, stat, subprocess, sys, time, urllib.error, urllib.request
+import argparse, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
@@ -105,6 +105,11 @@ CAPS_RETRY_S = 600      # ... and how soon they are asked again when gh did not 
 PARENT_KEYS = ('parentThreadId', 'parentEnvironmentId')   # whom an item's child reports to (else the config's)
 NEEDS = ('workflowPush',)   # what an item can need of a machine beyond memory: a token that can push workflows
 LABEL_WORKFLOW = 'github-scope:workflow'   # the placement label a linked machine's facts give when its token has it
+LABEL_TOKEN = 'github-token:'   # + that machine's token fingerprint (never the token), the other label it gives
+WORKFLOWS_PATH = '.github/workflows/'
+# The probe's one file: a workflow that runs only by hand, so its push starts no run.
+PROBE_WORKFLOW = ('name: slot-filler workflow-push probe\non: workflow_dispatch\njobs:\n  probe:\n'
+                  '    runs-on: ubuntu-latest\n    steps:\n      - run: "true"\n')
 # Refusals T3 gives before anything is dispatched: nothing started. Any other answer (orchestration_error, a linked
 # machine that stopped answering, a code this does not know) is unclear: the start may have happened there.
 DEFINITE = frozenset((
@@ -1004,6 +1009,109 @@ def token_scopes(cfg):
     return None
 
 
+def token_fingerprint(cfg):
+    """`sha256:` and the first 12 hex digits of the hash of this machine's GitHub token (`gh auth token`), or None
+    when gh has none. The token itself is never printed, logged or stored."""
+    cmd = list(cfg.get('gh') or ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN', 'gh']) + ['auth', 'token']
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    token = (r.stdout or '').strip() if r.returncode == 0 else ''
+    return 'sha256:' + hashlib.sha256(token.encode()).hexdigest()[:12] if token else None
+
+
+def probe_ref(machine):
+    return 'refs/heads/probe/workflows-' + (re.sub(r'[^A-Za-z0-9._-]+', '-', machine).strip('.-') or 'machine')
+
+
+def probe_workflow_push(url, ref, helper=None):
+    """Whether this machine's git credentials can push a workflow change to `url`: one root commit that adds only a
+    workflow file goes to the throwaway `ref`, which is then deleted (a ref an earlier probe left behind goes too).
+    True: pushed; False: refused for the workflow permission; None: anything else (no network, no access)."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_AUTHOR_NAME='slot-filler', GIT_COMMITTER_NAME='slot-filler',
+               GIT_AUTHOR_EMAIL='slot-filler@invalid', GIT_COMMITTER_EMAIL='slot-filler@invalid',
+               GIT_AUTHOR_DATE='2000-01-01T00:00:00Z', GIT_COMMITTER_DATE='2000-01-01T00:00:00Z')
+    with tempfile.TemporaryDirectory(prefix='workflow-probe-') as d:
+        git = ['git', '-C', d] + (['-c', 'credential.helper=', '-c', 'credential.helper=' + helper] if helper else [])
+
+        def run(args, stdin=None):
+            return subprocess.run(git + args, input=stdin, capture_output=True, text=True, env=env, timeout=120)
+        try:
+            run(['init', '--bare', '-q'])
+            obj = run(['hash-object', '-w', '--stdin'], PROBE_WORKFLOW).stdout.strip()
+            for entry in ('100644 blob {}\tprobe.yml', '040000 tree {}\tworkflows', '040000 tree {}\t.github'):
+                obj = run(['mktree'], entry.format(obj) + '\n').stdout.strip()
+            commit = run(['commit-tree', obj, '-m', 'slot-filler: can this token push workflow files?']).stdout.strip()
+            if not commit:
+                return None
+            pushed = run(['push', '--force', url, f'{commit}:{ref}'])
+            run(['push', url, f':{ref}'])
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    if pushed.returncode == 0:
+        return True
+    err = (pushed.stderr or '').lower()
+    return False if 'workflow' in err and ('refusing' in err or 'without' in err) else None
+
+
+def workflow_record(path, name, w, ask=True):
+    """(record, fresh): this machine's workflow-push record in capabilities.json, `{canPushWorkflows: true, false or
+    null (unknown), how, token: the token's fingerprint, at}`. It is measured again (when `ask`) when it is missing,
+    older than CAPS_TTL_S (CAPS_RETRY_S while unknown), made for another token, or not newer than a refused push
+    (`refusedAt`). A classic token: its X-OAuth-Scopes list `workflow`; a token without them (fine-grained): the
+    push probe. An old record (scopes only) is measured again."""
+    try:
+        caps = read_json(path)
+    except (OSError, ValueError):
+        caps = {}
+    caps = caps if isinstance(caps, dict) else {}
+    c = caps.get(name) if isinstance(caps.get(name), dict) else {}
+    now = w.now().timestamp()
+    fp = w.fingerprint()
+    at = c.get('at')
+    ttl = CAPS_TTL_S if c.get('canPushWorkflows') in (True, False) else CAPS_RETRY_S
+    refused = c.get('refusedAt')
+    fresh = ('canPushWorkflows' in c and c.get('token') == fp and isinstance(at, (int, float)) and 0 <= now - at < ttl
+             and not (isinstance(refused, (int, float)) and refused >= at))
+    if fresh or not ask:
+        return c, fresh
+    scopes = w.scopes() if fp else None
+    if fp is None:
+        can, how = None, 'gh has no token'
+    elif isinstance(scopes, list):
+        can, how = 'workflow' in scopes, 'token scopes'
+    else:
+        can, how = w.push_probe(name), 'push probe'
+    c = {'canPushWorkflows': can, 'how': how, 'token': fp, 'at': now}
+    write_json(path, dict(caps, **{name: c}))
+    return c, True
+
+
+def workflow_why(name, c):
+    """Why a machine with this workflow-push record cannot take a workflow item, or None when it can."""
+    can, how = c.get('canPushWorkflows'), c.get('how')
+    if can is True:
+        return None
+    if can is False:
+        return (f'{name} cannot push workflow files (its GitHub token has no workflow scope)' if how == 'token scopes'
+                else f'{name} cannot push workflow files (GitHub refused its probe push of a workflow file)')
+    return (f'{name} cannot say whether it can push workflow files ({how or "not measured"}: no answer); '
+            'asked again in a few minutes')
+
+
+def workflow_line(c, fresh):
+    """The machine list's words for a workflow-push record (`slot-filler status`, `probe-workflows`)."""
+    can = c.get('canPushWorkflows')
+    if 'canPushWorkflows' not in c:
+        return 'workflow push not measured yet'
+    at = c.get('at')
+    when = (datetime.datetime.fromtimestamp(at, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            if isinstance(at, (int, float)) else '?')
+    return (f'workflow push {"yes" if can is True else "no" if can is False else "unknown"} ({c.get("how")}, token '
+            f'{c.get("token") or "none"}, measured {when}{"" if fresh else "; stale: measured again when needed"})')
+
+
 class World:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -1014,6 +1122,10 @@ class World:
         self.run = run_cmd
         self.memory = read_local_memory
         self.scopes = lambda: token_scopes(cfg)
+        self.fingerprint = lambda: token_fingerprint(cfg)
+        gh = shlex.join(cfg.get('gh') or ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN', 'gh'])
+        self.push_probe = lambda machine: probe_workflow_push(
+            f'https://github.com/{cfg.get("repo")}.git', probe_ref(machine), f'!{gh} auth git-credential')
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1029,6 +1141,7 @@ class Filler:
         self.live_tasks = set()
         self.parents = {}         # parent thread -> T3's answer for it (ask_parent), read once per run
         self.workflow_answers = {}   # PR -> touches .github/workflows/ (None: gh could not say), this run
+        self.workflow_caps = {}      # machine -> its workflow-push record (workflow_record), read once per run
         self.waiting_repeats = []  # (backlog file, machines, why): repeats that wait only for their gap or last run
         self.inflight_dir = os.path.join(self.state, 'inflight')
         self.requests_dir = os.path.join(self.state, 'requests')
@@ -2552,35 +2665,47 @@ class Filler:
             return None, f'{name} low on swap ({sf} of {st} MB free, {min(floor, st // 2)} MB kept free)'
         return left, None
 
-    def lacks(self, name, it):
-        """Why the machine cannot finish the item (what it `needs` of the machine), or None. workflowPush: the
-        machine's GitHub token has the workflow scope, measured, not listed by hand: here from `gh api -i /` (kept
-        CAPS_TTL_S), on a linked machine from the label LABEL_WORKFLOW its T3 reports (its placement facts)."""
+    def needs_workflow_push(self, it):
+        """Whether the item's child must push from a machine that can push workflow files: it says so (`needs`), or,
+        for an item the filler did not write (those get `needs` from their PR's files) and that is no lens, its brief
+        or prompt names .github/workflows/, or a PR of its `pr`/`prs` changes a file there (gh unsure: yes)."""
         self.settle_workflow_push(it)
-        if 'workflowPush' not in (it.get('needs') or []):
+        if 'workflowPush' in (it.get('needs') or []):
+            return True
+        if it.get('kind') == 'lens' or 'fixRed' in it or 'autostep' in it:
+            return False
+        text = it.get('prompt') if isinstance(it.get('prompt'), str) else None
+        if text is None:
+            try:
+                with open(it['brief'], encoding='utf-8', errors='replace') as f:
+                    text = f.read(MAX_INLINE + 1)
+            except (OSError, KeyError, TypeError):
+                text = ''
+        if WORKFLOWS_PATH.rstrip('/') in text:
+            return True
+        prs = [it.get('pr')] + (it['prs'] if isinstance(it.get('prs'), list) else [])
+        for n in (x for x in prs if pr_number_ok(x)):
+            if n not in self.workflow_answers:
+                self.workflow_answers[n] = self.touches_workflows(n)
+            if self.workflow_answers[n] is not False:
+                return True
+        return False
+
+    def lacks(self, name, it):
+        """Why the machine cannot finish the item (what it needs of the machine), or None. A workflow push: the
+        machine can push .github/workflows/ changes, measured, not listed by hand: here its record in
+        capabilities.json (workflow_record), on a linked machine the label LABEL_WORKFLOW its T3 reports (its
+        placement facts, which `slot-filler probe-workflows --label` prints there)."""
+        if not self.needs_workflow_push(it):
             return None
         if self.cfg['machines'][name].get('environmentId'):
             r = self.reading(name)
             if isinstance(r, dict) and LABEL_WORKFLOW in (r.get('labels') or []):
                 return None
             return f'{name} cannot push workflow files (no "{LABEL_WORKFLOW}" in its facts)'
-        caps = {}
-        try:
-            caps = read_json(self.caps_path)
-        except (OSError, ValueError):
-            pass
-        caps = caps if isinstance(caps, dict) else {}
-        c = caps.get(name) if isinstance(caps.get(name), dict) else {}
-        now = self.w.now().timestamp()
-        ttl = CAPS_TTL_S if isinstance(c.get('scopes'), list) else CAPS_RETRY_S    # gh did not say: asked again soon
-        if not (isinstance(c.get('at'), (int, float)) and 0 <= now - c['at'] < ttl):
-            c = {'scopes': self.w.scopes(), 'at': now}
-            write_json(self.caps_path, dict(caps, **{name: c}))
-        if not isinstance(c.get('scopes'), list):
-            return f'{name} token scopes unknown (gh api -i / gave no X-OAuth-Scopes); asked again in a few minutes'
-        if 'workflow' in c['scopes']:
-            return None
-        return f'{name} cannot push workflow files (its GitHub token has no workflow scope)'
+        if name not in self.workflow_caps:
+            self.workflow_caps[name] = workflow_record(self.caps_path, name, self.w)[0]
+        return workflow_why(name, self.workflow_caps[name])
 
     def capacity(self, name, kind, mb=None):
         """None when the machine's capacity check for this kind passes, else why not. `mb` (an item's capacityMb)
@@ -4292,6 +4417,13 @@ def status(cfg, world=None, out=None):
             mem = (f'; memory {r["availableMb"]} MB available, {f.pending_mb(name)} MB pending, '
                    f'{f.floor_mb(name)} MB kept free, pressure {r.get("pressure") or "unknown"}' if isinstance(r, dict)
                    else f'; {r}' if r else '; no memory reading (count only)')
+            if not cfg['machines'][name].get('environmentId'):
+                mem += '; ' + workflow_line(*workflow_record(f.caps_path, name, f.w, ask=False))
+            elif isinstance(r, dict):
+                labels = r.get('labels') or []
+                tok = next((x[len(LABEL_TOKEN):] for x in labels if x.startswith(LABEL_TOKEN)), None)
+                mem += (f'; workflow push {"yes" if LABEL_WORKFLOW in labels else "no"} (its facts'
+                        f'{f", token {tok}" if tok else ""})')
             if f.capped(name):
                 print(f'{name}: {c["agents"]}/{max_a} agents, {c["writers"]}/{max_w} writers live (T3); '
                       f'{free_a} agent / {free_w} writer slots free{mem}', file=out)
@@ -4676,7 +4808,8 @@ def add_problem(f, it, backlog):
 
 def lacks_workflow_known(f, name):
     """Whether the machine is known, without asking anything, to lack workflowPush: this machine's token scopes as
-    last measured (capabilities.json, while kept) have no workflow scope. A linked machine's facts are read only by
+    last measured (capabilities.json, while kept, for the token gh gives now) have no workflow scope. A linked
+    machine's facts are read only by
     a run (from its T3), so add counts it as one that may have it."""
     if f.cfg['machines'][name].get('environmentId'):
         return False
@@ -4684,9 +4817,12 @@ def lacks_workflow_known(f, name):
         c = (read_json(f.caps_path) or {}).get(name)
     except (OSError, ValueError, AttributeError):
         return False
-    if not (isinstance(c, dict) and isinstance(c.get('scopes'), list) and isinstance(c.get('at'), (int, float))):
+    if not (isinstance(c, dict) and isinstance(c.get('at'), (int, float))):
         return False
-    return 0 <= f.w.now().timestamp() - c['at'] < CAPS_TTL_S and 'workflow' not in c['scopes']
+    if c.get('token') is not None and c.get('token') != f.w.fingerprint():   # measured for another token
+        return False
+    can = c.get('canPushWorkflows', ('workflow' in c['scopes']) if isinstance(c.get('scopes'), list) else None)
+    return 0 <= f.w.now().timestamp() - c['at'] < CAPS_TTL_S and can is False
 
 
 def same_item(path, item):
@@ -4852,11 +4988,48 @@ def read_text(arg):
     return text
 
 
+def probe_workflows(path, machine=None, label=False, world=None, out=None):
+    """`slot-filler probe-workflows`: this machine's workflow-push record (workflow_record), measured again when
+    stale, as one line; 0 when it can push workflow files, 1 when not or unknown. `--label` never measures (a
+    factsCommand must answer within 5 seconds): it prints the placement labels for a facts script, LABEL_TOKEN with
+    the token's fingerprint, and LABEL_WORKFLOW while the record says yes for that same token and is kept (younger
+    than CAPS_TTL_S, no newer refused push), so a yes is never advertised past its age. Needs only `stateDir`
+    and `repo` of the config, so a linked machine without a queue runs it too."""
+    out = out or sys.stdout
+    try:
+        cfg = read_json(path)
+        if not (isinstance(cfg, dict) and isinstance(cfg.get('stateDir'), str) and cfg['stateDir']):
+            raise ValueError('no "stateDir"')
+        if not label and not (isinstance(cfg.get('repo'), str) and '/' in cfg['repo']):
+            raise ValueError('no "repo" (owner/name)')
+    except (OSError, ValueError) as e:
+        print(f'slot-filler probe-workflows: config {path}: {e}', file=sys.stderr)
+        return 2
+    w = world or World(cfg)
+    machines = cfg.get('machines') if isinstance(cfg.get('machines'), dict) else {}
+    name = machine or next((n for n, m in machines.items() if not (m or {}).get('environmentId')), 'this')
+    state = expand(cfg['stateDir'])
+    caps = os.path.join(state, 'capabilities.json')
+    if label:
+        c, fresh = workflow_record(caps, name, w, ask=False)   # fresh: this token, kept (CAPS_TTL_S), not refused
+        fp = w.fingerprint()
+        if fp:
+            print(LABEL_TOKEN + fp, file=out)
+        if fp and fresh and c.get('canPushWorkflows') is True:
+            print(LABEL_WORKFLOW, file=out)
+        return 0
+    os.makedirs(state, exist_ok=True)
+    c, fresh = workflow_record(caps, name, w)
+    print(f'{name}: {workflow_line(c, fresh)}', file=out)
+    return 0 if c.get('canPushWorkflows') is True else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description='Fill free agent slots from a queue folder (one run), show the '
                                              'state (status), record a confirmed finding (record-finding), '
                                              'or check and queue one item (add FILE, - for stdin).')
-    ap.add_argument('command', nargs='?', default='run', choices=('run', 'status', 'record-finding', 'add'))
+    ap.add_argument('command', nargs='?', default='run',
+                    choices=('run', 'status', 'record-finding', 'add', 'probe-workflows'))
     ap.add_argument('file', nargs='?', help='add: the item JSON file, or - for stdin')
     ap.add_argument('--backlog', action='store_true', help='add: into the backlog folder, not the queue')
     ap.add_argument('--check', action='store_true', help='add: check only, write nothing')
@@ -4872,9 +5045,15 @@ def main(argv=None):
     ap.add_argument('--effort')
     ap.add_argument('--family')
     ap.add_argument('--job-kind')
+    ap.add_argument('--machine', help='probe-workflows: the machine name its record is kept under')
+    ap.add_argument('--label', action='store_true', help='probe-workflows: print placement labels, measure nothing')
     a = ap.parse_args(argv)
     if (a.command == 'add') != (a.file is not None) or (a.command != 'add' and (a.backlog or a.check)):
         ap.error('add takes one FILE (or -); run, status and record-finding take none, and no --backlog or --check')
+    if (a.machine or a.label) and a.command != 'probe-workflows':
+        ap.error('--machine and --label are for probe-workflows')
+    if a.command == 'probe-workflows':
+        return probe_workflows(expand(a.config), machine=a.machine, label=a.label)
     try:
         cfg = load_config(expand(a.config))
     except ConfigError as e:
