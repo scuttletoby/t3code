@@ -37,9 +37,6 @@
       "test_issue_1436_cases_name_what_was_read"
     ],
     "fork-kit/agent-guards/tests/repro-1387-r2.sh": ["repro-1387-r2.sh"],
-    "fork-kit/agent-guards/tests/repro_1387_r2.py": ["repro_1387_r2.py"],
-    "fork-kit/slot-filler/tests/catch-up.test.py": [
-      "test_pr_43_shape_fork_point_older_than_every_tag"
-    ]
+    "fork-kit/agent-guards/tests/repro_1387_r2.py": ["repro_1387_r2.py"]
   }
 }
