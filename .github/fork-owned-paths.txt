@@ -54,6 +54,10 @@ fork-kit/
 # fork-ci-tests.cjs reads them, in the `workflows`, `action_tests` and `kit_tests` jobs.
 docs/fork/ci-tests/
 
+# The seam list's entry files (one per upstream file; .github/fork-seams.json is under .github/fork-* above): only
+# fork-seam-check.cjs reads them, in the `workflows` job and Fork checks.
+docs/fork/seams/
+
 # The fork's changes list (the entry page and one file per change); fork-changes-list.test.cjs (the `workflows`
 # job) checks it against forkDefaults.ts.
 FORK_CHANGES.md
