@@ -99,6 +99,8 @@ NOT_READS = {
     # The gardener panel reads the machine file the kit installs outside any checkout (/etc/fork-kit/machine.json and
     # its macOS and Windows twins), never this repository's fork-kit folder.
     ("apps/server/src/fork/workPanel/gardenerRuns.ts", "fork-kit/machine.json"): "the machine's file, not the repo's",
+    ("apps/web/src/components/settings/fork/PlacementSettings.tsx", "fork-kit/placement-facts"):
+        "help text that points a person at the example facts commands; no code or test opens the folder",
 }
 
 
