@@ -709,6 +709,7 @@ describe("__fork-report on old, newer and empty state", () => {
       activityProbe: "off",
       stopFinishedChildren: "off",
       childPullRequestWatch: "off",
+      armedSweep: "off",
     });
     expect(report.ok).toBe(true);
   });
@@ -1531,6 +1532,7 @@ describe("__fork-report contract", () => {
       "accountOrder",
       "activityProbe",
       "agentSlots",
+      "armedSweep",
       "automaticUpdates",
       "childPullRequestWatch",
       "handoff",
@@ -1546,6 +1548,7 @@ describe("__fork-report contract", () => {
         "accountOrder",
         "activityProbe",
         "agentSlots",
+        "armedSweep",
         "automaticUpdates",
         "automaticUpdatesQuietCommandSet",
         "headlessUsageRefreshIntervalMs",

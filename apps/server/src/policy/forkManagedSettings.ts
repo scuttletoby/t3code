@@ -8,6 +8,7 @@ import type { ForkServerSettingKey } from "@t3tools/contracts";
 const WHOLE_ONLY = [
   "accountOrder",
   "accountThreadRules",
+  "armedSweep",
   "assistant",
   "handoff",
   "hostTools",

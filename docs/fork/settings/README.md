@@ -20,8 +20,8 @@ setting has no page, or a page names no setting. A setting whose default is "not
 default.
 
 For `waitFor`, `agentSlots`, `playtest`, `stopFinishedChildren` and `lanes` only the `enabled` switch
-is pinned, and for `handoff` and `placement` only `mode`; their other fields are tuning that does
-nothing while the switch is off.
+is pinned, and for `handoff`, `placement` and `armedSweep` only `mode`; their other fields are tuning
+that does nothing while the switch is off.
 
 A pull request that adds a fork setting adds its page here; one that changes a setting edits that
 setting's page. The folder has no shared list to append to, so two pull requests that add settings

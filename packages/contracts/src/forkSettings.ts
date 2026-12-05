@@ -51,6 +51,7 @@ import {
 } from "./reviewRules.ts";
 import { ThreadRolesFromSettingsFile, ThreadRolesPatch } from "./threadRoles.ts";
 import { AssistantSettingsFromSettingsFile, AssistantSettingsPatch } from "./assistant.ts";
+import { ArmedSweepSettingsFromSettingsFile, ArmedSweepSettingsPatch } from "./forkArmedSweep.ts";
 import {
   StopFinishedChildrenSettingsFromSettingsFile,
   StopFinishedChildrenSettingsPatch,
@@ -83,6 +84,7 @@ import {
 
 export * from "./assistant.ts";
 export * from "./forkAccountThreadRules.ts";
+export * from "./forkArmedSweep.ts";
 export * from "./forkEnvironmentFileLinks.ts";
 export * from "./forkFeatures.ts";
 export * from "./forkFleetUsage.ts";
@@ -201,6 +203,8 @@ export const ForkServerSettingsFields = {
   childPullRequestWatch: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Lanes under a project's orchestrator (issue 1156); off. A bad value reads as off, a bad lane drops alone. */
   lanes: LanesSettingsFromSettingsFile,
+  /** The armed pull request sweep (issue 880); off. A bad value reads as off. */
+  armedSweep: ArmedSweepSettingsFromSettingsFile,
   /**
    * Host tools (issue 885): which linked computers are off and which projects may use them; no
    * project. A bad value reads as every computer off and no project, kept as written.
@@ -274,6 +278,8 @@ export const ForkServerSettingsPatchFields = {
   childPullRequestWatch: Schema.optionalKey(Schema.Boolean),
   /** Strict: a save refuses a bad lane name or definition; `null` removes one lane. */
   lanes: Schema.optionalKey(LanesSettingsPatch),
+  /** Strict: a save refuses a bad value, an unknown field or an interval below 60 seconds. */
+  armedSweep: Schema.optionalKey(ArmedSweepSettingsPatch),
   /** Strict: both fields, a bad time or id, a project listed twice or an unknown key is refused. */
   hostTools: Schema.optionalKey(HostToolsSettingsPatch),
   /** Strict ids; `true` marks a thread, `null` removes its mark. */
@@ -348,6 +354,7 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   childPullRequestWatch: "replace",
   // One lane per entry, so two saves for different lanes keep both.
   lanes: { fields: { enabled: "replace", definitions: { replaceEntries: {} } } },
+  armedSweep: "merge-fields",
   // Whole, as modelPolicy, so a save over a kept unreadable value replaces it and the strict check
   // sees the value that is saved; two saves at once, the last one wins.
   hostTools: "replace",
