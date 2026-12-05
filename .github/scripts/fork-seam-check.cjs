@@ -1,12 +1,18 @@
 // Usage: [--config-ref <rev>] [--upstream <url> | --no-upstream] <base> <head> | --from-upstream [--after-rebase [--lowered-list <path>]] <upstream> <head>.
-// Refuses <head>'s upstream-file changes beyond .github/fork-seams.json: a PR uses <base>'s list, and holds each entry
-// its own list changes (seam counts, ceilings, "lost", "forkFiles") to upstream (--upstream, else the list commit's
-// .github/fork-upstream.json). Writes only --lowered-list's file.
+// Refuses <head>'s upstream-file changes beyond the list (.github/fork-seams.json, docs/fork/seams/): a PR uses
+// <base>'s list, and holds each entry its own list changes to upstream (--upstream, else .github/fork-upstream.json).
+// --lowered-list writes the list as one JSON text; --write-list <path> writes one back and prints each path.
 
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 
 const CONFIG = ".github/fork-seams.json";
+// Each "files" entry in a file of its own, <ENTRIES><upstream path>.json, so two pull requests that
+// change different files' entries never edit the same lines. Outside .github: a path under
+// .github/<folder>/ is a gate path, and an entry is reviewed like the list (the code lens).
+const ENTRIES = "docs/fork/seams/";
+const ENTRY_SUFFIX = ".json";
+const ENTRIES_README = `${ENTRIES}README.md`;
 // Upstream workflow files the fork deletes (fork-follow.sh keeps them deleted): with upstream's
 // fork-*.yml, which fork-follow makes the fork delete (that list cannot name them), the only upstream
 // files a change may delete.
@@ -1474,10 +1480,11 @@ function findDuplicateKey(text) {
  * Why a pull request's own list cannot become main's (its format only: its rules are not in force
  * here), or undefined. Merged, a malformed list crashes every later run, the fix's run included.
  */
-function ownListProblem(text) {
+function ownListProblem(text, unreadable) {
   const own = `this change's own ${CONFIG}`;
-  if (text === undefined) return `${own}: this change deletes it.`;
+  if (text === undefined && unreadable === undefined) return `${own}: this change deletes it.`;
   try {
+    if (unreadable !== undefined) throw unreadable;
     parseConfig(text);
     return undefined;
   } catch (error) {
@@ -1593,6 +1600,154 @@ function lowerList(text, lowered) {
 
 const hasConfig = (rev) => entryAt(rev, CONFIG)?.type === "blob";
 
+/** Whether `file` belongs to the list: CONFIG or a path under ENTRIES. */
+const isListFile = (file) => file === CONFIG || file.startsWith(ENTRIES);
+
+/** The upstream path whose entry `file` (a path under ENTRIES) holds; throws for any other file there. */
+function entryFile(file) {
+  const upstream = file.slice(ENTRIES.length, -ENTRY_SUFFIX.length);
+  if (file !== ENTRIES_README && (!file.endsWith(ENTRY_SUFFIX) || upstream === "")) {
+    throw new Error(
+      `${CONFIG}: ${file}: not an entry file: ${ENTRIES} holds <upstream path>${ENTRY_SUFFIX} files and its README.md only`,
+    );
+  }
+  return file === ENTRIES_README ? undefined : upstream;
+}
+
+/**
+ * The list as one JSON text, from CONFIG's `text` and `entries` ([path, text] for each file under
+ * ENTRIES): CONFIG with "files" built from the entry files, in path order. CONFIG's own "files" is
+ * the layout from before the split, read as it is when there are no entry files (an old commit).
+ * Returns { text, split }; a malformed CONFIG comes back as it is, for parseConfig to say why.
+ */
+function combineList(text, entries) {
+  let config;
+  try {
+    config = JSON.parse(text);
+  } catch {
+    return { text, split: false };
+  }
+  if (config === null || typeof config !== "object" || Array.isArray(config)) {
+    return { text, split: false };
+  }
+  const seams = entries.filter(([file]) => entryFile(file) !== undefined);
+  if (Object.hasOwn(config, "files")) {
+    if (seams.length === 0) return { text, split: false };
+    throw new Error(
+      `${CONFIG}: "files" is in the list and in ${ENTRIES}: each entry goes in its own file, ${ENTRIES}<upstream path>${ENTRY_SUFFIX} (${ENTRIES_README}).`,
+    );
+  }
+  // JSON.parse keeps only the last of two equal keys: left as it is, parseConfig names it.
+  if (findDuplicateKey(text) !== undefined) return { text, split: false };
+  const files = {};
+  for (const [file, entryText] of [...seams].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    let seam;
+    try {
+      seam = JSON.parse(entryText);
+    } catch (error) {
+      throw new Error(
+        `${CONFIG}: ${file}: not JSON (${error instanceof Error ? error.message : error})`,
+        {
+          cause: error,
+        },
+      );
+    }
+    const duplicate = findDuplicateKey(entryText);
+    if (duplicate !== undefined) {
+      throw new Error(
+        `${CONFIG}: ${file}: duplicate key ${JSON.stringify(duplicate)} (JSON keeps only the last, so the other is shown but never applies): merge them into one`,
+      );
+    }
+    // Through defineProperty: an entry for a file named `__proto__` stays an own key.
+    Object.defineProperty(files, entryFile(file), {
+      value: seam,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  const { "//": comment, ...rest } = config;
+  const combined = { ...(comment === undefined ? {} : { "//": comment }), files, ...rest };
+  return { text: `${JSON.stringify(combined, null, 2)}\n`, split: true };
+}
+
+/** The list at `rev` ({ text, split }, see combineList), or undefined when `rev` has no CONFIG. */
+function readList(rev) {
+  const text = textAt(rev, CONFIG);
+  if (text === undefined) return undefined;
+  const files = pathsAt(rev).filter((file) => file.startsWith(ENTRIES));
+  prefetchTexts([rev], files);
+  return combineList(
+    text,
+    files.map((file) => {
+      const entry = textAt(rev, file);
+      if (entry === undefined) throw new Error(`${CONFIG}: ${file}: not a file`);
+      return [file, entry];
+    }),
+  );
+}
+
+/**
+ * The files that hold the list `text` (one JSON text, as combineList returns it) in a layout:
+ * split, CONFIG without "files" and one entry file per "files" key; else CONFIG alone. A Map of
+ * path to text.
+ */
+function splitList(text, split) {
+  if (!split) return new Map([[CONFIG, text]]);
+  const { files, ...rest } = JSON.parse(text);
+  const out = new Map([[CONFIG, `${JSON.stringify(rest, null, 2)}\n`]]);
+  for (const [file, seam] of Object.entries(files)) {
+    out.set(`${ENTRIES}${file}${ENTRY_SUFFIX}`, `${JSON.stringify(seam, null, 2)}\n`);
+  }
+  return out;
+}
+
+/**
+ * Writes the list in `listFile` (one JSON text, as --lowered-list writes it) into the working tree
+ * in the layout the tree's own list has, and returns every path it wrote or removed (for git add).
+ * fork-follow commits a lowered list so.
+ */
+function writeList(listFile, root = ".") {
+  const text = fs.readFileSync(listFile, "utf8");
+  parseConfig(text);
+  const own = fs.readFileSync(`${root}/${CONFIG}`, "utf8");
+  const split = !Object.hasOwn(JSON.parse(own), "files");
+  const want = splitList(text, split);
+  const have = [];
+  const walk = (dir) => {
+    if (!fs.existsSync(`${root}/${dir}`)) return;
+    for (const item of fs.readdirSync(`${root}/${dir}`, { withFileTypes: true })) {
+      const file = `${dir}${item.name}`;
+      if (item.isDirectory()) walk(`${file}/`);
+      else if (file !== ENTRIES_README) have.push(file);
+    }
+  };
+  if (split) walk(ENTRIES);
+  const touched = [];
+  for (const file of have) {
+    if (want.has(file)) continue;
+    fs.rmSync(`${root}/${file}`);
+    touched.push(file);
+  }
+  // The same JSON in another layout (the formatter's) is left as it is.
+  const same = (file, content) => {
+    try {
+      const was = JSON.stringify(JSON.parse(fs.readFileSync(file, "utf8")));
+      return was === JSON.stringify(JSON.parse(content));
+    } catch {
+      return false;
+    }
+  };
+  for (const [file, content] of want) {
+    const at = `${root}/${file}`;
+    if (fs.existsSync(at) && same(at, content)) continue;
+    fs.mkdirSync(at.slice(0, at.lastIndexOf("/")), { recursive: true });
+    fs.writeFileSync(at, content);
+    touched.push(file);
+  }
+  return touched;
+}
+
 /** Whether commit `a` is in `b`'s history. */
 function isAncestor(a, b) {
   try {
@@ -1604,12 +1759,11 @@ function isAncestor(a, b) {
   }
 }
 
-/** Reads `<rev>:.github/fork-seams.json`; throws when that commit has none or it is malformed. */
+/** Reads the list at `rev` (readList); throws when that commit has none or it is malformed. */
 function readConfigAt(rev) {
-  const text = textAt(rev, CONFIG);
-  if (text === undefined) throw new Error(`${rev} has no ${CONFIG}`);
+  if (!hasConfig(rev)) throw new Error(`${rev} has no ${CONFIG}`);
   try {
-    return parseConfig(text);
+    return parseConfig(readList(rev).text);
   } catch (error) {
     // Names the commit: on a pull request main's list, the merge-base's and its own are all read.
     const message = error instanceof Error ? error.message : String(error);
@@ -1676,6 +1830,11 @@ function withReads(body) {
 }
 
 function main(argv) {
+  if (argv[0] === "--write-list") {
+    if (argv.length !== 2) return check([]);
+    for (const file of writeList(argv[1])) console.log(file);
+    return 0;
+  }
   return withReads(() => check(argv));
 }
 
@@ -1684,7 +1843,8 @@ function check(argv) {
   if (!parsed) {
     console.error(
       "Usage: fork-seam-check.cjs [--config-ref <rev>] [--upstream <https url> | --no-upstream] <base> <head>\n" +
-        "       fork-seam-check.cjs --from-upstream [--after-rebase [--lowered-list <path>]] <upstream> <head>",
+        "       fork-seam-check.cjs --from-upstream [--after-rebase [--lowered-list <path>]] <upstream> <head>\n" +
+        "       fork-seam-check.cjs --write-list <path>",
     );
     return 2;
   }
@@ -1727,9 +1887,27 @@ function check(argv) {
     ],
   );
   const isForkFile = forkFileTest(config.forkFiles);
-  const ownList = textAt(head, CONFIG);
-  const editsList = !upstream && ownList !== textAt(mergeBase, CONFIG);
-  const listProblem = editsList ? ownListProblem(ownList) : undefined;
+  // The list as one text (readList): an entry file it cannot take is the own list's problem.
+  const listAt = (rev) => {
+    try {
+      return { list: readList(rev) };
+    } catch (error) {
+      return { error };
+    }
+  };
+  const own = upstream ? {} : listAt(head);
+  const ownList = own.list?.text;
+  const editsList =
+    !upstream && (own.error !== undefined || ownList !== listAt(mergeBase).list?.text);
+  const listProblem = !editsList
+    ? undefined
+    : own.error !== undefined
+      ? ownListProblem(undefined, own.error)
+      : own.list !== undefined && !own.list.split && readList(configRef).split
+        ? printable(
+            `this change's own ${CONFIG} still holds "files": main keeps each entry in its own file, ${ENTRIES}<upstream path>${ENTRY_SUFFIX}; move each entry there (${ENTRIES_README}).`,
+          )
+        : ownListProblem(ownList);
   // A pull request that moves fork lines out of a "pending" file lowers its ceiling in its own
   // list (read only for that: a lower ceiling never widens the gate).
   let ownPending;
@@ -1953,7 +2131,7 @@ function check(argv) {
   ];
   const expired = upstream ? findExpiredAnnouncements(config.files, commitDay(head)) : [];
   // A change that edits its list and something else keeps main's in-date announcements.
-  const listOnly = changed.every((file) => file === CONFIG);
+  const listOnly = changed.every(isListFile);
   const dropped =
     editsList && ownFiles !== undefined && !listOnly
       ? findDroppedAnnouncements(config.files, baseFiles, ownFiles, today)
@@ -2009,7 +2187,7 @@ function check(argv) {
     if (listProblem !== undefined || cannotCount.length > 0) return 1;
     if (lowered !== undefined) {
       // After a rebase only: fork-follow commits the lowered list into the rebased series.
-      const listText = textAt(configRef, CONFIG);
+      const listText = readList(configRef).text;
       const lower = lowerList(listText, lowered);
       const isStillFork = forkFileTest(parseConfig(lower?.text ?? listText).forkFiles);
       const still = [...lowered.hidden].filter((file) => isStillFork(file));
@@ -2067,6 +2245,8 @@ function check(argv) {
 
 module.exports = {
   CONFIG,
+  combineList,
+  ENTRIES,
   GENERATED,
   compileForkPattern,
   findAnnouncementWarnings,
@@ -2098,12 +2278,14 @@ module.exports = {
   promotedFiles,
   restorableLost,
   sameLines,
+  splitList,
   textAt,
   UPSTREAM_FILE,
   UPSTREAM_REF,
   upstreamBase,
   upstreamNamedAt,
   withReads,
+  writeList,
 };
 
 if (require.main === module) {
