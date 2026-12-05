@@ -4227,6 +4227,62 @@ class OwnJob(Case):
         self.assertNotIn('ownJob', d)
         self.assertEqual(d['memory']['owedMb'], d0['memory']['owedMb'])
 
+    PLAIN = 'heavy-bash-0a1b2c3d.scope'             # `heavy --wait S bash -c ...`: no --kind, no ticket
+
+    def overdrawn(self, avail=7000):
+        """#1683 as seen: eight agents owe most of their writer cost, one plain heavy job uses almost nothing, and
+        the debts overdraw the free budget though the machine has GBs available."""
+        for i in range(8):
+            self.m.agent(f'a{i}', 300, pids=(100 + i,))
+        self.m.write(f'{MANAGER}/heavy.slice/{self.PLAIN}/memory.stat', f'anon {1 * MB}\nshmem 0\n')
+        self.m.write(f'{MANAGER}/heavy.slice/{self.PLAIN}/cgroup.procs', '200\n')
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, avail))
+        self.outside()
+        return self.facts('--mb', '0', '--fresh')[1]
+
+    def test_an_ask_within_what_its_job_holds_is_free_when_other_debts_overdraw(self):
+        d0 = self.overdrawn()
+        self.assertLess(d0['memory']['freeMb'], 0, d0)
+        self.assertEqual(self.facts('--mb', '2048')[0], hf.EXIT_BUSY, 'outside: as before')
+        self.inside(self.PLAIN)
+        code, d = self.facts('--mb', '2048')
+        held = self.cost(RULE['unknownKinds']['job']) - 1
+        self.assertEqual(d['ownJob'], {'scope': self.PLAIN, 'heldMb': held}, d)
+        self.assertEqual((code, d['memory']['freeMb']), (hf.EXIT_FREE, held), d)    # #1334 alone: 1617 MB, busy
+        self.assertEqual(self.facts('--mb', str(held))[0], hf.EXIT_FREE, 'all it holds')
+        self.assertEqual(self.facts('--mb', str(held + 1))[0], hf.EXIT_BUSY, 'one MB more is new room')
+        self.assertEqual(self.facts('--kind', 'job-test')[0], hf.EXIT_FREE, 'a job-* kind within it too')
+        self.assertEqual(self.facts('--kind', WRITER)[0], hf.EXIT_BUSY, 'never an agent')
+        self.inside(self.PLAIN, '/sub')              # a cgroup below it (no nested heavy there) gets nothing
+        self.assertEqual(self.facts('--mb', '2048')[0], hf.EXIT_BUSY)
+
+    def test_its_own_room_is_only_what_the_machine_really_has_and_only_at_level_ok(self):
+        d0 = self.overdrawn(avail=3000)              # 3000 MB less the margin: less than the job's 3071
+        real = d0['memory']['availableMb'] - d0['memory']['marginMb'] - d0['memory']['holdMb']
+        self.assertLess(real, self.cost(RULE['unknownKinds']['job']) - 1, d0)
+        self.inside(self.PLAIN)
+        d = self.facts('--mb', '0')[1]
+        self.assertEqual(d['memory']['freeMb'], real, d)
+        self.assertEqual(self.facts('--mb', str(real))[0], hf.EXIT_FREE)
+        self.assertEqual(self.facts('--mb', str(real + 1))[0], hf.EXIT_BUSY, 'never past the real memory')
+        self.m.write('/proc/pressure/memory', psi(50))
+        os.unlink(self.m.cache)
+        code, d = self.facts('--mb', '64')
+        self.assertNotEqual(d['level'], 'ok', d)
+        self.assertEqual(code, hf.EXIT_BUSY, 'under pressure its own room waits too')
+
+    def test_t3_capacity_says_inside_a_job_that_the_command_can_just_run(self):
+        self.overdrawn()
+        self.inside(self.PLAIN)
+        code, out, err = self.cli([T3CAP, '2048'])
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(out.splitlines()), 1, out)
+        self.assertIn(f't3-capacity: already admitted by heavy as {self.PLAIN}: run the command directly', err)
+        self.outside()
+        code, out, err = self.cli([T3CAP, '2048'])
+        self.assertEqual(code, 1, out + err)
+        self.assertNotIn('already admitted', err)
+
     def test_the_hold_key_of_a_caller_inside_its_job_is_its_own(self):
         self.assertEqual(hf.question(None, 3072, own_job=self.J), f':3072:job={self.J}')
         self.assertEqual(hf.question(None, 3072, own_job=None), ':3072')
