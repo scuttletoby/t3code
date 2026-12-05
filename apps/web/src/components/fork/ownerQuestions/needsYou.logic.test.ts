@@ -10,6 +10,7 @@ import {
   isSignedOut,
   needsYou,
   needsYouCountText,
+  needsYouMachines,
   type NeedsYouMachine,
   waitingEmptyTitle,
 } from "./needsYou.logic";
@@ -119,6 +120,28 @@ describe("needsYou", () => {
   });
 });
 
+describe("needsYouMachines", () => {
+  const environment = (environmentId: EnvironmentId, label: string, phase: string) => ({
+    environmentId,
+    label,
+    connection: { phase },
+  });
+
+  it("keeps only the enabled, supported machines, so one turned off is never named as not read", () => {
+    const off = EnvironmentId.make("off");
+    const machines = needsYouMachines(
+      [
+        environment(laptop, "Laptop", "connected"),
+        environment(server, "Server", "connecting"),
+        environment(off, "Old box", "available"),
+      ],
+      [laptop, server],
+    );
+    expect(machines).toEqual([machine(laptop, "Laptop"), machine(server, "Server", false)]);
+    expect(needsYou(machines, () => undefined).unread).toEqual(["Server"]);
+  });
+});
+
 describe("needsYouCountText", () => {
   it("keeps the owner-question line when nothing waits on a machine", () => {
     expect(needsYouCountText(1, 0, 0)).toBe("1 open owner question across your projects.");
@@ -132,6 +155,14 @@ describe("needsYouCountText", () => {
     expect(needsYouCountText(2, 3, 0)).toBe(
       "2 open owner questions across your projects, and 3 sign-ins on your machines.",
     );
+  });
+
+  it("gives only what waits on the machines when this server cannot read issues", () => {
+    expect(needsYouCountText(0, 0, 0, false)).toBe("No sign-in waits on your machines.");
+    expect(needsYouCountText(0, 1, 0, false)).toBe("1 sign-in waits on your machines.");
+    expect(needsYouCountText(0, 2, 0, false)).toBe("2 sign-ins wait on your machines.");
+    expect(needsYouCountText(0, 0, 1, false)).toBe("1 step waits on your machines.");
+    expect(needsYouCountText(0, 1, 1, false)).toBe("1 sign-in and 1 step wait on your machines.");
   });
 
   it("adds the steps a person must take at a machine", () => {

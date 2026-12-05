@@ -486,6 +486,7 @@ class FakeBox:
 
 class FakeInner:
     interval = 3
+    peak = 0
 
     def __init__(self):
         self.calls = []
@@ -628,6 +629,17 @@ class Recording(Base):
         m2.record_soon()
         self.assertEqual(inner2.calls, ['record_soon'])
 
+    def test_the_queue_gets_the_commands_exit_status(self):
+        # heavy sets the status on the outer sampler; the queue's own one learns a step only from a run that exited 0
+        for how in ('record', 'record_soon'):
+            with self.subTest(how=how):
+                inner = FakeInner()
+                inner.status = None
+                m = self.measurer(inner)
+                m.status = 1 << 8
+                getattr(m, how)()
+                self.assertEqual(inner.status, 1 << 8)
+
     def test_heavy_takes_measure_alone_or_with_kind(self):
         heavy = load('heavy_bin', HEAVY)
         self.assertEqual(heavy.job_options(['--measure', 'node-tests', 'npm', 'test']),
@@ -636,6 +648,28 @@ class Recording(Base):
         self.assertEqual(heavy.job_options(['--measure', 'k', '--mb', '512', 'x'])[0], 'usage')    # --mb needs --kind
         self.assertEqual(heavy.job_options(['--measure', 'k'])[0], 'usage')
         self.assertEqual(heavy.job_options(['npm', 'test']), (None, ['npm', 'test']))
+
+    def test_legacy_stored_kind_names_keep_history_and_kinds_valid(self):
+        # Stored history and kinds files with legacy trailing-dot names (e.g. "build.") must stay readable
+        # so an upgrade never discards history for valid kinds.
+        with tempfile.TemporaryDirectory() as d:
+            hist = os.path.join(d, self.m.HISTORY)
+            lines = ([json.dumps({'v': 1, 'kind': 'build.', 'usedMb': 500, 'peakMb': 500, 'needMb': 500,
+                                  'end': 'exited', 'code': 0})] * 2
+                     + [json.dumps({'v': 1, 'kind': 'test', 'usedMb': 800, 'peakMb': 800, 'needMb': 800,
+                                    'end': 'exited', 'code': 0})] * 8)
+            with open(hist, 'w', encoding='utf-8') as f:
+                f.write('\n'.join(lines) + '\n')
+            records, note = self.m.read_history(d)
+            self.assertIsNotNone(records, note)
+            self.assertIsNone(note)
+            self.assertEqual(len(records), 10)
+            kinds_path = os.path.join(d, 'kinds.json')
+            with open(kinds_path, 'w', encoding='utf-8') as f:
+                json.dump({'version': 1, 'kinds': {'build.': {'fallbackMb': 1024}, 'test': {'fallbackMb': 1024}}}, f)
+            cfg = self.m.load_kinds(kinds_path)
+            self.assertIn('build.', cfg['kinds'])
+            self.assertIn('test', cfg['kinds'])
 
 
 if __name__ == '__main__':

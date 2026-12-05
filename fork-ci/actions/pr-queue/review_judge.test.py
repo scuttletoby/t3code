@@ -335,7 +335,7 @@ class Rounds(unittest.TestCase):
             'request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, '
             'agents post as the owner\'s login, so an override from it proves no person; the list stays empty until '
             'agents post under their own GitHub App identity, issue #916)',))
-        self.assertNotIn('override comment `', r.problems[0])   # never tells an agent to write one (#1287)
+        self.assertNotIn('override comment', r.problems[0])   # names no override as the way out (#1287)
         r = rounds(four + [('code', H5)], {'code': NONE}, review=PEOPLE)
         self.assertIn('an override comment `override for head <head sha>: <why>` for this head by a-person, newer '
                       'than every lens comment', r.problems[0])
@@ -659,18 +659,21 @@ FORK_CONFIG = '.github/fork-pr-queue.json'
 #     code rule (#1287: the merge dry run held #1252, #1253, #1296 and #1304 for the gate lenses on seam lines). A
 #     pull request is judged by main's list, so a list change never loosens its own seam check, and the merge-path
 #     files keep both gate lenses whatever list comes with them (below).
+#   - fork-test-names.json, the test-name check's roots and allow list (#1493): its check refuses any growth of the
+#     list and any root left out, so a change can only tighten it; the cleanup pull requests each shrink it.
 # Every other file under .github stays critical: a new one fails this test until it is sorted.
-NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json')
+NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/fork-test-names.json')
 # fork-kit folders that are gate settings (#82): review is the lens-format checker and the lens skill (what a lens
 # report must say to count), gh-apps keeps the gate App's key and mints its tokens (the gate-trust design). The
-# other kits run machines and agents (placement-facts: example scripts a machine runs for its facts; slot-filler:
-# starts queued agent tasks into free slots; labels: makes the issue labels and sets them from links and claims, the
-# conveyor's two by name only; claude-settings: merges one config's keys into each user's Claude Code settings.json),
-# and the merge gate reads none of them.
+# other kits run machines and agents (adopt: shows and plans a repository's GitHub setup from a template, read only;
+# placement-facts: example scripts a machine runs for its facts; slot-filler: starts queued agent tasks into free
+# slots; labels: makes the issue labels and sets them from links and claims, the conveyor's two by name only;
+# claude-settings: merges one config's keys into each user's Claude Code settings.json), and the merge gate reads
+# none of them.
 GATE_KITS = ('gh-apps', 'review')
-OTHER_KITS = ('.gitignore', 'README.md', 'agent-guards', 'ci-lane', 'claude-login', 'claude-settings', 'cleaner',
-              'common', 'desk', 'gardener', 'golive', 'heavy', 'homelab', 'labels', 'model-guard', 'pc-agents',
-              'placement-facts', 'schedule-kick', 'slot-filler', 'toolfit', 'update-policy')
+OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'ci-lane', 'claude-login', 'claude-settings',
+              'cleaner', 'common', 'desk', 'gardener', 'golive', 'heartbeat', 'heavy', 'homelab', 'labels',
+              'model-guard', 'pc-agents', 'placement-facts', 'schedule-kick', 'slot-filler', 'toolfit', 'update-policy')
 # toolfit (#859): a report format, its checker and a skill for project tool fit; it neither decides what the gate checks
 # nor holds its keys, so it stays normal with the code lens.
 
@@ -780,19 +783,25 @@ class ForkConfig(unittest.TestCase):
                     self.assertEqual(weight, 'normal', f'{path} is in OTHER_KITS but judged {weight}')
 
     def test_an_app_change_that_lists_a_test_needs_the_code_lens(self):   # the dry run's refusals
-        for extra in NOT_GATE:
+        # Since #1390 most tests are listed by their own entry file under docs/fork/ci-tests/ (outside .github, so no
+        # gate path), and the settings docs are one page per setting: an entry file or a page is the code lens's.
+        for extra in (*NOT_GATE, 'docs/fork/ci-tests/fork-kit/heavy/tests/facts.test.py.txt',
+                      'docs/fork/ci-tests/.github/scripts/fork-x.test.cjs.txt', 'docs/fork/ci-tests/README.md',
+                      'docs/fork/settings/server.lanes.md'):
             with self.subTest(extra):
                 j = rj.judge(self.review, [('M', ('apps/server/src/x.ts',)), ('M', (extra,))], FORK_CONFIG)
                 self.assertEqual((j.weight, j.lenses), ('normal', ('code',)))
 
     def test_a_seam_list_change_needs_the_code_lens_and_with_a_gate_file_the_gate_lenses_too(self):   # #1287
-        seams = '.github/fork-seams.json'
-        j = self.judge(seams)   # an announcement alone, a list-only pull request (#1253, #1304)
-        self.assertEqual((j.weight, j.lenses, j.hits[0].rule), ('normal', ('code',), 'code'))
-        j = rj.judge(self.review, [('M', ('apps/server/src/x.ts',)), ('M', (seams,))], FORK_CONFIG)   # #1252, #1296
-        self.assertEqual((j.weight, j.lenses), ('normal', ('code',)))
-        j = rj.judge(self.review, [('M', ('fork-ci/actions/x.py',)), ('M', (seams,))], FORK_CONFIG)   # not weaker
-        self.assertEqual((j.weight, j.lenses), ('critical', ('merge-path', 'state', 'code')))
+        # The list and its entry files (docs/fork/seams/, one per upstream file, #1390) alike.
+        for seams in ('.github/fork-seams.json', 'docs/fork/seams/apps/web/src/main.tsx.json'):
+            with self.subTest(seams):
+                j = self.judge(seams)   # an announcement alone, a list-only pull request (#1253, #1304)
+                self.assertEqual((j.weight, j.lenses, j.hits[0].rule), ('normal', ('code',), 'code'))
+                j = rj.judge(self.review, [('M', ('apps/server/src/x.ts',)), ('M', (seams,))], FORK_CONFIG)
+                self.assertEqual((j.weight, j.lenses), ('normal', ('code',)))   # #1252, #1296
+                j = rj.judge(self.review, [('M', ('fork-ci/actions/x.py',)), ('M', (seams,))], FORK_CONFIG)
+                self.assertEqual((j.weight, j.lenses), ('critical', ('merge-path', 'state', 'code')))   # not weaker
 
     def test_an_app_change_plus_a_gate_file_needs_the_code_lens_and_the_gate_lenses(self):   # #82: one EXTRA review
         for gate in ('.github/workflows/ci.yml', '.github/SECURITY.md', 'fork-ci/actions/x.py',

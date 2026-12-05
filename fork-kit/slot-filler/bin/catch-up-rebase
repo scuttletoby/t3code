@@ -90,6 +90,12 @@ DEFAULTS = {'tagPrefix': 'fork-follow/pre-', 'branch': 'main', 'maxAgeHours': 24
             'skipLabels': ['do-not-touch'], 'comment': True, 'priority': 6}
 
 
+
+def waits_for_merge(item, n):
+    """A queued item whose readyWhen is PR n merged (a minors follow-up): it never runs while n is open."""
+    rw = item.get('readyWhen') or {}
+    return isinstance(rw, dict) and rw.get('type') == 'pr-merged' and rw.get('pr') == n
+
 class Refused(Exception):
     """A state or config the tool will not act on."""
 
@@ -404,6 +410,8 @@ class Tool:
                 continue
             if own.match(iid):
                 stale.append(path)
+            elif waits_for_merge(item, n):
+                continue   # a follow-up that starts after PR n merges: it cannot bring PR n up to date
             elif self.names_pr(item, iid, n):
                 busy.append(f'queued {iid}')
         started = os.path.join(self.queue_dir, 'started')
@@ -608,7 +616,9 @@ class Tool:
             item = {'id': item_id, 'title': f'Rebase #{n} onto {self.branch}', 'kind': 'writer', 'pr': n,
                     'brief': brief,
                     'priority': w.get('priority', self.cu['priority'])}
-            for k in ('machines', 'account', 'model', 'effort', 'role', 'isolation'):
+            # parentThreadId/parentEnvironmentId: the thread the writer reports to (else the filler's parentThreadId)
+            for k in ('machines', 'account', 'model', 'effort', 'role', 'isolation', 'parentThreadId',
+                      'parentEnvironmentId'):
                 if k in w:
                     item[k] = w[k]
             write_json(item_path, item)

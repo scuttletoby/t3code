@@ -58,6 +58,28 @@ function signInStep(provider: ServerProvider, machineLabel: string): string {
     : `Sign in with its CLI on ${machineLabel}, then refresh it in its provider settings.`;
 }
 
+/**
+ * The machines to read: only enabled, supported ones (upstream's enabledEnvironmentIds), so a
+ * machine the owner turned off is not named as not connected.
+ */
+export function needsYouMachines(
+  environments: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly label: string;
+    readonly connection: { readonly phase: string };
+  }>,
+  enabledIds: Iterable<EnvironmentId>,
+): NeedsYouMachine[] {
+  const enabled = new Set(enabledIds);
+  return environments
+    .filter((environment) => enabled.has(environment.environmentId))
+    .map((environment) => ({
+      environmentId: environment.environmentId,
+      label: environment.label,
+      connected: environment.connection.phase === "connected",
+    }));
+}
+
 export function needsYou(
   machines: ReadonlyArray<NeedsYouMachine>,
   providersOf: (environmentId: EnvironmentId) => ReadonlyArray<ServerProvider> | undefined,
@@ -93,25 +115,36 @@ export function needsYou(
 
 /**
  * The page's first line: owner questions, and the sign-ins and steps that wait on a machine, in one
- * line, so it never reads "nothing" beside either of them.
+ * line, so it never reads "nothing" beside either of them. When this server cannot read issues, it
+ * gives only what waits on the machines.
  */
-export function needsYouCountText(questions: number, signIns: number, steps: number): string {
-  const questionText =
-    questions === 1 ? "1 open owner question" : `${questions} open owner questions`;
+export function needsYouCountText(
+  questions: number,
+  signIns: number,
+  steps: number,
+  issuesSupported = true,
+): string {
   const onMachines = [
     signIns === 0 ? null : signIns === 1 ? "1 sign-in" : `${signIns} sign-ins`,
     steps === 0 ? null : steps === 1 ? "1 step" : `${steps} steps`,
   ].filter((part): part is string => part !== null);
+  if (!issuesSupported) {
+    if (onMachines.length === 0) return "No sign-in waits on your machines.";
+    return `${onMachines.join(" and ")} ${signIns + steps === 1 ? "waits" : "wait"} on your machines.`;
+  }
+  const questionText =
+    questions === 1 ? "1 open owner question" : `${questions} open owner questions`;
   if (onMachines.length === 0) return `${questionText} across your projects.`;
   return `${questionText} across your projects, and ${onMachines.join(" and ")} on your machines.`;
 }
 
 /**
  * The empty state's title when no owner question waits: "Nothing is waiting on you" only when no
- * sign-in waits and the machine steps were read as none (not while they load or cannot be read).
+ * other row waits (sign-ins, updates, pairing) and the machine steps were read as none (not while
+ * they load or cannot be read).
  */
-export function waitingEmptyTitle(signIns: number, steps: NeedsYouStepsView): string {
-  return signIns === 0 && steps.nothingWaits
+export function waitingEmptyTitle(otherWaits: number, steps: NeedsYouStepsView): string {
+  return otherWaits === 0 && steps.nothingWaits
     ? "Nothing is waiting on you"
     : "No owner question is waiting";
 }

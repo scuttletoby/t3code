@@ -6,7 +6,15 @@ import { Waits } from "../../../waits/WaitWorker.ts";
 import { assertSameLink } from "../../linkOrigin.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { assertTargetWithinLimits, type Caller, unavailable } from "../../threadAccess.ts";
+import { armedRowsFor } from "../../../fork/armedSweep/armedRows.ts";
 import { lensArmCall } from "../../../fork/reviewRules/lensArmTool.ts";
+import {
+  laneBoardCall,
+  laneClaimCall,
+  laneReleaseCall,
+  laneStartCall,
+  laneStopCall,
+} from "../../../fork/lanes/laneTools.ts";
 import { lensReportCall } from "../../../fork/reviewRules/lensReportTool.ts";
 import { lensStartCall } from "../../../fork/reviewRules/lensStartTool.ts";
 import { threadRolesCall } from "../../../fork/threadRolesTool.ts";
@@ -51,12 +59,19 @@ const handlers = {
     Effect.gen(function* () {
       const { caller } = yield* callingThread();
       const waits = yield* Waits;
-      return yield* waits.list({
+      const result = yield* waits.list({
         threadId: caller.id,
         projectId: caller.projectId,
         scope: input.scope,
         includeEnded: input.includeEnded,
       });
+      // Fork (issue 880): the armed PR sweep's not-green pull requests, while it is dry or on.
+      const armedSweep = armedRowsFor({
+        threadId: caller.id,
+        projectId: caller.projectId,
+        scope: input.scope,
+      });
+      return armedSweep === undefined ? result : { ...result, armedSweep };
     }),
   ),
   // A named thread is checked as the thread tools check it; so is every thread that now holds
@@ -101,6 +116,15 @@ const handlers = {
   t3_thread_roles: McpToolAccess.reads(() => threadRolesCall()),
   lens_arm: McpToolAccess.actsAsCaller((input) => lensArmCall(input)),
   role_pass: McpToolAccess.actsAsCaller((input) => rolePassCall(input)),
+  // Fork (lanes): the lane thread is checked as the thread tools check a thread they change.
+  lane_start: McpToolAccess.writesThreads(
+    (input) => [input.threadId],
+    (input) => laneStartCall(input),
+  ),
+  lane_stop: McpToolAccess.actsAsCaller((input) => laneStopCall(input)),
+  lane_board: McpToolAccess.readsAsCaller(() => laneBoardCall()),
+  lane_claim: McpToolAccess.actsAsCaller((input) => laneClaimCall(input)),
+  lane_release: McpToolAccess.actsAsCaller((input) => laneReleaseCall(input)),
   needs_you_step: McpToolAccess.actsAsCaller((input) => needsYouStepCall(input)),
 } satisfies McpToolAccess.Handlers<typeof WaitsToolkit.tools>;
 

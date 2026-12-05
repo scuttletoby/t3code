@@ -20,6 +20,7 @@ import * as Path from "effect/Path";
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerConfig from "../../../config.ts";
+import { LaneStore } from "../../../fork/lanes/LaneStore.ts";
 import { makeNeedsYouStore, NEEDS_YOU_STEPS_FILE } from "../../../fork/needsYou/needsYouStore.ts";
 import { settleStep } from "../../../fork/needsYou/needsYouSteps.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -88,6 +89,7 @@ const toolsLayer = McpHttpServer.layerForkTools.pipe(
       Layer.mock(Playtest)({ filePath: "unused" }),
       Layer.mock(ProjectService)({}),
       Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+      Layer.mock(LaneStore)({}),
       ServerSettingsService.layerTest({}),
       ServerConfig.layerTest(process.cwd(), { prefix: "t3-needs-you-tool-" }).pipe(
         Layer.provideMerge(NodeServices.layer),

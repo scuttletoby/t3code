@@ -22,6 +22,7 @@ import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import { Playtest } from "../../../playtest/PlaytestLayer.ts";
 import { ProjectService } from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import { LaneStore } from "../../../fork/lanes/LaneStore.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
 import type { WaitDelivery } from "../../../waits/WaitDelivery.ts";
 import * as WaitService from "../../../waits/WaitService.ts";
@@ -109,6 +110,7 @@ const toolsLayer = (input: {
     Layer.mock(RemoteDelegation.RemoteDelegation)({}),
     Layer.mock(PeerForwarding.PeerForwarding)({}),
     Layer.mock(Playtest)({ filePath: "unused" }),
+    Layer.mock(LaneStore)({}),
   );
   const made = WaitService.make({
     filePath: input.filePath,
@@ -720,10 +722,15 @@ it.layer(NodeServices.layer)("wait tools", (it) => {
               "t3_thread_roles",
               "lens_arm",
               "role_pass",
+              "lane_start",
+              "lane_stop",
+              "lane_board",
+              "lane_claim",
+              "lane_release",
               "needs_you_step",
             ],
           );
-          // task_list, playtest, the lens tools, t3_thread_roles, role_pass and needs_you_step share the toolkit; their budget is ForkAgentContextBudget's.
+          // task_list, playtest, the lens tools, t3_thread_roles, role_pass, the lane tools and needs_you_step share the toolkit; their budget is ForkAgentContextBudget's.
           const listed = all.filter((tool) => tool.name.startsWith("wait_"));
           const total = listed.reduce((sum, tool) => sum + tool.description.length, 0);
           assert.isAtMost(total, 900);

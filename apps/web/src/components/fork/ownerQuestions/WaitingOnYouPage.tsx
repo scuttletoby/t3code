@@ -7,6 +7,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentIssueEntry } from "@t3tools/client-runtime/issue-list";
+import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
 import { DEFAULT_OWNER_QUESTION_RULE } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { CircleCheckIcon } from "lucide-react";
@@ -29,13 +30,16 @@ import {
   EmptyTitle,
 } from "~/components/ui/empty";
 import { SidebarInset } from "~/components/ui/sidebar";
+import { environmentCatalog } from "~/connection/catalog";
 import { isElectron } from "~/env";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
 import { useEnvironmentProviders, useEnvironments, useIssuesSupported } from "~/state/environments";
 import { issueEnvironment, useIssueList } from "~/state/issues";
 
-import { needsYou, needsYouCountText, waitingEmptyTitle } from "./needsYou.logic";
+import { needsYou, needsYouCountText, needsYouMachines, waitingEmptyTitle } from "./needsYou.logic";
 import { NeedsYouOnMachines } from "./NeedsYouOnMachines";
+import { NeedsYouPairing, usePairingWaits } from "./NeedsYouPairing";
+import { NeedsYouServerUpdates, useServerUpdatesNeedingYou } from "./NeedsYouServerUpdates";
 import { NeedsYouSteps, useNeedsYouSteps } from "./NeedsYouSteps";
 import { OwnerQuestionAnswer } from "./OwnerQuestionAnswer";
 
@@ -123,14 +127,12 @@ export function WaitingOnYouPage() {
   const openLink = useOpenLink(null);
   const machineSteps = useNeedsYouSteps();
   const providersByEnvironment = useEnvironmentProviders();
+  const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const onMachines = needsYou(
-    environments.map((environment) => ({
-      environmentId: environment.environmentId,
-      label: environment.label,
-      connected: environment.connection.phase === "connected",
-    })),
+    needsYouMachines(environments, enabledEnvironmentIds(catalog)),
     (environmentId) => providersByEnvironment.get(environmentId),
   );
+  const pairing = usePairingWaits();
 
   const targets = ownerQuestionTargets(
     environments
@@ -175,6 +177,7 @@ export function WaitingOnYouPage() {
   const readOf = new Map(candidates.map((candidate, index) => [candidate, reads[index]]));
   const view = waitingOnYou(candidates, (candidate) => readOf.get(candidate) ?? undefined, RULE);
   const environmentLabels = new Map(environments.map((e) => [e.environmentId, e.label] as const));
+  const serverUpdates = useServerUpdatesNeedingYou(environments);
   const showEnvironment = targets.all.length > 1;
   // Both listings read the same projects, so a project that failed fails in both.
   const errors = uniqueErrors(answers.flatMap(([, answer]) => answer.errors));
@@ -202,7 +205,10 @@ export function WaitingOnYouPage() {
         </EmptyMedia>
         <EmptyHeader>
           <EmptyTitle>
-            {waitingEmptyTitle(onMachines.signedOut.length, machineSteps.view)}
+            {waitingEmptyTitle(
+              onMachines.signedOut.length + serverUpdates.rows.length + pairing.count,
+              machineSteps.view,
+            )}
           </EmptyTitle>
           <EmptyDescription>
             No open owner question in any project's repository. {ruleText}
@@ -264,6 +270,7 @@ export function WaitingOnYouPage() {
                   view.waiting.length,
                   onMachines.signedOut.length,
                   machineSteps.view.rows.length,
+                  issuesSupported,
                 )}
               </p>
               <Button
@@ -304,6 +311,8 @@ export function WaitingOnYouPage() {
               </p>
             ))}
             <NeedsYouOnMachines view={onMachines} />
+            <NeedsYouServerUpdates view={serverUpdates} environments={environments} />
+            <NeedsYouPairing view={pairing} />
             <NeedsYouSteps steps={machineSteps} />
             {body}
           </WorkspacePageContainer>
