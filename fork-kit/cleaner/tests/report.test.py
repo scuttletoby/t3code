@@ -96,8 +96,8 @@ class Classes(Case):
         cf = self.c.config
         sources = [s for _, s in cf.CLASSES]
         self.assertEqual(sorted(s for s in sources if isinstance(s, str)),
-                         ['rule:agent-scratch', 'rule:compress-cold', 'rule:dedupe', 'rule:docker', 'rule:idle', 'rule:tmp',
-                          'rule:worktrees'])
+                         ['rule:agent-scratch', 'rule:clones', 'rule:compress-cold', 'rule:dedupe', 'rule:docker',
+                          'rule:idle', 'rule:pack-backups', 'rule:tmp', 'rule:worktrees'])
         self.assertEqual(sorted(p for s in sources if isinstance(s, tuple) for p in s), sorted(cf.MUST_KEEP))
         self.assertEqual(cf.MUST_KEEP, cf.AGENT_HOMES + cf.T3_DATA)
         # Every rule of the rule list (rules.RULES, which plan() runs) has its class, and every class names a rule.
@@ -122,11 +122,16 @@ class Classes(Case):
         os.chmod(dd, 0o300)
         idle = self.mkdir('idle')
         os.chmod(idle, 0o300)
+        loose = self.mkdir('loose')
+        os.chmod(loose, 0o300)
+        backups = self.mkdir('backups')
+        os.chmod(backups, 0o300)
         cfg = self.repo_cfg(docker={'enabled': True}, tmp={'root': self.tmp, 'patterns': {'job-*': 1}},
                             compressCold={'folders': [{'path': cold, 'days': 7}]},
                             dedupe={'folders': [{'path': dd, 'days': 7}]},
                             agentScratch={'enabled': True, 'root': scratch},
-                            idle={'folders': [{'root': idle, 'days': 7}]})
+                            idle={'folders': [{'root': idle, 'days': 7}]},
+                            clones={'roots': [{'root': loose}]}, backups={'folder': backups})
 
         def dangling():
             raise self.c.facts.Unreadable('Docker is down')
@@ -225,6 +230,13 @@ class Classes(Case):
         self.assertGreaterEqual(sized.total, 2 * MB)
         self.assertLess(sized.total, 3 * MB)
         self.assertEqual(self.classes(self.cfg())['temp'].total, 0)    # no pattern: the rule looks at nothing
+        self.big(self.path('tmp', 'job-2', 'a.bin'), 2)                # more than tmp.maxEntries: a lower bound, said
+        cfg = self.cfg(tmp={'root': self.tmp, 'patterns': {'job-*': 7}, 'maxEntries': 1})
+        sized = self.classes(cfg)['temp']
+        self.assertEqual((sized.unsized, sized.total >= 2 * MB, sized.total < 3 * MB), (1, True, True))
+        code, lines = self.report(cfg)
+        self.assertIn('temp at least 0.0 GB (1 more entries not sized: tmp.maxEntries)', lines[-1])
+        self.assertIn('everything else 100.0 GB (with what was not sized)', lines[-1])
 
     def test_agent_transcripts_and_t3_data_are_the_must_keep_groups(self):
         self.big(self.path('home', '.claude', 'projects', 'a.jsonl'), 1)
@@ -719,7 +731,7 @@ MUTATIONS = {
     'one class list': ('report', 'for name, source in CLASSES]', "for name, source in CLASSES[:1]]",
                        Classes, 'test_the_classes_are_the_cleaners_own_list'),
     'worktrees: the rule\'s own folders': ('report', 'if kind is not None:', 'if True:', Classes, 'test_worktrees_are_the_folders_the_rule_looks_at'),
-    'temp: the rule\'s own entries': ('report', 'if rules.tmp_match(cfg, entry) is not None:', 'if True:',
+    'temp: the rule\'s own entries': ('report', 'if rules.tmp_match(cfg, entry) is not None]', 'if True]',
                                       Classes, 'test_temp_is_the_entries_a_pattern_takes'),
     'docker: off is not asked': ('report', 'if not cfg.docker_enabled:', 'if False:',
                                  Classes, 'test_docker_volumes_are_dockers_own_measure_and_off_unless_turned_on'),
@@ -754,8 +766,8 @@ MUTATIONS = {
     'a plan names only listed rules': ('rules', 'planner(cfg, facts, out, measure)\n',
                                        "planner(cfg, facts, out, measure)\n    out.kept.append(Kept('/x', 'no-such-rule', 'x', 'x'))\n",
                                        Classes, 'test_every_rule_a_plan_runs_is_in_the_rule_list'),
-    'worktrees: one unreadable does not hide the rest': ("report", "sized.unread.append(f'{path} ({ex})')",
-                                                         "sized.problems.append(f'{path} ({ex})')",
+    'worktrees: one unreadable does not hide the rest': ("report", "sized.unread.append(f'{path} ({ex})')   # one broken worktree",
+                                                         "sized.problems.append(f'{path} ({ex})')   # one broken worktree",
                                                          Classes, 'test_one_worktree_that_cannot_be_read_is_named_and_the_rest_still_count'),
     'worktrees: an unreadable one fails the report': ('report', 'failed = (any(s.problems or s.unread for s in classes)',
                                                       'failed = (any(s.problems for s in classes)',
