@@ -407,6 +407,10 @@ Every key but `version` may be left out. For each one the first that is set appl
 (`UPSTREAM`, `SERIES_BRANCH` from `FORK_SERIES_BRANCH`, `FORK_FOLLOW_CHANNEL`), then the file, then the default (the GitHub
 parent, `main`, `nightly`). A variable that is set wins, so an owner can switch a fork for one run
 without a commit. When the variable and the file disagree, the plan's log says which one it used.
+Not for `upstream`: the seam check counts from the file's upstream only (below), and the workflows
+set `UPSTREAM` to the GitHub parent (fork-follow's plan; release resolve looks the parent up when
+`UPSTREAM` is unset), so an `UPSTREAM` that differs from the file's `upstream` stops the plan and
+resolve before anything is fetched. Set the file's `upstream` to the parent, or make it the parent.
 With no file nothing changes. A file the check refuses (not JSON, a key given twice, an unknown
 key, version not 1, an upstream that is not `owner/name` or that ends in `.git`, a branch with a
 wildcard, `HEAD` or one `git check-ref-format --branch` refuses, a full ref such as `refs/heads/main`
@@ -419,8 +423,10 @@ The file's `upstream` is also the one the seam check counts a pull request's lis
 copy, above), so a fork names upstream in this one place; the old `.github/fork-upstream.json` is
 read only on commits from before this file. This repository's file names what the workflows already
 use (its GitHub parent, `main`, `nightly`), so a run follows the same upstream, branch and channel as
-before: the workflows still pass the repository variables and the GitHub parent, which win. Wiring
-the workflows to the file itself is left for #854.
+before: the workflows still pass the repository variables and the GitHub parent. The parent and the
+file's `upstream` must name the same repository (above), so fork-follow, release and the seam count
+never use two upstreams: a fork of this fork that keeps this file is stopped until it names its own
+parent. Wiring the workflows to the file itself is left for #854.
 
 ### The sync that brings upstream's updater
 
