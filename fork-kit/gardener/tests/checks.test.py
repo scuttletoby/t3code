@@ -1512,6 +1512,36 @@ class Disk(Check):
             with self.subTest(bad=bad):
                 self.run_check('disk', bad, code=1)
 
+    def heavy(self, section):
+        """The heavy kit of this repository reads a machine file of the test's own (HEAVY_FACTS_ROOT), as the gate."""
+        etc = os.path.join(self.tmp, 'etc', 'fork-kit')
+        os.makedirs(etc, exist_ok=True)
+        with open(os.path.join(etc, 'machine.json'), 'w') as f:
+            json.dump({'version': 1, 'heavy': section}, f)
+        self.env = {'HEAVY_TESTING': '1', 'HEAVY_FACTS_ROOT': self.tmp, 'HOME': self.tmp}
+        return {'heavyKit': os.path.join(os.path.dirname(gf.KIT), 'heavy'), 'warnFreeGB': 0}
+
+    def test_heavy_disk_is_read_by_the_gate_s_own_code(self):
+        opts = self.heavy({'disk': {'floorGb': 1 << 20, 'path': self.root}})
+        found = self.run_check('disk', opts)
+        self.assertEqual(self.ids(found), ['disk.free', 'disk.under-floor'])
+        self.assertTrue(all(f['where'] == self.root for f in found), found)
+
+    def test_a_heavy_section_the_gate_refuses_fails_the_check(self):
+        for section, why in (({'dsik': {}}, "unknown key 'dsik'"), ({'disk': None}, 'heavy.disk: must be dict')):
+            with self.subTest(section=section):
+                self.run_check('disk', self.heavy(section), code=1)
+                self.assertIn(why, self.last_stderr)
+
+    def test_tilde_is_the_home_folder_of_the_user_the_check_runs_as(self):
+        found = self.run_check('disk', dict(self.heavy({}), floorGb=0))
+        self.assertEqual({f['where'] for f in found}, {self.tmp})
+
+    def test_no_heavy_kit_is_no_floor(self):
+        found = self.run_check('disk', {'heavyKit': os.path.join(self.tmp, 'none'), 'warnFreeGB': 0,
+                                        'path': self.tmp})
+        self.assertEqual(self.ids(found), ['disk.free'])
+
 
 class Units(Check):
     """Units whose last run failed: the daily report is the alert for a timer's job that fails in silence."""
