@@ -1,5 +1,5 @@
 /**
- * Fork: the supervisor judge (#1627 part 3). From one snapshot of records it works out each
+ * Fork: the supervisor judge. From one snapshot of records it works out each
  * thread's state (`working`, `waiting-on`, `silent`, `dead`, `ended`) and the typed events the
  * records prove, each with a dedupe key of subject + condition + episode. Pure: no I/O, no clock,
  * no delivery. The episode is always read from a record (a run id, a link's or thread's `since`
@@ -228,7 +228,7 @@ function judgePullRequest(id: string, pr: PullRequestRecord | undefined): Verdic
       why: `${failing.join(", ")} ${failing.length === 1 ? "is" : "are"} red on PR ${id} head ${pr.head}`,
     };
   }
-  // #1608: the newest run of every check passed, yet an older failed run of the same head keeps
+  // The newest run of every check passed, yet an older failed run of the same head keeps
   // the forge blocking the PR; nothing will move on its own.
   const stale = [...new Set(older.filter(red).map((run) => run.name))].toSorted();
   if (pr.blocked && stale.length > 0) {

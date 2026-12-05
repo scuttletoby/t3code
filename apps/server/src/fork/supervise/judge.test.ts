@@ -1,5 +1,5 @@
 /**
- * Fork: the supervisor judge, one table row per real case in #1627 plus a wait cycle and an
+ * Fork: the supervisor judge, one table row per real stall case plus a wait cycle and an
  * orphaned wait, and the state question: the same snapshot gives the same keys, a new episode
  * after the condition clears gives a new key.
  */
@@ -362,21 +362,19 @@ const rows: ReadonlyArray<Row> = [
 const rowNamed = (start: string) => rows.find((row) => row.name.startsWith(start))!.snapshot;
 
 describe("judgeSupervision", () => {
-  for (const row of rows) {
-    it(row.name, () => {
-      const judged = judgeSupervision(row.snapshot);
-      for (const [subject, state] of Object.entries(row.states)) {
-        assert.deepStrictEqual(judged.states.get(subject), state, subject);
-      }
-      assert.deepStrictEqual(
-        judged.events.map(({ kind, key, notify }) =>
-          notify === undefined ? { kind, key } : { kind, key, notify },
-        ),
-        row.events,
-      );
-      for (const event of judged.events) assert.isTrue(event.evidence.length > 0, event.key);
-    });
-  }
+  it.each(rows)("$name", (row) => {
+    const judged = judgeSupervision(row.snapshot);
+    for (const [subject, state] of Object.entries(row.states)) {
+      assert.deepStrictEqual(judged.states.get(subject), state, subject);
+    }
+    assert.deepStrictEqual(
+      judged.events.map(({ kind, key, notify }) =>
+        notify === undefined ? { kind, key } : { kind, key, notify },
+      ),
+      row.events,
+    );
+    for (const event of judged.events) assert.isTrue(event.evidence.length > 0, event.key);
+  });
 
   it("names the PR a silent writer left in its evidence", () => {
     const [event] = judgeSupervision(rowNamed("writer ended silent")).events;
