@@ -4114,9 +4114,13 @@ MUTATIONS = {
     'workflowPush: a token without scopes takes the push probe': (
         "can, how = w.push_probe(name), 'push probe'", "can, how = True, 'push probe'",
         'Memory.test_a_token_without_scopes_is_measured_by_the_push_probe'),
-    'workflowPush: the scope label only for the measured token': (
-        "c.get('canPushWorkflows') is True and c.get('token') == fp\n", "c.get('canPushWorkflows') is True\n",
+    'workflowPush: the scope label only while the measured token\'s yes is kept': (
+        "if fp and fresh and c.get('canPushWorkflows') is True:\n", "if fp and c.get('canPushWorkflows') is True:\n",
         'Memory.test_probe_workflows_label_prints_the_fingerprint_and_the_scope_only_for_the_measured_token'),
+    'workflowPush: add ignores a no measured for another token': (
+        "    if c.get('token') is not None and c.get('token') != f.w.fingerprint():   # measured for another token\n"
+        "        return False\n", "",
+        'AddItem.test_an_item_no_allowed_machine_can_run_is_refused'),
     'workflowPush: a fix-red writer for a workflow change needs it': (
         "            self.mark_workflow_push(item, n)\n", "",
         'FixRed.test_a_fix_red_writer_for_a_workflow_change_needs_a_machine_that_can_push_workflows'),
