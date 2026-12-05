@@ -11,6 +11,7 @@ import * as HoldWorkConnect from "../cloud/holdWorkConnect.ts";
 import type * as ServerConfig from "../config.ts";
 import type * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import type * as ThreadHandoff from "../peer/handoff/ThreadHandoff.ts";
 import * as PlaytestRoutes from "../playtest/playtestRoutes.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as HeadlessUsageRefresher from "../usage/HeadlessUsageRefresher.ts";
@@ -18,7 +19,11 @@ import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as UsageReadingsHistory from "../usage/UsageReadingsHistory.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as ActivityProbe from "./activityProbe.ts";
+import * as AgentSlotsCountFile from "./agentSlotsCountFile.ts";
+import * as ArmedSweep from "./armedSweep/ArmedSweepLayer.ts";
+import * as AssistantKeeper from "./assistantKeeper.ts";
 import * as AssistantSenderRole from "./assistantSenderRole.ts";
+import * as ChildPullRequestWatch from "./childPullRequestWatch.ts";
 import * as DelegatedOrphanScan from "./delegatedResults/DelegatedOrphanScan.ts";
 import * as DelegatedResultReminder from "./delegatedResults/DelegatedResultReminder.ts";
 import * as FactsCommands from "./factsCommand.ts";
@@ -29,16 +34,22 @@ import * as HandoffOwner from "./handoff/handoffOwner.ts";
 import * as HandoffRoutes from "./handoff/handoffRoutes.ts";
 import * as HandoffService from "./handoff/HandoffService.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
+import * as LimitResumeAccount from "./limitResumeAccount.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
+import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
 import * as PromptMirror from "./promptMirror.ts";
+import * as RemoteTaskMachineLost from "./remoteTaskMachineLost.ts";
 import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
 import * as RunRecorder from "./runRecords/RunRecorder.ts";
+import * as OutsideInputMarks from "./outsideInputMarks.ts";
+import * as SteerIn from "./steerIn.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
+import * as ThreadStarters from "./threadStarters.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
 import * as WorkPanel from "./workPanel/workPanel.ts";
 
@@ -61,37 +72,56 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
 
 /**
  * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer and history, slot gate, usage
- * refresher, handoff service (beside upstream's idle compaction worker), run records, result
- * reminder, finished children's session stop, `threadRoles` (save check, assistant sender note),
- * `factsCommand` runs, the work panel's shared runs read and the fleet usage round.
+ * refresher, handoff, run records, result reminder, finished children's session stop, parked
+ * person steers, `threadRoles` (save check, sender note, the assistant's keeper), `factsCommand`
+ * runs, shared runs read, fleet usage round, orchestrator effort notice and thread starters.
  */
 export const layerRuntimeServices = Layer.mergeAll(
   UsagePacer.layer.pipe(Layer.provideMerge(UsageReadingsHistory.layer)),
   // fork.workPanel: the thread side panel's shared GitHub runs read and this machine's capacity,
-  // which reads this one slot gate (fork issue 1136).
-  WorkPanel.layer.pipe(Layer.provideMerge(SlotGate.layer)),
+  // which reads this one slot gate (fork issue 1136). The gate's count is also written beside
+  // server-runtime.json for the agent-slots hook (agentSlotsCountFile.ts, fork issue 849).
+  Layer.mergeAll(WorkPanel.layer, AgentSlotsCountFile.layer).pipe(
+    Layer.provideMerge(SlotGate.layer),
+  ),
   HeadlessUsageRefresher.layer,
   HandoffService.layer,
-  // The lane store tells run records which lane a run worked for (issue 1156; off by default).
-  RunRecorder.layer.pipe(Layer.provide(LaneStore.layer)),
+  // A thread stopped at its account's limit, its resume armed, resumes now on the next account
+  // in the order with room (issue 881), instead of waiting for the reset.
+  LimitResumeAccount.layer,
+  // The lane store tells run records which lane a run worked for, and serves the lane tools
+  // (issue 1156; off by default). One store, so one lock, for both.
+  RunRecorder.layer.pipe(Layer.provideMerge(LaneStore.layer)),
   DelegatedResultReminder.layer,
   StopFinishedChildren.layer,
-  ThreadRoleTargets.layer,
+  // A person's steer parked for an earlier run joins the thread's next steerable turn (issue 1499).
+  SteerIn.layer,
+  // Host tools: the outside input marks of deleted threads move to their live children (issue 885).
+  OutsideInputMarks.layer,
   // A message the threadRoles.assistant thread sent says the user's assistant sent it.
   AssistantSenderRole.layer,
+  // With assistant.enabled on, T3 makes and keeps the assistant's thread; provided ThreadRoleTargets
+  // so its pointer save passes `threadRolesSaveProblem`, and merged so the routes still read it.
+  AssistantKeeper.layer.pipe(Layer.provideMerge(ThreadRoleTargets.layer)),
   FactsCommands.layer,
   // fork.fleetUsage: the fleet's usage round, shared by every reader for a minute (fork issue 1146).
   FleetUsage.layer,
   // model-guard leaves the routes this marker names to this server (modelPolicyRoutesMarker.ts).
   ModelPolicyRoutesMarker.layer,
+  // An orchestrator turn that names no effort: one notice in its thread (fork issue 876).
+  OrchestratorEffortNotice.layer,
+  // Which thread started a launched, created, forked or scheduled thread (fork issue 808).
+  ThreadStarters.layer,
 );
 
 /**
  * For the runtime's own workers only (first in server.ts's `layerRuntimeCoreDependenciesBase`):
- * idle compaction skips a thread the handoff service owns, then a run into an idle thread from a
- * pull request watch, idle compaction or a delegated task's question takes an agent slot.
+ * idle compaction skips a thread the handoff service owns, automatic settlement skips the kept
+ * assistant thread, and a run into an idle thread from a pull request watch, idle compaction or a
+ * delegated task's question takes an agent slot.
  */
 export const handoffThreadsSkipIdleCompaction = PullRequestWatchSlot.layer.pipe(
+  Layer.provide(AssistantKeeper.skipAutoSettleLayer),
   Layer.provide(HandoffOwner.layer),
   Layer.provide(WorkerWakeSlots.layer),
 );
@@ -133,12 +163,19 @@ export const layerRoutes = Layer.mergeAll(
   RemoteTaskPrompts.layer,
   // A parent here whose task on a linked machine waits there on a prompt: woken once per prompt.
   RemoteTaskPromptWakes.layer,
+  // A parent here whose task's linked machine has not answered for 10 minutes: told once, and once
+  // when it answers again (placement P10).
+  RemoteTaskMachineLost.layer,
   // POST/GET /api/fork/delegate: the slot filler starts and counts a thread's children; a session token only.
   FillerDelegate.layer,
   // A parent here whose task's thread here waits on an approval, secret or pairing card.
   LocalTaskPromptWakes.layer,
   // GET /api/fork/prompt-mirror: what a parent's open tasks wait on, here and on linked machines.
   PromptMirror.layer,
+  // A pull request a delegated child links is watched for its parent (childPullRequestWatch; off).
+  ChildPullRequestWatch.layer,
+  // Armed pull requests that cannot merge by themselves: their thread woken once per head and reason.
+  ArmedSweep.layer,
 );
 
 /**
@@ -152,6 +189,16 @@ export const startRemoteDelegation = Effect.gen(function* () {
     return yield* Effect.logInfo("Remote delegated task follower held (--hold-work)");
   }
   yield* remote.start();
+});
+
+/** Leave pending and departing thread moves for the next boot without `--hold-work`. */
+export const startThreadHandoff = Effect.fnUntraced(function* (
+  handoff: ThreadHandoff.ThreadHandoff["Service"],
+) {
+  if ((yield* WorkAdmission.WorkAdmission).heldFromBoot) {
+    return yield* Effect.logInfo("Thread handoff worker held (--hold-work)");
+  }
+  yield* handoff.start_();
 });
 
 /**

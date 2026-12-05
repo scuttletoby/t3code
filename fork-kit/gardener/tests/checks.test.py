@@ -4,7 +4,7 @@ No network, no root.
 
   python3 -I -B fork-kit/gardener/tests/checks.test.py
 """
-import hashlib, json, os, shutil, subprocess, sys, unittest
+import datetime, hashlib, json, os, shutil, subprocess, sys, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -368,6 +368,151 @@ class WorkflowsOff(Check):
 
     def test_no_repo_is_a_note(self):
         self.assertEqual(self.ids(self.run_check('workflows-off', repo='')), ['workflows.no-repo'])
+
+
+class WorkflowsOffKeepOn(Check):
+    """workflows-off with keepOnStatus: the daily report shows each keep-on entry of the check's repositories."""
+
+    APP = [{'name': 'CI', 'path': '.github/workflows/ci.yml', 'state': 'active'},
+           {'name': 'Old', 'path': '.github/workflows/Old.yml', 'state': 'disabled_manually'},
+           {'name': 'Nightly', 'path': '.github/workflows/nightly.yml', 'state': 'disabled_inactivity'},
+           {'name': 'Docs', 'path': '.github/workflows/docs.yml', 'state': 'disabled_manually'}]
+
+    def fake_gh(self, by_repo):
+        return self.script('gh', f'''
+            import json, sys
+            by_repo = {by_repo!r}
+            repo = sys.argv[2][len('repos/'):-len('/actions/workflows?per_page=100')]
+            print(json.dumps({{"workflows": by_repo[repo]}}))
+        ''')
+
+    def status(self, targets, warnings=(), minutes_ago=1, **more):
+        at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes_ago)
+        path = os.path.join(self.tmp, 'keep-on-status.json')
+        with open(path, 'w') as f:
+            json.dump({'version': 1, 'at': at.strftime('%Y-%m-%dT%H:%M:%SZ'), 'ok': True, 'config': '/x.json',
+                       'targets': targets, 'warnings': list(warnings), **more}, f)
+        return path
+
+    def run_keep_on(self, path, by_repo=None, **options):
+        repos = sorted(by_repo or {'example-owner/app': self.APP})
+        return self.run_check('workflows-off', {'repos': repos, 'keepOnStatus': path, **options},
+                              gh=self.fake_gh(by_repo or {'example-owner/app': self.APP}))
+
+    def found(self, found):
+        return sorted((f['id'], f['severity'], f['where'], f['text']) for f in found)
+
+    def test_an_off_workflow_keep_on_means_off_is_a_note_with_its_reason(self):
+        found = self.run_keep_on(self.status({
+            'example-owner/app *': {'result': 'on', 'message': 'active'},
+            'example-owner/app old.yml': {'result': 'off', 'message': 'disabled_manually, as meant: replaced by CI'},
+            'example-owner/app ci.yml': {'result': 'on', 'message': 'active'}}))
+        meant = [f for f in found if f['id'] == 'workflows.off-meant']
+        self.assertEqual([(f['severity'], f['where'], f['text']) for f in meant], [
+            ('info', 'example-owner/app: .github/workflows/Old.yml',
+             'workflow Old is off on purpose (keep-on\'s "off" list): disabled_manually, as meant: replaced by CI')])
+        self.assertEqual(sorted(f['where'] for f in found if f['id'] == 'workflows.off'),
+                         ['example-owner/app: .github/workflows/docs.yml',
+                          'example-owner/app: .github/workflows/nightly.yml'])
+
+    def test_a_held_workflow_says_keep_on_holds_it(self):
+        held = 'disabled_manually at the first pass: not turned on until it is in "off" or the owner runs ...'
+        found = self.run_keep_on(self.status({'example-owner/app *': {'result': 'on', 'message': 'active'},
+                                              'example-owner/app docs.yml': {'result': 'held', 'message': held}}))
+        docs = [f for f in found if f['where'].endswith('docs.yml')]
+        self.assertEqual([(f['id'], f['text']) for f in docs],
+                         [('workflows.off', f'workflow Docs is disabled_manually; keep-on holds it: {held}')])
+        self.assertIn('"off" list with the reason', docs[0]['fix'])
+        self.assertIn('gh workflow enable docs.yml -R example-owner/app', docs[0]['fix'])
+
+    def test_errors_pauses_and_warnings_of_these_repositories_only(self):
+        path = self.status({
+            'example-owner/app *': {'result': 'error', 'message': 'cannot list the workflows: HTTP 403'},
+            'example-owner/lib deploy.yml': {'result': 'paused', 'message': 'GitHub API budget: paused until X'},
+            'other-owner/web *': {'result': 'error', 'message': 'not this project'}},
+            warnings=['Example-Owner/App: "off" names gone.yml, which is not in the repository',
+                      'other-owner/web: "off" names x.yml, which is not in the repository'])
+        found = self.run_keep_on(path, {'example-owner/app': [], 'example-owner/lib': []})
+        self.assertEqual(self.found(found), [
+            ('workflows.keep-on-error', 'warn', 'example-owner/app (every workflow)',
+             'keep-on cannot keep it on: cannot list the workflows: HTTP 403'),
+            ('workflows.keep-on-paused', 'info', 'example-owner/lib deploy.yml',
+             'keep-on is paused: GitHub API budget: paused until X'),
+            ('workflows.keep-on-warning', 'info', 'keep-on-status.json',
+             'keep-on: Example-Owner/App: "off" names gone.yml, which is not in the repository')])
+
+    def test_a_repository_keep_on_has_no_entry_for_is_a_note(self):
+        ci = [{'name': 'CI', 'path': '.github/workflows/ci.yml', 'state': 'active'}]
+        found = self.run_keep_on(self.status({'example-owner/app ci.yml': {'result': 'on', 'message': 'active'}}),
+                                 {'example-owner/app': ci, 'example-owner/lib': ci})
+        self.assertEqual([(f['id'], f['where']) for f in found], [('workflows.keep-on-none', 'example-owner/lib')])
+
+    def test_a_repository_without_workflow_files_needs_no_entry(self):
+        # an `every` entry whose repository has no workflow files left writes no target: nothing is missing
+        ci = [{'name': 'CI', 'path': '.github/workflows/ci.yml', 'state': 'active'}]
+        found = self.run_keep_on(self.status({'example-owner/app ci.yml': {'result': 'on', 'message': 'active'}}),
+                                 {'example-owner/app': ci, 'example-owner/lib': []})
+        self.assertEqual(found, [])
+
+    def test_a_pass_that_broke_or_a_refused_config_is_one_warning_with_its_error(self):
+        now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        broke = {'version': 1, 'at': now, 'ok': False, 'error': 'RuntimeError: boom', 'targets': {}}
+        home = os.path.expanduser('~')
+        refused = {'version': 1, 'at': now, 'ok': False, 'error': f'{home}/kick.json: keepOn[0]: bad', 'entries': {}}
+        for status, error in ((broke, 'RuntimeError: boom'), (refused, '~/kick.json: keepOn[0]: bad')):
+            path = os.path.join(self.tmp, 'keep-on-status.json')
+            with open(path, 'w') as f:
+                json.dump(status, f)
+            found = self.run_keep_on(path)
+            self.assertEqual(self.ids(found), ['workflows.keep-on-failed'] + ['workflows.off'] * 3, error)
+            failed = found[0]
+            self.assertEqual((failed['severity'], failed['where']), ('warn', 'keep-on-status.json'))
+            self.assertIn(error, failed['text'])
+
+    def test_a_last_pass_in_the_future_is_a_warning(self):
+        targets = {'example-owner/app *': {'result': 'on', 'message': 'active'}}
+        self.assertEqual(self.run_keep_on(self.status(targets, minutes_ago=-3), {'example-owner/app': []}), [])
+        found = self.run_keep_on(self.status(targets, minutes_ago=-60), {'example-owner/app': []})
+        self.assertEqual(self.ids(found), ['workflows.keep-on-future'])
+        self.assertEqual((found[0]['severity'], found[0]['where']), ('warn', 'keep-on-status.json'))
+        self.assertIn('in the future', found[0]['text'])
+
+    def test_the_status_path_is_never_shown(self):
+        # the report goes to a public issue: the file's folder (a home path) must not show in it
+        missing = os.path.join(self.tmp, 'missing.json')
+        old = self.status({}, minutes_ago=60, warnings=['example-owner/app: a warning'])
+        for path, name in ((missing, 'missing.json'), (old, 'keep-on-status.json')):
+            found = self.run_keep_on(path, {'example-owner/app': []})
+            self.assertTrue(found, path)
+            for f in found:
+                self.assertNotIn(self.tmp, json.dumps(f), f)
+            self.assertEqual({f['where'] for f in found}, {name})
+
+    def test_an_old_last_pass_means_keep_on_has_stopped(self):
+        targets = {'example-owner/app *': {'result': 'on', 'message': 'active'}}
+        self.assertEqual(self.run_keep_on(self.status(targets, minutes_ago=29), {'example-owner/app': []}), [])
+        found = self.run_keep_on(self.status(targets, minutes_ago=31), {'example-owner/app': []})
+        self.assertEqual(self.ids(found), ['workflows.keep-on-stale'])
+        self.assertIn('keep-on has stopped', found[0]['text'])
+        self.assertEqual(self.ids(self.run_keep_on(self.status(targets, minutes_ago=31), {'example-owner/app': []},
+                                                   keepOnMaxAgeMinutes=60)), [])
+
+    def test_a_missing_or_broken_status_is_a_warning_and_the_off_workflows_still_show(self):
+        broken = os.path.join(self.tmp, 'broken.json')
+        with open(broken, 'w') as f:
+            f.write('{"version": 1, "at": ')
+        other = self.status({}, version=2)
+        for path in (os.path.join(self.tmp, 'missing.json'), broken, other):
+            found = self.run_keep_on(path)
+            self.assertEqual(self.ids(found), ['workflows.keep-on-unreadable'] + ['workflows.off'] * 3, path)
+        self.assertIn('version 2, this check reads 1', [f['text'] for f in found if 'keep-on' in f['id']][0])
+
+    def test_bad_options_fail_the_check(self):
+        for options, why in (({'keepOnStatus': 'relative/status.json'}, 'absolute path'),
+                             ({'keepOnStatus': '/x.json', 'keepOnMaxAgeMinutes': 0}, '1 to 10080'),
+                             ({'keepOnStatus': '/x.json', 'keepOnMaxAgeMinutes': '30'}, '1 to 10080')):
+            self.run_check('workflows-off', options, gh=self.fake_gh({}), code=1)
+            self.assertIn(why, self.last_stderr)
 
 
 class InstallDrift(Check):
@@ -1106,6 +1251,33 @@ class ReviewTiers(Check):
         self.check(self.fake_gh([[]]), script=script)
         self.assertNotIn('updated:', self.queries()[0])                      # the whole window
 
+    def test_two_reviewers_of_one_lens_are_one_lens_as_the_gate_counts(self):   # #1287
+        """A critical change needs each lens its rules name: two reports of merge-path (two reviewers) are one lens,
+        and state is still missing, as the merge gate holds it."""
+        self.repo(queue=dict(QUEUE, review=REVIEW))
+
+        def by(name, who):
+            return post(f'Lens: {name} · reviewer: {who} · read at {SHA}\n\nNo findings.')
+        gh = self.fake_gh([[pr(1, ['ci/run.sh'], [by('merge-path', 'one'), by('merge-path', 'two (second lens)')])]])
+        got = self.by_pr(self.check(gh, {}))
+        self.assertIn('less review than critical asks: needs lens state', got['#1']['text'])
+
+    def test_the_lens_count_is_the_gates_own_function(self):   # #1287: one rule, never a copy
+        """The check asks the gate's review_judge.unread_lenses which lenses are missing: a gate whose rule says
+        otherwise changes this check's verdicts too."""
+        self.repo(queue=dict(QUEUE, review=REVIEW))
+        kit = os.path.join(self.tmp, 'kit')
+        shutil.copytree(gf.CHECKS, os.path.join(kit, 'checks'))
+        shutil.copytree(gf.LIB, os.path.join(kit, 'lib'), ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(os.path.join(os.path.dirname(os.path.dirname(gf.KIT)), 'fork-ci', 'actions', 'pr-queue'),
+                        os.path.join(kit, 'gate'), ignore=shutil.ignore_patterns('__pycache__'))
+        with open(os.path.join(kit, 'gate', 'review_judge.py'), 'a') as f:
+            f.write('\n\ndef unread_lenses(required, read_keys):   # a gate that counts no read\n'
+                    '    return list(dict.fromkeys(required))\n')
+        gh = self.fake_gh([[pr(1, ['ci/run.sh'], [lens_post('merge-path'), lens_post('state')])]])
+        got = self.by_pr(self.check(gh, {}, script=os.path.join(kit, 'checks', 'review-tiers')))
+        self.assertIn('needs lens merge-path, state', got['#1']['text'])
+
     def test_a_dry_run_and_no_cache_folder_write_nothing(self):
         self.check(self.fake_gh([[pr(1, ['mods/chat/C.java'])]]), dryRun=True)
         self.assertFalse(os.path.exists(self.cache))
@@ -1197,6 +1369,189 @@ class Reservations(Check):
                 self.assertIn(why, self.last_stderr)
 
 
+# A stand-in for systemctl: the units of each scope come from the JSON file FAKE_UNITS names ({scope: {unit:
+# {property: value}}}); FAKE_SYSTEMCTL_FAIL makes it exit 1. It answers list-units --state=failed and show -p.
+FAKE_SYSTEMCTL = r'''
+import json, os, sys
+args = sys.argv[1:]
+if os.environ.get('FAKE_SYSTEMCTL_FAIL'):
+    sys.stderr.write('Failed to connect to bus: No medium found\n')
+    sys.exit(1)
+if os.environ.get('FAKE_SYSTEMCTL_HANG'):
+    import time
+    time.sleep(30)
+if os.environ.get('FAKE_SYSTEMCTL_SLEEP'):
+    import time
+    time.sleep(float(os.environ['FAKE_SYSTEMCTL_SLEEP']))
+scope = 'user' if '--user' in args else 'system'
+units = json.load(open(os.environ['FAKE_UNITS'])).get(scope, {})
+
+
+def canonical(name):
+    """systemd's own lookup: a name without a unit suffix is a service, an alias is its unit."""
+    full = name if name.rsplit('.', 1)[-1] in ('service', 'timer', 'socket', 'mount', 'target', 'path', 'scope',
+                                               'slice', 'swap', 'device', 'automount') else name + '.service'
+    for unit, props in units.items():
+        if full == unit or full in props.get('Aliases', []):
+            return unit
+    return full
+
+with open(os.environ['FAKE_UNITS'] + '.calls', 'a') as f:
+    f.write(' '.join(args) + '\n')
+if 'list-units' in args:
+    assert '--state=failed' in args and '--plain' in args and '--no-legend' in args, args
+    for name, props in units.items():
+        if props.get('ActiveState') == 'failed':
+            print(f'{name} loaded failed failed {name} job')
+    sys.exit(0)
+assert 'show' in args, args
+props = [a.split('=', 1)[1] for a in args if a.startswith('--property=')][0].split(',')
+names = [a for a in args if not a.startswith('-') and a != 'show']
+blocks = []
+for name in names:
+    name = canonical(name)
+    have = dict({'Id': name, 'LoadState': 'loaded', 'ActiveState': 'inactive', 'Result': 'success',
+                 'ExecMainStatus': '0', 'StateChangeTimestamp': ''}, **units.get(name, {}))
+    have['Names'] = ' '.join([name] + have.pop('Aliases', []))
+    if name not in units:
+        have.update(LoadState='not-found')
+    blocks.append('\n'.join(f'{k}={have[k]}' for k in reversed(props)))   # systemd's own order, not the asked one
+print('\n\n'.join(blocks))
+'''
+
+FAILED = {'ActiveState': 'failed', 'Result': 'exit-code', 'ExecMainStatus': '2',
+          'StateChangeTimestamp': 'Sun 2026-11-29 06:31:12 UTC'}
+
+
+class Disk(Check):
+    """Free disk every day: a note with the numbers, a warning under warnFreeGB, an error under the heavy floor."""
+
+    def test_levels_follow_the_free_disk(self):
+        cases = (({'floorGb': 1 << 20, 'warnFreeGB': 1 << 20}, ['disk.free', 'disk.under-floor']),
+                 ({'floorGb': 0, 'warnFreeGB': 1 << 20}, ['disk.free', 'disk.low']),
+                 ({'floorGb': 0, 'warnFreeGB': 0}, ['disk.free']))
+        for opts, want in cases:
+            with self.subTest(opts=opts):
+                found = self.run_check('disk', dict(opts, path=self.tmp))
+                self.assertEqual(self.ids(found), want)
+                self.assertTrue(all(f['where'] == self.tmp for f in found), found)
+                self.assertRegex(found[-1]['text'], r'^\d+ GB free of \d+ GB \(\d+% used\)$')
+        for bad in ({'floorGb': -1, 'path': self.tmp}, {'warnFreeGB': '60', 'floorGb': 0, 'path': self.tmp},
+                    {'path': 'relative', 'floorGb': 0}, {'floor': 25, 'path': self.tmp},
+                    {'path': os.path.join(self.tmp, 'gone'), 'floorGb': 0}):
+            with self.subTest(bad=bad):
+                self.run_check('disk', bad, code=1)
+
+
+class Units(Check):
+    """Units whose last run failed: the daily report is the alert for a timer's job that fails in silence."""
+
+    def setUp(self):
+        super().setUp()
+        self.tool = self.script('systemctl', FAKE_SYSTEMCTL)
+        self.units = os.path.join(self.tmp, 'units.json')
+        self.env = {'FAKE_UNITS': self.units}
+
+    def given(self, **scopes):
+        with open(self.units, 'w') as f:
+            json.dump(scopes, f)
+
+    def check(self, code=0, **opts):
+        return self.run_check('units', dict({'systemctl': self.tool}, **opts), code=code)
+
+    def test_a_failed_unit_is_an_error_with_its_result_and_how_to_read_its_log(self):
+        self.given(user={'example-cleaner.service': FAILED, 'fine.service': {'ActiveState': 'inactive'}})
+        [f] = self.check()
+        self.assertEqual((f['id'], f['severity'], f['where']), ('units.failed', 'error', ''))
+        self.assertEqual(f['text'], 'example-cleaner.service (user) failed: exit-code, exit status 2, since '
+                                    'Sun 2026-11-29 06:31:12 UTC')
+        self.assertIn('journalctl --user -u example-cleaner.service', f['fix'])
+
+    def test_nothing_failed_is_no_finding(self):
+        self.given(user={'fine.service': {'ActiveState': 'inactive'}})
+        self.assertEqual(self.check(), [])
+        self.given()
+        self.assertEqual(self.check(), [])
+
+    def test_listed_units_are_the_ones_checked_and_an_unknown_one_is_named(self):
+        self.given(user={'example-cleaner.service': FAILED, 'other.service': FAILED})
+        found = self.check(units=['example-cleaner.service', 'typo.service'])
+        self.assertEqual([(f['id'], f['text'].split()[0]) for f in sorted(found, key=lambda f: f['id'])],
+                         [('units.failed', 'example-cleaner.service'), ('units.missing', 'typo.service')])
+
+    def test_a_unit_with_a_failed_result_that_is_not_in_the_failed_state_counts(self):
+        """A oneshot job that failed but was reset or restarted keeps its Result: still the last run's answer."""
+        self.given(user={'job.service': dict(FAILED, ActiveState='inactive')})
+        self.assertEqual(self.ids(self.check(units=['job.service'])), ['units.failed'])
+
+    def test_scopes_and_ignore(self):
+        self.given(user={'a.service': FAILED}, system={'b.service': FAILED, 'snap-x.service': FAILED})
+        self.assertEqual([f['text'].split()[0] for f in self.check()], ['a.service'])
+        found = self.check(scopes=['user', 'system'], ignore=['snap-*'])
+        self.assertEqual(sorted(f['text'].split()[:2] for f in found), [['a.service', '(user)'],
+                                                                         ['b.service', '(system)']])
+        self.assertIn('journalctl --system -u b.service', [f for f in found if 'b.service' in f['text']][0]['fix'])
+
+    def test_a_manager_that_cannot_answer_fails_the_check_never_all_fine(self):
+        self.given(user={'a.service': FAILED})
+        self.env = dict(self.env, FAKE_SYSTEMCTL_FAIL='1')
+        self.check(code=1)
+        self.assertIn('No medium found', self.last_stderr)
+
+    def test_a_listed_name_without_its_suffix_or_an_alias_is_the_unit_it_names(self):
+        """systemctl show answers with the canonical Id: "dbus" is dbus.service, an alias is its unit."""
+        self.given(user={'example-cleaner.service': FAILED, 'other.service': dict(FAILED, Aliases=['alias.service']),
+                         'fine.service': {}})
+        found = self.check(units=['example-cleaner', 'alias.service', 'fine', 'typo'])
+        self.assertEqual(sorted((f['id'], f['text'].split()[0]) for f in found),
+                         [('units.failed', 'alias.service'), ('units.failed', 'example-cleaner'),
+                          ('units.missing', 'typo')])
+        self.assertIn('journalctl --user -u other.service', [f for f in found if 'alias' in f['text']][0]['fix'])
+
+    def test_fix_hints_quote_unit_names(self):
+        name = r'systemd-fsck@dev-disk-by\x2duuid-1.service'
+        self.given(system={name: FAILED})
+        [f] = self.check(scopes=['system'])
+        self.assertIn(f"journalctl --system -u '{name}' -n 20", f['fix'])
+        self.assertIn(f"reset-failed '{name}'", f['fix'])
+
+    def test_transient_run_units_are_left_out_unless_asked_for(self):
+        """A failed systemd-run unit stays failed until reset-failed: it would come back every day."""
+        self.given(user={'run-u123.service': FAILED, 'a.service': FAILED, 'run-up.service': FAILED,
+                         'run-u9backup.service': FAILED, 'run-r0a1b2c.service': FAILED})
+        counted = ['a.service', 'run-r0a1b2c.service', 'run-u9backup.service', 'run-up.service']
+        self.assertEqual(sorted(f['text'].split()[0] for f in self.check()), counted)
+        self.assertEqual(sorted(f['text'].split()[0] for f in self.check(transient=True)),
+                         sorted(counted + ['run-u123.service']))
+        self.assertEqual(self.ids(self.check(units=['run-u123.service'])), ['units.failed'])
+
+    def test_a_hung_service_manager_is_a_one_line_failure_not_a_traceback(self):
+        self.given(user={'a.service': FAILED})
+        self.env = dict(self.env, FAKE_SYSTEMCTL_HANG='1')
+        self.check(code=1, timeoutSeconds=1)
+        self.assertNotIn('Traceback', self.last_stderr)
+        self.assertEqual(self.last_stderr.strip(),
+                         'systemctl --user list-units did not answer within the 1 s of timeoutSeconds')
+
+    def test_timeout_seconds_is_one_deadline_for_all_the_calls_of_a_run(self):
+        """Four calls of 0.8 s each are each under 2 s, but not together: the check stops itself, with its own
+        one-line message, before the runner's generic timeout would."""
+        self.given(user={'a.service': FAILED}, system={'b.service': FAILED})
+        self.env = dict(self.env, FAKE_SYSTEMCTL_SLEEP='0.8')
+        self.check(code=1, scopes=['user', 'system'], timeoutSeconds=2)
+        self.assertNotIn('Traceback', self.last_stderr)
+        self.assertRegex(self.last_stderr.strip(),
+                         r'^systemctl --system (list-units|show) did not answer within the 2 s of timeoutSeconds$')
+
+    def test_bad_options_fail_the_check(self):
+        self.given()
+        for bad in ({'scopes': ['nobody']}, {'scopes': []}, {'units': 'a.service'}, {'units': ['-a']},
+                    {'ignore': [3]}, {'systemctl': 'systemctl'}, {'transient': 'yes'}, {'timeoutSeconds': 0},
+                    {'timeoutSeconds': True}, {'timeoutSeconds': 601}):
+            with self.subTest(bad=bad):
+                self.check(code=1, **bad)
+
+
 class Contract(unittest.TestCase):
 
     def test_parse_finding(self):
@@ -1218,6 +1573,31 @@ class Contract(unittest.TestCase):
 
 
 MUTATIONS = {
+    'units: a failed result counts outside the failed state too': (
+        'checks/units', "    if p.get('ActiveState') == 'failed' or p.get('Result', 'success') != 'success':",
+        "    if p.get('ActiveState') == 'failed':",
+        'Units.test_a_unit_with_a_failed_result_that_is_not_in_the_failed_state_counts'),
+    'units: an unknown listed unit is named': (
+        'checks/units', "    if p.get('LoadState') == 'not-found':", "    if False:",
+        'Units.test_listed_units_are_the_ones_checked_and_an_unknown_one_is_named'),
+    'units: a name is looked up as systemctl answers it': (
+        'checks/units', "        p = lookup(got, unit)\n", "        p = got.get(unit)\n",
+        'Units.test_a_listed_name_without_its_suffix_or_an_alias_is_the_unit_it_names'),
+    'units: names in hints are quoted': (
+        'checks/units', 'q = shlex.quote\n', 'q = str\n', 'Units.test_fix_hints_quote_unit_names'),
+    'units: transient run units are left out by default': (
+        'checks/units', "    if units is None and not transient:", "    if False:",
+        'Units.test_transient_run_units_are_left_out_unless_asked_for'),
+    'units: only run-u<digits>.<suffix> is a transient run unit': (
+        'checks/units', "TRANSIENT = re.compile(r'run-u[0-9]+\\.[a-z]+')", "TRANSIENT = re.compile(r'run-u[0-9].*')",
+        'Units.test_transient_run_units_are_left_out_unless_asked_for'),
+    'units: timeoutSeconds is one deadline for the whole run': (
+        'checks/units', "deadline = time.monotonic() + timeout   #",
+        "deadline = time.monotonic() + 4 * timeout   #",
+        'Units.test_timeout_seconds_is_one_deadline_for_all_the_calls_of_a_run'),
+    'units: a manager that cannot answer fails the check': (
+        'checks/units', "    if r.returncode != 0:", "    if False:",
+        'Units.test_a_manager_that_cannot_answer_fails_the_check_never_all_fine'),
     'reservations: an entry that ends within soonDays is ending': (
         'checks/reservations', "    if left <= datetime.timedelta(days=soon_days):", "    if False:",
         'Reservations.test_soon_days_decides_ending'),
@@ -1323,6 +1703,46 @@ MUTATIONS = {
     'workflows-off: names in hints are quoted': (
         'checks/workflows-off', "f'gh workflow enable {shlex.quote(name)} -R {shlex.quote(repo)}",
         "f'gh workflow enable {name} -R {repo}", 'WorkflowsOff.test_the_fix_hint_quotes_the_workflow_name'),
+    'workflows-off: the keep-on off list is a note, not a warning': (
+        'checks/workflows-off', "        if t.get('result') == 'off':", "        if False:",
+        'WorkflowsOffKeepOn.test_an_off_workflow_keep_on_means_off_is_a_note_with_its_reason'),
+    'workflows-off: keep-on names match without case': (
+        'checks/workflows-off', "{name.lower()}') or {}", "{name}') or {}",
+        'WorkflowsOffKeepOn.test_an_off_workflow_keep_on_means_off_is_a_note_with_its_reason'),
+    'workflows-off: a held workflow says so': (
+        'checks/workflows-off', "        if t.get('result') == 'held':", "        if False:",
+        'WorkflowsOffKeepOn.test_a_held_workflow_says_keep_on_holds_it'),
+    'workflows-off: an old keep-on pass is a finding': (
+        'checks/workflows-off', '    if age > datetime.timedelta(minutes=max_age):', '    if False:',
+        'WorkflowsOffKeepOn.test_an_old_last_pass_means_keep_on_has_stopped'),
+    'workflows-off: only the keep-on warnings of these repositories': (
+        'checks/workflows-off', "w.partition(':')[0].lower() in mine", 'True',
+        'WorkflowsOffKeepOn.test_errors_pauses_and_warnings_of_these_repositories_only'),
+    'workflows-off: a repository without a keep-on entry is told': (
+        'checks/workflows-off', 'and files and not any(', 'and files and False and not any(',
+        'WorkflowsOffKeepOn.test_a_repository_keep_on_has_no_entry_for_is_a_note'),
+    'workflows-off: a pass that failed is one warning with its error': (
+        'checks/workflows-off', "        if isinstance(status, dict) and (error or", "        if False and (error or",
+        'WorkflowsOffKeepOn.test_a_pass_that_broke_or_a_refused_config_is_one_warning_with_its_error'),
+    'workflows-off: a failed pass shows the home folder as ~': (
+        'checks/workflows-off', ".replace(os.path.expanduser('~') + '/', '~/')[:300]", '[:300]',
+        'WorkflowsOffKeepOn.test_a_pass_that_broke_or_a_refused_config_is_one_warning_with_its_error'),
+    'workflows-off: a last pass in the future is a finding': (
+        'checks/workflows-off', '    elif age < -SKEW:', '    elif False:',
+        'WorkflowsOffKeepOn.test_a_last_pass_in_the_future_is_a_warning'),
+    'workflows-off: the status path is shown by its base name': (
+        'checks/workflows-off', '    where = os.path.basename(path)', '    where = path',
+        'WorkflowsOffKeepOn.test_the_status_path_is_never_shown'),
+    'workflows-off: an OSError is shown without its path': (
+        'checks/workflows-off', 'why = e.strerror or type(e).__name__ if isinstance(e, OSError) else e', 'why = e',
+        'WorkflowsOffKeepOn.test_the_status_path_is_never_shown'),
+    'workflows-off: a repository without workflow files needs no entry': (
+        'checks/workflows-off', 'if targets is not None and files and not any(',
+        'if targets is not None and not any(',
+        'WorkflowsOffKeepOn.test_a_repository_without_workflow_files_needs_no_entry'),
+    'workflows-off: keep-on status version is checked': (
+        'checks/workflows-off', "        if status.get('version') != KEEP_ON_VERSION:", '        if False:',
+        'WorkflowsOffKeepOn.test_a_missing_or_broken_status_is_a_warning_and_the_off_workflows_still_show'),
     'context-budget: a broken skill link is a finding': (
         'checks/context-budget', '        except OSError:                              # a broken link',
         '        except ValueError:                              # a broken link',

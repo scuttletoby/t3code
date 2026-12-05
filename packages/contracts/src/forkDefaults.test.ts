@@ -96,8 +96,11 @@ describe("settings saved by an older build", () => {
         "server.mcpThreadProfiles",
         "server.assistant",
         "server.stopFinishedChildren",
+        "server.childPullRequestWatch",
         "server.lanes",
         "server.hostTools",
+        "server.hostToolsOutsideInput",
+        "server.roleQuestionsWait",
         "projectOverride.waitChecks",
         "projectOverride.mcpProfile",
         "projectOverride.mcpSubagentProfile",
@@ -165,6 +168,7 @@ describe("settings saved by an older build", () => {
       mcpThreadProfiles: { "thread-1": "lean" },
       assistant: { enabled: true },
       stopFinishedChildren: { enabled: true },
+      childPullRequestWatch: true,
       accountOrder: ["claude_second", "claude_main"],
     };
     const settings = decodeServerFile(saved);

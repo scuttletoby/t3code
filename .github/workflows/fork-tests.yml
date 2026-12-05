@@ -7,7 +7,8 @@ name: Fork tests
 # private remote cache), Test splits over two runners and Test Web over three.
 # Test and Test Web also keep Vitest's module cache as upstream's Test Server does,
 # and Rust keeps cargo's build output; .github/scripts/fork-ci-cache-keys.cjs
-# checks every cache key here (lockfile hashes, push-only saves).
+# checks every cache key here (lockfile hashes, push-only saves), and that every
+# cache save runs on GitHub-hosted runners only: a fleet job restores, never saves.
 # Upstream's composite actions and change detector (.github/actions,
 # .github/scripts/ci-changes.cjs) are used as they are, so a rebase brings their
 # changes. One exception: setup-ci-deps runs as the fork's copy,
@@ -126,8 +127,10 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    # pull-requests: read for a head run's pull request lookup (the resolve step)
+    # pull-requests: read for a head run's pull request lookup (the resolve step); actions: read for the run and job
+    # lists of the `already` step (a push to main whose tree a green full-suite run tested).
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -155,6 +158,13 @@ jobs:
       fleet_watch: ${{ steps.route.outputs.watch || 'false' }}
       # The main commit this run tested (the `tested` step; empty when it tested none). fork_ci_result posts it.
       tested_main: ${{ steps.tested.outputs.tested_main }}
+      # The git tree of the commit every job tests (the `tree` step). fork_ci_result names its last step after it when
+      # the run was a full suite (fork-tested-tree.py mark).
+      tested_tree: ${{ steps.tree.outputs.tested_tree }}
+      # A push to main only: the green full-suite run that already tested this tree (the `already` step); set, every
+      # other job skips and fork_ci_result passes on that run's result. Empty: every job runs.
+      tested_by: ${{ steps.already.outputs.tested_by }}
+      tested_by_url: ${{ steps.already.outputs.tested_by_url }}
       # The memory pressure probe's time limit in seconds (fork-ci-pressure.py, the first and last step of each
       # app job), here only. fork-ci-rerun.py reads no note from a job whose end step took this long
       # (.github/fork-ci-rerun.json probe_limit_seconds is the same number: fork-ci-pressure.test.py).
@@ -175,6 +185,7 @@ jobs:
             /*/*/package.json
             /.github/fork-fleet.json
             /.github/scripts/fork-fleet.py
+            /.github/scripts/fork-tested-tree.py
             !/.repos/
           sparse-checkout-cone-mode: false
 
@@ -217,6 +228,7 @@ jobs:
           ref: ${{ inputs.head && github.sha || inputs.ref }}
           sparse-checkout: |
             /package.json
+            /.github/scripts/fork-git-retry.sh
           sparse-checkout-cone-mode: false
 
       - name: Resolve the commit to test
@@ -244,7 +256,9 @@ jobs:
                 echo "::error::head run on $BRANCH: ${#prs[@]} open pull requests from this repository have it as their head; a head run tests one pull request's merge commit, so it fails"
                 exit 1
               fi
-              if ! git fetch -q --no-tags --depth=2 origin "+refs/pull/${prs[0]}/merge:refs/remotes/head-run/merge"; then
+              # Again after a connection error only (fork-git-retry.sh): a missing merge ref fails at once.
+              . .github/scripts/fork-git-retry.sh
+              if ! git_retry fetch -q --no-tags --depth=2 origin "+refs/pull/${prs[0]}/merge:refs/remotes/head-run/merge"; then
                 echo "::error::head run: pull request #${prs[0]} has no merge commit (a conflict?), so nothing a pull request run would test exists; fix the branch and push"
                 exit 1
               fi
@@ -324,6 +338,40 @@ jobs:
           echo "Tested main: ${base:-none} (tested ${tested:-unknown})."
           echo "tested_main=$base" >> "$GITHUB_OUTPUT"
 
+      # The git tree of the commit every job tests (#1390): a tree, not a commit, because a merge train's commit and the
+      # squash merges that land it on main differ but carry the same files. Empty when unknown. Never fails the run.
+      - name: Tested tree
+        id: tree
+        env:
+          RESOLVED: ${{ steps.resolve.outputs.sha }}
+        run: |
+          tree=$(git rev-parse --verify -q "${RESOLVED:-HEAD}^{tree}" || true)
+          echo "Tested tree: ${tree:-unknown}."
+          echo "tested_tree=$tree" >> "$GITHUB_OUTPUT"
+
+      # A push to main whose tree a green full-suite run of this workflow already tested (a merge train, a release-mode
+      # run, a pull request run that ran every job) skips every other job (#1390 tier 2): same files, same workflow
+      # files, same suite. The summary names that run. Fail closed: anything unclear (no such run among the newest
+      # green ones, not a full suite, another version of the workflow files, a macOS lint this push needs and that run
+      # did not have, "Re-run all jobs" of this run, an API or git error) runs every job, and this step never fails.
+      # A push that changes a cache input (a file a cache key hashes) since the newest push run that ran every job and
+      # passed (that run saved the caches; not `before`, whose run the merge conveyor may have cancelled) runs every
+      # job too, and so does a push with no such run among the newest green ones. "Re-run failed jobs" keeps this
+      # step's answer.
+      # Release runs, dispatches and pull requests never skip; Fork tests daily (fork-tests-daily.yml) runs the full
+      # suite on main once a day, so flakes and drift still show. Test: fork-tested-tree.test.py.
+      - name: Tree already tested
+        id: already
+        if: inputs.ref == '' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          MACOS: ${{ steps.fork.outputs.mobile_native }}
+        run: |
+          python3 -I .github/scripts/fork-tested-tree.py find || echo "::warning::the tested-tree lookup failed: every job runs"
+
       # Where each Linux job below runs (.github/scripts/fork-fleet.py route). It
       # calls no API and never fails for the fleet: a pool counts only with a
       # fresh heartbeat (a repository variable its dispatcher writes), anything
@@ -333,7 +381,7 @@ jobs:
       # Each pool's heartbeat is passed by name: a toJSON of all variables would print the rest.
       - name: Route
         id: route
-        if: inputs.ref == ''
+        if: inputs.ref == '' && !steps.already.outputs.tested_by
         env:
           FLEET_MODE: ${{ vars.CI_RUNNERS }}
           FLEET_BEACON_PC: ${{ vars.FLEET_BEACON_PC }}
@@ -403,6 +451,40 @@ jobs:
           SPARSE: /.github/scripts/
         run: |
           set -euo pipefail
+          # git_retry: a copy of .github/scripts/fork-git-retry.sh (the checkout has no files yet); fork-git-retry.test.py holds it to that file.
+          git_retry() {
+            local net real waits err code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150}))
+            net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
+            net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
+            net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
+            net+='|was not closed cleanly|transfer closed with|Empty reply from server'
+            real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
+            real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
+            read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
+            while :; do
+              limit=$((end - SECONDS))
+              ((limit < ${GIT_RETRY_TRY:-90})) || limit=${GIT_RETRY_TRY:-90}
+              ((limit > 0)) || limit=1
+              code=0
+              if [[ -n "${GIT_RETRY_STDIN:-}" ]]; then
+                { err="$(LC_ALL=C timeout -k 5 "$limit" git "$@" 2>&1 >&3 3>&- < "$GIT_RETRY_STDIN")" || code=$?; } 3>&1
+              else
+                { err="$(LC_ALL=C timeout -k 5 "$limit" git "$@" 2>&1 >&3 3>&-)" || code=$?; } 3>&1
+              fi
+              [[ -z "$err" ]] || printf '%s\n' "$err" >&2
+              ((code)) || return 0
+              if ((code != 124 && code != 137)) && { ! grep -qE "$net" <<< "$err" || grep -qE "$real" <<< "$err"; }; then
+                return "$code"
+              fi
+              if ((try > ${#waits[@]})) || ((SECONDS + ${waits[try - 1]} + 5 > end)); then
+                echo "::error::git $1: a connection error on try $try, the last one (git_retry: no tries or time left)" >&2
+                return "$code"
+              fi
+              echo "::warning::git $1: a connection error on try $try (exit $code); trying again in ${waits[try - 1]} s" >&2
+              sleep "${waits[try - 1]}"
+              try=$((try + 1))
+            done
+          }
           [[ -n "$REF" ]] || { echo "::error::No commit or branch to check out." >&2; exit 1; }
           case "$HISTORY" in
             full) history=(--filter=blob:none) ;;
@@ -415,7 +497,7 @@ jobs:
           # A name is a branch, fetched as refs/heads/<name>: a bare name would take a tag of the same
           # name first.
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
-          git fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
+          git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
           git checkout -q --detach FETCH_HEAD
 
@@ -436,7 +518,7 @@ jobs:
   # upstream changed since the copy was last recorded.
   workflows:
     name: Workflow lint and upstream drift
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -452,7 +534,8 @@ jobs:
       # (claudeModelOptions.ts, the adapters) and Kiro's agent id (acpSupport.ts): the effort id of each
       # built-in driver, in fork-kit/model-guard/tests/guard.test.py; modelPolicy.ts: the server's model
       # policy reads the same effort ids, same test; modelPolicyRoutesMarker.ts: the routes marker's name and
-      # routes, same test); packages/shared/src/capacity/: the capacity rule's one
+      # routes, same test; agentSlotsCountFile.ts: the slot count file's name and interval, in
+      # fork-kit/agent-guards/tests/agent-slots.test.py); packages/shared/src/capacity/: the capacity rule's one
       # source, which the heavy kit's evaluator and its tests read and heavy-install copies
       # (fork-kit/heavy/tests/capacity_rule.test.py, facts.test.py, install.test.py), and free/v1's shared cases
       # (free-fixtures.json: fork-kit/common/tests/free_contract.test.py); keep the lists in step.
@@ -486,6 +569,7 @@ jobs:
             /apps/server/src/cloud/serviceProtocol.ts
             /apps/server/src/config.ts
             /apps/server/src/desktopUpdate/DesktopUpdateMarker.ts
+            /apps/server/src/fork/agentSlotsCountFile.ts
             /apps/server/src/fork/modelPolicyRoutesMarker.ts
             /apps/server/src/golive/forkReport.ts
             /apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
@@ -506,8 +590,6 @@ jobs:
             /packages/provider-cursor/src/client.ts
             /packages/provider-fx/src/client.ts
             /packages/provider-fx/src/server/acpSupport.ts
-            /packages/provider-grok/src/client.ts
-            /packages/provider-grok/src/server/adapter.ts
             /packages/provider-kiro/src/client.ts
             /packages/provider-kiro/src/server/acpSupport.ts
             /packages/provider-kiro/src/server/adapter.ts
@@ -636,7 +718,7 @@ jobs:
   # is CPU-bound (all tests at once on the runner's cores), so `workflows` took 3 to 6 minutes.
   action_tests:
     name: Fork action and fleet walls tests
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -667,6 +749,7 @@ jobs:
             /apps/server/src/cloud/serviceProtocol.ts
             /apps/server/src/config.ts
             /apps/server/src/desktopUpdate/DesktopUpdateMarker.ts
+            /apps/server/src/fork/agentSlotsCountFile.ts
             /apps/server/src/fork/modelPolicyRoutesMarker.ts
             /apps/server/src/golive/forkReport.ts
             /apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
@@ -687,8 +770,6 @@ jobs:
             /packages/provider-cursor/src/client.ts
             /packages/provider-fx/src/client.ts
             /packages/provider-fx/src/server/acpSupport.ts
-            /packages/provider-grok/src/client.ts
-            /packages/provider-grok/src/server/adapter.ts
             /packages/provider-kiro/src/client.ts
             /packages/provider-kiro/src/server/acpSupport.ts
             /packages/provider-kiro/src/server/adapter.ts
@@ -734,7 +815,7 @@ jobs:
   # its 10. More shards: add a number here; nothing else names them.
   kit_tests:
     name: Fork kit tests ${{ matrix.shard }}
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -773,6 +854,7 @@ jobs:
             /apps/server/src/cloud/serviceProtocol.ts
             /apps/server/src/config.ts
             /apps/server/src/desktopUpdate/DesktopUpdateMarker.ts
+            /apps/server/src/fork/agentSlotsCountFile.ts
             /apps/server/src/fork/modelPolicyRoutesMarker.ts
             /apps/server/src/golive/forkReport.ts
             /apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
@@ -793,8 +875,6 @@ jobs:
             /packages/provider-cursor/src/client.ts
             /packages/provider-fx/src/client.ts
             /packages/provider-fx/src/server/acpSupport.ts
-            /packages/provider-grok/src/client.ts
-            /packages/provider-grok/src/server/adapter.ts
             /packages/provider-kiro/src/client.ts
             /packages/provider-kiro/src/server/acpSupport.ts
             /packages/provider-kiro/src/server/adapter.ts
@@ -833,7 +913,7 @@ jobs:
   # change the machine (users, sudoers, linger), and beside the shards they add no time.
   kit_root_tests:
     name: Fork kit tests as root
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -913,7 +993,7 @@ jobs:
   lint:
     name: Lint
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')['lint'][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')['lint'][0], fromJSON(needs.changes.outputs.runners || '{}')['lint'][1], github.run_attempt)) || 'ubuntu-24.04' }}
     timeout-minutes: 15
@@ -945,6 +1025,7 @@ jobs:
           fi
 
       - name: Setup Vite+
+        id: deps
         uses: ./.github/actions/fork-setup-ci-deps
 
       # Here, not in `workflows`: it greps app code, so it needs the whole tree (#254). Lint runs on every
@@ -963,14 +1044,24 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache Electron download
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: electron_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/electron
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/.pnpm/electron@*/node_modules/electron/package.json') }}
 
       - name: Ensure Electron runtime is installed
         run: vp run --filter @t3tools/desktop ensure:electron
+
+      - name: Save Electron download
+        if: steps.electron_cache.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/electron
+          key: ${{ steps.electron_cache.outputs.cache-primary-key }}
 
       - name: Check unused code
         run: vp run knip:check
@@ -990,6 +1081,81 @@ jobs:
       - name: Check
         run: vp check
 
+      # Rust and Release Smoke, once jobs of their own (#1090): each took about 40-60 s, most of it runner start and
+      # setup, so a full run started two runners for about a minute of checks. Each keeps its gate (`changes`' rust and
+      # release_smoke outputs; none at all runs them), its steps run in order, and they still run after another Lint
+      # step failed (`!cancelled()`), as their own jobs did. Upstream's ci.yml keeps both as jobs: a drift of its
+      # `rust` or `release_smoke` job (fork-tests-upstream.json) is ported into these steps.
+      - name: Setup Rust
+        id: rust_toolchain
+        if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          components: rustfmt
+
+      # Fork only: cargo's downloaded crates and the crates' build output, read only for the same
+      # rustc and lockfiles and saved once for them, by a push to main. Cargo still rebuilds the
+      # crates themselves (the fresh checkout's sources are newer than every cached build) and
+      # runs every test.
+      - name: Resolve rustc version
+        id: rustc
+        if: ${{ !cancelled() && steps.rust_toolchain.outcome == 'success' }}
+        run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Cargo cache
+        id: cargo
+        if: ${{ !cancelled() && steps.rustc.outcome == 'success' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            native/resource-monitor/target
+            native/kde-snap-shot/target
+            native/hyprland-snap-shot/target
+          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-rustc${{ steps.rustc.outputs.version }}-${{ hashFiles('native/*/Cargo.lock') }}
+
+      - name: Check Rust formatting
+        id: rust_fmt
+        if: ${{ !cancelled() && steps.rustc.outcome == 'success' }}
+        run: |
+          for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
+            cargo fmt --manifest-path "native/$crate/Cargo.toml" -- --check
+          done
+
+      - name: Test Rust crates
+        id: rust_test
+        if: ${{ !cancelled() && steps.rust_fmt.outcome == 'success' }}
+        run: |
+          for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
+            cargo test --locked --manifest-path "native/$crate/Cargo.toml"
+          done
+
+      # A push to main or Fork tests daily (a schedule, on main) saves on a miss. The key holds the runner's rustc
+      # and has no restore keys on purpose (a target dir built by another rustc is rebuilt anyway and only grows the
+      # entry), so after a runner-image rustc update the daily run saves the new key within a day, even when no
+      # push runs these steps. No `!cancelled()` here, unlike the steps above: a cache is saved only when every Lint
+      # step before it passed (fork-ci-cache-keys.cjs), so a red Lint saves nothing.
+      - name: Save Cargo cache
+        if: ${{ steps.rust_test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'schedule') && steps.cargo.outputs.cache-hit != 'true' && runner.environment == 'github-hosted' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            native/resource-monitor/target
+            native/kde-snap-shot/target
+            native/hyprland-snap-shot/target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+
+      # Needs the dependencies Lint installed above (`deps`).
+      - name: Exercise release-only workflow steps
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && needs.changes.outputs.release_smoke != 'false' }}
+        run: node scripts/release-smoke.ts
+
       # Last: the numbers since the start step in the log, and as a notice when the job did not succeed.
       - name: Note memory pressure at the end
         timeout-minutes: 1
@@ -1001,7 +1167,7 @@ jobs:
   build:
     name: Build and Typecheck
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false')) }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')['build'][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')['build'][0], fromJSON(needs.changes.outputs.runners || '{}')['build'][1], github.run_attempt)) || 'ubuntu-24.04' }}
     timeout-minutes: 20
@@ -1032,6 +1198,8 @@ jobs:
           # A fleet runner has no sudo: its host must have the packages already.
           if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
             if pkg-config --exists libsecret-1 && command -v xvfb-run >/dev/null; then
+              # The log first: the wait step prints it once the status is there.
+              echo "This fleet runner's host has libsecret-1-dev, pkg-config and xvfb already." > "$RUNNER_TEMP/apt.log"
               echo 0 > "$RUNNER_TEMP/apt-status"
             else
               echo "This fleet runner's host lacks some of: libsecret-1-dev pkg-config xvfb (.github/fork-fleet.md)" > "$RUNNER_TEMP/apt.log"
@@ -1054,8 +1222,11 @@ jobs:
           # Lint saves the pnpm store and node_modules; the others only restore them.
           save-pnpm-store: false
 
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache Electron download
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: electron_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/electron
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/.pnpm/electron@*/node_modules/electron/package.json') }}
@@ -1064,13 +1235,23 @@ jobs:
         id: electron
         run: vp run --filter @t3tools/desktop ensure:electron
 
+      - name: Save Electron download
+        if: steps.electron_cache.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/electron
+          key: ${{ steps.electron_cache.outputs.cache-primary-key }}
+
       # Upstream reads a private remote task cache (a secret the fork has not
       # got). Here vp's local task cache is kept between runs instead: vp
       # fingerprints each task's inputs, so a restored entry only replays a
       # task whose inputs are unchanged. A new lockfile starts a fresh cache.
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache vp tasks
+        id: vp_tasks
         if: needs.changes.outputs.typecheck != 'false'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vite/task-cache
           key: vp-tasks-v1-typecheck-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}-${{ github.sha }}
@@ -1097,21 +1278,11 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
         timeout-minutes: 5
         run: |
-          until test -s "$RUNNER_TEMP/apt-status"; do sleep 1; done
+          # Give up before the step timeout so a stuck install still prints its log.
+          for _ in $(seq 280); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
           cat "$RUNNER_TEMP/apt.log"
+          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 280s"; exit 1; }
           exit "$(cat "$RUNNER_TEMP/apt-status")"
-
-      # The wait above has no output of its own when it times out (a stalled mirror, 2026-11-29):
-      # show what apt was doing. A finished install already printed its whole log, so this stays quiet then.
-      - name: Show the browser secret helper install log after a timeout
-        if: ${{ !cancelled() && steps.apt.outcome == 'failure' }}
-        timeout-minutes: 1
-        run: |
-          if test -s "$RUNNER_TEMP/apt-status"; then exit 0; fi
-          echo "::error::The browser secret helper install did not finish in 5 minutes; the last lines of its log:"
-          tail -n 60 "$RUNNER_TEMP/apt.log" 2>/dev/null || echo "(no apt.log)"
-          echo "apt processes still running:"
-          pgrep -a 'apt|dpkg|http' || echo "(none)"
 
       - name: Build desktop pipeline
         id: build
@@ -1151,17 +1322,27 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.changes.outputs.test_web != 'false' }}
         run: echo "version=$(node -p "require('./apps/web/node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
 
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache Chromium
         id: chromium_cache
         if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.changes.outputs.test_web != 'false' }}
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
 
       - name: Install Chromium for the built web client boot check
+        id: chromium_install
         if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.changes.outputs.test_web != 'false' && steps.chromium_cache.outputs.cache-hit != 'true' }}
         run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
+
+      - name: Save Chromium
+        if: ${{ !cancelled() && steps.chromium_install.outcome == 'success' && runner.environment == 'github-hosted' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.chromium_cache.outputs.cache-primary-key }}
 
       - name: Install missing Chromium system dependencies
         if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.changes.outputs.test_web != 'false' }}
@@ -1185,6 +1366,13 @@ jobs:
           cat "$RUNNER_TEMP/typecheck.log"
           exit "$(cat "$RUNNER_TEMP/typecheck-status")"
 
+      - name: Save vp tasks
+        if: needs.changes.outputs.typecheck != 'false' && steps.vp_tasks.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: node_modules/.vite/task-cache
+          key: ${{ steps.vp_tasks.outputs.cache-primary-key }}
+
       # Last: the numbers since the start step in the log, and as a notice when the job did not succeed.
       - name: Note memory pressure at the end
         timeout-minutes: 1
@@ -1200,7 +1388,7 @@ jobs:
   test:
     name: Test ${{ matrix.shard }}
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test != 'false') }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
     timeout-minutes: 15
@@ -1246,6 +1434,8 @@ jobs:
           # A fleet runner has no sudo: its host must have the packages already.
           if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
             if pkg-config --exists libsecret-1; then
+              # The log first: the wait step prints it once the status is there.
+              echo "This fleet runner's host has libsecret-1-dev and pkg-config already." > "$RUNNER_TEMP/apt.log"
               echo 0 > "$RUNNER_TEMP/apt-status"
             else
               echo "This fleet runner's host lacks some of: libsecret-1-dev pkg-config (.github/fork-fleet.md)" > "$RUNNER_TEMP/apt.log"
@@ -1269,9 +1459,12 @@ jobs:
           # Lint saves the pnpm store and node_modules; the others only restore them.
           save-pnpm-store: false
 
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache Electron download
+        id: electron_cache
         if: steps.shard.outputs.any == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/electron
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/.pnpm/electron@*/node_modules/electron/package.json') }}
@@ -1279,6 +1472,13 @@ jobs:
       - name: Ensure Electron runtime is installed
         if: steps.shard.outputs.any == 'true'
         run: vp run --filter @t3tools/desktop ensure:electron
+
+      - name: Save Electron download
+        if: steps.shard.outputs.any == 'true' && steps.electron_cache.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/electron
+          key: ${{ steps.electron_cache.outputs.cache-primary-key }}
 
       - name: Test preview artifact validation
         if: matrix.shard == 1
@@ -1308,21 +1508,11 @@ jobs:
         if: steps.shard.outputs.any == 'true'
         timeout-minutes: 5
         run: |
-          until test -s "$RUNNER_TEMP/apt-status"; do sleep 1; done
+          # Give up before the step timeout so a stuck install still prints its log.
+          for _ in $(seq 280); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
           cat "$RUNNER_TEMP/apt.log"
+          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 280s"; exit 1; }
           exit "$(cat "$RUNNER_TEMP/apt-status")"
-
-      # The wait above has no output of its own when it times out (a stalled mirror, 2026-11-29):
-      # show what apt was doing. A finished install already printed its whole log, so this stays quiet then.
-      - name: Show the browser secret helper install log after a timeout
-        if: ${{ failure() && steps.apt.outcome == 'failure' }}
-        timeout-minutes: 1
-        run: |
-          if test -s "$RUNNER_TEMP/apt-status"; then exit 0; fi
-          echo "::error::The browser secret helper install did not finish in 5 minutes; the last lines of its log:"
-          tail -n 60 "$RUNNER_TEMP/apt.log" 2>/dev/null || echo "(no apt.log)"
-          echo "apt processes still running:"
-          pgrep -a 'apt|dpkg|http' || echo "(none)"
 
       # Fork only, as upstream's Test Server: Vitest's module cache (transformed files, keyed
       # inside by each file's content, the config and Vitest's version), saved only by pushes
@@ -1341,6 +1531,8 @@ jobs:
       - name: Test
         if: steps.shard.outputs.any == 'true'
         env:
+          # Fork: no git auto maintenance in the repositories a test makes (fork-ci-git-template/config).
+          GIT_TEMPLATE_DIR: ${{ github.workspace }}/.github/scripts/fork-ci-git-template
           WHOLE: ${{ steps.shard.outputs.whole }}
           SPLIT: ${{ steps.shard.outputs.split }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
@@ -1368,8 +1560,10 @@ jobs:
           done
           exit "$status"
 
+      # Saved by a push to main and by Fork tests daily (a schedule, always on main, so pull requests read it too):
+      # a push whose tree was already tested skips this job, so the daily run keeps main's entry at most a day old.
       - name: Save Vitest module cache
-        if: steps.shard.outputs.any == 'true' && github.event_name == 'push'
+        if: steps.shard.outputs.any == 'true' && (github.event_name == 'push' || github.event_name == 'schedule') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1388,7 +1582,7 @@ jobs:
   test_web:
     name: Test Web ${{ matrix.shard }}
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test_web != 'false') }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test_web != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
     timeout-minutes: 15
@@ -1428,9 +1622,11 @@ jobs:
         id: playwright_version
         run: echo "version=$(node -p "require('./apps/web/node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
 
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache Chromium
         id: chromium_cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
@@ -1438,6 +1634,13 @@ jobs:
       - name: Install Chromium for web browser tests
         if: steps.chromium_cache.outputs.cache-hit != 'true'
         run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
+
+      - name: Save Chromium
+        if: steps.chromium_cache.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.chromium_cache.outputs.cache-primary-key }}
 
       - name: Install missing Chromium system dependencies
         run: |
@@ -1476,8 +1679,9 @@ jobs:
         working-directory: apps/web
         run: eval "$(jq -r .scripts.test package.json) --shard=$SHARD"
 
+      # A push to main or Fork tests daily saves (as the test job's step says).
       - name: Save Vitest module cache
-        if: github.event_name == 'push'
+        if: (github.event_name == 'push' || github.event_name == 'schedule') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1500,7 +1704,7 @@ jobs:
   test_server:
     name: Test Server ${{ matrix.shard }}
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test_server != 'false') }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test_server != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
     timeout-minutes: 20
@@ -1540,8 +1744,11 @@ jobs:
       # got). Here vp's local task cache is kept between runs instead: vp
       # fingerprints each task's inputs, so a restored entry only replays a
       # task whose inputs are unchanged. A new lockfile starts a fresh cache.
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache vp tasks
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: vp_tasks
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vite/task-cache
           key: vp-tasks-v1-server-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}-${{ github.sha }}
@@ -1551,9 +1758,11 @@ jobs:
         id: playwright_version
         run: echo "version=$(node -p "require('./apps/server/node_modules/playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
 
+      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
+      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
       - name: Cache Chromium
         id: chromium_cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
@@ -1561,6 +1770,13 @@ jobs:
       - name: Install Chromium for server browser integration tests
         if: steps.chromium_cache.outputs.cache-hit != 'true'
         run: node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
+
+      - name: Save Chromium
+        if: steps.chromium_cache.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.chromium_cache.outputs.cache-primary-key }}
 
       - name: Install missing Chromium system dependencies
         run: |
@@ -1597,12 +1813,20 @@ jobs:
             --uncached apps/server/integration/transferBudgetV2.integration.test.ts \
             --verify-hits 1 "${files[@]}"
 
+      # A push to main or Fork tests daily saves (as the test job's step says).
       - name: Save Vitest module cache
-        if: github.event_name == 'push'
+        if: (github.event_name == 'push' || github.event_name == 'schedule') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
           key: vitest-modules-server-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+
+      - name: Save vp tasks
+        if: steps.vp_tasks.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: node_modules/.vite/task-cache
+          key: ${{ steps.vp_tasks.outputs.cache-primary-key }}
 
       # integration/transferBudgetV2.integration.test.ts writes the report; exactly one shard
       # produces these files.
@@ -1644,98 +1868,12 @@ jobs:
           JOB_STATUS: ${{ job.status }}
         run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py end || echo "::warning::fork-ci-pressure: end stopped (exit $?), no numbers"'
 
-  rust:
-    name: Rust
-    needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.rust != 'false') }}
-    # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
-    runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')['rust'][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')['rust'][0], fromJSON(needs.changes.outputs.runners || '{}')['rust'][1], github.run_attempt)) || 'ubuntu-24.04' }}
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-          sparse-checkout: |
-            /*
-            !/.repos/
-            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
-          sparse-checkout-cone-mode: false
-
-      # Memory pressure from here on, for the one automatic re-run of an infrastructure failure
-      # (fork-ci-rerun.yml reads the note the end step leaves; fork-ci-pressure.py never fails the job,
-      # and one that hangs on a stalled machine is stopped after the `changes` job's probe_seconds with a warning:
-      # the tests still run).
-      - name: Note memory pressure at the start
-        timeout-minutes: 1
-        run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py start || echo "::warning::fork-ci-pressure: start stopped (exit $?), no numbers; the job goes on"'
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
-          components: rustfmt
-
-      # Fork only: cargo's downloaded crates and the crates' build output, read only for the same
-      # rustc and lockfiles and saved once for them, by a push to main. Cargo still rebuilds the
-      # crates themselves (the fresh checkout's sources are newer than every cached build) and
-      # runs every test.
-      - name: Resolve rustc version
-        id: rustc
-        run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore Cargo cache
-        id: cargo
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            native/resource-monitor/target
-            native/kde-snap-shot/target
-            native/hyprland-snap-shot/target
-          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-rustc${{ steps.rustc.outputs.version }}-${{ hashFiles('native/*/Cargo.lock') }}
-
-      - name: Check Rust formatting
-        run: |
-          for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
-            cargo fmt --manifest-path "native/$crate/Cargo.toml" -- --check
-          done
-
-      - name: Test Rust crates
-        run: |
-          for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
-            cargo test --locked --manifest-path "native/$crate/Cargo.toml"
-          done
-
-      - name: Save Cargo cache
-        if: github.event_name == 'push' && steps.cargo.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            native/resource-monitor/target
-            native/kde-snap-shot/target
-            native/hyprland-snap-shot/target
-          key: ${{ steps.cargo.outputs.cache-primary-key }}
-
-      # Last: the numbers since the start step in the log, and as a notice when the job did not succeed.
-      - name: Note memory pressure at the end
-        timeout-minutes: 1
-        if: ${{ always() && hashFiles('.github/scripts/fork-ci-pressure.py') != '' }}
-        env:
-          JOB_STATUS: ${{ job.status }}
-        run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py end || echo "::warning::fork-ci-pressure: end stopped (exit $?), no numbers"'
-
   # Upstream runs this on macOS 26. GitHub-hosted macOS minutes are free on a
   # public repository; it runs only for native mobile sources or a workflow change.
   mobile_native_static_analysis:
     name: Mobile Native Static Analysis
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.mobile_native != 'false') }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.mobile_native != 'false' && !needs.changes.outputs.tested_by) }}
     runs-on: macos-26
     timeout-minutes: 15
     steps:
@@ -1752,7 +1890,8 @@ jobs:
         uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1
         with:
           node-version-file: package.json
-          cache: true
+          # Fork: a fleet job never saves a cache (fork-ci-cache-keys.cjs, hostedSaves).
+          cache: ${{ runner.environment == 'github-hosted' }}
           run-install: |
             args:
               - --filter=@t3tools/scripts...
@@ -1762,49 +1901,6 @@ jobs:
 
       - name: Lint mobile native sources
         run: vp run lint:mobile
-
-  release_smoke:
-    name: Release Smoke
-    needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.release_smoke != 'false') }}
-    # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
-    runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')['release_smoke'][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')['release_smoke'][0], fromJSON(needs.changes.outputs.runners || '{}')['release_smoke'][1], github.run_attempt)) || 'ubuntu-24.04' }}
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-          sparse-checkout: |
-            /*
-            !/.repos/
-            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
-          sparse-checkout-cone-mode: false
-
-      # Memory pressure from here on, for the one automatic re-run of an infrastructure failure
-      # (fork-ci-rerun.yml reads the note the end step leaves; fork-ci-pressure.py never fails the job,
-      # and one that hangs on a stalled machine is stopped after the `changes` job's probe_seconds with a warning:
-      # the tests still run).
-      - name: Note memory pressure at the start
-        timeout-minutes: 1
-        run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py start || echo "::warning::fork-ci-pressure: start stopped (exit $?), no numbers; the job goes on"'
-
-      - name: Setup Vite+
-        uses: ./.github/actions/fork-setup-ci-deps
-        with:
-          # Lint saves the pnpm store and node_modules; the others only restore them.
-          save-pnpm-store: false
-
-      - name: Exercise release-only workflow steps
-        run: node scripts/release-smoke.ts
-
-      # Last: the numbers since the start step in the log, and as a notice when the job did not succeed.
-      - name: Note memory pressure at the end
-        timeout-minutes: 1
-        if: ${{ always() && hashFiles('.github/scripts/fork-ci-pressure.py') != '' }}
-        env:
-          JOB_STATUS: ${{ job.status }}
-        run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py end || echo "::warning::fork-ci-pressure: end stopped (exit $?), no numbers"'
 
   # The one check a ruleset requires. Fails when any job fails or is cancelled,
   # or is skipped without a reason: `changes` said its gates were not needed,
@@ -1832,9 +1928,7 @@ jobs:
         test,
         test_web,
         test_server,
-        rust,
         mobile_native_static_analysis,
-        release_smoke,
       ]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1858,11 +1952,9 @@ jobs:
             test: "the change affects no package this job tests",
             test_web: "the change affects nothing @t3tools/web depends on",
             test_server: "the change affects nothing t3 (apps/server) depends on",
-            rust: "the change touches none of the native Rust crates",
             mobile_native_static_analysis: (if $release == "true"
               then "release run: upstream release.yml has no macOS lint"
               else "no native mobile source, Brewfile or CI workflow changed" end),
-            release_smoke: "the change does not affect scripts/",
             secrets: "release run: the commit was scanned on its way to main",
             outside_pr: "not a pull request from another fork",
             fleet_watch: "no job of this run went to the fleet",
@@ -1874,11 +1966,17 @@ jobs:
             echo "| Job | Result | Why skipped |"
             echo "| --- | --- | --- |"
             echo "$RESULTS" | jq -r --arg release "$RELEASE_RUN" "$why as \$why
+              | (.changes.outputs.tested_by // \"\") as \$by
               | to_entries[]
-              | \"| \(.key) | \(.value.result) | \(if .value.result == \"skipped\" then (\$why[.key] // \"no reason: fails\") else \"\" end) |\""
+              | \"| \(.key) | \(.value.result) | \(if .value.result == \"skipped\" then (if \$by != \"\" and (.key | IN(\"outside_pr\", \"fleet_watch\") | not) then \"tree already tested by run \(\$by)\" else (\$why[.key] // \"no reason: fails\") end) else \"\" end) |\""
             if [[ "$(echo "$RESULTS" | jq -r '.changes.outputs.fork_only')" == true ]]; then
               echo
               echo "Fork-only pull request: every changed path is fork-owned (.github/fork-owned-paths.txt), so the app jobs were skipped."
+            fi
+            by=$(echo "$RESULTS" | jq -r '.changes.outputs.tested_by // ""')
+            if [[ -n "$by" ]]; then
+              echo
+              echo "Tree already tested: [run $by]($(echo "$RESULTS" | jq -r '.changes.outputs.tested_by_url // ""')) tested this push's tree green in full, so its test jobs were skipped (the Changes job's summary says why; \"Re-run all jobs\" of this run tests again, \"Re-run failed jobs\" skips again)."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           # An outside pull request fails here whatever the other jobs did.
@@ -1889,7 +1987,9 @@ jobs:
           # A job may skip only when `changes` said every gate it represents was
           # not needed (gates are keyed by job name, except merged Build and the
           # macOS lint), or, for the secret scan, in a release run. outside_pr
-          # passes by being skipped (outside pull requests stopped above).
+          # passes by being skipped (outside pull requests stopped above). A push
+          # whose tree a green full-suite run tested (`tested_by`, #1390) skips
+          # every test job; the secret scan and fork_checks_ran still run there.
           echo "$RESULTS" | jq -e --arg release "$RELEASE_RUN" '.changes.outputs as $gates
             | {build: ["build", "typecheck", "desktop_launch"], mobile_native_static_analysis: ["mobile_native"]} as $renamed
             | all(to_entries[];
@@ -1897,6 +1997,8 @@ jobs:
                 else .value.result == "success"
                   or (.value.result == "skipped"
                     and (if .key == "secrets" then $release == "true"
+                         elif .key == "fork_checks_ran" or .key == "changes" then false
+                         elif ($gates.tested_by // "") != "" then true
                          else (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false")) end)) end)' > /dev/null
 
       # What every listed fork test ran (#664): each job that runs them uploads its runner's records
@@ -1906,12 +2008,15 @@ jobs:
       # Red: a job or leg with no records, a listed test with no record (or two), one that failed, showed no
       # test count, ran none, or skipped other tests than exactly those its `fork-ci: may skip <test>` lines
       # name (each skip by name; an own run: none).
+      # A push whose tree was already tested (`tested_by`) ran no listed test: nothing to check here.
       - name: Download the fork test records
+        if: ${{ !needs.changes.outputs.tested_by }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: fork-test-records-*
           path: ${{ runner.temp }}/fork-test-records
       - name: Require a record of every listed fork test
+        if: ${{ !needs.changes.outputs.tested_by }}
         env:
           RECORDS: ${{ runner.temp }}/fork-test-records
           RUN_ID: ${{ github.run_id }}
@@ -2082,8 +2187,8 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # The main commit this run tested (the `changes` job's `tested` step), for the merge conveyor (#862): it
-      # reads this notice from the fork-ci-result check of a green head. The job's last step, with no `if`: it runs
-      # only when every step before it passed (the refusal of an outside pull request, every job passed, every
+      # reads this notice from the fork-ci-result check of a green head. Like the two steps after it, with no `if`: it
+      # runs only when every step before it passed (the refusal of an outside pull request, every job passed, every
       # listed test's record, the transfer measurements), so a red or cancelled result never carries the notice.
       # None, no notice: the conveyor reruns.
       - name: Tested main
@@ -2096,3 +2201,73 @@ jobs:
           else
             echo "Tested main: none (this run tested no main commit)" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      # Was this run a full suite (#1390 tier 2)? Every gate of `changes` on and every package, every test job green
+      # (all but those in NOT_SUITE), not itself a skip (`tested_by`). Yes: `mark` is `<tree> full suite`, plus
+      # ` + macOS lint` when that job passed, and the next step, the job's last, is named `Tested tree <mark>`, so a
+      # push to main with this tree finds it in the jobs API (.github/scripts/fork-tested-tree.py) and skips its test
+      # jobs. A `changes` output this step does not know makes no run a full suite until it is named here (fail
+      # closed: a new gate must say what a full suite is). Inline: this job checks nothing out. With no `if`, like
+      # `Tested main`: it runs only when every check above passed. Never fails the run.
+      # Test: fork-tested-tree.test.py.
+      - name: Full suite
+        id: suite
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 -I - <<'SUITE'
+          import json, os, re
+
+          # `changes` outputs that say which jobs run and how much: a full suite has each exactly so.
+          FULL = {'typecheck': 'true', 'build': 'true', 'desktop_launch': 'true', 'test': 'true', 'test_web': 'true',
+                  'test_server': 'true', 'rust': 'true', 'release_smoke': 'true', 'test_packages': ''}
+          # `changes` outputs that do not narrow the suite (the macOS lint is judged by its job's result).
+          NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
+                       'tested_main', 'probe_seconds', 'tested_tree', 'tested_by', 'tested_by_url'}
+          # Jobs a full suite need not have passed: no test of the tree (the outside refusal, the fleet's watcher, the
+          # pull_request_target check, the secret scan, which a release run skips and a skipping push still runs), or
+          # judged apart (the macOS lint, which runs only for some changes).
+          NOT_SUITE = {'outside_pr', 'fleet_watch', 'fork_checks_ran', 'secrets', 'mobile_native_static_analysis'}
+
+          def judge(results):
+              if not isinstance(results, dict) or not isinstance(results.get('changes'), dict):
+                  return '', 'no job results'
+              gates = results['changes'].get('outputs')
+              if results['changes'].get('result') != 'success' or not isinstance(gates, dict):
+                  return '', 'the changes job did not pass'
+              if gates.get('tested_by'):
+                  return '', f'this run skipped its test jobs: run {gates["tested_by"]} had tested the tree'
+              tree = gates.get('tested_tree', '')
+              if not re.fullmatch(r'[0-9a-f]{40}', tree):
+                  return '', 'the tested tree is unknown'
+              unknown = sorted(set(gates) - set(FULL) - NOT_SCOPE)
+              if unknown:
+                  return '', f'changes output {", ".join(unknown)} is not known to this step'
+              narrowed = sorted(k for k, want in FULL.items() if gates.get(k, '') != want)
+              if narrowed:
+                  return '', f'not every job or package ran ({", ".join(narrowed)})'
+              suite = sorted(set(results) - NOT_SUITE - {'changes'})
+              if not suite:
+                  return '', 'no test job'
+              red = [k for k in suite if not (isinstance(results[k], dict) and results[k].get('result') == 'success')]
+              if red:
+                  return '', f'not passed: {", ".join(red)}'
+              macos = (results.get('mobile_native_static_analysis') or {}).get('result') == 'success'
+              return f'{tree} full suite' + (' + macOS lint' if macos else ''), ''
+
+          try:
+              mark, why = judge(json.loads(os.environ.get('RESULTS') or 'null'))
+          except Exception as e:   # no mark, never a red result
+              mark, why = '', f'the job results are unreadable ({type(e).__name__})'
+          print(f'Full suite: {mark or "no (" + why + ")"}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              f.write(f'mark={mark}\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+              f.write(f'Tested tree: `{mark}`\n' if mark else f'Tested tree: none ({why})\n')
+          SUITE
+
+      # The mark in this step's name (the jobs API shows evaluated step names); `none` when the run was no full suite.
+      - name: Tested tree ${{ steps.suite.outputs.mark || 'none' }}
+        env:
+          MARK: ${{ steps.suite.outputs.mark }}
+        run: echo "Tested tree ${MARK:-none}"

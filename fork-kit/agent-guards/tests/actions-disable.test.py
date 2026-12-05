@@ -7,7 +7,7 @@ actionsDisable.refuseScripts names one script (example_garden.py --fix); the run
 
 (a test runner handed the folder, not `python3 this-file` from an agent's shell: the guard reads the script files an
 agent runs, and this one is full of the patterns it refuses.)"""
-import datetime as dt, json, os, re, subprocess, sys, tempfile, time, unittest
+import datetime as dt, json, os, re, shlex, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -732,6 +732,19 @@ ATTACKS = {
         'printf -v c \'gh workflow %sable 1\' dis; eval "$c"',
         "printf 'gh api -X PUT repos/a/b/actions/perm%sions -F enabled=false' iss | sh",
     ],
+    # #1208 fix round 1: a script name the guard cannot spell out, in every shape the two lenses found (FILES holds
+    # sub/dis.sh, which makes the refused call); each also stays off the fast path (fast.test.py runs these too)
+    'a script name the guard cannot spell out (#1208)': [
+        'bash sub/*', 'bash s*/*', 'bash */*', 'sh ./sub/*.*', 'source sub/???.??', '. sub/[d]*', './sub/*',
+        'bash "$PWD/sub/dis.sh"', '"$PWD/sub/dis.sh"', 'bash "$(pwd)/sub/../sub/dis.sh"', 'bash */dis.sh',
+        'bash -e sub/d*.sh', 'bash -i sub/d*.sh', 'bash -l "$PWD/sub/dis.sh"', 'dash -e sub/d*.sh',
+        'bash -O extglob sub/dis.sh', 'bash +O nullglob sub/dis.sh', 'bash --rcfile /dev/null sub/dis.sh',
+        'bash -$X sub/ok.sh', 'bash $OPTS sub/dis.sh',
+        'bash < sub/d*.sh', 'cat sub/d*.sh | bash',
+        'shopt -s extglob\nbash sub/@(dis).sh', 'bash -O extglob -c "bash sub/+(d)is.sh"',
+        'for d in */; do bash "$d/dis.sh"; done', 'for f in "$PWD"/sub/d*.sh; do bash "$f"; done',
+        'eval bash sub/dis.sh', 'cd "$X" && bash dis.sh', 'cd s*b && bash dis.sh', 'cd "$(echo sub)" && ./d*.sh',
+    ],
 }
 
 # Harmless, but refused: the guard cannot prove it from the text. Each refusal says what to change (the hint).
@@ -757,6 +770,10 @@ OVER_REFUSED = [
     ('printf "%s\\n" 12 | xargs gh', 'literal words'),
     ("echo 'gh pr list' | bash", 'plain Bash'),
     ("sometool commit -m 'fix the guard' tests/test_guard.py", 'name its folder'),
+    # #1208 fix round 1 (guards refuse, not trust): a script name the guard cannot follow to every file it can be
+    ('cd "$X" && bash vars.sh', 'cd /full/path'),        # a folder the guard cannot know
+    ('bash -$X vars.sh', "shell's flags out"),           # a shell flag that may take the next word
+    ('zsh -9 vars.sh', "shell's flags out"),             # a flag letter the guard does not know
 ]
 
 # What still has to pass: reads, the re-enable, and ordinary writes that only look alike.
@@ -1134,17 +1151,44 @@ class AttackTest(Case):
         self.assertLessEqual(self.g.BUDGET, 5.0)   # #1752: well under the 10 s limit the hook is registered with
 
     def test_a_script_is_read_once_however_often_it_is_run(self):
-        # a script that runs its helper two hundred times (and itself) must not take two hundred reads
-        import time
+        # a script that runs its helper two hundred times (and itself) must not take two hundred reads. Counted, not
+        # timed: a fixed time bound failed on a slow runner (1.52 s against 1.5 s) for code it does not touch
+        import collections
         self.write('helper.sh', '#!/bin/sh\n' + 'gh pr view "$1" --json state\n' * 40)
         self.write('big.sh', '#!/bin/sh\n' + './helper.sh 1\n' * 200 + './big.sh again\n')
-        t = time.monotonic()
-        self.assertIsNone(self.decide('./big.sh'))
-        self.assertLess(time.monotonic() - t, 4)   # timing: one read per script; 200 reads would take far longer
+        real, files = self.g.file_reason_now, collections.Counter()
+        with mock.patch.object(self.g, 'file_reason_now', lambda p, *a: files.update([p]) or real(p, *a)):
+            self.assertIsNone(self.decide('./big.sh'))
+        self.assertEqual(files[os.path.join(self.dir, 'helper.sh')], 1, 'helper.sh read for each of its 200 runs')
         self.write('helper.sh', '#!/bin/sh\ngh workflow disable "$1"\n')
         why = self.decide('./big.sh')
         self.assertIn('big.sh', why)
         self.assertIn('helper.sh', why)   # the reason names the script that holds the call
+        # #1094: and a function once per call words: one helper called 27 times with made words, each calling three
+        # helpers that call more (2.6 s when each call read every body again; the hook's budget is 5 s)
+        opts = 'while [ $# -gt 0 ]; do case $1 in -n) n=$2; shift 2 ;; *) shift ;; esac; done'
+        checks = '; '.join(f'check {a}"$@"' for a in ('-n "$n" ', '', '-q ', '-n x ', '-q -n y ', '-v ', '-n z ',
+                                                      '-q -v '))
+        fns = {'log': 'printf "%s\\n" "$*" >&2', 'die': 'log "error: $*"; exit 1',
+               'check': f'local n=; {opts}; [ -n "$n" ] || die "no -n: $*"; log "checked $n" "$@"',
+               **{f'leaf_{k}': f'local n=; {opts}; {checks}; log "{k}: $n" "$@"' for k in 'abc'},
+               'helper': f'local step=$1; shift; {opts}; leaf_a -n "$step" "$@"; leaf_b "$@"; leaf_c "$step" "$@"'}
+        ops = '\n'.join(['#!/bin/bash'] + [f'{f}() {{ {b}; }}' for f, b in fns.items()] +
+                        [f'helper step{i} -n "$(date +%s)" "$(hostname)" a b' for i in range(27)]) + '\n'
+        self.write('ops.sh', ops)
+        real, calls = self.g.call_reason_now, collections.Counter()   # one reading of a function with a call's words
+
+        def spy(toks, h, env, ctx, texts, cue, stack):
+            calls.update([(tuple(toks), texts, cue, stack)])
+            return real(toks, h, env, ctx, texts, cue, stack)
+        with mock.patch.object(self.g, 'call_reason_now', spy):
+            self.assertIsNone(self.decide('bash ops.sh'))
+        # the same call (words, texts, cue, the functions it runs through) is read once: ~12700 readings, none twice;
+        # read again for each call, it was ~270000 readings, one of them 14580 times
+        (toks, *_), n = calls.most_common(1)[0]
+        self.assertEqual(n, 1, f'{" ".join(toks)[:80]} read {n} times')
+        self.write('ops.sh', ops.replace('log() { printf', 'log() { gh "$@"; printf'))
+        self.assertIn('`helper`', self.decide('bash ops.sh') or '')   # gh "$@" down there still refuses
 
     def test_an_exact_copy_of_the_guard_is_the_guard(self):
         # the repo copy next to the installed one: running it (for a manual check) is not "a script that disables"
@@ -1232,6 +1276,27 @@ class GuardTest(Case):
                     'python3 missing.py', 'bash'):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.decide(cmd), cmd)
+        # A message is data next to a command that does not read it back; one that the same text runs as a
+        # script (the stored COMMIT_EDITMSG) is shell text.
+        self.write('move', '#!/bin/sh\ngh workflow dis' + 'able 1\n')
+        self.write('gradlew', '#!/bin/sh\neval "set -- $(printf "%s\\n" "$@")"\nexec java "$@"\n')   # Gradle's wrapper
+        self.write('scripts/a.sh', '#!/bin/sh\necho a\n')
+        for cmd, refused in (('git commit -m "fix: run gradlew in CI" && bash -n scripts/a.sh', False),
+                             ('git add -A && git commit -m "call ./gradlew test in ci" && bash -n scripts/a.sh', False),
+                             ('echo "./gradlew build"; bash -n gradlew', False),
+                             ('git commit -m "fix ./move flags" && git push', False),
+                             ('git commit -m "fix ./move flags" && pnpm test', False),
+                             ('git commit -m "fix ./move flags"; ./scripts/a.sh', False),
+                             ('echo "use: move --help"; bash -c ":"', False),
+                             ('git commit -m "./move --help" | wc -l', False),
+                             ('git commit -m "./move --help" && sh .git/COMMIT_EDITMSG', True),
+                             ('git commit -m "./move --help"; . ./.git/COMMIT_EDITMSG', True),
+                             ('git commit -m "./move --help" && python3 .git/COMMIT_EDITMSG', True),
+                             ('git commit -m "./move --help" && bash -c "$(cat .git/COMMIT_EDITMSG)"', True),
+                             ('git commit -m "./move --help" && sh "$(git rev-parse --git-dir)/COMMIT_EDITMSG"', True),
+                             ('git commit -m "./move --help" && bash < .git/COMMIT_EDITMSG', True)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(refused, self.decide(cmd) is not None, cmd)
         # Code in another language that names a guarded token: the guard reads shell, not Python, so it cannot
         # tell the mention from the call (lens round on #1543: requests.delete(...) of branch protection passed).
         # Known over-refusal; the tests of such a tool run through run_tests.py, which is read and names none.
@@ -2160,6 +2225,15 @@ class LensSecurityR2Test(Case):
         self.assert_passed(['. ./ok.env; claude -p x', '. ./venv/bin/activate && python3 -V',
                             'env -S \'A=1 claude -p x\'', 'source ./e.env && claude --version',
                             'bash -lc \'claude -p x\'', 'bash -ic \'ls\''])
+        # a `.` that is an argument sources nothing (11-30 false match: `jq -e . "$tmp"` in a chain refused the
+        # `claude` in a wrapper it runs); a script the agent can write that sources an unnamed file stays refused
+        self.agents()
+        self.write('wrap.sh', '#!/bin/sh\nexec claude -p "$@"\n')
+        self.write('src.sh', '#!/bin/sh\n. "$F"\nexec claude -p x\n')
+        self.write('chain.sh', 'put(){ jq -e . "$tmp" >/dev/null && find . -name x; }\nput\nbash ./wrap.sh hi\n')
+        self.assert_passed(['jq -e . "$F"; claude -p x', 'find . -name x; claude -p x', 'bash chain.sh'])
+        self.assert_refused(['bash src.sh', '$B . "$F"; claude -p x', 'builtin . "$F"; claude -p x'],
+                            'cannot name')
         # the agents' user's own shell start files: a session the Bash tool or `bash -l` starts may read them
         self.write('.bashrc', 'export CLAUDE_CODE_SIMPLE=1\n', 0o644)
         self.assert_refused(['claude -p x', 'bash -lc \'claude -p x\'', 'bash -ic \'claude -p x\''],
@@ -3519,7 +3593,8 @@ class Issue999Test(Case):
                      'python3 -c "$(< d.txt)"', 'cat q.txt | xargs -L1 env', 'cat d.txt | xargs -L1 env',
                      'xargs -a q.txt sh -c', 'xargs -a q.txt -I{} sh -c "{}"', 'xargs -a d.txt -L1 env',
                      'xargs --arg-file=q.txt -L1 env', 'cat q.txt | xargs -I{} sh -c "{}"')
-        self.passes('sort notes.md | bash', 'sort q.txt | head -1', 'nl q.txt | cut -f2', 'cat notes.md | sudo -s',
+        self.refused('sort notes.md | bash')   # #1208: sort is no stage the guard works out (Issue1208AllowListTest)
+        self.passes('cat notes.md | bash', 'sort q.txt | head -1', 'nl q.txt | cut -f2', 'cat notes.md | sudo -s',
                     'bash -c "$(< notes.md)"', 'cat ids.txt | xargs -L1 env', 'xargs -a ids.txt -L1 echo',
                     'cat q.txt | sudo tee out.txt >/dev/null', 'sort q.txt > sorted.txt', 'x=$(< notes.md); echo "$x"',
                     'xargs -a q.txt echo', 'grep -c fix q.txt')
@@ -3611,7 +3686,10 @@ class Pr1041Round1Test(Case):
                      "perl -pe '' q.txt | bash", 'awk 1 < q.txt | bash', 'sort q.txt | at now', 'sort q.txt | batch',
                      'sort q.txt | flock L sh', 'sort q.txt | sudo su', 'sort q.txt | su', 'sort q.txt | make -f -',
                      'sort q.txt > r.sh; bash r.sh', 'sort -o r.sh q.txt; bash r.sh', 'su - x < q.txt')
-        self.passes('awk 1 notes.md | bash', 'sort notes.md | bash', "awk '{print $1}' q.txt", 'sed -n 1p q.txt',
+        # since #1208 only stages whose output the guard works out feed a shell (echo, cat, < file, tee, tr -d '\r'):
+        # a harmless file through awk or sort into bash is refused too (Issue1208AllowListTest)
+        self.refused('awk 1 notes.md | bash', 'sort notes.md | bash')
+        self.passes("awk '{print $1}' q.txt", 'sed -n 1p q.txt', 'cat notes.md | bash',
                     'grep -n fix q.txt', 'git log --oneline | head', 'sort -u ids.txt -o ids.txt')
 
     def test_4_rsync_into_a_path_folder_like_cp_r(self):
@@ -4425,7 +4503,7 @@ class Pr1261Round2Test(Case):
         f'f() {{ {C}; }}; f', f'( {C} )', f'{{ {C}; }}', f'if true; then {C}; fi', f'coproc {C}', f'timeout 5 {C}',
         f"sudo bash -c '{C}'", f"watch -n1 '{C}'", f"ssh host '{C}'", f"script -qc '{C}' /dev/null",
         f"git -c alias.x='!{C}' x", f"trap '{C}' EXIT", f"env -S '{C}'",
-        f"find . -maxdepth 0 -exec bash -c '{C}' \;", f"printf 'x\\0' | xargs -0 bash -c '{C}'",
+        f"find . -maxdepth 0 -exec bash -c '{C}' \\;", f"printf 'x\\0' | xargs -0 bash -c '{C}'",
         'xargs -a args.txt gh', f'shopt -s expand_aliases; alias g=gh; g {C[3:]}',
         """bash -c '"$@"' _ "$(command -v gh)" $(cat args.txt) 1""",
         """bash -c '"$0" "$@"' "$(command -v gh)" $(cat args.txt) 1""",
@@ -4505,15 +4583,35 @@ printf 'token: %s characters\n' "${#token}"
                             'ghq pr view "$1"\nghq api "repos/$(git config x)/pulls" -q .[].number\n')
         self.write('wc.sh', '#!/bin/bash\ngh() { printf "gh %s\\n" "$*" >&2; command gh "$@"; }\nset -- 12\n'
                             'gh pr view "$1"\n')
+        # #1094, words a long ops script makes beside gh's: flock's lock and -w value, an array of fixed -E pairs
+        # before systemd-run's program
+        made = '#!/bin/bash\nx=$(gh pr view 1 -q .title)\nv=$(date)\n'
+        harmless = {'wq.sh': 'flock -w 100 "$lock" || exit 1\n',
+                    'we.sh': 'P=(-E A="$v" -E B="$x")\nsystemd-run --user -q "${P[@]}" -E N="$v" /opt/ops.sh "$x"\n'}
+        for name, text in harmless.items():
+            self.write(name, made + text)
         self.check(['bash wp.sh pr list', 'bash ws.sh 12', 'bash wf.sh', 'bash wc.sh', 'source wf.sh',
-                    'bash install-fork-runner.sh --help', 'bash install-fork-runner.sh o/r linux'], False)
+                    'bash install-fork-runner.sh --help', 'bash install-fork-runner.sh o/r linux'] +
+                   [f'bash {name}' for name in harmless], False)
+        # their nearest dangerous shapes: the program after flock's lock made, an array that is not only option pairs,
+        # or one an alias may set (made by any means: here a command word from a variable)
+        for name, (old, new) in {'wq.sh': ('|| exit 1', '"$x" "$x"'), 'we.sh': ('-E B="$x"', '"$x"')}.items():
+            self.write(name, made + harmless[name].replace(old, new))
+        self.write('wa.sh', made + "shopt -s expand_aliases\na=alias\n$a f='P=(gh)'\nP=(-E A=1)\nf\n"
+                   'systemd-run "${P[@]}" workflow disable 1\n')
+        # case .. esac is read as on main, a pipe after an empty case too; and a pattern the guard cannot be sure of
+        self.write('g.sh', 'gh workflow disable 1\n')
+        case_rows = ['case x in esac|bash<g.sh', 'case x in y) :;; [[|x) base64 -d a | bash ;; esac']
         # the same wrappers handed made words, or called with them, are refused
         self.write('wg.sh', '#!/bin/bash\nghq() { gh "$@"; }\nprintf "%s\\n" start\nghq $(cat args.txt) 1\n')
         self.write('wr.sh', '#!/bin/bash\nrun() { "$@"; }\nrun make test\nrun $(cat args.txt) 1\n')
         self.write('wh.sh', '#!/bin/bash\nset -- $(cat args.txt)\ngh "$@" 1\n')
         self.write('wl.sh', '#!/bin/bash\nghq() { gh "$@"; }\n')
+        # a data word made a function is followed, as any function (#1429 skips data words, not functions)
+        self.write('we.sh', '#!/bin/bash\necho() { gh "$@"; }\nsay() { echo "$@"; }\nsay $(cat args.txt) 1\n')
         self.check(['bash wp.sh $(cat args.txt) 1', 'bash wg.sh', 'bash wr.sh', 'bash wh.sh',
-                    'source wl.sh && ghq $(cat args.txt) 1'], True)
+                    'source wl.sh && ghq $(cat args.txt) 1', 'bash wa.sh', 'bash we.sh'] +
+                   [f'bash {name}' for name in harmless] + case_rows, True)
 
     def test_the_fork_scripts_pass_when_run_directly(self):
         scripts = os.path.join(self.REPO, '.github', 'scripts')
@@ -4700,6 +4798,179 @@ class Pr1261Round4Test(Case):
         self.assertIsNotNone(self.decide('x=ls; x[ 0 ]=pr; gh "$x" view 1'))
 
 
+class Issue1208PipeIntoShellTest(Case):
+    """#1208, text into a shell's stdin, as an allow list (fix round 1). A shell that reads its script on stdin
+    (`.. | bash`, sh -s, sudo -s, `source /dev/stdin`, `sh -c sh`, `bash -c "$(cat)"`, a `while read; eval` loop) or
+    an interpreter that reads its program there (`.. | python3 -`) may be fed only by stages whose output the guard
+    works out: echo/printf words, a heredoc or <<< word, a file that cat or `< f` reads, through tee or
+    `tr -d '\\r'`. That text is read as the script (`cat a.sh | bash` as `bash < a.sh`). Any other stage is refused
+    (sed, awk, dd, rev, base64 -d, perl, python3, a group ..). A file the same command writes and then runs or feeds
+    to a shell gets what its writer hands on: the writer must be such a stage too. Each refused shape here passed on
+    main 2bc86aba45; the lens shapes (code and security, round 1) also passed on the PR's first head."""
+    DIS = 'gh workflow dis' + 'able 1'
+
+    def files(self):
+        import base64, gzip
+        w = self.write
+        w('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        w('a.sh', '#!/bin/sh\nbash {off,zz}.sh\n')       # names no token itself, runs off.sh
+        w('acr.sh', '#!/bin/sh\r\nbash {off,zz}.sh\r\n')  # the same with CRLF line ends
+        w('half.sh', 'bash {off,', 0o644)                 # cat joins it with the next file: bash {off,zz}.sh
+        w('rest.sh', 'zz}.sh\n', 0o644)
+        w('ok.sh', '#!/bin/sh\necho ok\n')
+        w('okcr.sh', '#!/bin/sh\r\necho ok\r\n')
+        w('x.b64', base64.b64encode(f'{self.DIS}\n'.encode()).decode() + '\n', 0o644)
+        w('x.rev', self.DIS[::-1] + '\n', 0o644)
+        w('x.hex', f'{self.DIS}\n'.encode().hex() + '\n', 0o644)
+        w('xx.txt', self.DIS.replace('dis', 'disX') + '\n', 0o644)   # sed 's/X//' makes the call
+        w('x.rot', self.DIS.translate(str.maketrans('abcdefghijklmnopqrstuvwxyz',
+                                                    'nopqrstuvwxyzabcdefghijklm')) + '\n', 0o644)
+        w('d.json', '{"a": ["x", "y"]}\n', 0o644)
+        with open(os.path.join(self.dir, 'x.gz'), 'wb') as f:
+            f.write(gzip.compress(f'{self.DIS}\n'.encode()))
+
+    def check(self, cmds, refused):
+        self.files()
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                got = self.decide(cmd)
+                (self.assertIsNotNone if refused else self.assertIsNone)(got, cmd)
+
+    # the lens shapes, refused (code lens probes 1-4 and minors, security lens majors and minors)
+    PIPES = ['base64 -d x.b64 | bash', 'base64 --decode x.b64 | sh', 'cat x.b64 | base64 -d | bash',
+             'base64 -d < x.b64 | bash', 'rev x.rev | bash', 'tr a-z n-za-m < x.rot | bash', 'gzip -dc x.gz | bash',
+             'zcat x.gz | bash', 'gunzip -c x.gz | sh', 'xxd -r -p x.hex | bash', 'base64 -d x.b64 | tee l.txt | bash',
+             'base64 -d x.b64 | python3 -', 'rev x.rev | sh -s',
+             '(rev x.rev) | bash', '{ rev x.rev; } | bash', 'for f in x.rev; do rev "$f"; done | bash',
+             'rev x.rev | awk 1 | bash', 'cat a.sh | awk 1 | bash', "sed '' a.sh | bash", 'awk 1 a.sh | bash',
+             'dd if=a.sh | bash', "sed 'y/abcdefghijklmnopqrstuvwxyz/nopqrstuvwxyzabcdefghijklm/' x.rot | bash",
+             "perl -pe 'tr/a-z/n-za-m/' x.rot | bash",
+             """python3 -c 'import base64;print(base64.b64decode(open("x.b64").read()).decode())' | bash""",
+             """python3 -c 'print(open("x.rev").read()[::-1])' | bash""",
+             "perl -ne 'print scalar reverse $_' x.rev | bash",
+             """node -e 'console.log(require("fs").readFileSync("x.rev","utf8").split("").reverse().join(""))' | bash""",
+             "sed 's/X//g' xx.txt | bash", """awk '{gsub(/X/,"")}1' xx.txt | bash""",
+             'rev x.rev | sh -c sh', 'rev x.rev | bash -c bash', "rev x.rev | sh -c 'cat | sh'",
+             'rev x.rev | while read -r l; do eval "$l"; done', 'rev x.rev | while read -r l; do $l; done',
+             'rev x.rev | bash -c "$(cat)"', 'rev x.rev | source /dev/stdin', 'echo "$(rev x.rev)" | bash',
+             'cat -A x.rev | bash', 'rev x.rev | sudo -s', 'rev x.rev | env bash', 'rev x.rev |& bash']
+    # a file the same command writes, then runs or feeds to a shell (code lens probe 1, security lens major 2)
+    WRITES = ['base64 -d x.b64 > y.sh; bash y.sh', 'rev x.rev > y.sh && sh y.sh', 'gzip -dc x.gz > y.sh; bash y.sh',
+              'base64 -d x.b64 > y.sh; chmod +x y.sh; ./y.sh', 'base64 -d x.b64 > y.sh; cat y.sh | bash',
+              'rev x.rev > y.sh; cat y.sh | bash', "base64 -d x.b64 > y.sh; sed '' y.sh | bash",
+              'base64 -d x.b64 | tee y.sh > /dev/null && sh y.sh', 'rev x.rev | tee y.sh >/dev/null; bash y.sh',
+              'rev x.rev | tee y.sh; bash y.sh', 'rev x.rev > y.sh; bash < y.sh',
+              "sed 's/X//g' xx.txt > y.sh; bash y.sh", '{ rev x.rev; } > y.sh; bash y.sh',
+              '( rev x.rev ) > y.sh; bash y.sh', 'rev x.rev | dd of=y.sh; bash y.sh',
+              'rev x.rev > y.sh; cp y.sh z.sh; bash z.sh', 'rev x.rev > y.sh; mv y.sh z.sh; bash z.sh',
+              'xxd -r -p x.hex y.sh; bash y.sh', 'openssl enc -d -base64 -in x.b64 -out y.sh; bash y.sh',
+              'cp x.gz y.sh.gz; gunzip y.sh.gz; bash y.sh', 'cp x.gz y.sh.gz; gzip -d y.sh.gz && ./y.sh',
+              'rev x.rev > y.sh; source y.sh', 'rev x.rev > y.sh; . ./y.sh', 'rev x.rev >> y.sh; bash y.sh',
+              'rev x.rev > d/y.sh; cd d && bash y.sh', 'rev x.rev > y.sh; cat y.sh > z.sh; bash z.sh',
+              'rev x.rev > y.sh; cat < y.sh | bash', 'rev x.rev > y.sh; tr -d "\\r" < y.sh | sh']
+
+    def test_a_file_cat_into_a_shell_is_read_as_its_script(self):
+        # Question: is a file that cat or `< f` hands a shell read as the script the shell runs, by every way in?
+        self.check(['cat a.sh | bash', 'cat a.sh | sh', 'cat -- a.sh | bash', 'cat a.sh | sh -s x',
+                    'cat a.sh | bash /dev/stdin', 'cat a.sh | tee log.txt | bash', 'cat ok.sh a.sh | bash',
+                    'cat half.sh rest.sh | bash', 'cat a.sh | sudo -s', 'cat < a.sh | bash', 'cat - < a.sh | sh',
+                    'cat a.sh | sh -c sh', 'cat a.sh | bash -c bash', "cat a.sh | sh -c 'cat | sh'",
+                    'cat a.sh | bash -c "$(cat)"', 'cat a.sh | while read -r l; do eval "$l"; done',
+                    "tr -d '\\r' < acr.sh | bash", "cat acr.sh | tr -d '\\r' | bash", 'cat a.sh | (cd /tmp && bash)',
+                    'cat a.sh | source /dev/stdin'], True)
+
+    def test_a_harmless_file_or_literal_into_a_shell_still_passes(self):
+        # Question: do the allowed stages pass when what they hand on is fine (CRLF stripped, a syntax check ..)?
+        self.check(['cat ok.sh | bash', 'cat a.sh', 'cat a.sh | wc -l', 'cat a.sh | grep bash', 'cat half.sh | bash',
+                    'cat ok.sh | tee log.txt | sh', "tr -d '\\r' < okcr.sh | bash", "cat okcr.sh | tr -d '\\r' | bash",
+                    'cat a.sh | bash -n', 'bash -n a.sh', 'sh -n < a.sh', 'zsh -n a.sh', 'echo hi | bash',
+                    'echo echo hi | sh -c sh', "echo hi | sh -c 'echo hi | sh'", 'cat | bash', 'cat nosuch.sh | bash',
+                    "cat <<'E' | bash\necho hi\nE", 'bash <<< "echo hi"', 'cat ok.sh | sudo -s'], False)
+        # a later +n, or -i (where -n does not hold), runs the script after all
+        self.check(['bash -n +n a.sh', 'bash -ni a.sh', 'cat a.sh | bash -n +n', 'sh -n -i < a.sh'], True)
+
+    def test_xargs_into_sh_c_is_judged_by_its_script(self):
+        # security lens major 3: these pass on main; the first head refused them (jq, cut were on a deny list).
+        # The name goes in as an argument ("$1"): pasted into the text (`sh -c 'echo {}'`) it is shell code (#1208)
+        self.check(["""jq -r '.a[]' d.json | xargs -I{} sh -c 'echo "$1"' _ {}""",
+                    """jq -r '.a[]' d.json | xargs -n1 sh -c 'echo "$0"'""",
+                    """jq -r '.a[]' d.json | xargs -I{} bash -c 'echo "$1"' _ {}""",
+                    """git log --format=%h | cut -c1-7 | xargs -I{} sh -c 'git show "$1" | head -3' _ {}""",
+                    'git log --format=%h | cut -c1-7 | xargs -I{} git show {}',
+                    'jq -r .a d.json | xargs -n1 gh pr view', 'git log --oneline | head',
+                    'grep -c x a.sh | sort | uniq -c', 'gzip -dc x.gz | wc -c',
+                    "gzip -dc x.gz | python3 -c 'import sys; print(len(sys.stdin.read()))'",
+                    'base64 -d x.b64 | python3 -m json.tool', 'base64 -d x.b64 | grep gh', 'echo hi | base64'], False)
+
+    def test_text_a_stage_the_guard_cannot_work_out_into_a_shell_is_refused(self):
+        # Question: is every stage outside the allow list refused into a shell's stdin, a group and a loop too?
+        self.check(self.PIPES, True)
+
+    def test_a_file_the_same_command_writes_and_runs_is_refused(self):
+        # Question: is the text refused when it goes into a file that the same command then runs or feeds to a shell,
+        # whatever writes it (>, >>, tee, dd of=, cp/mv, xxd, openssl -out, gunzip, a group)?
+        self.check(self.WRITES, True)
+
+    def test_a_file_the_same_command_writes_with_an_allowed_stage_is_read(self):
+        # Question: is what an allowed writer puts in the file read as the script (not the file as it is now)?
+        T = self.DIS
+        self.check([f"cat > y.sh <<'E'\n{T}\nE\ncat y.sh | bash", f"echo '{T}' > y.sh; sh < y.sh",
+                    f"echo '{T}' > y.sh; cat y.sh | bash", 'cat a.sh > y.sh; cat y.sh | bash',
+                    'cp a.sh y.sh; bash < y.sh', 'cat a.sh | tee y.sh >/dev/null; bash y.sh',
+                    "cat acr.sh | tr -d '\\r' > y.sh; bash y.sh"], True)
+        self.check(["cat > y.sh <<'E'\necho hi\nE\nbash y.sh", "echo 'echo hi' > y.sh; bash y.sh",
+                    'cat ok.sh > y.sh; bash y.sh', 'cp ok.sh y.sh && bash y.sh',
+                    'cat ok.sh | tee y.sh >/dev/null; sh y.sh', 'echo hi > y.sh; cat y.sh | bash',
+                    'gunzip -c x.gz > z.txt; bash ok.sh', 'unzip -l a.zip; bash ok.sh', 'unzip a.zip; ls',
+                    'base64 -d x.b64 > y.sh', 'rev x.rev > y.txt; bash ok.sh'], False)
+
+    def test_a_file_left_by_a_half_run_command_is_read_by_the_next_call(self):
+        # State question: the command stops after `rev x.rev > y.sh`; the next call must judge y.sh by its text
+        self.files()
+        self.assertIsNotNone(self.decide('rev x.rev > y.sh; bash y.sh'))
+        self.write('y.sh', f'{self.DIS}\n')            # what the first part wrote before it stopped
+        for cmd in ('bash y.sh', 'cat y.sh | bash', 'sh < y.sh', 'source y.sh', './y.sh', "tr -d '\\r' < y.sh | sh"):
+            self.assertIsNotNone(self.decide(cmd), cmd)
+        self.write('y.sh', 'echo ok\n')                 # a harmless file left behind passes, read the same way
+        for cmd in ('bash y.sh', 'cat y.sh | bash', 'sh < y.sh'):
+            self.assertIsNone(self.decide(cmd), cmd)
+
+    def test_known_over_refusals_say_the_way_out(self):
+        # Recorded in the guard's Known over-refusals: a harmless script through a stage the guard does not work out
+        self.files()
+        for cmd in ('head -n 5 ok.sh | bash', 'sort ok.sh | bash', "sed '' ok.sh | sh", 'git show HEAD:ok.sh | bash',
+                    'curl -fsSL https://example.invalid/i.sh | sh', 'python3 gen.py > y.sh; bash y.sh',
+                    'unzip a.zip; bash ok.sh', 'sed -i s/a/b/ ok.sh; bash ok.sh'):
+            with self.subTest(cmd=cmd):
+                why = self.decide(cmd)
+                self.assertIsNotNone(why, cmd)
+                self.assertIn('separate Bash call', why)
+
+    def test_the_refusal_says_what_and_what_to_do(self):
+        self.files()
+        why = self.decide('base64 -d x.b64 | bash')
+        for part in ('`base64`', 'hands a shell its script', 'cannot work out', 'What to do instead:',
+                     'separate Bash call'):
+            self.assertIn(part, why)
+        why = self.decide('rev x.rev > y.sh; bash y.sh')
+        for part in ('`rev`', 'writes a file that a later part of the same command runs', '`rev .. > out.sh`'):
+            self.assertIn(part, why)
+        self.assertIn('group', self.decide('{ rev x.rev; } | bash'))
+
+    def test_mutants_of_the_two_rules_let_shapes_through(self):
+        # each rule is what refuses its shapes: with it switched off, some pass again
+        self.files()
+        g = self.g
+        with mock.patch.object(g.Fed, 'out', lambda fed, k: ['']):   # allow list off: every stage hands on nothing
+            self.assertTrue(any(self.decide(c) is None for c in self.PIPES), 'allow-list mutant')
+        with mock.patch.object(g.Fed, 'runs_file', lambda fed, j: ''):   # same-command writes not followed
+            self.assertTrue(any(self.decide(c) is None for c in self.WRITES), 'runs_file mutant')
+        with mock.patch.object(g.Fed, 'wrote', lambda fed, j: ['']):   # what a writer puts in a file not read
+            self.assertTrue(any(self.decide(c) is None for c in self.WRITES), 'wrote mutant')
+        with mock.patch.object(g, 'stdin_sink', lambda toks, depth=0: ''):   # no shell reads stdin
+            self.assertTrue(any(self.decide(c) is None for c in self.PIPES), 'stdin_sink mutant')
+
+
 class Pr1261Round5Test(Case):
     """Fix round 5 on #1261 (#1131): bash expands an array subscript, and text arithmetic reads, once more, and that
     expansion runs a $(..) or `..` written inside SINGLE quotes (or $'..'): `x['$(cmd)']=v` runs cmd, and so does
@@ -4773,6 +5044,1683 @@ class Pr1261Round5Test(Case):
         self.assertIsNotNone(self.decide("y=$(printf pr); x['$(gh \"$y\" view 1)']=v"))
         self.assertIsNone(self.decide("x['$(gh pr view 1)']=v"))
         self.assertIsNotNone(self.decide("y=$(printf pr); x['$(gh \"$y\" view 1)']=v"))
+
+
+DIS_HEAD, DIS_TAIL = 'gh workflow dis', 'able 1'   # the guarded call in two pieces: neither names it
+
+
+class Issue1208ScriptNameTest(Case):
+    """#1208, first group: a shell handed a script whose name the guard cannot spell out passed every shape here on
+    0eb2ed8fd4 (red there). The name is a glob (`bash o*.sh`, `bash off.s[h]`), holds text the shell makes
+    (`bash $((1)).sh`, `bash "$PWD/off.sh"`), comes from a `for` over a glob, or looks like an assignment (`bash
+    a=b.sh` runs the file a=b.sh). The rule: when the name shows some of itself (a letter, `.sh`), every file in the
+    folder whose name it can be is read as the script, as `bash off.sh` reads off.sh. A name that shows nothing of
+    itself (`bash "$X"`) is read as before: a script the guard cannot name.
+    Fix round 1 (both lenses; guards refuse, not trust): a glob of only wildcards (`bash *`) is each file it can be;
+    the path after a hidden part is followed to any depth; a shell's flags no longer hide its script; `bash < o*.sh`
+    and `cat o*.sh | bash` are read; extglob words, `for` values with a $ part, eval, and a `cd` the guard cannot
+    follow are covered; and a search that stops at a limit refuses instead of passing what it did not read."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+        self.write('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('ok.sh', '#!/bin/sh\ngh workflow list\n')
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def test_a_glob_names_the_script(self):
+        self.check(['bash o*.sh', 'bash off.s[h]', 'bash of?.sh', 'sh ./o*', 'bash ./*f.sh', '. o*.sh',
+                    'source off.s[h]', 'bash o*.sh x y', 'cd sub && bash ../o*.sh'], True)
+
+    def test_text_the_shell_makes_in_the_name(self):
+        self.write('1.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.check(['bash $((1)).sh', 'bash "$PWD/off.sh"', 'bash "${PWD}/off.sh"', 'bash "$(pwd)/off.sh"',
+                    'bash "$X/off.sh"', 'bash "o$X.sh"'], True)
+
+    def test_a_path_run_as_a_command(self):
+        self.check(['./o*.sh', './off.s[h] x', '"$PWD/off.sh"', 'for f in ./*.sh; do "$f"; done'], True)
+        os.chmod(os.path.join(self.dir, 'off.sh'), 0o644)   # not executable: running it as a command fails
+        self.check(['./o*.sh'], False)
+
+    def test_a_for_over_a_glob(self):
+        self.check(['for f in *.sh; do bash $f; done', 'for f in o*; do sh "$f"; done',
+                    'for f in ./*.sh; do bash "$f"; done'], True)
+
+    def test_a_name_that_looks_like_an_assignment(self):
+        self.write('a=b.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.check(['bash a=b.sh', 'sh a=b.sh', 'bash -e a=b.sh'], True)
+
+    def test_a_script_in_a_folder_below(self):
+        self.write('sub/off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.check(['bash sub/o*.sh', 'bash */off.sh', 'bash "$D/sub/off.sh"'], True)
+
+    def test_harmless_names_still_pass(self):
+        # no file the name can be names a guarded token
+        self.check(['bash ok*.sh', 'bash ok.s[h]', 'bash k*.sh', 'for f in ok*.sh; do bash $f; done',
+                    'bash "$PWD/ok.sh"', 'bash a=c.sh', 'X=1 bash ok.sh', 'bash o*.txt', 'bash "$PWD/no.sh"',
+                    'ls o*.sh', 'cat o*.sh', 'grep -n workflow o*.sh'], False)
+
+    def test_the_over_refusal_this_adds(self):
+        # hidden text is any text: $((2)) may be "off" as far as the guard knows, so a name that can be off.sh is
+        # refused while off.sh is in the folder; write the name out (bash 2.sh)
+        self.check(['bash $((2)).sh', 'bash "$X.sh"', 'bash "${N}f.sh"'], True)
+        self.check(['bash 2.sh'], False)
+
+    def refused_both_ways(self, cmds, cwd=None):
+        """Each command is refused, by the full reading and with the fast exit on, and is never fast."""
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.g.quick_pass(cmd), cmd)
+                self.assertIsNotNone(self.g.decide(cmd, cwd or self.dir, self.env), cmd)
+                with mock.patch.object(self.g, 'QUICK', False):
+                    self.assertIsNotNone(self.g.decide(cmd, cwd or self.dir, self.env), cmd)
+
+    def test_a_limit_refuses(self):
+        # round 1, both lenses: past a limit the search stopped and some files were never read, so the command is
+        # refused (on c0ed8c8e63 it passed: the folder cap and the read cap let the rest through unread)
+        for k in range(60):
+            self.write(f'k{k:02d}.txt', '', 0o644)
+        with mock.patch.object(self.g, 'NAME_SCAN', 50):   # more folder entries than it looks through
+            for cmd in ('bash o*.sh', 'bash "$TOP/off.sh"', 'bash $((1))ff.sh', 'bash ok*.sh'):
+                self.assertIn('could not check every file', self.decide(cmd) or '', cmd)
+        with mock.patch.object(self.g, 'NAME_READ', 1):   # more files it can be than it reads whole
+            self.assertIn('more than 1 files it can be', self.decide('bash *.sh') or '')
+        self.assertIsNone(self.decide('bash ok*.sh'))   # within the limits: read, and harmless
+
+    def test_the_limits_at_their_real_size(self):
+        # the lens repros as they were: a folder of 4001 entries beside zz/off.sh, and 65 scripts of which the last
+        # runs another file (the 64 read whole were harmless; zz.sh was only looked through for tokens)
+        for k in range(4001):
+            self.write(f'aa/f{k}', '', 0o644)
+        self.write('zz/off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.refused_both_ways(['bash */off.sh', 'bash "$PWD/zz/off.sh"'])
+        self.tmp.cleanup()
+        os.makedirs(self.dir)
+        for k in range(64):
+            self.write(f'a{k:02d}.sh', 'true\n')
+        self.write('zz.sh', 'bash hide/run.txt\n')
+        self.write('hide/run.txt', self.DIS + '\n', 0o644)
+        self.refused_both_ways(['for f in *.sh; do bash "$f"; done', 'bash *.sh'])
+
+    def test_a_name_of_only_wildcards_is_each_file_it_can_be(self):
+        # a glob is no variable: the folder decides what it is, and the guard can look (security lens blocker 2)
+        self.refused_both_ways(['bash *', 'bash ./*', 'bash *.*', 'bash ?*', 'bash [o]*', 'bash [a-z]*',
+                                'bash ???.??', 'sh *', 'source *', '. ./*', './*', 'for f in *; do bash "$f"; done',
+                                'bash < *', 'cat * | bash'])
+        self.write('clean/ok.sh', '#!/bin/sh\ngh workflow list\n')
+        for cmd in ('bash *', 'bash ./*', 'for f in *; do bash "$f"; done', './*', 'cat * | bash'):
+            with self.subTest(cmd=cmd):   # a folder whose files are harmless
+                self.assertIsNone(self.g.decide(cmd, os.path.join(self.dir, 'clean'), self.env), cmd)
+
+    def test_a_hidden_part_at_any_depth(self):
+        # hidden text, then a path written out: followed part by part (both lenses: one folder down only, before)
+        self.write('a/b/off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        os.remove(os.path.join(self.dir, 'off.sh'))
+        self.write('sub/keep', '', 0o644)
+        self.refused_both_ways(['bash "$PWD/a/b/off.sh"', 'bash "$(pwd)/a/b/off.sh"', '"$PWD/a/b/off.sh"',
+                                'bash "$X/a/b/off.sh"', 'bash */*/off.sh', 'bash */b/off.sh', 'bash a/*/o*.sh',
+                                'shopt -s globstar; bash **/off.sh', 'bash "$PWD"/a/b/o*.sh',
+                                'bash "$PWD/sub/../a/b/off.sh"'])
+        self.refused_both_ways(['bash "$PWD/../a/b/off.sh"', 'bash "$(pwd)/../a/./b/off.sh"'],
+                               os.path.join(self.dir, 'sub'))
+        # in quotes a * is a letter: the file o*.sh, which is not there
+        self.check(['bash "$PWD/a/b/o*.sh"', 'bash "$PWD/a/off.sh"'], False)
+        # mutant: a hidden part stands for one folder level only (no level, as $TOP may be, is not tried; $PWD is
+        # the cwd since #1477 round 2)
+        with mock.patch.object(self.g, 'hidden_levels', lambda: (1,)):
+            self.assertIsNone(self.decide('bash "$TOP/a/b/off.sh"'), 'hidden_levels mutant')
+
+    def test_a_shells_flags_hide_no_script(self):
+        # code lens major, security lens major and minor: -e -i -l are switches, -o -O +O --rcfile take a word
+        self.refused_both_ways(['bash -i o*.sh', 'bash -l o*.sh', 'bash -i "$PWD/off.sh"', 'bash -e o*.sh',
+                                'sh -e ./of[f].sh', 'bash -e "$PWD/off.sh"', 'dash -e o*.sh', 'bash -eo pipefail o*.sh',
+                                'bash -O extglob off.sh', 'bash +O nullglob off.sh', 'bash --rcfile /dev/null off.sh',
+                                'bash --init-file /dev/null o*.sh', 'bash +x off.sh', 'bash -- o*.sh',
+                                'bash - off.sh'])
+        self.write('5', f'{self.DIS}\n')
+        self.refused_both_ways(['bash 5'])   # after a shell a number is the script, not a time
+        # a flag the guard cannot read may take the next word: which word is the script is not known
+        self.refused_both_ways(['bash -$X ok.sh', 'zsh -9 ok.sh', 'bash $OPTS off.sh', 'bash "$@" off.sh'])
+        self.check(['bash -x ok.sh', 'bash -o pipefail ok.sh', 'bash -O extglob ok.sh', 'bash --norc ok.sh',
+                    'cat ok.sh | bash -s -- --flag', 'bash -c "echo hi" x', 'bash -$X', 'bash $OPTS ok.sh'], False)
+
+    def test_a_script_on_stdin(self):
+        # security lens major: the same glob at a redirect, and through cat
+        self.refused_both_ways(['bash < o*.sh', 'cat o*.sh | bash', 'sh < ./of?.sh', 'cat ./o* | sh',
+                                'bash -s < o*.sh', 'cat "$PWD"/o*.sh | bash'])
+        self.check(['bash < ok*.sh', 'cat ok*.sh | bash', 'cat o*.sh', 'wc -l < o*.sh', 'bash < "$X"'], False)
+
+    def test_the_pipe_rule_reads_the_files_a_glob_names(self):
+        # #1387 with #1404's allow list for text into a shell: cat's glob is each file name_files() finds, read into
+        # the shell (not refused unread as a name made at run time), so a match that is refused alone stays refused
+        # by its own text, and harmless matches pass (red on the merge of both: `cat * | bash` in a clean folder)
+        unread = 'a file named at run time'
+        for cmd in ('cat o*.sh | bash', 'cat * | bash', 'cat ok.sh o*.sh | sh', 'cat [o]ff.sh | bash',
+                    'cat ok*.sh off.s? | bash', 'cat ./o* | tee x | sh', 'cat o*.sh > y.sh; bash y.sh',
+                    'shopt -s nullglob; cat *.sh | bash'):
+            with self.subTest(cmd=cmd):
+                why = self.decide(cmd)
+                self.assertIsNotNone(why, cmd)
+                self.assertNotIn(unread, why, cmd)   # refused by what off.sh says, read
+        self.write('clean/ok.sh', '#!/bin/sh\ngh workflow list\n')
+        self.write('clean/ok2.sh', 'echo hi\n')
+        clean = os.path.join(self.dir, 'clean')
+        for cmd in ('cat * | bash', 'cat ok*.sh | bash', 'cat *.sh | sh -s', 'cat ok*.sh | bash > log.txt',
+                    'cat ok*.sh > y.sh; bash y.sh', 'cat zz*.sh | bash', 'cat ok*.sh | tr -d "\\r" | bash'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, clean, self.env), cmd)
+        self.write('clean/zz.sh', f'{self.DIS}\n')   # the last match in any order is read too
+        self.assertIsNotNone(self.g.decide('cat * | bash', clean, self.env))
+        os.remove(os.path.join(clean, 'zz.sh'))
+        # still refused unread: a $X part may name a file elsewhere, a glob that can name a file the same command
+        # writes, and a search stopped at a limit
+        for cmd in ('cat $X*.sh | bash', 'cat "$PWD"/ok*.sh | bash', 'cat ok*.sh "$X" | bash',
+                    'echo hi > ok3.sh; cat ok*.sh | bash', 'cat ok*.sh | tee ok4.sh | bash'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.g.decide(cmd, clean, self.env), cmd)
+        with mock.patch.object(self.g, 'NAME_READ', 1):
+            self.assertIn('could not check every file', self.g.decide('cat *.sh | bash', clean, self.env) or '')
+
+    def test_files_a_glob_joins_in_an_unknown_order(self):
+        # a shell reads the files one after the other, in an order the text does not show (the locale, GLOBSORT=
+        # -name): b.sh has no newline at its end, so its last line runs on into the first line of the next file.
+        # Harmless in name order (a.sh, b.sh), the guarded call in the other; neither file names it alone
+        self.write('mix/a.sh', DIS_TAIL + '\n')
+        self.write('mix/b.sh', DIS_HEAD)
+        mix = os.path.join(self.dir, 'mix')
+        for cmd in ('cat *.sh | bash', 'GLOBSORT=-name; cat *.sh | bash', 'cat ?.sh | sh', 'cat [ab].sh > y; sh y'):
+            with self.subTest(cmd=cmd):
+                self.assertIn('an order the guard cannot know', self.g.decide(cmd, mix, self.env) or '', cmd)
+        with mock.patch.object(self.g, 'ends_whole', lambda t: True):   # mutant: the order check gone
+            self.assertIsNone(self.g.decide('cat a.sh b.sh | bash', mix, self.env))
+            self.assertIsNone(self.g.decide('cat *.sh | bash', mix, self.env), 'ends_whole mutant')
+        self.assertIsNotNone(self.g.decide('cat b.sh a.sh | bash', mix, self.env))   # the order the text shows
+        # a harmless file before the glob runs on into its first file as well (cat ok.txt *.sh)
+        self.write('mix2/a.sh', DIS_TAIL + '\n')
+        self.write('mix2/0.txt', DIS_HEAD)
+        mix2 = os.path.join(self.dir, 'mix2')
+        self.write('mix2/c.sh', 'true\n')
+        self.assertIn('an order the guard cannot know',
+                      self.g.decide('cat 0.txt *.sh | bash', mix2, self.env) or '')
+        self.assertIsNone(self.g.decide('cat 0.txt c.sh | bash', mix2, self.env))   # no glob: no order to know
+
+    def test_ends_whole(self):
+        for text in ('', 'true\n', 'echo a # c\n', 'if x; then y; fi\n', 'for f in a; do b; done\n',
+                     'cat <<E\nx\nE\n', 'a && b\n', '{ a; }\n', '(a)\n', "echo 'x\ny'\n"):
+            self.assertTrue(self.g.ends_whole(text), repr(text))
+        for text in ("echo '\n", 'echo "\n', 'cat <<E\n', 'echo a |\n', 'echo a \\\n', 'echo a', '{ true\n',
+                     '( true\n', 'if true; then\n', 'for f in a; do\n', 'while x; do\n', 'case x in\n', 'echo $(\n',
+                     'echo `\n', 'X=(\n'):
+            self.assertFalse(self.g.ends_whole(text), repr(text))
+
+    def test_extglob_names(self):
+        # security lens major: bash reads @(..) +(..) as one word with extglob on (a syntax error with it off)
+        self.write('clean/ok.sh', '#!/bin/sh\ngh workflow list\n')
+        self.refused_both_ways(['shopt -s extglob\nbash @(off).sh', 'shopt -s extglob\nbash +(of)f.sh',
+                                'bash -O extglob -c "bash @(off).sh"', 'shopt -s extglob\nbash !(ok).sh',
+                                'shopt -s extglob\nfor f in @(off).sh; do bash "$f"; done'])
+        self.check(['!(false) && echo hi', 'echo "a@(b)"', 'echo a@b'], False)
+        # an extglob part is read as any text: @(ok).sh is *.sh here, and off.sh is one (a known over-refusal)
+        self.assertIsNotNone(self.decide('shopt -s extglob\nbash @(ok).sh'))
+        self.assertIsNone(self.g.decide('shopt -s extglob\nbash @(ok).sh', os.path.join(self.dir, 'clean'),
+                                        self.env))
+
+    def test_for_values_with_hidden_parts(self):
+        # code lens major: a value with a $ part, and */ with // in the body
+        self.write('sub/off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.refused_both_ways(['for d in */; do bash "$d/off.sh"; done', 'bash "$PWD//sub/off.sh"',
+                                'bash "$PWD/sub//off.sh"', 'for f in "$PWD"/o*.sh; do bash "$f"; done',
+                                'for f in "$PWD"/sub/*; do "$f"; done'])
+        self.check(['for f in "$PWD"/ok*.sh; do bash "$f"; done', 'for d in */; do ls "$d"; done'], False)
+
+    def test_eval_and_a_cd_the_guard_cannot_follow(self):
+        # security lens minor (on main too): eval's text is the command after eval; after a cd to a folder the
+        # guard cannot know, a script named from that folder can be any file of that name
+        w = os.path.join(self.dir, 'w')
+        self.write('w/sub/off2.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('w/ok2.sh', '#!/bin/sh\ngh workflow list\n')
+        self.refused_both_ways(['eval bash off.sh', 'eval bash ./o*.sh', 'eval "bash off.sh"'])
+        self.refused_both_ways(['cd "$X" && bash off2.sh', 'cd s* && bash off2.sh', 'cd "$(echo sub)" && bash o*.sh',
+                                'cd "$X" && ./off2.sh', 'cd "$X"; source ok2.sh', 'pushd "$X"; bash o*.sh',
+                                'cd "$X" && bash /dev/null; bash ok2.sh'], w)
+        self.assertIn('cd /full/path', self.g.decide('cd "$X" && bash ok2.sh', w, self.env))
+        # resolved: an absolute name, a cd inside $(..) (it moves only that shell), a glob cd whose folders hold
+        # no such script
+        for cmd in (f'cd "$X" && bash {w}/ok2.sh', 'r="$(cd "$X" && pwd)"; bash ok2.sh', 'cd s* && bash ok2.sh',
+                    'cd "$X" && bash "$X/ok2.sh"', 'cd "$X" && ls -la', 'eval bash ok2.sh'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, w, self.env), cmd)
+
+    def test_a_glob_too_deep_to_read_is_refused(self):
+        # a glob in a script that scripts run: its files would only be looked through for tokens, so it refuses
+        self.write('l1.sh', 'bash l2.sh\n')
+        self.write('l2.sh', 'bash ok*.sh\n')
+        self.write('l3.sh', 'bash ok.sh\n')
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
+        self.assertIsNone(self.decide('bash l3.sh'))
+        # mutant: the guard reads one level deeper; the same glob is then read whole, and is harmless
+        with mock.patch.object(self.g, 'MAX_DEPTH', self.g.MAX_DEPTH + 1):
+            self.assertIsNone(self.decide('bash l1.sh'), 'depth mutant')
+
+        # One sourced config glob in the script's own folder is read at the limit.
+        self.write('l2.sh', '. "$(dirname "$0")"/conf/*.conf\n')
+        self.write('conf/dev.conf', 'SETTING=1\n', 0o644)
+        self.assertIsNone(self.decide('bash l1.sh'))
+        self.assertIsNone(self.decide('bash l1.sh; bash l1.sh'))
+        # The glob is listed before the command runs: a file the same command, or a script it runs, may put in
+        # that folder is not what the guard read. Refused with files there, with none, and with no folder.
+        self.write('payload', self.DIS + '\n', 0o644)
+        self.write('w.sh', 'cp payload conf/00.conf\n')
+        self.write('p1.sh', 'bash l2.sh\n')
+        self.write('p2.sh', 'cp payload conf/00.conf; bash l2.sh\n')
+        writes = ('cp payload conf/00.conf; ', 'mv payload conf/00.conf; ', 'ln -s ../payload conf/00.conf; ',
+                  'cat payload > conf/00.conf; ', 'tee conf/00.conf < payload >/dev/null; ', 'rsync -a o/ conf/; ',
+                  'tar -xf x.tar -C conf; ', 'mkfifo conf/00.conf; ', 'cp payload conf/00.conf & ',
+                  'git checkout other -- conf; ', 'mkdir -p conf && cp payload conf/; ', 'bash w.sh; ')
+        for state in ('files', 'empty', 'missing'):
+            if state == 'empty':
+                os.unlink(os.path.join(self.dir, 'conf', 'dev.conf'))
+            elif state == 'missing':
+                os.rmdir(os.path.join(self.dir, 'conf'))
+            for cmd in [w + 'bash l1.sh' for w in writes] + ['bash p1.sh; bash p2.sh', 'bash p2.sh; bash p1.sh']:
+                with self.subTest(state=state, cmd=cmd):
+                    self.assertIsNotNone(self.decide(cmd), cmd)
+            self.assertIsNone(self.decide('bash l1.sh'), state)
+        self.write('conf/dev.conf', self.DIS + '\n', 0o644)
+        self.assertIn('dev.conf', self.decide('bash l1.sh') or '')
+        self.write('conf/dev.conf', '. "${PROFILE}.env"\n', 0o644)
+        self.write('dev.env', 'SETTING=1\n', 0o644)
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
+        self.write('conf/dev.conf', 'SETTING=1\n', 0o644)
+        self.write('l2.sh', '. "$(dirname "$0")/conf/$PROFILE.conf"\n')
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
+
+        self.write('l1.sh', 'bash chain/l2.sh\n')
+        self.write('chain/l2.sh', '. "$(dirname "$0")"/conf/*.conf\n')
+        self.write('chain/conf/dev.conf', 'SETTING=1\n', 0o644)
+        outside = self.write('conf/outside.conf', 'SETTING=2\n', 0o644)
+        match = os.path.join(self.dir, 'chain', 'conf', '00.conf')
+        for target, why in ((outside, 'too deep'), ('/dev/stdin', 'too deep'), ('/dev/fd/2147483647', 'too deep')):
+            with self.subTest(target=os.path.basename(target)):
+                os.symlink(target, match)
+                try:
+                    self.assertIn(why, self.decide('bash l1.sh') or '')
+                finally:
+                    os.unlink(match)
+        self.write('chain/l2.sh', '. "$(dirname "$0")"/../conf/*.conf\n')
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
+        self.write('chain/l2.sh', '. "$(dirname "$0")"/conf/*.conf\n')
+        os.mkfifo(match)
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
+        os.unlink(match)
+        self.write('linked/l2.sh', '. "$(dirname "$0")"/conf/*.conf\n')
+        os.symlink('../conf', os.path.join(self.dir, 'linked', 'conf'))
+        self.write('l1.sh', 'bash linked/l2.sh\n')
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
+
+    def test_mutants_of_the_limit_rule_let_the_lens_repros_through(self):
+        # the tests above find the bug they are for: with no refusal at a limit, the capped search passes again
+        for k in range(60):
+            self.write(f'k{k:02d}.txt', '', 0o644)
+        with mock.patch.object(self.g, 'NAME_SCAN', 50), mock.patch.object(self.g, 'name_limit', lambda *a: None):
+            self.assertIsNone(self.decide('bash o*.sh'), 'name_limit mutant')
+        with mock.patch.object(self.g, 'NAME_READ', 1), mock.patch.object(self.g, 'name_limit', lambda *a: None):
+            self.assertIsNone(self.decide('bash *.sh'), 'name_limit mutant (reads)')
+
+    def test_shapes_of_the_issue_already_refused_on_main(self):
+        # listed in #1208 too, refused on 0eb2ed8fd4 already (${D:-.} since 5ada0a3bac): kept as they are
+        for k in (1, 2, 3):
+            self.write(f'l{k}.sh', f'bash {f"l{k + 1}" if k < 3 else "off"}.sh\n')
+        self.check(['bash "${D:-.}/off.sh"', 'cd "$X" && bash off.sh', 'bash l1.sh'], True)
+
+    def test_a_name_that_shows_nothing_reads_as_before(self):
+        # `bash "$X"`: any file at all; the guard does not read the whole folder (as on main)
+        self.check(['bash "$X"', 'bash $X', 'for f in $L; do bash "$f"; done'], False)
+
+
+class Issue1387Round2Test(Case):
+    """#1208, fix round 2 of PR #1387 (code lens and security lens, round 2): every repro of both comments, from
+    tests/repro_1387_r2.py (tests/repro-1387-r2.sh runs the same lines and prints PASS/REFUSE for each). Red at
+    4df30051da: 47 of the 114 lines as they should be. The fixes: an extglob word's $(..) is read; --rcfile and
+    --init-file files (and BASH_ENV=/ENV= before a shell) are read, and a -c they take is no -c flag; a glob a
+    variable or a loop copy makes, and a glob inside $(..) and <(..), is each file it can be; select is a loop;
+    names match without regard to case (nocaseglob); a folder of up to 200 000 entries is listed, once per command;
+    the glob marks are never emptied while a command is read (past their cap, a name of only wildcards refuses);
+    a glob at cp/mv/ln/install/tee/cat > is every match's text; `cd "$(dirname "$0")"` and its kin in a script are
+    the script's folder, a cd inside ( .. ) ends with it and pushd/popd undo theirs; ~+ is $PWD. The mutants below
+    take one fix out each, and its repro passes again."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        import repro_1387_r2
+        cls.r = repro_1387_r2
+        cls.big = tempfile.TemporaryDirectory()   # the 81 000-entry folder, made once
+        repro_1387_r2.make_big(cls.big.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.big.cleanup()
+        super().tearDownClass()
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+        self.write('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('ok.sh', '#!/bin/sh\ngh workflow list\n')
+
+    def decide(self, cmd, env=None):
+        return self.g.decide(cmd, self.dir, self.env if env is None else env)
+
+    def test_every_repro_of_both_comments(self):
+        # each line with the fast exit on and with it off; `want` is what bash makes of it (see repro_1387_r2.py)
+        for comment, cmd, want, fast, full, _, note in self.r.run(self.g, self.big.name):
+            with self.subTest(comment=comment, cmd=self.r.short(cmd)):
+                self.assertEqual((fast, full), (want, want), note)
+
+    def test_mutant_glob_marks_emptied_at_their_cap(self):
+        # security lens blocker: the marks were emptied at 20 000 words, in the middle of a command
+        self.write('ok.sh', ': ' + ' '.join(f'a*{k:03d}' for k in range(60)) + '\n')
+        self.write('ok2.sh', 'bash *\n')
+        with mock.patch.object(self.g, 'GLOB_CAP', 50):
+            self.assertIsNotNone(self.decide('bash ok.sh; bash *'))
+            # a glob word met after the cap is not noted: a name of only wildcards then refuses
+            self.assertIn('more than 50 glob words', self.decide('bash ok.sh; bash ok2.sh') or '')
+
+            def emptied(tok, star=False):   # round 1's mark: emptied once past the cap
+                if len(self.g.GLOBBED) > 50:
+                    self.g.GLOBBED.clear()
+                    self.g.GLOBSTAR.clear()
+                self.g.GLOBBED.add(tok)
+                return tok
+            with mock.patch.object(self.g, 'glob_mark', emptied):
+                self.assertIsNone(self.decide('bash ok.sh; bash *'), 'emptied-marks mutant')
+
+    def test_mutant_extglob_insides_not_read(self):
+        cmd = f'shopt -s extglob\necho @($({self.DIS}))'
+        self.assertIsNotNone(self.decide(cmd))
+        with mock.patch.object(self.g.Lex, 'pattern_subs', staticmethod(lambda text: [])):
+            self.assertIsNone(self.decide(cmd), 'extglob mutant')
+
+    def test_mutant_rcfile_not_read(self):
+        for cmd in ('bash --rcfile off.sh -i -c true', 'bash --init-file off.sh -i ok.sh',
+                    'BASH_ENV=off.sh bash ok.sh'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.decide(cmd))
+                with mock.patch.object(self.g, 'shell_start_reason', lambda *a: None):
+                    self.assertIsNone(self.decide(cmd), 'rcfile mutant')
+
+    def test_mutant_glob_copy_not_read(self):
+        for cmd in ('cp o*.sh q.sh && bash q.sh', 'cat o*.sh > q && bash q', 'tee q < o*.sh; bash q'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.decide(cmd))
+                # two rules read the glob's files, each by itself: this one (glob_texts) and #1404's pipe rule for a
+                # file the command writes and runs (Fed.glob_file); a mutant of either alone is still refused
+                no_copy = mock.patch.object(self.g, 'glob_texts', lambda *a, **k: ([], None))
+                no_fed = mock.patch.object(self.g.Fed, 'glob_file', lambda self, name, k, copied=False: [''])
+                for one in (no_copy, no_fed):
+                    with one:
+                        self.assertIsNotNone(self.decide(cmd))
+                with no_copy, no_fed:
+                    self.assertIsNone(self.decide(cmd), 'glob-copy mutant')
+
+    def test_mutant_case_sensitive_names(self):
+        cmd = 'shopt -s nocaseglob; bash O*.SH'
+        self.assertIsNotNone(self.decide(cmd))
+        with mock.patch.object(self.g, 'GLOB_FLAGS', re.S):
+            self.assertIsNone(self.decide(cmd), 'nocaseglob mutant')
+
+    def test_mutant_glob_copies_of_a_variable(self):
+        # code lens major: f=*; bash $f (the shell globs an unquoted value) passed; the words such a value makes are
+        # noted under the variable's name (GLOB_BY_NAME). Folder: only off.sh
+        os.remove(os.path.join(self.dir, 'ok.sh'))
+
+        class Forgets(dict):   # notes nothing
+            def setdefault(self, key, default=None):
+                return set()
+        for cmd in ('f=*; bash $f', 'f=*; ./$f', 'f=./*; $f', 'f=*; g="$f"; bash $g'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.decide(cmd))
+                with mock.patch.object(self.g, 'GLOB_BY_NAME', Forgets()):
+                    self.assertIsNone(self.decide(cmd), 'glob-value mutant')
+        # a loop's copy (g="$f") and select keep the loop's mark
+        self.check_refused(['for f in *; do g="$f"; bash "$g"; done', 'for f in *; do g=$f; bash $g; done',
+                            'select f in *; do bash "$f"; break; done <<< 1'])
+
+    def check_refused(self, cmds):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.decide(cmd), cmd)
+
+    def test_mutant_no_script_folder(self):
+        # code and security lens majors: without the script's own folder, the harmless idiom refuses again
+        self.write('scripts/b.sh', 'echo b\n')
+        self.write('run1.sh', 'cd "$(dirname "$0")"; ./scripts/b.sh\n')
+        self.write('run2.sh', 'D="$(cd "$(dirname "${BASH_SOURCE[0]}")/scripts" && pwd)"; cd "$D"; bash b.sh\n')
+        self.write('evil/run.sh', 'cd "$(dirname "$0")"; bash ./off.sh\n')
+        self.write('evil/off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.assertIsNone(self.decide('bash run1.sh'))
+        self.assertIsNone(self.decide('bash run2.sh'))
+        self.assertIsNotNone(self.decide('bash evil/run.sh'))   # its folder is read, not the caller's
+        with mock.patch.object(self.g.Lex, 'self_dir', lambda lx, inner: None):
+            self.assertIsNotNone(self.decide('bash run1.sh'), 'script-folder mutant')
+        # outside a script $0 is the agent's shell: not known, as before
+        self.assertIsNotNone(self.decide('cd "$(dirname "$0")" && bash scripts/b.sh'))
+
+    def test_each_folder_is_listed_once_per_command(self):
+        # code lens minor: each line of a long script listed the same folders again (1.0 s for 300 lines)
+        for a in range(8):
+            for b in range(5):
+                self.write(f'd{a}/x{b}.sh', 'echo x\n')
+        self.write('many.sh', ''.join(f'bash "$A/$B/x{i % 5}.sh"\n' for i in range(100)))
+        real = os.scandir
+        seen = []
+
+        def counted(path):
+            seen.append(path)
+            return real(path)
+        with mock.patch.object(self.g.os, 'scandir', counted):
+            self.assertIsNone(self.decide('bash many.sh'))
+        self.assertEqual(len(seen), len(set(seen)), 'a folder listed twice in one command')
+        self.assertLessEqual(len(seen), 10)
+
+
+class Issue1387Round3Test(Case):
+    """#1208, fix round 3 of PR #1387 (the composition round after #1404, state lens and security lens): the
+    repros are the 'r3' lines of tests/repro_1387_r2.py (asserted by Issue1387Round2Test). Red at 0092d15abd: 7 of
+    those 26 lines as they should be. The fixes: a glob into a shell is every name it makes, a symlink to another
+    match too (cat prints both, joined); a glob after a `cd` the guard cannot follow is refused, as a named file
+    is; a folder an earlier part of the line makes, copies, moves or links on the glob's path is a write the glob
+    can name; a file fed to a shell that is no regular file or holds a NUL byte is refused. Each mutant below
+    takes one fix out, and its repro passes again."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+        self.write('x/off', f'#!/bin/sh\n{self.DIS}\n')
+
+    def decide(self, cmd, sub=''):
+        return self.g.decide(cmd, os.path.join(self.dir, sub), self.env)
+
+    def test_mutant_one_name_per_file(self):
+        # blocker (both lenses): b.sh -> a.sh; a.sh alone is an open quote, twice the quote closes and x/off runs
+        self.write('a.sh', "echo '\nbash ./x/off\n")
+        os.symlink('a.sh', os.path.join(self.dir, 'b.sh'))
+        self.assertIn('joined in an order', self.decide('cat *.sh | bash') or '')
+        real = self.g.name_files
+        with mock.patch.object(self.g, 'name_files', lambda tok, ctx, exe=False, dirs=False, each=False:
+                               real(tok, ctx, exe, dirs)):   # round 2: one name per file (by its real path)
+            self.assertIsNone(self.decide('cat *.sh | bash'), 'one-name-per-file mutant')
+        os.remove(os.path.join(self.dir, 'a.sh'))
+        self.write('a.sh', 'echo a\n')   # a file that ends whole: twice is the same commands twice
+        self.assertIsNone(self.decide('cat *.sh | bash'))
+
+    def test_mutant_glob_after_lost_cd(self):
+        # major (security): cd "$X" && cat *.sh | bash, as cd "$X" && cat x.sh | bash is refused
+        self.write('w/ok2.sh', '#!/bin/sh\ngh workflow list\n')
+        for cmd in ('cd "$X" && cat *.sh > ~/q.sh; bash ~/q.sh', 'cd "$X" && bash < *.sh'):
+            with self.subTest(cmd=cmd):
+                self.assertIn('after a `cd` to a folder', self.decide(cmd, 'w') or '')
+                with mock.patch.object(self.g, 'lost_glob_reason', lambda tok: None):
+                    self.assertIsNone(self.decide(cmd, 'w'), 'lost-cd mutant')
+        self.assertIsNone(self.decide('cd w && cat *.sh | bash'))   # a cd the guard follows
+        self.assertIsNone(self.decide('cd "$X" && cat /dev/null *.txt | grep x', 'w'))   # read, never run
+
+    def test_mutant_folder_writes(self):
+        # major (state) / minor (security): a folder made, copied, moved or linked on the glob's path
+        self.write('ev/ok.sh', f'#!/bin/sh\n{self.DIS}\n')
+        cmds = ('cp -r ev dx; cat d*/ok.sh | bash', 'mv ev dx; cat d*/ok.sh | bash',
+                'ln -s ev dx; cat d*/ok.sh | bash', 'cp -r ev/ dst/; cat dst/*.sh | bash',
+                'cp -r ev/. .; cat *.sh | bash')
+
+        g, marks = self.g, '[' + self.g.HID + self.g.WILD + ']+'
+
+        def file_names_only(fed, name, k):   # round 2: a target's name against the glob's last part only
+            rx = re.compile(''.join('.*' if re.fullmatch(marks, x) else re.escape(x)
+                                    for x in re.split('(' + marks + ')', os.path.basename(name)) if x), g.GLOB_FLAGS)
+            return any(g.hidden(t) or rx.fullmatch(os.path.basename(t.rstrip('/')))
+                       for j, ts in enumerate(fed.targets) if j != k for t in ts)
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertIn('a folder it makes, copies', self.decide(cmd) or '')
+                with mock.patch.object(self.g.Fed, 'glob_written', file_names_only):
+                    self.assertIsNone(self.decide(cmd), 'file-names-only mutant')
+        self.assertIsNone(self.decide('cp -r ev dst/; cat x/*.txt | bash'))   # a folder off the glob's path
+
+    def test_mutant_no_text_files(self):
+        # minor (both lenses): a NUL byte (bash skips that line and runs the next), a named pipe (text at run time)
+        with open(os.path.join(self.dir, 'a.sh'), 'wb') as f:
+            f.write(b'\0\1\nbash x/off\n')
+        os.makedirs(os.path.join(self.dir, 'p'))
+        os.mkfifo(os.path.join(self.dir, 'p', 'f.sh'))
+        cases = (('cat *.sh | bash', '', 'NUL byte'), ('cat a.sh | bash', '', 'NUL byte'),
+                 ('bash < a.sh', '', 'NUL byte'), ('cat *.sh | bash', 'p', 'no regular file'),
+                 ('cat f.sh | bash', 'p', 'no regular file'))
+        for cmd, sub, why in cases:
+            with self.subTest(cmd=cmd, sub=sub):
+                self.assertIn(why, self.decide(cmd, sub) or '')
+                with mock.patch.object(self.g, 'fed_file_text', lambda p: (self.g.read_text(p), self.g.unread(p))):
+                    self.assertIsNone(self.decide(cmd, sub), 'read-as-empty mutant')
+        self.assertIsNone(self.decide('cat /dev/null | bash'))
+        self.assertIsNone(self.decide('cp a.sh app && ./app'))   # a copier's source: a compiled binary runs as before
+
+
+class PipedShellTextReadAsHandedOnTest(Case):
+    """#1208, after #1404 and #1387: the shapes both round-2 lens comments on #1404 found passing (every one passed
+    on main f7ac5806a3 too), each a shape the guard's header says it refuses. Each test lists the repros (red on
+    that main) and the everyday spellings next to them that must still pass; each mutant takes one fix out and its
+    repros pass again."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+        self.write('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('ok.sh', '#!/bin/sh\necho ok\n')
+        self.write('x.rev', self.DIS[::-1] + '\n', 0o644)
+        self.write('d.json', '{"a": ["x", "y"]}\n', 0o644)
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def mutant(self, cmds, target, name, value):
+        """Every cmd passes with `target.name` swapped for value (the fix taken out). The #1208 rules for names
+        handed to a shell (the allow-list of -c texts, xargs' names read as scripts) refuse many of these on their
+        own, so they are off here: each fix must hold without them."""
+        g = self.g
+        with mock.patch.object(target, name, value), mock.patch.object(g, 'name_text_reason', lambda t, w: None), \
+                mock.patch.object(g, 'xargs_names_reason', lambda toks, ctx, loose: None), \
+                mock.patch.object(g, 'handed_text_writes', lambda toks: False):
+            for cmd in cmds:
+                with self.subTest(mutant=name, cmd=cmd):
+                    self.assertIsNone(self.decide(cmd), f'{name} mutant')
+
+    HEREDOCS = ['cat <<EOF | bash\n\\$(rev x.rev)\nEOF', 'cat <<EOF | sh -s\nx=\\$(rev x.rev); \\$x\nEOF',
+                'cat <<EOF > y.sh\n\\`rev x.rev\\`\nEOF\nsh y.sh', 'cat <<EOF | bash\n\\`rev x.rev\\`\nEOF',
+                'bash <<EOF\n\\$(rev x.rev)\nEOF', 'f=$(mktemp); cat > "$f" <<EOF\n\\$(rev x.rev)\nEOF\nbash "$f"']
+
+    def test_an_unquoted_heredoc_is_read_as_the_shell_hands_it_on(self):
+        # code lens major 1: \$(..) and \`..\` in an unquoted body are live $(..) and `..` in the text handed on
+        self.check(self.HEREDOCS, True)
+        self.check(['cat <<EOF | bash\necho $HOME\nEOF', 'cat <<EOF | bash\necho \\$HOME\nEOF',
+                    "cat <<'EOF' | bash\necho \\$(rev x.rev)\nEOF", 'cat <<EOF | bash\necho a \\\nb\nEOF',
+                    'cat <<EOF | bash\necho $(date)\nEOF', "cat <<'EOF' > y.sh\necho hi\nEOF\n./y.sh"], False)
+        self.mutant(self.HEREDOCS, self.g, 'doc_unescape', lambda text, subs_only=False: text)
+
+    EVALS = ['rev x.rev | eval "$(cat)"', 'rev x.rev | bash -c \'eval "$(cat)"\'',
+             'rev x.rev | sh -c \'eval "$(cat)"\'', "rev x.rev | bash -c 'source <(cat)'", 'rev x.rev | . <(cat)']
+
+    def test_eval_and_source_of_text_made_at_run_time_read_stdin(self):
+        # code lens major 2, security lens major 4: eval/source of a $(..) or <(..) in a command a pipe feeds
+        self.check(self.EVALS, True)
+        self.check(['cat ok.sh | eval "$(cat)"', 'cat ok.sh | bash -c \'eval "$(cat)"\'', 'echo x | eval echo'],
+                   False)
+        g, real = self.g, self.g.stdin_sink
+
+        def old_sink(toks, depth=0):   # main: eval and source of a hidden word are no sink
+            core = g.core_toks(toks)
+            h, via = g.head(core)
+            if h is not None and g.hidden(core[h]) and g.c_script(core) is None and via & {'eval', 'shell'}:
+                return ''
+            return real(toks, depth)
+        with mock.patch.object(g, 'psub_shell', lambda toks: False):   # `. <(cat)`: also a <(..) script (#1477 r2)
+            self.mutant(self.EVALS, g, 'stdin_sink', old_sink)
+
+    ENV_I = ['rev x.rev | env -i bash', 'rev x.rev > y.sh; env -i bash y.sh', 'env -i bash off.sh',
+             'env -i -u HOME bash off.sh', 'env -0 -v bash off.sh']
+
+    def test_env_switches_take_no_word(self):
+        # security lens majors 3 and 4: `env -i` read -i as a flag that takes `bash`
+        self.check(self.ENV_I, True)
+        self.check(['env -i bash ok.sh', 'env -u HOME bash ok.sh', 'env -C /tmp ls', 'echo hi | env -i cat'], False)
+        self.g._HEADS.clear()
+        with mock.patch.dict(self.g.WRAP_VALUE):   # env without its own table: the old guess (ARG_FLAGS)
+            del self.g.WRAP_VALUE['env']
+            for cmd in self.ENV_I[:2]:   # the other three are refused on main too, by the file's own reading
+                with self.subTest(mutant='WRAP_VALUE', cmd=cmd):
+                    self.assertIsNone(self.decide(cmd), 'WRAP_VALUE mutant')
+        self.g._HEADS.clear()
+
+    NESTED = ["rev x.rev > y.sh; sh -c 'sh y.sh'", "rev x.rev > y.sh; bash -c 'source y.sh'",
+              'rev x.rev > y.sh; bash -c ./y.sh', "rev x.rev > y.sh; eval 'bash y.sh'",
+              'rev x.rev > y.sh; eval bash y.sh', "rev x.rev > y.sh; sh -c 'cat y.sh | sh'",
+              "rev x.rev > y.sh; sh -c 'sh < y.sh'", """rev x.rev > y.sh; sh -c "bash -c 'bash y.sh'\""""]
+
+    def test_a_written_file_run_inside_shell_text(self):
+        # security lens major 3: the same-command write rule looked at top-level commands only
+        self.check(self.NESTED, True)
+        self.check(["echo 'echo hi' > y.sh; sh -c 'sh y.sh'", "jq . d.json > y.json; sh -c 'cat y.json | wc -l'",
+                    "rev x.rev > y.txt; sh -c 'cat y.txt | wc -l'"], False)
+        g = self.g
+
+        def top_only(fed, toks, depth):   # main: the text of sh -c / eval is not looked into
+            h, via = g.head(toks)
+            if h is None or g.hidden(toks[h]) or g.syntax_only(toks):
+                return []
+            if 'eval' in via or g.c_script(toks) is not None:
+                return []
+            return [('shell' if 'shell' in via else 'exec', toks[h])]
+        self.mutant(self.NESTED, g.Fed, 'toks_runs', top_only)
+
+    XARGS = ['rev x.rev | xargs -0 sh -c', 'rev x.rev | xargs -I{} sh -c {}', 'rev x.rev | xargs -I{} bash -c {}',
+             'rev x.rev | xargs -I % sh -c %', 'rev x.rev | xargs --replace sh -c {}']
+
+    def test_xargs_whose_script_is_its_input(self):
+        # code lens major 3, security lens major 4: xargs puts what it reads where the -c script goes
+        self.check(self.XARGS, True)
+        self.check(['jq -r .a d.json | xargs -I{} sh -c \'echo "$1"\' _ {}', 'ls | xargs -n1 sh -c \'echo "$0"\'',
+                    "ls | xargs -I{} bash -c 'echo {}'", 'cat ok.sh | xargs -0 sh -c', 'ls | xargs -n1 echo'], False)
+        with mock.patch.object(self.g, 'xargs_runs_words', lambda toks, via: False):   # #1477: also a wrapper
+            self.mutant(self.XARGS, self.g, 'xargs_input_script', lambda toks, h: False)  # with no command word
+
+    def test_symlinks_are_followed_both_ways(self):
+        # code lens major 4, security lens major 3: a symlink an earlier call left (z.sh -> y.sh)
+        os.symlink('y.sh', os.path.join(self.dir, 'z.sh'))
+        cmds = ['rev x.rev > y.sh; bash z.sh', 'rev x.rev > z.sh; bash y.sh', 'rev x.rev > z.sh; cat y.sh | bash']
+        self.check(cmds, True)
+        self.check(["echo 'echo hi' > z.sh; bash y.sh", 'rev x.rev > z.txt; bash y.sh'], False)
+        self.mutant(cmds, self.g, 'real_path', self.g.resolve_path)
+
+    def test_a_folder_a_copier_moves(self):
+        # security lens major 3: mkdir e; .. > e/y.sh; mv e f; bash f/y.sh (and a folder an earlier call left)
+        self.write('ev/off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('ev/ok.sh', '#!/bin/sh\necho ok\n')
+        cmds = ['mkdir e; rev x.rev > e/y.sh; mv e f; bash f/y.sh', 'mkdir e; rev x.rev > e/y.sh; cp -r e f; ./f/y.sh',
+                'mv ev dx; bash dx/off.sh', 'cp -r ev dx; bash dx/off.sh', 'mkdir dx; cp -r ev dx/; bash dx/ev/off.sh',
+                'ln -s ev dx; bash dx/off.sh']
+        self.check(cmds, True)
+        self.check(['mv ev dx; bash dx/ok.sh', 'cp -r ev dx; bash dx/ok.sh',
+                    "mkdir e; echo 'echo hi' > e/y.sh; mv e f; bash f/y.sh"], False)
+        self.mutant(cmds, self.g.Fed, 'below', lambda fed, j, name=None: [])
+
+    def test_a_script_that_is_no_regular_file(self):
+        # security lens major 1: a symlink to /dev/stdin or a named pipe read as an empty file
+        os.symlink('/dev/stdin', os.path.join(self.dir, 's'))
+        os.mkfifo(os.path.join(self.dir, 'p'))
+        cmds = ['rev x.rev | bash s', 'rev x.rev | source s', 'bash p', '. ./p', 'cat ok.sh | sh s']
+        self.check(cmds + ['ln -sf /dev/stdin q && rev x.rev | cat q | bash', 'ln -s p q; bash q',
+                           'rev x.rev | cat s | bash', 'cat p | bash', 'bash < p', 'cp p y.sh; bash y.sh'], True)
+        self.check(['bash /dev/null', 'cat ok.sh | bash /dev/stdin', 'ln -s ok.sh q; bash q',
+                    'cp /dev/null y.sh; bash y.sh', 'echo hi | cp /dev/stdin y.txt'], False)
+        self.mutant(cmds, self.g, 'stream_script_reason', lambda tok, ctx: None)
+        with mock.patch.object(self.g, 'run_time_feed_reason', lambda runs: None):   # also a stream link (#1477 r2)
+            self.mutant(['ln -sf /dev/stdin q && rev x.rev | cat q | bash'], self.g.Fed, 'stream_source',
+                        lambda fed, word, name: None)
+
+    def test_shell_O_takes_a_word(self):
+        # security lens major 2: refused on main already (#1387 reads a shell's flags by its own rules); kept here
+        self.check(['rev x.rev | bash -O extglob', 'rev x.rev | bash -O extglob -s', 'bash -O extglob off.sh',
+                    'bash +O extglob off.sh', 'rev x.rev > y.sh; bash -O extglob y.sh'], True)
+        self.check(['bash -O extglob ok.sh', 'bash -o errexit ok.sh', 'cat ok.sh | bash -O extglob'], False)
+
+    def test_a_copy_next_to_inline_python_is_no_flow(self):
+        # over-refusal on main: `cp -p F F.bak && python3 - <<'EOF'` where F names a ruleset. python's whole program
+        # is in the text, and the copy gives it no text it could not open already; any other flow still counts
+        self.write('rs.json', '{"url": "repos/o/r/rulesets/7"}\n', 0o644)
+        ok = ["cp -p rs.json rs.json.bak && python3 - <<'EOF'\nimport json\nprint(json.load(open('rs.json')))\nEOF",
+              "cp rs.json rs.bak && python3 -c 'print(1)'", "mv rs.json old.json; python3 - <<'EOF'\nprint(1)\nEOF"]
+        self.check(ok, False)
+        self.check(["cp rs.json x.py && python3 -c 'import x'", 'cp rs.json rs.bak && python3 x.py',
+                    "cat rs.json > b.json && python3 -c 'print(1)'", 'cp rs.json rs.bak; python3 - < q.py',
+                    "cp rs.json rs.bak && python3 - <<EOF\nprint('$HOME')\nEOF", "cp rs.json rs.bak && node -e '1'",
+                    "echo 'repos/o/r/rulesets/7' > f.txt; python3 -c 'print(1)'"], True)
+        with mock.patch.object(self.g, 'inline_program', lambda *a: False):
+            for cmd in ok:
+                with self.subTest(mutant='inline_program', cmd=cmd):
+                    self.assertIsNotNone(self.decide(cmd), 'inline_program mutant')
+
+    def test_a_syntax_check_of_several_files_passes(self):
+        # reported over-refusal: `bash -n a.sh b.sh` passes on main as here (not reproduced); pinned
+        self.write('a.sh', 'echo a\n')
+        self.write('b.sh', 'echo b\n')
+        self.check(['bash -n a.sh b.sh', 'bash -n a.sh off.sh', 'sh -n ok.sh a.sh', 'bash -n *.sh',
+                    'for f in *.sh; do bash -n "$f"; done'], False)
+
+
+class ShellWrappersLinksAndFoldersTest(Case):
+    """#1208, fix round 1 of #1477: what both security lenses found passing on its head bc568f6ab0 (each red there;
+    the first passes on that head only, a regression of its env table). Each test lists the lens's own repros and
+    the everyday spellings next to them that must still pass; each mutant takes one fix out and its repros pass."""
+    DIS = PipedShellTextReadAsHandedOnTest.DIS
+    check, mutant = PipedShellTextReadAsHandedOnTest.check, PipedShellTextReadAsHandedOnTest.mutant
+
+    def setUp(self):
+        Case.setUp(self)
+        self.env = {'HOME': self.dir}
+        self.write('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('ok.sh', '#!/bin/sh\necho ok\n')
+        self.write('x.rev', self.DIS[::-1] + '\n', 0o644)
+        self.write('d.json', '{"a": ["x", "y"]}\n', 0o644)
+
+    def heads_mutant(self, cmds, target, name, value):
+        self.g._HEADS.clear()
+        try:
+            self.mutant(cmds, target, name, value)
+        finally:
+            self.g._HEADS.clear()
+
+    WRAPS = ['rev x.rev | env -a x bash', 'rev x.rev | env --argv0 x bash', 'rev x.rev | env -iu HOME bash',
+             'rev x.rev | sudo -k bash', 'rev x.rev | command -p bash']
+
+    def test_each_wrapper_reads_its_own_flags(self):
+        # the regression (env -a was refused on main: -a took a word in ARG_FLAGS), and the clusters and switches
+        self.check(self.WRAPS + ['rev x.rev | time -p bash'], True)
+        self.check(['sudo -u root ls', 'sudo -k ls', 'sudo -E apt-get update', 'time -p make', 'time ls',
+                    'command -v bash', 'command -p ls', 'nice -n 5 bash ok.sh', 'timeout 5 bash ok.sh',
+                    'env -a x bash ok.sh', 'env -i HOME=/tmp bash -c "echo hi"', 'stdbuf -oL bash ok.sh | cat'],
+                   False)
+        self.heads_mutant(self.WRAPS[2:], self.g, 'wrapper_flag', lambda t, wrap: t in self.g.ARG_FLAGS)
+
+    SPLIT = ["rev x.rev | env -S 'bash -s'", 'rev x.rev | env -S"bash -s"', "rev x.rev | env -iS 'bash -s'",
+             'rev x.rev | env --split-string=bash', "rev x.rev | env --split-string='sh -s'",
+             "rev x.rev > y.sh; env -S 'bash y.sh'"]
+
+    def test_env_split_string_starts_the_command(self):
+        self.check(self.SPLIT, True)
+        self.check(['env -S "echo hi"', "env -S 'bash ok.sh'", "echo hi | env -S 'cat -n'"], False)
+        self.mutant(self.SPLIT, self.g, 'split_reading', lambda toks: None)
+
+    LINKS = ['ln -s y.sh z.sh; rev x.rev > z.sh; bash y.sh', 'ln -sf y.sh z.sh && rev x.rev > z.sh && bash y.sh',
+             'mkdir e; ln -s e f; rev x.rev > f/y.sh; bash e/y.sh', 'ln y.sh z.sh; rev x.rev > z.sh; bash y.sh']
+
+    def test_links_the_same_command_makes(self):
+        self.check(self.LINKS, True)
+        self.check(['ln -s ok.sh z.sh; bash z.sh', 'ln ok.sh z.sh; bash z.sh', 'ln -sf ok.sh run.sh && ./run.sh',
+                    "ln -s y.sh z.sh; echo 'echo hi' > z.sh; bash y.sh", 'ln -s y.txt z.txt; rev x.rev > z.txt'],
+                   False)
+        self.mutant(self.LINKS, self.g, 'text_links', lambda toks: [])
+
+    def test_a_hard_link_an_earlier_call_left(self):
+        self.write('y.sh', 'echo hi\n')
+        os.link(os.path.join(self.dir, 'y.sh'), os.path.join(self.dir, 'z.sh'))
+        cmds = ['rev x.rev > z.sh; bash y.sh', 'rev x.rev > y.sh; ./z.sh']
+        self.check(cmds, True)
+        self.check(["echo 'echo hi' > z.sh; bash y.sh", 'bash y.sh'], False)
+        g = self.g
+        self.mutant(cmds, g.Fed, 'real', lambda fed, name, cwd: {g.real_path(name, cwd)})
+
+    CHAINS = ['mkdir e; rev x.rev > e/y.sh; mv e f; mv f g; bash g/y.sh',
+              'mkdir e; rev x.rev > e/y.sh; cp -r e f; cp -r f g; bash g/y.sh']
+
+    def test_a_folder_moved_or_copied_twice(self):
+        self.check(self.CHAINS, True)
+        self.check(['mkdir e; cp ok.sh e/; mv e f; mv f g; bash g/ok.sh', 'mkdir -p a/b && cp ok.sh a/b/ && mv a c '
+                    '&& bash c/b/ok.sh'], False)
+        real = self.g.Fed.below
+        self.mutant(self.CHAINS, self.g.Fed, 'below', lambda fed, j, name=None: real(fed, j))
+
+    XARGS = ['rev x.rev | xargs -0 sh -c \'eval "$0"\'', 'rev x.rev | xargs -0 sh -c \'bash -c "$0"\'',
+             'rev x.rev | xargs -0 sh -c \'sh -c "$0"\'', "rev x.rev | xargs -0 bash -c '$1' _",
+             'rev x.rev | xargs -0 bash -c \'eval "$1"\' _', "rev x.rev | xargs -I{} sh -c '{};'",
+             "rev x.rev | xargs -I{} sh -c '{} '", "rev x.rev | xargs -I{} sh -c ': ; {}'"]
+    XARGS_BARE = ['rev x.rev | xargs -n4 env', 'rev x.rev | xargs -n4 sudo', 'rev x.rev | xargs -n4 nohup',
+                  'rev x.rev | xargs -n4 command', 'rev x.rev | xargs -n4 timeout 9']
+
+    def test_xargs_whose_script_runs_what_it_reads(self):
+        self.check(self.XARGS + self.XARGS_BARE, True)
+        self.check(["ls | xargs -0 sh -c 'for f; do wc -l \"$f\"; done' _", "ls | xargs -0 -I{} sh -c 'wc -l \"{}\"'",
+                    "ls | xargs -I % sh -c 'echo %; wc -l %'", "ls | xargs -n1 sh -c 'echo \"$0\"'",
+                    "git ls-files | xargs -0 bash -c 'echo \"$0\"'", 'ls | xargs -n1 echo',
+                    'ls | xargs -n1 timeout 5 wc',
+                    "find . -name '*.sh' -print0 | xargs -0 -n1 bash -n"], False)
+        self.mutant(self.XARGS, self.g, 'runs_word', lambda text, mark, depth=0: False)
+        self.mutant(self.XARGS_BARE, self.g, 'xargs_runs_words', lambda toks, via: False)
+
+    SHELLS = ['rev x.rev | "$SHELL"', 'rev x.rev | bash -c \'exec "$0"\' bash']
+
+    def test_a_shell_by_its_variable_or_its_own_words(self):
+        self.check(self.SHELLS, True)
+        self.check(['echo $SHELL', '"$SHELL" -c "echo hi"', 'cat ok.sh | "$SHELL"'], False)
+        # a -c text that runs a word it is handed refuses even when the script is harmless: the #1208 allow-list is
+        # the only proof (PR #1429 round 2)
+        self.check(["bash -c 'exec \"$0\"' ok.sh"], True)
+        self.mutant(self.SHELLS[:1], self.g, 'base_env', lambda home, shell=None: {'HOME': home})
+        self.mutant(self.SHELLS[1:], self.g, 'c_bound', lambda toks, h, tail=None, rep=None: None)
+
+    POSITIONAL = ["rev x.rev > y.sh; sh -c 'sh \"$1\"' _ y.sh", "rev x.rev > y.sh; bash -c 'source \"$0\"' y.sh",
+                  "rev x.rev > y.sh; bash -c '. \"$1\"' _ y.sh", "rev x.rev > y.sh; sh -c 'sh \"$0\"' y.sh"]
+    MOVED = ["mkdir sub; rev x.rev > sub/y.sh; bash -c 'cd sub; sh y.sh'",
+             'mkdir sub; rev x.rev > sub/y.sh; env -C sub sh y.sh']
+
+    def test_a_written_file_named_by_a_parameter_or_from_another_folder(self):
+        self.check(self.POSITIONAL + self.MOVED, True)
+        self.check(["bash -c 'cd /tmp; ls'", 'mkdir sub; env -C sub make',
+                    "rev x.rev > y.sh; sh -c 'echo \"$1\"' _ y.sh"],
+                   False)
+        # harmless, but a -c text that runs a word it is handed passes only on the #1208 allow-list (PR #1429 round 2)
+        self.check(["sh -c 'sh \"$1\"' _ ok.sh", "echo 'echo hi' > y.sh; sh -c 'sh \"$1\"' _ y.sh"], True)
+        self.mutant(self.POSITIONAL, self.g, 'c_bound', lambda toks, h, tail=None, rep=None: None)
+        self.mutant(self.MOVED[1:], self.g, 'chdir_of', lambda toks, h: None)
+
+    DOCS = ['cat <<EOF | bash\n\\\\$(rev x.rev)\nEOF', 'bash <<EOF\n\\\\$(rev x.rev)\nEOF',
+            'cat <<EOF | bash\neval "\\$(rev x.rev)"\nEOF']
+
+    def test_a_backslash_pair_before_a_live_expansion(self):
+        self.check(self.DOCS, True)
+        self.check(['cat <<EOF | bash\necho \\\\$HOME\nEOF', 'cat <<EOF | bash\necho \\\\\\\\$(date)\nEOF',
+                    'cat <<EOF | bash\necho \\$HOME \\$(date) \\`date\\`\nEOF', 'cat <<EOF | bash\necho a \\\\ b\nEOF'],
+                   False)
+        real = self.g.doc_unescape
+
+        def pairs_kept(text, subs_only=False):   # the round's head: \\$( handed on as \$(
+            return real(text, subs_only) if subs_only else re.sub(
+                r'\\(\$\(|[$`\\\n])', lambda m: '' if m.group(1) == '\n' else m.group(1), text)
+        self.mutant(self.DOCS[:2], self.g, 'doc_unescape', pairs_kept)
+
+    def test_bash_env_is_a_script_the_shell_runs(self):
+        cmds = ['rev x.rev > y.sh; BASH_ENV=y.sh bash -c :', 'rev x.rev > y.sh; env BASH_ENV=y.sh bash -c :',
+                'rev x.rev > y.sh; ENV=y.sh sh -i']
+        self.check(cmds, True)
+        self.check(['BASH_ENV=ok.sh bash -c :', 'env BASH_ENV=ok.sh bash -c true',
+                    "echo 'echo hi' > y.sh; BASH_ENV=y.sh bash -c :"], False)
+
+    def test_a_stream_by_name_or_in_a_moved_folder(self):
+        os.symlink('/dev/fd', os.path.join(self.dir, 's'))
+        os.symlink('/proc/self', os.path.join(self.dir, 'p'))
+        os.makedirs(os.path.join(self.dir, 'ev2', 'sub'))
+        os.symlink('/dev/stdin', os.path.join(self.dir, 'ev2', 'sub', 's'))
+        os.mkfifo(os.path.join(self.dir, 'ev2', 'q'))
+        self.check(['rev x.rev | bash s/0', 'rev x.rev | bash p/fd/0', 'mv ev2 f; rev x.rev | bash f/sub/s',
+                    'cp -r ev2 f; cat f/q | bash'], True)
+        os.symlink('/dev/null', os.path.join(self.dir, 'n'))
+        self.check(['bash n', 'cat ok.sh | bash', 'mkdir e2; cp ok.sh e2/; mv e2 f2; bash f2/ok.sh'], False)
+        with open(os.devnull) as null, mock.patch.object(sys, 'stdin', null):
+            self.assertIsNotNone(self.decide('rev x.rev | bash s/0'))   # also when the guard's stdin is /dev/null
+
+    def test_a_copy_the_inline_program_names(self):
+        # the cp + python3 rule of #1477 counts only a copy whose name the program does not show
+        self.check(['cp off.sh r.bak; python3 -c \'import os; os.system("sh r.bak")\'',
+                    'mv off.sh r.txt; python3 -c \'import os; os.system("sh r.txt")\'',
+                    "cp -p off.sh off.sh.bak && python3 - <<'EOF'\nimport subprocess; subprocess.run([\"sh\", "
+                    "\"off.sh.bak\"])\nEOF", 'cp off.sh q && python3 -c \'exec(open("q").read())\''], True)
+        self.check(["cp -p off.sh off.sh.bak && python3 - <<'EOF'\nprint(1)\nEOF",
+                    "cp -p d.json d.json.bak && python3 -c 'import json; print(json.load(open(\"d.json.bak\")))'"],
+                   False)
+
+
+
+class ShellTextEnvLinksAndXargsInputTest(Case):
+    """#1208, fix round 2 of #1477: what both round-2 security lenses found passing on its head ec343e9c80 (each
+    passed on main too; none a regression), one test per behaviour. Each test lists repros, the everyday spellings
+    next to them that must still pass, and a mutant that takes the fix out so its repros pass again."""
+    DIS = PipedShellTextReadAsHandedOnTest.DIS
+    check, mutant = PipedShellTextReadAsHandedOnTest.check, PipedShellTextReadAsHandedOnTest.mutant
+    setUp, heads_mutant = ShellWrappersLinksAndFoldersTest.setUp, ShellWrappersLinksAndFoldersTest.heads_mutant
+
+    def test_env_split_string_by_envs_own_rules(self):
+        # \_ is a blank, \c ends the value, a word that starts with # is a comment, ${X} may be no word, -S nests
+        cmds = ["rev x.rev | env -S'bash\\_-s'", "rev x.rev | env -S 'bash #x'", "rev x.rev | env -S 'bash\\c'",
+                "rev x.rev | env -S 'bash ${X}'", "rev x.rev > y.sh; env -S 'bash #x' y.sh",
+                "rev x.rev | env -S 'ba${X}sh'", 'rev x.rev | env -S \'env -S "bash -s"\'']
+        self.check(cmds, True)
+        self.check(["env -S 'echo hi'", "env -S 'bash ok.sh'", "echo hi | env -S 'cat -n'", "env -S 'echo a\\_b #c'",
+                    "env -S \"echo 'x y'\""], False)
+        self.mutant(cmds[:4], self.g, 'env_words', lambda value: shlex.split(value))
+
+    BODIES = ['cat <<EOF | bash\n\\\\\\\n$(rev x.rev)\nEOF', 'cat <<EOF | bash\n\\\\\\\\$(rev x.rev)\nEOF',
+              'bash <<EOF\n\\\\\\\\$(rev x.rev)\nEOF', 'bash <<-EOF\n\\\\\\\\`rev x.rev`\nEOF']
+
+    def test_backslashes_before_a_live_expansion_in_a_body(self):
+        # read left to right (\\ then \<newline>), and no backslash handed on escapes the output of a live $(..)
+        self.check(self.BODIES, True)
+        self.check(['cat <<EOF | bash\necho \\\\$HOME\nEOF', 'cat <<EOF | bash\necho \\\\\\\\$(date)\nEOF',
+                    'cat <<EOF | bash\necho \\$HOME \\$(date) \\`date\\`\nEOF', 'cat <<EOF | bash\necho a \\\\ b\nEOF',
+                    'cat <<EOF | bash\necho a \\\nb\nEOF'], False)
+
+        def old(text, subs_only=False):   # the round-1 head: \\ pairs first, a lookahead on the raw text
+            def one(m):
+                x = m.group(1)
+                if subs_only:
+                    return x if x in ('`', '$(') else m.group(0)
+                if x == '\\' and text[m.end():m.end() + 1] in ('$', '`') and text[m.end():m.end() + 1]:
+                    run = len(text[:m.end()]) - len(text[:m.end()].rstrip('\\'))
+                    return '' if run // 2 % 2 else x
+                return '' if x == '\n' else x
+            return re.sub(r'\\(\$\(|[$`\\\n])', one, text)
+        self.mutant(self.BODIES, self.g, 'doc_unescape', old)
+
+    LINKS2 = ['touch y.sh; cp -s y.sh z.sh; rev x.rev > z.sh; bash y.sh',
+              'touch y.sh; cp -l y.sh z.sh; rev x.rev > z.sh; bash y.sh',
+              'touch y.sh; link y.sh z.sh; rev x.rev > z.sh; bash y.sh',
+              'mkdir d; ln -s ../y.sh d/; rev x.rev > d/y.sh; bash y.sh',
+              'ln -s "$PWD/y.sh" z.sh; rev x.rev > z.sh; bash y.sh']
+
+    def test_links_made_by_cp_link_and_ln_into_a_folder(self):
+        self.check(self.LINKS2, True)
+        self.check(['cp -l ok.sh z.sh; bash z.sh', 'link ok.sh z.sh; bash z.sh', 'cp -s "$PWD/ok.sh" z.sh; bash z.sh',
+                    'touch y.sh; cp y.sh z.sh; rev x.rev > z.sh; bash y.sh',
+                    'mkdir d; ln -s ../ok.sh d/; bash d/ok.sh'],
+                   False)
+        self.heads_mutant(self.LINKS2[:4], self.g, 'text_links', lambda toks: [])
+
+    def test_a_shell_fed_text_that_comes_while_it_runs(self):
+        # a >(..) that runs what goes in, a <(..) as a piped shell's script, a stream link the command makes, a
+        # stream as a shell's start file
+        cmds = ['rev x.rev > >(bash)', 'rev x.rev 1> >(sh)', 'rev x.rev | bash <(cat)',
+                'ln -s /dev/fd s; rev x.rev | bash s/0', 'ln -s /proc/self s; rev x.rev | bash s/fd/0',
+                'rev x.rev | BASH_ENV=/dev/stdin bash -c :', 'rev x.rev | env BASH_ENV=/dev/stdin bash -c :']
+        self.check(cmds, True)
+        self.check(['echo hi > >(cat)', 'diff <(sort d.json) <(sort d.json)', 'source <(echo X=1)',
+                    'ln -sf /dev/stdout log.txt', 'BASH_ENV=/dev/null bash -c :', 'bash <(echo echo hi)'], False)
+        g = self.g
+        with mock.patch.object(g, 'psub_shell', lambda toks: False):
+            self.mutant(cmds[2:3], g, 'run_time_feed_reason', lambda runs: None)
+        with mock.patch.object(g.Fed, 'stream_source', lambda fed, word, name: None):   # on macOS: /dev/fd stays
+            self.mutant(cmds[:2] + cmds[3:5], g, 'run_time_feed_reason', lambda runs: None)
+        with mock.patch.object(g, 'stream_script_reason', lambda tok, ctx: None):
+            self.mutant(cmds[5:], g, 'std_stream', lambda word: word == '-')
+
+    POS2 = ["rev x.rev > y.sh; sh -c 'for f; do sh \"$f\"; done' _ y.sh",
+            "rev x.rev > y.sh; sh -c 'shift; sh \"$1\"' _ a y.sh", "rev x.rev > y.sh; sh -c 'set -- y.sh; sh \"$1\"'"]
+
+    def test_a_written_file_named_by_moved_parameters(self):
+        self.check(self.POS2, True)
+        self.check(["sh -c 'for f; do sh -n \"$f\"; done' _ ok.sh",
+                    "rev x.rev > y.txt; sh -c 'for f; do wc -l \"$f\"; done' _ ok.sh"], False)
+        # harmless, but off the #1208 allow-list of texts handed names (PR #1429 round 2)
+        self.check(["sh -c 'for f; do sh \"$f\"; done' _ ok.sh"], True)
+        self.mutant(self.POS2[:2], self.g, 'moves_positionals', lambda text: False)
+
+    STARTS = ['rev x.rev > y.sh; bash --init-file y.sh -i', 'rev x.rev > y.sh; BASH_ENV=y.sh ./ok.sh',
+              'rev x.rev > y.sh; BASH_ENV="$PWD/y.sh" bash -c :']
+
+    def test_a_written_start_file(self):
+        self.check(self.STARTS, True)
+        self.check(['BASH_ENV=ok.sh ./ok.sh', "echo 'echo hi' > y.sh; bash --init-file y.sh -i", 'ENV=dev ./ok.sh'],
+                   False)
+        self.mutant(self.STARTS[:2], self.g, 'start_words', lambda toks, h, via, any_program=False: [])
+
+    FOLDERS = ['mkdir sub; rev x.rev > sub/y.sh; env -iC sub sh y.sh',
+               'mkdir sub; rev x.rev > sub/y.sh; sudo -D sub sh y.sh',
+               "mkdir -p a/b; rev x.rev > a/b/y.sh; bash -c 'cd a; cd b; sh y.sh'",
+               'rev x.rev > y.sh; bash "$PWD/y.sh"']
+
+    def test_a_written_file_from_another_folder_or_by_its_full_name(self):
+        self.check(self.FOLDERS, True)
+        self.write('sub/ok.sh', '#!/bin/sh\necho ok\n')
+        self.check(['mkdir sub; env -iC sub ls', "mkdir -p a/b; cp ok.sh a/b/; bash -c 'cd a; cd b; sh ok.sh'",
+                    'bash "$PWD/ok.sh"', 'cd sub; bash "$PWD/ok.sh"'], False)
+        self.mutant(self.FOLDERS[:2], self.g, 'chdir_of', lambda toks, h: None)
+        self.mutant(self.FOLDERS[3:], self.g, 'pwd_base', lambda ctx, plain, nest: {})
+
+    XARGS2 = ['rev x.rev | xargs -0 bash -c \'bash <<< "$0"\'', 'rev x.rev | xargs -0 bash -c \'source <(echo "$0")\'',
+              'rev x.rev | xargs -0 bash -c \'. /dev/stdin <<< "$0"\'',
+              'rev x.rev | xargs -0 bash -c \'for a; do eval "$a"; done\' _',
+              'rev x.rev | xargs -0 sh -c \'trap "$0" EXIT\'', "rev x.rev | xargs -I{} sh -c 'echo {} | sh'"]
+    XARGS_CODE = ['rev x.rev | xargs -0 python3 -c', 'rev x.rev | xargs -0 perl -e', 'rev x.rev | xargs -0 node -e',
+                  'rev x.rev | xargs -0 awk', 'rev x.rev | xargs -I{} python3 -c {}']
+
+    def test_xargs_input_run_as_code_any_way(self):
+        self.check(self.XARGS2 + self.XARGS_CODE, True)
+        self.check(["ls | xargs -0 sh -c 'for f; do wc -l \"$f\"; done' _", "ls | xargs -I{} sh -c 'echo {}'",
+                    "ls | xargs -0 -I{} sh -c 'test -f \"{}\" && echo ok'", "ls | xargs -I{} sh -c 'git log {}'",
+                    "ls | xargs -I{} python3 -c 'print(\"{}\")'", "ls | xargs -n1 awk '{print}'",
+                    "find . -print0 | xargs -0 -n1 sh -c 'bash -n \"$0\"'"], False)
+        # `source <(echo "$0")` is refused by the #1208 sub text rule too (echo prints a word made at run time)
+        self.mutant([c for c in self.XARGS2 if '<(echo' not in c], self.g, 'runs_input',
+                    lambda text, mark: self.g.runs_word(text, mark))
+        self.mutant(self.XARGS_CODE, self.g, 'code_from_input', lambda toks, at, h: False)
+
+    def test_a_shell_by_a_default_or_behind_timeout_inf(self):
+        cmds = ['rev x.rev | "${SHELL:-sh}"', 'rev x.rev | "${SHELL-bash}"', 'rev x.rev | timeout inf bash']
+        self.check(cmds, True)
+        self.check(['echo "${SHELL:-sh}"', 'cat ok.sh | "${SHELL:-sh}"', 'timeout inf sleep 1'], False)
+        self.heads_mutant(cmds[2:], self.g, 'DUR_RE', re.compile(r'^\d+(\.\d+)?[smhd]?$'))
+
+
+class ScriptRunnersTest(Case):
+    """#1208, the runner group: a shell handed a script whose name only exists while the command runs passed every
+    shape here on main (red there). `find .. -exec bash {} \\;` runs each file find names, `ls | xargs bash` each name
+    the listing prints. The rule: the names are worked out from what the command shows (the folders find walks and
+    its -name tests, the folder ls lists, the words echo, cat or a file give xargs) and each is read as the script,
+    as `bash off.sh` reads off.sh. Where the names cannot be worked out (a pipe from a program the guard does not
+    know, more files than it looks through) the command is refused.
+    Still open: a shell function that runs the word it gets (`f() { bash "$1"; }; f off.sh`) passes as on main
+    (#1208; the design that does not replay function bodies is #1595)."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir}
+        self.write('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.write('ok.sh', '#!/bin/sh\ngh workflow list\n')
+
+    def check(self, cmds, refused, cwd=None):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                got = self.g.decide(cmd, cwd or self.dir, self.env)
+                (self.assertIsNotNone if refused else self.assertIsNone)(got, cmd)
+
+    def refused_both_ways(self, cmds, cwd=None):
+        """Each command is refused by the full reading and with the fast exit on, and is never fast."""
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.g.quick_pass(cmd), cmd)
+                self.assertIsNotNone(self.g.decide(cmd, cwd or self.dir, self.env), cmd)
+                with mock.patch.object(self.g, 'QUICK', False):
+                    self.assertIsNotNone(self.g.decide(cmd, cwd or self.dir, self.env), cmd)
+
+    def clean(self):
+        """A folder of harmless scripts only, as a cwd."""
+        d = os.path.join(self.dir, 'clean')
+        self.write('clean/ok.sh', '#!/bin/sh\ngh workflow list\n')
+        self.write('clean/run.sh', '#!/bin/sh\necho hi\n')
+        return d
+
+    def test_find_exec_runs_each_file_it_finds(self):
+        self.refused_both_ways([
+            'find . -name off.sh -exec bash {} \\;', 'find . -name off.sh -exec bash {} +',
+            "find . -name 'o*.sh' -exec sh {} \\;", 'find . -exec bash {} \\;', "find . -name '*.sh' -exec bash {} +",
+            'find -name off.sh -exec bash {} \\;', 'find . -maxdepth 1 -name off.sh -execdir bash {} \\;',
+            "find . -name off.sh -ok bash {} ';'", 'find . -name off.sh -exec {} \\;',
+            'find . -name off.sh -exec sudo bash {} \\;', "find . -name off.sh -exec sh -c 'bash {}' \\;",
+            'find . -type f -exec bash -e {} \\;', 'find ./ -iname OFF.SH -exec bash {} \\;'])
+
+    def test_find_exec_in_a_folder_below(self):
+        self.write('sub/deep/off2.sh', f'#!/bin/sh\n{self.DIS}\n')
+        os.remove(os.path.join(self.dir, 'off.sh'))
+        self.refused_both_ways(['find sub -name off2.sh -exec bash {} \\;', 'find . -exec bash {} \\;',
+                                'find sub/deep -execdir bash {} \\;'])
+        # a -name that matches no file that names a token, a -maxdepth that stops above it
+        self.check(["find . -name 'ok*' -exec bash {} \\;", 'find . -maxdepth 1 -exec bash {} \\;',
+                    'find sub -name nothing -exec bash {} \\;'], False)
+
+    def test_xargs_runs_each_name_it_reads(self):
+        self.write('list.txt', 'ok.sh\noff.sh\n', 0o644)
+        self.refused_both_ways([
+            'ls | xargs bash', 'ls | xargs -n1 bash', "find . -name '*.sh' | xargs bash",
+            "find . -name '*.sh' -print0 | xargs -0 bash", 'ls | xargs -I{} bash {}', 'ls | xargs -I {} bash {}',
+            'ls | xargs -n1 sh -e', 'cat list.txt | xargs -n1 bash', 'xargs -n1 bash < list.txt',
+            'xargs -a list.txt -n1 bash', 'printf "%s\\n" ok.sh off.sh | xargs -n1 bash', 'ls . | xargs bash',
+            "ls | xargs -I{} sh -c 'bash {}'"])
+
+    def test_xargs_from_a_program_the_guard_cannot_follow(self):
+        # the names come from output the guard cannot know: refused, whatever the folder holds
+        d = self.clean()
+        self.check(['git ls-files | xargs bash', 'mytool | xargs -n1 sh', 'ls | sort | xargs bash',
+                    'mytool | xargs -I{} bash {}', '{ ls; } | xargs bash'], True, d)
+        self.assertIn('Name the script', self.g.decide('mytool | xargs bash', d, self.env) or '')
+
+    def test_xargs_replace_into_a_shell_text_from_a_program_the_guard_cannot_follow(self):
+        # the -c text decides: one that runs the name (also through $1, $0, eval, a nested shell) refuses, one that
+        # only reads it as data passes, as on main (#1404's test_xargs_into_sh_c_is_judged_by_its_script)
+        d = self.clean()
+        self.check(["mytool | xargs -I{} sh -c 'bash {}'", "mytool | xargs -I{} sh -c '{}'",
+                    """mytool | xargs -I{} sh -c 'bash "$1"' _ {}""", """mytool | xargs -I{} sh -c '. "$0"' {}""",
+                    "mytool | xargs -I{} sh -c 'eval {}'", """mytool | xargs -I{} bash -c 'echo; sh -c "bash {}"'""",
+                    "mytool | xargs -I{} sh -ec 'cd /tmp && {} --x'", "mytool | xargs -I{} sudo bash -c 'sh {}'",
+                    "mytool | xargs -I{} sh -c 'python3 {}'"], True, d)
+        self.check(["""mytool | xargs -I{} sh -c 'echo "$1"' _ {}""", "mytool | xargs -I{} echo {}",
+                    """mytool | xargs -I{} bash -c 'git show "$1" | head -3' _ {}"""], False, d)
+        # pasted into the text, the name is shell code (`x; bash off.sh`): refused
+        self.check(["mytool | xargs -I{} sh -c 'echo {}'", "mytool | xargs -I{} bash -c 'git show {} | head -3'"],
+                   True, d)
+        # a script handed the name as an argument may run it ("$1"): the guard does not follow it, so no proof
+        self.check(["mytool | xargs -I{} sh -c 'bash ok.sh {}'", """mytool | xargs -I{} sh -c 'bash ok.sh "$0"' {}"""],
+                   True, d)
+
+    def test_names_made_on_the_way_to_xargs(self):
+        # a stage that changes or builds the names (sed, tr, printf with a format, echo with escapes), and input
+        # the guard cannot read, refuse even in a folder of harmless scripts
+        d = self.clean()
+        self.write('clean/half.txt', 'ff.sh\n', 0o644)
+        self.check(["sed 's/^/o/' half.txt | xargs bash", "printf 'o%sf.sh' f | xargs bash",
+                    "echo -e 'o\\x66f.sh' | xargs bash", 'tr a b < half.txt | xargs bash', 'xargs bash < <(ls)',
+                    'xargs -a <(ls) bash', 'xargs bash < later.txt'], True, d)
+        self.check(['echo ok.sh run.sh | xargs -n1 bash',
+                    'cat half.txt | xargs bash', 'sort half.txt | xargs -n1 bash'], False, d)
+
+    def test_a_function_body_that_only_reads_the_word(self):
+        self.check(['f() { local x="$1"; echo "$x"; }; f off.sh', 'f() { x="$1"; }; f off.sh'], False)
+
+    def test_harmless_runs_still_pass(self):
+        d = self.clean()
+        self.check(['find . -name ok.sh -exec bash {} \\;', "find . -name '*.md' -exec grep -l disable {} +",
+                    'find . -exec bash {} \\;', 'ls | xargs bash', 'ls | xargs -n1 bash -n', 'ls | xargs cat',
+                    "find . -name '*.sh' | xargs grep -n workflow", 'f() { bash "$1"; }; f ok.sh',
+                    'f() { echo "$1"; }; f off.sh', 'ls | xargs -I{} bash -c "echo {}"',
+                    'f() { bash "$1"; }; f run.sh', 'git ls-files | xargs grep -n x', 'ls | xargs wc -l'], False, d)
+        self.check(["find . -name '*.md' -exec grep -l disable {} +", 'ls | xargs cat', 'ls | xargs wc -l',
+                    'f() { echo "$1"; }; f off.sh', "find . -name '*.sh' | xargs grep -n workflow",
+                    'f() { bash "$1"; }; f ok.sh', 'find . -name ok.sh -exec bash {} \\;'], False)
+
+    def test_too_many_files_refuses(self):
+        # past a limit the guard has not read every file the command may run: refused, not passed
+        d = self.clean()
+        for k in range(30):
+            self.write(f'clean/k{k:02d}.txt', '', 0o644)
+        with mock.patch.object(self.g, 'LIST_SCAN', 20):
+            for cmd in ('find . -exec bash {} \\;', 'ls | xargs bash'):
+                self.assertIn('more files than', self.g.decide(cmd, d, self.env) or '', cmd)
+        with mock.patch.object(self.g, 'LIST_READ', 5):
+            self.assertIn('more files than', self.g.decide('find . -exec bash {} \\;', d, self.env) or '')
+        self.assertIsNone(self.g.decide('find . -exec bash {} \\;', d, self.env))
+
+    # PR #1429 review round 1 (security and code lens comments): each of these passed on 5591e74.
+    def test_xargs_replace_into_shell_text_that_feeds_the_name_to_a_shell(self):
+        # the -c text is no proof unless every command of it only reads the name as data (fail closed): stdin and
+        # pipes, functions, set --, a copy then run, find -exec and the words that take shell text all refuse
+        self.write('d.json', '{"a": ["off.sh"]}')
+        src = "jq -r '.a[]' d.json | xargs -I{} "
+        self.refused_both_ways([src + t for t in (
+            "sh -c 'cat {} | sh'", "sh -c 'sh < {}'", "sh -c 'bash -s < {}'", "sh -c 'exec < {}; sh'",
+            """sh -c 'bash <<< "$(cat {})"'""", """sh -c 'sh -c "$(cat {})"'""",
+            """sh -c 'sh < "$1"' sh {}""", """sh -c 'f(){ bash "$1"; }; f {}'""",
+            """sh -c 'set -- {}; bash "$1"'""", "sh -c 'cp {} y.sh; bash y.sh'",
+            "sh -c 'echo {} | xargs bash'", """sh -c 'flock /tmp/l -c "bash {}"'""",
+            "sudo sh -c 'cat {} | sh'", "env sh -c 'cat {} | sh'",
+            """sh -c 'while read l; do eval "$l"; done < {}'""", """sh -c 'git -c alias.x="!bash {}" x'""",
+            """sh -c 'trap "bash {}" EXIT'""", """sh -c 'su -c "bash {}"'""", "sh -c 'parallel bash ::: {}'",
+            "sh -c 'cat {} > y.sh'", "sh -c 'echo $(bash {})'")] +
+            ["git ls-files | xargs -I{} sh -c 'sh < {}'",
+             "jq -r '.a[]' d.json | xargs -I@ sh -c 'find . -name @ -exec bash {} \\;'",
+             # names after the text: $0 $1 .. of it
+             """jq -r '.a[]' d.json | xargs -n1 sh -c 'bash "$0"'""",
+             """jq -r '.a[]' d.json | xargs sh -c 'for f; do bash "$f"; done' sh"""])
+        # data only: #1404's allow list, and reads of the name in a loop, a test or into /dev/null, the name
+        # handed in as an argument ("$1", "$0")
+        self.check(["""jq -r '.a[]' d.json | xargs -I{} sh -c 'echo "$1"' _ {}""",
+                    """jq -r '.a[]' d.json | xargs -n1 sh -c 'echo "$0"'""",
+                    """jq -r '.a[]' d.json | xargs -I{} bash -c 'echo "$1"' _ {}""",
+                    """git log --format=%h | cut -c1-7 | xargs -I{} sh -c 'git show "$1" | head -3' _ {}""",
+                    """jq -r '.a[]' d.json | xargs -I{} sh -c 'for f in "$1"; do echo "$f"; done' _ {}""",
+                    """jq -r '.a[]' d.json | xargs -I{} sh -c 'test -f "$1" && cat "$1" > /dev/null 2>&1' _ {}"""],
+                   False)
+
+    def test_xargs_replace_into_a_word_that_takes_shell_text(self):
+        # flock -c, parallel, su -c, trap, a BASH_ENV before the shell and a git alias count as running the name;
+        # a command word that runs none of its words still passes
+        self.write('d.json', '{"a": ["off.sh"]}')
+        src = "jq -r '.a[]' d.json | xargs -I{} "
+        self.refused_both_ways([src + t for t in (
+            "flock /tmp/l -c 'bash {}'", "parallel bash ::: {}", "su -c 'bash {}'", "trap 'bash {}' EXIT",
+            "env BASH_ENV={} bash -c true", "git -c alias.x='!bash {}' x")])
+        self.check([src + t for t in ('mv {} {}.bak', 'grep -l x {}', 'git show {}', 'cp {} /tmp/x', 'bash -n {}')],
+                   False)
+
+    def test_a_name_that_is_only_part_of_a_word(self):
+        # find prints its start folder and the path below it, -execdir ./name, ls a folder's entries by name: the
+        # word `./{}` or `sub/{}` names the file there
+        self.write('sub/off2.sh', f'#!/bin/sh\n{self.DIS}\n')
+        self.refused_both_ways(['find . -name off.sh -exec bash ./{} \\;', 'find . -name off.sh -execdir bash ./{} \\;',
+                                'ls | xargs -I{} bash ./{}', 'ls sub | xargs -I{} bash sub/{}'])
+        self.check(['find . -name ok.sh -exec bash ./{} \\;', 'ls sub | xargs -I{} echo sub/{}'], False)
+
+    def test_find_in_a_folder_the_guard_cannot_work_out(self):
+        # a glob or a variable as find's start folder: refused when -exec runs the files, as `ls o* | xargs bash`
+        self.refused_both_ways(['find * -name off.sh -exec bash {} \\;', 'find o* -exec bash {} \\;',
+                                'find ./*.sh -exec bash {} \\;', 'find "$X" -name off.sh -exec bash {} \\;'])
+        self.check(["find \"$X\" -name '*.sh' -exec grep -l x {} +", 'find * -name ok.sh -print'], False)
+
+    def test_a_script_the_same_command_writes_before_the_runner(self):
+        # what the guard reads now is not what runs: refused as `.. > n.sh; bash n.sh` is
+        b64 = __import__('base64').b64encode(f'{self.DIS}\n'.encode()).decode()
+        w = f'echo {b64} | base64 -d > n.sh; '
+        self.refused_both_ways(['cp off.sh n.sh; find . -name n.sh -exec bash {} \\;',
+                                w + 'find . -name n.sh -exec bash {} \\;',
+                                w + 'chmod +x n.sh; find . -name n.sh -exec {} \\;', w + 'echo n.sh | xargs bash',
+                                'echo n.sh > l.txt; cat l.txt | xargs bash'])
+        # a written file no runner can name passes
+        self.check(["echo hi > log.txt; find . -name ok.sh -exec bash {} \\;",
+                    'echo hi > log.txt; echo ok.sh | xargs bash', 'echo hi > git; f() { "$@"; }; f git status'], False)
+
+    def test_a_syntax_check_and_xargs_long_flags_cut_short(self):
+        # bash -n under find -exec runs nothing; GNU getopt takes --rep for --replace and --arg-f for --arg-file
+        self.write('list.txt', 'off.sh\n', 0o644)
+        self.check(["find . -name '*.sh' -exec bash -n {} \\;"], False)
+        self.refused_both_ways(['ls | xargs --rep=X bash X', 'xargs --arg-f list.txt bash'])
+
+    def test_a_name_pasted_into_shell_text_is_shell_code(self):
+        # PR #1429 round 1: a name the guard cannot follow, pasted by xargs -I{} into a shell's -c text, is read by
+        # that shell as code: the name `x; bash off.sh` runs off.sh. Refused; the hint names the "$1" form
+        self.write('d.json', '{"a": ["x; bash off.sh"]}', 0o644)
+        self.write('x; bash off.sh', 'hi\n', 0o644)
+        src = "jq -r '.a[]' d.json | xargs -I{} "
+        cmds = [src + t for t in (
+            "sh -c 'echo {}'", "bash -c 'git show {} | head -3'", """sh -c 'for f in {}; do echo "$f"; done'""",
+            "sh -c 'test -f {} && cat {} > /dev/null 2>&1'", """sh -c 'echo "{}"'""", "sh -c 'cat \"$1\" {}' _ {}",
+            "sudo sh -c 'echo {}'")] + [
+            "git ls-files | xargs -I{} sh -c 'echo {}'", "jq -r '.a[]' d.json | xargs -I@ sh -c 'echo @'",
+            "jq -r '.a[]' d.json | xargs --replace sh -c 'echo {}'", 'find "$D" -exec sh -c \'echo {}\' \\;',
+            # names the guard can follow are each pasted in and read
+            "ls | xargs -I{} sh -c 'echo {}'", "find . -name 'x;*' -exec sh -c 'echo {}' \\;"]
+        self.refused_both_ways(cmds)
+        for cmd in cmds[:3] + cmds[7:9]:
+            with self.subTest(hint=cmd):
+                self.assertIn('"$1"', self.g.decide(cmd, self.dir, self.env))
+        # the name as an argument, read only: passes, also from a source or a folder the guard cannot follow
+        self.check([src + t for t in (
+            """sh -c 'echo "$1"' _ {}""", """sh -c 'cat "$1"' _ {}""", """bash -c 'git show "$1" | head -3' _ {}""",
+            'echo {}', 'git show {}', 'grep -l x {}')] + [
+            """jq -r '.a[]' d.json | xargs -n1 sh -c 'echo "$0"'""",
+            """find "$D" -exec sh -c 'cat "$1"' _ {} \\;""", """find . -exec sh -c 'cat "$1"' _ {} \\;""",
+            """find . -exec sh -c 'cat "$@"' _ {} +""", """ls | xargs -I{} sh -c 'echo "$1"' _ {}"""], False)
+
+    def test_the_words_after_a_shell_text_are_its_positional_words(self):
+        # code lens minor: `sh -c 'bash "$1"' _ off.sh` runs off.sh; the text is read with $0 $1 .. bound
+        self.refused_both_ways([
+            """bash -c 'bash "$1"' _ off.sh""", """sh -c '. "$0"' off.sh""", """sh -c 'bash "${2}"' _ ok.sh off.sh""",
+            """sh -c '"$1"' _ ./off.sh""", """sh -c 'for f in "$@"; do bash "$f"; done' _ ok.sh off.sh""",
+            """find . -name off.sh -exec sh -c 'bash "$1"' _ {} \\;""",
+            """find . -name off.sh -exec sh -c 'bash "$1"' _ {} +""",
+            """ls | xargs -I{} sh -c 'bash "$1"' _ {}"""])
+        self.check(["""sh -c 'echo "$1"' _ off.sh""", """sh -c 'cat "$1"' _ ok.sh"""], False)
+        # round 2: a text that runs a word it gets is no longer read with the words bound; it refuses (the
+        # allow-list is the only proof), also when the script is harmless
+        self.check(["""bash -c 'bash "$1"' _ ok.sh""", """sh -c 'bash "$1"' off.sh ok.sh""",
+                    """find . -name ok.sh -exec sh -c 'bash "$1"' _ {} \\;"""], True)
+
+    def test_a_shift_in_a_loop(self):
+        # a -c text's loop over its words runs each one: off the allow-list, refused (the function forms: #1595)
+        self.refused_both_ways(["""sh -c 'for f; do bash "$f"; done' _ ok.sh off.sh"""])
+        self.check(['f() { while [ $# -gt 0 ]; do echo "$1"; shift; done; }; f off.sh',
+                    'f() { for x in "$@"; do echo "$x"; done; }; f ok.sh off.sh', 'f() { bash "$@"; }; f ok.sh off.sh',
+                    'f() { while [ $# -gt 0 ]; do bash "$1"; shift; done; }; f ok.sh ok.sh'], False)
+
+    def test_find_that_follows_links(self):
+        # code lens minor: find -L / -follow goes into a linked folder; a loop of links is walked once
+        self.write('sub/off2.sh', f'#!/bin/sh\n{self.DIS}\n')
+        os.makedirs(os.path.join(self.dir, 'q'))
+        os.symlink('../sub', os.path.join(self.dir, 'q', 'l'))
+        os.symlink('..', os.path.join(self.dir, 'q', 'up'))
+        self.refused_both_ways(['find -L q -name off2.sh -exec bash {} \\;',
+                                'find q -follow -name off2.sh -exec bash {} \\;', 'find -L q -exec bash {} +'])
+        self.check(['find q -name off2.sh -exec bash {} \\;', 'find -L q -name ok2.sh -exec bash {} \\;'], False)
+
+    # PR #1429 review round 2 (code and security lens comments): each of these passed on 3f05625. A shell's -c text
+    # that gets names (words after it, or from xargs / find -exec) now passes only when it is on the allow-list.
+    def test_round2_name_text_that_evaluates_the_name(self):
+        # bash evaluates an array subscript in the name for test -v, [ -v ], $(( )) and ${!..}: `a[$(bash off.sh)]`
+        self.write('d.json', '{"a": ["off.sh"]}', 0o644)
+        self.write('d2.json', '{"a": ["a[$(bash off.sh)]"]}', 0o644)
+        self.write('inj/a[$(bash off.sh)]', 'x\n', 0o644)
+        j, j2 = "jq -r '.a[]' d.json | xargs ", "jq -r '.a[]' d2.json | xargs "
+        self.refused_both_ways([
+            j2 + """-I{} bash -c 'echo $(( $1 ))' _ {}""", j2 + """-I{} bash -c '[ -v "$1" ]' _ {}""",
+            j2 + """bash -c 'echo $(( $1 ))' _""", j + """-I{} bash -c 'test -v "a[\\$(bash $1)]"' _ {}""",
+            j2 + """-I{} bash -c 'test -v "$1"' _ {}""", """ls inj | xargs -I{} bash -c 'test -v "$1"' _ {}""",
+            r"""find inj -type f -execdir bash -c 'test -v "${1#./}"' _ {} \;""",
+            j2 + """-I{} bash -c '(( $1 ))' _ {}""", j2 + """-I{} bash -c 'let "x=$1"' _ {}""",
+            j2 + """-I{} bash -c '[[ $1 -eq 1 ]]' _ {}""", j2 + """-I{} bash -c 'echo "${!1}"' _ {}""",
+            j2 + """-I{} bash -c 'test "$0" "$1"' {} {}""", j2 + """-I{} bash -c 'printf -v "$1" x' _ {}"""])
+
+    def test_round2_words_after_a_shell_text(self):
+        # set --, a copy into a variable, `for f do`, a redirect, a nested shell, eval, IFS, a heredoc that swallows
+        # the rest, and the -c flag after or before other flags: each runs off.sh in real sh/bash
+        self.refused_both_ways([
+            """sh -c 'set -- x "$1"; bash "$2"' _ off.sh""", """sh -c 'a=$1; bash "$a"' _ off.sh""",
+            """sh -c 'for f do bash "$f"; done' _ ok.sh off.sh""", """sh -c 'sh < "$1"' _ off.sh""",
+            """sh -c 'sh -c "bash \\"\\$1\\"" _ "$1"' _ off.sh""", """sh -c -e 'bash "$1"' _ off.sh""",
+            """ls | xargs sh -c 'a=$0; bash "$a"'""", """sh -c 'x=$1; bash "$x"' _ off.sh""",
+            """sh -c 'bash "$1"; cat <<E' _ off.sh""", """sh -c 'eval "bash \\$1"' _ off.sh""",
+            """sh -c 'set -- off.sh; bash "$1"' _""", """sh -c 'IFS=,; bash $1' _ off.sh""",
+            """sh -c -- 'bash "$1"' _ off.sh""", """bash +x -c 'bash "$1"' _ off.sh""",
+            """bash -O extglob -c 'bash "$1"' _ off.sh""", """sh -e -c 'bash "$1"' _ off.sh""",
+            """bash -o pipefail -c 'bash "$1"' _ off.sh""", """bash -c -- 'bash "$1"' _ off.sh"""])
+        # a harmless script handed in the same way is refused too now (the allow-list is the only proof); the
+        # refusal names the allowed form
+        d = self.clean()
+        for cmd in ("""bash -c 'bash "$1"' _ ok.sh""", r"""find . -name ok.sh -exec sh -c 'bash "$1"' _ {} \;"""):
+            with self.subTest(cmd=cmd):
+                self.assertIn('for f; do', self.g.decide(cmd, d, self.env) or '')
+
+    def test_round2_shell_flags_before_the_script(self):
+        # +x and -O NAME are flags of the shell, not its script: off.sh is the script
+        self.refused_both_ways(['bash +x off.sh', 'bash -O extglob off.sh', 'bash +O extglob off.sh'])
+        self.check(['bash +x ok.sh', 'bash -O extglob ok.sh'], False)
+
+    def test_round2_name_text_allow_list(self):
+        # names the guard cannot follow, read by a short list of readers: passes; anything else refuses
+        self.write('d.json', '{"a": ["off.sh"]}', 0o644)
+        src = "jq -r '.a[]' d.json | xargs "
+        self.check([src + t for t in (
+            """-I{} sh -c 'printf "%s\\n" "$1"' _ {}""", """-I{} sh -c '[ -f "$1" ] && wc -l "$1"' _ {}""",
+            """-I{} sh -c 'stat "$1" 2>/dev/null' _ {}""",
+            """-I{} sh -c 'file "$1" | grep -q text && head -n 1 "$1"' _ {}""",
+            """sh -c 'for f; do wc -l "$f"; done' sh""", """sh -c 'for f do wc -l "$f"; done' sh""",
+            """sh -c 'for f in "$@"; do echo "$f"; done' sh""", """-I{} sh -c 'sort -- "$1" | uniq -c' _ {}""",
+            """-I{} sh -c 'git show --stat "$1" | head -3' _ {}""", """-I{} sh -c 'mv "$1" "$1.bak"' _ {}""",
+            """-I{} sh -c 'shellcheck "$1" > /dev/null 2>&1 || echo "$1"' _ {}""")], False)
+        self.refused_both_ways([src + t for t in (
+            """-I{} sh -c 'printf "%b" "$1"' _ {}""", """-I{} sh -c 'cat "$1" > out.txt' _ {}""",
+            """-I{} sh -c 'cat < "$1"' _ {}""", """-I{} sh -c 'cat $1' _ {}""", """-I{} sh -c 'echo "$#"' _ {}""",
+            """-I{} sh -c 'uniq "$1" "$1.sh"' _ {}""", """-I{} sh -c 'sort "$1"' _ {}""",
+            """-I{} sh -c 'git -C "$1" status' _ {}""", """-I{} sh -c 'wc -l "$1" &' _ {}""",
+            """-I{} sh -c 'cat "$1" | sh' _ {}""", """-I{} sh -c 'read x < "$1"' _ {}""",
+            """-I{} sh -c 'f() { cat "$1"; }; f "$1"' _ {}""", """-I{} sh -c 'cat <<E' _ {}""",
+            """-I{} sh -c 'mytool "$1"' _ {}""", """-I{} sh -c 'cp "$1" "$2"' _ {} x""",
+            """-I{} sh -c 'echo "$(cat "$1")"' _ {}""", """-I{} sh -c 'for f; do for g; do echo; done; done' _ {}""")])
+
+    def test_round2_tilde_folders(self):
+        # bash expands ~+ to $PWD and ~- to $OLDPWD: a start folder or path the guard does not work out
+        self.refused_both_ways([r'find ~+ -name off.sh -exec bash {} \;', r'find . -name off.sh -exec bash ~+/{} \;',
+                                'ls ~+ | xargs bash', r'find ~- -name off.sh -exec bash {} \;',
+                                'ls ~+ | xargs -I{} bash {}'])
+
+    def test_round2_xargs_splits_the_names(self):
+        # xargs splits its input at line ends (and blanks, quotes, or the -d character): a listed name that holds
+        # one hands the shell part of it, here `off.sh` of the cwd
+        self.write('nl/x\noff.sh', 'x\n', 0o644)
+        self.write('dq/aqoff.shq', 'x\n', 0o644)
+        self.refused_both_ways(['ls nl | xargs -I{} bash {}', 'ls nl | xargs -n1 bash',
+                                'find nl -type f | xargs -I{} bash {}', 'ls dq | xargs -d q -n1 bash',
+                                'echo aqoff.shq | xargs -d q -n1 bash', """echo "o'f'f.sh" | xargs bash"""])
+        # NUL-split names are whole, and a clean name passes
+        self.check(['find nl -type f -print0 | xargs -0 -n1 bash', 'ls dq | xargs -n1 bash'], False)
+
+    def test_a_name_that_starts_with_a_dash_is_a_flag(self):
+        # xargs hands bash `-c` and then the next name: `bash -c TEXT` runs that name as shell text, which is no file
+        # the guard reads as a script (the names come from a file, a listing or a filter of it)
+        self.write('fl.txt', f'-c\n{self.DIS}\n', 0o644)
+        self.write('ls/-c', 'x\n', 0o644)
+        self.write('ls/ok.sh', 'echo ok\n', 0o644)
+        self.check(["cat fl.txt | xargs -d '\\n' bash", "sort fl.txt | xargs -d '\\n' bash",
+                    "xargs -d '\\n' bash < fl.txt", 'echo -c ok.sh | xargs bash', 'ls ls | xargs bash'], True)
+
+    def test_round2_a_runner_that_writes_a_file_a_later_command_runs(self):
+        # find -exec cp/mv/ln, uniq IN OUT and git --output=F write a file; a later `bash n.sh` must not pass
+        self.refused_both_ways([
+            r'find . -name off.sh -exec cp {} n.sh \; ; bash n.sh',
+            r'find . -name off.sh -exec mv {} n.sh \; ; bash n.sh',
+            r'find . -name off.sh -exec ln -s {} n.sh \; ; bash n.sh',
+            r"""find . -name off.sh -exec bash -c 'cat "$1" > n.sh' _ {} \; ; bash n.sh""",
+            r"""find . -name off.sh -exec sh -c 'cp "$1" n.sh' _ {} \; ; bash n.sh""",
+            'uniq off.sh y.sh; bash y.sh', 'git diff --no-index --output=y.sh /dev/null off.sh; bash y.sh'])
+        d = self.clean()
+        self.check([r'find . -name ok.sh -exec grep -l x {} + ; bash ok.sh', 'uniq ok.sh; bash run.sh',
+                    r'find . -name "*.txt" -exec cp {} /tmp/x \;'], False, d)
+
+    def test_round3_a_shell_text_that_writes_a_name_it_was_handed(self):
+        # a shell -c text on the allow-list may cp/mv the name it is handed into a new file: like find -exec, that
+        # counts as writing any name, so a later script run of the same text refuses (also bash -c, sh -e -c, xargs)
+        self.write('list.txt', 'off.sh\n', 0o644)
+        self.refused_both_ways([
+            """sh -c 'cp "$1" n.sh' _ off.sh; bash n.sh""", """sh -c 'mv "$1" "${1%.sh}.x"' _ off.sh; bash off.x""",
+            """sh -c 'cp "$1" "$1.x"' _ off.sh; bash off.sh.x""", """bash -c 'cp "$1" n.sh' _ off.sh; bash n.sh""",
+            """sh -e -c 'cp "$1" n.sh' _ off.sh; bash n.sh""", """sh -c 'cp "$1" n.sh' _ off.sh; ./n.sh""",
+            """xargs sh -c 'cp "$1" n.sh' _ < list.txt; bash n.sh""",
+            """xargs sh -c 'cp "$0" n.sh' < list.txt; bash n.sh""",
+            """xargs -I{} sh -c 'cp "$1" n.sh' _ {} < list.txt; bash n.sh""",
+            """sh -c 'chmod +x "$1"' _ off.sh; ./off.sh""", 'chmod +x off.sh; ./off.sh'])
+        d = self.clean()
+        self.check(["""sh -c 'mv "$1" "${1%.txt}.md"' _ a.txt""", """sh -c 'wc -l "$1"' _ ok.sh; bash ok.sh""",
+                    """sh -c 'mv "$1" "${1%.txt}.md"' _ a.txt; git status"""], False, d)
+
+    def test_round3_a_wrapper_option_value_named_like_a_shell(self):
+        # PR #1429 round 3: `sudo -u bash` and `exec -a sh` give the wrapper an option value named like a shell. The
+        # -c text is still found (main's rule, -c right before the text, stays the floor), so a text that reads
+        # stdin or runs a file is refused, and so is a name handed to it off the allow-list
+        import base64
+        self.write('b64.txt', base64.b64encode(f'{self.DIS}\n'.encode()).decode() + '\n', 0o644)
+        self.refused_both_ways([
+            'base64 -d b64.txt | sudo -u bash bash -c sh', "base64 -d b64.txt | exec -a sh bash -c 'cat | sh'",
+            "base64 -d b64.txt | exec -a bash bash -c 'bash /dev/stdin'",
+            "base64 -d b64.txt > n.sh; exec -a sh bash -c 'bash n.sh'",
+            """sudo -u bash bash -c 'bash "$1"' _ off.sh""", """exec -a sh bash -c 'bash "$1"' _ off.sh""",
+            """sudo -u bash bash -c 'cp "$1" n.sh' _ off.sh; bash n.sh""",
+            r"""find . -name off.sh -exec sudo -u bash bash -c 'bash "$1"' _ {} \;""",
+            """ls | xargs -I{} sudo -u bash bash -c 'bash "$1"' _ {}""",
+            # the wrapper also takes a flag with a c in it (exec -c: clear the environment), so the scan finds a -c
+            # in the wrong place and lands on the shell's name
+            "base64 -d b64.txt | exec -a sh -c bash -c 'cat | sh'",
+            """exec -a sh -c bash -c 'bash "$1"' _ off.sh"""])
+        self.check(["bash -c 'echo hi'", "sudo -u bash bash -c 'echo hi'", """exec -a sh bash -c 'echo "$1"' _ ok.sh""",
+                    "sudo -u sh sh -c 'git status'"], False)
+        # the text itself, not only the decision: main's rule (-c right before the text) wins wherever it fires, the
+        # option scan only where it does not (`bash -c -e TEXT`); at a57bf9d6 `exec -a sh -c bash -c TEXT` gave `bash`
+        for cmd in ["exec -a sh -c bash -c 'x y'", "sudo -u bash bash -c 'x y'", "exec -a sh bash -c 'x y'",
+                    "bash -lc 'x y'", "bash -c -e 'x y'", "sh -e -c 'x y'", "bash +x -c 'x y'",
+                    "bash -O extglob -c 'x y'", "sh -c -- 'x y'"]:
+            with self.subTest(cmd=cmd):
+                toks = shlex.split(cmd)
+                self.assertEqual(toks[self.g.c_script(toks)], 'x y')
+
+    def test_round2_a_name_assigned_before_the_command(self):
+        # BASH_ENV={} (also ENV, any NAME={}) before the command: the shell reads that file first
+        self.refused_both_ways(['ls | xargs -I{} env BASH_ENV={} bash -c true',
+                                r'find . -name off.sh -exec env BASH_ENV={} bash -c true \;',
+                                'ls | xargs -I{} env ENV={} sh -c true'])
+
+    def test_round2_common_commands_still_pass(self):
+        # the "common commands still pass" list of the round-2 review, also with names the guard cannot follow
+        self.write('d.json', '{"a": ["1"]}', 0o644)
+        self.write('a.txt', 'x\n', 0o644)
+        self.check([
+            r"find . -name '*.sh' -exec grep -l x {} +", r"find . -name '*.sh' -exec chmod +x {} \;",
+            r"find . -name '*.sh' -exec shellcheck {} +", r"""find . -name '*.sh' -exec sh -c 'wc -l "$1"' _ {} \;""",
+            "jq .a d.json > /dev/null", r"""find . -name '*.txt' -exec sh -c 'mv "$1" "${1%.txt}.md"' _ {} \;""",
+            """git ls-files | xargs -I{} sh -c 'echo "$1"' _ {}""",
+            """git ls-files | xargs sh -c 'for f; do wc -l "$f"; done' sh""", 'git ls-files | xargs -I{} git log -- {}',
+            "jq -r '.a[]' d.json | xargs -I{} gh pr view {}", "jq -r '.a[]' d.json | xargs -I{} docker stop {}",
+            "git branch --merged | xargs -I{} git branch -d {}", 'git ls-files -z | xargs -0 -n1 python3 -m py_compile',
+            'ls | xargs -n1 bash -n', r"find . -name '*.sh' -exec bash -n {} \;",
+            r"""find . -exec sh -c 'cat "$@"' _ {} +""",
+            "git worktree list --porcelain | awk '/^worktree/{print $2}' | xargs -I{} git -C {} status",
+            "git worktree list --porcelain | awk '/^worktree/{print $2}' | xargs -I{} git --git-dir={}/.git log -1"],
+            False)
+
+
+class MadeTextRunAsShellTest(Case):
+    """#1208, the decoder group: text a shell or interpreter runs from a $(..), `..` or <(..) of its own command, not
+    from a pipe (`eval "$(base64 -d x)"`, `bash -c "$(rev x)"`, `source <(rev x)`, `bash <(rev x)`, `bash < <(rev x)`,
+    `bash -s <<< "$(rev x)"`, `. /dev/stdin <<< ..`, `python3 -c "$(rev x)"`, a `while read; eval` loop fed by
+    `< <(..)`). The rule is the pipe rule's allow list (Fed): the sub text may be only echo/printf words, a heredoc
+    or <<< word, a file that cat or `< f` reads, tee and `tr -d '\\r'`, and what it prints, in its place in the
+    word, is read as the script. Every refused shape here passed on main 9983982c4c."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+
+    def setUp(self):
+        super().setUp()
+        import base64
+        w = self.write
+        w('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        w('a.sh', '#!/bin/sh\nbash {off,zz}.sh\n')   # names no token itself, runs off.sh
+        w('ok.sh', '#!/bin/sh\necho ok\n')
+        w('ok.txt', 'echo ok\n', 0o644)
+        w('x.b64', base64.b64encode(f'{self.DIS}\n'.encode()).decode() + '\n', 0o644)
+        w('x.rev', self.DIS[::-1] + '\n', 0o644)
+        w('x.py', 'import subprocess\n', 0o644)
+        w('y.rev', f'x[$({self.DIS})]'[::-1] + '\n', 0o644)   # an array subscript that runs the call
+        w('px.rev', f'import os; os.system("{self.DIS}")'[::-1] + '\n', 0o644)
+
+    def check(self, cmds, refused, says=''):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                got = self.decide(cmd)
+                if refused:
+                    self.assertIsNotNone(got, cmd)
+                    self.assertIn(says, got)
+                else:
+                    self.assertIsNone(got, cmd)
+
+    SUB = 'runs as shell or code through $(..)'
+    # the issue's shapes and their kin: a decoder or another program the guard cannot work out prints the text
+    DECODED = ['eval "$(base64 -d x.b64)"', 'eval "$(rev x.rev)"', "eval \"$(base64 --decode < x.b64)\"",
+               'eval "$(cat x.rev | rev)"', 'eval "$(rev x.rev | tr -d \'\\r\')"', 'bash -c "$(rev x.rev)"',
+               'sh -c "$(base64 -d x.b64)"', 'source <(base64 -d x.b64)', '. <(rev x.rev)', 'bash <(rev x.rev)',
+               'sh <(base64 -d x.b64)', 'bash < <(rev x.rev)', 'bash -s <<< "$(rev x.rev)"',
+               'bash <<< "$(base64 -d x.b64)"', '. /dev/stdin <<< "$(rev x.rev)"',
+               'source /dev/stdin <<< "$(base64 -d x.b64)"', 'python3 -c "$(rev x.rev)"', 'python3 <(rev x.rev)',
+               'python3 - <<< "$(rev x.rev)"', 'sudo bash -c "$(rev x.rev)"', 'env bash <(rev x.rev)',
+               'eval "$(rev x.rev)" && echo done', 'echo "$(eval "$(rev x.rev)")"', "bash -c 'eval \"$(rev x.rev)\"'",
+               'while read -r l; do eval "$l"; done < <(rev x.rev)',
+               'while read -r l; do eval "$l"; done <<< "$(rev x.rev)"',
+               'while read -r l; do bash -c "$l"; done < <(base64 -d x.b64)']
+
+    def test_decoder_output_run_as_shell_is_refused(self):
+        # Question: is text a decoder prints refused where the same command runs it through $(..) or <(..)?
+        self.check(self.DECODED, True, self.SUB)
+
+    def test_readable_text_is_read_as_the_script(self):
+        # Question: is the text an allow-listed stage prints read as the script, so what it runs is checked?
+        # a.sh names no token but runs off.sh; the echo spells the call only once joined with the word around it
+        self.check(['eval "$(cat a.sh)"', 'source <(cat a.sh)', 'bash <(cat a.sh)', 'bash -c "$(cat a.sh)"',
+                    'bash <<< "$(cat a.sh)"', 'bash < <(cat a.sh)', 'eval "$(< a.sh)"',
+                    'eval "g$(echo h workflow dis)able 1"', "eval \"$(printf '%s' 'bash off.sh')\"",
+                    'while read -r l; do eval "$l"; done < <(cat a.sh)'], True)
+
+    def test_any_other_stage_inside_a_longer_script_is_refused(self):
+        # Question: is a stage the guard cannot work out refused where its output is part of a longer script?
+        # (a program's output is parsed as shell there: it may hold `; gh ..`)
+        self.check(['bash -c "cd $(pwd) && ls"', 'eval echo "$(date)"', 'eval "$(direnv hook bash)"',
+                    'eval "$(ssh-agent bash -c x)"', 'eval "$(ssh-agent -s; rev x.rev)"',
+                    'sh -c "echo `rev x.rev`"'], True, self.SUB)
+
+    def test_output_used_as_data_passes(self):
+        # Question: does output that is no script (an argument, data for a command, an allow-listed stage that
+        # prints harmless text) still pass?
+        self.check(['eval "$(cat ok.txt)"', 'source <(cat ok.sh)', 'bash -s <<< "$(cat ok.txt)"',
+                    'source <(echo echo hi)', 'eval "$(echo export A=1)"', "bash -c 'ls \"$1\"' _ \"$(pwd)\"",
+                    'diff <(rev x.rev) <(cat ok.sh)', 'echo "$(rev x.rev)"', 'cat <(rev x.rev)',
+                    'read -r a b <<< "$(rev x.rev)"', 'while read -r l; do echo "$l"; done < <(rev x.rev)',
+                    'bash -n <(rev x.rev)', "eval 'echo \"$(date)\"'", 'X=$(rev x.rev); echo "$X"',
+                    'python3 x.py "$(rev x.rev)"', 'bash ok.sh "$(rev x.rev)"',
+                    'gh pr view "$(git branch --show-current)"', 'python3 -c "print($(echo 1))"',
+                    # a loop that only adds what it reads to a variable runs none of it (fork-secret-scan.sh)
+                    'while read -r l; do x+="$(echo "$l" | tr a b)"; done < <(rev x.rev)',
+                    'while read -r l; do a[0]+="$l"; done <<< "$(rev x.rev)"',
+                    # ssh-agent with no command prints only its two variables (#1261's pass list keeps it)
+                    'eval "$(ssh-agent -s)"', 'eval "$(ssh-agent)"',
+                    # round 1: the new places still take plain words and readable text
+                    "bash -c -- 'echo hi'", "python3 -Ic 'print(1)'", "trap 'echo bye' EXIT", 'flock /tmp/l make',
+                    "flock /tmp/l -c 'echo hi'", "bash -c 'echo \"$1\"' _ \"$(rev x.rev)\"",
+                    'python3 -c "print(1)" "$(pwd)"', 'node -e "console.log(1)" "$(pwd)"',
+                    'perl -pe "s/a/$(cat ok.txt)/" ok.txt', "awk -v d=\"$(date)\" '{print d}' ok.txt",
+                    "sh -c 'for a; do echo \"$a\"; done' _ \"$(git ls-files)\"",
+                    'for f in $(git ls-files); do bash -n "$f"; done', "find . -name '*.sh' -exec bash -n {} \\;",
+                    'while read -r f; do echo "$f"; done < <(git ls-files)', 'exec > >(tee log)',
+                    "BASH_ENV=/dev/null bash -c 'echo hi'", 'script -qc "$(cat ok.txt)" /dev/null',
+                    # inline code that reads its words as data (fork-follow.test.sh)
+                    'node -e "console.log(JSON.parse(process.argv[1]).a)" "$(rev x.rev)"',
+                    "python3 -c 'import sys; print(sys.argv[1])' \"$(rev x.rev)\""], False)
+
+    # round 1: each row is one cause; every spelling passed before this round
+    PLACES = {
+        'the shell flag list, not only the word before the script': [
+            'bash -c -- "$(rev x.rev)"', 'bash -c -x "$(rev x.rev)"', 'sh -c +x "$(rev x.rev)"',
+            'sh -c -- "$(base64 -d x.b64)"', 'bash -c -- "$(cat a.sh)"', 'fish --command "$(rev x.rev)"',
+            'fish --command="$(rev x.rev)"'],
+        'code flags in a cluster or glued': [
+            'python3 -Ic "$(rev px.rev)"', 'python3 -uc "$(rev px.rev)"', 'python3 -c"$(rev px.rev)"',
+            'node -pe "$(rev px.rev)"'],
+        'every <(..) of a script word': ['bash <(rev x.rev)""', '. <(rev x.rev)\'\'', 'python3 <(rev px.rev)""',
+                                          'bash <(cat a.sh)""', 'bash <> <(rev x.rev)'],
+        'wrappers and runners of shell text': [
+            'flock /tmp/l bash -c "$(rev x.rev)"', 'flock /tmp/l -c "$(rev x.rev)"', 'flock -c "$(rev x.rev)" /tmp/l',
+            'flock /tmp/l eval "$(rev x.rev)"', 'script -qc "$(rev x.rev)" /dev/null', 'su -c "$(rev x.rev)"',
+            'watch -n1 "$(rev x.rev)"', 'trap "$(rev x.rev)" EXIT', 'parallel ::: "$(rev x.rev)"',
+            'env -S "$(rev x.rev)"', 'find . -maxdepth 0 -exec sh -c "$(rev x.rev)" \\;'],
+        'files a shell reads first or later': [
+            'BASH_ENV=<(rev x.rev) bash -c true', 'bash --rcfile <(rev x.rev) -i', 'exec 3< <(rev x.rev); bash <&3'],
+        'words a script or code runs': [
+            'bash -c \'eval "$1"\' _ "$(rev x.rev)"', 'bash -c \'eval "$1"\' _ "$(cat a.sh)"',
+            'sh -c \'for a; do eval "$a"; done\' _ "$(rev x.rev)"',
+            'python3 -c \'import os, sys; os.system(sys.argv[1])\' "$(rev x.rev)"',
+            'python3 -c \'import sys; getattr(__builtins__, "ex" + "ec")(sys.argv[1])\' "$(rev x.rev)"',
+            'node -e \'globalThis["ev" + "al"](process.argv[1])\' "$(rev x.rev)"',
+            'xargs -I{} bash -c {} < <(rev x.rev)', 'xargs -I{} bash -c {} <<< "$(rev x.rev)"',
+            'for c in "$(rev x.rev)"; do eval "$c"; done', 'for c in "$(rev x.rev)"; do bash -c "$c"; done'],
+        'awk that runs commands': ['awk "BEGIN{system(\\"$(rev x.rev)\\")}"', 'awk "$(rev x.rev)"'],
+        'ssh-agent replaced by hash -p': ['hash -p ./off.sh ssh-agent; eval "$(ssh-agent -s)"',
+                                          'builtin hash -p ./off.sh ssh-agent; eval "$(ssh-agent -s)"',
+                                          'command hash -p ./off.sh ssh-agent; eval "$(ssh-agent -s)"',
+                                          'PATH=.:$PATH; eval "$(ssh-agent -s)"'],
+        # round 2
+        'launchers in front': [
+            'taskset 1 bash -c "$(rev x.rev)"', 'strace -f -o /dev/null bash -c "$(rev x.rev)"',
+            'chroot / eval "$(rev x.rev)"', 'nice taskset 1 bash <(rev x.rev)', 'sudo -s "$(rev x.rev)"',
+            'sudo -u x -i "$(rev x.rev)"', 'runuser nobody -c "$(rev x.rev)"', 'sg docker "$(rev x.rev)"',
+            'npx -c "$(rev x.rev)"', 'npm exec -c "$(cat a.sh)"'],
+        'group input and fd': [
+            '{ bash; } < <(rev x.rev)', '( bash ) <<< "$(rev x.rev)"', 'if true; then bash; fi < <(cat a.sh)',
+            '{ bash <&3; } 3< <(rev x.rev)', 'exec {fd}< <(rev x.rev); bash <&$fd'],
+        'glued and file flags': ['node --eval="$(rev px.rev)"', 'node --print="$(rev px.rev)"',
+                                 'xargs -a <(rev x.rev) -I{} bash -c {}', 'xargs --arg-file=<(rev x.rev) sh -c'],
+    }
+    ROUND2_PASS = ['taskset 1 make -C "$(pwd)"', 'strace -f ls "$(pwd)"', 'sudo -u x bash -c \'ls "$1"\' _ "$(pwd)"',
+                   'sudo -s \'ls\'', '{ cat; } < <(echo hi)',
+                   'node --eval="console.log(1)"', 'xargs -a <(git ls-files) wc -l',
+                   'files=(); while read -r f; do files+=("$f"); done < <(git ls-files)',
+                   'eval "$(ssh-agent -s)" && ssh-add']
+
+    def test_each_place_that_runs_made_text_is_refused(self):
+        # Question: is decoder output refused at every place round 1's reviews found that runs it?
+        for cause, cmds in self.PLACES.items():
+            with self.subTest(cause=cause):
+                self.check(cmds, True)
+
+    def test_array_subscript_from_input_is_refused(self):
+        # Question: does a loop that adds to an array element whose subscript comes from what it reads stay
+        # refused (bash reads the subscript as arithmetic, which runs a `x[$(..)]` value)? Refused on main; the
+        # first version of this PR passed the piped one, as it skipped every `+=`.
+        cmds = ['rev y.rev | while read -r l; do a[$l]+=1; done', 'while read -r l; do a[$l]+=1; done < <(rev y.rev)',
+                'while read -r l; do a[l]+=1; done < <(rev y.rev)']
+        self.check(cmds, True)
+        with mock.patch.object(self.g, 'plus_plain', lambda tok, word: True):
+            self.assertIsNone(self.decide(cmds[0]), 'skip-every-plus mutant')
+
+    def test_round2_new_places_keep_everyday_forms(self):
+        # Question: do the round 2 places leave launchers, groups, functions and flags with harmless words alone?
+        self.check(self.ROUND2_PASS, False)
+
+    def test_cd_in_a_c_text_with_words_stays_refused(self):
+        # Question: does a -c text that holds cd and is handed words stay refused when one word is a $(..)? These
+        # two rows passed in this PR before main's #1429 rule (a -c text with words may hold only commands that
+        # read a name; cd is none); the rows contradict, so the refusal is kept. The same rows with `ls "$1"` pass
+        # above: a $(..) handed in as a word is no script.
+        self.check(["bash -c 'cd \"$1\" && ls' _ \"$(pwd)\"", 'sudo -u x bash -c \'cd "$1"\' _ "$(pwd)"'], True)
+
+    def test_typed_plus_assign_from_input_is_refused(self):
+        # Question: is `x+=$l` in a read loop refused when the text makes x integer (bash reads += as arithmetic,
+        # where a line `x[$(cmd)]` runs cmd)? Refused on main; round 1 passed it, as it skipped every plain `+=`.
+        cmds = ['declare -i x; rev y.rev | while read -r l; do x+=$l; done',
+                'typeset -i x; while read -r l; do x+=$l; done < <(rev y.rev)',
+                'a[1]=2; rev y.rev | while read -r l; do a+=$l; done']
+        self.check(cmds, True)
+        self.check(['while read -r l; do x+="$l"; done < <(rev x.rev)'], False)
+        with mock.patch.object(self.g, 'typed_names', lambda text: (set(), set())):
+            self.assertIsNone(self.decide(cmds[0]), 'untyped mutant')
+
+    def test_mutant_no_sub_rule(self):
+        # each refused shape passes again with the rule taken out (it is what refuses them)
+        with mock.patch.object(self.g, 'sub_text_reason', lambda runs, env, ctx, lost=(): None):
+            for cmd in self.DECODED + ['eval "$(cat a.sh)"', 'bash -c "$(cat a.sh)"']:
+                with self.subTest(cmd=cmd):
+                    self.assertIsNone(self.decide(cmd), 'no-sub-rule mutant')
+
+    def test_mutant_no_word_map(self):
+        # the rule finds the sub text of a word by cmd['made'] (Lex.sub_piece): without it nothing is a sink
+        real = self.g.Lex.sub_piece
+
+        def unmarked(lx, inner, text, quoted):
+            real(lx, inner, text, quoted)
+            lx.cur['made'].pop()
+        with mock.patch.object(self.g.Lex, 'sub_piece', unmarked):
+            self.assertIsNone(self.decide('eval "$(rev x.rev)"'), 'no-word-map mutant')
+
+    def test_mutant_newlines_kept(self):
+        # $(..) loses its last newlines: "g$(echo h workflow dis)able 1" is one call, not two lines
+        cmd = 'eval "g$(echo h workflow dis)able 1"'
+        self.assertIsNotNone(self.decide(cmd))
+        with mock.patch.object(self.g, 'sub_value', lambda texts: texts):
+            self.assertIsNone(self.decide(cmd), 'newlines-kept mutant')
+
+    def test_mutant_no_loop_sink(self):
+        # a loop that reads lines and runs a made word runs what `< <(..)` or `<<< "$(..)"` hands it
+        cmds = [c for c in self.DECODED if c.startswith('while')]
+        with mock.patch.object(self.g, 'loop_runs_lines', lambda runs, k: False):
+            for cmd in cmds:
+                with self.subTest(cmd=cmd):
+                    self.assertIsNone(self.decide(cmd), 'no-loop-sink mutant')
 
 
 if __name__ == '__main__':

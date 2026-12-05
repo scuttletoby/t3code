@@ -1,5 +1,6 @@
 # Fork only: THE list of fork-owned paths, one pattern per line. A pull request whose every changed path is
-# fork-owned skips Fork tests' app jobs (Build, Test, Test Web, Test Server, Rust, Release Smoke, macOS lint):
+# fork-owned skips Fork tests' app jobs (Build, Test, Test Web, Test Server, macOS lint;
+# Lint's Rust and Release Smoke steps):
 # none of them reads these files. A pull request that also changes other paths gets upstream's detector's answer for
 # those other paths only (fork-owned ones left out), so it runs just the app jobs they affect. Read by .github/scripts/fork-owned-paths.cjs (the `changes` job) and its test.
 #
@@ -30,9 +31,12 @@ fork-kit/
 .github/scripts/fork_*
 .github/scripts/fork-fleet-walls/
 .github/fork-*
+# The quarantine ledger (one file per entry; read by fork-ci-tests.cjs only).
+.github/fork-quarantine/
 # Read by app jobs or the runner routing every app job uses.
 !.github/scripts/fork-fleet.py
 !.github/scripts/fork-ci-pressure.py
+!.github/scripts/fork-tested-tree.py
 !.github/scripts/fork-test-shards.cjs
 !.github/fork-test-seconds.json
 !.github/scripts/fork-server-shards.cjs
@@ -41,6 +45,18 @@ fork-kit/
 !.github/scripts/fork-typecheck-failures.py
 !.github/fork-fleet.json
 !.github/fork-upstream-mobile-eas-preview-fork.yml
+!.github/scripts/fork-git-retry.sh
+# The known-flake list: the server's known-flakes test (knownFlakes.test.ts) checks it, so a pull request changing
+# the list runs that test too.
+!.github/fork-known-flakes.json
+
+# The fork's script tests' entry files (one per test; .github/fork-ci-tests.txt is under .github/fork-* above): only
+# fork-ci-tests.cjs reads them, in the `workflows`, `action_tests` and `kit_tests` jobs.
+docs/fork/ci-tests/
+
+# The seam list's entry files (one per upstream file; .github/fork-seams.json is under .github/fork-* above): only
+# fork-seam-check.cjs reads them, in the `workflows` job and Fork checks.
+docs/fork/seams/
 
 # The fork's changes list (the entry page and one file per change); fork-changes-list.test.cjs (the `workflows`
 # job) checks it against forkDefaults.ts.

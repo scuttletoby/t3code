@@ -7,7 +7,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { REASON_GATE_UNREAD, REASON_SLOTS_OFF } from "../environmentFacts.ts";
 import { capacityFromFacts, REASON_NO_HOST_READ, REASON_OVER_LIMIT } from "./capacity.ts";
 import { makeRepoQueueCache } from "./repoQueue.ts";
-import { makeRead } from "./workPanel.ts";
+import { makeRead, withHostKit } from "./workPanel.ts";
 
 const MB = 1024 * 1024;
 const host = {
@@ -91,38 +91,71 @@ describe("capacityFromFacts", () => {
 });
 
 describe("the work panel's two reads", () => {
-  it.effect("with a thread: CI only, so a slow capacity read never holds it back", () =>
+  it.effect("with a thread: CI only, so a slow capacity or queue read never holds it back", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(5);
       const cache = yield* makeRepoQueueCache(() =>
         Effect.succeed({ _tag: "Unreachable", reason: "unused" } as const),
       );
-      const read = makeRead(() => Effect.succeed([]), cache, Effect.never);
+      const read = makeRead(() => Effect.succeed([]), cache, Effect.never, Effect.never);
       const answer = yield* read({ threadId: "t1" as never });
       assert.deepStrictEqual(answer, { answeredAt: 5, repoQueues: [], pullRequests: [] });
     }),
   );
 
-  it.effect("without a thread: only the capacity, without reading threads or GitHub", () =>
+  it.effect(
+    "without a thread: only the capacity and queue, without reading threads or GitHub",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(5);
+        let calls = 0;
+        let familyReads = 0;
+        const cache = yield* makeRepoQueueCache(() =>
+          Effect.sync(() => {
+            calls += 1;
+            return { _tag: "Unreachable", reason: "unused" } as const;
+          }),
+        );
+        const capacity = capacityFromFacts({ hostResources: host });
+        const slotQueue = { notesAt: null, items: [], more: 0 };
+        const read = makeRead(
+          () => Effect.sync(() => ((familyReads += 1), [])),
+          cache,
+          Effect.succeed(capacity),
+          Effect.succeed(slotQueue),
+        );
+        const answer = yield* read({});
+        assert.deepStrictEqual(answer, {
+          answeredAt: 5,
+          repoQueues: [],
+          pullRequests: [],
+          capacity,
+          slotQueue,
+        });
+        // No filler here: no queue key at all.
+        const noFiller = makeRead(() => Effect.succeed([]), cache, undefined, Effect.undefined);
+        assert.deepStrictEqual(yield* noFiller({}), {
+          answeredAt: 5,
+          repoQueues: [],
+          pullRequests: [],
+        });
+        assert.deepStrictEqual([calls, familyReads], [0, 0]);
+      }),
+  );
+});
+
+describe("the host kit line (dynamic slots D8)", () => {
+  it.effect("the capacity carries the slot gate's host kit status as it reads it", () =>
     Effect.gen(function* () {
-      yield* TestClock.setTime(5);
-      let calls = 0;
-      let familyReads = 0;
-      const cache = yield* makeRepoQueueCache(() =>
-        Effect.sync(() => {
-          calls += 1;
-          return { _tag: "Unreachable", reason: "unused" } as const;
-        }),
-      );
       const capacity = capacityFromFacts({ hostResources: host });
-      const read = makeRead(
-        () => Effect.sync(() => ((familyReads += 1), [])),
-        cache,
-        Effect.succeed(capacity),
-      );
-      const answer = yield* read({});
-      assert.deepStrictEqual(answer, { answeredAt: 5, repoQueues: [], pullRequests: [], capacity });
-      assert.deepStrictEqual([calls, familyReads], [0, 0]);
+      const hostKit = {
+        kit: "present",
+        path: "/usr/local/libexec/heavy/current/bin/heavy",
+        asks: true,
+        last: { at: 4, kind: "agent-writer", answer: "busy", reason: "agent-writer: budget" },
+      } as const;
+      const answer = yield* withHostKit(Effect.succeed(capacity), Effect.succeed(hostKit));
+      assert.deepStrictEqual(answer, { ...capacity, hostKit });
     }),
   );
 });

@@ -21,6 +21,7 @@ import {
   accountMoveOf,
   type HandoffAccountInput,
   handoffAccountPlan,
+  limitFailureCounts,
 } from "./handoffAccount.ts";
 
 const CLAUDE = ProviderDriverKind.make("claudeAgent");
@@ -201,11 +202,116 @@ describe("handoffAccountPlan", () => {
     assert.isFalse(plan(providers, { selection: onSecond, blocked: new Set([SECOND]) })?.due);
   });
 
+  it("the thread's last run failed at the limit: its account counts as spent, whatever its reading", () => {
+    // Its reading shows room (40%) or is stale: the failure is the newer word.
+    for (const reading of [40, "stale"] as const) {
+      const providers = [provider(MAIN, reading), provider(SECOND, 10)];
+      const result = plan(providers, { threadLimitHit: true });
+      assert.deepStrictEqual(result?.selection, { instanceId: SECOND, model: MODEL });
+      assert.deepStrictEqual(result?.moved, { from: MAIN, to: SECOND });
+      assert.isTrue(result?.due);
+      assert.strictEqual(
+        result?.note,
+        "claude_main is at its limit (its last run stopped at the usage limit), so the new session runs on claude_second, the first account in the order with room.",
+      );
+      // Without the failure the same readings move nothing.
+      assert.isFalse(plan(providers)?.due);
+    }
+    // A reading that says spent keeps its windows in the note.
+    assert.include(
+      plan([provider(MAIN, 100), provider(SECOND, 10)], { threadLimitHit: true })?.note,
+      "(Weekly 100% used)",
+    );
+  });
+
+  it("the thread's last run failed at the limit and nobody has room: nothing is due", () => {
+    const providers = [provider(MAIN, 40), provider(SECOND, 100), provider(THIRD, "stale")];
+    const result = plan(providers, { threadLimitHit: true });
+    assert.isFalse(result?.due);
+    assert.isUndefined(result?.moved);
+    assert.include(result?.note, "no account in the order can take the new session");
+  });
+
+  it("the thread's last run failed at the limit and a model setting names another account", () => {
+    const providers = [provider(MAIN, 40), provider(SECOND, 10)];
+    const onSecond: ModelSelection = { instanceId: SECOND, model: MODEL };
+    const result = plan(providers, { selection: onSecond, threadLimitHit: true });
+    assert.isTrue(result?.due);
+    assert.include(result?.note, "its last run stopped at the usage limit");
+    // A setting's account that is spent itself: the thread's own (failed) account is no candidate.
+    const spentSetting = plan([provider(MAIN, 40), provider(SECOND, 100)], {
+      selection: onSecond,
+      threadLimitHit: true,
+    });
+    assert.isFalse(spentSetting?.due);
+    assert.include(spentSetting?.note, "claude_main is at its limit (its last run stopped");
+  });
+
   it("a setting's spent account moves while the thread's own has room: it moves, not due", () => {
     const providers = [provider(MAIN, 10), provider(SECOND, 100), provider(THIRD, 10)];
     const result = plan(providers, { selection: { instanceId: SECOND, model: MODEL } });
     assert.deepStrictEqual(result?.moved, { from: SECOND, to: MAIN });
     assert.isFalse(result?.due);
+  });
+
+  describe("the owner's rule for the thread (accountThreadRules)", () => {
+    it("follow (also no rule) moves a spent thread as before", () => {
+      const providers = [provider(MAIN, 100), provider(SECOND, 10)];
+      assert.deepStrictEqual(plan(providers, { rule: "follow" }), plan(providers));
+      assert.deepStrictEqual(plan(providers, { rule: "follow" })?.moved, {
+        from: MAIN,
+        to: SECOND,
+      });
+    });
+
+    const RULES = ["pin", "pause"] as const;
+
+    it.each(RULES)(
+      "%s: a spent thread is not moved and not handed off early, and the note says why",
+      (rule) => {
+        const providers = [provider(MAIN, 100), provider(SECOND, 10), provider(THIRD, 10)];
+        const result = plan(providers, { rule });
+        assert.deepStrictEqual(result?.selection, onMain);
+        assert.isUndefined(result?.moved);
+        assert.isFalse(result?.due);
+        assert.strictEqual(
+          result?.note,
+          rule === "pin"
+            ? "claude_main is at its limit (Weekly 100% used), but the thread is pinned to its account (accountThreadRules), so the order moves nothing: the new session runs on claude_main."
+            : "claude_main is at its limit (Weekly 100% used), but the thread's rule is pause (accountThreadRules), which never moves it, so the order moves nothing: the new session runs on claude_main.",
+        );
+        // Read again with the same paces: the same answer.
+        assert.deepStrictEqual(plan(providers, { rule }), result);
+      },
+    );
+
+    it.each(RULES)("%s: a model setting on another account with room is not due either", (rule) => {
+      const providers = [provider(MAIN, 100), provider(SECOND, 10)];
+      const onSecond: ModelSelection = { instanceId: SECOND, model: MODEL };
+      const result = plan(providers, { selection: onSecond, rule });
+      // The handoff's own setting still names the new session's account; the order adds nothing.
+      assert.deepStrictEqual(result?.selection, onSecond);
+      assert.isUndefined(result?.moved);
+      assert.isFalse(result?.due);
+    });
+
+    it.each(RULES)("%s: a spent account the handoff's setting names is not moved off", (rule) => {
+      const providers = [provider(MAIN, 10), provider(SECOND, 100), provider(THIRD, 10)];
+      const onSecond: ModelSelection = { instanceId: SECOND, model: MODEL };
+      const result = plan(providers, { selection: onSecond, rule });
+      assert.deepStrictEqual(result?.selection, onSecond);
+      assert.isUndefined(result?.moved);
+      assert.include(result?.note, "claude_second is at its limit");
+    });
+
+    it.each(RULES)(
+      "%s: nothing spent gives the plain plan, and no order still gives none",
+      (rule) => {
+        const providers = [provider(MAIN, 40), provider(SECOND, 10)];
+        assert.deepStrictEqual(plan(providers, { rule }), { selection: onMain, due: false });
+        assert.isNull(plan(providers, { rule, order: undefined }));
+      },
+    );
   });
 });
 
@@ -325,6 +431,31 @@ describe("one account move per reset window", () => {
     assert.isNull(accountMoveOf(full, result, NOW_MS));
   });
 
+  it("a model setting on another spent account keeps the thread's account while held", () => {
+    const providers = [provider(MAIN, 100), provider(SECOND, 100), provider(THIRD, 100)];
+    const onThird: ModelSelection = { instanceId: THIRD, model: MODEL };
+    const input = { selection: onThird, ...held(earlier) };
+    const result = movedPlan(providers, input);
+    // Held: a handoff sent anyway must not move the thread a second time in the window.
+    assert.deepStrictEqual(result?.selection, onSecond);
+    assert.isUndefined(result?.moved);
+    assert.isFalse(result?.due);
+    assert.strictEqual(
+      result?.note,
+      `claude_third is at its limit (Weekly 100% used), but this thread moved from claude_main to claude_second at ${earlier.at} and moves once per reset window (again after ${earlier.until}), so it stays on claude_second.`,
+    );
+    const full: HandoffAccountInput = {
+      order: [MAIN, SECOND, THIRD],
+      threadInstanceId: SECOND,
+      providers,
+      stateOf: stateOf(providers),
+      blocked: new Set<ProviderInstanceId>(),
+      ...input,
+    };
+    // No new record, so the week cap does not restart.
+    assert.isNull(accountMoveOf(full, result, NOW_MS));
+  });
+
   it("an empty order still changes nothing, held or not", () => {
     const providers = [provider(MAIN, 100), provider(SECOND, 100)];
     assert.isNull(movedPlan(providers, { order: [], ...held(earlier) }));
@@ -401,5 +532,85 @@ describe("accountMoveOf", () => {
       at: at(0),
       until: at(3.5 * DAY),
     });
+  });
+});
+
+describe("a run that failed at the usage limit", () => {
+  it("counts its account spent only until the limit error's reset time", () => {
+    assert.isTrue(limitFailureCounts(at(MINUTE), NOW_MS));
+    assert.isFalse(limitFailureCounts(at(0), NOW_MS));
+    assert.isFalse(limitFailureCounts(at(-MINUTE), NOW_MS));
+    // No reset time, or one that does not parse: the failure counts (as before).
+    for (const resetAt of [null, undefined, "not a time"]) {
+      assert.isTrue(limitFailureCounts(resetAt, NOW_MS));
+    }
+  });
+
+  const failedOn = (
+    providers: ReadonlyArray<ServerProvider>,
+    over: Partial<HandoffAccountInput> = {},
+  ): HandoffAccountInput => ({
+    order: [MAIN, SECOND],
+    threadInstanceId: MAIN,
+    selection: onMain,
+    providers,
+    stateOf: stateOf(providers),
+    blocked: new Set<ProviderInstanceId>(),
+    threadLimitHit: true,
+    ...over,
+  });
+
+  it("the move it causes holds until the error's reset time, when the reading gives none", () => {
+    // MAIN's reading still shows room: only the error says when it resets.
+    const input = failedOn([provider(MAIN, 40), provider(SECOND, 10)], {
+      threadLimitResetAt: at(3 * 60 * MINUTE),
+    });
+    assert.deepStrictEqual(accountMoveOf(input, handoffAccountPlan(input), NOW_MS), {
+      from: MAIN,
+      to: SECOND,
+      at: at(0),
+      until: at(3 * 60 * MINUTE),
+    });
+    // No reset time given: none kept, as before.
+    const noReset = failedOn([provider(MAIN, 40), provider(SECOND, 10)]);
+    assert.strictEqual(accountMoveOf(noReset, handoffAccountPlan(noReset), NOW_MS)?.until, null);
+  });
+
+  it("a reading that says spent and an error reset: the later of the two", () => {
+    const providers = [provider(MAIN, 100), provider(SECOND, 10)];
+    const sooner = failedOn(providers, { threadLimitResetAt: at(MINUTE) });
+    assert.strictEqual(
+      accountMoveOf(sooner, handoffAccountPlan(sooner), NOW_MS)?.until,
+      at(3.5 * DAY),
+    );
+    const later = failedOn(providers, { threadLimitResetAt: at(5 * DAY) });
+    assert.strictEqual(accountMoveOf(later, handoffAccountPlan(later), NOW_MS)?.until, at(5 * DAY));
+  });
+
+  it("a later failure on the account it moved to does not send it back within that window", () => {
+    // MAIN failed and the thread moved to SECOND; MAIN's reading shows room (the reading the
+    // failure overrode). Now SECOND fails at the limit too.
+    const first = failedOn([provider(MAIN, 40), provider(SECOND, 10)], {
+      threadLimitResetAt: at(3 * 60 * MINUTE),
+    });
+    const move = accountMoveOf(first, handoffAccountPlan(first), NOW_MS)!;
+    const providers = [provider(MAIN, 40), provider(SECOND, 40)];
+    const onSecond: ModelSelection = { instanceId: SECOND, model: MODEL };
+    const later = (nowMs: number) =>
+      handoffAccountPlan(
+        failedOn(providers, {
+          threadInstanceId: SECOND,
+          selection: onSecond,
+          lastMove: { move, nowMs },
+        }),
+      );
+    const held = later(NOW_MS + 60 * MINUTE);
+    assert.isUndefined(held?.moved);
+    assert.isFalse(held?.due);
+    assert.deepStrictEqual(held?.selection, onSecond);
+    // Past MAIN's reset it has room again, and the thread may go back.
+    const after = later(NOW_MS + 3 * 60 * MINUTE + MINUTE);
+    assert.deepStrictEqual(after?.moved, { from: SECOND, to: MAIN });
+    assert.isTrue(after?.due);
   });
 });

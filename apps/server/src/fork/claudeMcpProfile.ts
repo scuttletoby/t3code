@@ -48,8 +48,12 @@ import {
   mcpStarterPickWithin,
   resolveMcpProfile,
 } from "./mcpProfile.ts";
-import { makeClaudeAgentModelPolicyHook } from "./claudeAgentModelPolicy.ts";
+import {
+  type ClaudeAgentModelPolicyHooks,
+  makeClaudeAgentModelPolicyHook,
+} from "./claudeAgentModelPolicy.ts";
 import { withBackgroundAgentGuidance } from "./claudeBackgroundAgents.ts";
+import { cleanPauseHook } from "./cleanPauseGate.ts";
 import {
   assistantThreadMarksUnreadable,
   makeAssistantThreadMarks,
@@ -832,12 +836,32 @@ const makeLineageReadsWith = Effect.fnUntraced(function* (override?: FindThread)
 const makeLineageReads = makeLineageReadsWith();
 
 /**
+ * The store's read of a parent thread, as the profile reads use it (`undefined`: no store and no
+ * settings service, upstream's adapter tests); `override` is a test's store.
+ */
+export const makeLineageFindThread = (override?: FindThread) =>
+  Effect.map(makeLineageReadsWith(override), ({ findThread }) => findThread);
+
+/**
  * One settings read, or a refusal, then threads' resolved profiles (or refusals) from it: two
  * threads compared against one file. Settings as {@link makeMcpProfileSettings} reads them; without
  * the settings service (tests), the default settings' (`all`, cut to a profile another machine
  * carried).
  */
 export const makeThreadMcpProfileReads = Effect.map(makeLineageReads, ({ reads }) => reads);
+
+/**
+ * {@link makeThreadMcpProfileReads} with the `threadRoles.assistant` of the same settings read, so a
+ * role check and the profiles it lets through never come from two reads.
+ */
+export const makeThreadMcpProfileRoleReads = Effect.map(
+  makeLineageReads,
+  ({ readBoth, forThread }) =>
+    Effect.map(readBoth, ([settings, marked]) => ({
+      profileFor: (thread: LineageThread) => forThread(settings, marked, thread),
+      assistantThreadId: settings.threadRoles.assistant,
+    })),
+);
 
 /**
  * A thread's resolved profile, or a refusal, from the settings {@link makeMcpProfileSettings}
@@ -913,17 +937,39 @@ export const makeThreadMcpProfilesById = Effect.gen(function* () {
   });
 });
 
-/** A plan with the model policy's Agent and Skill tool hook first among its PreToolUse hooks. */
+/**
+ * A plan with the model policy's hooks first: its Agent and Skill tool hook among the PreToolUse
+ * hooks, and its slash command hook among the UserPromptExpansion hooks.
+ */
 const withAgentModelPolicy = (
   plan: ClaudeMcpProfilePlan,
-  agentPolicy: HookCallbackMatcher,
+  agentPolicy: ClaudeAgentModelPolicyHooks,
 ): ClaudeMcpProfilePlan => ({
   ...plan,
   options: {
     ...plan.options,
     hooks: {
       ...plan.options.hooks,
-      PreToolUse: [agentPolicy, ...(plan.options.hooks?.PreToolUse ?? [])],
+      PreToolUse: [agentPolicy.PreToolUse, ...(plan.options.hooks?.PreToolUse ?? [])],
+      UserPromptExpansion: [
+        agentPolicy.UserPromptExpansion,
+        ...(plan.options.hooks?.UserPromptExpansion ?? []),
+      ],
+    },
+  },
+});
+
+/**
+ * A plan with the account order's clean pause last among its PreToolUse hooks (cleanPauseGate.ts):
+ * every tool call of the thread, its sub-agents' too, asks before it starts.
+ */
+const withCleanPause = (plan: ClaudeMcpProfilePlan, threadId: ThreadId): ClaudeMcpProfilePlan => ({
+  ...plan,
+  options: {
+    ...plan.options,
+    hooks: {
+      ...plan.options.hooks,
+      PreToolUse: [...(plan.options.hooks?.PreToolUse ?? []), cleanPauseHook(threadId)],
     },
   },
 });
@@ -1014,10 +1060,13 @@ export const makeClaudeMcpProfiles = Effect.gen(function* () {
       fixT3ToolSet(thread.id, set, turn);
     }
     // The hooks go in before the options are made lazy, so adding them reads nothing early.
-    const hooked = withBackgroundAgentGuidance(
-      withAgentModelPolicy(plan, yield* agentPolicy),
-      thread,
-      overrides,
+    const hooked = withCleanPause(
+      withBackgroundAgentGuidance(
+        withAgentModelPolicy(plan, yield* agentPolicy),
+        thread,
+        overrides,
+      ),
+      thread.id,
     );
     return fixedWhenOpened(hooked, thread.id, set, turn);
   });

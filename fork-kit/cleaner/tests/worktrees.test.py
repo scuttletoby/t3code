@@ -94,7 +94,8 @@ class Worktrees(Case):
         clone = self.clone('base')
         tree = self.worktree(clone, 'fix-2')
         self.pr(tree, 8)
-        self.assertKept(self.planned(), tree, 'no commits of its own')
+        kept = self.assertKept(self.planned(), tree, 'no commits of its own')
+        self.assertTrue(kept.detail.endswith('and its tip is in main'), kept.detail)   # #1360: say which case
         self.commit(clone, 'later.txt')
         self.git(tree, 'rebase', '-q', 'main')
         self.merged[0]['headRefOid'] = self.head(tree)
@@ -152,7 +153,8 @@ class Worktrees(Case):
         self.git(clone, 'checkout', '-q', '--detach')
         self.git(clone, 'branch', '-q', '-D', 'main')
         self.git(clone, 'update-ref', '-d', 'refs/remotes/origin/main')
-        self.assertKept(self.planned(), tree, 'no commits of its own')
+        kept = self.assertKept(self.planned(), tree, 'no commits of its own', 'there is no main here to compare its tip with')
+        self.assertNotIn('its tip is in', kept.detail)          # #1360 code lens: git compared nothing
 
     def test_a_reflog_cut_short_keeps_it_and_says_so(self):
         """#1342 state lens: expiry drops reflog entries oldest first, so a branch whose commits were made long ago
@@ -644,6 +646,195 @@ class Branches(Case):
                 self.cfg(worktrees={'repos': [{'root': self.trees, 'github': fx.REPO, 'branches': bad}]})
 
 
+class PushedToDefault(Case):
+    """`pushedToDefault` (#855): a repository whose work also lands on its default branch by a push, with no pull
+    request. A worktree whose branch no pull request has is finished when GitHub's default branch holds its HEAD right
+    now; every other refusal still holds."""
+
+    def pushed_cfg(self, on=True):
+        repo = {'root': self.trees, 'github': fx.REPO}
+        if on is not None:
+            repo['pushedToDefault'] = on
+        return self.cfg(worktrees={'repos': [repo]})
+
+    def pushed(self, name='fix-1'):
+        """A worktree whose one commit was pushed straight to main: no pull request has its branch."""
+        clone = self.path('trees', 'base') if os.path.isdir(self.path('trees', 'base')) else self.clone('base')
+        tree = self.worktree(clone, name)
+        self.commit(tree)
+        self.git(tree, 'push', '-q', 'origin', 'HEAD:main')
+        return tree
+
+    def test_a_worktree_pushed_to_the_default_branch_goes_with_the_key(self):
+        tree = self.pushed()
+        self.assertKept(self.plan(self.pushed_cfg(on=None)), tree, 'no merged PR')     # off by default
+        self.assertKept(self.plan(self.pushed_cfg(on=False)), tree, 'no merged PR')
+        cfg = self.pushed_cfg()
+        item = self.assertDeletes(self.plan(cfg), tree, 'worktrees')
+        self.assertIn('its HEAD is in main on GitHub', item.why)
+        code, lines = self.run_cleaner(cfg)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.exists(tree))
+        self.assertEqual(self.git(self.path('trees', 'base'), 'rev-parse', '--verify', 'refs/heads/fix-1'),
+                         self.git(self.origin(), 'rev-parse', 'main'))
+        with self.assertRaises(machine_file.MachineFileError):
+            self.cfg(worktrees={'repos': [{'root': self.trees, 'github': fx.REPO, 'pushedToDefault': 'yes'}]})
+
+    def test_a_head_the_default_branch_does_not_hold_keeps_it(self):
+        tree = self.pushed()
+        self.commit(tree, 'later.txt')                          # a commit main on GitHub does not have
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'not in the default branch', 'is not in main on GitHub')
+        self.push(tree)                                         # on GitHub, but under its own branch only
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'not in the default branch', 'is not in main on GitHub')
+
+    def test_githubs_default_branch_is_read_live_and_must_be_here(self):
+        """The clone's origin/main may be stale: GitHub's main right now decides, and a commit of it this folder does
+        not have cannot be compared, so it keeps the worktree until a fetch brings it."""
+        tree = self.pushed()
+        other = self.clone('other', into=self.mkdir('elsewhere'))
+        self.commit(other, 'theirs.txt')
+        self.git(other, 'push', '-q', 'origin', 'main')
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'not in the default branch', '(git fetch)')
+        self.git(tree, 'fetch', '-q', 'origin')
+        self.assertDeletes(self.plan(self.pushed_cfg()), tree)
+        self.git(other, 'push', '-q', '--force', 'origin', 'HEAD~2:main')   # main moved back past it on GitHub
+        self.assertEqual(self.git(tree, 'rev-parse', 'origin/main'), self.head(other))   # the stale ref still holds it
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'not in the default branch', 'is not in main on GitHub')
+
+    def ahead_elsewhere(self, where):
+        """A worktree whose HEAD only `where` (a bare repository) holds in its main, GitHub's main does not."""
+        clone = self.clone('base')
+        tree = self.worktree(clone, 'fix-1')
+        self.commit(tree)
+        self.git(tree, 'push', '-q', where, 'HEAD:main')
+        self.git(tree, 'fetch', '-q', where)
+        self.assertNotEqual(self.git(self.origin(), 'rev-parse', 'main'), self.head(tree))
+        return clone, tree
+
+    def mirror(self):
+        mirror = self.path('mirror.git')
+        self.git(self.dir, 'clone', '-q', '--bare', self.origin(), mirror)
+        return mirror
+
+    def test_an_insteadof_to_a_mirror_here_keeps_it(self):
+        """origin says github.com, but url.<base>.insteadOf makes `ls-remote` ask a folder on this machine."""
+        mirror = self.mirror()
+        clone, tree = self.ahead_elsewhere(mirror)
+        self.git(clone, 'config', f'url.{mirror}.insteadOf', f'https://github.com/{fx.REPO}.git')
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'origin on this machine', mirror)
+        code, lines = self.run_cleaner(self.pushed_cfg())
+        self.assertTrue(os.path.isdir(tree), lines)
+
+    def test_a_mirror_here_as_the_first_origin_url_keeps_it(self):
+        """Two origin URLs: `ls-remote` asks the first (a folder here), the folder is matched by the last."""
+        mirror = self.mirror()
+        clone, tree = self.ahead_elsewhere(mirror)
+        self.git(clone, 'config', '--replace-all', 'remote.origin.url', mirror)
+        self.git(clone, 'config', '--add', 'remote.origin.url', f'https://github.com/{fx.REPO}.git')
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'origin on this machine', mirror)
+        code, lines = self.run_cleaner(self.pushed_cfg())
+        self.assertTrue(os.path.isdir(tree), lines)
+
+    def test_a_fork_as_the_first_origin_url_keeps_it(self):
+        """Two origin URLs, both on GitHub: `ls-remote` asks the first, a fork whose main holds HEAD."""
+        # A fork shares the repository's history. A separately seeded repository would only share it when both
+        # seed commits land in the same second (same hash), so the push below failed now and then.
+        fork = self.path('gh', 'someone/widget.git')
+        os.makedirs(os.path.dirname(fork), exist_ok=True)
+        self.git(self.dir, 'clone', '-q', '--bare', self.origin(), fork)
+        clone, tree = self.ahead_elsewhere(fork)
+        self.git(clone, 'config', '--replace-all', 'remote.origin.url', 'https://github.com/someone/widget.git')
+        self.git(clone, 'config', '--add', 'remote.origin.url', f'https://github.com/{fx.REPO}.git')
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'origin not this repository', 'someone/widget')
+        code, lines = self.run_cleaner(self.pushed_cfg())
+        self.assertTrue(os.path.isdir(tree), lines)
+        # The same fork reached by an insteadOf rule: the URL as written is this repository's, the one used is not.
+        self.git(clone, 'config', '--unset-all', 'remote.origin.url')
+        self.git(clone, 'config', 'remote.origin.url', f'https://github.com/{fx.REPO}.git')
+        self.git(clone, 'config', f'url.ssh://github.invalid{fork}.insteadOf', f'https://github.com/{fx.REPO}.git')
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'origin not this repository', 'someone/widget')
+
+    def other_host_mirror(self):
+        """A bare copy at a path ending in this repository's owner/name, as on another host (a mirror, a proxy)."""
+        mirror = self.path('gitlab', *fx.REPO.split('/')[:-1], fx.REPO.split('/')[-1] + '.git')
+        os.makedirs(os.path.dirname(mirror))
+        self.git(self.dir, 'clone', '-q', '--bare', self.origin(), mirror)
+        return mirror
+
+    def test_an_insteadof_to_another_host_keeps_it(self):
+        """#1381 r2 lenses: a URL as used on another host whose path ends in owner/name is not GitHub's answer."""
+        mirror = self.other_host_mirror()
+        clone, tree = self.ahead_elsewhere(mirror)
+        for used in (f'ssh://gitlab.example.com{mirror}', f'git@gitlab.example.com:{mirror}'):
+            with self.subTest(used=used):
+                self.git(clone, 'config', f'url.{used}.insteadOf', f'https://github.com/{fx.REPO}.git')
+                self.assertKept(self.plan(self.pushed_cfg()), tree, 'origin not this repository', 'gitlab.example.com')
+                self.git(clone, 'config', '--remove-section', f'url.{used}')
+
+    def test_only_githubs_own_host_and_path_count(self):
+        """Every URL git uses for the fetch must be github.com/<owner>/<name>: no other host (gist, GitLab), no
+        remote helper scheme, no proxy path that only ends in owner/name. The stub reaches none of these hosts, so the
+        default branch (asked of the same URL first) is given: the URL check alone must keep it."""
+        clone, tree = self.ahead_elsewhere(self.other_host_mirror())
+        given = mock.patch.object(self.c.rules, 'default_branch', return_value='main')
+        given.start()
+        self.addCleanup(given.stop)
+        for used in ('https://gist.github.com/acme/widget', 'https://gitlab.com/acme/widget.git',
+                     'persistent-https://github.com/acme/widget', 'git@gitlab.example.com:acme/widget.git',
+                     'ssh://proxy.example/github.com/acme/widget.git', 'https://github.com/mirror/acme/widget.git',
+                     'https://github.com.evil.example/acme/widget', 'http://github.com/acme/widget'):
+            with self.subTest(used=used):
+                self.git(clone, 'config', f'url.{used}.insteadOf', f'https://github.com/{fx.REPO}.git')
+                self.assertKept(self.plan(self.pushed_cfg()), tree, 'origin not this repository', used)
+                self.git(clone, 'config', '--remove-section', f'url.{used}')
+
+    def test_githubs_url_forms(self):
+        on = self.c.rules.on_github
+        for url in ('https://github.com/acme/widget.git', 'https://GitHub.com/Acme/Widget', 'git@github.com:acme/widget.git',
+                    'ssh://git@github.com/acme/widget.git/', 'https://token@github.com/acme/widget'):
+            with self.subTest(url=url):
+                self.assertTrue(on(url, fx.REPO))
+        for url in ('https://gist.github.com/acme/widget', 'git@gist.github.com:acme/widget.git',
+                    'persistent-https://github.com/acme/widget', 'ssh://proxy.example/github.com/acme/widget.git',
+                    'git@github.com:x/acme/widget.git', 'https://github.com/someone/widget', 'https://github.com:8443/acme/widget',
+                    'ssh://git@ssh.github.com:443/acme/widget.git', 'https://github.com/acme/widget.git.git',
+                    'https://github.com/acme/widget?x', f'ssh://github.invalid{self.dir}/gh/someone/widget.git',
+                    'ssh://github.invalid/acme/widget.git', 'file:///github.com/acme/widget'):
+            with self.subTest(url=url):
+                self.assertFalse(on(url, fx.REPO))
+        # The test hook: the fixture's root stands for https://github.com/ only while a test sets it.
+        self.assertTrue(on(f'ssh://github.invalid{self.dir}/gh/acme/widget.git', fx.REPO))
+        self.c.rules.TEST_GITHUB_ROOT = None
+        self.assertFalse(on(f'ssh://github.invalid{self.dir}/gh/acme/widget.git', fx.REPO))
+
+    def test_a_branch_made_at_a_merged_pull_requests_head_still_needs_one_named_like_it(self):
+        """#1381 r2 lenses: main's tip rule lets a branch with no commits of its own on when its tip is the head of
+        any merged pull request outside the (stale) local base; `pushedToDefault` must not finish such a branch."""
+        clone = self.clone('base')
+        t1 = self.worktree(clone, 'fix-1')
+        head = self.commit(t1)
+        self.push(t1)
+        self.pr(t1, 5)                                     # merged, head H, branch fix-1
+        self.git(t1, 'push', '-q', 'origin', 'HEAD:main')  # GitHub's main holds H
+        self.git(clone, 'update-ref', 'refs/remotes/origin/main', self.git(clone, 'rev-parse', 'main'))  # stale here
+        t2 = os.path.join(self.trees, 'fix-2')
+        self.git(clone, 'worktree', 'add', '-q', '-b', 'fix-2', t2, head)
+        self.assertKept(self.plan(self.pushed_cfg(on=False)), t2, 'no merged PR')
+        self.assertKept(self.plan(self.pushed_cfg()), t2, 'no commits of its own')
+
+    def test_every_other_refusal_still_holds(self):
+        tree = self.pushed()
+        self.file(os.path.join(tree, 'notes.txt'), 'not committed\n')
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'uncommitted or untracked')
+        os.remove(os.path.join(tree, 'notes.txt'))
+        self.pr(tree, 8, state='open')
+        self.assertKept(self.plan(self.pushed_cfg()), tree, 'open PR', '#8')
+        self.open.clear()
+        made = self.worktree(self.path('trees', 'base'), 'fix-2')             # only made: no work of its own
+        self.assertKept(self.plan(self.pushed_cfg()), made, 'no commits of its own')
+        self.assertDeletes(self.plan(self.pushed_cfg()), tree)
+
+
 class MergedBranches(Case):
     """`mergedBranches` (#519): a local branch of a clone in the root, named by a `branches` pattern, whose pull
     request merged and whose worktree is gone already. It goes only when its tip is in the merged pull request's head
@@ -922,6 +1113,95 @@ class MergedBranches(Case):
         self.assertEqual([line for line in lines if line.startswith(('deleted ', 'would delete '))], [])
 
 
+class OtherClones(Case):
+    """`clones`: the clone the worktrees in root were made from is outside root. `git worktree remove` leaves each
+    worktree's branch there; with the clone named in `clones` a later run deletes it on the merged-branch checks. The
+    clone itself is never a candidate."""
+
+    def main_clone(self):
+        return self.clone('app', into=self.mkdir('projects'))
+
+    def clones_cfg(self, clones, merged=True):
+        repo = {'root': self.trees, 'github': fx.REPO, 'branches': ['work/*'], 'mergedBranches': merged, 'clones': clones}
+        return self.cfg(worktrees={'repos': [repo]})
+
+    def branches(self, clone):
+        return sorted(self.git(clone, 'for-each-ref', '--format=%(refname:short)', 'refs/heads').split())
+
+    def branch_items(self, plan):
+        return [(i.path, i.branch) for i in plan.items if i.kind == 'branch']
+
+    def test_the_worktree_goes_then_its_branch_in_the_named_clone_and_the_clone_stays(self):
+        clone = self.main_clone()
+        tree = self.worktree(clone, 'work-a', 'work/a')                 # in root, made from the clone outside it
+        self.commit(tree)
+        self.push(tree)
+        self.pr(tree, 7, 48)
+        without = self.cfg(worktrees={'repos': [{'root': self.trees, 'github': fx.REPO, 'branches': ['work/*'],
+                                                  'mergedBranches': True}]})
+        cfg = self.clones_cfg([clone])
+        plan = self.plan(cfg)
+        self.assertDeletes(plan, tree, 'worktrees')
+        self.assertEqual(self.branch_items(plan), [])                   # checked out in the worktree: its, for now
+        self.assertNotCandidate(plan, clone)
+        code, lines = self.run_cleaner(cfg)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.exists(tree))
+        self.assertIn('work/a', self.branches(clone))
+        self.assertEqual(self.branch_items(self.plan(without)), [])     # without the key: never looked at
+        self.assertEqual(self.branch_items(self.plan(cfg)), [(clone, 'work/a')])
+        code, lines = self.run_cleaner(cfg)
+        self.assertEqual(code, 0, lines)
+        self.assertIn(f'deleted branch work/a in {clone} (0 B, worktrees: #7 merged 2 days ago', '\n'.join(lines))
+        self.assertEqual(self.branches(clone), ['main'])
+        self.assertTrue(os.path.isfile(os.path.join(clone, 'README.md')))   # the clone stays whole
+        code, lines = self.run_cleaner(cfg)                             # runs again: nothing left to do
+        self.assertEqual(code, 0, lines)
+        self.assertEqual([line for line in lines if line.startswith('deleted ')], [])
+        self.assertTrue(os.path.isdir(os.path.join(clone, '.git')))
+
+    def test_what_is_not_a_full_clone_of_the_repository_keeps_its_branches_unread(self):
+        clone = self.main_clone()
+        other = self.clone('other', repo='someone/other', into=self.mkdir('projects'))
+        tree = self.worktree(clone, 'side', 'work/side', into=self.mkdir('elsewhere'))
+        gone = self.path('projects', 'gone')
+        plan = self.plan(self.clones_cfg([other, tree, gone, clone]))
+        self.assertKept(plan, f'branches in {other}', 'another repository', 'someone/other')
+        self.assertKept(plan, f'branches in {tree}', 'not a clone')
+        self.assertKept(plan, f'branches in {gone}', 'not a clone')
+        self.assertEqual([k.path for k in plan.kept if k.path == f'branches in {clone}'], [])
+        self.assertEqual(self.run_cleaner(self.clones_cfg([other, tree, gone]))[0], 0)
+        self.assertIn('work/side', self.branches(clone))
+
+    def test_the_key_needs_merged_branches_and_a_folder_outside_root(self):
+        clone = self.main_clone()
+        for bad in ({'clones': [clone], 'merged': False}, {'clones': [self.path('trees', 'base')]},
+                    {'clones': ['~/']}, {'clones': [self.home]}, {'clones': ['relative/path']}, {'clones': [3]}):
+            with self.subTest(bad=bad), self.assertRaises(machine_file.MachineFileError):
+                self.clones_cfg(bad['clones'], bad.get('merged', True))
+        self.assertEqual(self.clones_cfg([clone, clone]).repos[0].clones, (clone,))
+        self.assertEqual(self.clones_cfg([]).repos[0].clones, ())
+
+    def test_the_last_check_needs_the_clone_still_named(self):
+        clone = self.main_clone()
+        tree = self.worktree(clone, 'work-a', 'work/a', into=self.mkdir('elsewhere'))
+        self.commit(tree)
+        self.push(tree)
+        self.pr(tree, 7, 48)
+        self.git(clone, 'worktree', 'remove', '--force', tree)
+        cfg = self.clones_cfg([clone])
+        facts = self.facts(cfg)
+        plan = self.c.rules.plan(cfg, facts)
+        self.assertEqual(self.branch_items(plan), [(clone, 'work/a')])
+        later = self.clones_cfg([])
+        failed, lines = self.delete_all(later, self.facts(later), plan.items)
+        self.assertEqual([line.split()[0] for line in lines], ['REFUSED'], lines)
+        self.assertIn('not a candidate', lines[0])
+        self.assertIn('work/a', self.branches(clone))
+        failed, lines = self.delete_all(cfg, facts, self.c.rules.plan(cfg, facts).items)
+        self.assertEqual([line.split()[0] for line in lines], ['deleted'], lines)
+        self.assertEqual(self.branches(clone), ['main'])
+
 class Clones(Case):
     def finished_clone(self, name='base', number=20, hours=48):
         clone = self.clone(name)
@@ -1177,20 +1457,41 @@ MUTATIONS = {
     'orphaned worktree': ('rules', "gone = orphaned_worktree(path) if kind == 'worktree' else None", 'gone = None',
                           Worktrees, 'test_a_worktree_whose_main_repository_is_gone_is_kept_as_orphaned'),
     'no merged PR': ('rules', 'if not ended:', 'if False:', Worktrees, 'test_no_merged_pull_request_keeps_it'),
+    'pushedToDefault: off by default': ('rules', 'if not repo.pushed_to_default:', 'if False:', PushedToDefault,
+                                        'test_a_worktree_pushed_to_the_default_branch_goes_with_the_key'),
+    'pushedToDefault: HEAD in the default branch': ('rules', "if git_code(path, 'merge-base', '--is-ancestor', head, main) != 0:",
+                                                    'if False:', PushedToDefault, 'test_a_head_the_default_branch_does_not_hold_keeps_it'),
+    'pushedToDefault: read live, commit here': ('rules', 'if main not in present(path, [main]):', 'if False:', PushedToDefault,
+                                                'test_githubs_default_branch_is_read_live_and_must_be_here'),
+    'pushedToDefault: insteadOf to a mirror here': ('rules', 'if here is not None:  # pushed: origin here', 'if False:',
+                                                    PushedToDefault, 'test_an_insteadof_to_a_mirror_here_keeps_it'),
+    'pushedToDefault: a mirror here as the first origin URL': ('rules', 'if here is not None:  # pushed: origin here',
+                                                               'if False:', PushedToDefault,
+                                                               'test_a_mirror_here_as_the_first_origin_url_keeps_it'),
+    'pushedToDefault: a fork as the first origin URL': ('rules', 'if other:  # pushed: another repository', 'if False:',
+                                                        PushedToDefault, 'test_a_fork_as_the_first_origin_url_keeps_it'),
+    'pushedToDefault: the URL git uses names the repository': ('rules', ' + [url for url in used if not on_github(url, github)]',
+                                                                '', PushedToDefault, 'test_a_fork_as_the_first_origin_url_keeps_it'),
+    'pushedToDefault: the URL git uses is on github.com': ('rules', "return bool(found) and found.group(1).lower() == github.lower()\n\n\ndef pushed",
+                                                           "return url.strip().lower().endswith(github.lower() + '.git')\n\n\ndef pushed",
+                                                           PushedToDefault, 'test_an_insteadof_to_another_host_keeps_it'),
+    'pushedToDefault: no other pull request\'s head is work': ('rules', 'named = bool(ended) or not repo.pushed_to_default',
+                                                              'named = True', PushedToDefault,
+                                                              'test_a_branch_made_at_a_merged_pull_requests_head_still_needs_one_named_like_it'),
     'no commits of its own': ('rules', 'if branch_work.own_commits(subjects, upstream, default, head, heads) is False:',
                               'if False:', Worktrees, 'test_a_branch_with_no_commits_of_its_own_keeps_it'),
     'no commits of its own: a tip at a PR head is work': ('rules', 'own_commits(subjects, upstream, default, head, heads)',
                                                           'own_commits(subjects, upstream, default, head, ())', Worktrees,
                                                           'test_a_branch_made_or_moved_onto_a_pull_requests_head_is_judged_by_it'),
-    'no commits of its own: a tip in the base is no PR head': ('rules', 'if not row[\'isCrossRepository\']} if outside else set()',
+    'no commits of its own: a tip in the base is no PR head': ('rules', 'if not row[\'isCrossRepository\']} if outside and named else set()',
                                                               'if not row[\'isCrossRepository\']}', Worktrees,
                                                               'test_a_branch_with_no_commits_of_its_own_keeps_it'),
     'no commits of its own: no base branch, no PR head': ('rules', 'outside = bool(bases) and all(', 'outside = all(', Worktrees,
                                                           'test_no_base_branch_to_compare_with_keeps_the_tip_rule_off'),
     'reflog cannot tell': ('rules', '        if doubt:\n', '        if False:\n', Worktrees,
                            'test_a_reflog_cut_short_keeps_it_and_says_so'),
-    'closed PR: finishes it': ('rules', "if row['headRefName'] == branch and not row['isCrossRepository']]\n    if not ended",
-                               "if row['headRefName'] == branch and not row['isCrossRepository'] and word == 'merged']\n    if not ended",
+    'closed PR: finishes it': ('rules', "if row['headRefName'] == branch and not row['isCrossRepository']]\n    upstream",
+                               "if row['headRefName'] == branch and not row['isCrossRepository'] and word == 'merged']\n    upstream",
                                Worktrees, 'test_a_pull_request_closed_without_a_merge_finishes_it_too'),
     'closed PR: under a day': ('rules', "return Refusal(f'{word} under", "return None and (f'{word} under", Worktrees,
                                'test_a_closed_pull_request_keeps_what_a_merged_one_keeps'),
@@ -1271,7 +1572,7 @@ MUTATIONS = {
                                'test_a_deinitialised_submodule_in_a_worktree_keeps_it'),
     'submodules: a clone': ('rules', 'modules = guard.modules_refusal(path, git_dir)', 'modules = None', Clones,
                             'test_a_deinitialised_submodule_keeps_the_clone'),
-    'clone: an origin on this machine': ('rules', 'if local:  # origin here', 'if False:', Clones,
+    'clone: an origin on this machine': ('rules', 'if here_refusal is not None:  # origin here', 'if False:', Clones,
                                          'test_an_origin_that_git_turns_into_a_folder_here_keeps_the_clone'),
     'clone: a moved tag': ('rules', 'if refs.get(ref) != oid)', 'if ref not in refs)', Clones, 'test_a_tag_moved_since_it_was_pushed_keeps_the_clone'),
     'the default branch: GitHub HEAD only': ('facts', "and line.endswith('\\tHEAD')", '', Clones,
@@ -1290,6 +1591,20 @@ MUTATIONS = {
     'GitHub: a cut-off list': ('facts', "if state == 'open' and len(rows) >= PR_LIMIT:", 'if False:', GitHub, 'test_a_list_that_may_be_cut_off_means_keep'),
     'branch: off without the key': ('rules', "if kind == 'clone' and repo.merged_branches and refusal is not None:",
                                     "if kind == 'clone' and refusal is not None:", MergedBranches, 'test_without_the_key_no_branch_is_looked_at'),
+    'clones: off without the key': ('rules', '        for clone in repo.clones:\n', '        for clone in ():\n', OtherClones,
+                                    'test_the_worktree_goes_then_its_branch_in_the_named_clone_and_the_clone_stays'),
+    'clones: needs mergedBranches': ('config', "                if not repo['mergedBranches']:", '                if False:', OtherClones,
+                                     'test_the_key_needs_merged_branches_and_a_folder_outside_root'),
+    'clones: not in root': ('config', 'if os.path.dirname(clone) == root:', 'if False:', OtherClones,
+                            'test_the_key_needs_merged_branches_and_a_folder_outside_root'),
+    'clones: not home': ('config', "                if _holds(clone, self.home):", '                if False:', OtherClones,
+                         'test_the_key_needs_merged_branches_and_a_folder_outside_root'),
+    'clones: a full clone': ('rules', "        if tree_kind(clone) != 'clone':", '        if False:', OtherClones,
+                             'test_what_is_not_a_full_clone_of_the_repository_keeps_its_branches_unread'),
+    'clones: the repository': ('rules', 'if not same_repo(origin, repo.github):', 'if False:', OtherClones,
+                               'test_what_is_not_a_full_clone_of_the_repository_keeps_its_branches_unread'),
+    'clones: the last check': ('rules', 'if (repo.root == os.path.dirname(item.path) or item.path in repo.clones) and repo.merged_branches:',
+                               'if repo.merged_branches:', OtherClones, 'test_the_last_check_needs_the_clone_still_named'),
     'branch: the key needs patterns': ('config', "if repo['mergedBranches'] and not repo['branches']:", 'if False:', MergedBranches,
                                        'test_without_the_key_no_branch_is_looked_at'),
     'branch: only listed ones': ('rules', 'if matches(name, repo.branches) and (only is None or name == only)}',
@@ -1314,7 +1629,7 @@ MUTATIONS = {
                      'test_a_branch_used_in_the_last_day_is_kept'),
     'branch: a KEEP file in the clone': ('rules', 'if os.path.lexists(keep):', 'if False:', MergedBranches,
                                          'test_the_clone_says_what_keeps_all_its_branches'),
-    'branch: an origin on this machine': ('rules', 'if here_urls:', 'if False:', MergedBranches,
+    'branch: an origin on this machine': ('rules', 'refusal = origin_here(clone)  # branch: origin here', 'pass', MergedBranches,
                                           'test_the_clone_says_what_keeps_all_its_branches'),
     'branch: the last check': ('rules', '                item.why = branch_why(why, item.oid)\n            return refusal',
                                '                item.why = branch_why(why, item.oid)\n            return None', MergedBranches,

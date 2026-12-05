@@ -208,10 +208,10 @@ minutes, also read only; `false` turns it off.
 A pull request is judged by main's list, so a change that adds a line to an upstream file and its
 seam entry together is refused. It takes two pull requests, each green:
 
-1. **Announce** (list only, reviewed like any gate change: the `gate` rule of
-   [`.github/fork-pr-queue.json`](../../.github/fork-pr-queue.json) lists `.github/fork-seams.json`,
-   so a change to the list needs the merge-path and state lenses, and the code lens too when it
-   also changes a file that no `gate` path matches): add the lines under `announced` in the
+1. **Announce** (list only, reviewed by the code lens: `.github/fork-seams.json` falls to the
+   `code` rule of [`.github/fork-pr-queue.json`](../../.github/fork-pr-queue.json), as the review
+   policy has it for a list-only change; a change that also touches a `gate` path needs the
+   merge-path and state lenses too): add the lines under `announced` in the
    file's entry, with the day: `{"since": "YYYY-MM-DD", "added": [lines]}`. Set `since` to the day
    this pull request merges (refresh it if the reviews took days): its run warns when the
    announcement it adds would be refused within 3 days. A file with no entry yet gets one with
@@ -343,10 +343,11 @@ are announced.
    that decision as `decidedIn`.
 4. An agent tool may not write it: `FORK_AGENT_WRITABLE_KEYS` stays empty unless a pull request gives
    the reason.
-5. Add its row and section to [README.md](README.md) and name it in its change's file under
-   [changes/](changes/) ([FORK_CHANGES.md](../../FORK_CHANGES.md) says how);
-   `packages/shared/src/forkDocs.test.ts` (the README) and `.github/scripts/fork-changes-list.test.cjs`
-   (the change files) fail until both match the row in `forkDefaults.ts`.
+5. Add its page, `settings/<scope>.<key>.md` ([settings/](settings/README.md) says what the page
+   starts with), and name it in its change's file under [changes/](changes/)
+   ([FORK_CHANGES.md](../../FORK_CHANGES.md) says how); `packages/shared/src/forkDocs.test.ts` (the
+   pages) and `.github/scripts/fork-changes-list.test.cjs` (the change files) fail until both match the
+   row in `forkDefaults.ts`.
 
 A key written straight into `settings.ts` is refused by the seam check, whatever its comment says.
 
@@ -390,6 +391,30 @@ change, or a fork line beyond the seams, it stops and opens one issue. Then:
 4. Run the pin tests before pushing:
    `vp test run packages/contracts/src/forkDefaults.test.ts packages/contracts/src/forkSettings.test.ts packages/shared/src/forkSettingsPatch.test.ts apps/server/src/serverSettings.forkDefaults.test.ts apps/server/src/serverSettings.forkSettings.test.ts apps/server/src/serverSettings.forkIntervals.test.ts apps/server/src/cloud/autoUpdateSettings.test.ts apps/server/src/cloud/autoUpdate.test.ts apps/web/src/forkRouteTree.test.ts`.
 5. Push with `--force-with-lease` and start fork-follow once, as its report says.
+
+### The follow config: `.github/fork-follow.json`
+
+One file names what fork-follow follows, so a fork can be set up with a file instead of repository
+variables. It is read at the series head (the plan) and at the commit being released (resolve):
+
+```json
+{ "version": 1, "upstream": "owner/name", "seriesBranch": "main", "channel": "nightly" }
+```
+
+Every key but `version` may be left out. For each one the first that is set applies: the variable
+(`UPSTREAM`, `SERIES_BRANCH` from `FORK_SERIES_BRANCH`, `FORK_FOLLOW_CHANNEL`), then the file, then the default (the GitHub
+parent, `main`, `nightly`). A variable that is set wins, so an owner can switch a fork for one run
+without a commit. When the variable and the file disagree, the plan's log says which one it used.
+With no file nothing changes. A file the check refuses (not JSON, a key given twice, an unknown
+key, version not 1, an upstream that is not `owner/name` or that ends in `.git`, a branch with a
+wildcard, `HEAD` or one `git check-ref-format --branch` refuses, a full ref such as `refs/heads/main`
+or `origin/main` instead of the short branch name, a channel other than `nightly` or `stable`) stops
+the plan and resolve before anything is fetched. Nothing in it is used. An empty file is refused
+too (it is not JSON): delete the file to go back to the variables and defaults.
+`bash .github/scripts/fork-follow-config.sh print` prints the values that apply. This repository
+has no file yet: the workflows still pass the repository variables (and `nightly` and `main` when
+they are unset), and the upstream is still read from the GitHub parent. Wiring the workflows to the
+file comes next (#854).
 
 ### The sync that brings upstream's updater
 

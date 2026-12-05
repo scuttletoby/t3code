@@ -4,7 +4,9 @@
 
 Prints one free/v1 object (fork-kit/common/FREE.md) and exits 0 free, 75 busy, 1 when it cannot answer. --kind asks
 for one piece of KIND: a kind of capacity-rule.json, a heavy job kind the rule knows as job-KIND (build: job-build),
-else a heavy job of a kind the rule does not know (the rule's unknownKinds.job: never cheap). --mb alone asks whether
+or a dotted sub-kind A.B whose base prefix the rule knows as a job kind (test.unit: job-test, with its own peak
+history in peaks.json), else a heavy job of a kind the rule does not know (the rule's unknownKinds.job: never cheap).
+--mb alone asks whether
 MB fit the free budget at level "ok"; with --kind it is the piece's declared MB and must fit too. Neither: the rule's
 unknownKinds.job. "fits" says for every kind how many more pieces of it the rule admits now, one after another
 (capacityFill up to the group's ceiling).
@@ -37,6 +39,9 @@ then the first by name), and a piece's debt is split over its processes by their
 reservations (#945). It does not hold back a caller whose working folder is in it. Every line ends: at its until=
 or ttl=, else RESERVE_DEFAULT_DAYS (7) after its file was last written; past its end, or broken, it holds nothing (a
 note says so; t3-capacity prints the "expired" ones on a line of their own). Every person's readable reservations count in the full tier too (#800).
+The machine file's heavy.capacity.reserveDirs (#844) names a folder others can read for a person whose home they
+cannot: it is read for that person in place of their home's, and by that person as their own. Its holds
+(held_cgroups) are cgroups outside the user managers, or a slice in a user's own manager (#949).
 
 Readings are kept 5 seconds in /run/user/<uid>/heavy-facts-v<version>-<hash of the settings>.json, one file per
 version and settings, so callers of one user with other settings (slice, queue, reservations folder) or another
@@ -57,18 +62,26 @@ version after an update, other settings), nothing can carry, so the level starts
 to ok). Cache files of other settings or versions older than 5 minutes are removed. Learned
 job costs: heavy's peaks (lib/heavy_queue.py reservation(); missing or broken: start). A job owes its kind's cost, or
 heavy's own reservation for it when that is more (its ticket's mb is the piece's declared size, a floor of its cost
-in the rule, #800).
+in the rule, #800). Learned agent costs: every reading of this user's own machine keeps, in agent-runs.json beside
+heavy's peaks, the highest demand (anon + shmem + swap) of each live agent scope whose unit names its kind (agent-units.json:
+the units the server's slot gate learns from; a terminal, the preview browser or a shared scope never is); a scope
+that is surely gone becomes one finished run of its kind, and each agent kind then costs what the server's agent
+learning gives for its own runs (capacity_rule.learned_agent_mb, the same cases as agent-learning.json): the start
+cost until 10 runs, never above 4x it; a run read over less than 30 s only raises it. A live agent scope owes its
+unit's kind (none named: a writer). Other users' agents cost the start cost, never a learned one. A missing, broken,
+older or newer file is no runs (the start cost); a busy file lock skips learning once.
 """
 import datetime, errno, fcntl, fnmatch, hashlib, json, math, os, pwd, re, select, signal, stat, subprocess, sys, time
 
 CACHE_SECONDS, CARRY_SECONDS, ANSWER_SECONDS, STALE_TMP_SECONDS = 5, 300, 5, 60
 EXIT_FREE, EXIT_BUSY, EXIT_ERROR = 0, 75, 1
-CACHE_VERSION = 6                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
-#                                                 6: reservations until/ends (every reservation ends)
+CACHE_VERSION = 7                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
+#                                                 6: reservations until/ends; 7: dotted sub-kind resolution and learned costs
 AGENT_SCOPE_RE = re.compile(r'^t3code-[A-Za-z0-9_.:\\-]+\.scope\Z')
 SCOPE_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\.scope\Z')
 TICKET_RE = re.compile(r'^t-[0-9]{1,15}-[0-9]{1,10}\.json\Z')
-KIND_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,59}\Z')
+KIND_RE = re.compile(r'^(?=.{1,60}\Z)[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)*\Z')
+LEGACY_KIND_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,59}\Z')
 USER_RE = re.compile(r'^user-([0-9]{1,10})\.slice\Z')
 HOLD_LABEL_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,39}\Z')
 CG_PART_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\Z')
@@ -169,13 +182,14 @@ def slice_path(name):
     return '/'.join('-'.join(parts[:i + 1]) + '.slice' for i in range(len(parts)))
 
 
-def agent_scopes(manager):
+def agent_scopes(manager, errors=None):
     """(T3's agent scope folders, the outermost app-t3code slice folder or None, notes) under the user manager's
     cgroup. Every scope right below an `app-t3code*` slice is an agent, whatever its name (an escaped label, `\x2d`,
     too); a `t3code-*.scope` anywhere else below the manager (T3 run under a slice of another name) counts as one too,
-    with a note, so a scope outside the usual place is never left out (#800)."""
+    with a note, so a scope outside the usual place is never left out (#800). errors (a list): every folder it
+    cannot list is added to it (os.walk skips one without a word)."""
     scopes, box, notes = [], None, []
-    for dirpath, dirs, _files in os.walk(ROOT + manager):
+    for dirpath, dirs, _files in os.walk(ROOT + manager, onerror=None if errors is None else errors.append):
         rel = dirpath[len(ROOT):]
         name = os.path.basename(rel)
         parent = os.path.basename(os.path.dirname(rel))
@@ -227,19 +241,37 @@ def tickets(queue_dir):
     return out
 
 
+def _dotted_job_kind(rule, kind):
+    """The rule's job kind for a valid kind name: exact match (NAME or job-NAME), then longest matching dotted prefix
+    (A.B.C -> A.B -> A, each as NAME or job-NAME), else None. Malformed names (leading/trailing dots, empty segments)
+    fail closed to None."""
+    if not isinstance(kind, str) or not KIND_RE.match(kind):
+        return None
+    parts = kind.split('.')
+    for i in range(len(parts), 0, -1):
+        prefix = '.'.join(parts[:i])
+        for k in (prefix, 'job-' + prefix):
+            if k in rule['kinds'] and rule['kinds'][k]['group'] == 'job':
+                return k
+    return None
+
+
 def ask_kind(rule, kind):
-    """The rule's kind for an asked name: itself, job-NAME when the rule has that, else a heavy job of a kind the rule
-    does not know (unknownKinds.job): `heavy facts` is heavy's verb, so an unknown name is a job, never a writer."""
-    if kind in rule['kinds']:
+    """The rule's kind for an asked name: itself (any group), else a job kind for NAME or a dotted prefix of it
+    (test.unit -> job-test, test.unit.fast -> job-test), else a heavy job of a kind the rule does not know
+    (unknownKinds.job): `heavy facts` is heavy's verb, so an unknown or malformed name is a job, never a writer."""
+    if isinstance(kind, str) and kind in rule['kinds']:
         return kind
-    return 'job-' + kind if 'job-' + kind in rule['kinds'] else rule['unknownKinds']['job']
+    found = _dotted_job_kind(rule, kind)
+    return found if found is not None else rule['unknownKinds']['job']
 
 
 def ticket_kind(rule, kind):
-    """A heavy ticket is always a job: the rule's job kind for its name (NAME or job-NAME), else unknownKinds.job."""
-    for k in (kind, 'job-' + kind):
-        if k and k in rule['kinds'] and rule['kinds'][k]['group'] == 'job':
-            return k
+    """A heavy ticket is always a job: the rule's job kind for its name or a dotted prefix of it (NAME or job-NAME;
+    test.unit -> job-test), else unknownKinds.job."""
+    found = _dotted_job_kind(rule, kind)
+    if found is not None:
+        return found
     return rule['unknownKinds']['job']
 
 
@@ -387,7 +419,7 @@ def reservation_files(cfg_dir, now, owner=None, size=None, listing=None):
             listing.append(entry)
             try:
                 if not (len(words) >= 2 and words[1].startswith('/')
-                        and (words[0].isdigit() or size is not None and KIND_RE.match(words[0]))):
+                        and (words[0].isdigit() or size is not None and LEGACY_KIND_RE.match(words[0]))):
                     raise ValueError('not "<MB or kind> <absolute folder>"')
                 end, how, text, more = line_end(words, st.st_mtime, now_s)
                 mb = int(words[0]) if words[0].isdigit() else size(words[0])
@@ -468,8 +500,11 @@ def on_autofs(home, mounts):
     return deepest is not None and deepest[1] == 'autofs'
 
 
-def other_reserve_dirs(uid):
-    """For the machine tier (#844): every other person's reserve.d, ([(user name, uid, folder)], blind, notes). The
+def other_reserve_dirs(uid, listed=None):
+    """For the machine tier (#844): every other person's reserve.d, ([(user name, uid, folder)], blind, notes).
+    listed: {user name: folder} of the machine file's heavy.capacity.reserveDirs (#844): that folder is read for that
+    person in place of their home's (a home closed to others then needs no opening), also for a person without a
+    home or session here (uid -1 when the name is not known). The
     people are the /etc/passwd entries in login_range() and every user.slice user in it; a user with a session but no
     home that can be found is 'blind'. Root and system users are not read (their homes are closed to others). A
     person without a session whose home is behind an automount trigger is not read (#951: each read would mount
@@ -503,10 +538,14 @@ def other_reserve_dirs(uid):
             homes[u] = (pw.pw_name, pw.pw_dir)
         except KeyError:
             blind.append(f'user {u} has a session but no home that can be found: its reservations cannot be read')
+    listed = dict(listed or {})
     mounts, note = autofs_points() if sessions is not None else ([], None)
     notes += [note] if note else []
     out, skipped = [], []
     for u, (n, h) in sorted(homes.items()):
+        if n in listed:
+            out.append((n, u, ROOT + listed.pop(n)))
+            continue
         if not os.path.isabs(h) or h == '/':
             continue
         if mounts and u not in sessions and on_autofs(os.path.normpath(h), mounts):
@@ -516,6 +555,14 @@ def other_reserve_dirs(uid):
     if skipped:
         notes.append(f'reservations not read for {len(skipped)} people without a session whose home is not mounted '
                      f'(autofs): {", ".join(skipped[:5])}{" ..." if len(skipped) > 5 else ""}')
+    for n, folder in sorted(listed.items()):        # named in the machine file, not a person read above
+        try:
+            u = pwd.getpwnam(n).pw_uid
+        except KeyError:
+            u = -1
+            notes.append(f'reserveDirs: user {n} is not known here: its reservations hold for everyone')
+        if u != uid:
+            out.append((n, u, ROOT + folder))
     return out, blind, notes
 
 
@@ -683,9 +730,20 @@ def _hold_cgroup(value):
     parts = value.split('/')
     if len(parts) > 16 or any(p in ('.', '..') or not CG_PART_RE.match(p) for p in parts):
         return 'must be a folder below the cgroup root, like "ci.slice/ci-runners.slice"'
-    if parts[0] == 'user.slice':
-        return 'is below user.slice, whose heavy jobs and agents are counted already (it would count them twice)'
+    if parts[0] == 'user.slice' and not user_manager_slice(value):
+        return 'is below user.slice, whose heavy jobs and agents are counted already (it would count them twice); ' \
+            'only a slice of a user manager, like "user.slice/user-1000.slice/user@1000.service/ci-light.slice"'
     return None
+
+
+def user_manager_slice(cgroup):
+    """#949: (uid, the manager's folder below the cgroup root) when cgroup is a slice in a user's systemd manager,
+    user.slice/user-<uid>.slice/user@<uid>.service/<name>.slice (its nested slices too), else None."""
+    parts = cgroup.split('/')
+    m = USER_RE.match(parts[1]) if len(parts) >= 4 and parts[0] == 'user.slice' else None
+    if not m or parts[2] != f'user@{m.group(1)}.service' or not all(p.endswith('.slice') for p in parts[3:]):
+        return None
+    return int(m.group(1)), '/'.join(parts[:3])
 
 
 def _users(value):
@@ -706,6 +764,21 @@ def hold_spec(required):
 
 
 MAX_HOLDS = 8
+MAX_RESERVE_DIRS = 8
+USER_NAME_RE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}\Z')
+
+
+def _reserve_dir(value):
+    parts = value.split('/')
+    ok = (value.startswith('/') and value != '/' and len(value) <= 512 and not value.endswith('/')
+          and all(p not in ('.', '..') for p in parts[1:]) and '' not in parts[1:])
+    return None if ok else 'must be an absolute folder, like "/var/lib/t3-capacity/owner/reserve.d"'
+
+
+def reserve_dir_spec(required):
+    """One entry of heavy.capacity.reserveDirs (#844): the folder that holds one person's reservations."""
+    return {'user': (str, required, lambda v: None if USER_NAME_RE.match(v) else 'must be a user name'),
+            'dir': (str, required, _reserve_dir)}
 
 
 def capacity_settings(mf, section_spec, path=None, owner_uid=0):
@@ -714,9 +787,10 @@ def capacity_settings(mf, section_spec, path=None, owner_uid=0):
     where = path or mf.default_path()
     section = mf.read_section('heavy', path, owner_uid, optional=True)
     if section is None:
-        return {'holds': []}
+        return {'holds': [], 'reserveDirs': []}
     section = mf.fields(section, section_spec, f'{where}: heavy')
-    cap = mf.fields(section.get('capacity') or {}, {'holds': (list, [], None)}, f'{where}: heavy.capacity')
+    cap = mf.fields(section.get('capacity') or {}, {'holds': (list, [], None), 'reserveDirs': (list, [], None)},
+                    f'{where}: heavy.capacity')
     if len(cap['holds']) > MAX_HOLDS:
         raise mf.MachineFileError(f'{where}: heavy.capacity.holds: at most {MAX_HOLDS}')
     spec = hold_spec(mf.REQUIRED)
@@ -731,7 +805,15 @@ def capacity_settings(mf, section_spec, path=None, owner_uid=0):
                 raise mf.MachineFileError(f'{where}: heavy.capacity.holds[{i}]: cgroup {h["cgroup"]!r} is in or the '
                                           f'same as {o["cgroup"]!r} of hold {o["label"]!r} (held twice)')
         holds.append(h)
-    return {'holds': holds}
+    if len(cap['reserveDirs']) > MAX_RESERVE_DIRS:
+        raise mf.MachineFileError(f'{where}: heavy.capacity.reserveDirs: at most {MAX_RESERVE_DIRS}')
+    dirs, spec = [], reserve_dir_spec(mf.REQUIRED)
+    for i, d in enumerate(cap['reserveDirs']):
+        d = mf.fields(d, spec, f'{where}: heavy.capacity.reserveDirs[{i}]')
+        if any(d['user'] == o['user'] for o in dirs):
+            raise mf.MachineFileError(f'{where}: heavy.capacity.reserveDirs[{i}]: user {d["user"]!r} is there twice')
+        dirs.append(d)
+    return {'holds': holds, 'reserveDirs': dirs}
 
 
 DISK_FLOOR_GB = 25     # #982: below this much free disk on the work filesystem t3-capacity says NOT OK
@@ -793,25 +875,91 @@ def user_name():
         return str(os.getuid())
 
 
-def held_cgroups(host, holds, user):
-    """The machine file's holds: a cgroup outside the user managers (a CI runners' slice, say) that is in use keeps
-    its budget less what it uses, as a reservation, for every user but its own (`users`). ([reservation], notes)"""
+def counted_already(cgroup, heavy_rel):
+    """#949: (why a user manager's slice is a piece of the ledger already (heavy's slice of that user, or T3's
+    agents' slices and scopes: in it, around it or it), else None; the OSError of a folder in it that cannot be
+    listed, else None). Such a hold is not held (it would count twice); one that cannot be listed whole is held
+    (fails closed: what is in the part it cannot see is not known)."""
+    _uid, manager = user_manager_slice(cgroup)
+    folder, box = f'{rd.CGROUP}/{cgroup}', f'{rd.CGROUP}/{manager}{heavy_rel}'
+    if heavy_rel and ((folder + '/').startswith(box + '/') or (box + '/').startswith(folder + '/')):
+        return 'it is, holds or is in heavy\'s slice, whose jobs are counted already: not held', None
+    errors = []
+    scopes, agent_box, _notes = agent_scopes(folder, errors)
+    if errors:
+        return None, errors[0]
+    if scopes or agent_box or any(p.startswith('app-t3code') for p in cgroup.split('/')):
+        return 'it is, holds or is in T3\'s agent slices, whose agents are counted already: not held', None
+    return None, None
+
+
+def cgroup_there(folder):
+    """#949: a cgroup folder (below ROOT) is True (there), False (not there: ENOENT or ENOTDIR, or not a folder) or
+    the OSError of looking at it (EACCES, say: a folder above it closed by its user). os.path.isdir is False on every
+    error, so a closed folder would read as not there (fails open)."""
+    try:
+        st = os.stat(ROOT + folder)
+    except OSError as e:
+        return False if e.errno in (errno.ENOENT, errno.ENOTDIR) else e
+    return stat.S_ISDIR(st.st_mode)
+
+
+def whole_budget(h, why):
+    """A hold that is there but cannot be read: its whole budgetMb, and the note that says why (fails closed)."""
+    return ({'name': h['label'], 'prefixes': [], 'mb': h['budgetMb'], 'useMb': 0, 'owedMb': 0},
+            f'hold {h["label"]}: {why}: holds its whole budget {h["budgetMb"]} MB')
+
+
+def held_cgroups(host, holds, user, heavy_rel=None):
+    """The machine file's holds: a cgroup outside the user managers (a CI runners' slice, say) or a slice of a user
+    manager (#949: a "CI light" slice) that is in use keeps its budget less what it uses, as a reservation, for every
+    user but its own (`users`). One that is not there holds nothing; one that is there but cannot be read holds its
+    whole budget, with a note (fails closed, a user manager's slice too). Only ENOENT and ENOTDIR are "not there"
+    (cgroup_there): a folder that cannot be looked at (EACCES on a folder above it, say) is there but unreadable.
+    A user manager's slice that heavy or T3 counts already (counted_already; heavy_rel: heavy's slice below each
+    manager) holds nothing, with a note; one with a folder in it that cannot be listed holds its whole budget.
+    ([reservation], notes)"""
     out, notes = [], []
+
+    def hold_whole(h, why):
+        r, note = whole_budget(h, why)
+        out.append(r)
+        notes.append(note)
     for h in holds:
         if any(fnmatch.fnmatchcase(user, g) for g in h['users']):
             continue                                # the caller's own budget is not held back from it
         folder = f'{rd.CGROUP}/{h["cgroup"]}'
-        if not os.path.isdir(ROOT + folder):
+        there = cgroup_there(folder)
+        if there is False:
             continue                                # not there: nothing runs in it
-        use = rd.read_piece_demand(host, 'v2', cg(folder))
+        if there is not True:
+            hold_whole(h, f'its folder cannot be read ({there.strerror or there})')
+            continue
+        if user_manager_slice(h['cgroup']) is not None:
+            why, err = counted_already(h['cgroup'], heavy_rel)
+            if why:
+                notes.append(f'hold {h["label"]}: {why}')
+                continue
+            if err:
+                hold_whole(h, f'a folder in it cannot be listed ({err.strerror or err})')
+                continue
+            try:
+                use = rd.read_piece_demand(host, 'v2', cg(folder))
+            except OSError as e:
+                hold_whole(h, f'it cannot be read ({e.strerror or e})')
+                continue
+        else:
+            use = rd.read_piece_demand(host, 'v2', cg(folder))
         if use.get('gone'):
-            if not os.path.isdir(ROOT + folder):
+            there = cgroup_there(folder)
+            if there is False:
                 continue                            # ended between the two looks: nothing runs in it
+            if there is not True:
+                hold_whole(h, f'its folder cannot be read ({there.strerror or there})')
+                continue
             # There, but no memory.stat: the memory controller is off for it (its parent's cgroup.subtree_control),
             # so its use and limit cannot be known: it holds its whole budgetMb.
-            notes.append(f'hold {h["label"]}: no memory controller (no memory.stat): holds its whole budget '
-                         f'{h["budgetMb"]} MB')
-            out.append({'name': h['label'], 'prefixes': [], 'mb': h['budgetMb'], 'useMb': 0, 'owedMb': 0})
+            hold_whole(h, 'no memory controller (no memory.stat)')
             continue
         if use['demandMb'] is None:
             notes.append(f'hold {h["label"]}: its memory.stat cannot be read: holds its whole budget')
@@ -844,24 +992,107 @@ def scope_pids(folder):
     return pids
 
 
+def _learned_mb(hq, runs, start_mb):
+    """Learned MB from one kind's peak runs in peaks.json, matching heavy_queue.reservation() without a slice cap.
+    Invalid or out-of-range samples are ignored so a corrupt peaks.json entry never crashes heavy facts."""
+    limit = getattr(hq, 'MAX_PEAK_MB', 1 << 30)
+    valid = [r for r in (runs or ()) if type(r) is int and 0 < r <= limit]
+    if not valid:
+        return start_mb
+    try:
+        mb = hq._learned(max(valid))
+    except (OverflowError, ValueError, TypeError):
+        return start_mb
+    return start_mb if mb <= start_mb else min(start_mb * 4, mb)
+
+
+def _max_learned(a, b):
+    """Combine two learned-cost dicts ({mb?, centiCores?}), taking the higher positive number for each field."""
+    a = a if isinstance(a, dict) else {}
+    b = b if isinstance(b, dict) else {}
+    out = {}
+    for field in ('mb', 'centiCores'):
+        vals = [v for v in (a.get(field), b.get(field)) if cr.is_num(v) and v > 0]
+        if vals:
+            out[field] = max(vals)
+    return out
+
+
+def kind_learned(rule, learned, raw_kind, rule_kind):
+    """The learned cost map for one piece or ask of `raw_kind` (resolved to `rule_kind`). A dotted sub-kind (test.unit)
+    whose prefix resolves to a job kind (and that is not itself configured in `rule['kinds']`) uses only its own peak
+    history (never its base kind's); a dotted name with no known job prefix keeps `rule_kind`'s learned cost
+    (unknownKinds.job) as a floor, matching flat unknown kinds; a flat kind uses `rule_kind`'s learned cost as before."""
+    if not isinstance(learned, dict):
+        return {}
+    if (isinstance(raw_kind, str) and '.' in raw_kind
+            and raw_kind not in rule['kinds'] and 'job-' + raw_kind not in rule['kinds']):
+        if _dotted_job_kind(rule, raw_kind) is not None:
+            own = learned.get(raw_kind)
+            return {rule_kind: own} if isinstance(own, dict) else {}
+        own = learned.get(raw_kind) if KIND_RE.match(raw_kind) else None
+        merged = _max_learned(learned.get(rule_kind), own)
+        return {rule_kind: merged} if merged else {}
+    own = learned.get(rule_kind)
+    return {rule_kind: own} if isinstance(own, dict) else {}
+
+
 def debt(rule, learned, piece, total_mb):
     """What a piece still owes the rule: its cost less its demand (capacity_rule.decision's owed part for it)."""
+    learned = None if piece.get('unlearned') is True else learned
     cost = cr.cost_of(rule, cr.capacity_kind(rule, piece['kind']), learned, piece.get('declaredMb'))['mb']
     d = piece['demandMb']
     d = math.floor(d) if cr.is_num(d) and total_mb is not None and 0 <= d <= total_mb else 0
     return max(0, cost - d)
 
 
-def scope_demand(host, folder):
-    """A live piece's demand in MB (None: owes its whole cost), or False when its cgroup has ended."""
+EMPTY_MIN_AGE_SECONDS = 2                       # empty_cgroup: a younger empty scope may be about to get its process
+
+
+def empty_cgroup(folder):
+    """True when the kernel says no process is left in a cgroup folder or below it (cgroup.events: populated 0).
+    systemd can keep such a scope active long after its last process ended (systemd 255 does with a tmux pane's
+    tmux-spawn-*.scope: hundreds of them below one agent slice once owed a whole agent each, 67 GB, and refused every
+    start: the fork-kit heavy empty-scopes fix). A missing, unreadable or garbled file is not empty: the scope is
+    still counted (fail closed). systemd makes a scope's folder a moment before it moves the process in, so a folder
+    younger than EMPTY_MIN_AGE_SECONDS (or whose age cannot be read) is not empty either: a job or agent that is just
+    starting still counts."""
+    try:
+        text = _read(folder + '/cgroup.events', 4096)
+    except OSError:
+        return False
+    for line in text.splitlines():
+        words = line.split()
+        if len(words) == 2 and words[0] == 'populated':
+            if words[1] != '0':
+                return False
+            try:
+                age = time.time() - os.stat(ROOT + folder).st_mtime
+            except OSError:
+                return False
+            return age >= EMPTY_MIN_AGE_SECONDS
+    return False
+
+
+def scope_demand(host, folder, empty=None):
+    """A live piece's demand in MB (None: owes its whole cost), or False when its cgroup has ended or has no process
+    left in it (empty_cgroup; the folder is added to `empty`). For scopes found by listing a folder only: a ticket's
+    scope is read in read_machine, and a live ticket owes its cost however its scope reads."""
     d = rd.read_piece_demand(host, 'v2', cg(folder))
-    return False if d['gone'] else d['demandMb']
+    if d['gone']:
+        return False
+    if empty_cgroup(folder):
+        if empty is not None:
+            empty.append(folder)
+        return False
+    return d['demandMb']
 
 
-def other_users(rule, host, uid, heavy_rel, owners, base):
+def other_users(rule, host, uid, heavy_rel, owners, base, empty=None):
     """The other users' heavy jobs and T3 agent scopes, from their user managers' cgroups (readable by every user):
     (pieces, jobs, agents, blind, notes). A folder that exists but cannot be listed is a note and 'blind'. owners gets
-    {pid: base + the piece's index} for their processes (count_in_reservations)."""
+    {pid: base + the piece's index} for their processes (count_in_reservations); `empty` the scopes with no process
+    left (scope_demand)."""
     pieces, jobs, agents, blind, notes = [], 0, 0, [], []
     try:
         names = sorted(os.listdir(ROOT + USERS))
@@ -883,7 +1114,7 @@ def other_users(rule, host, uid, heavy_rel, owners, base):
             blind.append(f'{box} cannot be listed ({e.strerror})')
             continue
         for n in scopes:
-            demand = scope_demand(host, f'{box}/{n}')
+            demand = scope_demand(host, f'{box}/{n}', empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(f'{box}/{n}'), base + len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand})
@@ -891,10 +1122,11 @@ def other_users(rule, host, uid, heavy_rel, owners, base):
         found, _box, more = agent_scopes(manager)
         notes += [f'user {m.group(1)}: {n}' for n in more]
         for s in found:
-            demand = scope_demand(host, s)
+            demand = scope_demand(host, s, empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(s), base + len(pieces)))
-                pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand})
+                # #882 D5: this user's runs are no evidence about another's agents: the start cost, never learned
+                pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand, 'unlearned': True})
                 agents += 1
     return pieces, jobs, agents, blind, notes
 
@@ -1009,6 +1241,191 @@ def cgroup_tier(cgroup, uid):
     return 'machine' if os.path.isdir(ROOT + USERS) else 'basic'
 
 
+AGENT_RUNS_FILE = 'agent-runs.json'             # #882 D5: the peaks of this user's finished agent scopes
+AGENT_RUNS_VERSION = 2                          # v2: runs and live scopes by kind (v1: one list, any T3 scope)
+AGENT_LIVE_MAX = 256                            # live scopes kept at most (more: the newest stay, a note)
+AGENT_STEP_MB = 32                              # a live peak is kept rounded up to this: fewer writes, never lower
+AGENT_LOCK_SECONDS = 0.5                        # another caller writing the same readings: skip, never wait long
+AGENT_RUN_SECONDS = 30                          # a run read over less than this only raises a cost (SlotGate.runEnded)
+SCOPE_UNIT_RE = re.compile(r'^t3code-(.+)-[0-9a-f]{8}\.scope\Z')
+_AGENT_UNITS = []
+
+
+def agent_units():
+    """capacity/agent-units.json (the server's slotObserve.ts reads the same file): which units are agents' own.
+    Missing or broken: no agent names (nothing is learned, every agent costs its start value) and `problem` says why
+    (read_machine notes it once per reading)."""
+    if not _AGENT_UNITS:
+        try:
+            units = cr.load('agent-units.json')
+            if not (isinstance(units.get('agents'), list) and isinstance(units.get('kinds'), dict)):
+                raise ValueError('another shape')
+        except (OSError, ValueError, AttributeError) as e:
+            units = {'agents': [], 'kinds': {}, 'problem': str(e) or e.__class__.__name__}
+        _AGENT_UNITS.append(units)
+    return _AGENT_UNITS[0]
+
+
+def agent_unit(unit, units=None):
+    """slotObserve.ts readAgentUnit: (name, kind) of a T3 scope unit, kind the capacity kind of a tagged agent unit
+    (`t3code-claude-writer-<8 hex>.scope`), else None (a terminal, the preview browser, a shared or untagged agent:
+    never a learned run). Not a T3 scope unit: None."""
+    m = SCOPE_UNIT_RE.match(unit)
+    if not m:
+        return None
+    units = units or agent_units()
+    for agent in units['agents']:
+        for tag, kind in units['kinds'].items():
+            if m.group(1) == f'{agent}-{tag}':
+                return agent, kind
+    return m.group(1), None
+
+
+def _agent_kinds(rule):
+    return [k for k, spec in rule['kinds'].items() if not k.startswith('//') and spec.get('group') == 'agent']
+
+
+def _scope_gone(rel):
+    """True only when the scope's cgroup folder is surely not there (a read error is never "gone")."""
+    try:
+        os.stat(ROOT + rel)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def read_agent_runs(rule, path, notes):
+    """(runs {kind: [peak MB]}, live {scope: {kind, mb, first, last}}, writable) from the agent runs file (first,
+    last: the epoch seconds of the scope's first and last reading; None when the entry has none). Missing, broken,
+    another shape or an older version: no runs (the start cost; the next write starts it again). A newer kit's: no
+    runs and never written (as the server's agent-peaks.json). Bad entries are dropped: a run goes through record_agent_peak
+    again, a kind must be one of the rule's agent kinds."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = cr.loads(f.read(1 << 20))
+    except FileNotFoundError:
+        return {}, {}, True
+    except (OSError, ValueError) as e:
+        notes.append(f'{path} cannot be read ({e.__class__.__name__}): agents cost their start value; it is '
+                     'started again')
+        return {}, {}, True
+    v = data.get('v') if isinstance(data, dict) else None
+    if type(v) is int and v > AGENT_RUNS_VERSION:
+        notes.append(f'{path} was written by a newer kit (v{v}): agents cost their start value; not changed')
+        return {}, {}, False
+    if v != AGENT_RUNS_VERSION or not isinstance(data.get('runs'), dict) or not isinstance(data.get('live'), dict):
+        return {}, {}, True
+    kinds = _agent_kinds(rule)
+    runs = {}
+    for kind, peaks in data['runs'].items():
+        if kind in kinds and isinstance(peaks, list):
+            for peak in peaks:
+                runs[kind] = cr.record_agent_peak(runs.get(kind, []), peak)
+    live = {}
+    for scope, rec in data['live'].items():
+        rec = rec if isinstance(rec, dict) else {}
+        mb = rec.get('mb')
+        if (isinstance(scope, str) and scope.startswith('/') and rec.get('kind') in kinds and cr.is_num(mb)
+                and 0 < mb <= MAX_LIVE_MB):
+            first, last = (rec.get(k) if cr.is_num(rec.get(k)) and rec[k] > 0 else None for k in ('first', 'last'))
+            live[scope] = {'kind': rec['kind'], 'mb': math.ceil(mb), 'first': first, 'last': last}
+    return {k: r for k, r in runs.items() if r}, live, True
+
+
+MAX_LIVE_MB = 1 << 20
+
+
+def _write_agent_runs(path, runs, live):
+    folder, base = os.path.dirname(path), os.path.basename(path)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    for name in os.listdir(folder):               # a writer stopped half-way: its temporary file, once a minute old
+        if name.startswith(base + '.') and name.endswith('.tmp'):
+            try:
+                if time.time() - os.lstat(os.path.join(folder, name)).st_mtime > STALE_TMP_SECONDS:
+                    os.unlink(os.path.join(folder, name))
+            except OSError:
+                pass
+    tmp = f'{path}.{os.getpid()}.{os.urandom(4).hex()}.tmp'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, json.dumps({'v': AGENT_RUNS_VERSION, 'runs': runs, 'live': live}, sort_keys=True).encode())
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def learn_agents(rule, path, seen, notes, now_s=None):
+    """#882 D5, the kit's half: this user's agents cost what agents here really use, learned as the server's slot
+    gate learns them (cr.learned_agent_mb), each kind from its own runs. `seen`: {scope folder: {kind, mb}} of this
+    read, only scopes whose unit names their kind (agent_unit: the units the gate learns from), mb the scope's
+    demand (anon + shmem + swap from memory.stat; never memory.peak, which counts page cache). Each live scope's
+    highest is kept (rounded up to AGENT_STEP_MB); once its cgroup is surely gone that is one finished run of its
+    kind. As the server's gate (SlotGate.runEnded): a run whose readings span less than AGENT_RUN_SECONDS (read once,
+    a failed start) only counts when it raises its kind's cost. now_s: this reading's epoch seconds. Returns the
+    learned costs by kind ({} while there are no runs: the start cost). Never blocks the answer: a busy lock or a
+    file that cannot be written learns nothing this time."""
+    runs, live, writable = read_agent_runs(rule, path, notes)
+    now_s = math.floor(time.time() if now_s is None else now_s)
+    if writable and (seen or live):
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            lock = os.open(path + '.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        except OSError as e:
+            lock = None
+            notes.append(f'{path}: cannot be locked ({e.strerror or e}): agent costs not learned this time')
+        if lock is not None:
+            try:
+                end = time.monotonic() + AGENT_LOCK_SECONDS
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= end:
+                            raise
+                        time.sleep(0.02)
+                runs, live, writable = read_agent_runs(rule, path, [])     # again, under the lock
+                before = (json.dumps(runs, sort_keys=True), json.dumps(live, sort_keys=True))
+                kinds = _agent_kinds(rule)
+                for scope, rec in seen.items():
+                    if rec.get('kind') not in kinds or not (cr.is_num(rec.get('mb')) and rec['mb'] > 0):
+                        continue
+                    # Read before the lock: another caller may have ended it since and recorded its run. A scope
+                    # not followed any more is followed again only while it is still there, so it is one run.
+                    if scope not in live and _scope_gone(scope):
+                        continue
+                    step = math.ceil(rec['mb'] / AGENT_STEP_MB) * AGENT_STEP_MB
+                    old = live.get(scope, {})
+                    first, last = min(old.get('first') or now_s, now_s), old.get('last')
+                    if last is None or last - first < AGENT_RUN_SECONDS:     # once it lasted: no write per reading
+                        last = max(last or now_s, now_s)
+                    live[scope] = {'kind': rec['kind'], 'mb': max(old.get('mb', 0), step), 'first': first,
+                                   'last': last}
+                for scope in sorted(s for s in live if s not in seen and _scope_gone(s)):
+                    rec = live.pop(scope)
+                    kind, before = rec['kind'], runs.get(rec['kind'], [])
+                    after = cr.record_agent_peak(before, rec['mb'])
+                    lasted = rec['first'] is not None and rec['last'] is not None and \
+                        rec['last'] - rec['first'] >= AGENT_RUN_SECONDS
+                    if lasted or cr.learned_agent_mb(rule, after, kind) > cr.learned_agent_mb(rule, before, kind):
+                        runs[kind] = after
+                if len(live) > AGENT_LIVE_MAX:          # only scopes still there can be this many: keep this read's
+                    keep = sorted(live, key=lambda s: (s not in seen, s))[:AGENT_LIVE_MAX]
+                    notes.append(f'{len(live)} live agent scopes: only {AGENT_LIVE_MAX} are followed')
+                    live = {s: live[s] for s in keep}
+                if writable and (json.dumps(runs, sort_keys=True), json.dumps(live, sort_keys=True)) != before:
+                    _write_agent_runs(path, runs, live)
+            except BlockingIOError:
+                pass                                    # another caller is writing the same readings
+            except OSError as e:
+                notes.append(f'{path}: not written ({e.strerror or e}): agent costs not learned this time')
+            finally:
+                os.close(lock)
+    return {kind: {'mb': cr.learned_agent_mb(rule, r, kind)} for kind, r in runs.items() if r}
+
+
 def read_machine(rule, where, carry, now):
     """This machine's readings now: what the cache keeps (the same for every caller with these settings)."""
     notes = []
@@ -1021,7 +1438,12 @@ def read_machine(rule, where, carry, now):
     full = tier != 'basic'
     heavy_rel = '/' + slice_path(where['slice'])
     heavy_box = manager + heavy_rel
-    pieces, running, waiting, owners, ticketed = [], 0, 0, {}, set()
+    learned_notes = []
+    learned = where['learned'](learned_notes)
+    unknown_job = rule['unknownKinds']['job']
+    unknown_job_mb = None if rule['kinds'][unknown_job].get('plusDeclared') else \
+        cr.cost_of(rule, unknown_job, kind_learned(rule, learned, unknown_job, unknown_job), None)['mb']
+    pieces, running, waiting, owners, ticketed, empty = [], 0, 0, {}, set(), []
     for t in tickets(where['queueDir']):
         if isinstance(t.get('scope'), str):
             ticketed.add(t['scope'])
@@ -1035,7 +1457,11 @@ def read_machine(rule, where, carry, now):
             # an admitted job whose scope is not there (yet) owes its whole cost: it is never dropped
             demand = rd.read_piece_demand(host, 'v2', cg(heavy_box + '/' + scope)).get('demandMb')
             owners.update(dict.fromkeys(scope_pids(heavy_box + '/' + scope), len(pieces)))
-        piece = {'kind': ticket_kind(rule, t['kind']), 'demandMb': demand, 'declaredMb': t.get('mb')}
+        rk = ticket_kind(rule, t['kind'])
+        decl = t.get('mb')
+        if not rule['kinds'][rk].get('plusDeclared'):
+            decl = cr.cost_of(rule, rk, kind_learned(rule, learned, t['kind'], rk), decl)['mb']
+        piece = {'kind': rk, 'demandMb': demand, 'declaredMb': decl}
         if mine and isinstance(scope, str) and SCOPE_RE.match(scope):
             piece['scope'] = scope              # its caller's own job when it asks from inside it (own_job)
         pieces.append(piece)
@@ -1051,25 +1477,41 @@ def read_machine(rule, where, carry, now):
             notes.append(f'{heavy_box} cannot be listed ({e.strerror}): plain heavy jobs not counted')
             full, tier = False, 'basic'
         for n in plain:
-            demand = scope_demand(host, f'{heavy_box}/{n}')
+            demand = scope_demand(host, f'{heavy_box}/{n}', empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(f'{heavy_box}/{n}'), len(pieces)))
-                pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand, 'scope': n})
+                pieces.append({'kind': unknown_job, 'demandMb': demand, 'declaredMb': unknown_job_mb, 'scope': n})
                 running += 1
     own_jobs = running
-    agents, agent_box = 0, None
+    agents, agent_box, seen = 0, None, {}
     if mine:
         scopes, agent_box, more = agent_scopes(manager)
         notes += more
+        if agent_units().get('problem'):
+            notes.append(f"agent-units.json cannot be read ({agent_units()['problem']}): agent costs are not learned "
+                         '(each agent kind costs its start value)')
         for s in scopes:
-            demand = scope_demand(host, s)
+            demand = scope_demand(host, s, empty)
             if demand is not False:
                 owners.update(dict.fromkeys(scope_pids(s), len(pieces)))
-                pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand})   # no kind label: a writer
+                # #882 D5: a unit that names its kind costs that kind's cost (a light agent its learned light cost);
+                # any other agent scope (untagged, shared, a terminal) a writer, the safe side
+                unit = agent_unit(os.path.basename(s))
+                kind = unit[1] if unit and unit[1] in rule['kinds'] else rule['unknownKinds']['other']
+                pieces.append({'kind': kind, 'demandMb': demand})
                 agents += 1
+                # Learned only from units that name their kind (the gate's runs), from their real use (anon + shmem
+                # + swap, memory.stat). Never memory.peak: it counts page cache, so one agent that read files learns
+                # a writer near the cap. No or an unreadable memory.stat: nothing learned (the cost stays).
+                if unit and unit[1] and cr.is_num(demand) and demand > 0:
+                    seen[s] = {'kind': unit[1], 'mb': demand}
     if full:
-        more, jobs, other_agents, blind, more_notes = other_users(rule, host, uid, heavy_rel, owners, len(pieces))
+        more, jobs, other_agents, blind, more_notes = other_users(rule, host, uid, heavy_rel, owners, len(pieces),
+                                                                  empty)
         notes += more_notes
+        for p in more:
+            if p['kind'] == unknown_job and unknown_job_mb is not None:
+                p['declaredMb'] = unknown_job_mb
         pieces += more
         running, agents = running + jobs, agents + other_agents
         if jobs or other_agents:
@@ -1077,19 +1519,34 @@ def read_machine(rule, where, carry, now):
         if blind:
             full, tier = False, 'basic'
             notes += blind
-    learned_notes = []
-    learned = where['learned'](learned_notes)
+    if empty:
+        notes.append(f'{len(empty)} empty scope(s) not counted (no process left: cgroup.events populated 0; '
+                     f"their owner's systemctl --user stop ends them), e.g. {os.path.basename(empty[0])[:80]}")
+    if mine and where.get('agentRuns'):         # #882 D5: what this user's agents really use (their own scopes)
+        learned = dict(learned, **learn_agents(rule, where['agentRuns'], seen, learned_notes, now.timestamp()))
     def size(kind):        # a reservation by kind (#861): the rule's cost of one piece of it, learned from peaks
-        return cr.cost_of(rule, ask_kind(rule, kind), learned, None)['mb']
+        rk = ask_kind(rule, kind)
+        return cr.cost_of(rule, rk, kind_learned(rule, learned, kind, rk), None)['mb']
     res, more, _ = reservation_files(where['reserveDir'], now, size=size)
     notes += more
+    listed = {d['user']: d['dir'] for d in where.get('reserveDirs', ())}
+    if where['user'] in listed:
+        # #844: the caller's own folder in the machine file is its too (unless it is the one just read)
+        try:
+            again = os.path.samefile(ROOT + listed[where['user']], where['reserveDir'])
+        except OSError:
+            again = False
+        if not again:
+            more_res, more, _ = reservation_files(ROOT + listed[where['user']], now, size=size)
+            res += more_res
+            notes += more
     if tier != 'basic':
         # #945: a caller with no user manager is often another user (a CI runner, root), whose own reserve.d is not
         # the owner's: read every person's, so it never takes the room they keep. One it cannot read: never free.
         # #800: the full tier reads them too, so one person's reservation holds against every other person's work;
         # there one it cannot read (a home closed to others, as most are by default) is a note, as before #800 it
         # was not read at all: a person who wants it seen makes ~/.config/t3-capacity/reserve.d readable to others.
-        dirs, blind, more = other_reserve_dirs(uid)
+        dirs, blind, more = other_reserve_dirs(uid, listed)
         notes += more
         for more_res, more, cannot in read_homes(dirs, now, size):
             res += more_res
@@ -1101,9 +1558,9 @@ def read_machine(rule, where, carry, now):
         elif blind:
             notes += [b.replace(': never free here', '') + ': not counted' for b in blind[:8]]
     # #923, #945: a piece working in a reservation's folder owes its debt once, not there too, and never in two
-    count_in_reservations(res, owners, {i: debt(rule, learned, pieces[i], m['totalMb']) for i in set(owners.values())})
+    count_in_reservations(res, owners, {i: debt(rule, {}, pieces[i], m['totalMb']) for i in set(owners.values())})
     notes += release_idle(res, now.timestamp())
-    held, more = held_cgroups(host, where['holds'], where['user'])
+    held, more = held_cgroups(host, where['holds'], where['user'], heavy_rel)
     notes += [f'reservation {n}.conf has the name of a machine-file hold: both hold; rename the file'
               for n in sorted({r['name'] for r in res} & {h['label'] for h in where['holds']})]
     res += held
@@ -1224,8 +1681,9 @@ def own(r, cwds):
 def heavy_scope_of(cgroup, slice_cg):
     """The scope heavy made that `cgroup` is (a heavy-*.scope right below the slice's cgroup `slice_cg`), else None.
     One rule with bin/heavy heavy_scope_of (in_heavy_scope: a nested run), so the caller heavy facts credits with its
-    own job is exactly a caller heavy runs nested, whose start check never runs (tests/facts.test.py OneRule checks the
-    two copies agree; plain heavy loads no kit module, so that copy stays). Only the scope itself: a cgroup below it is
+    own job is exactly a caller heavy runs nested, whose start check never runs (tests/facts.test.py OneScopeRule
+    checks the two copies agree: the same body, and the same answers; plain heavy loads no kit module, so that copy
+    stays). Only the scope itself: a cgroup below it is
     not nested for heavy, so a heavy started there runs its own start check, which must never get the job's room."""
     if not cgroup or not slice_cg:
         return None
@@ -1268,19 +1726,60 @@ def facts_for(readings, group, cwds, job=None):
     return facts
 
 
+def _writer_rule(rule, learned):
+    """A view of `rule` whose `writers.buildKind` carries the flat build kind's learned cost without passing it in
+    `learned` (which `cr.decision` would also apply to every live piece of `buildKind`, inflating a running
+    `build.*` job's live debt)."""
+    bk = rule['writers']['buildKind']
+    if not (isinstance(learned, dict) and bk in learned) or rule['kinds'][bk].get('plusDeclared'):
+        return rule
+    build = cr.cost_of(rule, bk, {bk: learned[bk]}, None)
+    spec = dict(rule['kinds'][bk], startMb=build['mb'], startCentiCores=build['centiCores'])
+    alias = f'{bk}#writer-build'
+    while alias in rule['kinds']:
+        alias += '_'
+    return dict(rule, kinds=dict(rule['kinds'], **{alias: spec}),
+                writers=dict(rule['writers'], buildKind=alias))
+
+
+def agent_learned(rule, learned):
+    """The learned costs of the agent kinds (#882 D5): every live agent piece owes its own kind's learned cost, whatever
+    is asked (kind_learned narrows `learned` to the ask's kind, which would cost a live light agent a writer's start
+    cost when a writer is asked, and the reverse)."""
+    if not isinstance(learned, dict):
+        return {}
+    return {k: v for k, v in learned.items()
+            if isinstance(v, dict) and rule['kinds'].get(k, {}).get('group') == 'agent'}
+
+
 def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
     """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job)."""
     now_ms, learned, carry = readings['atMs'], readings['learned'], readings['carry'] or {}
-    kind = ask_kind(rule, kind) if kind else (rule['unknownKinds']['job'] if need_mb is None else None)
+    raw_kind = kind
+    kind = ask_kind(rule, raw_kind) if raw_kind else (rule['unknownKinds']['job'] if need_mb is None else None)
     group = rule['kinds'][kind]['group'] if kind else 'job'
-    ask = {'kind': kind or rule['unknownKinds']['job']}
+    ask_rk = kind or rule['unknownKinds']['job']
+    ask = {'kind': ask_rk}
     if need_mb is not None:
         ask['declaredMb'] = need_mb
-    d = cr.decision(rule, facts_for(readings, group, cwds, job), ask, learned, carry.get(group), now_ms)
+    facts_group = facts_for(readings, group, cwds, job)
+    writer_rule = _writer_rule(rule, learned)
+    ask_learned = kind_learned(rule, learned, raw_kind or ask_rk, ask_rk)
+    eval_rule = writer_rule if ask_rk == rule['writers']['kind'] else rule
+    if (ask_rk != rule['writers']['kind'] and ask_rk in ask_learned
+            and not rule['kinds'][ask_rk].get('plusDeclared')
+            and any(cr.capacity_kind(rule, p['kind']) == ask_rk for p in facts_group['pieces'])):
+        ask['declaredMb'] = cr.cost_of(rule, ask_rk, ask_learned, need_mb)['mb']
+        ask_learned = {k: v for k, v in ask_learned.items() if k != ask_rk}
+    # Agent kinds are added back even where the branch above cleared the asked kind: that branch keeps a job kind's
+    # learned peak off its live pieces, but a live agent owes its kind's learned cost (as in T3's gate), and an agent
+    # ask then costs exactly what it costs with no live piece of its kind (its learned cost, below the start cost too)
+    agent_costs = agent_learned(rule, learned)
+    d = cr.decision(eval_rule, facts_group, ask, dict(ask_learned, **agent_costs), carry.get(group), now_ms)
     mine = own_piece(readings, group, job)
     if mine is not None:
         # what the rule owed for it (its cost less its use) is room it still holds: back in freeMb for its own ask
-        with_it = cr.decision(rule, facts_for(readings, group, cwds), ask, learned, carry.get(group), now_ms)
+        with_it = cr.decision(rule, facts_for(readings, group, cwds), ask, agent_costs, carry.get(group), now_ms)
         held_mb = None if with_it['owedMb'] is None or d['owedMb'] is None else with_it['owedMb'] - d['owedMb']
     basic = readings['tier'] not in ('full', 'machine')
     # with a kind the rule alone decides (its floor too: a declared size is already a floor of the cost); MB alone
@@ -1293,9 +1792,18 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
     fits = {}
     for k, spec in rule['kinds'].items():
         g = spec['group']
-        fits[k] = 0 if basic or busy_cpu and g == 'job' else cr.fill(rule, facts_for(readings, g, cwds, job),
-                                          [{'kind': k, 'count': rule['ceilings'][g]}], learned, carry.get(g),
-                                          now_ms)['admitted'][0]
+        if basic or busy_cpu and g == 'job':
+            fits[k] = 0
+            continue
+        fg = facts_for(readings, g, cwds, job)
+        fl = kind_learned(rule, learned, k, k)
+        step = {'kind': k, 'count': rule['ceilings'][g]}
+        step_rule = writer_rule if k == rule['writers']['kind'] else rule
+        if (k != rule['writers']['kind'] and k in fl and not spec.get('plusDeclared')
+                and any(cr.capacity_kind(rule, p['kind']) == k for p in fg['pieces'])):
+            step['declaredMb'] = cr.cost_of(rule, k, fl, None)['mb']
+            fl = {}
+        fits[k] = cr.fill(step_rule, fg, [step], dict(fl, **agent_costs), carry.get(g), now_ms)['admitted'][0]
     facts, swap = readings['facts'], readings['facts']['swap']
     swap = swap if isinstance(swap, dict) and swap['totalMb'] > 0 else None
     avail = None if facts['availableMb'] is None else math.floor(facts['availableMb'])
@@ -1909,22 +2417,32 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
         state_dir = hq.Box(slice_name, '', None).state_dir
 
         def learned(notes):
+            kinds, _steps, _ = hq.load_peaks(state_dir, out=notes.append)
             out = {}
             for k, spec in rule['kinds'].items():
                 if spec['group'] == 'job' and not spec.get('plusDeclared'):
-                    out[k] = {'mb': hq.reservation(k[4:] if k.startswith('job-') else k, spec['startMb'], state_dir,
-                                                   out=notes.append)[0]}
+                    q = k[4:] if k.startswith('job-') else k
+                    out[k] = {'mb': _learned_mb(hq, kinds.get(q, []), spec['startMb'])}
+            for q, runs in kinds.items():
+                if '.' not in q or not runs or q in out:
+                    continue
+                rk = ticket_kind(rule, q)
+                spec = rule['kinds'][rk]
+                if not spec.get('plusDeclared'):
+                    out[q] = {'mb': _learned_mb(hq, runs, spec['startMb'])}
             return out
-        where = {'slice': slice_name, 'learned': learned,
+        where = {'slice': slice_name, 'learned': learned, 'agentRuns': os.path.join(state_dir, AGENT_RUNS_FILE),
                  'queueDir': os.path.join(queue_root or run + '/heavy-queue', slice_name),
                  'reserveDir': reserve_dir()}
         # the machine file: under HEAVY_FACTS_ROOT too (tests: a fake machine, which also fakes all of /proc and /sys)
         mf = hq.machine_file
-        where['holds'] = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,
-                                           os.getuid() if ROOT else 0)['holds']
+        settings = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,
+                                     os.getuid() if ROOT else 0)
+        where['holds'], where['reserveDirs'] = settings['holds'], settings['reserveDirs']
         where['user'] = user_name()
         where['key'] = '\n'.join((slice_name, where['queueDir'], where['reserveDir'], where['user'],
-                                  json.dumps(where['holds'], sort_keys=True)))
+                                  json.dumps(where['holds'], sort_keys=True),
+                                  json.dumps(where['reserveDirs'], sort_keys=True)))
         given = os.environ.get('HEAVY_FACTS_CACHE')
         if given:
             name = os.path.basename(given)
@@ -2072,17 +2590,16 @@ def ready(hq, slice_name=None):
     return None
 
 
+_LIB = os.path.dirname(os.path.realpath(__file__))
+sys.path[:] = [_LIB] + [p for p in sys.path if p != _LIB]
+if os.path.dirname(getattr(sys.modules.get('kit_load'), '__file__', None) or '') != _LIB:
+    sys.modules.pop('kit_load', None)   # another kit copy's (a test's copy, in one process): this kit's own
+import kit_load  # noqa: E402  (the kit's one loader, #800 item 5)
+
+
 def load(name, rel):
-    """A kit file: in the installed version folder, or next to the kit in the repository (fork-kit/<rel>)."""
-    import importlib.machinery, importlib.util
-    kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-    for path in (os.path.join(kit, rel), os.path.join(os.path.dirname(kit), rel)):
-        if os.path.isfile(path):
-            loader = importlib.machinery.SourceFileLoader(name, path)
-            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
-            loader.exec_module(mod)
-            return mod
-    raise ImportError(f'{rel} not found in {kit} or next to it')
+    """A kit file of this kit (kit_load.load: the installed version folder, or next to the kit in the repository)."""
+    return kit_load.load(name, rel, __file__)
 
 
 cr = load('capacity_rule', 'lib/capacity_rule.py')

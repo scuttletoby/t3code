@@ -4,7 +4,10 @@
  * server without it answers no lines (unknown in the panel). Built in forkLayers.ts.
  */
 import {
+  type ForkGardenerRun,
+  type ForkHostKit,
   type ForkMachineCapacity,
+  type ForkSlotQueue,
   type ForkWorkPanelAnswer,
   type ForkWorkPanelInput,
   type OrchestrationV2ThreadShell,
@@ -35,6 +38,8 @@ import {
   repoQueueKey,
 } from "./repoQueue.ts";
 import { capacityFromFacts } from "./capacity.ts";
+import { readGardenerRuns } from "./gardenerRuns.ts";
+import { readSlotQueue } from "./slotQueue.ts";
 
 /** The most repositories one read shows: those with the most linked pull requests first. */
 const MAX_REPOSITORIES_PER_READ = 3;
@@ -70,7 +75,9 @@ const subtreeLinks = (threadId: string, shells: ReadonlyArray<OrchestrationV2Thr
 
 /**
  * The answer: with `threadId`, CI for its family, given its shells and the shared cache; without
- * it, this machine's capacity (when `readCapacity` is given).
+ * it, this machine's capacity (when `readCapacity` is given), slot filler queue (when
+ * `readQueue` is given and a filler runs here) and gardeners (when `readGardeners` is given and a
+ * gardener is set up here).
  */
 export const makeRead = (
   readFamily: (
@@ -78,12 +85,23 @@ export const makeRead = (
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2ThreadShell> | null>,
   cache: Effect.Success<ReturnType<typeof makeRepoQueueCache>>,
   readCapacity?: Effect.Effect<ForkMachineCapacity>,
+  readQueue?: Effect.Effect<ForkSlotQueue | undefined>,
+  readGardeners?: Effect.Effect<ReadonlyArray<ForkGardenerRun> | undefined>,
 ) =>
   Effect.fn("ForkWorkPanel.read")(function* (input: ForkWorkPanelInput) {
     // CI with a thread, capacity without one: never both, so neither waits on the other.
     const family = input.threadId === undefined ? null : yield* readFamily(input.threadId);
-    const capacity =
-      input.threadId === undefined && readCapacity !== undefined ? yield* readCapacity : undefined;
+    const [capacity, slotQueue, gardeners] =
+      input.threadId === undefined
+        ? yield* Effect.all(
+            [
+              readCapacity ?? Effect.undefined,
+              readQueue ?? Effect.undefined,
+              readGardeners ?? Effect.undefined,
+            ],
+            { concurrency: "unbounded" },
+          )
+        : [undefined, undefined, undefined];
     const shells = family ?? [];
     const links = input.threadId === undefined ? [] : subtreeLinks(input.threadId, shells);
     const byRepo = new Map<string, { host: string; repository: string; count: number }>();
@@ -112,7 +130,21 @@ export const makeRead = (
       repoQueues: lines,
       pullRequests,
       ...(capacity === undefined ? {} : { capacity }),
+      ...(slotQueue === undefined ? {} : { slotQueue }),
+      ...(gardeners === undefined ? {} : { gardeners }),
     } satisfies ForkWorkPanelAnswer;
+  });
+
+/**
+ * The capacity with the slot gate's host kit line (dynamic slots D8): whether the kit is here, is
+ * asked, and its last answer. Both reads together, so the line is as fresh as the bars.
+ */
+export const withHostKit = (
+  readCapacity: Effect.Effect<ForkMachineCapacity>,
+  hostKit: Effect.Effect<ForkHostKit>,
+): Effect.Effect<ForkMachineCapacity> =>
+  Effect.zipWith(readCapacity, hostKit, (capacity, kit) => ({ ...capacity, hostKit: kit }), {
+    concurrent: true,
   });
 
 const firstLine = (text: string) => text.trim().split("\n")[0]?.trim().slice(0, 160) ?? "";
@@ -181,13 +213,16 @@ export const layer = Layer.effect(
     const gate = yield* SlotGate.SlotGate;
     const settings = yield* ServerSettings.ServerSettingsService;
     const host = yield* Effect.serviceOption(HostResources.HostResources);
-    const readCapacity = EnvironmentFacts.readWithSlotLimit.pipe(
-      Effect.provideService(SlotGate.SlotGate, gate),
-      Effect.provideService(ServerSettings.ServerSettingsService, settings),
-      Option.isSome(host)
-        ? Effect.provideService(HostResources.HostResources, host.value)
-        : (effect) => effect,
-      Effect.map(({ facts, slotLimit }) => capacityFromFacts(facts, slotLimit)),
+    const readCapacity = withHostKit(
+      EnvironmentFacts.readWithSlotLimit.pipe(
+        Effect.provideService(SlotGate.SlotGate, gate),
+        Effect.provideService(ServerSettings.ServerSettingsService, settings),
+        Option.isSome(host)
+          ? Effect.provideService(HostResources.HostResources, host.value)
+          : (effect) => effect,
+        Effect.map(({ facts, slotLimit }) => capacityFromFacts(facts, slotLimit)),
+      ),
+      gate.kitStatus,
     );
     const readFamily = (threadId: ThreadId) =>
       threads.readShellSnapshot({ familyOf: threadId }).pipe(
@@ -196,7 +231,9 @@ export const layer = Layer.effect(
         // The thread cannot be read: no lines, which the panel shows as unknown.
         Effect.orElseSucceed(() => null),
       );
-    return ForkWorkPanel.of({ read: makeRead(readFamily, cache, readCapacity) });
+    return ForkWorkPanel.of({
+      read: makeRead(readFamily, cache, readCapacity, readSlotQueue(), readGardenerRuns()),
+    });
   }),
 );
 

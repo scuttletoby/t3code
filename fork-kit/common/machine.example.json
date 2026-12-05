@@ -2,7 +2,8 @@
   "version": 1,
   "alert": {
     "command": ["/srv/example/bin/notify-owner", "--topic", "machine"],
-    "timeoutSeconds": 60
+    "timeoutSeconds": 60,
+    "readsFiles": ["/srv/example/etc/notify-owner.key"]
   },
   "heavy": {
     "sweep": {
@@ -70,7 +71,15 @@
     "postHooks": ["/srv/example/golive/bin/resume-jobs"],
     "quietWaitSeconds": 7200,
     "stopLimitSeconds": 1800,
-    "rehearsalMaxAgeHours": 72
+    "rehearsalMaxAgeHours": 72,
+    "keepCopies": 2
+  },
+  "heartbeat": {
+    "home": "/srv/example/t3-home",
+    "reads": 3,
+    "timeoutSeconds": 10,
+    "heartbeatFile": "/srv/example/t3-home/userdata/supervisor-heartbeat.json",
+    "stateDir": "~/.local/state/t3-heartbeat"
   },
   "pc-agents": {
     "organization": "Example home lab",
@@ -106,7 +115,15 @@
       "heavyCommands": [
         { "words": ["knip"], "scopedBy": ["--workspace", "-W"], "why": "a whole-repo knip run" },
         { "words": ["vp", "test"], "scopedBy": [], "why": "the whole test suite" }
-      ]
+      ],
+      "testJobs": true,
+      "testCommands": [
+        { "words": ["vitest"] },
+        { "words": ["vp", "test"] },
+        { "words": ["python3", "*.test.py"] }
+      ],
+      "testKind": "test",
+      "testMb": 768
     },
     "harnessEnv": [
       { "name": "API_TIMEOUT_MS", "value": "300000" },
@@ -121,6 +138,7 @@
     "agentSlots": {
       "sessionsFile": "~/.local/state/example-orch/slot-sessions.txt",
       "queue": "/srv/example/QUEUE.md",
+      "t3ServerState": "/srv/example/t3-home/userdata/server-runtime.json",
       "readyHeading": "## Ready",
       "maxAlive": 10,
       "processName": "claude",
@@ -222,6 +240,11 @@
     "agentScratch": { "enabled": true, "days": 3 },
     "compressCold": { "folders": [{ "path": "~/.codex/sessions", "days": 30 }] },
     "dedupe": { "folders": [{ "path": "~/mirrors", "days": 30 }], "writtenInPlace": [] },
+    "idle": {
+      "folders": [
+        { "root": "~/example-project/plugins/*/run", "holds": ["server.properties"], "days": 14 }
+      ]
+    },
     "report": { "warnFreeGB": 60 },
     "daily": {
       "mode": "compare",

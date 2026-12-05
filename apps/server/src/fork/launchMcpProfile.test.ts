@@ -12,8 +12,11 @@ import {
   type OrchestrationV2ThreadShell,
   type Project as ProjectRecord,
   ProjectId,
+  HOST_TOOLS_OUTSIDE_INPUT_MAX,
+  hostToolsOutsideInputMark,
   ProviderInstanceId,
   type ServerProvider,
+  setAssistantThreadId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -56,6 +59,7 @@ import {
 import { type SlotWorld, slotGateOver, slotWorld } from "./slotWorld.testkit.ts";
 import { ASSISTANT_THREAD_MARKS_FILE } from "./assistantThreadMarks.ts";
 import { claudeMcpProfilePlan, makeThreadMcpProfiles } from "./claudeMcpProfile.ts";
+import * as ThreadStarters from "./threadStarters.ts";
 
 const PROJECT = ProjectId.make("project:wide");
 const NARROW_PROJECT = ProjectId.make("project:narrow");
@@ -103,6 +107,8 @@ const harness = (
     readonly pacer?: Layer.Layer<UsagePacer.UsagePacer>;
     /** The server's base folder, kept across calls (a new one per build unless named). */
     readonly baseDir?: string;
+    /** One settings service for every call, so a call's save is seen by the next (and the test). */
+    readonly settingsService?: ServerSettings.ServerSettingsService["Service"];
   } = {},
 ) => {
   const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
@@ -114,10 +120,12 @@ const harness = (
       getProviders: Effect.succeed(options.providers ?? []),
       refreshWorkspaceSnapshot: () => Effect.succeed([]),
     }),
-    ServerSettings.layerTest({
-      fallbackModelSelection: { instanceId: INSTANCE, model: "claude-opus" },
-      ...settings,
-    } as Settings),
+    options.settingsService === undefined
+      ? ServerSettings.layerTest({
+          fallbackModelSelection: { instanceId: INSTANCE, model: "claude-opus" },
+          ...settings,
+        } as Settings)
+      : Layer.succeed(ServerSettings.ServerSettingsService, options.settingsService),
     Layer.succeed(McpInvocationContext.McpInvocationContext, {
       environmentId: HERE,
       requestNamespace: "thread:launcher:session",
@@ -139,6 +147,8 @@ const harness = (
       capabilities: new Set(["orchestration" as const]),
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
+      // No project turns an instance off here (the account order asks).
+      isProviderInstanceEnabledForProject: () => Effect.succeed(true),
       getThreadShell: (threadId) => {
         if (threadId === CALLER) return Effect.succeed(callerShell());
         const launch = launched.find((candidate) => candidate.threadId === threadId);
@@ -202,6 +212,7 @@ const harness = (
     options.pacer ?? Layer.empty,
     DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer)),
   ).pipe(
+    Layer.provideMerge(ThreadStarters.layer),
     Layer.provideMerge(GitVcsDriver.layer),
     Layer.provideMerge(VcsProcess.layer),
     Layer.provideMerge(
@@ -226,6 +237,7 @@ const harness = (
     readonly modelSelection?: Record<string, unknown> | null;
     /** The parent there, as a linked machine's `delegate_task` child names it. */
     readonly delegatedFrom?: Record<string, unknown>;
+    readonly runtimeMode?: string;
   }) =>
     Effect.gen(function* () {
       const toolkit = yield* ProjectToolkit.pipe(
@@ -250,6 +262,7 @@ const harness = (
               }),
           ...(input.environmentId === undefined ? {} : { environmentId: input.environmentId }),
           ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
+          ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
           ...(input.clientRequestId === undefined
             ? {}
             : { clientRequestId: input.clientRequestId }),
@@ -478,13 +491,14 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
   const TINY = { servers: [], t3Tools: ["read"], builtinTools: "none" };
   /** The role thread launches; the narrow project is on `tiny`, within `assistant`. */
   const AS_ASSISTANT = {
+    assistant: { enabled: true },
     mcpProfiles: { tiny: TINY },
     threadRoles: { assistant: CALLER, orchestrators: {} },
     projectSettingsFolded: true,
     projectSettingsOverrides: { [NARROW_PROJECT]: { mcpProfile: "tiny" } },
   } as unknown as Settings;
   const freshBase = Effect.flatMap(FileSystem.FileSystem, (fs) =>
-    fs.makeTempDirectory({ prefix: "t3-assistant-marks-" }),
+    fs.makeTempDirectoryScoped({ prefix: "t3-assistant-marks-" }),
   );
   /** The state folder `ServerConfig.layerTest` makes under `baseDir`, and the marks file in it. */
   const stateOf = (baseDir: string) =>
@@ -578,6 +592,55 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("the assistant itself starts work in a project on a wider profile", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* freshBase;
+      const file = yield* marksFile(baseDir);
+      const { launched, launch } = harness(AS_ASSISTANT, { baseDir });
+      // Not held now (its thread archived, or the role not read): the launch check as before.
+      expect(refusal(yield* launch({ projectId: PROJECT }))).toContain(
+        'capability_denied: This thread\'s MCP profile is "assistant"',
+      );
+      setAssistantThreadId(CALLER);
+      expect(refusal(yield* launch({ projectId: PROJECT }))).toBeUndefined();
+      const child = yield* madeId(launched);
+      expect(yield* profileOf(AS_ASSISTANT, baseDir, child, PROJECT)).toEqual({
+        name: "all",
+        lineage: true,
+        ownerRule: true,
+      });
+      expect((yield* readJson(file)).threads).toEqual([child]);
+      // A new thread whose profile cannot be worked out is refused up front, with its reason.
+      const unreadable = harness(
+        {
+          ...AS_ASSISTANT,
+          projectSettingsOverrides: { [NARROW_PROJECT]: { mcpProfile: "deleted-profile" } },
+        } as unknown as Settings,
+        { baseDir },
+      );
+      expect(refusal(yield* unreadable.launch({ projectId: NARROW_PROJECT }))).toContain(
+        "invalid_request: The new thread's MCP profile cannot be worked out",
+      );
+      expect(unreadable.launched).toHaveLength(0);
+      // A thread it started, narrowed, keeps the check: the role moved to it is not the role.
+      const moved = {
+        ...AS_ASSISTANT,
+        threadRoles: { assistant: "thread:new-assistant", orchestrators: {} },
+        ...pickFor("assistant"),
+      } as unknown as Settings;
+      yield* writeText(file, JSON.stringify({ version: 1, threads: [CALLER] }));
+      const started = harness(moved, { baseDir });
+      // The settings moved the role, the follower has not yet: refused all the same.
+      expect(refusal(yield* started.launch({ projectId: PROJECT }))).toContain("capability_denied");
+      setAssistantThreadId("thread:new-assistant");
+      expect(refusal(yield* started.launch({ projectId: PROJECT }))).toContain("capability_denied");
+      expect(started.launched).toHaveLength(0);
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => setAssistantThreadId(null))),
+      Effect.provide(NodeServices.layer),
+    ),
+  );
+
   it.effect("a thread off the assistant's lineage marks nothing", () =>
     Effect.gen(function* () {
       const baseDir = yield* freshBase;
@@ -640,6 +703,124 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
         expect(yield* readText(file)).toBe(broken);
       }
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("a thread marked outside input keeps host tools to reading in what it launches (#885)", () => {
+  /** One settings service with `marks`, shared by the calls and the test. */
+  const sharedSettings = (marks: Record<string, true>) =>
+    ServerSettings.ServerSettingsService.pipe(
+      Effect.provide(
+        ServerSettings.layerTest({
+          fallbackModelSelection: { instanceId: INSTANCE, model: "claude-opus" },
+          hostToolsOutsideInput: marks,
+        } as Settings),
+      ),
+    );
+  const marksOf = (service: ServerSettings.ServerSettingsService["Service"]) =>
+    Effect.map(service.getSettings, (current) => current.hostToolsOutsideInput);
+
+  it.effect("t3_thread_launch from a marked thread marks the new thread before it starts", () =>
+    Effect.gen(function* () {
+      const settingsService = yield* sharedSettings({ [CALLER]: true });
+      const { launched, launch } = harness({}, { settingsService });
+      expect(refusal(yield* launch({ clientRequestId: "k1" }))).toBeUndefined();
+      expect(launched).toHaveLength(1);
+      const child = launched[0]!.threadId!;
+      expect(yield* marksOf(settingsService)).toEqual({ [CALLER]: true, [child]: true });
+      // The new top-level thread has no parent, and still carries the mark on itself.
+      expect(hostToolsOutsideInputMark(yield* marksOf(settingsService), [child])).toBe(child);
+      // Runs again with the same key: no second mark, nothing new.
+      expect(refusal(yield* launch({ clientRequestId: "k1" }))).toBeUndefined();
+      expect(Object.keys(yield* marksOf(settingsService)).toSorted()).toEqual(
+        [CALLER, child].toSorted(),
+      );
+    }),
+  );
+
+  it.effect("an unmarked thread's launch marks nothing", () =>
+    Effect.gen(function* () {
+      const settingsService = yield* sharedSettings({ "thread:other": true });
+      const { launched, launch } = harness({}, { settingsService });
+      expect(refusal(yield* launch({}))).toBeUndefined();
+      expect(launched).toHaveLength(1);
+      expect(yield* marksOf(settingsService)).toEqual({ "thread:other": true });
+    }),
+  );
+
+  it.effect("past the most marks the launch is refused, never started unmarked", () =>
+    Effect.gen(function* () {
+      const full: Record<string, true> = Object.fromEntries(
+        Array.from({ length: HOST_TOOLS_OUTSIDE_INPUT_MAX - 1 }, (_, i) => [`thread:${i}`, true]),
+      );
+      const settingsService = yield* sharedSettings({ ...full, [CALLER]: true });
+      const { launched, launch } = harness({}, { settingsService });
+      const message = refusal(yield* launch({}));
+      expect(message).toContain("This thread is marked outside input");
+      expect(message).toContain("so it was not started");
+      expect(message).toContain(`more than the ${HOST_TOOLS_OUTSIDE_INPUT_MAX} allowed`);
+      expect(launched).toHaveLength(0);
+      expect(Object.keys(yield* marksOf(settingsService))).toHaveLength(
+        HOST_TOOLS_OUTSIDE_INPUT_MAX,
+      );
+    }),
+  );
+
+  it.effect("a launch or a scheduled task on another machine is refused, nothing sent", () =>
+    Effect.gen(function* () {
+      const settingsService = yield* sharedSettings({ [CALLER]: true });
+      const marked = harness({}, { settingsService });
+      expect(refusal(yield* marked.launch({ environmentId: THERE }))).toContain(
+        "a thread started on another machine would not carry the mark",
+      );
+      expect(refusal(yield* marked.schedule({ environmentId: THERE }))).toContain(
+        "would not carry the mark",
+      );
+      expect(marked.forwarded).toHaveLength(0);
+    }),
+  );
+
+  it.effect("every thread marked: a launch on another machine is refused", () =>
+    Effect.gen(function* () {
+      const settingsService = yield* sharedSettings({ "*": true });
+      const marked = harness({}, { settingsService });
+      expect(refusal(yield* marked.launch({ environmentId: THERE }))).toContain(
+        "would not carry the mark",
+      );
+      expect(marked.forwarded).toHaveLength(0);
+      // A scheduled task there, or one whose runs start new threads here, is refused too: its runs
+      // would lose the mark with `*`.
+      expect(refusal(yield* marked.schedule({ environmentId: THERE }))).toContain(
+        "Every thread is marked outside input in Settings",
+      );
+      expect(refusal(yield* marked.schedule({ bindToCurrentThread: false }))).toContain(
+        "Every thread is marked outside input in Settings",
+      );
+      expect(marked.scheduled).toHaveLength(0);
+      // A launch here is covered by `*` itself: it goes, and no mark is added.
+      expect(refusal(yield* marked.launch({}))).toBeUndefined();
+      expect(yield* marksOf(settingsService)).toEqual({ "*": true });
+    }),
+  );
+
+  it.effect("a scheduled task whose runs start new threads is refused; one bound here goes", () =>
+    Effect.gen(function* () {
+      const settingsService = yield* sharedSettings({ [CALLER]: true });
+      const marked = harness({}, { settingsService });
+      const message = refusal(yield* marked.schedule({ bindToCurrentThread: false }));
+      expect(message).toContain("capability_denied: This thread is marked outside input");
+      expect(message).toContain("bindToCurrentThread: true");
+      expect(marked.scheduled).toHaveLength(0);
+      // Bound to the marked thread, its runs keep its mark.
+      expect(refusal(yield* marked.schedule({ bindToCurrentThread: true }))).toContain(
+        "scheduled here",
+      );
+      // An unmarked thread schedules as before.
+      const plain = harness({}, { settingsService: yield* sharedSettings({}) });
+      expect(refusal(yield* plain.schedule({ bindToCurrentThread: false }))).toContain(
+        "scheduled here",
+      );
+    }),
   );
 });
 
@@ -841,32 +1022,32 @@ describe("the model policy on t3_thread_launch (#731)", () => {
     }),
   );
 
-  it.effect("a retry with the same key that names a new model is checked again", () =>
+  it.effect("a retry with the same key keeps the original model and effort", () =>
     Effect.gen(function* () {
       const { launched, launch } = harness(policy("enforce"));
-      // An idle launch (no message, so no run) with an allowed model.
+      const modelSelection = opus("high");
       expect(
-        refusal(
-          yield* launch({ clientRequestId: "same", message: null, modelSelection: opus("high") }),
-        ),
+        refusal(yield* launch({ clientRequestId: "same", message: null, modelSelection })),
       ).toBeUndefined();
       expect(launched).toHaveLength(1);
-      // The retry adds a message (it would start the run) and names a model off the rows.
-      for (const modelSelection of [{ instanceId: INSTANCE, model: "claude-other" }, opus("max")]) {
-        expect(refusal(yield* launch({ clientRequestId: "same", modelSelection }))).toContain(
-          "Model policy refused this pick",
-        );
+      expect(launched[0]?.initialMessage).toBeUndefined();
+
+      // A retry can add the first message, but upstream reuses the already accepted selection.
+      for (const requested of [
+        { instanceId: INSTANCE, model: "claude-other" },
+        opus("max"),
+        null,
+      ]) {
+        expect(
+          refusal(yield* launch({ clientRequestId: "same", modelSelection: requested })),
+        ).toBeUndefined();
+        expect(launched.at(-1)?.initialMessage?.text).toBe("Do the work");
       }
-      expect(launched).toHaveLength(1);
-      // Runs again with the allowed model, or naming none (it keeps the checked first one): starts.
-      expect(
-        refusal(yield* launch({ clientRequestId: "same", modelSelection: opus("high") })),
-      ).toBeUndefined();
-      expect(
-        refusal(yield* launch({ clientRequestId: "same", modelSelection: null })),
-      ).toBeUndefined();
-      expect(launched).toHaveLength(3);
-      expect(launched.every((launch) => launch.threadId === launched[0]!.threadId)).toBe(true);
+      expect(launched).toHaveLength(4);
+      for (const replay of launched.slice(1)) {
+        expect(replay.threadId).toBe(launched[0]?.threadId);
+        expect(replay.modelSelection).toEqual(modelSelection);
+      }
     }),
   );
 });
@@ -1151,3 +1332,181 @@ it.effect(
       });
     }),
 );
+
+// The account order through upstream's real handler. The seat gets the launch's resolved
+// project and the runtime mode it starts at (`forkLaunch`), and the thread starts where it moved.
+describe("t3_thread_launch: the account order (#881)", () => {
+  const SECOND = ProviderInstanceId.make("claudeAgent-second");
+  const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
+  const iso = (offsetMs: number) => DateTime.formatIso(DateTime.makeUnsafe(nowMs + offsetMs));
+  const account = (
+    instanceId: ProviderInstanceId,
+    usedPercent: number,
+    supportedRuntimeModes?: ServerProvider["supportedRuntimeModes"],
+  ): ServerProvider => ({
+    instanceId,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    enabled: true,
+    installed: true,
+    status: "ready",
+    version: null,
+    auth: { status: "authenticated", email: `${instanceId}@example.com` },
+    checkedAt: iso(-60_000),
+    models: [{ slug: "claude-opus", name: "Opus", isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+    ...(supportedRuntimeModes === undefined ? {} : { supportedRuntimeModes }),
+    usageLimits: {
+      checkedAt: iso(-60_000),
+      windows: [
+        {
+          id: "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent,
+          resetsAt: iso(3.5 * 24 * 3_600_000),
+          windowDurationMins: 7 * 24 * 60,
+        },
+      ],
+    },
+  });
+  const ONE_SLOT = { agentSlots: { enabled: true, maxPerMachine: 1 } };
+  const run = (
+    settings: Record<string, unknown>,
+    providers: ReadonlyArray<ServerProvider>,
+    input: Parameters<ReturnType<typeof harness>["launch"]>[0] = { modelSelection: null },
+  ) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const slots = slotWorld();
+      const { launched, launch } = harness(settings as Settings, {
+        providers,
+        slots,
+        pacer: Layer.mock(UsagePacer.UsagePacer)({
+          paceOf: (id) =>
+            Effect.succeed(
+              UsagePacer.paceInstance({
+                instanceId: id,
+                provider: providers.find((entry) => entry.instanceId === id),
+                history: [],
+                pacing: UsagePacer.DEFAULT_PACING,
+                nowMs,
+                staleAfterMs: 30 * 60_000,
+              }),
+            ),
+        }),
+      });
+      const chunks = yield* launch(input);
+      return { failure: refusal(chunks), launched, slots };
+    });
+
+  it.effect("a launch that names no model, on a spent account, starts on the next one", () =>
+    Effect.gen(function* () {
+      const { failure, launched, slots } = yield* run(
+        { ...ONE_SLOT, accountOrder: [INSTANCE, SECOND] },
+        [account(INSTANCE, 100), account(SECOND, 10)],
+      );
+      expect(failure).toBeUndefined();
+      expect(launched).toHaveLength(1);
+      expect(launched[0]?.modelSelection).toEqual({ instanceId: SECOND, model: "claude-opus" });
+      // The slot gate counted the start.
+      expect(slots.reads).toBe(1);
+    }),
+  );
+
+  it.effect("the project the launch resolved to is the one whose order applies", () =>
+    Effect.gen(function* () {
+      const { launched } = yield* run(
+        {
+          accountOrder: [],
+          projectSettingsOverrides: { [PROJECT]: { accountOrder: [INSTANCE, SECOND] } },
+        },
+        [account(INSTANCE, 100), account(SECOND, 10)],
+      );
+      expect(launched[0]?.modelSelection.instanceId).toBe(SECOND);
+    }),
+  );
+
+  it.effect("the account must offer the mode the thread starts at", () =>
+    Effect.gen(function* () {
+      const providers = [account(INSTANCE, 100), account(SECOND, 10, ["approval-required"])];
+      const settings = { accountOrder: [INSTANCE, SECOND] };
+      // The caller runs full-access, so the launch inherits it: the second account cannot run it.
+      const inherited = yield* run(settings, providers);
+      expect(inherited.launched[0]?.modelSelection.instanceId).toBe(INSTANCE);
+      const asked = yield* run(settings, providers, {
+        modelSelection: null,
+        runtimeMode: "approval-required",
+      });
+      expect(asked.launched[0]?.modelSelection.instanceId).toBe(SECOND);
+      expect(asked.launched[0]?.runtimeMode).toBe("approval-required");
+    }),
+  );
+
+  it.effect("a launch that names its model stays on it", () =>
+    Effect.gen(function* () {
+      const { launched } = yield* run(
+        { accountOrder: [INSTANCE, SECOND] },
+        [account(INSTANCE, 100), account(SECOND, 10)],
+        { modelSelection: { instanceId: INSTANCE, model: "claude-opus" } },
+      );
+      expect(launched[0]?.modelSelection.instanceId).toBe(INSTANCE);
+    }),
+  );
+});
+
+describe("a launch records the thread that started it (#808)", () => {
+  /** The starter recorded for the one thread `launched` holds, in the state folder under `baseDir`. */
+  const starterOf = (baseDir: string, launched: ReadonlyArray<ThreadLaunch.ThreadLaunchInput>) =>
+    Effect.gen(function* () {
+      const threadId = launched[0]?.threadId;
+      if (threadId === undefined) return yield* Effect.die("the launch made no thread with an id");
+      const store = yield* ThreadStarters.ThreadStarters;
+      return yield* store.startedBy(threadId);
+    }).pipe(
+      Effect.provide(
+        ThreadStarters.layer.pipe(
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), baseDir).pipe(Layer.provide(NodeServices.layer)),
+          ),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    );
+  const freshBase = Effect.flatMap(FileSystem.FileSystem, (fs) =>
+    fs.makeTempDirectoryScoped({ prefix: "t3-thread-starters-launch-" }),
+  );
+
+  it.effect("a thread's launch records that thread", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* freshBase;
+      const { launched, launch } = harness({}, { baseDir });
+      expect(refusal(yield* launch({}))).toBe(undefined);
+      expect(yield* starterOf(baseDir, launched)).toEqual({
+        environmentId: null,
+        threadId: CALLER,
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a linked machine's agent's launch records that machine's thread", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* freshBase;
+      const { launched, launch } = harness({}, { baseDir, caller: "linked agent" });
+      expect(refusal(yield* launch({}))).toBe(undefined);
+      expect(yield* starterOf(baseDir, launched)).toEqual({
+        environmentId: THERE,
+        threadId: "thread:sender",
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("the owner's own launch records no starter", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* freshBase;
+      const { launched, launch } = harness({}, { baseDir, caller: false });
+      expect(refusal(yield* launch({}))).toBe(undefined);
+      expect(yield* starterOf(baseDir, launched)).toBeNull();
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});

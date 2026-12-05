@@ -57,7 +57,7 @@ type Settings = Policy | "no-settings" | "unreadable" | { readonly held: unknown
 
 /** Under these settings (`no-settings`: a host without them), with a file system. */
 const withSettings =
-  (modelPolicy: Settings) =>
+  (modelPolicy: Settings, environment: NodeJS.ProcessEnv = {}) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     (modelPolicy === "no-settings"
       ? effect
@@ -75,26 +75,79 @@ const withSettings =
             } as never)
           : Effect.provide(effect, ServerSettingsService.layerTest({ modelPolicy } as never))
     ).pipe(
-      // No managed folder: the host's own skills are not read.
+      // No managed folder unless the environment names ProgramFiles: the host's skills are not read.
       Effect.provideService(HostProcess.Platform, "win32"),
-      Effect.provideService(HostProcess.Environment, {}),
+      Effect.provideService(HostProcess.Environment, environment),
       Effect.provide(NodeServices.layer),
     );
 
-/** The matcher a query opens with, under these settings. */
+/** The PreToolUse matcher a query opens with, under these settings. */
 const matcherFor = (modelPolicy: Settings) =>
-  Effect.flatten(makeClaudeAgentModelPolicyHook).pipe(withSettings(modelPolicy));
+  Effect.flatten(makeClaudeAgentModelPolicyHook).pipe(
+    Effect.map((hooks) => hooks.PreToolUse),
+    withSettings(modelPolicy),
+  );
+
+/** The UserPromptExpansion matcher a query opens with, under these settings. */
+const expansionMatcherFor = (modelPolicy: Settings) =>
+  Effect.flatten(makeClaudeAgentModelPolicyHook).pipe(
+    Effect.map((hooks) => hooks.UserPromptExpansion),
+    withSettings(modelPolicy),
+  );
 
 /** The hook's answer for one call, under these settings. */
-const answer = (modelPolicy: Settings, toolInput: unknown, tool = "Agent", place = NOWHERE) =>
+const answer = (
+  modelPolicy: Settings,
+  toolInput: unknown,
+  tool = "Agent",
+  place = NOWHERE,
+  environment: NodeJS.ProcessEnv = {},
+) =>
   Effect.gen(function* () {
-    const matcher = yield* Effect.flatten(makeClaudeAgentModelPolicyHook);
+    const matcher = (yield* Effect.flatten(makeClaudeAgentModelPolicyHook)).PreToolUse;
     return yield* Effect.promise(() =>
       matcher.hooks[0]!(callInput(toolInput, tool, place), "toolu_agent", {
         signal: new AbortController().signal,
       }),
     );
-  }).pipe(withSettings(modelPolicy));
+  }).pipe(withSettings(modelPolicy, environment));
+
+/** A slash command Claude Code expands (`/name args`), as its UserPromptExpansion hook gets it. */
+const expansionInput = (
+  name: unknown,
+  place = NOWHERE,
+  type: "slash_command" | "mcp_prompt" = "slash_command",
+) =>
+  ({
+    hook_event_name: "UserPromptExpansion",
+    expansion_type: type,
+    command_name: name,
+    command_args: "go",
+    command_source: "projectSettings",
+    prompt: `/${String(name)} go`,
+    session_id: "s",
+    transcript_path: place.transcript,
+    cwd: place.cwd,
+  }) as unknown as HookInput;
+
+/** The UserPromptExpansion hook's answer for one command, under these settings. */
+const expansionAnswer = (
+  modelPolicy: Settings,
+  name: unknown,
+  place = NOWHERE,
+  type: "slash_command" | "mcp_prompt" = "slash_command",
+) =>
+  Effect.gen(function* () {
+    const matcher = yield* expansionMatcherFor(modelPolicy);
+    return yield* Effect.promise(() =>
+      matcher.hooks[0]!(expansionInput(name, place, type), undefined, {
+        signal: new AbortController().signal,
+      }),
+    );
+  });
+
+const blocked = (output: unknown) => (output as { decision?: string }).decision;
+const blockReason = (output: unknown) => (output as { reason?: string }).reason ?? "";
 
 const decision = (output: unknown) =>
   (output as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput
@@ -286,12 +339,17 @@ describe("the Agent tool under the model policy (#128)", () => {
     Effect.gen(function* () {
       for (const settings of [ENFORCE, ADVISE, "unreadable"] as const) {
         assert.strictEqual((yield* matcherFor(settings)).onFailure, "block", String(settings));
+        const expansion = yield* expansionMatcherFor(settings);
+        assert.strictEqual(expansion.onFailure, "block", String(settings));
       }
       // Off: left out, so a Claude Code too old to know the option still opens its queries.
       for (const settings of [OFF, "no-settings"] as const) {
         assert.isUndefined((yield* matcherFor(settings)).onFailure, String(settings));
+        assert.notProperty(yield* expansionMatcherFor(settings), "onFailure", String(settings));
       }
       assert.strictEqual((yield* matcherFor(ENFORCE)).matcher, "^(Agent|Task|Skill)$");
+      // Every command: a matcher there would be read against the command's name.
+      assert.notProperty(yield* expansionMatcherFor(ENFORCE), "matcher");
     }),
   );
 });
@@ -352,7 +410,70 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
       "project-alias",
       '---\ncontext: "fork"\nmodel: "fable"\neffort: xhigh\n---\n',
     );
+    // The same name in more than one place T3 reads.
+    const opusHigh = "---\ncontext: fork\nmodel: opus\neffort: high\n---\n";
+    const managed = path.join(root, "pf", "ClaudeCode", ".claude", "skills");
+    for (const dir of [user, own]) yield* write(dir, "twice-same", opusHigh);
+    yield* write(
+      own,
+      "twice-alias",
+      "---\ncontext: fork\nmodel: claude-opus-5-5\neffort: high\n---\n",
+    );
+    yield* write(user, "twice-alias", opusHigh);
+    yield* write(user, "twice-diff", opusHigh);
+    yield* write(own, "twice-diff", "---\ncontext: fork\nmodel: sonnet\neffort: high\n---\n");
+    yield* write(user, "twice-inline", "---\ndescription: plain\n---\nInline.");
+    yield* write(own, "twice-inline", opusHigh);
+    // T3's list drops a copy it cannot parse and takes the next; Claude Code may run the first.
+    yield* write(user, "twice-dropped", "---\ncontext: fork\ncontext: inline\n---\n");
+    yield* write(own, "twice-dropped", opusHigh);
+    yield* write(user, "twice-late", "\n---\ncontext: fork\nmodel: sonnet\n---\n");
+    yield* write(user, "twice-late-first", opusHigh);
+    yield* write(own, "twice-late-first", "\n---\ncontext: fork\nmodel: sonnet\n---\n");
+    yield* write(managed, "fenced", "---\ncontext: fork\ncontext: inline\n---\n");
+    yield* write(user, "fenced", opusHigh);
+    // A folder without a SKILL.md is not a skill.
+    yield* fileSystem.makeDirectory(path.join(own, "fork-opus"), { recursive: true });
+    // Legacy commands (`<name>.md`): Claude Code runs each as a skill of that name.
+    const command = (dir: string, name: string, text: string) =>
+      Effect.gen(function* () {
+        yield* fileSystem.makeDirectory(dir, { recursive: true });
+        yield* fileSystem.writeFileString(path.join(dir, `${name}.md`), text);
+      });
+    const userCommands = path.join(config, "commands");
+    const ownCommands = path.join(project, ".claude", "commands");
+    const sonnetFork = "---\ncontext: fork\nmodel: sonnet\neffort: high\n---\n";
+    yield* command(userCommands, "cmd-opus", opusHigh);
+    yield* command(userCommands, "cmd-sonnet", sonnetFork);
+    yield* command(ownCommands, "cmd-plain", "Review the diff.");
+    yield* command(ownCommands, "cmd-alias", "---\nmodel: fable\neffort: xhigh\n---\nGo.");
+    yield* command(userCommands, "cmd-late", "\n---\ncontext: fork\nmodel: sonnet\n---\n");
+    yield* command(userCommands, "cmd-twice", opusHigh);
+    yield* command(ownCommands, "cmd-twice", sonnetFork);
+    yield* command(userCommands, "cmd-twice-same", opusHigh);
+    yield* command(ownCommands, "cmd-twice-same", opusHigh);
+    // A skill and a command of one name.
+    yield* write(user, "both-same", opusHigh);
+    yield* command(ownCommands, "both-same", opusHigh);
+    yield* write(user, "both-diff", opusHigh);
+    yield* command(userCommands, "both-diff", sonnetFork);
+    // A skill T3's list drops, with a command of its name: Claude Code may run either.
+    yield* write(user, "dropped-cmd", "---\ncontext: fork\ncontext: inline\n---\n");
+    yield* command(userCommands, "dropped-cmd", opusHigh);
+    // A command in a subfolder is not read.
+    yield* command(path.join(userCommands, "frontend"), "nested", opusHigh);
+    // A command written as a folder (`commands/<name>/SKILL.md`, the file name in any case) is a
+    // command of the folder's name, one more copy of it.
+    const folderCommand = (dir: string, name: string, file: string, text: string) =>
+      Effect.gen(function* () {
+        yield* fileSystem.makeDirectory(path.join(dir, name), { recursive: true });
+        yield* fileSystem.writeFileString(path.join(dir, name, file), text);
+      });
+    yield* folderCommand(ownCommands, "cmd-folder", "skill.md", opusHigh);
+    yield* command(userCommands, "cmd-folder-diff", opusHigh);
+    yield* folderCommand(ownCommands, "cmd-folder-diff", "SKILL.md", sonnetFork);
     return {
+      programFiles: path.join(root, "pf"),
       session: { transcript: path.join(config, "projects", "-p", "s.jsonl"), cwd: project },
       subagent: {
         transcript: path.join(config, "projects", "-p", "s", "subagents", "agent-a.jsonl"),
@@ -404,8 +525,9 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
         ["", session, "the Skill call names no skill"],
         [3, session, "the Skill call names no skill"],
         ["late", session, "T3 cannot read the frontmatter of the skill late"],
-        ["bad-yaml", session, "T3 does not find the skill bad-yaml"],
-        ["colon-broken", session, "T3 does not find the skill colon-broken"],
+        // T3's list drops these; the hook reads them where they are.
+        ["bad-yaml", session, "T3 cannot read the frontmatter of the skill bad-yaml"],
+        ["colon-broken", session, "T3 cannot read the frontmatter of the skill colon-broken"],
         [
           "fork-opus",
           { ...session, transcript: "/elsewhere/t.jsonl" },
@@ -427,6 +549,202 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
       assert.include(context(advised) ?? "", "Model policy (advise): T3 does not find the skill");
       assert.deepStrictEqual(yield* skill(OFF, "fork-sonnet", session), {});
       assert.deepStrictEqual(yield* skill("no-settings", "simplify", session), {});
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a name in two places T3 reads runs only when every copy reads the same", () =>
+    Effect.gen(function* () {
+      const { session, programFiles } = yield* fixture;
+      const atHost = { ProgramFiles: programFiles };
+      // Each copy runs the same model and effort (by alias or full id), or a project folder has
+      // no SKILL.md: read as one skill.
+      for (const name of ["twice-same", "twice-alias", "fork-opus"]) {
+        assert.isUndefined(decision(yield* skill(ENFORCE, name, session)), name);
+        assert.isUndefined(blocked(yield* expansionAnswer(ENFORCE, name, session)), name);
+      }
+      for (const [name, why, environment] of [
+        ["twice-diff", "the skill twice-diff is in more than one place T3 reads", {}],
+        ["twice-inline", "the skill twice-inline is in more than one place T3 reads", {}],
+        ["twice-dropped", "T3 cannot read the frontmatter of the skill twice-dropped at", {}],
+        ["twice-late-first", "T3 cannot read the frontmatter of the skill twice-late-first at", {}],
+        ["fenced", "T3 cannot read the frontmatter of the skill fenced at", atHost],
+      ] as const) {
+        const output = yield* answer(ENFORCE, { skill: name }, "Skill", session, environment);
+        assert.strictEqual(decision(output), "deny", name);
+        assert.include(reason(output), `Model policy refused this call (fail closed): ${why}`);
+        assert.include(reason(output), "Claude Code may run", name);
+      }
+      // Without the managed folder, the user's copy is the only one.
+      assert.isUndefined(decision(yield* skill(ENFORCE, "fenced", session)));
+      // Each copy is named, so a person can tell which one to fix.
+      const diff = reason(yield* skill(ENFORCE, "twice-diff", session));
+      assert.include(diff, "skills/twice-diff/SKILL.md (context: fork, model opus, effort high)");
+      assert.include(diff, "(context: fork, model sonnet, effort high)");
+      // A copy T3 lists first that it cannot read still says so, as before.
+      assert.include(
+        reason(yield* skill(ENFORCE, "twice-late", session)),
+        "T3 cannot read the frontmatter of the skill twice-late",
+      );
+      // The slash command reads the same; advise runs it with a note.
+      assert.strictEqual(blocked(yield* expansionAnswer(ENFORCE, "twice-diff", session)), "block");
+      const advised = yield* skill(ADVISE, "twice-diff", session);
+      assert.isUndefined(decision(advised));
+      assert.include(context(advised) ?? "", "is in more than one place T3 reads");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  // Claude Code runs a legacy command (`.claude/commands/<name>.md`) as a skill of that name,
+  // with the same frontmatter, by a Skill call or a slash command.
+  it.effect(
+    "a legacy command is read like a skill, and must agree with each copy of its name",
+    () =>
+      Effect.gen(function* () {
+        const { session, subagent } = yield* fixture;
+        // Inside the rows (the config folder's or the project's), or inline naming no model: runs.
+        for (const name of [
+          "cmd-opus",
+          "/cmd-opus",
+          "cmd-alias",
+          "cmd-twice-same",
+          "both-same",
+          "cmd-folder",
+        ]) {
+          for (const place of [session, subagent]) {
+            assert.isUndefined(decision(yield* skill(ENFORCE, name, place)), name);
+            assert.isUndefined(blocked(yield* expansionAnswer(ENFORCE, name, place)), name);
+          }
+        }
+        assert.deepStrictEqual(yield* skill(ENFORCE, "cmd-plain", session), {});
+        assert.deepStrictEqual(yield* expansionAnswer(ENFORCE, "cmd-plain", session), {});
+        // Outside the rows: refused with the rows, as a skill is.
+        const outside = yield* skill(ENFORCE, "cmd-sonnet", session);
+        assert.strictEqual(decision(outside), "deny");
+        assert.include(
+          reason(outside),
+          "Model policy refused this pick: claude-sonnet-5-5 (claudeAgent) is in no row.",
+        );
+        assert.strictEqual(
+          blocked(yield* expansionAnswer(ENFORCE, "cmd-sonnet", session)),
+          "block",
+        );
+        // Fails closed: a command it cannot read, copies that run differently, a dropped skill.
+        for (const [name, why] of [
+          ["cmd-late", "T3 cannot read the frontmatter of the skill cmd-late"],
+          ["cmd-twice", "the skill cmd-twice is in more than one place T3 reads"],
+          ["both-diff", "the skill both-diff is in more than one place T3 reads"],
+          ["cmd-folder-diff", "the skill cmd-folder-diff is in more than one place T3 reads"],
+          ["dropped-cmd", "T3 cannot read the frontmatter of the skill dropped-cmd"],
+          ["nested", "T3 does not find the skill nested"],
+          ["frontend:nested", "T3 does not find the skill frontend:nested"],
+        ] as const) {
+          const output = yield* skill(ENFORCE, name, session);
+          assert.strictEqual(decision(output), "deny", name);
+          assert.include(reason(output), `Model policy refused this call (fail closed): ${why}`);
+          assert.strictEqual(
+            blocked(yield* expansionAnswer(ENFORCE, name, session)),
+            "block",
+            name,
+          );
+        }
+        // Each copy is named.
+        const both = reason(yield* skill(ENFORCE, "both-diff", session));
+        assert.include(both, "skills/both-diff/SKILL.md (context: fork, model opus, effort high)");
+        assert.include(both, "commands/both-diff.md (context: fork, model sonnet, effort high)");
+        assert.include(
+          reason(yield* skill(ENFORCE, "cmd-folder-diff", session)),
+          "commands/cmd-folder-diff/SKILL.md (context: fork, model sonnet, effort high)",
+        );
+        // The refusal names where commands are read.
+        assert.include(
+          reason(yield* skill(ENFORCE, "nested", session)),
+          "commands named nested.md",
+        );
+        // Advise runs it with a note; off reads nothing.
+        const advised = yield* skill(ADVISE, "cmd-sonnet", session);
+        assert.isUndefined(decision(advised));
+        assert.include(context(advised) ?? "", "Model policy (advise)");
+        assert.deepStrictEqual(yield* skill(OFF, "cmd-sonnet", session), {});
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  // `/name` in a turn's text (a `$name` mention becomes one) runs the skill, forked on
+  // its frontmatter model, without a Skill tool call, so PreToolUse never sees it.
+  it.effect("a slash command that expands a skill is checked as a Skill call", () =>
+    Effect.gen(function* () {
+      const { session, subagent } = yield* fixture;
+      // Inside the rows, or inline and naming no model: it runs.
+      for (const name of ["fork-opus", "project-alias", "inline", "no-frontmatter"]) {
+        for (const place of [session, subagent]) {
+          assert.isUndefined(blocked(yield* expansionAnswer(ENFORCE, name, place)), name);
+        }
+      }
+      for (const [name, why] of [
+        ["fork-sonnet", "claude-sonnet-5-5 (claudeAgent) is in no row"],
+        ["fork-none", "the call names no model"],
+        ["inline-model", "claude-sonnet-5-5 (claudeAgent) is in no row"],
+        ["project-fork", "claude-haiku-5-5 (claudeAgent) is in no row"],
+      ] as const) {
+        // Runs again: the same answer.
+        for (const _ of [1, 2]) {
+          const output = yield* expansionAnswer(ENFORCE, name, session);
+          assert.strictEqual(blocked(output), "block", name);
+          assert.include(blockReason(output), `Model policy refused this pick: ${why}.`, name);
+          assert.include(blockReason(output), "the skill's frontmatter: model", name);
+        }
+      }
+      // Fails closed: a command T3 does not find (bundled, built in) or cannot read is refused
+      // under enforce, as a Skill call naming it is.
+      for (const [name, why] of [
+        ["simplify", "T3 does not find the skill simplify among Claude's skills"],
+        ["init", "T3 does not find the skill init among Claude's skills"],
+        ["", "the slash command names no skill"],
+        [undefined, "the slash command names no skill"],
+        ["late", "T3 cannot read the frontmatter of the skill late"],
+      ] as const) {
+        const output = yield* expansionAnswer(ENFORCE, name, session);
+        assert.strictEqual(blocked(output), "block", String(name));
+        assert.include(blockReason(output), `Model policy refused this call (fail closed): ${why}`);
+      }
+      // An inside pick runs with its row's useFor as context, like a Skill call.
+      const inside = yield* expansionAnswer(ENFORCE, "fork-opus", session);
+      const tool = yield* skill(ENFORCE, "fork-opus", session);
+      assert.isDefined(context(tool));
+      assert.strictEqual(context(inside), context(tool));
+      {
+        assert.strictEqual(
+          (inside as { hookSpecificOutput?: { hookEventName?: string } }).hookSpecificOutput
+            ?.hookEventName,
+          "UserPromptExpansion",
+        );
+      }
+      // Advise runs it with a note; off and a host without settings read nothing.
+      const advised = yield* expansionAnswer(ADVISE, "fork-sonnet", session);
+      assert.isUndefined(blocked(advised));
+      assert.include(context(advised) ?? "", "Model policy (advise)");
+      assert.deepStrictEqual(yield* expansionAnswer(OFF, "fork-sonnet", session), {});
+      assert.deepStrictEqual(yield* expansionAnswer("no-settings", "simplify", session), {});
+      // An MCP server's prompt runs inline on the session's model: not read.
+      assert.deepStrictEqual(
+        yield* expansionAnswer(ENFORCE, "fork-sonnet", session, "mcp_prompt"),
+        {},
+      );
+      // Another event's input reaching this hook passes; a check that throws refuses.
+      const matcher = yield* expansionMatcherFor(ENFORCE);
+      assert.deepStrictEqual(
+        yield* Effect.promise((signal) => matcher.hooks[0]!(callInput({}), undefined, { signal })),
+        {},
+      );
+      const throwing = {
+        hook_event_name: "UserPromptExpansion",
+        get expansion_type(): string {
+          throw new Error("malformed hook input");
+        },
+      } as unknown as HookInput;
+      const output = yield* Effect.promise((signal) =>
+        matcher.hooks[0]!(throwing, undefined, { signal }),
+      );
+      assert.strictEqual(blocked(output), "block");
+      assert.include(blockReason(output), "could not check this call");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

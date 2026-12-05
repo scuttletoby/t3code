@@ -1,5 +1,5 @@
-// Fork only: every `*.test.*` under .github/scripts, fork-ci and fork-kit is listed in .github/fork-ci-tests.txt and
-// runs here by extension (RUNNER, Python through fork-ci-unittest.py), FORK_CI_TEST_JOBS at once, or `run by <file>`
+// Fork only: every `*.test.*` under .github/scripts, fork-ci and fork-kit is listed (LIST, or ENTRIES below) and runs
+// here by extension (RUNNER, Python through fork-ci-unittest.py), FORK_CI_TEST_JOBS at once, or `run by <file>`
 // (only fork-tests.yml, or as RUN_ELSEWHERE says). Unlisted, runner-less, or gone-once-listed tests fail.
 // Arguments pick a part by path prefix (`fork-kit/`, `!fork-kit/`; none: all), FORK_CI_TEST_SHARD one shard of it.
 const childProcess = require("node:child_process");
@@ -9,7 +9,13 @@ const os = require("node:os");
 const path = require("node:path");
 
 const ROOT = path.resolve(__dirname, "../..");
+// The list: the tests some file runs by name (`run by`) in LIST, every other test in its own entry file under
+// ENTRIES, so pull requests that add tests never edit the same lines. LIST stays where the kit root job's sparse
+// checkout reads it; ENTRIES is in every part job's checkout and, outside .github, not a gate path.
 const LIST = ".github/fork-ci-tests.txt";
+const ENTRIES = "docs/fork/ci-tests";
+const ENTRIES_README = `${ENTRIES}/README.md`;
+const entryFile = (test) => `${ENTRIES}/${test}.txt`;
 const TEST_DIRS = [".github/scripts", "fork-ci", "fork-kit"];
 const TEST_FILE = /\.test\.([^./]+)$/;
 const RUNNER = {
@@ -207,6 +213,71 @@ function readList(text) {
     });
 }
 
+// Every listed test: LIST's lines (each `run by` a file), then each entry file under ENTRIES in path order. An entry file
+// `<test>.txt` holds the rest of the test's line (its weight, then a Python test's format), `#` comments and blank
+// lines aside; an empty one says nothing more. A checkout without ENTRIES (the kit root job's) reads LIST alone: a
+// present test then counts as unlisted, and `--run` refuses one listed there.
+function readEntries(root = ROOT) {
+  const listed = readList(fs.readFileSync(path.join(root, LIST), "utf8"));
+  for (const entry of listed)
+    if (!entry.runBy)
+      throw new Error(
+        `${LIST}: "${entry.file}" has no "run by <file>": a test a part runs has its own entry file instead, ` +
+          `${entryFile(entry.file)}, holding the rest of its line (${ENTRIES_README}); move it there`,
+      );
+  const dir = path.join(root, ENTRIES);
+  const names = [];
+  const walk = (rel) => {
+    for (const entry of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+      const name = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(name);
+      else if (`${ENTRIES}/${name}` !== ENTRIES_README) names.push(name);
+    }
+  };
+  if (fs.existsSync(dir)) walk("");
+  const inList = new Set(listed.map((entry) => entry.file));
+  return listed.concat(
+    names.toSorted().flatMap((name) => {
+      if (!name.endsWith(".txt"))
+        throw new Error(
+          `${ENTRIES}/${name}: not an entry (one ${entryFile("<test>")} per test, and README.md)`,
+        );
+      const test = name.slice(0, -".txt".length);
+      const lines = fs
+        .readFileSync(path.join(dir, name), "utf8")
+        .split("\n")
+        .map((line) => line.replace(/#.*/, "").trim())
+        .filter(Boolean);
+      if (lines.length > 1)
+        throw new Error(
+          `${entryFile(test)}: one line (the rest of the test's line), not ${lines.length}`,
+        );
+      if (lines[0]?.split(/\s/)[0] === test)
+        throw new Error(
+          `${entryFile(test)}: holds the rest of the test's line, without the test's path`,
+        );
+      if (inList.has(test))
+        throw new Error(
+          `${test} is listed twice: in ${LIST} and by ${entryFile(test)} (one entry per test)`,
+        );
+      let entries;
+      try {
+        entries = readList(`${test} ${lines[0] ?? ""}`);
+      } catch (error) {
+        throw new Error(`${entryFile(test)}: ${error.message.replace(`${LIST}: `, "")}`, {
+          cause: error,
+        });
+      }
+      if (entries[0].runBy)
+        throw new Error(
+          `${entryFile(test)}: a test some file runs by name is listed in ${LIST} ("${test} run by ` +
+            `${entries[0].runBy}"), with the step that runs it, not by an entry file`,
+        );
+      return entries;
+    }),
+  );
+}
+
 // A test without a weight counts this much when shards are split: one over 30 s fails until it has one.
 const UNWEIGHTED = 10;
 
@@ -334,7 +405,11 @@ function gitHere(args) {
 // hold the pull request. Pushes to main and release runs (changes null) still fail on it, and so does a pull request
 // that changes the test or the weights, which is where the weight gets fixed.
 function weightOnlyWarns(file, changes) {
-  return Array.isArray(changes) && !changes.includes(file) && !changes.includes(LIST);
+  return (
+    Array.isArray(changes) &&
+    !changes.includes(file) &&
+    !changes.some((change) => change === LIST || change.startsWith(`${ENTRIES}/`))
+  );
 }
 
 // One shard's results: its failed tests, the passed ones whose weight must change (weightNote(), at the runner's
@@ -395,6 +470,50 @@ const THIS_WORKFLOW = ".github/workflows/fork-tests.yml";
 const UNITTEST_SHIM = ".github/scripts/fork-ci-unittest.py";
 // The node --test reporter each node test also reports to, which counts its tests (countTests()).
 const NODE_COUNTS = ".github/scripts/fork-ci-node-counts.cjs";
+// Every test's git: no auto maintenance or gc (a detached one took .git/objects/maintenance.lock while a test removed
+// its scratch repo). GIT_TEMPLATE_DIR puts GIT_TEMPLATE's config into each repository a test makes, receive-pack's
+// remotes too; QUIET_GIT, read from it, goes after the caller's GIT_CONFIG_* for any other repository. A checkout
+// without it (the root job's sparse one, a test's copy of this runner) runs its tests without them.
+const GIT_TEMPLATE = ".github/scripts/fork-ci-git-template";
+const HAS_GIT_TEMPLATE = fs.existsSync(path.join(ROOT, GIT_TEMPLATE, "config"));
+const QUIET_GIT = HAS_GIT_TEMPLATE
+  ? gitTemplateConfig(fs.readFileSync(path.join(ROOT, GIT_TEMPLATE, "config"), "utf8"))
+  : [];
+
+// [[key, value]] of a git config of plain `[section]` and `key = value` lines (comments and blank lines skipped).
+function gitTemplateConfig(text) {
+  const out = [];
+  let section = null;
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (line === "" || line.startsWith("#") || line.startsWith(";")) continue;
+    const head = /^\[([A-Za-z][\w-]*)\]$/.exec(line);
+    const entry = /^([A-Za-z][\w-]*)\s*=\s*(\S+)$/.exec(line);
+    if (head) section = head[1];
+    else if (entry && section) out.push([`${section}.${entry[1]}`, entry[2]]);
+    else throw new Error(`${GIT_TEMPLATE}/config: not a plain git config line: ${raw}`);
+  }
+  return out;
+}
+
+// A copy of `env` with the template and QUIET_GIT as GIT_CONFIG_KEY_n/VALUE_n after the caller's entries. A count git
+// would refuse ("x", "1e1", "2.0") is not added to: its entries are replaced, so git does not reject the whole
+// environment. Always a copy, with no template too: command() sets a test's TMPDIR on it, never on this runner's own.
+function quietGit(env) {
+  if (!HAS_GIT_TEMPLATE) return { ...env };
+  const have = env.GIT_CONFIG_COUNT ?? "";
+  const start = /^\d{1,6}$/.test(have) ? Number(have) : 0;
+  const out = {
+    ...env,
+    GIT_TEMPLATE_DIR: path.join(ROOT, GIT_TEMPLATE),
+    GIT_CONFIG_COUNT: String(start + QUIET_GIT.length),
+  };
+  QUIET_GIT.forEach(([key, value], i) => {
+    out[`GIT_CONFIG_KEY_${start + i}`] = key;
+    out[`GIT_CONFIG_VALUE_${start + i}`] = value;
+  });
+  return out;
+}
 // The listed tests another workflow or script runs (`run by` it in the list). Any other `run by` names fork-tests.yml:
 // a fork test's own runs (recorded) or upstream's tests in its `test` job. This table, not a test's name, decides where
 // a test may run, so a fork test named like upstream's cannot leave the records either. fork-contracts.test.py pins it.
@@ -533,7 +652,7 @@ function countTests(file, stdout, stderr, lines = [], how = {}) {
   if (ext === "py" && format !== "unittest" && format !== "ok lines")
     return none(
       null,
-      `${LIST} declares no format for it ("unittest" or "ok lines"), so it cannot be read`,
+      `its list entry declares no format for it ("unittest" or "ok lines"), so it cannot be read`,
     );
   const shimEnd = ext === "py" && isEnd(lines.at(-1)) ? lines.at(-1) : null;
   if (format === "ok lines") {
@@ -542,12 +661,12 @@ function countTests(file, stdout, stderr, lines = [], how = {}) {
         "ok lines",
         lines.length === 0
           ? "it stopped before its end (a hard exit: fork-ci-unittest.py wrote no end line)"
-          : `${LIST} says it prints ok lines, but it ran unittest: remove "ok lines" there`,
+          : `its list entry says it prints ok lines, but it ran unittest: remove "ok lines" there`,
       );
     if (shimEnd.unloaded.length)
       return none(
         "ok lines",
-        `${LIST} says it prints ok lines, but it defines unittest tests no run loaded ` +
+        `its list entry says it prints ok lines, but it defines unittest tests no run loaded ` +
           `(${shimEnd.unloaded.slice(0, 5).join(", ")}): run them, or remove "ok lines" there`,
       );
   }
@@ -556,7 +675,7 @@ function countTests(file, stdout, stderr, lines = [], how = {}) {
       return none(
         "unittest",
         "fork-ci-unittest.py wrote no line: it stopped hard before its first unittest run (while it loads?) and " +
-          `never reached its end; a Python test that prints ok lines says "ok lines" in ${LIST}, not "unittest"`,
+          `never reached its end; a Python test that prints ok lines says "ok lines" in its list entry, not "unittest"`,
       );
     const runs = [];
     const open = [];
@@ -588,7 +707,7 @@ function countTests(file, stdout, stderr, lines = [], how = {}) {
       return none(
         "unittest",
         "it started no unittest run (an exit before unittest.main?); a Python test that prints ok lines says " +
-          `"ok lines" in ${LIST}, not "unittest"`,
+          `"ok lines" in its list entry, not "unittest"`,
       );
     // An own run's `only`: one class (its tests and its nested classes' count), or one test (that test only).
     const unloaded = how.only
@@ -836,9 +955,10 @@ function jobCount(env = process.env) {
 // A test's command: by extension (RUNNER), Python through UNITTEST_SHIM writing to `counts`; an own run (ownRuns())
 // with -I -B and its class, as root under `sudo -n env` (which keeps no environment, so switches, GITHUB_ACTIONS and
 // the counts file go on its line). The caller's records folder and counts file never reach the test: a test of this
-// runner must not write into them.
-function command(file, run = null, env = process.env, counts = null) {
-  const childEnv = { ...env };
+// runner must not write into them. `tmp`: the test's TMPDIR (not as root: this user could not remove root's files).
+function command(file, run = null, env = process.env, counts = null, tmp = null) {
+  const childEnv = quietGit(env);
+  if (tmp && !run?.root) childEnv.TMPDIR = tmp;
   delete childEnv.FORK_CI_TEST_RECORDS;
   delete childEnv.FORK_CI_TEST_COUNTS;
   // A runner run by node --test (its own tests) must not hand that on: node would report to it, not to the reporters.
@@ -864,7 +984,11 @@ function command(file, run = null, env = process.env, counts = null) {
   const argv = [...base, ...shim, file, ...(run.only ? ["-v", run.only] : [])];
   if (run.root) {
     const pass = env.GITHUB_ACTIONS === undefined ? [] : [`GITHUB_ACTIONS=${env.GITHUB_ACTIONS}`];
-    return { argv: ["sudo", "-n", "env", ...run.vars, ...pass, ...count, ...argv], env: childEnv };
+    const git = Object.entries(quietGit({})).map(([k, v]) => `${k}=${v}`);
+    return {
+      argv: ["sudo", "-n", "env", ...run.vars, ...pass, ...git, ...count, ...argv],
+      env: childEnv,
+    };
   }
   for (const word of run.vars) {
     const at = word.indexOf("=");
@@ -903,6 +1027,15 @@ function readCounts(file) {
         return null;
       }
     });
+}
+
+// The names of the tests a Python file's unittest runs failed, from fork-ci-unittest.py's lines (null for a class or
+// module fixture's failure), in order; null when a run line has no names (a shim from before them, or no run).
+function failedTestNames(lines) {
+  const runs = lines.filter((u) => u && Number.isInteger(u.tests));
+  if (runs.length === 0 || !runs.every((u) => Array.isArray(u.failed_names))) return null;
+  const names = runs.flatMap((u) => u.failed_names);
+  return names.every((n) => n === null || typeof n === "string") ? names : null;
 }
 
 // The last lines of a test's output a failure repeats outside its group (GitHub shows a group folded), each cut to
@@ -945,15 +1078,17 @@ function signalGroup(pid, sig) {
 // even if it has not (a process as root this user cannot signal).
 const KILL_GRACE_MS = 5000;
 
-// Runs one test file (`run`: one of its own runs), its stdout and stderr shown together as one group when it ends, and
-// each also kept on its own (countTests()), with a Python or node test's counts (`unittest`, readCounts()) from a file
-// of this run only: a new folder each time, made here (so a run as root adds to a file this user owns), then removed.
+// Runs one test file (`run`: one of its own runs), its output shown as one group when it ends and each stream kept
+// (countTests()), with its counts (`unittest`, readCounts()) from a file in a new folder made here (so a run as root
+// adds to a file this user owns) that also holds its TMPDIR, then removed with what the test left there.
 // `limit`: seconds (fileLimit()) after which the test is stopped and fails as timed out; none without one.
 function runTest(file, run = null, { limit = null } = {}) {
   const countsDir = fs.mkdtempSync(path.join(os.tmpdir(), "fork-ci-counts-"));
   const counts = path.join(countsDir, "counts.jsonl");
   fs.writeFileSync(counts, "", { flag: "wx", mode: 0o644 });
-  const { argv, env } = command(file, run, process.env, counts);
+  const tmp = path.join(countsDir, "tmp");
+  fs.mkdirSync(tmp, { mode: 0o700 });
+  const { argv, env } = command(file, run, process.env, counts, tmp);
   const [cmd, ...args] = argv;
   const started = Date.now();
   return new Promise((resolve) => {
@@ -1002,7 +1137,11 @@ function runTest(file, run = null, { limit = null } = {}) {
         console.log(`Last ${tail.count} line(s) of ${file}${label}:\n${tail.text}`);
       }
       const unittest = readCounts(counts);
-      fs.rmSync(countsDir, { recursive: true, force: true });
+      try {
+        fs.rmSync(countsDir, { recursive: true, force: true });
+      } catch (error) {
+        console.log(`::warning file=${file}::${file} left ${countsDir}: ${error.message}`);
+      }
       resolve({
         file,
         status,
@@ -1050,13 +1189,11 @@ function runTest(file, run = null, { limit = null } = {}) {
 async function runOwn(args, { runTest: run = runTest } = {}) {
   const to = recordsTo();
   const [file, ...extra] = args;
-  const entry = readList(fs.readFileSync(path.join(ROOT, LIST), "utf8")).find(
-    (e) => e.file === file,
-  );
+  const entry = readEntries().find((e) => e.file === file);
   const text = file ? readFile(file) : null;
   let why = null;
   if (!file || extra.length) why = "--run takes one listed test";
-  else if (!entry) why = `${file} is not in ${LIST}`;
+  else if (!entry) why = `${file} is not listed (${LIST}, or its entry file ${entryFile(file)})`;
   else if (text === null) why = `${file} is not present`;
   else if (entry.runBy && entry.runBy !== THIS_WORKFLOW)
     why = `${LIST} says ${entry.runBy} runs ${file}`;
@@ -1109,16 +1246,210 @@ async function runOwn(args, { runTest: run = runTest } = {}) {
   if (failed) process.exitCode = 1;
 }
 
+// Quarantine, LOG ONLY: for a failed test a live entry of QUARANTINE_DIR names (one file per entry, format in its
+// README.md), the runner says and records whether quarantine would excuse it. It never turns a failure into a pass:
+// blocking less needs the record check in fork-tests.yml to read the verdict.
+const QUARANTINE_DIR = ".github/fork-quarantine";
+const QUARANTINE_HOURS = 48;
+const QUARANTINE_MIN_AGE_DAYS = 7;
+const QUARANTINE_KEYS = ["issue", "name", "since", "test", "until"];
+const ISO_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z$/;
+// How far a `since` may lie ahead of the runner's clock (clock drift), so no entry can push its own end out.
+const QUARANTINE_SKEW_MS = 10 * 60 * 1000;
+
+// The ledger at `nowMs`: its live entries, the expired ones (a warning: remove them), and its problems (each fails
+// the part: an entry that cannot be read is a mistake in the pull request that adds it). No folder: no entries.
+function readQuarantine(nowMs, { root = ROOT, listed = [] } = {}) {
+  const out = { live: [], expired: [], problems: [] };
+  let names;
+  try {
+    names = fs.readdirSync(path.join(root, QUARANTINE_DIR)).toSorted();
+  } catch (error) {
+    if (error.code === "ENOENT") return out;
+    throw error;
+  }
+  const unittest = new Map(listed.map((entry) => [entry.file, entry.format === "unittest"]));
+  for (const base of names) {
+    const file = `${QUARANTINE_DIR}/${base}`;
+    if (base === "README.md") continue;
+    const bad = (why) => out.problems.push({ file, why });
+    if (!base.endsWith(".json")) {
+      bad("not a .json entry (only entries and README.md belong in this folder)");
+      continue;
+    }
+    let entry;
+    try {
+      entry = JSON.parse(fs.readFileSync(path.join(root, file), "utf8"));
+    } catch (error) {
+      bad(`cannot be read as JSON (${error.message})`);
+      continue;
+    }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      bad("is not a JSON object");
+      continue;
+    }
+    const keys = Object.keys(entry).toSorted();
+    if (keys.join() !== QUARANTINE_KEYS.join()) {
+      bad(
+        `must have exactly the keys ${QUARANTINE_KEYS.join(", ")} (it has ${keys.join(", ") || "none"})`,
+      );
+      continue;
+    }
+    const { test, name, issue, since, until } = entry;
+    if (typeof test !== "string" || !unittest.get(test)) {
+      bad(`"test" ${JSON.stringify(test)} is no Python test listed in ${LIST} as "unittest"`);
+      continue;
+    }
+    if (typeof name !== "string" || !TEST_NAME.test(name)) {
+      bad(
+        `"name" ${JSON.stringify(name)} is no test name (Class.test_name, as the failed run names it)`,
+      );
+      continue;
+    }
+    if (!Number.isSafeInteger(issue) || issue <= 0) {
+      bad(
+        `"issue" must be the number of the issue that tracks the fix (it is ${JSON.stringify(issue)})`,
+      );
+      continue;
+    }
+    const times = [since, until].map((t) =>
+      typeof t === "string" && ISO_TIME.test(t) ? Date.parse(t) : NaN,
+    );
+    if (!times.every(Number.isFinite)) {
+      bad(`"since" and "until" must be UTC times like 2026-11-30T12:00:00Z`);
+      continue;
+    }
+    const [from, to] = times;
+    if (to <= from || to - from > QUARANTINE_HOURS * 3600 * 1000) {
+      bad(`"until" must come after "since", by at most ${QUARANTINE_HOURS} h`);
+      continue;
+    }
+    if (from > nowMs + QUARANTINE_SKEW_MS) {
+      bad(`"since" ${since} lies in the future`);
+      continue;
+    }
+    (to > nowMs ? out.live : out.expired).push({ file, test, name, issue, since, until });
+  }
+  return out;
+}
+
+// Whether `name` (Class.test_x) is defined in `file` as it was QUARANTINE_MIN_AGE_DAYS ago on the first-parent line
+// (on a pull request's merge commit: its base), so a new test, or a new test in an old file, is never quarantined.
+// Any doubt (no such commit, no file, a git error) is false.
+function quarantineOldEnough(file, name, nowMs, gitRun = git) {
+  try {
+    if (gitRun(["rev-parse", "--is-shallow-repository"]) === "true")
+      gitRun([
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--filter=blob:none",
+        "--unshallow",
+        "origin",
+        gitRun(["rev-parse", "HEAD"]),
+      ]);
+    const before = Math.floor(nowMs / 1000) - QUARANTINE_MIN_AGE_DAYS * 24 * 3600;
+    const old = gitRun(["rev-list", "-1", "--first-parent", `--before=${before}`, "HEAD"]);
+    if (!/^[0-9a-f]{40,64}$/.test(old)) return false;
+    const text = gitRun(["show", `${old}:${file}`]);
+    return definesMethod(text, name);
+  } catch {
+    return false;
+  }
+}
+
+// Whether Python source `text` defines `name`'s method (Class.test_x, maybe with a module prefix) in the body of
+// that class: from its `class` line to the next non-blank line indented no deeper. Anything else is false.
+function definesMethod(text, name) {
+  const parts = name.split(".");
+  if (parts.length < 2) return false;
+  const [cls, method] = parts.slice(-2);
+  if (![cls, method].every((part) => /^\w+$/.test(part))) return false;
+  const lines = text.split("\n");
+  const indent = (line) => line.length - line.trimStart().length;
+  for (let i = 0; i < lines.length; i++) {
+    if (!new RegExp(`^\\s*class\\s+${cls}\\s*[(:]`).test(lines[i])) continue;
+    const top = indent(lines[i]);
+    for (let j = i + 1; j < lines.length; j++) {
+      if (lines[j].trim() === "") continue;
+      if (indent(lines[j]) <= top) break;
+      if (new RegExp(`^\\s*(?:async\\s+)?def\\s+${method}\\s*\\(`).test(lines[j])) return true;
+    }
+  }
+  return false;
+}
+
+// The quarantine verdict on one finished test (null: it passed, or no live entry names its file):
+// {excused, why, entries}. Excused only when every failed test of the file has a live entry, the file failed
+// through its tests alone (each failure named, none in a class or module fixture, no time-out), the pull request
+// changes neither the test nor any of those entries (null `changes`: unknown, so still blocks), and each test is old.
+function quarantineVerdict(run, counts, live, { changes = null, oldEnough = () => false } = {}) {
+  if (run.status === 0) return null;
+  const mine = live.filter((entry) => entry.test === run.file);
+  if (mine.length === 0) return null;
+  const no = (why) => ({ excused: false, why, entries: mine.map((entry) => entry.file) });
+  if (run.timed_out) return no(`it timed out after ${run.timed_out} s: no failed test to match`);
+  const names = counts?.failedNames ?? null;
+  if (!Array.isArray(names) || !Number.isInteger(counts?.failed) || counts.failed === 0)
+    return no(`it failed outside its tests (exit ${run.status}): no failed test to match`);
+  if (names.length !== counts.failed || names.some((n) => typeof n !== "string"))
+    return no("a class or module fixture failed, not a single test");
+  const used = [];
+  const open = [...new Set(names)].filter((n) => {
+    const entry = mine.find((each) => each.name === n);
+    if (entry && !used.includes(entry)) used.push(entry);
+    return !entry;
+  });
+  if (open.length) return no(`not quarantined: ${open.join(", ")}`);
+  const files = used.map((entry) => entry.file);
+  if (!Array.isArray(changes))
+    return {
+      excused: false,
+      why: "cannot tell what this change touches (not a pull_request run, or its merge commit cannot be read)",
+      entries: files,
+    };
+  if (changes.includes(run.file))
+    return { excused: false, why: "this pull request changes the test", entries: files };
+  const changed = files.filter((file) => changes.includes(file));
+  if (changed.length)
+    return {
+      excused: false,
+      why: `this pull request adds or changes ${changed.join(", ")} (an entry counts once it is on the base)`,
+      entries: files,
+    };
+  const young = used
+    .filter((entry) => !oldEnough(entry.test, entry.name))
+    .map((entry) => entry.name);
+  if (young.length)
+    return {
+      excused: false,
+      why: `not ${QUARANTINE_MIN_AGE_DAYS} days old on the base (or its age is unknown): ${young.join(", ")}`,
+      entries: files,
+    };
+  const until = used.map((entry) => entry.until).toSorted()[0];
+  const issues = [...new Set(used.map((entry) => `#${entry.issue}`))].join(", ");
+  return {
+    excused: true,
+    why: `every failed test is quarantined until ${until} (${issues})`,
+    entries: files,
+  };
+}
+
 // `runTest`, `now` and `changes` are the real ones unless a test hands in fakes (a shard's time, its slow warning, the
 // paths a pull request changes).
 async function main(
   parts = process.argv.slice(2),
-  { runTest: run = runTest, now = Date.now, changes: readChanges = prChanges } = {},
+  {
+    runTest: run = runTest,
+    now = Date.now,
+    changes: readChanges = prChanges,
+    oldEnough = quarantineOldEnough,
+  } = {},
 ) {
   if (parts[0] === "--run") return runOwn(parts.slice(1), { runTest: run });
   const to = recordsTo();
   const { index, count } = readShard();
-  const listed = readList(fs.readFileSync(path.join(ROOT, LIST), "utf8"));
+  const listed = readEntries();
   const entries = listed.filter((entry) => inPart(entry.file, parts));
   const everyPresent = presentTests();
   const present = everyPresent.filter((file) => inPart(file, parts));
@@ -1141,6 +1472,18 @@ async function main(
   const mine = shard(result.run, entries, index, count);
   const jobs = jobCount();
   const started = now();
+  // The ledger at the part's start (one clock read: `now` also times the part).
+  const ledgerAt = started;
+  const ledger = readQuarantine(ledgerAt, { listed });
+  for (const { file, why } of ledger.problems) {
+    failed += 1;
+    console.log(`::error file=${file}::quarantine entry ${file} ${why}`);
+  }
+  for (const entry of ledger.expired.filter((each) => inPart(each.test, parts)))
+    console.log(
+      `::warning file=${entry.file}::quarantine entry ${entry.file} (${entry.test} ${entry.name}) ended at ` +
+        `${entry.until}: remove it`,
+    );
   const limits = new Map(mine.map((file) => [file, fileLimit(weight.get(file))]));
   const runs = await runAll(order(mine, entries), jobs, (file) =>
     run(file, null, { limit: limits.get(file) }),
@@ -1149,13 +1492,36 @@ async function main(
   const judged = judge(runs, weight);
   const { speed } = judged;
   const stale = judged.stale.map(({ note }) => note);
-  const changes = judged.stale.length ? readChanges() : null;
+  let changesRead = null;
+  const changesOnce = () => (changesRead ??= { value: readChanges() }).value;
+  const changes = judged.stale.length ? changesOnce() : null;
+  const formats = new Map(listed.map((entry) => [entry.file, entry.format]));
+  const quarantined = runs.filter(
+    (r) => r.status !== 0 && ledger.live.some((entry) => entry.test === r.file),
+  );
+  for (const r of quarantined) {
+    const counts = countTests(r.file, r.stdout ?? "", r.stderr ?? "", r.unittest ?? [], {
+      format: formats.get(r.file),
+    });
+    r.quarantine = quarantineVerdict(
+      r,
+      counts && { failed: counts.failed, failedNames: failedTestNames(r.unittest ?? []) },
+      ledger.live,
+      { changes: changesOnce(), oldEnough: (file, name) => oldEnough(file, name, ledgerAt) },
+    );
+    if (r.quarantine)
+      console.log(
+        `::notice file=${r.file}::quarantine (log only): ${r.file} ` +
+          `${r.quarantine.excused ? "would not block" : "still blocks"}: ${r.quarantine.why} ` +
+          `(${r.quarantine.entries.join(", ")}); it fails this run either way`,
+      );
+  }
   const warned = judged.stale.filter(({ file }) => weightOnlyWarns(file, changes));
   failed += judged.failed.length + stale.length - warned.length;
   if (to) {
     const format = new Map(entries.map((entry) => [entry.file, entry.format]));
-    const records = runs.map((r) =>
-      record(
+    const records = runs.map((r) => ({
+      ...record(
         runKey(r.file),
         r.file,
         null,
@@ -1163,7 +1529,9 @@ async function main(
         declared.get(r.file)?.skips ?? [],
         format.get(r.file),
       ),
-    );
+      // Log only: the record check in fork-tests.yml does not read it yet (the run still fails).
+      ...(r.quarantine ? { quarantine: r.quarantine } : {}),
+    }));
     // A failed test has its error already; the others' problems fail the part here, before fork-ci-result.
     for (const r of records.filter((each) => each.status === 0))
       for (const problem of recordProblems(r)) {
@@ -1181,21 +1549,27 @@ async function main(
   for (const { file, note } of judged.stale)
     console.log(
       warned.some((each) => each.file === file)
-        ? `::warning file=${file}::${note} in ${LIST} (a warning only: this pull request changes neither ` +
-            `the test nor ${LIST}; a push to main still fails on it)`
-        : `::error file=${file}::${note} in ${LIST}`,
+        ? `::warning file=${file}::${note} in ${entryFile(file)} (a warning only: this pull request changes neither ` +
+            `the test nor the list; a push to main still fails on it)`
+        : `::error file=${file}::${note} in ${entryFile(file)}`,
     );
   const slow = slowNote(mine, weight, jobs, seconds);
   if (slow) console.log(`::warning::${slow}`);
   for (const run of runs) {
     rows.push(
-      `| \`${run.file}\` | ${run.status === 0 ? "passed" : "**failed**"} | ${run.seconds} s | ${weight.get(run.file) ? `~${weight.get(run.file)}s` : ""} |`,
+      `| \`${run.file}\` | ${run.status === 0 ? "passed" : run.quarantine?.excused ? "**failed** (quarantine would excuse it: log only)" : "**failed**"} | ${run.seconds} s | ${weight.get(run.file) ? `~${weight.get(run.file)}s` : ""} |`,
     );
   }
   for (const file of result.unlisted)
-    console.log(`::error file=${file}::${file} is not in ${LIST}; add it there`);
+    console.log(
+      `::error file=${file}::${file} is not listed; add its entry file ${entryFile(file)} (${ENTRIES_README} ` +
+        `says what it holds), or a "run by" line in ${LIST}`,
+    );
   for (const file of result.deleted)
-    console.log(`::error::${file} is listed in ${LIST} but was deleted; restore it or unlist it`);
+    console.log(
+      `::error::${file} is listed but was deleted; restore it or remove its entry (${entryFile(file)}, or its ` +
+        `line in ${LIST})`,
+    );
   for (const file of result.noRunner)
     console.log(
       `::error file=${file}::${file}: no runner for this extension (${Object.keys(RUNNER).join(", ")}); ` +
@@ -1217,7 +1591,7 @@ async function main(
     rows.push(`| \`${file}\` | run by \`${runBy}\` | | |`);
   for (const file of result.pending)
     rows.push(`| \`${file}\` | not present: its PR has not merged | | |`);
-  for (const file of result.unlisted) rows.push(`| \`${file}\` | **not in ${LIST}** | | |`);
+  for (const file of result.unlisted) rows.push(`| \`${file}\` | **not listed** | | |`);
   for (const file of result.deleted) rows.push(`| \`${file}\` | **deleted while listed** | | |`);
   for (const file of result.noRunner)
     rows.push(`| \`${file}\` | **no runner for its extension** | | |`);
@@ -1234,7 +1608,7 @@ async function main(
         ...(slow ? [`**Slow:** ${slow}.`, ""] : []),
         ...(stale.length
           ? [
-              `**Weights to update in \`${LIST}\`** (this runner's speed: ${speed.toFixed(2)}x the weights):`,
+              `**Weights to update in \`${ENTRIES}/\`** (this runner's speed: ${speed.toFixed(2)}x the weights):`,
               "",
               ...stale.map((note) => `- ${note}`),
               "",
@@ -1254,6 +1628,8 @@ module.exports = {
   fileLimit,
   jsCode,
   readList,
+  readEntries,
+  entryFile,
   order,
   shard,
   readShard,
@@ -1274,11 +1650,21 @@ module.exports = {
   RUN_ELSEWHERE,
   UNITTEST_SHIM,
   NODE_COUNTS,
+  GIT_TEMPLATE,
+  QUIET_GIT,
+  gitTemplateConfig,
+  quietGit,
   ownRuns,
   runKey,
   expectedKeys,
   countTests,
   readCounts,
+  failedTestNames,
+  readQuarantine,
+  quarantineVerdict,
+  quarantineOldEnough,
+  QUARANTINE_DIR,
+  QUARANTINE_HOURS,
   recordProblems,
   record,
   recordsTo,
