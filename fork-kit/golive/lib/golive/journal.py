@@ -259,8 +259,10 @@ def read(state_dir):
                                      'data': rec.get('data')})
             elif event == 'end':
                 run['end'] = {'result': rec.get('result'), 'detail': rec.get('detail'), 'at': rec.get('at')}
-            elif event == 'settle':
-                run['settled'] = {'detail': rec.get('detail'), 'at': rec.get('at')}
+            elif event == 'settle':  # a later settle line keeps the build an earlier one recorded as verified
+                verified = rec.get('verified') if isinstance(rec.get('verified'), str) else None
+                run['settled'] = {'detail': rec.get('detail'), 'at': rec.get('at'),
+                                  'verified': verified or (run['settled'] or {}).get('verified')}
         else:
             raise Damaged(_damaged(path, f'line {n} names a run that never began'))
     if tail:
@@ -405,23 +407,40 @@ def run(state_dir, command, may_follow=(), scratch=False):
             r._holds_lock = False
 
 
-def settle(state_dir, reason, then=None):
+def settle(state_dir, reason, then=None, forward=None):
     """The owner says the home is right again (`t3-golive settle`). Holds the lock exclusively (Busy).
     Returns ('settled', run) after journalling the reason against the run that needed settling, ('moved', path)
     after moving a damaged journal aside, or (None, None) when nothing needed settling. A journal from a newer
     kit raises Newer and is left alone. Running it again changes nothing. then: called after any of these, still
-    under the lock (no run can start in between), e.g. to stop what such a run left holding the home."""
+    under the lock (no run can start in between), e.g. to stop what such a run left holding the home.
+
+    forward(run): the build that run went to if T3 runs it now and it is right (back.went_forward), else None. It
+    is asked for the run being settled, and its answer goes on the settle line as `verified` (status then expects
+    that build). With nothing to settle, it is asked for the newest run that updated (runs that updated nothing
+    in between are passed over) when that run was settled before without a verified build (a journal from a kit
+    before this one, settled by hand after the owner took T3 forward): a second settle line records it, and
+    ('forward', run) is returned. Older kits read that line as a plain settle (they skip fields they do not
+    know)."""
     reason = (reason or '').strip()
     if not reason:
         raise ValueError('settle needs a reason: what was done to put the T3 home right')
     with lock(state_dir, 'settle', exclusive=True):
-        got = _settle(state_dir, reason)
+        got = _settle(state_dir, reason, forward)
         if then is not None:
             then()
         return got
 
 
-def _settle(state_dir, reason):
+def verified_by(run):
+    """The build a run verified: its settle line's, else its last verify step's that ended, else None."""
+    settled = (run.get('settled') or {}).get('verified')
+    if settled:
+        return settled
+    done = [s for s in run['steps'] if (s['step'], s['phase']) == ('verify', 'done') and isinstance(s['data'], dict)]
+    return next((s['data'].get('version') for s in reversed(done) if s['data'].get('version')), None)
+
+
+def _settle(state_dir, reason, forward=None):
     _, path = _paths(state_dir)
     try:
         last = unfinished(state_dir)
@@ -435,8 +454,33 @@ def _settle(state_dir, reason):
         _fsync_dir(state_dir)
         return 'moved', aside
     if last is None:
-        return None, None
-    r = Run(state_dir, last['command'])
-    r.id = last['id']
-    r._append('settle', detail=reason[:500])
+        old = _forward_candidate(read(state_dir)[0]) if forward is not None else None
+        if old is None:
+            return None, None
+        version = forward(old)
+        if not version or version == verified_by(old):
+            return None, None
+        _append_settle(state_dir, old, reason, version)
+        return 'forward', old
+    _append_settle(state_dir, last, reason, forward(last) if forward is not None else None)
     return 'settled', last
+
+
+def _forward_candidate(runs):
+    """The run settle may record as gone forward: newest first, past the runs that updated nothing (a refused
+    check, nothing to do, a copy that verified no build), the first that updated, when it was settled without a
+    verified build. None when a newer run verified a build, or the run that updated was not settled that way."""
+    for run in reversed([r for r in runs if not r.get('scratch')]):
+        if verified_by(run):
+            return None
+        if any((s['step'], s['phase']) == ('update', 'started') for s in run['steps']):
+            return run if run['settled'] is not None and not run['settled'].get('verified') else None
+    return None
+
+
+def _append_settle(state_dir, run, reason, verified):
+    r = Run(state_dir, run['command'])
+    r.id = run['id']
+    r._append('settle', detail=reason[:500], **({'verified': verified} if verified else {}))
+    run['settled'] = {'detail': reason[:500], 'at': None,
+                      'verified': verified or (run['settled'] or {}).get('verified')}
