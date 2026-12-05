@@ -26,7 +26,7 @@ action_tests, kit_tests, kit_root_tests, secret_tests. The jobs that also do oth
 and run only their chosen tests. A gate that wrongly says `false` leaves a chosen test without a record, which fails
 fork-ci-result (the records check), so a mistake here turns the run red, never green.
 
-`--check` (the workflows job), exit 1 when one fails:
+`--check` (the lint job: the trace follows reads into app files, so it needs the whole tree), exit 1 when one fails:
   - the map's tests are exactly the tooling tests fork-ci-tests.cjs runs, and the map has no gap (every test has an
     inputs entry, every read names a file);
   - the trace check: the selector's own trace (test_select.Graph, as its traced mode reads a test's code) of every

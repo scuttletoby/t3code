@@ -661,11 +661,6 @@ jobs:
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      # The map of what each tooling test reads (.github/fork-test-select.json, #1390) names exactly the tooling tests
-      # the runner runs, and every one has its reads: a new test that is not in it fails here, and so does a read the
-      # selector's own trace of a test finds that the map lacks (the trace check).
-      - name: Tooling test map
-        run: python3 -I .github/scripts/fork-tooling-select.py --check
       - name: Fork script tests
         env:
           FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
@@ -1032,6 +1027,13 @@ jobs:
             printf 'PR evidence must be uploaded to GitHub, not committed:\n%s\n' "$files" >&2
             exit 1
           fi
+
+      # The map of what each tooling test reads (.github/fork-test-select.json, #1390) names exactly the tooling tests
+      # the runner runs, and every one has its reads: a new test that is not in it fails here, and so does a read the
+      # selector's own trace of a test finds that the map lacks (the trace check). Here, not in `workflows`: the trace
+      # follows what a test names into app files that job's sparse checkout leaves out.
+      - name: Tooling test map
+        run: python3 -I .github/scripts/fork-tooling-select.py --check
 
       - name: Setup Vite+
         id: deps
