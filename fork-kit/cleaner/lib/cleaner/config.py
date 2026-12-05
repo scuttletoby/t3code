@@ -42,6 +42,8 @@ CLASSES = (
     ('dedupe folders', 'rule:dedupe'),
     ('agent scratch', 'rule:agent-scratch'),
     ('idle folders', 'rule:idle'),
+    ('loose clones', 'rule:clones'),
+    ('update backups', 'rule:pack-backups'),
     ('agent tool homes', AGENT_HOMES),
     ('T3 data', T3_DATA),
     ('build caches', None),
@@ -81,6 +83,14 @@ TRANSCRIPT_GLOBS = ('~/.claude*/projects/*',)
 # directly in them). The root must be a folder of one user's own, such as /tmp/claude-<uid>. The user's own runtime
 # folder (/run/user/<uid>, $XDG_RUNTIME_DIR) is refused too: every program of the user keeps its entries there.
 SHARED_TEMP = ('/tmp', '/var/tmp', '/dev/shm', '/run/user', '/run/user/{uid}')
+# The clones rule (rules.py): a loose clone goes no sooner than this after anything in it or its git state changed
+# (usedHours), and no sooner than MIN_CLONE_FINISHED_HOURS after that once its branch is finished (finishedHours).
+MIN_CLONE_USED_HOURS = 6
+MIN_CLONE_FINISHED_HOURS = 1
+# Where T3 keeps its threads and projects: a clone a live thread or project names as its workspace is never taken.
+WORKSPACE_GLOBS = ('~/.t3*/userdata/state*.sqlite',)
+# pack-backups (pack.py): the update tool's backup folders, by the start of their names.
+BACKUP_PREFIXES = ('t3-copy-', 't3-switch-')
 # Folders any tool rebuilds, so an ignored one does not keep a worktree. A repository adds its own (regenerable).
 REGENERABLE = ('node_modules', '__pycache__', '.pytest_cache')
 
@@ -180,6 +190,11 @@ def _root_glob(value):
 
 def _between(low, high):
     return lambda value: None if low <= value <= high else f'must be a whole number from {low} to {high}'
+def _prefixes(value):
+    """Literal name starts (no wildcard, no /), at least 3 characters: a prefix such as '' or 't' would make every
+    folder there a backup."""
+    bad = [v for v in value if not (isinstance(v, str) and len(v) >= 3 and _name_glob(v) and not any(c in v for c in '*?[]\\'))]
+    return f'every entry must be the plain start of a name, 3 or more characters, no / or wildcard (not {bad[0]!r})' if bad else None
 
 
 def _github(value):
@@ -199,6 +214,8 @@ SPEC = {
     'dedupe': (dict, {}, None),
     'report': (dict, {}, None),
     'idle': (dict, {}, None),
+    'clones': (dict, {}, None),
+    'backups': (dict, {}, None),
 }
 # `fork-cleaner report` (report.py, #982): under warnFreeGB free on the home folder's disk the line ends with a LOW DISK
 # warning naming the largest folders in the home folder. 0 turns the warning off.
@@ -251,6 +268,10 @@ DAILY_SPEC = {
     'outDir': (str, '~/.local/state/fork-cleaner/daily', _path),
     'keepDays': (int, 30, _at_least(1)),                # its dated plan and compare files are kept this long
     'compare': (list, (), None),                        # the old tools' dry runs (compare.py), each a COMPARE_SPEC
+    # The timer starts it every hour; after the day's whole run it runs again (mode run only) while the disk of
+    # lowFreePath has less than lowFreeGB free. 50 = twice t3-capacity's disk floor (heavy.disk.floorGb, 25). 0: once a day.
+    'lowFreeGB': (int, 50, _at_least(0)),
+    'lowFreePath': (str, '~/', lambda value: None if value == '~/' else _path(value)),   # ~/: the home folder
 }
 # `compress-cold` (compress.py): files in these folders nobody changed or read for `days` are replaced by a checked
 # zstd copy. Without folders the rule does nothing.
@@ -293,6 +314,27 @@ IDLE_FOLDER_SPEC = {
     'days': (int, machine_file.REQUIRED, _at_least(MIN_IDLE_DAYS)),
     'keepNewest': (int, 0, _at_least(0)),               # the newest this many entries it takes always stay
 }
+# The clones rule (rules.py): loose clones directly in each root, of any GitHub repository, go when nothing in
+# them is only here and either their branch is finished (its pull request merged or closed, or its remote branch is
+# gone) and finishedHours passed, or nothing changed in them for usedHours. Without roots the rule does nothing.
+CLONES_SPEC = {
+    'roots': (list, (), None),                          # each a CLONE_ROOT_SPEC
+    'usedHours': (int, 24, _at_least(MIN_CLONE_USED_HOURS)),
+    'finishedHours': (int, 2, _at_least(MIN_CLONE_FINISHED_HOURS)),
+    'workspaces': (list, (), _globs_abs),    # more databases naming workspaces; T3's own (WORKSPACE_GLOBS) always
+}
+CLONE_ROOT_SPEC = {
+    'root': (str, machine_file.REQUIRED, _path),        # the folder the clones are directly in
+    'regenerable': (list, (), _names),                  # names of ignored build output, on top of REGENERABLE
+}
+# pack-backups (pack.py): in `folder`, the newest `keep` backups of each prefix stay as they are; each older backup
+# folder is packed into <name>.tar.zst, read back, and only then removed. No archive is ever deleted. Without a
+# folder the rule does nothing.
+BACKUPS_SPEC = {
+    'folder': (str, '', lambda value: None if value == '' else _path(value)),
+    'keep': (int, 2, _at_least(1)),
+    'prefixes': (list, BACKUP_PREFIXES, lambda value: _prefixes(value)),
+}
 SOURCE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 
 
@@ -316,7 +358,9 @@ KEY_KINDS = {
     # (#855); every other refusal, `used under N h ago` among them, still holds.
     'repos.pushedToDefault': 'loosens',
     'daily': 'picks', 'daily.mode': 'picks', 'daily.oldTimers': 'keeps more', 'daily.outDir': 'own file',
-    'daily.keepDays': 'floor', 'daily.compare': 'compare only', 'compare.name': 'compare only',
+    'daily.keepDays': 'floor', 'daily.compare': 'compare only',
+    # how often, not what: a run more takes nothing a run once a day would not (every check is made again).
+    'daily.lowFreeGB': 'picks', 'daily.lowFreePath': 'picks', 'compare.name': 'compare only',
     'compare.command': 'compare only', 'compare.pattern': 'compare only',
     'compressCold': 'picks', 'compressCold.folders': 'picks', 'compressCold.keepFreeGB': 'floor',
     'folders.path': 'picks', 'folders.days': 'floor', 'folders.layered': 'loosens',
@@ -341,6 +385,15 @@ KEY_KINDS = {
     'idle': 'picks', 'idle.folders': 'picks', 'idleFolder.root': 'picks', 'idleFolder.names': 'picks',
     'idleFolder.holds': 'keeps more', 'idleFolder.depth': 'picks', 'idleFolder.days': 'floor',
     'idleFolder.keepNewest': 'keeps more',
+    # clones: the roots pick what it looks at; the hours have floors. The workspace databases pick where a live
+    # thread's workspace is looked for: a pattern that matches nothing protects no workspace (as without T3), but
+    # every other refusal still holds.
+    'clones': 'picks', 'clones.roots': 'picks', 'clones.usedHours': 'floor', 'clones.finishedHours': 'floor',
+    'clones.workspaces': 'keeps more', 'roots.root': 'picks',
+    # backups: the folder and the prefixes pick what it looks at; keep has a floor. It deletes no content (every
+    # folder is packed and read back before it goes; no archive is deleted).
+    'backups': 'picks', 'backups.folder': 'picks', 'backups.keep': 'floor', 'backups.prefixes': 'picks',
+    'roots.regenerable': 'loosens',
 }
 
 
@@ -381,6 +434,13 @@ class Repo:
         self.root, self.github, self.regenerable, self.branches = root, github, regenerable, branches
         self.merged_branches, self.pushed_to_default = merged_branches, pushed_to_default
         self.clones = clones    # full clones outside root whose merged branches go; the clones themselves never do
+
+
+class CloneRoot:
+    """One folder of loose clones (the clones rule); `regenerable` as a Repo's."""
+
+    def __init__(self, root, regenerable):
+        self.root, self.regenerable = root, regenerable
 
 
 class ColdFolder:
@@ -515,8 +575,40 @@ class Config:
                                    tuple(repo['branches']), repo['mergedBranches'], repo['pushedToDefault'],
                                    tuple(clones)))
 
+        clones = machine_file.fields(values['clones'], CLONES_SPEC, f'{where}.clones')
+        self.clone_used_hours, self.clone_finished_hours = clones['usedHours'], clones['finishedHours']
+        self.clone_workspaces = tuple(dict.fromkeys(self._expand(g) for g in (*WORKSPACE_GLOBS, *clones['workspaces'])))
+        self.clone_roots = []
+        for i, entry in enumerate(clones['roots']):
+            at = f'{where}.clones.roots[{i}]'
+            croot = machine_file.fields(entry, CLONE_ROOT_SPEC, at)
+            path = self._root(croot['root'], f'{at}.root')
+            # One rule per folder: two would judge the same entries by different checks.
+            others = [repo.root for repo in self.repos] + ([self.tmp_root] if self.tmp_patterns else []) \
+                + [other.root for other in self.clone_roots]
+            clash = next((o for o in others if _holds(o, path) or _holds(path, o)), None)
+            if clash is not None:
+                raise machine_file.MachineFileError(f'{at}.root: {croot["root"]} is, holds or is inside {clash}, a '
+                                                    'folder another rule (or another entry) deletes from')
+            self.clone_roots.append(CloneRoot(path, REGENERABLE + tuple(croot['regenerable'])))
+
+        backups = machine_file.fields(values['backups'], BACKUPS_SPEC, f'{where}.backups')
+        self.backup_keep, self.backup_prefixes = backups['keep'], tuple(backups['prefixes'])
+        self.backup_folder = self._root(backups['folder'], f'{where}.backups.folder') if backups['folder'] else ''
+        if self.backup_folder:
+            held = must_keep_match(self.must_keep, self.backup_folder)
+            if held is not None:
+                raise machine_file.MachineFileError(f'{where}.backups.folder: {backups["folder"]} is in or holds the '
+                                                    f'must-keep path /{"/".join(held)}')
+            for other in [repo.root for repo in self.repos] + ([self.tmp_root] if self.tmp_patterns else []) \
+                    + [c.root for c in self.clone_roots]:
+                if _holds(other, self.backup_folder) or _holds(self.backup_folder, other):
+                    raise machine_file.MachineFileError(f'{where}.backups.folder: {backups["folder"]} is, holds or is '
+                                                        f'inside {other}, a folder another rule deletes from')
+
         daily = machine_file.fields(values['daily'], DAILY_SPEC, f'{where}.daily')
         self.daily_mode, self.old_timers, self.daily_keep_days = daily['mode'], tuple(daily['oldTimers']), daily['keepDays']
+        self.low_free_gb, self.low_free_path = daily['lowFreeGB'], self._expand(daily['lowFreePath'])
         out = self._expand(daily['outDir'])
         self.daily_dir = os.path.join(os.path.realpath(os.path.dirname(out)), os.path.basename(out))
         self.sources = tuple(_source(entry, f'{where}.daily.compare[{i}]') for i, entry in enumerate(daily['compare']))
@@ -726,9 +818,11 @@ class Config:
     def roots(self):
         """The folders whose direct entries may be deleted at all, besides the session folders of agent scratch
         (session_parent). Nothing else is ever a candidate."""
-        roots = {repo.root for repo in self.repos}
+        roots = {repo.root for repo in self.repos} | {croot.root for croot in self.clone_roots}
         if self.tmp_patterns:
             roots.add(self.tmp_root)
+        if self.backup_folder:
+            roots.add(self.backup_folder)
         return frozenset(roots | self.idle_roots)
 
     def session_parent(self, folder):

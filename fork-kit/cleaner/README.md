@@ -8,24 +8,25 @@ is in the code and cannot be switched off.
 It lives in `fork-kit` because it runs on a machine (not in CI and not inside T3), reads its facts from the
 machine file like every kit, and ships with the kits in `ci-release`. `fork-ci` holds only what CI itself runs.
 
-The core, its rules (five that delete, `compress-cold` and `dedupe` that delete no content), an [installer](#install) and one [daily timer](#the-daily-timer). While the tools it is
+The core, its rules (six that delete, `compress-cold`, `dedupe` and `pack-backups` that delete no content), an [installer](#install) and one [daily timer](#the-daily-timer). While the tools it is
 to replace still delete on a host, the timer runs in compare mode: it plans, reports and compares what it would
 delete with what they would, and deletes nothing.
 
-| Part         | File                                    | What it does                                                  |
-| ------------ | --------------------------------------- | ------------------------------------------------------------- |
-| config       | `lib/cleaner/config.py`                 | reads the `cleaner` section of the machine file               |
-| facts        | `lib/cleaner/facts.py`                  | reads the process list, systemd units, git, GitHub and Docker |
-| guard        | `lib/cleaner/guard.py`                  | the hard refusals: asked about every path, twice              |
-| rules        | `lib/cleaner/rules.py`                  | `worktrees`, `docker`, `tmp`, `agent-scratch`: what and why   |
-| idle         | `lib/cleaner/idle.py`                   | `idle`: entries of named folders that nothing changed in      |
-| compress     | `lib/cleaner/compress.py`               | `compress-cold`: cold files replaced by a checked zstd copy   |
-| dedupe       | `lib/cleaner/dedupe.py`                 | `dedupe`: the same bytes in two files become one hard link    |
-| `plan`,`run` | `lib/cleaner/engine.py`                 | the two commands, the lock and the log                        |
-| `report`     | `lib/cleaner/report.py`                 | one line: GB per class, and what runs freed                   |
-| `compare`    | `lib/cleaner/compare.py`                | its plan next to the dry runs of the tools it replaces        |
-| `daily`      | `lib/cleaner/daily.py`                  | what the timer runs: compare mode or run mode                 |
-| installer    | `sbin/fork-cleaner-install`, `systemd/` | the version folder, the links, the timer                      |
+| Part         | File                                    | What it does                                                          |
+| ------------ | --------------------------------------- | --------------------------------------------------------------------- |
+| config       | `lib/cleaner/config.py`                 | reads the `cleaner` section of the machine file                       |
+| facts        | `lib/cleaner/facts.py`                  | reads the process list, systemd units, git, GitHub and Docker         |
+| guard        | `lib/cleaner/guard.py`                  | the hard refusals: asked about every path, twice                      |
+| rules        | `lib/cleaner/rules.py`                  | `worktrees`, `clones`, `docker`, `tmp`, `agent-scratch`: what and why |
+| idle         | `lib/cleaner/idle.py`                   | `idle`: entries of named folders that nothing changed in              |
+| compress     | `lib/cleaner/compress.py`               | `compress-cold`: cold files replaced by a checked zstd copy           |
+| dedupe       | `lib/cleaner/dedupe.py`                 | `dedupe`: the same bytes in two files become one hard link            |
+| pack         | `lib/cleaner/pack.py`                   | `pack-backups`: old backup folders packed, read back, then removed    |
+| `plan`,`run` | `lib/cleaner/engine.py`                 | the two commands, the lock and the log                                |
+| `report`     | `lib/cleaner/report.py`                 | one line: GB per class, and what runs freed                           |
+| `compare`    | `lib/cleaner/compare.py`                | its plan next to the dry runs of the tools it replaces                |
+| `daily`      | `lib/cleaner/daily.py`                  | what the timer runs: compare mode or run mode                         |
+| installer    | `sbin/fork-cleaner-install`, `systemd/` | the version folder, the links, the timer                              |
 
 ## Commands
 
@@ -62,7 +63,14 @@ agent session's folder is also stopped by anything whose inode time is after the
 (`changed after the last check`, half deleted): ext4 hands a freed inode number to the next new file at once, so
 the inode number alone does not show a file made during the delete. A file with several hard links is let
 through (deleting one name changes the others' inode time). A worktree is checked the same way just before
-`git worktree remove` runs.
+`git worktree remove` runs. In every rule's delete (temp, clones, agent-scratch, idle, the folder pack-backups removes),
+a folder of this user's that its owner may not read, enter or write (`dr-x------`, as a test or a module cache
+leaves, or `dr--------`) gets u+rwx, through a descriptor of the folder just checked and never through a name, so
+the names in it can be removed; without it the delete stopped half-way. A folder it cannot even open (`d---------`,
+`d-wx------`) gets u+rwx through an O_PATH descriptor of that folder (via /proc/self/fd) when it is still the one
+checked. Such a folder at the plan is refused up front (`could not read`: the check cannot see inside it), so nothing
+in it is touched. A folder of another owner is never changed. When a delete stops
+half-way, the folders it already touched keep the new mode.
 
 It refuses to run as root (exit 2): `~` would then be root's home, and the must-keep paths would miss the
 user's own agent folders.
@@ -234,7 +242,7 @@ off this list.
   itself (a folder without read permission) cannot be read in full, what was asked about stays, the line says
   `could not read`, and the command ends with exit code 1.
 
-## The five rules
+## The rules
 
 ### `worktrees`
 
@@ -321,7 +329,7 @@ a full clone directly in `root` (nor the branches of a clone that goes itself). 
 when `clones` names it: the clone the worktrees in `root` were made from keeps their branches after they go, and
 `"clones": ["~/projects/app"]` lets the rule delete those too. Such a clone itself is never a candidate; one that
 is not a full clone of the repository (gone, a worktree, another origin) is kept as `not a clone` or `another
-repository`, and its branches are not looked at.
+repository`, one that is or is reached through a link as `symbolic link`, and its branches are not looked at.
 A branch some worktree has checked out (also one whose folder is gone), rebases or bisects is that worktree's: it
 is not listed, and goes in a later run than its worktree. The others go only when all of this holds:
 
@@ -361,6 +369,38 @@ reflog files, and the time of last use is read only from those: `used under 24 h
 only `mergedHours` and the other checks do (the commits its reflogs name are still asked of git and checked). Two repositories of the machine file that share one `root` are each judged against their own GitHub
 repository (a clone counts only for the repository its `origin` names); the `worktrees` rule's last check still
 takes the first repository whose root holds the folder.
+
+### `clones`
+
+Loose clones of **any** GitHub repository directly in each `clones.roots[].root` (for example `~/work`, where agents
+clone the repository they work on). Without `roots` the rule looks at nothing. A clone goes only when nothing in it
+is only on this machine and either its branch is finished or it has not been used for `usedHours` (24, at least 6).
+Finished means a pull request of that repository (not a fork) from its branch, merged or closed, whose head holds
+HEAD, or a remote branch its upstream names that is gone from GitHub; a finished clone still waits `finishedHours` (2, at least 1) after its last use. It is kept as:
+
+| Kept as                         | When                                                                                                                                                                                                                          |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `not a clone`                   | a symbolic link, a worktree, a folder without a `.git` folder, a file                                                                                                                                                         |
+| `used under N h ago`            | a git file (`HEAD`, `index`, `FETCH_HEAD`, `objects/`, ...) changed within `finishedHours`: a clone, fetch or commit may be running; or the clone was used within `usedHours` (`finishedHours` when finished)                 |
+| `agent workspace`               | a live T3 thread or project names it, or a folder in it, as its workspace (read from T3's databases; both sides matched as stored and with links resolved)                                                                    |
+| `objects borrowed`              | another clone directly in a clones root borrows its objects (`objects/info/alternates`: `git clone --reference` or `--shared`)                                                                                                |
+| `no remote`                     | no `origin`, or an origin that is no GitHub repository (the URL is not printed)                                                                                                                                               |
+| `worktrees hang off it`         | git lists a worktree of it whose folder is there, or a locked one                                                                                                                                                             |
+| `no commit`                     | HEAD has no commit                                                                                                                                                                                                            |
+| `uncommitted or untracked`, ... | the checks of a full clone in [`worktrees`](#worktrees): ignored files that are no build output, stash entries, refs of its own, an unfinished git operation, commits or tags GitHub does not have, an origin on this machine |
+| `in use`, `KEEP file`, ...      | every refusal of the list above; a process with its cwd or an open file inside is `in use`                                                                                                                                    |
+| `could not read`                | git, GitHub or T3's database gave no full answer, or an alternates file of a clone in a root cannot be read                                                                                                                   |
+
+`regenerable` (per root) frees ignored build folders on top of `node_modules`, `__pycache__` and `.pytest_cache`.
+T3's databases (`~/.t3*/userdata/state*.sqlite`) are always read, read-only; `workspaces` adds more of them. A
+thread's folder is `worktreePath` in `orchestration_v2_projection_threads.payload_json` (the current T3) or
+`projection_threads.worktree_path` (an older one); a project's is `projection_projects.workspace_root`. Archived and
+deleted rows do not count. A database that cannot be read, has a row whose JSON cannot be read, or has neither
+thread table (an empty file, a layout this code does not know) keeps every clone (`could not read`). A clone two
+roots would both see is refused when the machine file is read. Only clones directly in a clones root are asked
+whether they borrow another's objects: a clone elsewhere that borrows from one in a root is not seen. The working files go first and `.git` last, each only as the last check saw it. A
+clone that GitHub cannot answer for is never finished: only the long wait (`usedHours`) and the commit checks,
+against what `git ls-remote` says, can take it, and when that fails too it is kept.
 
 ### `docker`
 
@@ -836,6 +876,33 @@ the rename)`. The report has a class
   `unknown key 'writtenInPlace'`), so every rule stops and every daily run exits 2, touching nothing, until this
   cleaner is in.
 
+## `pack-backups`: old backups packed, never deleted
+
+An update tool leaves a whole copy of what it replaced in `backups.folder` each time (`<prefix><stamp>`, the
+prefixes `t3-copy-` and `t3-switch-` by default, `backups.prefixes`). For each prefix the newest `backups.keep`
+(2, at least 1) folders stay as they are (only folders count: when the newest backups exist only as archives, the
+newest folders still stay); each older folder is packed into `<name>.tar.zst` beside it (mode 0600: backups
+hold secrets), the archive is read back whole and compared file by file with the folder, and only then is the folder
+removed. An archive is never deleted, its own or one already there: what to do with old archives is the owner's
+call. Names that are not `<prefix><stamp>`, files beside the folders and other tools' part files are never touched,
+and nothing of a backup's contents is ever printed.
+
+- A folder changed in the last hour, in use, with a `KEEP` file, a git folder, a mount or another owner's file stays.
+- A disk without room for the archive plus `compressCold.keepFreeGB` is refused before anything is written; a disk
+  that gets that full while packing stops it, and the part file goes.
+- Killed while packing: the hidden part file (`.<name>.tar.zst.<hex>.cleaner-part`) stays; the next run removes it
+  and packs again. Killed after the archive got its name, or while removing the folder: the next run reads the
+  archive back against what is left and removes the rest only when every file left is in it with the same bytes.
+- An archive already beside its folder (made by an earlier run or by hand) is trusted only once it has not changed
+  for an hour (at the plan and again just before the read-back) and has been synced to the disk; it must not change
+  while it is read back.
+- An archive beside a folder that differs from it, lacks a file of it, lists a name twice (a restore brings back the
+  last copy), holds a name not in normal form (`./`, `.`, `//` or `..` in it, or a trailing `/` on a file: GNU tar
+  restores `top//x` over `top/x`) or a name below a link it holds (a restore writes through the link), holds a name
+  outside the folder, or cannot be read as tar keeps both and is named in the plan (exit 1).
+  An archive the run has just written must match the folder exactly; one already there may hold names the folder
+  no longer has (an earlier run removed part of the folder).
+
 ## The machine file
 
 The `cleaner` section of the machine file ([common](../common/README.md)). A whole file, with made-up values:
@@ -909,6 +976,14 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
 | `worktrees.repos[].clones`               | none                                      | more full clones of the repository, outside `root`: only their merged branches go; needs `mergedBranches` |
 | `worktrees.mergedHours`                  | 24                                        | hours after the merge or close (24 or more)                                                               |
 | `worktrees.usedHours`                    | 24                                        | hours since the worktree or clone was last used (24 or more)                                              |
+| `clones.roots[].root`                    | none                                      | a folder of loose clones (see `clones`)                                                                   |
+| `clones.roots[].regenerable`             | none                                      | plain names of ignored build folders, on top of `node_modules`, `__pycache__` and `.pytest_cache`         |
+| `clones.usedHours`                       | 24                                        | hours a clone must be unused (6 or more)                                                                  |
+| `clones.finishedHours`                   | 2                                         | hours a finished clone must be unused (1 or more)                                                         |
+| `clones.workspaces`                      | none                                      | more T3 databases (patterns) whose threads' workspaces are kept; T3's own are always read                 |
+| `backups.folder`                         | none                                      | the update backups folder (see `pack-backups`); none: the rule is off                                     |
+| `backups.keep`                           | 2                                         | newest backups per prefix kept as they are (1 or more)                                                    |
+| `backups.prefixes`                       | `["t3-copy-", "t3-switch-"]`              | name prefixes of backup folders                                                                           |
 | `docker.enabled`                         | false                                     | turns the rule on                                                                                         |
 | `docker.days`                            | 7                                         | age of an unused anonymous volume (7 or more)                                                             |
 | `tmp.root`                               | `/tmp`                                    | the temp folder                                                                                           |
@@ -933,6 +1008,8 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
 | `daily.outDir`                           | `~/.local/state/fork-cleaner/daily`       | where `daily` writes its files                                                                            |
 | `daily.keepDays`                         | 30                                        | days `daily` keeps its dated files (1 or more)                                                            |
 | `daily.compare[]`                        | none                                      | the old tools' dry runs: `name`, `command` (absolute program, no shell), `pattern` (one group)            |
+| `daily.lowFreeGB`                        | 50                                        | run mode: the hourly start runs again while less than this is free (0: once a day)                        |
+| `daily.lowFreePath`                      | `~/`                                      | the folder whose disk `lowFreeGB` is about                                                                |
 | `report.warnFreeGB`                      | 60                                        | the report warns below this many GB free on the home folder's disk (0: never); see The report             |
 
 An empty section (`"cleaner": {}`) is valid and does nothing. An unknown key, a wrong type, a number below its
@@ -950,8 +1027,11 @@ GitHub is read with the `gh` command of the user the cleaner runs as.
 
 ## The daily timer
 
-`fork-cleaner daily` is what the kit's one timer (`fork-cleaner.timer`, once a day) runs. `cleaner.daily.mode` in
-the machine file says what it does:
+`fork-cleaner daily --hourly` is what the kit's one timer (`fork-cleaner.timer`, every hour) runs. The first start
+of a UTC day runs whole; a later start of that day runs again only in `run` mode and only while the disk of
+`lowFreePath` has less than `lowFreeGB` free (50: twice `t3-capacity`'s disk floor), and otherwise says why it does
+nothing and exits 0. So a low disk is cleaned every hour, with no second timer. `cleaner.daily.mode` in the machine
+file says what a run does:
 
 - **`compare`** (the default): `plan`, then the report, then the [compare](#the-compare). Nothing is deleted,
   whatever else runs on the host.
@@ -979,13 +1059,24 @@ words:
 
 A 1 always wins over a 3: exit 3 never hides a real failure.
 
+Each whole run writes `outDir/last.json` (whole, by a rename): when, the mode, the exit code, the last line and the
+lines naming what it could not read. A run that crashes (an uncaught error) still writes it (exit 1, the error's class
+in the last line) before it ends with the error in the journal. The gardener's `cleaner-daily` check reads the status
+file, so a failed or missing run is in the gardener's issue also on a machine with no alert channel.
+
 **Alert.** Any exit but 0 (a machine file it cannot use too) also goes through the machine's
 [alert channel](../common/README.md#the-alert-channel), event `daily-failed`, with the summary line as the text: a
 timer that fails every day is never only in the journal. Without a channel the line `alert not sent: no alert
 channel in the machine file (journal only)` follows; an alert that cannot be sent changes no exit code (the run
 failed already, so the unit stays failed and the gardener's `units` check sees it). A crash (a bug: an exception)
 alerts too (`fork-cleaner daily crashed: ...`) and then ends as before, with a traceback and exit 1. A
-`fork-cleaner daily` run by hand alerts the same way. A failure that lasts sends one alert a day, one per run.
+`fork-cleaner daily` run by hand alerts the same way. One alert per failure: a refusal writes no run file, so the
+hourly timer runs whole again each hour (and a low-disk run that keeps failing runs again too), but the last alert
+sent is kept in outDir (`last-alert.json`, written whole) and the same text is not sent again for a day (the
+timer's own period; `alert not sent again` says so in the journal). The day's file names in it (`run-<day>.2.txt`)
+do not count; any other change is sent at once. A start that ends 0 after it ran removes the file, so the next
+failure is news; one that does nothing (ran today already) ends 0, sends none and keeps it. A machine file that
+cannot be read names no outDir, so that failure alerts at every start until it is fixed.
 
 The timer runs as a user, and the channel's command runs as that user: its secret must be readable by it (owned by
 that user, mode 600; see [Who runs it](../common/README.md#the-alert-channel)). `fork-cleaner-install install --timer`
@@ -1073,6 +1164,18 @@ The installer writes no machine file: the `cleaner` section is the owner's, writ
   branch of that name that has none of its own (as with git). Run again: nothing is left to judge. With `mergedBranches` off or missing (an
   older machine file), no branch is looked at. An older cleaner refuses the unknown key (exit 2): install this one
   first, then add it.
+- **clones, it runs again:** a deleted clone is gone; a kept one is judged anew, so a clone whose pull request
+  merges since goes once `finishedHours` passed.
+- **clones, it stops half-way through a delete:** the working files go first and `.git` last, so what is left is
+  still a git folder; it is `half deleted` (exit 1) until a person acts, never finished by the cleaner: a person
+  sees what is left, and nothing in it was only here when the delete began.
+- **clones, a clone or fetch is running:** git writes in `.git` (`HEAD`, `index`, `FETCH_HEAD`, `objects/`, ...) all
+  the time; a change there within `finishedHours` keeps it (`used under N h ago`), and so does the process inside.
+- **clones, detached HEAD, no remote, a link, an empty folder:** detached goes only by the long wait, with every
+  commit on GitHub; no origin or a non-GitHub one keeps it (`no remote`); a link, an empty folder or a folder without
+  `.git` is `not a clone` and never read further.
+- **pack-backups, it runs again:** the newest stay, each packed one is an archive now, and an archive is never
+  looked at again; `keep` counts the folders of each prefix only.
 - **tmp, an orphaned worktree stopped half-way:** as any temp entry: `half deleted`, judged no more.
 - **tmp, the drive or repository of a worktree comes back:** a worktree whose git folder may be elsewhere is
   `unknown parent` and kept; once the drive is mounted again or `git worktree repair` ran, the next run judges it

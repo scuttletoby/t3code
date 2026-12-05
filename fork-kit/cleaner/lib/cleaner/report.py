@@ -174,6 +174,20 @@ def measure(cfg, sizer, name, source, docker):
                     continue
                 if kind is not None:
                     sized.add(sizer.size(path))
+    elif source == 'rule:clones':
+        for croot in cfg.clone_roots:       # without roots the rule looks at nothing
+            for entry in _names(croot.root, sized):
+                path = os.path.join(croot.root, entry)
+                try:
+                    kind = rules.tree_kind(path)
+                except Unreadable as ex:
+                    sized.unread.append(f'{path} ({ex})')
+                    continue
+                if kind == 'clone':
+                    sized.add(sizer.size(path))
+    elif source == 'rule:pack-backups':
+        if cfg.backup_folder and os.path.lexists(cfg.backup_folder):    # its folders and the archives beside them
+            sized.add(sizer.size(cfg.backup_folder))
     elif source == 'rule:tmp':
         if cfg.tmp_patterns:                # without a pattern the rule looks at nothing
             for entry in _names(cfg.tmp_root, sized):
