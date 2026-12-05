@@ -2,6 +2,7 @@
  * Fork: the capacity rule beside the slot gate (`agentSlots.mode: "observe"`). Reads the machine off
  * the decision path (forked, one at a time, time-limited) and records what the rule would answer;
  * never changes or delays an answer. Memory only: a restart starts at "elevated" (a calm wait).
+ * Each answer also goes to a small capped log of its own, so a day of observe can be judged.
  */
 import type { SlotRuleStatus } from "@t3tools/contracts/waitFor";
 import { AgentScope } from "@t3tools/shared/AgentScope";
@@ -29,6 +30,7 @@ import {
   type CapacityHost,
 } from "@t3tools/shared/capacityReadings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { RotatingFileSink } from "@t3tools/shared/logging";
 import {
   type EnforceTier,
   OBSERVE_START_PRESSURE,
@@ -44,7 +46,10 @@ import * as Effect from "effect/Effect";
 import * as FiberSet from "effect/FiberSet";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+
+import * as ServerConfig from "../config.ts";
 
 /** The machine the rule reads; `null` is the real one. Tests put a fake here. */
 export const SlotCapacityHost = Context.Reference<CapacityHost | null>(
@@ -60,11 +65,23 @@ export const OBSERVE_READ_TIMEOUT = Duration.seconds(2);
 export const OBSERVE_MAX_WAITING = 4;
 /** Reads still hanging after their time limit; while this many hang no new read starts. */
 export const OBSERVE_MAX_HANGING = 2;
+/**
+ * The observe log (`logs/slot-observe.ndjson`, beside the server trace): the trace rotates in about
+ * 30 minutes, this keeps a day. A line is about 350 bytes, so one file holds about 12,000 answers;
+ * with its two older files the log never takes more than 12 MB.
+ */
+export const OBSERVE_LOG_FILE = "slot-observe.ndjson";
+const OBSERVE_LOG_MAX_BYTES = 4 * 1024 * 1024;
+const OBSERVE_LOG_MAX_FILES = 2;
+
+const encodeLogLine = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 /** One slot decision, as the gate saw it before it changed its records. */
 export interface SlotObserveInput {
   readonly today: ReadonlyArray<SlotAnswer>;
   readonly atMs: number;
+  /** The capacity kind of the asks (`acquire`'s `kind`); absent: a writer (a slot wait names none). */
+  readonly kind?: string | undefined;
   readonly starting: ReadonlyArray<StartingEntry>;
   /**
    * The live held slots as the gate counts them: memory as of the decision, the wait store when the
@@ -93,6 +110,8 @@ export function slicePath(slice: string): string {
 
 interface OwnPiece {
   readonly scope: { readonly unit: string; readonly slice: string } | undefined;
+  /** A start's kind; absent (a running agent, a held slot): a writer. */
+  readonly kind?: string | undefined;
 }
 
 /**
@@ -112,6 +131,22 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
   const fibers = yield* FiberSet.make<void>();
   const lock = yield* Semaphore.make(1);
   const pressure = yield* Ref.make(OBSERVE_START_PRESSURE);
+  const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  // No server config (tests): no log. A log that cannot be opened or written is skipped.
+  const observeLog = Option.match(config, {
+    onNone: () => undefined,
+    onSome: ({ logsDir }) => {
+      try {
+        return new RotatingFileSink({
+          filePath: `${logsDir}/${OBSERVE_LOG_FILE}`,
+          maxBytes: OBSERVE_LOG_MAX_BYTES,
+          maxFiles: OBSERVE_LOG_MAX_FILES,
+        });
+      } catch {
+        return undefined;
+      }
+    },
+  });
   const status = yield* Ref.make<SlotRuleStatus>({
     mode: "observe",
     last: null,
@@ -154,7 +189,7 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
           ? null
           : `${userRoot}${slicePath(piece.scope.slice)}`;
       if (path === null || piece.scope === undefined) {
-        read.push({ kind, demandMb: null });
+        read.push({ kind: piece.kind ?? kind, demandMb: null });
         continue;
       }
       const demand = await readPieceDemand(host, machine.cgroup, `${path}/${piece.scope.unit}`);
@@ -299,7 +334,8 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
       );
       pieces = [
         ...scopes.map((scope) => ({ scope })),
-        ...[...starting, ...held].map(() => ({ scope: undefined })),
+        ...starting.map((entry) => ({ scope: undefined, kind: entry.kind })),
+        ...held.map(() => ({ scope: undefined })),
       ];
     }
     const read =
@@ -314,6 +350,7 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
       today: input.today,
       previous: yield* Ref.get(pressure),
       nowMs: input.atMs,
+      kind: input.kind,
     });
     yield* Ref.set(pressure, next);
     const at = DateTime.formatIso(DateTime.makeUnsafe(input.atMs));
@@ -325,6 +362,14 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
         pieces: pieces === null ? null : pieces.length,
         readings: read.readings,
       });
+      if (observeLog !== undefined) {
+        yield* encodeLogLine({ ...observation, kind: decision.kind }).pipe(
+          Effect.flatMap((line) =>
+            Effect.try({ try: () => observeLog.write(`${line}\n`), catch: () => "unwritten" }),
+          ),
+          Effect.ignore,
+        );
+      }
       const disagreed = observation.rule !== observation.today;
       yield* Ref.update(status, (current) => ({
         ...current,
