@@ -1,7 +1,8 @@
 /**
  * Fork (calm sidebar, issue 1222): an agent's `t3_thread_organize` settle of its own thread is
  * refused while that thread holds a role (`threadRoles`, the contracts threadRoles.ts rule). The
- * person's client, the CLI and a settle of another thread are not checked. Docs: docs/fork/README.md.
+ * person's client, the CLI and a settle of another thread are not checked.
+ * Docs: docs/fork/settings/server.threadRoles.md.
  */
 import {
   OrchestratorMcpFailure,
