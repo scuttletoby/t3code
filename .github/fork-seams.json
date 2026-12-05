@@ -859,36 +859,24 @@
     },
     "apps/web/src/rightPanelStore.ts": {
       "why": "A chat file link naming another environment (/t3-environment/<id>/<path>, #1046) opens a files viewer tab that reads through that environment, so it needs no workspace here (#1250): after upstream's filter that drops workspace file tabs from a thread whose project is not loaded or is gone, one fork line puts such tabs back in their places (forkEnvironmentFileSurface.ts), so no upstream line changes.",
-      "added": [],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "import { keepEnvironmentFileTabs } from \"./forkEnvironmentFileSurface\"; // Fork",
-          "keepEnvironmentFileTabs(current.surfaces, surfaces); // Fork: these read no workspace here"
-        ]
-      }
+      "added": [
+        "import { keepEnvironmentFileTabs } from \"./forkEnvironmentFileSurface\"; // Fork",
+        "keepEnvironmentFileTabs(current.surfaces, surfaces); // Fork: these read no workspace here"
+      ]
     },
     "apps/web/src/reopenClosedView.ts": {
       "why": "A closed files viewer tab for a file on another environment (#1046) reopens in a thread whose project is not available, as it needs no workspace here (#1250): one fork condition in upstream's refusal (forkEnvironmentFileSurface.ts).",
-      "added": [],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "import { isEnvironmentFileTab } from \"./forkEnvironmentFileSurface\"; // Fork",
-          "!isEnvironmentFileTab(surface) && // Fork: it reads no workspace here"
-        ]
-      }
+      "added": [
+        "import { isEnvironmentFileTab } from \"./forkEnvironmentFileSurface\"; // Fork",
+        "!isEnvironmentFileTab(surface) && // Fork: it reads no workspace here"
+      ]
     },
     "apps/web/src/components/chat/useRightPanelActions.ts": {
       "why": "\"Copy path\" on a files viewer tab for a file on another environment (#1046) copies the file's path on that environment, as the link's chip does, not the /t3-environment/<id>/... link path (#1250): one fork line turns the tab path into that path before upstream's copy (forkEnvironmentFileSurface.ts).",
-      "added": [],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "import { environmentFileTabCopyPath } from \"../../forkEnvironmentFileSurface\"; // Fork",
-          "relativePath = environmentFileTabCopyPath(relativePath); // Fork: the path on its environment"
-        ]
-      }
+      "added": [
+        "import { environmentFileTabCopyPath } from \"../../forkEnvironmentFileSurface\"; // Fork",
+        "relativePath = environmentFileTabCopyPath(relativePath); // Fork: the path on its environment"
+      ]
     },
     "packages/provider-acp/src/server/adapter.ts": {
       "why": "Fix for #846 (an upstream bug, not reported upstream). At a turn's end the ACP adapter caches the provider thread as active; usage and session info an agent (Kiro, Kimi) sends after the prompt settles re-send that snapshot session-scoped, which the server writes unguarded, so a race with the run's final write can leave an ended thread active. The cached snapshot is settled (idle) like the server's final write; a broken thread keeps upstream's error. One override line after upstream's status line, so no upstream line changes.",

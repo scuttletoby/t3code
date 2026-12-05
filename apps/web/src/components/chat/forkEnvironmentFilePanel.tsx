@@ -10,6 +10,7 @@ import {
 import { filePreviewKind } from "@t3tools/shared/filePreview";
 import { lazy, Suspense } from "react";
 
+import { isEnvironmentFileTab } from "../../forkEnvironmentFileSurface";
 import type { RightPanelSurface } from "../../rightPanelStore";
 import { useFilesystemReadAccess } from "../../state/filesystem";
 import { usePreparedConnection } from "../../state/session";
@@ -31,11 +32,7 @@ const AttachmentFilePreview = lazy(() =>
  * type guard: a guard would narrow every file surface out of upstream's code after the hook.
  */
 export function isForkEnvironmentFile(surface: RightPanelSurface): boolean {
-  return (
-    surface.kind === "file" &&
-    surface.attachment === undefined &&
-    parseEnvironmentFileLinkPath(surface.relativePath) !== null
-  );
+  return isEnvironmentFileTab(surface);
 }
 
 // The server signs these inline; any other file is read from a download URL (as upstream's files
@@ -106,6 +103,8 @@ function EnvironmentFileView(props: {
   readonly inline: boolean;
   readonly origin: string;
 }) {
+  // A link's line (`app.log:42`) is kept on the tab (`revealLine`) but not revealed: upstream's
+  // AttachmentFilePreview and its source view take no line to reveal.
   // Built from primitives only: the preview keys its signed URL on this object.
   const resource = environmentFileResource(props.path, props.inline ? "inline" : "attachment");
   return (
