@@ -715,6 +715,7 @@ describe("__fork-report on old, newer and empty state", () => {
       activityProbe: "on",
       stopFinishedChildren: "off",
       childPullRequestWatch: "off",
+      armedSweep: "off",
     });
     expect(report.ok).toBe(true);
   });
@@ -1185,6 +1186,7 @@ describe("__fork-report settings", () => {
     automaticUpdatesQuietCommand: "a step of automaticUpdates, which is counted",
     usagePacing: "numbers per account; only usagePacingGate (counted) acts on them",
     usagePacingLowerEffort: "how usagePacingGate (counted) holds a task",
+    usagePacingExempt: "which starts usagePacingGate (counted) lets through while ahead of pace",
     waitChecks: "named commands; only waitFor (counted) runs them",
     headlessUsageRefreshInterval: "on by default in every fork build; reads usage, changes no work",
     antigravityUsageLimits: "on by default in every fork build; reads usage, changes no work",
@@ -1594,6 +1596,7 @@ describe("__fork-report contract", () => {
       "accountOrder",
       "activityProbe",
       "agentSlots",
+      "armedSweep",
       "automaticUpdates",
       "childPullRequestWatch",
       "handoff",
@@ -1609,12 +1612,14 @@ describe("__fork-report contract", () => {
         "accountOrder",
         "activityProbe",
         "agentSlots",
+        "armedSweep",
         "automaticUpdates",
         "automaticUpdatesQuietCommandSet",
         "headlessUsageRefreshIntervalMs",
         "stopFinishedChildren",
         "usagePacing",
         "usagePacingBurnFirstWindows",
+        "usagePacingExempt",
         "usagePacingGate",
         "usagePacingLowerEffort",
         "waitCheckNames",

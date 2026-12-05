@@ -13,13 +13,32 @@ Every rule fails closed: when something cannot be read or proven, the owner answ
   - Here: a run marked with the task whose first message came from the parent thread's agent. Upstream
     also marks with a new task of the parent a run that the owner, another agent or a server wake
     started after the task's result; that run is not the task's.
-  - On a linked machine: the thread's first run (the launch's own message), or a run started by a
-    message the link sent for that same thread. A run started by a client with no thread (a local
-    MCP credential, a link call that names no sender) is not the task's.
-  - A server's restart or usage-limit continuation counts as the run it continues. A wake started by
-    the server, or a manual "continue" by the owner, is not the task's.
+  - On a linked machine: the thread's first run, only when the launch's own message started it
+    (`t3_thread_launch` gives that message the thread's id), or a run started by a message the link
+    sent for that same thread. A run started by a client with no thread (a local MCP credential, a
+    link call that names no sender) or by a wait's wake is not the task's, even as the first run of
+    a thread launched with no message.
+  - Only the link session that launched a thread may name its delegating thread as the sender of a
+    message to it (`apps/server/src/fork/linkedSenderOwner.ts`, in the one fork step of
+    `ThreadManagementService.dispatch`). The sender header is the linked machine's own word, so
+    without this a second linked machine could make its turn count as the delegation's. A send naming
+    it from any other session (also the same machine's, if its link now has a new session) is
+    refused.
+  - A server restart continuation counts as the run it continues, here and there. A usage-limit
+    continuation does on a linked machine; here, while the task is open, upstream never marks that
+    run with the task (it links one only through a follow-up after the task's result), so it is
+    refused before that rule.
+  - Refused although upstream marks them with the task (fail-closed; do not "fix" them back):
+    - a run the child queues for itself (upstream: "a run the thread queues for itself continues
+      the task of the run that sent it"; its message's sender is the child, not the parent);
+    - a wake that continues a follow-up (upstream records a follow-up of the task for it; no
+      parent's message started it);
+    - a wake started by the server, and a manual "continue" by the owner.
+- `list` offers `decline` and `cancel` only for an approval the caller may answer: in a run its own
+  open task started. Any other approval (an owner-started run, a thread the caller did not delegate)
+  is `ownerOnly`, with no decisions.
 - Accept is the owner's for now: no adapter yet says that only the task's mode asked and that an
-  accept ends with this one request. `list` shows an agent only `decline` and `cancel`.
+  accept ends with this one request. `list` never offers an agent `accept`.
 
 ## Known limits (by design)
 

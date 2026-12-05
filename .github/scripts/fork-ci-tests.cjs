@@ -496,10 +496,11 @@ function gitTemplateConfig(text) {
   return out;
 }
 
-// `env` with the template and QUIET_GIT as GIT_CONFIG_KEY_n/VALUE_n after the caller's entries. A count git would
-// refuse ("x", "1e1", "2.0") is not added to: its entries are replaced, so git does not reject the whole environment.
+// A copy of `env` with the template and QUIET_GIT as GIT_CONFIG_KEY_n/VALUE_n after the caller's entries. A count git
+// would refuse ("x", "1e1", "2.0") is not added to: its entries are replaced, so git does not reject the whole
+// environment. Always a copy, with no template too: command() sets a test's TMPDIR on it, never on this runner's own.
 function quietGit(env) {
-  if (!HAS_GIT_TEMPLATE) return env;
+  if (!HAS_GIT_TEMPLATE) return { ...env };
   const have = env.GIT_CONFIG_COUNT ?? "";
   const start = /^\d{1,6}$/.test(have) ? Number(have) : 0;
   const out = {
@@ -954,9 +955,10 @@ function jobCount(env = process.env) {
 // A test's command: by extension (RUNNER), Python through UNITTEST_SHIM writing to `counts`; an own run (ownRuns())
 // with -I -B and its class, as root under `sudo -n env` (which keeps no environment, so switches, GITHUB_ACTIONS and
 // the counts file go on its line). The caller's records folder and counts file never reach the test: a test of this
-// runner must not write into them.
-function command(file, run = null, env = process.env, counts = null) {
+// runner must not write into them. `tmp`: the test's TMPDIR (not as root: this user could not remove root's files).
+function command(file, run = null, env = process.env, counts = null, tmp = null) {
   const childEnv = quietGit(env);
+  if (tmp && !run?.root) childEnv.TMPDIR = tmp;
   delete childEnv.FORK_CI_TEST_RECORDS;
   delete childEnv.FORK_CI_TEST_COUNTS;
   // A runner run by node --test (its own tests) must not hand that on: node would report to it, not to the reporters.
@@ -1076,15 +1078,17 @@ function signalGroup(pid, sig) {
 // even if it has not (a process as root this user cannot signal).
 const KILL_GRACE_MS = 5000;
 
-// Runs one test file (`run`: one of its own runs), its stdout and stderr shown together as one group when it ends, and
-// each also kept on its own (countTests()), with a Python or node test's counts (`unittest`, readCounts()) from a file
-// of this run only: a new folder each time, made here (so a run as root adds to a file this user owns), then removed.
+// Runs one test file (`run`: one of its own runs), its output shown as one group when it ends and each stream kept
+// (countTests()), with its counts (`unittest`, readCounts()) from a file in a new folder made here (so a run as root
+// adds to a file this user owns) that also holds its TMPDIR, then removed with what the test left there.
 // `limit`: seconds (fileLimit()) after which the test is stopped and fails as timed out; none without one.
 function runTest(file, run = null, { limit = null } = {}) {
   const countsDir = fs.mkdtempSync(path.join(os.tmpdir(), "fork-ci-counts-"));
   const counts = path.join(countsDir, "counts.jsonl");
   fs.writeFileSync(counts, "", { flag: "wx", mode: 0o644 });
-  const { argv, env } = command(file, run, process.env, counts);
+  const tmp = path.join(countsDir, "tmp");
+  fs.mkdirSync(tmp, { mode: 0o700 });
+  const { argv, env } = command(file, run, process.env, counts, tmp);
   const [cmd, ...args] = argv;
   const started = Date.now();
   return new Promise((resolve) => {
@@ -1133,7 +1137,11 @@ function runTest(file, run = null, { limit = null } = {}) {
         console.log(`Last ${tail.count} line(s) of ${file}${label}:\n${tail.text}`);
       }
       const unittest = readCounts(counts);
-      fs.rmSync(countsDir, { recursive: true, force: true });
+      try {
+        fs.rmSync(countsDir, { recursive: true, force: true });
+      } catch (error) {
+        console.log(`::warning file=${file}::${file} left ${countsDir}: ${error.message}`);
+      }
       resolve({
         file,
         status,
