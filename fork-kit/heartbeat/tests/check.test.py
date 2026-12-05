@@ -3,7 +3,7 @@ thread that answers as T3's activity probe. Clocks and the alert sender are the 
 
   python3 -I -B fork-kit/heartbeat/tests/check.test.py
 """
-import http.server, json, os, shutil, sys, tempfile, threading, unittest
+import http.server, json, os, shutil, socket, sys, tempfile, threading, unittest
 from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -80,10 +80,10 @@ class Home(unittest.TestCase):
         self.record()
         self.answer(200, probe_answer(self.pid))
 
-    def record(self, pid=None):
+    def record(self, pid=None, port=None, host='127.0.0.1'):
+        port = port or self.port
         with open(os.path.join(self.home, 'userdata', 'server-runtime.json'), 'w') as f:
-            json.dump({'version': 1, 'pid': pid or self.pid, 'port': self.port,
-                       'origin': f'http://127.0.0.1:{self.port}'}, f)
+            json.dump({'version': 1, 'pid': pid or self.pid, 'port': port, 'origin': f'http://{host}:{port}'}, f)
 
     def answer(self, status, body=b''):
         FakeT3.answer = (status, body)
@@ -141,12 +141,19 @@ class ServerRead(Home):
         self.assertIn('answered', self.problem())
 
     def test_a_record_with_an_ipv6_or_remote_origin_asks_loopback(self):
-        with open(os.path.join(self.home, 'userdata', 'server-runtime.json'), 'w') as f:
-            json.dump({'version': 1, 'pid': 1, 'port': 3773, 'origin': 'http://[::1]:3773'}, f)
-        self.assertEqual(read.runtime_record(self.home)[0], (1, 3773, '::1'))
-        with open(os.path.join(self.home, 'userdata', 'server-runtime.json'), 'w') as f:
-            json.dump({'version': 1, 'pid': 1, 'port': 3773, 'origin': 'http://100.64.0.1:3773'}, f)
-        self.assertEqual(read.runtime_record(self.home)[0], (1, 3773, '127.0.0.1'))
+        self.record(pid=1, port=3773, host='[::1]')
+        self.assertEqual(read.runtime_record(self.home)[0], (1, 3773, '::1', '::1'))
+        self.record(pid=1, port=3773, host='100.64.0.1')
+        self.assertEqual(read.runtime_record(self.home)[0], (1, 3773, '127.0.0.1', '100.64.0.1'))
+
+    def test_no_answer_from_a_non_loopback_origin_says_so(self):
+        """A server bound only to T3CODE_HOST=<LAN IP> never answers on loopback: the alert says why."""
+        self.server.shutdown()
+        self.server.server_close()
+        self.record(host='100.64.0.1')
+        self.assertIn('its origin is 100.64.0.1, not loopback', self.problem())
+        self.record()
+        self.assertNotIn('loopback', self.problem())
 
 
 class HeartbeatFile(Home):
@@ -179,38 +186,36 @@ class Check(Home):
         self.assertEqual((self.lines, self.sent), ([], []))
         self.assertIsNone(self.state()['episode'])
 
-    def test_server_down_alerts_once_per_episode_and_never_signals(self):
-        self.server.shutdown()
-        self.server.server_close()
+    def test_episodes_through_check_and_it_never_signals(self):
+        """judge.test.py has the rules; these rows check that cli.check feeds them its clocks, sender and state.
+        D: the recorded port refuses (the pid is alive), S: the same right after a resume, U: T3 answers."""
+        dead = socket.socket()
+        dead.bind(('127.0.0.1', 0))
+        dead_port = dead.getsockname()[1]
+        dead.close()
+        rows = (  # (reads, alert channel works, alerts sent, a line every row's journal has that many times)
+            ('D' * 10, True, 1, ('did not answer', 10)),
+            ('UDDUUU', True, 0, ('failed read', 2)),
+            ('U' + 'S' * 5, True, 0, ('not counted', 5)),
+            ('D' * 12, False, judge.MAX_TRIES, ('giving up', 1)),
+        )
         with mock.patch.object(os, 'kill', wraps=os.kill) as kill:
-            for _ in range(10):
-                self.check()
+            for reads, send_ok, alerts, (said, times) in rows:
+                with self.subTest(reads=reads, send_ok=send_ok):
+                    self.cfg['stateDir'] = tempfile.mkdtemp(dir=self.dir)
+                    self.sent, self.lines, self.send_ok = [], [], send_ok
+                    for read_ in reads:
+                        self.record(port=self.port if read_ == 'U' else dead_port)
+                        if read_ == 'S':
+                            self.clocks.tick(seconds=1, slept=3600)
+                        self.assertEqual(self.check(), 0)
+                    self.assertEqual(len(self.sent), alerts)
+                    self.assertEqual(sum(said in line for line in self.lines), times, self.lines)
+                    if alerts:
+                        self.assertIn('did not answer', self.sent[0])
+                        self.assertIn(self.state()['episode']['key'], ' '.join(self.lines))
+        self.assertTrue(kill.call_args_list)
         self.assertTrue(all(sig == 0 for (_, sig), _ in kill.call_args_list), 'only signal 0 (exists?) is sent')
-        self.assertEqual(len(self.sent), 1)
-        self.assertIn('did not answer', self.sent[0])
-        episode = self.state()['episode']
-        self.assertTrue(episode['sent'])
-        self.assertIn(episode['key'], ' '.join(self.lines))
-
-    def test_a_restart_shorter_than_reads_is_quiet(self):
-        self.check()
-        os.unlink(os.path.join(self.home, 'userdata', 'server-runtime.json'))
-        self.check()
-        self.check()
-        self.record()
-        for _ in range(3):
-            self.check()
-        self.assertEqual(self.sent, [])
-
-    def test_sleep_does_not_count(self):
-        self.check()
-        self.server.shutdown()
-        self.server.server_close()
-        for _ in range(5):
-            self.clocks.tick(seconds=1, slept=3600)     # each read comes right after a resume
-            self.check()
-        self.assertEqual(self.sent, [])
-        self.assertTrue(all('not counted' in line for line in self.lines))
 
     def test_a_stale_supervisor_heartbeat_alerts(self):
         with open(self.cfg['heartbeatFile'], 'w') as f:
@@ -219,16 +224,6 @@ class Check(Home):
             self.check()
         self.assertEqual(len(self.sent), 1)
         self.assertIn('supervisor heartbeat', self.sent[0])
-
-    def test_a_failed_alert_is_tried_again_then_given_up(self):
-        self.send_ok = False
-        self.server.shutdown()
-        self.server.server_close()
-        for _ in range(12):
-            self.check()
-        self.assertEqual(len(self.sent), judge.MAX_TRIES)
-        self.assertEqual(sum('not sent' in line for line in self.lines), judge.MAX_TRIES)
-        self.assertEqual(sum('giving up' in line for line in self.lines), 1)
 
     def test_a_stop_between_save_and_send_sends_on_the_next_run(self):
         """At least once: the episode is saved unsent before the alert; a run killed there sends it next time."""
@@ -294,11 +289,31 @@ class Main(Home):
         with self.machine(example):
             self.assertEqual(cli.settings()['reads'], example['reads'])
 
-    def test_a_bad_section_exits_2_and_says_why(self):
-        lines = []
-        with self.machine({'home': self.home, 'reads': 1}):
-            self.assertEqual(cli.main(['check'], say=lines.append), 2)
+    def test_a_check_that_cannot_run_exits_2_and_alerts_once_per_cause(self):
+        runtime = os.path.join(self.dir, 'run')
+        os.makedirs(runtime)
+        lines, sent, ok = [], [], [True]
+
+        def main(section, command='check'):
+            with self.machine(section), mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': runtime}):
+                return cli.main([command], say=lines.append,
+                                send=lambda text: (sent.append(text) or (ok[0], 'the alert command exited 1')))
+        bad = {'home': self.home, 'reads': 1, 'stateDir': self.cfg['stateDir']}
+        for _ in range(3):
+            self.assertEqual(main(bad), 2)
+        self.assertEqual(len(sent), 1)
+        self.assertIn('reads', sent[0])
         self.assertIn('reads', lines[0])
+        self.assertEqual(main(bad, 'status'), 2)
+        self.assertEqual(len(sent), 1, 'status tells the terminal only')
+        self.assertEqual(main({**bad, 'reads': 3, 'timeoutSeconds': 0}), 2)
+        self.assertEqual(len(sent), 2, 'another cause alerts again')
+        self.assertEqual(main({**bad, 'reads': 3}), 0)
+        self.assertFalse(os.path.exists(os.path.join(runtime, cli.BROKEN_NAME)), 'a check that ran forgets it')
+        ok[0] = False
+        for _ in range(5):
+            self.assertEqual(main(bad), 2)
+        self.assertEqual(len(sent), 2 + judge.MAX_TRIES, 'a failing channel is tried a bounded number of times')
 
     def test_status_changes_nothing(self):
         lines = []
