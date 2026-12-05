@@ -353,7 +353,7 @@ class SecretScanAction(unittest.TestCase):
         return p, dict(line.split("=", 1) for line in got.read_text().splitlines()) if got.exists() else {}, asked.exists()
 
     def test_earlier_heads_go_in_a_file_each_once_whatever_their_length(self):
-        # 6000 pushes: about 480 KiB of ids, far past what the environment of a program can hold (#637).
+        # 6000 ids from 3000 pushes: about 240 KiB, far past what the environment of a program can hold (#637).
         heads = [f"{i:040x}" for i in range(3000)]
         activity = "".join(f"{a}\n{b}\n" for a, b in zip(heads, heads[1:] + heads[:1]))
         p, got, asked = self.scan(head_repo="owner/repo", activity=activity)
