@@ -11,7 +11,7 @@ COMMON = os.path.join(os.path.dirname(KIT), 'common')
 sys.path[:0] = [os.path.join(KIT, 'lib'), COMMON]
 
 from golive import config, live, osadapter  # noqa: E402
-from golive import handoff  # noqa: E402
+from golive import handoff, strays  # noqa: E402
 
 # A build that takes no serving lock: the kit lets go of the owner lock at once; one that does and never claims it (a
 # test's own model): it keeps it this long.
@@ -83,6 +83,9 @@ def report(**over):
     return base
 
 
+TCP_HEAD = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n'
+
+
 class Machine:
     def __init__(self):
         self.root = os.path.realpath(tempfile.mkdtemp(prefix='golive-test-'))
@@ -93,9 +96,11 @@ class Machine:
         self.backups = self.path('backups')
         self.bin = self.path('bin')
         self.server = None
+        self.strays = []  # stray servers a test started (spawn_stray)
         self.serving = None  # the fd by which the fake launcher holds the serving lock (LAUNCHER_SERVES)
         self._saved = (config.MACHINE_FILE, config.MACHINE_OWNER, osadapter.SYSTEMCTL, osadapter.SYSTEMD_RUN,
-                       osadapter.CGROUP_FILE, os.environ.get('PATH'), handoff.CGROUP_OF, live.fork_report)
+                       osadapter.CGROUP_FILE, os.environ.get('PATH'), handoff.CGROUP_OF, strays.NET_TCP,
+                       live.fork_report)  # fork_report last (_fork_report)
         for d in (self.bin, self.backups, self.path('etc')):
             os.makedirs(d)
             os.chmod(d, 0o755)  # a umask of 002 would leave them group-writable, which the loader refuses
@@ -114,6 +119,9 @@ class Machine:
         # launcher (handoff.in_unit). A pid with no file here is not in this /proc.
         handoff.CGROUP_OF = self.path('proc/{pid}/cgroup')
         self.in_unit(os.getpid())
+        # No SSH connections to the T3 port unless a test writes some (the machine's own would count otherwise);
+        # strays: only a process given a cgroup file here can be one (any other is "cannot be placed").
+        strays.NET_TCP = (self.write('net/tcp', TCP_HEAD), self.write('net/tcp6', TCP_HEAD))
 
     def in_unit(self, pid, unit=osadapter.UNIT):
         """Process `pid` runs in `unit` as this /proc shows it (handoff.in_unit); unit None: not in this /proc."""
@@ -140,6 +148,8 @@ class Machine:
         if self.server is not None:
             kill(self.server)
             self.server = None
+        for stray in self.strays:
+            kill(stray)
         for held in [h for h in HOLDERS if h[1].args[-1].startswith(self.root + os.sep)]:
             kill(held[1])
             HOLDERS.remove(held)
@@ -155,7 +165,7 @@ class Machine:
                 except ProcessLookupError:
                     pass
         (config.MACHINE_FILE, config.MACHINE_OWNER, osadapter.SYSTEMCTL, osadapter.SYSTEMD_RUN,
-         osadapter.CGROUP_FILE, path, handoff.CGROUP_OF, live.fork_report) = self._saved
+         osadapter.CGROUP_FILE, path, handoff.CGROUP_OF, strays.NET_TCP, live.fork_report) = self._saved
         os.environ['PATH'] = path or ''
         shutil.rmtree(self.root, ignore_errors=True)
 
@@ -200,6 +210,17 @@ class Machine:
             fd = os.open(self.path('home/runtime/service-serving.lock'), os.O_RDWR | os.O_CREAT, 0o644)
             fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # a POSIX lock, as SQLite's
             self.serving = fd
+
+    def spawn_stray(self, args=None, env=None):
+        """A `serve` on this home outside the boot service, as a desktop app's SSH launch starts one: its argv
+        names `serve --base-dir <home>` (or `args`), its cgroup a login session."""
+        script = self.write('stray-serve.py', 'import time\ntime.sleep(600)\n')
+        args = ['serve', '--base-dir', self.home] if args is None else args
+        proc = subprocess.Popen([sys.executable, script, *args], stdin=subprocess.DEVNULL, env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.strays.append(proc)
+        self.in_unit(proc.pid, 'session-9.scope')
+        return proc
 
     def launcher_stopped(self):
         """The fake launcher lets go of the serving lock (the service stopped)."""

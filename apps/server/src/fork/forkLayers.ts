@@ -20,6 +20,7 @@ import * as UsageReadingsHistory from "../usage/UsageReadingsHistory.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as ActivityProbe from "./activityProbe.ts";
 import * as AgentSlotsCountFile from "./agentSlotsCountFile.ts";
+import * as ArmedSweep from "./armedSweep/ArmedSweepLayer.ts";
 import * as AssistantKeeper from "./assistantKeeper.ts";
 import * as AssistantSenderRole from "./assistantSenderRole.ts";
 import * as ChildPullRequestWatch from "./childPullRequestWatch.ts";
@@ -48,6 +49,7 @@ import * as OutsideInputMarks from "./outsideInputMarks.ts";
 import * as SteerIn from "./steerIn.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
+import * as ThreadStarters from "./threadStarters.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
 import * as WorkPanel from "./workPanel/workPanel.ts";
 
@@ -72,7 +74,7 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
  * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer and history, slot gate, usage
  * refresher, handoff, run records, result reminder, finished children's session stop, parked
  * person steers, `threadRoles` (save check, sender note, the assistant's keeper), `factsCommand`
- * runs, shared runs read, fleet usage round and orchestrator effort notice.
+ * runs, shared runs read, fleet usage round, orchestrator effort notice and thread starters.
  */
 export const layerRuntimeServices = Layer.mergeAll(
   UsagePacer.layer.pipe(Layer.provideMerge(UsageReadingsHistory.layer)),
@@ -108,6 +110,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   ModelPolicyRoutesMarker.layer,
   // An orchestrator turn that names no effort: one notice in its thread (fork issue 876).
   OrchestratorEffortNotice.layer,
+  // Which thread started a launched, created, forked or scheduled thread (fork issue 808).
+  ThreadStarters.layer,
 );
 
 /**
@@ -170,6 +174,8 @@ export const layerRoutes = Layer.mergeAll(
   PromptMirror.layer,
   // A pull request a delegated child links is watched for its parent (childPullRequestWatch; off).
   ChildPullRequestWatch.layer,
+  // Armed pull requests that cannot merge by themselves: their thread woken once per head and reason.
+  ArmedSweep.layer,
 );
 
 /**

@@ -40,6 +40,7 @@ describe("threadRoles in the server's settings file", () => {
         assistant: null,
         orchestrators: { "project-1": "thread-o" },
         subOrchestrators: { "thread-s": "thread-o" },
+        gardeners: { "thread-g": "thread-o" },
       },
     ]) {
       const settings = decodeServer({ threadRoles: roles });
@@ -62,6 +63,7 @@ describe("threadRoles in the server's settings file", () => {
           "project-5": null,
         },
         subOrchestrators: { "thread-s": "thread-o", "thread-t": 9, " ": "thread-o" },
+        gardeners: { "thread-g": "thread-o", "thread-h": "" },
       },
     });
     expect(settings.enableAgentBrowserAccess).toBe(false);
@@ -69,7 +71,19 @@ describe("threadRoles in the server's settings file", () => {
       assistant: "thread-a",
       orchestrators: { "project-1": "thread-o" },
       subOrchestrators: { "thread-s": "thread-o" },
+      gardeners: { "thread-g": "thread-o" },
     });
+  });
+
+  it("keeps a key it does not know as written, so a save here never drops a newer server's role", () => {
+    const threadRoles = {
+      assistant: "thread-a",
+      orchestrators: { "project-1": "thread-o" },
+      laterRoles: { "thread-l": { kind: "x" } },
+    };
+    const settings = decodeServer({ threadRoles });
+    expect(settings.threadRoles).toEqual(threadRoles);
+    expect(encodeServer(settings).threadRoles).toEqual(threadRoles);
   });
 
   it("reads a bad assistant as none and keeps the orchestrators", () => {
@@ -89,6 +103,13 @@ describe("threadRoles in the server's settings file", () => {
       assistant: "thread-a",
       orchestrators: {},
     });
+    // A known role that is not a map reads as none: it is not kept as written like an unknown key.
+    for (const key of ["subOrchestrators", "gardeners"]) {
+      expect(decodeRoles({ assistant: "thread-a", orchestrators: {}, [key]: "thread-g" })).toEqual({
+        assistant: "thread-a",
+        orchestrators: {},
+      });
+    }
   });
 });
 
@@ -107,6 +128,10 @@ describe("threadRoles in a save's patch", () => {
         threadRoles: { subOrchestrators: { "thread-s": "thread-o", "thread-t": null } },
       }).threadRoles,
     ).toEqual({ subOrchestrators: { "thread-s": "thread-o", "thread-t": null } });
+    expect(
+      decodePatch({ threadRoles: { gardeners: { "thread-g": "thread-o", "thread-h": null } } })
+        .threadRoles,
+    ).toEqual({ gardeners: { "thread-g": "thread-o", "thread-h": null } });
   });
 
   it("refuses a bad id instead of dropping it", () => {
@@ -117,6 +142,7 @@ describe("threadRoles in a save's patch", () => {
       { orchestrators: { "project-1": 7 } },
       { orchestrators: { "": "thread-o" } },
       { subOrchestrators: { "thread-s": "" } },
+      { gardeners: { "thread-g": 7 } },
       "thread-a",
     ]) {
       expect(() => decodePatch({ threadRoles })).toThrow();
