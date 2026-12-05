@@ -252,7 +252,59 @@ class RuleContractTest(unittest.TestCase):
             self.assertFalse(fast.rule(event(cmd), {}), cmd)
         self.assertTrue(fast.rule(event('git stash', 'Read'), {}))
         self.assertTrue(fast.rule(event('ls -la'), {}))
+
+    def test_a_read_or_grep_naming_a_secret_file_goes_to_the_hook(self):
+        """#870: rule-guard reads Read and Grep too; the fast path passes only a path that names no secret file."""
+        fx.use_machine(fx.NO_MACHINE)
+        g = fx.load_hook('rule-guard')
+        cases = [('Read', {'file_path': p}) for p in (
+            '/w/.env', '/w/.env.local', '/h/.ssh/id_ed25519', '/h/.ssh/deploy_key', '/w/x.pem', '/w/tls/a.key',
+            '/h/.netrc', '/h/.config/gh/hosts.yml', '/h/.aws/credentials', '/h/.git-credentials', '/w/x.p12',
+            '/w/src/env.ts', '/w/README.md', '/w/.env.example', '/h/.ssh/id_ed25519.pub')] + [
+            ('Grep', {'pattern': 'K', 'path': p, 'output_mode': 'content'}) for p in ('/w/.env', '/w/src')] + [
+            ('Grep', {'pattern': 'K', 'path': '/w', 'glob': '.env*', 'output_mode': 'content'})]
+        for tool, tool_input in cases:
+            with self.subTest(tool=tool, tool_input=tool_input):
+                ev = json.dumps({'session_id': 't', 'hook_event_name': 'PreToolUse', 'tool_name': tool,
+                                 'tool_input': tool_input}).encode()
+                if fast.rule(ev, {}):
+                    self.assertIsNone(g.decide_tool(tool, tool_input))
+                else:
+                    self.assertTrue(any(k in json.dumps(tool_input) for k in ('env', 'ssh', 'key', 'pem', 'p12',
+                                                                              'netrc', 'cred', 'hosts')))
+                if g.decide_tool(tool, tool_input):
+                    self.assertFalse(fast.rule(ev, {}))
+        self.assertTrue(fast.rule(json.dumps({'tool_name': 'Read', 'tool_input': {'file_path': '/w/a.ts'}}).encode(),
+                                  {}))
         self.assertFalse(fast.passes('/x/rule-guard', b'{"tool_name": ["Bash"]}', {}))
+
+    def test_globs_braces_and_other_cases_go_to_the_hook(self):
+        """#870 fix round 1: a secret file named by a glob, a brace or in another case holds no literal hint; the
+        fast path sends a glob or brace with a program that reads files, and any glob in a Read or Grep, to the hook."""
+        fx.use_machine(fx.NO_MACHINE)
+        g = fx.load_hook('rule-guard')
+        for cmd in ('cat .e*', 'cat .en?', 'cat .[e]nv', 'cat *.pe?', 'head ~/.aws/cred*', 'cat .e{nv,x}', 'cat .ENV',
+                    'tee < .e*', 'echo "$(< .e*)"', 'cp .e* /dev/stdout', 'cat ~/.ssh/*'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(g.decide(cmd, '/tmp'), cmd)
+                self.assertFalse(fast.rule(event(cmd), {}), cmd)
+        for tool_input in ({'pattern': 'K', 'path': '/w', 'glob': '.e*', 'output_mode': 'content'},
+                           {'pattern': 'K', 'path': '/w', 'glob': '*.{env,ts}', 'output_mode': 'content'},
+                           {'file_path': '/repo/.ENV'}):
+            with self.subTest(tool_input=tool_input):
+                ev = json.dumps({'tool_name': 'file_path' in tool_input and 'Read' or 'Grep',
+                                 'tool_input': tool_input}).encode()
+                self.assertFalse(fast.rule(ev, {}))
+        for cmd in ('ls *.ts', 'echo "${X}"', 'vite build'):   # no program that reads files: still fast
+            with self.subTest(cmd=cmd):
+                self.assertTrue(fast.rule(event(cmd), {}), cmd)
+
+    def test_the_fast_read_words_hold_every_program_the_guard_reads_with(self):
+        fx.use_machine(fx.NO_MACHINE)
+        g = fx.load_hook('rule-guard')
+        for word in sorted(g.READERS | g.STDIN_READERS | {'cp', 'dd'}):
+            with self.subTest(word=word):
+                self.assertTrue(fast.READ_WORDS.search(f'{word} x*'), word)
 
     def test_the_machines_names_are_words_too(self):
         with tempfile.TemporaryDirectory() as d:
