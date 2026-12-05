@@ -710,7 +710,10 @@ class ForkConfig(unittest.TestCase):
                      '.github/fork-actions-policies.json', '.github/scripts/fork-contracts.test.py',
                      '.github/workflows/new.yml', '.github/new-folder/x.json', '.github/new.md', 'fork-ci/new.txt',
                      'fork-kit/review/lib/review_kit.py', 'fork-kit/gh-apps/libexec/x', 'fork-kit/review/SKILL.md',
-                     'docs/fork/gate-trust.md'):
+                     'docs/fork/gate-trust.md',
+                     # the follow config names upstream for fork-follow and the seam count (#854); the old upstream
+                     # file is gone, and re-added beside it every seam count is refused, so adding it back is gated too
+                     '.github/fork-follow.json', '.github/fork-upstream.json'):
             with self.subTest(path):
                 j = self.judge(path)
                 self.assertEqual((j.weight, j.lenses), ('critical', self.critical.lenses))
