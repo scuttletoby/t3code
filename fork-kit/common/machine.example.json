@@ -73,6 +73,13 @@
     "stopLimitSeconds": 1800,
     "rehearsalMaxAgeHours": 72
   },
+  "heartbeat": {
+    "home": "/srv/example/t3-home",
+    "reads": 3,
+    "timeoutSeconds": 10,
+    "heartbeatFile": "/srv/example/t3-home/userdata/supervisor-heartbeat.json",
+    "stateDir": "~/.local/state/t3-heartbeat"
+  },
   "pc-agents": {
     "organization": "Example home lab",
     "t3Version": "0.1.9",
