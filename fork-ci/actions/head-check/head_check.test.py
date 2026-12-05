@@ -796,6 +796,64 @@ class PathRules(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn('the path rules decide: light, lenses none', out)
 
+    def test_a_pin_bump_takes_the_pin_only_lenses(self):   # #1714: read from git, one sha in several workflow files
+        cfg = review_cfg(pin_only={'lenses': ['code']})
+
+        def tree(sha, tag, **more):
+            step = f'      - uses: owner/ci/fork-ci/actions/docs-scope@{sha} # {tag}\n'
+            pins = {'.github/workflows/a.yml': 'on: push\njobs:\n  a:\n    steps:\n' + step,
+                    '.github/workflows/b.yml': 'on: push\njobs:\n  b:\n    steps:\n' + step + step,
+                    '.github/fork-ci.json': json.dumps({'repo': 'owner/ci', 'sha': sha, 'tag': tag}, indent=2) + '\n'}
+            return base_files(cfg_raw=cfg, **{**PROMPTS, **self.STORE, **pins, **more})
+        base = self.w.commit(tree(A, 'ci/v40'), [self.m0])
+        head = self.w.commit(tree(B, 'ci/v49'), [base])
+        code, out = self.check(base, head, ['code'])
+        self.assertEqual(code, 0, out)
+        self.assertIn('the path rules decide: pin-only, lenses code (every changed line moves the fork CI pin from '
+                      'ci/v40 to ci/v49; by path: critical, lenses data-1, data-2, code (3 changed paths', out)
+        more = self.w.commit(tree(B, 'ci/v49', **{'src/app.py': 'a\n'}), [base])   # one more file: judged by path
+        code, out = self.check(base, more, ['code'])
+        self.assertEqual(code, 1, out)
+        self.assertIn('required lens without a read: data-1, data-2', out)
+
+    def pin_tree(self, workflow, **more):
+        cfg = review_cfg(pin_only={'lenses': ['code']})
+        pin = json.dumps({'repo': 'owner/ci', 'sha': A, 'tag': 'ci/v40'}) + '\n'
+        return base_files(cfg_raw=cfg, **{**PROMPTS, **self.STORE, '.github/workflows/ci.yml': workflow,
+                                          '.github/fork-ci.json': pin, **more})
+
+    def test_a_pin_bump_is_judged_against_the_base_it_merges_into(self):   # round 1, Sol blocker 2
+        # The base moves the pin line into run-name text after the branch point. The head's diff against the merge
+        # base is still one pin swap, and git merges the two cleanly: the merge changes the run name, not a pin.
+        pin = '    uses: owner/ci/.github/workflows/w.yml@{} # {}\n'
+        rest = '    with:\n      x: 1\n{}  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo b\n'
+        before = 'name: CI\non: push\njobs:\n  a:\n' + pin + rest.format('')
+        after = 'name: CI\nrun-name: |\n  a:\n' + pin + rest.format('on: push\njobs:\n')
+        b0 = self.w.commit(self.pin_tree(before.format(A, 'ci/v40')), [self.m0])
+        head = self.w.commit(self.pin_tree(before.format(B, 'ci/v49')), [b0])
+        code, out = self.check(b0, head, ['code'])   # on the base it branched from: pin-only
+        self.assertEqual(code, 0, out)
+        self.assertIn('pin-only, lenses code (every changed line moves the fork CI pin from ci/v40 to ci/v49', out)
+        b1 = self.w.commit(self.pin_tree(after.format(A, 'ci/v40')), [b0])
+        merged = World.git(self.w.work, 'merge-tree', '--write-tree', b1, head)   # clean: the base and head hunks
+        self.assertIn(B, World.git(self.w.work, 'show', f'{merged.split()[0]}:.github/workflows/ci.yml'))
+        code, out = self.check(b1, head, ['code'])
+        self.assertEqual(code, 1, out)
+        self.assertIn(f'not pin-only: the base {b1[:12]} changed .github/workflows/ci.yml since the merge base '
+                      f'{b0[:12]}', out)
+        self.assertIn('required lens without a read: data-1, data-2', out)
+
+    def test_a_pin_file_over_the_cap_is_not_read(self):   # round 1, Sol minor: bounded before any blob is read
+        pin = 'on: push\njobs:\n  a:\n    uses: owner/ci/.github/workflows/w.yml@{} # {}\n'
+        pad = '# ' + 'x' * 98 + '\n'
+        big = pad * (H.review_judge.MAX_PIN_FILE_BYTES // len(pad) + 1)
+        base = self.w.commit(self.pin_tree(pin.format(A, 'ci/v40') + big), [self.m0])
+        head = self.w.commit(self.pin_tree(pin.format(B, 'ci/v49') + big), [base])
+        code, out = self.check(base, head, ['code'])
+        self.assertEqual(code, 1, out)
+        self.assertIn(f'not pin-only: .github/workflows/ci.yml is over the {H.review_judge.MAX_PIN_FILE_BYTES} bytes',
+                      out)
+
     def test_the_rules_are_the_bases_never_the_heads(self):   # a head that weakens the rules is judged by the old ones
         base = self.base()
         weak = review_cfg(rules=[{'name': 'ci', 'weight': 'critical', 'paths': ['ci/**'],

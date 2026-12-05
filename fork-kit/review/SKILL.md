@@ -30,7 +30,13 @@ weight any changed path hits decides. The tiers, with their defaults (the gate's
 
 **Always critical** (the gate's built-in protected paths, whatever rule they fall under): the queue config file, every
 lens prompt file named in the review block's `lenses`, and `.github/workflows/**`. A comment-only change takes its
-path's tier.
+path's tier. One exception, only when the review block has the optional `pin_only` key: a change whose every changed
+line moves the fork CI pin (a job's or step's `uses: ...@<sha> # ci/vN`, a checkout's `ref:`, the pin file, the project
+index; sha and tag only, to a higher tag of the fork CI repository the base names) takes that key's lenses instead,
+plus those of any rule of the project's own that matches the files (not the catch-all), and the plan's `why:` starts
+with `pin-only`. Anything else in the change, a base that changed those files since the branch point, or a plan from
+`--changes` (names only), and the path tiers apply. That lens alone reads the release: it confirms the new sha is the
+commit the new `ci/vN` tag names in the fork CI repository and that the move is an upgrade (REVIEW.md).
 
 **Path rules are a floor.** Content touching stored data, threads, cross-process messages, permissions, wire
 protocols, deploy tooling or shared libraries is at least normal; content that can lose, duplicate or lock out user
