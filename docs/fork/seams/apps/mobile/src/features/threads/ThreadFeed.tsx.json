@@ -1,0 +1,24 @@
+{
+  "why": "The assistant's thread is drawn as texting on the phone (#879 item 18; fork/assistantLook), as on the web (item 17): one import; one hook call in ThreadFeed, read with the other hooks; one prop through renderFeedEntry (its type field, and a spread after upstream's own props that also narrows the markdown width inside a bubble); one style and one face element on the assistant reply row; and at the top of renderFeedEntry a send_to_user row is drawn through the assistant reply row. While the thread does not hold the assistant role now or the device's switch is off, the hook returns the off look: the style is undefined, the face renders nothing, the spread adds only the prop and the send_to_user row is upstream's, so every row is upstream's. The user's own messages keep upstream's bubbles. The look is also one field of the list's listAppearanceData (its extraData), so a switch flip or a role move redraws the rows already drawn. Announced (cards beside the face, #879 item 18's later part): in renderFeedEntry, after the send_to_user line, a card row the assistant shows (a visual, an MCP app, an open secret, link or feedback card) is drawn again through renderFeedEntry with the off look and the column's narrower width, inside a fork wrapper that sits it after the face; in getFixedItemSize, before upstream's html-render size, a visual's fixed height at that narrower width; and after upstream's size-cache effect, one fork hook that clears the list's size cache when the look flips while the feed holds a visual. Off, the card helper and the height helper return undefined and the hook clears nothing, so every row and size is upstream's.",
+  "added": [
+    "import * as ForkAssistantLook from \"../../fork/assistantLook/ForkAssistantLook\"; // Fork (assistant look)",
+    "readonly forkAssistantLook: ForkAssistantLook.Look; // Fork (assistant look)",
+    "const forkReply = ForkAssistantLook.sentAsReply(info, props); // Fork (assistant look)",
+    "if (forkReply) return renderFeedEntry(...forkReply); // Fork (assistant look)",
+    "const forkAssistantLook = ForkAssistantLook.useLook(props.environmentId, props.threadId); // Fork (assistant look)",
+    "...ForkAssistantLook.rowProps(forkAssistantLook, markdownContentWidth), // Fork (assistant look)",
+    "style={props.forkAssistantLook.bubble}",
+    "<ForkAssistantLook.Face look={props.forkAssistantLook} />",
+    "forkAssistantLook, // Fork (assistant look): a flip redraws drawn rows"
+  ],
+  "announced": {
+    "since": "2026-11-30",
+    "added": [
+      "const forkCard = ForkAssistantLook.cardBesideFace(info, props); // Fork (assistant look)",
+      "if (forkCard) return <ForkAssistantLook.BesideFace row={renderFeedEntry(...forkCard)} />; // Fork (assistant look)",
+      "const forkHeight = ForkAssistantLook.cardRowHeight(entry, forkAssistantLook, contentWidth); // Fork (assistant look)",
+      "if (forkHeight !== undefined) return forkHeight; // Fork (assistant look)",
+      "ForkAssistantLook.useClearSizesOnLookChange(forkAssistantLook, hasHtmlRenders, listRef); // Fork (assistant look)"
+    ]
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "why": "#532: the MCP profile a linked environment carries in delegatedFrom is left out of the input schema agents see (fork/advertisedMachineFields.ts): only a machine sets it, so no thread pays tokens for it and upstream's agentContextBudget.json stays upstream's. Decoding still reads it. Tested in apps/server/src/fork/remoteMcpProfile.test.ts and upstream's AgentContextBudget.test.ts.",
+  "added": [
+    "import { withoutMachineOnlyFields } from \"../fork/advertisedMachineFields.ts\"; // Fork: MCP profile carry",
+    "result = withoutMachineOnlyFields(result); // Fork: a field only a linked machine sets"
+  ]
+}

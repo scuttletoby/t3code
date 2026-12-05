@@ -1,0 +1,7 @@
+{
+  "why": "t3_environment_read returns this machine's facts beside upstream's fields, for an agent choosing a machine (placement design row P3, facts out): hostResources (CPU, cores, memory; the result field of upstream PR #34293, closed there unmerged) and the fork's placement (declared labels, and running agents, slots free and the memory floor read from the agent slot gate's status, or available false with a reason when the gate cannot be read), all from fork/environmentFacts.ts. A linked machine's read is forwarded as before and returns that machine's facts.",
+  "added": [
+    "import * as EnvironmentFacts from \"../../../fork/environmentFacts.ts\"; // Fork (P3): facts out",
+    "...(yield* EnvironmentFacts.read), // Fork (P3): facts out"
+  ]
+}

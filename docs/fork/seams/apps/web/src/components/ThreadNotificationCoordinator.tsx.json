@@ -1,0 +1,6 @@
+{
+  "why": "The browser's alert for a failed run skips a run marked stop-requested, as its completion alert already does: a handoff write turn that ends failed stays quiet (fork/handoff/handoffShell.ts marks it; fork issue #836). Upstream sets the same mark on any run that was asked to stop (a person's Stop, a parent agent's stop, the handoff's write-turn timeout), so such a run that ends failed is quiet too, as it already was when it completed.",
+  "added": [
+    "if (status === \"failed\" && rawThread.latestRunStopRequested === true) status = \"ready\"; // Fork: a quiet handoff write turn (fork/handoff)"
+  ]
+}

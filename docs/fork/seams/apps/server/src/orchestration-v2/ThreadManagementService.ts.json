@@ -1,0 +1,22 @@
+{
+  "why": "An awaited t3_background_wait on a task that already ended answers with that task under a new \"ended\" field (its status and summary), read from the ended-task memory the Claude adapter fills (fork/backgroundWait.ts), instead of refusing it unmatched (#1094, F7). Additions only. The model policy backstop (fork issue 876, M4): every thread command an agent dispatches through an MCP call (a calling thread here, or a linked machine's agent) that names a model, or forks a thread onto its source's model, is checked against modelPolicy before it is dispatched, unless the call's own route already checked its picks. One import and one step in dispatch, beside upstream's own check of the target instance; the logic is in apps/server/src/fork/modelPolicyBackstop.ts. Also #870: an agent's settle of its own orchestrator thread mid-turn is checked by the same backstop when it is asked, not only when the deferred settle is dispatched at the end of the turn, so the agent's call is refused at once instead of the settle failing silently later. One check before upstream's settleAfterRun in settleThread; tested in apps/server/src/fork/orchestratorSettleGuard.test.ts.",
+  "added": [
+    "import * as BackgroundWait from \"../fork/backgroundWait.ts\"; // Fork: background wait (F7)",
+    "const ended = yield* BackgroundWait.read(providerThread, input.taskIds, matched); // Fork: background wait (F7)",
+    "if (ended.length > 0) return BackgroundWait.result(input.taskIds, matched, ended); // Fork: background wait (F7)",
+    "import * as ModelPolicyBackstop from \"../fork/modelPolicyBackstop.ts\"; // Fork: model policy backstop",
+    "Effect.andThen(ModelPolicyBackstop.check(command, orchestrator, receipts, serverSettings)), // Fork: model policy backstop"
+  ],
+  "announced": {
+    "since": "2026-12-05",
+    "added": [
+      "// Fork: the deferred settle is checked now, while the agent's call can still be told.",
+      "yield* ModelPolicyBackstop.check(",
+      "{ type: \"thread.settle\", commandId: input.commandId, threadId: input.threadId },",
+      "orchestrator,",
+      "receipts,",
+      "serverSettings,",
+      "); // Fork: #870, a mid-turn settle is refused at once"
+    ]
+  }
+}

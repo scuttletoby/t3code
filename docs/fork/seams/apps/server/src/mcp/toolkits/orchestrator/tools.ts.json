@@ -1,0 +1,11 @@
+{
+  "why": "t3_background_wait's result may carry the \"ended\" field: tasks that had already ended, with their status and summary (fork/backgroundWait.ts, #1094, F7). Still announced, not spent: the taskId alias of taskIds. Advertising it grows upstream's tool-list budget (agentContextBudget.json stays upstream's), and McpHttpServer refuses an argument it does not advertise. Additions only.",
+  "added": [
+    "import * as BackgroundWait from \"../../../fork/backgroundWait.ts\"; // Fork: background wait (F7)",
+    ".setSuccess(BackgroundWait.Success) // Fork: background wait (F7)"
+  ],
+  "announced": {
+    "since": "2026-11-28",
+    "added": [".setParameters(BackgroundWait.Parameters) // Fork: background wait (F7)"]
+  }
+}
