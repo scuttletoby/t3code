@@ -2,6 +2,8 @@
 import { T3_CODE_ORCHESTRATION_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 
+import * as RuntimeInstructions from "@t3tools/provider-core/server/runtimeInstructions";
+
 export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
 
 export const T3_MCP_URL_ENV = "T3_MCP_URL";
@@ -26,6 +28,7 @@ const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
 const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_INSTRUCTIONS)};
+const AGENT_WORKFLOW_INSTRUCTIONS = ${JSON.stringify(RuntimeInstructions.AGENT_WORKFLOW_INSTRUCTIONS)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
@@ -309,6 +312,39 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     },
   });
 
+  // An image whose declared type disagrees with its bytes makes Anthropic reject the request, and it
+  // stays in history. Relabel every image from its bytes before each model call, including older ones.
+  const imageMimeType = (data: string): string | undefined => {
+    const bytes = Buffer.from(data.slice(0, 16), "base64");
+    const startsWith = (signature: readonly number[], offset = 0) =>
+      signature.every((byte, index) => bytes[offset + index] === byte);
+    if (startsWith([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
+    if (startsWith([0xff, 0xd8, 0xff])) return "image/jpeg";
+    if (startsWith([0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) || startsWith([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]))
+      return "image/gif";
+    if (startsWith([0x52, 0x49, 0x46, 0x46]) && startsWith([0x57, 0x45, 0x42, 0x50], 8)) return "image/webp";
+    return undefined;
+  };
+  pi.on("context", (event) => {
+    let changed = false;
+    const messages = event.messages.map((message) => {
+      const content = (message as { content?: unknown }).content;
+      if (!Array.isArray(content)) return message;
+      let relabelled = false;
+      const next = content.map((block) => {
+        if (block?.type !== "image" || typeof block.data !== "string") return block;
+        const mimeType = imageMimeType(block.data);
+        if (mimeType === undefined || mimeType === block.mimeType) return block;
+        relabelled = true;
+        return { ...block, mimeType };
+      });
+      if (!relabelled) return message;
+      changed = true;
+      return { ...message, content: next };
+    });
+    if (changed) return { messages };
+  });
+
   pi.on("before_provider_request", (event, ctx) => {
     const payload = event.payload;
     if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return;
@@ -560,9 +596,11 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     const sections = event.systemPromptOptions?.sections;
     if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
       // A full prompt override bypasses Pi's later section rendering.
+      sections.t3_code_agent_workflow = AGENT_WORKFLOW_INSTRUCTIONS;
       sections.t3_code_orchestration = instructions;
       return undefined;
     }
+    event = { ...event, systemPrompt: event.systemPrompt + "\\n\\n" + AGENT_WORKFLOW_INSTRUCTIONS };
     return { systemPrompt: event.systemPrompt + "\\n\\n" + instructions };
   });
 }

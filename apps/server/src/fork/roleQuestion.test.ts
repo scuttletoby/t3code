@@ -68,7 +68,9 @@ const kept = (extra: Partial<RoleQuestionInput> = {}): OwnerQuestionRecord => {
 describe("roleHeldBy", () => {
   it("reads the assistant and a project's orchestrator", () => {
     assert.strictEqual(roleHeldBy(roles, thread(assistantId)), "assistant");
+    assert.strictEqual(roleHeldBy(roles, thread(assistantId), false), null);
     assert.strictEqual(roleHeldBy(roles, thread(orchestratorId)), "orchestrator");
+    assert.strictEqual(roleHeldBy(roles, thread(orchestratorId), false), "orchestrator");
   });
 
   it("gives no role to another thread, no setting or no thread", () => {
@@ -177,6 +179,21 @@ describe("answerOwnerQuestion", () => {
     if (plan.type !== "answered") return;
     assert.include(plan.message, "- Which branch? main, next");
     assert.include(plan.message, "- Why? (no answer)");
+  });
+
+  it("turns an answer that is not text into text, as upstream's Claude answers do", () => {
+    const record = kept({ questions: [which, why] });
+    const plan = answerOwnerQuestion(record, { which: 42, why: true }, at);
+    assert.strictEqual(plan.type, "answered");
+    if (plan.type !== "answered") return;
+    assert.include(plan.message, "- Which branch? 42");
+    assert.include(plan.message, "- Why? true");
+    // A list keeps its text items only, as upstream's does; null is no answer.
+    const listed = answerOwnerQuestion(record, { which: ["main", 7], why: null }, at);
+    assert.strictEqual(listed.type, "answered");
+    if (listed.type !== "answered") return;
+    assert.include(listed.message, "- Which branch? main");
+    assert.include(listed.message, "- Why? (no answer)");
   });
 
   it("refuses an empty answer and one for a question the record has not", () => {

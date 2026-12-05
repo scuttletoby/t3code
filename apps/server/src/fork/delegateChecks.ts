@@ -45,8 +45,10 @@ import * as LaunchMcpProfile from "./launchMcpProfile.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
 import * as PlacedWorktree from "./placedWorktree.ts";
 import * as PlacementAdvice from "./placementAdvice.ts";
+import * as PacingExemption from "./pacingExemption.ts";
 import { readPlacementForThisOs } from "./placementRead.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
+import * as SteerIn from "./steerIn.ts";
 
 /** A checked delegation target (the same shape as the service's resolved target). */
 export interface DelegateTarget {
@@ -155,10 +157,9 @@ export interface DelegateChecks {
     input: AfterWorkspaceInput,
   ) => Effect.Effect<DelegateHold, OrchestratorMcpFailure, Scope.Scope>;
   /**
-   * `create_threads`, per thread before its dispatch. A caller with a narrower MCP profile than
-   * `all` is refused a thread that would get more (`launchMcpProfile.ts`): it has no parent. A
-   * thread that starts a run takes an agent slot last, on the final target, or is refused
-   * `slots_full` (`agentSlotRoutes.ts`).
+   * `create_threads`, per thread before its dispatch: the MCP profile check, the account order
+   * (`usage/accountOrder.ts`) for a thread with no named instance, the model policy, and last the
+   * agent slot on the final target, refused `slots_full` (`agentSlotRoutes.ts`).
    */
   readonly beforeCreateThread: (
     input: BeforeCreateThreadInput,
@@ -182,12 +183,30 @@ export interface DelegateChecks {
   ) => Effect.Effect<PlacedWorktree.RemoteWorktreeSpread, OrchestratorMcpFailure>;
   /**
    * A remote task's status: what its thread on the linked machine waits on, read from that
-   * machine (fork/remoteTaskPrompts.ts). Spread over upstream's fixed `false`/`null`.
+   * machine (fork/remoteTaskPrompts.ts). Spread over upstream's fixed `false`/`null`. After a
+   * wait a person's steer ended it also says why, ahead of its own `next` (fork/steerIn.ts):
+   * upstream returns a remote task's read before the `steerNote` seat.
    */
   readonly remotePrompts: (
     task: OrchestrationV2Subagent,
     status: OrchestratorMcpDelegateTaskResult["status"],
   ) => Effect.Effect<Partial<RemoteTaskPrompts.StatusReport>>;
+  /**
+   * `delegate_task`'s blocking wait (upstream's `waitForTask`): ends as a timeout does once a
+   * person's steer arrives for the waiting thread, which reads it only after the call returns
+   * (fork/steerIn.ts).
+   */
+  readonly steerEndsWait: <A, E, R>(
+    scope: { readonly thread: { readonly threadId: ThreadId } },
+    taskId: string,
+    wait: Effect.Effect<Option.Option<A>, E, R>,
+  ) => Effect.Effect<Option.Option<A>, E, R>;
+  /** The read after a wait {@link steerEndsWait} ended says so in its `next`. */
+  readonly steerNote: <A extends { readonly next?: string | undefined }>(
+    scope: { readonly thread: { readonly threadId: ThreadId } },
+    taskId: string,
+    read: A,
+  ) => Effect.Effect<A>;
 }
 
 /**
@@ -197,6 +216,17 @@ export interface DelegateChecks {
 export const promptEndsWait = (
   result: Pick<OrchestratorMcpDelegateTaskResult, "pendingSecretRequests">,
 ): boolean => (result.pendingSecretRequests?.length ?? 0) > 0;
+
+/** A later thread of a `create_threads` call, as the account order decided it before the slot check. */
+interface PlannedThread {
+  /** {@link selectionKey} of the target the decision started from. */
+  readonly from: string;
+  readonly target: DelegateTarget;
+  readonly note?: string | undefined;
+}
+
+/** A target's model selection as one comparable value (instance, model and options). */
+const selectionKey = (target: DelegateTarget) => JSON.stringify(target.modelSelection);
 
 const failure = (code: OrchestratorMcpFailure["code"], message: string) =>
   new OrchestratorMcpFailure({ code, message });
@@ -334,7 +364,10 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   const checkPick = yield* ModelPolicyCheck.makePickCheck;
   const remoteStatus = yield* RemoteTaskPrompts.makeStatusReport();
   const placementAdvice = yield* PlacementAdvice.make();
+  /** Issue labels for `usagePacingExempt.issueLabels`, cached (`pacingExemption.ts`). */
+  const labelsIn = yield* PacingExemption.makeLabelReader();
   const remoteWorktree = yield* PlacedWorktree.makeRemoteWorktree();
+  const steerCuts = SteerIn.makeTaskWaitCuts(threadManagement);
   const profileById = yield* makeThreadMcpProfilesById;
   const assistantMarks = yield* makeAssistantThreadMarks;
   /**
@@ -396,6 +429,15 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     withOwnOptions(target, requested) === target
       ? Effect.succeed(target)
       : Effect.map(ownOptionsOn, (on) => (on ? withOwnOptions(target, requested) : target));
+  /** {@link ownTarget} on settings already read (a failed read counts as a policy that is on). */
+  const ownTargetOn = (
+    target: DelegateTarget,
+    requested: OrchestratorMcpTarget | undefined,
+    settings: Option.Option<ServerSettingsValue>,
+  ) =>
+    Option.match(settings, { onNone: () => true, onSome: policyOn })
+      ? withOwnOptions(target, requested)
+      : target;
 
   /**
    * The same model, options and runtime mode as `input.target` on another instance this project may
@@ -430,11 +472,13 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
         .pipe(Effect.result);
     return Effect.fnUntraced(function* (
       candidate: ServerProvider["instanceId"],
-    ): Effect.fn.Return<UsagePacingGate.TargetOn<DelegateTarget>> {
-      const enabled = yield* threadManagement.isProviderInstanceEnabledForProject({
-        projectId: input.parent.thread.projectId,
-        instanceId: candidate,
-      });
+    ): Effect.fn.Return<UsagePacingGate.TargetOn<DelegateTarget>, AccountOrder.SettingsUnreadable> {
+      const enabled = yield* AccountOrder.projectAllows(
+        threadManagement.isProviderInstanceEnabledForProject({
+          projectId: input.parent.thread.projectId,
+          instanceId: candidate,
+        }),
+      );
       if (!enabled) return { cannot: "this project turned it off" };
       let resolved = yield* sameTaskOn(candidate, providers);
       const missing = (result: typeof resolved) =>
@@ -507,8 +551,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   /**
    * The account order (`accountOrder`, empty by default): a task with no named instance, on a spent
    * account, moves to the first account in the order with room that can run it. Unknown usage takes
-   * no work; with no room anywhere the task stays (holding is the pacing gate's call). The parent's
-   * project may have its own order, which replaces the server's (an empty one moves nothing).
+   * no work; with no room anywhere, or settings a candidate's check cannot read, the task stays
+   * (holding is the pacing gate's call). A project's own order replaces the server's.
    */
   const orderTarget = Effect.fn("DelegateChecks.orderTarget")(function* (
     input: BeforeWorkspaceInput,
@@ -532,15 +576,15 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
         }),
       targetOn: targetOnFor(input, settings, providers, nowMs, true),
       work: "this task",
-    });
+    }).pipe(Effect.catchTags({ SettingsUnreadable: () => Effect.undefined }));
     return moved === undefined
       ? unchanged
       : { target: moved.target ?? input.target, note: moved.note };
   });
 
   /**
-   * The usage pacing gate (`usagePacingGate` setting, off by default). A setting or a pace that
-   * cannot be read lets the task through as asked. The pacer moves a task only to a target with
+   * The usage pacing gate (`usagePacingGate` setting, off by default). A setting (also one a
+   * candidate's project check reads) or a pace that cannot be read lets the task through as asked. The pacer moves a task only to a target with
    * the same runtime mode, so the mode the caller checked on the requested target still holds, and
    * only within the account order that applies to the task, when one is set.
    */
@@ -557,6 +601,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     // Read after the target lookup, so any refresh or folder scan it ran is in the list.
     const providers = withFolderModels(yield* providerRegistry.getProviders, input.cwd);
     const provider = providers.find((candidate) => candidate.instanceId === instanceId);
+    // What server code started this for (a lens, a queue item's issue); none for an agent's call.
+    const tie = yield* PacingExemption.CurrentPacingTie;
     const outcome = yield* UsagePacingGate.decide({
       mode: settings.usagePacingGate,
       lowerEffort: settings.usagePacingLowerEffort,
@@ -576,7 +622,13 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
           onSome: (pacer) => pacer.paceOf(id).pipe(Effect.orElseSucceed(() => undefined)),
         }),
       targetOn: targetOnFor(input, settings, providers, nowMs, mayScan),
-    });
+      exemption: PacingExemption.exemptionOf(
+        settings.usagePacingExempt,
+        tie,
+        labelsIn(input.parent.thread.projectId),
+      ),
+    }).pipe(Effect.catchTags({ SettingsUnreadable: () => Effect.undefined }));
+    if (outcome === undefined) return { target: input.target };
     switch (outcome.action) {
       case "hold":
         return yield* failure("usage_pacing_hold", outcome.message);
@@ -602,6 +654,110 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
           ...(outcome.note === undefined ? {} : { note: outcome.note }),
         };
     }
+  });
+
+  /**
+   * `create_threads`: the account order of {@link orderTarget} for one new thread, on the thread's
+   * own runtime mode. The reply has no place for a note, so a move or a stay goes to the log. The
+   * call gives no folder: a model only the folder's own provider config adds is not looked for,
+   * so such a thread stays where it is. A settings read that fails moves nothing.
+   */
+  const orderOneThread = (
+    input: Pick<BeforeCreateThreadInput, "parent" | "requested">,
+    request: OrchestratorMcpCreateThreadRequest | undefined,
+    target: DelegateTarget,
+    settings: ServerSettingsValue,
+  ) =>
+    orderTarget(
+      {
+        isRetry: false,
+        parent: input.parent,
+        requested: input.requested,
+        runtimeMode: request?.runtimeMode,
+        cwd: undefined,
+        target,
+      },
+      settings,
+    );
+
+  /**
+   * The order's decision for each later thread with a prompt of a `create_threads` call, made once
+   * by the call's first new thread, before its slot check: the check counts each one on the account
+   * it is moved to, and each one then starts there (when it resolves to the same target as here).
+   * Keyed by the call's batch, so a call that runs again decides again; memory only.
+   */
+  const batchPlans = new WeakMap<
+    ReadonlyArray<OrchestratorMcpCreateThreadRequest>,
+    ReadonlyMap<number, PlannedThread>
+  >();
+  const planBatch = Effect.fn("DelegateChecks.planBatch")(function* (
+    input: BeforeCreateThreadInput,
+    settings: Option.Option<ServerSettingsValue>,
+  ) {
+    const known = batchPlans.get(input.child.batch);
+    if (known !== undefined) return known;
+    const plan = new Map<number, PlannedThread>();
+    // Nothing moves without an order (or with settings that cannot be read): the check counts
+    // each thread where it asks to run, as before.
+    if (
+      Option.isNone(settings) ||
+      (orderThatApplies(settings.value, input.parent.thread.projectId) ?? []).length === 0
+    ) {
+      return plan;
+    }
+    const later = input.child.batch.flatMap((request, index) =>
+      index > input.child.index &&
+      request.prompt !== undefined &&
+      request.target?.providerInstanceId === undefined
+        ? [{ request, index }]
+        : [],
+    );
+    if (later.length > 0) {
+      const providers = yield* providerRegistry.getProviders;
+      for (const { request, index } of later) {
+        // A target that does not resolve here fails at its own turn; it is counted as it asks.
+        const resolved = yield* host
+          .resolveTarget({ parent: input.parent, target: request.target, providers })
+          .pipe(Effect.option);
+        if (Option.isNone(resolved)) continue;
+        const from = ownTargetOn(resolved.value, request.target, settings);
+        const ordered = yield* orderOneThread(
+          { parent: input.parent, requested: request.target },
+          request,
+          from,
+          settings.value,
+        );
+        plan.set(index, { from: selectionKey(from), ...ordered });
+      }
+    }
+    batchPlans.set(input.child.batch, plan);
+    return plan;
+  });
+
+  const orderCreateThread = Effect.fn("DelegateChecks.orderCreateThread")(function* (
+    input: BeforeCreateThreadInput,
+    target: DelegateTarget,
+    settings: Option.Option<ServerSettingsValue>,
+    plan: ReadonlyMap<number, PlannedThread>,
+  ) {
+    if (Option.isNone(settings)) return target;
+    const planned = plan.get(input.child.index);
+    const ordered =
+      planned !== undefined && planned.from === selectionKey(target)
+        ? planned
+        : yield* orderOneThread(
+            input,
+            input.child.batch[input.child.index],
+            target,
+            settings.value,
+          );
+    if (ordered.note !== undefined) {
+      yield* Effect.logInfo("create_threads: account order", {
+        threadId: input.child.threadId,
+        note: ordered.note,
+      });
+    }
+    return ordered.target;
   });
 
   /** The account order, then the pacing gate on the task where the order left it. */
@@ -757,9 +913,15 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
         ),
       ),
     // Placement (P1) adds its check here. The MCP profile check is first: a refusal starts nothing.
+    // The account order moves a thread with no named instance off a spent account, before the
+    // model policy and the slot see the final target.
     // The slot is last, on the final target; a retry of an accepted creation starts nothing new.
     beforeCreateThread: (input) => {
-      const slot = (target: DelegateTarget, retry: AgentSlotRoutes.CreateThreadSlot["retry"]) =>
+      const slot = (
+        target: DelegateTarget,
+        retry: AgentSlotRoutes.CreateThreadSlot["retry"],
+        plan: ReadonlyMap<number, PlannedThread> = new Map(),
+      ) =>
         AgentSlotRoutes.admitCreateThread(slotGate, {
           callerThreadId: input.parent.thread.id,
           threadId: input.child.threadId,
@@ -767,6 +929,9 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
           batch: input.child.batch,
           targetInstanceId: target.modelSelection.instanceId,
           defaultInstanceId: input.parent.thread.modelSelection.instanceId,
+          plannedInstanceIds: new Map(
+            [...plan].map(([index, planned]) => [index, planned.target.modelSelection.instanceId]),
+          ),
           retry,
         });
       // A retry starts the run its first try did not (the dispatch after the creation failed).
@@ -783,11 +948,21 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
             projectId: input.parent.thread.projectId,
             route: "create_threads",
           }).pipe(
-            Effect.andThen(ownTarget(input.target, input.requested)),
-            // The model policy (advice goes to the log: the reply has no place for a note).
-            Effect.tap((target) => policyCheck("create_threads", target, input.requested)),
-            Effect.tap((target) => slot(target, null)),
-            Effect.map((target) => ({ target })),
+            // One settings read serves the child's own options and the account order.
+            Effect.andThen(serverSettings.getSettings.pipe(Effect.option)),
+            Effect.flatMap((settings) =>
+              Effect.gen(function* () {
+                const own = ownTargetOn(input.target, input.requested, settings);
+                // The order's decision for the later threads, made once, before the slot check.
+                const plan = yield* planBatch(input, settings);
+                // The account order: a thread on a spent account starts on the next one with room.
+                const target = yield* orderCreateThread(input, own, settings, plan);
+                // The model policy (advice goes to the log: the reply has no place for a note).
+                yield* policyCheck("create_threads", target, input.requested);
+                yield* slot(target, null, plan);
+                return { target };
+              }),
+            ),
           );
     },
     remoteWorktree: (scope, input) =>
@@ -812,6 +987,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
           ),
         ),
       ),
+    steerEndsWait: (scope, taskId, wait) => steerCuts.ends(scope.thread.threadId, taskId, wait),
+    steerNote: (scope, taskId, read) => steerCuts.note(scope.thread.threadId, taskId, read),
     remotePrompts: (task, status) =>
       remoteStatus(
         task,
@@ -819,6 +996,15 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
           status === "failed" ||
           status === "cancelled" ||
           status === "interrupted",
+      ).pipe(
+        Effect.flatMap((report) =>
+          // The steer note first, then the linked machine's own note (its questions), kept whole.
+          Effect.map(steerCuts.remoteNote(task.threadId, task.id, status, report), ({ next }) =>
+            next === undefined
+              ? report
+              : { ...report, next: report.next === undefined ? next : `${next} ${report.next}` },
+          ),
+        ),
       ),
   };
   return checks;

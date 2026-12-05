@@ -41,7 +41,8 @@ import datetime, errno, fcntl, json, math, os, pwd, re, stat, sys, time
 
 VERSION = 1
 MB = 1 << 20
-KIND_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,39}\Z')
+KIND_RE = re.compile(r'^(?=.{1,40}\Z)[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)*\Z')
+LEGACY_KIND_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,39}\Z')
 WHOLE_RE = re.compile(r'^[0-9]+\Z')
 HISTORY = 'measured.jsonl'
 LOCK = 'measured.lock'
@@ -110,7 +111,8 @@ def state_dir():
 
 def check_kind(kind):
     if not isinstance(kind, str) or not KIND_RE.match(kind):
-        raise Refused(f'bad kind {kind!r} (lower-case letters, digits, _ . -; at most 40)')
+        raise Refused(f'bad kind {kind!r} (lower-case letters, digits, _ - and dotted segments like test.unit; '
+                      f'at most 40)')
     return kind
 
 
@@ -247,7 +249,7 @@ def _record(raw):
     except ValueError:
         return None
     if not (isinstance(r, dict) and r.get('v') == VERSION and isinstance(r.get('kind'), str)
-            and KIND_RE.match(r['kind']) and r.get('end') in ('exited', 'stopped')):
+            and LEGACY_KIND_RE.match(r['kind']) and r.get('end') in ('exited', 'stopped')):
         return None
     for key in ('usedMb', 'peakMb', 'needMb'):
         v = r.get(key)
@@ -338,7 +340,7 @@ def load_kinds(path):
     kinds = {}
     for name, spec in cfg['kinds'].items():
         where = f'{path}: kinds.{name}'
-        if not KIND_RE.match(name) or WHOLE_RE.match(name):
+        if not LEGACY_KIND_RE.match(name) or WHOLE_RE.match(name):
             raise Refused(f'{where}: a kind is lower-case letters, digits, _ . - (at most 40), not only digits')
         if not isinstance(spec, dict):
             raise Refused(f'{where}: must be an object')

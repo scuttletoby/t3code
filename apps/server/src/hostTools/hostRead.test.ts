@@ -12,6 +12,7 @@ import type { HostPathKeys, HostReadContext, HostReadPolicy } from "./hostPolicy
 import {
   HOST_LIST_MAX_ENTRIES,
   HOST_READ_MAX_BYTES,
+  hostName,
   hostRead,
   type HostReadFs,
   type HostReadHandle,
@@ -23,6 +24,8 @@ import {
 interface FakeFile {
   readonly kind?: "file" | "other";
   readonly content?: string;
+  /** Raw bytes, for content that is not text. */
+  readonly bytes?: Uint8Array;
   readonly size?: number;
   readonly links?: number;
 }
@@ -62,7 +65,7 @@ const fakeFs = (
       const kind = options.linksNow?.includes(real) ? "link" : kindOf(real);
       if (kind === "missing") throw Object.assign(new Error("x"), { code: "ENOENT" });
       const file = files[real];
-      const bytes = new TextEncoder().encode(file?.content ?? "");
+      const bytes = file?.bytes ?? new TextEncoder().encode(file?.content ?? "");
       const size = file?.size ?? bytes.length;
       const handle: HostReadHandle = {
         finalPath: async () => {
@@ -78,10 +81,11 @@ const fakeFs = (
         }),
         read: async (position, length) => {
           counts.reads.push([position, length]);
-          if (file?.content === undefined) return new Uint8Array(Math.min(length, size - position));
+          if (file?.content === undefined && file?.bytes === undefined)
+            return new Uint8Array(Math.min(length, size - position));
           return bytes.subarray(position, position + length);
         },
-        list: async () => {
+        list: async function* () {
           const prefix = real === "/" ? "/" : `${real}/`;
           const children = new Set<string>();
           for (const path of [...allDirs, ...Object.keys(files)]) {
@@ -89,7 +93,7 @@ const fakeFs = (
               children.add(path.slice(prefix.length).split("/")[0]!);
             }
           }
-          return [...children].map((name) => ({ name, kind: kindOf(prefix + name) }));
+          for (const name of children) yield { name, kind: kindOf(prefix + name) };
         },
         close: async () => {
           counts.closed++;
@@ -476,6 +480,25 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
             { name: "notes.txt", kind: "file" },
           ],
         });
+        // Names that are not UTF-8 stay apart and page on (Node's own decoding gives "b\uFFFD" for both).
+        await NodeFSP.mkdir(`${dir}/odd`);
+        for (const byte of [0xff, 0xfe]) {
+          await NodeFSP.writeFile(
+            Buffer.concat([Buffer.from(`${dir}/odd/b`), Buffer.of(byte)]),
+            "",
+          );
+        }
+        expect(await hostRead({ op: "list", path: `${dir}/odd` }, options)).toMatchObject({
+          ok: true,
+          total: 2,
+          entries: [
+            { name: "b\udcfe", kind: "file" },
+            { name: "b\udcff", kind: "file" },
+          ],
+        });
+        expect(
+          await hostRead({ op: "list", path: `${dir}/odd`, after: "b\udcfe" }, options),
+        ).toMatchObject({ ok: true, entries: [{ name: "b\udcff", kind: "file" }] });
         // A link to a secret folder is followed by the path layer and refused as the secret it reaches.
         expect(
           await hostRead({ op: "read", path: `${dir}/keylink/id_rsa` }, options),
@@ -599,6 +622,38 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
         });
       },
     );
+
+    it("pages a real folder past 2,000 entries through the folder stream", async () => {
+      await withTemp(async (dir) => {
+        const count = HOST_LIST_MAX_ENTRIES + 3;
+        await NodeFSP.mkdir(NodePath.join(dir, "many"));
+        await Promise.all(
+          Array.from({ length: count }, (_, i) =>
+            NodeFSP.writeFile(NodePath.join(dir, "many", `f${String(i).padStart(5, "0")}`), ""),
+          ),
+        );
+        const home = await resolveHostPath(dir, { platform: "linux", fs: nodeHostPathFs });
+        if (!home.ok) throw new Error(home.reason);
+        const options = {
+          fs: realFs,
+          policy: NO_POLICY,
+          context: { platform: "linux" as const, home },
+        };
+        const first = await hostRead({ op: "list", path: `${dir}/many` }, options);
+        expect(first).toMatchObject({ ok: true, total: count, next: "f01999" });
+        const second = await hostRead(
+          { op: "list", path: `${dir}/many`, after: "f01999" },
+          options,
+        );
+        expect(second).toEqual({
+          ok: true,
+          op: "list",
+          real: `${dir}/many`,
+          entries: ["f02000", "f02001", "f02002"].map((name) => ({ name, kind: "file" })),
+          total: count,
+        });
+      });
+    });
 
     it("refuses every read on a computer whose handles cannot say their path", async () => {
       await withTemp(async (dir) => {
@@ -882,5 +937,187 @@ describe("hostRead: round 2 minors (written failing first)", () => {
     expect(
       await hostRead({ op: "read", path }, { fs: changing, policy: NO_POLICY, context }),
     ).toMatchObject({ ok: false, kind: "changed", reason: expect.stringContaining("while") });
+  });
+});
+
+describe("hostRead: pages (written failing first)", () => {
+  const MAX = HOST_READ_MAX_BYTES;
+  const read = (files: Record<string, FakeFile>, path: string, offset?: number) => {
+    const { fs } = fakeFs([], files);
+    return hostRead(
+      { op: "read", path, ...(offset === undefined ? {} : { offset }) },
+      { fs, policy: NO_POLICY, context },
+    );
+  };
+
+  it("ends a page before a character the 1 MB cut would split, and says where the next page starts", async () => {
+    // "€" is three bytes; the cut at 1 MB falls after its first one.
+    const content = `${"a".repeat(MAX - 1)}€b`;
+    const path = "/home/me/docs/euro.txt";
+    const first = await read({ [path]: { content } }, path);
+    expect(first).toMatchObject({ ok: true, offset: 0, truncated: true, nextOffset: MAX - 1 });
+    expect(first.ok && first.op === "read" && first.bytes.length).toBe(MAX - 1);
+    const firstText = first.ok && first.op === "read" ? first.text : undefined;
+    expect(firstText).toBe("a".repeat(MAX - 1));
+    const second = await read({ [path]: { content } }, path, MAX - 1);
+    expect(second).toMatchObject({ ok: true, truncated: false, text: "€b", nextOffset: MAX + 3 });
+    expect(`${firstText}${second.ok && second.op === "read" ? second.text : ""}`).toBe(content);
+  });
+
+  it("keeps a whole 4-byte character on the next page, and a page that ends on a whole character as it is", async () => {
+    for (const cut of [1, 2, 3]) {
+      const content = `${"a".repeat(MAX - cut)}😀z`;
+      const path = "/home/me/docs/face.txt";
+      const first = await read({ [path]: { content } }, path);
+      expect(first).toMatchObject({ ok: true, truncated: true, nextOffset: MAX - cut });
+      const second = await read({ [path]: { content } }, path, MAX - cut);
+      expect(second).toMatchObject({ ok: true, text: "😀z" });
+    }
+    const whole = `${"a".repeat(MAX - 3)}€b`;
+    const path = "/home/me/docs/whole.txt";
+    expect(await read({ [path]: { content: whole } }, path)).toMatchObject({
+      ok: true,
+      truncated: true,
+      nextOffset: MAX,
+    });
+  });
+
+  it("gives no text for bytes that are not UTF-8, or a page that starts inside a character, and never trims the last page", async () => {
+    const path = "/home/me/docs/notes.txt";
+    const small = await read({ [path]: { content: "héllo" } }, path);
+    expect(small).toMatchObject({ ok: true, text: "héllo", nextOffset: 6, truncated: false });
+    // Offset 2 is the second byte of "é".
+    const inside = await read({ [path]: { content: "héllo" } }, path, 2);
+    expect(inside).toMatchObject({ ok: true, nextOffset: 6 });
+    expect(inside.ok && inside.op === "read" && "text" in inside).toBe(false);
+    // The file itself ends inside a character: the last page keeps every byte.
+    const ending = await read({ [path]: { bytes: Uint8Array.of(0x68, 0xe2, 0x82) } }, path);
+    expect(ending).toMatchObject({ ok: true, truncated: false, nextOffset: 3 });
+    expect(ending.ok && ending.op === "read" && ending.bytes.length).toBe(3);
+    expect(ending.ok && ending.op === "read" && "text" in ending).toBe(false);
+    const binary = await read({ [path]: { bytes: Uint8Array.of(0xff, 0xfe, 0x00) } }, path);
+    expect(binary.ok && binary.op === "read" && "text" in binary).toBe(false);
+    const zeros = await read({ "/home/me/docs/big.bin": { size: 10 } }, "/home/me/docs/big.bin");
+    expect(zeros).toMatchObject({ ok: true, text: "\0".repeat(10) });
+    // A /sys-like file says 4096 bytes and holds fewer: the short read is the end, so paging stops.
+    const sys = "/home/me/docs/sys";
+    for (const [bytes, offset, nextOffset] of [
+      [Uint8Array.of(0x61, 0x62, 0x63), 0, 3],
+      [Uint8Array.of(0x61, 0x62, 0x63), 3, 3],
+      [Uint8Array.of(0x61, 0xe2), 0, 2],
+    ] as const) {
+      expect(await read({ [sys]: { bytes, size: 4096 } }, sys, offset)).toMatchObject({
+        ok: true,
+        truncated: false,
+        nextOffset,
+      });
+    }
+    // File names: whole characters as they are, every other byte as one lone surrogate, so none merge.
+    for (const [bytes, name] of [
+      [[0x61, 0xe2, 0x82, 0xac], "a€"],
+      [[0x62, 0xff], "b\udcff"],
+      [[0x62, 0xfe], "b\udcfe"],
+      [[0x61, 0xe2, 0x82], "a\udce2\udc82"],
+      [[0xc0, 0x80, 0x7a], "\udcc0\udc80z"],
+      [[0xed, 0xa0, 0x80], "\udced\udca0\udc80"],
+    ] as const) {
+      expect(hostName(Uint8Array.from(bytes))).toBe(name);
+    }
+  });
+
+  const many = (count: number, order: (names: string[]) => string[] = (n) => n) => {
+    const names = Array.from({ length: count }, (_, i) => `f${String(i).padStart(5, "0")}`);
+    const files: Record<string, FakeFile> = {};
+    for (const name of order(names)) files[`/home/me/many/${name}`] = { content: "" };
+    return fakeFs([], files).fs;
+  };
+
+  // Falling order is what tmpfs gives for names made in rising order (the slow case before two-page buffering).
+  it.each([
+    ["falling", (names: string[]) => [...names].reverse()],
+    ["rising", (names: string[]) => names],
+    ["mixed", (names: string[]) => names.map((_, i) => names[(i * 7919) % names.length]!)],
+  ])("pages a listing past 2,000 entries with `after` and `next` (%s order)", async (_, order) => {
+    const fs = many(HOST_LIST_MAX_ENTRIES * 2 + 7, order);
+    const pages: string[][] = [];
+    let after: string | undefined;
+    for (let i = 0; i < 5; i++) {
+      const got = await hostRead(
+        { op: "list", path: "/home/me/many", ...(after === undefined ? {} : { after }) },
+        { fs, policy: NO_POLICY, context },
+      );
+      expect(got).toMatchObject({ ok: true, total: HOST_LIST_MAX_ENTRIES * 2 + 7 });
+      if (!got.ok || got.op !== "list") break;
+      pages.push(got.entries.map((entry) => entry.name));
+      after = got.next;
+      if (after === undefined) break;
+      expect(after).toBe(pages.at(-1)!.at(-1));
+    }
+    expect(pages.map((page) => page.length)).toEqual([
+      HOST_LIST_MAX_ENTRIES,
+      HOST_LIST_MAX_ENTRIES,
+      7,
+    ]);
+    const all = pages.flat();
+    expect(all).toEqual([...all].sort());
+    expect(new Set(all).size).toBe(HOST_LIST_MAX_ENTRIES * 2 + 7);
+  });
+
+  it("gives no `next` when the page holds the rest, and an empty page after the last name", async () => {
+    const fs = many(3);
+    const options = { fs, policy: NO_POLICY, context };
+    const got = await hostRead({ op: "list", path: "/home/me/many", after: "f00000" }, options);
+    expect(got).toEqual({
+      ok: true,
+      op: "list",
+      real: "/home/me/many",
+      entries: [
+        { name: "f00001", kind: "file" },
+        { name: "f00002", kind: "file" },
+      ],
+      total: 3,
+    });
+    expect(
+      await hostRead({ op: "list", path: "/home/me/many", after: "zzz" }, options),
+    ).toMatchObject({ ok: true, entries: [], total: 3 });
+  });
+
+  it("reads the folder as a stream, never as one whole list", async () => {
+    const fs = many(5);
+    let pulled = 0;
+    const streaming: HostReadFs = {
+      ...fs,
+      open: async (real) => {
+        const handle = await fs.open(real);
+        return {
+          ...handle,
+          list: async function* () {
+            for await (const entry of handle.list()) {
+              pulled++;
+              yield entry;
+            }
+          },
+        };
+      },
+    };
+    const got = await hostRead(
+      { op: "list", path: "/home/me/many" },
+      { fs: streaming, policy: NO_POLICY, context },
+    );
+    expect(got).toMatchObject({ ok: true, total: 5 });
+    expect(pulled).toBe(5);
+  });
+
+  it("refuses an `after` that is not a name before touching the file system", async () => {
+    const { counts, options } = setup();
+    for (const after of [3, "a/b", ""] as const) {
+      expect(
+        await hostRead(
+          { op: "list", path: "/home/me/docs", after: after as unknown as string },
+          options,
+        ),
+      ).toMatchObject({ ok: false, kind: "path", reason: expect.stringContaining("after") });
+    }
+    expect(counts.opened).toEqual([]);
   });
 });

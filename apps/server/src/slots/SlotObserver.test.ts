@@ -44,6 +44,7 @@ import * as KitFacts from "./KitFacts.ts";
 import * as SlotGate from "./SlotGate.ts";
 import {
   makeSlotObserver,
+  OBSERVE_LOG_FILE,
   OBSERVE_MAX_HANGING,
   OBSERVE_MAX_WAITING,
   OBSERVE_READ_TIMEOUT,
@@ -75,6 +76,8 @@ interface World {
   noScopes?: boolean;
   /** The next this many scope lookups crash (a defect, not a failure). */
   scopeDies?: number;
+  /** What the gate told the agent scopes (`markKind`), in order. */
+  marks?: Array<readonly [string, string | undefined]>;
 }
 
 /** 16 GB, 12 GB available, swap unused, no pressure: everything fits once the level is calm. */
@@ -128,6 +131,10 @@ const scopesOf = (world: World): AgentScopeShape => ({
   kill: () => Effect.succeed(false),
   controlGroups: Effect.undefined,
   clear: () => Effect.void,
+  markKind: (threadId, kind) =>
+    Effect.sync(() => {
+      (world.marks ??= []).push([threadId, kind]);
+    }),
   ...(world.noScopes === true
     ? {}
     : {
@@ -243,6 +250,14 @@ const peaksFileSavesIn = (baseDir: string, saved: Queue.Queue<boolean>) =>
 const acquire = SlotGate.SlotGate.pipe(
   Effect.flatMap((gate) => gate.acquire({ callerThreadId: caller, targetInstanceId: MAIN })),
 );
+
+/** `acquire` for an agent of capacity `kind` (`kindOfRole`). */
+const acquireKind = (kind: string) =>
+  SlotGate.SlotGate.pipe(
+    Effect.flatMap((gate) =>
+      gate.acquire({ callerThreadId: caller, targetInstanceId: MAIN, kind }),
+    ),
+  );
 
 /** The dispatch ended without naming a child (it failed before one existed). */
 const release = (answer: SlotGate.SlotAcquire) =>
@@ -486,6 +501,92 @@ describe("SlotGate observe mode", () => {
       const after = yield* run(world, observe(), Effect.andThen(acquire, statusAfter(1)));
       assert.deepInclude(after.last, { rule: "refuse", reason: "elevated" });
       assert.strictEqual(after.observed, 1);
+    }),
+  );
+
+  it.effect(
+    "a read-only start at elevated with memory and swap to spare: allowed, and logged",
+    () =>
+      Effect.gen(function* () {
+        // A restart: the level is "elevated" until calm; 12 GB available, 4 GB swap free.
+        const world = newWorld();
+        world.threads = TWO_RUNNING;
+        const shown = yield* run(
+          world,
+          observe(),
+          Effect.andThen(acquireKind("agent-light"), statusAfter(1)),
+        );
+        assert.deepInclude(shown.last, {
+          today: "allow",
+          rule: "allow",
+          reason: "read-only",
+          level: "elevated",
+          costMb: CAPACITY_RULE.kinds["agent-light"]!.startMb,
+        });
+        // The observe log keeps the answer, with its kind, past the trace's rotation.
+        const { logsDir } = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const lines = (yield* fs.readFileString(path.join(logsDir, OBSERVE_LOG_FILE)))
+          .trim()
+          .split("\n");
+        assert.strictEqual(lines.length, 1);
+        assert.deepInclude(JSON.parse(lines[0]!), {
+          rule: "allow",
+          reason: "read-only",
+          kind: "agent-light",
+        });
+      }).pipe(
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-slot-observe-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+  );
+
+  it.effect("a read-only start below the read-only floor (512 MB swap free): refused", () =>
+    Effect.gen(function* () {
+      const world = newWorld();
+      world.threads = TWO_RUNNING;
+      const meminfo = world.files.get("/proc/meminfo")!;
+      world.files.set(
+        "/proc/meminfo",
+        meminfo.replace(/SwapFree:\s+\d+ kB/, "SwapFree: 524288 kB"),
+      );
+      const shown = yield* run(
+        world,
+        observe(),
+        Effect.andThen(acquireKind("agent-light"), statusAfter(1)),
+      );
+      assert.deepInclude(shown.last, { rule: "refuse", reason: "elevated", level: "elevated" });
+    }),
+  );
+
+  it.effect("a writer, an unknown kind and no kind at elevated: refused, as before", () =>
+    Effect.gen(function* () {
+      const world = newWorld();
+      world.threads = TWO_RUNNING;
+      const shown = yield* run(
+        world,
+        observe(),
+        Effect.gen(function* () {
+          yield* acquireKind("agent-writer");
+          const writer = yield* statusAfter(1);
+          yield* acquireKind("agent-unknown");
+          const unknown = yield* statusAfter(2);
+          yield* acquire;
+          return [writer, unknown, yield* statusAfter(3)] as const;
+        }),
+      );
+      for (const status of shown) {
+        assert.deepInclude(status.last, {
+          rule: "refuse",
+          reason: "elevated",
+          level: "elevated",
+          costMb: CAPACITY_RULE.kinds["agent-writer"]!.startMb,
+        });
+      }
     }),
   );
 
@@ -1320,11 +1421,11 @@ describe("SlotGate enforce mode (the default)", () => {
     );
   const status = SlotGate.SlotGate.pipe(Effect.flatMap((gate) => gate.observed));
   /**
-   * The first decision after a (re)start is "elevated" (under the floor of two it may still start:
-   * released at once); past the calm wait the rule decides. Its answer.
+   * The first writer decision after a (re)start is "elevated" (under the floor of two it may still
+   * start: released at once); past the calm wait the rule decides. Its answer.
    */
   const warmUp = Effect.gen(function* () {
-    const first = yield* ask(LIGHT_KIND);
+    const first = yield* ask(WRITER_KIND);
     yield* SlotGate.SlotGate.pipe(
       Effect.flatMap((gate) => gate.release(first.type === "allow" ? first.token : null)),
     );
@@ -1643,6 +1744,29 @@ describe("SlotGate enforce mode (the default)", () => {
           assert.deepStrictEqual(saves, [{ [LIGHT_KIND]: [1000] }]);
         }),
         memoryPeaksFile(saves),
+      );
+    }),
+  );
+
+  it.effect("tells a started child's agent scope its kind, and forgets it once the run ended", () =>
+    Effect.gen(function* () {
+      const world = enforceWorld(3_800);
+      world.threads = [...TWO_RUNNING];
+      yield* run(
+        world,
+        {},
+        Effect.gen(function* () {
+          yield* warmUp;
+          yield* lightRun(world, "l1", 1000);
+          // The host kit learns each kind from the units named so (agent-units.json).
+          assert.deepStrictEqual(world.marks, [["l1", LIGHT_KIND]]);
+          yield* TestClock.adjust(Duration.seconds(30));
+          yield* settle;
+          assert.deepStrictEqual(world.marks, [
+            ["l1", LIGHT_KIND],
+            ["l1", undefined],
+          ]);
+        }),
       );
     }),
   );
@@ -1981,8 +2105,8 @@ describe("SlotGate enforce mode (the default)", () => {
           const thrown = yield* ask(LIGHT_KIND);
           const shown = yield* status;
           world.host = "ok";
-          // Unreadable left the level elevated: calm again before the rule says yes.
-          const calming = yield* ask(LIGHT_KIND);
+          // Unreadable left the level elevated: calm again before the rule says yes to a writer.
+          const calming = yield* ask(WRITER_KIND);
           yield* TestClock.adjust(CALM_WAIT);
           return [thrown, shown, calming, yield* ask(LIGHT_KIND)] as const;
         }),
