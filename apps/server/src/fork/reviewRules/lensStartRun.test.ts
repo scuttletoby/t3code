@@ -17,6 +17,7 @@ import {
   lensPosts,
   lensStartNamespace,
   ownerLineMemory,
+  pacingTieOf,
   parseQueueConfig,
   runLensStart,
   type CheckoutState,
@@ -226,6 +227,22 @@ describe("lens_start: starts", () => {
     // One request namespace per orchestrator thread, whatever its session: a repeat is the same task.
     assert.strictEqual(lensStartNamespace("thread-1"), lensStartNamespace("thread-1"));
   });
+
+  it.effect(
+    "each child started is tied, for the usage pacing gate, to the open head it was confirmed at (#1638)",
+    () =>
+      Effect.gen(function* () {
+        const { w, started } = world({});
+        yield* runLensStart(w, { pr: 7 });
+        assert.isAbove(started.length, 0);
+        for (const child of started) {
+          assert.deepStrictEqual(pacingTieOf(child), {
+            kind: "lens",
+            prs: [{ number: 7, head: HEAD }],
+          });
+        }
+      }),
+  );
 
   it.effect(
     "from round 2 the prompt asks to check each earlier finding, then the changes since",

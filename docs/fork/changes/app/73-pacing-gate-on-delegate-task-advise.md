@@ -1,5 +1,5 @@
-- Change: The pacing gate on `delegate_task`: advise only, or move, lower the effort of, or hold a task on an account that is ahead of pace. A child a linked machine sends is paced by the machine that runs it.
+- Change: The pacing gate on `delegate_task`: advise only, or move, lower the effort of, or hold a task on an account that is ahead of pace. A child a linked machine sends is paced by the machine that runs it. Lens reviewers of an open PR and slot filler items for a labelled issue can be exempt.
 - Why: Delegated work follows the pace without the agent having to check.
-- Setting: `server.usagePacingGate`, `server.usagePacingLowerEffort`
+- Setting: `server.usagePacingGate`, `server.usagePacingLowerEffort`, `server.usagePacingExempt`
 - Default: off
-- PR: [#73](https://github.com/scuttletoby/t3code/pull/73), [#1081](https://github.com/scuttletoby/t3code/pull/1081)
+- PR: [#73](https://github.com/scuttletoby/t3code/pull/73), [#1081](https://github.com/scuttletoby/t3code/pull/1081), [#1645](https://github.com/scuttletoby/t3code/pull/1645)

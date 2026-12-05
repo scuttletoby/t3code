@@ -589,6 +589,7 @@ function readSettings(
         ),
         usagePacingGate: settings.usagePacingGate,
         usagePacingLowerEffort: settings.usagePacingLowerEffort,
+        usagePacingExempt: settings.usagePacingExempt,
         accountOrder: settings.accountOrder,
         waitFor: settings.waitFor,
         waitCheckNames: Object.keys(settings.waitChecks).toSorted(),

@@ -82,6 +82,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "usagePacingExempt",
+    default: { lenses: false, issueLabels: [] },
+    off: true,
+    reason: "The pacing gate paces every delegated task; none is let through as exempt.",
+    decidedIn: "#1638",
+  },
+  {
+    scope: "server",
     key: "accountOrder",
     default: [],
     off: true,

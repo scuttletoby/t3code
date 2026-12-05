@@ -1,5 +1,5 @@
 /**
- * Fork: usage pacing (`usagePacingGate`, `usagePacingLowerEffort`, `usagePacing`) and the account
+ * Fork: usage pacing (`usagePacingGate`, `usagePacingLowerEffort`, `usagePacingExempt`, `usagePacing`) and the account
  * order (`accountOrder`) with its per-thread rules (`accountThreadRules`). Pacing is server-wide, so a project screen does not show it; the account
  * order is the one row a project may set for itself ({@link AccountOrderSettings}). Every write is
  * an ordinary settings patch from the person at the screen; agents cannot change it.
@@ -41,8 +41,10 @@ import {
   USAGE_PACING_WINDOW_KINDS,
   USAGE_PACING_WINDOW_LABELS,
   burnFirstWindowsAfterToggle,
+  formatExemptLabels,
   formatLowerEffort,
   knownEffortLevels,
+  parseExemptLabels,
   parseLowerEffort,
   usagePacingAccountRows,
   usagePacingAccountSummary,
@@ -61,8 +63,16 @@ export function UsagePacingSettings() {
       <AccountOrderRows updateSettings={updateSettings} isProjectScope={false} />
       <AccountThreadRulesRow />
       <AccountRows updateSettings={updateSettings} />
-      <AdvancedSettings targetIds={["usage-pacing-lower-effort"]}>
+      <AdvancedSettings
+        targetIds={[
+          "usage-pacing-lower-effort",
+          "usage-pacing-exempt-lenses",
+          "usage-pacing-exempt-labels",
+        ]}
+      >
         <LowerEffortRow updateSettings={updateSettings} />
+        <ExemptLensesRow updateSettings={updateSettings} />
+        <ExemptLabelsRow updateSettings={updateSettings} />
       </AdvancedSettings>
     </SettingsSection>
   );
@@ -327,6 +337,104 @@ function LowerEffortRow({ updateSettings }: { readonly updateSettings: UpdateSet
         </p>
       ) : null}
     </ForkRow>
+  );
+}
+
+/** `usagePacingExempt.lenses`: lens reviewers of an open pull request run while ahead of pace. */
+function ExemptLensesRow({ updateSettings }: { readonly updateSettings: UpdateSettings }) {
+  const searchableSetting = useSearchableSetting();
+  const lenses = useScopedSettings((settings) => settings.usagePacingExempt.lenses);
+  const { targets } = useSettingsScope();
+  const mixed = targetsDiffer(targets, (settings) => settings.usagePacingExempt.lenses);
+  const save = (value: boolean) => updateSettings({ usagePacingExempt: { lenses: value } });
+  return (
+    <ForkRow
+      serverScoped
+      {...searchableSetting("usage-pacing-exempt-lenses")}
+      settingKeys={["usagePacingExempt"]}
+      lockPaths={["usagePacingExempt.lenses"]}
+      mixed={mixed}
+      description={
+        mixed
+          ? MIXED
+          : `Only with pacing on: a review sub-agent that lens_start starts for an open pull request runs as asked while its account is ahead of pace, so a review is not left half done. Its usage still counts; an account's kept share is never used. ${defaultIs("usagePacingExemptLenses")}`
+      }
+      resetAction={
+        !mixed && lenses !== DEFAULT_SERVER_SETTINGS.usagePacingExempt.lenses ? (
+          <SettingResetButton
+            ariaLabel="Reset exempt lens reviewers to default"
+            onClick={() => save(DEFAULT_SERVER_SETTINGS.usagePacingExempt.lenses)}
+          />
+        ) : null
+      }
+      control={
+        mixed ? null : (
+          <Switch
+            checked={lenses}
+            aria-label="Exempt lens reviewers"
+            onCheckedChange={(checked) => save(Boolean(checked))}
+          />
+        )
+      }
+    />
+  );
+}
+
+/** `usagePacingExempt.issueLabels`: queue items for an issue with one of these labels run while ahead of pace. */
+function ExemptLabelsRow({ updateSettings }: { readonly updateSettings: UpdateSettings }) {
+  const searchableSetting = useSearchableSetting();
+  const stored = useScopedSettings((settings) => settings.usagePacingExempt.issueLabels);
+  const { targets } = useSettingsScope();
+  const mixed = targetsDiffer(targets, (settings) => settings.usagePacingExempt.issueLabels);
+  const storedText = formatExemptLabels(stored);
+  const [draft, setDraft] = useState({ saved: storedText, text: storedText });
+  if (draft.saved !== storedText) setDraft({ saved: storedText, text: storedText });
+  const save = (issueLabels: ReadonlyArray<string>) =>
+    updateSettings(
+      { usagePacingExempt: { issueLabels: [...issueLabels] } },
+      { onFailed: () => setDraft({ saved: storedText, text: storedText }) },
+    );
+  const commit = () => {
+    if (draft.text === storedText) return;
+    save(parseExemptLabels(draft.text));
+  };
+  return (
+    <ForkRow
+      serverScoped
+      {...searchableSetting("usage-pacing-exempt-labels")}
+      settingKeys={["usagePacingExempt"]}
+      lockPaths={["usagePacingExempt.issueLabels"]}
+      mixed={mixed}
+      description={
+        mixed
+          ? MIXED
+          : `Only with pacing on: a task the slot filler starts for an issue or pull request with one of these labels (comma-separated) runs as asked while its account is ahead of pace. Labels are read from GitHub; one that cannot be read is not exempt. Its usage still counts; an account's kept share is never used. ${defaultIs("usagePacingExemptLabels")}`
+      }
+      resetAction={
+        !mixed && storedText !== "" ? (
+          <SettingResetButton
+            ariaLabel="Reset exempt issue labels to default"
+            onClick={() => save([])}
+          />
+        ) : null
+      }
+      control={
+        mixed ? null : (
+          <Input
+            size="sm"
+            className="w-full sm:w-56"
+            aria-label="Exempt issue labels"
+            placeholder="speed-first"
+            value={draft.text}
+            onChange={(event) => setDraft({ ...draft, text: event.target.value })}
+            onBlur={commit}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") commit();
+            }}
+          />
+        )
+      }
+    />
   );
 }
 

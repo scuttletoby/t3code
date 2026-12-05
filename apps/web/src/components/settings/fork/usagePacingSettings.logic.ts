@@ -129,6 +129,25 @@ export const USAGE_PACING_GATE_OPTIONS: ReadonlyArray<{
   },
 ];
 
+/** `usagePacingExempt.issueLabels` as the row shows it: comma-separated, in their order. */
+export function formatExemptLabels(labels: ReadonlyArray<string>): string {
+  return labels.join(", ");
+}
+
+/** The row's text as a label list: split on commas, trimmed, empty and repeated (any case) ones dropped. */
+export function parseExemptLabels(text: string): ReadonlyArray<string> {
+  const seen = new Set<string>();
+  return text
+    .split(",")
+    .map((label) => label.trim())
+    .filter((label) => {
+      const key = label.toLowerCase();
+      if (label === "" || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+}
+
 /** `high=medium, medium=low`, sorted by level, as the effort field shows a map. */
 export function formatLowerEffort(map: UsagePacingLowerEffort): string {
   return Object.entries(map)

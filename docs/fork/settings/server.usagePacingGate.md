@@ -19,5 +19,8 @@ effort this machine's `modelPolicy` does not allow keeps the checked one). It ne
 the project there allows it. A refusal has the code `usage_pacing_hold`, which the sending machine
 gets back as it is; the owner's own launches from a linked machine are not paced.
 
+Lens reviewers of an open pull request and queue items for a labelled issue can be let through while
+ahead of pace: [`usagePacingExempt`](server.usagePacingExempt.md).
+
 Switch on: **Settings → Fork**, section Plan usage pacing, "Pace agents by plan usage", or in `settings.json`:
 `"usagePacingGate": "advise"` (try `advise` before `enforce`).
