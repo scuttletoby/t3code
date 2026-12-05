@@ -52,7 +52,7 @@ Linux, Python 3 standard library only. No state: the hook reads the machine file
 | the row has efforts and the call names none, or one not in the row                                 | pass   | pass + note                  | refuse, listing the rows  |
 | the row has no `efforts` and the call names an effort (any, `max` too)                             | pass   | pass + note                  | refuse, listing the rows  |
 | ultracode is on (see below) and the row does not list the effort `ultracode`                       | pass   | pass + note                  | refuse, listing the rows  |
-| a T3 pick of a Claude model whose row lacks `ultracode` does not name the option `ultracode`       | pass   | pass + note                  | refuse, listing the rows  |
+| a T3 pick of a Claude model whose row lacks `ultracode` does not name the option `ultracode`       | pass   | fill in `false` + note       | fill in `false` + note    |
 | a T3 option id given twice once trimmed, an empty id, or a value T3 drops (see below)              | pass   | pass + note                  | refuse, listing the rows  |
 | a T3 pick of a row of another driver than Claude names an option id the row cannot read (below)    | pass   | pass + note                  | refuse, listing the rows  |
 | `create_threads`: any thread breaks a rule above, or `threads` is empty                            | pass   | pass + note                  | refuse, listing the rows  |
@@ -186,16 +186,29 @@ Where the effort is read:
     (`apps/server/src/provider/ClaudeModelCatalog.ts`, `apps/server/src/claudeModelOptions.ts`). No bundled model
     has that default today; a custom or later one may.
 
-  So a T3 pick of a `claudeAgent` model whose row does not list `ultracode` must name the option itself,
-  `{"ultracode": false}` (or `[{"id": "ultracode", "value": false}]`), next to its effort. Rows of other drivers,
-  and rows that allow `ultracode`, need not.
+  So a T3 pick of a `claudeAgent` model whose row does not list `ultracode` runs with the option off, and **the
+  guard fills it in** (#1630): when such a pick leaves the option out, the hook passes the call with
+  `"ultracode": false` added to its `options`, in the shape the call used (`{"effort": "high", "ultracode":
+  false}`, or `{"id": "ultracode", "value": false}` added to a `[{id, value}]` list; an object when the call gives
+  no `options`). It answers with a `PreToolUse` `updatedInput`, which Claude Code runs in place of the agent's
+  input (the whole input, not merged), and tells the agent and the record what it filled in, naming each target.
+  - **It never weakens a refusal.** The hook checks the call as the agent sent it and fills in afterwards, so a
+    call refused for any other reason (no model, no effort, an effort or option the row does not allow, another
+    thread of `create_threads`) is refused as before and carries no `updatedInput`. A pick that asks for
+    ultracode, `"ultracode": true` or the old effort value `"ultracode"`, is checked as given, never rewritten:
+    refused in `enforce`, noted in `advise`.
+  - **Only that case.** Rows of other drivers, rows that allow `ultracode`, `"ultracodeOption": false` rows (T3
+    refuses the option there) and a pick that names the option itself pass as given. `Agent` and `Workflow` calls
+    have no ultracode option.
+  - **Modes.** `enforce` and `advise` both fill in and say so (`advise` also in a target that breaks another rule,
+    next to its note of what `enforce` would refuse); `off` does nothing.
 
   **What a T3 call must pass in `enforce`** (`delegate_task`, `create_threads`, `t3_thread_launch`,
-  `t3_thread_configure`, a project's `defaultModelSelection`): the model, and in `options` the effort and
-  `"ultracode": false`. For example `{"model": "example-large-1-0", "options": {"effort": "high", "ultracode":
-  false}}`, with no `driverKind` on a model selection. Agent instructions and briefs that make these calls should
-  say so before `enforce` is turned on, or their first call is refused (the refusal says what to add). `Agent` and
-  `Workflow` calls have no ultracode option and need nothing more.
+  `t3_thread_configure`, a project's `defaultModelSelection`): the model, and in `options` the effort. For example
+  `{"model": "example-large-1-0", "options": {"effort": "high"}}`, with no `driverKind` on a model selection; on a
+  Claude row without `ultracode` it runs as `{"effort": "high", "ultracode": false}`. Naming `"ultracode": false`
+  yourself is fine and passes as given. Agent instructions and briefs that make these calls should name the model
+  and effort before `enforce` is turned on, or their first call is refused (the refusal says what to add).
 
   **Models with no ultracode option.** T3 offers the option only to Claude models whose effort list has
   `ultracode` (`ClaudeModelCatalog.ts`, `withUltracodeToggle`), and refuses it for the others ("Unknown option
@@ -214,7 +227,7 @@ Where the effort is read:
     report; that is acceptable for a report, and the copy of the shipped list (step 2, root's) still shows it. When in doubt, leave the key out: the default is the safe side.
   - **Custom models with no options:** T3 checks no options for a model it has no option list for, so it neither
     drops an inherited `ultracode` nor refuses `ultracode: false`. Do not set `"ultracodeOption": false` for one;
-    name `"ultracode": false` in its picks instead.
+    leave the key out, and the guard fills in `"ultracode": false` on its picks.
   - A pick that names `"ultracode": false` passes on a `false` row too, so briefs may keep naming it everywhere.
 
 What v0 does not check:
@@ -505,8 +518,8 @@ mode Advise in T3; both count from the next call.
 6. **Try one T3 session with these keys before you rely on them.** They were tried live only with Claude Code on its
    own. T3 may send Claude Code a model id other than the policy's (a `[1m]` suffix, an alias's API id) and maps
    some efforts itself (for example `xhigh` runs as `max` on some models), so start a T3 thread on each Claude row
-   and check that it runs. Make the delegate instructions name `"ultracode": false` (see
-   [Rules](#rules)), then set `"mode": "enforce"`. The change counts from the next call; nothing needs restarting.
+   and check that it runs. Make the delegate instructions name the model and effort (the guard fills in
+   `"ultracode": false`, see [Rules](#rules)), then set `"mode": "enforce"`. The change counts from the next call; nothing needs restarting.
 7. In each T3 on the machine, set its own model policy with the same rows: **Settings → Fork → Model policy**, mode
    `advise`, then **Edit allowed models** (with no rows saved it starts from the fork's start rows, the two of step 1 in the short way above)
    and save. T3 then checks each agent pick on the server (a person's own pick is never refused; Settings marks one
@@ -659,6 +672,15 @@ once the kit is gone: take that entry out too.
 ## Runs again, stops half-way, old or empty state
 
 - **The hook runs again:** it keeps nothing between calls, so the same call with the same files gets the same answer.
+- **The ultracode fill-in** (#1630) runs again as a no-op: a call that already names `"ultracode": false` passes as
+  given, so a filled-in call checked again passes unchanged. Calls made and threads started before it are
+  unchanged; picks that `enforce` used to refuse for leaving the option out now run with it off. The fill-in is
+  only as good as Claude Code running the input it returns. With `allowManagedHooksOnly` off a user or project hook
+  can change that input after the guard ("Turn it on" step 4), as it could drop an `"ultracode": false` the agent
+  typed, so the fill-in does not make that worse. Two hooks that both return an `updatedInput` for one call have no
+  documented winner, so keep any other managed `PreToolUse` hook that rewrites input off the T3 tools in
+  `T3_TOOLS`. Claude Code applies `updatedInput` without a permission decision (the hook still never answers
+  `allow`, so the session's own permission rules run on the filled-in call); this was not tried live.
 - **The files change between calls:** every call reads the machine file and the policy again. A new mode or row
   counts from the next call. A file that is being rewritten and is half-written at that moment is invalid JSON, so
   that call is refused (write the policy to a temporary file and rename it over the old one).

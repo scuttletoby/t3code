@@ -18,8 +18,10 @@ be a thread with an active run (the parent). The fork adds one small route that 
 `delegate_task` as the parent thread (`apps/server/src/fork/fillerDelegate.ts`, the same path the lens starter
 uses):
 
-- `POST /api/fork/delegate` `{parentThreadId, requestId, wake?, task}` where `task` is `delegate_task`'s input
-  (task text, title, `target: {environmentId?, providerInstanceId, model, options}`, role, isolation). It returns
+- `POST /api/fork/delegate` `{parentThreadId, requestId, wake?, issue?, task}` where `task` is `delegate_task`'s input
+  (task text, title, `target: {environmentId?, providerInstanceId, model, options}`, role, isolation). `issue`: the
+  issue or pull request number the task is for, which T3's pacing gate reads labels of
+  ([`usagePacingExempt`](../../docs/fork/settings/server.usagePacingExempt.md)). It returns
   `{state: "started", taskId, childThreadId}` or `{state: "refused", code, message}`. When the parent has no run,
   the route sends it one short queued message (once per parent, request id and half hour) so it gets one, then
   starts the task in that run. All of `delegate_task`'s checks apply (slot gate, environments, providers). The route looks the
@@ -77,14 +79,16 @@ without printing it).
   machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
   (fix-red, autostep lenses and writers, catch-up) carry none. `account`, `model`, `effort` default from the
   config's `defaults`.
-- `needs` (optional): what the item needs of a machine beyond memory. `["workflowPush"]`: the machine's GitHub
-  token can push `.github/workflows/` changes, measured, not listed by hand: on this machine the token's
-  `X-OAuth-Scopes` (`gh api -i /`, kept 6 hours in `<stateDir>/capabilities.json`, asked again after 10 minutes
-  when gh did not say), on a linked machine the placement label `github-scope:workflow` its T3 reports (its
-  `factsCommand` prints it). A machine without it is skipped ("cannot push workflow files"). The fix-red and
-  autostep writers of a PR that touches `.github/workflows/` get it by themselves, and so does one whose PR's files
-  gh cannot list (fail closed). That one is a guess, marked `"needsUnsure": true`: before a machine is skipped for
-  it, gh is asked again (once a run), and once it answers the queue file keeps `needs` only for a workflow change.
+- `needs` (optional): what the item needs of a machine beyond memory. `["workflowPush"]`: the machine can push
+  `.github/workflows/` changes (`canPushWorkflows`, see [Workflow push](#workflow-push-canpushworkflows)). A machine
+  without it is skipped ("cannot push workflow files"); when no machine has it, the item waits, never placed where its
+  push must fail. An item needs it without saying so when its brief (or `prompt`) names `.github/workflows`, or a PR
+  of its `pr`/`prs` changes a file there (gh cannot list them: it needs it too); lenses never do. A brief that only
+  says "do not touch .github/workflows/" also waits for such a machine: drop the path from the brief if that matters.
+  The fix-red and autostep writers of a PR that touches `.github/workflows/` get it by themselves, and so does one
+  whose PR's files gh cannot list (fail closed). That one is a guess, marked `"needsUnsure": true`: before a machine
+  is skipped for it, gh is asked again (once a run), and once it answers the queue file keeps `needs` only for a
+  workflow change.
 - `account` (in an item or in `defaults`): one account, or a list in order of preference, e.g.
   `["claudeAgent_claude_annemette", "claudeAgent"]`. On each machine the filler uses the first account that passes
   the usage rules below; when none does, the item waits and the log line gives each account's reason. The account
@@ -104,6 +108,9 @@ without printing it).
   rule (...) does not end in an MB number to replace"); a machine with no capacity rule checks nothing, for this
   item as for every other. A bad value (0, a negative or fractional number, a string) refuses the item when it is
   read (logged once, kept). Items without it are checked with the kind's rule as before.
+- `issue` (optional, a whole number above 0): the issue or pull request the item is for, in the parent's project's
+  repository; without it, the item's `pr`. It is sent as the start's `issue`, so T3's pacing gate lets the task through
+  while its account is ahead of pace when that issue carries a `usagePacingExempt.issueLabels` label (fork issue #1638).
 - `parentThreadId` (optional): the thread the child reports to (see [Several parent threads](#several-parent-threads)).
   Default: the config's `parentThreadId`. `parentEnvironmentId` (optional): the environment that thread lives on;
   only this T3's own (the config's `environmentId`) is taken.
@@ -159,6 +166,45 @@ per workstream, that each queue their own work and get their own children's resu
   `catchUp.writer.parentThreadId`, lens items to their watch file's `parentThreadId` (each: else the config's).
 - **Ids:** the queue is one folder and the id is the file name, so ids must be unique across parents: start each
   with the workstream's short name (`rev-`, `ops-`).
+
+## Adding an item: `slot-filler add`
+
+```
+slot-filler add ITEM.json        # or - for stdin
+slot-filler add --backlog ITEM.json
+slot-filler add --check ITEM.json
+```
+
+Checks one item at once with the rules the timer applies when it reads the queue, so a bad field is refused when the
+item is added, not minutes later in the log (or never: a kind no machine takes just waits). On top of those rules it
+refuses what the timer would only find out later:
+
+- a field the README does not list for an item (a misspelt `machine` or `readywhen` is otherwise ignored without a
+  word), and the fields the filler writes itself (`fixRed`, `autostep`, `backlog`); `repeat` and `expires` only with
+  `--backlog`;
+- `model`, `effort` or `role` that is not a non-empty string, and an `isolation` other than `shared` or `worktree`;
+- a `kind` that no allowed machine takes (`machines`, else every machine, and their `kinds`);
+- a `provider`, `jobKind` or `account` that none of those machines has an account for (their `providers` and
+  `accounts`, and `modelTiers`), and `needs: ["workflowPush"]` when each of them is known not to have it: this
+  machine's `canPushWorkflows` as last measured (`<stateDir>/capabilities.json`, while kept). A linked machine's facts are
+  read only by a run, so `add` counts a linked machine as one that may have it;
+- an id that is taken: in `started/` with other content (already started: use a new id), a start in flight
+  (`stateDir/inflight/`) of another item, an item of the other folder with the same id (queue and backlog), or a file of that id with
+  other content;
+- an id that clashes with a repeating backlog item's run ids (`<id>.r<n>`), both ways, by the same rule the timer
+  uses: an item `foo.r3` (queue or backlog) while the backlog has a repeating `foo`, and a repeating backlog `bar`
+  while a queue or backlog item `bar.r<n>` is there. Both would share one `started/` record, and the timer refuses
+  that repeating item for as long as the other is there.
+
+It writes the item as given (not with the defaults filled in) to `<queueDir>/<id>.json`, or the backlog folder with
+`--backlog`, and prints the path. `--check` checks only and writes nothing: it takes no lock and creates no folder or
+file (not `stateDir` nor `filler.lock`), so a run at the same moment can make its answer stale. Exit codes: 0 added
+(or the same item is there already, its start is in flight, or it already started: `started/<id>.json` is that
+item, apart from the `account`, `provider`, `model` and `effort` the start recorded from T3's answer and the config's
+`parentThreadId` for an item without one, so a retry after a timeout is not a refusal; the `provider`, `model` and
+`effort` the item itself asked for, which a start keeps in the record's `itemAsked`, must be the same, so an item that
+asks for another model under that id is refused: use a new id; with `--check`: it would be added), 3 refused (the reason on stderr; nothing written), 4 a filler run
+held the lock for 120 s (nothing written: try again), 2 a bad config, command line or unreadable file.
 
 ## Red PRs
 
@@ -306,6 +352,32 @@ account, usage and capacity rules apply, with the same request ids, markers and 
 the same id as a queue item is refused, and so is a repeating item when another queue or backlog item is named
 like its runs (`<id>.r<digits>`): the two would share one `started/` record. Lens items never come from the
 backlog.
+
+## Workflow push (`canPushWorkflows`)
+
+GitHub refuses a push that changes `.github/workflows/` from a token without the `workflow` scope (classic) or the
+"Workflows: write" permission (fine-grained). Each machine's answer is measured, never listed by hand, and an answer
+nobody measured counts as "cannot".
+
+- **This machine:** its record in `<stateDir>/capabilities.json`, `{canPushWorkflows: true | false | null, how,
+  token, at}`. `token` is a fingerprint (`sha256:` and 12 hex digits of the token's hash), never the token; nothing
+  prints or stores the token. A classic token answers from its `X-OAuth-Scopes` (`gh api -i /`). A token without
+  that header (fine-grained) gets the push probe: one root commit that adds only `.github/workflows/probe.yml` (a
+  workflow that runs only by hand, so its push starts no run) goes to `refs/heads/probe/workflows-<machine>` and is
+  deleted at once. Pushed: yes; refused for the workflow permission: no; anything else (no network, no access):
+  unknown. The record is kept 6 hours (10 minutes while unknown) and measured again at once when `gh auth token`
+  gives another token (another fingerprint), or when the record carries a `refusedAt` as new as itself.
+- **A linked machine:** the placement label `github-scope:workflow` its T3 reports. Its `factsCommand` (see
+  [placement-facts](../placement-facts/README.md)) prints it with one line: `slot-filler probe-workflows --label`.
+  That needs only a config with `stateDir` (and `repo`) there, prints `github-token:<fingerprint>`, and adds
+  `github-scope:workflow` while that machine's record says yes for that same token and is kept (under 6 hours old,
+  no newer refused push). It measures nothing (a facts read must answer within 5 seconds), so run
+  `slot-filler probe-workflows` on that machine from its timer, more often than every 6 hours (a record past its age
+  drops the label until it is measured again; a fine-grained token keeps its fingerprint when its workflow
+  permission is taken away, so only a new measurement sees that): one line, exit 0 when it can, 1 when not or
+  unknown.
+- **The machine list:** `slot-filler status` shows each machine's answer: `workflow push yes (push probe, token
+  sha256:…, measured …)` here (from the record, measuring nothing), `workflow push no (its facts)` on a linked one.
 
 ## Offline machines
 
@@ -625,9 +697,18 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 
 ## The state question
 
-- **Runs again:** one run at a time (a lock in `stateDir`; a second run exits at once). A run with nothing new
+- **Runs again:** one run at a time (a lock in `stateDir`; a second run exits at once). `slot-filler add` takes the same lock from its
+  check to its write (waiting up to 120 s for a run), so no run starts or moves an item of that id in between; a run
+  that finds the lock held by an add exits and the next one goes on. Adding the same item again prints that it is
+  there (or its start is in flight, or it already started) and changes nothing; an item with other content under a taken id is refused, never written over. A run with nothing new
   writes nothing: a waiting or refused item is logged once and again only when its reason changes
-  (`stateDir/notes.json`).
+  (`stateDir/notes.json`). The T3 fork's side panel (fleet activity) reads that file, keyed `item/<name>.json`
+  and `backlog/<name>.json` with lines `waiting <id>: <why>`, and the queue files, to show why queued work waits:
+  keep those keys and that line form.
+- **`add` stops half-way:** it writes `<id>.json.tmp-<pid>` whole, then links it to `<id>.json` (a link never replaces a
+  file, so a file someone wrote meanwhile wins and the add is refused). A stop before the link leaves only the
+  `.tmp-<pid>` file, which no run reads as an item; the next `add` into that folder removes it once it is 5 minutes
+  old. A stop after the link leaves the whole item. A missing queue or backlog folder is made.
 - **Stops half-way:** each queue item gets one request id, kept in `stateDir/requests/<id>.json` and reused on
   every run until the item started or left the queue. Before asking T3 it writes `stateDir/inflight/<id>.json`
   with that id (written whole or not at all: a stop inside the write leaves only `<id>.json.tmp-<pid>`, which no
@@ -692,6 +773,13 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **A stale reading:** "usage reading for X is N min old" is logged once; the minutes growing is not a new
   reason.
 - **Brief deleted:** the item is refused and kept until the brief is back.
+- **Workflow push (`canPushWorkflows`):** measured again only when its record is stale, so a run, `status` or a
+  second `probe-workflows` asks nothing (`status` and `--label` never measure). A probe stopped half-way leaves
+  either no record (measured again next time) or a probe ref on GitHub, which the next probe force-pushes and
+  deletes; the record is written whole after the probe. An old record without `canPushWorkflows` (scopes only) is
+  measured again before a workflow item is placed; until then `add` still reads its scopes. A changed token (another
+  fingerprint) is measured again at once, and `--label` drops `github-scope:workflow` until it is. A broken or
+  missing `capabilities.json` is measured again; nothing unknown counts as "can".
 - **Autostep runs again, stops half-way, or meets an old or empty state file:** a step is written down as done
   (`stateDir/autostep.json`, `{version, lastSweepAt, done: {"<pr>@<head>:<step>[:r<round>]": when}}`) only after
   all its items were queued or its label added. The item ids come from the pull request, head and step, so a step

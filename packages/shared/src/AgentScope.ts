@@ -39,6 +39,8 @@ export interface AgentScopeShape {
    * it, even when the next session runs without one (Cursor, OpenCode).
    */
   readonly clear: (threadId: string) => Effect.Effect<void>;
+  /** Fork (dynamic slots D5): the slot gate's kind for a thread's agent, named by its own scope. */
+  readonly markKind?: (threadId: string, kind: string | undefined) => Effect.Effect<void>;
   /** Fork: the thread's own systemd scope and slice, for reading its memory; none when shared. */
   readonly ownScope?: (
     threadId: string,

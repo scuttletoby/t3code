@@ -501,8 +501,8 @@
     },
     {
       "test": "fork-kit/adopt/**",
-      "reads": ["fork-kit/adopt/**"],
-      "why": "the adopter, its example template and test fixtures"
+      "reads": ["fork-kit/adopt/**", "fork-kit/toolfit/toolfit.py"],
+      "why": "the adopter, its example template and test fixtures, and toolfit, which it runs to render a project"
     },
     {
       "test": "fork-kit/agent-guards/**",

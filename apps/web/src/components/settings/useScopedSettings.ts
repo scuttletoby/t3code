@@ -36,6 +36,7 @@ import {
   type ProjectOverrideEntry,
   type ScopedSettingsPatch,
 } from "./scopedSettings";
+import { scopedSaveFailureArgs, type OnScopedSaveFailed } from "./fork/scopedSaveFailure";
 
 const readSettings = (environmentId: EnvironmentId) =>
   readEnvironment(environmentId)?.serverConfig?.settings ?? null;
@@ -58,18 +59,12 @@ export function useScopedSettingSource(keys: readonly (keyof ServerSettings)[]) 
   return scopedSettingsSource(targets, keys);
 }
 
-/** Fork: where a save failed and where it saved; absent when nothing was sent. */
-interface ScopedSaveFailure {
-  readonly failed: readonly string[];
-  readonly saved: readonly string[];
-}
-
 function useRunScopedPlan() {
   const persistServer = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
   return (
     environments: Parameters<typeof writeScopedSettings>[0],
     planner: Parameters<typeof writeScopedSettings>[1],
-    onFailed?: (failure?: ScopedSaveFailure) => void,
+    onFailed?: OnScopedSaveFailed,
     onSaved?: () => void,
   ) => {
     const plan = planner(environments);
@@ -125,10 +120,7 @@ function useRunScopedPlan() {
         onSaved?.();
         return;
       }
-      onFailed?.({
-        failed: failedEnvironments.map(({ label }) => label),
-        saved: savedEnvironments.map(({ label }) => label),
-      });
+      onFailed?.(...scopedSaveFailureArgs(failedEnvironments, savedEnvironments));
       toastManager.add({
         type: "error",
         title:
@@ -137,14 +129,12 @@ function useRunScopedPlan() {
             : m(msg("Setting not saved")),
         description: [
           ...failedEnvironments.map(({ label, message }) =>
-            m(msg("Could not save on {label}: {message}", { label, message })),
+            m(msg`Could not save on ${{ label }}: ${{ message }}`),
           ),
           ...(savedEnvironmentCount > 0
             ? [
                 m(
-                  msg("Saved on {environments}.", {
-                    environments: savedEnvironments.map(({ label }) => label).join(", "),
-                  }),
+                  msg`Saved on ${{ environments: savedEnvironments.map(({ label }) => label).join(", ") }}.`,
                 ),
               ]
             : []),
@@ -164,7 +154,7 @@ export function useUpdateScopedSettings() {
   return (
     patch: ScopedSettingsPatch,
     options?: {
-      readonly onFailed?: (failure?: ScopedSaveFailure) => void;
+      readonly onFailed?: OnScopedSaveFailed;
       readonly onSaved?: () => void;
     },
   ) =>

@@ -658,7 +658,7 @@ after another, up to the group's ceiling), the memory budget, the queue and note
 - **T3's slot gate asks it too** (#882 D8): in `agentSlots` `enforce` mode, each agent start T3's own rule lets
   through also needs `heavy facts --kind <kind> --mb <MB>` from `current/bin/heavy` (run from `/`, 5 s) to answer
   free; `--mb` is what T3 counts that the kit cannot see yet, as the cost of one piece. No answer: T3's own rule
-  decides, with a warning, and T3 does not ask again for 30 s (docs/fork/README.md, `server.agentSlots`, "The host kit").
+  decides, with a warning, and T3 does not ask again for 30 s (docs/fork/settings/server.agentSlots.md, "The host kit").
 - **Tiers:** full with cgroup v2 and a systemd user manager. Machine with cgroup v2 and `user.slice` but no user
   manager of the caller's (a CI runner's user without lingering or a login session): it has no agents or heavy
   jobs of its own, every user's are counted as usual, and so are other people's reservations (`tier: "machine"`, a
@@ -685,6 +685,24 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   exists but cannot be listed is Basic too. heavy's own check refuses at once where the machine's cgroups make it
   Basic (Memory queue, above), as no wait would change them.
 
+- **Agent costs are learned:** each reading of the caller's own machine keeps, in `agent-runs.json` (heavy's state
+  folder, beside its peaks), the highest demand (anon + shmem + swap from `memory.stat`, never `memory.peak`,
+  which counts file cache) of each live agent scope whose unit names its kind: `t3code-claude-writer-<8 hex>.scope` or `...-light-...`. T3 names a unit so only
+  for an agent's own scope whose slot its gate started with a kind (`delegate_task`'s role), which are the runs
+  the server learns from; `packages/shared/src/capacity/agent-units.json` is the one list of agent names and tags
+  both read. A live tagged scope owes its own kind's cost whatever is asked (a light agent the learned light cost); a terminal, the
+  preview browser, a shared (Codex) or untagged agent scope owes as a writer but is never a run. A scope that is surely gone becomes one finished run of its kind, and writers and light agents
+  are learned apart, so light runs never lower the writer cost. As in T3's gate, a run whose readings span less
+  than 30 s (read once, a failed start) counts only when it raises its kind's cost. Each kind costs what T3's own agent learning
+  gives for its runs (the highest of the last 20 runs x 1.15, rounded up to 128 MB; the start cost until 10 runs,
+  then never below half of it, never above 4x it; one shared case file, `agent-learning.json`, checks both). Two
+  readers at once record a run once: under the file lock a scope that is no longer followed is followed again
+  only while its cgroup is still there. Growth between two readings, or after a scope's last one, is not seen; a
+  scope whose `memory.stat` cannot be read teaches nothing, so the cost stays as it was. Other users' agents cost
+  the start cost, never a learned one (the rule's `unlearned` piece): this user's runs are no evidence about
+  theirs. A missing or broken `agent-units.json` learns nothing and says so in one note. A fresh machine, a missing, broken, older
+  or newer file all cost the start value; a newer file is never overwritten; a run that stopped half-way leaves
+  the old file whole; a busy lock skips one reading's learning.
 - **Unreadable signals** (PSI, a box with a live piece but without its `memory.pressure`, or with no folder at
   all) give "elevated", never "ok"; a missing MemAvailable or a container limit that cannot be read gives busy for
   every kind. A box with no live piece of its own passes no box pressure (as the server's observer). A piece whose

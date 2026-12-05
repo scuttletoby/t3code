@@ -469,5 +469,18 @@ export const makeScheduledTaskMcpProfiles = Effect.fnUntraced(function* (
     return `Not run: this task was saved by a thread whose MCP profile is ${named(recorded.name)}, and the thread this run would start in its project gets ${named(theirs.success.name)}, which keeps ${mcpProfileWiderParts(theirs.success.profile, recorded)} ${named(recorded.name)} does not. Bind the task to a thread, move it to a project whose MCP profile is within ${named(recorded.name)}, or save it in the T3 app to run it as the owner's.${afterSave(task)}`;
   });
 
-  return { saving, runRefusal };
+  /** The thread here that saved `task` as it is now; `null`: the owner, a linked machine, not known. */
+  const savedByThread = (task: ScheduledTask) =>
+    store === undefined
+      ? Effect.succeed(null)
+      : read.pipe(
+          Effect.map((loaded) => {
+            const savedBy = loaded.ok ? loaded.tasks.get(task.id) : undefined;
+            return savedBy?.by === "thread" && savedBy.digest === savedDigest(task)
+              ? savedBy.threadId
+              : null;
+          }),
+        );
+
+  return { saving, runRefusal, savedByThread };
 });

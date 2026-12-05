@@ -89,6 +89,7 @@ FIXTURES = (
     ('fork-kit/agent-guards/tests/actions-disable.test.py', 'scripts/', 'a path in the shell commands it judges'),
     ('fork-kit/agent-guards/tests/fast.test.py', 'scripts/', 'a path in the shell commands it judges'),
     ('fork-kit/review/tests/merge.test.py', '.github/', 'a folder of its temporary repositories'),
+    ('fork-kit/adopt/tests/adopt.test.py', 'fork-ci/', 'a path in the pin URLs, branches and uses: lines it writes'),
     ('.github/scripts/fork-ci-cache-keys.test.cjs', 'pnpm-lock.yaml', 'a hashFiles() expression of its fixture'),
     ('.github/scripts/fork-ci-cache-keys.test.cjs', '.repos/', 'a sparse-checkout line of its fixture'),
     ('.github/scripts/fork-setup-copy-check.test.cjs', 'package.json', 'a file of its temporary workspace'),
