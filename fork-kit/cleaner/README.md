@@ -408,6 +408,18 @@ its files were never committed: like any folder the pattern takes, it goes once 
 pattern's days. The plan says so: `...; orphaned worktree: its git folder <path> is gone, so it holds no commit`.
 The `worktrees` and `agent-scratch` rules still keep an orphaned worktree.
 
+**Test folders (#1604).** `tmp.tests.prefixes` names the folders tests leave behind by how their names start
+(`"prefixes": ["example-test-"]`, never a wildcard). They are taken after `patterns` (a pattern that matches first
+counts) once nothing in them changed for `tmp.tests.days` (2 unless the machine file says more), and only
+reported until `tmp.tests.enforce` is on: `plan` and `run` keep each one as `kept ... (tmp: report only: not
+changed for 3 days (example-test-*: 2 days); it goes once tmp.tests.enforce is on)`. Every refusal above holds for
+them as for any temp entry: in use, another owner, a link, could not read.
+
+**A temp folder of many thousands.** A plan or run judges at most `tmp.maxEntries` old entries (1000 unless the
+machine file says otherwise): this user's own first, the oldest first. Each is still read in full and again
+before its delete; the rest wait for the next run, on one line: `kept /tmp (tmp: left for a later run: 2400 more
+old entries than tmp.maxEntries (1000); this user's oldest go first)`.
+
 Never taken, whatever the patterns say: hidden entries, `claude-*`, `tmux-*`, `ssh-*`, `systemd-private-*`,
 `snap-private-tmp`, `snap.*` and `lost+found`. Agent scratch folders have a rule of their own:
 [`agent-scratch`](#agent-scratch).
@@ -862,7 +874,8 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
     "docker": { "enabled": true, "days": 7 },
     "tmp": {
       "root": "/tmp",
-      "patterns": { "example-build-*": 7, "example-crash-*": 1 }
+      "patterns": { "example-build-*": 7, "example-crash-*": 1 },
+      "tests": { "prefixes": ["example-test-"], "days": 2, "enforce": false }
     },
     "idle": {
       "folders": [
@@ -913,6 +926,10 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
 | `docker.days`                            | 7                                         | age of an unused anonymous volume (7 or more)                                                             |
 | `tmp.root`                               | `/tmp`                                    | the temp folder                                                                                           |
 | `tmp.patterns`                           | none                                      | name pattern to days without a change (1 or more)                                                         |
+| `tmp.tests.prefixes`                     | none                                      | name starts of the folders tests leave (plain, no wildcard), taken after `patterns`                       |
+| `tmp.tests.days`                         | 2                                         | days without a change for those (1 or more)                                                               |
+| `tmp.tests.enforce`                      | false                                     | off: those are only reported (`report only`); on: deleted like a pattern's                                |
+| `tmp.maxEntries`                         | 1000                                      | old temp entries judged per plan or run, this user's oldest first (1 or more)                             |
 | `idle.folders[].root`                    | required                                  | the folders whose direct entries it looks at (`*` and `?` within one part)                                |
 | `idle.folders[].names`                   | all                                       | entry name patterns it looks at (a hidden entry never)                                                    |
 | `idle.folders[].holds`                   | none                                      | plain file names: an entry is taken only when it is a folder holding one                                  |
@@ -1094,6 +1111,11 @@ The installer writes no machine file: the `cleaner` section is the owner's, writ
   `agentScratch` leaves the rule off and the root is not even read.
 - **something is in use:** it is kept and named. A process, unit or pull request that arrives between plan and
   delete is seen by the last check before the delete.
+- **tmp, a test still uses its folder:** a file it wrote under `days` ago keeps the folder (the newest change
+  inside counts), and an open file, a working folder or a command line naming it keeps it as `in use`, at the plan
+  and again just before the delete.
+- **tmp, the temp folder holds many thousands of entries:** at most `tmp.maxEntries` are judged; the next run
+  takes the next oldest.
 - **the config is old, empty or wrong:** an empty section does nothing; anything it does not understand stops the
   command before it reads a single folder.
 - **GitHub, git or Docker is down:** everything that needed the answer is kept, and the exit code is 1.

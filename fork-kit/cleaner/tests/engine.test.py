@@ -125,10 +125,69 @@ class Tmp(Case):
         refusal = self.c.rules.recheck(cfg, facts, self.c.rules.Item('path', outside, 'tmp', '', 0))
         self.assertEqual(refusal.code, 'not a candidate')
 
+    def test_test_prefixes_are_only_reported_until_enforced(self):
+        """#1604: what tests leave in the temp folder, by name start, after 2 days unless the machine file says more;
+        a pattern that matches first counts; kept as `report only` (the last check too) until tmp.tests.enforce."""
+        link = self.path('tmp', 'ci-run-link')
+        os.symlink(self.old_dir('elsewhere-1', 1), link)
+        os.utime(link, (self.now - 30 * fx.DAY,) * 2, follow_symlinks=False)
+        young, other = self.old_dir('ci-run-2', 1.5), self.old_dir('other-1', 400)
+        for name, tests, patterns, want in (
+                ('report only by default', {'prefixes': ['ci-run-']}, {}, 'report only'),
+                ('enforced', {'prefixes': ['ci-run-'], 'enforce': True}, {}, 'deletes'),
+                ('more days', {'prefixes': ['ci-run-'], 'days': 5, 'enforce': True}, {}, None),
+                ('a pattern first', {'prefixes': ['ci-run-'], 'enforce': True}, {'ci-run-*': 30}, None),
+                ('no prefix', {'enforce': True}, {}, None)):
+            with self.subTest(name):
+                old = self.old_dir('ci-run-1', 3)                      # again after a run that deleted it
+                cfg = self.cfg(tmp={'root': self.tmp, 'patterns': patterns, 'tests': tests})
+                plan = self.plan(cfg)
+                for path in (young, other):
+                    self.assertNotCandidate(plan, path)
+                if want is None:
+                    self.assertNotCandidate(plan, old)
+                elif want == 'report only':
+                    self.assertIn('ci-run-*: 2 days', self.assertKept(plan, old, 'report only').detail)
+                    refusal = self.c.rules.recheck(cfg, self.facts(cfg), self.c.rules.Item('path', old, 'tmp', '', 0))
+                    self.assertEqual(refusal.code, 'not a candidate')
+                else:
+                    self.assertDeletes(plan, old, 'tmp')
+                if want is not None:
+                    self.assertKept(plan, link, 'symbolic link')
+                code, lines = self.run_cleaner(cfg)
+                self.assertEqual((code, os.path.isdir(old)), (0, want != 'deletes'), lines)
+                self.assertTrue(os.path.isdir(young) and os.path.isdir(other) and os.path.islink(link))
+
+    def test_a_large_temp_folder_is_judged_max_entries_at_a_time(self):
+        """#1604: at most tmp.maxEntries old entries a plan or run, this user's oldest first (a link is no one's
+        own), and one line says how many wait; entries too new are not counted."""
+        link = self.path('tmp', 'job-0-link')
+        os.symlink(self.old_dir('elsewhere-1', 1), link)
+        os.utime(link, (self.now - 90 * fx.DAY,) * 2, follow_symlinks=False)
+        jobs = [self.old_dir(f'job-{n}', days) for n, days in ((1, 10), (2, 40), (3, 20), (4, 30), (5, 2))]
+        cfg = self.cfg(tmp={'root': self.tmp, 'patterns': {'job-*': 7}, 'maxEntries': 2})
+        plan = self.plan(cfg)
+        self.assertEqual(sorted(i.path for i in plan.items), [jobs[1], jobs[3]])
+        self.assertIn('3 more old entries than tmp.maxEntries (2)', self.assertKept(plan, self.tmp, 'left for a later run').detail)
+        for left, gone in ((jobs[0], [jobs[1], jobs[3]]), (link, [jobs[0], jobs[2]])):
+            code, lines = self.run_cleaner(cfg)
+            self.assertEqual(code, 0, lines)
+            self.assertFalse(any(os.path.lexists(p) for p in gone), lines)
+            self.assertTrue(os.path.lexists(left))
+        plan = self.plan(cfg)
+        self.assertKept(plan, link, 'symbolic link')
+        self.assertEqual([k.code for k in plan.kept if k.path == self.tmp], [])
+        self.assertTrue(os.path.isdir(jobs[4]))
+
     def test_bad_patterns_are_refused(self):
         for patterns in ({'job-*': 0}, {'job-*': -1}, {'job-*': 1.5}, {'job-*': '7'}, {'a/b': 7}, {'': 7}, {'..': 7}, {'.': 7}):
             with self.subTest(patterns=patterns), self.assertRaises(machine_file.MachineFileError):
                 self.cfg(tmp={'root': self.tmp, 'patterns': patterns})
+        for tmp in ({'tests': {'prefixes': ['ci-*']}}, {'tests': {'prefixes': ['a/b']}}, {'tests': {'prefixes': ['']}},
+                    {'tests': {'prefixes': ['ci[1]']}}, {'tests': {'prefixes': 'ci-'}}, {'tests': {'days': 0}},
+                    {'tests': {'enforce': 'yes'}}, {'tests': {'prefix': ['ci-']}}, {'maxEntries': 0}, {'tests': []}):
+            with self.subTest(tmp=tmp), self.assertRaises(machine_file.MachineFileError):
+                self.cfg(tmp={'root': self.tmp, **tmp})
         for root in ('/', 'tmp', self.home, os.path.dirname(self.home), self.tmp + '/../tmp'):
             with self.subTest(root=root), self.assertRaises(machine_file.MachineFileError):
                 self.cfg(tmp={'root': root, 'patterns': {'*': 7}})
@@ -792,7 +851,7 @@ class Config(Case):
         takes plain names only (worktrees.test.py). A new key fails here until it is placed and argued for."""
         cf = self.c.config
         keys = set(cf.SPEC) | {f'worktrees.{k}' for k in cf.WORKTREES_SPEC} | {f'repos.{k}' for k in cf.REPO_SPEC} \
-            | {f'docker.{k}' for k in cf.DOCKER_SPEC} | {f'tmp.{k}' for k in cf.TMP_SPEC} \
+            | {f'docker.{k}' for k in cf.DOCKER_SPEC} | {f'tmp.{k}' for k in cf.TMP_SPEC} | {f'tests.{k}' for k in cf.TMP_TESTS_SPEC} \
             | {f'daily.{k}' for k in cf.DAILY_SPEC} | {f'compare.{k}' for k in cf.COMPARE_SPEC} \
             | {f'compressCold.{k}' for k in cf.COMPRESS_SPEC} | {f'folders.{k}' for k in cf.FOLDER_SPEC} \
             | {f'agentScratch.{k}' for k in cf.SCRATCH_SPEC} | {f'keepFirst.{k}' for k in cf.KEEP_FIRST_SPEC} \
@@ -815,8 +874,9 @@ class Config(Case):
 
 
 MUTATIONS = {
-    'tmp: no patterns, nothing': ('rules', 'if not cfg.tmp_patterns:', 'if False:', Tmp, 'test_no_patterns_means_nothing_is_looked_at'),
-    'tmp: the days of the pattern': ('rules', 'if age < days * DAY:\n        return None', 'if False:\n        return None', Tmp, 'test_a_pattern_gives_the_days'),
+    'tmp: no patterns, nothing': ('rules', 'if not cfg.tmp_patterns and not cfg.tmp_tests:', 'if False:', Tmp, 'test_no_patterns_means_nothing_is_looked_at'),
+    'tmp: the days of the pattern': ('rules', 'if age < days * DAY:\n        return None', 'if False:\n        return None', Tmp, 'test_the_newest_change_inside_counts'),
+    'tmp: too new is not counted': ('rules', 'if facts.now - top >= match[1] * DAY:', 'if True:', Tmp, 'test_a_large_temp_folder_is_judged_max_entries_at_a_time'),
     'tmp: only names a pattern matches': ('rules', 'match = None', "match = ('*', 1)", Tmp, 'test_a_pattern_gives_the_days'),
     'tmp: the first pattern': ('rules', 'for pattern, days in cfg.tmp_patterns:', 'for pattern, days in reversed(cfg.tmp_patterns):',
                                Tmp, 'test_the_first_pattern_that_matches_counts'),
@@ -830,6 +890,24 @@ MUTATIONS = {
                                             Tmp, 'test_everything_is_read_again_just_before_the_delete'),
     'tmp: at least one day': ('config', 'if type(days) is not int or days < 1:', 'if False:', Tmp, 'test_bad_patterns_are_refused'),
     'tmp: a root that is safe': ('config', 'if _holds(root, self.home):', 'if False:', Tmp, 'test_bad_patterns_are_refused'),
+    'tmp: test prefixes only reported': ('rules', 'elif not enforced:', 'elif False:', Tmp, 'test_test_prefixes_are_only_reported_until_enforced'),
+    'tmp: report only by default': ('config', "'enforce': (bool, False, None),", "'enforce': (bool, True, None),",
+                                    Tmp, 'test_test_prefixes_are_only_reported_until_enforced'),
+    'tmp: report only at the last check': ('rules', 'if answer is None or not answer[2]:', 'if answer is None:',
+                                           Tmp, 'test_test_prefixes_are_only_reported_until_enforced'),
+    'tmp: test prefixes two days': ("config", "'days': (int, 2, _at_least(1)),", "'days': (int, 1, _at_least(1)),",
+                                    Tmp, 'test_test_prefixes_are_only_reported_until_enforced'),
+    'tmp: patterns before test prefixes': ('rules', 'for pattern, days in () if match else cfg.tmp_tests:', 'for pattern, days in cfg.tmp_tests:',
+                                           Tmp, 'test_test_prefixes_are_only_reported_until_enforced'),
+    'tmp: test prefixes are plain names': ('config', "'prefixes': (list, (), _names),", "'prefixes': (list, (), None),",
+                                           Tmp, 'test_bad_patterns_are_refused'),
+    'tmp: at most maxEntries': ('rules', 'for path in sorted(old[:cfg.tmp_max_entries]):', 'for path in sorted(old):',
+                                Tmp, 'test_a_large_temp_folder_is_judged_max_entries_at_a_time'),
+    'tmp: the oldest first': ('rules', '    old.sort()\n', '\n', Tmp, 'test_a_large_temp_folder_is_judged_max_entries_at_a_time'),
+    'tmp: own entries first': ('rules', 'stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid(), top', 'False, top',
+                               Tmp, 'test_a_large_temp_folder_is_judged_max_entries_at_a_time'),
+    'tmp: what waits is said': ('rules', "plan.kept.append(Kept(cfg.tmp_root, 'tmp', 'left for a later run',", "(Kept(cfg.tmp_root, 'tmp', 'left for a later run',",
+                                Tmp, 'test_a_large_temp_folder_is_judged_max_entries_at_a_time'),
     'docker: off by default': ('rules', 'if not cfg.docker_enabled:', 'if False:', Docker, 'test_it_is_off_unless_the_config_turns_it_on'),
     'docker: off by default in the config': ('config', "'enabled': (bool, False, None),\n    'days': (int, MIN_DOCKER_DAYS",
                                              "'enabled': (bool, True, None),\n    'days': (int, MIN_DOCKER_DAYS",

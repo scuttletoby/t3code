@@ -175,7 +175,7 @@ def measure(cfg, sizer, name, source, docker):
                 if kind is not None:
                     sized.add(sizer.size(path))
     elif source == 'rule:tmp':
-        if cfg.tmp_patterns:                # without a pattern the rule looks at nothing
+        if cfg.tmp_patterns or cfg.tmp_tests:   # without a pattern the rule looks at nothing
             for entry in _names(cfg.tmp_root, sized):
                 if rules.tmp_match(cfg, entry) is not None:
                     sized.add(sizer.size(os.path.join(cfg.tmp_root, entry)))

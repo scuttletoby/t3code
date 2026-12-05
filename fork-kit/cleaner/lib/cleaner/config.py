@@ -226,6 +226,14 @@ DOCKER_SPEC = {
 TMP_SPEC = {
     'root': (str, '/tmp', _path),
     'patterns': (dict, {}, _patterns),                  # name pattern -> days without a change; the first match counts
+    'tests': (dict, {}, None),
+    'maxEntries': (int, 1000, _at_least(1)),            # old entries judged per plan or run, this user's oldest first
+}
+# The folders tests leave in the temp folder (#1604): taken after `patterns`, and only reported until `enforce` is on.
+TMP_TESTS_SPEC = {
+    'prefixes': (list, (), _names),                     # plain name starts, never a wildcard
+    'days': (int, 2, _at_least(1)),
+    'enforce': (bool, False, None),
 }
 # The agent-scratch rule (rules.py): the scratch folders agent sessions leave in the temp folder, `<root>/<project>/
 # <session id>`. Off unless enabled. `{uid}` in root is the user's id (Claude Code's own folder is /tmp/claude-<uid>).
@@ -311,6 +319,8 @@ KEY_KINDS = {
     'tmp': 'picks', 'worktrees.repos': 'picks', 'worktrees.mergedHours': 'floor', 'repos.root': 'picks',
     'repos.github': 'picks', 'repos.regenerable': 'loosens', 'docker.enabled': 'picks', 'docker.days': 'floor',
     'tmp.root': 'picks', 'tmp.patterns': 'picks', 'worktrees.usedHours': 'floor', 'repos.branches': 'picks',
+    'tmp.tests': 'picks', 'tmp.maxEntries': 'picks', 'tests.prefixes': 'picks', 'tests.days': 'floor',
+    'tests.enforce': 'picks',
     'repos.mergedBranches': 'picks', 'repos.clones': 'picks',
     # pushedToDefault takes `no merged PR` away, only for a branch whose HEAD GitHub's default branch holds right now
     # (#855); every other refusal, `used under N h ago` among them, still holds.
@@ -456,9 +466,13 @@ class Config:
                                                     'and the cleaner trims its log')
 
         tmp = machine_file.fields(values['tmp'], TMP_SPEC, f'{where}.tmp')
+        tests = machine_file.fields(tmp['tests'], TMP_TESTS_SPEC, f'{where}.tmp.tests')
         self.tmp_patterns = tuple(tmp['patterns'].items())
+        self.tmp_tests = tuple((prefix + '*', tests['days']) for prefix in tests['prefixes'])
+        self.tmp_tests_enforce, self.tmp_max_entries = tests['enforce'], tmp['maxEntries']
         # Without a pattern the rule does nothing and its folder is no root, so the folder is not judged either.
-        self.tmp_root = self._root(tmp['root'], f'{where}.tmp.root') if self.tmp_patterns else self._expand(tmp['root'])
+        self.tmp_root = (self._root(tmp['root'], f'{where}.tmp.root') if self.tmp_patterns or self.tmp_tests
+                         else self._expand(tmp['root']))
 
         scratch = machine_file.fields(values['agentScratch'], SCRATCH_SPEC, f'{where}.agentScratch')
         keep = machine_file.fields(scratch['keepFirst'], KEEP_FIRST_SPEC, f'{where}.agentScratch.keepFirst')
@@ -727,7 +741,7 @@ class Config:
         """The folders whose direct entries may be deleted at all, besides the session folders of agent scratch
         (session_parent). Nothing else is ever a candidate."""
         roots = {repo.root for repo in self.repos}
-        if self.tmp_patterns:
+        if self.tmp_patterns or self.tmp_tests:
             roots.add(self.tmp_root)
         return frozenset(roots | self.idle_roots)
 

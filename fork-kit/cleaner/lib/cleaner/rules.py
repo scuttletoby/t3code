@@ -98,31 +98,35 @@ def _entries(root):
 
 # --- tmp ----------------------------------------------------------------------------------------------------------
 def tmp_match(cfg, name):
-    """(pattern, days) of the first pattern that takes an entry of the temp folder called `name`; None when no
-    pattern matches or no pattern may take it. The disk report's temp class is the entries this takes."""
+    """(pattern, days, enforced) of the first pattern, then test prefix, that takes an entry of the temp folder called
+    `name`; None when none matches or none may take it. The disk report's temp class is the entries this takes."""
     if matches(name, TMP_NEVER):
         return None
     match = None
     for pattern, days in cfg.tmp_patterns:
         if fnmatch.fnmatchcase(name, pattern):
-            match = (pattern, days)
+            match = (pattern, days, True)
+            break
+    for pattern, days in () if match else cfg.tmp_tests:
+        if fnmatch.fnmatchcase(name, pattern):
+            match = (pattern, days, cfg.tmp_tests_enforce)
             break
     return match
 
 
 def tmp_answer(cfg, facts, path):
-    """(why, look) for one entry of the temp folder, or None when the rule does not take it: no pattern matches
-    its name, or it changed too recently."""
+    """(why, look, enforced) for one entry of the temp folder, or None when the rule does not take it: no pattern
+    matches its name, or it changed too recently. Not enforced: a test prefix's, only reported (tmp.tests.enforce)."""
     match = tmp_match(cfg, os.path.basename(path))
     if match is None:
         return None
-    pattern, days = match
+    pattern, days, enforced = match
     try:
         top = guard.changed(os.lstat(path))
     except FileNotFoundError:
         return None
     except OSError as ex:  # tmp entry
-        return '', guard.Look(Refusal('could not read', f'{path}: {ex.strerror}'))
+        return '', guard.Look(Refusal('could not read', f'{path}: {ex.strerror}')), enforced
     look = guard.examine(cfg, facts, path, 'path', orphans=True)
     age = facts.now - max(top, look.newest)       # a refusal stops the look early: then the entry's own time counts
     if age < days * DAY:
@@ -130,23 +134,52 @@ def tmp_answer(cfg, facts, path):
     why = f'not changed for {days_text(int((age + 1) // DAY))} ({pattern}: {days_text(days)})'
     for where, gone in look.orphans[:1]:
         why += f'; orphaned worktree{"" if where == "." else " " + where}: its git folder {gone} is gone, so it holds no commit'
-    return why, look
+    return why, look, enforced
+
+
+def _old_tmp_entries(cfg, facts, names):
+    """The entries a pattern takes whose own time is old enough (the newest change inside is judged later), this
+    user's own first, oldest first: a temp folder of many thousands is judged maxEntries at a time (#1604)."""
+    old = []
+    for name in names:
+        match = tmp_match(cfg, name)
+        if match is None:
+            continue
+        path = os.path.join(cfg.tmp_root, name)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:                                 # tmp_answer says why
+            old.append((False, 0.0, path))
+            continue
+        top = guard.changed(st)
+        if facts.now - top >= match[1] * DAY:
+            old.append((stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid(), top, path))
+    old.sort()
+    return [path for _, _, path in old]
 
 
 def plan_tmp(cfg, facts, plan, measure):
-    if not cfg.tmp_patterns:
+    if not cfg.tmp_patterns and not cfg.tmp_tests:
         return
     names, problem = _entries(cfg.tmp_root)
     if problem:
         plan.kept.append(Kept(cfg.tmp_root, 'tmp', problem.code, problem.detail))
-    for name in names or ():
-        path = os.path.join(cfg.tmp_root, name)
+    old = _old_tmp_entries(cfg, facts, names or ())
+    if len(old) > cfg.tmp_max_entries:
+        plan.kept.append(Kept(cfg.tmp_root, 'tmp', 'left for a later run',
+                              f'{len(old) - cfg.tmp_max_entries} more old entries than tmp.maxEntries '
+                              f"({cfg.tmp_max_entries}); this user's oldest go first"))
+    for path in sorted(old[:cfg.tmp_max_entries]):
         answer = tmp_answer(cfg, facts, path)
         if answer is None:
             continue
-        why, look = answer
+        why, look, enforced = answer
         if look.refusal is not None:
             plan.kept.append(Kept(path, 'tmp', look.refusal.code, look.refusal.detail, guard.measure(path) if measure else None))
+        elif not enforced:
+            plan.kept.append(Kept(path, 'tmp', 'report only', f'{why}; it goes once tmp.tests.enforce is on', look.size))
         else:
             plan.items.append(Item('path', path, 'tmp', why, look.size, look))
 
@@ -1534,7 +1567,7 @@ def recheck(cfg, facts, item):
     if os.path.dirname(item.path) != cfg.tmp_root:
         return Refusal('not a candidate', 'not in the temp folder of the machine file')
     answer = tmp_answer(cfg, facts, item.path)
-    if answer is None:
+    if answer is None or not answer[2]:
         return Refusal('not a candidate', 'it changed, or the rule no longer takes it')
     item.look = answer[1]
     return answer[1].refusal
