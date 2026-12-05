@@ -25,7 +25,10 @@ export interface RunRecord {
   readonly finalMessage: boolean;
 }
 
-/** A delegated task: the parent expects the child thread's report. */
+/**
+ * A delegated task: the parent expects the child thread's report. A thread's tasks are in creation
+ * order; a reused child serves its newest task only, so only that task's parent can be alarmed.
+ */
 export interface TaskRecord {
   readonly id: string;
   readonly parent: string;
@@ -145,11 +148,12 @@ export type SupervisorEventKind =
   | "child_dead"
   | "child_silent"
   | "wait_orphaned"
-  | "wait_cycle";
+  | "wait_cycle"
+  | "checks_cancelled";
 
 export interface SupervisorEvent {
   readonly kind: SupervisorEventKind;
-  /** `thread:<id>`, `wait:<id>`, `watch:<id>` or `cycle:<ids>`. */
+  /** `thread:<id>`, `wait:<id>`, `watch:<id>`, `pr:<id>` or `cycle:<ids>`. */
   readonly subject: string;
   /** The thread to wake; absent: nobody below the next level up (the ladder decides). */
   readonly notify?: string;
@@ -204,9 +208,37 @@ function headChecks(pr: PullRequestRecord) {
 
 const red = (run: CheckRun) => run.status === "failure";
 
-/** Some newest check on the head is still running: CI will move the PR on its own. */
+/**
+ * CI will move the PR on its own: some newest check on the head is still running, or no check has
+ * started on a freshly pushed head yet (the writer pushed and waits on CI).
+ */
 const checksPending = (pr: PullRequestRecord | undefined) =>
-  pr !== undefined && headChecks(pr).newest.some((run) => run.status === "pending");
+  pr !== undefined &&
+  (headChecks(pr).newest.some((run) => run.status === "pending") ||
+    (pr.state === "open" && !pr.checks.some((run) => run.head === pr.head)));
+
+/**
+ * The forge blocks the open PR on checks, yet nothing is pending or red: the newest run of some
+ * check on the head was cancelled. Not a failure, but CI will not move and no watch wakes.
+ */
+function cancelBlocked(pr: PullRequestRecord) {
+  if (pr.state !== "open" || pr.blocked !== "checks" || checksPending(pr)) return undefined;
+  if (judgePullRequest(pr.id, pr) !== undefined) return undefined;
+  const newest = new Map<string, CheckRun>();
+  for (const run of pr.checks.filter((entry) => entry.head === pr.head)) {
+    const seen = newest.get(run.name);
+    if (seen === undefined || run.order > seen.order) newest.set(run.name, run);
+  }
+  const cancelled = [...newest.values()]
+    .filter((run) => run.status === "cancelled")
+    .map((run) => `${run.name}#${run.order}`)
+    .toSorted();
+  if (cancelled.length === 0) return undefined;
+  return {
+    episode: `${pr.id}@${pr.head}:cancelled:${cancelled.join(",")}`,
+    why: `PR ${pr.id} is blocked on checks at head ${pr.head}, newest run cancelled: ${cancelled.join(", ")}`,
+  };
+}
 
 function judgePullRequest(id: string, pr: PullRequestRecord | undefined): Verdict | undefined {
   if (pr === undefined)
@@ -298,9 +330,9 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
   ];
   const edgesOf = new Map<string, Edge[]>();
   for (const edge of edges) edgesOf.set(edge.waiter, [...(edgesOf.get(edge.waiter) ?? []), edge]);
-  const parentOf = new Map<string, TaskRecord[]>();
-  for (const task of snapshot.tasks)
-    parentOf.set(task.child, [...(parentOf.get(task.child) ?? []), task]);
+  /** Each child thread's newest task; an older task on a reused thread is superseded. */
+  const taskOf = new Map<string, TaskRecord>();
+  for (const task of snapshot.tasks) taskOf.set(task.child, task);
 
   /** The thread a task or thread target stands for; other kinds stand for none. */
   const targetThread = (target: WaitTarget) =>
@@ -313,6 +345,7 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
   /**
    * The thread holds an open wait that wakes it by itself: the target is still in flight or
    * already settled for it. A watch on a PR whose newest checks all settled green wakes nobody.
+   * A PR blocked on a cancelled check holds it too: checks_cancelled tells its writer's parent.
    */
   const holdsWait = (id: string) => {
     const record = threads.get(id);
@@ -320,8 +353,20 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     return (edgesOf.get(id) ?? []).some((edge) => {
       if (edge.target.kind !== "pr") return true;
       const pr = pullRequests.get(edge.target.id);
-      return judgePullRequest(edge.target.id, pr) !== undefined || checksPending(pr);
+      return (
+        judgePullRequest(edge.target.id, pr) !== undefined ||
+        checksPending(pr) ||
+        (pr !== undefined && cancelBlocked(pr) !== undefined)
+      );
     });
+  };
+
+  /** The child's newest run, unless its receipt went to another task: then this task has none yet. */
+  const runFor = (task: TaskRecord) => {
+    const run = lastRun.get(task.child);
+    return snapshot.receipts.some((entry) => entry.run === run?.id && entry.task !== task.id)
+      ? undefined
+      : run;
   };
 
   /**
@@ -329,7 +374,8 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
    * on an open wait (push, wait on CI, end the turn) still works: its wait is its own, not a result.
    */
   const reportDue = (task: TaskRecord) => {
-    const run = lastRun.get(task.child);
+    if (taskOf.get(task.child) !== task) return undefined;
+    const run = runFor(task);
     if (run === undefined || run.status === "running") return undefined;
     if (receipts.has(`${task.id}\n${run.id}`)) return undefined;
     if (run.status === "completed" && holdsWait(task.child)) return undefined;
@@ -337,13 +383,24 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
   };
 
   /** The waiter's own task on this child has a report due: that event alone tells it. */
-  const reported = (edge: Edge, child: string) =>
-    (parentOf.get(child) ?? []).some(
-      (task) =>
-        task.parent === edge.waiter &&
-        (edge.target.kind === "thread" || task.id === edge.target.id) &&
-        reportDue(task) !== undefined,
+  const reported = (edge: Edge, child: string) => {
+    const task = taskOf.get(child);
+    return (
+      task !== undefined &&
+      task.parent === edge.waiter &&
+      (edge.target.kind === "thread" || task.id === edge.target.id) &&
+      reportDue(task) !== undefined
     );
+  };
+
+  /** The heads of the PRs a thread watches: a report alarm's key says which head it is about. */
+  const watchedHeads = (id: string) =>
+    (edgesOf.get(id) ?? [])
+      .filter((edge) => edge.target.kind === "pr")
+      .map((edge) => `${edge.target.id}@${pullRequests.get(edge.target.id)?.head ?? "missing"}`)
+      .toSorted()
+      .map((head) => `:${head}`)
+      .join("");
 
   const events: SupervisorEvent[] = [];
   const emit = (
@@ -370,7 +427,8 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     else if (kind === "task" || kind === "thread") {
       const child = targetThread(edge.target);
       const record = child === undefined ? undefined : threads.get(child);
-      const run = record === undefined ? undefined : lastRun.get(record.id);
+      const task = kind === "task" ? tasks.get(id) : undefined;
+      const run = record === undefined ? undefined : task ? runFor(task) : lastRun.get(record.id);
       if (record === undefined) {
         verdict = {
           kind: "target_gone",
@@ -430,8 +488,21 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     }
   }
 
-  // Cycles: strongly connected waiters over unsettled task and thread targets (Tarjan).
-  const live = (edge: Edge) => (settled.has(edge) ? undefined : targetThread(edge.target));
+  // A PR the forge blocks on a cancelled check: its writer's (owner's) parent is told, once per
+  // cancelled run.
+  for (const pr of snapshot.pullRequests) {
+    const stuck = cancelBlocked(pr);
+    if (stuck === undefined) continue;
+    const task = pr.owner === undefined ? undefined : taskOf.get(pr.owner);
+    emit("checks_cancelled", `pr:${pr.id}`, stuck.episode, `${stuck.why}.`, task?.parent);
+  }
+
+  // Cycles: strongly connected waiters over unsettled task and thread targets (Tarjan). A running
+  // waiter is not stuck (its turn ends and wakes the other side), so only ended members can cycle.
+  const live = (edge: Edge) =>
+    settled.has(edge) || lastRun.get(edge.waiter)?.status === "running"
+      ? undefined
+      : targetThread(edge.target);
   const index = new Map<string, number>();
   const low = new Map<string, number>();
   const stack: string[] = [];
@@ -493,12 +564,11 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     const subject = `thread:${record.id}`;
     const link = record.machine === undefined ? undefined : links.get(record.machine);
     const waitsOn = (edgesOf.get(record.id) ?? []).map((edge) => edge.target);
-    /** Every task's parent is told, the task in its key; a thread with no task: the ladder. */
+    /** The newest task's parent is told, the task in its key; a thread with no task: the ladder. */
     const tell = (kind: SupervisorEventKind, episode: string, evidence: string) => {
-      const owners = parentOf.get(record.id) ?? [];
-      if (owners.length === 0) emit(kind, subject, episode, evidence);
-      for (const task of owners)
-        emit(kind, subject, `${task.id}/${episode}`, evidence, task.parent);
+      const task = taskOf.get(record.id);
+      if (task === undefined) emit(kind, subject, episode, evidence);
+      else emit(kind, subject, `${task.id}/${episode}`, evidence, task.parent);
     };
 
     if (run.status === "running" && record.machine !== undefined && link?.state !== "reachable") {
@@ -521,8 +591,9 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
       continue;
     }
     // Steps 4-5: debounce report_undelivered for a just-finished child; hold target_failed while the PR's writer works.
-    for (const task of parentOf.get(record.id) ?? []) {
-      if (reportDue(task) === undefined) continue;
+    const task = taskOf.get(record.id);
+    if (task !== undefined && reportDue(task) !== undefined) {
+      const episode = `${task.id}@${run.id}${watchedHeads(record.id)}`;
       const prs = snapshot.pullRequests
         .filter((pr) => pr.owner === record.id)
         .map((pr) => `PR ${pr.id} is ${pr.state} at ${pr.head}`);
@@ -531,16 +602,17 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
         emit(
           "report_undelivered",
           subject,
-          `${task.id}@${run.id}`,
+          episode,
           `Run ${run.id} ${run.status} with a stored final message; ${task.parent} holds no receipt of it.${tail}`,
           task.parent,
         );
       } else {
+        // Also when a green PR waits only on a review or the merge queue: the missing report is the fact.
         emit(
           "ended_no_report",
           subject,
-          `${task.id}@${run.id}`,
-          `Run ${run.id} ${run.status} with no final message; ${task.parent} holds no receipt of it.${tail}`,
+          episode,
+          `Run ${run.id} ended without a report (${run.status}, no final message); ${task.parent} holds no receipt of it.${tail}`,
           task.parent,
         );
       }
