@@ -172,6 +172,16 @@ class FakeWorld:
         self.memory_reads = 0
         self.token_scopes = ['repo']
         self.scope_reads = 0
+        self.token_fp = 'sha256:aaaaaaaaaaaa'   # this machine's token fingerprint (None: gh has no token)
+        self.probe_answer = None                # the push probe's answer (True, False, None: unknown)
+        self.probes = []                        # the machine of every push probe
+
+    def fingerprint(self):
+        return self.token_fp
+
+    def push_probe(self, machine):
+        self.probes.append(machine)
+        return self.probe_answer
 
     def memory(self):
         self.memory_reads += 1
@@ -371,6 +381,7 @@ class Caps(Base):
 
     def test_the_start_names_the_items_issue_or_pr_for_the_pacing_gate(self):
         # fork issue #1638: T3's pacing gate reads that issue's labels; nothing is guessed from the brief.
+        self.w.prs[41] = green()        # its files are readable: no workflow change, so any machine may take it
         self.item('w1', issue=1638, pr=41)
         self.item('w2', pr=41)
         self.item('w3', issue='1638')        # not a number, and no pr: nothing sent
@@ -1739,7 +1750,10 @@ class AddItem(Base):
         self.write('state/capabilities.json', json.dumps({'local': {'scopes': ['repo', 'workflow'],
                                                                     'at': self.w.now().timestamp()}}))
         self.assertEqual(self.add(self.spec('n3', needs=['workflowPush'], machines=['local']))[0], 0)
-        self.assertEqual(self.queue_names(), ['j2.json', 'n2.json', 'n3.json', 'p2.json'])
+        self.write('state/capabilities.json', json.dumps({'local': {         # a no for another token: not known
+            'canPushWorkflows': False, 'how': 'push probe', 'token': 'sha256:0000ffff0000', 'at': self.w.now().timestamp()}}))
+        self.assertEqual(self.add(self.spec('n4', needs=['workflowPush'], machines=['local']))[0], 0)
+        self.assertEqual(self.queue_names(), ['j2.json', 'n2.json', 'n3.json', 'n4.json', 'p2.json'])
 
     def test_check_writes_nothing(self):
         it = self.spec('w1')
@@ -4093,11 +4107,30 @@ MUTATIONS = {
         "return None, None if self.capped(name) else (", "return None, None if True else (",
         'Memory.test_an_older_t3_without_the_memory_route_waits_unless_it_keeps_a_count'),
     'workflowPush: only a token with the workflow scope': (
-        "        if 'workflow' in c['scopes']:\n", "        if True:\n",
+        "can, how = 'workflow' in scopes, 'token scopes'", "can, how = True, 'token scopes'",
         'Memory.test_a_workflow_writer_goes_only_where_the_token_can_push_workflows'),
     'workflowPush: scopes are kept, not asked every pass': (
-        "ttl = CAPS_TTL_S if isinstance(c.get('scopes'), list) else CAPS_RETRY_S", "ttl = 0",
+        "ttl = CAPS_TTL_S if c.get('canPushWorkflows') in (True, False) else CAPS_RETRY_S", "ttl = 0",
         'Memory.test_a_workflow_writer_goes_only_where_the_token_can_push_workflows'),
+    'workflowPush: a brief that names .github/workflows/ needs it': (
+        "        if WORKFLOWS_PATH.rstrip('/') in text:\n", "        if False:\n",
+        'Memory.test_a_writer_whose_brief_names_workflows_skips_a_machine_that_cannot_and_lands_on_one_that_can'),
+    'workflowPush: an item whose PR changes workflows needs it': (
+        "            if self.workflow_answers[n] is not False:\n", "            if False:\n",
+        'Memory.test_a_writer_whose_pr_changes_workflows_waits_while_no_machine_can_push_them'),
+    'workflowPush: a new token is measured again': (
+        "c.get('token') == fp and isinstance(at", "isinstance(at",
+        'Memory.test_a_new_token_or_an_old_record_without_the_answer_is_measured_again'),
+    'workflowPush: a token without scopes takes the push probe': (
+        "can, how = w.push_probe(name), 'push probe'", "can, how = True, 'push probe'",
+        'Memory.test_a_token_without_scopes_is_measured_by_the_push_probe'),
+    'workflowPush: the scope label only while the measured token\'s yes is kept': (
+        "if fp and fresh and c.get('canPushWorkflows') is True:\n", "if fp and c.get('canPushWorkflows') is True:\n",
+        'Memory.test_probe_workflows_label_prints_the_fingerprint_and_the_scope_only_for_the_measured_token'),
+    'workflowPush: add ignores a no measured for another token': (
+        "    if c.get('token') is not None and c.get('token') != f.w.fingerprint():   # measured for another token\n"
+        "        return False\n", "",
+        'AddItem.test_an_item_no_allowed_machine_can_run_is_refused'),
     'workflowPush: a fix-red writer for a workflow change needs it': (
         "            self.mark_workflow_push(item, n)\n", "",
         'FixRed.test_a_fix_red_writer_for_a_workflow_change_needs_a_machine_that_can_push_workflows'),
@@ -4803,12 +4836,105 @@ class Memory(Base):
         self.w.token_scopes = None
         self.item('w1', needs=['workflowPush'])
         self.run_filler()
-        self.assertTrue(any('local token scopes unknown' in l for l in self.log_lines()))
+        self.assertTrue(any('local cannot say whether it can push workflow files (push probe: no answer)' in l
+                            for l in self.log_lines()))
         self.w.token_scopes = ['workflow']
         self.w.now = lambda: NOW + datetime.timedelta(minutes=11)
         self.run_filler()
         self.assertEqual(self.machine_of('w1'), 'local')
         self.assertEqual(self.w.scope_reads, 2)
+
+    def test_a_writer_whose_brief_names_workflows_skips_a_machine_that_cannot_and_lands_on_one_that_can(self):
+        self.w.local_memory['availableMb'] = 60000          # local has the most room, but cannot push workflows
+        self.w.api.mem['env-north']['labels'] = ['github-scope:workflow']
+        self.item('w1')
+        self.write('briefs/w1.md', 'Fix the cache step in .github/workflows/ci.yml.\n')
+        self.item('w2')
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'north')
+        self.assertEqual(self.machine_of('w2'), 'local')    # a brief that names no workflow goes by room alone
+
+    def test_a_writer_whose_pr_changes_workflows_waits_while_no_machine_can_push_them(self):
+        self.w.prs[7] = dict(green(), files=['.github/workflows/ci.yml'])
+        self.item('w1', pr=7)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])            # waits: placed nowhere it must fail
+        self.assertTrue(any('north cannot push workflow files' in l for l in self.log_lines()))
+        self.w.token_scopes = ['repo', 'workflow']
+        self.write('state/capabilities.json', '{}')         # measured again (as after a token change)
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'local')
+
+    def test_a_new_token_or_an_old_record_without_the_answer_is_measured_again(self):
+        self.w.api.mem = {}
+        self.write('state/capabilities.json', json.dumps({'local': {'scopes': ['repo', 'workflow'],
+                                                                    'at': NOW.timestamp()}}))
+        self.item('w1', needs=['workflowPush'])
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])            # the old record said yes; measured again: no
+        self.assertEqual(self.w.scope_reads, 1)
+        self.w.token_scopes = ['repo', 'workflow']
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])            # same token: the record is kept, not asked again
+        self.w.token_fp = 'sha256:bbbbbbbbbbbb'
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'local')    # another token: measured again at once
+        self.assertEqual(self.w.scope_reads, 2)
+        with open(os.path.join(self.state, 'capabilities.json')) as f:
+            rec = json.load(f)['local']
+        self.assertEqual(rec, {'canPushWorkflows': True, 'how': 'token scopes', 'token': 'sha256:bbbbbbbbbbbb',
+                               'at': NOW.timestamp()})
+
+    def test_a_token_without_scopes_is_measured_by_the_push_probe(self):
+        self.w.api.mem = {}
+        self.w.token_scopes = None                          # a fine-grained token: gh api -i / lists no scopes
+        self.w.probe_answer = False
+        self.item('w1', needs=['workflowPush'])
+        self.run_filler()
+        self.assertEqual(self.w.probes, ['local'])
+        self.assertTrue(any('local cannot push workflow files (GitHub refused its probe push' in l
+                            for l in self.log_lines()))
+        self.w.probe_answer = True
+        self.w.now = lambda: NOW + datetime.timedelta(hours=7)
+        self.meter('claudeAgent', 40, age_min=-415)
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'local')
+        self.w.token_fp = None                              # gh has no token: unknown, so it cannot
+        self.item('w2', needs=['workflowPush'])
+        self.run_filler()
+        self.assertNotIn('w2', self.started_ids())
+        self.assertEqual(self.w.probes, ['local', 'local'])
+
+    def test_the_machine_list_shows_whether_each_machine_can_push_workflows(self):
+        self.w.api.mem['env-north']['labels'] = ['github-scope:workflow', 'github-token:sha256:cccccccccccc']
+        self.write('state/capabilities.json', json.dumps({'local': {
+            'canPushWorkflows': False, 'how': 'push probe', 'token': 'sha256:aaaaaaaaaaaa', 'at': NOW.timestamp()}}))
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        text = out.getvalue()
+        self.assertIn('workflow push no (push probe, token sha256:aaaaaaaaaaaa, measured 2026-11-21T12:00:00Z)', text)
+        self.assertIn('workflow push yes (its facts, token sha256:cccccccccccc)', text)
+        self.assertEqual(self.w.probes, [])                 # status measures nothing
+
+    def test_probe_workflows_label_prints_the_fingerprint_and_the_scope_only_for_the_measured_token(self):
+        path = self.write('cfg.json', json.dumps({'stateDir': self.state, 'repo': 'example/app'}))
+        self.w.token_scopes = None
+        self.w.probe_answer = True
+
+        def probe(*args, **kw):
+            out = io.StringIO()
+            return sf.probe_workflows(path, *args, world=self.w, out=out, **kw), out.getvalue()
+        self.assertEqual(probe(label=True), (0, 'github-token:sha256:aaaaaaaaaaaa\n'))   # not measured yet
+        self.assertEqual(self.w.probes, [])
+        rc, line = probe()
+        self.assertEqual((rc, self.w.probes), (0, ['this']))
+        self.assertIn('this: workflow push yes (push probe, token sha256:aaaaaaaaaaaa', line)
+        self.assertEqual(probe(label=True)[1], 'github-token:sha256:aaaaaaaaaaaa\ngithub-scope:workflow\n')
+        self.w.token_fp = 'sha256:bbbbbbbbbbbb'             # a new token: no scope label until measured again
+        self.assertEqual(probe(label=True)[1], 'github-token:sha256:bbbbbbbbbbbb\n')
+        self.w.token_fp = 'sha256:aaaaaaaaaaaa'
+        self.w.now = lambda: NOW + datetime.timedelta(hours=7)   # the same token's yes, past its age: no scope label
+        self.assertEqual(probe(label=True)[1], 'github-token:sha256:aaaaaaaaaaaa\n')
 
     def test_an_item_written_while_a_pass_runs_gets_another_pass_at_once(self):
         self.item('w1')
@@ -5546,6 +5672,7 @@ class ModelTiers(Base):
             'model': 'claude-opus-5-5',
             'options': [{'id': 'effort', 'value': 'medium'}],
         }
+        self.w.prs[77] = green()        # its files are readable: no workflow change, so any machine may take it
         self.item('rev-paced', kind='writer', jobKind='writer', pr=77)
         self.run_filler()
         self.w.api.resolved_override = None
@@ -5614,6 +5741,57 @@ class ModelTiers(Base):
             rec3 = json.load(f)
         self.assertEqual((rec3['chosenModel']['providerInstanceId'], rec3['chosenModel']['model']),
                          ('claude_a', 'claude-opus-5-5'))
+
+
+GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@invalid', GIT_COMMITTER_NAME='t',
+               GIT_COMMITTER_EMAIL='t@invalid', GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+
+
+class WorkflowProbe(unittest.TestCase):
+    """The real push probe against a local bare repository standing in for GitHub; its pre-receive hook refuses a
+    new workflow commit with GitHub's words, as GitHub does for a token without the workflow permission."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='slot-filler-probe-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.remote = os.path.join(self.tmp, 'remote.git')
+        subprocess.run(['git', 'init', '--bare', '-q', self.remote], check=True)
+        self.ref = sf.probe_ref('my pc')
+
+    def git(self, *args, stdin=None):
+        return subprocess.run(['git', '-C', self.remote, *args], input=stdin, capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    def test_a_push_that_goes_through_is_yes_and_leaves_no_ref(self):
+        self.assertEqual(self.ref, 'refs/heads/probe/workflows-my-pc')
+        seen = os.path.join(self.tmp, 'seen')
+        hook = os.path.join(self.remote, 'hooks', 'pre-receive')
+        with open(hook, 'w') as f:
+            f.write(f'#!/bin/sh\nwhile read old new ref; do\n  case "$new" in 0000000*) ;; *)\n'
+                    f'    git diff-tree --root --no-commit-id --name-only -r "$new" >> "{seen}";;\n  esac\ndone\n')
+        os.chmod(hook, 0o755)
+        self.assertIs(sf.probe_workflow_push(self.remote, self.ref), True)
+        with open(seen) as f:
+            self.assertEqual(f.read(), '.github/workflows/probe.yml\n')    # a workflow change, nothing else
+        self.assertEqual(self.git('for-each-ref'), '')
+
+    def test_a_refusal_for_the_workflow_permission_is_no_and_a_ref_left_by_a_stopped_probe_goes(self):
+        blob = self.git('hash-object', '-w', '--stdin', stdin='left over\n')
+        tree = self.git('mktree', stdin=f'100644 blob {blob}\tleft-over.txt\n')
+        commit = subprocess.run(['git', '-C', self.remote, 'commit-tree', tree, '-m', 'left over'], capture_output=True,
+                                text=True, check=True, env=GIT_ENV).stdout.strip()
+        self.git('update-ref', self.ref, commit)
+        hook = os.path.join(self.remote, 'hooks', 'pre-receive')
+        with open(hook, 'w') as f:
+            f.write('#!/bin/sh\nwhile read old new ref; do\n  case "$new" in 0000000*) ;; *)\n'
+                    '    echo "refusing to allow a Personal Access Token to create or update workflow '
+                    '.github/workflows/probe.yml without workflow scope" >&2; exit 1;;\n  esac\ndone\n')
+        os.chmod(hook, 0o755)
+        self.assertIs(sf.probe_workflow_push(self.remote, self.ref), False)
+        self.assertEqual(self.git('for-each-ref'), '')
+
+    def test_a_remote_that_does_not_answer_is_unknown(self):
+        self.assertIsNone(sf.probe_workflow_push(os.path.join(self.tmp, 'missing.git'), self.ref))
 
 
 class RedCheck(unittest.TestCase):
