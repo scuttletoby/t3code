@@ -148,9 +148,9 @@ class Private(unittest.TestCase):
 H40 = '2a7b189e9bd2d36264515fc31090e5d96b84ad75'
 
 
-class PrivateRound2(unittest.TestCase):
-    """Lens round 2: home paths behind any folder and either slash, look-alike text, the key, more secret shapes,
-    mentions and links to other repositories."""
+class PrivateDisguised(unittest.TestCase):
+    """Leaks in disguise: home paths behind any folder and either slash, look-alike text, the key, more secret
+    shapes, mentions and links to other repositories."""
     LEAKS = {
         'a home path': ['/var/home/alice/x', '/mnt/home/alice', '/mnt/c/Users/bob/src', r'C:\Users\carol',
                         r'\\wsl.localhost\Ubuntu\home\dan\x', r'\\wsl$\Ubuntu\home\erin', 'logs in /root',
