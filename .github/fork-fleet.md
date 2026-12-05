@@ -277,7 +277,10 @@ Two more things limit what a job can do:
   drop-in, or as systemd's own default (`system.conf`: the first of `/etc`,
   `/run`, `/usr/local/lib` and `/usr/lib`, and every `system.conf.d`) while a
   job unit an older launcher started is still loaded (an endless one of a
-  unit's own fails too). The launcher checks the outcome as well (issues #365,
+  unit's own fails too); and a `DefaultOOMScoreAdjust=` below 0 in those
+  files (a job unit sets no score of its own, and one root sets is also the
+  lowest the job may set, so a job could go below the host's own processes).
+  The launcher checks the outcome as well (issues #365,
   #636): right after `systemd-run` it reads what systemd applies to the unit
   (`systemctl show`): `TimeoutStopUSec` and `TimeoutAbortUSec` at most 5
   minutes, `RuntimeMaxUSec` at most `MAX_SECONDS`, `RuntimeRandomizedExtraUSec`
