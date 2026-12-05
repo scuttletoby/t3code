@@ -382,6 +382,16 @@ class Caps(Base):
         self.assertEqual((rec['taskId'], rec['machine']), ('task-1', 'north'))
         self.assertFalse(os.path.exists(os.path.join(self.q, 'w1.json')))
 
+    def test_the_start_names_the_items_issue_or_pr_for_the_pacing_gate(self):
+        # fork issue #1638: T3's pacing gate reads that issue's labels; nothing is guessed from the brief.
+        self.w.prs[41] = green()        # its files are readable: no workflow change, so any machine may take it
+        self.item('w1', issue=1638, pr=41)
+        self.item('w2', pr=41)
+        self.item('w3', issue='1638')        # not a number, and no pr: nothing sent
+        self.run_filler()
+        sent = {b['task']['title']: b.get('issue') for b in self.w.api.starts}
+        self.assertEqual(sent, {'Task w1': 1638, 'Task w2': 41, 'Task w3': None})
+
     def test_a_local_start_names_the_brief_and_a_long_inline_brief_is_refused(self):
         self.item('w1', machines=['local'])
         self.item('w2', machines=['north'])
@@ -1743,7 +1753,10 @@ class AddItem(Base):
         self.write('state/capabilities.json', json.dumps({'local': {'scopes': ['repo', 'workflow'],
                                                                     'at': self.w.now().timestamp()}}))
         self.assertEqual(self.add(self.spec('n3', needs=['workflowPush'], machines=['local']))[0], 0)
-        self.assertEqual(self.queue_names(), ['j2.json', 'n2.json', 'n3.json', 'p2.json'])
+        self.write('state/capabilities.json', json.dumps({'local': {         # a no for another token: not known
+            'canPushWorkflows': False, 'how': 'push probe', 'token': 'sha256:0000ffff0000', 'at': self.w.now().timestamp()}}))
+        self.assertEqual(self.add(self.spec('n4', needs=['workflowPush'], machines=['local']))[0], 0)
+        self.assertEqual(self.queue_names(), ['j2.json', 'n2.json', 'n3.json', 'n4.json', 'p2.json'])
 
     def test_check_writes_nothing(self):
         it = self.spec('w1')
@@ -4123,9 +4136,13 @@ MUTATIONS = {
     'workflowPush: a token without scopes takes the push probe': (
         "can, how = w.push_probe(name), 'push probe'", "can, how = True, 'push probe'",
         'Memory.test_a_token_without_scopes_is_measured_by_the_push_probe'),
-    'workflowPush: the scope label only for the measured token': (
-        "c.get('canPushWorkflows') is True and c.get('token') == fp\n", "c.get('canPushWorkflows') is True\n",
+    'workflowPush: the scope label only while the measured token\'s yes is kept': (
+        "if fp and fresh and c.get('canPushWorkflows') is True:\n", "if fp and c.get('canPushWorkflows') is True:\n",
         'Memory.test_probe_workflows_label_prints_the_fingerprint_and_the_scope_only_for_the_measured_token'),
+    'workflowPush: add ignores a no measured for another token': (
+        "    if c.get('token') is not None and c.get('token') != f.w.fingerprint():   # measured for another token\n"
+        "        return False\n", "",
+        'AddItem.test_an_item_no_allowed_machine_can_run_is_refused'),
     'workflowPush: a fix-red writer for a workflow change needs it': (
         "            self.mark_workflow_push(item, n)\n", "",
         'FixRed.test_a_fix_red_writer_for_a_workflow_change_needs_a_machine_that_can_push_workflows'),
@@ -4927,6 +4944,9 @@ class Memory(Base):
         self.assertEqual(probe(label=True)[1], 'github-token:sha256:aaaaaaaaaaaa\ngithub-scope:workflow\n')
         self.w.token_fp = 'sha256:bbbbbbbbbbbb'             # a new token: no scope label until measured again
         self.assertEqual(probe(label=True)[1], 'github-token:sha256:bbbbbbbbbbbb\n')
+        self.w.token_fp = 'sha256:aaaaaaaaaaaa'
+        self.w.now = lambda: NOW + datetime.timedelta(hours=7)   # the same token's yes, past its age: no scope label
+        self.assertEqual(probe(label=True)[1], 'github-token:sha256:aaaaaaaaaaaa\n')
 
     def test_a_writer_on_another_machine_is_told_to_push_early_and_how_to_save_refused_work(self):
         self.item('w-far', machines=['north'])

@@ -11,7 +11,11 @@ import {
 
 import { HANDOFF_MODE_OPTIONS } from "./handoffSettings.logic";
 import { MODEL_POLICY_MODE_OPTIONS } from "./modelPolicySettings.logic";
-import { formatLowerEffort, USAGE_PACING_GATE_OPTIONS } from "./usagePacingSettings.logic";
+import {
+  formatExemptLabels,
+  formatLowerEffort,
+  USAGE_PACING_GATE_OPTIONS,
+} from "./usagePacingSettings.logic";
 
 const D = DEFAULT_SERVER_SETTINGS;
 const onOff = (on: boolean) => (on ? "on" : "off");
@@ -27,6 +31,8 @@ export const FORK_DEFAULT_TEXT = {
   automaticUpdatesQuietCommand: textOrEmpty(D.automaticUpdatesQuietCommand),
   usagePacingGate: labelOf(USAGE_PACING_GATE_OPTIONS, D.usagePacingGate),
   usagePacingLowerEffort: textOrEmpty(formatLowerEffort(D.usagePacingLowerEffort)),
+  usagePacingExemptLenses: onOff(D.usagePacingExempt.lenses),
+  usagePacingExemptLabels: textOrEmpty(formatExemptLabels(D.usagePacingExempt.issueLabels)),
   usagePacingAccount: `${pacingAccount.reservePercent}% kept, ${
     pacingAccount.burnFirst ? "use this account first" : "no account first"
   }`,
@@ -44,6 +50,7 @@ export const FORK_DEFAULT_TEXT = {
   playtest: onOff(D.playtest.enabled),
   assistant: onOff(D.assistant.enabled),
   stopFinishedChildren: onOff(D.stopFinishedChildren.enabled),
+  armedSweep: D.armedSweep.mode,
   mcpProfile: D.mcpProfile,
   mcpSubagentProfile: D.mcpSubagentProfile,
   mcpThreadProfiles: Object.keys(D.mcpThreadProfiles).length === 0 ? "none" : "set",
