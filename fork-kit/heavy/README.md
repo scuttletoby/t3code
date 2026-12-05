@@ -99,7 +99,11 @@ nested heavy (the outer one holds the room). Anything but a clear "free" (busy, 
 answer) is not free. It is one check with `t3-capacity`'s (`lib/heavy_facts.py` `checked`), so a NOT OK holds 20 s
 for the same question in heavy too, whichever of them read it (below). Two waiters without `--kind` are admitted one
 at a time: each asks under the user's queue lock, and one told free keeps the lock until `heavy facts` can count
-its new scope (at most 5 s), so both never take the same room. A kit whose `heavy facts` can never answer (the
+its new scope (at most 5 s), so both never take the same room. While it runs, a job without `--kind` owes
+`unknownKinds.job`'s whole cost (3072 MB with the shipped rule) less what it uses, and that debt refuses other
+callers: a wrapper that runs tests or builds passes its kind (`heavy --kind test ...`, a sub-kind like `test.unit`
+too), and its command does not gate itself on `t3-capacity` again (`until t3-capacity N; do sleep ...; done` inside
+the job): heavy already waited, so the command runs directly (Facts: Asked from inside its own heavy job). A kit whose `heavy facts` can never answer (the
 capacity rule not installed with it, a broken `heavy` section of the machine file) refuses at once (exit 1, `heavy:
 the capacity check cannot run: ...`) instead of waiting `--wait` for nothing; a broken `heavy.queue` section is a
 warning, and the wait goes on with the default queue settings (a queued job is refused, as its admission needs
@@ -644,12 +648,17 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   cgroup below the scope gets nothing (a `heavy` started there is not nested and runs its own check). For an ask of
   the job group (MB alone, or a `job-*` kind: work it starts there is part of that job) its own job is neither a
   live piece nor owed, so what the job still holds (its cost less its use) counts toward the ask: a job admitted
-  with 2048 MB that asks for 3072 needs about 1024 MB more, not 5120. An MB-alone ask up to what it still holds is
-  free while that room is still there, and one past it needs only the difference. A `job-*` kind asks the rule, its
+  with 2048 MB that asks for 3072 needs about 1024 MB more, not 5120. An ask up to what it still holds (MB alone, or
+  a `job-*` kind's cost) is free at level ok however the other pieces' debts stand, as far as the machine really has
+  that memory above the margin and the reservations' holds (#1683): heavy admitted the job with that room and its
+  command could use it without asking, so when other pieces overdraw the free budget (agents a floor let in, say),
+  the job is never told to wait for its own room while its unused debt refuses everyone else (`freeMb` is then that
+  room). One past it needs only the difference from the free room. A `job-*` kind asks the rule, its
   job floor too, which counts the other jobs only: from inside the only running job such an ask may start above the
   free budget (never past the severe line), as one from outside may while no job runs. The object adds `ownJob`
   (`scope`, `heldMb`; `heldMb` null when the machine could not be read) and a note; t3-capacity's 20 s hold keys it
-  on that scope. Not for an agent kind (a new agent never runs in the job's scope), not for a scope the readings do
+  on that scope, and t3-capacity says on stderr `t3-capacity: already admitted by heavy as <scope>: run the command
+  directly (...)`: the gate inside the job is not needed, heavy waited for capacity before the job started. Not for an agent kind (a new agent never runs in the job's scope), not for a scope the readings do
   not count (ended, another tool's cgroup), not from readings of an older kit (no scopes in its cache: as before).
   Two processes in one scope each see the same held room, as two callers outside see the same free room: the check
   is not a booking. A job that starts two servers starts them one after another (each asks once its first one is
@@ -891,6 +900,14 @@ for one and not for the other. A machine with the kit from before the swap trend
   caps in the machine tier), or written with
   other settings: slice, queue or reservations folder): read again from the kernel. A cache that cannot be written
   gives a note.
+- **Asked from inside its own job** (#1683): the cache keeps the machine's pieces, and which one is the caller's
+  own is decided per call from its `/proc/self/cgroup`, so a caller inside a job and one outside read the same
+  cache and each gets its own answer; their 20 s holds have different keys (`:job=<scope>`), so neither one's
+  NOT OK holds the other. A job that ends while its caller reads: from a reading that still counts it the caller
+  gets its room (the caller is one of its processes, so the job is still running); from one that does not, the
+  outside answer. No `/proc/self/cgroup`, cgroup v1, a scope gone or not counted, a cache of an older kit without
+  scopes: the outside answer. `$HEAVY_SCOPE` is never read here (stale after `systemd-run --scope`, or set by
+  another user's heavy), so it can give nothing.
 - **Cost file** (`peaks.json`) missing, empty or broken: the rule's start costs, with the queue's note.
 - **Reservation file cut short** (its writer stopped half-way): its whole lines hold, the cut line is a note.
   A reservation whose processes are all gone still holds all its MB (the room is kept for them), until its
