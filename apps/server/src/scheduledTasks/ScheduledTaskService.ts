@@ -63,7 +63,12 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
-import { isMissedFixedTimeRun, isSameSchedule, nextScheduledRunAt } from "./Schedule.ts";
+import {
+  currentFixedTimeSlot,
+  isMissedFixedTimeRun,
+  isSameSchedule,
+  nextScheduledRunAt,
+} from "./Schedule.ts";
 import {
   redactHeaders,
   redactQuery,
@@ -1046,6 +1051,7 @@ export const layer = Layer.effect(
         readonly prompt: string;
         readonly dispatched: Ref.Ref<boolean>;
       },
+      slot?: DateTime.DateTime,
     ) {
       // Read before reserving: nothing between the reservation and its release may fail.
       const startedAt = yield* localNow;
@@ -1081,7 +1087,10 @@ export const layer = Layer.effect(
           trigger === "scheduled" &&
           (!active.enabled ||
             Option.isNone(parsedNextRunAt) ||
-            DateTime.toEpochMillis(parsedNextRunAt.value) > DateTime.toEpochMillis(startedAt))
+            DateTime.toEpochMillis(parsedNextRunAt.value) > DateTime.toEpochMillis(startedAt) ||
+            // The clock can step back after the poll picked a later slot for a missed one.
+            (slot !== undefined &&
+              DateTime.toEpochMillis(slot) > DateTime.toEpochMillis(startedAt)))
         ) {
           return { task: active, threadId: null, dispatchFailed: false };
         }
@@ -1121,8 +1130,8 @@ export const layer = Layer.effect(
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
         }
 
-        const slot = yield* runSlots.admit(active, trigger, startedAt, rescheduleMissedRun); // Fork: agent slots
-        if (slot.skipped !== null) return slot.skipped; // Fork: a skipped run is recorded
+        const agentSlot = yield* runSlots.admit(active, trigger, startedAt, rescheduleMissedRun); // Fork: agent slots
+        if (agentSlot.skipped !== null) return agentSlot.skipped; // Fork: a skipped run is recorded
         if (webhook === undefined) yield* markRunning(active.id, startedAtIso);
         else
           yield* sql
@@ -1232,7 +1241,7 @@ export const layer = Layer.effect(
         const lastRunStatus = runSucceeded ? ("succeeded" as const) : ("failed" as const);
         const lastRunError = runSucceeded ? null : dispatchErrorMessage(result.cause);
         const threadId = runSucceeded ? result.value : null;
-        yield* slot.end(threadId); // Fork: the slot names the run's thread
+        yield* agentSlot.end(threadId); // Fork: the slot names the run's thread
         // One transaction, so an edit cannot land between reading the schedule and
         // writing the next run computed from it. The origin is read first: it reads
         // files, and the transaction holds SQLite's writer lock.
@@ -1405,16 +1414,20 @@ export const layer = Layer.effect(
         yield* Effect.forEach(
           due,
           ({ task, dueAt }) =>
-            Effect.suspend(() =>
-              isMissedFixedTimeRun(task.schedule, dueAt, now)
+            Effect.suspend(() => {
+              // A missed slot does not skip a later one the server is back in time for.
+              const slot = isMissedFixedTimeRun(task.schedule, dueAt, now)
+                ? currentFixedTimeSlot(task.schedule, now)
+                : dueAt;
+              return slot === null
                 ? rescheduleMissedRun(
                     task,
                     now,
                     "missed",
                     "Missed a scheduled run because the server was not running at that time.",
                   )
-                : runTask(task, "scheduled"),
-            ).pipe(
+                : runTask(task, "scheduled", undefined, slot);
+            }).pipe(
               Effect.catch((cause) =>
                 Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),
               ),
@@ -1436,11 +1449,22 @@ export const layer = Layer.effect(
           Effect.gen(function* () {
             const decoded = yield* Effect.result(decodeRow(row));
             if (Result.isSuccess(decoded)) {
+              const task = decoded.success;
+              const slot = task.enabled ? currentFixedTimeSlot(task.schedule, now) : null;
+              const startedAt =
+                task.lastRunAt === null ? Option.none() : DateTime.make(task.lastRunAt);
+              // A slot still on time that came after the interrupted run started was never sent.
+              const next =
+                slot !== null &&
+                Option.isSome(startedAt) &&
+                DateTime.toEpochMillis(startedAt.value) < DateTime.toEpochMillis(slot)
+                  ? iso(slot)
+                  : nextRunAfterRun(task, now);
               yield* sql`
                 UPDATE scheduled_tasks
                 SET last_run_status = 'failed',
                     last_run_error = 'Run was interrupted by a server restart.',
-                    next_run_at = ${nextRunAfterRun(decoded.success, now)},
+                    next_run_at = ${next},
                     updated_at = ${iso(now)},
                     run_count = run_count + CASE WHEN EXISTS (
                       SELECT 1 FROM scheduled_task_webhook_pending
