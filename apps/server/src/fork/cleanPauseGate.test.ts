@@ -4,13 +4,18 @@ import { ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 
-import { askCleanPause, cleanPauseHook, registerCleanPauseCheck } from "./cleanPauseGate.ts";
+import {
+  askCleanPause,
+  cleanPauseHook,
+  compactReportHook,
+  registerCleanPauseCheck,
+} from "./cleanPauseGate.ts";
 
 const threadId = ThreadId.make("thread-clean-pause");
 const tool = { id: "toolu_1", name: "Bash" };
 
 /** What the thread's hook answers for a call to `name`. */
-const hookAnswer = (name: string) =>
+const hookAnswer = (name: string, over: Record<string, unknown> = {}) =>
   Effect.promise(() =>
     cleanPauseHook(threadId).hooks[0]!(
       {
@@ -21,6 +26,7 @@ const hookAnswer = (name: string) =>
         session_id: "session",
         transcript_path: "/tmp/transcript.jsonl",
         cwd: "/workspace",
+        ...over,
       } as unknown as HookInput,
       "toolu_1",
       { signal: new AbortController().signal },
@@ -61,6 +67,65 @@ describe("cleanPauseGate", () => {
         ]);
       }),
     ),
+  );
+
+  it.effect(
+    "a note runs the call and tells the agent; a read's file and a sub-agent are named",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const asks: Array<unknown> = [];
+          yield* registerCleanPauseCheck(async (ask) => {
+            asks.push(ask);
+            return { kind: "note", note: "Context 151K: end the turn" };
+          });
+          assert.deepEqual(
+            yield* hookAnswer("Read", { tool_input: { file_path: "/w/state.md" } }),
+            {
+              hookSpecificOutput: {
+                hookEventName: "PreToolUse",
+                additionalContext: "Context 151K: end the turn",
+              },
+            },
+          );
+          yield* hookAnswer("Bash", { agent_id: "agent-1" });
+          assert.deepEqual(asks, [
+            { threadId, tool: { id: "toolu_1", name: "Read" }, readPath: "/w/state.md" },
+            { threadId, tool: { id: "toolu_1", name: "Bash" }, subagent: true },
+          ]);
+        }),
+      ),
+  );
+
+  it.effect(
+    "PreCompact reports the thread and trigger, never blocks, and is quiet unregistered",
+    () =>
+      Effect.gen(function* () {
+        const compact = (trigger: string) =>
+          Effect.promise(() =>
+            compactReportHook(threadId).hooks[0]!(
+              {
+                hook_event_name: "PreCompact",
+                trigger,
+                custom_instructions: null,
+              } as unknown as HookInput,
+              undefined,
+              { signal: new AbortController().signal },
+            ),
+          );
+        const reports: Array<unknown> = [];
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* registerCleanPauseCheck(
+              async () => ({ kind: "run" }),
+              (report) => reports.push(report),
+            );
+            assert.deepEqual(yield* compact("auto"), {});
+          }),
+        );
+        assert.deepEqual(yield* compact("auto"), {});
+        assert.deepEqual(reports, [{ threadId, trigger: "auto" }]);
+      }),
   );
 
   it.effect.each([
