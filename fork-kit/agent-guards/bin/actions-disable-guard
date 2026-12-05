@@ -789,9 +789,11 @@ class Lex:
         self.cur = self.new()
 
     def head(self):
-        """The current command's plain words from its command word on (reserved words before it left out)."""
+        """The current command's plain words from its command word on (reserved words before it left out); none
+        after `for`: `for case in; do` names a loop variable and opens no `case`."""
         plain = [w[0][1] if len(w) == 1 and w[0][0] == 'L' and not w[0][2] else None for w in self.cur['words']]
-        return plain[next((k for k, w in enumerate(plain) if w not in RESERVED), len(plain)):]
+        k = next((k for k, w in enumerate(plain) if w not in RESERVED), len(plain))
+        return [] if plain[k - 1:k] == ['for'] else plain[k:]
 
     @staticmethod
     def case_opens(head):

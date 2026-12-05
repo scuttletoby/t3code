@@ -6965,7 +6965,8 @@ class CasePatternInLoopIsNoCommandTest(Case):
                     'while read l; do ( case x in a) :;; esac; $l ); done < <(base64 -d b64)',
                     f'while read l; do echo $(case x in a) :;; esac; $l ); done < <({rx})',
                     f'( case x in y) :;; esac; $({rx}) )', '( case x in a) :;; esac; bash off.sh )',
-                    '( case x in a) :;; esac\nbash off.sh )'], True)
+                    '( case x in a) :;; esac\nbash off.sh )',
+                    f'for case in; do :; done; ( :; $({rx}) )'], True)   # a loop variable named case opens no list
 
     def test_leading_paren_pattern_in_a_loop_passes(self):
         self.check(['for i in $(seq 1 3); do case $i in (c*) echo c;; (*) :;; esac; done',
