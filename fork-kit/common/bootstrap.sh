@@ -11,6 +11,7 @@
 #   cleaner   fork-kit/cleaner/sbin/fork-cleaner-install   [--timer | --no-timer]
 #   gardener  fork-kit/gardener/sbin/gardener-install      [--timer | --no-timer]
 #   golive    fork-kit/golive/sbin/t3-golive-install       (none)
+#   playtest-web  fork-kit/playtest-web/sbin/playtest-web-install  (none)
 #   schedule-kick  fork-kit/schedule-kick/sbin/schedule-kick-install  [--timer | --no-timer]
 #   update-policy  fork-kit/update-policy/sbin/update-policy-install  [--timer | --no-timer] [--force]
 #
@@ -46,9 +47,10 @@ case "$kit" in
   cleaner) installer='sbin/fork-cleaner-install' ;;
   gardener) installer='sbin/gardener-install' ;;
   golive) installer='sbin/t3-golive-install'; [ -z "$opt" ] || die "$opt is not an option of --kit golive" ;;
+  playtest-web) installer='sbin/playtest-web-install'; [ -z "$opt" ] || die "$opt is not an option of --kit playtest-web" ;;
   schedule-kick) installer='sbin/schedule-kick-install' ;;
   update-policy) installer='sbin/update-policy-install' ;;
-  *) die "--kit must be one of: agent-guards ci-lane claude-login cleaner gardener golive schedule-kick update-policy" ;;
+  *) die "--kit must be one of: agent-guards ci-lane claude-login cleaner gardener golive playtest-web schedule-kick update-policy" ;;
 esac
 [ -z "$force" ] || [ "$kit" = update-policy ] || die "--force is not an option of --kit $kit"
 case "$kit:$opt" in

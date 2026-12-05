@@ -19,6 +19,7 @@ KITS = {
     'cleaner': os.path.join(fx.FORK_KIT, 'cleaner', 'sbin', 'fork-cleaner-install'),
     'gardener': os.path.join(fx.FORK_KIT, 'gardener', 'sbin', 'gardener-install'),
     'golive': os.path.join(fx.FORK_KIT, 'golive', 'sbin', 't3-golive-install'),
+    'playtest-web': os.path.join(fx.FORK_KIT, 'playtest-web', 'sbin', 'playtest-web-install'),
     'schedule-kick': os.path.join(fx.FORK_KIT, 'schedule-kick', 'sbin', 'schedule-kick-install'),
     'update-policy': os.path.join(fx.FORK_KIT, 'update-policy', 'sbin', 'update-policy-install'),
 }
@@ -642,6 +643,10 @@ class CiLane(Contract, fx.FakeHost):
     KIT_DIR, INSTALLER = os.path.join(fx.FORK_KIT, 'ci-lane'), KITS['ci-lane']
 
 
+class PlaytestWeb(Contract, fx.FakeHost):
+    KIT_DIR, INSTALLER = os.path.join(fx.FORK_KIT, 'playtest-web'), KITS['playtest-web']
+
+
 class ScheduleKick(Contract, fx.FakeHost):
     KIT_DIR, INSTALLER = os.path.join(fx.FORK_KIT, 'schedule-kick'), KITS['schedule-kick']
 
@@ -661,7 +666,8 @@ class Bootstrap(fx.FakeHost):
 
     def test_the_kit_is_one_it_knows(self):
         self.assertEqual(self.refused('--repo', 'a/b', '--sha', SHA1), 'fork-kit-bootstrap: --kit must be one of: '
-                         'agent-guards ci-lane claude-login cleaner gardener golive schedule-kick update-policy')
+                         'agent-guards ci-lane claude-login cleaner gardener golive playtest-web schedule-kick '
+                         'update-policy')
         self.assertIn('--kit must be one of', self.refused('--kit', '../heavy', '--repo', 'a/b', '--sha', SHA1))
         self.assertEqual(self.refused('--repo', 'a/b', '--sha', SHA1, '--kit'),
                          'fork-kit-bootstrap: --kit needs a value')
@@ -680,8 +686,9 @@ class Bootstrap(fx.FakeHost):
         self.assertIn('--sha must be the full 40-character release commit',
                       self.refused('--kit', 'cleaner', '--repo', 'a/b', '--sha', SHA1, '--timer', '--sha', 'abc'))
         for timer in ('--timer', '--no-timer'):                  # an option of one kit only
-            self.assertEqual(self.refused(timer, '--kit', 'golive', '--repo', 'a/b', '--sha', SHA1),
-                             f'fork-kit-bootstrap: {timer} is not an option of --kit golive')
+            for kit in ('golive', 'playtest-web'):
+                self.assertEqual(self.refused(timer, '--kit', kit, '--repo', 'a/b', '--sha', SHA1),
+                                 f'fork-kit-bootstrap: {timer} is not an option of --kit {kit}')
         for kit, opt in (('agent-guards', '--timer'), ('agent-guards', '--no-timer'), ('cleaner', '--settings'),
                          ('schedule-kick', '--no-settings'), ('ci-lane', '--settings'), ('golive', '--settings'),
                          ('update-policy', '--settings'), ('gardener', '--settings'), ('claude-login', '--settings')):
@@ -875,8 +882,11 @@ MUTATIONS = {
     'bootstrap: golive takes no --timer': (
         'bootstrap', ' [ -z "$opt" ] || die "$opt is not an option of --kit golive" ;;', ' ;;',
         'test_only_the_kit_options_are_passed_on'),
+    'bootstrap: playtest-web takes no --timer': (
+        'bootstrap', ' [ -z "$opt" ] || die "$opt is not an option of --kit playtest-web" ;;', ' ;;',
+        'test_only_the_kit_options_are_passed_on'),
     'bootstrap: an unknown kit is refused': (
-        'bootstrap', '  *) die "--kit must be one of: agent-guards ci-lane claude-login cleaner gardener golive schedule-kick update-policy" ;;', '  *) installer=x ;;',
+        'bootstrap', '  *) die "--kit must be one of: agent-guards ci-lane claude-login cleaner gardener golive playtest-web schedule-kick update-policy" ;;', '  *) installer=x ;;',
         'test_the_kit_is_one_it_knows'),
     'bootstrap: --settings is kept, nothing after it passed on': (
         'bootstrap', '    --settings|--no-settings) opt="$1"; shift ;;', '    --settings|--no-settings) break ;;',
