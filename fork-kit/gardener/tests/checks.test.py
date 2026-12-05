@@ -1598,6 +1598,9 @@ class Checkouts(Check):
         self.assertEqual(self.head(), before)
 
     def test_no_known_default_branch(self):
+        # git 2.48+ fetches bring a missing <remote>/HEAD back (followRemoteHEAD defaults to "create"), and the
+        # check fetches first: "never" keeps it gone there; older git ignores the key and never brings it back.
+        self.git(self.co, 'config', 'remote.origin.followRemoteHEAD', 'never')
         self.git(self.co, 'remote', 'set-head', 'origin', '-d')
         self.assertEqual(self.ids(self.check()), ['checkouts.no-default'])
         self.assertEqual(self.check(entry={'path': self.co, 'branch': 'main'}), [])
