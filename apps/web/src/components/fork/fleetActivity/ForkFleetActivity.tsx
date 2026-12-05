@@ -77,6 +77,7 @@ function FleetActivityBody(props: {
       online: machine.status.kind !== "unreachable",
       slotQueue: machine.status.kind === "answered" ? machine.status.answer.slotQueue : undefined,
       gardeners: machine.status.kind === "answered" ? machine.status.answer.gardeners : undefined,
+      supervisor: machine.status.kind === "answered" ? machine.status.answer.supervisor : undefined,
     })),
   });
   if (view === null) return null;
@@ -190,6 +191,26 @@ function FleetActivityList({ view }: { readonly view: FleetActivityView }) {
             ) : null}
             {machine.queueNote === undefined ? null : (
               <p className="text-2xs text-muted-foreground">{machine.queueNote}</p>
+            )}
+            {machine.supervisor === undefined ? null : (
+              <div data-testid="fork-fleet-activity-supervisor">
+                <p className="text-2xs text-muted-foreground">
+                  Supervisor (dry run, sends nothing): {machine.supervisor.wouldSend} would send
+                </p>
+                <ul className="flex flex-col gap-0.5" aria-label="Supervisor dry run">
+                  {machine.supervisor.rows.map((row) => (
+                    <li key={row.key} className="flex min-w-0 flex-col">
+                      <span className="break-words">
+                        {row.kind}: {row.evidence}
+                      </span>
+                      <span className="text-2xs text-muted-foreground">{row.status}</span>
+                    </li>
+                  ))}
+                </ul>
+                {machine.supervisor.note === undefined ? null : (
+                  <p className="text-2xs text-muted-foreground">{machine.supervisor.note}</p>
+                )}
+              </div>
             )}
             {machine.running === 0 && machine.queued.length === 0 ? (
               <p className="text-muted-foreground">Nothing running or queued here.</p>
