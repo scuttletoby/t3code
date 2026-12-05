@@ -1166,8 +1166,9 @@ def decide(payload, load, record=None, lock=None):
         fill = (f'model-guard filled in "ultracode": false on {", ".join(filled)}: its row does not allow '
                 f'ultracode, which a pick that leaves the option out can run (inherited from the parent thread, or '
                 f'the model\'s default)')
-        _record(record, payload, f'{policy["mode"]}: {fill}')
     if not problems:
+        if fill:
+            _record(record, payload, f'{policy["mode"]}: {fill}')
         context = '. '.join(t for t in (fill, notes and f'model-guard: {notes}') if t)
         return _out(context=f'{context}.', updated=updated) if context else None
     rows = '; '.join(describe(r) for r in policy['allow']) or 'none (every pick is refused)'
@@ -1177,7 +1178,9 @@ def decide(payload, load, record=None, lock=None):
         _record(record, payload, f'enforce: refused {tool}: {"; ".join(problems)}')
         return _out('deny', f'model-guard refused {tool}: {why}')
     _record(record, payload, f'advise: enforce would refuse {tool}: {"; ".join(problems)}')
-    fill = f' {fill}.' if fill else ''
+    if fill:
+        _record(record, payload, f'{policy["mode"]}: {fill}')
+        fill = f' {fill}.'
     return _out(context=f'model-guard (advise mode, nothing refused): enforce would refuse this {tool} call: {why}'
                         f'{fill}', updated=updated)
 

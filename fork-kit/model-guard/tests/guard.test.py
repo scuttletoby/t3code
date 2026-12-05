@@ -1036,10 +1036,12 @@ const c = log("agent(") || items.map(i => i.agent)
             with self.subTest(target=target):
                 self.refused(t, self.delegate(target), why)
                 self.assertNotIn('updatedInput', self.hook(t, self.delegate(target)))
-        # one thread that breaks a rule refuses the whole create_threads call, the filled ones too
+        # one thread that breaks a rule refuses the whole create_threads call, the filled ones too, and the record
+        # says refused, not filled
         self.assertNotIn('updatedInput', self.hook('mcp__t3-code__create_threads', {'threads': [
             {'target': {'model': 'example-large-1', 'options': {'effort': 'high'}}},
             {'target': {'model': 'example-large-1', 'options': {'effort': 'max'}}}]}))
+        self.assertFalse([r for r in self.records if 'filled in' in r], self.records)
         # advise: the old effort value runs ultracode, and the note says so; the call is not turned into xhigh
         self.policy(dict(POLICY, mode='advise'))
         out = self.hook(t, self.delegate({'model': 'example-large-1', 'options': {'effort': 'ultracode'}}))
@@ -1059,6 +1061,7 @@ const c = log("agent(") || items.map(i => i.agent)
         self.assertNotIn('permissionDecision', out)
         self.assertIn('enforce would refuse', out['additionalContext'])
         self.assertIn('filled in "ultracode": false on threads[0].target, threads[1].target', out['additionalContext'])
+        self.assertTrue(self.records[-1].startswith('advise: model-guard filled in "ultracode": false on threads[0]'))
         self.assertEqual(out['updatedInput'], {'threads': [
             {'target': GOOD_TARGET},
             {'target': {'model': 'example-large-1', 'options': {'effort': 'max', 'ultracode': False}}}]})
