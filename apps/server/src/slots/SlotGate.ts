@@ -1128,6 +1128,8 @@ const make = Effect.gen(function* () {
     caller?: {
       readonly threadId: string | undefined;
       readonly instanceId: string;
+      /** The start's capacity kind (`kindOfRole`); absent: a writer. */
+      readonly kind: string | undefined;
       readonly untracked: (result: A) => boolean;
       readonly withToken: (result: A, token: SlotToken) => A;
     },
@@ -1152,6 +1154,7 @@ const make = Effect.gen(function* () {
     yield* observer.observe({
       today: answers(result),
       atMs,
+      kind: caller?.kind,
       starting,
       held: Effect.map(heldBefore, (read) => (read.whole ? read.held : undefined)),
       callerThreadId: caller?.threadId,
@@ -1160,7 +1163,12 @@ const make = Effect.gen(function* () {
       ownStart:
         ownToken === null || caller === undefined
           ? undefined
-          : { token: ownToken, instanceId: caller.instanceId, atMs },
+          : {
+              token: ownToken,
+              instanceId: caller.instanceId,
+              atMs,
+              ...(caller.kind === undefined ? {} : { kind: caller.kind }),
+            },
     });
     return ownToken === null || caller === undefined ? result : caller.withToken(result, ownToken);
   });
@@ -1488,6 +1496,7 @@ const make = Effect.gen(function* () {
       observeBeside(decided, (result) => [result.outcome.type], {
         threadId: input.callerThreadId ?? undefined,
         instanceId: input.targetInstanceId,
+        kind: input.kind,
         untracked: (result) => result.outcome.type === "allow" && result.outcome.token === null,
         withToken: (result, token) => asDecided({ type: "allow", token }, result.used),
       }),
