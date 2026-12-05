@@ -15,23 +15,23 @@ Linux with systemd (user manager) and cgroup v2 only. Python 3 standard library 
 
 ## Use
 
-| Command                      | What happens                                                                                 |
-| ---------------------------- | -------------------------------------------------------------------------------------------- |
-| `heavy <command> [args...]`  | runs the command in `heavy-<name>-<random>.scope` in the slice; stops leftovers when it ends |
-| `heavy --wait S <command>`   | the same; waits at most S seconds (default 7200) for the capacity rule first (below)         |
-| `HEAVY_KEEP=1 heavy <cmd>`   | the same in `heavy-keep-<name>-<random>.scope`, but leftovers keep running (a daemon)        |
-| `heavy --self-check`         | checks the config, the slice's limit and the installed files; warns on another `t3-capacity` |
-| `systemctl --user stop UNIT` | stops what `HEAVY_KEEP=1` kept (the name is in heavy's message)                              |
-| `heavy sweep [--dry-run]`    | one leftover sweep (below); the user timer runs it every 5 minutes                           |
-| `heavy sweep --json`         | looks only: what a sweep would stop or report, as JSON                                       |
-| `heavy leftovers`            | looks only: each leftover older than a limit, with its owner and age (below)                 |
-| `heavy docker-label`         | the owner label for a container a test starts (below)                                        |
-| `heavy --kind K <cmd>`       | waits in the memory queue until the job fits, then runs it (`--mb`, `--wait`, `--step`)      |
-| `heavy queue [--json]`       | what the memory queue runs and holds, and the figures behind it                              |
-| `heavy waits [--days N]`     | minutes waited for memory per day (`--json` too)                                             |
-| `heavy --measure K <cmd>`    | runs it as usual and records its peak memory under the kind K (below)                        |
-| `heavy capacity ...`         | the front of the machine's capacity check: a kind becomes its measured MB (below)            |
-| `heavy -- <command>`         | runs a command named like one of the words above                                             |
+| Command                      | What happens                                                                                       |
+| ---------------------------- | -------------------------------------------------------------------------------------------------- |
+| `heavy <command> [args...]`  | runs the command in `heavy-<name>-<random>.scope` in the slice; stops leftovers when it ends       |
+| `heavy --wait S <command>`   | the same; waits at most S seconds (default 7200) for the capacity rule first (below)               |
+| `HEAVY_KEEP=1 heavy <cmd>`   | the same in `heavy-keep-<name>-<random>.scope`, but leftovers keep running (a daemon)              |
+| `heavy --self-check`         | checks the config, the slice's limit and the installed files; warns on another `t3-capacity`       |
+| `systemctl --user stop UNIT` | stops what `HEAVY_KEEP=1` kept (the name is in heavy's message)                                    |
+| `heavy sweep [--dry-run]`    | one leftover sweep (below); the user timer runs it every 5 minutes                                 |
+| `heavy sweep --json`         | looks only: what a sweep would stop or report, as JSON                                             |
+| `heavy leftovers`            | looks only: each leftover older than a limit, with its owner and age (below)                       |
+| `heavy docker-label`         | the owner label for a container a test starts (below)                                              |
+| `heavy --kind K <cmd>`       | waits in the memory queue until the job fits, then runs it (`--mb`, `--wait`, `--stall`, `--step`) |
+| `heavy queue [--json]`       | what the memory queue runs and holds, and the figures behind it                                    |
+| `heavy waits [--days N]`     | minutes waited for memory per day (`--json` too)                                                   |
+| `heavy --measure K <cmd>`    | runs it as usual and records its peak memory under the kind K (below)                              |
+| `heavy capacity ...`         | the front of the machine's capacity check: a kind becomes its measured MB (below)                  |
+| `heavy -- <command>`         | runs a command named like one of the words above                                                   |
 
 The command gets the same folder, environment, stdin, stdout, stderr and open files. heavy exits with the command's
 exit code, or dies of the same signal (a shell sees `128+N`), so scripts and `make` see what they saw before. The
@@ -132,6 +132,14 @@ its scope as a job).
   peak. It is the one case where the reservation can be below a real peak; the slice's `memory.high`/`memory.max`
   still catch a real overrun. A start value above the budget stays as set. Kinds and start values are project facts:
   they live in the project's config, which passes them as `--kind`/`--mb`.
+- **Dotted sub-kinds (`A.B`):** a queue kind may have dot-separated segments (lower-case letters, digits, `_`, `-`,
+  each segment starting with a letter or digit, at most 40 chars; leading/trailing dots and empty segments are
+  refused). It keeps its own peak history in `peaks.json` (and `measured.jsonl` / `waits.log`) under its full name
+  `A.B` (never inheriting `A`'s or a sibling `A.C`'s peak), while `heavy facts` resolves its capacity-rule kind by
+  exact match first and then the longest matching dotted job-kind prefix (`test.unit` and `test.unit.fast` resolve to
+  `job-test`; an unknown base `nosuch.sub` or a malformed name fails closed to `unknownKinds.job`, and shared rule
+  limits such as `maxAtOnce` on `job-typecheck` still apply across sub-kinds of that rule kind). Existing flat keys
+  in `peaks.json` continue working unchanged.
 - **One kind, many steps:** a kind that many small commands share (every light CI step under one `ci-light`
   kind with `--mb 1536`) would make each of them wait for room for its largest one. So each job also has a
   **step**: `--step KEY` (letters, digits, `_ . : -`, at most 80), else its command line (the program's name and a
@@ -193,8 +201,10 @@ its scope as a job).
 - **Waiting** is a poll of the real figures every `pollSeconds` (2 s). heavy prints the reason and the position
   when they change and once a minute, for example
   `heavy: waiting for memory: typecheck needs 3072 MB, room 1108 MB (budget 4608 MB, used 3500, reserved not yet
-  used 0, available 9000); position 1 of 2, waited 1m00s`. After `--wait` seconds (default 7200) it gives up with
-  exit 76 and the line `heavy: gave up after waiting ...` on stderr, and does not run the command. A command that
+  used 0, available 9000); position 1 of 2, waited 1m00s`. After `--wait` seconds (default 7200) — or after `--stall`
+  seconds with no improvement in queue position or available room (at least 64 MB above the best room seen, to ignore
+  background jitter) — it gives up with exit 76 and the line `heavy: gave up after waiting ...` on stderr (naming
+  `stalled` when `--stall` triggered), releases its ticket, and does not run the command. A command that
   exits 76 by itself has no such line: a caller that must tell them apart reads stderr. INT, TERM or HUP while
   waiting end it as they would end the command.
 - **The queue's lock is never waited on without an end:** a lock held by a stuck process ends the wait with exit 76
@@ -622,7 +632,8 @@ heavy's own reservation for it (its `--mb` or learned peak) when that is more (t
 size as a floor of its cost). The object adds `fits` (how many more of each kind would start, one
 after another, up to the group's ceiling), the memory budget, the queue and notes.
 
-- **--kind K:** does the rule admit one piece of K (`agent-writer`, `job-build`, or heavy's own `build`). **--mb
+- **--kind K:** does the rule admit one piece of K (`agent-writer`, `job-build`, heavy's own `build`, or a dotted
+  job sub-kind like `test.unit`, which maps to `job-test` and uses its own `peaks.json` entry). **--mb
   MB** alone: do MB fit the free budget at level "ok"; with --kind, the piece declares MB (a floor of its cost) and
   the rule alone decides, its job floor too (one job may start above the free budget while nothing else runs and
   the level is not severe).
@@ -647,7 +658,7 @@ after another, up to the group's ceiling), the memory budget, the queue and note
 - **T3's slot gate asks it too** (#882 D8): in `agentSlots` `enforce` mode, each agent start T3's own rule lets
   through also needs `heavy facts --kind <kind> --mb <MB>` from `current/bin/heavy` (run from `/`, 5 s) to answer
   free; `--mb` is what T3 counts that the kit cannot see yet, as the cost of one piece. No answer: T3's own rule
-  decides, with a warning, and T3 does not ask again for 30 s (docs/fork/README.md, `server.agentSlots`, "The host kit").
+  decides, with a warning, and T3 does not ask again for 30 s (docs/fork/settings/server.agentSlots.md, "The host kit").
 - **Tiers:** full with cgroup v2 and a systemd user manager. Machine with cgroup v2 and `user.slice` but no user
   manager of the caller's (a CI runner's user without lingering or a login session): it has no agents or heavy
   jobs of its own, every user's are counted as usual, and so are other people's reservations (`tier: "machine"`, a
@@ -674,6 +685,24 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   exists but cannot be listed is Basic too. heavy's own check refuses at once where the machine's cgroups make it
   Basic (Memory queue, above), as no wait would change them.
 
+- **Agent costs are learned:** each reading of the caller's own machine keeps, in `agent-runs.json` (heavy's state
+  folder, beside its peaks), the highest demand (anon + shmem + swap from `memory.stat`, never `memory.peak`,
+  which counts file cache) of each live agent scope whose unit names its kind: `t3code-claude-writer-<8 hex>.scope` or `...-light-...`. T3 names a unit so only
+  for an agent's own scope whose slot its gate started with a kind (`delegate_task`'s role), which are the runs
+  the server learns from; `packages/shared/src/capacity/agent-units.json` is the one list of agent names and tags
+  both read. A live tagged scope owes its own kind's cost whatever is asked (a light agent the learned light cost); a terminal, the
+  preview browser, a shared (Codex) or untagged agent scope owes as a writer but is never a run. A scope that is surely gone becomes one finished run of its kind, and writers and light agents
+  are learned apart, so light runs never lower the writer cost. As in T3's gate, a run whose readings span less
+  than 30 s (read once, a failed start) counts only when it raises its kind's cost. Each kind costs what T3's own agent learning
+  gives for its runs (the highest of the last 20 runs x 1.15, rounded up to 128 MB; the start cost until 10 runs,
+  then never below half of it, never above 4x it; one shared case file, `agent-learning.json`, checks both). Two
+  readers at once record a run once: under the file lock a scope that is no longer followed is followed again
+  only while its cgroup is still there. Growth between two readings, or after a scope's last one, is not seen; a
+  scope whose `memory.stat` cannot be read teaches nothing, so the cost stays as it was. Other users' agents cost
+  the start cost, never a learned one (the rule's `unlearned` piece): this user's runs are no evidence about
+  theirs. A missing or broken `agent-units.json` learns nothing and says so in one note. A fresh machine, a missing, broken, older
+  or newer file all cost the start value; a newer file is never overwritten; a run that stopped half-way leaves
+  the old file whole; a busy lock skips one reading's learning.
 - **Unreadable signals** (PSI, a box with a live piece but without its `memory.pressure`, or with no folder at
   all) give "elevated", never "ok"; a missing MemAvailable or a container limit that cannot be read gives busy for
   every kind. A box with no live piece of its own passes no box pressure (as the server's observer). A piece whose

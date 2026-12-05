@@ -5,15 +5,18 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import type { Tool } from "effect/ai";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { McpServer } from "effect/ai";
 
+import { bytesInRuntime } from "../fork/forkAgentWorkflowBudget.ts";
 import { FORK_INPUT_FIELDS, withoutForkInputFields } from "../fork/forkToolInputFields.ts";
 import { advertisedJsonSchema } from "../mcp/advertisedJsonSchema.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
+import { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { PeerForwarding } from "../peer/PeerForwarding.ts";
 import { RemoteDelegation } from "../peer/RemoteDelegation.ts";
@@ -81,7 +84,9 @@ it.effect("fork tool context matches the fork's committed budget", () =>
 
 /** The upstream tools the fork adds input fields to (fork/forkToolInputFields.ts), as advertised. */
 const upstreamTools: ReadonlyMap<string, Tool.Any> = new Map(
-  Object.values(OrchestratorToolkit.tools).map((tool) => [tool.name, tool as Tool.Any]),
+  [...Object.values(OrchestratorToolkit.tools), ...Object.values(ThreadToolkit.tools)].map(
+    (tool) => [tool.name, tool as Tool.Any],
+  ),
 );
 
 it("the fork's fields on upstream tools match the fork's committed budget", () => {
@@ -114,4 +119,9 @@ it("measures a tool with no fork fields as upstream measures it", () => {
   expect(withoutForkInputFields(delegate)).toEqual({
     inputSchema: { type: "object", properties: { task: {} }, required: ["task"] },
   });
+});
+
+it("the shared workflow guidance matches the fork's runtime context budget", () => {
+  const runtime = buildRuntimeInstructions({ harness: "Codex" });
+  expect(bytesInRuntime(runtime)).toBe(budget.workflowGuidanceBytes);
 });

@@ -16,6 +16,9 @@ The policy is a JSON file {"mode": "off" | "advise" | "enforce", "allow": [rows]
   drivers, Claude's among them, and each of the row's effortOptionIds), so the driver never runs a default or
   inherited level under an effort it ignores; a row with efforts whose driver reads no id the guard knows refuses
   every T3 pick (#629);
+- a T3 pick of a Claude model whose row does not allow ultracode, that leaves the option out, gets
+  "ultracode": false filled in (PreToolUse updatedInput, in the call's own option shape) instead of a refusal; an
+  explicit ultracode is checked as given (#1630);
 - a call that would run a model the hook cannot see (a thread fork, a Workflow script it cannot read, a model
   field on a tool that has none) is refused in enforce;
 - the policy file or the machine file missing, unreadable or invalid: refused, naming the file (fail closed);
@@ -26,7 +29,7 @@ The policy is a JSON file {"mode": "off" | "advise" | "enforce", "allow": [rows]
 
 Plain Python 3 standard library. No state: the files are read again on every call.
 """
-import hashlib, json, os, re, stat, subprocess, sys, time
+import copy, hashlib, json, os, re, stat, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 for _common in (os.path.join(HERE, 'common'), os.path.join(os.path.dirname(HERE), 'common')):
@@ -58,13 +61,13 @@ CLAUDE_OPTION_IDS = ('effort', ULTRACODE_OPTION_ID, 'contextWindow', 'fastMode',
 # value is refused (#629)
 CLAUDE_BOOLEAN_IDS = ('fastMode', 'thinking')
 # The option id each of T3's built-in drivers reads its reasoning level from, as the guard already knew it for Claude
-# (#629; a test reads each one from T3's code and keeps the list of built-in drivers in step). A pick of such a row
-# must name its effort there: under another id the driver ignores, it runs its default or the parent's level.
+# (#629; a test reads the current ids from T3's code). Keep retired drivers' ids for older linked servers.
+# A pick of such a row must name its effort there, or the driver runs its default or the parent's level.
 DRIVER_EFFORT_IDS = {
     CLAUDE_DRIVER: 'effort',          # apps/server/src/claudeModelOptions.ts
     'codex': 'reasoningEffort',       # apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
     'fx': 'effort',                   # packages/provider-fx/src/server/acpSupport.ts FX_EFFORT_CONFIG_ID
-    'grok': 'reasoningEffort',        # packages/provider-grok/src/server/adapter.ts GROK_REASONING_EFFORT_OPTION_ID
+    'grok': 'reasoningEffort',        # retired built-in, still used by older linked servers
     'kiro': 'reasoningEffort',        # packages/provider-kiro/src/server/adapter.ts applyKiroEffort
     'muse': 'reasoningEffort',        # packages/provider-muse/src/server/adapter.ts selectionEffort
     'opencode': 'variant',            # packages/provider-opencode/src/server/OpenCodeRuntime.ts openCodeVariant
@@ -74,10 +77,10 @@ DRIVER_EFFORT_IDS = {
 # a Cursor model's parameter). Their rows, like those of any driver not known here, list it in effortOptionIds; a
 # row with efforts and no such id refuses every T3 pick (fail closed).
 AGENT_NAMED_EFFORT_DRIVERS = ('acpRegistry', 'antigravity', 'cursor')
-# Every built-in driver kind of T3 (a contract test reads the list from T3's code). A row naming one of them in
+# Current and retired built-in driver kinds. A row naming one of them in
 # another case or with spaces around it is refused: a pick of it could run on that driver's instance, which the
 # guard would then check with the wrong row's ids (#638 review).
-BUILT_IN_DRIVER_KINDS = tuple(DRIVER_EFFORT_IDS) + AGENT_NAMED_EFFORT_DRIVERS
+KNOWN_DRIVER_KINDS = tuple(DRIVER_EFFORT_IDS) + AGENT_NAMED_EFFORT_DRIVERS
 # Option ids of a built-in driver that pick an agent, which brings settings the guard cannot see: an OpenCode "agent"
 # (packages/provider-opencode/src/server/adapter.ts turnPromptOptions; its own prompt, tools and settings) and a
 # Kiro "mode" (packages/provider-kiro/src/server/acpSupport.ts KIRO_AGENT_CONFIG_ID, which switches Kiro's agent and
@@ -223,7 +226,7 @@ def parse_policy(text, path):
     for i, raw in enumerate(policy['allow']):
         where = f'{path}.allow[{i}]'
         row = machine_file.fields(raw, ROW, where)
-        twin = [k for k in BUILT_IN_DRIVER_KINDS
+        twin = [k for k in KNOWN_DRIVER_KINDS
                 if k != row['driver'] and k.casefold() == js_trim(row['driver']).casefold()]
         if twin:
             raise PolicyError(f'{where}.driver: {row["driver"]!r} is not T3\'s driver kind {twin[0]!r}: write it '
@@ -778,23 +781,24 @@ def workflow_problems(args, rows, problems, matched):
 
 
 def check_call(kind, args, rows):
-    """(problems, matched rows) for one checked tool call."""
-    problems, matched = [], []
+    """(problems, matched rows, filled) for one checked tool call. filled names the targets the guard completed
+    with "ultracode": false (#1630); it adds the option to args in place, so decide() passes a copy."""
+    problems, matched, filled = [], [], []
     args = args if isinstance(args, dict) else {}
     if kind == 'agent':
         effort = args.get('effort')
         check_pick('the Agent call', args.get('model'), [] if effort is None else [effort], CLAUDE_DRIVER, rows,
                    True, problems, matched)
-        return problems, matched
+        return problems, matched, filled
     if kind == 'workflow':
         workflow_problems(args, rows, problems, matched)
-        return problems, matched
+        return problems, matched, filled
     if kind == 'remote':
         action = args.get('action')
         if action not in REMOTE_READ_ACTIONS:
             problems.append(f'RemoteTrigger {action!r} creates, changes or fires a cloud routine, which runs on a '
                             f'model the guard cannot see (only {", ".join(REMOTE_READ_ACTIONS)} pass)')
-        return problems, matched
+        return problems, matched, filled
 
     def target(where, value, selection=False):
         if not isinstance(value, dict):
@@ -820,12 +824,22 @@ def check_call(kind, args, rows):
         # starts from the parent's options and lays the given ones over them (OrchestratorMcpService.ts resolveTarget,
         # "Given values override inherited"), so under a parent running ultracode the child runs it too; and T3 takes
         # the catalog's default where the default effort is ultracode (ClaudeModelCatalog.ts ultracodeByDefault).
-        # So a pick whose row does not allow ultracode must say ultracode: false itself, unless the row says the
-        # model has no ultracode option (T3 refuses the option there, and nothing can turn it on).
+        # So a pick whose row does not allow ultracode runs with ultracode: false, unless the row says the model has
+        # no ultracode option (T3 refuses the option there, and nothing can turn it on). The guard fills it in, in
+        # the shape the call used (#1630), after the checks above have read the call as given; a pick that asks for
+        # ultracode by the old effort value is refused (or noted) as given, never rewritten.
         if driver in (None, CLAUDE_DRIVER) and isinstance(model, str) \
                 and ULTRACODE_OPTION_ID not in (key for key, _ in pairs) \
                 and any(r['driver'] == CLAUDE_DRIVER and r['model'] == js_trim(model) and r['ultracodeOption']
                         and ULTRACODE_EFFORT not in (r['efforts'] or ()) for r in rows):
+            options = value.get('options')
+            if ULTRACODE_EFFORT not in _efforts_in(pairs):
+                if isinstance(options, list):
+                    options.append({'id': ULTRACODE_OPTION_ID, 'value': False})
+                else:
+                    value['options'] = {**(options or {}), ULTRACODE_OPTION_ID: False}
+                filled.append(where)
+                return
             problems.append(f'{where}: options must name ultracode (false): without it {js_trim(model)!r} can run '
                             f'ultracode (inherited from the parent thread, or the model\'s default). If T3 offers '
                             f'this model no ultracode option, the policy row says "ultracodeOption": false')
@@ -855,15 +869,17 @@ def check_call(kind, args, rows):
         # the call sets no model (the project falls back to a default this call does not set), so only a given
         # selection is checked.
         target('defaultModelSelection', args.get('defaultModelSelection'), selection=True)
-    return problems, matched
+    return problems, matched, filled
 
 
-def _out(decision=None, reason=None, context=None):
+def _out(decision=None, reason=None, context=None, updated=None):
     out = {'hookEventName': 'PreToolUse'}
     if decision:
         out['permissionDecision'], out['permissionDecisionReason'] = decision, reason
     if context:
         out['additionalContext'] = context
+    if updated is not None:   # Claude Code runs the call with this input in place of the agent's (whole, not merged)
+        out['updatedInput'] = updated
     return {'hookSpecificOutput': out}
 
 
@@ -1141,10 +1157,20 @@ def decide(payload, load, record=None, lock=None):
         return None
     if _left_to_t3(tool, kind, cfg, policy, lock):
         return None
-    problems, matched = check_call(kind, payload.get('tool_input'), policy['allow'])
+    tool_input = copy.deepcopy(payload.get('tool_input'))
+    problems, matched, filled = check_call(kind, tool_input, policy['allow'])
     notes = '; '.join(f'{r["model"]} is for {r["useFor"]}' for r in matched if r['useFor'])
+    updated, fill = None, ''
+    if filled:
+        updated = tool_input
+        fill = (f'model-guard filled in "ultracode": false on {", ".join(filled)}: its row does not allow '
+                f'ultracode, which a pick that leaves the option out can run (inherited from the parent thread, or '
+                f'the model\'s default)')
     if not problems:
-        return _out(context=f'model-guard: {notes}.') if notes else None
+        if fill:
+            _record(record, payload, f'{policy["mode"]}: {fill}')
+        context = '. '.join(t for t in (fill, notes and f'model-guard: {notes}') if t)
+        return _out(context=f'{context}.', updated=updated) if context else None
     rows = '; '.join(describe(r) for r in policy['allow']) or 'none (every pick is refused)'
     why = (f'{"; ".join(problems)}. Name an allowed model and its effort on every such call. '
            f'Allowed rows: {rows}. The policy ({cfg["policyFile"]}) is the machine owner\'s; do not edit it.')
@@ -1152,7 +1178,11 @@ def decide(payload, load, record=None, lock=None):
         _record(record, payload, f'enforce: refused {tool}: {"; ".join(problems)}')
         return _out('deny', f'model-guard refused {tool}: {why}')
     _record(record, payload, f'advise: enforce would refuse {tool}: {"; ".join(problems)}')
-    return _out(context=f'model-guard (advise mode, nothing refused): enforce would refuse this {tool} call: {why}')
+    if fill:
+        _record(record, payload, f'{policy["mode"]}: {fill}')
+        fill = f' {fill}.'
+    return _out(context=f'model-guard (advise mode, nothing refused): enforce would refuse this {tool} call: {why}'
+                        f'{fill}', updated=updated)
 
 
 def run_hook(stdin, stdout, machine_path=None, owner_uid=0, record=syslog_record, t3_policy=None):

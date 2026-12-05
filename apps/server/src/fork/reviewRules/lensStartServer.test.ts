@@ -4,6 +4,8 @@
  * nameless file list), whether a stored child still runs, the after-CI start waiting for its thread's run, and
  * lens_report's post (once, also for a repeat, two at once or a post whose answer was lost), and lens_arm's gh calls.
  */
+import * as NodeOS from "node:os";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@t3tools/contracts";
@@ -95,7 +97,12 @@ const make = (script: Script, shells = new Map<string, unknown>(), rounds?: Lens
   const current = { current: script };
   return {
     current,
-    server: makeLensStartServer(rounds).pipe(Effect.provide(scene(current, shells))),
+    // The scene lives for the caller's scope: its temp folder goes after the server's work ends, never before it.
+    server: Layer.build(scene(current, shells)).pipe(
+      Effect.flatMap((services) =>
+        makeLensStartServer(rounds).pipe(Effect.provideContext(services)),
+      ),
+    ),
   };
 };
 
@@ -142,6 +149,30 @@ const node = (body: string, extra: Record<string, unknown> = {}) => ({
 });
 
 it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
+  it.effect(
+    "the helper's temp folder lives for its caller's scope: there after setup, gone once it closes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const folders = fs
+          .readDirectory(NodeOS.tmpdir())
+          .pipe(
+            Effect.map(
+              (names) => names.filter((name) => name.startsWith("lens-start-server-")).length,
+            ),
+          );
+        const before = yield* folders;
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* make(() => ({})).server;
+            // A folder removed here would be made again by a later round step's save, and then nothing removes it.
+            assert.strictEqual(yield* folders, before + 1, "the folder is there after setup");
+          }),
+        );
+        assert.strictEqual(yield* folders, before, "the folder is gone once the scope closes");
+      }),
+  );
+
   it.effect("reads a file at the base ref; a 404 is a missing file, other failures refuse", () =>
     Effect.gen(function* () {
       const asked: Array<ReadonlyArray<string>> = [];
@@ -988,8 +1019,12 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
           pr: 7,
           body,
         });
-      /** A thread that links #7: a top-level one, or a sub-agent of `parent`. */
-      const linked = (id: string, parent: string | null = null) => ({
+      /** A thread that links #7 (before the round's lens started, by default): top-level, or a sub-agent of `parent`. */
+      const linked = (
+        id: string,
+        parent: string | null = null,
+        linkedAt = "2026-11-22T11:00:00Z",
+      ) => ({
         id,
         lineage: {
           parentThreadId: parent,
@@ -1003,6 +1038,7 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
             number: 7,
             url: "https://github.com/owner/repo/pull/7",
             source: "agent",
+            linkedAt,
           },
         ],
       });
@@ -1068,6 +1104,34 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
       );
 
       it.effect(
+        "a lens started with plain delegate_task links it after the round began: never the writer",
+        () =>
+          Effect.gen(function* () {
+            const gh = github(OLD);
+            const shells = orchestrator();
+            // The writer has settled (not open); the other lens linked #7 after the round's lens started.
+            shells.set(
+              "thread-plain-lens",
+              linked("thread-plain-lens", THREAD, "2026-11-22T11:59:45Z"),
+            );
+            const { sent, first, rounds } = yield* roundsOf;
+            const built = yield* make(gh.script, shells, rounds).server;
+            yield* (yield* worldOf(built)).children.add(lensChild);
+            const answer = yield* report(
+              built,
+              "state: not safe to merge\nblocker: none\nmajor: the cache never expires",
+            );
+            assert.strictEqual(answer.type, "posted");
+            yield* Deferred.await(first);
+            assert.deepStrictEqual(
+              sent.map((message) => message.threadId),
+              [THREAD],
+            );
+            assert.include(sent[0]?.text, "no open thread you started links this pull request");
+          }),
+      );
+
+      it.effect(
         "only threads the orchestrator did not start link it: the orchestrator relays the fix",
         () =>
           Effect.gen(function* () {
@@ -1120,8 +1184,10 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
               path.join(config.stateDir, "review-round-sends.json"),
               JSON.stringify({ version: 1, sends: [pending] }),
             );
-            yield* makeLensStartServer(rounds);
-            yield* Deferred.await(first);
+            // The server stops (its scope closes) before the state folder goes, as at a real shutdown.
+            yield* Effect.scoped(
+              makeLensStartServer(rounds).pipe(Effect.andThen(Deferred.await(first))),
+            );
           }).pipe(Effect.provide(scene({ current: gh.script }, orchestrator())));
           assert.deepStrictEqual(
             sent.map((message) => [message.threadId, message.messageId]),
@@ -1130,6 +1196,71 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
           // The head was read first: a send for a head that moved would be dropped.
           assert.isTrue(gh.asked.some((args) => args[1] === "repos/owner/repo/pulls/7"));
         }),
+      );
+
+      it.effect(
+        "a server stopped half-way through a pending send leaves it pending; the next start sends it",
+        () =>
+          Effect.gen(function* () {
+            const gh = github(HEAD);
+            const key = `review-round-arm:7:${HEAD}`;
+            const pending = {
+              key,
+              idKey: key,
+              projectId: PROJECT,
+              pr: 7,
+              head: HEAD,
+              reporter: CHILD_THREAD,
+              parent: THREAD,
+              role: "parent",
+              to: THREAD,
+              text: "Call lens_arm for #7",
+              fix: null,
+              state: "pending",
+            };
+            const { sent, first, rounds } = yield* roundsOf;
+            // The first server's send never answers: it is under way when the server stops.
+            const entered = yield* Deferred.make<void>();
+            let stopped = false;
+            const hanging: LensStartRounds = {
+              deliver: () =>
+                Deferred.succeed(entered, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.onInterrupt(() =>
+                    Effect.sync(() => {
+                      stopped = true;
+                    }),
+                  ),
+                ),
+            };
+            const stored = yield* Effect.gen(function* () {
+              const config = yield* ServerConfig;
+              const fs = yield* FileSystem.FileSystem;
+              const path = yield* Path.Path;
+              const file = path.join(config.stateDir, "review-round-sends.json");
+              yield* fs.makeDirectory(config.stateDir, { recursive: true });
+              yield* fs.writeFileString(file, JSON.stringify({ version: 1, sends: [pending] }));
+              yield* Effect.scoped(
+                makeLensStartServer(hanging).pipe(Effect.andThen(Deferred.await(entered))),
+              );
+              // Stopped: its send ended with it, and the record still waits.
+              assert.isTrue(stopped, "the stopped server's send was not stopped");
+              const left = JSON.parse(yield* fs.readFileString(file)).sends;
+              // It runs again on the same state folder: the send goes out, once.
+              yield* Effect.scoped(
+                makeLensStartServer(rounds).pipe(Effect.andThen(Deferred.await(first))),
+              );
+              return left;
+            }).pipe(Effect.provide(scene({ current: gh.script }, orchestrator())));
+            assert.deepStrictEqual(
+              stored.map((record: { state: string }) => record.state),
+              ["pending"],
+            );
+            assert.deepStrictEqual(
+              sent.map((message) => [message.threadId, message.messageId]),
+              [[THREAD, `${key}:${THREAD}`]],
+            );
+          }),
       );
 
       it.effect("a report no stored child made takes no step: nothing is read or sent", () =>

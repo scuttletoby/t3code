@@ -31,6 +31,7 @@ const LABELS: Record<ForkFeature, string> = {
   agentSlots: "Limit on running agents",
   stopFinishedChildren: "Stop finished sub-agents",
   childPullRequestWatch: "Watch sub-agents' pull requests (settings file only)",
+  armedSweep: "Armed pull request sweep",
   limitReportOnce: "Report a sub-agent's usage limit once (settings file only)",
   waitFor: "Agent waits",
   modelPolicy: "Models agents may use",
@@ -50,6 +51,7 @@ const ORDER: ReadonlyArray<ForkFeature> = [
   "childPullRequestWatch",
   "limitReportOnce",
   "waitFor",
+  "armedSweep",
   "modelPolicy",
   "handoff",
   "reviewRules",
@@ -100,6 +102,9 @@ function targetStatuses(
     statuses.modelPolicy.detail = `On: ${settings.modelPolicy.mode}${
       "unreadable" in settings.modelPolicy ? " (unreadable)" : ""
     }`;
+  }
+  if (settings.armedSweep.mode === "dry") {
+    statuses.armedSweep.detail = "On: dry (lists, wakes no thread)";
   }
   return statuses;
 }

@@ -82,6 +82,14 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "usagePacingExempt",
+    default: { lenses: false, issueLabels: [] },
+    off: true,
+    reason: "The pacing gate paces every delegated task; none is let through as exempt.",
+    decidedIn: "#1638",
+  },
+  {
+    scope: "server",
     key: "accountOrder",
     default: [],
     off: true,
@@ -251,7 +259,7 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     key: "assistant",
     default: { enabled: false },
     off: true,
-    reason: 'Settings offers no "Make assistant"; no thread is made.',
+    reason: "T3 makes and keeps no assistant thread; one made before becomes an ordinary thread.",
     decidedIn: "#879",
   },
   {
@@ -293,6 +301,16 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "armedSweep",
+    default: { mode: "off" },
+    fields: true,
+    off: true,
+    reason:
+      "No armed pull request is listed or judged; a red or conflicted one wakes no thread by itself.",
+    decidedIn: "#880",
+  },
+  {
+    scope: "server",
     key: "hostTools",
     default: { computers: {}, projects: [] },
     off: true,
@@ -306,6 +324,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     off: true,
     reason: "No thread is marked outside input; host tools are still off for every project.",
     decidedIn: "#885",
+  },
+  {
+    scope: "server",
+    key: "roleQuestionsWait",
+    default: true,
+    off: true,
+    reason:
+      "A question from the assistant or an orchestrator thread holds its turn until the owner answers, as upstream's does.",
+    decidedIn: "#808",
   },
   {
     scope: "projectOverride",
