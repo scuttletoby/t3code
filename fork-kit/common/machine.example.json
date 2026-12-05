@@ -25,7 +25,10 @@
     "capacity": {
       "holds": [{ "label": "ci-slice", "cgroup": "ci.slice/ci-runners.slice", "users": ["ci-*"] }]
     },
-    "disk": { "floorGb": 25, "path": "~" }
+    "disk": { "floorGb": 25, "path": "~" },
+    "queue": {
+      "classes": { "build": { "kinds": ["example-build"], "maxJobs": 2, "mb": 6144 } }
+    }
   },
   "gardener": {
     "stateDir": "~/.local/state/gardener",

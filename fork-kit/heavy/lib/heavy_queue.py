@@ -108,6 +108,50 @@ def _argv(value):
     return None                     # that it can be run is checked per job (ask_hook): a missing one stops that job
 
 
+CLASS_KEYS = ('kinds', 'maxJobs', 'mb')
+
+
+def _classes(value):
+    """heavy.queue.classes: {"<class>": {"kinds": [<kind>, ...], "maxJobs": N, "mb": MB}}. Each kind is in one class
+    at most; maxJobs 0 (the default) is no count cap; mb 0 (the default) keeps the job's own --mb."""
+    seen = {}
+    for name, c in value.items():
+        if not KIND_RE.match(name):
+            return f'bad class name {name!r} (lower-case letters, digits, _ . -; at most 40)'
+        if not isinstance(c, dict):
+            return f'{name}: must be a JSON object'
+        unknown = sorted(set(c) - set(CLASS_KEYS))
+        if unknown:
+            return f'{name}: unknown key {unknown[0]!r} (known: {", ".join(CLASS_KEYS)})'
+        kinds = c.get('kinds')
+        if not isinstance(kinds, list) or not kinds:
+            return f'{name}.kinds: must be a list of one or more kind names (it is {kinds!r})'
+        for kind in kinds:
+            if not isinstance(kind, str) or not KIND_RE.match(kind):
+                return f'{name}.kinds: bad kind {kind!r} (lower-case letters, digits, _ . -; at most 40)'
+            if kind in seen:
+                return f'{name}.kinds: {kind!r} is already in class {seen[kind]!r} (a kind is in one class at most)'
+            seen[kind] = name
+        for key, low, high in (('maxJobs', 1, 1000), ('mb', 64, 1 << 20)):
+            v = c.get(key, 0)
+            if type(v) is not int or (v != 0 and not low <= v <= high):
+                return f'{name}.{key}: must be 0 (none) or a whole number from {low} to {high} (it is {v!r})'
+    return None
+
+
+def class_of(cfg, kind):
+    """(name, class) of heavy.queue.classes that holds `kind`, or else its longest dotted prefix (a class that lists
+    test also holds test.unit, unless test.unit is listed itself), or (None, None)."""
+    classes = cfg.get('classes') or {}
+    parts = kind.split('.')
+    for i in range(len(parts), 0, -1):
+        name = '.'.join(parts[:i])
+        for cname, c in classes.items():
+            if name in c['kinds']:
+                return cname, c
+    return None, None
+
+
 def runnable(path):
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
@@ -124,6 +168,7 @@ SETTINGS = {
     'admitCommand': (list, [], _argv),                      # the machine's own check: exit 0 = admit now
     'admitTimeoutSeconds': ((int, float), 20, _at_least(1, 300)),
     'capacityCheck': (bool, True, None),                    # heavy facts must say free too (#866); false: off
+    'classes': (dict, {}, _classes),                        # at most maxJobs jobs of a class at once; {}: no cap
 }
 SECTION = {'sweep': (dict, None, None), 'queue': (dict, None, None), 'capacity': (dict, None, None),  # heavy_facts.py
            'disk': (dict, None, None)}                                     # t3-capacity (heavy_facts.disk_check)
@@ -522,6 +567,16 @@ class Queue:
         def need(t):
             return min(t.mb * MB, budget)
 
+        taken = {}                  # class -> its jobs that run, then also the ones ahead that take a place
+        for t in admitted:
+            c = class_of(cfg, t.kind)[0]
+            if c:
+                taken[c] = taken.get(c, 0) + 1
+
+        def class_full(t):
+            c, spec = class_of(cfg, t.kind)
+            return bool(c and spec.get('maxJobs', 0) and taken.get(c, 0) >= spec['maxJobs'])
+
         def alone_fits(t, shares):
             """A job larger than the budget: nothing else admitted or ahead of it, the slice near empty, and the
             machine has the whole budget free."""
@@ -539,6 +594,8 @@ class Queue:
 
         shares = 0
         for t in ahead:
+            if class_full(t):
+                continue            # it waits for a job of its class to end: it keeps no room and holds nobody
             # a waiter the admit command refused on its last look does not take its room on its next one either:
             # it gets no share and holds the queue only by the pass limit, as any waiter that does not fit
             refused = t.data.get('hookNo') is True
@@ -547,10 +604,17 @@ class Queue:
                     return False, f'{t.kind} ({t.mb} MB, larger than the budget) is first and runs alone', fig
             elif not refused and need(t) <= room - shares:
                 shares += need(t)       # its share: it takes it on its own next look
+                c = class_of(cfg, t.kind)[0]
+                if c:
+                    taken[c] = taken.get(c, 0) + 1  # ahead: it takes a place of its class
                 continue
             if self.waited(t) >= cfg['passLimitSeconds'] and holding_helps(t, shares):
                 return False, f'{t.kind} ({t.mb} MB) has waited past the pass limit; nothing passes it', fig
         fig['roomMb'] = int((room - shares) // MB)
+        if class_full(me):
+            c, spec = class_of(cfg, me.kind)
+            return False, (f'class {c}: {taken[c]} of maxJobs {spec["maxJobs"]} jobs run or go first; it waits for '
+                           f'one to end'), fig
         if me.mb * MB > budget:
             if alone_fits(me, shares):
                 return True, 'larger than the budget: runs alone', fig
@@ -606,6 +670,7 @@ class Queue:
     def reservation(self, kind, start_mb, step=None):
         """reservation() for this queue's slice: a learned value stays at most the budget minus vmReserveMb."""
         cap = self.box.facts(self.cfg)['budget'] // MB - self.cfg['vmReserveMb']
+        start_mb = (class_of(self.cfg, kind)[1] or {}).get('mb') or start_mb     # the machine's figure first
         return reservation(kind, start_mb, self.box.state_dir, self.out, cap_mb=cap, step=step)
 
     # ----- waiting -----
@@ -1156,13 +1221,19 @@ def status(queue):
     room = facts['budget'] - facts['used'] - owed
     if facts['avail'] is not None:
         room = min(room, facts['avail'] - queue.cfg['vmReserveMb'] * MB - owed)
+    classes = {}
+    for name, c in (queue.cfg.get('classes') or {}).items():
+        mine = [r for r in rows if r['kind'] in c['kinds']]
+        classes[name] = {'kinds': list(c['kinds']), 'maxJobs': c.get('maxJobs', 0), 'mb': c.get('mb', 0),
+                         'running': sum(r['state'] != 'waiting' for r in mine),
+                         'waiting': sum(r['state'] == 'waiting' for r in mine)}
     return {'v': VERSION, 'at': _iso(queue.now()), 'slice': queue.box.slice_name,
             'memory': {'budgetMb': _mb(facts['budget']), 'usedMb': _mb(facts['used']),
                        'reservedMb': _mb(owed), 'freeMb': int(room // MB),
                        'availableMb': None if facts['avail'] is None else _mb(facts['avail']),
                        'pressureFull10': facts['full10'], 'pressureSome60': facts['some60'],
                        'swapFreeMb': None if facts['swapFree'] is None else _mb(facts['swapFree'])},
-            'settings': dict(queue.cfg),
+            'settings': dict(queue.cfg), 'classes': classes,
             'queue': {'running': sum(r['state'] != 'waiting' for r in rows),
                       'waiting': sum(r['state'] == 'waiting' for r in rows)},
             'jobs': rows}
@@ -1184,6 +1255,10 @@ def queue_main(queue, argv):
         argv = st['settings']['admitCommand']
         bad = '' if runnable(argv[0]) else '  (NOT a program this user can run: queued jobs that fit stop with exit 1)'
         print(f'  admit command: {" ".join(argv)}{bad}')
+    for name, c in st['classes'].items():
+        cap = f'{c["running"]} of {c["maxJobs"]} running' if c['maxJobs'] else f'{c["running"]} running (no cap)'
+        mb = f', start {c["mb"]} MB' if c['mb'] else ''
+        print(f'  class {name}: {cap}, {c["waiting"]} waiting{mb} ({", ".join(c["kinds"])})')
     n = 0
     for r in st['jobs']:
         age = _dur(now - r['since']) if r['since'] else '?'
