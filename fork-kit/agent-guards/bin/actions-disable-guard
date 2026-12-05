@@ -9239,7 +9239,7 @@ def built_reason(runs, env, text, ctx, hows, feeds_at, loose, tgts):
             [v for _, v in runs]
     builds = text_builds(runs, env, text)
     cue = builds or (GH_CUE.search(re.sub(r'["\'\\]', '', text)) and 'gh or the GitHub API') or (
-        ctx.get('fn_cue') and 'a shell started with functions or a BASH_ENV file of the calling text')
+        ctx.get('fn_cue'))
     inherited = ctx.get('made_cue')
     cue = cue or (inherited[1] if inherited and inherited[0] == depth else None)
     texts = tuple(ctx.get('fn_texts', ())) + (text,) + tuple(
@@ -9303,6 +9303,7 @@ def pwd_base(ctx, plain, nest):
 
 
 INERT_PIECE = re.compile(r'(?:[:]|true|false|echo|printf|date|pwd)(?:[ \t]+[\w.,:/%+=@-]*)*')   # runs nothing
+QUIET_PIECE = re.compile(r'(?:[:]|true|false)(?:[ \t]+[\w.,:/%+=@-]*)*')   # runs nothing and prints nothing
 CD_CODE = re.compile(r'[;&|`$()<>\n\'"\\]')   # in a cd target's written text: code where $PWD is run
 NAME_SETTING = SETTERS | TAINTERS | {'alias', 'eval', 'source', '.', 'trap', 'builtin', 'command'}
 NAME_ARG = re.compile(r'([A-Za-z_]\w*)(?:\[|\+?=|$)')
@@ -9492,7 +9493,9 @@ def decide_text(text, ctx, scan_raw=True):
     env = variables(cmds, taint, text)
     # functions the caller exports or a file it has bash source: any may set any name, and text this shell runs that
     # the guard cannot read may be theirs (built_reason: fn_cue), so it is refused as with a gh call (#1602 round 1)
-    ctx['fn_cue'] = bool(ctx.get('fn_open'))
+    ctx['fn_cue'] = ctx.get('fn_open') and 'a shell started with functions or a BASH_ENV file of the calling text'
+    if not ctx['fn_cue'] and any(not QUIET_PIECE.fullmatch(x.strip()) for x in rest):   # round 2 (lens b)
+        ctx['fn_cue'] = 'the output of $(..) past the first 400, which the guard did not read'   # $(echo bash g.sh)
     if ctx.get('fn_open'):
         env.update(open=True, arrays={}, loose=set())
     env['base'] = base_env(ctx['env'].get('HOME') or '', ctx['env'].get('SHELL'))

@@ -4647,7 +4647,9 @@ printf 'token: %s characters\n' "${#token}"
                     'set -a; X=1; for f in a; do :; done; bash ok.sh', 'bash be.sh',
                     # round 2 (lens b): a BASH_ENV=f word after the command word is an argument, unless set -k
                     f'bash ok.sh BASH_ENV={gr}', 'set -k; bash ok.sh', 'set -k; BASH_ENV=/dev/null bash ok.sh',
-                    'echo BASH_ENV=x; bash ok.sh', 'bash kw.sh'], False)
+                    'echo BASH_ENV=x; bash ok.sh', 'bash kw.sh',
+                    # round 2 (lens b): past 400 pieces, printing ones pass when nothing runs made text
+                    'echo ' + '$(:) ' * 401 + '$(echo hi); bash ok.sh'], False)
         case_rows += [
             # blocker (both lenses): past 100 nested $(..) (also a decoy) or 400 pieces, the rest is not skipped
             'echo ' + '$(' * 101 + ':' + ')' * 101 + '; bash g.sh', 'echo ' + '$(echo ' * 101 + 'x' + ')' * 101 +
@@ -4686,6 +4688,9 @@ printf 'token: %s characters\n' "${#token}"
             f'set -k; bash ok.sh BASH_ENV={gr}', f'set -o keyword; bash ok.sh BASH_ENV={gr}',
             f'set -ek; env x=1 bash ok.sh BASH_ENV={gr}', f'o=keyword; set -o $o; bash ok.sh BASH_ENV={gr}',
             'set -k; source kw.sh', 'export SHELLOPTS=keyword; bash kw.sh', 'SHELLOPTS=keyword bash kw.sh',
+            # round 2 (lens b): past 400 pieces, an unread printing one may make the text bash -c runs
+            'echo ' + '$(:) ' * 401 + '; bash -c "$(echo bash g.sh)"',
+            'echo ' + '$(:) ' * 401 + '; sh -c "$(echo bash g.sh)"',
             # b major 3: a piped or backgrounded for loop sets nothing for the caller
             'C=$(cat ga.txt) bash sw.sh', 'C=$(cat ga.txt) bash sk.sh',
             # a M5, b major 4: PWD/OLDPWD set in the text, or a cd to a folder whose name is code
