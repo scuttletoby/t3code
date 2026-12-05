@@ -14,7 +14,9 @@ const ACTION_DIR = path.join(root, ".github/actions/fork-setup-ci-deps");
 const KEY_SCRIPT = path.join(ACTION_DIR, "node-modules-key.cjs");
 const keys = require(KEY_SCRIPT);
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "fork-setup-copy-"));
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "fork-setup-copy-"));
+test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+const tmp = () => fs.mkdtempSync(path.join(scratch, "t-"));
 
 // An in-memory tree for check() and record().
 function tree(files) {

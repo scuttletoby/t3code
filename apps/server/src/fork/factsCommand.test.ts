@@ -141,11 +141,14 @@ describe("factsCommand: checked again on the host that runs it", () => {
 
   describe("on Windows with the real file lookup (shared/shell's, C:\\tools\\ mapped to a temp dir)", () => {
     const path = "C:\\tools\\facts.exe";
-    const scratch = () => {
-      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-facts-pathext-"));
-      NodeFS.writeFileSync(NodePath.join(dir, "facts.exe"), "");
-      return dir;
-    };
+    const scratch = Effect.acquireRelease(
+      Effect.sync(() => {
+        const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-facts-pathext-"));
+        NodeFS.writeFileSync(NodePath.join(dir, "facts.exe"), "");
+        return dir;
+      }),
+      (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+    );
     /** The default lookup, its result mapped back to `C:\tools\` so the runner sees what Windows would. */
     const realLookup = (dir: string) =>
       Effect.gen(function* () {
@@ -179,7 +182,7 @@ describe("factsCommand: checked again on the host that runs it", () => {
             { PathExt: "com; bat ;.cmd" },
             { PATHEXT: ".EXE.;.CMD" },
           ] satisfies ReadonlyArray<NodeJS.ProcessEnv>) {
-            const dir = scratch();
+            const dir = yield* scratch;
             const { asked, layer } = recording({ stdout: "gpu\n" });
             const result = yield* runFactsCommand(path).pipe(withEnv(dir, env), on("win32", layer));
             expect(result).toEqual({
@@ -187,7 +190,6 @@ describe("factsCommand: checked again on the host that runs it", () => {
               reason: `factsCommand "${path}" cannot run on this server: its PATHEXT has no .EXE, so the file lookup would also start a planted "${path}.CMD" (or .BAT) through a shell, which placement never uses`,
             });
             expect(asked).toEqual([]);
-            NodeFS.rmSync(dir, { recursive: true, force: true });
           }
         }),
     );
@@ -203,7 +205,7 @@ describe("factsCommand: checked again on the host that runs it", () => {
             { PATHEXT: " ; " },
             {},
           ] satisfies ReadonlyArray<NodeJS.ProcessEnv>) {
-            const dir = scratch();
+            const dir = yield* scratch;
             NodeFS.writeFileSync(NodePath.join(dir, "facts.exe.CMD"), "");
             const { asked, layer } = recording({ stdout: "gpu\n" });
             expect(
@@ -212,7 +214,6 @@ describe("factsCommand: checked again on the host that runs it", () => {
             expect(asked.map(({ command, args }) => ({ command, args }))).toEqual([
               { command: path, args: [] },
             ]);
-            NodeFS.rmSync(dir, { recursive: true, force: true });
           }
         }),
     );
@@ -309,7 +310,10 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
   "factsCommand: a real program, no shell",
   () => {
     const layer = ProcessRunner.layer.pipe(Layer.provide(NodeServices.layer));
-    const scratch = () => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-facts-command-"));
+    const scratch = Effect.acquireRelease(
+      Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-facts-command-"))),
+      (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+    );
     const script = (dir: string, name: string, body: string) => {
       const folder = NodePath.join(dir, name);
       NodeFS.mkdirSync(folder, { recursive: true });
@@ -322,7 +326,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       "a path with a space and shell signs runs as one path, no arguments; lines are labels",
       () =>
         Effect.gen(function* () {
-          const dir = scratch();
+          const dir = yield* scratch;
           // A shell would split this path at the space and the `;`, so the program would not start.
           // `args-0` shows it got no arguments; `$0` is the whole path, space and `;` included.
           const path = script(
@@ -345,13 +349,12 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           });
           // Runs again: the same answer.
           expect(yield* runFactsCommand(path).pipe(Effect.provide(layer))).toEqual(result);
-          NodeFS.rmSync(dir, { recursive: true, force: true });
         }),
     );
 
     it.live("a non-zero exit, a missing program or a signal is not available", () =>
       Effect.gen(function* () {
-        const dir = scratch();
+        const dir = yield* scratch;
         const busy = script(dir, "busy", "echo gpu\necho 'all slots used' >&2\nexit 2");
         expect(yield* runFactsCommand(busy).pipe(Effect.provide(layer))).toEqual({
           available: false,
@@ -369,7 +372,6 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           available: false,
           reason: "factsCommand was stopped by a signal",
         });
-        NodeFS.rmSync(dir, { recursive: true, force: true });
       }),
     );
   },
