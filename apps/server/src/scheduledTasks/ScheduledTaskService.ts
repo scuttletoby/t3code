@@ -1163,8 +1163,8 @@ export const layer = Layer.effect(
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
         }
 
-        const slot = yield* runSlots.admit(active, trigger, startedAt, rescheduleMissedRun); // Fork: agent slots
-        if (slot.skipped !== null) return slot.skipped; // Fork: a skipped run is recorded
+        const agentSlot = yield* runSlots.admit(active, trigger, startedAt, rescheduleMissedRun); // Fork: agent slots
+        if (agentSlot.skipped !== null) return agentSlot.skipped; // Fork: a skipped run is recorded
         if (webhook === undefined) yield* markRunning(active.id, startedAtIso);
         else
           yield* sql
@@ -1274,7 +1274,7 @@ export const layer = Layer.effect(
         const lastRunStatus = runSucceeded ? ("succeeded" as const) : ("failed" as const);
         const lastRunError = runSucceeded ? null : dispatchErrorMessage(result.cause);
         const threadId = runSucceeded ? result.value : null;
-        yield* slot.end(threadId); // Fork: the slot names the run's thread
+        yield* agentSlot.end(threadId); // Fork: the slot names the run's thread
         // One transaction, so an edit cannot land between reading the schedule and
         // writing the next run computed from it. The origin is read first: it reads
         // files, and the transaction holds SQLite's writer lock.
