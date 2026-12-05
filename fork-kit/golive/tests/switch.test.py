@@ -1796,7 +1796,7 @@ class Prune(SwitchBase):
 
     def test_a_verified_switch_prunes_to_keep_copies_last(self):
         a, b, c = (self.old_copy(f'2026010{n}T000000Z') for n in (1, 2, 3))
-        old_zst, new_zst = self.m.write('backups/hand-0.tar.zst', b'z' * 50), self.m.write('backups/hand-1.tar.zst', b'z')
+        old_zst, new_zst = (self.m.write(f'backups/hand-{n}.tar.zst', b'z' * 50) for n in (0, 1))
         os.utime(old_zst, (1, 1))  # older than every kept copy; hand-1 is newer than the oldest kept one
         os.utime(new_zst, (2 ** 31,) * 2)
         self.m.write(f'backups/{switch.prune.rehearse.REHEARSAL}/{switch.prune.rehearse.MARK}', '{}')

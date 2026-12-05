@@ -104,8 +104,9 @@ def _unsafe(cfg, path, points):
 
 
 def plan(cfg, keep=()):
-    """Read only (keep: folders that stay whatever the count, the copy just made): {'keep': [folders kept, newest first], 'good': n, 'remove': [(path, kind)], 'skip': [(path, why)],
-    'why': None, or why nothing is removed at all}."""
+    """Read only. keep: folders that stay whatever the count (the copy just made). Returns {'keep': [folders kept,
+    newest first], 'good': n known good among them, 'remove': [(path, kind)], 'skip': [(path, why)], 'why': None, or
+    why nothing is removed at all}."""
     out = {'keep': [], 'good': 0, 'remove': [], 'skip': [], 'why': None}
     if os.path.lexists(os.path.join(cfg.home, 'userdata', coldcopy.RESTORE_MARK)):
         out['why'] = 'a restore stopped half-way (its record names a copy)'
