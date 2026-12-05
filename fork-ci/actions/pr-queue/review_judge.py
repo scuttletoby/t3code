@@ -15,6 +15,12 @@ every time, and the TypeScript side can be tested on the same vectors (review.ve
     decision: issue #82, "one extra review"), never the gate lenses alone.
   - No changed path at all (an empty diff) counts as the catch-all rule: the change is judged as a new folder would
     be, never as "no lens needed".
+  - The pin-only class (issue #1714), only with the optional `pin_only` key: a change whose every changed line moves
+    the fork CI pin (pin_only_problem) takes that key's lenses instead of those the catch-all rule and the protected
+    paths would add (a rule of the consumer's own for these files keeps its lenses: own_rules; the weight stays the
+    path rules'). Deciding it needs the two sides of every changed file and the base's pin files (PinSides, read by
+    head_check.pin_sides), not only the names; any doubt (a line it cannot prove is a pin swap where GitHub reads one,
+    a side it could not read, a base that changed the file since the merge base) leaves the path judgement.
 Unknown never judges: a path no rule matches, a protected path with no critical rule (the parser refuses both, so
 only a hand-built rule set gets here) or a diff line this module cannot read raises JudgeError, which the gate turns
 into a failure.
@@ -40,8 +46,10 @@ setting is parsed but not enforced yet; the review kit (fork-kit/review, `check`
 the kit read one rule when the gate starts enforcing it.
 """
 import html
+import json
 import re
 import unicodedata
+import dataclasses
 from dataclasses import dataclass
 
 import lens
@@ -70,18 +78,41 @@ class Hit:
 @dataclass(frozen=True)
 class Judgement:
     weight: str
-    lenses: tuple      # the required lens names, in rule order, each once
+    lenses: tuple      # the required lens names, in rule order, each once; pin-only: the pin_only key's
     hits: tuple        # of Hit, in rule order: every rule at least one path counted for
     protected: tuple   # the changed paths that are built-in protected
     paths: int         # how many different changed paths were judged
+    # None: the config has no pin_only key, or the changed names alone rule the class out (pin_files). '': the change
+    # is pin-only (`lenses` are the key's). Else why a change of pin files only is not pin-only.
+    pin_only: str | None = None
+    by_path: tuple = ()   # pin-only: the lenses the path rules alone would have required
+    pin_move: str = ''    # pin-only: `ci/vA to ci/vB`
+    kept: tuple = ()      # pin-only: the rules whose own lenses stay required (own_rules)
 
     def text(self):
-        """One line for the check summary: weight, lenses, then why."""
-        lenses = ', '.join(self.lenses) or 'none'
+        """One line for the check summary: weight, lenses, then why. Pin-only: the class first, then what the path
+        rules alone say, so the summary shows why fewer lenses than critical are required."""
+        lenses = ', '.join(self.by_path if self.pin_only == '' else self.lenses) or 'none'
         why = '; '.join(f'{h.rule} ({h.weight}): {_some(h.paths)}' for h in self.hits)
         protected = f'; protected: {_some(self.protected)}' if self.protected else ''
-        return f'{self.weight}, lenses {lenses} ({self.paths} changed path{"s" if self.paths != 1 else ""}; {why}' \
+        text = f'{self.weight}, lenses {lenses} ({self.paths} changed path{"s" if self.paths != 1 else ""}; {why}' \
                f'{protected})'
+        if self.pin_only == '':
+            kept = f'; rule {", ".join(self.kept)} keeps its lenses' if self.kept else ''
+            return (f'pin-only, lenses {", ".join(self.lenses)} (every changed line moves the fork CI pin from '
+                    f'{self.pin_move}{kept}; by path: {text})')
+        return text if self.pin_only is None else f'{text}; not pin-only: {self.pin_only}'
+
+
+@dataclass(frozen=True)
+class Sides:
+    """One changed file as the merge base and the head hold it: its git modes and its exact bytes (pin_only_problem).
+    Bytes, never decoded text: a changed line ending must count as a changed line."""
+    path: str
+    old_mode: str
+    new_mode: str
+    old: bytes
+    new: bytes
 
 
 def shown(path):
@@ -158,9 +189,394 @@ def catch_all(review):
     return next((r for r in review.rules if any(review_config.matches_every_path(g) for g in r.paths)), None)
 
 
-def judge(review, changes, config_path):
+# --- the pin-only class (issue #1714) -----------------------------------------------------------------------------
+# Where a consumer holds the fork CI pin, as fork-kit's `project pin --open-pr` moves it (fork-kit/adopt/project.py,
+# upgrade_files): `uses:` lines of its workflows, the scheduled pin workflow's runtime checkout (`repository:` then
+# `ref: '<sha>' # ci/vN`), the pin file (`.github/fork-ci.json`: sha, tag and the blob ids of `files`) and the project
+# index (`.t3code/project.json`: forkCi.sha and forkCi.tag). Only these lines may change, each in its sha and tag only,
+# each where GitHub reads it as a pin (workflow_keys), and all of them naming the fork CI repository the base names.
+PIN_WORKFLOW_RE = re.compile(r'\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml')
+PIN_FILE, PIN_INDEX = '.github/fork-ci.json', '.t3code/project.json'
+PIN_MODES = ('100644', '100755')
+# head_check.pin_sides reads no side larger than this, nor more than the second in all (the sides and the base's pin
+# file and index): a pin file is a few KiB.
+MAX_PIN_FILE_BYTES, MAX_PIN_READ_BYTES = 256 * 1024, 1024 * 1024
+_SHA, _TAG = rb'(?P<sha>[0-9a-f]{40})', rb'(?P<tag>ci/v[1-9][0-9]{0,8})'
+_REPO = rb'(?P<repo>[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100})'
+USES_RE = re.compile(rb'[ \t]*(?:-[ \t]+)?uses:[ \t]*(?P<q>["\']?)' + _REPO
+                     + rb'/(?:fork-ci|\.github/workflows)/[A-Za-z0-9._/-]+@' + _SHA + rb'(?P=q)[ \t]+#[ \t]*' + _TAG
+                     + rb'[ \t]*')
+# Quoted only: a bare 40-hex sha of digits (or `1e…`) is a YAML number, which the runner formats into another ref than
+# the line names. fork-kit writes it quoted.
+REF_RE = re.compile(rb'[ \t]*ref:[ \t]*(?P<q>["\'])' + _SHA + rb'(?P=q)[ \t]+#[ \t]*' + _TAG + rb'[ \t]*')
+REPOSITORY_RE = re.compile(rb'[ \t]*repository:[ \t]*(?P<q>["\']?)' + _REPO + rb'(?P=q)[ \t]*')
+CHECKOUT_RE = re.compile(rb'[ \t]*(?:-[ \t]+)?uses:[ \t]*(?P<q>["\']?)actions/checkout@[A-Za-z0-9._-]+(?P=q)'
+                         rb'(?:[ \t]+#.*)?')
+JSON_PIN_RE = re.compile(rb'[ \t]*"[A-Za-z0-9_./-]+":[ \t]*"(?P<value>[0-9a-f]{40}|ci/v[1-9][0-9]{0,8})",?[ \t]*')
+SHA_RE, TAG_RE, REPO_RE = re.compile(_SHA.decode()), re.compile(_TAG.decode()), re.compile(_REPO.decode())
+
+
+@dataclass(frozen=True)
+class PinSides:
+    """What the pin-only class reads beyond the names (head_check.pin_sides): the Sides of every changed file, and the
+    base tip's pin file and index as bytes, those it holds ((path, bytes) pairs: they name the fork CI repository).
+    why: when not '', why the gate read nothing it may judge (the base changed a changed file since the merge base, a
+    file over the size caps): not pin-only."""
+    files: tuple = ()
+    base_pins: tuple = ()
+    why: str = ''
+
+
+def pin_files(changes):
+    """The changed paths, each once, when the names alone allow a pin-only change: at least one, every one an edit
+    ('M') of a file that can hold the pin. None for anything else (an add, delete, rename, copy or type change, another
+    file, an empty diff): then no side is read."""
+    if not changes or any(s != 'M' or not (PIN_WORKFLOW_RE.fullmatch(ps[0]) or ps[0] in (PIN_FILE, PIN_INDEX))
+                          for s, ps in changes):
+        return None
+    return list(dict.fromkeys(ps[0] for _, ps in changes))
+
+
+def _swap(rx, old, new):
+    """{group: (old, new)} of the sha, tag or value groups of `rx` when both lines match it and `new` is `old` with only
+    those groups' text changed, else None."""
+    a, b = rx.fullmatch(old), rx.fullmatch(new)
+    if not (a and b):
+        return None
+    groups = sorted((g for g in ('sha', 'tag', 'value') if g in rx.groupindex), key=a.start)
+    rebuilt, at = [], 0
+    for g in groups:
+        rebuilt += [old[at:a.start(g)], b[g]]
+        at = a.end(g)
+    if b''.join(rebuilt) + old[at:] != new:
+        return None
+    out = {g: (a[g].decode(), b[g].decode()) for g in groups}
+    if 'repo' in rx.groupindex:
+        out['repo'] = a['repo'].decode()
+    return out
+
+
+def _no_twice(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError('a key written twice')
+    return dict(pairs)
+
+
+def _json_pin(path, old, new):
+    """((repo, (old sha, new sha, old tag, new tag)), None) when the two JSON sides differ only in the pin's sha and
+    tag (and, in the pin file, the blob ids of `files`), else (None, why)."""
+    try:
+        a, b = (json.loads(x.decode('utf-8'), object_pairs_hook=_no_twice) for x in (old, new))
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
+        return None, f'{path} is not one JSON object with each key once ({str(e)[:80]})'
+    if path == PIN_INDEX:
+        if not (isinstance(a, dict) and isinstance(b, dict)) or {**a, 'forkCi': 0} != {**b, 'forkCi': 0}:
+            return None, f'{path} changes more than forkCi'
+        a, b = a.get('forkCi'), b.get('forkCi')
+    if not (isinstance(a, dict) and isinstance(b, dict)) or a.keys() != b.keys():
+        return None, f'{path} changes more than the pin\'s sha and tag'
+    for k in a:
+        if k in ('sha', 'tag'):
+            rx = SHA_RE if k == 'sha' else TAG_RE
+            if not all(isinstance(x, str) and rx.fullmatch(x) for x in (a[k], b[k])):
+                return None, f'{path} holds a {k} that is not one'
+        elif k == 'files' and path == PIN_FILE:
+            if not (isinstance(a[k], dict) and isinstance(b[k], dict) and a[k].keys() == b[k].keys()
+                    and all(isinstance(x, str) and SHA_RE.fullmatch(x) for x in (*a[k].values(), *b[k].values()))):
+                return None, f'{path} changes files in more than their blob ids'
+        elif a[k] != b[k]:
+            return None, f'{path} changes {k}'
+    if 'sha' not in a or 'tag' not in a or not isinstance(a.get('repo'), str):
+        return None, f'{path} has no repo, sha and tag'
+    return (a['repo'], (a['sha'], b['sha'], a['tag'], b['tag'])), None
+
+
+def base_fork_repo(base_pins):
+    """(repo, None): the fork CI repository the base names, in its pin file (`repo`) and its index (`forkCi.repo`),
+    those it holds, the same in both (fork-kit counts a workflow line as a pin only when it names that repository).
+    Else (None, why): a pin of any other repository is no fork CI pin."""
+    named = {}
+    for path, raw in base_pins:
+        try:
+            obj = json.loads(raw.decode('utf-8'), object_pairs_hook=_no_twice)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return None, f'the base\'s {path} is not one JSON object with each key once'
+        if path == PIN_INDEX:
+            obj = obj.get('forkCi') if isinstance(obj, dict) else None
+        repo = obj.get('repo') if isinstance(obj, dict) else None
+        if not (isinstance(repo, str) and REPO_RE.fullmatch(repo)):
+            return None, f'the base\'s {path} names no fork CI repository'
+        named[path] = repo
+    if not named:
+        return None, f'the base holds neither {PIN_FILE} nor {PIN_INDEX}, so it names no fork CI repository'
+    if len(set(named.values())) != 1:
+        return None, f'the base\'s {PIN_FILE} and {PIN_INDEX} name different fork CI repositories'
+    return next(iter(named.values())), None
+
+
+# --- where a workflow line sits (pin-only) --------------------------------------------------------------------------
+# A line counts as a pin only where GitHub reads it as one: the value of a job's or a step's `uses:` key, or the `ref:`
+# input of an actions/checkout step whose own `repository:` input names the repository. workflow_keys reads a workflow's
+# YAML structure far enough for that and refuses (None) whatever it does not read exactly: a tab or an anchor, alias,
+# tag, complex key, directive or document marker; quoted or flow text over more than one line; a plain scalar that runs
+# on to the next line; a duplicate key; a YAML line break other than \n (\r, U+0085, U+2028, U+2029). The text of a
+# block scalar (`run: |`, `X: >-`) is text, never a key, whatever it looks like.
+_YKEY = re.compile(r'(?P<k>[A-Za-z0-9_][A-Za-z0-9_.-]*|"[A-Za-z0-9_.-]+"|\'[A-Za-z0-9_.-]+\'):(?= |$)')
+_YBLOCK = re.compile(r'[|>](?:[1-9][+-]?|[+-][1-9]?)?(?: +#.*)?')
+_YQUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\']|\'\')*\'')
+_YTAIL = re.compile(r'(?: +#.*)?')
+_YBREAKS = ('\r', '\x85', ' ', ' ')
+
+
+class _Unread(Exception):
+    pass
+
+
+def _value(value):
+    """'none' (nothing on the line: a child node, or null), 'block' (a block scalar header) or 'one' (a scalar or a flow
+    collection that ends on this line). _Unread for anything else."""
+    if not value or value.startswith('#'):
+        return 'none'
+    if _YBLOCK.fullmatch(value):
+        return 'block'
+    if value[0] in '"\'':
+        m = _YQUOTED.match(value)
+        if not m or not _YTAIL.fullmatch(value, m.end()):
+            raise _Unread
+        return 'one'
+    if value[0] in '[{':
+        depth = 0
+        for at, c in enumerate(value):
+            if c in '"\'#&*!|>':
+                raise _Unread
+            depth += (c in '[{') - (c in ']}')
+            if depth == 0:
+                break
+        if depth or not _YTAIL.fullmatch(value, at + 1):
+            raise _Unread
+        return 'one'
+    if value[0] in '&*!%@`|>,]}?:' or value == '-' or value.startswith('- '):
+        raise _Unread
+    text = value.split(' #', 1)[0].rstrip(' ')
+    if ': ' in text or text.endswith(':'):
+        raise _Unread
+    return 'one'
+
+
+def workflow_keys(text):
+    """{line index: key path} of every key of a workflow's text, a path being its keys and sequence indices from the
+    top (`('jobs', 'a', 'steps', 0, 'uses')`); None when the text holds YAML this does not read (above)."""
+    if any(c in text for c in _YBREAKS):
+        return None
+    out, stack = {}, []   # stack: [column, path, 'map' or 'seq', the keys seen or the next index]
+    pending = ((), -1)    # (path, column) of a node whose child may follow: the document first
+    block = after = None  # the column of an open block scalar's key; of the last one-line value
+
+    def container(col, dash):
+        nonlocal pending
+        kind = 'seq' if dash else 'map'
+        while stack and (stack[-1][0] > col or (stack[-1][0] == col and stack[-1][2] == 'seq' and not dash
+                                                and len(stack) > 1 and stack[-2][0] == col)):
+            stack.pop()
+        if pending is not None:
+            path, at = pending
+            pending = None
+            if col > at or (dash and col == at):   # `key:` then `- item` at the key's own column is YAML too
+                stack.append([col, path, kind, 0 if dash else set()])
+                return stack[-1]
+        if not stack or stack[-1][0] != col or stack[-1][2] != kind:
+            raise _Unread
+        return stack[-1]
+
+    try:
+        for i, line in enumerate(text.split('\n')):
+            body = line.lstrip(' ')
+            col = len(line) - len(body)
+            if block is not None:
+                if not body or col > block:
+                    continue
+                block = None
+            if not body or body.startswith('#'):
+                continue
+            if after is not None and col > after:   # a plain scalar's next line, or worse
+                raise _Unread
+            after = None
+            while body == '-' or body.startswith('- '):
+                seq = container(col, True)
+                path = (*seq[1], seq[3])
+                seq[3] += 1
+                rest = body[1:].lstrip(' ')
+                pending = (path, col)
+                if not rest or rest.startswith('#'):
+                    break
+                if not (rest == '-' or rest.startswith('- ') or _YKEY.match(rest)):   # a scalar item
+                    pending = None
+                    kind = _value(rest)
+                    block, after = (col, None) if kind == 'block' else (None, col)
+                    break
+                col, body = col + len(body) - len(rest), rest
+            else:
+                m = _YKEY.match(body)
+                if not m:
+                    raise _Unread
+                mapping = container(col, False)
+                key = m['k'].strip('"\'')
+                if key in mapping[3]:
+                    raise _Unread
+                mapping[3].add(key)
+                out[i] = (*mapping[1], key)
+                kind = _value(body[m.end():].lstrip(' '))
+                if kind == 'none':
+                    pending = (out[i], col)
+                elif kind == 'block':
+                    block = col
+                else:
+                    after = col
+    except _Unread:
+        return None
+    return out
+
+
+def _pin_line(p, i, old, new, keys, at):
+    """(swap, None) when line i of workflow `p` moves a pin where GitHub reads one (workflow_keys), else (None, why)."""
+    path = keys.get(i)
+    swap = _swap(USES_RE, old[i], new[i])
+    if swap:
+        if path and path[0] == 'jobs' and isinstance(path[1], str) and (
+                path[2:] == ('uses',) or (len(path) == 5 and path[2] == 'steps' and isinstance(path[3], int)
+                                          and path[4] == 'uses')):
+            return swap, None
+        return None, f'line {i + 1} of {shown(p)} is a uses: line that is no job\'s or step\'s uses key'
+    swap = _swap(REF_RE, old[i], new[i])
+    if not swap:
+        return None, f'line {i + 1} of {shown(p)} is no fork CI pin swap'
+    if not (path and len(path) == 6 and path[0] == 'jobs' and path[2] == 'steps' and isinstance(path[3], int)
+            and path[4:] == ('with', 'ref')):
+        return None, f'line {i + 1} of {shown(p)} is a ref: line that is no step\'s with.ref input'
+    step = path[:4]
+    uses, repository = at.get((*step, 'uses')), at.get((*step, 'with', 'repository'))
+    if uses is None or not CHECKOUT_RE.fullmatch(old[uses]):
+        return None, f'line {i + 1} of {shown(p)} is the ref of a step that is no actions/checkout'
+    m = repository is not None and old[repository] == new[repository] and REPOSITORY_RE.fullmatch(old[repository])
+    if not m:
+        return None, f'line {i + 1} of {shown(p)} is the ref of a checkout with no plain repository input of its own'
+    return {**swap, 'repo': m['repo'].decode()}, None
+
+
+def pin_only_problem(changes, sides, exact=frozenset()):
+    """(None, 'ci/vA to ci/vB') when every changed line of `changes` moves the fork CI pin, else (why not, '').
+
+    sides: the PinSides head_check.pin_sides read (None: unread, so not pin-only). Every changed path is an edit of a
+    file that holds the pin (pin_files), none of them the queue config or a lens prompt (`exact`), with its mode
+    unchanged (100644 or 100755). Both sides have the same number of lines (a pin swap adds and removes none), and each
+    line that differs is, on both sides:
+      - in a workflow (UTF-8 text with no NUL, whose YAML workflow_keys reads), a
+        `uses: <owner>/<repo>/(fork-ci|.github/workflows)/<path>@<40-hex> # ci/vN` line that is a job's or a step's
+        `uses` key (quotes allowed), or a `ref: '<40-hex>' # ci/vN` line that is the `with.ref` input of an
+        actions/checkout step whose own `with.repository` line, unchanged, names `<owner>/<repo>`;
+      - in the pin file or the index, a `"<key>": "<40-hex or ci/vN>"` line, and the two parsed JSON sides differ in
+        nothing but the pin's sha and tag (and the pin file's blob ids under `files`);
+    the new line being the old one with only the sha and the tag changed. All of them name the fork CI repository the
+    base names (base_fork_repo) and make one move: one old sha and tag to one new sha and a higher tag. Bytes are
+    compared as they are: a changed line ending is a changed line, and no shape above allows one. Not checked here
+    (no network): that the new sha is the tag's commit on the fork's release branch, nor the pin file's blob ids; the
+    pin_only lens checks those (README.md, "How the gate judges")."""
+    paths = pin_files(changes)
+    if paths is None:
+        return 'a change other than edits of the files that hold the fork CI pin', ''
+    if sides is None:
+        return 'the gate could not read both sides of the changed files', ''
+    if sides.why:
+        return sides.why, ''
+    fork, why = base_fork_repo(sides.base_pins)
+    if why:
+        return why, ''
+    by = {s.path: s for s in sides.files}
+    if sorted(by) != sorted(paths) or len(sides.files) != len(paths):
+        return 'the sides read are not those of the changed files', ''
+    repos, moves = set(), set()
+    for p in paths:
+        s = by[p]
+        if p in exact:
+            return f'{p} is the queue config or a lens prompt', ''
+        if s.old_mode != s.new_mode or s.old_mode not in PIN_MODES:
+            return f'{p} changes its mode or is no regular file', ''
+        old, new = s.old.split(b'\n'), s.new.split(b'\n')
+        if len(old) != len(new):
+            return f'{p} adds or removes lines', ''
+        changed = [i for i, (x, y) in enumerate(zip(old, new)) if x != y]
+        if not changed:
+            return f'{p} changes no line', ''
+        if p in (PIN_FILE, PIN_INDEX):
+            if any(_swap(JSON_PIN_RE, old[i], new[i]) is None for i in changed):
+                i = next(i for i in changed if _swap(JSON_PIN_RE, old[i], new[i]) is None)
+                return f'line {i + 1} of {shown(p)} is no fork CI pin swap', ''
+            pin, why = _json_pin(p, s.old, s.new)
+            if why:
+                return why, ''
+            repos.add(pin[0])
+            moves.add(pin[1])
+            continue
+        try:
+            texts = [x.decode('utf-8') for x in (s.old, s.new)]
+        except UnicodeDecodeError:
+            return f'{p} is not UTF-8 text', ''
+        if any('\0' in t for t in texts):
+            return f'{p} holds a NUL byte: no workflow text', ''
+        keys = workflow_keys(texts[0])
+        if keys is None or workflow_keys(texts[1]) != keys:
+            return f'{p} holds YAML the gate does not read line by line (a tab, an anchor, text over several lines, ' \
+                   'a duplicate key, a line break other than \\n...)', ''
+        at = {path: i for i, path in keys.items()}
+        for i in changed:
+            swap, why = _pin_line(p, i, old, new, keys, at)
+            if why:
+                return why, ''
+            repos.add(swap['repo'])
+            moves.add((*swap['sha'], *swap['tag']))
+    if len(repos) != 1:
+        return f'the pins name more than one repository ({", ".join(sorted(repos))})', ''
+    if repos != {fork}:
+        return f'the pins name {next(iter(repos))}, not the fork CI repository the base names ({fork})', ''
+    if len(moves) != 1:
+        return 'the pins do not all make one move from one release to one other', ''
+    old_sha, new_sha, old_tag, new_tag = moves.pop()
+    if old_sha == new_sha or old_tag == new_tag:
+        return 'a pin keeps its sha or its tag', ''
+    if int(new_tag[4:]) < int(old_tag[4:]):
+        return f'the pins move down, from {old_tag} to {new_tag}: only an upgrade is pin-only', ''
+    return None, f'{old_tag} to {new_tag}'
+
+
+def own_rules(review, changes):
+    """The rules whose lenses a pin-only change keeps: each the first rule whose own globs match a changed path, unless
+    it is the catch-all as a whole (every glob of it matches every path). The class replaces only what the catch-all
+    and the protected paths would require; a rule the consumer wrote for these files (a deploy workflow's) keeps its
+    lenses, also when it lists `**` beside them (`[".github/workflows/deploy.yml", "**"]`)."""
+    first = {next((r.name for r in review.rules if review_glob.matches_any(r.paths, p)), None)
+             for _, ps in changes for p in ps}
+    return tuple(r for r in review.rules
+                 if r.name in first and not all(review_config.matches_every_path(g) for g in r.paths))
+
+
+def judge(review, changes, config_path, sides=None):
     """The Judgement of `changes` ([(status, paths)], parse_name_status) under the parsed `review` rules; the config
-    file is `config_path` (repo-relative). JudgeError when it cannot say."""
+    file is `config_path` (repo-relative). sides: the PinSides head_check.pin_sides read, for the pin-only class;
+    None: not read, so not pin-only. JudgeError when it cannot say."""
+    j = _by_path(review, changes, config_path)
+    if review.pin_only is None or pin_files(changes) is None:   # no class, or the names already rule it out
+        return j
+    why, move = pin_only_problem(changes, sides, protected_paths(review, config_path))
+    if why:
+        return dataclasses.replace(j, pin_only=why)
+    kept = own_rules(review, changes)
+    lenses = tuple(dict.fromkeys((*review.pin_only, *(n for r in kept for n in r.lenses))))
+    return dataclasses.replace(j, lenses=lenses, pin_only='', by_path=j.lenses, pin_move=move,
+                               kept=tuple(r.name for r in kept))
+
+
+def _by_path(review, changes, config_path):
     paths = list(dict.fromkeys(p for _, ps in changes for p in ps))   # each once, in diff order
     exact = protected_paths(review, config_path)
     first_critical = next((r for r in review.rules if r.weight == 'critical'), None)
