@@ -44,6 +44,7 @@ vi.mock(import("./threadRolesAtom"), () => ({
   forkThreadRolesAtom: Atom.make(
     new Map([["local", { assistant: "assistant", orchestrators: new Map([["web", "lead"]]) }]]),
   ) as never,
+  forkAssistantOnAtom: Atom.make(new Set(["local"])) as never,
 }));
 vi.mock("../../../state/entities", { spy: true });
 vi.mock("../../../hooks/useHandleNewThread", { spy: true });

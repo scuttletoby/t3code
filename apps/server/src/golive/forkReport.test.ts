@@ -1161,6 +1161,7 @@ describe("__fork-report settings", () => {
     automaticUpdatesQuietCommand: "a step of automaticUpdates, which is counted",
     usagePacing: "numbers per account; only usagePacingGate (counted) acts on them",
     usagePacingLowerEffort: "how usagePacingGate (counted) holds a task",
+    usagePacingExempt: "which starts usagePacingGate (counted) lets through while ahead of pace",
     waitChecks: "named commands; only waitFor (counted) runs them",
     headlessUsageRefreshInterval: "on by default in every fork build; reads usage, changes no work",
     antigravityUsageLimits: "on by default in every fork build; reads usage, changes no work",
@@ -1174,7 +1175,8 @@ describe("__fork-report settings", () => {
       "placement: settings only so far; nothing reads them yet (later placement rows)",
     threadRoles:
       "pointers only: the calm sidebar shows them, and the assistant pointer only narrows (that thread gets at most the profile assistant)",
-    assistant: "only offers Make assistant; the assistant is the threadRoles.assistant thread",
+    assistant:
+      "makes and keeps one idle thread (threadRoles.assistant); no turn runs until the person writes to it",
     lanes: "lanes: settings only so far; nothing reads them yet (later lane phases)",
     accountThreadRules:
       "rules per thread; only narrows accountOrder (counted): a pinned or paused thread is not moved",
@@ -1550,6 +1552,7 @@ describe("__fork-report contract", () => {
         "stopFinishedChildren",
         "usagePacing",
         "usagePacingBurnFirstWindows",
+        "usagePacingExempt",
         "usagePacingGate",
         "usagePacingLowerEffort",
         "waitCheckNames",

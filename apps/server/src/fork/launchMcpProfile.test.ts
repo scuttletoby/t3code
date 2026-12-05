@@ -16,6 +16,7 @@ import {
   hostToolsOutsideInputMark,
   ProviderInstanceId,
   type ServerProvider,
+  setAssistantThreadId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -58,6 +59,7 @@ import {
 import { type SlotWorld, slotGateOver, slotWorld } from "./slotWorld.testkit.ts";
 import { ASSISTANT_THREAD_MARKS_FILE } from "./assistantThreadMarks.ts";
 import { claudeMcpProfilePlan, makeThreadMcpProfiles } from "./claudeMcpProfile.ts";
+import * as ThreadStarters from "./threadStarters.ts";
 
 const PROJECT = ProjectId.make("project:wide");
 const NARROW_PROJECT = ProjectId.make("project:narrow");
@@ -210,6 +212,7 @@ const harness = (
     options.pacer ?? Layer.empty,
     DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer)),
   ).pipe(
+    Layer.provideMerge(ThreadStarters.layer),
     Layer.provideMerge(GitVcsDriver.layer),
     Layer.provideMerge(VcsProcess.layer),
     Layer.provideMerge(
@@ -488,6 +491,7 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
   const TINY = { servers: [], t3Tools: ["read"], builtinTools: "none" };
   /** The role thread launches; the narrow project is on `tiny`, within `assistant`. */
   const AS_ASSISTANT = {
+    assistant: { enabled: true },
     mcpProfiles: { tiny: TINY },
     threadRoles: { assistant: CALLER, orchestrators: {} },
     projectSettingsFolded: true,
@@ -586,6 +590,55 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
         yield* profileOf(AS_ASSISTANT, baseDir, ThreadId.make("thread:other"), NARROW_PROJECT),
       ).toEqual({ name: "tiny", lineage: false, ownerRule: undefined });
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("the assistant itself starts work in a project on a wider profile", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* freshBase;
+      const file = yield* marksFile(baseDir);
+      const { launched, launch } = harness(AS_ASSISTANT, { baseDir });
+      // Not held now (its thread archived, or the role not read): the launch check as before.
+      expect(refusal(yield* launch({ projectId: PROJECT }))).toContain(
+        'capability_denied: This thread\'s MCP profile is "assistant"',
+      );
+      setAssistantThreadId(CALLER);
+      expect(refusal(yield* launch({ projectId: PROJECT }))).toBeUndefined();
+      const child = yield* madeId(launched);
+      expect(yield* profileOf(AS_ASSISTANT, baseDir, child, PROJECT)).toEqual({
+        name: "all",
+        lineage: true,
+        ownerRule: true,
+      });
+      expect((yield* readJson(file)).threads).toEqual([child]);
+      // A new thread whose profile cannot be worked out is refused up front, with its reason.
+      const unreadable = harness(
+        {
+          ...AS_ASSISTANT,
+          projectSettingsOverrides: { [NARROW_PROJECT]: { mcpProfile: "deleted-profile" } },
+        } as unknown as Settings,
+        { baseDir },
+      );
+      expect(refusal(yield* unreadable.launch({ projectId: NARROW_PROJECT }))).toContain(
+        "invalid_request: The new thread's MCP profile cannot be worked out",
+      );
+      expect(unreadable.launched).toHaveLength(0);
+      // A thread it started, narrowed, keeps the check: the role moved to it is not the role.
+      const moved = {
+        ...AS_ASSISTANT,
+        threadRoles: { assistant: "thread:new-assistant", orchestrators: {} },
+        ...pickFor("assistant"),
+      } as unknown as Settings;
+      yield* writeText(file, JSON.stringify({ version: 1, threads: [CALLER] }));
+      const started = harness(moved, { baseDir });
+      // The settings moved the role, the follower has not yet: refused all the same.
+      expect(refusal(yield* started.launch({ projectId: PROJECT }))).toContain("capability_denied");
+      setAssistantThreadId("thread:new-assistant");
+      expect(refusal(yield* started.launch({ projectId: PROJECT }))).toContain("capability_denied");
+      expect(started.launched).toHaveLength(0);
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => setAssistantThreadId(null))),
+      Effect.provide(NodeServices.layer),
+    ),
   );
 
   it.effect("a thread off the assistant's lineage marks nothing", () =>
@@ -1399,5 +1452,61 @@ describe("t3_thread_launch: the account order (#881)", () => {
       );
       expect(launched[0]?.modelSelection.instanceId).toBe(INSTANCE);
     }),
+  );
+});
+
+describe("a launch records the thread that started it (#808)", () => {
+  /** The starter recorded for the one thread `launched` holds, in the state folder under `baseDir`. */
+  const starterOf = (baseDir: string, launched: ReadonlyArray<ThreadLaunch.ThreadLaunchInput>) =>
+    Effect.gen(function* () {
+      const threadId = launched[0]?.threadId;
+      if (threadId === undefined) return yield* Effect.die("the launch made no thread with an id");
+      const store = yield* ThreadStarters.ThreadStarters;
+      return yield* store.startedBy(threadId);
+    }).pipe(
+      Effect.provide(
+        ThreadStarters.layer.pipe(
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), baseDir).pipe(Layer.provide(NodeServices.layer)),
+          ),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    );
+  const freshBase = Effect.flatMap(FileSystem.FileSystem, (fs) =>
+    fs.makeTempDirectory({ prefix: "t3-thread-starters-launch-" }),
+  );
+
+  it.effect("a thread's launch records that thread", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* freshBase;
+      const { launched, launch } = harness({}, { baseDir });
+      expect(refusal(yield* launch({}))).toBe(undefined);
+      expect(yield* starterOf(baseDir, launched)).toEqual({
+        environmentId: null,
+        threadId: CALLER,
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a linked machine's agent's launch records that machine's thread", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* freshBase;
+      const { launched, launch } = harness({}, { baseDir, caller: "linked agent" });
+      expect(refusal(yield* launch({}))).toBe(undefined);
+      expect(yield* starterOf(baseDir, launched)).toEqual({
+        environmentId: THERE,
+        threadId: "thread:sender",
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("the owner's own launch records no starter", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* freshBase;
+      const { launched, launch } = harness({}, { baseDir, caller: false });
+      expect(refusal(yield* launch({}))).toBe(undefined);
+      expect(yield* starterOf(baseDir, launched)).toBeNull();
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

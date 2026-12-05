@@ -68,6 +68,8 @@ import {
   UsagePacingFromSettingsFile,
   UsagePacingGateMode,
   UsagePacingInstanceSettingsPatch,
+  UsagePacingExempt,
+  UsagePacingExemptPatch,
   UsagePacingLowerEffort,
 } from "./usagePacing.ts";
 import {
@@ -132,6 +134,10 @@ export const ForkServerSettingsFields = {
   usagePacingLowerEffort: UsagePacingLowerEffort.pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  /** Starts the gate lets through while ahead of pace; both off by default. */
+  usagePacingExempt: UsagePacingExempt.pipe(
+    Schema.withDecodingDefault(Effect.succeed({ lenses: false, issueLabels: [] })),
+  ),
   /** Accounts new delegated work moves through when its own is spent; empty moves nothing. */
   accountOrder: AccountOrderFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   /** The owner's rule per thread for the order: `follow` (no entry), `pin` or `pause`. */
@@ -187,7 +193,7 @@ export const ForkServerSettingsFields = {
   ),
   /** Which thread is the assistant and each project's orchestrator; none. A bad entry drops alone. */
   threadRoles: ThreadRolesFromSettingsFile,
-  /** Offers "Make assistant"; off. A bad value reads as off. */
+  /** T3 makes and keeps the assistant's thread; off. A bad value reads as off. */
   assistant: AssistantSettingsFromSettingsFile,
   /** Stops a finished delegated child's provider session after a grace time; off. A bad value reads as off. */
   stopFinishedChildren: StopFinishedChildrenSettingsFromSettingsFile,
@@ -224,6 +230,7 @@ export const ForkServerSettingsPatchFields = {
   ),
   usagePacingGate: Schema.optionalKey(UsagePacingGateMode),
   usagePacingLowerEffort: Schema.optionalKey(UsagePacingLowerEffort),
+  usagePacingExempt: Schema.optionalKey(UsagePacingExemptPatch),
   /** Strict: a save refuses an id that is not an instance id, or one listed twice. */
   accountOrder: Schema.optionalKey(AccountOrder),
   /** Strict: a save refuses a value that is not a rule; `null` removes a thread's rule. */
@@ -294,6 +301,8 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   usagePacingGate: "replace",
   // A level left out of the patch is removed.
   usagePacingLowerEffort: "replace",
+  // A field left out keeps its value; the label list is one field, replaced whole.
+  usagePacingExempt: "merge-fields",
   // The order is one list: a save replaces it whole.
   accountOrder: "replace",
   // One rule per thread, so two saves for different threads keep both; a save past the cap is refused.
@@ -327,7 +336,13 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   placementNeeds: "replace",
   // One orchestrator per project entry, so two people setting different projects keep both; two
   // saves of the same project, the last one wins.
-  threadRoles: { fields: { assistant: "replace", orchestrators: { replaceEntries: {} } } },
+  threadRoles: {
+    fields: {
+      assistant: "replace",
+      orchestrators: { replaceEntries: {} },
+      subOrchestrators: { replaceEntries: {} },
+    },
+  },
   assistant: "merge-fields",
   stopFinishedChildren: "merge-fields",
   childPullRequestWatch: "replace",

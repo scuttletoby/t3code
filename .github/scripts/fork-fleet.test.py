@@ -15,7 +15,7 @@ fork-fleet.yml and fork-release.yml. Run: python3 <this>. Linux only (the gate a
 # fork-ci: may skip LauncherAsRoot.test_the_real_job_unit_writes_its_copy_and_nothing_else
 # fork-ci: run as root with FORK_FLEET_ROOT_TESTS=1 only LauncherAsRoot
 import ast, copy, datetime, glob, grp, http.client, importlib.util, io, json, os, pwd, re, shutil, signal, socket, stat
-import shlex, subprocess, sys, tempfile, textwrap, time
+import posixpath, shlex, subprocess, sys, tempfile, textwrap, time
 import unittest, unittest.mock, urllib.error, urllib.parse
 from contextlib import redirect_stdout, suppress
 from functools import partial
@@ -542,22 +542,23 @@ class UpstreamSync(unittest.TestCase):
     """made_by_the_sync itself, with the real git: the push run of a commit the upstream sync tagged never uses the
     fleet (owner decision: upstream code runs on GitHub-hosted runners only); any doubt refuses."""
 
-    def call(self, sha, code=2, error=None):
+    def call(self, sha, code=2, error=None, stderr=''):
         calls = []
 
         def run(argv, **kw):
             calls.append((argv, kw))
             if error:
                 raise error
-            return subprocess.CompletedProcess(argv, code, '', '')
+            return subprocess.CompletedProcess(argv, code, '', stderr)
         return REAL_MADE_BY_THE_SYNC(CFG, sha, run=run), calls
 
     def test_it_asks_this_repository_anonymously_for_the_one_tag(self):
         why, calls = self.call(SHA)
         self.assertIsNone(why)
         (argv, kw), = calls
-        self.assertEqual(argv, ['git', '-c', 'protocol.version=2', 'ls-remote', '--exit-code',
-                                f'https://github.com/{REPO}.git', f'refs/tags/{SYNC_TAG}{SHA}'])
+        # HTTP/1.1: over HTTP/2 GitHub refused this anonymous read most of the time on one host (#1636).
+        self.assertEqual(argv, ['git', '-c', 'protocol.version=2', '-c', 'http.version=HTTP/1.1', 'ls-remote',
+                                '--exit-code', f'https://github.com/{REPO}.git', f'refs/tags/{SYNC_TAG}{SHA}'])
         self.assertEqual(kw['env']['GIT_CONFIG_GLOBAL'], '/dev/null')   # no config, helper or token of the caller
         self.assertEqual(kw['env']['GIT_CONFIG_NOSYSTEM'], '1')
         self.assertEqual(kw['env']['GIT_TERMINAL_PROMPT'], '0')
@@ -567,13 +568,18 @@ class UpstreamSync(unittest.TestCase):
         self.assertTrue(0 < kw['timeout'] <= 60)
 
     def test_a_tagged_commit_and_any_doubt_are_refused(self):
-        cases = {'tagged': (SHA, 0, None, 'pushed by the upstream sync'),
-                 'git fails': (SHA, 128, None, 'cannot be told (git ls-remote exit 128)'),
-                 'git hangs': (SHA, 0, subprocess.TimeoutExpired('git', 30), 'cannot be told (TimeoutExpired)'),
-                 'no git': (SHA, 0, FileNotFoundError('git'), 'cannot be told (FileNotFoundError)')}
-        for name, (sha, code, error, words) in cases.items():
+        said = '\n  fatal: unable to access \'x\': The requested URL returned error: 401\x1b[0m  \nsecond line\n'
+        cases = {'tagged': (SHA, 0, None, '', 'pushed by the upstream sync'),
+                 'git fails': (SHA, 128, None, '', 'cannot be told (git ls-remote exit 128)'),
+                 'git fails and says why': (SHA, 128, None, said, "cannot be told (git ls-remote exit 128: fatal: "
+                                            "unable to access 'x': The requested URL returned error: 401[0m)"),
+                 'any other exit': (SHA, 1, None, 'error: x', 'cannot be told (git ls-remote exit 1: error: x)'),
+                 'git hangs': (SHA, 0, subprocess.TimeoutExpired('git', 30), '', 'cannot be told (TimeoutExpired)'),
+                 'no git': (SHA, 0, FileNotFoundError('git'), '', 'cannot be told (FileNotFoundError)')}
+        for name, (sha, code, error, stderr, words) in cases.items():
             with self.subTest(name):
-                self.assertIn(words, self.call(sha, code, error)[0])
+                self.assertIn(words, self.call(sha, code, error, stderr)[0])
+        self.assertLessEqual(len(self.call(SHA, 128, stderr='x' * 1000)[0]), 300)   # one short line, whatever git says
         for sha in (None, '', SHA[:12], SHA.upper(), SHA + '0', '-' + SHA[1:], f'{SHA[:39]}\n'):
             with self.subTest(sha=sha):
                 why, calls = self.call(sha)
@@ -982,7 +988,7 @@ class Dispatch(unittest.TestCase):
         self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')))
         self.dispatch()
         self.assertEqual(self.jits(), [{'name': self.name(11), 'runner_group_id': 1, 'labels': job_labels(WAITING, 'lint'),
-                                        'work_folder': '_work'}])
+                                        'work_folder': 'home/_work'}])
         jit = f'SklUc2VjcmV0{self.gh.runners[0]["id"]}=='
         self.assertEqual(self.fake[WAITING].started,
                          [(self.name(11), f'ACTIONS_RUNNER_INPUT_JITCONFIG={jit}\nFORK_FLEET_RUN=5\nFORK_FLEET_ATTEMPT=1\n')])
@@ -1685,7 +1691,9 @@ class Launcher(unittest.TestCase):
                      f'else printf %s {shlex.quote(SHOWN)}; fi; }} | if [[ " $* " == *" --all "* ]]; then cat; '
                      'else grep -v "=$"; fi; exit 0; fi; '
                      'cat -- "$REC/user-${!#}" 2>/dev/null; exit 0 ;; '
-                     'stop) printf "%s\\n" "$*" >> "$REC/stopped" ;; '
+                     # $REC/stop-not-loaded: systemd no longer has the unit (exit 5, as systemctl says so).
+                     'stop) printf "%s\\n" "$*" >> "$REC/stopped"; [[ ! -e $REC/stop-not-loaded ]] || '
+                     '{ echo "Failed to stop ${!#}: Unit ${!#} not loaded." >&2; exit 5; } ;; '
                      # $REC/kill-leaves: the name of a file the kill makes (procs-UID: that user's processes
                      # stay; pgrep-fails); $REC/systemctl-hangs: kill and kill_unit's show never answer.
                      'kill) printf "%s\\n" "$*" >> "$REC/killed"; [[ ! -e $REC/systemctl-hangs ]] || exec sleep 60; '
@@ -1730,7 +1738,7 @@ class Launcher(unittest.TestCase):
     OWN_URLS = 'https://own-a.test/,https://own-b.test/'
     WALL_PROPS = ('RestrictAddressFamilies=~AF_VSOCK',
                   'SystemCallFilter=~io_uring_setup:ENOSYS io_uring_enter:ENOSYS io_uring_register:ENOSYS',
-                  'SystemCallArchitectures=native')
+                  'RestrictNamespaces=~user', 'SystemCallArchitectures=native')
     USERS = ('nobody', 'daemon')   # two slots: two users of their own (in CI and here, each in its own group only)
     # A job unit's own limits with no JOB_* settings: (16000 MB MemTotal - 2048 RESERVE_MB) / 2 RUNNER_USERS.
     LIMITS = ('-p', 'MemoryMax=6976M', '-p', 'MemoryHigh=6278M', '-p', 'MemorySwapMax=0M', '-p', 'CPUWeight=50',
@@ -1821,7 +1829,7 @@ class Launcher(unittest.TestCase):
         too, of this host's files only the allow list (job_fs: its own root, the system paths read-only
         and one mount each, its copy, no mount of the host's later), its own /run, /dev/shm, /tmp and /var/tmp (so
         root never cleans a shared one), no /home, no other user's processes, its own IPC, only the pseudo devices,
-        and the walls (no AF_VSOCK, io_uring or 32-bit system calls)."""
+        and the walls (no AF_VSOCK, io_uring, 32-bit system calls or user namespaces)."""
         deny = f'{self.PRIVATE4} {self.OWN} ::/0' if own else f'{self.PRIVATE4} ::/0'
         props = (f'NetworkNamespacePath=/run/netns/fork-fleet-{user}', f'IPAddressDeny={deny}',
                  'IPAddressAllow=localhost', f'RootDirectory={root}', 'MountAPIVFS=yes', 'MountFlags=private',
@@ -3397,6 +3405,14 @@ class Launcher(unittest.TestCase):
         os.remove(os.path.join(self.rec, 'systemd-run'))
         self.assertEqual(self.launch('stop', self.LANE_NAME).returncode, 0)
         self.assertEqual(self.lane_result(), {'state': 'gone'})
+        # A stop that died after systemctl stop, before it kept gone: the next stop, which systemd answers not
+        # loaded (exit 5), keeps it then. A runner's NAME not loaded still fails.
+        os.remove(self.path(f'run/{self.LANE_NAME}.result'))
+        self.write('rec/stop-not-loaded', '', 0o644)
+        self.assertEqual(self.launch('stop', self.LANE_NAME).returncode, 0)
+        self.assertEqual(self.lane_result(), {'state': 'gone'})
+        self.assertEqual(self.launch('stop', self.NAME).returncode, 5)
+        os.remove(os.path.join(self.rec, 'stop-not-loaded'))
         os.remove(os.path.join(self.rec, 'units'))                         # let go: no unit of that name left
         self.assertEqual(self.launch('prune').returncode, 0)
         self.assertFalse(os.path.exists(self.path(f'var/runners/{self.LANE_NAME}')))
@@ -3937,7 +3953,8 @@ class Launcher(unittest.TestCase):
         got = self.check_net(f'127.0.0.1:{port}')
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertIn('the runners reach https://example.com/ and none of the 1 services named nor this host\'s own '
-                      'public address; AF_VSOCK, io_uring and 32-bit system calls are closed', got.stdout)
+                      'public address; AF_VSOCK, io_uring, 32-bit system calls and user namespaces are closed',
+                      got.stdout)
         self.assertIn('host: io_uring ', got.stdout)   # the control, outside: what this host has
         args = self.waited('fork-fleet-check-net')
         dash = args.index('--')
@@ -4561,7 +4578,8 @@ class Launcher(unittest.TestCase):
 
     def test_the_walls_hold_in_a_real_systemd_unit(self):
         """The walls' probe in a real unit of this user's systemd, with the walls check-net gives it: AF_VSOCK,
-        io_uring and 32-bit system calls are closed. Without them (the red check) the probe fails on this host."""
+        io_uring, 32-bit system calls and user namespaces are closed. Without them (the red check) the probe fails on
+        this host."""
         port = self.server()
         self.write('rec/probe-exit', '0', 0o644)
         self.assertEqual(self.check_net(f'127.0.0.1:{port}').returncode, 0)
@@ -4583,15 +4601,16 @@ def real_walls(test, args, systemd_run, *more, full=False):
     mount the host makes after the unit started does not reach it (the red check: without MountFlags=private it does).
     With full, the canaries are the launcher's own (make_canaries for the unit's user), and canaries_read proves on
     the host that this user reads both, the second through its group alone, before the probe finds neither inside.
-    Then without the walls: where this host has io_uring, the probe fails."""
+    Then without the walls: where this host has io_uring or user namespaces, the probe fails."""
     if subprocess.run([*systemd_run, '--wait', '--quiet', '--collect', '--', '/bin/true'], capture_output=True,
                       timeout=60).returncode != 0:
         test.skipTest(f'no systemd to run a unit with: {" ".join(systemd_run)}')
     dash = args.index('--')
     props = [args[i + 1] for i in range(dash) if args[i] == '-p']
     walls = [p for p in props if p.split('=')[0] in
-             ('RestrictAddressFamilies', 'SystemCallFilter', 'SystemCallArchitectures', 'NoNewPrivileges')]
-    test.assertEqual(len(walls), 4, walls)
+             ('RestrictAddressFamilies', 'SystemCallFilter', 'RestrictNamespaces', 'SystemCallArchitectures',
+              'NoNewPrivileges')]
+    test.assertEqual(len(walls), 5, walls)
     if full:
         walls = [p for p in props if p.split('=')[0] not in ('NetworkNamespacePath', 'IPAddressDeny', 'IPAddressAllow')]
     unit = [*systemd_run, '--wait', '--pipe', '--quiet', '--collect', *more, *(a for w in walls for a in ('-p', w))]
@@ -4606,10 +4625,11 @@ def real_walls(test, args, systemd_run, *more, full=False):
     got = subprocess.run([*unit, '--', *probe], capture_output=True, text=True, timeout=120)
     test.assertRegex(got.stdout, r'ok    AF_VSOCK is refused')
     test.assertIn('ok    io_uring is refused (ENOSYS)', got.stdout)
+    test.assertIn('ok    user namespaces are refused', got.stdout)
     if os.uname().machine == 'x86_64':
         test.assertRegex(got.stdout, r'ok    i386 system calls (end the process \(SIGSYS\)|do not work on this kernel)')
         test.assertRegex(got.stdout, r'ok    x32 system calls (end the process \(SIGSYS\)|do not work on this kernel)')
-    test.assertNotRegex(got.stdout, r'FAIL  (AF_VSOCK|io_uring|i386|x32)')
+    test.assertNotRegex(got.stdout, r'FAIL  (AF_VSOCK|io_uring|i386|x32|user namespaces)')
     if full:
         test.assertEqual(got.returncode, 0, got.stdout + got.stderr)
         test.assertNotIn('FAIL', got.stdout)
@@ -4628,9 +4648,12 @@ def real_walls(test, args, systemd_run, *more, full=False):
         hidden_from_job(test, unit, walls)
     bare = subprocess.run([*systemd_run, '--wait', '--pipe', '--quiet', '--collect', *more, '-p', 'NoNewPrivileges=yes',
                            '--', *probe], capture_output=True, text=True, timeout=120)
-    if 'io_uring gives a ring' in subprocess.run(probe, capture_output=True, text=True, timeout=60).stdout:
+    outside = subprocess.run(probe, capture_output=True, text=True, timeout=60).stdout
+    if 'io_uring gives a ring' in outside:
         test.assertEqual(bare.returncode, 1, bare.stdout + bare.stderr)
         test.assertIn('FAIL  io_uring gives a ring inside', bare.stdout)
+    if 'FAIL  user namespaces open inside' in outside:   # this host allows them: without the wall, so does the unit
+        test.assertIn('FAIL  user namespaces open inside', bare.stdout)
 
 
 LATE = """import json, os, sys
@@ -5898,6 +5921,26 @@ class Runbook(unittest.TestCase):
             self.assertEqual(got, ['fleet-proof-t3code', f'{label}-a{attempt}'])
             read = ff.NONCE.fullmatch(got[1].removeprefix('fleet-proof-t3code-'))   # as the dispatcher reads it
             self.assertEqual((read['key'], read['attempt']), ('lint', str(attempt)))
+
+    def test_the_proofs_template_write_targets_the_copys_top_not_the_job_home(self):
+        """The walls proof's step that must fail writes the template through the job's copy. Its path climbs from the
+        workspace, which sits under the dispatcher's work folder (in the job's home), so it must climb out of that home
+        to the copy's top (the template's hard links). A path that lands in the job's own home makes a new file there,
+        the write succeeds and the proof fails though the template is safe. The hand-made runner of check 2 uses the
+        dispatcher's work folder too."""
+        proof = self.section('Real-runner check')
+        step = re.search(r"`! sh -c 'echo x >> \"\$GITHUB_WORKSPACE/([./]*)run\.sh\"' && "
+                         r"! touch \"\$GITHUB_WORKSPACE/([./]*)bin/proof\"`", proof)
+        self.assertTrue(step, 'the proof step changed: keep its paths checked here')
+        copy = '/var/lib/fork-fleet-proof/runners/fleet-proof-t3code-1'
+        workspace = posixpath.join(copy, ff.WORK_FOLDER, 't3code', 't3code')   # <work folder>/<repo>/<repo>
+        home = posixpath.join(copy, 'home')   # the launcher's HOME=$dir/home, which the runner user may write
+        self.assertTrue(workspace.startswith(home + '/'), 'the workspace sits in the job home, as on GitHub-hosted')
+        for climb, target in zip(step.groups(), ('run.sh', 'bin/proof')):
+            with self.subTest(target=target):
+                self.assertEqual(posixpath.normpath(posixpath.join(workspace, climb, target)),
+                                 posixpath.join(copy, target))
+        self.assertEqual(re.findall(r'-f work_folder=(\S+)', proof), [ff.WORK_FOLDER])
 
     def test_the_rollback_removes_every_pools_heartbeat_and_stops_every_dispatcher(self):
         """Fix 6: switched off, nothing of the fleet is left in the repository: each dispatched pool's FLEET_BEACON_*
