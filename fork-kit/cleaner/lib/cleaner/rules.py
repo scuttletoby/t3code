@@ -138,8 +138,9 @@ def tmp_answer(cfg, facts, path):
 
 
 def _old_tmp_entries(cfg, facts, names):
-    """The entries a pattern takes whose own time is old enough (the newest change inside is judged later), this
-    user's own first, oldest first: a temp folder of many thousands is judged maxEntries at a time (#1604)."""
+    """(deletable, path) of the entries a pattern takes whose own time is old enough (the newest change inside is
+    judged later), in the order they are judged (#1604): those that can be deleted this run first (a pattern's, or a
+    test prefix's once tmp.tests.enforce is on), then this user's own, then the oldest."""
     old = []
     for name in names:
         match = tmp_match(cfg, name)
@@ -151,37 +152,53 @@ def _old_tmp_entries(cfg, facts, names):
         except FileNotFoundError:
             continue
         except OSError:                                 # tmp_answer says why
-            old.append((False, 0.0, path))
+            old.append((not match[2], True, 0.0, path))
             continue
         top = guard.changed(st)
         if facts.now - top >= match[1] * DAY:
-            old.append((stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid(), top, path))
+            old.append((not match[2], stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid(), top, path))
     old.sort()
-    return [path for _, _, path in old]
+    return [(not later, path) for later, _, _, path in old]
 
 
 def plan_tmp(cfg, facts, plan, measure):
+    """At most tmp.maxEntries deletes and tmp.maxEntries report-only entries a plan or run (#1604). A deletable
+    entry the cleaner keeps (in use, KEEP, credential name, could not read, ...) takes no slot: the next one is
+    judged, so entries kept on every run never stop the rule. Report-only entries come last and never take a delete
+    slot."""
     if not cfg.tmp_patterns and not cfg.tmp_tests:
         return
     names, problem = _entries(cfg.tmp_root)
     if problem:
         plan.kept.append(Kept(cfg.tmp_root, 'tmp', problem.code, problem.detail))
-    old = _old_tmp_entries(cfg, facts, names or ())
-    if len(old) > cfg.tmp_max_entries:
-        plan.kept.append(Kept(cfg.tmp_root, 'tmp', 'left for a later run',
-                              f'{len(old) - cfg.tmp_max_entries} more old entries than tmp.maxEntries '
-                              f"({cfg.tmp_max_entries}); this user's oldest go first"))
-    for path in sorted(old[:cfg.tmp_max_entries]):
+    kept, items = [], []
+    taken = {True: 0, False: 0}                         # deletes, report-only entries
+    left = {True: 0, False: 0}
+    for deletable, path in _old_tmp_entries(cfg, facts, names or ()):
+        if taken[deletable] >= cfg.tmp_max_entries:
+            left[deletable] += 1
+            continue
         answer = tmp_answer(cfg, facts, path)
         if answer is None:
             continue
         why, look, enforced = answer
+        if not enforced:
+            taken[False] += 1                           # a report: every one judged counts, kept or not
         if look.refusal is not None:
-            plan.kept.append(Kept(path, 'tmp', look.refusal.code, look.refusal.detail, guard.measure(path) if measure else None))
+            kept.append(Kept(path, 'tmp', look.refusal.code, look.refusal.detail, guard.measure(path) if measure else None))
         elif not enforced:
-            plan.kept.append(Kept(path, 'tmp', 'report only', f'{why}; it goes once tmp.tests.enforce is on', look.size))
+            kept.append(Kept(path, 'tmp', 'report only', f'{why}; it goes once tmp.tests.enforce is on', look.size))
         else:
-            plan.items.append(Item('path', path, 'tmp', why, look.size, look))
+            taken[True] += 1
+            items.append(Item('path', path, 'tmp', why, look.size, look))
+    plan.kept += sorted(kept, key=lambda k: k.path)
+    plan.items += sorted(items, key=lambda i: i.path)
+    waiting = [f'{n} more {what} than tmp.maxEntries ({cfg.tmp_max_entries})'
+               for n, what in ((left[True], 'old entries' if left[True] > 1 else 'old entry'),
+                               (left[False], 'report-only entries' if left[False] > 1 else 'report-only entry')) if n]
+    if waiting:
+        plan.kept.append(Kept(cfg.tmp_root, 'tmp', 'left for a later run',
+                              '; '.join(waiting) + "; deletable entries first, this user's oldest first"))
 
 
 # --- agent-scratch ------------------------------------------------------------------------------------------------

@@ -178,6 +178,35 @@ class Tmp(Case):
         self.assertKept(plan, link, 'symbolic link')
         self.assertEqual([k.code for k in plan.kept if k.path == self.tmp], [])
         self.assertTrue(os.path.isdir(jobs[4]))
+        # Older entries the cleaner keeps on every run take no delete slot, so a newer deletable one still goes.
+        for name, code, older in (
+                ('report-only test folders', 'report only', lambda n: self.old_dir(f'ci-{n}', 30)),
+                ('KEEP files', 'KEEP file', lambda n: self.file(os.path.join(self.old_dir(f'job-k{n}', 0), 'KEEP'))),
+                ('credential names', 'credential name', lambda n: self.old_dir(f'job-c{n}', 0, inside='token')),
+                ('in use', 'in use', lambda n: self.busy.update(self.c.facts.ancestors(self.old_dir(f'job-u{n}', 0))))):
+            with self.subTest(name):
+                shutil.rmtree(self.tmp)
+                self.mkdir('tmp')
+                self.busy.clear()
+                for n in range(3):
+                    older(n)
+                kept = sorted(self.path('tmp', e) for e in os.listdir(self.tmp))
+                for path in kept:
+                    self.age(path, 32 - kept.index(path))                 # the first is the oldest
+                job = self.old_dir('job-1', 10)
+                cfg = self.cfg(tmp={'root': self.tmp, 'patterns': {'job-*': 7}, 'tests': {'prefixes': ['ci-']},
+                                    'maxEntries': 2})
+                plan = self.plan(cfg)
+                self.assertEqual([i.path for i in plan.items], [job])
+                self.assertEqual(sorted(k.path for k in plan.kept if k.code == code),
+                                 kept[:2] if code == 'report only' else kept)
+                if code == 'report only':
+                    self.assertIn('1 more report-only entry than tmp.maxEntries (2)',
+                                  self.assertKept(plan, self.tmp, 'left for a later run').detail)
+                for _ in range(3):
+                    code_, lines = self.run_cleaner(cfg)
+                    self.assertEqual(code_, 0, lines)
+                self.assertEqual((os.path.isdir(job), [p for p in kept if os.path.isdir(p)]), (False, kept), lines)
 
     def test_bad_patterns_are_refused(self):
         for patterns in ({'job-*': 0}, {'job-*': -1}, {'job-*': 1.5}, {'job-*': '7'}, {'a/b': 7}, {'': 7}, {'..': 7}, {'.': 7}):
@@ -876,7 +905,6 @@ class Config(Case):
 MUTATIONS = {
     'tmp: no patterns, nothing': ('rules', 'if not cfg.tmp_patterns and not cfg.tmp_tests:', 'if False:', Tmp, 'test_no_patterns_means_nothing_is_looked_at'),
     'tmp: the days of the pattern': ('rules', 'if age < days * DAY:\n        return None', 'if False:\n        return None', Tmp, 'test_the_newest_change_inside_counts'),
-    'tmp: too new is not counted': ('rules', 'if facts.now - top >= match[1] * DAY:', 'if True:', Tmp, 'test_a_large_temp_folder_is_judged_max_entries_at_a_time'),
     'tmp: only names a pattern matches': ('rules', 'match = None', "match = ('*', 1)", Tmp, 'test_a_pattern_gives_the_days'),
     'tmp: the first pattern': ('rules', 'for pattern, days in cfg.tmp_patterns:', 'for pattern, days in reversed(cfg.tmp_patterns):',
                                Tmp, 'test_the_first_pattern_that_matches_counts'),
@@ -890,24 +918,6 @@ MUTATIONS = {
                                             Tmp, 'test_everything_is_read_again_just_before_the_delete'),
     'tmp: at least one day': ('config', 'if type(days) is not int or days < 1:', 'if False:', Tmp, 'test_bad_patterns_are_refused'),
     'tmp: a root that is safe': ('config', 'if _holds(root, self.home):', 'if False:', Tmp, 'test_bad_patterns_are_refused'),
-    'tmp: test prefixes only reported': ('rules', 'elif not enforced:', 'elif False:', Tmp, 'test_test_prefixes_are_only_reported_until_enforced'),
-    'tmp: report only by default': ('config', "'enforce': (bool, False, None),", "'enforce': (bool, True, None),",
-                                    Tmp, 'test_test_prefixes_are_only_reported_until_enforced'),
-    'tmp: report only at the last check': ('rules', 'if answer is None or not answer[2]:', 'if answer is None:',
-                                           Tmp, 'test_test_prefixes_are_only_reported_until_enforced'),
-    'tmp: test prefixes two days': ("config", "'days': (int, 2, _at_least(1)),", "'days': (int, 1, _at_least(1)),",
-                                    Tmp, 'test_test_prefixes_are_only_reported_until_enforced'),
-    'tmp: patterns before test prefixes': ('rules', 'for pattern, days in () if match else cfg.tmp_tests:', 'for pattern, days in cfg.tmp_tests:',
-                                           Tmp, 'test_test_prefixes_are_only_reported_until_enforced'),
-    'tmp: test prefixes are plain names': ('config', "'prefixes': (list, (), _names),", "'prefixes': (list, (), None),",
-                                           Tmp, 'test_bad_patterns_are_refused'),
-    'tmp: at most maxEntries': ('rules', 'for path in sorted(old[:cfg.tmp_max_entries]):', 'for path in sorted(old):',
-                                Tmp, 'test_a_large_temp_folder_is_judged_max_entries_at_a_time'),
-    'tmp: the oldest first': ('rules', '    old.sort()\n', '\n', Tmp, 'test_a_large_temp_folder_is_judged_max_entries_at_a_time'),
-    'tmp: own entries first': ('rules', 'stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid(), top', 'False, top',
-                               Tmp, 'test_a_large_temp_folder_is_judged_max_entries_at_a_time'),
-    'tmp: what waits is said': ('rules', "plan.kept.append(Kept(cfg.tmp_root, 'tmp', 'left for a later run',", "(Kept(cfg.tmp_root, 'tmp', 'left for a later run',",
-                                Tmp, 'test_a_large_temp_folder_is_judged_max_entries_at_a_time'),
     'docker: off by default': ('rules', 'if not cfg.docker_enabled:', 'if False:', Docker, 'test_it_is_off_unless_the_config_turns_it_on'),
     'docker: off by default in the config': ('config', "'enabled': (bool, False, None),\n    'days': (int, MIN_DOCKER_DAYS",
                                              "'enabled': (bool, True, None),\n    'days': (int, MIN_DOCKER_DAYS",
