@@ -20,6 +20,7 @@ import { HandoffSettings } from "./HandoffSettings";
 import { HostToolsSettings } from "./HostToolsSettings";
 import { McpProfileSettings } from "./McpProfileSettings";
 import { OwnerQuestionsSettings } from "./OwnerQuestionsSettings";
+import { PlacementSettings } from "./PlacementSettings";
 import { PlaytestSettings } from "./PlaytestSettings";
 import { StopFinishedChildrenSettings } from "./StopFinishedChildrenSettings";
 import { UpdatesSettings } from "./UpdatesSettings";
@@ -48,11 +49,12 @@ export function ForkSettingsPanel() {
       <ForkStatusSection />
       <ForkGroup
         title="Plan usage and machine load"
-        description="Keep part of each plan for yourself and stop agents from crowding a machine."
+        description="Keep part of each plan for yourself, stop agents from crowding a machine, and pick the machine work runs on."
       >
         {isProjectScope ? <AccountOrderSettings /> : <UsagePacingSettings />}
         {server(<AgentSlotsSettings />)}
         {server(<StopFinishedChildrenSettings />)}
+        <PlacementSettings isProjectScope={isProjectScope} />
       </ForkGroup>
       <ForkGroup
         title="Waiting instead of polling"
