@@ -48,6 +48,41 @@ describe("thread starters", () => {
     ),
   );
 
+  it.effect("a sweep removes the records of gone threads, keeps the rest and foreign files", () =>
+    withStore((store, directory) =>
+      Effect.gen(function* () {
+        const kept = ThreadId.make("thread:kept");
+        yield* store.record(STARTED, FIRST);
+        yield* store.record(kept, FIRST);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.writeFileString(path.join(directory, "foreign.json"), "{ not json");
+        const asked: Array<ThreadId> = [];
+        const removed = yield* store.prune((threadId) => {
+          asked.push(threadId);
+          return Effect.succeed(threadId === STARTED);
+        });
+        expect(removed).toBe(1);
+        expect(asked.toSorted()).toEqual([kept, STARTED].toSorted());
+        expect(yield* store.startedBy(STARTED)).toBeNull();
+        expect(yield* store.startedBy(kept)).toEqual(FIRST);
+        expect(yield* fs.exists(path.join(directory, "foreign.json"))).toBe(true);
+        // Run again: nothing more to remove.
+        expect(yield* store.prune(() => Effect.succeed(true))).toBe(1);
+        expect(yield* store.prune(() => Effect.succeed(true))).toBe(0);
+      }),
+    ),
+  );
+
+  it.each([
+    { name: "a deleted thread", shell: { deletedAt: "2026-01-01" }, ageMs: 0, gone: true },
+    { name: "a live thread", shell: { deletedAt: null }, ageMs: 10 * 86_400_000, gone: false },
+    { name: "no thread, a fresh record (a launch now)", shell: null, ageMs: 60_000, gone: false },
+    { name: "no thread, a record over a day old", shell: null, ageMs: 2 * 86_400_000, gone: true },
+  ])("the sweep counts gone: $name", ({ shell, ageMs, gone }) => {
+    expect(ThreadStarters.starterGone(shell, ageMs)).toBe(gone);
+  });
+
   it.effect("a file that cannot be read is no record, and a new start keeps it as it is", () =>
     withStore((store, directory) =>
       Effect.gen(function* () {
