@@ -32,13 +32,21 @@ case "$1 ${2:-}" in
     jq -r --arg a "$author" --argjson l "$limit" "[.[] | select(\$a == \"\" or .author.login == \$a)][:\$l] | $q" "$s/issues.json" 2> /dev/null || true
     ;;
   "api "*)
-    [[ -e "$s/list.fail" ]] && exit 1
     path="" q="." pages=1
     shift
     while (( $# )); do
       case "$1" in --jq) q="$2"; shift ;; --paginate) pages=1000 ;; repos/*) path="$1" ;; esac
       shift
     done
+    # A run's jobs (jobs.json) and a check run's annotations (annotations-ID.json); runs.fail fails them.
+    if [[ "$path" =~ ^repos/owner/repo/(actions/runs/[0-9]+/jobs|check-runs/([0-9]+)/annotations)\? ]]; then
+      [[ -e "$s/runs.fail" ]] && exit 1
+      f="$s/jobs.json"
+      [[ -z "${BASH_REMATCH[2]}" ]] || f="$s/annotations-${BASH_REMATCH[2]}.json"
+      jq -r "$q" "$f"
+      exit
+    fi
+    [[ -e "$s/list.fail" ]] && exit 1
     [[ "$path" == repos/owner/repo/issues\?* && "$path" == *state=open* ]] || { echo "fake gh: unexpected api path $path" >&2; exit 97; }
     creator="$(sed -nE 's/.*[?&]creator=([^&]*).*/\1/p' <<< "$path" | sed 's/%5B/[/g; s/%5D/]/g')"
     [[ -e "$s/issues.json" ]] || echo '[]' > "$s/issues.json"
@@ -73,7 +81,7 @@ GH
 
 script="$here/fork-run-alert.sh"
 export STUB_STATE="$root/state" GITHUB_REPOSITORY=owner/repo RUN_URL=https://github.example.invalid/o/r/actions/runs/1
-unset GITHUB_STEP_SUMMARY
+unset GITHUB_STEP_SUMMARY GITHUB_RUN_ID
 TITLE="Secret sweep failed"
 fails=0
 
@@ -115,6 +123,22 @@ expect "the issue says what failed, the result and the run" \
   'grep -qF "The daily secret sweep failed" "$root/state/bodies" && grep -qF "failure" "$root/state/bodies" && grep -qF "$RUN_URL" "$root/state/bodies"'
 expect "it lists the bot's issues, every page, never through search" \
   'called "gh api --paginate repos/owner/repo/issues?state=open&creator=github-actions%5Bbot%5D" && not_called "search"'
+# #1547: the comment carries why the run failed (its failed jobs' error annotations), so a broken
+# step does not read like a finding; "Process completed" only where a job has nothing else.
+jq -n '{jobs: [{id: 21, name: "Secret sweep / Secret scan", conclusion: "failure"},
+  {id: 22, name: "Secret sweep / Secret scan tests", conclusion: "skipped"}, {id: 23, name: "Other", conclusion: "failure"}]}' > "$root/state/jobs.json"
+jq -n '[{annotation_level: "warning", message: "a warning"}, {annotation_level: "failure", message: "Process completed with exit code 2."},
+  {annotation_level: "failure", message: "Secret scan: gitleaks could not start (exit 126)\n@someone"}]' > "$root/state/annotations-21.json"
+jq -n '[{annotation_level: "failure", message: "Process completed with exit code 1."}]' > "$root/state/annotations-23.json"
+: > "$root/state/bodies"
+GITHUB_RUN_ID=11 run failure
+expect "a failure's comment says why: each failed job's errors, indented as code" \
+  'rc_is 1 && grep -qxF "    Secret sweep / Secret scan:" "$root/state/bodies" && grep -qxF "      Secret scan: gitleaks could not start (exit 126) @someone" "$root/state/bodies" && grep -qxF "      Process completed with exit code 1." "$root/state/bodies" && [[ "$(grep -c "exit code 2\|a warning\|tests:" "$root/state/bodies")" -eq 0 ]]'
+: > "$root/state/bodies"; touch "$root/state/runs.fail"
+GITHUB_RUN_ID=11 run failure
+expect "...and when the run's errors cannot be read, it says so and still comments" \
+  'rc_is 1 && called "gh issue comment 7" && grep -qF "The errors of run 11 could not be read" "$root/state/bodies"'
+rm -f "$root/state/runs.fail"
 run failure
 expect "a second failure comments on the open issue, never a second one" \
   'rc_is 1 && called "gh issue comment 7" && [[ "$(calls | grep -c "issue create")" -eq 1 ]] && [[ "$(issues)" -eq 1 ]]'

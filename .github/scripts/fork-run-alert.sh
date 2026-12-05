@@ -10,7 +10,9 @@
 # or comments on it when it is open already (one issue, a comment per failed run), and exits 1, so
 # the run stays red. It only ever touches an open issue GitHub Actions itself opened with exactly
 # that title, never one someone else opened. RUN_URL (optional) goes into the issue. The issue
-# body is TEXT, then the result and the run. OWNER/NAME: --repo, or else GITHUB_REPOSITORY.
+# body is TEXT, then the result and the run, then (on a failure, when GITHUB_RUN_ID names this run,
+# as in every Actions run) the errors of the run's failed jobs. OWNER/NAME: --repo, or else
+# GITHUB_REPOSITORY.
 # Needs gh (with a token that has issues: write) and jq. fork-interaction-limit.sh's `report` does
 # the same for its own check.
 set -uo pipefail
@@ -57,6 +59,34 @@ trap 'rm -f "$body"' EXIT
   fi
   [[ -z "${RUN_URL:-}" ]] || { echo; echo "Run: $RUN_URL"; }
 } > "$body"
+
+# Why it failed (#1547): the error annotations of this run's failed jobs, as the run page shows
+# them. Without them the issue reads the same for a finding and a broken step, and the step's own
+# ::error lines are easy to miss (`gh run view --log` can drop a step's output). An annotation is
+# already public on the run page; the scan logs findings redacted. "Process completed with exit
+# code N" is kept only for a job with no other error. Indented, so it is code: no markdown, no
+# @mention. A failed read says so and changes nothing else.
+reasons() {
+  local jobs id name msgs
+  jobs="$(gh api --paginate "repos/$repo/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+    --jq '.jobs[] | select(.conclusion == "failure") | "\(.id)\t\(.name)"')" || return 1
+  while IFS=$'\t' read -r id name; do
+    [[ "$id" =~ ^[0-9]+$ ]] || continue
+    msgs="$(gh api --paginate "repos/$repo/check-runs/$id/annotations?per_page=100" \
+      --jq '.[] | select(.annotation_level == "failure") | .message | gsub("[\r\n]+"; " ")')" || return 1
+    if grep -qv '^Process completed with exit code [0-9]*\.$' <<< "$msgs"; then
+      msgs="$(grep -v '^Process completed with exit code [0-9]*\.$' <<< "$msgs")"
+    fi
+    { echo "$name:"; sed 's/^/  /' <<< "${msgs:-(no error message)}"; } | awk 'NR <= 20 { print "    " substr($0, 1, 1500) }'
+  done <<< "$jobs"
+}
+if [[ "$failed" == true && "${GITHUB_RUN_ID:-}" =~ ^[0-9]+$ ]]; then
+  if why="$(reasons)" && [[ -n "$why" ]]; then
+    printf '\nWhy (the errors of the run'"'"'s failed jobs):\n\n%s\n' "$why" >> "$body"
+  else
+    printf '\nThe errors of run %s could not be read: see the run.\n' "$GITHUB_RUN_ID" >> "$body"
+  fi
+fi
 
 note=""
 issue=""
