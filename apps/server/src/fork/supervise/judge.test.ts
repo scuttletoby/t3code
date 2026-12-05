@@ -110,14 +110,13 @@ const rows: ReadonlyArray<Row> = [
       w2: { kind: "dead", why: "machine desk is unreachable" },
     },
     events: [
-      { kind: "child_dead", key: "child_dead:thread:w1:desk@l7", notify: "parent" },
-      { kind: "child_dead", key: "child_dead:thread:w2:desk@l7", notify: "parent" },
+      { kind: "child_dead", key: "child_dead:thread:w1:task-w1/desk@l7", notify: "parent" },
+      { kind: "child_dead", key: "child_dead:thread:w2:task-w2/desk@l7", notify: "parent" },
     ],
   },
   {
     name: "writer ended silent though its PR was complete, still watching it: ended without report",
     snapshot: delegation(["w1"], {
-      waits: [],
       prWatches: [{ id: "watch-7", watcher: "w1", pr: "pr-7" }],
       runs: [
         run("parent-r1", "parent", { status: "completed", finalMessage: true }),
@@ -129,17 +128,90 @@ const rows: ReadonlyArray<Row> = [
           owner: "w1",
           state: "open",
           head: "h1",
-          blocked: false,
+          blocked: "no",
           checks: [check("ci", 1, "success")],
         },
       ],
     }),
     states: {
-      parent: { kind: "ended", status: "completed", report: true },
+      parent: { kind: "waiting-on", on: [{ kind: "task", id: "task-w1" }] },
       w1: { kind: "waiting-on", on: [{ kind: "pr", id: "pr-7" }] },
     },
     events: [
       { kind: "ended_no_report", key: "ended_no_report:thread:w1:task-w1@w1-r1", notify: "parent" },
+    ],
+  },
+  {
+    name: "a finished child its parent still waits on: one report event, no target_gone on the wait",
+    snapshot: delegation(["w1"], {
+      runs: [
+        run("parent-r1", "parent", { status: "completed", finalMessage: true }),
+        run("w1-r1", "w1", { status: "completed", finalMessage: true }),
+      ],
+    }),
+    states: {
+      parent: { kind: "waiting-on", on: [{ kind: "task", id: "task-w1" }] },
+      w1: { kind: "ended", status: "completed", report: true },
+    },
+    events: [
+      {
+        kind: "report_undelivered",
+        key: "report_undelivered:thread:w1:task-w1@w1-r1",
+        notify: "parent",
+      },
+    ],
+  },
+  {
+    name: "a child that ended its turn waiting on CI is still waiting: its parent is told nothing",
+    snapshot: delegation(["w1"], {
+      prWatches: [{ id: "watch-7", watcher: "w1", pr: "pr-7" }],
+      runs: [
+        run("parent-r1", "parent", { status: "completed", finalMessage: true }),
+        run("w1-r1", "w1", { status: "completed" }),
+      ],
+      pullRequests: [
+        {
+          id: "pr-7",
+          owner: "w1",
+          state: "open",
+          head: "h1",
+          blocked: "checks",
+          checks: [check("ci", 1, "failure"), check("ci", 2, "pending")],
+        },
+      ],
+    }),
+    states: {
+      parent: { kind: "waiting-on", on: [{ kind: "task", id: "task-w1" }] },
+      w1: { kind: "waiting-on", on: [{ kind: "pr", id: "pr-7" }] },
+    },
+    events: [],
+  },
+  {
+    name: "that child's CI went red: the child's own watch wakes it, its parent is told nothing",
+    snapshot: delegation(["w1"], {
+      prWatches: [{ id: "watch-7", watcher: "w1", pr: "pr-7" }],
+      runs: [
+        run("parent-r1", "parent", { status: "completed", finalMessage: true }),
+        run("w1-r1", "w1", { status: "completed" }),
+      ],
+      pullRequests: [
+        {
+          id: "pr-7",
+          owner: "w1",
+          state: "open",
+          head: "h1",
+          blocked: "checks",
+          checks: [check("ci", 1, "failure")],
+        },
+      ],
+    }),
+    states: { w1: { kind: "waiting-on", on: [{ kind: "pr", id: "pr-7" }] } },
+    events: [
+      {
+        kind: "target_failed",
+        key: "target_failed:watch:watch-7:pr-7@h1:red:ci#1",
+        notify: "w1",
+      },
     ],
   },
   {
@@ -153,7 +225,7 @@ const rows: ReadonlyArray<Row> = [
           id: "pr-9",
           state: "open",
           head: "h1",
-          blocked: false,
+          blocked: "no",
           checks: [
             check("ci", 1, "failure"),
             check("ci", 2, "success"),
@@ -176,7 +248,7 @@ const rows: ReadonlyArray<Row> = [
           id: "pr-9",
           state: "open",
           head: "h1",
-          blocked: true,
+          blocked: "checks",
           checks: [
             check("ci", 1, "failure"),
             check("ci", 2, "success"),
@@ -192,6 +264,55 @@ const rows: ReadonlyArray<Row> = [
         key: "target_failed:watch:watch-1:pr-9@h1:stale-failed-run:ci#1",
         notify: "queue",
       },
+    ],
+  },
+  ...(
+    [
+      [
+        "a cancelled run then a pass, PR blocked: a cancelled run is no failure",
+        "checks",
+        "cancelled",
+      ],
+      ["an old failed run, PR blocked for a missing review: not a stale run", "other", "failure"],
+    ] as const
+  ).map(([name, blocked, first]) => ({
+    name,
+    snapshot: snapshot({
+      threads: [thread("queue", { kind: "orchestrator" })],
+      runs: [run("queue-r1", "queue", { status: "completed", finalMessage: true })],
+      prWatches: [{ id: "watch-1", watcher: "queue", pr: "pr-9" }],
+      pullRequests: [
+        {
+          id: "pr-9",
+          state: "open" as const,
+          head: "h1",
+          blocked,
+          checks: [check("ci", 1, first), check("ci", 2, "success")],
+        },
+      ],
+    }),
+    states: { queue: { kind: "waiting-on" as const, on: [{ kind: "pr" as const, id: "pr-9" }] } },
+    events: [],
+  })),
+  {
+    name: "merged with a cancelled check: merged, not merged red",
+    snapshot: snapshot({
+      threads: [thread("queue", { kind: "orchestrator" })],
+      runs: [run("queue-r1", "queue", { status: "completed", finalMessage: true })],
+      prWatches: [{ id: "watch-1", watcher: "queue", pr: "pr-9" }],
+      pullRequests: [
+        {
+          id: "pr-9",
+          state: "merged",
+          head: "h1",
+          blocked: "no",
+          checks: [check("ci", 1, "success"), check("lint", 2, "cancelled")],
+        },
+      ],
+    }),
+    states: { queue: { kind: "waiting-on", on: [{ kind: "pr", id: "pr-9" }] } },
+    events: [
+      { kind: "target_gone", key: "target_gone:watch:watch-1:pr-9@h1:merged", notify: "queue" },
     ],
   },
   {
@@ -281,7 +402,9 @@ const rows: ReadonlyArray<Row> = [
       runs: [run("parent-r1", "parent", { status: "completed" }), run("w1-r1", "w1")],
     }),
     states: { w1: { kind: "dead", why: "no provider session" } },
-    events: [{ kind: "child_dead", key: "child_dead:thread:w1:w1-r1@s4", notify: "parent" }],
+    events: [
+      { kind: "child_dead", key: "child_dead:thread:w1:task-w1/w1-r1@s4", notify: "parent" },
+    ],
   },
   {
     name: "a long build is working: CPU and output move though the provider is quiet",
@@ -314,7 +437,9 @@ const rows: ReadonlyArray<Row> = [
       w1: { kind: "silent", flatTicks: 3 },
       w2: { kind: "working" },
     },
-    events: [{ kind: "child_silent", key: "child_silent:thread:w1:w1-r1@2", notify: "parent" }],
+    events: [
+      { kind: "child_silent", key: "child_silent:thread:w1:task-w1/w1-r1@2", notify: "parent" },
+    ],
   },
   {
     name: "a kind with no measured gap is never silent",
@@ -343,7 +468,7 @@ const rows: ReadonlyArray<Row> = [
     events: [{ kind: "wait_cycle", key: "wait_cycle:cycle:a,b:wait-ab,wait-ba" }],
   },
   {
-    name: "A waits on B, B ended but its old wait is on A: the target is gone, no cycle",
+    name: "A waits on B, B ended its turn still waiting on A: B's wait is its own, so a cycle",
     snapshot: snapshot({
       threads: [thread("a"), thread("b")],
       runs: [run("a-r1", "a"), run("b-r1", "b", { status: "completed" })],
@@ -353,7 +478,20 @@ const rows: ReadonlyArray<Row> = [
       ],
     }),
     states: { b: { kind: "waiting-on", on: [{ kind: "thread", id: "a" }] } },
-    events: [{ kind: "target_gone", key: "target_gone:wait:wait-ab:b@b-r1", notify: "a" }],
+    events: [{ kind: "wait_cycle", key: "wait_cycle:cycle:a,b:wait-ab,wait-ba" }],
+  },
+  {
+    name: "A waits on B, B failed with its wait on A open: the target failed, no cycle",
+    snapshot: snapshot({
+      threads: [thread("a"), thread("b")],
+      runs: [run("a-r1", "a"), run("b-r1", "b", { status: "failed" })],
+      waits: [
+        { id: "wait-ab", waiter: "a", target: { kind: "thread", id: "b" } },
+        { id: "wait-ba", waiter: "b", target: { kind: "thread", id: "a" } },
+      ],
+    }),
+    states: { b: { kind: "waiting-on", on: [{ kind: "thread", id: "a" }] } },
+    events: [{ kind: "target_failed", key: "target_failed:wait:wait-ab:b@b-r1", notify: "a" }],
   },
   {
     name: "two tasks on one child that never reported: one key per task",
@@ -372,6 +510,22 @@ const rows: ReadonlyArray<Row> = [
     ],
   },
   {
+    name: "a dead child under two tasks: each task's parent is told, one key each",
+    snapshot: snapshot({
+      threads: [thread("p1"), thread("p2"), thread("c", { session: false, since: "s3" })],
+      runs: [run("c-r1", "c")],
+      tasks: [
+        { id: "task-a", parent: "p1", child: "c" },
+        { id: "task-b", parent: "p2", child: "c" },
+      ],
+    }),
+    states: { c: { kind: "dead", why: "no provider session" } },
+    events: [
+      { kind: "child_dead", key: "child_dead:thread:c:task-a/c-r1@s3", notify: "p1" },
+      { kind: "child_dead", key: "child_dead:thread:c:task-b/c-r1@s3", notify: "p2" },
+    ],
+  },
+  {
     name: "a wait on a child launched but not yet running is no event",
     snapshot: delegation(["w1"], {
       runs: [run("parent-r1", "parent", { status: "completed" })],
@@ -386,7 +540,7 @@ const rows: ReadonlyArray<Row> = [
       runs: [run("gone-r1", "gone", { status: "completed" }), run("w1-r1", "w1")],
       waits: [{ id: "wait-1", waiter: "gone", target: { kind: "thread", id: "w1" } }],
       prWatches: [{ id: "watch-2", watcher: "missing", pr: "pr-1" }],
-      pullRequests: [{ id: "pr-1", state: "open", head: "h1", blocked: false, checks: [] }],
+      pullRequests: [{ id: "pr-1", state: "open", head: "h1", blocked: "no", checks: [] }],
     }),
     states: {
       gone: { kind: "waiting-on", on: [{ kind: "thread", id: "w1" }] },
@@ -436,8 +590,8 @@ describe("judgeSupervision", () => {
       links: [{ machine: "desk", state: "unreachable" as const, since: "l9" }],
     };
     assert.deepStrictEqual(keys(lostAgain), [
-      "child_dead:thread:w1:desk@l9",
-      "child_dead:thread:w2:desk@l9",
+      "child_dead:thread:w1:task-w1/desk@l9",
+      "child_dead:thread:w2:task-w2/desk@l9",
     ]);
 
     const silent = rowNamed("flat over awake ticks");
@@ -447,7 +601,20 @@ describe("judgeSupervision", () => {
       ...moved,
       samples: [...moved.samples, ...[7, 8, 9].map((tick) => sample("w1-r1", tick, 3))],
     };
-    assert.deepStrictEqual(keys(flatAgain), ["child_silent:thread:w1:w1-r1@6"]);
+    assert.deepStrictEqual(keys(flatAgain), ["child_silent:thread:w1:task-w1/w1-r1@6"]);
+
+    // A child's CI wait settles green with nothing pending: now its report is due, once.
+    const onCi = rowNamed("a child that ended its turn waiting on CI");
+    const green = {
+      ...onCi,
+      pullRequests: onCi.pullRequests.map((pr) => ({
+        ...pr,
+        blocked: "no" as const,
+        checks: [check("ci", 2, "success")],
+      })),
+    };
+    assert.deepStrictEqual(keys(green), ["ended_no_report:thread:w1:task-w1@w1-r1"]);
+    assert.deepStrictEqual(keys(snapshot({})), []);
 
     const red = snapshot({
       threads: [thread("queue")],
@@ -458,7 +625,7 @@ describe("judgeSupervision", () => {
           id: "pr-9",
           state: "open",
           head: "h1",
-          blocked: true,
+          blocked: "checks",
           checks: [check("ci", 1, "failure")],
         },
       ],
