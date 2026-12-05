@@ -517,6 +517,8 @@ const harness = (state: {
     /** A person's "Hand off now", and the thread's state for the menu and the chip. */
     const ask = () => service.ask(threadId).pipe(Effect.withTracer(tracer));
     const threadState = () => service.threadState(threadId).pipe(Effect.withTracer(tracer));
+    /** An agent's `handoff_now` for its own thread. */
+    const request = () => service.request(threadId).pipe(Effect.withTracer(tracer));
     /** Offers an event, then waits until the span `name` has ended `count` times in all. */
     const emit = (event: OrchestrationV2DomainEvent | null, name: string, count: number) =>
       Effect.gen(function* () {
@@ -536,6 +538,7 @@ const harness = (state: {
       ended,
       settleEffect,
       ask,
+      request,
       threadState,
       moves,
       /** The clean pause's answer for a Claude call of the thread, as its hook asks. */
@@ -3694,6 +3697,180 @@ describe("HandoffService, agent source", () => {
       }),
     );
   });
+
+  describe("An agent's handoff_now (the agent tool)", () => {
+    // Under the size backstop and the idle size: no turn end hands it off; only a request does.
+    const small = () => projection({ usedTokens: 50_000 });
+    const asking = { mode: "handoff" } as const;
+    const runningRun = () => run({ status: "running", completedAt: null });
+    /** The thread while the agent's turn (run-1) runs: the tool is called inside it. */
+    const inTurn = (usedTokens = 50_000): OrchestrationV2ThreadProjection => ({
+      ...projection({ usedTokens }),
+      runs: [runningRun()],
+    });
+    const pending = [
+      { id: RuntimeRequestId.make("request-1"), status: "pending" },
+    ] as unknown as OrchestrationV2ThreadProjection["runtimeRequests"];
+    const run2 = (patch: Partial<OrchestrationV2Run> = {}) =>
+      run({
+        id: RunId.make("run-2"),
+        ordinal: 2,
+        userMessageId: MessageId.make("message-2"),
+        ...patch,
+      });
+    /** Lets `ms` pass in one-second steps, each with time for the loops to run. */
+    const pass = (ms: number) =>
+      Effect.gen(function* () {
+        for (let left = ms; left > 0; left -= 1000) {
+          yield* TestClock.adjust(Math.min(1000, left));
+          for (let j = 0; j < 20; j++) yield* Effect.yieldNow;
+        }
+      });
+
+    it.effect("a request in a running turn hands off once that turn ends, with its ids", () =>
+      Effect.gen(function* () {
+        const state = { data: inTurn(), settings: asking };
+        const { sent, events, request } = yield* harness(state);
+        expect(yield* request()).toEqual({ kind: "queued" });
+        // Nothing while the turn runs.
+        yield* pass(HANDOFF_SETTLE_MS * 3);
+        expect(sent).toEqual([]);
+        // The turn ends; under 75K a turn end alone would skip it.
+        state.data = small();
+        yield* Queue.offer(events, runUpdated(run()));
+        yield* pass(3000);
+        // A late update of run-1 inside the settle (a child settling): a turn end's loop would
+        // take its place and skip it.
+        yield* Queue.offer(events, lateRun1());
+        yield* pass(HANDOFF_SETTLE_MS - 4000);
+        expect(sent).toEqual([]);
+        yield* pass(HANDOFF_SETTLE_MS);
+        expect(messages(sent)).toMatchObject([
+          { commandId: `server:handoff:${threadId}:${runId}`, messageId: handoffMessageId },
+        ]);
+        yield* pass(HANDOFF_SETTLE_MS * 2);
+        expect(messages(sent)).toHaveLength(1);
+      }),
+    );
+
+    it.effect("busy at the turn end, it waits until the thread is quiet (a press would drop)", () =>
+      Effect.gen(function* () {
+        const state = { data: inTurn(), settings: asking };
+        const { sent, events, request, threadState } = yield* harness(state);
+        expect(yield* request()).toEqual({ kind: "queued" });
+        state.data = { ...small(), runtimeRequests: pending };
+        yield* Queue.offer(events, runUpdated(run()));
+        yield* pass(5 * HANDOFF_SETTLE_MS);
+        expect(sent).toEqual([]);
+        // The chip shows what it waits on.
+        expect((yield* threadState()).waitingOn).toEqual([{ kind: "request-pending" }]);
+        // The request answered without a new turn: quiet, so it hands off after the settle.
+        state.data = small();
+        yield* Queue.offer(events, threadChanged(state.data));
+        yield* pass(HANDOFF_SETTLE_MS + 2000);
+        expect(messages(sent)).toMatchObject([{ messageId: handoffMessageId }]);
+      }),
+    );
+
+    it.effect.each([
+      { name: "fails", status: "failed" },
+      { name: "is interrupted", status: "interrupted" },
+    ] as const)("a turn that $name drops the request", ({ status }) =>
+      Effect.gen(function* () {
+        const state = { data: inTurn(), settings: asking };
+        const { sent, events, request } = yield* harness(state);
+        expect(yield* request()).toEqual({ kind: "queued" });
+        state.data = { ...small(), runs: [run({ status })] };
+        yield* Queue.offer(events, runUpdated(run({ status })));
+        yield* pass(HANDOFF_SETTLE_MS * 3);
+        expect(sent).toEqual([]);
+        // The next turn ends as any other: under 75K it skips, so the request is not kept for it.
+        state.data = { ...small(), runs: [run({ status }), run2()] };
+        yield* Queue.offer(events, runUpdated(run2()));
+        yield* pass(HANDOFF_SETTLE_MS * 3);
+        expect(sent).toEqual([]);
+      }),
+    );
+
+    it.effect("a person's message before it is quiet wins: the newer run decides", () =>
+      Effect.gen(function* () {
+        const state = { data: inTurn(), settings: asking };
+        const { sent, events, request } = yield* harness(state);
+        expect(yield* request()).toEqual({ kind: "queued" });
+        // The turn ends with a question open, then the person's reply starts run-2.
+        state.data = { ...small(), runtimeRequests: pending };
+        yield* Queue.offer(events, runUpdated(run()));
+        yield* pass(HANDOFF_SETTLE_MS);
+        const running2 = run2({ status: "running", completedAt: null });
+        state.data = { ...small(), runs: [run(), running2] };
+        yield* Queue.offer(events, runUpdated(running2));
+        yield* pass(HANDOFF_SETTLE_MS * 3);
+        expect(sent).toEqual([]);
+        // run-2 ends; its own turn end skips it (under 75K).
+        state.data = { ...small(), runs: [run(), run2()] };
+        yield* Queue.offer(events, runUpdated(run2()));
+        yield* pass(HANDOFF_SETTLE_MS * 3);
+        expect(sent).toEqual([]);
+      }),
+    );
+
+    it.effect("a request with no turn running hands off once quiet", () =>
+      Effect.gen(function* () {
+        const state = { data: small(), settings: asking };
+        const { sent, request } = yield* harness(state);
+        expect(yield* request()).toEqual({ kind: "started" });
+        yield* pass(HANDOFF_SETTLE_MS + 2000);
+        expect(messages(sent)).toMatchObject([{ messageId: handoffMessageId }]);
+      }),
+    );
+
+    // A press with no turn running owns the run: a request then starts no second loop, says so,
+    // and keeps the press from ending when the thread turns busy (else it dropped without a word).
+    it.effect("a request while a person's press runs: answers already, and waits out busy", () =>
+      Effect.gen(function* () {
+        const state = { data: small(), settings: asking };
+        const { sent, events, ask, request, threadState } = yield* harness(state);
+        expect(yield* ask()).toEqual({ kind: "started" });
+        expect(yield* request()).toEqual({ kind: "already" });
+        // Busy before the press sent: a press alone ends here, and the turn end's loop it falls
+        // back to skips a thread under the size backstop.
+        yield* pass(2000);
+        state.data = { ...small(), runtimeRequests: pending };
+        yield* Queue.offer(events, threadChanged(state.data));
+        yield* pass(5 * HANDOFF_SETTLE_MS);
+        expect(sent).toEqual([]);
+        expect((yield* threadState()).waitingOn).toEqual([{ kind: "request-pending" }]);
+        state.data = small();
+        yield* Queue.offer(events, threadChanged(state.data));
+        yield* pass(HANDOFF_SETTLE_MS + 2000);
+        expect(messages(sent)).toMatchObject([{ messageId: handoffMessageId }]);
+        yield* pass(HANDOFF_SETTLE_MS * 2);
+        expect(messages(sent)).toHaveLength(1);
+      }),
+    );
+
+    it.effect.each([
+      { name: "off for the thread", settings: {}, usedTokens: 50_000, answer: { kind: "off" } },
+      {
+        name: "under the smallest handoff size",
+        settings: asking,
+        usedTokens: 10_000,
+        answer: { kind: "skip", reason: "too-small" },
+      },
+    ] as const)(
+      "$name: answers why, and the turn end sends nothing",
+      ({ settings, usedTokens, answer }) =>
+        Effect.gen(function* () {
+          const state = { data: inTurn(usedTokens), settings };
+          const { sent, events, request } = yield* harness(state);
+          expect(yield* request()).toEqual(answer);
+          state.data = projection({ usedTokens });
+          yield* Queue.offer(events, runUpdated(run()));
+          yield* pass(HANDOFF_SETTLE_MS * 3);
+          expect(sent).toEqual([]);
+        }),
+    );
+  });
 });
 
 describe("HandoffService: the idle timer after a restart (#877)", () => {
@@ -3749,6 +3926,32 @@ describe("HandoffService: the idle timer after a restart (#877)", () => {
         yield* settle;
         yield* TestClock.adjust(30 * MINUTE_MS);
         expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
+
+  // The re-armed timer is the idle timer's, not a press's: a press or an agent's request after
+  // the restart takes its place and hands off at the settle, long before the idle window.
+  it.effect.each([{ by: "a person's press" }, { by: "an agent's handoff_now" }] as const)(
+    "$by after the restart replaces the re-armed timer: sends at the settle, once",
+    ({ by }) =>
+      Effect.gen(function* () {
+        const state = {
+          data: projection({ usedTokens: 100_000, cacheExpiresInMs: 10 * MINUTE_MS }),
+          settings: on,
+          restart: { touchedAgoMs: MINUTE_MS },
+        };
+        const { sent, ask, request } = yield* restarted(state);
+        const asked = by === "a person's press" ? ask() : request();
+        expect(yield* asked).toEqual({ kind: "started" });
+        for (let left = HANDOFF_SETTLE_MS + 2000; left > 0; left -= 1000) {
+          yield* TestClock.adjust(Math.min(1000, left));
+          for (let j = 0; j < 20; j++) yield* Effect.yieldNow;
+        }
+        expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+        yield* TestClock.adjust(30 * MINUTE_MS);
+        yield* settle;
+        expect(messages(sent)).toHaveLength(1);
       }),
     SHORT_TIMEOUT_MS,
   );

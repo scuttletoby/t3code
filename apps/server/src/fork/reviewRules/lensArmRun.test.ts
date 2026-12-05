@@ -304,9 +304,11 @@ function fake(over: Partial<Fake> = {}): { fake: Fake; world: LensArmWorld } {
       Effect.gen(function* () {
         yield* read(`jobs:${id}`);
         if (f.jobsReadFails.has(id)) return yield* new LensReadError({ message: "gh timed out" });
-        const jobs = workflowRunOf(id).jobs ?? [];
+        const listed = workflowRunOf(id);
+        const jobs = listed.jobs ?? [];
         startMidPlan();
-        return jobs;
+        // The attempt of the jobs read: `jobsAttempt` when a re-run started after the list (else the listed one).
+        return { jobs, attempt: listed.jobsAttempt ?? listed.attempt ?? 1 };
       }),
     pullHead: () =>
       Effect.gen(function* () {
@@ -1292,6 +1294,29 @@ describe("lens_arm re-runs the head check's red runs once armed (review rules T5
           "The latest jobs of workflow run 1 (attempt 2) hold none of the head_check runs T3 read",
         );
         assert.include(result.next, "call lens_arm again");
+      }),
+  );
+
+  it.effect(
+    "a new attempt starts between the list and the latest jobs read: the note names the jobs' attempt",
+    () =>
+      Effect.gen(function* () {
+        // The list says attempt 1; attempt 2 started before the jobs read, so its job 12 is what T3 read.
+        const { fake: f, world } = fake({
+          posts: [lens("code", A)],
+          runs: new Map([[A, [run(11, 1, "completed", "failure")]]]),
+          workflowRuns: new Map([
+            [1, { workflow: 100, status: "completed", jobs: [12], attempt: 1, jobsAttempt: 2 }],
+          ]),
+        });
+        const result = yield* runLensArm(world, { pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(f.reruns, []);
+        assert.include(
+          result.next,
+          "The latest jobs of workflow run 1 (attempt 2) hold none of the head_check runs T3 read",
+        );
+        assert.notInclude(result.next, "(attempt 1)");
       }),
   );
 
