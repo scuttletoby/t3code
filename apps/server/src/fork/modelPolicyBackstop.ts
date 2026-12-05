@@ -1,10 +1,13 @@
 /**
  * Fork: the one step in ThreadManagementService.dispatch. It refuses changes to the kept assistant's
- * thread (fork/assistantKeep.ts) and a link's send naming a sender it does not own
- * (fork/linkedSenderOwner.ts), then checks an agent's MCP command that names a model, or a fork,
- * against the model policy, unless its route checked its picks or it is a replay.
+ * thread, a link's send naming a sender it does not own, an agent's settle or archive of an
+ * orchestrator or a parent of open work, and an agent's model outside the model policy.
  */
-import type { ModelSelection, OrchestrationV2ServerCommand } from "@t3tools/contracts";
+import {
+  EMPTY_THREAD_ROLES,
+  type ModelSelection,
+  type OrchestrationV2ServerCommand,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -19,6 +22,7 @@ import type * as ServerSettings from "../serverSettings.ts";
 import { assistantCommandProblem } from "./assistantKeep.ts";
 import * as LinkedSenderOwner from "./linkedSenderOwner.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
+import * as OrchestratorSettleGuard from "./orchestratorSettleGuard.ts";
 
 /** An agent's call: a thread bound to the session, or a linked machine's call naming its thread. */
 const agentCall = (scope: McpInvocationContext.McpInvocationScope): boolean =>
@@ -150,6 +154,26 @@ const keptAssistantCheck = Effect.fn("ModelPolicyBackstop.keptAssistant")(functi
   return yield* rejected;
 });
 
+/** An agent's settle or archive: its thread is read only for those; unreadable settings name no role. */
+const settleGuardCheck = Effect.fn("ModelPolicyBackstop.settleGuard")(function* (
+  command: OrchestrationV2ServerCommand,
+  orchestrator: Orchestrator,
+  serverSettings: ServerSettings.ServerSettingsService["Service"],
+) {
+  if (!OrchestratorSettleGuard.SETTLE_GUARD_TYPES.has(command.type)) return;
+  const settings = yield* serverSettings.getSettings.pipe(Effect.option);
+  const roles = Option.isSome(settings) ? settings.value.threadRoles : EMPTY_THREAD_ROLES;
+  const problem = yield* OrchestratorSettleGuard.settleProblemOf(command, roles, orchestrator);
+  if (problem === undefined) return;
+  const rejected = new OrchestratorCommandRejectedError({
+    commandId: command.commandId,
+    commandType: command.type,
+    cause: problem,
+  });
+  refusals.add(rejected);
+  return yield* rejected;
+});
+
 export const check = Effect.fn("ModelPolicyBackstop.check")(function* (
   command: OrchestrationV2ServerCommand,
   orchestrator: Orchestrator,
@@ -160,6 +184,7 @@ export const check = Effect.fn("ModelPolicyBackstop.check")(function* (
   const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
   yield* LinkedSenderOwner.check(command, Option.getOrUndefined(scope), orchestrator);
   if (Option.isNone(scope) || !agentCall(scope.value)) return;
+  yield* settleGuardCheck(command, orchestrator, serverSettings);
   if (ModelPolicyCheck.routeCheckedCall(scope.value)) return;
   const selection = selectionOf(command, orchestrator);
   if (selection === undefined) return;

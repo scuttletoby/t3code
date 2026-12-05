@@ -1,0 +1,5 @@
+- Change: an agent's tool cannot settle or archive a thread that holds the orchestrator role (a project's orchestrator or a sub-orchestrator) or still has open children (tasks it delegated that have not finished); the owner's client still can, and settling an already settled thread changes nothing.
+- Why: orchestrators settled their own thread or a parent of running work while a written rule said not to; the server now refuses it with the reason.
+- Setting: none (reads the thread roles setting)
+- Default: always
+- PR: [#870](https://github.com/scuttletoby/t3code/issues/870)
