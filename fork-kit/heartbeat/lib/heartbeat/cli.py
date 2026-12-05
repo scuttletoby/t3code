@@ -5,14 +5,18 @@ not. It restarts, stops and signals nothing (fork-kit/heartbeat/README.md).
   t3-heartbeat status   the settings, the kept state and one read now; changes nothing
 
 Settings: the machine file's "heartbeat" section (fork-kit/common/README.md). Exit codes: 0 done (whatever T3's
-health), 2 the machine file, the state folder or the state file cannot be used. Lines go to stdout, which the
-timer's unit sends to the journal; a good read says nothing."""
-import fcntl, json, os, socket, sys, tempfile, time
+health), 2 the machine file, the state folder or the state file cannot be used. A check that exits 2 also tells the
+owner once through the alert channel (event `check-failed`), keyed by its cause in the runtime folder: again only
+for another cause, after a check that ran, or after a reboot. Lines go to stdout, which the timer's unit sends to
+the journal; a good read says nothing."""
+import fcntl, hashlib, json, os, socket, sys, tempfile, time
 
 import machine_file
 from . import judge, read
 
 KIT, EVENT = 'heartbeat', 'unhealthy'   # the alert channel's FORK_KIT_ALERT_KIT and FORK_KIT_ALERT_EVENT
+BROKEN_EVENT = 'check-failed'           # the event of the alert that the check itself cannot run
+BROKEN_NAME = 't3-heartbeat-broken.json'   # in the runtime folder: the cause last alerted (emptied at reboot)
 MACHINE_FILE = None     # tests only: read this file instead of the fixed path
 MACHINE_OWNER = 0       # tests only: the uid that must own it (root)
 HEARTBEAT_NAME = 'supervisor-heartbeat.json'
@@ -28,7 +32,7 @@ def _between(low, high):
 
 SPEC = {
     'home': (str, machine_file.REQUIRED, _path),                # the T3 home: <home>/userdata/server-runtime.json
-    'reads': (int, 3, _between(2, 60)),                         # failed (or good) reads in a row that start (end) one
+    'reads': (int, 3, _between(2, 60)),                         # failures of the last 2 x reads that start one
     'timeoutSeconds': (int, 10, _between(1, 30)),               # how long one probe waits for the server
     'heartbeatFile': ((str, type(None)), None, lambda v: None if v is None else _path(v)),   # default <home>/userdata/HEARTBEAT_NAME
     'stateDir': (str, '~/.local/state/t3-heartbeat', _path),
@@ -45,7 +49,7 @@ def settings():
     return cfg
 
 
-def channel_alert(text, run=None):
+def channel_alert(text, run=None, event=EVENT):
     """Send `text` through the machine file's alert channel: (sent, why). Never raises."""
     import subprocess
     run = run or subprocess.run
@@ -55,7 +59,7 @@ def channel_alert(text, run=None):
         if section is None:
             return False, 'no alert channel in the machine file (journal only)'
         done = run(section['command'], input=text, capture_output=True, text=True,
-                   env=channel.environment(KIT, EVENT), timeout=section['timeoutSeconds'])
+                   env=channel.environment(KIT, event), timeout=section['timeoutSeconds'])
         return (True, '') if done.returncode == 0 else (False, f'the alert command exited {done.returncode}')
     except Exception as ex:     # noqa: BLE001 - an alert that cannot be sent is a line, never a crash
         return False, f'{type(ex).__name__}: {ex}'
@@ -172,20 +176,85 @@ def status(cfg, say=print, clocks=Clocks, server=read.server_problem, heartbeat=
     say('episode: none' if episode is None else
         f'episode {episode["key"]} since {time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(episode["since"]))}: '
         f'{episode["why"]} (alert {"sent" if episode["sent"] else "not sent"}, {episode["tries"]} tries)')
-    say(f'failed reads in a row {state["bad"]}, good reads in a row {state["good"]}')
+    say(f'failed reads among the last {len(state["recent"])} counted: {sum(state["recent"])}; '
+        f'good reads in a row {state["good"]}')
     seen = state['seen'] if state['bootId'] == clocks.boot_id() else None
     problems, _ = problems_now(cfg, seen, clocks.wall(), clocks.awake(), server, heartbeat)
     say('now: healthy' if not problems else 'now: ' + '; '.join(problems))
     return 0
 
 
-def main(argv, say=print):
+def runtime_folder():
+    """The user's runtime folder (systemd sets XDG_RUNTIME_DIR for a user unit), or None."""
+    folder = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+    return folder if os.path.isabs(folder) and os.path.isdir(folder) else None
+
+
+def _write_whole(path, value):
+    fd, tmp = tempfile.mkstemp(prefix='.t3-heartbeat-', dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(value, f, sort_keys=True)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def broken(why, say=print, send=channel_alert, folder=runtime_folder):
+    """The check could not run because of `why` (None: it ran). Tells the owner once per cause, like cleaner's daily
+    `alerting` but not every minute: the cause's key is kept in the runtime folder, written before the send (a stop
+    in between never sends twice a minute) and after it; a channel that fails is tried at most judge.MAX_TRIES
+    times. A check that ran forgets it, so the next break alerts again. Never raises."""
+    place = folder()
+    path = place and os.path.join(place, BROKEN_NAME)
+    try:
+        if why is None:
+            if path:
+                os.unlink(path)
+            return
+        if path is None:
+            say('t3-heartbeat: no runtime folder (XDG_RUNTIME_DIR) to keep the alert in: journal only')
+            return
+        key = hashlib.sha256(why.encode()).hexdigest()[:16]
+        try:
+            with open(path, encoding='utf-8') as f:
+                kept = json.load(f)
+        except (FileNotFoundError, ValueError):
+            kept = None
+        if not isinstance(kept, dict) or kept.get('key') != key or type(kept.get('tries')) is not int:
+            kept = {'key': key, 'tries': 0, 'sent': False}
+        if kept.get('sent') or kept['tries'] >= judge.MAX_TRIES:
+            return
+        kept = {**kept, 'tries': kept['tries'] + 1}
+        _write_whole(path, kept)
+        ok, why_not = send(f'T3 health check cannot run, so nothing watches T3 until it is fixed: {why} '
+                           f'[{socket.gethostname()}]')
+        _write_whole(path, {**kept, 'sent': bool(ok)})
+        say('t3-heartbeat: alert that the check cannot run ' + ('sent' if ok else f'not sent: {why_not}'))
+    except FileNotFoundError:
+        pass
+    except OSError as ex:
+        say(f't3-heartbeat: the alert that the check cannot run is not kept ({ex}): journal only')
+
+
+def main(argv, say=print, send=None):
     if argv in (['--help'], ['-h']) or len(argv) != 1 or argv[0] not in ('check', 'status'):
         print(__doc__, file=sys.stdout if argv in (['--help'], ['-h']) else sys.stderr)
         return 0 if argv in (['--help'], ['-h']) else 2
+    send = send or (lambda text: channel_alert(text, event=BROKEN_EVENT))
     try:
         cfg = settings()
-        return check(cfg, say) if argv[0] == 'check' else status(cfg, say)
+        if argv[0] == 'status':
+            return status(cfg, say)
+        code = check(cfg, say)
     except (machine_file.MachineFileError, StateError, OSError) as ex:
         say(f't3-heartbeat: {ex}')
+        if argv[0] == 'check':
+            broken(str(ex), say, send)
         return 2
+    broken(None, say, send)
+    return code

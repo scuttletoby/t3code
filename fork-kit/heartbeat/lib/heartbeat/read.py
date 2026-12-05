@@ -69,7 +69,8 @@ def _is_count(value):
 
 
 def runtime_record(home):
-    """(pid, port, host) of the server the home records, or (None, why)."""
+    """((pid, port, host, recorded), None) of the server the home records, or (None, why). host is where to ask:
+    the recorded origin's host when it is loopback, else 127.0.0.1; recorded is the origin's host as written."""
     path = os.path.join(home, 'userdata', 'server-runtime.json')
     value, why = _json_object(path)
     if value is None:
@@ -82,7 +83,7 @@ def runtime_record(home):
         recorded = urllib.parse.urlsplit(origin).hostname or ''
     except ValueError:
         recorded = ''
-    return (pid, port, recorded if LOOPBACK.match(recorded) else '127.0.0.1'), None
+    return (pid, port, recorded if LOOPBACK.match(recorded) else '127.0.0.1', recorded), None
 
 
 def _ask(host, port, timeout):
@@ -97,6 +98,15 @@ def _ask(host, port, timeout):
         conn.close()
 
 
+def _not_loopback(recorded):
+    """A server that records a non-loopback origin may be bound to that address only (T3CODE_HOST), where this
+    check never asks (README.md, Limits)."""
+    if not recorded or LOOPBACK.match(recorded) or recorded in ('0.0.0.0', '::'):
+        return ''
+    return (f'; its origin is {recorded}, not loopback: a server bound only to that address (T3CODE_HOST) is never '
+            'reached by this check, which asks on loopback only')
+
+
 def server_problem(home, timeout, ask=_ask, alive=is_alive):
     """None when the home's server answers, else one line saying why not. Any HTTP answer from the recorded
     server's port counts as answering (the probe off, or a T3 too old to have it, still answers); the probe's own
@@ -104,16 +114,17 @@ def server_problem(home, timeout, ask=_ask, alive=is_alive):
     record, why = runtime_record(home)
     if record is None:
         return why
-    pid, port, host = record
+    pid, port, host, recorded = record
     if not alive(pid):
         return f'the T3 server {pid} recorded in {home} is not running'
     where = f'{host}:{port}'
     try:
         status, body = ask(host, port, timeout)
     except socket.timeout:
-        return f'T3 (process {pid}) did not answer on {where} within {timeout} s'
+        return f'T3 (process {pid}) did not answer on {where} within {timeout} s' + _not_loopback(recorded)
     except (OSError, http.client.HTTPException) as ex:
-        return f'T3 (process {pid}) did not answer on {where} ({getattr(ex, "strerror", None) or ex})'
+        return f'T3 (process {pid}) did not answer on {where} ({getattr(ex, "strerror", None) or ex})' + \
+            _not_loopback(recorded)
     if status != 200:
         return None
     try:
