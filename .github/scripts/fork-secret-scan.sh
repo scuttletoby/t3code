@@ -188,7 +188,9 @@
 # job's token there (persist-credentials, on); the workflow's step right after the checkout takes it
 # out and fails if any extraheader is left (#317), so origin fetches here carry none. That works for a
 # public repository; a private one would need its own token for these fetches (they fail without
-# one, and so does the scan). gitleaks reads a view without that config (below).
+# one, and so does the scan). The secret-scan action takes it out the same way, then hands this script
+# the token again for origin's URL only, in the environment (GIT_CONFIG_*), so a private repository's
+# fetches work and the upstream fetch carries none. gitleaks reads a view without that config (below).
 #
 # Contents: git log runs with --text, so a file git takes for binary (a NUL byte in it) still shows
 # its lines. A path whose contents in the range start with a UTF-16 byte-order mark goes through a

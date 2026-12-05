@@ -3,7 +3,8 @@ repository's rulesets, Actions settings and secret names and fails on any write,
 nothing, a repository that matches has nothing to change (GitHub's added fields are not differences), show's output
 with each "why" filled in plans to nothing, a refused read stops the run with nothing guessed. The fork's label set:
 created when missing, kept when it differs unless --update-labels, never made twice. `project`: the starter files, the
-offered secret scan and the local copy it replaces, pin updates.
+offered secret scan (every push, a required check), the local copy it replaces (a real gitleaks run, never a mention),
+an old pin refused while the index names secretScan, pin updates that keep keys they do not know.
 
   python3 -I -B fork-kit/adopt/tests/adopt.test.py
 """
@@ -717,9 +718,14 @@ class ProjectTests(unittest.TestCase):
                                      'requiredChecks': ['Integration', 'Build']})
         template = adopt.parse_template(project.github_template(index))
         params = template['rulesets'][0]['rules'][2]['parameters']
-        self.assertEqual(params['required_status_checks'], [{'context': 'Integration'}, {'context': 'Build'}])
+        # The secret scan's check is required too, so a pull request with a finding cannot merge; not when declined.
+        self.assertEqual(params['required_status_checks'],
+                         [{'context': 'Integration'}, {'context': 'Build'}, {'context': 'Secret scan'}])
         self.assertEqual([secret['name'] for secret in template['secrets']], ['FORK_ADOPT_TOKEN'])
         self.assertIs(template['labels'], True)
+        declined = adopt.parse_template(project.github_template({**index, 'secretScan': False}))
+        self.assertEqual(declined['rulesets'][0]['rules'][2]['parameters']['required_status_checks'],
+                         [{'context': 'Integration'}, {'context': 'Build'}])
 
     def plan(self, index, command='plan', gh=None):
         path = self.root / 'index.json'
@@ -733,6 +739,11 @@ class ProjectTests(unittest.TestCase):
         text = project.setup_plan(self.root, self.index)[0][project.SECRET_SCAN]
         self.assertIn(f'- uses: owner/fork/{project.SECRET_SCAN_ACTION}@{"a" * 40} # ci/v2\n', text)
         self.assertIn('fetch-depth: 0', text)
+        # Every push, to any branch or tag (only a deletion is skipped), and the checkout keeps no token.
+        self.assertIn('  push:\n  schedule:', text)
+        self.assertIn('    if: ${{ !github.event.deleted }}\n', text)
+        self.assertNotIn('default_branch', text)
+        self.assertIn('          persist-credentials: false\n', text)
         index = project.parse_index({**self.index, 'secretScan': False})
         self.assertNotIn(project.SECRET_SCAN, project.setup_plan(self.root, index)[0])
 
@@ -744,9 +755,16 @@ class ProjectTests(unittest.TestCase):
         code, out = self.plan(self.index)
         self.assertEqual(code, 2)
         self.assertIn('replace local copy: .github/workflows/ci.yml runs gitleaks itself', out)
+        self.assertNotIn('secretScan', out)   # never pointed at turning the generated scan off
         self.assertNotIn(project.SECRET_SCAN + ' runs', out)   # the generated scan is no local copy
         self.assertEqual(project.local_secret_scans(self.root, {**self.index, 'secretScan': False}), [])
-        ci.write_text('jobs: {}\n')
+        # A gitleaks action is a local copy; a mention in a comment, a .gitleaks.toml lint or a name is not.
+        ci.write_text('jobs:\n  s:\n    steps:\n'
+                      '      - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7\n')
+        self.assertEqual(project.local_secret_scans(self.root, self.index), ['.github/workflows/ci.yml'])
+        ci.write_text('# gitleaks git runs in fork-secret-scan.yml now\njobs:\n  s:\n    steps:\n'
+                      '      - run: taplo check .gitleaks.toml  # gitleaks detect is gone\n'
+                      '      - name: gitleaks settings\n        run: echo ok\n')
         self.assertEqual(self.plan(self.index), (0, ''))
 
     def test_apply_refuses_a_pin_without_the_secret_scan_action_and_writes_nothing(self):
@@ -759,8 +777,42 @@ class ProjectTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 1, '', 'gh: Not Found (HTTP 404)')
         code, out = self.plan(self.index, 'apply', gh)
         self.assertEqual(code, 1)
-        self.assertIn(f'ci/v2 has no {project.SECRET_SCAN_ACTION}. Update the pin first', out)
+        self.assertIn(f'ci/v2 has no {project.SECRET_SCAN_ACTION}', out)
+        self.assertIn('Update the pin first: project pin --write', out)
+        self.assertNotIn('false', out)   # turning the scan off is no way past an old pin
         self.assertFalse((self.root / project.SECRET_SCAN).exists())
+
+    def test_an_old_pin_with_secret_scan_in_the_index_is_refused_and_a_pin_update_still_moves_it(self):
+        # A release without the action refuses the key (its parse_index), and the scheduled pin update runs that
+        # release's project.py: with the key in the index it could never move the pin. So plan and apply refuse the
+        # key on such a pin, whatever its value, and point only at a pin update.
+        def gh(*args, has_action):
+            path = next(x for x in args if x.startswith('repos/'))
+            if has_action and '/contents/fork-ci/actions/secret-scan/action.yml' in path:
+                return subprocess.CompletedProcess(args, 0, json.dumps({'type': 'file'}), '')
+            return subprocess.CompletedProcess(args, 1, '', 'gh: Not Found (HTTP 404)')
+        index = {**self.index, 'secretScan': False}
+        for command in ('plan', 'apply'):
+            code, out = self.plan(index, command, lambda *a: gh(*a, has_action=False))
+            self.assertEqual(code, 1, out)
+            self.assertIn('does not know the secretScan key. Update the pin first: project pin --write', out)
+            self.assertNotIn('set secretScan', out)
+        # The old release's own check, reproduced: its parse_index has no secretScan, and refuses the key.
+        old_keys = tuple(k for k in project.INDEX_KEYS if k != 'secretScan')
+        with patch.object(project, 'INDEX_KEYS', old_keys):
+            with self.assertRaisesRegex(adopt.TemplateError, "unknown key 'secretScan'"):
+                project.parse_index(dict(index))
+            # A pin update from this release on keeps a key it does not know, so it moves the pin past it.
+            project.git(self.root, 'init')
+            project.write_files(self.root, {project.INDEX: project.file_text({**index, 'futureKey': [1]})})
+            new = {**self.index['forkCi'], 'tag': 'ci/v4', 'sha': 'b' * 40}
+            with patch.object(project, 'find_upgrade', return_value=(new, 2)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(project.local_pin_update(self.root, None), 0)
+        moved = project.load_json(self.root / project.INDEX)
+        self.assertEqual((moved['forkCi'], moved['secretScan'], moved['futureKey']), (new, False, [1]))
+        del moved['futureKey']   # plan checks every key
+        self.assertEqual(self.plan(moved, 'plan', lambda *a: gh(*a, has_action=True))[0], 2)   # files to create
 
     def test_a_pin_update_moves_the_secret_scan_pin_too(self):
         project.write_files(self.root, {project.SECRET_SCAN: project.secret_scan_workflow(self.index['forkCi'])})

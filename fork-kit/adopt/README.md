@@ -38,11 +38,22 @@ needs evidence from the project and its tools, so an empty project file never pa
 
 `project plan` offers `.github/workflows/fork-secret-scan.yml`, which runs the fork's
 [secret-scan action](../../fork-ci/actions/secret-scan/README.md) pinned to the index's release: gitleaks (pinned by
-version and checksum) over each pull request's and default-branch push's commits, and weekly or by hand over the whole
-history. Run it once by hand after `project apply` to scan the history. A `.gitleaks.toml` on the default branch is
-optional. `apply` refuses a pin whose release has no secret-scan action (update the pin first). When another workflow
-of the project runs gitleaks itself, `plan` and `apply` print `replace local copy: <file>` and `plan` exits 2 until
-that job is removed. Set `"secretScan": false` in the index to keep a scan of your own instead.
+version and checksum) over the commits of each pull request and of each push to any branch or tag, and weekly or by
+hand over the whole history. Run it once by hand after `project apply` to scan the history. A `.gitleaks.toml` on the
+default branch is optional, and not checked: review it like code. `github-template` makes its `Secret scan` check
+required, so a pull request with a finding cannot merge. When another workflow of the project runs gitleaks itself (a
+gitleaks action, or a gitleaks command in a step; a mention or a comment is not one), `plan` and `apply` print
+`replace local copy: <file>` and `plan` exits 2 until that job is removed.
+
+The scan needs a pin whose release has the secret-scan action: `apply` refuses an older one, and so do `plan` and
+`apply` whenever the index names `secretScan` at all. Such a release's `project.py` does not know the key, and the
+scheduled pin update runs that `project.py`, so with the key in the index it would stop every week at "unknown key"
+and never move the pin. Update the pin first (`project pin --write`), then set the key. From this release on, a pin
+update keeps index keys it does not know, so a newer key cannot stop it again. With a pin that has the action,
+`"secretScan": false` leaves the scan out (a project keeping a scan of its own).
+
+What the scan does not cover (a pull request can change its own run's workflow, a failed weekly run alerts no one):
+the action's README, "Not covered".
 
 ## Set up or bring GitHub up to date
 
