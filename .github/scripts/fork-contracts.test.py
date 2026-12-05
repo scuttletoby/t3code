@@ -102,6 +102,7 @@ Needs PyYAML, git and bash. Each check prints ok/FAIL; any FAIL exits 1.
 """
 
 import ast
+import atexit
 import copy
 import hashlib
 import importlib.util
@@ -457,6 +458,7 @@ check("checkout: a copy with a token in its env fails",
 # End to end: the shared step as Actions runs it (bash -e -o pipefail), against a local origin
 # whose tree has gitlinks under .repos/ and no .gitmodules, like upstream's.
 work = pathlib.Path(tempfile.mkdtemp(prefix="fork-contracts-"))
+atexit.register(shutil.rmtree, work, True)
 stub = work / "bin"
 stub.mkdir()
 (stub / "gh").write_text("#!/bin/sh\necho 'fork-contracts.test.py: no gh here' >&2\nexit 97\n")
@@ -2169,6 +2171,7 @@ def sweep_lookup_code(run):
 
 
 sweep_work = pathlib.Path(tempfile.mkdtemp(prefix="fork-contracts-sweep-"))
+atexit.register(shutil.rmtree, sweep_work, True)
 sweep_origin = sweep_work / "origin"
 sweep_origin.mkdir()
 git(sweep_origin, "init", "-q", "-b", "main")
@@ -2778,6 +2781,7 @@ check("secret-scan e2e: no clone (cat-file fails): the job fails before asking G
 # (#992). The stub applies the API's status filter, as GitHub does. Run again, stopped half-way (a zip or
 # record left in RUNNER_TEMP), a link where the record's folder goes, reset_record, a tag: the same.
 read_work = pathlib.Path(tempfile.mkdtemp(prefix="fork-contracts-read-"))
+atexit.register(shutil.rmtree, read_work, True)
 read_stub = read_work / "bin"
 read_stub.mkdir()
 (read_stub / "gh").write_text(r"""#!/usr/bin/env bash
@@ -5760,7 +5764,6 @@ check("review-kit: every lens of a critical change, its code lens too, runs on O
       and all(f"  {n}: prompt .github/fork-lens-{n}.md; runner claude-opus-5-5 high\n" in out
               for n in ("merge-path", "state", "code")), out + err)
 
-shutil.rmtree(work, ignore_errors=True)
 if failures:
     print(f"{len(failures)} failed")
     sys.exit(1)
