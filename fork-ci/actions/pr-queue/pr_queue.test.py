@@ -42,7 +42,7 @@ def _gh_never_ran():
 atexit.register(_gh_never_ran)
 
 import argparse, contextlib, fcntl, io, json, re, stat, subprocess, threading, time  # noqa: E402
-import unittest, unittest.mock, zlib  # noqa: E402
+import unittest, unittest.mock, urllib.parse, zlib  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -2129,9 +2129,17 @@ class StuckUpToDate(unittest.TestCase):
     H1, H2 = 'e1' * 20, 'f2' * 20
 
     def setUp(self):
-        d = tempfile.mkdtemp(prefix='pr-queue-stuck-')
-        self.addCleanup(shutil.rmtree, d, True)
-        self.q = make_queue(d)
+        self.d = tempfile.mkdtemp(prefix='pr-queue-stuck-')
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.q = make_queue(self.d)
+
+    @staticmethod
+    def paged(items, key, path, fail_page=None):   # the REST API's pages: per_page items each, with total_count
+        q = urllib.parse.parse_qs(path.split('?', 1)[1])
+        per, page = int(q.get('per_page', ['30'])[0]), int(q.get('page', ['1'])[0])
+        if page == fail_page:
+            return failed('gh: HTTP 502')
+        return ok(json.dumps({'total_count': len(items), key: items[(page - 1) * per:page * per]}))
 
     @staticmethod
     def checks(**states):   # every required check green, except the ones named (None: the check never reported)
@@ -2147,9 +2155,14 @@ class StuckUpToDate(unittest.TestCase):
             out.append(run)
         return out
 
-    def sweep(self, first, comments=(), runs='[]', runs_fail=False, dry=False):
-        """#1 (oldest): up to date (BLOCKED) with rollup `first`; #2: BEHIND and green."""
-        self.posted, self.updated, self.asked = [], [], []
+    def sweep(self, first, comments=(), runs='[]', runs_fail=False, dry=False, rerun_fail=False, actions=None,
+              gate_all=(), gate_fails=False, moved=None, fail_page=None):
+        """#1 (oldest): up to date (BLOCKED) with rollup `first`; #2: BEHIND and green. actions: {run id: run} as the
+        Actions API shows it (None: gone; default ACTIONS); gate_all: the gate App's every run of its check on #1's head
+        (gate_fails: that read fails); moved: #1's head once the queue has posted a notice; fail_page: the page of a
+        run's jobs or of the gate history that fails."""
+        self.posted, self.updated, self.asked, self.reruns = [], [], [], []
+        actions = self.ACTIONS if actions is None else actions
         listed = [{'number': 1, 'title': 't', 'isDraft': False, 'autoMergeRequest': {'m': 1}, 'mergeStateStatus': 'BLOCKED',
                    'createdAt': '2026-11-07T00:00:01Z', 'statusCheckRollup': first, 'headRefOid': self.H1,
                    'baseRefName': 'main'},
@@ -2161,17 +2174,30 @@ class StuckUpToDate(unittest.TestCase):
             if a[:2] == ('pr', 'list'):
                 return ok(json.dumps(listed))
             if a[:2] == ('pr', 'view'):
-                return ok(json.dumps({'headRefOid': self.H1, 'comments': [own(c) for c in comments]}))
+                head = moved if moved and self.posted else self.H1
+                return ok(json.dumps({'headRefOid': head, 'comments': [own(c) for c in comments]}))
             if a[:2] == ('pr', 'comment'):
                 self.posted.append(a[-1])
                 return ok()
             if a[:2] == ('run', 'list'):
                 self.asked.append(a[a.index('--commit') + 1])
                 return failed('boom') if runs_fail else ok(runs)
-            if a[0] == 'api' and '/check-runs?' in a[1] and self.q.cfg.head_check_app:   # the gate App's: none
-                return ok('{"total_count": 0, "check_runs": []}')
+            if a[:2] == ('run', 'rerun'):
+                self.reruns.append(a[2:])
+                return failed('HTTP 403: Resource not accessible by personal access token') if rerun_fail else ok()
+            if a[0] == 'api' and (m := re.fullmatch(rf'repos/{REPO}/actions/runs/(\d+)(/jobs\?.*)?', a[1])):
+                run = actions.get(m[1])
+                if run is None:
+                    return failed('gh: Not Found (HTTP 404)')
+                if m[2]:
+                    return self.paged(run['jobs'], 'jobs', a[1], fail_page)
+                return ok(json.dumps({k: v for k, v in run.items() if k != 'jobs'}))
+            if a[0] == 'api' and '/check-runs?' in a[1] and self.q.cfg.head_check_app:
+                if 'filter=all' in a[1]:
+                    return failed('boom') if gate_fails else self.paged(list(gate_all), 'check_runs', a[1], fail_page)
+                return ok(json.dumps({'check_runs': [c for c in gate_all if c.get('newest')]}))
             raise AssertionError(a)
-        self.q.gh = self.q.gh_write = gh
+        self.q.run_gh = lambda token, a, which: gh(*a)   # gh and gh_write as they are: their refusal notes print
         self.q.update = lambda n, d: self.updated.append(n) or 0
         return run_quiet(self.q.run, dry)
 
@@ -2270,6 +2296,154 @@ class StuckUpToDate(unittest.TestCase):
         code, out = self.sweep(self.checks(build='CANCELLED'), dry=True)
         self.assertEqual((self.posted, self.updated), ([], [2]))
         self.assertIn('skip #1: up to date, but required check build ended CANCELLED', out)
+
+    # Issue 1608: GitHub keeps a head BLOCKED on an older failed run of a required check although a newer run of the
+    # same check on the same head passed (one that failed before an override was posted).
+    OLD_RED = {'__typename': 'CheckRun', 'workflowName': 'ci', 'name': 'build', 'startedAt': '2026-11-10T01:00:00Z',
+               'status': 'COMPLETED', 'conclusion': 'FAILURE',
+               'detailsUrl': f'https://github.com/{REPO}/actions/runs/77/job/7701'}
+    OLD_TEST = {**OLD_RED, 'name': 'test', 'detailsUrl': f'https://github.com/{REPO}/actions/runs/77/job/7702'}
+    @staticmethod
+    def job(jid, name, conclusion, run=77):   # a job of the Actions API, and the check run it is (same id)
+        return {'id': jid, 'run_id': run, 'name': name, 'conclusion': conclusion,
+                'check_run_url': f'https://api.github.com/repos/{REPO}/check-runs/{jid}'}
+
+    ACTIONS = {'77': {'id': 77, 'head_sha': H1, 'repository': {'full_name': REPO}, 'status': 'completed',
+                      'jobs': [job(7701, 'build', 'failure'), job(7702, 'test', 'failure'),
+                               job(7703, 'lint', 'success')]}}
+    RERUN_77 = [('77', '--failed', '--repo', REPO)]
+
+    def test_an_older_failed_run_under_a_green_one_is_re_run_once_and_does_not_hold_the_queue(self):
+        # Does an up-to-date PR that GitHub blocks on an older failed run stall the queue? (the old code: "waiting")
+        code, out = self.sweep(self.checks() + [self.OLD_RED])
+        self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], self.RERUN_77, 1), out)
+        self.assertNotIn('#1 is up to date and waiting', out)
+        self.assertIn(f'older failed Actions run 77 on {self.H1[:12]}', self.posted[0])
+        self.assertIn('may keep it blocked', self.posted[0], 'the queue cannot tell this BLOCKED from another')
+        self.assertIn('other merge requirements', self.posted[0])
+        # Runs again, or ran again after a stop right after the re-run was asked for: the notice is the record, so
+        # nothing is re-run twice for one head, and the queue still moves on.
+        first = self.posted[0]
+        code, out = self.sweep(self.checks() + [self.OLD_RED], comments=[first])
+        self.assertEqual((code, self.updated, self.reruns, self.posted), (0, [2], [], []), out)
+        # A new process (a restart, the same --state-file) and a PR with no notice yet at the same head (another PR,
+        # or the notice deleted): is run 77 asked for again? Never: STATE.reruns keeps it, by repository and run id.
+        self.q = make_queue(self.d)
+        code, out = self.sweep(self.checks() + [self.OLD_RED])
+        self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], [], 1), out)
+        self.assertIn('the queue asked for it before', out)
+        # The re-run passed (its latest attempt has new jobs, all green) and GitHub still says BLOCKED: is the PR told
+        # a second time that there is "no Actions run to re-run"? No: that run is one the queue re-ran.
+        rerun = {'77': {**self.ACTIONS['77'], 'jobs': [self.job(7801, 'build', 'success'),
+                                                       self.job(7802, 'test', 'success')]}}
+        code, out = self.sweep(self.checks() + [self.OLD_RED], comments=[first], actions=rerun)
+        self.assertEqual((code, self.updated, self.reruns, self.posted), (0, [2], [], []), out)
+        self.assertIn('already asked to re-run: not told again', out)
+
+    def test_two_failed_required_jobs_of_one_run_ask_one_re_run(self):
+        # Two required checks failed in one old workflow run: is that run re-run once (one request, one notice), and
+        # is it still once after a stop half-way (one check's record posted, the other not)?
+        rollup = self.checks() + [self.OLD_RED, self.OLD_TEST]
+        code, out = self.sweep(rollup)
+        self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], self.RERUN_77, 1), out)
+        self.assertIn('build, test', self.posted[0])
+        first = self.posted[0]
+        code, out = self.sweep(self.checks() + [self.OLD_TEST], comments=[first])
+        self.assertEqual((self.updated, self.reruns, self.posted), ([2], [], []), out)
+
+    def test_a_run_id_is_re_run_only_when_the_actions_api_shows_it_is_this_heads_failed_run(self):
+        # A check's detailsUrl is its poster's choice: is a run re-run whose id only a URL names (another repository,
+        # another host), or that Actions shows on another head, in another repository, without that failed job, still
+        # running, or gone? Each is told (notice only) and passed over, and nothing is re-run.
+        run = self.ACTIONS['77']
+        cases = {
+            'other repository': ({**self.OLD_RED, 'detailsUrl': 'https://github.com/someone-else/other/actions/runs/77'},
+                                 None),
+            'other host': ({**self.OLD_RED, 'detailsUrl': f'https://example.invalid/{REPO}/actions/runs/77'}, None),
+            'no Actions run': ({**self.OLD_RED, 'detailsUrl': None}, None),
+            'other head': (self.OLD_RED, {'77': {**run, 'head_sha': self.H2}}),
+            'run of another repository': (self.OLD_RED, {'77': {**run, 'repository': {'full_name': 'someone/else'}}}),
+            'no failed job of that check': (self.OLD_RED, {'77': {**run, 'jobs': [{'name': 'build',
+                                                                                   'conclusion': 'success'}]}}),
+            'still running': (self.OLD_RED, {'77': {**run, 'status': 'in_progress'}}),
+            'run gone': (self.OLD_RED, {}),
+            # The run's failed job of that name is another check run than the one in the rollup (a second job of
+            # that name), or the link names no job: which job made the check is not proven, so notice only.
+            'a same-name failed job that is not this check run': (self.OLD_RED, {'77': {**run, 'jobs': [
+                self.job(7801, 'build', 'failure'), self.job(7701, 'build', 'success')]}}),
+            'a link to the run, not to a job': ({**self.OLD_RED, 'detailsUrl': f'https://github.com/{REPO}/actions/runs/77'},
+                                                None),
+            # More than one page of jobs: the gate's failed job on page 2 forbids the re-run; a page that fails, or a
+            # list shorter than its count, is not known.
+            'a failed gate job on the second page': (self.OLD_RED, {'77': {**run, 'jobs': [
+                self.job(7701, 'build', 'failure')] + [self.job(9000 + i, f'shard {i}', 'success') for i in range(100)]
+                + [self.job(7799, 'review-check', 'failure')]}}),
+            'the second page of jobs fails': (self.OLD_RED, {'77': {**run, 'jobs': run['jobs'] + [
+                self.job(9000 + i, f'shard {i}', 'success') for i in range(100)]}}, 2),
+        }
+        for case, (red, actions, *fail_page) in cases.items():
+            with self.subTest(case=case):
+                code, out = self.sweep(self.checks() + [red], actions=actions, fail_page=(fail_page or [None])[0])
+                self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], [], 1), out)
+                self.assertIn(f'required check build has an older failed run on {self.H1[:12]}', self.posted[0])
+                self.assertIn('re-run it by hand', self.posted[0])
+
+    def test_a_head_that_moves_before_the_re_run_asks_nothing(self):
+        # The head moved after the notice was posted: is the old head's run still re-run?
+        code, out = self.sweep(self.checks() + [self.OLD_RED], moved='a3' * 20)
+        self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], [], 1), out)
+        self.assertIn('head moved', out)
+
+    def test_a_refused_re_run_is_said_once_and_names_the_actions_permission(self):
+        # The token may not re-run (no actions: write): is that said, with the permission, and not tried again?
+        code, out = self.sweep(self.checks() + [self.OLD_RED], rerun_fail=True)
+        self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], self.RERUN_77, 1), out)
+        self.assertIn('re-run of run 77 refused, not tried again', out)
+        self.assertIn('actions: write', out)
+
+    def test_an_older_failed_gate_run_is_told_and_never_re_run(self):
+        # The head gate App's newest run passed and an older one failed: gate_rollup keeps only the newest, so does the
+        # queue still stall on it? It is told (no Actions re-run: the gate refuses those) and passed over. An unknown
+        # gate history decides nothing: it holds as before.
+        self.q.cfg = config.parse(json.dumps({**CFG_RAW, 'head_check_app': 4242}))
+        app = {'id': 4242}
+        gate = [{'name': 'review-check', 'app': app, 'status': 'completed', 'conclusion': 'failure',
+                 'started_at': '2026-11-10T01:00:00Z', 'details_url': f'https://github.com/{REPO}/actions/runs/77'},
+                {'name': 'review-check', 'app': app, 'status': 'completed', 'conclusion': 'success',
+                 'started_at': '2026-11-11T01:00:00Z', 'newest': True}]
+        rollup = self.checks(review_check=None)
+        code, out = self.sweep(rollup, gate_all=gate)
+        self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], [], 1), out)
+        self.assertIn(f'required check review-check has an older failed run on {self.H1[:12]}', self.posted[0])
+        self.assertIn('push', self.posted[0])
+        code, out = self.sweep(rollup, gate_all=[gate[1]])   # no older failure: held as before
+        self.assertEqual((code, self.updated, self.posted), (0, [], []), out)
+        code, out = self.sweep(rollup, gate_all=gate, gate_fails=True)
+        self.assertEqual((code, self.updated, self.posted), (0, [], []), out)
+        self.assertIn('the PR holds the queue as before', out)
+        # The older failure on the second page of the App's history: found. A second page that fails: held as before.
+        many = [{**gate[1], 'newest': False} for _ in range(100)] + gate
+        code, out = self.sweep(rollup, gate_all=many)
+        self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], [], 1), out)
+        code, out = self.sweep(rollup, gate_all=many, fail_page=2)
+        self.assertEqual((code, self.updated, self.posted), (0, [], []), out)
+        self.assertIn('the PR holds the queue as before', out)
+
+    def test_an_older_failed_run_with_a_dry_run_says_it_and_does_nothing(self):
+        code, out = self.sweep(self.checks() + [self.OLD_RED], dry=True)
+        self.assertEqual((self.updated, self.reruns, self.posted), ([2], [], []), out)
+
+    def test_only_a_blocked_head_whose_newest_runs_all_passed_counts_as_held_by_an_older_red(self):
+        # A newest red is still red (its author fixes it), nothing re-runs it; an older red while another check runs,
+        # or while GitHub does not say BLOCKED, is no stall: the PR holds the queue as before.
+        newest_red = {**self.OLD_RED, 'startedAt': '2026-11-12T01:00:00Z'}
+        code, out = self.sweep(self.checks() + [newest_red])
+        self.assertEqual((self.updated, self.reruns, len(self.posted)), ([2], [], 1), out)
+        self.assertIn('required check build is red', self.posted[0])
+        code, out = self.sweep(self.checks(test='IN_PROGRESS') + [self.OLD_RED])
+        self.assertEqual((self.updated, self.reruns, self.posted), ([], [], []), out)
+        self.assertIn('#1 is up to date and waiting', out)
+
 
 
 class UnknownMergeState(unittest.TestCase):
@@ -4748,7 +4922,7 @@ class GitVersion(unittest.TestCase):
 class OnlyWritesUseTheCallersToken(unittest.TestCase):
     """The caller's token (a fine-grained PAT) cannot read check results: a read moved to it fails quietly (the queue
     waits behind a PR it can no longer judge). So every call made with it is one of these, by its source."""
-    WRITES = {('pr', 'comment'), ('pr', 'merge'), ('pr', 'update-branch')}
+    WRITES = {('pr', 'comment'), ('pr', 'merge'), ('pr', 'update-branch'), ('run', 'rerun')}
 
     def test_every_call_with_the_callers_token_is_a_write_or_the_one_view(self):
         import ast
@@ -4776,7 +4950,8 @@ class OnlyWritesUseTheCallersToken(unittest.TestCase):
 PAT_CANNOT = ('GraphQL: Resource not accessible by personal access token (repository.pullRequests.nodes.0.'
               'statusCheckRollup.contexts.nodes.0)')
 RUN_CANNOT = 'GraphQL: Resource not accessible by integration (enablePullRequestAutoMerge)'
-WRITES = (('pr', 'merge'), ('pr', 'comment'), ('pr', 'update-branch'), ('pr', 'edit'), ('pr', 'close'))
+WRITES = (('pr', 'merge'), ('pr', 'comment'), ('pr', 'update-branch'), ('pr', 'edit'), ('pr', 'close'),
+          ('run', 'rerun'))
 
 
 def reads_checks(a):
