@@ -28,6 +28,22 @@ again, and what one job fetched or wrote stays readable by the next: see "Accept
 [its README](actions/git-clean/README.md#keep-the-object-store). Opt-in: nothing changes for a caller that does not
 set it.
 
+### weakened-tests: a run for an older head leaves the comment alone (#1447)
+
+Before it posts or edits the report comment, the step reads the pull request and checks that the run's `head` is still
+its head. A run for an older head (a manual re-run of an old run, a run whose head a push replaced while it ran) writes
+only its job summary and logs "comment left alone"; the newer head's run writes the comment. A pull request that cannot
+be read leaves the comment alone too, with a warning. The `head` input must be the full SHA (the default is).
+
+### fleet-route: `upstream_sync` is refused together with `"private": true` (#1626)
+
+The upstream-sync check reads the sync tags anonymously, which a private repository refuses, so such a config refused
+every push run with "cannot be told". The config check now says so.
+
+**Upgrade:** a private repository whose fleet config has an `upstream_sync` block drops it before the move (a private
+repository has no anonymous sync check to make). Otherwise the route step and the dispatcher stop on the config error,
+and the run's jobs take the caller's fallback label ([fleet-route README](actions/fleet-route/README.md), step 3).
+
 ### root-cause: a new action for bug-fix pull request bodies (#864)
 
 [root-cause](actions/root-cause/README.md) reads a pull request that carries a bug label or links a bug or flaky-test

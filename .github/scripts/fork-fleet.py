@@ -120,6 +120,10 @@ def check_config(cfg):
         out.append(f'hosted is {hosted!r}, a self-hosted, pool or retired label: untrusted runs go there')
     if hosted is False and 'upstream_sync' in cfg:
         out.append('upstream_sync needs a hosted label: upstream code runs on GitHub-hosted runners only')
+    if 'upstream_sync' in cfg and cfg.get('private') is True:
+        out.append('upstream_sync cannot go with "private": true: the sync check reads the sync tags anonymously, '
+                   'which a private repository refuses, so every push run would be refused (drop upstream_sync if '
+                   'this repository has no upstream sync)')
     if any(p.get('static') for p in pools) and cfg.get('private') is not True:
         out.append('a static pool needs "private": true: its runners have no job-started hook, so on a public '
                    'repository a pull request from a fork could name their labels (static pools: private repositories '
