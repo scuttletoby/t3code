@@ -252,6 +252,14 @@ All report only, and none needs root. Options as in each script's header.
   counts them; the local report names each one. The [machine move](../../docs/fork/machine-move.md) template starts
   from this list. Never fixes.
 
+- **disk**: the free disk of the work filesystem, every run, so a filling disk is seen weeks before it is full.
+  `disk.free` (note): free GB, total GB and the percentage used, as `df` shows them (free is what this user may still
+  write). Under `warnFreeGB` (60, 0 off) it is a warning (`disk.low`); under the [heavy](../heavy/README.md) kit's
+  floor, where `t3-capacity` refuses every piece of work, an error (`disk.under-floor`). `path` and `floorGb` default
+  to the machine file's `heavy.disk.path` and `heavy.disk.floorGb` (else `~` and 25), the gate's own settings; a
+  broken `heavy` section or a folder it cannot read fails the check. The fix hint points at `fork-cleaner report`,
+  which lists what uses the disk. `where` is the folder, a machine path, so the issue only counts them; the local
+  report has the numbers. Never fixes.
 - **reservations**: the memory reservations of the [heavy](../heavy/README.md) kit's `t3-capacity` gate
   (`~/.config/t3-capacity/reserve.d`, or `reserveDir`), read by the kit itself (`t3-capacity --reservations`, so
   the rules are the gate's own; `command`, default the kit's
