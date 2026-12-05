@@ -268,8 +268,15 @@ zero() { [[ -z "$1" || "$1" =~ ^0+$ ]]; }
 # that fails for any other reason fails the job (see fetch_earlier). An id in skip_fetch (the sweep's
 # DELETED_TIPS) this clone lacks is gone without a fetch.
 declare -A skip_fetch=()
+# Which of the given ids this clone has as commits, one per line: one git process for all of them
+# (the sweep lists thousands), lazy fetching off, as in have.
+have_all() {
+  printf '%s\n' "$@" | sed 's/.*/&^{commit} &/' |
+    GIT_NO_LAZY_FETCH=1 git cat-file --batch-check='%(rest)' 2> /dev/null | grep -E '^[0-9a-f]{40}([0-9a-f]{24})?$' || true
+}
 earlier() {
   local label="$1" old got ids=() missing=()
+  local -A seen=() here=()
   shift
   listed=()
   gone=()
@@ -279,17 +286,26 @@ earlier() {
       echo "::error::Secret scan: '$old' in BEFORE or OLD_HEADS is not a commit id" >&2
       exit 2
     fi
-    [[ " ${ids[*]} " != *" $old "* ]] || continue
+    [[ -z "${seen[$old]:-}" ]] || continue
+    seen[$old]=1
     ids+=("$old")
-    have "$old" || [[ -n "${skip_fetch[$old]:-}" ]] || missing+=("$old")
   done
-  # One fetch for all of them first (the sweep may list hundreds); one by one, with retries, only
-  # when it fails (any of them gone fails the whole fetch).
+  [[ ${#ids[@]} -gt 0 ]] || return 0
+  while read -r old; do here[$old]=1; done < <(have_all "${ids[@]}")
+  for old in "${ids[@]}"; do
+    [[ -n "${here[$old]:-}" || -n "${skip_fetch[$old]:-}" ]] || missing+=("$old")
+  done
+  # One fetch for all of them first (the sweep may list thousands); one by one, with retries, only
+  # when it fails (any of them gone fails the whole fetch). The ids go on stdin, never the command
+  # line (#1655: a list that long is more than the kernel lets one command take).
   if [[ ${#missing[@]} -gt 0 ]]; then
-    timeout 600 git fetch --no-tags --quiet --filter=blob:none origin "${missing[@]}" 2> /dev/null || true
+    printf '%s\n' "${missing[@]}" |
+      timeout 600 git fetch --no-tags --quiet --filter=blob:none origin --stdin 2> /dev/null || true
+    while read -r old; do here[$old]=1; done < <(have_all "${missing[@]}")
   fi
   for old in "${ids[@]}"; do
-    if [[ -n "${skip_fetch[$old]:-}" ]] && ! have "$old"; then gone+=("$old"); continue; fi
+    if [[ -n "${here[$old]:-}" ]]; then listed+=("$old"); continue; fi
+    if [[ -n "${skip_fetch[$old]:-}" ]]; then gone+=("$old"); continue; fi
     got=0
     fetch_earlier "$old" || got=$?
     if [[ $got -eq 1 ]]; then gone+=("$old"); continue; fi
@@ -311,6 +327,26 @@ fetch_upstream() {
   timeout 600 git fetch --quiet --no-tags --filter=blob:none "$url" \
     "+HEAD:refs/scan-upstream/head" "+refs/tags/v*:refs/scan-upstream/tags/v*" >&2 || return 1
   git rev-parse --quiet --verify refs/scan-upstream/head > /dev/null
+}
+# A range's tips as refs (#1655): refs/scan-tips/<id>, which each run empties first, named in the
+# range by --glob=refs/scan-tips. gitleaks hands --log-opts to git as command-line arguments, and the
+# sweep lists thousands of tips: as ids they were more than the kernel lets one argument hold (128
+# KiB; and the whole command line, ARG_MAX, is next), so gitleaks never started. A ref has no such
+# limit. The view gitleaks reads gets the same refs. Sets tip_list (the ids, for the log).
+tip_list=""
+tip_refs() {
+  local id
+  local -A seen=()
+  if ! git for-each-ref --format='delete %(refname)' refs/scan-tips/ | git update-ref --stdin ||
+    ! for id in "$@"; do
+      [[ -z "${seen[$id]:-}" ]] || continue
+      seen[$id]=1
+      printf 'update refs/scan-tips/%s %s\n' "$id" "$id"
+    done | git update-ref --stdin; then
+    echo "::error::Secret scan: cannot write the range's tips as refs (refs/scan-tips), so they cannot be scanned. Re-run the job." >&2
+    exit 2
+  fi
+  tip_list="$*"
 }
 # Leave upstream's commits out of $range (see "push, upstream"), and say so in $what; when upstream is
 # unknown or cannot be fetched, nothing is left out, with a warning.
@@ -440,7 +476,8 @@ case "$EVENT_NAME" in
       warning="${#gone[@]} earlier head(s) of this pull request cannot be fetched ($(short "${gone[@]}")), so they are not scanned here (each push of them had a push scan of its own)"
     fi
     if [[ ${#tips[@]} -gt 0 ]]; then
-      range="$HEAD_SHA ${tips[*]} ^$settings"
+      tip_refs "$HEAD_SHA" "${tips[@]}"
+      range="--glob=refs/scan-tips ^$settings"
       what="$what, and what the ${#tips[@]} earlier head(s) a force push replaced ($(short "${tips[@]}")) had"
       # An earlier head from before a fork-follow rebase holds the upstream commits main was rebased
       # away from (see the header).
@@ -554,9 +591,14 @@ case "$EVENT_NAME" in
       skip_fetch[$old]=1
     done
     earlier "the listed tip" ${OLD_HEADS:-}
+    if [[ ${#listed[@]} -eq 0 && ${#gone[@]} -eq 0 ]]; then
+      echo "GitHub's activity record lists no tip (OLD_HEADS): no replaced or deleted head to scan, only the refs."
+    fi
+    declare -A at_ref=()
+    for old in "${tips[@]}"; do at_ref[$old]=1; done
     vanished=()
     for old in "${listed[@]}"; do
-      [[ " ${tips[*]} " == *" $old "* ]] || vanished+=("$old")
+      [[ -n "${at_ref[$old]:-}" ]] || vanished+=("$old")
     done
     if [[ ${#vanished[@]} -gt 0 ]]; then
       tips+=("${vanished[@]}")
@@ -566,13 +608,13 @@ case "$EVENT_NAME" in
     # once the rest is scanned. A tip on the list origin serves (it came back) is scanned above.
     # A gone tip GitHub deleted after a successful scan read it (SCANNED_GONE, the workflow's
     # lookup): a warning; never an exclusion of a tip origin serves (that one is in listed, and scanned).
-    scanned_gone=" "
+    declare -A scanned_gone=()
     for old in ${SCANNED_GONE:-}; do
       if ! [[ "$old" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || zero "$old"; then
         echo "::error::Secret scan: '$old' in SCANNED_GONE is not a commit id" >&2
         exit 2
       fi
-      scanned_gone+="$old "
+      scanned_gone[$old]=1
     done
     gone_known=()
     gone_scanned=()
@@ -581,7 +623,7 @@ case "$EVENT_NAME" in
     for old in "${gone[@]}"; do
       if [[ "$known_gone" == *" $old "* ]]; then
         gone_known+=("$old")
-      elif [[ "$scanned_gone" == *" $old "* ]]; then
+      elif [[ -n "${scanned_gone[$old]:-}" ]]; then
         gone_scanned+=("$old")
       else
         gone_new+=("$old")
@@ -605,7 +647,8 @@ case "$EVENT_NAME" in
       # An annotation is cut at about 4 KB, so the full list once more, one id per line.
       printf 'not fetchable, no scan known: %s\n' "${gone_new[@]}"
     fi
-    range="${tips[*]}"
+    tip_refs "${tips[@]}"
+    range="--glob=refs/scan-tips"
     without_upstream
     # shellcheck disable=SC2086
     what="$what: $(git rev-list --count $range) commit(s)"
@@ -618,6 +661,7 @@ esac
 
 opts="--remerge-diff --text $range"
 echo "Scanning $what ($range)"
+if [[ -n "$tip_list" ]]; then echo "refs/scan-tips: $tip_list"; fi
 if [[ -n "$warning" ]]; then echo "::warning title=Secret scan::$warning"; fi
 
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fork-secret-scan.XXXXXX")"
@@ -633,6 +677,13 @@ cannot_read() {
 # shellcheck disable=SC2086
 git rev-list --parents $range > "$work/parents" || cannot_read
 cut -d ' ' -f 1 "$work/parents" > "$work/commits"
+# An empty range is said so, never left to read as a scan that found nothing (#1655). The commit
+# and tag objects below are still read, and gitleaks still runs (its count must then be 0 too).
+nothing=""
+if [[ ! -s "$work/commits" ]]; then
+  nothing="Nothing to scan: the range holds no commit ($what)."
+  echo "$nothing"
+fi
 # An octopus merge shows no diff even with --remerge-diff (see the header).
 octopus="$(awk 'NF > 3 { printf "%s%s", sep, substr($1, 1, 12); sep = " " }' "$work/parents")"
 if [[ -n "$octopus" ]]; then
@@ -790,7 +841,7 @@ fi
 view="$work/view.git"
 git init -q --bare --object-format="$(git rev-parse --show-object-format)" "$view"
 printf '%s\n' "$(git rev-parse --path-format=absolute --git-common-dir)/objects" > "$view/objects/info/alternates"
-git for-each-ref --format='create %(refname) %(objectname)' refs/scan-upstream/ | git --git-dir="$view" update-ref --stdin
+git for-each-ref --format='create %(refname) %(objectname)' refs/scan-upstream/ refs/scan-tips/ | git --git-dir="$view" update-ref --stdin
 if url="$(git config --get remote.origin.url)"; then git --git-dir="$view" config remote.origin.url "$url"; fi
 
 # gitleaks runs in the settings folder and scans it as its source, so the only .gitleaks.toml and
@@ -812,6 +863,7 @@ summary "### Secret scan" ""
 # Why the sweep fails comes first: the scan's own result below may read "No secrets found".
 if [[ -n "$gone_failure" ]]; then summary "Failed: $gone_failure." ""; fi
 if [[ -n "$warning" ]]; then summary "Warning: $warning." ""; fi
+if [[ -n "$nothing" ]]; then summary "$nothing" ""; fi
 # gitleaks 8.30.1 logs git's stderr as ERR (and `ERR error="stderr is not empty"`), stops reading
 # diffs once git exits, and still exits 0; the count above misses that when the dropped files all
 # belong to a commit it already counted. Any ERR line with exit 0 fails the job.
@@ -827,11 +879,17 @@ if [[ $status -eq 0 && ( -z "$scanned" || "$scanned" -lt "$expected" ) ]]; then
   exit 2
 fi
 # gitleaks exits 1 both for findings ("leaks found: N") and for a fatal error, such as settings it
-# cannot load ("FTL Failed to load config"; `[extend] path` cannot load here, see the header).
+# cannot load ("FTL Failed to load config"; `[extend] path` cannot load here, see the header). It
+# exits 126 or 127 when it could not start at all ("Argument list too long", #1655).
 if [[ $status -ne 0 ]] && ! grep -aqE 'leaks found: [1-9][0-9]*' <<< "$plain"; then
-  reason="$(grep -a -m 1 -E '(FTL|ERR)[[:space:]]' <<< "$plain" || true)"
-  echo "::error::Secret scan: gitleaks stopped without a result (exit $status), so nothing was checked. Settings it cannot load (from $settings_what; \`[extend] path\` is not supported) cause this: ${reason:-see the log above}" >&2
-  summary "Failed: gitleaks stopped without a result while scanning $what (settings from $settings_what could not be loaded?), so nothing was checked."
+  reason="$(grep -a -m 1 -E '(FTL|ERR)[[:space:]]' <<< "$plain" || grep -a -v '^[[:space:]]*$' <<< "$plain" | tail -n 1 || true)"
+  if [[ $status -eq 126 || $status -eq 127 ]]; then
+    echo "::error::Secret scan: gitleaks could not start (exit $status), so nothing was checked: ${reason:-see the log above}" >&2
+    summary "Failed: gitleaks could not start while scanning $what (exit $status), so nothing was checked."
+  else
+    echo "::error::Secret scan: gitleaks stopped without a result (exit $status), so nothing was checked. Settings it cannot load (from $settings_what; \`[extend] path\` is not supported) cause this: ${reason:-see the log above}" >&2
+    summary "Failed: gitleaks stopped without a result while scanning $what (settings from $settings_what could not be loaded?), so nothing was checked."
+  fi
   exit 2
 fi
 
