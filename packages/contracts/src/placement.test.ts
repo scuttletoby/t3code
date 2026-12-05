@@ -193,10 +193,18 @@ describe("placement setting", () => {
       ["one-label never group", { never: [["ci-runner"]] }],
       ["unknown field", { mode: "advise", label: ["gpu"] }],
       ["kept text", { unreadable: "x" }],
+      ["kept text in a partial save", { mode: "advise", labels: [], unreadable: "x" }],
       ["wrong type", "enforce"],
     ] as const) {
       expect(() => patch(bad), name).toThrow();
     }
+    // A whole save may name the kept text it replaces (the server takes it only while stored).
+    const whole = { ...OFF, unreadable: { mode: "x" } };
+    expect(patch(whole).placement).toEqual(whole);
+    // Weights name one machine each; null removes that machine's weight.
+    expect(patch({ weights: { "env-desk": null } }).placement).toEqual({
+      weights: { "env-desk": null },
+    });
     // The patch is sent as given; a client's save goes over the wire unchanged.
     const sent: PlacementSettingsPatch = { mode: "advise", labels: ["gpu"] };
     expect(encodePlacementPatch(sent)).toEqual(sent);

@@ -20,8 +20,9 @@ import {
   isKeptPlacementNeedsUnchanged,
   isKeptReviewRulesUnchanged,
   isPlaytestProgramFullyQualified,
-  placementFactsCommandProblem,
+  placementFactsCommandSaveRefusal,
 } from "@t3tools/contracts";
+import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 
 import { settingsIntervalProblem } from "./forkSettingsIntervals.ts";
@@ -81,40 +82,68 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
 
 /** A merge-fields value's problem after a save that named only some fields over kept text. */
 const PARTIAL_SAVE_OVER_UNREADABLE = "a save named only some of its fields";
+/**
+ * A merge-fields value's problem after a whole save made over kept text the client saw (its
+ * `unreadable`) that is no longer what is stored: another window fixed or changed it meanwhile.
+ */
+const STALE_SAVE_OVER_UNREADABLE = "a save replaced kept text that was changed elsewhere";
+
+/**
+ * A field-wise value before a save's fields go in, or (`refused`) the stored value with the problem
+ * the save check refuses: a save whose `unreadable` is not the stored kept text (a stale window's),
+ * or a partial save over kept text.
+ */
+function fieldWiseStart(
+  stored: unknown,
+  patch: unknown,
+): { readonly next: Record<string, unknown>; readonly refused: boolean } {
+  const next: Record<string, unknown> = isRecord(stored) ? { ...stored } : {};
+  const named = isRecord(patch) ? patch : {};
+  if (Object.hasOwn(named, "unreadable")) {
+    const same =
+      Object.hasOwn(next, "unreadable") && Equal.equals(next.unreadable, named.unreadable);
+    if (!same) return { next: { ...next, problem: STALE_SAVE_OVER_UNREADABLE }, refused: true };
+  }
+  // A value the file holds unreadable (kept as written, read as its fail-closed fields): only a
+  // save that names every field replaces the kept text. A partial one is not merged (it would go
+  // over the fail-closed fields and drop the person's others, a `never` group say); the kept text
+  // stays what is written, and the save check refuses it by this problem.
+  if (Object.hasOwn(next, "unreadable")) {
+    const whole = Object.keys(next).every(
+      (field) => field === "unreadable" || field === "problem" || named[field] !== undefined,
+    );
+    if (!whole) return { next: { ...next, problem: PARTIAL_SAVE_OVER_UNREADABLE }, refused: true };
+    delete next.unreadable;
+    delete next.problem;
+  }
+  return { next, refused: false };
+}
 
 function applyRule(rule: ForkPatchRule, stored: unknown, patch: unknown): unknown {
   if (rule === "replace") return patch;
-  if (rule === "merge-fields") {
-    const next: Record<string, unknown> = isRecord(stored) ? { ...stored } : {};
-    // A value the file holds unreadable (kept as written, read as its fail-closed fields): only a
-    // save that names every field replaces the kept text. A partial one is not merged (it would go
-    // over the fail-closed fields and drop the person's others, a `never` group say); the kept text
-    // stays what is written, and the save check refuses it by this problem.
-    if (Object.hasOwn(next, "unreadable")) {
-      const named = isRecord(patch) ? patch : {};
-      const whole = Object.keys(next).every(
-        (field) => field === "unreadable" || field === "problem" || named[field] !== undefined,
-      );
-      if (!whole) return { ...next, problem: PARTIAL_SAVE_OVER_UNREADABLE };
-      delete next.unreadable;
-      delete next.problem;
-    }
-    for (const [field, value] of Object.entries(patch as Record<string, unknown>)) {
-      if (value !== undefined) next[field] = value;
-    }
-    return next;
-  }
-  if ("fields" in rule) {
-    // Each named field by its own rule; a field the patch leaves out keeps its value.
-    const next: Record<string, unknown> = isRecord(stored) ? { ...stored } : {};
+  if (rule === "merge-fields" || "fields" in rule) {
+    const { next, refused } = fieldWiseStart(stored, patch);
+    if (refused) return next;
+    // Each named field by its own rule (merge-fields: replaced); a field left out keeps its value.
+    // `unreadable` only names the kept text the save replaces; it is never stored.
     for (const [field, value] of Object.entries(isRecord(patch) ? patch : {})) {
-      if (value === undefined) continue;
-      next[field] = applyRule(rule.fields[field] ?? "replace", next[field], value);
+      if (value === undefined || field === "unreadable") continue;
+      next[field] =
+        rule === "merge-fields"
+          ? value
+          : applyRule(rule.fields[field] ?? "replace", next[field], value);
     }
     return next;
   }
   const next = new Map(Object.entries(isRecord(stored) ? stored : {}));
   if ("replaceEntries" in rule) {
+    if (
+      rule.replaceEntries.emptyClears === true &&
+      isRecord(patch) &&
+      Object.keys(patch).length === 0
+    ) {
+      return {};
+    }
     for (const [id, entry] of Object.entries(patch as Record<string, unknown>)) {
       if (entry === undefined) continue;
       // Delete first, so a changed entry moves to the end: the newest.
@@ -269,7 +298,8 @@ export function playtestProgramProblem(
 }
 
 /**
- * A `placement.factsCommand` a save sets that is not a full path on the server's OS (`platform`).
+ * A `placement.factsCommand` a save sets that the server's OS (`platform`) could not run: not a full
+ * path there, arguments after it, or on Windows not an `.exe` (contracts' save refusal).
  * One already stored is never refused, so a hand edit blocks no other save (placing work reads it
  * as off, through contracts' `placementOnPlatform`).
  */
@@ -282,7 +312,7 @@ export function placementFactsCommandSaveProblem(
   if (Object.hasOwn(next.placement, "unreadable") || command === current.placement.factsCommand) {
     return undefined;
   }
-  const problem = placementFactsCommandProblem(command, platform);
+  const problem = placementFactsCommandSaveRefusal(command, platform);
   return problem === undefined ? undefined : `placement: ${problem}.`;
 }
 
@@ -307,16 +337,37 @@ export class ForkSettingsWriteError extends Schema.TaggedError<ForkSettingsWrite
  * takes saves that do not grow it, so it never blocks an unrelated save.
  */
 function maxEntriesProblem(current: ServerSettings, next: ServerSettings): string | undefined {
-  for (const key of FORK_PATCH_KEYS) {
-    const rule = FORK_PATCH_RULES[key];
-    if (typeof rule !== "object" || !("replaceEntries" in rule)) continue;
-    const max = rule.replaceEntries.maxEntries;
-    if (max === undefined) continue;
-    const count = (value: unknown) => (isRecord(value) ? Object.keys(value).length : 0);
-    const after = count(next[key]);
-    if (after > max && after > count(current[key])) {
-      return `${key} would hold ${after} entries, more than the ${max} allowed: remove old picks first, then save again.`;
+  const count = (value: unknown) => (isRecord(value) ? Object.keys(value).length : 0);
+  const walk = (
+    path: string,
+    rule: ForkPatchRule,
+    before: unknown,
+    after: unknown,
+  ): string | undefined => {
+    if (typeof rule !== "object") return undefined;
+    if ("fields" in rule) {
+      for (const [field, fieldRule] of Object.entries(rule.fields)) {
+        const problem = walk(
+          `${path}.${field}`,
+          fieldRule,
+          isRecord(before) ? before[field] : undefined,
+          isRecord(after) ? after[field] : undefined,
+        );
+        if (problem !== undefined) return problem;
+      }
+      return undefined;
     }
+    if (!("replaceEntries" in rule)) return undefined;
+    const max = rule.replaceEntries.maxEntries;
+    if (max === undefined) return undefined;
+    const entries = count(after);
+    return entries > max && entries > count(before)
+      ? `${path} would hold ${entries} entries, more than the ${max} allowed: remove old ones first, then save again.`
+      : undefined;
+  };
+  for (const key of FORK_PATCH_KEYS) {
+    const problem = walk(key, FORK_PATCH_RULES[key], current[key], next[key]);
+    if (problem !== undefined) return problem;
   }
   return undefined;
 }
@@ -435,10 +486,11 @@ export function forkSettingsWriteProblem(
   const problems: Array<string | undefined> = [
     ...FORK_PATCH_KEYS.map((key) => {
       const value: unknown = next[key];
-      return FORK_PATCH_RULES[key] === "merge-fields" &&
-        isRecord(value) &&
-        Object.hasOwn(value, "unreadable") &&
-        value.problem === PARTIAL_SAVE_OVER_UNREADABLE
+      if (!isRecord(value)) return undefined;
+      if (value.problem === STALE_SAVE_OVER_UNREADABLE) {
+        return `${key} was changed elsewhere since this window read it as not valid: reload the settings and save again.`;
+      }
+      return Object.hasOwn(value, "unreadable") && value.problem === PARTIAL_SAVE_OVER_UNREADABLE
         ? `${key} is not valid; save the whole setting (every field), or fix it in the settings file.`
         : undefined;
     }),
