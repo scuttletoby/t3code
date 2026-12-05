@@ -1,10 +1,6 @@
 /**
- * Fork: the supervisor judge. From one snapshot of records it works out each
- * thread's state (`working`, `waiting-on`, `silent`, `dead`, `ended`) and the typed events the
- * records prove, each with a dedupe key of subject + condition + episode. Pure: no I/O, no clock,
- * no delivery. The episode is always read from a record (a run id, a link's or thread's `since`
- * marker, the tick of the last progress), so the same snapshot gives the same keys and a condition
- * that clears and comes back gives a new one.
+ * Fork supervisor judge: one snapshot of records in, thread states and typed events out. Pure (no I/O, no clock).
+ * Episodes come only from records, so the same snapshot always gives the same dedupe keys.
  */
 
 export interface ThreadRecord {
