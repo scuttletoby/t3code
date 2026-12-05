@@ -7,6 +7,8 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the Waiting on you page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import type { EnvironmentId, ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
 
+import type { NeedsYouStepsView } from "./needsYouSteps.logic";
+
 export interface NeedsYouMachine {
   readonly environmentId: EnvironmentId;
   readonly label: string;
@@ -112,23 +114,37 @@ export function needsYou(
 }
 
 /**
- * The page's first line when sign-ins wait too, so it never reads "nothing" beside them. When this
- * server cannot read issues, it gives only the sign-ins.
+ * The page's first line: owner questions, and the sign-ins and steps that wait on a machine, in one
+ * line, so it never reads "nothing" beside either of them. When this server cannot read issues, it
+ * gives only what waits on the machines.
  */
 export function needsYouCountText(
   questions: number,
   signIns: number,
+  steps: number,
   issuesSupported = true,
 ): string {
+  const onMachines = [
+    signIns === 0 ? null : signIns === 1 ? "1 sign-in" : `${signIns} sign-ins`,
+    steps === 0 ? null : steps === 1 ? "1 step" : `${steps} steps`,
+  ].filter((part): part is string => part !== null);
   if (!issuesSupported) {
-    if (signIns === 0) return "No sign-in waits on your machines.";
-    return signIns === 1
-      ? "1 sign-in waits on your machines."
-      : `${signIns} sign-ins wait on your machines.`;
+    if (onMachines.length === 0) return "No sign-in waits on your machines.";
+    return `${onMachines.join(" and ")} ${signIns + steps === 1 ? "waits" : "wait"} on your machines.`;
   }
   const questionText =
     questions === 1 ? "1 open owner question" : `${questions} open owner questions`;
-  if (signIns === 0) return `${questionText} across your projects.`;
-  const signInText = signIns === 1 ? "1 sign-in" : `${signIns} sign-ins`;
-  return `${questionText} across your projects, and ${signInText} on your machines.`;
+  if (onMachines.length === 0) return `${questionText} across your projects.`;
+  return `${questionText} across your projects, and ${onMachines.join(" and ")} on your machines.`;
+}
+
+/**
+ * The empty state's title when no owner question waits: "Nothing is waiting on you" only when no
+ * other row waits (sign-ins, updates, pairing) and the machine steps were read as none (not while
+ * they load or cannot be read).
+ */
+export function waitingEmptyTitle(otherWaits: number, steps: NeedsYouStepsView): string {
+  return otherWaits === 0 && steps.nothingWaits
+    ? "Nothing is waiting on you"
+    : "No owner question is waiting";
 }
