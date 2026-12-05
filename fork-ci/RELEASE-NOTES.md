@@ -13,6 +13,21 @@ nothing.
 
 ## After ci/v14
 
+### git-clean: `keep-objects`, a wipe that keeps the git object store (#428)
+
+With `keep-objects: true` (or `FORK_CI_GIT_CLEAN_KEEP_OBJECTS=true` in a runner's environment), git-clean keeps each
+checkout path's `.git/objects` (loose objects, pack/idx pairs) and removes everything else, in `.git` too (config,
+hooks, info, refs, index, locks, worktrees, commit-graph, alternates). It writes a minimal config with origin's url,
+a detached HEAD and `refs/git-clean/*` refs for the old tips, so actions/checkout reuses the objects and fetches only
+what is new. A shallow, partial or half-deleted `.git` is wiped whole, and so is one on which no checkout has
+completed since the last keep, one whose HEAD is still the commit git-clean left, and one whose HEAD trees git cannot
+read (a broken object, say a loose object a crash left empty, fails one checkout, not every later one). So a job that
+checks out the same commit again, detached, or that fetches with `--filter` or `--depth` after its checkout, costs
+the next checkout one full fetch ("Job shapes that gain nothing" in the README). The kept objects are not hashed
+again, and what one job fetched or wrote stays readable by the next: see "Accepted risk" in
+[its README](actions/git-clean/README.md#keep-the-object-store). Opt-in: nothing changes for a caller that does not
+set it.
+
 ### root-cause: a new action for bug-fix pull request bodies (#864)
 
 [root-cause](actions/root-cause/README.md) reads a pull request that carries a bug label or links a bug or flaky-test
