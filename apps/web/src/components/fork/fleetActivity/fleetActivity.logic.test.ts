@@ -1,7 +1,7 @@
 // Fork (fleet activity): what an orchestrator's side panel shows in place of the lineage panel.
 // Each test names the question it answers.
 import type { ResolvedThreadRoles } from "@t3tools/client-runtime/state/thread-roles";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ProviderDriverKind, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -9,10 +9,12 @@ import {
   type FleetThread,
   fleetActivityView,
   fleetCountsText,
+  fleetRemoteTasks,
   gardenerRunText,
 } from "./fleetActivity.logic";
 
 const here = EnvironmentId.make("env-here");
+const off = EnvironmentId.make("env-off");
 const far = EnvironmentId.make("env-far");
 const game = ProjectId.make("project-game");
 
@@ -96,7 +98,7 @@ const MACHINES: ReadonlyArray<FleetMachineInput> = [
     ],
   },
   { environmentId: far, label: "far", online: true },
-  { environmentId: EnvironmentId.make("env-off"), label: "laptop", online: false },
+  { environmentId: off, label: "laptop", online: false },
 ];
 const ref = (id: string, environmentId = here) => ({
   environmentId,
@@ -148,7 +150,7 @@ describe("fleetActivityView", () => {
           ],
         },
       ],
-      offline: ["laptop"],
+      offline: [{ environmentId: off, label: "laptop", tasks: [] }],
       running: 4,
       queued: 2,
     });
@@ -207,5 +209,58 @@ describe("fleetActivityView", () => {
     expect(withQueue({ ...queue([]), more: 4, note: "2 item files over 64 KB left out." })).toBe(
       "2 item files over 64 KB left out. 4 more queued, not listed.",
     );
+  });
+});
+
+describe("a task on an offline machine (fork issue 1599)", () => {
+  const claude = ProviderDriverKind.make("claudeAgent");
+  const remote = (threadId: string, status: string, environmentId = off) => ({
+    status,
+    title: null,
+    providerInstanceId: "claudeAgent",
+    remoteChild: { environmentId, threadId: ThreadId.make(threadId), title: `task ${threadId}` },
+  });
+
+  it("is listed under its machine with the record's icon, while the machine is offline", () => {
+    const records = [
+      remote("stuck", "running"),
+      remote("done", "completed"),
+      { status: "running", title: "local", providerInstanceId: "claudeAgent" },
+    ];
+    const tasks = fleetRemoteTasks(records, () => claude);
+    const shown = (machines: ReadonlyArray<FleetMachineInput>) =>
+      fleetActivityView({
+        open: { environmentId: here, threadId: ThreadId.make("lead") },
+        shells: SHELLS,
+        roles: ROLES,
+        machines,
+        remoteTasks: tasks,
+      });
+    expect(shown(MACHINES)?.offline).toEqual([
+      {
+        environmentId: off,
+        label: "laptop",
+        tasks: [
+          {
+            environmentId: off,
+            threadId: ThreadId.make("stuck"),
+            title: "task stuck",
+            driver: claude,
+            status: "running",
+          },
+        ],
+      },
+    ]);
+    // The machine comes back: no offline row; its thread shows from its own shell instead.
+    const back = MACHINES.map((machine) =>
+      machine.environmentId === off ? { ...machine, online: true } : machine,
+    );
+    expect(shown(back)?.offline).toEqual([]);
+  });
+
+  it("keeps only each thread's latest record, so a reopened then finished task leaves", () => {
+    expect(
+      fleetRemoteTasks([remote("again", "running"), remote("again", "completed")], () => claude),
+    ).toEqual([]);
   });
 });

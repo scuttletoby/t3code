@@ -149,7 +149,7 @@ Two differences that come from the method, not the lane (both keep the gate at "
 ## Work panel rows
 
 `ci-lane status --json` prints one row per job of each open head (commit, what, part, attempt, state, start, time,
-note): the rows the T3 work panel (#1136) shows.
+note), for a CI view (T3's work panel, #1136, no longer shows CI since #1572).
 
 ## Config
 
@@ -270,7 +270,6 @@ their lease; a done one keeps its runner user until a tick reads it, or by hand
 - Creating the CI App and its installation, the sudoers rule, and enabling the timer (owner steps, above).
 - Phase 2b check: `workflows` includes `.github/scripts/fork-fleet-refresh.test.py`, which needs a systemd user
   manager (`systemd-run --user`); it must run, not skip, inside the fleet sandbox before that part counts.
-- The T3 work panel side of the rows (#1136).
 
 ## Tests
 
