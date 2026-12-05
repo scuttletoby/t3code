@@ -685,6 +685,23 @@ def ansi_c(s):
     return ANSI.sub(one, s)
 
 
+HARMLESS_GLOB = re.compile(r'[^\s$`\'"\\/=<>;&|(){}#~]*[*?[][^\s$`\'"\\/=<>;&|(){}#~]*')
+
+
+def case_head(cmd):
+    """A command's plain words (None for any other word) and where its command word is (reserved words skipped)."""
+    plain = [w[0][1] if len(w) == 1 and w[0][0] == 'L' and not w[0][2] else None for w in cmd['words']]
+    return plain, next((k for k, w in enumerate(plain) if w not in RESERVED), len(plain))
+
+
+def case_opens(cmd):
+    """Whether a command `case W in ..` opens a pattern list: `case` its command word, not a `for` loop's variable,
+    and no redirection (`>x case W in` runs a command named case, #1723)."""
+    plain, k = case_head(cmd)
+    return plain[k:k + 1] == ['case'] and plain[k + 2:k + 3] == ['in'] and plain[k - 1:k] != ['for'] and \
+        not cmd['redirs']
+
+
 class Lex:
     """Shell text as a shell splits it. cmds: one dict per simple command with words (lists of pieces), redirs
     [(operator, word)] and docs [heredoc body]. A piece is (kind, text, quoted): L literal text, V a $NAME, H text
@@ -804,13 +821,31 @@ class Lex:
             self.groups.pop()
         if self.cur['words'] or self.cur['redirs'] or any(c is self.cur for _, c, _ in self.pending):
             self.cmds.append(self.cur)
-            plain = [w[0][1] if len(w) == 1 and w[0][0] == 'L' and not w[0][2] else None for w in self.cur['words']]
-            k = next((k for k, w in enumerate(plain) if w not in RESERVED), len(plain))
-            if plain[k:k + 1] == ['case'] and plain[k + 2:k + 3] == ['in']:
+            plain, k = case_head(self.cur)
+            if case_opens(self.cur):
                 self.pat_from = len(self.cmds) - 1   # `case W in a|b)`: the list starts in this command
             elif plain[k:k + 1] == ['esac']:
                 self.pat_from = None
         self.cur = self.new()
+
+    def pattern_paren(self, i):
+        """Whether the `(` at i is the optional opening paren of a `case` pattern (`case $i in (c*)`), which opens no
+        group (#1722). Fail-safe (#1723): only outside any ( .. ) group, right where a pattern list starts (in a
+        `case W in` command, or after `;;` or `case W in` + a line break), and only when the text up to the next `)`
+        is one glob word that pattern_only() lets the loop scans skip, with no `|`, `<`, `>`, `&` or `(` after it.
+        A wrong guess here can then only mark such a word a pattern; anything else opens a group, as on main."""
+        if self.depth or self.word is not None or self.cur['redirs']:
+            return False
+        if self.cur['words']:
+            plain, k = case_head(self.cur)
+            if not (case_opens(self.cur) and len(plain) == k + 3):
+                return False
+        elif not (self.pat_from == len(self.cmds) or self.cmds and self.pat_from == len(self.cmds) - 1 and
+                  case_opens(self.cmds[-1]) and len(case_head(self.cmds[-1])[0]) == case_head(self.cmds[-1])[1] + 3):
+            return False
+        j = self.t.find(')', i + 1)
+        return j > 0 and bool(HARMLESS_GLOB.fullmatch(self.t[i + 1:j].strip(' \t'))) and \
+            self.t[j + 1:].lstrip(' \t')[:1] not in tuple('|&<>(')
 
     def run(self):
         t, n, i = self.t, self.n, 0
@@ -916,6 +951,8 @@ class Lex:
                     self.subs.append(t[i + 1:j])
                     self.word = None
                     i = j + 1
+                elif self.pattern_paren(i):
+                    i += 1   # `case $i in (c*)`: read as `c*)`
                 else:
                     self.end_cmd()
                     self.depth += 1
@@ -929,8 +966,8 @@ class Lex:
                     self.groups.pop() if self.groups else None
                     self.shells.pop() if self.shells else None
                     self.closed = True
-                else:
-                    self.cur['pat'] = True
+                else:   # pat_list: a list is open (`case W in`, `;;`), not a stray `)` after `esac` (pattern_only)
+                    self.cur['pat'], self.cur['pat_list'] = True, self.pat_from is not None or case_opens(self.cur)
                     self.end_cmd()
                     # `*/*|*\\*)`: the alternatives before the last are patterns too, not a pipe into it (a pnpm
                     # bin shim's `case` ran `*/*` as a command: every executable file below the folder). Only
@@ -938,7 +975,7 @@ class Lex:
                     k = len(self.cmds) - 2
                     while self.pat_from is not None and k >= self.pat_from and self.cmds[k].get('pipe') and \
                             not self.cmds[k].get('pat'):
-                        self.cmds[k]['pat'], self.cmds[k]['pipe'] = True, False
+                        self.cmds[k]['pat'], self.cmds[k]['pat_list'], self.cmds[k]['pipe'] = True, True, False
                         k -= 1
                     self.pat_from = None
                 i += 1
@@ -8559,8 +8596,23 @@ def loop_runs_lines(runs, k):
         if depth <= 0:
             break
         j -= 1
-    span = [(t, runs[i][0]['words']) for i in range(max(j, 0), k + 1) for t in runs[i][1] if t]
+    span = [(t, runs[i][0]['words']) for i in range(max(j, 0), k + 1) if not pattern_only(runs[i][0])
+            for t in runs[i][1] if t]
     return any(read_like(t) for t, _ in span) and any(hidden_runner(t, w) for t, w in span)
+
+
+def pattern_only(cmd):
+    """Whether the loop scans may skip a command as a `case` pattern (#1722: `completed*)` is matched, never run; its
+    glob is no made command word). Fail-safe (#1723): the parser marked it a pattern while a list was open, and it is
+    one glob word (after `case W in` in the same command) with no $, `, quote, /, =, ~, braces or redirection, so
+    that it runs nothing the loop made even if the parser guessed wrong. Any other `pat` command is read as on main."""
+    if not cmd.get('pat_list') or cmd['redirs'] or cmd['docs'] or cmd.get('made') or cmd.get('psubs'):
+        return False
+    plain, k = case_head(cmd)
+    words = cmd['words'][k + 3:] if case_opens(cmd) else cmd['words'] if k == 0 else []
+    if len(words) != 1 or any(p[0] != 'L' or p[2] for p in words[0]):
+        return False
+    return bool(HARMLESS_GLOB.fullmatch(''.join(p[1] for p in words[0])))
 
 
 def loop_body_runs(runs, k):
@@ -8570,7 +8622,8 @@ def loop_body_runs(runs, k):
     while j < len(runs) and runs[j][0].get('src') == src and runs[j][0].get('sub') == sub:
         toks = runs[j][1][0] if runs[j][1] else []
         lead = list(itertools.takewhile(lambda t: t in LEAD | CLOSERS, toks))
-        if j > k and any(hidden_runner(t, runs[j][0]['words']) for t in runs[j][1] if t):
+        if j > k and not pattern_only(runs[j][0]) and any(hidden_runner(t, runs[j][0]['words'])
+                                                          for t in runs[j][1] if t):   # a glob pattern runs nothing
             return True
         depth += sum(t in OPENERS for t in lead) - sum(t in CLOSERS - {'}'} for t in lead)
         if depth <= 0 and j > k:
