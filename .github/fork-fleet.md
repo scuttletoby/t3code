@@ -641,8 +641,10 @@ chmod 600 /etc/fork-fleet/launch.conf
 #   JOB_SWAP_MAX_MB     MemorySwapMax (0): a job never fills the host's swap.
 #   JOB_CPU_WEIGHT      CPUWeight, 1 to 10000 (50): half a normal unit's CPU share when the host is busy.
 #   JOB_CPU_QUOTA       CPUQuota in percent, 100 = one CPU (empty: no cap).
-#   JOB_OOM_SCORE_ADJUST  OOMScoreAdjust, 1 to 1000 (500): should the host itself run out of memory, the kernel
-#                       kills a job before any of the host's own processes. OOMPolicy=kill: then the whole job.
+#   JOB_OOM_SCORE_ADJUST  The job's oom_score_adj, 1 to 1000 (500): should the host itself run out of memory, the
+#                       kernel kills a job before any of the host's own processes. OOMPolicy=kill: then the whole job.
+#                       The job raises it itself as it starts, not systemd: a score root sets is also the lowest the
+#                       job may set, which fails tests of code that sets a lower one of its own.
 
 # 5. The dispatcher, for the vm pool only.
 cat > /etc/systemd/system/t3code-fleet-dispatcher.service <<'EOF'

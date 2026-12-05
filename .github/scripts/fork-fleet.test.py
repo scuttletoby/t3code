@@ -25,6 +25,8 @@ sys.dont_write_bytecode = True   # importing fork-fleet.py must not leave __pyca
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 LAUNCH = os.path.join(HERE, 'fork-fleet-launch.sh')
+with open(LAUNCH) as _f:
+    OOM_RAISE = re.search(r"^OOM_RAISE='([^']*)'$", _f.read(), re.M).group(1)   # how a job unit starts its job
 
 
 def job_paths():
@@ -1742,7 +1744,12 @@ class Launcher(unittest.TestCase):
     USERS = ('nobody', 'daemon')   # two slots: two users of their own (in CI and here, each in its own group only)
     # A job unit's own limits with no JOB_* settings: (16000 MB MemTotal - 2048 RESERVE_MB) / 2 RUNNER_USERS.
     LIMITS = ('-p', 'MemoryMax=6976M', '-p', 'MemoryHigh=6278M', '-p', 'MemorySwapMax=0M', '-p', 'CPUWeight=50',
-              '-p', 'CPUQuota=', '-p', 'OOMScoreAdjust=500', '-p', 'OOMPolicy=kill')
+              '-p', 'CPUQuota=', '-p', 'OOMPolicy=kill')
+
+    @staticmethod
+    def job(*command, score='500'):
+        """What a job unit runs: the job raises its own OOM score (the launcher's OOM_RAISE), then execs `command`."""
+        return ['--', '/bin/bash', '-c', OOM_RAISE, 'fork-fleet-job', score, *command]
     NAME = 'fleet-vm-t3code-11'
     JIT = 'SklUc2VjcmV0'
     INPUT = f'ACTIONS_RUNNER_INPUT_JITCONFIG={JIT}\nFORK_FLEET_RUN=5\nFORK_FLEET_ATTEMPT=1\n'
@@ -1880,7 +1887,7 @@ class Launcher(unittest.TestCase):
                                 *self.sandbox('nobody', f'{run_dir}/{self.NAME}.root', dest),
                                 '-p', f'ReadWritePaths={dest}', *self.LIMITS,
                                 '-p', 'RuntimeMaxSec=3600', '-p', 'TimeoutStopSec=90',
-                                '-p', 'TimeoutAbortSec=90', '--', f'{dest}/run.sh'])
+                                '-p', 'TimeoutAbortSec=90', *self.job(f'{dest}/run.sh')])
         # HOME and TMPDIR inside the copy, which goes once its unit is gone: nothing of a job reaches the next one.
         self.assertEqual(self.rec_text('env'), self.INPUT + f'HOME={dest}/home\nTMPDIR={dest}/tmp\n'
                                                             f'ACTIONS_RUNNER_HOOK_JOB_STARTED={self.hook}\n')
@@ -1902,18 +1909,23 @@ class Launcher(unittest.TestCase):
 
     def test_a_job_unit_gets_memory_cpu_and_oom_limits_of_its_own(self):
         """Fix 2: a job that runs away is held (MemoryHigh, CPUWeight), killed alone (MemoryMax, no swap, OOMPolicy=kill)
-        and, should the host itself run out, killed before the host's own processes (OOMScoreAdjust). launch.conf sets
-        each; a value that would let a job outlive the host's own work, or that is not a number, refuses every start.
+        and, should the host itself run out, killed before the host's own processes (the job raises its own OOM score
+        as it starts: test_a_job_raises_its_own_oom_score_and_runs_whatever_the_write_says). launch.conf sets each; a
+        value that would let a job outlive the host's own work, or that is not a number, refuses every start.
         State: each start reads the conf and MemTotal again, so a changed setting reaches the next job."""
         def limits():
-            return [w for w in self.rec_text('systemd-run').splitlines() if w.split('=')[0] in {
+            args = self.rec_text('systemd-run').splitlines()
+            return [w for w in args if w.split('=')[0] in {
                 'MemoryMax', 'MemoryHigh', 'MemorySwapMax', 'CPUWeight', 'CPUQuota', 'OOMScoreAdjust', 'OOMPolicy'}]
         self.conf(JOB_MEMORY_MAX_MB='4096', JOB_SWAP_MAX_MB='512', JOB_CPU_WEIGHT='20', JOB_CPU_QUOTA='300',
                   JOB_OOM_SCORE_ADJUST='1000')
         got = self.launch('start', self.NAME, stdin=self.INPUT)
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertEqual(limits(), ['MemoryMax=4096M', 'MemoryHigh=3686M', 'MemorySwapMax=512M', 'CPUWeight=20',
-                                    'CPUQuota=300%', 'OOMScoreAdjust=1000', 'OOMPolicy=kill'])
+                                    'CPUQuota=300%', 'OOMPolicy=kill'])
+        args = self.rec_text('systemd-run').splitlines()
+        self.assertEqual(args[args.index('--'):], self.job(f"{self.path(f'var/runners/{self.NAME}')}/run.sh",
+                                                           score='1000'))
         refused = {'JOB_OOM_SCORE_ADJUST': ['0', '-500', '1001', 'x'], 'JOB_CPU_WEIGHT': ['0', '10001', '08'],
                    'JOB_CPU_QUOTA': ['0', '50.5', '1%'], 'JOB_MEMORY_MAX_MB': ['1e3', '-1', '012'],
                    'JOB_SWAP_MAX_MB': ['', 'all']}
@@ -1941,6 +1953,34 @@ class Launcher(unittest.TestCase):
                 self.assertIn(why, got.stderr)
                 self.assertIsNone(self.rec_text('systemd-run'))
 
+
+    def test_a_job_raises_its_own_oom_score_and_runs_whatever_the_write_says(self):
+        """Issue #1635: the job unit has no OOMScoreAdjust= (a score root sets is also the lowest the job may ever set,
+        so a test of code that sets a lower score of its own fails); the job raises its own score as it starts, as its
+        own user, and execs the job in the same process with its arguments. A write that fails still runs the job,
+        with one line said. State: each start runs the wrapper anew; a unit from an older launcher had
+        OOMScoreAdjust=, ended, and is gone (collected) or only read (a lane's), never reused."""
+        with open('/proc/self/oom_score_adj') as f:
+            start = int(f.read())
+        show = ('printf "%s\\n" "$$" "$(cat /proc/self/oom_score_adj)" "$@"; '
+                'echo "$0" >/proc/self/oom_score_adj && cat /proc/self/oom_score_adj')
+        for score in ('500', 'x'):   # x: a write the kernel refuses (the conf never allows it, but it shows a refusal)
+            with self.subTest(score=score):
+                job = self.job('/bin/sh', '-c', show, str(start), 'a b', '$HOME', score=score)[1:]
+                proc = subprocess.Popen(job, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                out, err = proc.communicate(timeout=30)
+                self.assertEqual(proc.returncode, 0, err)
+                pid, now, *args, back = out.splitlines()
+                self.assertEqual(int(pid), proc.pid)   # exec: the job is the unit's main process, not a child
+                self.assertEqual(args, ['a b', '$HOME'])
+                if score == 'x':
+                    self.assertEqual(int(now), start)
+                    self.assertEqual(err.splitlines(), [f'fork-fleet: could not set the job oom_score_adj to x: '
+                                                        f'it runs with {start}'])
+                else:
+                    self.assertEqual((int(now), err), (500, ''))
+                # The minimum stays where it was: the job sets its starting score again (an agent's lower one, #1635).
+                self.assertEqual(int(back), start)
     def test_start_kills_a_unit_whose_applied_stop_timeouts_are_over_stop_max(self):
         """Issues #365 item 1, #636: start reads what systemd really applies to the unit it just started (a drop-in or a
         default can change what it asked for) and kills the unit, stops it and refuses the start when either stop
@@ -3117,7 +3157,7 @@ class Launcher(unittest.TestCase):
             '-p', f'EnvironmentFile={run_dir}/{self.LANE_NAME}.env',
             *self.sandbox('nobody', f'{run_dir}/{self.LANE_NAME}.root', dest), '-p', f'ReadWritePaths={dest}',
             *self.LIMITS, '-p', 'RuntimeMaxSec=3600', '-p', 'TimeoutStopSec=90', '-p', 'TimeoutAbortSec=90',
-            '--', '/bin/bash', '/fork-lane-job.sh'])
+            *self.job('/bin/bash', '/fork-lane-job.sh')])
         self.assertEqual(self.rec_text('env'), self.LANE_INPUT + f'FORK_LANE_REPO={self.LANE_REPO}\n'
                                                                  f'HOME={dest}/home\nTMPDIR={dest}/tmp\n')
         self.assertEqual(sorted(os.listdir(dest)), ['home', 'tmp'])
