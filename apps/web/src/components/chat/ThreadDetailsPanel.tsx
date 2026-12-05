@@ -23,7 +23,6 @@ import { OpenInPicker } from "./OpenInPicker";
 import { ThreadDetailsMachineLoad } from "./ThreadDetailsMachineLoad";
 import { ThreadAutomationsPanel } from "./ThreadAutomationsPanel";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
-import { ForkWorkPanel } from "../fork/workPanel/ForkWorkPanel"; // Fork (work panel)
 import * as ForkFleet from "../fork/fleetActivity/ForkFleetActivity"; // Fork (fleet activity)
 import { ThreadRepositorySections } from "./ThreadRepositorySections";
 import { ThreadServersPanel } from "./ThreadServersPanel";
@@ -330,7 +329,6 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           <>
             <div className="group/details-items">
               <ThreadDetailsBlocks order={order} blocks={blocks} density={density} />
-              <ForkWorkPanel {...props} density={density} />
               <ForkFleet.ForkFleetActivity {...props} density={density} />
 
               {/* Shown only when no section above has content, so an emptied card can be refilled. */}
