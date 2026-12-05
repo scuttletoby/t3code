@@ -37,6 +37,10 @@ function scope() {
       members: [],
       environmentIds: environments.map(({ environmentId }) => environmentId),
     },
+    search: {},
+    singleEnvironment: true,
+    groups: [],
+    selectScope: vi.fn(),
     environments,
     connectedEnvironments: environments,
     environment: environments[0] ?? null,
@@ -75,6 +79,11 @@ vi.mock(import("../../../state/environments"), async (original) => ({
 vi.mock(import("../../../state/entities"), async (original) => ({
   ...(await original()),
   useThreadShells: (() => [{ id: "thread-1", title: "Fix the login page" }]) as never,
+  useProjects: (() => []) as never,
+}));
+vi.mock(import("@tanstack/react-router"), async (original) => ({
+  ...(await original()),
+  useNavigate: (() => vi.fn()) as never,
 }));
 vi.mock(import("../../../state/session"), async (original) => ({
   ...(await original()),
@@ -82,7 +91,9 @@ vi.mock(import("../../../state/session"), async (original) => ({
     new Set(environments.map(({ environmentId }) => environmentId))) as never,
 }));
 
-import { HandoffSettings } from "./HandoffSettings";
+import { SettingsSection } from "../settingsLayout";
+import { ForkSettingsPanel } from "./ForkSettingsPanel";
+import { HandoffAdvancedRows, HandoffPrimaryRows } from "./HandoffSettings";
 import { PlaytestSettings } from "./PlaytestSettings";
 import { UpdatesSettings } from "./UpdatesSettings";
 
@@ -126,10 +137,19 @@ describe("UpdatesSettings", () => {
   });
 });
 
+function HandoffRowsPanel() {
+  return (
+    <SettingsSection id="handoff-section" title="Handoff instead of compaction">
+      <HandoffPrimaryRows isProjectScope={false} />
+      <HandoffAdvancedRows isProjectScope={false} />
+    </SettingsSection>
+  );
+}
+
 describe("HandoffSettings", () => {
   it("writes the whole value with the new mode, and adds a thread by id", async () => {
     setup({});
-    await using screen = await render(<HandoffSettings isProjectScope={false} />);
+    await using screen = await render(<HandoffRowsPanel />);
     const empty = state.settings.handoff;
 
     await userEvent.click(screen.getByRole("combobox", { name: "Handoff mode" }));
@@ -147,10 +167,10 @@ describe("HandoffSettings", () => {
     state.update.mock.calls[1]![1]?.onSaved?.();
     await expect.element(threadId).toHaveValue("");
 
-    // HO6: the role threads' own mode.
+    // HO6: the role threads' own mode (defaults to Handoff; switch it to Off).
     await userEvent.click(screen.getByRole("combobox", { name: "Handoff mode for role threads" }));
-    await userEvent.click(page.getByRole("option", { name: "Handoff" }));
-    expect(state.update.mock.calls[2]![0]).toEqual({ handoff: { ...empty, roles: "handoff" } });
+    await userEvent.click(page.getByRole("option", { name: "Off" }));
+    expect(state.update.mock.calls[2]![0]).toEqual({ handoff: { ...empty, roles: "off" } });
   });
 
   it("greys out every control of a locked handoff, the thread list and command too", async () => {
@@ -158,7 +178,7 @@ describe("HandoffSettings", () => {
       { handoff: { mode: "handoff", threads: { "thread-1": "compact" } } },
       { organization: "Example Corp", lockedSettings: ["handoff"] },
     );
-    await using screen = await render(<HandoffSettings isProjectScope={false} />);
+    await using screen = await render(<HandoffRowsPanel />);
 
     await expect.element(screen.getByText("Fix the login page")).toBeVisible();
     for (const selector of [
@@ -178,7 +198,7 @@ describe("HandoffSettings", () => {
 
   it("lists a stored thread by its title and removes it", async () => {
     setup({ handoff: { mode: "handoff", threads: { "thread-1": "compact" } } });
-    await using screen = await render(<HandoffSettings isProjectScope={false} />);
+    await using screen = await render(<HandoffRowsPanel />);
 
     await expect.element(screen.getByText("Fix the login page")).toBeVisible();
     await userEvent.click(
@@ -243,5 +263,115 @@ describe("PlaytestSettings", () => {
     expect(state.update.mock.calls[0]![0]).toEqual({
       playtest: decodeServerSettings({}).playtest,
     });
+  });
+});
+
+describe("ForkSettingsPanel", () => {
+  it("groups primary settings into scannable sections and keeps rarely changed settings under collapsed Advanced", async () => {
+    setup({});
+    await using screen = await render(<ForkSettingsPanel />);
+
+    // Primary sections are visible immediately.
+    await expect.element(screen.getByRole("heading", { name: "Overview" })).toBeVisible();
+    await expect.element(screen.getByRole("heading", { name: "Agents & capacity" })).toBeVisible();
+    await expect
+      .element(screen.getByRole("heading", { name: "Threads, reviews & updates" }))
+      .toBeVisible();
+    await expect.element(screen.getByRole("heading", { name: "Interface" })).toBeVisible();
+
+    // Rarely changed settings sit inside the collapsed Advanced disclosure.
+    const advanced = screen.getByRole("button", { name: /^Advanced Models,/ });
+    await expect.element(advanced).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("heading", { name: "Playtest sessions" }).query()).toBeNull();
+
+    // Expanding Advanced reveals them.
+    await userEvent.click(advanced);
+    await expect.element(advanced).toHaveAttribute("aria-expanded", "true");
+    await expect.element(screen.getByRole("heading", { name: "Playtest sessions" })).toBeVisible();
+    await expect.element(screen.getByRole("heading", { name: "Tool profiles" })).toBeVisible();
+  });
+
+  it("saves and resets handoff controls on the Fork page while preserving other handoff fields", async () => {
+    setup({
+      handoff: {
+        mode: "handoff",
+        roles: "compact",
+        source: "none",
+        sizeTokens: 100_000,
+        threads: { "thread-1": "compact" },
+      },
+    });
+    await using screen = await render(<ForkSettingsPanel />);
+    const initial = state.settings.handoff;
+
+    // Save a primary change on the Fork page: other fields (sizeTokens, source, threads) stay intact.
+    await userEvent.click(screen.getByRole("combobox", { name: "Handoff mode for role threads" }));
+    await userEvent.click(page.getByRole("option", { name: "Off" }));
+    expect(state.update.mock.calls[0]![0]).toEqual({
+      handoff: { ...initial, roles: "off" },
+    });
+
+    // Resetting mode restores only mode to default, keeping roles, source, sizeTokens, and threads.
+    await userEvent.click(screen.getByRole("button", { name: "Reset handoff mode to default" }));
+    expect(state.update.mock.calls[1]![0]).toEqual({
+      handoff: { ...initial, mode: "off" },
+    });
+
+    // Resetting roles restores only roles to default, keeping mode, source, sizeTokens, and threads.
+    await userEvent.click(
+      screen.getByRole("button", { name: "Reset role threads handoff mode to default" }),
+    );
+    expect(state.update.mock.calls[2]![0]).toEqual({
+      handoff: { ...initial, roles: "handoff" },
+    });
+
+    // Expanding Advanced and removing a thread override also preserves every other handoff field.
+    await userEvent.click(screen.getByRole("button", { name: /^Advanced Models,/ }));
+    await userEvent.click(
+      screen.getByRole("button", { name: "Remove the handoff mode of thread thread-1" }),
+    );
+    expect(state.update.mock.calls[3]![0]).toEqual({
+      handoff: { ...initial, threads: {} },
+    });
+  });
+
+  it("opens Advanced and focuses the mounted row when a settings search targets an advanced row", async () => {
+    setup({});
+    await using screen = await render(<ForkSettingsPanel />, {
+      router: "/settings/fork#playtest",
+    });
+
+    const advanced = screen.getByRole("button", { name: /^Advanced Models,/ });
+    await expect.element(advanced).toHaveAttribute("aria-expanded", "true");
+    await expect.element(screen.getByRole("heading", { name: "Playtest sessions" })).toBeVisible();
+    await vi.waitFor(() => {
+      expect(document.activeElement?.id).toBe("playtest");
+    });
+  });
+
+  it("clarifies the agent slots switch accessible name when mode is enforce with typed limits off", async () => {
+    setup({ agentSlots: { enabled: false, mode: "enforce" } });
+    await using screen = await render(<ForkSettingsPanel />);
+
+    const toggle = screen.getByRole("switch", {
+      name: "Apply typed agent slot limits (capacity rule stays active)",
+    });
+    await expect.element(toggle).toBeVisible();
+    await expect.element(toggle).not.toBeChecked();
+  });
+
+  it("preserves Same as above for legacy omitted handoff.roles when changing ordinary mode", async () => {
+    setup({ handoff: { mode: "off", sizeTokens: 100_000 } });
+    await using screen = await render(<ForkSettingsPanel />);
+
+    const rolesTrigger = screen.getByRole("combobox", { name: "Handoff mode for role threads" });
+    await expect.element(rolesTrigger).toHaveTextContent("Same as above");
+
+    await userEvent.click(screen.getByRole("combobox", { name: "Handoff mode" }));
+    await userEvent.click(page.getByRole("option", { name: "Handoff" }));
+    const savedHandoff = (state.update.mock.calls[0]![0] as { handoff: Record<string, unknown> })
+      .handoff;
+    expect(savedHandoff.mode).toBe("handoff");
+    expect("roles" in savedHandoff).toBe(false);
   });
 });

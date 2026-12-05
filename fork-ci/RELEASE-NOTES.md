@@ -13,6 +13,22 @@ nothing.
 
 ## After ci/v14
 
+### pr-queue and head-check: `pin_only`, a review class for a change that only moves the fork CI pin (#1714)
+
+With the optional `review.pin_only` key (`{"lenses": [...]}`), a pull request whose every changed line moves the fork
+CI pin (a job's or step's `uses: ...@<sha> # ci/vN`, the pin workflow's runtime checkout `ref:`,
+`.github/fork-ci.json`, `.t3code/project.json`, and the `uses` of a `reusable` or `actions` entry in
+`.github/checkout-state.json`, moved to the pin file's new sha (#1719); sha and tag only, one move up for all, of the
+fork CI repository the base names) takes those lenses instead of the critical lenses its workflow files need; a rule of the project's own
+that matches the files keeps its lenses. The gate reads both sides of each such file and where each line sits in the
+workflow's YAML; anything it cannot prove is a pin swap, or a file the base changed since the branch point, is judged
+by path as before, and the summary says why. The gate does not check that the sha is the tag's release commit: the
+`pin_only` lens's prompt must ask for that. The review kit's `plan --base` judges it the same way. Without the key
+nothing changes.
+
+**Upgrade**: nothing. To use it, add the key only once the gate's pin is at a release that has it: an older gate
+refuses the unknown key, and so every head (an older T3 app's lens tools refuse that config the same way).
+
 ### git-clean: `keep-objects`, a wipe that keeps the git object store (#428)
 
 With `keep-objects: true` (or `FORK_CI_GIT_CLEAN_KEEP_OBJECTS=true` in a runner's environment), git-clean keeps each
@@ -27,6 +43,22 @@ the next checkout one full fetch ("Job shapes that gain nothing" in the README).
 again, and what one job fetched or wrote stays readable by the next: see "Accepted risk" in
 [its README](actions/git-clean/README.md#keep-the-object-store). Opt-in: nothing changes for a caller that does not
 set it.
+
+### weakened-tests: a run for an older head leaves the comment alone (#1447)
+
+Before it posts or edits the report comment, the step reads the pull request and checks that the run's `head` is still
+its head. A run for an older head (a manual re-run of an old run, a run whose head a push replaced while it ran) writes
+only its job summary and logs "comment left alone"; the newer head's run writes the comment. A pull request that cannot
+be read leaves the comment alone too, with a warning. The `head` input must be the full SHA (the default is).
+
+### fleet-route: `upstream_sync` is refused together with `"private": true` (#1626)
+
+The upstream-sync check reads the sync tags anonymously, which a private repository refuses, so such a config refused
+every push run with "cannot be told". The config check now says so.
+
+**Upgrade:** a private repository whose fleet config has an `upstream_sync` block drops it before the move (a private
+repository has no anonymous sync check to make). Otherwise the route step and the dispatcher stop on the config error,
+and the run's jobs take the caller's fallback label ([fleet-route README](actions/fleet-route/README.md), step 3).
 
 ### root-cause: a new action for bug-fix pull request bodies (#864)
 

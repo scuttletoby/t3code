@@ -4,16 +4,17 @@ Fork only. This fork is T3 Code with a thin set of changes on top; every change 
 [FORK_CHANGES.md](../../FORK_CHANGES.md). This page says where fork settings live (each setting has
 its own page in [settings/](settings/README.md)), then how to install the fork today.
 
-The rule: a machine whose settings never name a fork setting behaves as upstream's T3 Code. Every
-fork switch is off by default, except one read-only refresh of usage limits.
+The rule: non-personal fork defaults match the working setup so a fresh install behaves like it out of
+the box, while per-machine and personal settings stay unset by default. Every fork setting, its
+default and where it was decided are on its own page in [settings/](settings/README.md).
 
 ## Where settings live
 
 Server settings are in `settings.json` in the server's `userdata` folder (by default
 `~/.t3/userdata/settings.json`). The server reads the file again when it changes; no restart is
-needed. Fork settings also have rows on the app's own **Settings → Fork** page (named on each setting's page), grouped by
-what a person wants to do (plan usage and machine load, waiting, models and tools, then one section each for handoff,
-review rules, assistant, playtest sessions and updates), rare options folded under **Advanced**, and one line per
+needed. Fork settings also have rows on the app's own **Settings → Fork** page (named on each setting's page), grouped into
+a few scannable sections (Overview, Agents & capacity, Threads, reviews & updates, and Interface), with
+rarely changed settings and tuning folded under one collapsed **Advanced** section, and one line per
 feature at the top saying whether it is on, by the same rules as the fork report below
 (on a server, a project's override or one thread's handoff entry counts too). A project's overrides are set in **Settings** with that project chosen at the top ("Applying settings
 for …", see [project settings](../user/project-settings.md)).

@@ -108,9 +108,20 @@ without printing it).
   rule (...) does not end in an MB number to replace"); a machine with no capacity rule checks nothing, for this
   item as for every other. A bad value (0, a negative or fractional number, a string) refuses the item when it is
   read (logged once, kept). Items without it are checked with the kind's rule as before.
+- `repo` (optional, `"owner/name"`): the repository the item's PRs live in (its `pr`, `prs` and `readyWhen` PR).
+  Default: the config's `repo`, so an item without it behaves exactly as before. Every PR read of the item asks
+  this repository (`gh pr view -R <repo>`, its check runs), so `example/lib#7` and the config's `#7` are two PRs and
+  never confused (case does not matter). The item also runs only in a project for this repository, never in
+  another (see `projects` in [Config](#config)): a machine with none is skipped ("`north` has no project for
+  example/lib (its "projects")"), and the item waits for one that has it. A repository gh's token cannot read holds
+  only that item, logged once ("waiting `<id>`: PR example/private#7 unreadable (...); can gh's token here read
+  example/private?"); the other items start as before. `slot-filler add` refuses an item that no allowed machine
+  has a project for.
 - `issue` (optional, a whole number above 0): the issue or pull request the item is for, in the parent's project's
   repository; without it, the item's `pr`. It is sent as the start's `issue`, so T3's pacing gate lets the task through
   while its account is ahead of pace when that issue carries a `usagePacingExempt.issueLabels` label (fork issue #1638).
+  Only when the item's `repo` is the parent's project's repository (the parent's `repo` in `parents`, else the
+  config's): another repository's number would name another issue there, so none is sent.
 - `parentThreadId` (optional): the thread the child reports to (see [Several parent threads](#several-parent-threads)).
   Default: the config's `parentThreadId`. `parentEnvironmentId` (optional): the environment that thread lives on;
   only this T3's own (the config's `environmentId`) is taken.
@@ -148,6 +159,11 @@ per workstream, that each queue their own work and get their own children's resu
 - **One pool:** slots, caps, memory, usage pacing and priority are shared: the filler counts the children of every
   parent it knows (the config's, the `parents` list, and each queued, backlog, in-flight and started item's) and
   places the items of all parents in the one order (priority, then age).
+- **Another project's orchestrator** (its PRs in another repository): its entry in `parents` names that repository,
+  `{"id": "<thread id>", "name": "lib", "repo": "example/lib"}`, and its items set `"repo": "example/lib"`. A child
+  on the server's own machine runs in its parent thread's project, so it starts there only when the item's `repo`
+  is its parent's (`parents[].repo`, else the config's `repo`); a linked machine needs that repository in its
+  `projects`.
 - **Who is allowed:** with a `parents` list (`[{"id": "<thread id>", "name": "<workstream>"}]`) only the threads it
   names, and the config's, may be named; an item naming another is refused and kept ("its parent thread X is not
   in the config's "parents" list"). Without the list any thread id is taken. A `parentThreadId` that is empty or
@@ -215,6 +231,12 @@ writer item `fix-red-<n>-<head7>` and logs it ("queued fix-red-41-abc1234: PR #4
 abc1234 and nobody works on it (waiting on it: ...; run 1 of 2)"). Off without a `fixRed` block or with
 `"enabled": false`.
 
+- **Another repository:** an item with its own `repo` waits on that repository's PR, and its fix-red writer is
+  `fix-red-<owner>.<name>-<n>-<head7>` (e.g. `fix-red-example.lib-7-abc1234`) with that `repo`, `{repo}` in its
+  brief, and the title "Fix the red CI of example/lib#7 (...)"; the config's repository keeps
+  `fix-red-<n>-<head7>`. Only items and started records of the same repository count as working on it; a live child
+  the orchestrator started names another repository's PR by `owner/name#<n>` in its title. Lens-watch files are
+  for the config's repository. Its line in `fix-red.json` and `status` is keyed `owner/name#<n>`.
 - **Nobody works on it:** no queued item names the PR (as catch-up-rebase reads it: a `pr` field, an id like
   `w-fix-<n>`, `#<n>` in the title, or `#<n>`, `PR <n>` or `pull/<n>` in its brief), leaving out lens items and
   items that only wait for the PR to go green or be merged; no started record like that whose task T3 lists as
@@ -532,8 +554,19 @@ checkout:
 - `memoryFloorMb` (optional): this machine's safety floor instead of `memory.floorMb`.
 - `offline: true` parks a machine: nothing is asked there and its in-flight starts wait (see
   [Offline machines](#offline-machines)). Use it instead of removing the machine while starts still name it.
-- `projectId`: the project the child runs in, sent as `target.projectId`. A linked machine needs it; without it,
-  T3 refuses the start ("Pass target.projectId").
+- `projects` (a linked machine only): `{"owner/name": "<that machine's project id>"}`, the project with each
+  repository's checkout there (`t3_project_list` with its `environmentId` lists them). An item runs there in the
+  project of its `repo`, sent as `target.projectId`, and a machine without one for that repository is skipped for
+  the item (logged with the item's waiting line), never given another project. On the server's own machine a child
+  runs in its parent thread's project, so `projects` is refused there (set `parents[].repo`).
+- `projectId`: the project of the config's `repo` there (as if listed in `projects`), sent only for an item of
+  that repository (on the server's own machine too: an item of another repository runs in its parent's project
+  with none sent). Without `projects`, a linked machine without it sends none, as before, but only for an item
+  whose repository is its parent's: T3 then takes the project there with the parent's repository, or refuses ("No
+  project there has this repository"). An item whose parent is another repository's is skipped there ("`north`
+  has no project for ..."). With `projects`, the config's repository needs an entry or `projectId`. Check that it
+  is that repository's checkout: a `projectId` of another project (an empty scratch project) sends every item of
+  the config's repository there.
 - `worktreeIsolation` (default: false when the machine has an `environmentId`, else true): whether T3 can give a
   child its own worktree there. Set it to false for a project that is not a git checkout. An item with
   `"isolation": "worktree"` is refused when it is read (logged once, kept) if one of the machines it names, or
@@ -843,6 +876,16 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   an older filler (no `prompt`) is checked as a new start before it is asked again.
 - **PR closed:** `pr-green` and `pr-merged` items wait with a log line ("closed without a merge"). Delete them
   by hand.
+- **Items of another repository (`repo`):** an old item, record or marker without `repo` is the config's
+  repository, so it reads, matches and is placed exactly as before; old fix-red ids, `fix-red.json` keys and
+  autostep state are unchanged. A repository gh cannot read holds only its items (each logged once, kept) and stops
+  nothing else; a run that reads it again logs nothing new. One PR number in two repositories is two PRs: each run
+  reads each (repository, number) once, fix-red ids and state keys carry the repository, and a writer of one
+  repository never holds back another's fix-red, autostep step or catch-up rebase. The filler running twice changes
+  nothing here (one run at a time, ids per repository and head). An item whose `repo` no machine has a project
+  for waits in the queue with each machine's reason; `add` refuses it at once. A start left in flight is asked again
+  only on its machine with its request id (T3 answers the task it already started), so a `projects` change made
+  meanwhile never starts it a second time elsewhere.
 - **Parent thread gone, or settled by hand (handed over):** only the items that report to it stop. They stay in the
   queue, logged once with the reason ("set parentThreadId (the item's, or the config's for items without one) to
   the thread that runs now"); every other parent's items go on in the same run. Its children still hold their
