@@ -836,6 +836,13 @@ def disk_settings(mf, section_spec, path=None, owner_uid=0):
     return mf.fields(section.get('disk') or {}, DISK_SPEC, f'{where}: heavy.disk')
 
 
+def gate_disk_settings(hq):
+    """heavy.disk exactly as t3-capacity reads it (hq: heavy_queue, whose SECTION is the gate's rule for the whole
+    heavy section): the gardener's disk check calls this too, so the two never read the file differently."""
+    mf = hq.machine_file
+    return disk_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None, os.getuid() if ROOT else 0)
+
+
 def disk_free_mb(folder):
     """MB this user may still write on the filesystem of folder (statvfs f_bavail: root's reserve left out). Tests
     set HEAVY_FACTS_DISK_FREE_MB (with HEAVY_TESTING=1). Raises OSError when it cannot be read."""
@@ -850,9 +857,8 @@ def disk_check(hq):
     """t3-capacity's disk floor (#982): (the token for its first line, why it is NOT OK or None). Free disk below
     heavy.disk.floorGb on the filesystem of heavy.disk.path is NOT OK; so is a disk or a setting it cannot read.
     A floor of 0 is off: the disk is not read at all (`disk=off`)."""
-    mf = hq.machine_file
     try:
-        s = disk_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None, os.getuid() if ROOT else 0)
+        s = gate_disk_settings(hq)
     except Exception as e:
         return 'disk=?', f'{e.__class__.__name__}: {e}'
     if s['floorGb'] == 0:
@@ -1752,6 +1758,17 @@ def agent_learned(rule, learned):
             if isinstance(v, dict) and rule['kinds'].get(k, {}).get('group') == 'agent'}
 
 
+def own_job_room(facts, d, held_mb):
+    """#1683: the room a caller's own heavy job still holds that is its own whatever the other pieces owe (held_mb:
+    its cost less its use), as far as the machine really has it above the margin and the reservations' holds; None
+    when either is not known. heavy admitted the job with that room and its command could use it without asking, so
+    the others' debts overdrawing the free budget (agents a floor let in, say) never take it from an ask made inside
+    the job: refused, the job would wait for its own room while its unused debt refuses everyone else."""
+    if held_mb is None or d['marginMb'] is None or d['reservedMb'] is None or facts.get('availableMb') is None:
+        return None
+    return max(0, min(held_mb, math.floor(facts['availableMb']) - d['marginMb'] - d['reservedMb']))
+
+
 def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
     """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job)."""
     now_ms, learned, carry = readings['atMs'], readings['learned'], readings['carry'] or {}
@@ -1777,15 +1794,21 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
     agent_costs = agent_learned(rule, learned)
     d = cr.decision(eval_rule, facts_group, ask, dict(ask_learned, **agent_costs), carry.get(group), now_ms)
     mine = own_piece(readings, group, job)
+    free_mb, own_room = d['freeMb'], None
     if mine is not None:
         # what the rule owed for it (its cost less its use) is room it still holds: back in freeMb for its own ask
         with_it = cr.decision(rule, facts_for(readings, group, cwds), ask, agent_costs, carry.get(group), now_ms)
         held_mb = None if with_it['owedMb'] is None or d['owedMb'] is None else with_it['owedMb'] - d['owedMb']
+        own_room = own_job_room(readings['facts'], d, held_mb)
+        free_mb = free_mb if own_room is None or free_mb is None else max(free_mb, own_room)
     basic = readings['tier'] not in ('full', 'machine')
+    # #1683: an ask inside the room its own job still holds is free at level ok however the others' debts stand
+    ask_mb = d['costMb'] if kind else need_mb
+    within = own_room is not None and d['level'] == 'ok' and ask_mb <= own_room
     # with a kind the rule alone decides (its floor too: a declared size is already a floor of the cost); MB alone
     # asks only whether they fit the free budget at level ok
-    roomy = not basic and (d['admit'] if kind else d['level'] == 'ok' and d['freeMb'] is not None
-                           and need_mb <= d['freeMb'])
+    roomy = not basic and (within or (d['admit'] if kind else d['level'] == 'ok' and d['freeMb'] is not None
+                                      and need_mb <= d['freeMb']))
     # the CPU brake (#1047): jobs only (MB alone asks for a job), never past what memory refused
     busy_cpu = cpu_busy(rule, readings.get('cpu'), readings['load1'])
     free = roomy and not (busy_cpu and group == 'job')
@@ -1812,7 +1835,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
            'memory': {'availableMb': avail,
                       'budgetMb': None if d['marginMb'] is None or avail is None else avail - d['marginMb'],
                       'reservedMb': None if d['owedMb'] is None else d['owedMb'] + d['reservedMb'],
-                      'freeMb': d['freeMb'], 'marginMb': d['marginMb'], 'owedMb': d['owedMb'],
+                      'freeMb': free_mb, 'marginMb': d['marginMb'], 'owedMb': d['owedMb'],
                       'holdMb': d['reservedMb'], 'costMb': d['costMb'],
                       'swapFreeMb': math.floor(swap['freeMb']) if swap else 0,
                       'swapUsedPercent': round(100 - 100 * swap['freeMb'] / swap['totalMb'], 1) if swap else None,
@@ -1836,7 +1859,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
         why = 'basic tier' if basic and (d['admit'] if kind else d['level'] == 'ok') else \
             (d['reason'] if kind else f'{need_mb} MB')
         out['reason'] = (f'{kind}: {why}' if kind else why) + \
-            f' ({d["freeMb"]} MB free, {need_mb if need_mb is not None else d["costMb"]} MB needed, level ' \
+            f' ({free_mb} MB free, {need_mb if need_mb is not None else d["costMb"]} MB needed, level ' \
             f'{d["level"]}{", machine-wide numbers: no user manager" if readings["tier"] == "machine" else ""})'
     while len(json.dumps(out)) > 4000 and (out['notes'] or out['reservations']):
         (out['notes'] or out['reservations']).pop()

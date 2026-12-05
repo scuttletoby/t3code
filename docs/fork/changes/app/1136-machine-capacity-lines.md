@@ -1,0 +1,5 @@
+- Change: Machine capacity in the fleet view. An orchestrator's or sub-orchestrator's Fleet activity part gives each online machine one line, its agent slots in use of those allowed (the slot gate) and memory free (host sampler), and each offline machine one line with the thread's unfinished tasks there. A part with no current answer says unknown. The separate work panel (CI, queue, usage bars) is gone.
+- Why: See how full each machine is at a glance, in the same place as the lineage.
+- Setting: `client.workPanelEnabled`
+- Default: off
+- PR: [#1136](https://github.com/scuttletoby/t3code/issues/1136), [#1572](https://github.com/scuttletoby/t3code/issues/1572)

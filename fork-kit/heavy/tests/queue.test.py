@@ -1273,6 +1273,99 @@ class QueueTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(hq.Refused):
                 hq.check_step(bad)
 
+    # ---------- classes: at most N jobs of a class at once (heavy.queue.classes) ----------
+
+    BUILD = {'build': {'kinds': ['gradle', 'npm-build'], 'maxJobs': 2}}
+
+    def decide_kind(self, kind, mb, **cfg):
+        q = self.queue(**cfg)
+        me = self.other(kind, mb)
+        with q:
+            answer = q.decide(me, q.tickets(), self.host.box.facts(q.cfg))
+        self.hq().close(me)                         # gone before the next look
+        return answer
+
+    def test_without_classes_the_queue_is_as_before(self):
+        hq = self.hq()
+        self.assertEqual(hq.machine_file.fields({}, hq.SETTINGS, 'test')['classes'], {})
+        self.assertEqual(hq.settings(self.machine({'version': 1, 'heavy': {'queue': {}}}), os.getuid())['classes'], {})
+        for _ in range(3):
+            self.other('gradle', 500, 'admitted')
+        ok, why, _ = self.decide_kind('gradle', 500)
+        self.assertTrue(ok, why)                    # no class: memory alone decides, as before
+
+    def test_a_class_runs_at_most_max_jobs_at_once(self):
+        hq = self.hq()
+        self.other('gradle', 500, 'admitted')
+        second = self.other('npm-build', 500, 'admitted')
+        ok, why, _ = self.decide_kind('gradle', 500, classes=self.BUILD)
+        self.assertFalse(ok)
+        self.assertIn('class build', why)
+        self.assertIn('2 of maxJobs 2', why)
+        ok, why, _ = self.decide_kind('lint', 500, classes=self.BUILD)
+        self.assertTrue(ok, why)                    # a kind outside the class does not count against it
+        st = hq.status(self.queue(classes=self.BUILD))['classes']
+        self.assertEqual(st['build']['running'], 2)
+        self.assertEqual(st['build']['maxJobs'], 2)
+        hq.close(second)                            # one build ends: the next one may start
+        ok, why, _ = self.decide_kind('gradle', 500, classes=self.BUILD)
+        self.assertTrue(ok, why)
+
+    def test_a_class_waiter_ahead_takes_the_last_place(self):
+        self.other('gradle', 500, 'admitted')
+        self.other('npm-build', 500)                # waiting, ahead, fits: it takes the class's last place
+        ok, why, fig = self.decide_kind('gradle', 500, classes=self.BUILD)
+        self.assertFalse(ok)
+        self.assertIn('class build', why)
+        ok, why, _ = self.decide_kind('lint', 500, classes=self.BUILD)
+        self.assertTrue(ok, why)
+
+    def test_a_waiter_whose_class_is_full_keeps_no_room_and_holds_nobody(self):
+        one = {'build': {'kinds': ['gradle'], 'maxJobs': 1}}
+        self.other('gradle', 500, 'admitted')
+        self.other('gradle', 3500, since=self.clock.now() - 3600)   # fits, past the pass limit, but its class is full
+        ok, why, _ = self.decide_kind('lint', 3000, classes=one)
+        self.assertTrue(ok, why)
+
+    def test_a_class_mb_is_the_start_value_of_its_kinds(self):
+        classes = {'build': {'kinds': ['gradle'], 'mb': 2048}}
+        q = self.queue(classes=classes)
+        self.assertEqual(q.reservation('gradle', 3072)[0], 2048)      # the machine's figure, not the project's
+        self.assertEqual(q.reservation('lint', 3072)[0], 3072)
+        ok, why, _ = self.decide_kind('gradle', 500, classes=classes)
+        self.assertTrue(ok, why)                    # no maxJobs: no count cap
+        self.hq().record_peak(q, 'gradle', 3000)
+        self.assertGreater(q.reservation('gradle', 3072)[0], 3000)    # a measured run still raises it
+
+    def test_a_dotted_sub_kind_counts_in_its_base_kinds_class(self):
+        hq = self.hq()
+        cfg = {'classes': {'build': {'kinds': ['gradle'], 'maxJobs': 1}, 'unit': {'kinds': ['gradle.unit']}}}
+        self.assertEqual(hq.class_of(cfg, 'gradle.app')[0], 'build')
+        self.assertEqual(hq.class_of(cfg, 'gradle.app.x')[0], 'build')
+        self.assertEqual(hq.class_of(cfg, 'gradle.unit')[0], 'unit')       # listed itself: its own class
+        self.assertEqual(hq.class_of(cfg, 'gradlew'), (None, None))
+        self.other('gradle', 500, 'admitted')
+        ok, why, _ = self.decide_kind('gradle.app', 500, classes=cfg['classes'])
+        self.assertFalse(ok)
+        self.assertIn('class build', why)
+
+    def test_bad_classes_are_refused_in_one_line(self):
+        hq = self.hq()
+        ok = {'build': {'kinds': ['gradle', 'npm-build'], 'maxJobs': 2, 'mb': 6144}, 'test': {'kinds': ['e2e']}}
+        cfg = hq.settings(self.machine({'version': 1, 'heavy': {'queue': {'classes': ok}}}), os.getuid())
+        self.assertEqual(cfg['classes'], ok)
+        for bad in ([], {'build': []}, {'build': {'maxJobs': 1}}, {'build': {'kinds': [], 'maxJobs': 1}},
+                    {'build': {'kinds': ['gradle'], 'maxJobs': -1}}, {'build': {'kinds': ['gradle'], 'maxJobs': True}},
+                    {'build': {'kinds': ['gradle'], 'maxJobs': 1.5}}, {'build': {'kinds': ['gradle'], 'slots': 1}},
+                    {'build': {'kinds': ['Gradle']}}, {'build': {'kinds': ['gradle', 'gradle']}},
+                    {'build': {'kinds': ['gradle']}, 'test': {'kinds': ['gradle']}},
+                    {'build': {'kinds': ['gradle'], 'mb': 10}}, {'Build!': {'kinds': ['gradle']}}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(hq.Refused) as e:
+                    hq.settings(self.machine({'version': 1, 'heavy': {'queue': {'classes': bad}}}), os.getuid())
+                self.assertIn('heavy.queue.classes', str(e.exception))
+                self.assertNotIn('\n', str(e.exception))
+
     # ---------- settings and the command line ----------
 
     def machine(self, data):
@@ -1591,6 +1684,12 @@ class CommandLine(unittest.TestCase):
 
 
 MUTATIONS = {
+    'a class runs at most maxJobs': ('        if class_full(me):\n', '        if False:\n',
+                                     'test_a_class_runs_at_most_max_jobs_at_once'),
+    'a class waiter ahead counts': ("            taken[c] = taken.get(c, 0) + 1  # ahead: it takes a place of its class",
+                                    '            pass', 'test_a_class_waiter_ahead_takes_the_last_place'),
+    'a full class keeps no room': ('            if class_full(t):\n', '            if False:\n',
+                                   'test_a_waiter_whose_class_is_full_keeps_no_room_and_holds_nobody'),
     'a ticket nobody holds is deleted': ('                else:                # nobody holds it: its process is gone\n'
                                          '                    _unlink(path)\n                    continue\n',
                                          '                else:\n                    pass\n',
