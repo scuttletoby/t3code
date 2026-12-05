@@ -86,6 +86,7 @@ vi.mock("expo-audio", () => ({
   setIsAudioActiveAsync: audio.setActive,
 }));
 vi.mock("@react-navigation/native", () => ({
+  createNavigationContainerRef: () => ({ isReady: () => false }),
   useIsFocused: () => true,
   useNavigation: () => ({ navigate: audio.navigate }),
   useRoute: () => ({ name: "Thread", params: {} }),
@@ -302,6 +303,7 @@ vi.mock("../../components/ui/Menu", () => ({
 vi.mock("../../components/ui/FilePreviewModal", () => ({ FilePreviewModal: () => null }));
 vi.mock("../../components/ui/VideoPreviewModal", () => ({ VideoPreviewModal: () => null }));
 vi.mock("../../components/ComposerContextSheet", () => ({}));
+vi.mock("../../features/threads/HandoffRequestCard", () => ({ HandoffRequestCard: () => null }));
 vi.mock("../../native/useOpenPullRequest", () => ({ useOpenPullRequest: () => vi.fn() }));
 vi.mock("../../native/useMarkdownImageSource", () => ({ useMarkdownImageSource: () => vi.fn() }));
 vi.mock("../../native/useEnrichedLinkVariants", () => ({
