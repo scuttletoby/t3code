@@ -1,0 +1,27 @@
+{
+  "why": "#386: a remote delegate_task interrupted after its launch there (the parent's turn moved on) still records and follows its task: the launch, record and follow run as one uninterruptible step. A launch recorded with no task here is stopped there with a warning, as a failed record is. Tested in apps/server/src/fork/remoteDelegationAbortSafe.test.ts. Upstream PR pingdotgg/t3code#30249 (record before launch) rewrites this block, and its intent differs: after an interrupted, uncertain launch it stops the child there, while this seam keeps the child and follows it. Whoever brings #30249 in through fork-follow must choose on purpose between stopping and keeping (and expect a merge conflict on this block), then drop this seam or keep it. Also #386: lastReply reads a task's reply through fork/remoteReplyRead.ts, which decodes the answer again without the thread's details when the full read does not decode, so a linked environment on another version (thread details missing a field this version requires) still delivers the reply. Tested in apps/server/src/fork/remoteReplyRead.test.ts. Also #532: a remote delegate_task carries its parent's resolved MCP profile in delegatedFrom (fork/remoteMcpProfile.ts), worked out before the uninterruptible launch so a refusal or an interrupt sends nothing; a profile narrower than all goes only to an environment whose GET /api/fork/features (fork/forkFeatures.ts, answered only to its link token) says mcpProfileCarry, and only to an instance there whose driver applies one (Claude; #661 asks that environment's orchestrator_capabilities for the launch's instance). Tested in apps/server/src/fork/remoteMcpProfile.test.ts. MCP profiles PR 6 (#875): the carry also gets the call's input, so a delegate_task to another machine that names a narrower `mcpProfile` carries that profile (checked within the parent's) instead of the parent's. Placement P7 (#883): the launch there takes the worktree at the parent's pushed commit that fork/placedWorktree.ts pinned for this call (a mark no agent input can carry), and nothing otherwise. Also #1282: a remote delegate_task between the parent's turns goes under the parent's settled latest run while a live background subagent of the caller's provider instance runs, as a local one does (OrchestratorMcpService's backgroundSubagentRun); fork/remoteParentRun.ts keeps the local path's checks (not archived or deleted, the caller's instance owns the parent and the subagent, no active run, the latest run only) and gives nothing on any other case or a failed read, so parent_not_active stands. The slot filler calls as the parent between its turns. A record refused after the launch (the task is stopped there, as upstream does) fails parent_not_active instead of orchestration_error when the run it was chosen under is no longer active (fork/remoteParentRun.ts refusedRecord, one Effect.catch after upstream's stop), so the caller retries once woken; any other failure, or a failed read, stays as it is. Tested in apps/server/src/fork/remoteParentRun.test.ts.",
+  "added": [
+    "// Fork: from the launch on, the task is recorded and followed even if this call is",
+    "// interrupted (the parent's turn moved on), else the thread there runs with nothing here",
+    "// following it or reporting its end. The reads above stay cancellable.",
+    "// prettier-ignore",
+    "return yield* Effect.gen(function* () { // Fork: start of launchAndRecord.",
+    "}).pipe(Effect.uninterruptible); // Fork: end of launchAndRecord.",
+    "// Fork: nothing here follows it, so stop it there, as a failed record does.",
+    "yield* Effect.logWarning(\"remote-delegation.record-found-no-task\", remoteChild);",
+    "const unfollowed = stopThere(followScope(scope.thread, remoteChild), remoteChild, \"stop\");",
+    "yield* unfollowed.pipe(Effect.ignoreCause({ log: true }));",
+    "import * as RemoteReplyRead from \"../fork/remoteReplyRead.ts\"; // Fork: replies across versions",
+    "const replyForwarding = RemoteReplyRead.replyReads(forwarding); // Fork: lastReply reads with it",
+    "const forwarding = replyForwarding; // Fork: a reply there on another version is still read.",
+    "import * as RemoteMcpProfile from \"../fork/remoteMcpProfile.ts\"; // Fork: MCP profile carry",
+    "const carryMcpProfile = yield* RemoteMcpProfile.makeCarry(links); // Fork: MCP profile carry",
+    "const carried = yield* carryMcpProfile(parent.thread, scope, target, instanceId, input); // Fork: before the launch",
+    "...carried, // Fork: the parent's MCP profile",
+    "import * as ForkPlacedWorktree from \"../fork/placedWorktree.ts\"; // Fork: placement P7",
+    "...ForkPlacedWorktree.launchWorkspace(input), // Fork: placement P7, the pinned worktree there",
+    "import * as ForkRemoteParentRun from \"../fork/remoteParentRun.ts\"; // Fork: a settled run",
+    ".concat(yield* ForkRemoteParentRun.settledRun(threads, scope, parent.runs)) // Fork: as a local task",
+    "Effect.catch(ForkRemoteParentRun.refusedRecord(threads, scope.thread.threadId, parentRun.id)), // Fork: refused after the launch"
+  ]
+}

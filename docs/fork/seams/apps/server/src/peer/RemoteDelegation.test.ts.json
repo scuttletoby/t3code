@@ -1,0 +1,6 @@
+{
+  "why": "#532: a remote delegate_task carries its parent's MCP profile in delegatedFrom, so the upstream test of what the launch there names as its parent expects it (all, as that test's parent has no profile). Tested in apps/server/src/fork/remoteMcpProfile.test.ts.",
+  "added": [
+    "mcpProfile: { name: \"all\", servers: \"all\", t3Tools: \"all\" }, // Fork: the parent's MCP profile"
+  ]
+}

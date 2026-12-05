@@ -1,0 +1,8 @@
+{
+  "why": "Every RPC in the group declares its scope (RpcAuthorization.test.ts holds the map to the group): the work panel's `fork.workPanel` (fork issue 1136) is a read, like upstream's host resources read. The fleet usage read `fork.fleetUsage` (fork issue 1146) is a read, like upstream's host resources read. The MCP profile facts read `fork.mcpProfileFacts` (fork issue 875) is a read of thread facts, like the work panel's.",
+  "added": [
+    "\"fork.workPanel\": AuthOrchestrationReadScope, // Fork (work panel)",
+    "\"fork.fleetUsage\": AuthOrchestrationReadScope, // Fork (fleet usage)",
+    "\"fork.mcpProfileFacts\": AuthOrchestrationReadScope, // Fork (MCP profile facts)"
+  ]
+}
