@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { OwnerQuestionStore } from "./ownerQuestionStore.ts";
 import {
+  ownerQuestionId,
   ownerQuestionReply,
   planRoleQuestion,
   type RoleQuestionPlan,
@@ -28,13 +29,27 @@ const WAIT: RoleQuestionPlan = { type: "wait" };
 
 /**
  * `wait` (upstream: the call waits for the answer) or `keep` with the stored record and the reply
- * the call returns at once. A replay of a call already kept gets the stored record's reply: the
- * answer if it was answered, a note if it was withdrawn, never a new open question.
+ * the call returns at once. A replay of a call already kept gets the stored record's reply, looked up
+ * before the setting and the role: the answer if it was answered, a note if it was withdrawn, "not
+ * answered yet" if it is still open; never upstream's wait and never a new open question.
  */
 export const keepRoleQuestion = Effect.fn("keepRoleQuestion")(
   function* (call: RoleQuestionCall) {
-    const settings = yield* (yield* ServerSettingsService).getSettings;
     const store = yield* OwnerQuestionStore;
+    // A call kept before is replayed from its record whatever the setting or the thread's role is
+    // now, so an answered or dismissed question is never asked again, and an open one is not asked
+    // twice (its card still takes the answer).
+    if (call.thread !== null && call.toolCallId.trim().length > 0) {
+      const stored = yield* store.get(ownerQuestionId(call.thread.id, call.toolCallId));
+      if (stored !== null) {
+        return {
+          type: "keep",
+          record: stored,
+          reply: ownerQuestionReply(stored),
+        } satisfies RoleQuestionPlan;
+      }
+    }
+    const settings = yield* (yield* ServerSettingsService).getSettings;
     const plan = planRoleQuestion({
       enabled: !settings.roleQuestionsWait,
       assistantEnabled: settings.assistant.enabled,

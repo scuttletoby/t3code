@@ -188,4 +188,60 @@ it.layer(NodeServices.layer)("keepRoleQuestion", (it) => {
       assert.deepStrictEqual(yield* store.listOpen, []);
     }),
   );
+  it.effect("a replay of an answered call gets the answer after the setting is back on", () =>
+    Effect.gen(function* () {
+      const { keepWith, store } = yield* harness;
+      const first = yield* keepWith(false);
+      if (first.type !== "keep") return assert.fail("not kept");
+      yield* store.answer(first.record.id, { "Which branch?": "main" }, "2026-11-29T12:00:00.000Z");
+
+      const replay = yield* keepWith(true);
+      if (replay.type !== "keep") return assert.fail("the owner was asked again");
+      assert.strictEqual(replay.record.status, "answered");
+      assert.include(replay.reply, "- Which branch? main");
+    }),
+  );
+
+  it.effect("a replay of a dismissed call says so after the thread lost its role", () =>
+    Effect.gen(function* () {
+      const { keepWith, store } = yield* harness;
+      const first = yield* keepWith(false);
+      if (first.type !== "keep") return assert.fail("not kept");
+      yield* store.withdraw(first.record.id, "dismissed", "2026-11-29T12:00:00.000Z");
+
+      // The project's orchestrator is now another thread: the asking one holds no role.
+      const lostRole = {
+        ...ask(),
+        thread: { ...thread(ORCHESTRATOR), projectId: ProjectId.make("project-2") },
+      };
+      const replay = yield* keepWith(false, lostRole);
+      if (replay.type !== "keep") return assert.fail("the owner was asked again");
+      assert.strictEqual(replay.record.status, "withdrawn");
+      assert.include(replay.reply, "Do not ask it again.");
+    }),
+  );
+
+  it.effect("open records kept while the setting was off stay listed once it is back on", () =>
+    Effect.gen(function* () {
+      const { keepWith, store } = yield* harness;
+      const first = yield* keepWith(false);
+      if (first.type !== "keep") return assert.fail("not kept");
+
+      assert.deepStrictEqual(yield* keepWith(true, ask(ORCHESTRATOR, "toolu_2")), { type: "wait" });
+      // Its own replay is not asked twice: the card already shows it.
+      const replay = yield* keepWith(true);
+      if (replay.type !== "keep") return assert.fail("the owner was asked twice");
+      assert.include(replay.reply, "Not answered yet.");
+      assert.deepStrictEqual(
+        (yield* store.listOpen).map((record) => record.id),
+        [first.record.id],
+      );
+      const answered = yield* store.answer(
+        first.record.id,
+        { "Which branch?": "main" },
+        "2026-11-29T12:00:00.000Z",
+      );
+      assert.strictEqual(answered.type, "answered");
+    }),
+  );
 });
