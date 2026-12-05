@@ -139,7 +139,9 @@ not be read) (180.2 GB of 250.0 GB used); freed since the last report at 2026-01
 1 of unknown size); 2 log lines not understood, skipped
 ```
 
-(one line; wrapped here). It deletes nothing.
+(one line; wrapped here). It deletes nothing. The temp class sizes at most `tmp.maxEntries` of the entries the
+`tmp` rule takes, so a temp folder of 100,000 test folders is not walked in full every day; past that it says
+`temp at least 0.4 GB (2400 more entries not sized: tmp.maxEntries)`, and `everything else` holds the rest.
 
 **Low disk (#982).** When the home folder's disk has less than `report.warnFreeGB` free (60 GB unless the machine
 file says otherwise; free is what the user may still write), the line ends with a warning and the five largest
@@ -447,6 +449,33 @@ always, and every other refusal holds (`KEEP`, credential names, in use). What g
 its files were never committed: like any folder the pattern takes, it goes once nothing in it changed for the
 pattern's days. The plan says so: `...; orphaned worktree: its git folder <path> is gone, so it holds no commit`.
 The `worktrees` and `agent-scratch` rules still keep an orphaned worktree.
+
+**Test folders (#1604).** `tmp.tests.prefixes` names the folders tests leave behind by how their names start
+(`"prefixes": ["fork-ci-counts-", "example-test-"]`, never a wildcard). `fork-ci-counts-` is fork-ci's own folder
+for one test file: a run as root keeps the default temp folder, so a runner killed half-way leaves it there; name it
+on a host that runs fork-ci. They are taken after `patterns` (a pattern that matches first
+counts) once nothing in them changed for `tmp.tests.days` (2 unless the machine file says more), and only
+reported until `tmp.tests.enforce` is on: `plan` and `run` keep each one as `kept ... (tmp: report only: not
+changed for 3 days (example-test-*: 2 days); it goes once tmp.tests.enforce is on)`. A prefix takes folders only:
+a file whose name starts with one is kept as `not a folder`, at the plan and again just before the delete (a
+pattern still takes files). Every refusal above holds for them as for any temp entry: in use, another owner, a
+link, could not read. One that cannot be read in full (a test
+that left a `chmod 000` folder) is kept as `could not read` and exits 1 even while only reported, so `daily` alerts
+until a person looks, as for a pattern's entry.
+
+**A temp folder of many thousands.** A plan or run judges at most `tmp.maxEntries` (1000 unless the machine file
+says otherwise) of each of three kinds: entries it deletes, entries that could be deleted but do not go (kept: in
+use, `KEEP`, a credential name, could not read, a link, another owner; or something inside changed under `days`
+ago), and `report only` entries (whatever their read finds). Entries that can be deleted are judged first, then the
+report-only ones; within each, this user's own first, the oldest first. An entry that does not go takes no delete
+slot, and a report-only folder never takes a delete's place. A run that leaves entries that could be deleted for
+later notes the last one it judged in `<logFile>.tmp-start`, and the next run goes on after it, then from the start
+again, so entries kept on every run never stop the rule (`plan` reads that file and never writes it; a missing or
+unreadable one means the start). An entry the journal names half deleted is not judged and takes no slot. Each
+entry judged is read in full at most, and again before its delete; the rest wait for the next run, on one line:
+`kept /tmp (tmp: left for a later run: 2400 more old entries than tmp.maxEntries (1000); 117000 more report-only
+entries than tmp.maxEntries (1000); deletable entries first, this user's oldest first)`. The cost: one listing, one
+`lstat` of each matched name, and a full read of at most three times `maxEntries` entries.
 
 Never taken, whatever the patterns say: hidden entries, `claude-*`, `tmux-*`, `ssh-*`, `systemd-private-*`,
 `snap-private-tmp`, `snap.*` and `lost+found`. Agent scratch folders have a rule of their own:
@@ -929,7 +958,8 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
     "docker": { "enabled": true, "days": 7 },
     "tmp": {
       "root": "/tmp",
-      "patterns": { "example-build-*": 7, "example-crash-*": 1 }
+      "patterns": { "example-build-*": 7, "example-crash-*": 1 },
+      "tests": { "prefixes": ["fork-ci-counts-", "example-test-"], "days": 2, "enforce": false }
     },
     "idle": {
       "folders": [
@@ -988,6 +1018,10 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
 | `docker.days`                            | 7                                         | age of an unused anonymous volume (7 or more)                                                             |
 | `tmp.root`                               | `/tmp`                                    | the temp folder                                                                                           |
 | `tmp.patterns`                           | none                                      | name pattern to days without a change (1 or more)                                                         |
+| `tmp.tests.prefixes`                     | none                                      | name starts of the folders tests leave (plain, no wildcard), taken after `patterns`                       |
+| `tmp.tests.days`                         | 2                                         | days without a change for those (1 or more)                                                               |
+| `tmp.tests.enforce`                      | false                                     | off: those are only reported (`report only`); on: deleted like a pattern's                                |
+| `tmp.maxEntries`                         | 1000                                      | temp deletes, kept and report-only entries, each, per plan or run; also the entries the report sizes (1+) |
 | `idle.folders[].root`                    | required                                  | the folders whose direct entries it looks at (`*` and `?` within one part)                                |
 | `idle.folders[].names`                   | all                                       | entry name patterns it looks at (a hidden entry never)                                                    |
 | `idle.folders[].holds`                   | none                                      | plain file names: an entry is taken only when it is a folder holding one                                  |
@@ -1197,6 +1231,11 @@ The installer writes no machine file: the `cleaner` section is the owner's, writ
   `agentScratch` leaves the rule off and the root is not even read.
 - **something is in use:** it is kept and named. A process, unit or pull request that arrives between plan and
   delete is seen by the last check before the delete.
+- **tmp, a test still uses its folder:** a file it wrote under `days` ago keeps the folder (the newest change
+  inside counts), and an open file, a working folder or a command line naming it keeps it as `in use`, at the plan
+  and again just before the delete.
+- **tmp, the temp folder holds many thousands of entries:** at most `tmp.maxEntries` deletes, as many kept and
+  as many reports; an entry it keeps takes no delete slot, and the next run goes on after the last one judged.
 - **the config is old, empty or wrong:** an empty section does nothing; anything it does not understand stops the
   command before it reads a single folder.
 - **GitHub, git or Docker is down:** everything that needed the answer is kept, and the exit code is 1.
