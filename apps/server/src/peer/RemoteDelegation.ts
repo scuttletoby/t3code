@@ -49,6 +49,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as RemoteReplyRead from "../fork/remoteReplyRead.ts"; // Fork: replies across versions
 import * as RemoteMcpProfile from "../fork/remoteMcpProfile.ts"; // Fork: MCP profile carry
 import * as ForkPlacedWorktree from "../fork/placedWorktree.ts"; // Fork: placement P7
+import * as ForkRemoteParentRun from "../fork/remoteParentRun.ts"; // Fork: a settled run
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -283,6 +284,7 @@ const make = Effect.gen(function* () {
       );
       const parentRun = parent.runs
         .filter(ThreadManagement.isActiveRun)
+        .concat(yield* ForkRemoteParentRun.settledRun(threads, scope, parent.runs)) // Fork: as a local task
         .toSorted((left, right) => right.ordinal - left.ordinal)[0];
       if (
         parentRun === undefined ||
@@ -450,6 +452,7 @@ const make = Effect.gen(function* () {
               Effect.ignoreCause({ log: true }),
             ),
           ),
+          Effect.catch(ForkRemoteParentRun.refusedRecord(threads, scope.thread.threadId, parentRun.id)), // Fork: refused after the launch
         );
       const taskEvent = recorded.storedEvents.find(
         (stored) => stored.event.type === "subagent.updated",

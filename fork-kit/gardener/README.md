@@ -151,6 +151,13 @@ More than 200 findings are cut to 200 and one `gardener.more-findings`.
 
 All report only, and none needs root. Options as in each script's header.
 
+- **cleaner-daily**: the last daily run of the [cleaner](../cleaner/README.md) (`fork-cleaner daily`), from its status
+  file (`statusFile`, default `~/.local/state/fork-cleaner/daily/last.json`). A run that ended 1 (something failed or
+  could not be read: the paths are named) or 2 (it refused to run, for example while an old timer is on) is
+  `cleaner-daily.failed`, an error; a status older than `maxAgeHours` (30) is `cleaner-daily.late`; a broken one is
+  `cleaner-daily.unreadable`. No status file where the cleaner's command (`installed`, default
+  `/usr/local/bin/fork-cleaner`) is installed is a warning; no cleaner, no finding. This is how a failed run reaches
+  the orchestrator on a machine whose machine.json has no alert channel. Never fixes.
 - **context-budget**: instruction files (`files`: `{path: bytes}`), memory indexes (`memoryIndexes`: size,
   `indexMaxChars` 6000, lines over `indexMaxLine` 160, entries whose file is missing, files the index does not
   list) and skills (`skillDirs`: each `*/SKILL.md` against `skillMaxBytes` 8000; a missing or broken one is a
@@ -256,8 +263,12 @@ All report only, and none needs root. Options as in each script's header.
   `disk.free` (note): free GB, total GB and the percentage used, as `df` shows them (free is what this user may still
   write). Under `warnFreeGB` (60, 0 off) it is a warning (`disk.low`); under the [heavy](../heavy/README.md) kit's
   floor, where `t3-capacity` refuses every piece of work, an error (`disk.under-floor`). `path` and `floorGb` default
-  to the machine file's `heavy.disk.path` and `heavy.disk.floorGb` (else `~` and 25), the gate's own settings; a
-  broken `heavy` section or a folder it cannot read fails the check. The fix hint points at `fork-cleaner report`,
+  to the machine file's `heavy.disk.path` and `heavy.disk.floorGb` (else `~` and 25), read by the heavy kit's own
+  code (`heavyKit`, default `/usr/local/libexec/heavy/current`; `gate_disk_settings`, the function `t3-capacity`
+  calls): whatever makes the gate refuse the `heavy` section (an unknown key, `"disk": null`, a bad floor) fails the
+  check too, as does a folder it cannot read. No heavy kit there: no gate, so no floor unless `floorGb` is given.
+  `~` is the home folder of the user the gardener runs as, while `t3-capacity` reads it as its caller's: when the two
+  differ, set `heavy.disk.path` to an absolute folder (or give `path`). The fix hint points at `fork-cleaner report`,
   which lists what uses the disk. `where` is the folder, a machine path, so the issue only counts them; the local
   report has the numbers. Never fixes.
 - **reservations**: the memory reservations of the [heavy](../heavy/README.md) kit's `t3-capacity` gate
