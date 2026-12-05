@@ -36,11 +36,12 @@ import { useLiveRefresh } from "~/hooks/useLiveRefresh";
 import { useEnvironmentProviders, useEnvironments, useIssuesSupported } from "~/state/environments";
 import { issueEnvironment, useIssueList } from "~/state/issues";
 
-import { needsYou, needsYouCountText, needsYouMachines } from "./needsYou.logic";
+import { needsYou, needsYouCountText, needsYouMachines, waitingEmptyTitle } from "./needsYou.logic";
 import { NeedsYouOnMachines } from "./NeedsYouOnMachines";
 import { NeedsYouPairing, usePairingWaits } from "./NeedsYouPairing";
 import { NeedsYouPrompts, usePromptIndexRows } from "./NeedsYouPrompts";
 import { NeedsYouServerUpdates, useServerUpdatesNeedingYou } from "./NeedsYouServerUpdates";
+import { NeedsYouSteps, useNeedsYouSteps } from "./NeedsYouSteps";
 import { OwnerQuestionAnswer } from "./OwnerQuestionAnswer";
 
 import {
@@ -125,6 +126,7 @@ export function WaitingOnYouPage() {
   const { environments } = useEnvironments();
   const issuesSupported = useIssuesSupported();
   const openLink = useOpenLink(null);
+  const machineSteps = useNeedsYouSteps();
   const providersByEnvironment = useEnvironmentProviders();
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const onMachines = needsYou(
@@ -155,6 +157,7 @@ export function WaitingOnYouPage() {
   const refresh = () => {
     allList.refresh();
     labelledList.refresh();
+    machineSteps.refresh();
   };
   const retry = () => {
     allList.retry();
@@ -204,12 +207,13 @@ export function WaitingOnYouPage() {
         </EmptyMedia>
         <EmptyHeader>
           <EmptyTitle>
-            {onMachines.signedOut.length > 0 ||
-            serverUpdates.rows.length > 0 ||
-            pairing.count > 0 ||
-            promptRows.length > 0
-              ? "No owner question is waiting"
-              : "Nothing is waiting on you"}
+            {waitingEmptyTitle(
+              onMachines.signedOut.length +
+                serverUpdates.rows.length +
+                pairing.count +
+                promptRows.length,
+              machineSteps.view,
+            )}
           </EmptyTitle>
           <EmptyDescription>
             No open owner question in any project's repository. {ruleText}
@@ -270,6 +274,7 @@ export function WaitingOnYouPage() {
                 {needsYouCountText(
                   view.waiting.length,
                   onMachines.signedOut.length,
+                  machineSteps.view.rows.length,
                   issuesSupported,
                 )}
               </p>
@@ -314,6 +319,7 @@ export function WaitingOnYouPage() {
             <NeedsYouOnMachines view={onMachines} />
             <NeedsYouServerUpdates view={serverUpdates} environments={environments} />
             <NeedsYouPairing view={pairing} />
+            <NeedsYouSteps steps={machineSteps} />
             {body}
           </WorkspacePageContainer>
         </div>

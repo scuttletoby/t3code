@@ -304,9 +304,7 @@ never run) leaves the gate's own rule to decide, with one warning in the log unt
 again, and is not asked again for 30 seconds. A start the rule refuses, `"observe"` and `"fixed"`
 never ask the kit. Asked under the gate's lock: a kit that hangs delays one decision by up to
 5 seconds, then the 30 seconds without asks keep the starts after it at full speed. Answers are free/v1 (`fork-kit/common/FREE.md`), read by
-`apps/server/src/slots/freeAnswer.ts`, which passes the kit's own fixtures. The work panel's
-**Per machine** list shows whether the gate finds and asks the kit and its last answer
-(`client.workPanelEnabled`).
+`apps/server/src/slots/freeAnswer.ts`, which passes the kit's own fixtures.
 
 Typed limits (`maxPerMachine`, ...) still apply while `enabled`. Without `mode`, a
 switched-on gate is `"fixed"` (a file from an older build decides exactly as before) and a

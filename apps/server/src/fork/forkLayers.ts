@@ -44,6 +44,7 @@ import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
 import * as PromptIndex from "./promptIndex.ts";
 import * as PromptMirror from "./promptMirror.ts";
 import * as RemoteTaskMachineLost from "./remoteTaskMachineLost.ts";
+import * as NeedsYouRoutes from "./needsYou/needsYouRoutes.ts";
 import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
 import * as RunRecorder from "./runRecords/RunRecorder.ts";
 import * as OutsideInputMarks from "./outsideInputMarks.ts";
@@ -179,6 +180,9 @@ export const layerRoutes = Layer.mergeAll(
   PromptIndex.layerRoutes.pipe(Layer.provide(PromptIndex.layer)),
   // The starter records of deleted threads: swept a minute after start, then daily (issue 808).
   ThreadStarters.sweepLayer,
+  // GET /api/fork/needs-you-steps and POST .../done: steps only a person at this machine can take,
+  // for the Waiting on you page; a signed-in session only.
+  NeedsYouRoutes.layer,
   // A pull request a delegated child links is watched for its parent (childPullRequestWatch; off).
   ChildPullRequestWatch.layer,
   // Armed pull requests that cannot merge by themselves: their thread woken once per head and reason.

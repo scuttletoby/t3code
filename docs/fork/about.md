@@ -95,8 +95,9 @@ has no row yet: set it in `settings.json` ([where settings live](README.md#where
   behind this app or whose update failed, with an Update button (or the command to run there; the
   row stays until the versions match), and pairing steps that wait on you under **Pairing that needs
   you** (a machine where this device waits for approval, and a machine link that expired or ends
-  soon), and every open prompt of any thread (question, approval, secret or sign-in card, pairing
-  card) with the thread that shows it. Everything that waits on you is in one inbox.
+  soon), every open prompt of any thread (question, approval, secret or sign-in card, pairing card)
+  with the thread that shows it, and the steps an agent says only you can take at its machine (an OS
+  dialog, say), each with **Done**. Everything that waits on you is in one inbox.
 - **Prompts where you read.** A prompt opened by a thread an orchestrator launched, its sub-agents
   or a linked machine's thread shows as a card in the thread you read for it (up the chain of who
   started what, else the project's orchestrator, then the assistant), answered there: approvals and
