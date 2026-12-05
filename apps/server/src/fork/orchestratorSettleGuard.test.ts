@@ -12,8 +12,14 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as Stream from "effect/Stream";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
@@ -202,55 +208,87 @@ describe("the backstop refuses an agent's settle of the orchestrator (#870)", ()
   );
 });
 
-describe("an orchestrator settling its own thread mid-turn (#870)", () => {
-  // Upstream defers the settle to the end of the turn; the settle it then dispatches goes through
-  // ThreadManagementService.dispatch, whose one fork step (the backstop) refuses it.
-  it.effect("is deferred, and the settle dispatched when its turn ends is refused", () => {
-    const dispatched: Array<string> = [];
-    const layer = ThreadManagementService.layer.pipe(
-      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-      Layer.provide(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          getThreadShell: () =>
-            Effect.succeed({ id: ORCH, projectId: PROJECT, activeRunId: "run:1" } as never),
-          getThreadRecords: () =>
-            Effect.succeed({
-              thread: { id: ORCH, projectId: PROJECT, settledOverride: null, archivedAt: null },
-              subagents: [],
-            } as never),
-          dispatch: (cmd) =>
-            Effect.sync(() => {
-              dispatched.push(cmd.type);
-              return { sequence: 1, storedEvents: [] } as never;
-            }),
-        }),
-      ),
-      Layer.provide(ServerSettings.layerTest({ threadRoles: ROLES } as never)),
-      Layer.provideMerge(
-        CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
-      ),
-    );
-    return Effect.gen(function* () {
-      const threads = yield* ThreadManagementService.ThreadManagementService;
-      const answer = yield* threads
-        .settleThread({
-          commandId: CommandId.make("command:own-settle"),
-          threadId: ORCH,
-          byOwnAgent: true,
-        })
-        .pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, agentScope));
-      assert.deepStrictEqual(answer, { settlesWhenTurnEnds: true });
-      const refused = yield* Effect.flip(
-        threads
-          .dispatch({
-            type: "thread.settle",
-            commandId: CommandId.make("server:settle-after-run:run:1:1"),
-            threadId: ORCH,
-          })
-          .pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, agentScope)),
-      );
-      assert.strictEqual(refused._tag, "OrchestratorCommandRejectedError");
-      assert.notInclude(dispatched, "thread.settle");
-    }).pipe(Effect.provide(layer));
+/**
+ * Settles the orchestrator's own thread mid-turn with only `scope` around the call, and waits for
+ * the settle upstream forks to the turn's end: "dispatched", or the refusal it logged.
+ */
+const settleOwnThreadMidTurn = (scope: McpInvocationContext.McpInvocationScope) => {
+  const ended = Deferred.makeUnsafe<string>();
+  const run = { id: "run:1", status: "completed", ordinal: 1, userMessageId: "message:1" };
+  const records = {
+    thread: {
+      id: ORCH,
+      projectId: PROJECT,
+      settledOverride: null,
+      archivedAt: null,
+      deletedAt: null,
+    },
+    subagents: [],
+    runs: [run],
+    turnItems: [],
+    messages: [],
+  };
+  const layer = ThreadManagementService.layer.pipe(
+    Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+    Layer.provide(
+      Layer.mock(Orchestrator.OrchestratorV2)({
+        getThreadShell: () =>
+          Effect.succeed({ id: ORCH, projectId: PROJECT, activeRunId: run.id } as never),
+        getThreadRecords: () => Effect.succeed(records as never),
+        getThreadEventSequence: () => Effect.succeed(1),
+        restartContinuationPending: () => Effect.succeed(false),
+        streamStoredEventsFrom: () => Stream.empty,
+        dispatch: (cmd) =>
+          Effect.sync(() => {
+            if (cmd.type === "thread.settle")
+              Deferred.doneUnsafe(ended, Effect.succeed("dispatched"));
+            return { sequence: 2, storedEvents: [] } as never;
+          }),
+      }),
+    ),
+    Layer.provide(ServerSettings.layerTest({ threadRoles: ROLES } as never)),
+    Layer.provideMerge(
+      CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+    ),
+  );
+  const refusals = Logger.make(({ cause }) => {
+    const error = Option.getOrUndefined(Cause.findErrorOption(cause));
+    if (
+      Predicate.isTagged(error, "OrchestratorCommandRejectedError") &&
+      Predicate.hasProperty(error, "cause")
+    ) {
+      Deferred.doneUnsafe(ended, Effect.succeed(String(error.cause)));
+    }
   });
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const answer = yield* threads
+      .settleThread({
+        commandId: CommandId.make("command:own-settle"),
+        threadId: ORCH,
+        byOwnAgent: true,
+      })
+      .pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, scope));
+    assert.deepStrictEqual(answer, { settlesWhenTurnEnds: true });
+    return yield* Deferred.await(ended);
+  }).pipe(
+    Effect.provide(Layer.merge(layer, Logger.layer([refusals], { mergeWithExisting: false }))),
+  );
+};
+
+describe("an orchestrator settling its own thread mid-turn (#870)", () => {
+  // Upstream defers the settle to the end of the turn in a forked step; the settle that step
+  // dispatches goes through ThreadManagementService.dispatch, whose fork step (the backstop) sees
+  // the caller the fork kept. The owner's run of the same path is the control.
+  it.effect("the settle forked to the turn's end keeps the agent's identity and is refused", () =>
+    Effect.gen(function* () {
+      assert.include(yield* settleOwnThreadMidTurn(agentScope), "orchestrator");
+      const owner = {
+        ...agentScope,
+        thread: undefined,
+        client: { sessionId: "s", label: "Owner", access: "full-access" as const },
+      };
+      assert.strictEqual(yield* settleOwnThreadMidTurn(owner), "dispatched");
+    }),
+  );
 });
