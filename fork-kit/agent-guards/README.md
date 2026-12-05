@@ -83,6 +83,21 @@ its tests are.
 `while`/`for` loops, also inside a longer script. Output handed on as data (an argument, a file to read) passes.
 What it cannot judge yet is listed in the guard's header under "Not covered".
 
+**Runner scripts** (#1716). GitHub's runner `config.sh` and `run.sh` find their own folder with a symlink loop the
+guard cannot follow, then `cd` there and source `./env.sh`. The guard follows that loop only for a listed release:
+the file's sha256 is in `RUNNER_SCRIPTS` (in the guard, next to `TRUSTED_CODE`). The command must also be typed as
+`cd <dir> && [NAME=<value> ..] ./config.sh ..` or `[NAME=<value> ..] <dir>/config.sh ..` (or `run.sh`). The hook's
+environment must not hold anything bash would load (`BASH_ENV`, `ENV`, `BASH_FUNC_*`, a set `CDPATH`, ...). Any
+other runner release is read like any other script, and its `./env.sh` is refused. `run.sh` copies
+`run-helper.sh.template` to `run-helper.sh` and runs it; that helper is followed only when its hash is in
+`RUNNER_HELPERS` and the template has the same hash. To add a release: take `config.sh`, `run.sh` and
+`run-helper.sh.template` from the [actions/runner release](https://github.com/actions/runner/releases), unchanged.
+Run `sha256sum` on each and add the hashes to `RUNNER_SCRIPTS` (config.sh, run.sh) and `RUNNER_HELPERS` (the
+template) with the version in a comment. Copy the files to `tests/data/runner-config-full.sh`, `runner-run.sh` and
+`runner-run-helper.sh` (or add rows for them), and run `RunnerScriptPinTest`. Check that the block between
+`SOURCE="${BASH_SOURCE[0]}"` and the final `DIR=` line is still the same loop. If it is not, the release needs a
+code change, not a new hash.
+
 **Why two fail closed and the others open.** `actions-disable-guard` guards against a step that cannot be undone
 by an agent (Actions turned off on a repo), and `leak-guard` against one that cannot be taken back at all (a
 personal detail posted to a public repo keeps its edit history). If one is gone or broken, refusing every Bash command is the safe answer,
