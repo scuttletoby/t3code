@@ -542,22 +542,23 @@ class UpstreamSync(unittest.TestCase):
     """made_by_the_sync itself, with the real git: the push run of a commit the upstream sync tagged never uses the
     fleet (owner decision: upstream code runs on GitHub-hosted runners only); any doubt refuses."""
 
-    def call(self, sha, code=2, error=None):
+    def call(self, sha, code=2, error=None, stderr=''):
         calls = []
 
         def run(argv, **kw):
             calls.append((argv, kw))
             if error:
                 raise error
-            return subprocess.CompletedProcess(argv, code, '', '')
+            return subprocess.CompletedProcess(argv, code, '', stderr)
         return REAL_MADE_BY_THE_SYNC(CFG, sha, run=run), calls
 
     def test_it_asks_this_repository_anonymously_for_the_one_tag(self):
         why, calls = self.call(SHA)
         self.assertIsNone(why)
         (argv, kw), = calls
-        self.assertEqual(argv, ['git', '-c', 'protocol.version=2', 'ls-remote', '--exit-code',
-                                f'https://github.com/{REPO}.git', f'refs/tags/{SYNC_TAG}{SHA}'])
+        # HTTP/1.1: over HTTP/2 GitHub refused this anonymous read most of the time on one host (#1636).
+        self.assertEqual(argv, ['git', '-c', 'protocol.version=2', '-c', 'http.version=HTTP/1.1', 'ls-remote',
+                                '--exit-code', f'https://github.com/{REPO}.git', f'refs/tags/{SYNC_TAG}{SHA}'])
         self.assertEqual(kw['env']['GIT_CONFIG_GLOBAL'], '/dev/null')   # no config, helper or token of the caller
         self.assertEqual(kw['env']['GIT_CONFIG_NOSYSTEM'], '1')
         self.assertEqual(kw['env']['GIT_TERMINAL_PROMPT'], '0')
@@ -567,13 +568,18 @@ class UpstreamSync(unittest.TestCase):
         self.assertTrue(0 < kw['timeout'] <= 60)
 
     def test_a_tagged_commit_and_any_doubt_are_refused(self):
-        cases = {'tagged': (SHA, 0, None, 'pushed by the upstream sync'),
-                 'git fails': (SHA, 128, None, 'cannot be told (git ls-remote exit 128)'),
-                 'git hangs': (SHA, 0, subprocess.TimeoutExpired('git', 30), 'cannot be told (TimeoutExpired)'),
-                 'no git': (SHA, 0, FileNotFoundError('git'), 'cannot be told (FileNotFoundError)')}
-        for name, (sha, code, error, words) in cases.items():
+        said = '\n  fatal: unable to access \'x\': The requested URL returned error: 401\x1b[0m  \nsecond line\n'
+        cases = {'tagged': (SHA, 0, None, '', 'pushed by the upstream sync'),
+                 'git fails': (SHA, 128, None, '', 'cannot be told (git ls-remote exit 128)'),
+                 'git fails and says why': (SHA, 128, None, said, "cannot be told (git ls-remote exit 128: fatal: "
+                                            "unable to access 'x': The requested URL returned error: 401[0m)"),
+                 'any other exit': (SHA, 1, None, 'error: x', 'cannot be told (git ls-remote exit 1: error: x)'),
+                 'git hangs': (SHA, 0, subprocess.TimeoutExpired('git', 30), '', 'cannot be told (TimeoutExpired)'),
+                 'no git': (SHA, 0, FileNotFoundError('git'), '', 'cannot be told (FileNotFoundError)')}
+        for name, (sha, code, error, stderr, words) in cases.items():
             with self.subTest(name):
-                self.assertIn(words, self.call(sha, code, error)[0])
+                self.assertIn(words, self.call(sha, code, error, stderr)[0])
+        self.assertLessEqual(len(self.call(SHA, 128, stderr='x' * 1000)[0]), 300)   # one short line, whatever git says
         for sha in (None, '', SHA[:12], SHA.upper(), SHA + '0', '-' + SHA[1:], f'{SHA[:39]}\n'):
             with self.subTest(sha=sha):
                 why, calls = self.call(sha)
