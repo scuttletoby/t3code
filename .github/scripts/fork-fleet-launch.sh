@@ -1525,6 +1525,7 @@ template_ok() {
 # (an agent's 300, issue #1635). A score a process raises itself leaves that minimum alone. The job may lower it again:
 # only this repository's own code runs here, and earlyoom stays. A write that fails (the score already held higher by
 # root, say) leaves the score as it is: the job runs anyway, with one line said.
+# shellcheck disable=SC2016 # expands in the job's own bash, not here
 OOM_RAISE='{ echo "$1" >/proc/self/oom_score_adj; } 2>/dev/null || echo "fork-fleet: could not set the job oom_score_adj to $1: it runs with $(cat /proc/self/oom_score_adj)" >&2; shift; exec "$@"'
 
 # The job's unit, from launch_job's locals (dynamic scope: name, kind, dir, env_file, user, props, job_cmd, collect,
