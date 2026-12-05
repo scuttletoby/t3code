@@ -19,14 +19,9 @@
     "const carried = yield* carryMcpProfile(parent.thread, scope, target, instanceId, input); // Fork: before the launch",
     "...carried, // Fork: the parent's MCP profile",
     "import * as ForkPlacedWorktree from \"../fork/placedWorktree.ts\"; // Fork: placement P7",
-    "...ForkPlacedWorktree.launchWorkspace(input), // Fork: placement P7, the pinned worktree there"
-  ],
-  "announced": {
-    "since": "2026-12-04",
-    "added": [
-      "import * as ForkRemoteParentRun from \"../fork/remoteParentRun.ts\"; // Fork: a settled run",
-      ".concat(yield* ForkRemoteParentRun.settledRun(threads, scope, parent.runs)) // Fork: as a local task",
-      "Effect.catch(ForkRemoteParentRun.refusedRecord(threads, scope.thread.threadId, parentRun.id)), // Fork: refused after the launch"
-    ]
-  }
+    "...ForkPlacedWorktree.launchWorkspace(input), // Fork: placement P7, the pinned worktree there",
+    "import * as ForkRemoteParentRun from \"../fork/remoteParentRun.ts\"; // Fork: a settled run",
+    ".concat(yield* ForkRemoteParentRun.settledRun(threads, scope, parent.runs)) // Fork: as a local task",
+    "Effect.catch(ForkRemoteParentRun.refusedRecord(threads, scope.thread.threadId, parentRun.id)), // Fork: refused after the launch"
+  ]
 }
