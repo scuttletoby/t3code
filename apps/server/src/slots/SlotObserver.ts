@@ -71,8 +71,8 @@ export const OBSERVE_MAX_HANGING = 2;
  * with its two older files the log never takes more than 12 MB.
  */
 export const OBSERVE_LOG_FILE = "slot-observe.ndjson";
-export const OBSERVE_LOG_MAX_BYTES = 4 * 1024 * 1024;
-export const OBSERVE_LOG_MAX_FILES = 2;
+const OBSERVE_LOG_MAX_BYTES = 4 * 1024 * 1024;
+const OBSERVE_LOG_MAX_FILES = 2;
 
 const encodeLogLine = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 

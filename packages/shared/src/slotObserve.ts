@@ -111,7 +111,7 @@ export const kindOfRole = (role: string | undefined): string =>
   role === "research" || role === "review" || role === "design" ? LIGHT_KIND : WRITER_KIND;
 
 /** The read-only gate's floor for available memory and for free swap (the fork's machine rule). */
-export const READ_ONLY_FLOOR_MB = 1024;
+const READ_ONLY_FLOOR_MB = 1024;
 
 /**
  * The read-only gate: a read-only start (`LIGHT_KIND`) the rule refused only for the level
@@ -119,7 +119,7 @@ export const READ_ONLY_FLOOR_MB = 1024;
  * cost fits the rule's budget (available less margin, owed and reserved). Writers, unknown kinds,
  * "severe", unreadable readings, a ceiling and no swap keep the rule's answer.
  */
-export function readOnlyGate(facts: CapacityFacts, decision: CapacityDecision): CapacityDecision {
+function readOnlyGate(facts: CapacityFacts, decision: CapacityDecision): CapacityDecision {
   if (decision.admit || decision.kind !== LIGHT_KIND || decision.reason !== "elevated") {
     return decision;
   }
