@@ -1,8 +1,7 @@
 /**
- * Fork (prompt mirror): the mirror's cards as composer banners in the parent thread, never a value.
- * A question or approval that upstream already shows answerable here (a task on a machine this app
- * is connected to now) is left to upstream's card; the mirror covers the rest. A secret or link card
- * the owner can answer from this app also holds the task's own card.
+ * Fork (prompt mirror): the mirror's cards as composer banners, never a value. Questions and
+ * approvals upstream already shows answerable here are left to it; a card answerable from this app
+ * holds the asking thread's own card (a task's secret or link card, any prompt index card).
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import type {
@@ -10,9 +9,10 @@ import type {
   MirrorEntry,
   MirrorKind,
   MirrorUnknownReason,
+  PromptIndex,
   ThreadId,
 } from "@t3tools/contracts";
-import { CircleHelpIcon, KeyRoundIcon, ShieldQuestionIcon } from "lucide-react";
+import { CircleHelpIcon, KeyRoundIcon, ShieldQuestionIcon, WifiOffIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
@@ -35,14 +35,45 @@ const UNKNOWN_TEXT: Record<MirrorUnknownReason, string> = {
   unreadable: "its thread could not be read",
 };
 
+/** A task's card names the task; an index card (no task) names the asking thread. */
 const taskName = (entry: MirrorEntry): string =>
-  entry.task === null ? "A delegated task" : `Task “${entry.task}”`;
+  entry.taskId === null
+    ? entry.task === null
+      ? "A thread"
+      : `Thread “${entry.task}”`
+    : entry.task === null
+      ? "A delegated task"
+      : `Task “${entry.task}”`;
 
 const machineName = (entry: MirrorEntry): string =>
   entry.machine === null ? "this machine" : entry.machine.label;
 
 const entryKey = (entry: MirrorEntry): string =>
-  `${entry.taskId}:${entry.promptId ?? entry.status}:${entry.kind ?? entry.reason ?? ""}`;
+  `${entry.taskId ?? `${entry.machine?.environmentId ?? ""}:${entry.childThreadId}`}:${entry.promptId ?? entry.status}:${entry.kind ?? entry.reason ?? ""}`;
+
+/** The card's one line: who waits on what, where. */
+export function promptMirrorEntryTitle(entry: MirrorEntry): string {
+  if (entry.status === "unknown" || entry.kind === null) {
+    return `${taskName(entry)} on ${machineName(entry)}: what it waits on is not known`;
+  }
+  const label = entry.label === null ? "" : `: ${entry.label}`;
+  return `${taskName(entry)} on ${machineName(entry)} waits on ${KIND_TEXT[entry.kind]}${label}`;
+}
+
+/** An offline machine's last card: it cannot be answered until that machine answers again. */
+const OFFLINE_TEXT =
+  "Machine offline, cannot be answered now. This was open when it last answered; the card goes or updates once it is back.";
+
+/** Where a "Waiting on you" row's prompt shows, as its second line. */
+export function promptIndexShownWhere(row: PromptIndex["entries"][number]): string {
+  if (row.entry.status === "offline") return OFFLINE_TEXT;
+  if (row.reading === null) {
+    return "No thread shows it: its chain broke and there is no orchestrator or assistant thread to fall back to. Answer it here or in its own thread.";
+  }
+  return row.reading.title === null
+    ? "Shown in the thread that reads for it, on another machine."
+    : `Shown in “${row.reading.title}”.`;
+}
 
 /** A task whose prompts could not be read: it may be waiting on nothing. */
 export const isNotKnown = (entry: MirrorEntry): boolean =>
@@ -103,11 +134,12 @@ export function entriesNotShownHere(
 
 /** Where a question or approval is answered, as the card's description. */
 function answerWhere(entry: MirrorEntry, connected: ReadonlySet<EnvironmentId>): string {
+  const own = entry.taskId === null ? "its own thread" : "the task's own thread";
   if (entry.machine === null || connected.has(entry.machine.environmentId)) {
-    return "Answer it in the task's own thread on that machine.";
+    return `Answer it in ${own} on that machine.`;
   }
   const machine = entry.machine.label;
-  return `This app is not connected to ${machine}, so it is answered there, in the task's own thread. Connect ${machine} to this app to answer it here.`;
+  return `This app is not connected to ${machine}, so it is answered there, in ${own}. Connect ${machine} to this app to answer it here.`;
 }
 
 /** A secret or link card answered here: the task's own card, and this app's name for its machine. */
@@ -117,7 +149,7 @@ export interface PromptMirrorAnswerHere {
   readonly machine: ReactNode;
 }
 
-/** The task's own card for a secret or link card answered here; `null`: it is answered there. */
+/** The asking thread's own card for a card answered here; `null`: it is answered there. */
 export type PromptMirrorAnswerCard = (entry: MirrorEntry) => PromptMirrorAnswerHere | null;
 
 const NO_ANSWER: PromptMirrorAnswerCard = () => null;
@@ -128,29 +160,43 @@ function entryItem(
   answerCard: PromptMirrorAnswerCard,
 ): ComposerBannerStackItem {
   const id = `fork-prompt-mirror:${entryKey(entry)}`;
+  const title = promptMirrorEntryTitle(entry);
   // `isNotKnown`, written out so `entry.kind` narrows below.
   if (entry.status === "unknown" || entry.kind === null) {
     return {
       id,
       variant: "warning",
       icon: <CircleHelpIcon />,
-      title: `${taskName(entry)} on ${machineName(entry)}: what it waits on is not known`,
+      title,
       description: `Not known because ${UNKNOWN_TEXT[entry.reason ?? "unreadable"]}. It may be waiting on you; look in its thread.`,
     };
   }
-  const label = entry.label === null ? "" : `: ${entry.label}`;
+  if (entry.status === "offline") {
+    return { id, variant: "warning", icon: <WifiOffIcon />, title, description: OFFLINE_TEXT };
+  }
   const secret = entry.kind === "secret" || entry.kind === "pairing";
-  const answer = secret ? answerCard(entry) : null;
+  const own = entry.taskId === null ? "its own thread" : "the task's own thread";
+  // A task's question or approval is upstream's to answer (its child cards), never asked here.
+  const answer = secret || entry.taskId === null ? answerCard(entry) : null;
   if (answer !== null) {
     return {
       id,
       variant: "warning",
-      icon: <KeyRoundIcon />,
-      title: `${taskName(entry)} on ${machineName(entry)} waits on ${KIND_TEXT[entry.kind]}${label}`,
-      description: (
+      icon: secret ? <KeyRoundIcon /> : <ShieldQuestionIcon />,
+      title,
+      description: secret ? (
         <>
-          Only you can answer it, here or in the task's own thread. It goes from this app straight
-          to {answer.machine}, never through the agents. Never paste the value in chat.
+          Only you can answer it, here or in {own}. It goes from this app straight to{" "}
+          {answer.machine}, never through the agents. Never paste the value in chat.
+        </>
+      ) : entry.kind === "approval" ? (
+        <>
+          Answer it here or in {own}. It goes from this app straight to {answer.machine}; no agent
+          is woken for it.
+        </>
+      ) : (
+        <>
+          It is answered in {own}, on {answer.machine}.
         </>
       ),
       children: answer.card,
@@ -160,9 +206,9 @@ function entryItem(
     id,
     variant: "warning",
     icon: secret ? <KeyRoundIcon /> : <ShieldQuestionIcon />,
-    title: `${taskName(entry)} on ${machineName(entry)} waits on ${KIND_TEXT[entry.kind]}${label}`,
+    title,
     description: secret
-      ? "Only you can answer it, in the task's own thread on that machine. Never paste the value in chat."
+      ? `Only you can answer it, in ${own} on that machine. Never paste the value in chat.`
       : answerWhere(entry, connected),
   };
 }
@@ -190,15 +236,16 @@ export function promptMirrorItems(
       title: moreTitle(
         rest.filter((entry) => !isNotKnown(entry)).length,
         rest.filter(isNotKnown).length,
+        rest.some((entry) => entry.taskId === null),
       ),
-      description: "Each is answered in its task's own thread.",
+      description: "Each is answered in its own thread.",
     },
   ];
 }
 
 /** The count card's text: prompts known to wait, and tasks whose prompts are not known, apart. */
-function moreTitle(waiting: number, notKnown: number): string {
-  const prompts = `${waiting} more ${waiting === 1 ? "prompt waits" : "prompts wait"} in delegated tasks`;
+function moreTitle(waiting: number, notKnown: number, threads: boolean): string {
+  const prompts = `${waiting} more ${waiting === 1 ? "prompt waits" : "prompts wait"} in delegated tasks${threads ? " and other threads" : ""}`;
   const tasks = `${notKnown} more ${notKnown === 1 ? "task" : "tasks"} may be waiting (not known)`;
   if (notKnown === 0) return prompts;
   if (waiting === 0)
