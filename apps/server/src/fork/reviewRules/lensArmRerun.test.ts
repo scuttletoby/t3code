@@ -102,9 +102,20 @@ describe("the workflow runs on a head", () => {
   });
 
   it("reads a workflow run's latest jobs; another shape or a part page is none", () => {
+    assert.deepStrictEqual(parseLatestJobs({ total_count: 2, jobs: [{ id: 11 }, { id: 12 }] }), {
+      jobs: [11, 12],
+      attempt: null,
+    });
+    // A partial re-run keeps the jobs it did not touch, from their older attempt: the newest attempt is the run's.
     assert.deepStrictEqual(
-      parseLatestJobs({ total_count: 2, jobs: [{ id: 11 }, { id: 12 }] }),
-      [11, 12],
+      parseLatestJobs({
+        total_count: 2,
+        jobs: [
+          { id: 11, run_attempt: 1 },
+          { id: 13, run_attempt: 2 },
+        ],
+      }),
+      { jobs: [11, 13], attempt: 2 },
     );
     assert.isNull(parseLatestJobs({ jobs: "x" }));
     assert.isNull(parseLatestJobs({ total_count: 101, jobs: [{ id: 11 }] }));
@@ -267,7 +278,10 @@ describe("which runs are re-run", () => {
     // may have passed, and job 11 is an older attempt's.
     const plan = planHeadCheckReruns(
       runsOf(actions(11, 1, "completed", "failure")),
-      new Map([[1, { workflow: 100, status: "completed", attempt: 2, jobs: [12] }]]),
+      // Listed as attempt 1; attempt 2 started before its latest jobs were read: the note names the jobs' attempt.
+      new Map([
+        [1, { workflow: 100, status: "completed", attempt: 1, jobs: [12], jobsAttempt: 2 }],
+      ]),
     );
     assert.deepStrictEqual(plan.rerun, []);
     assert.deepStrictEqual(
