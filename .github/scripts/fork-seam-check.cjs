@@ -1460,13 +1460,18 @@ function parseConfig(text) {
   }
   // Last: the structure above is JSON.parse's reading, which keeps only the last of two equal keys
   // (two pull requests that each add an entry for one file): the other is shown but never applies.
+  refuseDuplicateKey(text);
+  return { files, pending, forkFiles: config.forkFiles ?? [], lost };
+}
+
+/** Throws when an object of `text` (valid JSON) has a key twice (findDuplicateKey). */
+function refuseDuplicateKey(text) {
   const duplicate = findDuplicateKey(text);
   if (duplicate !== undefined) {
     throw new Error(
       `${CONFIG}: duplicate key ${JSON.stringify(duplicate)} (JSON keeps only the last, so the other is shown but never applies): merge them into one entry`,
     );
   }
-  return { files, pending, forkFiles: config.forkFiles ?? [], lost };
 }
 
 /**
@@ -1511,6 +1516,12 @@ function ownListProblem(text, unreadable) {
   if (text === undefined && unreadable === undefined) return `${own}: this change deletes it.`;
   try {
     if (unreadable !== undefined) throw unreadable;
+    // A split list's CONFIG has no "files"; combineList leaves one with a key twice as it is, and
+    // that key, not the missing "files", is what to fix.
+    const config = JSON.parse(text);
+    if (config !== null && typeof config === "object" && !Object.hasOwn(config, "files")) {
+      refuseDuplicateKey(text);
+    }
     parseConfig(text);
     return undefined;
   } catch (error) {
@@ -1697,6 +1708,25 @@ function combineList(text, entries) {
   return { text: `${JSON.stringify(combined, null, 2)}\n`, split: true };
 }
 
+/**
+ * Whether `text` is a list in the one-file layout: a JSON object with "files" and no key twice.
+ * Any other text that combineList left unsplit is malformed, which ownListProblem names.
+ */
+function holdsFiles(text) {
+  try {
+    const config = JSON.parse(text);
+    return (
+      config !== null &&
+      typeof config === "object" &&
+      !Array.isArray(config) &&
+      Object.hasOwn(config, "files") &&
+      findDuplicateKey(text) === undefined
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** The list at `rev` ({ text, split }, see combineList), or undefined when `rev` has no CONFIG. */
 function readList(rev) {
   const text = textAt(rev, CONFIG);
@@ -1729,9 +1759,9 @@ function splitList(text, split) {
 }
 
 /**
- * Writes the list in `listFile` (one JSON text, as --lowered-list writes it) into the working tree
- * in the layout the tree's own list has, and returns every path it wrote or removed (for git add).
- * fork-follow commits a lowered list so.
+ * Writes the list in `listFile` (one JSON text, as --lowered-list writes it) into the checkout in
+ * its own list's layout; returns each path written or removed, for git add (fork-follow). Removes
+ * tracked entry files only: an untracked one there is left alone, as git add could not take it.
  */
 function writeList(listFile, root = ".") {
   const text = fs.readFileSync(listFile, "utf8");
@@ -1739,20 +1769,14 @@ function writeList(listFile, root = ".") {
   const own = fs.readFileSync(`${root}/${CONFIG}`, "utf8");
   const split = !Object.hasOwn(JSON.parse(own), "files");
   const want = splitList(text, split);
-  const have = [];
-  const walk = (dir) => {
-    if (!fs.existsSync(`${root}/${dir}`)) return;
-    for (const item of fs.readdirSync(`${root}/${dir}`, { withFileTypes: true })) {
-      const file = `${dir}${item.name}`;
-      if (item.isDirectory()) walk(`${file}/`);
-      else if (file !== ENTRIES_README) have.push(file);
-    }
-  };
-  if (split) walk(ENTRIES);
+  // The index, not the folder: what the commit holds. A file deleted but not staged is still here.
+  const tracked = new Set(
+    git(["ls-files", "-z", "--", CONFIG, ENTRIES], { cwd: root }).split("\0").filter(Boolean),
+  );
   const touched = [];
-  for (const file of have) {
-    if (want.has(file)) continue;
-    fs.rmSync(`${root}/${file}`);
+  for (const file of tracked) {
+    if (!split || !file.startsWith(ENTRIES) || file === ENTRIES_README || want.has(file)) continue;
+    fs.rmSync(`${root}/${file}`, { force: true });
     touched.push(file);
   }
   // The same JSON in another layout (the formatter's) is left as it is.
@@ -1766,7 +1790,9 @@ function writeList(listFile, root = ".") {
   };
   for (const [file, content] of want) {
     const at = `${root}/${file}`;
-    if (fs.existsSync(at) && same(at, content)) continue;
+    // An untracked file is written and returned even when it already reads the same: else the
+    // commit would miss it.
+    if (tracked.has(file) && fs.existsSync(at) && same(at, content)) continue;
     fs.mkdirSync(at.slice(0, at.lastIndexOf("/")), { recursive: true });
     fs.writeFileSync(at, content);
     touched.push(file);
@@ -1929,9 +1955,12 @@ function check(argv) {
     ? undefined
     : own.error !== undefined
       ? ownListProblem(undefined, own.error)
-      : own.list !== undefined && !own.list.split && readList(configRef).split
+      : own.list !== undefined &&
+          !own.list.split &&
+          holdsFiles(ownList) &&
+          readList(configRef).split
         ? printable(
-            `this change's own ${CONFIG} still holds "files": main keeps each entry in its own file, ${ENTRIES}<upstream path>${ENTRY_SUFFIX}; move each entry there (${ENTRIES_README}).`,
+            `this change's own ${CONFIG} still holds "files": main keeps each entry in its own file, ${ENTRIES}<upstream path>${ENTRY_SUFFIX}. Update the branch from main first; if ${CONFIG} then conflicts, keep main's copy and write each entry this change added or changed to its own file there (${ENTRIES_README}).`,
           )
         : ownListProblem(ownList);
   // A pull request that moves fork lines out of a "pending" file lowers its ceiling in its own
