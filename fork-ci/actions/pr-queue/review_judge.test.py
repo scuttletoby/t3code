@@ -672,8 +672,8 @@ NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/for
 # none of them.
 GATE_KITS = ('gh-apps', 'review')
 OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'ci-lane', 'claude-login', 'claude-settings',
-              'cleaner', 'common', 'desk', 'gardener', 'golive', 'heavy', 'homelab', 'labels', 'model-guard',
-              'pc-agents', 'placement-facts', 'schedule-kick', 'slot-filler', 'toolfit', 'update-policy')
+              'cleaner', 'common', 'desk', 'gardener', 'golive', 'heartbeat', 'heavy', 'homelab', 'labels',
+              'model-guard', 'pc-agents', 'placement-facts', 'schedule-kick', 'slot-filler', 'toolfit', 'update-policy')
 # toolfit (#859): a report format, its checker and a skill for project tool fit; it neither decides what the gate checks
 # nor holds its keys, so it stays normal with the code lens.
 
