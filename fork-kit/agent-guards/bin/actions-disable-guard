@@ -462,6 +462,17 @@ RUNNER_TYPED = re.compile(
 RUNNER_BAD_NAME = re.compile(r'(?:PATH|BASH_ENV|ENV|CDPATH|SHELLOPTS|BASHOPTS|IFS|GLOBIGNORE|PS4|BASH_\w*|LD_\w*)$')
 # names in the hook's environment that bash or the loader would load (BASH_FUNC_* and a set CDPATH are checked too)
 RUNNER_BAD_ENV = re.compile(r'(?:BASH_ENV|ENV|SHELLOPTS|BASHOPTS|BASH_FUNC_.*|LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT)$')
+# runner_gh_api (#1727): an allowlist, so what bash passes to gh is exactly what was typed. gh fills {owner},
+# :owner, .. (path and -F values) by running git, and that git can append to env.sh (GIT_TRACE2=, ~/.gitconfig's
+# trace2.*); bash can make such text from words that hold none (tilde: `~0`, `-F q=~-`, `a:~+` turn into a folder
+# name that may hold `:owner`; braces, globs, quotes, `$`). So every word of the call is one unquoted literal piece
+# of these characters, and `=` only in a -f/-F value; anything else gets main's answer.
+RUNNER_GH_WORD = re.compile(r'[A-Za-z0-9._/@,+-]+')
+RUNNER_GH_FIELD = re.compile(r'[A-Za-z0-9._/@,+-]+=[A-Za-z0-9._/@,+-]*')
+RUNNER_GH_FIELD_FLAGS = ('-f', '-F', '--field', '--raw-field')
+# the only prefix names next to a $(gh api ..) (bash hands them to it): the runner's own inputs, which neither gh
+# nor git reads
+RUNNER_GH_NAME = re.compile(r'ACTIONS_RUNNER_INPUT_[A-Z0-9_]+')
 
 MARK_CMD = '#owner-approved:actions-disable:'   # + the owner's code (agent_guards.approval)
 # Marks inside a word (private-use characters; the same characters in a command read as hidden text too):
@@ -685,6 +696,23 @@ def ansi_c(s):
     return ANSI.sub(one, s)
 
 
+HARMLESS_GLOB = re.compile(r'[^\s$`\'"\\/=<>;&|(){}#~]*[*?[][^\s$`\'"\\/=<>;&|(){}#~]*')
+
+
+def case_head(cmd):
+    """A command's plain words (None for any other word) and where its command word is (reserved words skipped)."""
+    plain = [w[0][1] if len(w) == 1 and w[0][0] == 'L' and not w[0][2] else None for w in cmd['words']]
+    return plain, next((k for k, w in enumerate(plain) if w not in RESERVED), len(plain))
+
+
+def case_opens(cmd):
+    """Whether a command `case W in ..` opens a pattern list: `case` its command word, not a `for` loop's variable,
+    and no redirection (`>x case W in` runs a command named case, #1723)."""
+    plain, k = case_head(cmd)
+    return plain[k:k + 1] == ['case'] and plain[k + 2:k + 3] == ['in'] and plain[k - 1:k] != ['for'] and \
+        not cmd['redirs']
+
+
 class Lex:
     """Shell text as a shell splits it. cmds: one dict per simple command with words (lists of pieces), redirs
     [(operator, word)] and docs [heredoc body]. A piece is (kind, text, quoted): L literal text, V a $NAME, H text
@@ -804,13 +832,31 @@ class Lex:
             self.groups.pop()
         if self.cur['words'] or self.cur['redirs'] or any(c is self.cur for _, c, _ in self.pending):
             self.cmds.append(self.cur)
-            plain = [w[0][1] if len(w) == 1 and w[0][0] == 'L' and not w[0][2] else None for w in self.cur['words']]
-            k = next((k for k, w in enumerate(plain) if w not in RESERVED), len(plain))
-            if plain[k:k + 1] == ['case'] and plain[k + 2:k + 3] == ['in']:
+            plain, k = case_head(self.cur)
+            if case_opens(self.cur):
                 self.pat_from = len(self.cmds) - 1   # `case W in a|b)`: the list starts in this command
             elif plain[k:k + 1] == ['esac']:
                 self.pat_from = None
         self.cur = self.new()
+
+    def pattern_paren(self, i):
+        """Whether the `(` at i is the optional opening paren of a `case` pattern (`case $i in (c*)`), which opens no
+        group (#1722). Fail-safe (#1723): only outside any ( .. ) group, right where a pattern list starts (in a
+        `case W in` command, or after `;;` or `case W in` + a line break), and only when the text up to the next `)`
+        is one glob word that pattern_only() lets the loop scans skip, with no `|`, `<`, `>`, `&` or `(` after it.
+        A wrong guess here can then only mark such a word a pattern; anything else opens a group, as on main."""
+        if self.depth or self.word is not None or self.cur['redirs']:
+            return False
+        if self.cur['words']:
+            plain, k = case_head(self.cur)
+            if not (case_opens(self.cur) and len(plain) == k + 3):
+                return False
+        elif not (self.pat_from == len(self.cmds) or self.cmds and self.pat_from == len(self.cmds) - 1 and
+                  case_opens(self.cmds[-1]) and len(case_head(self.cmds[-1])[0]) == case_head(self.cmds[-1])[1] + 3):
+            return False
+        j = self.t.find(')', i + 1)
+        return j > 0 and bool(HARMLESS_GLOB.fullmatch(self.t[i + 1:j].strip(' \t'))) and \
+            self.t[j + 1:].lstrip(' \t')[:1] not in tuple('|&<>(')
 
     def run(self):
         t, n, i = self.t, self.n, 0
@@ -916,6 +962,8 @@ class Lex:
                     self.subs.append(t[i + 1:j])
                     self.word = None
                     i = j + 1
+                elif self.pattern_paren(i):
+                    i += 1   # `case $i in (c*)`: read as `c*)`
                 else:
                     self.end_cmd()
                     self.depth += 1
@@ -929,8 +977,8 @@ class Lex:
                     self.groups.pop() if self.groups else None
                     self.shells.pop() if self.shells else None
                     self.closed = True
-                else:
-                    self.cur['pat'] = True
+                else:   # pat_list: a list is open (`case W in`, `;;`), not a stray `)` after `esac` (pattern_only)
+                    self.cur['pat'], self.cur['pat_list'] = True, self.pat_from is not None or case_opens(self.cur)
                     self.end_cmd()
                     # `*/*|*\\*)`: the alternatives before the last are patterns too, not a pipe into it (a pnpm
                     # bin shim's `case` ran `*/*` as a command: every executable file below the folder). Only
@@ -938,7 +986,7 @@ class Lex:
                     k = len(self.cmds) - 2
                     while self.pat_from is not None and k >= self.pat_from and self.cmds[k].get('pipe') and \
                             not self.cmds[k].get('pat'):
-                        self.cmds[k]['pat'], self.cmds[k]['pipe'] = True, False
+                        self.cmds[k]['pat'], self.cmds[k]['pat_list'], self.cmds[k]['pipe'] = True, True, False
                         k -= 1
                     self.pat_from = None
                 i += 1
@@ -3174,18 +3222,49 @@ def runner_pinned(path, text, ctx):
         return text, None
     cwd = ctx['cwd']   # already the folder after the typed `cd <dir> &&`
     script = m['script']
-    # a command of the text that may write any file is only this run (trusted_code does the same)
+    env = ctx['env']
+    # a command of the text that may write any file is only this run (trusted_code does the same), or a plain
+    # `$(gh api ..)` of the typed prefix (runner_gh_api)
     if resolve_path(script, cwd) != path or os.path.basename(script) != os.path.basename(path) or \
             (m['cd'] and '/' in script[2:]) or \
-            any(resolve_path(runner_cmd(w), cwd) != path for w in ctx.get('wrote_by', ())) or \
+            any(resolve_path(runner_cmd(w), cwd) != path and not runner_gh_api(w, m['env'], ctx)
+                for w in ctx.get('wrote_by', ())) or \
             any(RUNNER_BAD_NAME.match(n) for n in re.findall(r'([A-Za-z_]\w*)=', m['env'])):
         return text, None
-    env = ctx['env']
     if any(RUNNER_BAD_ENV.match(n) for n in env) or env.get('CDPATH') or \
             not all(root_tool(n, env.get('PATH', '')) for n in ('dirname', 'readlink')) or \
             runner_loop_dir(script, cwd) != folder:
         return text, None
     return runner_block(text, folder), folder if os.path.basename(path) == 'run.sh' else None
+
+
+def runner_gh_api(words, prefix, ctx):
+    """#1716 follow-up: whether a word list the text may write any file with (ctx 'wrote_by': gh is no data word) is
+    `gh api ..` typed as one whole $(..) of the runner prefix (`TOKEN=$(gh api -X POST .../registration-token -q
+    .token) ./config.sh`): gh as the first word, found on the absolute-only PATH as root's file (root_tool), no word
+    hidden, the $(..) text only literal words of RUNNER_GH_WORD (RUNNER_GH_FIELD after a -f/-F flag) split by spaces,
+    so bash passes gh exactly these words (no tilde, brace, glob, quote, `$` or `:`, and so no gh placeholder), the
+    prefix setting only RUNNER_GH_NAME names, and no gh config alias named `api` (nor one this reader may have
+    missed). Such a `gh api` starts no program and writes no file a script runs (its flags read files, print, or fill
+    its own cache). What the call does is still judged by the usual rules: a switch-off call in it refuses as
+    anywhere else."""
+    words = list(words)
+    if len(words) < 2 or words[0] != 'gh' or words[1] != 'api' or any(hidden(w) for w in words) or \
+            not all(RUNNER_GH_WORD.fullmatch(w) or (i > 0 and words[i - 1] in RUNNER_GH_FIELD_FLAGS and
+                                                    RUNNER_GH_FIELD.fullmatch(w)) for i, w in enumerate(words)) or \
+            not runner_gh_names(prefix) or \
+            not root_tool('gh', ctx['env'].get('PATH', '')):
+        return False
+    aliases, risky, odd = gh_config(ctx)
+    if risky or odd or any(name[:1] == ['api'] for name, _ in aliases):
+        return False
+    return any(re.split(r'[ \t]+', sub[2:-1].strip(' \t')) == words for sub in re.findall(_RUN_SUB, prefix))
+
+
+def runner_gh_names(prefix):
+    """Whether every NAME= of the typed prefix (`NAME=<value> ..`, as RUNNER_TYPED matched it) is a RUNNER_GH_NAME."""
+    parts = list(re.finditer(r'([A-Za-z_]\w*)=' + _RUN_VAL + r'[ \t]+', prefix))
+    return sum(len(m[0]) for m in parts) == len(prefix) and all(RUNNER_GH_NAME.fullmatch(m[1]) for m in parts)
 
 
 def runner_block(text, folder):
@@ -8559,8 +8638,23 @@ def loop_runs_lines(runs, k):
         if depth <= 0:
             break
         j -= 1
-    span = [(t, runs[i][0]['words']) for i in range(max(j, 0), k + 1) for t in runs[i][1] if t]
+    span = [(t, runs[i][0]['words']) for i in range(max(j, 0), k + 1) if not pattern_only(runs[i][0])
+            for t in runs[i][1] if t]
     return any(read_like(t) for t, _ in span) and any(hidden_runner(t, w) for t, w in span)
+
+
+def pattern_only(cmd):
+    """Whether the loop scans may skip a command as a `case` pattern (#1722: `completed*)` is matched, never run; its
+    glob is no made command word). Fail-safe (#1723): the parser marked it a pattern while a list was open, and it is
+    one glob word (after `case W in` in the same command) with no $, `, quote, /, =, ~, braces or redirection, so
+    that it runs nothing the loop made even if the parser guessed wrong. Any other `pat` command is read as on main."""
+    if not cmd.get('pat_list') or cmd['redirs'] or cmd['docs'] or cmd.get('made') or cmd.get('psubs'):
+        return False
+    plain, k = case_head(cmd)
+    words = cmd['words'][k + 3:] if case_opens(cmd) else cmd['words'] if k == 0 else []
+    if len(words) != 1 or any(p[0] != 'L' or p[2] for p in words[0]):
+        return False
+    return bool(HARMLESS_GLOB.fullmatch(''.join(p[1] for p in words[0])))
 
 
 def loop_body_runs(runs, k):
@@ -8570,7 +8664,8 @@ def loop_body_runs(runs, k):
     while j < len(runs) and runs[j][0].get('src') == src and runs[j][0].get('sub') == sub:
         toks = runs[j][1][0] if runs[j][1] else []
         lead = list(itertools.takewhile(lambda t: t in LEAD | CLOSERS, toks))
-        if j > k and any(hidden_runner(t, runs[j][0]['words']) for t in runs[j][1] if t):
+        if j > k and not pattern_only(runs[j][0]) and any(hidden_runner(t, runs[j][0]['words'])
+                                                          for t in runs[j][1] if t):   # a glob pattern runs nothing
             return True
         depth += sum(t in OPENERS for t in lead) - sum(t in CLOSERS - {'}'} for t in lead)
         if depth <= 0 and j > k:

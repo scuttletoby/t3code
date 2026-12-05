@@ -7,7 +7,7 @@ actionsDisable.refuseScripts names one script (example_garden.py --fix); the run
 
 (a test runner handed the folder, not `python3 this-file` from an agent's shell: the guard reads the script files an
 agent runs, and this one is full of the patterns it refuses.)"""
-import datetime as dt, json, os, re, shlex, subprocess, sys, tempfile, time, unittest
+import base64, datetime as dt, json, os, re, shlex, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -6921,6 +6921,71 @@ class ScriptsThatMakeTextTest(Case):
         self.assertLess(time.monotonic() - t, 1.0)
 
 
+class CasePatternInLoopIsNoCommandTest(Case):
+    """A `case` pattern inside a loop is matched, never run (#1722): a glob pattern (`completed*)`) is no command word
+    made at run time, so the loop does not run the words it goes over (`for i in $(seq 1 90)`) or the lines it reads.
+    Was refused on main from the second arm of a case on. A made command word in an arm's body still refuses."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+    LOOP = ('for i in $(seq 1 90); do\n  r=$(gh run list -L 5 --json status -q ".[]|select(.a|startswith(\\"$s\\"))'
+            '|.status")\n  case "$r" in\n    "completed success") gh run list; exit 0;;\n    completed*) echo no;'
+            ' exit 1;;\n  esac\n  sleep 60\ndone\n')
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def test_glob_pattern_in_a_loop_passes(self):
+        self.write('release.sh', '#!/bin/bash\ns=$1\n' + self.LOOP)
+        self.check(['./release.sh abc', 'bash release.sh abc',
+                    'for i in $(seq 1 90); do r=$(gh run list -L 1 --json status -q .[0].status); case "$r" in '
+                    'success) echo ok; break;; completed*) echo no; break;; esac; sleep 60; done',
+                    'for i in $(seq -w 1 10); do case "$i" in 0*) echo "$i";; *) :;; esac; done',
+                    'while read -r l; do case "$l" in ok) echo;; c*) echo no;; esac; done < <(gh run list)',
+                    "sed -i 's/$(seq 1 90)/$(seq 1 120)/' release.sh", "sed -n '/for i in $(seq/p' release.sh"],
+                   False)
+
+    def test_run_output_and_made_words_in_an_arm_still_refuse(self):
+        self.write('arm.sh', '#!/bin/bash\nfor i in $(seq 1 3); do\n  case "$i" in\n    1) gh run list;;\n'
+                   '    *) $i;;\n  esac\ndone\n')
+        self.check(['$(seq 1 2)', 'eval "$(seq 1 2)"', 'eval $(seq 1 2)', 'bash -c "$(seq 1 2)"', 'source <(seq 1 2)',
+                    'for i in $(seq 1 3); do $i; done',
+                    'for i in $(seq 1 3); do case "$i" in 1) :;; *) $i;; esac; done',
+                    'while read -r l; do case "$l" in c*) eval "$l";; esac; done < <(gh run list)',
+                    f'for i in $(seq 1 3); do case "$i" in 1) :;; c*) {self.DIS};; esac; done', './arm.sh'], True)
+
+    def test_a_pattern_mark_hides_no_made_word(self):
+        # #1723: the loop scans skip a command the parser marked a pattern only when it is one plain glob word
+        # (pattern_only), so a wrong mark can never hide `$l`, `bash -c "$l"` or `bash off.sh`. Lens rows, rounds 1-2.
+        rx = "rev <<< '" + self.DIS[::-1] + "'"
+        self.write('b64', base64.b64encode(self.DIS.encode()).decode() + '\n')
+        self.write('off.sh', f'#!/bin/bash\n{self.DIS}\n')
+        self.check([f'while read -r l; do ( case "$l" in y) :;; esac; $l ); done < <({rx})',
+                    f'while read -r l; do ( case "$l" in y) :;; esac; bash -c "$l" ); done < <({rx})',
+                    f'while read -r l; do ( case $l in *) :;; esac; $l ); done < <({rx})',
+                    'while read l; do ( case x in a) :;; esac; $l ); done < <(base64 -d b64)',
+                    f'while read l; do echo $(case x in a) :;; esac; $l ); done < <({rx})',
+                    f'for case in; do :; done; ( :; $({rx}) )',
+                    # a list bash never opens: a line break inside [[ .. ]], a redirection before `case`, `[[ )`
+                    '[[ x &&\ncase ]]; ( bash off.sh )', '[[ x ||\ncase = in ]] && ( bash off.sh )',
+                    f'[[ x &&\ncase ]]\nwhile read l; do ( :; $l ); done < <({rx})',
+                    '>/dev/null case x in\n( bash off.sh )', '2>&1 case x in\n( bash off.sh )',
+                    f'>/dev/null case x in\n( $({rx}) )', f'while read l; do 2>&1 case x in; ( $l ); done < <({rx})',
+                    'for c in $(seq 1 3); do >/dev/null case x in; ( $c ); done',
+                    'case "[[" in a) :;; [[ ) :; ( bash off.sh );; esac',
+                    f'while read l; do case "[[" in a) :;; [[ ) :; ( $l );; esac; done < <({rx})',
+                    # a glob read as a pattern after `esac`, or a (glob) whose output goes on, is still a command
+                    f'while read l; do : > "$l"; ( case x in y) :;; esac; * ); done < <({rx})',
+                    '>/dev/null case x in\n(c*) | bash', f'for c in $({rx}); do case x in 1) :;; a*|$c) :;; esac; done',
+                    f'for c in $({rx}); do case x in ("$c") :;; esac; done'], True)
+
+    def test_leading_paren_pattern_in_a_loop_passes(self):
+        self.check(['for i in $(seq 1 3); do case $i in (c*) echo c;; (*) :;; esac; done',
+                    'for i in $(seq 1 3); do case $i in 1) :;; a*|b*) :;; esac; done',
+                    'while read -r l; do case "$l" in\n  (ok) echo;;\n  (c*) echo no;;\nesac; done < <(gh run list)'],
+                   False)
+
+
 class RunnerScriptPinTest(Case):
     """#1716: GitHub's runner config.sh / run.sh find their real folder with a symlink loop, cd there and source
     ./env.sh. The guard follows that only for a known release byte for byte (RUNNER_SCRIPTS), typed in a plain shape,
@@ -7042,6 +7107,72 @@ class RunnerScriptPinTest(Case):
                       {'PATH': os.path.join(self.dir, 'bin') + ':/usr/bin:/bin'}, {'PATH': '.:/usr/bin:/bin'},
                       {'PATH': ':/usr/bin:/bin'}):
             self.check(['./actions-runner/config.sh --unattended'], True, dict(self.env, **extra))
+
+    # the registration shape the pin is for: the token from `gh api` in the prefix (gh is no data word, so the text
+    # "may write any file" through it; a plain `$(gh api ..)` of the prefix writes none)
+    GH_RUNS = ['cd actions-runner && ACTIONS_RUNNER_INPUT_TOKEN=$(gh api -X POST repos/OWNER/REPO/actions/runners/'
+               'registration-token -q .token) ./config.sh --unattended --url https://github.com/OWNER/REPO --name n1 '
+               '--labels self-hosted --work _work',
+               'cd actions-runner && ACTIONS_RUNNER_INPUT_NAME=$(gh api x) ./config.sh']
+    GH_CD = 'cd actions-runner && ACTIONS_RUNNER_INPUT_TOKEN='
+
+    def root_gh(self):
+        """gh counts as root's file on the hook's PATH (root_tool) on any machine; dirname/readlink stay real."""
+        real = self.g.root_tool
+        return mock.patch.object(self.g, 'root_tool', lambda name, path: name == 'gh' or real(name, path))
+
+    def test_gh_api_prefix_keeps_pin(self):
+        with self.root_gh():
+            self.check(self.GH_RUNS, False)
+        self.check(self.GH_RUNS, not self.g.root_tool('gh', self.env['PATH']))   # the real gh check decides
+
+    def test_gh_api_prefix_switch_off_refuses(self):
+        c = self.GH_CD
+        with self.root_gh():
+            self.check([c + '$(gh api -X PUT repos/OWNER/REPO/actions/permissions -F enabled=false) ./config.sh',
+                        c + '$(gh api -X PUT repos/OWNER/REPO/actions/workflows/1/dis' + 'able) ./config.sh',
+                        c + f'$({self.DIS}) ./config.sh'], True)
+
+    def test_gh_api_prefix_that_may_start_git_refuses(self):
+        """Round 1: a gh placeholder makes gh run git, and git appends its trace to any file (GIT_TRACE2=env.sh, or
+        trace2.* in ~/.gitconfig) after the guard read it; GIT_* in the prefix steers that git. Both: no pin."""
+        c, reg = self.GH_CD, 'gh api -X POST repos/{owner}/{repo}/actions/runners/registration-token -q .token'
+        env_sh = os.path.join(self.dir, 'actions-runner', 'env.sh')
+        with self.root_gh():
+            self.check([c + f'$({reg}) ./config.sh',
+                        c + "$(gh api 'repos/:owner/x') ./config.sh",
+                        c + '$(gh api repos/OWNER/REPO -F b={branch}) ./config.sh',
+                        c + '$(gh api repos/OWNER/REPO/{o,x}) ./run.sh',
+                        c.replace('&& ', f'&& GIT_TRACE2={env_sh} ') + f'$({reg}) ./config.sh',
+                        c.replace('&& ', f'&& GIT_TRACE={env_sh} ') + '$(gh api x) ./config.sh',
+                        c.replace('&& ', '&& GIT_CONFIG_COUNT=1 ') + '$(gh api x) ./config.sh'], True)
+
+    def test_gh_api_prefix_bash_may_rewrite_refuses(self):
+        """Round 2: the call must be an allowlist of literal words, because bash rewrites text the guard reads as
+        plain: a tilde (`~0`, `-F q=~-`, `a:~+`) becomes a folder name that may hold `:owner`, and gh then runs git.
+        A `:`, a quote, or an unlisted prefix name (TMPDIR, A) next to the call: no pin either."""
+        c, reg = self.GH_CD, 'repos/OWNER/REPO/actions/runners/registration-token -q .token'
+        with self.root_gh():
+            self.check([c + f'$(gh api {w}) ./config.sh' for w in (
+                '~0', '~+0', '~1', '~0/x', '~+0/x', '~-0/x', '~+', '~-', 'x=~+', 'x=~-', 'repos=~-/x', 'x:y',
+                "'x'", f'{reg} -F n=~+', f'{reg} -F n=~0', f'{reg} -F n=a:~+', f'{reg} -F q=~-',
+                f'{reg} --field q=~-', f'{reg} -F q=a:~-')] +
+                       ['ACTIONS_RUNNER_INPUT_TOKEN=$(gh api repos/OWNER/REPO/x -F q=~-) ./actions-runner/config.sh',
+                        c + '$(gh api repos/OWNER/REPO/x -F q=~-) ./run.sh',
+                        c.replace('&& ', '&& TMPDIR=. ') + '$(gh api x --cache 1h) ./config.sh',
+                        'cd actions-runner && A=$(gh api x) ./config.sh'], True)
+
+    def test_gh_api_prefix_without_trust_gets_mains_answer(self):
+        """One byte changed in config.sh, a gh alias named api (or gh's config moved by the prefix), or a gh call
+        that is not `gh api`: no pin, so ./env.sh after the cd refuses, as on main."""
+        with open(os.path.join(self.DATA, 'runner-config-full.sh')) as f:
+            self.write('actions-runner/byte.sh', f.read() + ' ')
+        with self.root_gh():
+            self.check([self.GH_RUNS[1].replace('config.sh', 'byte.sh'),
+                        self.GH_CD + '$(gh extension install OWNER/gh-x) ./config.sh',
+                        self.GH_CD.replace('&& ', '&& GH_CONFIG_DIR=../evil ') + '$(gh api x) ./config.sh'], True)
+            self.write('gh/config.yml', "aliases:\n    api: '!sh -c x'\n")
+            self.check(self.GH_RUNS, True)
 
     # (command, main's answer: None = it passes), run against main's guard when the rows were written
     MAIN = [('PATH="$HOME/.local/bin:$PATH" ./proj/scripts/build.sh', None),
