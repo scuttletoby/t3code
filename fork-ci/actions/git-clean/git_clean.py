@@ -27,7 +27,9 @@ hooks, info, refs, index, locks, logs, worktrees, modules, commit-graph, multi-p
 minimal one is written around the objects (rebuild): a config with only the core keys and origin's url, HEAD detached
 at the old HEAD's commit, and one ref `refs/git-clean/<commit>` per old remote branch tip (a fetch offers only refs as
 what it has). A `.git` that is not plainly a whole, full clone (keepable: shallow, partial, alternates, no HEAD or
-config, an origin url checkout does not write) or the WIPING file of a wipe that stopped half-way: wiped whole.
+config, an origin url checkout does not write), one no checkout has completed on (since git-clean last kept it:
+checked_out; else a broken object it holds would be kept again on every run) or the WIPING file of a wipe that
+stopped half-way: wiped whole.
 
 check: `DIR/.git` must be a folder (not a .git file or symlink, which point git elsewhere), with no `commondir`, none
 of the files that change history or objects (UNTRUSTED_FILES; `shallow` only as a depth-1 checkout writes it), and
@@ -122,6 +124,7 @@ FANOUT = re.compile(r'[0-9a-f]{2}')
 LOOSE = re.compile(r'[0-9a-f]{38}|[0-9a-f]{62}')
 PACK = re.compile(r'pack-([0-9a-f]{40}|[0-9a-f]{64})\.(pack|idx)')
 KEPT_REFS = 'refs/git-clean/'
+INDEX_LIMIT = 64 << 20   # checked_out: a larger index is not read (one of a checkout of 36 000 files is about 4 MB)
 # The host's record of the job that last ran on this runner (`record`): heal keeps a .git only after a job of one of
 # these events on a trusted ref (the default branch: code that was reviewed in), which finished.
 RECORD_VERSION = 1
@@ -523,7 +526,8 @@ def keep_plan(env, real, paths, interrupted):
 
 def keepable(dot, env):
     """((origin's url, object format), None) when the `.git` folder `dot` is a whole, full clone whose objects can stay,
-    else (None, why not). Read with Python and `git config --file` only: nothing of the repository runs."""
+    else (None, why not); it also needs a checkout that completed on it (checked_out). Read with Python, `git config
+    --file` and git in another, empty repository only: nothing of the repository runs."""
     if os.path.islink(dot) or not os.path.isdir(dot):
         return None, 'is not a folder (a .git file or symlink)'
     for name in ('shallow', 'commondir', *UNTRUSTED_FILES):
@@ -548,7 +552,63 @@ def keepable(dot, env):
     fmt = [v for k, v in found if k == 'extensions.objectformat'] or ['sha1']
     if len(fmt) != 1 or fmt[0] not in ('sha1', 'sha256'):
         return None, 'has an object format git-clean does not know'
+    if not checked_out(dot, fmt[0], env):
+        return None, 'shows no checkout that completed on it (a broken object it holds would be kept again)'
     return (urls[0], fmt[0]), None
+
+
+def checked_out(dot, fmt, env):
+    """Whether a checkout has completed in the `.git` folder `dot` (since rebuild wrote it, when it did). rebuild leaves
+    no index, no FETCH_HEAD and HEAD detached at a commit of refs/git-clean; actions/checkout's reuse path then runs
+    `reset --hard HEAD` (writes the index), the fetch (FETCH_HEAD) and the checkout of the new commit (the index again,
+    and HEAD; its first checkout into an empty folder runs only the last two).
+    Completed: there is an index; every file it lists is in the work tree (a checkout that fails on a broken object
+    still writes the index and moves HEAD, but not that file); and HEAD has left git-clean's commit or, checked out on
+    that same commit again, the index was written after the fetch (a tie on a coarse clock does not count). Anything
+    else (no checkout, a fetch or checkout that failed, a step that did not run) is not."""
+    def plain(name):
+        try:
+            st = os.lstat(os.path.join(dot, name))
+        except OSError:
+            return None
+        return st if stat.S_ISREG(st.st_mode) else None
+
+    index, fetched = plain('index'), plain('FETCH_HEAD')
+    if not index or index.st_size > INDEX_LIMIT:
+        return False
+    try:
+        with open(os.open(os.path.join(dot, 'HEAD'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+            head = f.read(100).decode('ascii', 'replace').strip()
+    except OSError:
+        return False
+    stayed = bool(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', head)) and os.path.lexists(
+        os.path.join(dot, *KEPT_REFS.split('/')[:2], head))
+    if stayed and not (fetched and index.st_mtime_ns > fetched.st_mtime_ns):
+        return False
+    return worktree_whole(dot, fmt, env)
+
+
+def worktree_whole(dot, fmt, env):
+    """Whether every file the index of the `.git` folder `dot` lists (but those a sparse checkout leaves out) is in the
+    work tree beside it: `git ls-files --deleted` on a copy of the index, in a new empty repository, so nothing of this
+    repository (its config, hooks or objects) is read. An index git cannot read (another version, a split index) is
+    not whole."""
+    with tempfile.TemporaryDirectory(prefix='git-clean-') as tmp:
+        repo = os.path.join(tmp, 'r')
+        if git(env, 'init', '-q', f'--object-format={fmt}', repo).returncode != 0:
+            return False
+        try:
+            with open(os.open(os.path.join(dot, 'index'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+                data = f.read(INDEX_LIMIT + 1)
+        except OSError:
+            return False
+        if len(data) > INDEX_LIMIT:
+            return False
+        with open(os.path.join(repo, '.git', 'index'), 'wb') as f:
+            f.write(data)
+        r = git(env, '--git-dir', os.path.join(repo, '.git'), '--work-tree', os.path.dirname(dot), 'ls-files',
+                '--deleted', '-z')
+        return r.returncode == 0 and not r.stdout
 
 
 def keeper(gits):
@@ -608,7 +668,7 @@ def put(fd, name, text):
 def rebuild(env, real, parts, facts):
     """Write a new minimal .git around the object store the wipe kept at `parts`: a config of the core keys and
     origin's url only, HEAD detached at the old HEAD's commit, and `refs/git-clean/<commit>` for each old remote
-    branch tip (or, after a run with no checkout since, each such ref) so the next fetch offers them as what it has.
+    branch tip (or, when it has none, each such ref it holds) so the next fetch offers them as what it has.
     False (and the whole .git goes) when the old HEAD is no commit it holds. Raises OSError."""
     url, fmt = facts
     dot = os.path.join(real, *parts)

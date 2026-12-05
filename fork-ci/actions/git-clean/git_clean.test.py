@@ -7,7 +7,7 @@ runner `prepare` empties the workspace, so a checkout after it runs nothing plan
 checkout, `check`) a config that actions/checkout does not write is refused. Every marker file is one the planted
 command would write: a test passes only when it is absent. Nothing here reaches the network.
 """
-import contextlib, io, importlib.util, json, os, re, shutil, stat, subprocess, sys, tempfile, types, unittest, unittest.mock
+import contextlib, io, importlib.util, json, os, re, shutil, stat, subprocess, sys, tempfile, time, types, unittest, unittest.mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1539,6 +1539,47 @@ class KeepObjects(Base):
         self.assertEqual(code, 0, out)
         return out
 
+    def origin(self, repo):
+        """A bare origin of `repo` with one commit more on main (c.txt): what the checkout after a wipe fetches."""
+        at = tempfile.mkdtemp(dir=self.d)
+        remote, work = os.path.join(at, 'remote.git'), os.path.join(at, 'work')
+        git(at, 'clone', '-q', '--bare', repo, remote)
+        git(at, 'clone', '-q', remote, work)
+        with open(os.path.join(work, 'c.txt'), 'w') as f:
+            f.write('c\n')
+        git(work, 'add', 'c.txt')
+        git(work, 'commit', '-q', '-m', 'c')
+        git(work, 'push', '-q', 'origin', 'HEAD:main')
+        return remote
+
+    def fetch(self, at, remote):
+        """actions/checkout's fetch (fetch-depth: 0) from `remote` in place of origin: (exit code, objects received)."""
+        out = subprocess.run(['git', '-c', f'url.file://{remote}.insteadOf={self.URL}', 'fetch', '--progress',
+                              '--prune', 'origin', '+refs/heads/*:refs/remotes/origin/*', '+refs/tags/*:refs/tags/*'],
+                             cwd=at, env=GIT_ENV, text=True, capture_output=True)
+        found = re.search(r'Total (\d+)', out.stderr)
+        return out.returncode, int(found.group(1)) if found else None
+
+    def checkout_steps(self, repo, remote, steps=('clean', 'reset', 'fetch', 'checkout')):
+        """actions/checkout's reuse path in `repo`, step by step (`clean: false` skips clean and reset; `checkout same`
+        checks out HEAD's own commit, detached, as a pull request job that runs again on one merge commit does): the
+        first step that fails, which stops it as there, else None. Each step starts on a new clock tick, as a real one
+        would."""
+        for step in steps:
+            time.sleep(0.05)
+            if step == 'fetch':
+                code = self.fetch(repo, remote)[0]
+            else:
+                code = subprocess.run(['git', *{'clean': ['clean', '-ffdx'], 'reset': ['reset', '--hard', 'HEAD'],
+                                                'checkout': ['checkout', '--progress', '--force', '-B', 'main',
+                                                             'refs/remotes/origin/main'],
+                                                'checkout same': ['checkout', '--progress', '--force',
+                                                                  git(repo, 'rev-parse', 'HEAD')]}[step]],
+                                      cwd=repo, env=GIT_ENV, capture_output=True).returncode
+            if code:
+                return step
+        return None
+
     def test_a_hook_goes(self):
         repo = self.used()
         self.keep()
@@ -1587,26 +1628,16 @@ class KeepObjects(Base):
         """actions/checkout's reuse path: the url matches, HEAD is detached, clean and reset pass; the fetch then
         offers the kept tips and gets only the new commit's objects. A checkout from nothing gets them all."""
         repo = self.used()
-        remote = os.path.join(self.d, 'remote.git')
-        git(self.d, 'clone', '-q', '--bare', repo, remote)
-        work = os.path.join(self.d, 'work')
-        git(self.d, 'clone', '-q', remote, work)
-        with open(os.path.join(work, 'c.txt'), 'w') as f:
-            f.write('c\n')
-        git(work, 'add', 'c.txt')
-        git(work, 'commit', '-q', '-m', 'c')
-        git(work, 'push', '-q', 'origin', 'HEAD:main')
+        remote = self.origin(repo)
         self.keep()
         self.assertEqual(git(repo, 'config', '--local', '--get', 'remote.origin.url'), self.URL)
         git(repo, 'clean', '-ffdx')
         git(repo, 'reset', '--hard', 'HEAD')
 
         def fetch(at):
-            out = subprocess.run(['git', '-c', f'url.file://{remote}.insteadOf={self.URL}', 'fetch', '--progress',
-                                  '--prune', 'origin', '+refs/heads/*:refs/remotes/origin/*',
-                                  '+refs/tags/*:refs/tags/*'], cwd=at, env=GIT_ENV, text=True, capture_output=True)
-            self.assertEqual(out.returncode, 0, out.stderr)
-            return int(re.search(r'Total (\d+)', out.stderr).group(1))
+            code, total = self.fetch(at, remote)
+            self.assertEqual(code, 0)
+            return total
 
         self.assertLessEqual(fetch(repo), 3)   # c.txt's blob, its tree, its commit
         git(repo, 'checkout', '-q', '--force', '-B', 'main', 'refs/remotes/origin/main')
@@ -1686,13 +1717,65 @@ class KeepObjects(Base):
         self.assertEqual(self.objects(dot), before)   # the idx whose pack is a symlink goes too
         self.assert_outside_kept()
 
-    def test_runs_twice(self):
-        repo = self.used()
-        self.keep()
-        dot = os.path.join(repo, '.git')
-        first = (self.objects(dot), git(repo, 'rev-parse', 'HEAD'), git(repo, 'for-each-ref'))
-        self.keep()
-        self.assertEqual((self.objects(dot), git(repo, 'rev-parse', 'HEAD'), git(repo, 'for-each-ref')), first)
+    def test_a_git_no_checkout_completed_on_is_wiped_whole(self):
+        """A broken object (a loose object file a crash or power loss left empty) makes the checkout fail, and the wipe
+        cannot see it without hashing every object. So a store git-clean kept before is kept again only when a checkout
+        has completed on it since (checked_out); else it is wiped whole and the next checkout fetches everything: one
+        checkout fails on it, not every later one. A checkout that fails on a broken object still writes the index and
+        moves HEAD, but not that file. Runs again with no checkout in between: wiped whole too."""
+        broken = 'a broken object (clean: false, so no reset)'
+        full = ('clean', 'reset', 'fetch', 'checkout')
+        kept = {'the checkout completed': full, 'then the job fetched again': (*full, 'fetch'),
+                'the same commit checked out again': ('clean', 'reset', 'fetch', 'checkout same')}
+        cases = {'runs again, no checkout between': (), 'the fetch failed': ('clean', 'reset'),
+                 'stopped before the checkout step': ('clean', 'reset', 'fetch'), broken: ('fetch', 'checkout'), **kept}
+        for case, steps in cases.items():
+            with self.subTest(case):
+                self.rm(self.ws)
+                os.makedirs(self.ws)
+                repo = self.used()
+                remote = self.origin(repo)
+                if case == broken:   # c's tree holds b.txt too: the checkout of c reads it
+                    blob = git(repo, 'rev-parse', 'HEAD:b.txt')
+                    path = os.path.join(repo, '.git', 'objects', blob[:2], blob[2:])
+                    os.chmod(path, 0o644)
+                    open(path, 'w').close()
+                self.assertIn('kept the git objects', self.keep())   # the first keep cannot know
+                head = git(repo, 'rev-parse', 'HEAD')
+                self.assertEqual(self.checkout_steps(repo, remote, steps), 'checkout' if case == broken else None)
+                out = self.keep()
+                if case in kept:
+                    self.assertIn('kept the git objects', out)
+                    self.assertEqual(git(repo, 'rev-parse', 'HEAD'), head if 'same' in case else
+                                     git(remote, 'rev-parse', 'main'))
+                    self.assertEqual(self.checkout_steps(repo, remote), None)
+                else:
+                    self.assertNotIn('kept the git objects', out)
+                    self.assertIn('shows no checkout that completed on it', out)
+                    self.assertEqual(os.listdir(self.ws), [])
+                self.assert_outside_kept()
+
+    @staticmethod
+    def readme_section():
+        """The README's "Keep the object store" section, its whitespace folded."""
+        with open(os.path.join(HERE, 'README.md'), encoding='utf-8') as f:
+            return ' '.join(f.read().split('\n## Keep the object store\n', 1)[1].split('\n## ', 1)[0].split())
+
+    def test_the_readme_says_adding_an_object_file_is_enough_to_poison_the_store(self):
+        """Not only a rewritten object file changes what the next checkout writes: a new one does, with nothing
+        existing changed (a loose object under a false name, a new pack and index). The same trust condition holds."""
+        text = self.readme_section()
+        for said in ('or it only adds files and changes none', 'a loose object under a name that is not its hash',
+                     'a new pack and index that hold other content under a name the store already has'):
+            self.assertIn(said, text)
+
+    def test_the_readme_says_kept_objects_survive_into_the_next_job(self):
+        """What a job fetched or wrote into the store stays readable by the next job on that runner, so the jobs that
+        share it need the same data-access rule."""
+        text = self.readme_section()
+        for said in ('Kept objects survive into the next job.', 'which can read it with `git cat-file`',
+                     "every job that shares a runner's object store needs the same data-access rule"):
+            self.assertIn(said, text)
 
     def test_each_checkout_path_keeps_its_own_and_other_repositories_go(self):
         a, b, c = self.used('a'), self.used('b'), self.used('c')
