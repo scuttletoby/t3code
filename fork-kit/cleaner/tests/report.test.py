@@ -96,8 +96,8 @@ class Classes(Case):
         cf = self.c.config
         sources = [s for _, s in cf.CLASSES]
         self.assertEqual(sorted(s for s in sources if isinstance(s, str)),
-                         ['rule:agent-scratch', 'rule:compress-cold', 'rule:dedupe', 'rule:docker', 'rule:idle', 'rule:tmp',
-                          'rule:worktrees'])
+                         ['rule:agent-scratch', 'rule:clones', 'rule:compress-cold', 'rule:dedupe', 'rule:docker',
+                          'rule:idle', 'rule:pack-backups', 'rule:tmp', 'rule:worktrees'])
         self.assertEqual(sorted(p for s in sources if isinstance(s, tuple) for p in s), sorted(cf.MUST_KEEP))
         self.assertEqual(cf.MUST_KEEP, cf.AGENT_HOMES + cf.T3_DATA)
         # Every rule of the rule list (rules.RULES, which plan() runs) has its class, and every class names a rule.
@@ -122,11 +122,16 @@ class Classes(Case):
         os.chmod(dd, 0o300)
         idle = self.mkdir('idle')
         os.chmod(idle, 0o300)
+        loose = self.mkdir('loose')
+        os.chmod(loose, 0o300)
+        backups = self.mkdir('backups')
+        os.chmod(backups, 0o300)
         cfg = self.repo_cfg(docker={'enabled': True}, tmp={'root': self.tmp, 'patterns': {'job-*': 1}},
                             compressCold={'folders': [{'path': cold, 'days': 7}]},
                             dedupe={'folders': [{'path': dd, 'days': 7}]},
                             agentScratch={'enabled': True, 'root': scratch},
-                            idle={'folders': [{'root': idle, 'days': 7}]})
+                            idle={'folders': [{'root': idle, 'days': 7}]},
+                            clones={'roots': [{'root': loose}]}, backups={'folder': backups})
 
         def dangling():
             raise self.c.facts.Unreadable('Docker is down')
@@ -754,8 +759,8 @@ MUTATIONS = {
     'a plan names only listed rules': ('rules', 'planner(cfg, facts, out, measure)\n',
                                        "planner(cfg, facts, out, measure)\n    out.kept.append(Kept('/x', 'no-such-rule', 'x', 'x'))\n",
                                        Classes, 'test_every_rule_a_plan_runs_is_in_the_rule_list'),
-    'worktrees: one unreadable does not hide the rest': ("report", "sized.unread.append(f'{path} ({ex})')",
-                                                         "sized.problems.append(f'{path} ({ex})')",
+    'worktrees: one unreadable does not hide the rest': ("report", "sized.unread.append(f'{path} ({ex})')   # one broken worktree",
+                                                         "sized.problems.append(f'{path} ({ex})')   # one broken worktree",
                                                          Classes, 'test_one_worktree_that_cannot_be_read_is_named_and_the_rest_still_count'),
     'worktrees: an unreadable one fails the report': ('report', 'failed = (any(s.problems or s.unread for s in classes)',
                                                       'failed = (any(s.problems for s in classes)',
