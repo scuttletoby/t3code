@@ -157,14 +157,14 @@ export const layer = Layer.unwrap(
  * What a linked machine says is the child's, not ours: only ids of this shape (URI-encoded parts
  * joined by ":", as the id allocator makes them) go into the parent's text and command ids.
  */
-const PROMPT_ID = /^[A-Za-z0-9._~:%-]{1,256}$/;
+export const PROMPT_ID = /^[A-Za-z0-9._~:%-]{1,256}$/;
 /** More prompts than this in one answer is not a real thread: each would be its own wake. */
 export const MAX_PROMPTS = 50;
 const LABEL_MAX = 80;
 const REASON_MAX = 300;
 
 /** Text from the other machine as one plain line of at most `max` characters. */
-const foldText = (text: string, max: number): string => {
+export const foldText = (text: string, max: number): string => {
   const line = text.replace(/[\s\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim();
   const chars = Array.from(line);
   return chars.length <= max
