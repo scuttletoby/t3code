@@ -735,8 +735,11 @@ if (at !== -1) {
   console.log('Lowered: u2.txt: always');
 }
 if (process.argv[2] === '--write-list') {
-  fs.copyFileSync(process.argv[3], '.github/fork-seams.json');
-  console.log('.github/fork-seams.json');
+  if (process.env.SEAM_WRITE === 'fails') process.exit(3);
+  if (process.env.SEAM_WRITE !== 'writes nothing') {
+    fs.copyFileSync(process.argv[3], '.github/fork-seams.json');
+    console.log('.github/fork-seams.json');
+  }
 }
 JS"
 summary_before="earlier step line" plan
@@ -745,6 +748,17 @@ check "plan: a lowered list that still lowers again stops the plan, naming what 
     && has "in this run.s checkout only; the series was left as it is" "$root/report.md"'
 check "plan: a plan stopped after the lowering puts no lowered list in the step summary" \
   eval 'has "earlier step line" "$root/summary.md" && hasnt "Seam list lowered" "$root/summary.md"'
+# The same check, its --write-list failing or writing nothing: the plan stops before any lowering
+# commit, naming what was to be lowered.
+for write in "fails:exit 3" "writes nothing:it wrote no file"; do
+  work git checkout -q main && work git reset -q --hard "$(series)"
+  before="$(series)"
+  SEAM_WRITE="${write%:*}" plan
+  check "plan: a --write-list that ${write%:*} stops the plan before the lowering commit" \
+    eval '[[ -z "$(out action)" ]] && has "could not write it into the checkout (${write#*:})" "$root/report.md" \
+      && has "^    - u2.txt: always" "$root/report.md" && has "The series was left as it is" "$root/report.md" \
+      && [[ "$(git -C "$root/work" log -1 --format=%s)" != "fork seams: lower counts"* && "$(series)" == "$before" ]]'
+done
 
 # One count lowered and another raised in the same run: refused, and nothing is lowered or
 # committed. m.txt is pending (one fork line) with its "c" moved to the end ("lost" 1/0); upstream
