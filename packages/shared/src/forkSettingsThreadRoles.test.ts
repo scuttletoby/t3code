@@ -66,6 +66,12 @@ describe("threadRoles patch", () => {
     expect(
       save(subs, { threadRoles: { subOrchestrators: { "thread-s": null } } }).threadRoles,
     ).toEqual({ ...start.threadRoles, subOrchestrators: { "thread-t": "thread-1" } });
+    // A gardener entry too (one per project: the menu's pick clears the old one in the same save).
+    const gardened = save(start, { threadRoles: { gardeners: { "thread-g": "thread-1" } } });
+    expect(
+      save(gardened, { threadRoles: { gardeners: { "thread-g": null, "thread-h": "thread-1" } } })
+        .threadRoles,
+    ).toEqual({ ...start.threadRoles, gardeners: { "thread-h": "thread-1" } });
   });
 
   it("replaces or removes the assistant without touching the orchestrators", () => {

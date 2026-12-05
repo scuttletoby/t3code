@@ -59,6 +59,11 @@ def _repo(value):
         'must be OWNER/REPO'
 
 
+def _thread_or_empty(value):
+    return None if not value or (value.strip() == value and len(value) <= 200 and not any(c.isspace() for c in value)) \
+        else 'must be a T3 thread id (no blanks, at most 200 characters)'
+
+
 def _time(value):
     return None if TIME_RE.match(value) else 'must be HH:MM (24 hours)'
 
@@ -152,6 +157,7 @@ def project(obj, where):
         'timeZone': (str, '', _zone),
         'model': (dict, None, None),
         'checks': (list, REQ, None),
+        'thread': (str, '', _thread_or_empty),
     }, where)
     if p['pull'] and not p['root']:
         raise MachineFileError(f'{where}.pull: needs "root" (the git checkout to bring up to date)')

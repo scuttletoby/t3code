@@ -36,6 +36,7 @@ const roles = (
   assistant: string | null,
   orchestrators: Record<string, string> = {},
   subOrchestrators?: Record<string, string>,
+  gardeners?: Record<string, string>,
 ): { readonly threadRoles: ThreadRoles } => ({
   threadRoles: {
     assistant: assistant === null ? null : id(assistant),
@@ -43,6 +44,9 @@ const roles = (
     ...(subOrchestrators === undefined
       ? {}
       : { subOrchestrators: subOrchestrators as NonNullable<ThreadRoles["subOrchestrators"]> }),
+    ...(gardeners === undefined
+      ? {}
+      : { gardeners: gardeners as NonNullable<ThreadRoles["gardeners"]> }),
   },
 });
 const NONE = roles(null);
@@ -126,6 +130,48 @@ describe("threadRoles save check", () => {
         assert.match(
           (yield* problemOf(NONE, roles(null, orch, { "thread-subagent": "thread-top" }))) ?? "",
           /which is a sub-agent or side chat/u,
+        );
+      }),
+  );
+
+  it.effect(
+    "takes one gardener per project under its orchestrator, and refuses a second or a double role",
+    () =>
+      Effect.gen(function* () {
+        const orch = { "project-1": "thread-top" };
+        const one = roles(null, orch, undefined, { "thread-top-2": "thread-top" });
+        assert.isUndefined(yield* problemOf(roles(null, orch), one));
+        // The same checks as a sub-orchestrator: under no orchestrator, or of another project.
+        assert.match(
+          (yield* problemOf(NONE, roles(null, {}, undefined, { "thread-top-2": "thread-top" }))) ??
+            "",
+          /threadRoles\.gardeners\["thread-top-2"\] names thread thread-top as its orchestrator, which is no project's orchestrator/u,
+        );
+        assert.match(
+          (yield* problemOf(
+            NONE,
+            roles(null, orch, undefined, { "thread-other-project": "thread-top" }),
+          )) ?? "",
+          /a gardener must be a thread of its orchestrator's project/u,
+        );
+        // One per project: a second entry under the same orchestrator is refused.
+        assert.match(
+          (yield* problemOf(
+            one,
+            roles(null, orch, undefined, {
+              "thread-top-2": "thread-top",
+              "thread-subagent": "thread-top",
+            }),
+          )) ?? "",
+          /a project has one gardener/u,
+        );
+        // A thread holds one role: not a sub-orchestrator and a gardener at once.
+        assert.match(
+          (yield* problemOf(
+            roles(null, orch, { "thread-top-2": "thread-top" }),
+            roles(null, orch, { "thread-top-2": "thread-top" }, { "thread-top-2": "thread-top" }),
+          )) ?? "",
+          /is both a sub-orchestrator and a gardener/u,
         );
       }),
   );

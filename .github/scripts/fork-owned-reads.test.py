@@ -96,6 +96,9 @@ NOT_READS = {
     ("apps/server/src/fork/issueRepos.test.ts", ".t3code/issues.json"): "a project's file, written in a temp folder",
     ("apps/server/src/issue/IssueService.ts", ".t3code/issues.json"): "the seam line's trailing comment names it",
     ("packages/contracts/src/forkIssuesConfig.ts", ".t3code/issues.json"): "the path inside a project's workspace",
+    # The gardener panel reads the machine file the kit installs outside any checkout (/etc/fork-kit/machine.json and
+    # its macOS and Windows twins), never this repository's fork-kit folder.
+    ("apps/server/src/fork/workPanel/gardenerRuns.ts", "fork-kit/machine.json"): "the machine's file, not the repo's",
 }
 
 
