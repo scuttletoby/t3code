@@ -20,7 +20,7 @@ The hook decides everything the fast check does not; its answer is the answer. A
 check (a broken event, a machine file problem to report, a missing lib part) goes to the hook, never to a pass.
 tests/fast.test.py runs every case of the hooks' tests both ways and expects the same answer.
 """
-import io, json, os, re, select, signal, sys, time
+import fnmatch, io, json, os, re, select, signal, sys, time
 
 TEXT_TOOLS = ('Bash', 'Monitor')   # the tools whose tool_input.command is shell text
 # Seconds for reading stdin and the fast check (ms when all is well). Past it the hook decides on its own clock: the
@@ -132,13 +132,38 @@ RULE_WORDS = ('git', 'gh', 'curl', 'wget', 'npx', 'bunx', 'pnpm', 'npm', 'bun', 
 # secretRead (#870): a command or a Read/Grep path with none of these in it (any case) names no secrets or key file
 # by its name; a glob or a brace (`.e*`, `{.env,x}`) may name one, in a path or with a program that reads files
 SECRET_HINT = re.compile(r'\.env|\.ssh|id_|\.pem|\.key|\.p12|\.pfx|\.ppk|\.jks|keystore|netrc|credentials|pgpass|'
-                         r'hosts\.yml', re.I)
+                         r'hosts\.yml|auth\.json', re.I)
 GLOB = re.compile(r'[*?\[{]')
 # rule-guard's READERS, STDIN_READERS, cp and dd (fast.test.py checks this holds them), and `<`
 READ_WORDS = re.compile(r'(?<![A-Za-z0-9_.-])(?:' + '|'.join('''cat tac head tail less more most bat batcat nl od xxd
     hexdump strings base64 base32 grep egrep fgrep zgrep rg ag ack sed awk gawk mawk cut sort uniq jq yq diff column
     fold fmt paste view vim vi nvim nano emacs rev pr expand unexpand iconv look zcat bzcat xzcat zstdcat zless zmore
-    tee tr cp dd'''.split()) + r')(?![A-Za-z0-9_-])|<')
+    tee tr cp dd comm join sdiff xargs'''.split()) + r')(?![A-Za-z0-9_-])|<')
+# rule-guard's (fast.test.py checks they are the same): the names a glob is tried against, and a backup's ending
+SECRET_PROBES = ('.env', '.env.local', 'prod.env', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', 'x.pem', 'x.key',
+                 'x.p12', 'x.pfx', 'x.ppk', 'x.jks', 'x.keystore', '.netrc', '_netrc', '.git-credentials', '.pgpass',
+                 'credentials', 'hosts.yml', '.env-local', '.env_local', '.credentials.json', 'auth.json')
+BACKUP = re.compile(r'(?:~|\.(?:bak|backup|orig|old|save|sav|swp|copy|\d+))+$')
+
+
+def glob_hint(text):
+    """Whether a word of `text` with a glob or a brace may match a secrets or key file, as rule-guard's secret_file
+    judges it: a brace list or range and a variable go to it; a glob name only when it matches one of SECRET_PROBES
+    (`.e*`, `id_*`, not `*.md`), or is nearly all glob in a dot folder that may be `.ssh` (`~/.s*/*`)."""
+    for word in re.split(r'[\s;&|()<>`]+', text.lower()):
+        if not GLOB.search(word):
+            continue
+        if '$' in word or ('{' in word and (',' in word or '..' in word)):
+            return True
+        parts = [p for p in word.split('/') if p]
+        name = BACKUP.sub('', parts[-1].rpartition('=')[2]) if parts else ''
+        folder = parts[-2] if len(parts) > 1 else ''
+        if folder.startswith('.') and GLOB.search(folder) and fnmatch.fnmatch('.ssh', folder):
+            return True
+        if any(c in name for c in '*?[') and fnmatch.filter(SECRET_PROBES, name) and not (
+                len(re.sub(r'[*?]|\[[^]]*\]', '', name)) < 2 and not name.startswith('.')):
+            return True
+    return False
 
 
 def rule(data, env):
@@ -154,10 +179,11 @@ def rule(data, env):
     if not isinstance(ev, dict):
         return False
     tool, tool_input = ev.get('tool_name'), ev.get('tool_input') or {}
-    if tool in ('Read', 'Grep'):
-        return not (isinstance(tool_input, dict) and any(
-            isinstance(tool_input.get(k), str) and (SECRET_HINT.search(tool_input[k]) or GLOB.search(tool_input[k]))
-            for k in ('file_path', 'path', 'glob')))
+    if tool in ('Read', 'Grep'):   # a Grep prints lines only with output_mode content
+        return not (isinstance(tool_input, dict) and (tool == 'Read' or tool_input.get('output_mode') == 'content')
+                    and any(isinstance(tool_input.get(k), str) and (
+                        SECRET_HINT.search(tool_input[k]) or glob_hint(tool_input[k]))
+                        for k in ('file_path', 'path', 'glob')))
     if tool not in {'Bash', 'Monitor'}:
         return True
     cmd = tool_input.get('command') if isinstance(tool_input, dict) else None
@@ -169,7 +195,7 @@ def rule(data, env):
     plain = cmd.replace('\\\n', '').replace('\\', '').replace("'", '').replace('"', '')
     found = re.compile(r'(?<![A-Za-z0-9_.-])(' + '|'.join(re.escape(w) for w in sorted(words)) + r')(?![A-Za-z0-9_-])')
     return ('<<' not in plain and not found.search(plain) and not SECRET_HINT.search(plain)
-            and not (GLOB.search(plain) and READ_WORDS.search(plain)))
+            and not (READ_WORDS.search(plain) and glob_hint(plain)))
 
 
 FAST = {'actions-disable-guard': actions_disable, 'capacity-pipe-guard': capacity_pipe,
