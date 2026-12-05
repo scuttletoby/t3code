@@ -6921,7 +6921,7 @@ class ScriptsThatMakeTextTest(Case):
         self.assertLess(time.monotonic() - t, 1.0)
 
 
-class Issue1716ScriptOwnFolderTest(Case):
+class ScriptCdToOwnFolderTest(Case):
     """#1716: a script that finds its own folder with the symlink loop GitHub's runner uses (config.sh: SOURCE from
     ${BASH_SOURCE[0]}, `while [ -h "$SOURCE" ]` .. readlink .. done, DIR="$( cd -P "$( dirname "$SOURCE" )" && pwd )"),
     then `cd "$DIR"` and `source ./env.sh`: env.sh is read from the script's real folder and judged as usual. Any
