@@ -1,0 +1,279 @@
+#!/usr/bin/python3 -IB
+"""checkouts: local checkouts of the project's repositories that fell behind their remote default branch, have
+uncommitted or untracked files, or sit on a branch whose upstream is gone. Nothing else keeps a checkout fresh: one
+was two weeks old and the briefs that pointed at it were stale. Report only, unless both the check's "fix" and the
+entry's "fix" are true; then the one fix below.
+
+  checkouts.behind         warn   more than maxBehindCommits commits, or missing work older than maxBehindDays days
+  checkouts.diverged       warn   on the default branch, with commits the remote does not have (local commits, or a
+                                  remote that was rebased): reported, never forced
+  checkouts.dirty          warn   uncommitted changes or untracked files
+  checkouts.upstream-gone  warn   the current branch's upstream branch no longer exists on the remote
+  checkouts.in-progress    warn   a rebase, merge, cherry-pick, revert or bisect is under way: nothing else is read
+  checkouts.fetch-failed   warn   the fetch did not work (network down, a login): compared with the last fetch
+  checkouts.no-default     warn   no remote default branch known (no <remote>/HEAD and no "branch" option)
+  checkouts.missing        warn   the path is not a folder
+  checkouts.not-a-repo     warn   the folder is not a git checkout git can read
+  checkouts.unreadable     warn   a git command on it failed (no commit yet, a broken ref, a lock): the others go on
+  checkouts.out-of-time    warn   the run's timeoutSeconds was spent before this checkout was checked to the end
+  checkouts.fast-forwarded info   the fix moved the checkout forward
+  checkouts.fix-failed     warn   the fix was tried and git refused
+
+The fix (both "fix" true, the gardener run is no dry run): `git merge --ff-only --no-overwrite-ignore` to
+<remote>/<default>, and only for a checkout that is on its default branch (the local branch whose upstream is
+<remote>/<default>), clean (no uncommitted change, no untracked file), with no operation under way and no commit of
+its own. Never a reset, a rebase, a merge commit or a stash (autostash off whatever the user's git config says); a
+dirty tree, another branch, a detached head or a diverged branch is reported and left as it is. An ignored local file
+(a `.env`) that the remote starts tracking is never overwritten: git refuses, and that is fix-failed. No hook of the
+checkout runs (core.hooksPath=/dev/null, for the fetch too). The merge gets the rest of the run's time, and is not
+started with less than MERGE_MIN_SECONDS left (out-of-time instead), so it is never cut half-way through the files.
+
+Each run fetches every checkout first (`git fetch --prune <remote>`, no prompt, `fetchTimeoutSeconds` each), so
+"behind" and "gone" are as of now; a dry run does not fetch (it writes nothing) and compares with the last fetch.
+Run twice: the second run fetches again and finds what is left (a fast-forwarded checkout is no longer behind).
+Network down: one fetch-failed warning per checkout (its last fetch's age) and the rest is judged on the last fetch;
+nothing is fixed on old news except a fast-forward to what was fetched before, which is still a fast-forward.
+Mid-rebase: in-progress, nothing else read or touched. A missing path: missing; the other entries still run.
+Each finding's `where` is the checkout's folder, a machine path, so the report issue only counts them.
+`git status` takes no index lock (GIT_OPTIONAL_LOCKS=0), so a commit in the checkout at that moment is not refused.
+A checkout's own ssh command (core.sshCommand, a deploy key) is used; only when neither it, GIT_SSH nor
+GIT_SSH_COMMAND is set is ssh run with BatchMode, so it never prompts.
+
+Time: all git commands of one run share timeoutSeconds (keep it under the check's own checks[].timeoutSeconds, 300 by
+default, so the findings so far show instead of a failed check); each fetch also stops at fetchTimeoutSeconds. Git
+runs in the check's own process group: past its time git is stopped, and anything it started (ssh, a remote helper)
+ends with the check, when the runner stops the group, as does git itself if the runner's timeout comes first.
+
+Options:
+  checkouts         required: [path or {"path", "remote" ("origin"), "branch" (default: <remote>/HEAD), "fix" (false)}];
+                    paths absolute or "~/"
+  maxBehindDays     7: behind when the oldest missing commit is older than this; 0: days are not counted
+  maxBehindCommits  50: behind when more commits than this are missing; 0: any missing commit
+  fetch             true: fetch before judging; false: judge on the last fetch only
+  fetchTimeoutSeconds  60 (1 to 600): per fetch; then the fetch is stopped (fetch-failed)
+  timeoutSeconds    240 (1 to 3600): all git commands of the run together; the checkouts left get out-of-time
+"""
+import datetime, os, re, shlex, subprocess, sys, time
+_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(_kit, 'lib'))
+from gardener.contract import emit, read_context  # noqa: E402
+
+ctx = read_context()
+opt = ctx['options']
+KNOWN = ('checkouts', 'fetch', 'fetchTimeoutSeconds', 'maxBehindCommits', 'maxBehindDays', 'timeoutSeconds')
+unknown = sorted(set(opt) - set(KNOWN))
+if unknown:
+    sys.exit(f'unknown option {unknown[0]!r} (known: {", ".join(KNOWN)})')
+REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$')
+IN_PROGRESS = (('rebase-merge', 'a rebase'), ('rebase-apply', 'a rebase or `git am`'), ('MERGE_HEAD', 'a merge'),
+               ('CHERRY_PICK_HEAD', 'a cherry-pick'), ('REVERT_HEAD', 'a revert'), ('BISECT_LOG', 'a bisect'))
+q = shlex.quote
+
+
+def number(key, default, lo, hi):
+    v = opt.get(key, default)
+    if type(v) is not int or not lo <= v <= hi:
+        sys.exit(f'{key} must be a whole number from {lo} to {hi}')
+    return v
+
+
+def ref_name(value, key):
+    if not (isinstance(value, str) and REF_RE.match(value) and '..' not in value
+            and not value.endswith(('/', '.lock'))):
+        sys.exit(f'{key} must be a plain git ref name')
+    return value
+
+
+def entry(i, e):
+    where = f'checkouts[{i}]'
+    if isinstance(e, str):
+        e = {'path': e}
+    if not isinstance(e, dict):
+        sys.exit(f'{where} must be a path or an object')
+    bad = sorted(set(e) - {'path', 'remote', 'branch', 'fix'})
+    if bad:
+        sys.exit(f'{where}: unknown key {bad[0]!r} (known: branch, fix, path, remote)')
+    path = e.get('path')
+    if not (isinstance(path, str) and (os.path.isabs(path) or path.startswith('~/')) and '\0' not in path):
+        sys.exit(f'{where}.path must be an absolute path or start with "~/"')
+    if not isinstance(e.get('fix', False), bool):
+        sys.exit(f'{where}.fix must be true or false')
+    return {'path': path, 'remote': ref_name(e.get('remote', 'origin'), f'{where}.remote'),
+            'branch': ref_name(e['branch'], f'{where}.branch') if 'branch' in e else '', 'fix': e.get('fix', False)}
+
+
+if not isinstance(opt.get('checkouts'), list) or not opt['checkouts']:
+    sys.exit('checkouts must be a non-empty list of paths or {"path", ...} objects')
+CHECKOUTS = [entry(i, e) for i, e in enumerate(opt['checkouts'])]
+MAX_DAYS = number('maxBehindDays', 7, 0, 3650)
+MAX_COMMITS = number('maxBehindCommits', 50, 0, 1 << 20)
+FETCH_TIMEOUT = number('fetchTimeoutSeconds', 60, 1, 600)
+RUN_TIMEOUT = number('timeoutSeconds', 240, 1, 3600)
+DEADLINE = time.monotonic() + RUN_TIMEOUT
+MERGE_MIN_SECONDS = 30
+if not isinstance(opt.get('fetch', True), bool):
+    sys.exit('fetch must be true or false')
+FETCH = opt.get('fetch', True) and ctx.get('dryRun') is not True
+FIX = ctx['fix'] is True
+today = datetime.date.fromisoformat(ctx['today'])
+# no prompt, no pager, no hook, fixed words; the user's autostash, gc and maintenance never run from here
+GIT = ['git', '-c', 'merge.autoStash=false', '-c', 'rebase.autoStash=false', '-c', 'gc.auto=0',
+       '-c', 'maintenance.auto=false', '-c', 'core.pager=cat', '-c', 'core.hooksPath=/dev/null']
+ENV = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_ASKPASS='', SSH_ASKPASS='', LC_ALL='C', GIT_OPTIONAL_LOCKS='0')
+
+
+class GitError(Exception):
+    pass
+
+
+class OutOfTime(Exception):
+    pass
+
+
+def git(repo, *args, ok=(0,), timeout=60, env=ENV):
+    """A git command in repo, in the check's own process group: the runner's stop reaches it and what it started.
+    It stops at its timeout or at the run's deadline (OutOfTime), whichever comes first."""
+    left = DEADLINE - time.monotonic()
+    if left <= 0:
+        raise OutOfTime()
+    try:
+        p = subprocess.Popen([*GIT, '-C', repo, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=env)
+    except OSError as e:
+        raise GitError(f'git could not start ({e.strerror or e})')
+    try:
+        out, err = p.communicate(timeout=min(timeout, left))
+    except subprocess.TimeoutExpired:
+        p.kill()
+        try:
+            p.communicate(timeout=2)
+        except subprocess.TimeoutExpired:      # what git started still holds its output: it ends with the check
+            p.stdout.close()
+            p.stderr.close()
+            p.wait()
+        if left < timeout:
+            raise OutOfTime()
+        raise GitError(f'git {args[0]} did not finish within {timeout} s')
+    if p.returncode not in ok:
+        said = [ln.strip() for ln in (err or out).splitlines() if ln.strip()]
+        first = next((ln for ln in said if ln.startswith(('fatal:', 'error:'))), said[-1] if said else '')
+        raise GitError(f'git {args[0]}: {(first or f"exit {p.returncode}")[:200]}')
+    return p.returncode, out
+
+
+def fetch_env(folder):
+    """The fetch's environment: ssh in BatchMode, unless the checkout or the caller names its own ssh command."""
+    if os.environ.get('GIT_SSH_COMMAND') or os.environ.get('GIT_SSH'):
+        return ENV
+    code, out = git(folder, 'config', '--get', 'core.sshCommand', ok=(0, 1))
+    return ENV if code == 0 and out.strip() else dict(ENV, GIT_SSH_COMMAND='ssh -o BatchMode=yes')
+
+
+def qp(p):
+    """A path quoted for a shell, its leading ~/ outside the quotes so the shell still expands it."""
+    return '~/' + q(p[2:]) if p.startswith('~/') and len(p) > 2 else q(p)
+
+
+def plural(n, word):
+    return f'{n} {word}{"" if n == 1 else "s"}'
+
+
+def judge(c):
+    path, remote = c['path'], c['remote']
+    folder = os.path.expanduser(path) if path.startswith('~/') else path
+    say = lambda id_, sev, text, fix='': emit(f'checkouts.{id_}', sev, text, folder, fix)  # noqa: E731
+    g = f'git -C {qp(path)}'
+    if not os.path.isdir(folder):
+        return say('missing', 'warn', 'the checkout folder is missing', 'clone it again, or take it out of the '
+                   'checkouts option')
+    code, top = git(folder, 'rev-parse', '--absolute-git-dir', ok=(0, 128))
+    if code != 0 or not top.strip():
+        return say('not-a-repo', 'warn', 'not a git checkout git can read', 'fix the checkouts option')
+    gitdir = top.strip()
+    for name, what in IN_PROGRESS:
+        if os.path.exists(os.path.join(gitdir, name)):
+            return say('in-progress', 'warn', f'{what} is under way: nothing else was checked or changed',
+                       f'finish or abort it in {qp(path)}')
+    if FETCH:
+        try:
+            git(folder, 'fetch', '--quiet', '--prune', '--no-recurse-submodules', '--', remote, timeout=FETCH_TIMEOUT,
+                env=fetch_env(folder))
+        except GitError as e:
+            try:
+                age = (today - datetime.datetime.fromtimestamp(
+                    os.stat(os.path.join(gitdir, 'FETCH_HEAD')).st_mtime, datetime.timezone.utc).date()).days
+                last = f'the last fetch was {plural(age, "day")} ago' if age > 0 else 'the last fetch was today'
+            except OSError:
+                last = 'no fetch is recorded'
+            say('fetch-failed', 'warn', f'could not fetch {remote} ({e}): judged on what was fetched before; {last}',
+                f'{g} fetch {q(remote)} by hand and fix why it fails (network, login, remote name)')
+    # the default branch: the entry's "branch", else what <remote>/HEAD points at
+    if c['branch']:
+        default = c['branch']
+    else:
+        code, out = git(folder, 'symbolic-ref', '-q', '--short', f'refs/remotes/{remote}/HEAD', ok=(0, 1, 128))
+        default = out.strip()[len(remote) + 1:] if code == 0 and out.strip().startswith(remote + '/') else ''
+    target = f'refs/remotes/{remote}/{default}'
+    if not default or git(folder, 'rev-parse', '-q', '--verify', target + '^{commit}', ok=(0, 1))[0] != 0:
+        return say('no-default', 'warn', f'no default branch of {remote} is known' +
+                   (f' ({remote}/{default} does not exist)' if default else ''),
+                   f'{g} remote set-head {q(remote)} --auto, or set "branch" on the entry')
+    _, status = git(folder, 'status', '--porcelain', '--untracked-files=normal')
+    changed = len([ln for ln in status.splitlines() if ln.strip()])
+    if changed:
+        say('dirty', 'warn', f'{plural(changed, "uncommitted or untracked file")}',
+            'commit, push or drop them: a dirty checkout is never fast-forwarded')
+    code, out = git(folder, 'symbolic-ref', '-q', '--short', 'HEAD', ok=(0, 1))
+    branch = out.strip() if code == 0 else ''
+    upstream, track = '', ''
+    if branch:
+        _, out = git(folder, 'for-each-ref', '--format=%(upstream)%09%(upstream:track)', f'refs/heads/{branch}')
+        upstream, _, track = out.strip().partition('\t')
+        if track.strip() == '[gone]':
+            say('upstream-gone', 'warn', f'on branch {branch}, whose upstream {upstream} is gone (merged or deleted)',
+                f'{g} switch {q(default)} once nothing on {q(branch)} is still needed')
+    on_default = bool(branch) and upstream == target
+    _, out = git(folder, 'rev-list', '--left-right', '--count', f'HEAD...{target}')
+    ahead, behind = (int(x) for x in out.split())
+    where_on = f'on {branch}' if branch else 'on a detached HEAD'
+    if on_default and ahead and behind:
+        return say('diverged', 'warn', f'{where_on}: {plural(ahead, "commit")} the remote does not have and '
+                   f'{behind} it misses (local commits, or {remote}/{default} was rewritten): not fast-forwarded',
+                   f'look at {g} log --oneline --left-right HEAD...{q(remote + "/" + default)}; then rebase or '
+                   'reset by hand')
+    if not behind:
+        return None
+    _, out = git(folder, 'log', '--format=%ct', f'HEAD..{target}')
+    oldest = min(int(t) for t in out.split())
+    days = (today - datetime.datetime.fromtimestamp(oldest, datetime.timezone.utc).date()).days
+    why_not = ('it is dirty' if changed else 'it is not on its default branch' if not on_default
+               else 'it has commits of its own' if ahead else '')
+    if c['fix'] and FIX and not why_not:
+        if DEADLINE - time.monotonic() < MERGE_MIN_SECONDS:
+            raise OutOfTime()
+        try:
+            git(folder, 'merge', '--ff-only', '--no-overwrite-ignore', '--quiet', target, timeout=RUN_TIMEOUT)
+        except GitError as e:
+            return say('fix-failed', 'warn', f'{where_on}: {behind} commits behind; the fast-forward failed ({e})',
+                       f'{g} merge --ff-only --no-overwrite-ignore {q(remote + "/" + default)} by hand and fix why it '
+                       'fails (an ignored local file in the way: move it aside, keep a copy)')
+        return say('fast-forwarded', 'info', f'{where_on}: fast-forwarded {plural(behind, "commit")} to '
+                   f'{remote}/{default}')
+    if behind > MAX_COMMITS or (MAX_DAYS and days > MAX_DAYS):
+        hint = (f'{g} merge --ff-only --no-overwrite-ignore {q(remote + "/" + default)}' if not why_not else
+                f'not fast-forwarded: {why_not}; bring it up to date by hand')
+        say('behind', 'warn', f'{where_on}: {plural(behind, "commit")} behind {remote}/{default}, the oldest from '
+            f'{plural(days, "day")} ago', hint)
+    return None
+
+
+for c in CHECKOUTS:
+    folder = os.path.expanduser(c['path']) if c['path'].startswith('~/') else c['path']
+    try:
+        judge(c)
+    except GitError as e:
+        emit('checkouts.unreadable', 'warn', f'git could not read it ({e})', folder, 'look at the checkout by hand')
+    except OutOfTime:
+        emit('checkouts.out-of-time', 'warn', f'not checked to the end: the run\'s {RUN_TIMEOUT} s (timeoutSeconds) '
+             'for all git commands were spent', folder, 'raise timeoutSeconds (under the check\'s own '
+             'checks[].timeoutSeconds), lower fetchTimeoutSeconds, or list fewer checkouts')
