@@ -42,8 +42,8 @@ version and checksum) over the commits of each pull request and of each push to 
 hand over the whole history. Run it once by hand after `project apply` to scan the history. A `.gitleaks.toml` on the
 default branch is optional, and not checked: review it like code. `github-template` makes its `Secret scan` check
 required, so a pull request with a finding cannot merge. When another workflow of the project runs gitleaks itself (a
-gitleaks action, or a gitleaks command in a step; a mention or a comment is not one), `plan` and `apply` print
-`replace local copy: <file>` and `plan` exits 2 until that job is removed.
+gitleaks action or image in a `uses:`, or a gitleaks command in a `run:`; a mention, a comment or a step's name is
+not one), `plan` and `apply` print `replace local copy: <file>` and `plan` exits 2 until that job is removed.
 
 The scan needs a pin whose release has the secret-scan action: `apply` refuses an older one, and so do `plan` and
 `apply` whenever the index names `secretScan` at all. Such a release's `project.py` does not know the key, and the
@@ -51,6 +51,12 @@ scheduled pin update runs that `project.py`, so with the key in the index it wou
 and never move the pin. Update the pin first (`project pin --write`), then set the key. From this release on, a pin
 update keeps index keys it does not know, so a newer key cannot stop it again. With a pin that has the action,
 `"secretScan": false` leaves the scan out (a project keeping a scan of its own).
+
+Opting out after adoption: `plan` never deletes a file it generated, so with `"secretScan": false` the existing
+workflow keeps running and `plan` no longer mentions it. In this order: set `"secretScan": false` in the index, then
+regenerate the GitHub template and `github apply` it, which drops the required `Secret scan` check; then remove
+`.github/workflows/fork-secret-scan.yml` and the index change in one pull request. Done the other way round, that pull
+request (which no longer has the workflow) waits on a required check nothing reports.
 
 What the scan does not cover (a pull request can change its own run's workflow, a failed weekly run alerts no one):
 the action's README, "Not covered".
@@ -67,6 +73,10 @@ python3 -I "$ADOPT" project github-template > github-template.json
 python3 -I "$ADOPT" github plan --repo "$PROJECT" --template github-template.json
 python3 -I "$ADOPT" github apply --repo "$PROJECT" --template github-template.json
 ```
+
+The template requires `Secret scan` unless the index has `"secretScan": false`, whatever the pin. On a pin older than
+the secret-scan action nothing reports that check until `project pin --write` and `project apply` have put the scan on
+the default branch: do those first, or every pull request (the scheduled pin update's included) waits on it.
 
 With `"labels": true` (the generated template has it) `plan` and `apply` also bring the fork kit's general label
 set, [`fork-kit/labels/general.json`](../labels/general.json) (the labels fork CI, the merge conveyor and the

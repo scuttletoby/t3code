@@ -20,12 +20,13 @@ PIN_WORKFLOW = '.github/workflows/fork-pin-bump.yml'
 PIN_FILE = '.github/fork-ci.json'
 SECRET_SCAN = '.github/workflows/fork-secret-scan.yml'
 SECRET_SCAN_ACTION = 'fork-ci/actions/secret-scan'
-# A workflow line that runs gitleaks: a `uses:` of a gitleaks action or image, or a gitleaks command (a subcommand
-# follows it). Comments are dropped first, so a mention, a .gitleaks.toml path or a lint of it is no local scan.
-GITLEAKS_RUN = re.compile(r'''^[ \t]*(?:-[ \t]+)?uses:[ \t]*["']?[^\s"'#]*gitleaks'''
-                          r'''|(?:^|[\s;&|(`'"/=])gitleaks(?:\.exe)?["']?[ \t]+'''
-                          r'''(?:git|detect|dir|directory|protect|stdin)\b''',
-                          re.I | re.M)
+# What a workflow step runs gitleaks with: a `uses:` of a gitleaks action or image, or a gitleaks command (a subcommand
+# follows it) in a `run:`. Only those values are read (executable_steps), comments dropped, so a mention, a step's
+# name, a .gitleaks.toml path or a lint of it is no local scan.
+GITLEAKS_USES = re.compile(r'''^["']?[^\s"'#]*gitleaks''', re.I)
+GITLEAKS_COMMAND = re.compile(r'''(?:^|[\s;&|(`'"/=])gitleaks(?:\.exe)?["']?[ \t]+'''
+                              r'''(?:git|detect|dir|directory|protect|stdin)\b''', re.I | re.M)
+STEP_KEY = re.compile(r'^[ \t]*(?:-[ \t]+)?(run|uses)[ \t]*:(?:[ \t]+|$)(.*)$')
 YAML_COMMENT = re.compile(r'(^|\s)#.*$', re.M)
 SCAN_CHECK = 'Secret scan'
 INDEX_KEYS = ('version', 'repository', 'commands', 'workflow', 'forkCi', 'policies', 'apps', 'toolFitReport',
@@ -225,6 +226,29 @@ jobs:
 '''
 
 
+def executable_steps(text):
+    """The `uses:` values and the `run:` scripts of a workflow, comments dropped: what its steps execute. A `run:`
+    value goes on over the lines indented deeper than its key (a block scalar, or a plain value over several lines)."""
+    lines = YAML_COMMENT.sub(r'\1', text).splitlines()
+    uses, runs = [], []
+    i = 0
+    while i < len(lines):
+        match = STEP_KEY.match(lines[i])
+        i += 1
+        if not match:
+            continue
+        if match.group(1) == 'uses':
+            uses.append(match.group(2).strip())
+            continue
+        script = [match.group(2)]
+        while i < len(lines) and (not lines[i].strip() or
+                                  len(lines[i]) - len(lines[i].lstrip()) > match.start(1)):
+            script.append(lines[i])
+            i += 1
+        runs.append('\n'.join(script))
+    return uses, runs
+
+
 def local_secret_scans(root, index):
     """The project's other workflows that run gitleaks themselves: copies the generated scan replaces."""
     if not index.get('secretScan', True):
@@ -233,8 +257,10 @@ def local_secret_scans(root, index):
     names = []
     for path in sorted(folder.glob('*.y*ml')) if folder.is_dir() else []:
         name = path.relative_to(root).as_posix()
-        if name != SECRET_SCAN and GITLEAKS_RUN.search(YAML_COMMENT.sub(r'\1', location(root, name).read_text(
-                encoding='utf-8'))):
+        if name == SECRET_SCAN:
+            continue
+        uses, runs = executable_steps(location(root, name).read_text(encoding='utf-8'))
+        if any(GITLEAKS_USES.search(value) for value in uses) or any(GITLEAKS_COMMAND.search(run) for run in runs):
             names.append(name)
     return names
 
@@ -242,12 +268,20 @@ def local_secret_scans(root, index):
 def require_scan_action(gh, pin):
     """The pinned release has the secret-scan action, the release that first knows the secretScan key. On an older
     pin the only way on is a newer pin: such a release's project.py refuses the key, and the scheduled pin update runs
-    it, so with the key in the index it could never move the pin again."""
+    it, so with the key in the index it could never move the pin again. A read that fails for any other reason than a
+    404 (offline, gh not signed in) is said as such, never as an old pin."""
+    endpoint = f'repos/{pin["repo"]}/contents/{SECRET_SCAN_ACTION}/action.yml?ref={pin["sha"]}'
+    result = gh('api', endpoint)
+    if result.returncode and 'HTTP 404' not in (result.stderr or ''):
+        raise ReadError(f'cannot check the pin {pin["tag"]} for {SECRET_SCAN_ACTION} (read from GitHub whenever the '
+                        f'index names secretScan): {(result.stderr or "").strip()[:300] or "no message"}. Check the '
+                        'network and gh auth status, then run it again.')
     try:
-        endpoint = f'repos/{pin["repo"]}/contents/{SECRET_SCAN_ACTION}/action.yml?ref={pin["sha"]}'
-        if _api(gh, endpoint).get('type') != 'file':
+        if result.returncode:
+            raise ReadError((result.stderr or '').strip()[:300])
+        if json.loads(result.stdout).get('type') != 'file':
             raise ReadError('the secret-scan action is not a regular file')
-    except ReadError as error:
+    except (ReadError, ValueError, AttributeError) as error:
         raise ReadError(f'{pin["tag"]} has no {SECRET_SCAN_ACTION}, and its project.py (the one the scheduled pin '
                         f'update runs) does not know the secretScan key. Update the pin first: project pin --write. '
                         f'{error}') from error

@@ -2,8 +2,9 @@
 
 The fork's own secret scan, for any repository: [gitleaks](https://github.com/gitleaks/gitleaks), pinned by version
 and SHA-256, over every commit a pull request or a push to any branch or tag adds, and on a schedule (or by hand) over
-the whole history of every ref. Findings are redacted in the log (`--redact`): the log names the rule, the file, the
-line and the commit, never the value. The scan is the fork's
+the whole history of every ref. The job log (public on a public repository) gets no gitleaks finding output: each
+finding is listed by rule, file, line and short commit id only, never with its value, its commit's author or message,
+or anything else gitleaks matched (gitleaks' own report stays in a temporary file). The scan is the fork's
 [`fork-secret-scan.sh`](../../../.github/scripts/fork-secret-scan.sh) from the pinned release, so a pull request cannot
 change the script (it can change the calling workflow: see "Not covered"). Its header has every range and every case
 it refuses.
@@ -49,12 +50,12 @@ push run and a pull request run. Run it once by hand after adopting: a `workflow
 | `upstream` | empty          | `owner/name` of a repository this one follows (a GitHub fork's parent): its commits are left out of every range. Empty: none, and no warning about it.                                   |
 | `token`    | `github.token` | reads GitHub's activity record of a pull request's branch, so a head a force push replaced is scanned too (a failed read fails the job), and the scan's own fetches from this repository |
 
-| Event                           | What is scanned                                                                                   |
-| ------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `pull_request`                  | every commit the head has that the default branch has not, and every earlier head of the branch   |
-| `push`, default branch          | the commits the push adds (`before..after`)                                                       |
-| `push`, any other branch or tag | every commit the pushed tip has that the default branch has not                                   |
-| `schedule`, by hand             | every ref but pull request heads, whole history, with each commit's message, author and committer |
+| Event                           | What is scanned                                                                                                                                                                                                       |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pull_request`                  | every commit the head has that the default branch has not, and every earlier head of the branch                                                                                                                       |
+| `push`, default branch          | the commits the push adds (`before..after`); with no earlier tip (a new repository's first push) or one that cannot be fetched, the tip's whole history, with gitleaks' built-in settings (a push cannot set its own) |
+| `push`, any other branch or tag | every commit the pushed tip has that the default branch has not                                                                                                                                                       |
+| `schedule`, by hand             | every ref but pull request heads, whole history, with each commit's message, author and committer                                                                                                                     |
 
 ## Settings
 

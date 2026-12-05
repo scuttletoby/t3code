@@ -766,6 +766,14 @@ class ProjectTests(unittest.TestCase):
                       '      - run: taplo check .gitleaks.toml  # gitleaks detect is gone\n'
                       '      - name: gitleaks settings\n        run: echo ok\n')
         self.assertEqual(self.plan(self.index), (0, ''))
+        # Only what a step runs is read: a step or job title naming a gitleaks command is no local copy; the same
+        # command in a multi-line run: block is.
+        ci.write_text('jobs:\n  s:\n    name: gitleaks detect (moved)\n    steps:\n'
+                      '      - name: gitleaks detect --redact\n        run: echo ok\n')
+        self.assertEqual(self.plan(self.index), (0, ''))
+        ci.write_text('jobs:\n  s:\n    steps:\n      - name: scan\n        run: |\n          set -e\n'
+                      '          ./gitleaks detect --redact\n')
+        self.assertEqual(project.local_secret_scans(self.root, self.index), ['.github/workflows/ci.yml'])
 
     def test_apply_refuses_a_pin_without_the_secret_scan_action_and_writes_nothing(self):
         def gh(*args):
@@ -797,6 +805,14 @@ class ProjectTests(unittest.TestCase):
             self.assertEqual(code, 1, out)
             self.assertIn('does not know the secretScan key. Update the pin first: project pin --write', out)
             self.assertNotIn('set secretScan', out)
+            # Offline or not signed in: the read error itself, first, never the old-pin advice.
+            offline = subprocess.CompletedProcess([], 1, '', 'error connecting to api.github.com')
+            code, out = self.plan(index, command, lambda *a: offline)
+            self.assertEqual(code, 1, out)
+            self.assertTrue(out.startswith('adopt: cannot check the pin ci/v2 for fork-ci/actions/secret-scan'
+                                           ' (read from GitHub whenever the index names secretScan): error connecting'),
+                            out)
+            self.assertNotIn('Update the pin first', out)
         # The old release's own check, reproduced: its parse_index has no secretScan, and refuses the key.
         old_keys = tuple(k for k in project.INDEX_KEYS if k != 'secretScan')
         with patch.object(project, 'INDEX_KEYS', old_keys):
