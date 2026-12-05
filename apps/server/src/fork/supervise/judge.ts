@@ -204,6 +204,12 @@ function judgePullRequest(id: string, pr: PullRequestRecord | undefined): Verdic
     .filter(red)
     .map((run) => run.name)
     .toSorted();
+  const runs = (list: ReadonlyArray<CheckRun>) =>
+    list
+      .filter(red)
+      .map((run) => `${run.name}#${run.order}`)
+      .toSorted()
+      .join(",");
   if (pr.state === "closed") {
     return { kind: "target_gone", episode: `${id}@${pr.head}:closed`, why: `PR ${id} is closed` };
   }
@@ -211,7 +217,7 @@ function judgePullRequest(id: string, pr: PullRequestRecord | undefined): Verdic
     return failing.length > 0
       ? {
           kind: "target_failed",
-          episode: `${id}@${pr.head}:merged-red`,
+          episode: `${id}@${pr.head}:merged-red:${runs(newest)}`,
           why: `PR ${id} merged with ${failing.join(", ")} red on ${pr.head}`,
         }
       : { kind: "target_gone", episode: `${id}@${pr.head}:merged`, why: `PR ${id} is merged` };
@@ -220,7 +226,7 @@ function judgePullRequest(id: string, pr: PullRequestRecord | undefined): Verdic
   if (failing.length > 0) {
     return {
       kind: "target_failed",
-      episode: `${id}@${pr.head}:red`,
+      episode: `${id}@${pr.head}:red:${runs(newest)}`,
       why: `${failing.join(", ")} ${failing.length === 1 ? "is" : "are"} red on PR ${id} head ${pr.head}`,
     };
   }
@@ -230,7 +236,7 @@ function judgePullRequest(id: string, pr: PullRequestRecord | undefined): Verdic
   if (pr.blocked && stale.length > 0) {
     return {
       kind: "target_failed",
-      episode: `${id}@${pr.head}:stale-failed-run`,
+      episode: `${id}@${pr.head}:stale-failed-run:${runs(older)}`,
       why: `PR ${id} is blocked by an older failed run of ${stale.join(", ")} on head ${pr.head}; the newest passed`,
     };
   }
@@ -238,9 +244,7 @@ function judgePullRequest(id: string, pr: PullRequestRecord | undefined): Verdic
 }
 
 function runVerdict(label: string, id: string, run: RunRecord | undefined): Verdict | undefined {
-  if (run === undefined)
-    return { kind: "target_gone", episode: `${id}@missing`, why: `${label} has no run` };
-  if (run.status === "running") return undefined;
+  if (run === undefined || run.status === "running") return undefined;
   return run.status === "completed"
     ? { kind: "target_gone", episode: `${id}@${run.id}`, why: `${label} ended (run ${run.id})` }
     : {
@@ -308,6 +312,7 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
   };
 
   // Targets: a waiter still waits on something that has ended, failed or is gone.
+  const settled = new Set<Edge>();
   for (const edge of edges) {
     const { kind, id } = edge.target;
     let verdict: Verdict | undefined;
@@ -316,13 +321,15 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
       const child = targetThread(edge.target);
       const record = child === undefined ? undefined : threads.get(child);
       verdict =
-        record?.status === "archived"
-          ? {
-              kind: "target_gone",
-              episode: `${id}@${record.since}`,
-              why: `thread ${record.id} is archived`,
-            }
-          : runVerdict(`${kind} ${id}`, id, child === undefined ? undefined : lastRun.get(child));
+        record === undefined
+          ? { kind: "target_gone", episode: `${id}@missing`, why: `${kind} ${id} has no thread` }
+          : record.status === "archived"
+            ? {
+                kind: "target_gone",
+                episode: `${id}@${record.since}`,
+                why: `thread ${record.id} is archived`,
+              }
+            : runVerdict(`${kind} ${id}`, id, lastRun.get(record.id));
     } else if (kind === "wait") {
       verdict = openWaits.has(id)
         ? undefined
@@ -338,6 +345,7 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
       }
     }
     if (verdict !== undefined) {
+      settled.add(edge);
       emit(
         verdict.kind,
         edge.subject,
@@ -364,7 +372,8 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     }
   }
 
-  // Cycles: strongly connected waiters over task and thread targets (Tarjan).
+  // Cycles: strongly connected waiters over unsettled task and thread targets (Tarjan).
+  const live = (edge: Edge) => (settled.has(edge) ? undefined : targetThread(edge.target));
   const index = new Map<string, number>();
   const low = new Map<string, number>();
   const stack: string[] = [];
@@ -377,7 +386,7 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     stack.push(node);
     onStack.add(node);
     for (const edge of edgesOf.get(node) ?? []) {
-      const next = targetThread(edge.target);
+      const next = live(edge);
       if (next === undefined) continue;
       if (!index.has(next)) {
         visit(next);
@@ -396,7 +405,7 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     const cycleWaits = members
       .flatMap((waiter) => edgesOf.get(waiter) ?? [])
       .filter((edge) => {
-        const next = targetThread(edge.target);
+        const next = live(edge);
         return next !== undefined && inCycle.has(next);
       })
       .map((edge) => edge.id)
@@ -454,6 +463,31 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
       );
       continue;
     }
+    // A delegated task takes its result when the child's run ends, open waits or not.
+    for (const task of run.status === "running" ? [] : (parentOf.get(record.id) ?? [])) {
+      if (receipts.has(`${task.id}\n${run.id}`)) continue;
+      const prs = snapshot.pullRequests
+        .filter((pr) => pr.owner === record.id)
+        .map((pr) => `PR ${pr.id} is ${pr.state} at ${pr.head}`);
+      const tail = prs.length > 0 ? ` ${prs.join("; ")}.` : "";
+      if (run.finalMessage) {
+        emit(
+          "report_undelivered",
+          subject,
+          `${task.id}@${run.id}`,
+          `Run ${run.id} ${run.status} with a stored final message; ${task.parent} holds no receipt of it.${tail}`,
+          task.parent,
+        );
+      } else {
+        emit(
+          "ended_no_report",
+          subject,
+          `${task.id}@${run.id}`,
+          `Run ${run.id} ${run.status} with no final message; ${task.parent} holds no receipt of it.${tail}`,
+          task.parent,
+        );
+      }
+    }
     if (waitsOn.length > 0) {
       states.set(record.id, { kind: "waiting-on", on: waitsOn });
       continue;
@@ -478,30 +512,6 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     }
 
     states.set(record.id, { kind: "ended", status: run.status, report: run.finalMessage });
-    for (const task of parentOf.get(record.id) ?? []) {
-      if (receipts.has(`${task.id}\n${run.id}`)) continue;
-      const prs = snapshot.pullRequests
-        .filter((pr) => pr.owner === record.id)
-        .map((pr) => `PR ${pr.id} is ${pr.state} at ${pr.head}`);
-      const tail = prs.length > 0 ? ` ${prs.join("; ")}.` : "";
-      if (run.finalMessage) {
-        emit(
-          "report_undelivered",
-          subject,
-          run.id,
-          `Run ${run.id} ${run.status} with a stored final message; ${task.parent} holds no receipt of it.${tail}`,
-          task.parent,
-        );
-      } else {
-        emit(
-          "ended_no_report",
-          subject,
-          run.id,
-          `Run ${run.id} ${run.status} with no final message; ${task.parent} holds no receipt of it.${tail}`,
-          task.parent,
-        );
-      }
-    }
   }
 
   return {

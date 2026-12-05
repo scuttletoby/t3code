@@ -115,9 +115,10 @@ const rows: ReadonlyArray<Row> = [
     ],
   },
   {
-    name: "writer ended silent though its PR was complete: ended without report, the PR in evidence",
+    name: "writer ended silent though its PR was complete, still watching it: ended without report",
     snapshot: delegation(["w1"], {
       waits: [],
+      prWatches: [{ id: "watch-7", watcher: "w1", pr: "pr-7" }],
       runs: [
         run("parent-r1", "parent", { status: "completed", finalMessage: true }),
         run("w1-r1", "w1", { status: "completed" }),
@@ -135,9 +136,11 @@ const rows: ReadonlyArray<Row> = [
     }),
     states: {
       parent: { kind: "ended", status: "completed", report: true },
-      w1: { kind: "ended", status: "completed", report: false },
+      w1: { kind: "waiting-on", on: [{ kind: "pr", id: "pr-7" }] },
     },
-    events: [{ kind: "ended_no_report", key: "ended_no_report:thread:w1:w1-r1", notify: "parent" }],
+    events: [
+      { kind: "ended_no_report", key: "ended_no_report:thread:w1:task-w1@w1-r1", notify: "parent" },
+    ],
   },
   {
     name: "an old failed run superseded by a green one on the same head, PR not blocked: still waiting",
@@ -186,7 +189,7 @@ const rows: ReadonlyArray<Row> = [
     events: [
       {
         kind: "target_failed",
-        key: "target_failed:watch:watch-1:pr-9@h1:stale-failed-run",
+        key: "target_failed:watch:watch-1:pr-9@h1:stale-failed-run:ci#1",
         notify: "queue",
       },
     ],
@@ -207,8 +210,8 @@ const rows: ReadonlyArray<Row> = [
       f2: { kind: "ended", status: "completed", report: false },
     },
     events: [
-      { kind: "ended_no_report", key: "ended_no_report:thread:f1:f1-r1", notify: "parent" },
-      { kind: "ended_no_report", key: "ended_no_report:thread:f2:f2-r1", notify: "parent" },
+      { kind: "ended_no_report", key: "ended_no_report:thread:f1:task-f1@f1-r1", notify: "parent" },
+      { kind: "ended_no_report", key: "ended_no_report:thread:f2:task-f2@f2-r1", notify: "parent" },
     ],
   },
   {
@@ -232,7 +235,7 @@ const rows: ReadonlyArray<Row> = [
     events: [
       {
         kind: "report_undelivered",
-        key: "report_undelivered:thread:lens:lens-r1",
+        key: "report_undelivered:thread:lens:task-lens@lens-r1",
         notify: "parent",
       },
     ],
@@ -340,6 +343,43 @@ const rows: ReadonlyArray<Row> = [
     events: [{ kind: "wait_cycle", key: "wait_cycle:cycle:a,b:wait-ab,wait-ba" }],
   },
   {
+    name: "A waits on B, B ended but its old wait is on A: the target is gone, no cycle",
+    snapshot: snapshot({
+      threads: [thread("a"), thread("b")],
+      runs: [run("a-r1", "a"), run("b-r1", "b", { status: "completed" })],
+      waits: [
+        { id: "wait-ab", waiter: "a", target: { kind: "thread", id: "b" } },
+        { id: "wait-ba", waiter: "b", target: { kind: "thread", id: "a" } },
+      ],
+    }),
+    states: { b: { kind: "waiting-on", on: [{ kind: "thread", id: "a" }] } },
+    events: [{ kind: "target_gone", key: "target_gone:wait:wait-ab:b@b-r1", notify: "a" }],
+  },
+  {
+    name: "two tasks on one child that never reported: one key per task",
+    snapshot: snapshot({
+      threads: [thread("p1"), thread("p2"), thread("c")],
+      runs: [run("c-r1", "c", { status: "completed", finalMessage: true })],
+      tasks: [
+        { id: "task-a", parent: "p1", child: "c" },
+        { id: "task-b", parent: "p2", child: "c" },
+      ],
+    }),
+    states: { c: { kind: "ended", status: "completed", report: true } },
+    events: [
+      { kind: "report_undelivered", key: "report_undelivered:thread:c:task-a@c-r1", notify: "p1" },
+      { kind: "report_undelivered", key: "report_undelivered:thread:c:task-b@c-r1", notify: "p2" },
+    ],
+  },
+  {
+    name: "a wait on a child launched but not yet running is no event",
+    snapshot: delegation(["w1"], {
+      runs: [run("parent-r1", "parent", { status: "completed" })],
+    }),
+    states: { parent: { kind: "waiting-on", on: [{ kind: "task", id: "task-w1" }] } },
+    events: [],
+  },
+  {
     name: "a wait whose receiving thread is archived is orphaned",
     snapshot: snapshot({
       threads: [thread("gone", { status: "archived", since: "s9" }), thread("w1")],
@@ -408,5 +448,32 @@ describe("judgeSupervision", () => {
       samples: [...moved.samples, ...[7, 8, 9].map((tick) => sample("w1-r1", tick, 3))],
     };
     assert.deepStrictEqual(keys(flatAgain), ["child_silent:thread:w1:w1-r1@6"]);
+
+    const red = snapshot({
+      threads: [thread("queue")],
+      runs: [run("queue-r1", "queue", { status: "completed" })],
+      prWatches: [{ id: "watch-1", watcher: "queue", pr: "pr-9" }],
+      pullRequests: [
+        {
+          id: "pr-9",
+          state: "open",
+          head: "h1",
+          blocked: true,
+          checks: [check("ci", 1, "failure")],
+        },
+      ],
+    });
+    const withChecks = (...checks: CheckRun[]) => ({
+      ...red,
+      pullRequests: red.pullRequests.map((pr) => ({ ...pr, checks })),
+    });
+    assert.deepStrictEqual(keys(red), ["target_failed:watch:watch-1:pr-9@h1:red:ci#1"]);
+    assert.deepStrictEqual(
+      keys(withChecks(check("ci", 1, "failure"), check("ci", 2, "pending"))),
+      [],
+    );
+    assert.deepStrictEqual(keys(withChecks(check("ci", 1, "failure"), check("ci", 2, "failure"))), [
+      "target_failed:watch:watch-1:pr-9@h1:red:ci#2",
+    ]);
   });
 });
