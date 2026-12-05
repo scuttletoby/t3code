@@ -6291,9 +6291,10 @@ class AnyRepository(unittest.TestCase):
             with self.subTest(private=value):
                 self.assertEqual(ff.check_config(dict(CFG, private=value)), [wrong])
                 self.assertIn(wrong, ff.check_config(dict(GEN, private=value)))
+        unsynced = {k: v for k, v in CFG.items() if k != 'upstream_sync'}   # #1626: no sync on a private repository
         for value in (True, False):
             with self.subTest(private=value):
-                self.assertEqual(ff.check_config(dict(CFG, private=value)), [])
+                self.assertEqual(ff.check_config(dict(unsynced, private=value)), [])
                 self.assertNotIn(wrong, ff.check_config(dict(GEN, private=value)))
         self.assertEqual(ff.check_config(GEN), [])
 

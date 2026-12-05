@@ -596,8 +596,7 @@ class Comment(unittest.TestCase):
         read the PR. Each row: the PR's head while the run asks, then the comment must still be the newer head's."""
         r = Repo(self)
         old = self.weakened(r)
-        r.branch('pr2')
-        new = r.commit({'tests/test_more.py': 'def test_more():\n    assert True\n'})
+        new = r.commit({'tests/test_more.py': 'def test_more():\n    assert True\n'})   # a push on top: still listed
         rows = {   # name: the runs in order, as (the run's head, the PR's head when it asks, --refused)
             'a re-run of the old head after the new one posted': [(old, old, False), (new, new, False),
                                                                   (old, new, False)],
@@ -768,7 +767,8 @@ class Action(unittest.TestCase):
         self.addCleanup(shutil.rmtree, files, True)
         gh = os.path.join(files, 'gh')
         with open(gh, 'w') as f:
-            f.write('#!/bin/sh\necho "$*" >> "$GH_LOG"\ncase "$*" in *pulls*) echo \'{"body": ""}\';; esac\n')
+            f.write('#!/bin/sh\necho "$*" >> "$GH_LOG"\ncase "$*" in *pulls*) echo '
+                    f"'{json.dumps({'body': '', 'head': {'sha': head}})}';; esac\n")
         os.chmod(gh, os.stat(gh).st_mode | stat.S_IEXEC)
         given = {'config': CONFIG, 'repo': 'o/r', 'pr': '7', 'base': r.base, 'head': head, 'path': '.',
                  'token': 'x', 'comment': 'true', 'comment-author': BOT}
@@ -802,7 +802,8 @@ class Action(unittest.TestCase):
         gh = os.path.join(files, 'gh')   # the comment list holds the report of an earlier head
         with open(gh, 'w') as f:
             f.write('#!/bin/sh\necho "$*" >> "$GH_LOG"\ncase "$*" in *--paginate*) printf \'%s\\n\' '
-                    f"'{json.dumps({'id': 3, 'login': BOT, 'body': MARK + ' old'})}';; *PATCH*) cat >> \"$GH_LOG\";; esac\n")
+                    f"'{json.dumps({'id': 3, 'login': BOT, 'body': MARK + ' old'})}';; *PATCH*) cat >> \"$GH_LOG\";; "
+                    f"*pulls*) echo '{json.dumps({'head': {'sha': head}})}';; esac\n")
         os.chmod(gh, 0o755)
         given = {'config': CONFIG, 'repo': 'o/r', 'pr': '7', 'base': r.base, 'head': head, 'path': '.',
                  'token': 'x', 'comment': 'true', 'comment-author': BOT}
