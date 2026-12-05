@@ -9,8 +9,13 @@ const decodeServer = Schema.decodeUnknownSync(ServerSettings);
 const decodePatch = Schema.decodeUnknownSync(ServerSettingsPatch);
 
 describe("assistant settings", () => {
-  it("reads an old file, or anything but enabled: true, as off; keeps the other settings", () => {
-    for (const assistant of [undefined, null, {}, { enabled: "yes" }, [true], true]) {
+  it("defaults to on for a missing or empty block, and reads bad values as off; keeps the other settings", () => {
+    for (const assistant of [undefined, {}]) {
+      const settings = decodeServer({ assistant, enableAgentBrowserAccess: false });
+      expect(settings.assistant).toEqual({ enabled: true });
+      expect(settings.enableAgentBrowserAccess).toBe(false);
+    }
+    for (const assistant of [null, { enabled: false }, { enabled: "yes" }, [true], true]) {
       const settings = decodeServer({ assistant, enableAgentBrowserAccess: false });
       expect(settings.assistant).toEqual({ enabled: false });
       expect(settings.enableAgentBrowserAccess).toBe(false);

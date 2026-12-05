@@ -67,18 +67,14 @@ describe("activity probe in the server's router", () => {
       const get = (headers: Record<string, string> = {}) =>
         client.execute(HttpClientRequest.get(ACTIVITY_PROBE_PATH, { headers }));
 
-      // Off by default: the route answers its own 404, not the web app.
-      const off = yield* get();
-      expect(off.status).toBe(404);
-      expect(yield* off.json).toEqual({ error: "activity probe is off (server.activityProbe)" });
-      // Upstream's fallback still serves the app for every other path.
-      expect((yield* client.execute(HttpClientRequest.get("/some/page"))).status).toBe(200);
-      expect(yield* read()).toMatchObject({ quiet: false, state: "off" });
-
-      yield* settings.updateSettings({ activityProbe: true });
-      const on = yield* get();
-      expect(on.status).toBe(200);
-      expect(yield* on.json).toMatchObject({ quiet: true, state: "running", pid: process.pid });
+      // On by default: the loopback route answers with running activity.
+      const onByDefault = yield* get();
+      expect(onByDefault.status).toBe(200);
+      expect(yield* onByDefault.json).toMatchObject({
+        quiet: true,
+        state: "running",
+        pid: process.pid,
+      });
       // The real reader, with Node's fetch and its fetch-metadata header, is answered.
       expect(yield* read()).toMatchObject({ quiet: true, state: "quiet", pid: process.pid });
 
@@ -87,8 +83,17 @@ describe("activity probe in the server's router", () => {
       expect(browser.status).toBe(404);
       expect(yield* browser.text).toBe("Not Found");
 
+      // Turned off: the route answers its own 404, not the web app.
       yield* settings.updateSettings({ activityProbe: false });
-      expect((yield* get()).status).toBe(404);
+      const off = yield* get();
+      expect(off.status).toBe(404);
+      expect(yield* off.json).toEqual({ error: "activity probe is off (server.activityProbe)" });
+      // Upstream's fallback still serves the app for every other path.
+      expect((yield* client.execute(HttpClientRequest.get("/some/page"))).status).toBe(200);
+      expect(yield* read()).toMatchObject({ quiet: false, state: "off" });
+
+      yield* settings.updateSettings({ activityProbe: true });
+      expect((yield* get()).status).toBe(200);
     }).pipe(
       Effect.scoped,
       Effect.provide(

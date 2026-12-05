@@ -49,6 +49,7 @@ import {
   agentSlotAccountRows,
   agentSlotsDescription,
   agentSlotsSummary,
+  agentSlotsSwitchLabel,
   emptyWaitCheckDraft,
   parseWaitCheckDraft,
   targetsDiffer,
@@ -528,7 +529,7 @@ function AgentSlotsSection({ updateSettings }: { readonly updateSettings: Update
             mixed={enabledMixed}
             checked={enabledMixed ? false : slots.enabled}
             onCheckedChange={(checked) => updateSettings(patch({ enabled: Boolean(checked) }))}
-            aria-label="Limit running agents"
+            aria-label={agentSlotsSwitchLabel(slots, enabledMixed)}
           />
         }
       />
@@ -586,8 +587,185 @@ function AgentSlotsSection({ updateSettings }: { readonly updateSettings: Update
   );
 }
 
+export function WaitForPrimaryRow() {
+  const searchableSetting = useSearchableSetting();
+  const updateSettings = useUpdateScopedSettings();
+  const waitFor = useScopedSettings((settings) => settings.waitFor);
+  const { targets } = useSettingsScope();
+  const enabledMixed = targetsDiffer(targets, (settings) => settings.waitFor.enabled);
+  return (
+    <SettingsRow
+      serverScoped
+      {...searchableSetting("wait-for")}
+      description={waitForDescription(waitFor)}
+      settingKeys={["waitFor"]}
+      mixed={enabledMixed}
+      resetAction={
+        !enabledMixed && waitFor.enabled !== DEFAULT_SERVER_SETTINGS.waitFor.enabled ? (
+          <SettingResetButton
+            ariaLabel="Reset agent waits to default"
+            onClick={() =>
+              updateSettings({ waitFor: { enabled: DEFAULT_SERVER_SETTINGS.waitFor.enabled } })
+            }
+          />
+        ) : null
+      }
+      control={
+        <Switch
+          mixed={enabledMixed}
+          checked={enabledMixed ? false : waitFor.enabled}
+          onCheckedChange={(checked) => updateSettings({ waitFor: { enabled: Boolean(checked) } })}
+          aria-label="Let agents wait for events"
+        />
+      }
+    />
+  );
+}
+
+export function WaitForAdvancedRows() {
+  const updateSettings = useUpdateScopedSettings();
+  const waitFor = useScopedSettings((settings) => settings.waitFor);
+  const { targets } = useSettingsScope();
+  return (
+    <>
+      {WAIT_FOR_NUMBER_FIELDS.map((field) => (
+        <NumberSettingRow
+          key={field.key}
+          field={field}
+          settingKey="waitFor"
+          value={waitFor[field.key]}
+          defaultValue={DEFAULT_SERVER_SETTINGS.waitFor[field.key]}
+          mixed={targetsDiffer(targets, (settings) => settings.waitFor[field.key])}
+          onCommit={(value, options) =>
+            updateSettings({ waitFor: { [field.key]: value } as WaitForSettingsPatch }, options)
+          }
+        />
+      ))}
+    </>
+  );
+}
+
+export function WaitChecksSettingsSection() {
+  const updateSettings = useUpdateScopedSettings();
+  return <WaitChecksSection updateSettings={updateSettings} />;
+}
+
+export function AgentSlotsPrimaryRow() {
+  const searchableSetting = useSearchableSetting();
+  const updateSettings = useUpdateScopedSettings();
+  const slots = useScopedSettings((settings) => settings.agentSlots);
+  const { targets } = useSettingsScope();
+  const enabledMixed = targetsDiffer(targets, (settings) => settings.agentSlots.enabled);
+  const patch = (value: AgentSlotsSettingsPatch) => ({ agentSlots: value });
+  return (
+    <SettingsRow
+      serverScoped
+      {...searchableSetting("agent-slots")}
+      description={agentSlotsDescription(slots)}
+      settingKeys={["agentSlots"]}
+      mixed={enabledMixed}
+      status={enabledMixed ? null : agentSlotsSummary(slots)}
+      resetAction={
+        !enabledMixed && slots.enabled !== DEFAULT_SERVER_SETTINGS.agentSlots.enabled ? (
+          <SettingResetButton
+            ariaLabel="Reset agent slots to default"
+            onClick={() =>
+              updateSettings(patch({ enabled: DEFAULT_SERVER_SETTINGS.agentSlots.enabled }))
+            }
+          />
+        ) : null
+      }
+      control={
+        <Switch
+          mixed={enabledMixed}
+          checked={enabledMixed ? false : slots.enabled}
+          onCheckedChange={(checked) => updateSettings(patch({ enabled: Boolean(checked) }))}
+          aria-label={agentSlotsSwitchLabel(slots, enabledMixed)}
+        />
+      }
+    />
+  );
+}
+
+export function AgentSlotsAdvancedRows() {
+  const updateSettings = useUpdateScopedSettings();
+  const slots = useScopedSettings((settings) => settings.agentSlots);
+  const { targets, environment, connectedEnvironments } = useSettingsScope();
+  const providersByEnvironment = useEnvironmentProviders();
+  const providers = [
+    ...(environment ? [environment] : []),
+    ...connectedEnvironments.filter(
+      (candidate) => candidate.environmentId !== environment?.environmentId,
+    ),
+  ].flatMap(
+    (candidate) => providersByEnvironment.get(candidate.environmentId) ?? EMPTY_SERVER_PROVIDERS,
+  );
+  const accountsMixed = targetsDiffer(targets, (settings) => settings.agentSlots.maxPerAccount);
+  const patch = (value: AgentSlotsSettingsPatch) => ({ agentSlots: value });
+  const accounts = agentSlotAccountRows(providers, slots.maxPerAccount);
+  return (
+    <>
+      {AGENT_SLOTS_NUMBER_FIELDS.map((field) => (
+        <NumberSettingRow
+          key={field.key}
+          field={field}
+          settingKey="agentSlots"
+          value={slots[field.key]}
+          defaultValue={DEFAULT_SERVER_SETTINGS.agentSlots[field.key]}
+          mixed={targetsDiffer(targets, (settings) => settings.agentSlots[field.key])}
+          onCommit={(value, options) =>
+            updateSettings(patch({ [field.key]: value } as AgentSlotsSettingsPatch), options)
+          }
+        />
+      ))}
+      {accounts.map((account) => (
+        <SettingsRow
+          serverScoped
+          key={account.instanceId}
+          id={`agent-slots-account-${account.instanceId}`}
+          title={`Agents on ${account.label}`}
+          description={
+            accountsMixed
+              ? "The selected environments have different account limits. Select one environment to edit them."
+              : account.known
+                ? `Most agents running at once on this provider account. 0 means no limit. ${defaultIs("agentSlotsPerAccount")}`
+                : "This provider instance is not on this server any more. Set 0 to remove its limit."
+          }
+          settingKeys={["agentSlots"]}
+          mixed={accountsMixed}
+          control={
+            accountsMixed ? null : (
+              <div className="flex items-center gap-2">
+                <IntervalSecondsField
+                  labels={numberFieldLabels(`agents on ${account.label}`, "agents")}
+                  value={account.limit}
+                  min={0}
+                  step={1}
+                  onCommit={(value, options) =>
+                    updateSettings(
+                      patch({
+                        maxPerAccount: withAccountLimit(
+                          slots.maxPerAccount,
+                          account.instanceId,
+                          value,
+                        ),
+                      }),
+                      options,
+                    )
+                  }
+                />
+                <span className="text-xs text-muted-foreground">agents</span>
+              </div>
+            )
+          }
+        />
+      ))}
+    </>
+  );
+}
+
 /** Agent waits and the server's wait checks; a project screen shows only its wait checks. */
-export function WaitsSettings({ isProjectScope }: { readonly isProjectScope: boolean }) {
+function WaitsSettings({ isProjectScope }: { readonly isProjectScope: boolean }) {
   const updateSettings = useUpdateScopedSettings();
   return (
     <>
@@ -598,7 +776,7 @@ export function WaitsSettings({ isProjectScope }: { readonly isProjectScope: boo
 }
 
 /** Agent slots are environment-wide, so a project screen does not show them. */
-export function AgentSlotsSettings() {
+function AgentSlotsSettings() {
   const updateSettings = useUpdateScopedSettings();
   return <AgentSlotsSection updateSettings={updateSettings} />;
 }

@@ -1,6 +1,6 @@
 # `server.waitFor`
 
-Default: `{"enabled":false}`, which leaves the machine as upstream's. Decided in [#84](https://github.com/scuttletoby/t3code/issues/84).
+Default: `{"enabled":true}`, which differs from upstream's. Decided in [#1556](https://github.com/scuttletoby/t3code/issues/1556).
 
 Waits: an agent calls `wait_for` to wait for a pull request (checks done or merged), a file (there or
 gone), a system unit, a named check command (`waitChecks`) or a free agent slot, and its thread is

@@ -54,7 +54,11 @@ const BUSY = ThreadId.make("thread:busy");
 type Settings = Parameters<typeof ServerSettings.layerTest>[0];
 
 const slots = (agentSlots: object, more: object = {}) =>
-  ({ agentSlots: { enabled: true, startGraceSeconds: 30, ...agentSlots }, ...more }) as Settings;
+  ({
+    agentSlots: { enabled: true, startGraceSeconds: 30, ...agentSlots },
+    waitFor: { enabled: false },
+    ...more,
+  }) as Settings;
 const ONE_SLOT = slots({ maxPerMachine: 1 });
 const TWO_SLOTS = slots({ maxPerMachine: 2 });
 const WAITS_ON = slots({ maxPerMachine: 1 }, { waitFor: { enabled: true } });
@@ -259,7 +263,7 @@ describe.each(TOOLS)("%s through the agent slot gate (#711)", (tool) => {
     Effect.gen(function* () {
       const world = slotWorld([BUSY]);
       const off = harness({
-        settings: { agentSlots: { mode: "fixed" } } as Settings,
+        settings: { agentSlots: { enabled: false, mode: "fixed" } } as Settings,
         slots: world,
       });
       expect(refusal(yield* off.send(tool))).toBeUndefined();

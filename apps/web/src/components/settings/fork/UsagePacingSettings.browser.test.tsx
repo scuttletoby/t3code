@@ -182,12 +182,16 @@ describe("UsagePacingSettings", () => {
     await using screen = await render(<UsagePacingSettings />);
     // The chosen option is named in text too, not by colour alone.
     await expect
-      .element(screen.getByText("Off: tasks start as asked and usage is not checked. (chosen)"))
+      .element(
+        screen.getByText(
+          "Advise: tasks start as asked, and the agent is told when an account is ahead of its pace. (chosen)",
+        ),
+      )
       .toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("combobox", { name: "Usage pacing gate" }));
-    await userEvent.click(screen.getByRole("option", { name: "Advise" }));
-    expect(state.update.mock.calls[0]![0]).toEqual({ usagePacingGate: "advise" });
+    await userEvent.click(screen.getByRole("option", { name: "Enforce" }));
+    expect(state.update.mock.calls[0]![0]).toEqual({ usagePacingGate: "enforce" });
 
     // Lowering effort is a rarely changed option, folded under Advanced.
     await userEvent.click(screen.getByRole("button", { name: "Advanced" }));

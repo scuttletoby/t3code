@@ -1,5 +1,6 @@
-import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId, ServerSettings } from "@t3tools/contracts";
 import type { AgentSlotsSettings } from "@t3tools/contracts/waitFor";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -31,6 +32,8 @@ const SECOND = ProviderInstanceId.make("claude-second");
 const slots = (patch: Partial<AgentSlotsSettings>): AgentSlotsSettings => ({
   ...DEFAULT_SERVER_SETTINGS.agentSlots,
   enabled: true,
+  maxPerMachine: 0,
+  minFreeMemoryMb: 0,
   ...patch,
 });
 
@@ -69,15 +72,17 @@ describe("effectiveSlotLimits", () => {
     }
   });
 
-  it("enforces by default: the rule decides, typed limits only while switched on", () => {
+  it("uses observe mode with typed defaults out of the box, and enforce mode when selected", () => {
     const byDefault = effectiveSlotLimits(DEFAULT_SERVER_SETTINGS.agentSlots);
-    expect(byDefault).toMatchObject({ machine: ENFORCE_COUNT_LIMIT, enforce: true });
-    const off = effectiveSlotLimits({
+    expect(byDefault).toMatchObject({ machine: 10, minFreeMemoryBytes: 1024 * MB });
+    expect(byDefault?.enforce).toBeUndefined();
+    const offEnforce = effectiveSlotLimits({
       ...slots({ maxPerMachine: 2, maxPerAccount: { [MAIN]: 1 }, minFreeMemoryMb: 100 }),
       enabled: false,
+      mode: "enforce",
     });
-    expect(off).toMatchObject({ machine: ENFORCE_COUNT_LIMIT, minFreeMemoryBytes: null });
-    expect(off?.account(MAIN)).toBeNull();
+    expect(offEnforce).toMatchObject({ machine: ENFORCE_COUNT_LIMIT, minFreeMemoryBytes: null });
+    expect(offEnforce?.account(MAIN)).toBeNull();
     const on = effectiveSlotLimits({
       ...slots({ maxPerMachine: 200, maxPerAccount: { [MAIN]: 1 } }),
       mode: "enforce",
@@ -92,6 +97,27 @@ describe("effectiveSlotLimits", () => {
   it("is null when on with nothing to limit", () => {
     expect(effectiveSlotLimits(slots({}))).toBeNull();
     expect(effectiveSlotLimits(slots({ maxPerAccount: { [MAIN]: 0 } }))).toBeNull();
+  });
+
+  it("preserves legacy sparse slot settings: fixed without memory floor, and off with implicit enforce", () => {
+    const decodeServer = Schema.decodeUnknownSync(ServerSettings);
+    const legacyFixed = decodeServer({
+      agentSlots: { enabled: true, maxPerMachine: 4 },
+    }).agentSlots;
+    expect(agentSlotsMode(legacyFixed)).toBe("fixed");
+    expect(effectiveSlotLimits(legacyFixed)).toMatchObject({
+      machine: 4,
+      minFreeMemoryBytes: null,
+    });
+    expect(effectiveSlotLimits(legacyFixed)?.enforce).toBeUndefined();
+
+    const legacyOff = decodeServer({ agentSlots: { enabled: false } }).agentSlots;
+    expect(agentSlotsMode(legacyOff)).toBe("enforce");
+    expect(effectiveSlotLimits(legacyOff)).toMatchObject({
+      machine: ENFORCE_COUNT_LIMIT,
+      minFreeMemoryBytes: null,
+      enforce: true,
+    });
   });
 
   it("reads 0 as no limit for every key, an account entry too", () => {
@@ -429,7 +455,7 @@ describe("agentSlotsMode", () => {
     // A newer build's mode never runs here, and never makes this build read more.
     expect(agentSlotsMode({ enabled: false, mode: "dynamic" })).toBe("fixed");
     expect(agentSlotsMode({ enabled: true, mode: "" })).toBe("fixed");
-    expect(agentSlotsMode(DEFAULT_SERVER_SETTINGS.agentSlots)).toBe("enforce");
+    expect(agentSlotsMode(DEFAULT_SERVER_SETTINGS.agentSlots)).toBe("observe");
   });
 });
 

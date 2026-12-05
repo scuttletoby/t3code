@@ -31,8 +31,8 @@ refusal there (`slots_full`, `usage_pacing_hold`).
 
 ## Set up a machine
 
-Do this on every machine that should take work, in its own Settings (Fork page, "Plan usage and
-machine load", then "Where delegated work runs"). Select that one environment first: the
+Do this on every machine that should take work, in its own Settings (Fork page, open
+"Advanced", then "Where delegated work runs"). Select that one environment first: the
 placement rows describe one machine, so they are not shown while several are selected.
 
 1. **Labels.** Write what the machine has, as single words: `gpu`, `cuda`, `ci-runner`,

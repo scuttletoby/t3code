@@ -1,4 +1,5 @@
 import {
+  DEFAULT_HANDOFF_SETTINGS,
   HANDOFF_MAX_TOKENS,
   HANDOFF_MIN_TOKENS,
   HANDOFF_THREADS_MAX,
@@ -102,23 +103,26 @@ describe("boundHandoffTokens", () => {
   });
 });
 
-const decodeHandoff = Schema.decodeSync(HandoffSettings);
 const isHandoffSettings = Schema.is(HandoffSettings);
 
 describe("the role threads' mode (HO6)", () => {
-  const base = decodeHandoff({ mode: "off" });
+  const base = DEFAULT_HANDOFF_SETTINGS;
 
-  it("sets the roles mode, and removes it for the mode above, as a save the server takes", () => {
-    const set = withRolesMode(base, "handoff");
-    expect(set.roles).toBe("handoff");
-    expect(isHandoffSettings(set)).toBe(true);
-    const back = withRolesMode(set, "inherit");
-    expect(Object.hasOwn(back, "roles")).toBe(false);
+  it("sets and clears the roles mode as a save the server takes", () => {
+    const off = withRolesMode(base, "off");
+    expect(off.roles).toBe("off");
+    expect(isHandoffSettings(off)).toBe(true);
+    const inherited = withRolesMode(off, "inherit");
+    expect(inherited.roles).toBeUndefined();
+    expect(isHandoffSettings(inherited)).toBe(true);
+    const back = withRolesMode(inherited, "handoff");
+    expect(back.roles).toBe("handoff");
     expect(back).toEqual(base);
   });
 
-  it("labels the choice", () => {
+  it("labels the choice, including Same as above", () => {
     expect(handoffRolesLabel("inherit")).toBe("Same as above");
+    expect(handoffRolesLabel("off")).toBe("Off");
     expect(handoffRolesLabel("handoff")).toBe("Handoff");
   });
 });
