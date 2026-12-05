@@ -88,8 +88,9 @@ guard cannot follow, then `cd` there and source `./env.sh`. The guard follows th
 the file's sha256 is in `RUNNER_SCRIPTS` (in the guard, next to `TRUSTED_CODE`). The command must also be typed as
 `cd <dir> && [NAME=<value> ..] ./config.sh ..` or `[NAME=<value> ..] <dir>/config.sh ..` (or `run.sh`). A value
 may be `$(gh api ..)` (the registration token, #1727) when gh is root's file on the hook's PATH, its config has
-no `api` alias, no word holds a gh placeholder (`{owner}`, `:repo`, ..: gh runs git for those, and git can append to
-env.sh), a brace or a glob, and the prefix sets no `GH_*`, `GIT_*`, `XDG_*`, `DBUS_*` or `HOME`; write the repo
+no `api` alias, every word of the call is plain unquoted text of `A-Za-z0-9._/@,+-` (`=` only in a `-f`/`-F`
+value: no `~`, `:`, `$`, quote, brace or glob, so bash cannot make a gh placeholder such as `:owner`, for which gh
+runs git and git can append to env.sh), and the prefix sets only `ACTIONS_RUNNER_INPUT_*` names; write the repo
 out (`repos/OWNER/REPO/..`). The call itself is judged as usual. The hook's
 environment must not hold anything bash would load (`BASH_ENV`, `ENV`, `BASH_FUNC_*`, a set `CDPATH`, ...). Any
 other runner release is read like any other script, and its `./env.sh` is refused. `run.sh` copies
