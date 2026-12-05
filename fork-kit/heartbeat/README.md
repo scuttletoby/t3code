@@ -1,0 +1,85 @@
+# heartbeat: a check outside T3 that it answers
+
+`t3-heartbeat check`, run every minute by a user timer, asks whether the T3 server of one home still answers and
+whether its supervisor ([#1627](https://github.com/scuttletoby/t3code/issues/1627)) still beats. When either has
+failed for `reads` reads in a row, it tells the owner once, through the machine's alert channel. It is the last step
+of #1627's reaction ladder: the one that needs no agent and no T3, for when the server or the supervisor itself hangs.
+
+**It only tells.** It never restarts, stops, kills or signals anything (the only signal it sends is signal 0, which
+asks whether a process exists), and its unit has no `Restart=` or `OnFailure=`.
+
+## What it reads
+
+- **The server**: the home's `userdata/server-runtime.json` (pid, port), whether that process is alive, then
+  `GET /api/fork/activity` on loopback, as a plain local program (no proxy, no browser headers; see
+  [`server.activityProbe`](../../docs/fork/settings/server.activityProbe.md)). Any HTTP answer from the port counts
+  as answering: with the probe off, or on a T3 too old to have it, the server still answers. With the probe on, its
+  answer also counts as trouble when it says the server is stopping, cannot read its thread state, or is a different
+  process from the recorded one. No record, a dead pid, a refused connection or no answer within `timeoutSeconds`
+  is a failed read. Turn the probe on (`"activityProbe": true` in the server's `settings.json`) for the extra checks.
+- **The supervisor's heartbeat file** (`heartbeatFile`, default `<home>/userdata/supervisor-heartbeat.json`):
+  ```json
+  { "version": 1, "writtenAt": "2026-12-05T10:00:00.000Z", "intervalSeconds": 30 }
+  ```
+  `writtenAt` is ISO 8601 with a time zone (`Date.prototype.toISOString()`), `intervalSeconds` how often the
+  supervisor promises to write it. It is stale when it is older than its own interval by the wall clock **and** the
+  same `writtenAt` has been seen for longer than that interval of awake time, so a sleep never makes it stale.
+  **Absent passes**: until the supervisor ships there is no file, and the check is the server's alone. Once the
+  supervisor writes it, an absent file still passes (a later change can make absent a failure); a file that is
+  there but unreadable or of an unknown shape is a failed read.
+
+## The state question
+
+The state is one small file, `<stateDir>/state.json`, written whole or not at all (temp file, fsync, rename), and
+one check at a time (`<stateDir>/lock`; a second one at the same moment reads nothing).
+
+- **Runs again** (the timer, or by hand): each read is one step of the same count. Installing again changes
+  nothing (`t3-heartbeat-install`, as every kit on [kit_install.py](../common/kit_install.py)).
+- **Stops half-way**: the state is saved before the alert is sent and again after. A run stopped in between sends
+  the alert on the next run: at least once, never lost. A broken state file starts the count again (said in the
+  journal); one of a newer version than the kit knows is refused and left as it is.
+- **Server restarting**: one episode, one alert. An episode starts at `reads` failed reads in a row and ends at
+  `reads` good reads in a row, so a restart shorter than `reads` minutes says nothing, and a server that keeps
+  restarting is one episode however often it comes back for a moment. The episode's key is in the state file. An
+  alert the channel could not take is tried again on the next reads, at most 3 times in all; then the journal is
+  the only record. The end of an episode goes to the journal only.
+- **Machine asleep**: only awake reads count. A failed read right after a resume or a boot (the suspended time
+  since the last read, `CLOCK_BOOTTIME` minus `CLOCK_MONOTONIC`, grew by more than 5 s, or the boot id changed)
+  neither adds to the count nor resets it. The timer is monotonic, so it does not catch up missed reads either.
+
+## Settings
+
+The machine file's `"heartbeat"` section ([fork-kit/common/README.md](../common/README.md)):
+
+| Key              | Default                                     | What                                                                         |
+| ---------------- | ------------------------------------------- | ---------------------------------------------------------------------------- |
+| `home`           | (required)                                  | The T3 home (the folder holding `userdata/`)                                 |
+| `reads`          | 3                                           | Failed reads in a row that start an episode, good ones that end it (2 to 60) |
+| `timeoutSeconds` | 10                                          | How long one probe waits (1 to 30)                                           |
+| `heartbeatFile`  | `<home>/userdata/supervisor-heartbeat.json` | The supervisor's heartbeat                                                   |
+| `stateDir`       | `~/.local/state/t3-heartbeat`               | The state file and the lock                                                  |
+
+The alert goes through the machine file's `"alert"` section (event `unhealthy`), with the host name in the text.
+Without one, episodes are in the journal only. `t3-heartbeat status` shows the settings, the state and one read
+now, and changes nothing.
+
+## Install
+
+As root, from a release commit (fork-kit/common/bootstrap.sh):
+
+```
+sh fork-kit-bootstrap.sh --kit heartbeat --repo OWNER/FORK --sha RELEASE_SHA --timer
+```
+
+Then, as the user T3 runs as (with lingering on, as T3's own user service needs):
+`systemctl --user daemon-reload && systemctl --user enable --now t3-heartbeat.timer`. With `--timer`, install
+refuses while the alert channel names a command or a secret file only root can use. `--no-timer` removes the units;
+`t3-heartbeat-install uninstall` removes everything.
+
+## Limits
+
+- It runs in the T3 user's own systemd manager: it is a check for hangs, not a guard against that user's agents,
+  who can stop the timer or rewrite `server-runtime.json`. If the user manager itself is gone, nothing checks.
+- A planned stop longer than `reads` minutes (a go-live cold copy, maintenance) is an episode too. Stop the timer
+  for it (`systemctl --user stop t3-heartbeat.timer`) and start it again after.
+- It checks one home per user.

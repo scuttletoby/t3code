@@ -25,6 +25,7 @@ Every kit follows the same pattern:
 | [gardener](gardener/README.md)               | `gardener`: each project's checks once a day (small scripts, JSON-line findings; general ones shipped, project ones by path), one report issue per project updated in place; report only (Linux, systemd)                                                                       |
 | [gh-apps](gh-apps/README.md)                 | GitHub App tokens for agents through `gh-as`, without giving agents the keys (Linux)                                                                                                                                                                                            |
 | [golive](golive/README.md)                   | Move a T3 boot service to a new build with a cold copy first, and back; installs from `ci-release` (Linux)                                                                                                                                                                      |
+| [heartbeat](heartbeat/README.md)             | `t3-heartbeat`: tell the owner once per episode when the T3 server stops answering or its supervisor stops beating; restarts nothing; timer every minute (Linux, systemd)                                                                                                       |
 | [heavy](heavy/README.md)                     | `heavy <command>`: run builds and tests in a capped slice, stop what they leave behind (Linux, systemd)                                                                                                                                                                         |
 | [homelab](homelab/README.md)                 | `homelab check` of the private machine file's machines, and test-machine leases any project can take; from a checkout for now (Linux, macOS)                                                                                                                                    |
 | [labels](labels/README.md)                   | One general issue label set and a project's labels on top, from its `.t3code/issues.json`: `sync` (create and fix, never delete) and `relabel` (a reviewed list); no installer, used from a checkout                                                                            |
@@ -39,7 +40,7 @@ Every kit follows the same pattern:
 
 [common](common/README.md) is code the kits share, copied into each kit's version folder: the loader of the one
 private machine file (`/etc/fork-kit/machine.json`) where the facts of one machine live, and the installer and
-bootstrap of the agent-guards, ci-lane, claude-login, cleaner, gardener, golive, schedule-kick and update-policy kits.
+bootstrap of the agent-guards, ci-lane, claude-login, cleaner, gardener, golive, heartbeat, schedule-kick and update-policy kits.
 
 [review](review/README.md), [adopt](adopt/README.md), [toolfit](toolfit/README.md), [labels](labels/README.md),
 [placement-facts](placement-facts/README.md) and [claude-settings](claude-settings/README.md) have no installer: review
