@@ -4624,7 +4624,15 @@ printf 'token: %s characters\n' "${#token}"
                     'echo ' + '$(:) ' * 300, 'export -f greet; echo hi', 'BASH_ENV=okrc.sh bash ok.sh',
                     'export BASH_ENV=/dev/null; bash ok.sh', 'grep -n BASH_ENV a', 'set -euo pipefail; bash ok.sh',
                     's=echo; builtin $s hi', 'for f in a b; do echo $f; done | cat; bash ok.sh',
-                    'mkdir -p sub && cd sub && bash -c "echo $PWD"'], False)
+                    'mkdir -p sub && cd sub && bash -c "echo $PWD"',
+                    # round 2 (lens a): the word `case` in a $(..), then a case statement after it
+                    'n=$(grep -c case a); case $n in 0) echo none;; *) echo some;; esac',
+                    'echo $(echo case); case x in x) echo hi;; esac',
+                    'files=$(ls | grep case); case $files in *) echo done;; esac',
+                    'echo "$(grep case a)"; case 1 in 1) echo ok;; esac',
+                    'x=$(grep -l case *.txt); case "$x" in "") echo none;; esac',
+                    'kind=$(file -b x | grep -o case); case $kind in *) :;; esac',
+                    'echo "$(echo use case)"; echo esac'], False)
         case_rows += [
             # blocker (both lenses): past 100 nested $(..) (also a decoy) or 400 pieces, the rest is not skipped
             'echo ' + '$(' * 101 + ':' + ')' * 101 + '; bash g.sh', 'echo ' + '$(echo ' * 101 + 'x' + ')' * 101 +
@@ -4637,6 +4645,9 @@ printf 'token: %s characters\n' "${#token}"
             'echo "$(time -p case x in x) :;; esac; bash g.sh)"', 'echo "$(\\\ncase a in a) :;; esac; bash g.sh)"',
             'echo "$(cas\\\ne a in a) :;; esac; bash g.sh)"', 'echo "$(cat <<E\nE\\\n\nbash g.sh\nE\n)"',
             'echo "$(cat <<"$(x)"\n)\n$(x)\nbash g.sh)"', 'cat <<E\nE\\\n\nbash g.sh\nE\n',
+            # the backstop: `case WORD in` the reader takes as no case, then an esac: it does not guess (round 2:
+            # without `WORD in` after it, `grep case f` is no case, so a later esac no longer refuses)
+            'echo "$(echo case x in x) :;; esac; bash g.sh)"',
             # a M1, b major 2: export -f, declare -fx, set -a and BASH_ENV in other spellings
             *[x3 + e + '; bash s3.sh' for e in (
                 'export "-f" cat', 'export -\\f cat', 'declare "-fx" cat', "ex''port -f cat", 'e\\xport -f cat',

@@ -1260,7 +1260,7 @@ class Lex:
                 elif cmd and w == 'time' or was == 'time' and w in ('-p', '--'):
                     after = 'time'   # time -p -- case ..
                 else:   # a word after an assignment or a redirection is no reserved word (`x=1 case`)
-                    stray = stray or w == 'case'
+                    stray = stray or w == 'case' and self.case_header(j)
                     cmd = cmd and w in RESERVED and w != 'for'
                     if t[j:j + 1] == '(' and re.fullmatch(r'[A-Za-z_]\w*(?:\[.*\])?\+?=', w, re.S):
                         j = self.close(j, '(', ')') + 1   # NAME=( .. )
@@ -1328,6 +1328,22 @@ class Lex:
                     while cases and cases[-1][0] > depth:
                         cases.pop()
         return n
+
+    def case_header(self, j):
+        """Whether the words after a `case` at j are `WORD in`, the only way bash reads a case on (#1602 round 2):
+        `grep case f`, `echo case` can be no case, so an `esac` later in the command does not make them doubtful."""
+        t, n = self.t, self.n
+        words = []
+        while j < n and len(words) < 2:
+            if t[j] in ' \t' or t.startswith('\\\n', j) or (words and t[j] == '\n'):   # newlines may come before in
+                j += 2 if t[j] == '\\' else 1
+                continue
+            if t[j] in '\n#;&|<>()':
+                return False
+            k = self.word_end(j)
+            words.append(t[j:k].replace('\\\n', ''))
+            j = k
+        return len(words) == 2 and words[1] == 'in'
 
     def sub_docs(self, i, docs):
         """Skip the heredoc bodies [(marker, <<-, quoted)] inside a $(..) that start at line start i; the index after
