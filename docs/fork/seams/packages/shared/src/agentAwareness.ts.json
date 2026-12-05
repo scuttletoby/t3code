@@ -1,0 +1,6 @@
+{
+  "why": "A handoff write turn that ends failed (a provider error) is as quiet as one that completes: the fork marks it stop-requested (fork/handoff/handoffShell.ts), and the relay drops it the way it already drops a completed one, so no alert sounds while the fork's handoff follows (fork issue #836). Upstream sets the same mark on any run that was asked to stop (a person's Stop, a parent agent's stop, the handoff's write-turn timeout), so such a run that ends failed is quiet too, as it already was when it completed.",
+  "added": [
+    "if (phase === \"failed\" && thread.latestRunStopRequested === true) return null; // Fork: a quiet handoff write turn (fork/handoff)"
+  ]
+}

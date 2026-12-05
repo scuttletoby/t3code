@@ -1,0 +1,9 @@
+{
+  "why": "MCP profiles PR 6 (#875): a fork field on an upstream tool's input (delegate_task narrowMcpProfile) is what agents see, so it costs tokens, but its bytes belong to the fork. Upstream's budget test measures each tool without the fields fork/forkToolInputFields.ts lists (one spread after upstream's inputSchema, on one import), so agentContextBudget.json stays upstream's; ForkAgentContextBudget.test.ts counts those fields' bytes in forkAgentContextBudget.json, so growth there still fails until that file is updated. A tool with no listed field is measured exactly as upstream measures it. Account for the fork runtime workflow guidance in the fork context budget, keeping the upstream numbers unchanged.",
+  "added": [
+    "import * as ForkToolInputFields from \"../fork/forkToolInputFields.ts\"; // Fork: counted in forkAgentContextBudget.json",
+    "...ForkToolInputFields.withoutForkInputFields(tool), // Fork: their fork fields count in the fork budget",
+    "import * as ForkAgentWorkflowBudget from \"../fork/forkAgentWorkflowBudget.ts\";",
+    "ForkAgentWorkflowBudget.exclude(measured, claudeSystemAppend(), codexAdditionalContext());"
+  ]
+}

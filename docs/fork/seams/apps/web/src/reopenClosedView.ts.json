@@ -1,0 +1,7 @@
+{
+  "why": "A closed files viewer tab for a file on another environment (#1046) reopens in a thread whose project is not available, as it needs no workspace here (#1250): one fork condition in upstream's refusal (forkEnvironmentFileSurface.ts).",
+  "added": [
+    "import { isEnvironmentFileTab } from \"./forkEnvironmentFileSurface\"; // Fork",
+    "!isEnvironmentFileTab(surface) && // Fork: it reads no workspace here"
+  ]
+}

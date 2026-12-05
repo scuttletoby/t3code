@@ -1,0 +1,16 @@
+{
+  "why": "The scope map is private to upstream's make(); the fork's ownScope (see packages/shared/src/AgentScope.ts) is a 7-line lookup in it. markKind (dynamic slots D5) keeps the slot gate's kind for each thread's agent in a fork helper (slotObserve.ts makeAgentUnitKinds), and one line before upstream's unit line gives an agent's own scope (a thread's, not shared) that kind in its unit name (`t3code-claude-writer-<8 hex>.scope`), so the host kit learns each kind from the same runs as the gate. Upstream's lines stay as they are.",
+  "added": [
+    "ownScope: (threadId) =>",
+    "Effect.sync(() => {",
+    "const tracked = scopeByThread.get(threadId);",
+    "return tracked === undefined || tracked.shared",
+    "? undefined",
+    ": { unit: tracked.unit, slice: ownedSlice };",
+    "}),",
+    "import { makeAgentUnitKinds } from \"@t3tools/shared/slotObserve\";",
+    "const unitKinds = makeAgentUnitKinds(); // Fork (dynamic slots D5): see markKind",
+    "name = unitKinds.unitName(name, threadId, shared); // Fork (D5): an own scope names its kind",
+    "markKind: unitKinds.markKind,"
+  ]
+}

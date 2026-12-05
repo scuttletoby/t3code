@@ -1,0 +1,15 @@
+{
+  "why": "A project's .t3code/issues.json narrows the repositories guessed from git remotes to the ones it names, for its Issues page and its issue tools' writes, so a fork checkout's upstream is neither listed nor writable (fork issue 887 row 2, owner decision in 830); a name git does not guess is ignored, so the file never adds a repository. One import and one pipe step after upstream's binding resolution; the file and its rule are in fork/issueRepos.ts, and a project without the file keeps upstream's guess. Announced: three lines that name the broken file as the reason a project serves no issue on its git host, instead of upstream's \"no project is on the host\" (review of #1112).",
+  "added": [
+    "import * as ForkIssueRepos from \"../fork/issueRepos.ts\"; // Fork (.t3code/issues.json)",
+    "Effect.flatMap(ForkIssueRepos.namedRepositories(project, registry)), // Fork (issues.json)"
+  ],
+  "announced": {
+    "since": "2026-11-28",
+    "added": [
+      "const broken = served ? null : ForkIssueRepos.unreadableFileFailure(ref.projectId, host); // Fork (issues.json)",
+      "if (broken !== null) return Effect.fail(broken); // Fork (issues.json): the real reason",
+      "yield* ForkIssueRepos.failWhenFileHidHost(link.host, projects); // Fork (issues.json): the real reason"
+    ]
+  }
+}

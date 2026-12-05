@@ -45,8 +45,9 @@ separate seam announcement on `packages/contracts/src/settings.ts`).
   string) in the file for good, where today the next save cleans it. A widened interval turns the
   `outOfReach` check in `serverSettings.forkIntervals.test.ts` red in the build that widens it.
 - The seam check ([`fork-seam-check.cjs`](../../.github/scripts/fork-seam-check.cjs)) refuses any
-  line the fork adds to an upstream file beyond the seam lines pinned in
-  [`.github/fork-seams.json`](../../.github/fork-seams.json), with or without a comment, in every
+  line the fork adds to an upstream file beyond the seam lines pinned in the seam list
+  ([`.github/fork-seams.json`](../../.github/fork-seams.json), with each upstream file's entry in its
+  own file under [`docs/fork/seams/`](seams/README.md)), with or without a comment, in every
   upstream file, listed or not. It runs on every pull request (Fork tests, "Workflow lint and
   upstream drift") and in fork-follow before and after each rebase, against the upstream commit
   the series sits on. A pull request is judged by its base's list, never by its own: a new seam,
@@ -206,15 +207,16 @@ separate seam announcement on `packages/contracts/src/settings.ts`).
 A pull request is judged by main's list, so a change that adds a line to an upstream file and its
 seam entry together is refused. It takes two pull requests, each green:
 
-1. **Announce** (list only, reviewed by the code lens: `.github/fork-seams.json` falls to the
+1. **Announce** (list only, reviewed by the code lens: the list falls to the
    `code` rule of [`.github/fork-pr-queue.json`](../../.github/fork-pr-queue.json), as the review
    policy has it for a list-only change; a change that also touches a `gate` path needs the
-   merge-path and state lenses too): add the lines under `announced` in the
-   file's entry, with the day: `{"since": "YYYY-MM-DD", "added": [lines]}`. Set `since` to the day
-   this pull request merges (refresh it if the reviews took days): its run warns when the
-   announcement it adds would be refused within 3 days. A file with no entry yet gets one with
-   `"added": []`. The seam check allows an announced line like an `added` one. The seam-check tests
-   (on the pull request's tree) refuse an announced line that is already in its file: a line
+   merge-path and state lenses too): add the lines under `announced` in the file's entry,
+   `docs/fork/seams/<upstream path>.json` ([seams/](seams/README.md)), with the day:
+   `{"since": "YYYY-MM-DD", "added": [lines]}`. Set `since` to the day this pull request merges
+   (refresh it if the reviews took days): its run warns when the announcement it adds would be
+   refused within 3 days. A file with no entry yet gets a new entry file with `"added": []`. The
+   seam check allows an announced line like an `added` one. The seam-check tests (on the pull
+   request's tree) refuse an announced line that is already in its file: a line
    upstream has (`}`) cannot be announced, as a pull request cannot add it. A line is in `added` or
    in `announced`, never both, and holds no line break (one line per item). A file has one
    `announced` block and one `since`: a second announcement in a file that already has one joins
@@ -382,10 +384,10 @@ change, or a fork line beyond the seams, it stops and opens one issue. Then:
 3. Check that the fork's lines in upstream files are only the seams:
    `node .github/scripts/fork-seam-check.cjs --from-upstream <upstream tag> HEAD`. A refused line moves into the
    fork's own file (a setting into `forkSettings.ts`, a server layer into
-   `apps/server/src/fork/forkLayers.ts`); a changed seam line is fixed in
-   `.github/fork-seams.json`. A `pending` ceiling or `lost` count that rose with upstream's own
-   change (the refusal says "after the rebase") is raised in the rebased series' list (or, once
-   pushed, with a list-only pull request to main).
+   `apps/server/src/fork/forkLayers.ts`); a changed seam line is fixed in its entry file,
+   `docs/fork/seams/<upstream path>.json`. A `pending` ceiling or `lost` count that rose with
+   upstream's own change (the refusal says "after the rebase") is raised in the rebased series'
+   list (or, once pushed, with a list-only pull request to main).
 4. Run the pin tests before pushing:
    `vp test run packages/contracts/src/forkDefaults.test.ts packages/contracts/src/forkSettings.test.ts packages/shared/src/forkSettingsPatch.test.ts apps/server/src/serverSettings.forkDefaults.test.ts apps/server/src/serverSettings.forkSettings.test.ts apps/server/src/serverSettings.forkIntervals.test.ts apps/server/src/cloud/autoUpdateSettings.test.ts apps/server/src/cloud/autoUpdate.test.ts apps/web/src/forkRouteTree.test.ts`.
 5. Push with `--force-with-lease` and start fork-follow once, as its report says.

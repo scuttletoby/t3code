@@ -1,0 +1,9 @@
+{
+  "why": "A new worktree's background index refresh (refreshNewWorktreeIndex) swaps its refreshed copy in through index.lock. Upstream's FiberMap (#44779) stops it before a removal; a checkpoint restore (GitVcsDriver.ts) runs in another service and must stop it too, so the driver also records each refresh fiber in fork/worktreeIndexRefreshes.ts, which restoreCheckpoint stops and waits for. The fork's tracking and FiberMap.run are one uninterruptible step (FiberMap.run still starts the refresh interruptible), so a cancelled launch cannot leave a refresh no checkpoint restore stops. Tested in apps/server/src/fork/worktreeIndexRefreshes.test.ts. Drop these lines if upstream's restore stops the refresh itself.",
+  "added": [
+    "import * as WorktreeIndexRefreshes from \"../fork/worktreeIndexRefreshes.ts\"; // Fork",
+    "const forkIndexRefreshes = WorktreeIndexRefreshes.make(path); // Fork: checkpoint restores stop it",
+    "Effect.tap((fiber) => forkIndexRefreshes.track(worktreePath, fiber)), // Fork: restores stop it",
+    "Effect.uninterruptible, // Fork: forked and tracked as one step a cancel cannot split"
+  ]
+}

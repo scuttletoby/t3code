@@ -1,0 +1,9 @@
+{
+  "why": "`serve --hold-work`: a held copy's home shares the live server's T3 Connect environment id and sign-in. The CLI's unlink path (disconnectCloud) and its turn-Connect-on check (requireConnectAllowed) each call the refusal in cloud/holdWorkConnect.ts once.",
+  "added": [
+    "import * as HoldWorkConnect from \"../cloud/holdWorkConnect.ts\";",
+    "// Fork: a held copy shares the live server's environment id; refuse before the relay delete.",
+    "yield* HoldWorkConnect.refuseCliOnHeldCopy(yield* ServerConfig.ServerConfig);",
+    "yield* HoldWorkConnect.refuseCliOnHeldCopy(yield* ServerConfig.ServerConfig); // Fork: a held copy"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "why": "The assistant's thread is drawn as texting (#879 item 17): one import, one hook call after upstream's useOpenPrLink (with the other hooks, before the row context the compiler memoizes) and one data-fork-look attribute on the timeline's viewport, which is undefined, so the DOM is upstream's, unless the thread holds the assistant role now and the device's assistantChatView is on. The look is CSS only, scoped to that attribute (fork/assistantLook), so no upstream row changes. Announced (#879 item 17, quick replies): one import and one element at the end of TimelineRowContent, after upstream's row parts, that draws the buttons of an assistant message's closing replies fence (fork/assistantLook/ForkQuickReplies.tsx); it draws nothing outside the assistant look, for any other row, or for a message with no such fence.",
+  "added": [
+    "import { useForkAssistantLook } from \"../fork/assistantLook/useForkAssistantLook\"; // Fork (assistant look)",
+    "const forkAssistantLook = useForkAssistantLook(routeThreadKey); // Fork (assistant look)",
+    "data-fork-look={forkAssistantLook}"
+  ],
+  "announced": {
+    "since": "2026-11-30",
+    "added": [
+      "import { ForkQuickReplies } from \"../fork/assistantLook/ForkQuickReplies\"; // Fork (quick replies)",
+      "{row.kind === \"message\" ? <ForkQuickReplies message={row.message} /> : null}"
+    ]
+  }
+}

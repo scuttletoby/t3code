@@ -1,0 +1,7 @@
+{
+  "why": "#959: an internal error while checking an MCP client's credential (the session store failed to read or renew it) answers 503, not the 401 a revoked token gets, since a linked environment ends its link on a 401 (fork/authUnavailable.ts). It dies with the HTTP response, which Effect's HTTP server sends as it is, so /mcp (McpOAuth's authenticator) and the linked-thread routes (linkThreadHttp.ts admitLink) answer it without a line of their own. Tested in apps/server/src/fork/peerLinkRevoke.test.ts.",
+  "added": [
+    "import * as ForkAuthUnavailable from \"../fork/authUnavailable.ts\";",
+    "Effect.catchIf(isServerAuthInternalError, ForkAuthUnavailable.answerUnavailable),"
+  ]
+}
