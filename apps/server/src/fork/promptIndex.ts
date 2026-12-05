@@ -18,6 +18,7 @@ import {
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -496,32 +497,43 @@ const makePeerReader = (
       ),
   );
 
+/** A link as stored now: a new pairing (a relink) has a new `linkedAt`, a renewal keeps it. */
+interface LinkNow {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly linkedAt: string;
+}
+
+const linkKey = (link: LinkNow) => `${link.environmentId}\u0000${link.linkedAt}`;
+
 /**
- * Linked machines' answers: used again while fresh; while a machine does not answer, its last
- * answer, marked offline. Memory only: after a restart an offline machine shows nothing until it
- * answers. `keepOnly` forgets machines no longer linked, so a relink starts from nothing.
+ * Linked machines' answers, per link (machine + pairing): used again while fresh; while a machine
+ * does not answer, its last answer, marked offline. Memory only: after a restart an offline
+ * machine shows nothing until it answers. A relink is another key, so it starts from nothing
+ * even with no read in between; `keepOnly` forgets the links no longer stored.
  */
 const peerMemory = (read: ReadPeer, fresh: Duration.Input = PEER_FRESH) => {
   const freshMs = Duration.toMillis(Duration.fromInputUnsafe(fresh));
   const answers = new Map<
-    EnvironmentId,
+    string,
     { readonly at: number; readonly prompts: ReadonlyArray<PeerPrompt> }
   >();
-  const failedAt = new Map<EnvironmentId, number>();
-  const keepOnly = (linked: ReadonlySet<EnvironmentId>) => {
-    for (const environmentId of [...answers.keys(), ...failedAt.keys()]) {
-      if (linked.has(environmentId)) continue;
-      answers.delete(environmentId);
-      failedAt.delete(environmentId);
+  const failedAt = new Map<string, number>();
+  const keepOnly = (links: ReadonlyArray<LinkNow>) => {
+    const linked = new Set(links.map(linkKey));
+    for (const key of [...answers.keys(), ...failedAt.keys()]) {
+      if (linked.has(key)) continue;
+      answers.delete(key);
+      failedAt.delete(key);
     }
   };
-  const ask = Effect.fn("PromptIndex.askPeer")(function* (peer: {
-    readonly environmentId: EnvironmentId;
-    readonly label: string;
-  }): Effect.fn.Return<PeerFound> {
+  const ask = Effect.fn("PromptIndex.askPeer")(function* (
+    peer: LinkNow,
+  ): Effect.fn.Return<PeerFound> {
     const now = yield* Clock.currentTimeMillis;
-    const kept = answers.get(peer.environmentId);
-    const failed = failedAt.get(peer.environmentId);
+    const key = linkKey(peer);
+    const kept = answers.get(key);
+    const failed = failedAt.get(key);
     const found = (status: "open" | "offline", prompts: ReadonlyArray<PeerPrompt>) => ({
       environmentId: peer.environmentId,
       label: peer.label,
@@ -536,12 +548,12 @@ const peerMemory = (read: ReadPeer, fresh: Duration.Input = PEER_FRESH) => {
     }
     const result = yield* read(peer.environmentId);
     if (result.type === "unreachable") {
-      failedAt.set(peer.environmentId, now);
+      failedAt.set(key, now);
       return found("offline", kept?.prompts ?? []);
     }
-    failedAt.delete(peer.environmentId);
+    failedAt.delete(key);
     const prompts = result.type === "known" ? result.prompts : [];
-    answers.set(peer.environmentId, { at: now, prompts });
+    answers.set(key, { at: now, prompts });
     return found("open", prompts);
   });
   return { ask, keepOnly };
@@ -551,8 +563,9 @@ type PeerPrompts = ReadonlyArray<PeerAnswer["prompts"][number]>;
 
 /**
  * The prompts here a linked machine's index gets: those whose chain leads to `caller`. The caller
- * names itself, so a chain counts only where it leaves here from a thread the asking link
- * session's work started (`linkOrigin`, as childPromptAnswer.ts ties a link to its tasks).
+ * names itself, so a prompt counts only when both the thread that asks and the thread the chain
+ * leaves here from are the asking link session's work (`linkOrigin`, as childPromptAnswer.ts ties
+ * a link to its tasks): an edge such as a lane cannot carry the owner's own prompts to a link.
  */
 const peerPrompts = (
   index: ReadonlyArray<IndexEntry>,
@@ -567,6 +580,7 @@ const peerPrompts = (
     reading.type === "thread" &&
     reading.environmentId === caller &&
     reading.leaving !== undefined &&
+    world.thread(entry.childThreadId)?.linkSessionId === sessionId &&
     world.thread(reading.leaving)?.linkSessionId === sessionId
       ? [
           {
@@ -621,17 +635,35 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
       ? makePeerReader(links.value, http.value, here)
       : (): Effect.Effect<PeerRead> => Effect.succeed({ type: "none" }));
   const remembered = peerMemory(readPeer);
-  const names = Option.isSome(links)
-    ? links.value.names.pipe(Effect.orElseSucceed(() => []))
-    : Effect.succeed([]);
+  /** The links stored now; none: they cannot be read now (not "no links"). */
+  const linksNow: Effect.Effect<Option.Option<ReadonlyArray<LinkNow>>> = Option.isNone(links)
+    ? Effect.succeedSome([])
+    : links.value.names.pipe(
+        Effect.flatMap((names) =>
+          Effect.forEach(
+            names,
+            (name) =>
+              links.value
+                .get(name.environmentId)
+                .pipe(
+                  Effect.map((link) =>
+                    Option.isNone(link)
+                      ? []
+                      : [{ ...name, linkedAt: DateTime.formatIso(link.value.linkedAt) }],
+                  ),
+                ),
+            { concurrency: READ_CONCURRENCY },
+          ),
+        ),
+        Effect.map((found) => Option.some(found.flat())),
+        Effect.orElseSucceed(() => Option.none()),
+      );
 
-  /** Resolved for `caller` too: a linked machine asking counts as linked while it asks. */
+  /** `linked`: the machines a chain may leave here to; `"any"` for a link's ask (filtered after). */
   const resolve = Effect.fn("PromptIndex.resolve")(function* (
-    caller: EnvironmentId | null,
+    linked: ReadonlySet<EnvironmentId> | "any",
     peers: ReadonlyArray<PeerFound>,
   ) {
-    const linked = new Set((yield* names).map((name) => name.environmentId));
-    if (caller !== null) linked.add(caller);
     const local = yield* localPrompts(threads, candidates);
     const roles = (yield* settings.getSettings.pipe(
       Effect.map((value) => value.threadRoles),
@@ -644,7 +676,7 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
         starters,
         lanes,
         roles,
-        linked: (environmentId) => linked.has(environmentId),
+        linked: (environmentId) => linked === "any" || linked.has(environmentId),
       }),
       local.map((prompt) => prompt.threadId),
       peers.flatMap((peer) => peer.prompts.map((prompt) => prompt.readingThreadId)),
@@ -655,19 +687,21 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
   // Every open view reads the mirror: reads within a moment share one, as the page's do.
   const read = yield* Effect.cachedWithTTL(
     Effect.gen(function* () {
-      const linked = yield* names;
-      remembered.keepOnly(new Set(linked.map((name) => name.environmentId)));
-      const peers = yield* Effect.forEach(linked, remembered.ask, {
+      const found = yield* linksNow;
+      // Links that cannot be read now: no machine's kept answers are forgotten for it.
+      if (Option.isNone(found)) return yield* resolve(new Set(), []);
+      remembered.keepOnly(found.value);
+      const peers = yield* Effect.forEach(found.value, remembered.ask, {
         concurrency: READ_CONCURRENCY,
       });
-      return yield* resolve(null, peers);
+      return yield* resolve(new Set(found.value.map((link) => link.environmentId)), peers);
     }),
     SHARED_READ,
   );
 
-  // A link asks as often as it likes: asks of one caller and session within a moment share one.
-  const peerReads = new Map<string, { readonly at: number; readonly prompts: PeerPrompts }>();
-  const sharedMs = Duration.toMillis(SHARED_READ);
+  // A link asks as often as it likes, naming any machine: every ask within a moment shares one
+  // read (no key a caller chooses), and each is filtered to its own caller and session after it.
+  const peerRead = yield* Effect.cachedWithTTL(resolve("any", []), SHARED_READ);
   /**
    * This machine's own prompts whose chain leads to `caller`, for that machine's index, asked over
    * the link session `sessionId`; `null` (refused): the caller named this machine.
@@ -677,17 +711,8 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
     sessionId: string,
   ): Effect.fn.Return<PeerPrompts | null> {
     if (caller === here) return null;
-    const now = yield* Clock.currentTimeMillis;
-    const key = `${caller}\u0000${sessionId}`;
-    const kept = peerReads.get(key);
-    if (kept !== undefined && now - kept.at < sharedMs) return kept.prompts;
-    const { index, world } = yield* resolve(caller, []);
-    const prompts = peerPrompts(index, world, caller, sessionId);
-    for (const [held, read] of peerReads) {
-      if (now - read.at >= sharedMs) peerReads.delete(held);
-    }
-    peerReads.set(key, { at: now, prompts });
-    return prompts;
+    const { index, world } = yield* peerRead;
+    return peerPrompts(index, world, caller, sessionId);
   });
 
   return { reader: { here, read } satisfies PromptIndexReader, forPeer };

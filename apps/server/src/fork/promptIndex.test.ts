@@ -19,6 +19,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpRouter, type HttpServerRequest } from "effect/http";
 
@@ -31,6 +32,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import * as LaneStore from "./lanes/LaneStore.ts";
 import * as PromptIndex from "./promptIndex.ts";
 import * as ThreadStarters from "./threadStarters.ts";
 
@@ -53,8 +55,13 @@ interface World {
   /** What the linked machine answers; `null`: it does not answer. */
   box: ReadonlyArray<PromptIndex.PeerPrompt> | null;
   boxAsks: number;
-  /** Whether this machine is linked to the box now. */
+  /** Whether this machine is linked to the box now, and when that pairing was made. */
   boxLinked: boolean;
+  boxLinkedAt: number;
+  /** The links cannot be read now. */
+  namesFail: boolean;
+  /** The project's lanes: lane thread and the thread that started it. */
+  lanes: Record<string, { threadId: ThreadId; startedBy: ThreadId }>;
   /** How often the threads with open prompts were listed: once per index resolve. */
   listed: number;
 }
@@ -124,9 +131,20 @@ const layers = (world: World) =>
       prune: () => Effect.succeed(0),
     }),
     Layer.mock(PeerLinks.PeerLinks)({
-      names: Effect.sync(() =>
-        world.boxLinked ? [{ environmentId: BOX, label: "build box" }] : [],
+      names: Effect.suspend(() =>
+        world.namesFail
+          ? Effect.fail(new Error("unreadable") as never)
+          : Effect.succeed(world.boxLinked ? [{ environmentId: BOX, label: "build box" }] : []),
       ),
+      get: () =>
+        Effect.sync(() =>
+          world.boxLinked
+            ? Option.some({ linkedAt: DateTime.makeUnsafe(world.boxLinkedAt) } as never)
+            : Option.none(),
+        ),
+    }),
+    Layer.mock(LaneStore.LaneStore)({
+      board: () => Effect.sync(() => ({ lanes: world.lanes }) as never),
     }),
   );
 
@@ -166,6 +184,9 @@ const makeWorld = (): World => ({
   box: [],
   boxAsks: 0,
   boxLinked: true,
+  boxLinkedAt: 1_000,
+  namesFail: false,
+  lanes: {},
   listed: 0,
 });
 
@@ -235,7 +256,7 @@ describe("the prompt index", () => {
       }),
   );
 
-  it.effect("a machine unlinked while offline: relinked, its old cards are gone", () =>
+  it.effect("a machine relinked while offline: its old cards are gone, read between or not", () =>
     Effect.gen(function* () {
       const world = makeWorld();
       world.questions = {};
@@ -257,11 +278,18 @@ describe("the prompt index", () => {
       expect(orchestratorCards((yield* index.read).index)).toEqual([
         [BOX, BOX_THREAD, "request:box-approval", "offline"],
       ]);
-      world.boxLinked = false;
+      // Links that cannot be read for a moment forget no machine's kept cards.
+      world.namesFail = true;
       yield* TestClock.adjust("6 seconds");
       expect(orchestratorCards((yield* index.read).index)).toEqual([]);
-      // Linked again while it still does not answer: nothing from before the unlink.
-      world.boxLinked = true;
+      world.namesFail = false;
+      yield* TestClock.adjust("6 seconds");
+      expect(orchestratorCards((yield* index.read).index)).toEqual([
+        [BOX, BOX_THREAD, "request:box-approval", "offline"],
+      ]);
+      // Unlinked and paired again with no read in between, still not answering: nothing from
+      // before the unlink.
+      world.boxLinkedAt = 50_000;
       yield* TestClock.adjust("6 seconds");
       expect(orchestratorCards((yield* index.read).index)).toEqual([]);
     }),
@@ -299,7 +327,13 @@ describe("the prompt index", () => {
         linkOrigin: { sessionId: BOX_SESSION, label: "box" },
       };
       world.questions[delegated] = ["request:delegated-question"];
-      const { forPeer } = yield* reader(world);
+      // The box's task here names the orchestrator as its lane's thread (lane_start): that edge
+      // must not carry the owner's own prompts (the orchestrator's, the launched thread's) to it.
+      world.lanes = { build: { threadId: ORCHESTRATOR, startedBy: delegated } };
+      const { forPeer, reader: index } = yield* reader(world);
+      expect(orchestratorCards((yield* index.read).index)).toEqual([
+        [null, LAUNCHED, "request:launched-question", "open"],
+      ]);
       expect(yield* forPeer(BOX, BOX_SESSION)).toEqual([
         {
           threadId: delegated,
@@ -342,6 +376,11 @@ describe("the prompt index", () => {
       const { forPeer } = yield* reader(world);
       yield* forPeer(BOX, BOX_SESSION);
       yield* forPeer(BOX, BOX_SESSION);
+      // A link naming a new machine on each ask still shares it: no key the caller chooses.
+      for (let n = 0; n < 5; n += 1) {
+        yield* forPeer(EnvironmentId.make(`environment-x${n}`), BOX_SESSION);
+      }
+      yield* forPeer(BOX, "session:other-link");
       expect(world.listed).toBe(1);
       // Past the moment, the records are read again: an answer there drops its prompt.
       yield* TestClock.adjust("3 seconds");

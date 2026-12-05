@@ -76,6 +76,15 @@ function startEdges(thread: ChainThread, world: ReadingWorld): ReadonlyArray<Edg
   const here = (threadId: ThreadId | null | undefined) =>
     threadId == null ? null : { environmentId: world.here, threadId };
   const starter = world.startedBy(thread.id);
+  // Any thread may name another of its project as its lane's (lane_start), a linked machine's task
+  // too: a lane edge counts only between threads of the same link session (or of none), so a link
+  // cannot pull the owner's threads into its chain.
+  const laneStarter = world.laneStartedBy(thread.id);
+  const lane =
+    laneStarter !== null &&
+    (world.thread(laneStarter)?.linkSessionId ?? null) === thread.linkSessionId
+      ? laneStarter
+      : null;
   return [
     here(world.roles.subOrchestrators?.[thread.id]),
     starter === null
@@ -83,7 +92,7 @@ function startEdges(thread: ChainThread, world: ReadingWorld): ReadonlyArray<Edg
       : { environmentId: starter.environmentId ?? world.here, threadId: starter.threadId },
     thread.delegatedFrom,
     here(thread.parentThreadId),
-    here(world.laneStartedBy(thread.id)),
+    here(lane),
   ].filter((edge) => edge !== null);
 }
 
