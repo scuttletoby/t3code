@@ -48,6 +48,8 @@ Each run (one at a time: a flock; a second run exits at once):
 `slot-filler status` prints the live counts from T3, the queue, backlog and in-flight starts, and an `idle` line.
 `slot-filler add FILE` (or `-`, `--backlog`, `--check`) checks one item with the same rules at once and writes it into
 the queue (never over a file), so a bad field is refused when the item is added, not later at a start.
+`slot-filler probe-workflows` measures whether this machine can push workflow files (`--label`: its facts labels);
+`slot-filler restore ID` pushes the work a writer saved in recovery/ID after a refused push (README.md).
 Every decision is one log line; a waiting item is logged again only when its reason changes, so a run with nothing
 new writes nothing. A broken, empty or incomplete queue file is refused (logged) and kept where it is.
 
@@ -329,6 +331,10 @@ def utc_now():
 
 def iso(dt):
     return dt.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def iso_ts(ts):
+    return iso(datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)) if isinstance(ts, (int, float)) else '?'
 
 
 def write_json(path, data):
@@ -1055,6 +1061,127 @@ def probe_workflow_push(url, ref, helper=None):
     return False if 'workflow' in err and ('refusing' in err or 'without' in err) else None
 
 
+RECOVERY_PREFIX = 'recovery/'
+RECOVERY_WINDOW_S = 24 * 3600   # GitHub is asked for recovery branches while a remote writer started this lately
+# Run in a writer's checkout after a refused push: a bundle of the branch's commits that origin lacks, committed alone
+# under recovery/ (no workflow path, so the same token can push it) to the writer's own recovery branch, which only
+# that writer's earlier recovery may hold (force-with-lease on the value just read). @ID@ and @BRANCH@ are filled in.
+RECOVERY_SH = r'''set -e
+b=$(git symbolic-ref --short HEAD)
+d=$(mktemp -d)
+f="$d/$(printf %s "$b" | tr / -).bundle"
+git bundle create "$f" "$b" --not --remotes=origin
+blob=$(git hash-object -w "$f")
+t=$(printf '100644 blob %s\t%s\n' "$blob" "${f##*/}" | git mktree)
+t=$(printf '040000 tree %s\trecovery\n' "$t" | git mktree)
+c=$(git commit-tree "$t" -m "slot-filler recovery of $b (@ID@)")
+old=$(git ls-remote origin refs/heads/@BRANCH@ | cut -f1)
+git push --force-with-lease="refs/heads/@BRANCH@:$old" origin "$c:refs/heads/@BRANCH@"
+echo "saved: branch @BRANCH@; bundle $f"
+'''
+
+
+def recovery_script(iid):
+    return RECOVERY_SH.replace('@ID@', iid).replace('@BRANCH@', RECOVERY_PREFIX + iid)
+
+
+def writer_safety(iid):
+    """What a writer on another machine is told on top of its brief: that machine's disk is out of reach."""
+    branch = RECOVERY_PREFIX + iid
+    return ('\n\n## Push safety (from the slot filler)\n\nNobody can reach this machine\'s disk, so work that is only '
+            'here is lost. Push your branch early and often: after the first commit and after each fix, not only at '
+            'the end. If a push is refused (GitHub refuses a .github/workflows/ change from a token without the '
+            f'workflow permission), never leave the work only here: run this in your checkout. It pushes `{branch}`, '
+            'a branch that holds only a git bundle of your work, which the same token can push:\n\n```sh\n'
+            f'{recovery_script(iid)}```\n\nIf that push is refused too, send the bundle it printed to your parent '
+            'thread as a T3 attachment. Your final report says where the work is: the branch '
+            f'`{branch}` (the parent restores it with `slot-filler restore {iid}`) or the attachment.')
+
+
+RECOVERY_SUBJECT = re.compile(r'slot-filler recovery of (\S+) \((\S+)\)$')   # RECOVERY_SH's commit message
+
+
+def restore(repo_dir, iid, out=None):
+    """`slot-filler restore ID`: puts back the work a writer saved in recovery/ID after its push was refused. In a
+    checkout of the repo on a machine that can push it: fetches the branch, checks each bundle in it, and pushes the
+    item's own branch only (the one RECOVERY_SH named in the recovery commit), never forced: a branch that moved on
+    meanwhile is left to a person. Any other branch in a bundle, and the repo's default branch even when named, is
+    refused and not pushed. Then deletes the recovery branch. 0 done, 1 not (the reason printed; the recovery branch
+    is kept)."""
+    out = out or sys.stdout
+    git = ['git', '-C', repo_dir]
+
+    def run(*args):
+        return subprocess.run(git + list(args), capture_output=True, text=True, timeout=600)
+
+    def why(r):
+        return ((r.stderr or '').strip() or (r.stdout or '').strip() or f'exit {r.returncode}')[:300]
+    ref = f'refs/heads/{RECOVERY_PREFIX}{iid}'
+    r = run('fetch', '-q', 'origin')            # the bundle's prerequisites: commits origin had when it was made
+    if r.returncode == 0:
+        r = run('fetch', '-q', 'origin', ref)
+    if r.returncode:
+        print(f'restore {iid}: cannot fetch {ref}: {why(r)}', file=out)
+        return 1
+    tip = run('rev-parse', 'FETCH_HEAD').stdout.strip()
+    m = RECOVERY_SUBJECT.match(run('log', '-1', '--format=%s', tip).stdout.strip())
+    if not m or m.group(2) != iid:
+        print(f'restore {iid}: {ref} does not name the item\'s branch (its commit message is not the one the '
+              'recovery lines write); nothing pushed', file=out)
+        return 1
+    branch = m.group(1)
+    r = run('ls-remote', '--symref', 'origin', 'HEAD')
+    default = next((x.split()[1][len('refs/heads/'):] for x in r.stdout.splitlines()
+                    if x.startswith('ref: ') and len(x.split()) > 1 and x.split()[1].startswith('refs/heads/')), None)
+    if r.returncode or not default:
+        print(f'restore {iid}: cannot tell origin\'s default branch ({why(r)}); nothing pushed', file=out)
+        return 1
+    if branch == default:
+        print(f'restore {iid}: the item\'s branch is {branch}, the repo\'s default branch: not pushed; a person '
+              f'reviews the bundle in {ref}', file=out)
+        return 1
+    names = [n for n in run('ls-tree', '--name-only', f'{tip}:recovery').stdout.splitlines() if n.endswith('.bundle')]
+    if not names:
+        print(f'restore {iid}: {ref} holds no recovery/*.bundle', file=out)
+        return 1
+    refused, pushed = [], False
+    with tempfile.TemporaryDirectory(prefix='slot-filler-restore-') as d:
+        for n in names:
+            path = os.path.join(d, n)
+            with open(path, 'wb') as fh:
+                fh.write(subprocess.run(git + ['cat-file', 'blob', f'{tip}:recovery/{n}'], capture_output=True,
+                                        timeout=600).stdout)
+            r = run('bundle', 'verify', '-q', path)
+            if r.returncode:
+                print(f'restore {iid}: {n}: git bundle verify failed: {why(r)}', file=out)
+                return 1
+            for line in run('bundle', 'list-heads', path).stdout.splitlines():
+                sha, _, head = line.partition(' ')
+                if head != f'refs/heads/{branch}':
+                    refused.append(f'{head} ({n})')
+                    continue
+                # forced into this checkout's own namespace only: a ref left by an earlier restore never blocks it
+                r = run('fetch', '-q', path, f'+{head}:refs/recovered/{branch}')
+                if r.returncode:
+                    print(f'restore {iid}: {n}: git fetch failed: {why(r)}', file=out)
+                    return 1
+                r = run('push', '-q', 'origin', f'{sha}:{head}')
+                if r.returncode:
+                    print(f'restore {iid}: push of {branch} refused: {why(r)}', file=out)
+                    return 1
+                print(f'restore {iid}: pushed {branch} at {sha[:12]}', file=out)
+                pushed = True
+    if refused or not pushed:
+        print(f'restore {iid}: ' + (f'not pushed, not the item\'s branch {branch}: {", ".join(refused)}. '
+                                    if refused else f'no bundle holds {branch}. ') +
+              f'{ref} kept for a person', file=out)
+        return 1
+    r = run('push', '-q', f'--force-with-lease={ref}:{tip}', 'origin', f':{ref}')
+    print(f'restore {iid}: deleted {ref}' if r.returncode == 0 else
+          f'restore {iid}: work pushed; {ref} not deleted ({why(r)[:200]})', file=out)
+    return 0
+
+
 def workflow_record(path, name, w, ask=True):
     """(record, fresh): this machine's workflow-push record in capabilities.json, `{canPushWorkflows: true, false or
     null (unknown), how, token: the token's fingerprint, at}`. It is measured again (when `ask`) when it is missing,
@@ -1105,9 +1232,7 @@ def workflow_line(c, fresh):
     can = c.get('canPushWorkflows')
     if 'canPushWorkflows' not in c:
         return 'workflow push not measured yet'
-    at = c.get('at')
-    when = (datetime.datetime.fromtimestamp(at, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-            if isinstance(at, (int, float)) else '?')
+    when = iso_ts(c.get('at'))
     return (f'workflow push {"yes" if can is True else "no" if can is False else "unknown"} ({c.get("how")}, token '
             f'{c.get("token") or "none"}, measured {when}{"" if fresh else "; stale: measured again when needed"})')
 
@@ -2691,6 +2816,103 @@ class Filler:
                 return True
         return False
 
+    def caps_record(self, name):
+        """The machine's record in capabilities.json as stored (a dict), or {}."""
+        try:
+            caps = read_json(self.caps_path)
+        except (OSError, ValueError):
+            caps = {}
+        c = caps.get(name) if isinstance(caps, dict) else None
+        return c if isinstance(c, dict) else {}
+
+    def recent_remote_writer(self, now):
+        """Whether a writer started on a linked machine within RECOVERY_WINDOW_S (its started/ record): only such a
+        writer was told to save refused work in a recovery branch, so only then is GitHub asked."""
+        linked = {n for n, m in self.cfg['machines'].items() if m.get('environmentId')}
+        try:
+            names = [n for n in os.listdir(self.started_dir) if n.endswith('.json')]
+        except OSError:
+            return False
+        for n in names:
+            try:
+                rec = read_json(os.path.join(self.started_dir, n))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(rec, dict):
+                self.note(f'recovery/started/{n}', f'started/{n} is not a JSON object: skipped by the recovery check')
+                continue
+            t = parse_time(rec.get('startedAt'))
+            if (rec.get('kind') == 'writer' and rec.get('machine') in linked and t is not None
+                    and 0 <= now - t.timestamp() < RECOVERY_WINDOW_S):
+                return True
+        return False
+
+    def check_recoveries(self):
+        """While a writer started on a linked machine lately, GitHub's recovery/<id> branches. One for an item this
+        filler started is a writer's refused push (its task text tells it to make one): logged, the item's
+        parent told once per branch tip, and the machine's record marked refused (`refusedAt`; on a linked machine
+        with the token fingerprint its facts name then), so workflow items go there only after it is measured again
+        (this machine) or with another token or after CAPS_TTL_S (a linked one)."""
+        repo = self.cfg.get('repo')
+        now = self.w.now().timestamp()
+        if not repo or not self.recent_remote_writer(now):
+            return
+        path = os.path.join(self.state, 'recovery.json')
+        try:
+            st = read_json(path)
+        except (OSError, ValueError):
+            st = {}
+        st = st if isinstance(st, dict) else {}
+        seen = st.get('seen') if isinstance(st.get('seen'), dict) else {}
+        try:
+            refs = self.w.gh(['api', f'repos/{repo}/git/matching-refs/heads/{RECOVERY_PREFIX}'])
+        except Exception as e:  # noqa: BLE001 - gh down: asked again next run
+            self.note('recovery/gh', f'recovery branches: gh could not list them ({str(e)[:160]})')
+            return
+        st, todo = {'seen': {}}, []
+        for r in refs if isinstance(refs, list) else []:
+            r = r if isinstance(r, dict) else {}
+            ref, sha = str(r.get('ref') or ''), (r.get('object') or {}).get('sha')
+            iid = ref[len('refs/heads/' + RECOVERY_PREFIX):]
+            rec_path = os.path.join(self.started_dir, iid + '.json')
+            if not (ref.startswith('refs/heads/' + RECOVERY_PREFIX) and ID_RE.match(iid) and isinstance(sha, str)
+                    and os.path.isfile(rec_path)):
+                continue                       # not ours: another writer's or a person's
+            st['seen'][iid] = sha
+            if seen.get(iid) != sha:
+                try:
+                    rec = read_json(rec_path)
+                except (OSError, ValueError):
+                    rec = {}
+                todo.append((iid, sha, rec if isinstance(rec, dict) else {}))
+        if st['seen'] != seen:
+            write_json(path, st)               # first: a stop after it never tells twice
+        for iid, sha, rec in todo:
+            machine = rec.get('machine')
+            if machine in self.cfg['machines']:
+                c = dict(self.caps_record(machine), refusedAt=now)
+                if self.cfg['machines'][machine].get('environmentId'):
+                    r = self.reading(machine)
+                    labels = (r.get('labels') or []) if isinstance(r, dict) else []
+                    c['refusedToken'] = next((x[len(LABEL_TOKEN):] for x in labels if x.startswith(LABEL_TOKEN)), None)
+                try:
+                    caps = read_json(self.caps_path)
+                except (OSError, ValueError):
+                    caps = {}
+                write_json(self.caps_path, dict(caps if isinstance(caps, dict) else {}, **{machine: c}))
+                self.workflow_caps.pop(machine, None)
+            text = (f'[slot filler] {iid} on {machine}: a push was refused, and its work is in branch '
+                    f'{RECOVERY_PREFIX}{iid}. On a machine that can push it, run `slot-filler restore {iid}` in a '
+                    'checkout of the repo.')
+            self.log(text)
+            parent = rec.get('parentThreadId') or self.cfg['parentThreadId']
+            try:
+                ans = self.w.api.notify(parent, f'recovery:{iid}:{sha[:12]}', text)
+                if not (isinstance(ans, dict) and ans.get('state') == 'sent'):
+                    self.log(f'recovery note NOT delivered to {parent}: {str(ans)[:160]}')
+            except ApiError as e:
+                self.log(f'recovery note NOT delivered to {parent}: {e}')
+
     def lacks(self, name, it):
         """Why the machine cannot finish the item (what it needs of the machine), or None. A workflow push: the
         machine can push .github/workflows/ changes, measured, not listed by hand: here its record in
@@ -2700,9 +2922,16 @@ class Filler:
             return None
         if self.cfg['machines'][name].get('environmentId'):
             r = self.reading(name)
-            if isinstance(r, dict) and LABEL_WORKFLOW in (r.get('labels') or []):
-                return None
-            return f'{name} cannot push workflow files (no "{LABEL_WORKFLOW}" in its facts)'
+            labels = (r.get('labels') or []) if isinstance(r, dict) else []
+            if LABEL_WORKFLOW not in labels:
+                return f'{name} cannot push workflow files (no "{LABEL_WORKFLOW}" in its facts)'
+            c = self.caps_record(name)
+            at, tok = c.get('refusedAt'), next((x[len(LABEL_TOKEN):] for x in labels if x.startswith(LABEL_TOKEN)), None)
+            if (isinstance(at, (int, float)) and 0 <= self.w.now().timestamp() - at < CAPS_TTL_S
+                    and c.get('refusedToken') == tok):
+                return (f'{name} cannot push workflow files (a push of its writer was refused at {iso_ts(at)}, and its '
+                        'facts still name the same token)')
+            return None
         if name not in self.workflow_caps:
             self.workflow_caps[name] = workflow_record(self.caps_path, name, self.w)[0]
         return workflow_why(name, self.workflow_caps[name])
@@ -3276,6 +3505,8 @@ class Filler:
                                    f'{", ..." if len(local) > 3 else ""}), which {name} cannot read: put their text in '
                                    'the brief')
             prompt = INLINE_TASK.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text)
+            if it['kind'] == 'writer':
+                prompt += writer_safety(it['id'])
         else:
             prompt = (self.cfg.get('taskTemplate') or DEFAULT_TASK).format(
                 kind=it['kind'], brief=it['brief'], title=it['title'], id=it['id'])
@@ -4333,6 +4564,10 @@ class Filler:
             self.autostep(children)    # queues each pull request's next step, to start in this same run
         except Exception as e:  # noqa: BLE001 - a bug or a full disk there never stops the filling
             self.note('autostep/error', f'autostep: stopped this sweep: {type(e).__name__}: {str(e)[:200]}')
+        try:
+            self.check_recoveries()    # before placing: a machine whose push was refused takes no workflow item
+        except Exception as e:  # noqa: BLE001 - a bug there never stops the filling
+            self.note('recovery/error', f'recovery branches: stopped this check: {type(e).__name__}: {str(e)[:200]}')
         counts = self.count(children)
         self.read_pending(children)
         pinned = self.pinned()
@@ -5029,8 +5264,9 @@ def main(argv=None):
                                              'state (status), record a confirmed finding (record-finding), '
                                              'or check and queue one item (add FILE, - for stdin).')
     ap.add_argument('command', nargs='?', default='run',
-                    choices=('run', 'status', 'record-finding', 'add', 'probe-workflows'))
-    ap.add_argument('file', nargs='?', help='add: the item JSON file, or - for stdin')
+                    choices=('run', 'status', 'record-finding', 'add', 'probe-workflows', 'restore'))
+    ap.add_argument('file', nargs='?', help='add: the item JSON file, or - for stdin; restore: the item id')
+    ap.add_argument('--repo-dir', default='.', help='restore: a checkout of the repo (default: here)')
     ap.add_argument('--backlog', action='store_true', help='add: into the backlog folder, not the queue')
     ap.add_argument('--check', action='store_true', help='add: check only, write nothing')
     ap.add_argument('--config', default=os.environ.get('SLOT_FILLER_CONFIG', '~/.config/slot-filler/config.json'))
@@ -5048,6 +5284,10 @@ def main(argv=None):
     ap.add_argument('--machine', help='probe-workflows: the machine name its record is kept under')
     ap.add_argument('--label', action='store_true', help='probe-workflows: print placement labels, measure nothing')
     a = ap.parse_args(argv)
+    if a.command == 'restore':
+        if not (a.file and ID_RE.match(a.file)):
+            ap.error('restore takes one item id')
+        return restore(a.repo_dir, a.file)
     if (a.command == 'add') != (a.file is not None) or (a.command != 'add' and (a.backlog or a.check)):
         ap.error('add takes one FILE (or -); run, status and record-finding take none, and no --backlog or --check')
     if (a.machine or a.label) and a.command != 'probe-workflows':
