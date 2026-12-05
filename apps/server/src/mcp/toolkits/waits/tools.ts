@@ -50,6 +50,7 @@ import {
   LaneToolsFailure,
 } from "../../../fork/lanes/laneTools.ts";
 import { LaneStore } from "../../../fork/lanes/LaneStore.ts";
+import { HandoffNowToolResult } from "./handoffNow.ts";
 import {
   NeedsYouStepToolInput,
   NeedsYouStepToolResult,
@@ -349,6 +350,23 @@ const LaneReleaseTool = Tool.make("lane_release", {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+// Fork (handoff, issue 877): the calling thread asks to hand itself off once this turn ends.
+const HandoffNowTool = Tool.make("handoff_now", {
+  description:
+    "Hand this thread off to a fresh session with a written handoff, once this turn ends and the thread is quiet, instead of a compaction. Only where a person turned handoff on.",
+  success: HandoffNowToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Hand off this thread")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  // A second call in the same turn asks for the same handoff.
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 // Fork (seamless prompts, issue 808 row 7): a step only a person at this machine can take, shown
 // to the owner on Waiting on you. In no group (fork/mcpProfile.ts), as request_secret: any agent
 // may meet an operating system's prompt. Its description is also the guidance to avoid them.
@@ -388,5 +406,6 @@ export const WaitsToolkit = Toolkit.make(
   LaneBoardTool,
   LaneClaimTool,
   LaneReleaseTool,
+  HandoffNowTool,
   NeedsYouStepTool,
 );
