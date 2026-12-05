@@ -1423,6 +1423,26 @@ FAILED = {'ActiveState': 'failed', 'Result': 'exit-code', 'ExecMainStatus': '2',
           'StateChangeTimestamp': 'Sun 2026-11-29 06:31:12 UTC'}
 
 
+class Disk(Check):
+    """Free disk every day: a note with the numbers, a warning under warnFreeGB, an error under the heavy floor."""
+
+    def test_levels_follow_the_free_disk(self):
+        cases = (({'floorGb': 1 << 20, 'warnFreeGB': 1 << 20}, ['disk.free', 'disk.under-floor']),
+                 ({'floorGb': 0, 'warnFreeGB': 1 << 20}, ['disk.free', 'disk.low']),
+                 ({'floorGb': 0, 'warnFreeGB': 0}, ['disk.free']))
+        for opts, want in cases:
+            with self.subTest(opts=opts):
+                found = self.run_check('disk', dict(opts, path=self.tmp))
+                self.assertEqual(self.ids(found), want)
+                self.assertTrue(all(f['where'] == self.tmp for f in found), found)
+                self.assertRegex(found[-1]['text'], r'^\d+ GB free of \d+ GB \(\d+% used\)$')
+        for bad in ({'floorGb': -1, 'path': self.tmp}, {'warnFreeGB': '60', 'floorGb': 0, 'path': self.tmp},
+                    {'path': 'relative', 'floorGb': 0}, {'floor': 25, 'path': self.tmp},
+                    {'path': os.path.join(self.tmp, 'gone'), 'floorGb': 0}):
+            with self.subTest(bad=bad):
+                self.run_check('disk', bad, code=1)
+
+
 class Units(Check):
     """Units whose last run failed: the daily report is the alert for a timer's job that fails in silence."""
 
