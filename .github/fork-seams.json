@@ -551,9 +551,9 @@
       "added": [
         "import { makeScheduledRunSlots } from \"../fork/agentSlotRoutes.ts\"; // Fork: agent slots",
         "const runSlots = yield* makeScheduledRunSlots(WebhookDeliverySkipped); // Fork: agent slots",
-        "const slot = yield* runSlots.admit(active, trigger, startedAt, rescheduleMissedRun); // Fork: agent slots",
-        "if (slot.skipped !== null) return slot.skipped; // Fork: a skipped run is recorded",
-        "yield* slot.end(threadId); // Fork: the slot names the run's thread",
+        "const agentSlot = yield* runSlots.admit(active, trigger, startedAt, rescheduleMissedRun); // Fork: agent slots",
+        "if (agentSlot.skipped !== null) return agentSlot.skipped; // Fork: a skipped run is recorded",
+        "yield* agentSlot.end(threadId); // Fork: the slot names the run's thread",
         "Effect.ensuring(runSlots.ended(task.id)), // Fork: a failed run frees its slot",
         "runSlots.directDelivery(deliveryId, request, pendingWebhooks.invalidate), // Fork: a waiting direct delivery is stored",
         "yield* runSlots.saving(task, existingTask); // Fork: the saving thread's MCP profile",
