@@ -1,0 +1,9 @@
+{
+  "why": "A handoff write turn's notes reply (an assistant message whose first line is \"[T3 handoff notes]\") shows as one gray line that opens its text, or nothing once its handoff's first message is in the thread (that line folds out the request, notes reply and handoff message). One fork element first in AssistantTimelineRow and one first in AssistantMetaTimelineRow hide their later siblings with CSS and mark them out of thread find (fork/handoff/handoffNotes.tsx), so no upstream line moves; any other message renders nothing there (#1529).",
+  "added": [
+    "import * as ForkHandoffNotes from \"../fork/handoff/handoffNotes\"; // Fork (handoff line)",
+    "{/* Fork (handoff line): a handoff's notes reply shows as one gray line. */}",
+    "<ForkHandoffNotes.Line row={row} />",
+    "<ForkHandoffNotes.Meta message={row.message} />"
+  ]
+}

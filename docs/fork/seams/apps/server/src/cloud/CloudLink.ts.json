@@ -1,0 +1,10 @@
+{
+  "why": "unlink's error type takes the hold-work refusal (cloud/holdWorkConnect.ts); the one upstream line is split so the fork's error sits on its own line.",
+  "added": [
+    "readonly unlink: () => Effect.Effect<",
+    "EnvironmentCloudRelayConfigResult,",
+    "// Fork: a server held with `serve --hold-work` refuses (cloud/holdWorkConnect.ts).",
+    "CloudLinkInternalError | ManagedLimits.ManagedPolicyRefusedError",
+    ">;"
+  ]
+}

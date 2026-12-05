@@ -1,0 +1,17 @@
+{
+  "why": "Give T3-managed agents shared efficiency guidance through their existing runtime context.",
+  "added": [
+    "export const AGENT_WORKFLOW_INSTRUCTIONS =",
+    "\"Batch independent read-only tool calls. Read targeted sections and cap output. Reuse project commands. Run dependent steps in order.\";",
+    "export function withAgentWorkflowInstructions(instructions: string): string {",
+    "const end = \"</runtime_info>\";",
+    "const guidance = ` ${AGENT_WORKFLOW_INSTRUCTIONS}${end}`;",
+    "if (!instructions.startsWith(\"<runtime_info>\") || instructions.includes(guidance))",
+    "return instructions;",
+    "return instructions.replace(end, guidance);",
+    "} // Fork: share the runtime guidance with replay fixtures.",
+    "return withAgentWorkflowInstructions(buildRuntimeContext(runtime));",
+    "} // Fork: runtime context wrapper",
+    "function buildRuntimeContext(runtime: Parameters<typeof buildRuntimeInstructions>[0]): string {"
+  ]
+}
