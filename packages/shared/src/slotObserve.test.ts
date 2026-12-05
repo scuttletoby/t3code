@@ -771,16 +771,18 @@ describe("enforce: ceilings and floors", () => {
         reason: "ceiling",
       });
     }
-    // Readings that are partly unreadable are elevated, and the floor admits there too.
+    // Readings that are partly unreadable are elevated for a writer, and the floor admits there too.
     for (const patch of [
       { swap: "unreadable" },
       { swap: { totalMb: 10, freeMb: 20 } },
       { psi: "unreadable" },
     ] as Array<Partial<CapacityFacts>>) {
-      expect(decide({ facts: machine(patch), running: lights(2) })).toMatchObject({
-        admit: false,
-        level: "elevated",
-      });
+      expect(decide({ facts: machine(patch), running: lights(2), ask: WRITER_KIND })).toMatchObject(
+        {
+          admit: false,
+          level: "elevated",
+        },
+      );
       expect(decide({ facts: machine(patch), running: lights(1) }).admit).toBe(true);
     }
   });
