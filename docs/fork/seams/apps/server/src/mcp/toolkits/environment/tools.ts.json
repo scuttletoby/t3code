@@ -1,0 +1,7 @@
+{
+  "why": "t3_environment_read's result schema takes the two optional fork fields hostResources and placement (fork/environmentFacts.ts, placement design row P3), so a linked machine's facts decode here and a machine on an older T3 that leaves them out still decodes (no facts). Result fields are not in the advertised tool list the context budget measures, so the budget is unchanged.",
+  "added": [
+    "import * as EnvironmentFacts from \"../../../fork/environmentFacts.ts\"; // Fork (P3): facts out",
+    "...EnvironmentFacts.ResultFields, // Fork (P3): facts out"
+  ]
+}
