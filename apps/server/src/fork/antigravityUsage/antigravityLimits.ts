@@ -12,7 +12,6 @@ import {
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -284,9 +283,9 @@ function signInFolders(spawn: SpawnPlan["spawn"], path: Path.Path) {
   return { geminiHome, acpDirectory: path.resolve(geminiHome, appData) };
 }
 
-/** Variables that could point the CLI at the server's real home or the instance's profile;
- * matched in upper case, as Windows names are case-insensitive. */
-const HOME_VARIABLES = new Set([
+/** Variables that could point the CLI at the server's real home, the instance's profile or a
+ * shared temp folder; matched in upper case, as Windows names are case-insensitive. */
+const REPLACED_VARIABLES = new Set([
   "HOME",
   "USERPROFILE",
   "GEMINI_HOME",
@@ -294,7 +293,38 @@ const HOME_VARIABLES = new Set([
   "XDG_CACHE_HOME",
   "XDG_DATA_HOME",
   "XDG_STATE_HOME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
 ]);
+
+/** Why a run ended without a report: a tag for the trace and the log, never the account. */
+type SkipReason =
+  | "noVersion"
+  | "tooOld"
+  | "noProfile"
+  | "stopped"
+  | "noSignIn"
+  | "keyringSignIn"
+  | "notPrepared"
+  | "notStarted";
+
+/** Ends a run before the CLI starts: its own message, and its reason on the span and in the log. */
+const skip = (
+  reason: SkipReason,
+  message: string,
+  options: { stop?: boolean; warn?: boolean } = {},
+) =>
+  Effect.annotateCurrentSpan("reason", reason).pipe(
+    Effect.andThen(
+      (options.warn ? Effect.logWarning : Effect.logDebug)("Antigravity /usage did not run.").pipe(
+        Effect.annotateLogs({ reason }),
+      ),
+    ),
+    Effect.as<RunResult>({
+      outcome: options.stop ? { _tag: "failed", message, stop: true } : { _tag: "failed", message },
+    }),
+  );
 
 /** Which account a sign-in file holds, as a digest: its email, else its refresh token, so a
  * refreshed access token keeps the digest. Kept in memory only. */
@@ -314,9 +344,9 @@ export function accountDigest(contents: string): string {
 }
 
 /**
- * One `/usage` run with the driver's executable and temp. Print mode ignores `GEMINI_HOME` and
- * `--gemini-dir` and reads `$HOME/.gemini/antigravity-cli`, so the run gets a throwaway `HOME` in
- * its temp holding a copy of this instance's sign-in: the real home and the profile stay untouched.
+ * One `/usage` run with the driver's executable. Print mode ignores `GEMINI_HOME` and
+ * `--gemini-dir` and reads `$HOME/.gemini/antigravity-cli`, so the run gets a throwaway `HOME`
+ * holding a copy of this instance's sign-in: the real home and the profile's sign-in stay untouched.
  */
 export const makeCliRun = Effect.fn("ForkAntigravityLimits.cliRun")(
   function* <E>(
@@ -328,39 +358,54 @@ export const makeCliRun = Effect.fn("ForkAntigravityLimits.cliRun")(
   ) {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const failed = (message: string, stop?: boolean): RunResult => ({
-      outcome: stop ? { _tag: "failed", message, stop } : { _tag: "failed", message },
-    });
-    const { executable, spawn } = yield* prepareSpawn(".", processEnvironment);
+    // A failed setup (executable, auth settings, profile) is its own reason, not a run's.
+    const prepared = yield* prepareSpawn(".", processEnvironment).pipe(
+      Effect.asSome,
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeedNone,
+      ),
+    );
+    if (Option.isNone(prepared)) {
+      return yield* skip("notPrepared", MESSAGES.notPrepared, { warn: true });
+    }
+    const { executable, spawn } = prepared.value;
     // A CLI T3 did not install has no recorded version; its ACP handshake reports one.
     const version = knownVersion(executable.version) ?? context.version;
     const issue = versionIssue(version);
-    if (issue !== null || version === undefined) return failed(issue ?? MESSAGES.noVersion);
+    if (issue !== null || version === undefined) {
+      return yield* skip(
+        version === undefined ? "noVersion" : "tooOld",
+        issue ?? MESSAGES.noVersion,
+      );
+    }
     const folders = signInFolders(spawn, path);
-    // The per-run folder the driver made and removes: TEMP on Windows, where an inherited TMPDIR
-    // (Git Bash, MSYS) names a shared folder, TMPDIR elsewhere.
-    const windows = (yield* HostProcess.Platform) === "win32";
-    const runTemp = (windows ? spawn.env?.TEMP : spawn.env?.TMPDIR) || undefined;
-    if (folders === null || runTemp === undefined) return failed(MESSAGES.unreadable);
+    if (folders === null) return yield* skip("noProfile", MESSAGES.noProfile, { warn: true });
     const markerPath = path.join(folders.geminiHome, STOPPED_MARKER);
     const stoppedVersion = yield* fileSystem.readFileString(markerPath).pipe(
       Effect.map((contents) => Option.getOrUndefined(decodeStoppedMarker(contents))?.version),
       Effect.orElseSucceed(() => undefined),
     );
-    if (stoppedVersion === version) return failed(MESSAGES.spentTurn, true);
+    if (stoppedVersion === version) {
+      return yield* skip("stopped", MESSAGES.spentTurn, { stop: true });
+    }
     const signIn = path.join(folders.acpDirectory, SIGN_IN_FILE);
     const contents = yield* fileSystem.readFileString(signIn).pipe(Effect.option);
     if (Option.isNone(contents)) {
       // Without its own file the CLI tries the OS keyring, one entry other accounts share, then
       // waits for a browser login until the cap.
-      return failed(
-        settings.authMethod === "oauth-personal" ? MESSAGES.noSignIn : MESSAGES.keyringSignIn,
-      );
+      return yield* settings.authMethod === "oauth-personal"
+        ? skip("noSignIn", MESSAGES.noSignIn)
+        : skip("keyringSignIn", MESSAGES.keyringSignIn);
     }
     const account: RunAccount = { signIn, digest: accountDigest(contents.value) };
-    // Its own folder, removed with this run even where the driver's is not.
+    // The run's home, cwd and temp, in the profile: private to the server's user and cleared by the
+    // driver at each start, so a crash leaves no sign-in copy for long. The spawn plan names no
+    // temp folder, and an inherited one may be shared or missing.
+    const runsDirectory = path.join(folders.acpDirectory, "tmp");
+    yield* fileSystem.makeDirectory(runsDirectory, { recursive: true, mode: 0o700 });
+    // Its own folder, removed with this run.
     const home = yield* fileSystem.makeTempDirectoryScoped({
-      directory: runTemp,
+      directory: runsDirectory,
       prefix: "usage-home-",
     });
     const cliDirectory = path.join(home, ".gemini", "antigravity-cli");
@@ -370,15 +415,14 @@ export const makeCliRun = Effect.fn("ForkAntigravityLimits.cliRun")(
     yield* fileSystem.chmod(copy, 0o600);
     const env: NodeJS.ProcessEnv = {};
     for (const [name, value] of Object.entries(spawn.env ?? processEnvironment)) {
-      if (!HOME_VARIABLES.has(name.toUpperCase())) env[name] = value;
+      if (!REPLACED_VARIABLES.has(name.toUpperCase())) env[name] = value;
     }
-    env.HOME = home;
-    env.USERPROFILE = home;
+    for (const name of ["HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP"]) env[name] = home;
     // The 1.5 CLI reads the shared keyring before the file unless it believes it runs over SSH.
     env.SSH_CONNECTION ||= "127.0.0.1 0 127.0.0.1 0";
     const result = yield* spawnAndCollect(
       spawn.command,
-      ChildProcess.make(spawn.command, USAGE_ARGS, { cwd: runTemp, env, extendEnv: false }),
+      ChildProcess.make(spawn.command, USAGE_ARGS, { cwd: home, env, extendEnv: false }),
     );
     const outcome = parseUsageReport(result.stdout, result.stderr);
     if (outcome._tag === "failed" && outcome.stop) {
@@ -399,14 +443,12 @@ export const makeCliRun = Effect.fn("ForkAntigravityLimits.cliRun")(
       outcome: { _tag: "failed", message: MESSAGES.timedOut },
     })),
   ),
-  // Errors and defects alike, so the timer always gets a reason. Never log the report or the
-  // error's text: either may name the account.
+  // Errors and defects alike (the run's folder, the spawn), so the timer always gets a reason.
+  // Never log the report or the error's text: either may name the account.
   Effect.catchCause((cause) =>
     Cause.hasInterruptsOnly(cause)
       ? Effect.interrupt
-      : Effect.logWarning("Could not run Antigravity's /usage report.").pipe(
-          Effect.as<RunResult>({ outcome: { _tag: "failed", message: MESSAGES.unreadable } }),
-        ),
+      : skip("notStarted", MESSAGES.notStarted, { warn: true }),
   ),
 );
 
