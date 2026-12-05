@@ -17,9 +17,9 @@ def pr(number, created, merged, updated, ref, head_repo=REPO):
             'head': {'ref': ref, 'repo': {'full_name': head_repo}}}
 
 
-def run(rid, created, attempt=1, status='completed', conclusion='success', head_repo=REPO):
-    return {'id': rid, 'created_at': created, 'run_attempt': attempt, 'status': status, 'conclusion': conclusion,
-            'head_repository': {'full_name': head_repo}}
+def run(rid, created, attempt=1, status='completed', conclusion='success', head_repo=REPO, updated=None):
+    return {'id': rid, 'created_at': created, 'updated_at': updated or created, 'run_attempt': attempt,
+            'status': status, 'conclusion': conclusion, 'head_repository': {'full_name': head_repo}}
 
 
 def job(attempt, start, end, conclusion='success'):
@@ -150,23 +150,32 @@ class CiCost(gf.Temp):
     def test_no_threshold_no_warning(self):
         self.assertEqual([f['id'] for f in self.check()], ['ci-cost.summary'])
 
-    def test_a_second_run_reads_only_the_listing(self):
+    def test_a_second_run_reads_only_the_listing_and_the_recent_branches_runs(self):
         self.check()
         self.calls()
         found = self.check()
         self.assertEqual(found[0]['text'], SUMMARY)
-        self.assertEqual([c.split('?')[0] for c in self.calls()], ['rate_limit', 'repos/example-owner/app/pulls'])
+        # #6 (merged 2 days ago) has its runs listed again for a re-run; #5 (3 days ago) is read from the cache alone.
+        self.assertEqual(self.calls(), ['rate_limit',
+                                        'repos/example-owner/app/pulls?state=closed&sort=updated&direction=desc'
+                                        '&per_page=100&page=1',
+                                        'repos/example-owner/app/actions/runs?branch=feat%2Fb&per_page=100&page=1'])
         with open(os.path.join(self.cache, 'ci-cost.json')) as f:
             cache = json.load(f)
         self.assertEqual(sorted(cache['prs']), ['5', '6'])
-        self.assertEqual(cache['runs']['101'], {'created': '2026-11-20T09:00:00Z', 'attempts': 2, 'seconds': 1200,
-                                                'rerunSeconds': 600, 'cancelled': False})
+        self.assertEqual(cache['runs']['101'], {'created': '2026-11-20T09:00:00Z', 'updated': '2026-11-20T09:00:00Z',
+                                                'attempts': 2, 'seconds': 1200, 'rerunSeconds': 600,
+                                                'cancelled': False})
 
-    def test_a_run_still_going_is_read_again_next_time(self):
+    def test_a_run_still_going_is_partial_and_read_again_next_time(self):
         d = data()
         d['runs']['feat/b'] = [run(201, '2026-11-21T09:00:00Z', status='in_progress', conclusion=None)]
         self.serve(d)
-        self.assertIn('25 job minutes', self.check()[0]['text'])
+        found = self.check()
+        self.assertEqual([f['id'] for f in found], ['ci-cost.summary', 'ci-cost.partial'])
+        self.assertIn('25 job minutes', found[0]['text'])
+        self.assertEqual(found[1]['severity'], 'warn')
+        self.assertEqual(found[1]['text'], '1 run not finished (#6): the minutes are of the finished runs only')
         self.calls()
         self.serve(data())
         self.assertEqual(self.check()[0]['text'], SUMMARY)
@@ -174,16 +183,38 @@ class CiCost(gf.Temp):
         self.assertIn('repos/example-owner/app/actions/runs?branch=feat%2Fb&per_page=100&page=1', calls)
         self.assertNotIn('repos/example-owner/app/actions/runs?branch=fix%2Fa&per_page=100&page=1', calls)
 
-    def test_a_re_run_after_the_read_is_read_again(self):
+    def test_a_re_run_after_the_pull_request_was_cached_is_read_again(self):
         self.check()
+        # The pull request is unchanged (its merge time too); its run has a new attempt with the same update time, so
+        # the attempt alone is tested.
         d = data()
         d['runs']['feat/b'] = [run(201, '2026-11-21T09:00:00Z', attempt=2)]
-        d['jobs']['201'].append(job(2, '2026-11-21T09:10:00Z', '2026-11-21T09:15:00Z'))
-        d['pulls'][1]['merged_at'] = d['pulls'][1]['updated_at'] = '2026-11-21T11:00:00Z'
+        d['jobs']['201'].append(job(2, '2026-11-22T09:10:00Z', '2026-11-22T09:15:00Z'))
         self.serve(d)
         self.calls()
         self.assertIn('35 job minutes', self.check()[0]['text'])
         self.assertIn('repos/example-owner/app/actions/runs/201/jobs?filter=all&per_page=100&page=1', self.calls())
+
+    def test_a_run_updated_after_the_read_is_read_again(self):
+        self.check()
+        d = data()      # the same attempt, updated later (its jobs changed)
+        d['runs']['feat/b'] = [run(201, '2026-11-21T09:00:00Z', updated='2026-11-22T09:00:00Z')]
+        d['jobs']['201'] = [job(1, '2026-11-21T09:00:00Z', '2026-11-21T09:15:00Z')]
+        self.serve(d)
+        self.calls()
+        self.assertIn('40 job minutes', self.check()[0]['text'])
+        self.assertIn('repos/example-owner/app/actions/runs/201/jobs?filter=all&per_page=100&page=1', self.calls())
+        self.check()
+        self.assertNotIn('repos/example-owner/app/actions/runs/201/jobs?filter=all&per_page=100&page=1', self.calls())
+
+    def test_a_still_going_re_run_of_a_cached_pull_request_is_partial(self):
+        self.check()
+        d = data()
+        d['runs']['feat/b'] = [run(201, '2026-11-21T09:00:00Z', attempt=2, status='in_progress', conclusion=None)]
+        self.serve(d)
+        found = self.check()
+        self.assertEqual([f['id'] for f in found], ['ci-cost.summary', 'ci-cost.partial'])
+        self.assertEqual(found[1]['text'], '1 run not finished (#6): the minutes are of the finished runs only')
 
     def test_max_calls_cuts_off_and_the_next_run_goes_on(self):
         found = self.check({'maxCalls': 3})
@@ -227,6 +258,24 @@ class CiCost(gf.Temp):
             with open(os.path.join(self.cache, 'ci-cost.json'), 'w') as f:
                 f.write(text)
             self.assertEqual(self.check()[0]['text'], SUMMARY)
+
+    def test_a_cache_entry_with_a_bad_time_is_read_as_empty_and_rewritten(self):
+        self.check()
+        path = os.path.join(self.cache, 'ci-cost.json')
+        with open(path) as f:
+            good = json.load(f)
+        for where, key in (('prs', '5'), ('runs', '101')):
+            for bad in ('', '2026-11-20', '2026-13-45T99:00:00Z'):
+                with self.subTest(where=where, bad=bad):
+                    broken = json.loads(json.dumps(good))
+                    broken[where][key]['mergedAt' if where == 'prs' else 'created'] = bad
+                    with open(path, 'w') as f:
+                        json.dump(broken, f)
+                    self.calls()
+                    self.assertEqual(self.check()[0]['text'], SUMMARY)
+                    self.assertIn('/actions/runs/101/jobs?', ' '.join(self.calls()))      # the whole window read
+                    with open(path) as f:
+                        self.assertEqual(json.load(f), good)
 
     def test_a_newer_cache_is_not_overwritten(self):
         os.makedirs(self.cache)
@@ -282,13 +331,25 @@ MUTATIONS = {
         'CiCost.test_job_minutes_reruns_and_cancelled_per_merged_pull_request'),
     'earlier attempts are re-run time': (
         CHECK, "job['run_attempt'] < attempt", "job['run_attempt'] < 0",
-        'CiCost.test_a_second_run_reads_only_the_listing'),
+        'CiCost.test_a_second_run_reads_only_the_listing_and_the_recent_branches_runs'),
     'a run still going is not cached': (
         CHECK, "        if run.get('status') != 'completed':", '        if False:',
-        'CiCost.test_a_run_still_going_is_read_again_next_time'),
+        'CiCost.test_a_run_still_going_is_partial_and_read_again_next_time'),
+    'a run not finished is a partial report': (
+        CHECK, '    if unfinished:', '    if False:',
+        'CiCost.test_a_run_still_going_is_partial_and_read_again_next_time'),
+    'a cached time is checked': (
+        CHECK, "and all(stamp(e[k]) for k in TIME_KEYS if k in e)", 'and True',
+        'CiCost.test_a_cache_entry_with_a_bad_time_is_read_as_empty_and_rewritten'),
+    'a run updated after the read is read again': (
+        CHECK, "runs_cache[rid]['updated'] == updated_of(run)", 'True',
+        'CiCost.test_a_run_updated_after_the_read_is_read_again'),
+    'a recently merged cached pull request is listed again': (
+        CHECK, ' and stamp(known[\'mergedAt\']) < relist_from', '',
+        'CiCost.test_a_re_run_after_the_pull_request_was_cached_is_read_again'),
     'a run re-run after the read is read again': (
         CHECK, "runs_cache[rid]['attempts'] >= (run.get('run_attempt') or 1)", 'True',
-        'CiCost.test_a_re_run_after_the_read_is_read_again'),
+        'CiCost.test_a_re_run_after_the_pull_request_was_cached_is_read_again'),
     'maxCalls is kept': (
         CHECK, '            if self.left <= 0:', '            if False:',
         'CiCost.test_max_calls_cuts_off_and_the_next_run_goes_on'),

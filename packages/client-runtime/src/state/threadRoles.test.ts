@@ -17,6 +17,9 @@ import {
   NO_THREAD_ROLES,
   type ResolvedThreadRoles,
   resolveThreadRoles,
+  roleCandidates,
+  type RoleListThread,
+  roleSlots,
   threadRole,
 } from "./threadRoles.ts";
 
@@ -83,6 +86,7 @@ const index = (...threads: ReadonlyArray<Row>) =>
 const roles = (
   assistant: string | null,
   orchestrators: Record<string, string> = {},
+  subOrchestrators?: Record<string, string>,
 ): ThreadRoles => ({
   assistant: assistant === null ? null : ThreadId.make(assistant),
   orchestrators: Object.fromEntries(
@@ -91,21 +95,42 @@ const roles = (
       ThreadId.make(threadId),
     ]),
   ),
+  ...(subOrchestrators === undefined
+    ? {}
+    : {
+        subOrchestrators: Object.fromEntries(
+          Object.entries(subOrchestrators).map(([id, parent]) => [
+            ThreadId.make(id),
+            ThreadId.make(parent),
+          ]),
+        ),
+      }),
 });
 
 const byLocal = (resolved: ResolvedThreadRoles) => new Map([[local, resolved]]);
 
 /** The calm view's rows as short text: role rows first, then the folded ones. */
+interface Shown {
+  readonly kind: string;
+  readonly top?: ReadonlyArray<string>;
+  readonly other?: ReadonlyArray<string>;
+  readonly left?: ReadonlyArray<string>;
+  readonly waiting?: number;
+}
+
 const shown = (
   threads: ReadonlyArray<Row>,
   resolved: ReadonlyMap<EnvironmentId, ResolvedThreadRoles>,
-) => {
+): Shown => {
   const partition = calmPartition(threads, resolved, true);
   if (partition.kind !== "calm") return { kind: partition.kind };
   return {
     kind: partition.kind,
     top: partition.roleRows.map(({ thread, role }) => `${role}:${thread.id}`),
     other: partition.otherThreads.map((thread) => String(thread.id)),
+    ...(partition.subOrchestrators.length === 0
+      ? {}
+      : { left: partition.subOrchestrators.map((thread) => String(thread.id)) }),
     waiting: partition.otherThreads.filter(isWaitingOnPerson).length,
   };
 };
@@ -115,6 +140,7 @@ const decodeOldSettingsFile = Schema.decodeSync(
 );
 
 const orchestrator = row("orch", game);
+const subOrchestrator = row("sub-orch", game);
 const assistant = row("assistant", site);
 const plain = row("plain", game);
 const subagent = child("sub", orchestrator);
@@ -150,6 +176,22 @@ describe("resolveThreadRoles", () => {
     );
     expect(resolved.assistant).toBe(assistant.id);
     expect([...resolved.orchestrators]).toEqual([[game, orchestrator.id]]);
+    // A sub-orchestrator only under a live orchestrator of its own project, never one itself.
+    const subs = resolveThreadRoles(
+      roles(
+        "assistant",
+        { [game]: "orch" },
+        {
+          "sub-orch": "orch",
+          "site-sub": "orch",
+          "orch-2": "assistant",
+          orch: "orch",
+          assistant: "orch",
+        },
+      ),
+      index(orchestrator, assistant, subOrchestrator, row("site-sub", site), row("orch-2", game)),
+    );
+    expect([...(subs.subOrchestrators ?? [])]).toEqual([[subOrchestrator.id, orchestrator.id]]);
   });
 
   it("drops a bad hand-edited entry alone", () => {
@@ -202,13 +244,14 @@ describe("resolveThreadRoles", () => {
 
 describe("threadRole", () => {
   const resolved = resolveThreadRoles(
-    roles("assistant", { [game]: "orch" }),
-    index(orchestrator, assistant),
+    roles("assistant", { [game]: "orch" }, { "sub-orch": "orch" }),
+    index(orchestrator, assistant, subOrchestrator),
   );
 
   it("names each kind of thread", () => {
     expect(threadRole(assistant, resolved)).toBe("assistant");
     expect(threadRole(orchestrator, resolved)).toBe("orchestrator");
+    expect(threadRole(subOrchestrator, resolved)).toBe("subOrchestrator");
     expect(threadRole(plain, resolved)).toBe("plain");
     expect(threadRole(subagent, resolved)).toBe("child");
     expect(threadRole(sideChat, resolved)).toBe("child");
@@ -251,9 +294,12 @@ describe("threadRole", () => {
 });
 
 describe("calmPartition", () => {
-  const list = [plain, orchestrator, assistant, row("site-plain", site)];
+  const list = [plain, orchestrator, subOrchestrator, assistant, row("site-plain", site)];
   const resolved = byLocal(
-    resolveThreadRoles(roles("assistant", { [game]: "orch" }), index(...list)),
+    resolveThreadRoles(
+      roles("assistant", { [game]: "orch" }, { "sub-orch": "orch" }),
+      index(...list),
+    ),
   );
 
   it("is upstream's list, the same array, while calm is off", () => {
@@ -261,11 +307,12 @@ describe("calmPartition", () => {
     expect((calmPartition(list, resolved, false) as { threads: unknown }).threads).toBe(list);
   });
 
-  it("puts the assistant, then orchestrators, on top and folds the rest in list order", () => {
+  it("puts the assistant, then orchestrators, on top, leaves sub-orchestrators out and folds the rest in list order", () => {
     expect(shown(list, resolved)).toEqual({
       kind: "calm",
       top: ["assistant:assistant", "orchestrator:orch"],
       other: ["plain", "site-plain"],
+      left: ["sub-orch"],
       waiting: 0,
     });
   });
@@ -294,6 +341,7 @@ describe("calmPartition", () => {
     const ids = [
       ...partition.roleRows.map(({ thread }) => thread.id),
       ...partition.otherThreads.map((thread) => thread.id),
+      ...partition.subOrchestrators.map((thread) => thread.id),
     ];
     expect(ids.toSorted()).toEqual(list.map((thread) => thread.id).toSorted());
     expect(input).toEqual(list);
@@ -403,7 +451,10 @@ it("isWaitingOnPerson follows the sidebar's approval, input and guest pills", ()
 });
 
 describe("createThreadRolesAtom", () => {
-  type Settings = { readonly threadRoles?: ThreadRoles } | null;
+  type Settings = {
+    readonly threadRoles?: ThreadRoles;
+    readonly assistant?: { readonly enabled?: boolean };
+  } | null;
 
   const catalog = (entries: ReadonlyArray<[EnvironmentId, boolean]>): EnvironmentCatalogState => ({
     isReady: true,
@@ -540,5 +591,65 @@ describe("createThreadRolesAtom", () => {
     );
     expect(registry.get(rolesAtom).get(linked)?.assistant).toBe(ThreadId.make("l"));
     registry.dispose();
+  });
+
+  it("hides the assistant pointer when assistant.enabled is false while keeping orchestrators", () => {
+    const { registry, rolesAtom, settingsAtoms } = setup();
+    registry.set(settingsAtoms.get(local)!, {
+      assistant: { enabled: false },
+      threadRoles: roles("assistant", { [game]: "orch" }),
+    });
+    expect(registry.get(rolesAtom).get(local)?.assistant).toBeNull();
+    expect(registry.get(rolesAtom).get(local)?.orchestrators.get(game)).toBe(orchestrator.id);
+    // With no orchestrators and assistant.enabled off, no roles are active.
+    registry.set(settingsAtoms.get(local)!, {
+      assistant: { enabled: false },
+      threadRoles: roles("assistant"),
+    });
+    expect(registry.get(rolesAtom).has(local)).toBe(false);
+    // Turning assistant.enabled back on restores the assistant role from the preserved pointer.
+    registry.set(settingsAtoms.get(local)!, {
+      assistant: { enabled: true },
+      threadRoles: roles("assistant"),
+    });
+    expect(registry.get(rolesAtom).get(local)?.assistant).toBe(assistant.id);
+    registry.dispose();
+  });
+});
+
+// The Settings list's other cases are in threadRoleList.test.ts.
+describe("roleSlots", () => {
+  it("a pointer the list does not offer (scratch, archived or unknown project) is a leftover: Remove only", () => {
+    const roles = {
+      assistant: null,
+      orchestrators: { "project-scratch": "helper", "project-old": "old-lead" },
+    } as unknown as ThreadRoles;
+    const lineage = { parentThreadId: null, relationshipToParent: null, rootThreadId: "t" };
+    const threads = [
+      ["helper", "project-scratch"],
+      ["scratch-two", "project-scratch"],
+      ["old-lead", "project-old"],
+      ["old-two", "project-old"],
+    ].map(
+      ([id, projectId]) =>
+        ({ id, projectId, title: id, lineage, delegatedFrom: null }) as unknown as RoleListThread,
+    );
+    const projects = [
+      { id: "project-game" },
+      { id: "project-old", archivedAt: "2026-11-01T00:00:00.000Z" },
+      { id: "project-scratch", isScratch: true },
+    ];
+    const slots = roleSlots(roles, threads, projects);
+    // A scratch project gets no orchestrator: its pointer trails the offered slots like any leftover.
+    expect(slots.map((slot) => [slot.key, slot.listed])).toEqual([
+      ["assistant", true],
+      ["orchestrator:project-game", true],
+      ["orchestrator:project-scratch", false],
+      ["orchestrator:project-old", false],
+    ]);
+    // A leftover offers no threads to pick, only Remove.
+    expect(
+      slots.filter((slot) => !slot.listed).map((slot) => roleCandidates(slot, threads)),
+    ).toEqual([[], []]);
   });
 });

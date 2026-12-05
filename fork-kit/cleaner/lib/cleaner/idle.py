@@ -69,6 +69,11 @@ def holding(path, names, depth):
     return False
 
 
+def matches_holds(path, folder, st):
+    """Whether an entry meets the folder rule's optional marker requirement."""
+    return not folder.holds or (stat.S_ISDIR(st.st_mode) and holding(path, folder.holds, folder.depth))
+
+
 def has_file(path, st):
     """True when the entry `path` (its lstat `st`) is not a folder, or holds something that is not a folder (never
     through a link). Raises OSError when a folder in it cannot be read."""
@@ -140,7 +145,7 @@ def candidates(cfg, root, names, started, now=None):
             continue
         try:
             st = os.lstat(path)
-            if folder.holds and not (stat.S_ISDIR(st.st_mode) and holding(path, folder.holds, folder.depth)):
+            if not matches_holds(path, folder, st):
                 continue
             top, ident = guard.changed(st), (st.st_dev, st.st_ino)
             rank = None
@@ -174,6 +179,8 @@ def candidates(cfg, root, names, started, now=None):
 def above(facts, root):
     """(refusal, work trees): a KEEP file in or above `root` keeps all of it; each folder in or above it that holds a
     git folder is a work tree whose files git must ignore before any of them goes (git_refusal)."""
+    if '.git' in root.lower().split(os.sep):
+        return Refusal('git folder', f'{root} is inside Git metadata'), ()
     try:
         mounts = facts.mounts()
     except Unreadable as ex:
@@ -190,6 +197,17 @@ def above(facts, root):
         return Refusal('KEEP file', f'{found[1]} ({root})'), ()
     if found is not None:
         gits.append(root)
+    # Only a checkout can use the worktree exception. The marker also finds bare repositories and separate Git dirs.
+    for top in gits:
+        dotgit = os.path.join(top, '.git')
+        try:
+            mode = os.lstat(dotgit).st_mode
+        except FileNotFoundError:
+            return Refusal('git folder', f'{root} is in or below the Git repository {top}'), ()
+        except OSError as ex:
+            return Refusal('could not read', f'{dotgit}: {ex.strerror}'), ()
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            return Refusal('git folder', f'{dotgit} must be a directory or a regular file to check what Git ignores'), ()
     return None, tuple(gits)
 
 
@@ -201,6 +219,10 @@ def git_refusal(path, gits):
                                          'git holds there is not known')
         rel = os.path.relpath(path, top)
         try:
+            # Empty results can mean Git looked at a different checkout (for example through core.worktree).
+            checkout = git(top, 'rev-parse', '--is-inside-work-tree', '--show-toplevel')
+            if checkout != f'true\n{os.path.realpath(top)}\n':
+                return Refusal('git folder', f'Git does not use {top} as the root of the work tree for {path}')
             tracked = git(top, '--literal-pathspecs', 'ls-files', '-z', '--', rel)
             changed = git(top, '--literal-pathspecs', 'status', '--porcelain', '-z', '--untracked-files=all',
                           '--ignore-submodules=none', '--', rel)
@@ -299,7 +321,7 @@ def recheck(cfg, facts, item):
                                               'or half deleted: the next plan ranks them again')
     try:
         st = os.lstat(item.path)
-        if folder.holds and not (stat.S_ISDIR(st.st_mode) and holding(item.path, folder.holds, folder.depth)):
+        if not matches_holds(item.path, folder, st):
             return GONE
         top = guard.changed(st)
     except FileNotFoundError:

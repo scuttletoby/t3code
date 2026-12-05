@@ -170,9 +170,12 @@ All report only, and none needs root. Options as in each script's header.
   a timer's daily job that fails every day is in the daily report instead of only in its journal. `units` names the
   services to check (the service a timer starts, not the timer; one the manager does not know is `units.missing`,
   warn; a name without its suffix is a service and an alias is its unit, as systemctl reads them); without it, every
-  failed unit of `scopes` (`["user"]`, also `"system"`), leaving out the transient `run-u<N>` units of `systemd-run`
-  (a failed one stays failed until `reset-failed`; `transient: true` counts them). `ignore`: unit name patterns.
-  `timeoutSeconds` (60): how long systemctl may take. A oneshot job stays failed until its next run, and the next
+  failed unit of `scopes` (`["user"]`, also `"system"`), leaving out the transient units `systemd-run` names
+  `run-u<N>` (`run-u<digits>.<suffix>` only: a failed one stays failed until `reset-failed`; `transient: true` counts
+  them). Other `systemd-run` names such as `run-r<hex>`, and `run-u9backup.service`, are still counted. `ignore`: unit
+  name patterns. `timeoutSeconds` (60): how long all the systemctl calls of one run may take together (one deadline,
+  up to four calls); keep it under the check's own `checks[].timeoutSeconds`, so its one-line message shows instead of
+  the runner's generic timeout. A oneshot job stays failed until its next run, and the next
   good run clears the finding. A service manager that cannot answer, or hangs, fails the check, never "nothing
   failed". Fix hints quote unit names. Findings have no `where`, so the issue only counts them; the local report
   names each unit and how to read its log. Never fixes (no start, stop or reset).
@@ -208,10 +211,13 @@ All report only, and none needs root. Options as in each script's header.
   one was updated before the window, then per merged pull request its branch's runs and per run its jobs, at most
   `maxCalls` (600) calls a run, none below `minRemaining` (1000) left this hour; give the check about half a second
   a call in its `timeoutSeconds`. The cache (in `cacheDir`) keeps each finished run's job time and each pull request
-  whose runs were all finished, so a day's run reads only what was merged since; a run still going is read again
-  next time, and so is one re-run after it was read. A run cut off by `maxCalls` or `minRemaining` reports what it
-  read (`ci-cost.partial`, warn) and the next run goes on. A GitHub error fails the check and writes nothing; an
-  old, broken or other-repository cache is read as empty, a newer one is not used and not overwritten. Never fixes.
+  whose runs were all finished, so a day's run reads only what was merged since, plus the runs listing of each pull
+  request merged in the last 2 days: a run re-run or updated after it was read is read again. A run still going is
+  read again next time, and the report says so (`ci-cost.partial`, warn: its pull request's minutes are of the
+  finished runs only). A run cut off by `maxCalls` or `minRemaining` reports what it read (`ci-cost.partial`) and the
+  next run goes on. A GitHub error fails the check and writes nothing; an old, broken or other-repository cache (one
+  holding a time that is not a valid time, too) is read as empty and rewritten, a newer one is not used and not
+  overwritten. Never fixes.
 - **install-drift**: each fork kit's install record (`/etc/<kit>/installed.tsv`) against the files and links on
   the machine, as the user that runs it (paths it cannot read are one note, not drift). With `release` (a commit),
   kits on another release.
