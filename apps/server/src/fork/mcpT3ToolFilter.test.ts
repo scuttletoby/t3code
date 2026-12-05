@@ -37,12 +37,14 @@ import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadImportService from "../orchestration-v2/ThreadImportService.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as HandoffTestkit from "../peer/handoff/ThreadHandoff.testkit.ts";
 import { Playtest } from "../playtest/PlaytestLayer.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -62,6 +64,9 @@ import { Waits } from "../waits/WaitWorker.ts";
 import { makeClaudeMcpProfiles } from "./claudeMcpProfile.ts";
 import * as McpT3ToolFilter from "./mcpT3ToolFilter.ts";
 import * as McpT3ToolRule from "./mcpT3ToolRule.ts";
+import * as LensArm from "./reviewRules/lensArmTool.ts";
+import { LaneStore } from "./lanes/LaneStore.ts";
+import * as LaneToolsVisibility from "./lanes/laneToolsVisibility.ts";
 import * as LensReport from "./reviewRules/lensReport.ts";
 import * as LensStartVisibility from "./reviewRules/lensStartVisibility.ts";
 import * as T3ToolSets from "./mcpT3ToolSets.ts";
@@ -208,6 +213,10 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
             }),
         }),
         Layer.mock(Playtest)({ filePath: "unused" }),
+        Layer.mock(LaneStore)({
+          board: () =>
+            Effect.succeed({ definitions: {}, lanes: {}, claims: [], outbox: [], notes: [] }),
+        }),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
         Layer.mock(PeerForwarding.PeerForwarding)({}),
         Layer.mock(ProjectService.ProjectService)({}),
@@ -225,6 +234,8 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
         }),
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
         Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+        Layer.mock(ThreadImportService.ThreadImportService)({}),
+        HandoffTestkit.layerUnused,
         Layer.mock(ThreadSearch.ThreadSearch)({}),
         Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
         Layer.mock(SecretRequests.SecretRequests)({}),
@@ -413,7 +424,7 @@ describe("the T3 tool filter on /mcp", () => {
         }
         // A name the server does not have: upstream's lookup refuses it, before the group rule.
         expect((yield* call("prs", "no_such_tool")).error?.code).toBe(-32602);
-        // A JSON-RPC batch: the transport (MCP 2025-06-18) refuses it whole, so no call in it runs.
+        // A JSON-RPC batch: the transport (MCP 2025-06-18) refuses it whole (Invalid Request), so no call in it runs.
         const batch = yield* rpc("prs", [
           {
             jsonrpc: "2.0",
@@ -428,7 +439,9 @@ describe("the T3 tool filter on /mcp", () => {
             params: { name: "task_list", arguments: {} },
           },
         ]);
-        expect(batch).toEqual({ status: 400 });
+        expect((batch as { readonly error?: { readonly code?: unknown } }).error?.code).toBe(
+          -32600,
+        );
         expect(listed).toBe(0);
       }),
     ),
@@ -663,10 +676,11 @@ describe("the assistant's tools: read, start and message only (#980)", () => {
   );
 });
 
-describe("lens_start and lens_report: off means off (review rules, fork issue #888)", () => {
+describe("lens_start, lens_report and lens_arm: off means off (review rules, fork issue #888)", () => {
   const LENSES = [
     { name: "lens_start", off: LensStartVisibility.LENS_START_OFF, input: { pr: 7 } },
     { name: "lens_report", off: LensReport.LENS_REPORT_OFF, input: { pr: 7, body: "x" } },
+    { name: "lens_arm", off: LensArm.LENS_ARM_OFF, input: { pr: 7 } },
   ] as const;
   const found = (reply: RpcReply) =>
     (
@@ -720,6 +734,70 @@ describe("lens_start and lens_report: off means off (review rules, fork issue #8
         reviewRules: { preset: "recommended" },
         projectSettingsOverrides: { [PROJECT]: { reviewRules: { preset: "off" } } },
       },
+    ),
+  );
+});
+
+describe("the lane tools: off means off (lanes, fork issue #1156)", () => {
+  const LANES = ["lane_start", "lane_stop", "lane_board", "lane_claim", "lane_release"];
+  const found = (reply: RpcReply) =>
+    (
+      (reply.result?.structuredContent as { tools?: ReadonlyArray<{ name: string }> })?.tools ?? []
+    ).map((tool) => tool.name);
+
+  it.effect("lanes off (the default): not listed, refused, not found by tool_search", () =>
+    withServer(({ list, call }) =>
+      Effect.gen(function* () {
+        LaneToolsVisibility.__testing.clear();
+        const listedNow = yield* list("all");
+        // None is sent, so while lanes are off they add 0 bytes to what the model sees.
+        expect(listedNow.filter((name) => name.startsWith("lane_"))).toEqual([]);
+        for (const name of LANES) {
+          expect(listedNow).not.toContain(name);
+          const refused = yield* call("all", name, { lane: "pr-queue" });
+          expect(refused.error?.message).toBe(LaneToolsVisibility.LANE_TOOLS_OFF(name));
+          expect(found(yield* call("all", "tool_search", { query: `${name} lane` }))).not.toContain(
+            name,
+          );
+        }
+      }),
+    ),
+  );
+
+  it.effect("lanes on: listed and found in the lanes group only", () =>
+    withServer(
+      ({ list, call }) =>
+        Effect.gen(function* () {
+          LaneToolsVisibility.__testing.clear();
+          const all = yield* list("all");
+          for (const name of LANES) expect(all).toContain(name);
+          expect(found(yield* call("all", "tool_search", { query: "lane_board lanes" }))).toContain(
+            "lane_board",
+          );
+          // A profile with `waits` but not `lanes` keeps none of them.
+          const waits = yield* list("waits");
+          for (const name of LANES) expect(waits).not.toContain(name);
+          const board = yield* call("all", "lane_board", {});
+          expect(board.result?.isError).not.toBe(true);
+          expect(board.result?.structuredContent).toMatchObject({ claims: [], notes: [] });
+        }),
+      { ...SETTINGS, lanes: { enabled: true } },
+    ),
+  );
+  it.effect("lanes turned off after a list: tool_search no longer finds them", () =>
+    withServer(
+      ({ list, call }) =>
+        Effect.gen(function* () {
+          LaneToolsVisibility.__testing.clear();
+          expect(yield* list("all")).toContain("lane_board");
+          const settings = yield* ServerSettingsService.ServerSettingsService;
+          yield* settings.updateSettings({ lanes: { enabled: false } } as never);
+          // No list in between: the search itself sees the setting as it is now.
+          expect(
+            found(yield* call("all", "tool_search", { query: "lane_board lanes" })),
+          ).not.toContain("lane_board");
+        }),
+      { ...SETTINGS, lanes: { enabled: true } },
     ),
   );
 });

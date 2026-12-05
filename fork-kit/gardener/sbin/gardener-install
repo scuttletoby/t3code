@@ -41,13 +41,14 @@ class GardenerInstaller(kit_install.Installer):
     LIBEXEC = '/usr/local/libexec/gardener'
     LINKS = {'/usr/local/bin/gardener': 'bin/gardener',
              '/usr/local/sbin/gardener-install': 'sbin/gardener-install'}
-    CHECKS = ('checks/context-budget', 'checks/facts', 'checks/install-drift', 'checks/machine-tools',
-              'checks/review-tiers', 'checks/workflows-off', 'checks/worktrees')
+    CHECKS = ('checks/ci-cost', 'checks/context-budget', 'checks/facts', 'checks/install-drift', 'checks/machine-tools',
+              'checks/reservations', 'checks/review-tiers', 'checks/units', 'checks/workflows-off',
+              'checks/worktrees')
     # the gate's own code, imported by review-tiers, never copied into the kit's source (GATE_SOURCE)
     GATE = ('gate/config.py', 'gate/lens.py', 'gate/review_config.py', 'gate/review_glob.py', 'gate/review_judge.py',
             'gate/review.vectors.json')
     SOURCE_FILES = ('bin/gardener', 'sbin/gardener-install', 'README.md', 'common/machine_file.py',
-                    'common/kit_install.py', 'systemd/gardener.service', 'systemd/gardener.timer') + CHECKS + GATE
+                    'common/kit_install.py', 'common/branch_work.py', 'systemd/gardener.service', 'systemd/gardener.timer') + CHECKS + GATE
     EXECUTABLE = frozenset({'bin/gardener', 'sbin/gardener-install'} | set(CHECKS))
     PACKAGE = 'gardener'
     MODULES = ('__init__', 'cli', 'config', 'contract', 'judge', 'report', 'runner')

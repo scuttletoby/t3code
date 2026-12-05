@@ -490,27 +490,38 @@ describe("delegate_task narrowMcpProfile: a starter gives its sub-agent fewer to
       ),
   );
 
-  it.effect("a retry while the child is still being prepared is told so", () =>
-    run(
-      Effect.gen(function* () {
-        const h = yield* harness;
-        const held = yield* Deferred.make<void>();
-        const go = yield* Deferred.make<void>();
-        const first = yield* Effect.forkChild(
-          h.delegate("command:preparing", "review", false, {
-            whileStarted: Effect.andThen(Deferred.succeed(held, undefined), Deferred.await(go)),
-          }),
-        );
-        yield* Deferred.await(held);
-        const early = failureOf(
-          yield* Effect.exit(h.delegate("command:preparing", undefined, true)),
-        );
-        assert.include(early.message, "still being prepared");
-        yield* Deferred.succeed(go, undefined);
-        yield* Fiber.join(first);
-        yield* h.delegate("command:preparing", undefined, true);
-      }),
-    ),
+  // regression: a retry naming no pick was refused until the child's workspace was ready, though
+  // no pick keeps the first one on every other retry.
+  it.effect(
+    "a retry while the child is still being prepared keeps its pick; another pick is refused",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const h = yield* harness;
+          const held = yield* Deferred.make<void>();
+          const go = yield* Deferred.make<void>();
+          const first = yield* Effect.forkChild(
+            h.delegate("command:preparing", "review", false, {
+              whileStarted: Effect.andThen(Deferred.succeed(held, undefined), Deferred.await(go)),
+            }),
+          );
+          yield* Deferred.await(held);
+          yield* h.delegate("command:preparing", undefined, true);
+          yield* h.delegate("command:preparing", "review", true);
+          const other = failureOf(
+            yield* Effect.exit(h.delegate("command:preparing", "docs", true)),
+          );
+          assert.strictEqual(other.code, "invalid_request");
+          assert.include(other.message, "still being prepared");
+          yield* Deferred.succeed(go, undefined);
+          yield* Fiber.join(first);
+          // The retries took no share of the first call's hold: its pick stays recorded and applied.
+          const child = h.dispatched("command:preparing");
+          assert.strictEqual((yield* h.recorded)[child]?.profile, "review");
+          assert.strictEqual((yield* h.profileFor(lineageThread(child, PARENT))).name, "review");
+          yield* h.delegate("command:preparing", undefined, true);
+        }),
+      ),
   );
 
   it.effect("the plan read reads the pick too", () =>

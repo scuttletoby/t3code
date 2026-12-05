@@ -126,6 +126,12 @@ Each step is done by another agent than the author.
    - An override covers lens reads; it clears a blocker or major, and waives a required approach lens, only when its
      author is in the review block's `override_authors` (empty by default). An orchestrator's override never replaces
      the approach lens.
+   - **A vouch is only a vouch.** The orchestrator's override vouches for a read and nothing more: it never clears a
+     finding and never passes the round cap. While agents post as the owner's login, the gate cannot tell such a vouch
+     from a person's decision, so a project lists no login in `override_authors` until its agents post under their own
+     GitHub App identity: a listed login's override clears every lens report older than it, blockers too. Until then a
+     blocker or major is cleared only by a new lens round on a fixed head, or the owner decides (merges by hand or
+     closes the pull request); the gate's held line says so and never asks an agent for an override.
    - A note between rounds that is no lens report starts with `not a lens:` (COMMENTS.md).
    - **No round past the limit.** A fix after the last lens round (`lens_rounds` used up) that is not nit-only, for
      example a minor of the last round fixed in code with `minors: same-round`, gets no new lens round: the
@@ -137,12 +143,18 @@ Each step is done by another agent than the author.
    or dropped with a reason under "Left", and becomes an issue (with the project's labels) only as a real bug outside
    the pull request's scope. Blockers and majors are not minors: they are fixed before merge or the pull request is
    stuck. A project that sets `issue` does what `MINORS['issue']` says instead.
-9. **Ready:** the project's ready command (the queue config's `ready_command`) arms the head every lens read. A push
-   after it leaves auto-merge on: the queue only quotes `push_command` in its comments, and nothing turns auto-merge
-   off on a push. Only the required `head_check` keeps the new, unread head from merging; it needs the lenses again
-   (or an override). Merging the base in to resolve a conflict makes a new head too. A project that wants a push to
-   disarm makes its push command turn auto-merge off. A pull request that is only behind its base is left to the
-   queue, which updates it.
+9. **Ready:** the project's ready command (the queue config's `ready_command`) moves the head every lens read to
+   merge. Where it arms auto-merge (`gh pr merge --auto`), a push after it leaves auto-merge on: the queue only quotes
+   `push_command` in its comments, and nothing turns auto-merge off on a push. Only the required `head_check` keeps
+   the new, unread head from merging; it needs the lenses again (or an override). Where the gate's check is not
+   required (no gate caller, or a ruleset without it), nothing holds the head at merge time, so the ready command must
+   not arm auto-merge: an armed auto-merge merges once CI is green and never judges the head. The ready command is then
+   `review_kit.py merge` (README.md, "Merge"), which judges the head with the gate's rules at the base tip and merges
+   it, pinned to that head, only on a pass; a hold turns auto-merge off if anyone armed it. Another agent than the
+   author runs it from an up-to-date checkout of the base branch, never from the pull request's worktree: it reads its
+   settings and rules at the base tip and holds when its own code differs from the base tip's. Merging the base in to
+   resolve a conflict makes a new head too. A project that wants a push to disarm makes its push command turn
+   auto-merge off. A pull request that is only behind its base is left to the queue, which updates it.
 
 ## 4. Lenses
 

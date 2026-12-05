@@ -12,6 +12,12 @@ rounds, what happens to minors, the state question) and requiring the `state:` l
   python3 -I fork-kit/review/lib/review_kit.py plan  [--root DIR] [--settings FILE] (--base REF | --changes FILE|-)
   python3 -I fork-kit/review/lib/review_kit.py check [--root DIR] [--settings FILE] [--head SHA] FILE|-
   python3 -I fork-kit/review/lib/review_kit.py doc   [FILE]
+  python3 -I fork-kit/review/lib/review_kit.py merge [--settings FILE] --repo OWNER/NAME --pr N
+                                                     [--head SHA] [--required-lenses TEXT] [--dry-run]
+
+`merge` merges one pull request only when the head gate would pass its head now, judged by the gate's own code
+(lib/review_merge.py); anything else holds it (exit 1), turns auto-merge off and says why. It reads its settings at the
+base tip (FILE there) and runs only from an up-to-date checkout of the base branch.
 
 No state: every run reads the files again, so the same input gives the same output. A missing, empty, old or broken
 file gives a plain message and exit 2, never a traceback.
@@ -32,6 +38,7 @@ sys.path.insert(0, GATE)
 sys.path.insert(0, os.path.join(os.path.dirname(GATE), 'head-check'))
 import config as gate_config  # noqa: E402
 import head_check  # noqa: E402
+import pr_queue  # noqa: E402
 import review_config  # noqa: E402
 import lens  # noqa: E402
 import review_judge  # noqa: E402
@@ -158,10 +165,18 @@ def load_settings(root, path=None, base=None):
     return s, None
 
 
+def git(root, *a):
+    """git in the repository at `root` as the gate runs it: the queue's safe flags (no hooks, fsmonitor, commit-graph,
+    replace refs or attributes file) and its environment (no global or system config, none of the caller's GIT_DIR,
+    GIT_REPLACE_REF_BASE and the like). A `refs/replace` entry or a ~/.gitconfig then cannot make the kit read another
+    config than the gate reads."""
+    return subprocess.run(['git', *head_check.GIT_SAFE, '-C', root, *a], capture_output=True,
+                          env=pr_queue.git_env(os.environ))
+
+
 def commit_of(root, ref):
     """The full sha of the commit `ref` names in the repository at `root`; Problem when it names none."""
-    r = subprocess.run(['git', '-C', root, 'rev-parse', '--verify', '--quiet', '--end-of-options', f'{ref}^{{commit}}'],
-                       capture_output=True)
+    r = git(root, 'rev-parse', '--verify', '--quiet', '--end-of-options', f'{ref}^{{commit}}')
     sha = r.stdout.decode('ascii', 'replace').strip()
     if r.returncode != 0 or not head_check.SHA.fullmatch(sha):
         raise Problem(f'{ref} is not a commit in {root}')
@@ -177,12 +192,12 @@ def base_file(root, base, rel):
     git failure (a missing tree or blob, a partial clone offline) is a Problem: the file is there, so judging as if it
     were not would advise fewer lenses than the gate asks."""
     path = head_check.repo_path(rel)
-    r = subprocess.run(['git', '-C', root, 'ls-tree', '-z', '--full-tree', base, '--', path], capture_output=True)
+    r = git(root, 'ls-tree', '-z', '--full-tree', base, '--', path)
     if r.returncode != 0:
         raise Problem(f'git cannot read the tree of {base[:12]} in {root} to find {rel}: {_git_said(r)}')
     if not r.stdout:
         return None
-    r = subprocess.run(['git', '-C', root, 'show', f'{base}:{path}'], capture_output=True)
+    r = git(root, 'show', f'{base}:{path}')
     if r.returncode != 0:
         raise Problem(f'{rel} is in {base[:12]} but git cannot read it: {_git_said(r)}; fetch the missing objects '
                       f'(or run from a full clone) and plan again')
@@ -190,12 +205,11 @@ def base_file(root, base, rel):
 
 
 def other_settings(root, base=None):
-    """Files in `.github` named like kit settings under another name (the fork's `fork-review-kit.json`): the plan
+    """Files in `.github` named like kit settings under another name (a project's `<name>-review-kit.json`): the plan
     names them when it found no settings and no queue config, as the likely missing --settings. With `base` (a full
     sha), the files of that commit's `.github`, read with git."""
     if base:
-        r = subprocess.run(['git', '-C', root, 'ls-tree', '-z', '--name-only', '--full-tree', base, '--', '.github/'],
-                           capture_output=True)
+        r = git(root, 'ls-tree', '-z', '--name-only', '--full-tree', base, '--', '.github/')
         if r.returncode != 0:
             raise Problem(f'git cannot read the tree of {base[:12]} in {root}: {_git_said(r)}')
         names = [os.fsdecode(n) for n in r.stdout.split(b'\0') if n]
@@ -234,8 +248,7 @@ def load_queue_config(root, settings, base=None):
 def git_dir(root):
     """The repository's common git folder (a linked worktree's too): where its objects, `shallow` and `info/grafts`
     are."""
-    r = subprocess.run(['git', '-C', root, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-                       capture_output=True)
+    r = git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir')
     if r.returncode != 0:
         raise Problem(f'{root} is not in a git repository: {r.stderr.decode("utf-8", "replace").strip()}')
     return os.fsdecode(r.stdout.rstrip(b'\n'))
@@ -453,11 +466,31 @@ def _args(argv, flags, positional=0):
     return opts, rest
 
 
+def merge_command(argv, out):
+    """`merge`: review_merge.merge (0 merged, 1 held). The kit settings (`--settings`, else the default file) are read
+    at the base tip by review_merge, never from the working tree: a pull request's checkout cannot pick its config."""
+    dry_run = '--dry-run' in argv
+    opts, _ = _args([a for a in argv if a != '--dry-run'], ('--settings', '--repo', '--pr', '--head', '--required-lenses'))
+    for need in ('--repo', '--pr'):
+        if need not in opts:
+            raise Problem(f'merge needs {need}')
+    if not re.fullmatch(r'[1-9][0-9]{0,9}', opts['--pr']):
+        raise Problem(f'--pr {opts["--pr"]!r} is not a pull request number')
+    if os.path.dirname(os.path.abspath(__file__)) not in sys.path:   # python3 -I does not add the script's folder
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import review_merge   # imports the gate's head_gate too: only this command needs it
+    return review_merge.merge(opts['--repo'], int(opts['--pr']), opts.get('--settings'),
+                              opts.get('--required-lenses', ''), opts.get('--head'), dry_run,
+                              out=lambda line: print(line, file=out))
+
+
 def main(argv, out=sys.stdout):
-    if not argv or argv[0] not in ('plan', 'check', 'doc'):
+    if not argv or argv[0] not in ('plan', 'check', 'doc', 'merge'):
         print(__doc__.split('\n\n')[2], file=out)
         return 2
     cmd, argv = argv[0], argv[1:]
+    if cmd == 'merge':
+        return merge_command(argv, out)
     if cmd == 'doc':
         _, rest = _args(argv, (), 1)
         text = read_text(rest[0] if rest else DOC, 'the comment format doc')

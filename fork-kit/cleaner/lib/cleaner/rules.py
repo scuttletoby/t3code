@@ -1,4 +1,4 @@
-"""The four rules: `worktrees`, `docker`, `tmp` and `agent-scratch`. A rule only names what it wants gone and why; whether a path
+"""The rules: `worktrees`, `docker`, `tmp` and `agent-scratch` here, `compress-cold`, `dedupe` and `idle` in their own modules. A rule only names what it wants gone and why; whether a path
 may go at all is the guard's answer (guard.py), and every rule asks it.
 
 `plan` reads and decides, and changes nothing. `recheck` reads everything about one item again, just before its
@@ -6,7 +6,9 @@ delete. `delete` is the only code in the kit that removes anything.
 """
 import calendar, errno, fnmatch, hashlib, json, os, re, shutil, stat, sys, time
 
-from . import compress, dedupe, guard
+import branch_work  # fork-kit/common, on the path beside machine_file
+
+from . import compress, dedupe, guard, idle
 from .config import matches, must_keep_match
 from .facts import (DELETED, Unreadable, Untouched, default_branch, elsewhere, git, git_code, local_branches, local_tags,
                     lonely, merged_seconds, origin_url, orphaned_worktree, present, reflog, remote_refs, remote_urls,
@@ -19,6 +21,13 @@ DAY = 86400
 TMP_NEVER = ('.*', 'claude-*', 'tmux-*', 'ssh-*', 'systemd-private-*', 'snap-private-tmp', 'snap.*', 'lost+found')
 ANONYMOUS = re.compile(r'^[0-9a-f]{64}$')       # the name Docker gives a volume nobody named
 EMPTY_PRS = {'merged': [], 'closed': [], 'open': []}
+# A URL as git uses it for a fetch that is GitHub's: its own host exactly (no gist., no ssh., no port), https or
+# ssh (no remote helper such as persistent-https://, no plain http), and a path that is only <owner>/<name>.
+GITHUB_USED = re.compile(r'^(?:(?:https|ssh)://(?:[^@/?#]*@)?github\.com/|(?:[^@/:]*@)?github\.com:)'
+                         r'([^/?#:]+/[^/?#:]+?)(?:\.git)?/?$', re.IGNORECASE)
+# The test hook: a URL root that stands for https://github.com/ (the test fixture's `github.invalid` stand-in). None
+# outside the tests: nothing a user configures sets it.
+TEST_GITHUB_ROOT = None
 GITHUB_URL = re.compile(r'^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+?)(?:\.git)?/?$')
 # In a worktree's own git folder: files the commands of somebody working in it write (`fetch` writes FETCH_HEAD).
 USE_MARKS = ('HEAD', 'index', 'ORIG_HEAD', 'FETCH_HEAD', 'COMMIT_EDITMSG')
@@ -902,6 +911,81 @@ def tree_kind(path):
     return 'clone' if stat.S_ISDIR(dot.st_mode) else 'worktree' if stat.S_ISREG(dot.st_mode) else None
 
 
+def ended_refusal(cfg, facts, path, head, here, ended, out):
+    """Why a worktree or clone whose branch some merged or closed pull request (`ended`: [(row, word)]) has stays;
+    None when one of them finishes it, with `out['why']` naming it. `here`: the listed heads this folder has."""
+    holding = []
+    for row, word in ended:
+        oid = row['headRefOid']
+        if oid != head:
+            if oid not in here:
+                continue                # GitHub's head is a commit this folder does not have: nothing to compare
+            if git_code(path, 'merge-base', '--is-ancestor', head, oid) != 0:
+                continue
+        holding.append((row, word))
+    if not holding:
+        word = 'merged' if any(w == 'merged' for _, w in ended) else 'closed'
+        return Refusal(f'commits not in the {word} PR', f'HEAD is not in {numbers([r for r, _ in ended])}')
+    times = [merged_seconds(row, 'mergedAt' if word == 'merged' else 'closedAt') for row, word in holding]
+    if None in times:
+        late = [(r, w) for (r, w), t in zip(holding, times) if t is None]
+        what = 'merge' if late[0][1] == 'merged' else 'close'
+        return Refusal('could not read', f'GitHub (no {what} time for {numbers([r for r, _ in late])})')
+    rows, word = [r for r, _ in holding], holding[times.index(max(times))][1]
+    age = facts.now - max(times)
+    if age < cfg.merged_hours * 3600:
+        return Refusal(f'{word} under {cfg.merged_hours} h ago', f'{numbers(rows)} {word} {int(max(age, 0) // 3600)} h ago')
+    out['why'] = f'{numbers(rows)} {word} {days_text(int(age // DAY))} ago, nothing in it that is only here'
+    return None
+
+
+def origin_here(path):
+    """The `origin on this machine` refusal: a URL git really uses for `origin` (after the user's insteadOf rules,
+    each url and pushurl) is a folder or host on this machine, so what it answers is not GitHub's. None when every
+    one is on another machine."""
+    local = [url for url in remote_urls(path, 'origin') if not elsewhere(url)]
+    return Refusal('origin on this machine', f'{local[0]}: what it has does not count as on GitHub') if local else None
+
+
+def on_github(url, github):
+    """True when `url`, as git uses it for a fetch (after insteadOf), is the repository on GitHub itself: host exactly
+    github.com, https or ssh (scp form too), path exactly its owner/name. Another host whose path ends in owner/name (a
+    mirror, GitHub Enterprise, a proxy path), gist.github.com, a remote helper or a fork does not count."""
+    url = url.strip()
+    if TEST_GITHUB_ROOT and url.startswith(TEST_GITHUB_ROOT):
+        url = 'https://github.com/' + url[len(TEST_GITHUB_ROOT):]
+    found = GITHUB_USED.match(url)
+    return bool(found) and found.group(1).lower() == github.lower()
+
+
+def pushed_refusal(path, github, branch, head, default):
+    """`pushedToDefault` (#855): why a branch no pull request ended stays, or None when GitHub's default branch holds
+    its HEAD right now. GitHub's answer is live (`git ls-remote`): the clone's remote-tracking ref may be stale, and a
+    commit this folder does not have cannot be compared (a fetch brings it). `ls-remote` asks the first URL git uses
+    for origin, after insteadOf, while the folder was matched to the repository by the last one as written: so the
+    answer counts only when every URL git uses is on another machine and every one, as written and as used, is this
+    repository on github.com (not a mirror here or on another host, not a fork). What `core.sshCommand`, GIT_SSH or an
+    ssh Host alias does with a github.com URL is not checked (as on the clone and branch paths)."""
+    here = origin_here(path)
+    if here is not None:  # pushed: origin here
+        return here
+    written = git(path, 'config', '--get-all', 'remote.origin.url').splitlines()
+    used = git(path, 'remote', 'get-url', '--all', 'origin').splitlines()
+    other = [url for url in written if not same_repo(url, github)] + [url for url in used if not on_github(url, github)]
+    if other:  # pushed: another repository
+        return Refusal('origin not this repository', f'{other[0]}: what it answers is not {default} of {github}')
+    main = remote_refs(path, 'origin', '--heads').get('refs/heads/' + default)
+    if main is None:
+        raise Unreadable(f'ls-remote: origin has no branch {default}')
+    if main not in present(path, [main]):
+        return Refusal('not in the default branch', f'no pull request has {branch}, and {default} on GitHub '
+                       f'({main[:10]}) is a commit this folder does not have (git fetch)')
+    if git_code(path, 'merge-base', '--is-ancestor', head, main) != 0:
+        return Refusal('not in the default branch', f'no pull request has {branch}, and {head[:10]} is not in '
+                       f'{default} on GitHub')
+    return None
+
+
 def tree_refusal(cfg, facts, repo, path, kind, prs, out):
     """Why a worktree or clone of the listed repository stays; None when it may go. Raises Unreadable when git
     cannot answer. `out` gets the pull request it is finished by ('why') and the look at its files ('look')."""
@@ -935,41 +1019,58 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
         return Refusal('open PR', numbers(opened))
     # A branch other pull requests merge into (main, or the lower branch of a stack) is not finished by one of them,
     # and nor is GitHub's default branch, even when no pull request in the list merges into it.
-    if branch == default_branch(path):
+    default = default_branch(path)
+    if branch == default:
         return Refusal('base branch', f'{branch} is the default branch on GitHub')
     based = [row for row in prs['open'] + prs['merged'] if row['baseRefName'] == branch]
     if based:
         return Refusal('base branch', f'pull requests merge into {branch}: {numbers(based)}')
+    # The rule the gardener reads too (fork-kit/common/branch_work.py): a branch that never got a commit of its own
+    # (a worktree only made, or rebased onto the base) is no pull request's work, whatever has its name; one whose
+    # tip is the head of a merged or closed pull request of this repository is that pull request's work, but only
+    # outside the base: a worktree made from main whose tip such a head happens to be is still no work. Outside means
+    # git says "not in" for each of origin's and the local base branch that exists; no base branch, or no answer, keeps.
+    # In a shallow clone git can wrongly say "not in" for a pull request's head that main does hold (the history that
+    # links them was not fetched). That is harmless: it only lets the branch on to the checks below, which still need
+    # a pull request named like the branch and ended, a clean tree, no refs of its own, and the rest. With
+    # `pushedToDefault` on, a branch no pull request names skips that need (#1381), so there no pull request's head
+    # counts: a branch with no commits of its own stays, whatever GitHub's default branch holds.
+    ended = [(row, word) for word in ('merged', 'closed') for row in prs[word]
+             if row['headRefName'] == branch and not row['isCrossRepository']]
+    upstream = git(path, 'for-each-ref', '--format=%(upstream)', f'refs/heads/{branch}').strip()
+    subjects = git(path, 'reflog', 'show', '--format=%gs', f'refs/heads/{branch}').splitlines()
+    bases = [ref for ref in (f'refs/remotes/origin/{default}', f'refs/heads/{default}')
+             if git_code(path, 'rev-parse', '-q', '--verify', f'{ref}^{{commit}}') == 0]
+    outside = bool(bases) and all(git_code(path, 'merge-base', '--is-ancestor', head, ref) == 1 for ref in bases)
+    named = bool(ended) or not repo.pushed_to_default
+    heads = {row['headRefOid'] for word in ('merged', 'closed') for row in prs[word]
+             if not row['isCrossRepository']} if outside and named else set()
+    if branch_work.own_commits(subjects, upstream, default, head, heads) is False:
+        doubt = branch_work.no_work_doubt(subjects, default)
+        if doubt:
+            return Refusal('reflog cannot tell', f'{branch}: no commit of its own in its reflog, but {doubt}')
+        tip = (f'there is no {default} here to compare its tip with' if not bases else
+               f'its tip is in {default}' if not outside else
+               'its tip is no merged or closed pull request\'s head' if named else
+               'no pull request has the branch (pushedToDefault counts no other pull request\'s head)')
+        return Refusal('no commits of its own', f'{branch} was only made, rebased or moved here, and {tip}')
+    here = present(path, [row['headRefOid'] for row in prs['merged'] + prs['closed'] + prs['open']])
     # Only a pull request from this repository: a fork's "main" is not this repository's main. One closed without a
     # merge finishes it too (#982): its head stays on GitHub (refs/pull/<n>/head) and `git worktree remove` leaves the
     # branch in the clone; every check below still keeps what is only here.
-    ended = [(row, word) for word in ('merged', 'closed') for row in prs[word]
-             if row['headRefName'] == branch and not row['isCrossRepository']]
     if not ended:
-        return Refusal('no merged PR', f'no merged or closed pull request of this repository has the branch {branch}')
-    here = present(path, [row['headRefOid'] for row in prs['merged'] + prs['closed'] + prs['open']])
-    holding = []
-    for row, word in ended:
-        oid = row['headRefOid']
-        if oid != head:
-            if oid not in here:
-                continue                # GitHub's head is a commit this folder does not have: nothing to compare
-            if git_code(path, 'merge-base', '--is-ancestor', head, oid) != 0:
-                continue
-        holding.append((row, word))
-    if not holding:
-        word = 'merged' if any(w == 'merged' for _, w in ended) else 'closed'
-        return Refusal(f'commits not in the {word} PR', f'HEAD is not in {numbers([r for r, _ in ended])}')
-    times = [merged_seconds(row, 'mergedAt' if word == 'merged' else 'closedAt') for row, word in holding]
-    if None in times:
-        late = [(r, w) for (r, w), t in zip(holding, times) if t is None]
-        what = 'merge' if late[0][1] == 'merged' else 'close'
-        return Refusal('could not read', f'GitHub (no {what} time for {numbers([r for r, _ in late])})')
-    rows, word = [r for r, _ in holding], holding[times.index(max(times))][1]
-    age = facts.now - max(times)
-    if age < cfg.merged_hours * 3600:
-        return Refusal(f'{word} under {cfg.merged_hours} h ago', f'{numbers(rows)} {word} {int(max(age, 0) // 3600)} h ago')
-    out['why'] = f'{numbers(rows)} {word} {days_text(int(age // DAY))} ago, nothing in it that is only here'
+        # `pushedToDefault`: in this repository work also lands on the default branch by a push, with no pull
+        # request at all (#855). Such a branch is finished when GitHub's default branch holds its HEAD right now.
+        if not repo.pushed_to_default:
+            return Refusal('no merged PR', f'no merged or closed pull request of this repository has the branch {branch}')
+        refusal = pushed_refusal(path, repo.github, branch, head, default)
+        if refusal is not None:
+            return refusal
+        out['why'] = f'its HEAD is in {default} on GitHub (pushed there, no pull request), nothing in it that is only here'
+    else:
+        refusal = ended_refusal(cfg, facts, path, head, here, ended, out)
+        if refusal is not None:
+            return refusal
 
     changed, ignored = [], []
     fields = git(path, 'status', '--porcelain', '-z', '--untracked-files=normal', '--ignored=matching').split('\0')
@@ -1017,9 +1118,9 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
         # Removing a clone removes every branch, tag and log in it. GitHub has a commit when a branch or tag there
         # holds it right now (`git ls-remote`) or a pull request does; the clone's own remote-tracking refs may be
         # stale and do not count.
-        local = [url for url in remote_urls(path, 'origin') if not elsewhere(url)]
-        if local:  # origin here
-            return Refusal('origin on this machine', f'{local[0]}: what it has does not count as on GitHub')
+        here_refusal = origin_here(path)
+        if here_refusal is not None:  # origin here
+            return here_refusal
         refs = remote_refs(path, 'origin', '--heads', '--tags')
         has = sorted(here | present(path, refs.values()))
         alone = lonely(path, ['--all', '--reflog'], has)
@@ -1140,6 +1241,32 @@ def plan_worktrees(cfg, facts, plan, measure):
                 plan.items.append(Item(kind, path, 'worktrees', why, look.size, look))
             if kind == 'clone' and repo.merged_branches and refusal is not None:   # a clone that goes takes its branches
                 plan_branches(cfg, facts, repo, path, plan)
+        for clone in repo.clones:
+            plan_clone_branches(cfg, facts, repo, clone, plan)
+
+
+def plan_clone_branches(cfg, facts, repo, clone, plan):
+    """The merged branches of a clone `clones` names (the clone the worktrees in root were made from): the clone
+    itself is never a candidate, only its branches, on the same checks as those of a clone in root."""
+    refusal = other_clone_refusal(repo, clone)
+    if refusal is not None:
+        plan.kept.append(Kept(f'branches in {clone}', 'worktrees', refusal.code, refusal.detail, 0))
+        return
+    plan_branches(cfg, facts, repo, clone, plan)
+
+
+def other_clone_refusal(repo, clone):
+    """Why the branches of a clone `clones` names are not looked at: it is not a full clone (missing, a worktree,
+    a plain folder), git cannot read it, or its origin is another repository. None when they are."""
+    try:
+        if tree_kind(clone) != 'clone':
+            return Refusal('not a clone', 'no .git folder there (gone, a worktree or a plain folder)')
+        origin = origin_url(clone)
+    except Unreadable as ex:
+        return Refusal('could not read', f'git: {ex}')
+    if not same_repo(origin, repo.github):
+        return Refusal('another repository', f'its origin is {origin or "not set"}, not {repo.github}')
+    return None
 
 
 def recheck_tree(cfg, facts, item):
@@ -1175,8 +1302,8 @@ def delete_clone(item):
 
 # --- merged branches (the worktrees rule, `mergedBranches`) --------------------------------------------------------
 # `git worktree remove` leaves the worktree's branch in its clone. With `mergedBranches` on, a later run deletes such
-# a branch of a clone directly in the root once it is finished the way a worktree is, and once nothing it or its
-# reflog names would be lost: every one of those commits is on GitHub right now.
+# a branch of a clone directly in the root, or of a clone `clones` names, once it is finished the way a worktree is,
+# and once nothing it or its reflog names would be lost: every one of those commits is on GitHub right now.
 def branch_label(clone, branch):
     return f'branch {branch} in {clone}'
 
@@ -1286,9 +1413,8 @@ def branch_answers(cfg, facts, repo, clone, only=None):
     if not branches:
         return []
     refusal = clone_keeps(cfg, clone)
-    here_urls = [url for url in remote_urls(clone, 'origin') if not elsewhere(url)] if refusal is None else []
-    if here_urls:
-        refusal = Refusal('origin on this machine', f'{here_urls[0]}: what it has does not count as on GitHub')
+    if refusal is None:
+        refusal = origin_here(clone)  # branch: origin here
     if refusal is not None:
         return [(name, oid, refusal, '') for name, oid in sorted(branches.items())]
     prs = facts.prs(repo.github)
@@ -1336,7 +1462,7 @@ def recheck_branch(cfg, facts, item):
     """The branch read again: the commit it points at now is the one the delete removes it at, and the one its log
     line names. Several repositories may share one folder: the one whose clone it is judges it."""
     for repo in cfg.repos:
-        if repo.root == os.path.dirname(item.path) and repo.merged_branches:
+        if (repo.root == os.path.dirname(item.path) or item.path in repo.clones) and repo.merged_branches:
             try:
                 if tree_kind(item.path) != 'clone':
                     return Refusal('not a candidate', 'no longer a clone')
@@ -1352,7 +1478,7 @@ def recheck_branch(cfg, facts, item):
                 item.why = branch_why(why, item.oid)
             return refusal
     return Refusal('not a candidate', 'no repository in the machine file that deletes merged branches in this folder '
-                   'has this clone')
+                   'or names it in clones has this clone')
 
 
 def delete_branch(item):
@@ -1363,7 +1489,7 @@ def delete_branch(item):
 # The rules, by the name each one writes on what it plans: the one list of them. The disk report (report.py) needs
 # a class for each (config.CLASSES), and report.test.py fails for a rule here that has none.
 RULES = {'worktrees': plan_worktrees, 'docker': plan_docker, 'tmp': plan_tmp, SCRATCH: plan_scratch,
-         compress.RULE: compress.plan_compress, dedupe.RULE: dedupe.plan_dedupe}
+         compress.RULE: compress.plan_compress, dedupe.RULE: dedupe.plan_dedupe, idle.RULE: idle.plan_idle}
 # Kinds whose step never leaves a path half gone (compress.py: the original or its checked copy is always there;
 # dedupe.py: every name holds a whole file, one rename replaces a duplicate by its link, and a part is one more name
 # of a file; a branch: one git step on a ref, and its clone stays), so the journal of deletes in progress does not
@@ -1395,6 +1521,8 @@ def recheck(cfg, facts, item):
         return compress.recheck(cfg, facts, item)
     if item.kind in ('dedupe', 'link-part'):
         return dedupe.recheck(cfg, facts, item)
+    if item.rule == idle.RULE:
+        return idle.recheck(cfg, facts, item)
     if item.kind == 'session':
         if not cfg.session_parent(os.path.dirname(item.path)):
             return Refusal('not a candidate', 'not a session folder of the agent-scratch root of the machine file')

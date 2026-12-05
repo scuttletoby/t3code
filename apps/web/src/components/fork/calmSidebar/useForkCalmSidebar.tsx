@@ -1,7 +1,7 @@
 /**
- * Fork (calm sidebar): the sidebar's calm view (rules: calmSidebar.logic.ts), one seam line per
- * part: `sidebarInput` (the list's input without calm's rows; `{}` while off), `topRows` (role rows
- * and the Other threads group, or the hint) and `roleThread` (a role row's menu).
+ * Fork (calm sidebar): the calm view (calmSidebar.logic.ts), one seam line per part: `sidebarInput`
+ * (the threads without the top rows, and those rows as `forkTop` for upstream's list data, `{}`
+ * while off) and `topRows`. With calm off, a kept assistant's thread is still drawn on top.
  */
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { useAtomValue } from "@effect/atom-react";
@@ -15,11 +15,14 @@ import { filterSidebarV2VisibleThreads } from "../../Sidebar.logic";
 import { CalmSidebarTop, type CalmRowSection } from "./CalmSidebarTop";
 import {
   calmHiddenKeys,
+  calmListRows,
   calmSidebarView,
   calmThreadKey,
+  includeKeptAssistants,
   type CalmSidebarView,
 } from "./calmSidebar.logic";
-import { forkThreadRolesAtom } from "./threadRolesAtom";
+import type { Top } from "./calmSidebarList";
+import { forkAssistantOnAtom, forkThreadRolesAtom } from "./threadRolesAtom";
 // Installs the Role entry's reads and saves for both thread menus (threadRoleMenu.ts).
 import "./threadRoleMenuRuntime";
 
@@ -27,7 +30,6 @@ import "./threadRoleMenuRuntime";
 export const CALM_OTHER_EXPANDED_KEY = "t3code:fork:calm-sidebar:other-expanded";
 
 const EMPTY_THREADS: ReadonlyArray<EnvironmentThreadShell> = [];
-const NO_ROLE_THREADS: ReadonlyMap<string, EnvironmentThreadShell> = new Map();
 
 export type RenderCalmRow = (thread: EnvironmentThreadShell, section: CalmRowSection) => ReactNode;
 
@@ -35,9 +37,10 @@ export interface ForkCalmSidebar {
   readonly view: CalmSidebarView;
   readonly sidebarInput: (routeRowThreadKey: string | null) => {
     readonly threads?: ReadonlyArray<EnvironmentThreadShell>;
+    /** The role rows, in drawn order, for upstream's list data (calmSidebarList.ts). */
+    readonly forkTop?: Top;
   };
   readonly topRows: (render: RenderCalmRow) => ReadonlyArray<ReactNode>;
-  readonly roleThread: (threadKey: string) => EnvironmentThreadShell | undefined;
 }
 
 export function useForkCalmSidebar(input: {
@@ -47,31 +50,39 @@ export function useForkCalmSidebar(input: {
 }): ForkCalmSidebar {
   const enabled = useClientSettings((settings) => settings.calmSidebarEnabled);
   const roles = useAtomValue(forkThreadRolesAtom);
+  const assistantOn = useAtomValue(forkAssistantOnAtom);
   const delegatedUnderParent = useDelegatedUnderParent();
   const [expanded, setExpanded] = useLocalStorage(CALM_OTHER_EXPANDED_KEY, false, Schema.Boolean);
   const view = calmSidebarView({
     visible: enabled
-      ? filterSidebarV2VisibleThreads(
+      ? includeKeptAssistants(
+          filterSidebarV2VisibleThreads(
+            input.listedThreads,
+            input.scopedProjectKeys,
+            delegatedUnderParent,
+          ),
           input.listedThreads,
-          input.scopedProjectKeys,
-          delegatedUnderParent,
+          roles,
+          assistantOn,
         )
-      : EMPTY_THREADS,
+      : assistantOn.size === 0
+        ? EMPTY_THREADS
+        : input.listedThreads,
     roles,
+    assistantOn,
     enabled,
     searching: input.isSearchingThreads,
   });
-  const roleThreads =
-    view.kind === "calm"
-      ? new Map(view.roleRows.map((row) => [calmThreadKey(row.thread), row.thread] as const))
-      : NO_ROLE_THREADS;
   return {
     view,
     sidebarInput: (routeRowThreadKey) => {
       const hidden = calmHiddenKeys(view, expanded, routeRowThreadKey);
       return hidden.size === 0
         ? {}
-        : { threads: input.listedThreads.filter((thread) => !hidden.has(calmThreadKey(thread))) };
+        : {
+            threads: input.listedThreads.filter((thread) => !hidden.has(calmThreadKey(thread))),
+            forkTop: calmListRows(view),
+          };
     },
     topRows: (render) =>
       view.kind === "off"
@@ -85,6 +96,5 @@ export function useForkCalmSidebar(input: {
               render={render}
             />,
           ],
-    roleThread: (threadKey) => roleThreads.get(threadKey),
   };
 }

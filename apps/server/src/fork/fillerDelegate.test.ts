@@ -5,6 +5,7 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   type OrchestratorMcpDelegateTaskInput,
+  OrchestratorMcpFailure,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -15,6 +16,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
+import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
+import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientRequest, HttpRouter, HttpServerRequest } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
@@ -22,7 +25,9 @@ import * as ServerConfig from "../config.ts";
 import * as ServerHttp from "../http.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
 
@@ -258,14 +263,27 @@ const layerFakeAuth = Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
 } as unknown as EnvironmentAuth.EnvironmentAuth["Service"]);
 
 interface Store {
-  /** null: the parent is gone; else its run. */
-  shell: { activeRunId: string | null; settled?: boolean } | null;
+  /** null: the parent is gone; else its run (archived: its records stay). */
+  shell: { activeRunId: string | null; settled?: boolean; archived?: boolean } | null;
   dispatched: Array<{ readonly commandId: string }>;
   calls: Array<Record<string, unknown>>;
   /** Tasks delegate_task started, by request id (their ids derived as the server derives them). */
   tasks?: Map<string, string>;
   /** Command ids whose receipt is "rejected". */
   rejected?: Set<string>;
+  /** The links T3 lists, by status; undefined: the listing fails. */
+  links?: ReadonlyArray<{ environmentId: string; label: string; status: string }> | undefined;
+  /** t3_environment_read's answer per environment id; a missing one is refused as unreachable. */
+  memory?: Record<string, unknown>;
+  /** The environment ids t3_environment_read was asked for, in order. */
+  memoryAsked?: Array<string>;
+  /** Optional resolved selection returned by delegate_task and stored on the subagent record. */
+  resolved?: {
+    readonly driver?: string;
+    readonly providerInstanceId: string;
+    readonly model: string;
+    readonly options?: ReadonlyArray<{ readonly id: string; readonly value: string }>;
+  };
 }
 
 const liveChild = {
@@ -287,7 +305,7 @@ const layerStore = (store: Store) =>
             ? null
             : ({
                 deletedAt: null,
-                archivedAt: null,
+                archivedAt: store.shell.archived === true ? "2026-11-30T00:00:00.000Z" : null,
                 providerInstanceId: "claudeAgent",
                 activeRunId: store.shell.activeRunId,
                 settledOverride: store.shell.settled === true ? "settled" : null,
@@ -301,6 +319,20 @@ const layerStore = (store: Store) =>
               ...liveChild,
               id,
               childThreadId: null,
+              ...(store.resolved === undefined
+                ? {}
+                : {
+                    driver: store.resolved.driver ?? "claudeAgent",
+                    providerInstanceId: store.resolved.providerInstanceId,
+                    model: store.resolved.model,
+                    modelSelection: {
+                      instanceId: store.resolved.providerInstanceId,
+                      model: store.resolved.model,
+                      ...(store.resolved.options === undefined
+                        ? {}
+                        : { options: store.resolved.options }),
+                    },
+                  }),
             })),
           ],
         } as never),
@@ -311,6 +343,19 @@ const layerStore = (store: Store) =>
           store.shell = { activeRunId: "run:woken" };
           return {} as never;
         }),
+    }),
+    Layer.mock(PeerLinks.PeerLinks)({
+      list: Effect.suspend(() =>
+        store.links === undefined
+          ? Effect.fail("links down" as never)
+          : Effect.succeed(
+              store.links.map((link) => ({
+                ...link,
+                urls: ["https://secret.invalid"],
+                expiresAt: null,
+              })) as never,
+            ),
+      ),
     }),
     Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({
       getByCommandId: (commandId: string) =>
@@ -331,18 +376,50 @@ const layerStore = (store: Store) =>
 const fakeMcp = (store: Store): FillerDelegate.FillerMcp => ({
   callTool: (request) =>
     Effect.sync(() => {
+      if (request.name === "t3_environment_read") {
+        const environment = String(request.arguments.environmentId);
+        (store.memoryAsked ??= []).push(environment);
+        const answer = store.memory?.[environment];
+        return answer === undefined
+          ? ({ isError: true, content: [{ type: "text", text: "unreachable" }] } as never)
+          : ({ content: [], structuredContent: answer } as never);
+      }
       store.calls.push(request.arguments);
       if (store.shell?.activeRunId == null) {
+        // The MCP server's shape for a "return"-mode failure: no structuredContent, the encoded failure as text.
         return {
           isError: true,
-          content: [{ type: "text", text: "no run" }],
-          structuredContent: { code: "parent_not_active", message: "no run" },
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                _tag: "OrchestratorMcpFailure",
+                code: "parent_not_active",
+                message: "no run",
+              }),
+            },
+          ],
         } as never;
       }
       const requestId = String(request.arguments.clientRequestId);
       const taskId = FillerDelegate.fillerCommands(parentId, requestId)[0]!.taskId;
       (store.tasks ??= new Map()).set(requestId, taskId);
-      return { content: [], structuredContent: { taskId, childThreadId: null } } as never;
+      return {
+        content: [],
+        structuredContent: {
+          taskId,
+          childThreadId: null,
+          ...(store.resolved === undefined
+            ? {}
+            : {
+                providerInstanceId: store.resolved.providerInstanceId,
+                model: store.resolved.model,
+                ...(store.resolved.options === undefined
+                  ? {}
+                  : { options: store.resolved.options }),
+              }),
+        },
+      } as never;
     }),
 });
 
@@ -369,6 +446,7 @@ const serve = (store: Store) =>
     );
     const client = Context.get(services, HttpClient.HttpClient);
     const path0 = FillerDelegate.FILLER_DELEGATE_PATH;
+    const memoryPath = FillerDelegate.FILLER_MEMORY_PATH;
     return {
       post: (headers: Record<string, string>, body: unknown) =>
         client
@@ -385,6 +463,14 @@ const serve = (store: Store) =>
               HttpClientRequest.bodyText(typeof body === "string" ? body : JSON.stringify(body)),
             ),
           )
+          .pipe(Effect.flatMap((r) => Effect.map(r.text, (text) => ({ status: r.status, text })))),
+      links: (headers: Record<string, string>) =>
+        client
+          .execute(HttpClientRequest.get(FillerDelegate.FILLER_LINKS_PATH, { headers }))
+          .pipe(Effect.flatMap((r) => Effect.map(r.text, (text) => ({ status: r.status, text })))),
+      memory: (headers: Record<string, string>, query: string) =>
+        client
+          .execute(HttpClientRequest.get(`${memoryPath}${query}`, { headers }))
           .pipe(Effect.flatMap((r) => Effect.map(r.text, (text) => ({ status: r.status, text })))),
       get: (headers: Record<string, string>, query = `?parentThreadId=${parentId}`) =>
         client
@@ -411,6 +497,147 @@ const provided = <A, E>(
 
 const operate = { authorization: "Bearer operate" };
 
+describe("a machine's memory from its t3_environment_read answer", () => {
+  const answer = (structuredContent: unknown) =>
+    ({ content: [], structuredContent }) as unknown as McpSchema.CallToolResult;
+  it("reads bytes first, else an older build's GB, and marks an answer without either as no memory", () => {
+    const bytes = { hostResources: { availableMemoryBytes: 2048 * 1024 * 1024 } };
+    expect(FillerDelegate.memoryOf("e", answer(bytes))).toEqual({
+      environmentId: "e",
+      availableMb: 2048,
+    });
+    const older = { memoryAvailableGb: 1.5, memoryTotalGb: 4, pressure: { memory: "severe" } };
+    expect(FillerDelegate.memoryOf("e", answer({ machine: older }))).toEqual({
+      environmentId: "e",
+      availableMb: 1500,
+      totalMb: 4000,
+      pressure: "severe",
+    });
+    expect(FillerDelegate.memoryOf("e", answer({ placement: { labels: [] } }))).toEqual({
+      environmentId: "e",
+      error: "no memory in its answer",
+      noMemory: true,
+    });
+    expect(
+      FillerDelegate.memoryOf("e", {
+        isError: true,
+        content: [{ type: "text", text: "capability_denied" }],
+      } as unknown as McpSchema.CallToolResult),
+    ).toEqual({ environmentId: "e", error: "capability_denied" });
+  });
+});
+
+// One source: the answer as the MCP server really writes it. delegate_task's refusals are "return"-mode failures,
+// which carry no structuredContent; reading only that made every refusal orchestration_error, so an idle parent
+// was never woken and the filler logged a remote parent_not_active as "no clear answer".
+describe("a delegate_task answer, as the MCP server writes it", () => {
+  const Probe = Tool.make("delegate_task", {
+    parameters: Schema.Struct({ code: Schema.String }),
+    success: Schema.Struct({ taskId: Schema.String, childThreadId: Schema.Null }),
+    failure: OrchestratorMcpFailure,
+    failureMode: "return",
+  });
+  const ProbeToolkit = Toolkit.make(Probe);
+  // oxlint-disable-next-line t3code/no-raw-mcp-registration -- a probe of the encoding only, never served on /mcp.
+  const layer = McpServer.toolkit(ProbeToolkit).pipe(
+    Layer.provide(
+      ProbeToolkit.toLayer({
+        delegate_task: ({ code }) =>
+          code === "none"
+            ? Effect.succeed({ taskId: "task:1", childThreadId: null })
+            : Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: code as OrchestratorMcpFailure["code"],
+                  message: `refused: ${code}`,
+                }),
+              ),
+      }),
+    ),
+    Layer.provideMerge(McpServer.McpServer.layer),
+  );
+  const client = McpSchema.McpServerClient.of({
+    clientId: 1,
+    clientCapabilities: {},
+    clientInfo: { name: "filler-test", version: "1" },
+    protocolVersion: "2025-06-18",
+    initializePayload: {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "filler-test", version: "1" },
+    },
+    getClient: Effect.die("unused"),
+  });
+  const answer = (code: string) =>
+    McpServer.McpServer.pipe(
+      Effect.flatMap((server) => server.callTool({ name: "delegate_task", arguments: { code } })),
+      Effect.map(FillerDelegate.startAnswerOf),
+      Effect.provideService(McpSchema.McpServerClient, client),
+      Effect.provide(layer),
+    );
+
+  it("is the real delegate_task's failure mode", () => {
+    expect(OrchestratorToolkit.tools.delegate_task.failureMode).toBe("return");
+    expect(OrchestratorToolkit.tools.delegate_task.failureSchema).toBe(OrchestratorMcpFailure);
+  });
+
+  it.effect.each(["parent_not_active", "slots_full", "capability_denied"])(
+    "a %s refusal keeps its code",
+    (code) =>
+      Effect.gen(function* () {
+        expect(yield* answer(code)).toEqual({
+          type: "refused",
+          code,
+          message: `refused: ${code}`,
+        });
+      }),
+  );
+
+  it.effect("a start gives its task", () =>
+    Effect.gen(function* () {
+      expect(yield* answer("none")).toEqual({
+        type: "started",
+        taskId: "task:1",
+        childThreadId: null,
+      });
+    }),
+  );
+
+  it("text that is no failure stays orchestration_error, with the text", () => {
+    expect(
+      FillerDelegate.startAnswerOf(
+        new McpSchema.CallToolResult({
+          isError: true,
+          content: [{ type: "text", text: "the box did not answer" }],
+        }),
+      ),
+    ).toEqual({ type: "refused", code: "orchestration_error", message: "the box did not answer" });
+  });
+
+  it("reads the resolved model selection (including lowered effort options) from structuredContent", () => {
+    expect(
+      FillerDelegate.startAnswerOf(
+        new McpSchema.CallToolResult({
+          content: [],
+          structuredContent: {
+            taskId: "task:paced",
+            childThreadId: "thread:paced",
+            providerInstanceId: "claudeAgent",
+            model: "claude-opus-5-5",
+            options: [{ id: "effort", value: "medium" }],
+          },
+        }),
+      ),
+    ).toEqual({
+      type: "started",
+      taskId: "task:paced",
+      childThreadId: "thread:paced",
+      providerInstanceId: "claudeAgent",
+      model: "claude-opus-5-5",
+      options: [{ id: "effort", value: "medium" }],
+    });
+  });
+});
+
 describe("the slot filler routes in the server's router", () => {
   // Live: the wait for the woken parent's run is a real 2 s pause.
   it.live("starts a child for an idle parent: one wake, then the task; again: the same task", () =>
@@ -421,7 +648,13 @@ describe("the slot filler routes in the server's router", () => {
         const first = yield* server.post(operate, input);
         expect(first.status).toBe(200);
         const taskId = FillerDelegate.fillerCommands(parentId, "item-1:1")[0]!.taskId;
-        expect(JSON.parse(first.text)).toEqual({ state: "started", taskId, childThreadId: null });
+        expect(JSON.parse(first.text)).toEqual({
+          state: "started",
+          taskId,
+          childThreadId: null,
+          providerInstanceId: "claudeAgent",
+          model: "claude-opus-5-5",
+        });
         expect(store.dispatched).toHaveLength(1);
         expect(store.dispatched[0]).toMatchObject({
           type: "message.dispatch",
@@ -484,6 +717,43 @@ describe("the slot filler routes in the server's router", () => {
         expect(store.dispatched).toEqual([]);
       }),
     ),
+  );
+
+  it.effect(
+    "returns the resolved selection (including lowered effort) on start and on replay lookup",
+    () =>
+      provided(
+        Effect.gen(function* () {
+          const store: Store = {
+            shell: { activeRunId: "run:1" },
+            dispatched: [],
+            calls: [],
+            resolved: {
+              driver: "claudeAgent",
+              providerInstanceId: "claudeAgent",
+              model: "claude-opus-5-5",
+              options: [{ id: "effort", value: "medium" }],
+            },
+          };
+          const server = yield* serve(store);
+          const first = yield* server.post(operate, input);
+          expect(first.status).toBe(200);
+          const taskId = FillerDelegate.fillerCommands(parentId, "item-1:1")[0]!.taskId;
+          const expected = {
+            state: "started",
+            taskId,
+            childThreadId: null,
+            providerInstanceId: "claudeAgent",
+            driverKind: "claudeAgent",
+            model: "claude-opus-5-5",
+            options: [{ id: "effort", value: "medium" }],
+          };
+          expect(JSON.parse(first.text)).toEqual(expected);
+          const replay = yield* server.post(operate, { ...input, lookupOnly: true });
+          expect(replay.status).toBe(200);
+          expect(JSON.parse(replay.text)).toEqual(expected);
+        }),
+      ),
   );
 
   it.effect("a request id whose dispatch was rejected: 409 request_rejected, nothing asked", () =>
@@ -556,8 +826,90 @@ describe("the slot filler routes in the server's router", () => {
         expect(JSON.parse(settled.text).parentSettled).toBe(true);
         expect((yield* server.get({ authorization: "Bearer reader" }, "")).status).toBe(400);
         expect((yield* server.get({})).status).toBe(401);
+        store.shell = { activeRunId: null, archived: true };
+        const archived = yield* server.get({ authorization: "Bearer reader" });
+        expect(archived.status).toBe(404);
+        expect(JSON.parse(archived.text)).toMatchObject({ code: "parent_missing" });
+        expect(JSON.parse(archived.text).children).toEqual(JSON.parse(listed.text).children);
         store.shell = null;
-        expect((yield* server.get({ authorization: "Bearer reader" })).status).toBe(404);
+        const gone = yield* server.get({ authorization: "Bearer reader" });
+        expect(gone.status).toBe(404);
+        expect(JSON.parse(gone.text).children).toEqual([]);
+      }),
+    ),
+  );
+
+  it.effect("lists each link's status for a read session, never its addresses", () =>
+    provided(
+      Effect.gen(function* () {
+        const store: Store = {
+          shell: { activeRunId: null },
+          dispatched: [],
+          calls: [],
+          links: [
+            { environmentId: "env-rift", label: "rift WSL", status: "unreachable" },
+            { environmentId: "env-mac", label: "Mac", status: "reachable" },
+          ],
+        };
+        const server = yield* serve(store);
+        const listed = yield* server.links({ authorization: "Bearer reader" });
+        expect(listed.status).toBe(200);
+        expect(JSON.parse(listed.text)).toEqual({ links: store.links });
+        expect(listed.text).not.toContain("secret.invalid");
+        expect((yield* server.links({})).status).toBe(401);
+        store.links = undefined;
+        expect((yield* server.links({ authorization: "Bearer reader" })).status).toBe(503);
+      }),
+    ),
+  );
+
+  it.effect("reads each linked machine's memory over its link; one that fails is an error", () =>
+    provided(
+      Effect.gen(function* () {
+        const store: Store = {
+          shell: { activeRunId: null },
+          dispatched: [],
+          calls: [],
+          memory: {
+            "env-mac": {
+              machine: { pressure: { memory: "none" }, memoryAvailableGb: 6.2, memoryTotalGb: 8 },
+              hostResources: {
+                sampledAt: 1700000000000,
+                availableMemoryBytes: 6000 * 1024 * 1024,
+                totalMemoryBytes: 8192 * 1024 * 1024,
+              },
+              placement: { labels: ["os:macos", "github-scope:workflow"] },
+            },
+          },
+        };
+        const server = yield* serve(store);
+        const query = `?parentThreadId=${parentId}&environmentId=env-mac&environmentId=env-gone`;
+        const reader = { authorization: "Bearer reader" };
+        const read = yield* server.memory(reader, query);
+        expect(read.status).toBe(200);
+        expect(JSON.parse(read.text)).toEqual({
+          machines: [
+            {
+              environmentId: "env-mac",
+              availableMb: 6000,
+              totalMb: 8192,
+              pressure: "none",
+              labels: ["os:macos", "github-scope:workflow"],
+              sampledAt: 1700000000000,
+            },
+            { environmentId: "env-gone", error: "unreachable" },
+          ],
+        });
+        // a read starts nothing and needs no run of the parent
+        expect(store.calls).toEqual([]);
+        expect(store.memoryAsked).toEqual(["env-mac", "env-gone"]);
+        expect((yield* server.memory({}, query)).status).toBe(401);
+        const none = yield* server.memory(reader, `?parentThreadId=${parentId}`);
+        expect(none.status).toBe(400);
+        store.shell = null;
+        const gone = yield* server.memory(reader, query);
+        expect(gone.status).toBe(404);
+        expect(JSON.parse(gone.text)).toMatchObject({ code: "parent_missing" });
       }),
     ),
   );
