@@ -25,6 +25,7 @@ const {
   listEditedFiles,
   findStaleSeamLines,
   findUnlistedChanges,
+  FOLLOW_FILE,
   forkFileTest,
   GENERATED,
   lineCounts,
@@ -1006,7 +1007,7 @@ test("a pull request's own list is parsed for its format (never its rules) and r
     assert.equal(counted.status, 1, counted.stdout);
     assert.match(
       counted.stderr,
-      /- a\.ts: this change edits their seam lines in its .*, but there is no \.github\/fork-upstream\.json/,
+      /- a\.ts: this change edits their seam lines in its .*, but there is no \.github\/fork-follow\.json \(or old \.github\/fork-upstream\.json\)/,
     );
     // From upstream the head's list is the one in force: malformed, it is still a crash.
     const broken = commit(seams({ files: SEAM, lost: { "a.ts": 3 } }), "broken");
@@ -3456,7 +3457,7 @@ test("with no upstream named, a move or a seam count change is refused, not skip
       assert.match(result.stderr, what);
       assert.match(
         result.stderr,
-        /but there is no \.github\/fork-upstream\.json at [0-9a-f]{12} \(add it, naming upstream's https:\/\/ git URL; by hand, pass --upstream <url>\), so their fork lines cannot be counted/,
+        /but there is no \.github\/fork-follow\.json \(or old \.github\/fork-upstream\.json\) at [0-9a-f]{12} \(add \.github\/fork-follow\.json naming "upstream": "owner\/name"; by hand, pass --upstream <url>\), so their fork lines cannot be counted/,
       );
       // --no-upstream (fork-tests' run on the merge commit; fork-checks counts): a note.
       const skipped = run("--no-upstream", "--config-ref", main, main, pr);
@@ -4209,7 +4210,10 @@ test("the list commit's upstream file: a wrong move is refused without --upstrea
     );
     const own = runBare("--config-ref", main, main, ownFile);
     assert.equal(own.status, 1, own.stdout);
-    assert.match(own.stderr, /there is no \.github\/fork-upstream\.json at [0-9a-f]{12}/);
+    assert.match(
+      own.stderr,
+      /there is no \.github\/fork-follow\.json \(or old \.github\/fork-upstream\.json\) at [0-9a-f]{12}/,
+    );
     assert.equal(plainRun("--config-ref", main, main, ownFile).status, 0);
     assert.equal(ref(), undefined);
     // Main names upstream: the same wrong entry is refused with no flag, a right one passes, twice.
@@ -4272,16 +4276,57 @@ test("a malformed upstream file on the list's commit refuses a move to files, an
   });
 });
 
-test("this repository's upstream file is well formed and names an https URL", () => {
-  const raw = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, UPSTREAM_FILE), "utf8"));
-  assert.match(raw.url, /^https:\/\/[^\s]+\.git$/);
-  assert.deepEqual(
-    Object.keys(raw).filter((key) => !key.startsWith("//")),
-    ["url"],
-  );
+// The follow config is the one place a fork names upstream; UPSTREAM_FILE is read only on a
+// commit from before it, as the test above reads it.
+test("the follow config's upstream is the one counted from; beside the old file, with none or refused, a move is refused", () => {
+  withUpstream(({ upDir, git, commit, runBare, main, move, ref }) => {
+    const followUrl = "https://github.com/up/stream.git";
+    git("config", "--add", `url.file://${upDir}.insteadOf`, followUrl);
+    const follow = (config) => JSON.stringify({ version: 1, ...config });
+    git("checkout", "-q", "-f", "-B", "main-follow", main);
+    const mainFollow = commit({ [FOLLOW_FILE]: follow({ upstream: "up/stream" }) }, "follow");
+    const wrong = move(["a();", "forkA();"], mainFollow);
+    const right = move(["forkA();", "forkB();"], mainFollow);
+    for (let round = 0; round < 2; round++) {
+      const refused = runBare("--config-ref", mainFollow, mainFollow, wrong);
+      assert.equal(refused.status, 1, refused.stdout);
+      assert.match(refused.stderr, /lists `a\(\);`, but the fork adds no copy over upstream/);
+      const passed = runBare("--config-ref", mainFollow, mainFollow, right);
+      assert.equal(passed.status, 0, passed.stderr);
+      assert.match(passed.stdout, new RegExp(`and ${reEscape(followUrl)}\\)`));
+    }
+    const named = JSON.stringify({ url: UPSTREAM_URL });
+    for (const [files, why] of [
+      [
+        { [FOLLOW_FILE]: follow({ upstream: "up/stream" }), [UPSTREAM_FILE]: named },
+        /\.github\/fork-follow\.json at [0-9a-f]{12} names upstream, so \.github\/fork-upstream\.json there must go/,
+      ],
+      [
+        { [FOLLOW_FILE]: follow({ channel: "nightly" }) },
+        /names no "upstream" \(add "upstream": "owner\/name"/,
+      ],
+      [
+        { [FOLLOW_FILE]: follow({ upstream: "up/stream", chanel: "stable" }) },
+        /\.github\/fork-follow\.json at [0-9a-f]{12} cannot be used: has keys it does not know: chanel/,
+      ],
+    ]) {
+      git("checkout", "-q", "-f", "-B", "main-bad", main);
+      const mainBad = commit(files, "a follow config the count cannot use");
+      const pr = move(["forkA();", "forkB();"], mainBad);
+      const result = runBare("--config-ref", mainBad, mainBad, pr);
+      assert.equal(result.status, 1, result.stdout);
+      assert.match(result.stderr, why);
+      assert.equal(ref(), undefined);
+    }
+  });
+});
+
+test("this repository names upstream in one place, its follow config, as a GitHub https URL", () => {
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, UPSTREAM_FILE)), false);
   // Read from git as the check reads it (main's copy on a pull request).
   const named = upstreamNamedAt("HEAD");
   assert.equal(named.problem, undefined);
+  assert.match(named.url, /^https:\/\/github\.com\/[^\s/]+\/[^\s/]+\.git$/);
 });
 
 // fork-checks (pull_request_target, main's copy, full history) counts from upstream; fork-tests'
