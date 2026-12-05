@@ -15,9 +15,10 @@ from golive import back, check, coldcopy, config, journal, keptruntime, switch  
 KILLED = '''import os, sys
 sys.path[:0] = {paths!r}
 import back_fixture as bx
-from golive import back, coldcopy, config, keptruntime, osadapter
+from golive import back, coldcopy, config, keptruntime, osadapter, strays
 config.MACHINE_FILE, config.MACHINE_OWNER = {machine!r}, os.getuid()
 osadapter.SYSTEMCTL, osadapter.CGROUP_FILE = {systemctl!r}, {cgroup!r}
+strays.NET_TCP = {net_tcp!r}  # the fixture's: never this machine's own SSH tunnels
 coldcopy.POLL, coldcopy.STOP_WAIT, coldcopy.START_WAIT = 0.01, 3, 3
 back.T3_STUB = {stub!r}
 
@@ -125,7 +126,8 @@ class BackBase(unittest.TestCase):
         """A W1 in its own process, SIGKILLed where `setup` says: no end line, as a kill or a power loss leaves."""
         script = KILLED.format(paths=[os.path.dirname(os.path.abspath(__file__)), os.path.join(fx.KIT, 'lib'),
                                       fx.COMMON], machine=config.MACHINE_FILE, systemctl=back.osadapter.SYSTEMCTL,
-                               cgroup=back.osadapter.CGROUP_FILE, root=self.m.root, setup=setup, since=self.at,
+                               cgroup=back.osadapter.CGROUP_FILE, net_tcp=back.strays.NET_TCP, root=self.m.root,
+                               setup=setup, since=self.at,
                                stub=self.m.path('bin/t3-stub'))
         p = subprocess.run([sys.executable, '-I', '-B', '-c', script], capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, -9, p.stderr)
@@ -1467,6 +1469,33 @@ class Status(BackBase):
         self.assertIn(f'FAIL  live server: t3 0.1.11, pid {self.m.server.pid}, port {self.m.port}; '
                       f'expected t3 {fx.TARGET}', out)
         self.assertIn(f'FAIL  service state: names t3 0.1.11, expected t3 {fx.TARGET}', out)
+
+    def test_a_settled_switch_that_went_forward_is_recorded_by_the_next_settle_and_status_expects_it(self):
+        # An older kit's settle: a switch to a newer build failed its verify, T3 was put right by hand on that
+        # build, and the settle line records no verified build. status expected the older build; the next settle
+        # checks the newer one runs cleanly and records it.
+        newer = fx.TARGET.replace('fork.1', 'fork.2')
+        with self.assertRaises(RuntimeError):
+            with journal.run(self.m.state, 'switch') as r:
+                with r.step('update', version=newer):
+                    pass
+                raise RuntimeError('verify failed: a stray server held the home')
+        journal.settle(self.m.state, 'fixed by hand')  # no forward: as the older kit wrote it
+        with journal.run(self.m.state, 'switch'):  # a later run that updated nothing (refused, nothing to do)
+            pass
+        self.m.install(newer)
+        self.m.write('home/runtime/service-state.json', json.dumps({'protocol': 3, 'activeVersion': newer}))
+        self.m.spawn_server(newer)
+        self.m.set_report(fx.report(version=newer, database={'pendingMigrations': []}))
+        code, out = self.status()
+        self.assertIn(f'expected t3 {fx.TARGET}', out)
+        code, out, err = self.main('settle', '--reason', 'went forward by hand')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn(f'went forward: t3 {newer} runs', out)
+        code, out = self.status()
+        self.assertNotIn('expected t3', out)
+        code, out, err = self.main('settle', '--reason', 'again')
+        self.assertIn('nothing to settle', out)  # recorded once
 
     def test_a_launcher_pointing_at_another_build_fails(self):
         link = self.m.path('bin-user/t3')
