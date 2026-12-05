@@ -168,7 +168,7 @@ new_fork() {
     git remote set-url origin https://github.com/me/t3code.git
     git checkout -q -B main "$1"
     mkdir -p .github/scripts .github/workflows
-    cp "$here/fork-schema-check.cjs" "$here/fork-seam-check.cjs" .github/scripts/
+    cp "$here/fork-schema-check.cjs" "$here/fork-seam-check.cjs" "$here/fork-follow-config.cjs" .github/scripts/
     echo '{"files":{}}' > .github/fork-seams.json
     printf 'jobs:\n  desktop:\n    uses: ./.github/workflows/release-desktop.yml\n' > .github/workflows/fork-release.yml
     echo "on: workflow_dispatch" > .github/workflows/fork-follow.yml
