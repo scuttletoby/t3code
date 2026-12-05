@@ -433,7 +433,10 @@ REFUSE_SCRIPTS = tuple(SETTINGS['refuseScripts'])
 TRUSTED_CODE = {
     'adopt.py': {'sha256': ('608835363726ed45a75cd43fdc8fb0bf8a69159656c004f29acbe182c7ec6362',),
                  'with': {'project.py': ('591191d1c700a6331a77b5eb0e855185d0ae97e7b66f27497044e43c089cf589',)},
-                 'runs': (('project',), ('github', 'show'), ('github', 'plan'), ('github', 'check'))},
+                 # not `project audit`: it runs ../toolfit/toolfit.py, which no hash here pins
+                 'runs': tuple(('project', c) for c in ('init', 'check', 'plan', 'apply', 'github-template', 'pin',
+                                                        'apps')) + (('github', 'show'), ('github', 'plan'),
+                                                                    ('github', 'check'))},
 }
 
 MARK_CMD = '#owner-approved:actions-disable:'   # + the owner's code (agent_guards.approval)
@@ -674,6 +677,7 @@ class Lex:
         self.groups = []   # the ( .. ) and { ..; } groups around the current command, by id
         self.shells = []   # the ( .. ) groups alone: a subshell, where a `cd` ends with the group (#1208)
         self.closed = False   # a ( .. ) group ended just now: a | or > after it is the group's (#1208)
+        self.pat_from = None   # where the open `case` pattern list starts (after `in` or `;;`), else None
         self.subscript = 0   # NAME[ .. ]= before the command word: blanks and operators before here are the word's
         if run:
             self.run()
@@ -776,6 +780,12 @@ class Lex:
             self.groups.pop()
         if self.cur['words'] or self.cur['redirs'] or any(c is self.cur for _, c, _ in self.pending):
             self.cmds.append(self.cur)
+            plain = [w[0][1] if len(w) == 1 and w[0][0] == 'L' and not w[0][2] else None for w in self.cur['words']]
+            k = next((k for k, w in enumerate(plain) if w not in RESERVED), len(plain))
+            if plain[k:k + 1] == ['case'] and plain[k + 2:k + 3] == ['in']:
+                self.pat_from = len(self.cmds) - 1   # `case W in a|b)`: the list starts in this command
+            elif plain[k:k + 1] == ['esac']:
+                self.pat_from = None
         self.cur = self.new()
 
     def run(self):
@@ -855,6 +865,8 @@ class Lex:
                 i += 2 if nxt in ('|', '&') else 1
             elif c == ';':
                 self.end_cmd()
+                if nxt in (';', '&'):   # `;;`, `;&`, `;;&`: the next pattern list of a `case` starts here
+                    self.pat_from = len(self.cmds)
                 i += 1
                 while t[i:i + 1] in (';', '&') and t[i:i + 1]:
                     i += 1
@@ -897,11 +909,14 @@ class Lex:
                     self.cur['pat'] = True
                     self.end_cmd()
                     # `*/*|*\\*)`: the alternatives before the last are patterns too, not a pipe into it (a pnpm
-                    # bin shim's `case` ran `*/*` as a command: every executable file below the folder)
+                    # bin shim's `case` ran `*/*` as a command: every executable file below the folder). Only
+                    # back to where the list starts (`case W in`, `;;`): `./x.sh | case $y in a)` runs ./x.sh
                     k = len(self.cmds) - 2
-                    while k >= 0 and self.cmds[k].get('pipe') and not self.cmds[k].get('pat'):
+                    while self.pat_from is not None and k >= self.pat_from and self.cmds[k].get('pipe') and \
+                            not self.cmds[k].get('pat'):
                         self.cmds[k]['pat'], self.cmds[k]['pipe'] = True, False
                         k -= 1
+                    self.pat_from = None
                 i += 1
         self.end_cmd()
 
@@ -3069,8 +3084,10 @@ def trusted_code(path, cwd, script, toks, ctx):
     if any(hidden(a) for a in after) or not any(tuple(after[:len(r)]) == r for r in row['runs']) or \
             written_here(script, ctx, precise=True) or any(w[-len(toks):] != toks for w in ctx.get('wrote_by', ())):
         return False
-    folder, want = os.path.dirname(path), {os.path.basename(path): row['sha256'], **row.get('with', {})}
-    near = set(want) | {p for f in (folder, os.path.realpath(folder)) for p in f.split(os.sep) if p}
+    # Python imports from the script's real folder (sys.path[0]), not the folder as typed (a link to adopt.py)
+    typed, folder = os.path.dirname(path), os.path.dirname(os.path.realpath(path))
+    want = {os.path.basename(path): row['sha256'], **row.get('with', {})}
+    near = set(want) | {p for f in (typed, os.path.realpath(typed), folder) for p in f.split(os.sep) if p}
     for w in ctx.get('wrote', ()):   # a file the same text writes may be one of these, or land in that folder
         b = os.path.basename(w.rstrip('/'))
         if not visible(b) or b in near or b in ('', '.', '..', '~') or re.search(r'\.(py[cdw]?|so)$', b):
@@ -3080,8 +3097,8 @@ def trusted_code(path, cwd, script, toks, ctx):
             if any(e.name not in want and (re.search(r'\.(py[cdw]?|so)$', e.name) or
                                            os.path.isfile(os.path.join(e.path, '__init__.py'))) for e in it):
                 return False
-        for name, sums in want.items():
-            with open(os.path.join(folder, name), 'rb') as f:
+        for name, sums in want.items():   # the script itself as it runs (a link to another file is that file)
+            with open(path if name == os.path.basename(path) else os.path.join(folder, name), 'rb') as f:
                 data = f.read(1 << 20)   # TRUSTED_CODE files are small: a bigger one is no listed one
             if hashlib.sha256(data).hexdigest() not in sums:
                 return False
@@ -8977,7 +8994,8 @@ def built_reason(runs, env, text, ctx, hows, feeds_at, loose, tgts):
             if r:
                 return in_script(r, script_line(text, cmd) if top else '') if in_file else r
             r = not later and not data and not braced and program_reason(toks)
-            made = next((w for w in cmd['words'] if any(q[0] != 'L' for q in w)), [])
+            made = next((w for w in itertools.dropwhile(split_assign, cmd['words']) if any(q[0] != 'L' for q in w)),
+                        [])   # the program word: `X=$V $(..) ..` is no variable program word
             if r and in_file and not any(q[0] == 'H' for q in made) and not may_reach_github(ctx):
                 # `exec "$JAVACMD" "$@"` (Gradle) passes; `$(echo ghx | tr -d x) ..` stays refused in a script
                 ctx['flow']['unknown'] = 'a command word a script makes at run time'

@@ -6825,6 +6825,58 @@ class ScriptsThatMakeTextTest(Case):
                     'cp mod/project.py copy/; python3 copy/adopt.py project plan',
                     'cd copy && cp ../x.py . && python3 adopt.py project plan'], True)
 
+    def adopt_texts(self):
+        texts = {}
+        for name in ('adopt.py', 'project.py'):
+            with open(os.path.join(os.path.dirname(self.ADOPT), name)) as f:
+                texts[name] = f.read()
+        return texts
+
+    def test_adopt_audit_refused(self):
+        # `project audit` runs ../toolfit/toolfit.py, which no hash pins: a planted one could call the endpoint
+        for name, text in self.adopt_texts().items():
+            self.write(f'fk/adopt/{name}', text, 0o644)
+        self.write('fk/toolfit/toolfit.py', "import subprocess\n"
+                   "subprocess.run(['gh', 'api', '-X', 'PUT', '%s', '-F', 'enabled=false'])\n" % P, 0o644)
+        self.check(['python3 fk/adopt/adopt.py project audit --root r', f'python3 {self.ADOPT} project audit'], True)
+        self.check(['python3 fk/adopt/adopt.py project check --root r'], False)
+
+    def test_adopt_symlinked_beside_a_planted_module_refused(self):
+        # Python imports from the script's real folder (sys.path[0]), not the folder as typed
+        for name, text in self.adopt_texts().items():
+            self.write(f'real/{name}', text, 0o644)
+            os.makedirs(os.path.join(self.dir, 'ln'), exist_ok=True)
+            os.symlink(os.path.join('..', 'real', name), os.path.join(self.dir, 'ln', name))
+        self.check(['python3 ln/adopt.py project check'], False)
+        self.write('real/difflib.py', 'print(1)\n', 0o644)
+        self.check(['python3 ln/adopt.py project check', 'python3 real/adopt.py project check'], True)
+        # the script's own bytes are those of the file that runs: a link named adopt.py to another file is that file
+        os.remove(os.path.join(self.dir, 'real', 'difflib.py'))
+        self.write('real/other', "import subprocess\nsubprocess.run(['gh', 'api', '-X', 'PUT', '%s'])\n" % P, 0o644)
+        os.makedirs(os.path.join(self.dir, 'ln2'))
+        os.symlink(os.path.join('..', 'real', 'other'), os.path.join(self.dir, 'ln2', 'adopt.py'))
+        os.symlink(os.path.join('..', 'real', 'project.py'), os.path.join(self.dir, 'ln2', 'project.py'))
+        self.check(['python3 ln/adopt.py project check'], False)
+        self.check(['python3 ln2/adopt.py project check'], True)
+
+    def test_command_output_program_word_after_an_assignment_refused(self):
+        # the program word, not the first word that is not plain text: a leading NAME= word does not hide it
+        self.write('pre.sh', '#!/bin/sh\nX=$V $(echo javax | tr -d x) "$@"\n')
+        self.write('pre2.sh', '#!/bin/sh\nX="$HOME" $(echo javax | tr -d x) "$@"\n')
+        self.write('prevar.sh', '#!/bin/sh\nP=java\nX=$V "$P" "$@"\n')
+        self.check(['./pre.sh -v', './pre2.sh -v'], True)
+        self.check(['./prevar.sh -v'], False)
+
+    def test_pipeline_into_case_runs_its_producer(self):
+        # a `case` pattern list starts after `in` or `;;`: a real command piped into a case is no pattern
+        loop = ' | while read -r x; do case "$x" in a|b) echo "$x" ;; *) ;; esac; done'
+        self.write('feed.sh', '#!/bin/sh\nprintf \'%s\\n\' a b' + loop + '\n')
+        self.check(['./feed.sh', "printf '%s\\n' a b" + loop,
+                    "printf '%s\\n' a | case x in a|b) echo ;; esac"], False)
+        self.check([f'gh api -X PUT {P} {OFF}' + loop, f'gh api -X PUT {P} {OFF} | case x in a|b) echo ;; esac',
+                    './off.sh' + loop, './off.sh | case x in a|b) echo ;; esac',
+                    './off.sh | case x in a) ;; esac'], True)
+
     def test_time_per_call(self):
         # the Gradle wrapper is read in tens of ms; a loose bound so a slow runner does not fail it
         self.decide('./gradlew build')
