@@ -3174,18 +3174,44 @@ def runner_pinned(path, text, ctx):
         return text, None
     cwd = ctx['cwd']   # already the folder after the typed `cd <dir> &&`
     script = m['script']
-    # a command of the text that may write any file is only this run (trusted_code does the same)
+    env = ctx['env']
+    # a command of the text that may write any file is only this run (trusted_code does the same), or a plain
+    # `$(gh api ..)` of the typed prefix (runner_gh_api)
     if resolve_path(script, cwd) != path or os.path.basename(script) != os.path.basename(path) or \
             (m['cd'] and '/' in script[2:]) or \
-            any(resolve_path(runner_cmd(w), cwd) != path for w in ctx.get('wrote_by', ())) or \
+            any(resolve_path(runner_cmd(w), cwd) != path and not runner_gh_api(w, m['env'], ctx)
+                for w in ctx.get('wrote_by', ())) or \
             any(RUNNER_BAD_NAME.match(n) for n in re.findall(r'([A-Za-z_]\w*)=', m['env'])):
         return text, None
-    env = ctx['env']
     if any(RUNNER_BAD_ENV.match(n) for n in env) or env.get('CDPATH') or \
             not all(root_tool(n, env.get('PATH', '')) for n in ('dirname', 'readlink')) or \
             runner_loop_dir(script, cwd) != folder:
         return text, None
     return runner_block(text, folder), folder if os.path.basename(path) == 'run.sh' else None
+
+
+def runner_gh_api(words, prefix, ctx):
+    """#1716 follow-up: whether a word list the text may write any file with (ctx 'wrote_by': gh is no data word) is
+    `gh api ..` typed as one whole $(..) of the runner prefix (`TOKEN=$(gh api -X POST .../registration-token -q
+    .token) ./config.sh`): gh as the first word, found on the absolute-only PATH as root's file (root_tool), no word
+    hidden, no prefix name that moves gh's config (GH_*, XDG_*, HOME), and no gh config alias named `api` (nor one
+    this reader may have missed). `gh api` writes no file a script runs (its flags read files, print, or fill its
+    own cache). What the call does is still judged by the usual rules: a switch-off call in it refuses as anywhere
+    else."""
+    if len(words) < 2 or words[0] != 'gh' or words[1] != 'api' or any(hidden(w) for w in words) or \
+            re.search(r'(?:^|[ \t])(?:GH_\w*|XDG_\w*|HOME)=', prefix) or \
+            not root_tool('gh', ctx['env'].get('PATH', '')):
+        return False
+    aliases, risky, odd = gh_config(ctx)
+    if risky or odd or any(name[:1] == ['api'] for name, _ in aliases):
+        return False
+    for sub in re.findall(_RUN_SUB, prefix):
+        try:
+            if shlex.split(sub[2:-1]) == list(words):
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def runner_block(text, folder):
