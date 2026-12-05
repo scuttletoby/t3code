@@ -5,13 +5,13 @@
  */
 import { useAtomValue } from "@effect/atom-react";
 import { createEnvironmentRpcQueryAtomFamily } from "@t3tools/client-runtime/state/runtime";
-import { FORK_FLEET_USAGE_METHOD } from "@t3tools/contracts";
+import { type EnvironmentId, FORK_FLEET_USAGE_METHOD } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../../../connection/runtime";
 import { primaryEnvironmentIdAtom } from "../../../state/primaryEnvironment";
-import type { ReceivedFleetUsage } from "./fleetUsage.logic";
+import { receiveFleetUsage, type ReceivedFleetUsage } from "./fleetUsage.logic";
 
 const FLEET_USAGE_REFRESH_MS = 60_000;
 
@@ -23,10 +23,13 @@ export const forkFleetUsageQueryAtom = createEnvironmentRpcQueryAtomFamily(conne
   idleTtlMs: 0,
 });
 
+const lastReceivedByEnvironment = new Map<EnvironmentId, ReceivedFleetUsage>();
+
 /**
  * The last answer and when this client received it (`null`: none yet, no server, or a version
- * without it). A failed refresh keeps the last answer with its own time, so it ages and goes stale
- * (`fleetUsageView`, `asLimitAccounts` with `useFleetUsageNow`) instead of showing as current.
+ * without it). A failed refresh keeps the last answer with its own time, and rereading a server's
+ * cached round keeps the first arrival time for that `answeredAt`, so it ages and goes stale
+ * (`mergeFleetPresentations`, `asLimitAccounts` with `useFleetUsageNow`) instead of resetting.
  */
 export const forkFleetUsageAtom = Atom.make((get): ReceivedFleetUsage | null => {
   const environmentId = get(primaryEnvironmentIdAtom);
@@ -37,7 +40,14 @@ export const forkFleetUsageAtom = Atom.make((get): ReceivedFleetUsage | null => 
     : AsyncResult.isSuccess(result)
       ? result
       : undefined;
-  return success === undefined ? null : { answer: success.value, receivedAt: success.timestamp };
+  if (success === undefined) return null;
+  const received = receiveFleetUsage(
+    lastReceivedByEnvironment.get(environmentId) ?? null,
+    success.value,
+    success.timestamp,
+  );
+  lastReceivedByEnvironment.set(environmentId, received);
+  return received;
 }).pipe(Atom.withLabel("web-fork-fleet-usage"));
 
 export function useForkFleetUsage(): ReceivedFleetUsage | null {

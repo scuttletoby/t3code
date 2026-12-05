@@ -28,6 +28,7 @@ import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 
 import * as EffectOutbox from "../../orchestration-v2/EffectOutbox.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
@@ -46,8 +47,10 @@ import {
   accountMoveOf,
   type HandoffAccountInput,
   handoffAccountPlan,
+  limitFailureCounts,
 } from "./handoffAccount.ts";
 import * as HandoffAccountMoves from "./handoffAccountMoves.ts";
+import { handoffModelPlan, handoffModelPolicyOn } from "./handoffModel.ts";
 import {
   HANDOFF_AGENT_MARKER,
   HANDOFF_WRITE_STOP_REASON,
@@ -66,6 +69,7 @@ import {
   type HandoffTrigger,
   handoffAtTurnEnd,
   handoffDecision,
+  handoffDueAt,
 } from "./handoffDecision.ts";
 import { leaveLine } from "../agentSlotRoutes.ts";
 import {
@@ -90,6 +94,8 @@ import {
   handoffWriteChain,
   handoffWriteIds,
   latestStartedRun,
+  recordsAtRunEnd,
+  runUnderWay,
   parseHandoffMessageId,
   parseHandoffWriteMessageId,
 } from "./handoffFacts.ts";
@@ -281,6 +287,7 @@ export const make = Effect.gen(function* () {
       current: Effect.Success<typeof serverSettings.getSettings>,
       thread: Effect.Success<ReturnType<typeof projections.getThread>>,
       selection: Effect.Success<ReturnType<typeof projections.getThread>>["modelSelection"],
+      limitHit?: { readonly resetAt: string | null },
     ) {
       const order = AccountOrder.orderThatApplies(current, thread.projectId);
       if (order === undefined || order.length === 0 || Option.isNone(pacer)) return null;
@@ -312,6 +319,8 @@ export const make = Effect.gen(function* () {
         blocked,
         rule: accountThreadRuleOf(current.accountThreadRules, thread.id),
         ...(lastMove === null ? {} : { lastMove: { move: lastMove, nowMs } }),
+        threadLimitHit: limitHit !== undefined,
+        threadLimitResetAt: limitHit?.resetAt,
       };
       return { input, nowMs };
     },
@@ -331,8 +340,9 @@ export const make = Effect.gen(function* () {
       current: Effect.Success<typeof serverSettings.getSettings>,
       thread: Effect.Success<ReturnType<typeof projections.getThread>>,
       selection: Effect.Success<ReturnType<typeof projections.getThread>>["modelSelection"],
+      limitHit: { readonly resetAt: string | null } | undefined,
     ) {
-      const read = yield* accountInput(current, thread, selection);
+      const read = yield* accountInput(current, thread, selection, limitHit);
       if (read === null) return null;
       const plan = handoffAccountPlan(read.input);
       return plan === null ? null : { ...plan, keep: accountMoveOf(read.input, plan, read.nowMs) };
@@ -391,7 +401,7 @@ export const make = Effect.gen(function* () {
       if (order === undefined || order.length === 0 || Option.isNone(pacer)) return null;
     }
     const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
-    const run = latestStartedRun(runs);
+    const run = runUnderWay(runs);
     if (run === undefined || handoffWriteChain(threadId, run, runs) !== null) return null;
     const turnId = TurnId.make(run.id);
     // A hold of an earlier turn that no handoff used (its turn end missed, a restart of the loop).
@@ -433,7 +443,7 @@ export const make = Effect.gen(function* () {
     // Only a turn whose end hands off is held: the turn end's own rule, as if it ended now.
     const records = yield* withStores(readHandoffRecords(threadId));
     const atEnd = handoffAtTurnEnd({
-      ...handoffThreadFacts(records),
+      ...handoffThreadFacts(recordsAtRunEnd(records, run.id)),
       runId: run.id,
       threadId,
       mode: resolved.mode,
@@ -505,6 +515,30 @@ export const make = Effect.gen(function* () {
         )
     ).pipe(Effect.map((state) => cleanPauseResumeMessage(hold, { runsOn, state })));
 
+  /**
+   * The thread's latest run, when it failed at its account's usage limit (its root error's class,
+   * as upstream's limit recovery reads it) and the error's reset time, when it gives one, has not
+   * passed (`limitFailureCounts`); undefined for any other run or none.
+   */
+  const lastRunLimitHit = Effect.fn("HandoffService.lastRunLimitHit")(function* (
+    threadId: ThreadId,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    const latest = latestStartedRun(runs);
+    if (latest?.status !== "failed") return undefined;
+    const { turnItems } = yield* projections.getThreadRecords(threadId, ["turnItems"], {
+      turnItemRunIds: [latest.id],
+      turnItemTypes: ["error"],
+    });
+    const failure = latestRootProviderFailure(latest, turnItems);
+    if (failure?.class !== "usage_limit") return undefined;
+    const resetAt = failure.resetAt ?? null;
+    if (!limitFailureCounts(resetAt, DateTime.toEpochMillis(yield* DateTime.now))) {
+      return undefined;
+    }
+    return { runId: latest.id, resetAt };
+  });
+
   // The cause last logged for a thread whose handoff cannot run; cleared when it can again.
   const blockedLogged = new Map<ThreadId, string>();
   const readThread = Effect.fn("HandoffService.readThread")(function* (threadId: ThreadId) {
@@ -530,12 +564,23 @@ export const make = Effect.gen(function* () {
       }
       return null;
     }
+    const records = yield* withStores(readHandoffRecords(threadId));
+    const limitHit = yield* lastRunLimitHit(threadId, records.runs);
+    const limitHitRunId = limitHit?.runId;
     const account = yield* accountPlan(
       current,
       thread,
       resolved.settings.modelSelection ?? thread.modelSelection,
+      limitHit,
     );
-    return { ...resolved, account, records: yield* withStores(readHandoffRecords(threadId)) };
+    return {
+      ...resolved,
+      account,
+      modelPolicy: current.modelPolicy,
+      records,
+      limitHitRunId,
+      autoResume: current.autoResumeLimitedThreads,
+    };
   });
 
   /**
@@ -568,8 +613,13 @@ export const make = Effect.gen(function* () {
     // stale or spent during the write turn) sends nothing below the size backstop: a fresh
     // session on the spent account is what it was to avoid. The old session carries on.
     if (reason === "account" && read.account?.due !== true) {
-      const size = handoffThreadFacts(read.records).usedTokens;
-      if (size === undefined || !Number.isFinite(size) || size < read.settings.sizeTokens) {
+      const facts = handoffThreadFacts(read.records);
+      const size = facts.usedTokens;
+      if (
+        size === undefined ||
+        !Number.isFinite(size) ||
+        size < handoffDueAt(read.settings.sizeTokens, facts.startTokens)
+      ) {
         yield* Effect.logInfo(
           "handoff not sent: the account order no longer moves the new session; the old session carries on",
           {
@@ -590,9 +640,19 @@ export const make = Effect.gen(function* () {
       }),
     );
     // The setting, else the thread's current model, always written out in full; on the account
-    // the order moves it to when that one is spent.
-    const modelSelection =
+    // the order moves it to when that one is spent. Then the model policy decides (handoffModel.ts):
+    // a model outside its rows is replaced on the same account in `enforce`.
+    // With no policy on, the providers are not read.
+    const proposed =
       read.account?.selection ?? read.settings.modelSelection ?? read.records.thread.modelSelection;
+    const policyPlan = handoffModelPolicyOn(read.modelPolicy)
+      ? handoffModelPlan({
+          policy: read.modelPolicy,
+          providers: yield* providerRegistry.getProviders,
+          selection: proposed,
+        })
+      : { selection: proposed, switched: false, note: undefined };
+    const modelSelection = policyPlan.selection;
     // The turn a clean pause held is the one handing off: its message says what did not run.
     const held = cleanPauseHolds.get(threadId);
     const pauseNote =
@@ -604,6 +664,14 @@ export const make = Effect.gen(function* () {
         threadId,
         ...read.account.moved,
       });
+    }
+    if (policyPlan.note !== undefined) {
+      yield* (policyPlan.switched ? Effect.logInfo : Effect.logWarning)(
+        policyPlan.switched
+          ? "handoff: the model policy picks the new session's model"
+          : "handoff: the new session's model is outside the model policy",
+        { threadId, note: policyPlan.note },
+      );
     }
     const outcome = yield* withStores(
       dispatchHandoff({
@@ -638,7 +706,11 @@ export const make = Effect.gen(function* () {
             nowIso: DateTime.formatIso(yield* DateTime.now),
             modelSelection,
             accountNote: read.account?.note,
+            modelNote: policyPlan.note,
             pauseNote,
+            ...(read.limitHitRunId === run.id
+              ? { stoppedAtLimit: { autoResume: read.autoResume } }
+              : {}),
             command,
             agent,
           });
@@ -953,16 +1025,22 @@ export const make = Effect.gen(function* () {
           },
         );
       }
-      const size = handoffThreadFacts(read.records).usedTokens;
-      // Found after a restart: a write turn marked `:fallback` was started where the fallback
+      const facts = handoffThreadFacts(read.records);
+      const size = facts.usedTokens;
+      // Found after a restart: `:account` keeps the account reason (so the send-time guard still
+      // stops a fresh session on a spent account); `:fallback` was started where the fallback
       // follows its failure (and its failure is quiet for that), so it gets it; else the size
       // decides.
-      const trigger =
+      const trigger: HandoffReason =
         reason ??
-        (parsed.fallback ||
-        (size !== undefined && Number.isFinite(size) && size >= read.settings.sizeTokens)
-          ? "size"
-          : "idle");
+        (parsed.account
+          ? "account"
+          : parsed.fallback ||
+              (size !== undefined &&
+                Number.isFinite(size) &&
+                size >= handoffDueAt(read.settings.sizeTokens, facts.startTokens))
+            ? "size"
+            : "idle");
       if (!agent.ok) {
         // At the idle trigger this log is all T3 adds: the write turn is not marked `:fallback`,
         // so a failed one alerts as upstream's failed run.
@@ -1114,6 +1192,7 @@ export const make = Effect.gen(function* () {
           sizeTokens: read.settings.sizeTokens,
           idleTokens: read.settings.idleTokens,
           accountDue: read.account?.due === true,
+          lastRunLimitHit: read.limitHitRunId === runId,
           nowMs,
         });
         if (decision.kind !== "handoff") yield* endSettle;
@@ -1210,7 +1289,17 @@ export const make = Effect.gen(function* () {
         let outcome: Effect.Success<ReturnType<typeof send>> | undefined;
         let agentResult: HandoffAgentResult | undefined;
         if (source === "agent") {
-          if (
+          if (read.limitHitRunId === run.id) {
+            // Its account is at its limit: a write turn there would fail too.
+            agentResult = {
+              ok: false,
+              reason: "the old session's account is at its usage limit, so it wrote none",
+            };
+            yield* Effect.logWarning("handoff sent without a write turn", {
+              threadId,
+              reason: agentResult.reason,
+            });
+          } else if (
             (decision.reason === "size" || decision.reason === "account") &&
             (yield* lastWriteTimedOut(threadId, read.records.runs))
           ) {
@@ -1220,13 +1309,13 @@ export const make = Effect.gen(function* () {
               reason: agentResult.reason,
             });
           } else {
-            // The `agent` source: one normal turn on the old session (its model, no fresh
-            // context), with the same check before it as the handoff.
-            // `:fallback` where the fallback follows a failed write turn (any trigger but idle),
-            // so only that failure is quiet: at the idle trigger nothing follows it.
+            // Normal turn on the old session (same model, no fresh context). `:account` keeps the
+            // account reason across a restart; `:fallback` marks non-idle triggers so their failure
+            // stays quiet and falls back (at idle nothing follows a failed write turn).
             const writeIds = handoffWriteIds(threadId, run.id, {
               loud: settle.loud,
               fallback: decision.reason !== "idle",
+              account: decision.reason === "account",
             });
             const written = yield* withStores(
               dispatchHandoff({
@@ -1514,18 +1603,25 @@ export const make = Effect.gen(function* () {
         const read = yield* readThread(entry.id);
         if (read === null) return;
         const last = handoffThreadFacts(read.records).lastRun;
-        if (last?.kind !== "turn" || last.state !== "completed") return;
+        if (last?.kind !== "turn") return;
+        // A run that failed at the usage limit before the restart: its turn end decides again
+        // (another account in the order may take the thread), with the same per-run ids.
+        const limitHit = last.state === "failed" && read.limitHitRunId === last.id;
+        if (last.state !== "completed" && !limitHit) return;
         yield* FiberMap.run(
           timers,
           entry.id,
-          handOffWhenDue(entry.id, last.id as RunId, "idle-timer"),
+          handOffWhenDue(entry.id, last.id as RunId, limitHit ? "turn-end" : "idle-timer"),
           {
             onlyIfMissing: true,
           },
         );
-        yield* Effect.logInfo("handoff idle timer set again after a restart", {
-          threadId: entry.id,
-        });
+        yield* Effect.logInfo(
+          limitHit
+            ? "handoff for a run stopped at the usage limit read again after a restart"
+            : "handoff idle timer set again after a restart",
+          { threadId: entry.id },
+        );
       });
       // One thread that cannot be read leaves the others' timers.
       yield* rearmed.pipe(
@@ -1609,11 +1705,15 @@ export const make = Effect.gen(function* () {
           // A late update of a run a person pressed for would replace the press's loop with a
           // turn end's, which skips a thread under the size backstop; a newer run still replaces
           // it. A turn end's own loop is replaced as before: the new one carries its handoff on.
-          // A held turn that failed or was stopped has no turn end: no handoff uses its hold.
+          // Release the clean pause hold when a turn fails or is interrupted.
           if (run.status === "failed" || run.status === "interrupted") {
             yield* dropUnusedHold(event.threadId, run.id);
           }
-          if (run.status === "completed" && pressed.get(event.threadId)?.runId !== run.id) {
+          // A failed run too: one that stopped at the usage limit may move to another account.
+          if (
+            (run.status === "completed" || run.status === "failed") &&
+            pressed.get(event.threadId)?.runId !== run.id
+          ) {
             yield* FiberMap.run(timers, event.threadId, handOffWhenDue(event.threadId, run.id));
           }
         }),
