@@ -8431,7 +8431,9 @@ def loop_runs_lines(runs, k):
         if depth <= 0:
             break
         j -= 1
-    span = [(t, runs[i][0]['words']) for i in range(max(j, 0), k + 1) for t in runs[i][1] if t]
+    # a `case` pattern (`c*)`, cmd['pat']) is matched, never run: a glob there is no made command word (#1722)
+    span = [(t, runs[i][0]['words']) for i in range(max(j, 0), k + 1) if not runs[i][0].get('pat')
+            for t in runs[i][1] if t]
     return any(read_like(t) for t, _ in span) and any(hidden_runner(t, w) for t, w in span)
 
 
@@ -8442,7 +8444,8 @@ def loop_body_runs(runs, k):
     while j < len(runs) and runs[j][0].get('src') == src and runs[j][0].get('sub') == sub:
         toks = runs[j][1][0] if runs[j][1] else []
         lead = list(itertools.takewhile(lambda t: t in LEAD | CLOSERS, toks))
-        if j > k and any(hidden_runner(t, runs[j][0]['words']) for t in runs[j][1] if t):
+        if j > k and not runs[j][0].get('pat') and any(hidden_runner(t, runs[j][0]['words'])
+                                                         for t in runs[j][1] if t):   # a case pattern runs nothing
             return True
         depth += sum(t in OPENERS for t in lead) - sum(t in CLOSERS - {'}'} for t in lead)
         if depth <= 0 and j > k:

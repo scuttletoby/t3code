@@ -6921,5 +6921,39 @@ class ScriptsThatMakeTextTest(Case):
         self.assertLess(time.monotonic() - t, 1.0)
 
 
+class CasePatternInLoopIsNoCommandTest(Case):
+    """A `case` pattern inside a loop is matched, never run (#1722): a glob pattern (`completed*)`) is no command word
+    made at run time, so the loop does not run the words it goes over (`for i in $(seq 1 90)`) or the lines it reads.
+    Was refused on main from the second arm of a case on. A made command word in an arm's body still refuses."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+    LOOP = ('for i in $(seq 1 90); do\n  r=$(gh run list -L 5 --json status -q ".[]|select(.a|startswith(\\"$s\\"))'
+            '|.status")\n  case "$r" in\n    "completed success") gh run list; exit 0;;\n    completed*) echo no;'
+            ' exit 1;;\n  esac\n  sleep 60\ndone\n')
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def test_glob_pattern_in_a_loop_passes(self):
+        self.write('release.sh', '#!/bin/bash\ns=$1\n' + self.LOOP)
+        self.check(['./release.sh abc', 'bash release.sh abc',
+                    'for i in $(seq 1 90); do r=$(gh run list -L 1 --json status -q .[0].status); case "$r" in '
+                    'success) echo ok; break;; completed*) echo no; break;; esac; sleep 60; done',
+                    'for i in $(seq -w 1 10); do case "$i" in 0*) echo "$i";; *) :;; esac; done',
+                    'while read -r l; do case "$l" in ok) echo;; c*) echo no;; esac; done < <(gh run list)',
+                    "sed -i 's/$(seq 1 90)/$(seq 1 120)/' release.sh", "sed -n '/for i in $(seq/p' release.sh"],
+                   False)
+
+    def test_run_output_and_made_words_in_an_arm_still_refuse(self):
+        self.write('arm.sh', '#!/bin/bash\nfor i in $(seq 1 3); do\n  case "$i" in\n    1) gh run list;;\n'
+                   '    *) $i;;\n  esac\ndone\n')
+        self.check(['$(seq 1 2)', 'eval "$(seq 1 2)"', 'eval $(seq 1 2)', 'bash -c "$(seq 1 2)"', 'source <(seq 1 2)',
+                    'for i in $(seq 1 3); do $i; done',
+                    'for i in $(seq 1 3); do case "$i" in 1) :;; *) $i;; esac; done',
+                    'while read -r l; do case "$l" in c*) eval "$l";; esac; done < <(gh run list)',
+                    f'for i in $(seq 1 3); do case "$i" in 1) :;; c*) {self.DIS};; esac; done', './arm.sh'], True)
+
+
 if __name__ == '__main__':
     unittest.main()
