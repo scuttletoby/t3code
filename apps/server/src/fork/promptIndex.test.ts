@@ -53,6 +53,8 @@ interface World {
   /** What the linked machine answers; `null`: it does not answer. */
   box: ReadonlyArray<PromptIndex.PeerPrompt> | null;
   boxAsks: number;
+  /** Whether this machine is linked to the box now. */
+  boxLinked: boolean;
 }
 
 const SHELLS: Record<string, object> = {
@@ -120,7 +122,9 @@ const layers = (world: World) =>
       prune: () => Effect.succeed(0),
     }),
     Layer.mock(PeerLinks.PeerLinks)({
-      names: Effect.succeed([{ environmentId: BOX, label: "build box" }]),
+      names: Effect.sync(() =>
+        world.boxLinked ? [{ environmentId: BOX, label: "build box" }] : [],
+      ),
     }),
   );
 
@@ -158,6 +162,7 @@ const makeWorld = (): World => ({
   secrets: { [SUBAGENT]: ["item:subagent-secret"] },
   box: [],
   boxAsks: 0,
+  boxLinked: true,
 });
 
 describe("the prompt index", () => {
@@ -224,6 +229,38 @@ describe("the prompt index", () => {
         const { reader: restarted } = yield* reader(world);
         expect(orchestratorCards((yield* restarted.read).index)).toEqual([]);
       }),
+  );
+
+  it.effect("a machine unlinked while offline: relinked, its old cards are gone", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      world.questions = {};
+      world.secrets = {};
+      world.box = [
+        {
+          threadId: BOX_THREAD,
+          title: "Box work",
+          kind: "approval",
+          promptId: "request:box-approval",
+          label: "command",
+          readingThreadId: LAUNCHED,
+        },
+      ];
+      const { reader: index } = yield* reader(world);
+      yield* index.read;
+      world.box = null;
+      yield* TestClock.adjust("6 seconds");
+      expect(orchestratorCards((yield* index.read).index)).toEqual([
+        [BOX, BOX_THREAD, "request:box-approval", "offline"],
+      ]);
+      world.boxLinked = false;
+      yield* TestClock.adjust("6 seconds");
+      expect(orchestratorCards((yield* index.read).index)).toEqual([]);
+      // Linked again while it still does not answer: nothing from before the unlink.
+      world.boxLinked = true;
+      yield* TestClock.adjust("6 seconds");
+      expect(orchestratorCards((yield* index.read).index)).toEqual([]);
+    }),
   );
 
   it.effect("130 entry threads a linked machine reports leave the orchestrator's local cards", () =>

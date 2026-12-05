@@ -499,7 +499,7 @@ const makePeerReader = (
 /**
  * Linked machines' answers: used again while fresh; while a machine does not answer, its last
  * answer, marked offline. Memory only: after a restart an offline machine shows nothing until it
- * answers.
+ * answers. `keepOnly` forgets machines no longer linked, so a relink starts from nothing.
  */
 const peerMemory = (read: ReadPeer, fresh: Duration.Input = PEER_FRESH) => {
   const freshMs = Duration.toMillis(Duration.fromInputUnsafe(fresh));
@@ -508,36 +508,43 @@ const peerMemory = (read: ReadPeer, fresh: Duration.Input = PEER_FRESH) => {
     { readonly at: number; readonly prompts: ReadonlyArray<PeerPrompt> }
   >();
   const failedAt = new Map<EnvironmentId, number>();
-  return (peer: {
+  const keepOnly = (linked: ReadonlySet<EnvironmentId>) => {
+    for (const environmentId of [...answers.keys(), ...failedAt.keys()]) {
+      if (linked.has(environmentId)) continue;
+      answers.delete(environmentId);
+      failedAt.delete(environmentId);
+    }
+  };
+  const ask = Effect.fn("PromptIndex.askPeer")(function* (peer: {
     readonly environmentId: EnvironmentId;
     readonly label: string;
-  }): Effect.Effect<PeerFound> =>
-    Effect.gen(function* () {
-      const now = yield* Clock.currentTimeMillis;
-      const kept = answers.get(peer.environmentId);
-      const failed = failedAt.get(peer.environmentId);
-      const found = (status: "open" | "offline", prompts: ReadonlyArray<PeerPrompt>) => ({
-        environmentId: peer.environmentId,
-        label: peer.label,
-        status,
-        prompts,
-      });
-      if (failed !== undefined && now - failed < freshMs) {
-        return found("offline", kept?.prompts ?? []);
-      }
-      if (kept !== undefined && failed === undefined && now - kept.at < freshMs) {
-        return found("open", kept.prompts);
-      }
-      const result = yield* read(peer.environmentId);
-      if (result.type === "unreachable") {
-        failedAt.set(peer.environmentId, now);
-        return found("offline", kept?.prompts ?? []);
-      }
-      failedAt.delete(peer.environmentId);
-      const prompts = result.type === "known" ? result.prompts : [];
-      answers.set(peer.environmentId, { at: now, prompts });
-      return found("open", prompts);
+  }): Effect.fn.Return<PeerFound> {
+    const now = yield* Clock.currentTimeMillis;
+    const kept = answers.get(peer.environmentId);
+    const failed = failedAt.get(peer.environmentId);
+    const found = (status: "open" | "offline", prompts: ReadonlyArray<PeerPrompt>) => ({
+      environmentId: peer.environmentId,
+      label: peer.label,
+      status,
+      prompts,
     });
+    if (failed !== undefined && now - failed < freshMs) {
+      return found("offline", kept?.prompts ?? []);
+    }
+    if (kept !== undefined && failed === undefined && now - kept.at < freshMs) {
+      return found("open", kept.prompts);
+    }
+    const result = yield* read(peer.environmentId);
+    if (result.type === "unreachable") {
+      failedAt.set(peer.environmentId, now);
+      return found("offline", kept?.prompts ?? []);
+    }
+    failedAt.delete(peer.environmentId);
+    const prompts = result.type === "known" ? result.prompts : [];
+    answers.set(peer.environmentId, { at: now, prompts });
+    return found("open", prompts);
+  });
+  return { ask, keepOnly };
 };
 
 type PeerPrompts = ReadonlyArray<PeerAnswer["prompts"][number]>;
@@ -648,7 +655,9 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
   // Every open view reads the mirror: reads within a moment share one, as the page's do.
   const read = yield* Effect.cachedWithTTL(
     Effect.gen(function* () {
-      const peers = yield* Effect.forEach(yield* names, remembered, {
+      const linked = yield* names;
+      remembered.keepOnly(new Set(linked.map((name) => name.environmentId)));
+      const peers = yield* Effect.forEach(linked, remembered.ask, {
         concurrency: READ_CONCURRENCY,
       });
       return yield* resolve(null, peers);
