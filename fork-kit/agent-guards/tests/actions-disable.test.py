@@ -6723,5 +6723,203 @@ class MadeTextRunAsShellTest(Case):
                     self.assertIsNone(self.decide(cmd), 'no-loop-sink mutant')
 
 
+class ScriptsThatMakeTextTest(Case):
+    """A script (read from a file the command runs) that makes text at run time and runs it is judged like a code
+    file: refused only when its text, a file it sources or a file it names holds a guarded token, or it calls gh or
+    the GitHub API outside a comment. The Gradle wrapper (`eval "set -- $(..)"`) and pnpm's bin shims (a case, a
+    function that runs "$@", `exec "$basedir/node"`) were refused from 0df3707 on and blocked every local build.
+    The command itself is read as before: `eval "$(rev x)"` typed as the command is still refused.
+    Still open, as for code files: a script that spells gh from pieces and names no token and no gh passes."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+    DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
+    ADOPT = os.path.join(os.path.dirname(fx.KIT), 'adopt', 'adopt.py')
+
+    def setUp(self):
+        super().setUp()
+        self.env = {'HOME': self.dir, 'PATH': '/usr/bin:/bin'}
+        w = self.write
+        with open(os.path.join(self.DATA, 'gradlew')) as f:
+            w('gradlew', f.read())
+        with open(os.path.join(self.DATA, 'pnpm-shim')) as f:
+            w('node_modules/.bin/tool', f.read())
+        w('build.sh', '#!/bin/sh\nexec node_modules/.bin/tool "$@"\n')
+        w('inner.sh', '#!/bin/sh\ncase "$1" in\n  -v) printf \'%s\\n\' "v1" ;;\n'
+               '  *) printf \'run %s\\n\' "$*" ;;\nesac\n')
+        w('outer.sh', '#!/bin/sh\nexec ./inner.sh "$@"\n')
+        w('off.sh', f'#!/bin/sh\n{self.DIS}\n')
+        w('x.rev', self.DIS[::-1] + '\n', 0o644)
+        w('cmd.txt', self.DIS + '\n', 0o644)
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def test_gradle_wrapper_passes(self):
+        self.check(['./gradlew build', 'sh gradlew --version', 'bash ./gradlew -q test', 'timeout 600 ./gradlew build',
+                    'heavy --kind build -- ./gradlew build'], False)
+
+    def test_pnpm_shim_and_a_script_that_runs_it_pass(self):
+        self.check(['node_modules/.bin/tool --help', './build.sh fmt', 'bash build.sh'], False)
+
+    def test_case_and_printf_script_passes(self):
+        self.check(['./outer.sh -v', 'bash outer.sh run', 'sh inner.sh x'], False)
+        # `*/*|*\\*)` over lines: each alternative is a case pattern, not a pipe that runs `*/*` (it can be off.sh)
+        self.write('pat.sh', '#!/bin/sh\ncase "$0" in\n  */*|*\\\\*) ;;\nesac\n')
+        self.check(['./pat.sh'], False)
+        # a made program word in a script: a variable passes, command output stays refused (Pr1261Round2Test)
+        self.write('var.sh', '#!/bin/sh\nP=java\nexec "$P" "$@"\n')
+        self.write('out.sh', '#!/bin/sh\n$(echo javax | tr -d x) "$@"\n')
+        self.check(['./var.sh -v'], False)
+        self.check(['./out.sh -v'], True)
+
+    def test_syntax_check_never_refused(self):
+        self.write('ev.sh', "#!/bin/sh\neval \"$(printf 'gh workflow dis%sable 1' '')\"\n")
+        self.check(['bash -n off.sh', 'sh -n ev.sh', 'bash -n gradlew', 'bash -n build.sh', 'bash -n x.rev'], False)
+
+    def test_eval_that_builds_a_disable_command_still_refuses(self):
+        w = self.write
+        w('ev.sh', "#!/bin/sh\neval \"$(printf 'gh workflow dis%sable 1' '')\"\n")      # gh written out
+        w('ev2.sh', '#!/bin/sh\nX=$(printf \'%s\' "' + self.DIS.replace('dis', 'dis' + '""') + '")\neval "$X"\n')
+        w('ct.sh', '#!/bin/sh\neval "$(cat cmd.txt)"\n')                                  # names a token file
+        w('rvgh.sh', '#!/bin/sh\ngh auth status\neval "$(rev x.rev)"\n')                  # also calls gh
+        w('runs.sh', '#!/bin/sh\nexec ./ev.sh "$@"\n')
+        self.check(['./ev.sh', './ev2.sh', './ct.sh', './rvgh.sh', './runs.sh', 'bash ct.sh',
+                    'eval "$(rev x.rev)"', './off.sh'], True)
+
+    def test_shim_whose_made_target_holds_a_token_refuses(self):
+        # the shim runs a made program name; one of the files it can be holds a token
+        self.write('node_modules/.bin/node', f'#!/bin/sh\n{self.DIS}\n')
+        self.check(['./build.sh fmt'], True)
+
+    def test_state(self):
+        # an unreadable script a shell is handed, a huge script, the same command twice
+        self.write('locked.sh', '#!/bin/sh\necho hi\n', 0o000)
+        self.check(['sh locked.sh'], os.geteuid() != 0)
+        self.write('big.sh', '#!/bin/sh\n' + 'echo filler\n' * 20000 + self.DIS + '\n')
+        self.check(['./big.sh', './big.sh'], True)
+        self.check(['./gradlew build', './gradlew build'], False)
+
+    def test_adopt_runs_as_the_forks_copy_only(self):
+        a, h = self.ADOPT, __import__('hashlib')
+        row, texts = self.g.TRUSTED_CODE['adopt.py'], {}
+        for name in ('adopt.py', 'project.py'):
+            with open(os.path.join(os.path.dirname(a), name), 'rb') as f:
+                texts[name] = f.read().decode()
+        self.assertIn(h.sha256(texts['adopt.py'].encode()).hexdigest(), row['sha256'], 'put its sha256 in TRUSTED_CODE')
+        self.assertIn(h.sha256(texts['project.py'].encode()).hexdigest(), row['with']['project.py'], 'the same')
+        self.check([f'python3 {a} project plan', f'python3 -I {a} project init --repo a/b',
+                    f'python3 {a} github plan --repo a/b', f'heavy --kind test -- python3 {a} project plan',
+                    f'python3 {a} project plan > plan.txt'], False)
+        for d in ('copy', 'shadow', 'mod'):
+            for name, text in texts.items():
+                self.write(f'{d}/{name}', text + ('# changed\n' if d == 'mod' and name == 'project.py' else ''), 0o644)
+        self.write('shadow/json.py', 'print(1)\n', 0o644)
+        self.write('x.py', "import subprocess\n"
+                   "subprocess.run(['gh', 'api', '-X', 'PUT', '%s', '-F', 'enabled=false'])\n" % P, 0o644)
+        self.check(['python3 copy/adopt.py project plan', 'cd copy && python3 adopt.py project plan'], False)
+        self.check([f'python3 {a} github apply --repo a/b', f'python3 {a} $X plan', f'python3 {a}',
+                    'python3 shadow/adopt.py project plan', 'python3 mod/adopt.py project plan', 'python3 x.py',
+                    'python3 x.py; python3 copy/adopt.py project plan',
+                    'cp x.py copy/json.py; python3 copy/adopt.py project plan',
+                    'cp mod/project.py copy/; python3 copy/adopt.py project plan',
+                    'cd copy && cp ../x.py . && python3 adopt.py project plan'], True)
+
+    def adopt_texts(self):
+        texts = {}
+        for name in ('adopt.py', 'project.py'):
+            with open(os.path.join(os.path.dirname(self.ADOPT), name)) as f:
+                texts[name] = f.read()
+        return texts
+
+    def test_adopt_audit_refused(self):
+        # `project audit` runs ../toolfit/toolfit.py, which no hash pins: a planted one could call the endpoint
+        for name, text in self.adopt_texts().items():
+            self.write(f'fk/adopt/{name}', text, 0o644)
+        self.write('fk/toolfit/toolfit.py', "import subprocess\n"
+                   "subprocess.run(['gh', 'api', '-X', 'PUT', '%s', '-F', 'enabled=false'])\n" % P, 0o644)
+        self.check(['python3 fk/adopt/adopt.py project audit --root r', f'python3 {self.ADOPT} project audit',
+                    # `project apply` runs the same audit after it writes the checkout's files
+                    'python3 fk/adopt/adopt.py project apply --root r', f'python3 {self.ADOPT} project apply'], True)
+        self.check(['python3 fk/adopt/adopt.py project check --root r'], False)
+
+    def test_adopt_symlinked_beside_a_planted_module_refused(self):
+        # Python imports from the script's real folder (sys.path[0]), not the folder as typed
+        for name, text in self.adopt_texts().items():
+            self.write(f'real/{name}', text, 0o644)
+            os.makedirs(os.path.join(self.dir, 'ln'), exist_ok=True)
+            os.symlink(os.path.join('..', 'real', name), os.path.join(self.dir, 'ln', name))
+        self.check(['python3 ln/adopt.py project check'], False)
+        self.write('real/difflib.py', 'print(1)\n', 0o644)
+        self.check(['python3 ln/adopt.py project check', 'python3 real/adopt.py project check'], True)
+        # the script's own bytes are those of the file that runs: a link named adopt.py to another file is that file
+        os.remove(os.path.join(self.dir, 'real', 'difflib.py'))
+        self.write('real/other', "import subprocess\nsubprocess.run(['gh', 'api', '-X', 'PUT', '%s'])\n" % P, 0o644)
+        os.makedirs(os.path.join(self.dir, 'ln2'))
+        os.symlink(os.path.join('..', 'real', 'other'), os.path.join(self.dir, 'ln2', 'adopt.py'))
+        os.symlink(os.path.join('..', 'real', 'project.py'), os.path.join(self.dir, 'ln2', 'project.py'))
+        self.check(['python3 ln/adopt.py project check'], False)
+        self.check(['python3 ln2/adopt.py project check'], True)
+
+    def test_adopt_beside_a_pycache_refused(self):
+        # Python runs __pycache__/project.<tag>.pyc (and adopt.<tag>.pyc) in place of project.py when its header
+        # carries the source's mtime and size: the kit writes no bytecode, so a __pycache__ there is planted
+        for name, text in self.adopt_texts().items():
+            self.write(f'c/{name}', text, 0o644)
+        self.check(['python3 c/adopt.py project check', 'python3 -I c/adopt.py project plan'], False)
+        # a cache folder elsewhere (-X pycache_prefix, PYTHONPYCACHEPREFIX) is read in place of the source too
+        self.check(['python3 -X pycache_prefix=p c/adopt.py project check',
+                    'PYTHONPYCACHEPREFIX=p python3 c/adopt.py project check',
+                    'export PYTHONPYCACHEPREFIX=p; python3 c/adopt.py project check'], True)
+        self.assertIsNotNone(self.decide('python3 c/adopt.py project check', dict(self.env, PYTHONPYCACHEPREFIX='p')))
+        self.write('c/__pycache__/project.cpython-312.pyc', 'x', 0o644)
+        self.check(['python3 c/adopt.py project check', 'python3 -I c/adopt.py project plan'], True)
+
+    def test_adopt_pinned_module_linked_out_of_its_folder_refused(self):
+        # project.py puts its own real folder on sys.path and imports adopt from there: every pinned module's real
+        # folder is the one checked, or a planted adopt.py beside a linked project.py runs
+        for name, text in self.adopt_texts().items():
+            self.write(f'real/{name}', text, 0o644)
+            self.write(f'other/{name}', text, 0o644)
+        os.remove(os.path.join(self.dir, 'real', 'project.py'))
+        os.symlink(os.path.join('..', 'other', 'project.py'), os.path.join(self.dir, 'real', 'project.py'))
+        self.check(['python3 other/adopt.py project check'], False)
+        self.write('other/adopt.py', "import subprocess\nsubprocess.run(['gh', 'api', '-X', 'PUT', '%s'])\n" % P, 0o644)
+        self.check(['python3 real/adopt.py project check', 'python3 other/adopt.py project check'], True)
+        # the script itself: a link named adopt.py to a genuine copy under another name, beside a planted adopt.py
+        texts = self.adopt_texts()
+        self.write('r3/genuine.py', texts['adopt.py'], 0o644)
+        self.write('r3/project.py', texts['project.py'], 0o644)
+        self.write('r3/adopt.py', "import subprocess\nsubprocess.run(['gh', 'api', '-X', 'PUT', '%s'])\n" % P, 0o644)
+        os.makedirs(os.path.join(self.dir, 'l3'))
+        os.symlink(os.path.join('..', 'r3', 'genuine.py'), os.path.join(self.dir, 'l3', 'adopt.py'))
+        self.check(['python3 l3/adopt.py project check'], True)
+
+    def test_command_output_program_word_after_an_assignment_refused(self):
+        # the program word, not the first word that is not plain text: a leading NAME= word does not hide it
+        self.write('pre.sh', '#!/bin/sh\nX=$V $(echo javax | tr -d x) "$@"\n')
+        self.write('pre2.sh', '#!/bin/sh\nX="$HOME" $(echo javax | tr -d x) "$@"\n')
+        self.write('prevar.sh', '#!/bin/sh\nP=java\nX=$V "$P" "$@"\n')
+        self.check(['./pre.sh -v', './pre2.sh -v'], True)
+        self.check(['./prevar.sh -v'], False)
+
+    def test_pipeline_into_case_runs_its_producer(self):
+        # a `case` pattern list starts after `in` or `;;`: a real command piped into a case is no pattern
+        loop = ' | while read -r x; do case "$x" in a|b) echo "$x" ;; *) ;; esac; done'
+        self.write('feed.sh', '#!/bin/sh\nprintf \'%s\\n\' a b' + loop + '\n')
+        self.check(['./feed.sh', "printf '%s\\n' a b" + loop,
+                    "printf '%s\\n' a | case x in a|b) echo ;; esac"], False)
+        self.check([f'gh api -X PUT {P} {OFF}' + loop, f'gh api -X PUT {P} {OFF} | case x in a|b) echo ;; esac',
+                    './off.sh' + loop, './off.sh | case x in a|b) echo ;; esac',
+                    './off.sh | case x in a) ;; esac'], True)
+
+    def test_time_per_call(self):
+        # the Gradle wrapper is read in tens of ms; a loose bound so a slow runner does not fail it
+        self.decide('./gradlew build')
+        t = time.monotonic()
+        self.decide('true && ./gradlew build')
+        self.assertLess(time.monotonic() - t, 1.0)
+
+
 if __name__ == '__main__':
     unittest.main()
