@@ -12,7 +12,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import back_fixture as bx  # noqa: E402
 import golive_fixture as fx  # noqa: E402
-from golive import back, check, coldcopy, config, handoff, journal, keptruntime, live, switch  # noqa: E402
+from golive import back, check, coldcopy, config, handoff, journal, keptruntime, live, strays, switch  # noqa: E402
 
 HOOK = '''#!{python} -I
 import json, sys
@@ -387,6 +387,58 @@ class Switch(SwitchBase):
             self.assertEqual(self.switch()['verified'], fx.TARGET)
         self.assertEqual(self.done('before')[0]['reportCounts']['threads'], 41)
 
+    def stray_at_the_stop(self, times=1):
+        """At the switch's stop a desktop app's SSH launch starts a stray server, `times` times, each one after the
+        switch stopped the last. The strays started, for the test to look at."""
+        started = []
+
+        def comes_up():
+            if started:
+                return  # the way back's stop
+            for _ in range(times):
+                started.append(self.m.spawn_stray())
+                started[-1].wait(timeout=20)  # the switch's watch stops it
+        self.adapter.on['stop'] = comes_up
+        self.enterContext(mock.patch.object(strays, 'POLL', 0.05))
+        return started
+
+    def test_a_stray_that_comes_up_while_t3_is_stopped_is_stopped_journalled_and_the_switch_goes_on(self):
+        self.rehearsed()
+        started = self.stray_at_the_stop()
+        self.assertEqual(self.switch()['verified'], fx.TARGET)
+        [record] = self.done('stray-stopped')[0]['straysStopped']
+        self.assertEqual((record['pid'], record['signal']), (started[0].pid, 'TERM'))
+        self.assertIn('serve --base-dir', record['what'])
+        self.assertLess(self.names().index('stray-stopped'), self.names().index('verify'))
+        self.assertTrue(any(f'pid {started[0].pid}' in line for line in self.said))
+
+    def test_a_stray_that_ran_on_the_home_after_the_copy_began_ends_the_switch(self):
+        # Its writes may be missing from the copy W1 restores: the switch goes back before the update.
+        self.rehearsed()
+        self.enterContext(mock.patch.object(strays, 'POLL', 0.05))
+        copy = coldcopy.copy_userdata
+
+        def copying(*a):
+            self.m.spawn_stray().wait(timeout=20)  # the switch's watch stops it
+            return copy(*a)
+        with mock.patch.object(coldcopy, 'copy_userdata', side_effect=copying):
+            with self.assertRaises(RuntimeError) as cm:
+                self.switch()
+        self.assertIn('ran on this home after the copy began', str(cm.exception))
+        self.assertNotIn('update', self.names('started'))
+        self.assertEqual(self.server()['version'], fx.LIVE)
+
+    def test_a_stray_that_keeps_coming_back_ends_the_switch_the_normal_way_back_and_says_why(self):
+        self.rehearsed()
+        self.stray_at_the_stop(times=strays.COMEBACK_LIMIT)
+        with self.assertRaises(RuntimeError) as cm:
+            self.switch()
+        self.assertIn(f'came up on this home {strays.COMEBACK_LIMIT} times', str(cm.exception))
+        self.assertIn(f'started t3 {fx.LIVE} again; nothing it reads was changed', str(cm.exception))  # (way back)
+        self.assertEqual(self.server()['version'], fx.LIVE)
+        stopped = [r for d in self.done('stray-stopped') for r in d['straysStopped']]
+        self.assertEqual(len(stopped), strays.COMEBACK_LIMIT)
+
     def test_verify_counts_from_after_the_stop_may_grow_but_never_shrink(self):
         # check saw 40 threads; one more was written before the stop; the target shows 41 of the 42.
         self.rehearsed()
@@ -472,6 +524,45 @@ class Switch(SwitchBase):
         os.unlink(self.m.path(f'home/runtime/versions/{fx.TARGET}/.install-complete'))
         self.assertIn('not a whole runtime', look())
         self.assertEqual(switch._look(cfg, self.adapter, fx.TARGET, before, binary), [])  # without build=: no check
+
+    def verify_after_a_switch(self, look, spoil_first=False):
+        """switch.verify run again on a switched home, with install-target's record and `look` in place of _look:
+        (ok, found, seconds it took on the real clock), with a 60 s limit."""
+        self.switch()
+        cfg, before = config.load(), self.done('before')[0]
+        before = {'counts': before['reportCounts'], 'providers': before['providers']}
+        if spoil_first:
+            self.spoil_runtime()
+        began = time.monotonic()
+        with mock.patch.object(switch, '_look', look):
+            ok, found = switch.verify(cfg, self.adapter, fx.TARGET, before, 60, self.done('install-target')[0])
+        return ok, found, time.monotonic() - began
+
+    def spoil_runtime(self):
+        with open(self.m.path(f'home/runtime/versions/{fx.TARGET}/lib/runtime.txt'), 'a') as f:
+            f.write('x')
+
+    def test_verify_checks_the_record_first_even_while_the_server_is_not_up(self):
+        self.rehearsed()
+        ok, found, took = self.verify_after_a_switch(lambda *a: ['nothing answers HTTP yet'], spoil_first=True)
+        self.assertLess(took, 30)  # the real clock
+        self.assertFalse(ok)
+        self.assertIn('not the rehearsed build', ' '.join(found['problems']))
+
+    def test_verify_checks_the_record_again_when_all_else_holds(self):
+        self.rehearsed()
+        calls = []
+
+        def look(*args):  # the runtime changes after verify's first check, while the server comes up
+            calls.append(1)
+            if len(calls) == 1:
+                self.spoil_runtime()
+                return ['nothing answers HTTP yet']
+            return []
+        ok, found, took = self.verify_after_a_switch(look)
+        self.assertFalse(ok)
+        self.assertIn('not the rehearsed build', ' '.join(found['problems']))
+        self.assertLess(took, 30)
 
 
 class Refusals(SwitchBase):
@@ -643,6 +734,11 @@ class Refusals(SwitchBase):
         with self.assertRaises(journal.Unfinished):
             self.switch()
 
+    def test_an_unreadable_boot_id_refuses_before_the_stop(self):
+        self.rehearsed()
+        os.unlink(switch.BOOT_ID)
+        self.refused('boot')
+
 
 class WayBack(SwitchBase):
     def test_a_fork_build_that_never_gets_ready_goes_back_with_w1(self):
@@ -678,8 +774,10 @@ class WayBack(SwitchBase):
     def test_an_installed_target_that_is_not_the_rehearsed_build_goes_back(self):
         self.rehearsed()
         self.tamper = True
-        with self.assertRaises(RuntimeError) as cm:
+        began = time.monotonic()
+        with mock.patch.object(switch, 'MIN_LIMIT', 60), self.assertRaises(RuntimeError) as cm:
             self.switch()
+        self.assertLess(time.monotonic() - began, 30)  # the real clock: verify fails at once, no polling to the limit
         self.assertIn('not the rehearsed build', str(cm.exception))
         self.assert_rolled_back()
 
@@ -847,6 +945,84 @@ class WayBack(SwitchBase):
         with mock.patch.object(coldcopy, 'START_WAIT', 0.3):
             self.assertIn('nothing to do', ' '.join(self.guard(run['id'], wait=True)))
         self.assert_w2_follows_the_stuck_w1(run)
+
+    def test_an_archive_restaged_after_the_install_does_not_fail_a_good_target(self):
+        self.rehearsed()
+        real = switch._update
+        t3 = self.m.path(f'stage/{fx.TARGET}/t3')
+
+        def restage_then(*args):
+            with open(t3, 'rb') as f:
+                self.m.stage_release(fx.TARGET, files={'t3': f.read(), 'lib/runtime.txt': 'another build'})
+            return real(*args)
+        with mock.patch.object(switch, '_update', restage_then):
+            self.assertEqual(self.switch()['verified'], fx.TARGET)
+
+    def test_a_home_folder_of_another_build_restaged_mid_run_is_never_reused(self):
+        self.rehearsed()  # the stage and the home's target folder both become one other, consistent build
+        real = coldcopy.copy_userdata
+        t3 = self.m.path(f'stage/{fx.TARGET}/t3')
+
+        def restage_then(*args):
+            with open(t3, 'rb') as f:
+                self.m.stage_release(fx.TARGET, files={'t3': f.read(), 'lib/runtime.txt': 'another build'})
+            dest = self.m.path(f'home/runtime/versions/{fx.TARGET}')
+            shutil.copytree(self.m.path(f'stage/{fx.TARGET}'), dest)
+            with open(os.path.join(dest, '.install-complete'), 'w') as f:
+                f.write(fx.TARGET)
+            return real(*args)
+        with mock.patch.object(coldcopy, 'copy_userdata', restage_then), self.assertRaises(RuntimeError) as cm:
+            self.switch()
+        self.assertIn('changed since the rehearsal', str(cm.exception))
+        self.assertNotIn('update', self.names('started'))
+        self.assertEqual(self.done('back-start')[0]['version'], fx.LIVE)
+
+    def test_before_runs_the_installed_target_never_the_stage(self):
+        self.rehearsed()
+        real, ran = switch._report, []
+        stage_t3 = self.m.path(f'stage/{fx.TARGET}/t3')
+        copy = coldcopy.copy_userdata
+
+        def report(binary, home):
+            ran.append(binary)
+            return real(binary, home)
+
+        def change_stage_then(*args):
+            with open(stage_t3, 'ab') as f:
+                f.write(b'changed after the checks')
+            return copy(*args)
+        with mock.patch.object(switch, '_report', report), \
+                mock.patch.object(coldcopy, 'copy_userdata', change_stage_then), self.assertRaises(RuntimeError):
+            self.switch()
+        self.assertNotIn(stage_t3, ran)
+        self.assertNotIn('before', self.names('started'))  # install-target refused the changed stage first
+        self.assertEqual(self.done('back-start')[0]['version'], fx.LIVE)
+        journal.settle(self.m.state, 'test: put right')
+        with open(SLEEP, 'rb') as f:
+            self.m.stage_release(fx.TARGET, files={'t3': f.read(), 'lib/runtime.txt': 'runtime data'})
+        self.rehearsed()
+        ran.clear()
+        with mock.patch.object(switch, '_report', report), \
+                mock.patch.object(coldcopy, '_stamp', return_value='20990102T000000Z'):  # its own copy name
+            self.switch()
+        self.assertEqual(ran[0], keptruntime.home_t3(self.m.home, fx.TARGET))
+        self.assertNotIn(stage_t3, ran)
+
+    def test_the_way_back_downgrade_runs_with_a_fixed_environment(self):
+        self.rehearsed()
+        self.mode = 'never'
+        env_log = self.m.path('downgrade-env.txt')
+        wrapper = self.m.write('bin/t3-env-stub', f'#!/bin/sh\n/usr/bin/env > {env_log}\nexec {back.T3_STUB} "$@"\n',
+                               mode=0o755)
+        with mock.patch.dict(os.environ, {'T3CODE_RELEASE_BASE_URL': 'http://elsewhere.invalid/', 'SOME_TOKEN': 'x'}), \
+                mock.patch.object(back, 'T3_STUB', wrapper), self.assertRaises(RuntimeError):
+            self.switch()
+        with open(env_log, encoding='utf-8') as f:
+            seen = f.read()
+        self.assertNotIn('T3CODE_RELEASE_BASE_URL', seen)
+        self.assertNotIn('SOME_TOKEN', seen)
+        self.assertIn(f'HOME={self.m.root}', seen)
+        self.assert_rolled_back()
 
 
 class Guard(SwitchBase):
@@ -1097,9 +1273,96 @@ class Guard(SwitchBase):
                 self.assertEqual(self.calls()[-1], 'post')
                 self.assertEqual(self.last_run()['end']['result'], 'failed')
 
+    def test_killed_after_w1_verified_before_rolled_back_the_guard_records_it_and_runs_the_post_hooks(self):
+        self.rehearsed()
+        self.mode = 'never'
+        run = self.kill_after('verify', 'done')  # W1's verify: the forward one never got there
+        self.assertIn('stop-service', self.names('started', run))
+        did = ' '.join(self.guard(run['id']))
+        self.assertIn('rolled back', did)
+        self.assertNotIn('stays stopped', did)
+        self.assertEqual(len(self.downgrades()), 1)
+        self.assert_rolled_back()
+
+    def test_killed_after_w1s_update_the_guards_verify_fails_and_w2_follows_it(self):
+        self.rehearsed()
+        self.mode = 'never'
+        self.m.write('never-starts', fx.LIVE)
+        run = self.kill_after('update', 'done', nth=2)  # the forward update, then W1's downgrade
+        self.assertIn('restore', self.names('done', run))
+        with mock.patch.object(coldcopy, 'START_WAIT', 0.3):
+            did = ' '.join(self.guard(run['id']))
+        self.assertIn('putting T3 back failed', did)
+        self.assertIn('did not come back', did)
+        self.assertIn('if its verify then fails again, `t3-golive back --way w2` or `--way w3` may follow it', did)
+        self.assertIn('no post hook ran', did)
+        self.assertEqual(len(self.downgrades()), 1)
+        run = self.last_run()
+        self.assertEqual(run['end']['result'], 'failed')
+        self.assert_w2_follows_the_stuck_w1(run)
+
+    def reboot(self):
+        with open(switch.BOOT_ID, 'w', encoding='utf-8') as f:
+            f.write('boot-two\n')
+
+    def test_a_guard_that_cannot_tell_the_boot_needs_lose_work_since_for_w1(self):
+        # After a reboot, or with a journal written before the boot was kept, a running target may hold work done
+        # since the copy: W1 only goes with the copy time given by hand, and a wrong time puts nothing back.
+        for i, how in enumerate(('reboot', 'no boot in the journal')):
+            with self.subTest(how):
+                if i:
+                    journal.settle(self.m.state, 'test: wrong time given')
+                    self.m.t3_home(fx.LIVE)
+                    self.adapter._svc(ActiveState='active', MainPID=os.getpid(), UnitFileState='enabled')
+                    self.m.set_report(self.before)
+                self.rehearsed()
+                with mock.patch.object(coldcopy, '_stamp', return_value=f'2099010{i + 1}T000000Z'):
+                    run = self.kill_after('update', 'done')
+                if how == 'reboot':
+                    self.reboot()
+                else:  # an older journal line has no boot; rewrite the chain the way journal.py writes it
+                    path = os.path.join(self.m.state, 'journal.jsonl')
+                    with open(path, encoding='utf-8') as f:
+                        rows = [json.loads(line) for line in f.read().splitlines()]
+                    for row in rows:
+                        if row.get('step') == 'guard' and row.get('phase') == 'done':
+                            row['data'].pop('boot', None)
+                    journal_rewrite(path, rows)
+                n = len(self.calls())
+                did = ' '.join(self.guard(run['id']))
+                self.assertIn('--lose-work-since', did)
+                self.assertEqual(self.calls()[n:], [])  # no W1, no post hook
+                self.assertIsNone(self.last_run()['end'])  # still unfinished: status names it, the guard can rerun
+                self.assertEqual(self.server()['version'], fx.TARGET)
+                did = ' '.join(switch.guard(config.load(), self.adapter, run['id'], False, say=self.said.append,
+                                            lose_work_since='20000101T000000Z'))
+                self.assertIn('putting T3 back failed', did)
+                self.assertEqual(self.downgrades(), [])
+                self.assertEqual(journal.read(self.m.state)[0][-1]['end']['result'], 'failed')
+
+    def test_after_a_reboot_the_guard_with_the_copy_time_runs_w1(self):
+        self.rehearsed()
+        run = self.kill_after('update', 'done')
+        self.reboot()
+        _, at = self.copy_at(run)
+        switch.guard(config.load(), self.adapter, run['id'], False, say=self.said.append, lose_work_since=at)
+        run = self.last_run()
+        self.assertEqual(self.started_data('plan', run)['automatic'], False)
+        self.assertEqual(self.done('rolled-back', run)[-1]['result'], 'rolled back')
+        self.assertEqual(self.server()['version'], fx.LIVE)
+        self.assertEqual(self.calls()[-1], 'post')
+
+    def test_after_a_reboot_the_guard_still_starts_the_old_build_when_no_update_ran(self):
+        self.rehearsed()
+        run = self.kill_after('cold-copy', 'done')
+        self.reboot()
+        self.guard(run['id'])
+        self.assertEqual(self.done('back-start')[0]['version'], fx.LIVE)
+        self.assertEqual(self.calls()[-2:], ['start', 'post'])
+
 
 class Interrupts(SwitchBase):
-    """Fork #422 round 2: a Ctrl-C (SIGINT), SIGTERM or SIGHUP from the guard step on never ends the run half-way.
+    """A Ctrl-C (SIGINT), SIGTERM or SIGHUP from the guard step on never ends the run half-way.
     The run notes it, stops at the next step and puts T3 back itself (or finishes its way back first). Python's
     default SIGTERM and SIGHUP end the process; here they raise Killed instead (the test runner must live), so a run
     that does not handle them fails these tests the same way."""
@@ -1267,233 +1530,6 @@ class Interrupts(SwitchBase):
         self.assertNotIn('stop', self.calls())
 
 
-class Round2(SwitchBase):
-    def test_an_installed_target_that_is_not_the_rehearsed_build_fails_verify_at_once(self):
-        self.rehearsed()
-        self.tamper = True
-        began = time.monotonic()
-        with mock.patch.object(switch, 'MIN_LIMIT', 60), self.assertRaises(RuntimeError) as cm:
-            self.switch()
-        self.assertLess(time.monotonic() - began, 30)  # the real clock: no polling to the 60 s limit
-        self.assertIn('not the rehearsed build', str(cm.exception))
-        self.assert_rolled_back()
-
-    def verify_after_a_switch(self, look, spoil_first=False):
-        """switch.verify run again on a switched home, with install-target's record and `look` in place of _look:
-        (ok, found, seconds it took on the real clock), with a 60 s limit."""
-        self.switch()
-        cfg, before = config.load(), self.done('before')[0]
-        before = {'counts': before['reportCounts'], 'providers': before['providers']}
-        if spoil_first:
-            self.spoil_runtime()
-        began = time.monotonic()
-        with mock.patch.object(switch, '_look', look):
-            ok, found = switch.verify(cfg, self.adapter, fx.TARGET, before, 60, self.done('install-target')[0])
-        return ok, found, time.monotonic() - began
-
-    def spoil_runtime(self):
-        with open(self.m.path(f'home/runtime/versions/{fx.TARGET}/lib/runtime.txt'), 'a') as f:
-            f.write('x')
-
-    def test_verify_checks_the_record_first_even_while_the_server_is_not_up(self):
-        # Fork #422 round 2 (state minor 2): a changed runtime cannot heal, so verify does not poll it to the limit.
-        self.rehearsed()
-        ok, found, took = self.verify_after_a_switch(lambda *a: ['nothing answers HTTP yet'], spoil_first=True)
-        self.assertLess(took, 30)  # the real clock
-        self.assertFalse(ok)
-        self.assertIn('not the rehearsed build', ' '.join(found['problems']))
-
-    def test_verify_checks_the_record_again_when_all_else_holds(self):
-        self.rehearsed()
-        calls = []
-
-        def look(*args):  # the runtime changes after verify's first check, while the server comes up
-            calls.append(1)
-            if len(calls) == 1:
-                self.spoil_runtime()
-                return ['nothing answers HTTP yet']
-            return []
-        ok, found, took = self.verify_after_a_switch(look)
-        self.assertFalse(ok)
-        self.assertIn('not the rehearsed build', ' '.join(found['problems']))
-        self.assertLess(took, 30)
-
-    def test_an_archive_restaged_after_the_install_does_not_fail_a_good_target(self):
-        self.rehearsed()
-        real = switch._update
-        t3 = self.m.path(f'stage/{fx.TARGET}/t3')
-
-        def restage_then(*args):
-            with open(t3, 'rb') as f:
-                self.m.stage_release(fx.TARGET, files={'t3': f.read(), 'lib/runtime.txt': 'another build'})
-            return real(*args)
-        with mock.patch.object(switch, '_update', restage_then):
-            self.assertEqual(self.switch()['verified'], fx.TARGET)
-
-    def test_a_home_folder_of_another_build_restaged_mid_run_is_never_reused(self):
-        self.rehearsed()  # the stage and the home's target folder both become one other, consistent build
-        real = coldcopy.copy_userdata
-        t3 = self.m.path(f'stage/{fx.TARGET}/t3')
-
-        def restage_then(*args):
-            with open(t3, 'rb') as f:
-                self.m.stage_release(fx.TARGET, files={'t3': f.read(), 'lib/runtime.txt': 'another build'})
-            dest = self.m.path(f'home/runtime/versions/{fx.TARGET}')
-            shutil.copytree(self.m.path(f'stage/{fx.TARGET}'), dest)
-            with open(os.path.join(dest, '.install-complete'), 'w') as f:
-                f.write(fx.TARGET)
-            return real(*args)
-        with mock.patch.object(coldcopy, 'copy_userdata', restage_then), self.assertRaises(RuntimeError) as cm:
-            self.switch()
-        self.assertIn('changed since the rehearsal', str(cm.exception))
-        self.assertNotIn('update', self.names('started'))
-        self.assertEqual(self.done('back-start')[0]['version'], fx.LIVE)
-
-    def test_before_runs_the_installed_target_never_the_stage(self):
-        self.rehearsed()
-        real, ran = switch._report, []
-        stage_t3 = self.m.path(f'stage/{fx.TARGET}/t3')
-        copy = coldcopy.copy_userdata
-
-        def report(binary, home):
-            ran.append(binary)
-            return real(binary, home)
-
-        def change_stage_then(*args):
-            with open(stage_t3, 'ab') as f:
-                f.write(b'changed after the checks')
-            return copy(*args)
-        with mock.patch.object(switch, '_report', report), \
-                mock.patch.object(coldcopy, 'copy_userdata', change_stage_then), self.assertRaises(RuntimeError):
-            self.switch()
-        self.assertNotIn(stage_t3, ran)
-        self.assertNotIn('before', self.names('started'))  # install-target refused the changed stage first
-        self.assertEqual(self.done('back-start')[0]['version'], fx.LIVE)
-        journal.settle(self.m.state, 'test: put right')
-        with open(SLEEP, 'rb') as f:
-            self.m.stage_release(fx.TARGET, files={'t3': f.read(), 'lib/runtime.txt': 'runtime data'})
-        self.rehearsed()
-        ran.clear()
-        with mock.patch.object(switch, '_report', report), \
-                mock.patch.object(coldcopy, '_stamp', return_value='20990102T000000Z'):  # its own copy name
-            self.switch()
-        self.assertEqual(ran[0], keptruntime.home_t3(self.m.home, fx.TARGET))
-        self.assertNotIn(stage_t3, ran)
-
-    def test_the_way_back_downgrade_runs_with_a_fixed_environment(self):
-        self.rehearsed()
-        self.mode = 'never'
-        env_log = self.m.path('downgrade-env.txt')
-        wrapper = self.m.write('bin/t3-env-stub', f'#!/bin/sh\n/usr/bin/env > {env_log}\nexec {back.T3_STUB} "$@"\n',
-                               mode=0o755)
-        with mock.patch.dict(os.environ, {'T3CODE_RELEASE_BASE_URL': 'http://elsewhere.invalid/', 'SOME_TOKEN': 'x'}), \
-                mock.patch.object(back, 'T3_STUB', wrapper), self.assertRaises(RuntimeError):
-            self.switch()
-        with open(env_log, encoding='utf-8') as f:
-            seen = f.read()
-        self.assertNotIn('T3CODE_RELEASE_BASE_URL', seen)
-        self.assertNotIn('SOME_TOKEN', seen)
-        self.assertIn(f'HOME={self.m.root}', seen)
-        self.assert_rolled_back()
-
-    def test_killed_after_w1_verified_before_rolled_back_the_guard_records_it_and_runs_the_post_hooks(self):
-        self.rehearsed()
-        self.mode = 'never'
-        run = self.kill_after('verify', 'done')  # W1's verify: the forward one never got there
-        self.assertIn('stop-service', self.names('started', run))
-        did = ' '.join(self.guard(run['id']))
-        self.assertIn('rolled back', did)
-        self.assertNotIn('stays stopped', did)
-        self.assertEqual(len(self.downgrades()), 1)
-        self.assert_rolled_back()
-
-    def test_killed_after_w1s_update_the_guards_verify_fails_and_w2_follows_it(self):
-        self.rehearsed()
-        self.mode = 'never'
-        self.m.write('never-starts', fx.LIVE)
-        run = self.kill_after('update', 'done', nth=2)  # the forward update, then W1's downgrade
-        self.assertIn('restore', self.names('done', run))
-        with mock.patch.object(coldcopy, 'START_WAIT', 0.3):
-            did = ' '.join(self.guard(run['id']))
-        self.assertIn('putting T3 back failed', did)
-        self.assertIn('did not come back', did)
-        self.assertIn('if its verify then fails again, `t3-golive back --way w2` or `--way w3` may follow it', did)
-        self.assertIn('no post hook ran', did)
-        self.assertEqual(len(self.downgrades()), 1)
-        run = self.last_run()
-        self.assertEqual(run['end']['result'], 'failed')
-        self.assert_w2_follows_the_stuck_w1(run)
-
-    def test_the_guard_step_journals_the_boot(self):
-        self.rehearsed()
-        self.switch()
-        self.assertEqual(self.done('guard')[0]['boot'], 'boot-one')
-
-    def test_an_unreadable_boot_id_refuses_before_the_stop(self):
-        self.rehearsed()
-        os.unlink(switch.BOOT_ID)
-        self.refused('boot')
-
-    def reboot(self):
-        with open(switch.BOOT_ID, 'w', encoding='utf-8') as f:
-            f.write('boot-two\n')
-
-    def test_after_a_reboot_the_guard_by_hand_needs_lose_work_since_for_w1(self):
-        self.rehearsed()
-        run = self.kill_after('update', 'done')
-        self.reboot()
-        n = len(self.calls())
-        did = ' '.join(self.guard(run['id']))
-        self.assertIn('--lose-work-since', did)
-        self.assertEqual(self.calls()[n:], [])  # no W1, no post hook
-        self.assertIsNone(self.last_run()['end'])  # still unfinished: status names it, the guard can be run again
-        self.assertEqual(self.server()['version'], fx.TARGET)
-        copy, at = self.copy_at(run)
-        did = ' '.join(switch.guard(config.load(), self.adapter, run['id'], False, say=self.said.append,
-                                    lose_work_since='20000101T000000Z'))
-        self.assertIn('putting T3 back failed', did)
-        self.assertEqual(self.downgrades(), [])
-        journal_runs = journal.read(self.m.state)[0]
-        self.assertEqual(journal_runs[-1]['end']['result'], 'failed')
-        journal.settle(self.m.state, 'test: wrong time given')
-
-    def test_after_a_reboot_the_guard_with_the_copy_time_runs_w1(self):
-        self.rehearsed()
-        run = self.kill_after('update', 'done')
-        self.reboot()
-        _, at = self.copy_at(run)
-        switch.guard(config.load(), self.adapter, run['id'], False, say=self.said.append, lose_work_since=at)
-        run = self.last_run()
-        self.assertEqual(self.started_data('plan', run)['automatic'], False)
-        self.assertEqual(self.done('rolled-back', run)[-1]['result'], 'rolled back')
-        self.assertEqual(self.server()['version'], fx.LIVE)
-        self.assertEqual(self.calls()[-1], 'post')
-
-    def test_after_a_reboot_the_guard_still_starts_the_old_build_when_no_update_ran(self):
-        self.rehearsed()
-        run = self.kill_after('cold-copy', 'done')
-        self.reboot()
-        self.guard(run['id'])
-        self.assertEqual(self.done('back-start')[0]['version'], fx.LIVE)
-        self.assertEqual(self.calls()[-2:], ['start', 'post'])
-
-    def test_a_journal_from_before_the_boot_was_kept_needs_the_copy_time_for_w1(self):
-        self.rehearsed()
-        run = self.kill_after('update', 'done')
-        path = os.path.join(self.m.state, 'journal.jsonl')
-        with open(path, encoding='utf-8') as f:
-            lines = f.read().splitlines(keepends=True)
-        # An older journal line has no boot; rewrite the chain the way journal.py writes it.
-        rows = [json.loads(line) for line in lines]
-        for row in rows:
-            if row.get('step') == 'guard' and row.get('phase') == 'done':
-                row['data'].pop('boot', None)
-        journal_rewrite(path, rows)
-        did = ' '.join(self.guard(run['id']))
-        self.assertIn('--lose-work-since', did)
-        self.assertEqual(self.downgrades(), [])
-
-
 class ForkFeatures(SwitchBase):
     """Fork #529: from the second switch on the live build is a fork build and features may be on (design 4.7).
     The switch keeps them as they are: check records the list, the stopped home's `before` and verify require it.
@@ -1566,7 +1602,7 @@ class ForkFeatures(SwitchBase):
         return mock.patch.object(live, 'fork_report', report)
 
     def test_a_target_that_reads_other_features_than_the_live_build_refuses_with_t3_running(self):
-        # #557 lens A/B: the target build reads usagePacingGate as enforce, the live build as advise; both on.
+        # The target build reads usagePacingGate as enforce, the live build as advise; both on.
         for r in (self.before, self.after):
             r['fork'] = {**r['fork'], 'features': {**r['fork']['features'], 'usagePacingGate': 'enforce'}}
         self.m.set_report(self.before)
@@ -1665,7 +1701,7 @@ class Pieces(unittest.TestCase):
         self.assertIn('without --here', err.getvalue())
 
     def test_a_t3_child_dies_with_a_killed_run(self):
-        # Fork #422 round 2 (state minor 3): a run killed while its `t3` child runs takes the child with it, so the
+        # A run killed while its `t3` child runs takes the child with it, so the
         # guard's W1 never runs beside a forward `t3 update` that is still going.
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root)
@@ -1696,7 +1732,7 @@ class Pieces(unittest.TestCase):
         self.assertFalse(ours(child), 'the t3 child outlived the killed run')
 
     def test_a_t3_child_is_killed_on_a_time_out_or_an_interrupt_in_the_run(self):
-        # Fork #422 round 2 (state minor 3): run_t3 kills the child's whole group when it runs too long or when
+        # run_t3 kills the child's whole group when it runs too long or when
         # anything is raised while it waits, so no `t3 update` is left going.
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root)
@@ -1781,6 +1817,188 @@ class Pieces(unittest.TestCase):
         for gone in (['back', '--auto', '--run', 'no-such-run'], ['switch-guard']):
             with self.subTest(gone), self.assertRaises(SystemExit):
                 check.main(gone, out=out, err=io.StringIO())
+
+
+class Prune(SwitchBase):
+    """#1628: a verified switch keeps the newest keepCopies known-good copies and removes the rest, last."""
+
+    def old_copy(self, created, name=None, good=True, journalled=True, manifest=True):
+        """A copy folder in backupDir from an earlier `t3-golive copy` run (journalled=False: one this journal does
+        not hold, as an older kit or a journal moved aside leaves it). good=False: its run never verified."""
+        dest = os.path.join(self.m.backups, name or f't3-copy-{created}-{fx.LIVE}')
+        self.m.write(os.path.join(dest, 'userdata/statev2.sqlite'), b'old copy' * 100)
+        m = {'manifestVersion': coldcopy.MANIFEST_VERSION, 'complete': True, 'createdAt': created, 'home': self.m.home,
+             'liveVersion': fx.LIVE, 'bytes': 800, 'files': [], 'runId': 'not-in-this-journal'}
+        if not journalled:
+            if manifest:
+                self.m.write(os.path.join(dest, coldcopy.MANIFEST), json.dumps(m))
+            return dest
+        with journal.run(self.m.state, 'copy') as r:
+            for step in ('cold-copy', 'read-back', 'manifest', 'verify'):
+                if step == 'verify' and not good or step == 'manifest' and not manifest:
+                    continue
+                with r.step(step, **({'dest': dest} if step == 'cold-copy' else {})):
+                    if step == 'manifest':
+                        coldcopy.write_manifest(r, dest, {**m, 'runId': r.id})
+        return dest
+
+    def pruned(self, run=None):
+        return [(s['data']['path'], s['data']['kind']) for s in (run or self.last_run())['steps']
+                if (s['step'], s['phase']) == ('prune', 'started')]
+
+    def test_a_verified_switch_prunes_to_keep_copies_last(self):
+        a, b, c = (self.old_copy(f'2026010{n}T000000Z') for n in (1, 2, 3))
+        old_zst, new_zst = (self.m.write(f'backups/hand-{n}.tar.zst', b'z' * 50) for n in (0, 1))
+        os.utime(old_zst, (1, 1))  # older than every kept copy; hand-1 is newer than the oldest kept one
+        os.utime(new_zst, (2 ** 31,) * 2)
+        self.m.write(f'backups/{switch.prune.rehearse.REHEARSAL}/{switch.prune.rehearse.MARK}', '{}')
+        self.m.write(f'backups/{switch.prune.rehearse.REHEARSAL}/home/userdata/statev2.sqlite', 'clone')
+        size = 800 + os.path.getsize(os.path.join(a, coldcopy.MANIFEST))
+        self.rehearsed()
+        result = self.switch()
+        copy = result['copy']
+        self.assertEqual(self.names()[-1 - len(result['pruned']):], ['post-hooks'] + ['prune'] * 4)
+        self.assertEqual(sorted(self.pruned()), sorted([(a, 'copy'), (b, 'copy'), (old_zst, 'archive'),
+                                                        (self.m.path('backups/t3-rehearsal'), 'rehearsal')]))
+        self.assertEqual(sorted(result['pruned']), sorted(p for p, _ in self.pruned()))
+        self.assertEqual(sorted(os.listdir(self.m.backups)), sorted(os.path.basename(p) for p in (c, copy, new_zst)))
+        before = [s['data'] for s in self.last_run()['steps'] if (s['step'], s['phase']) == ('prune', 'started')]
+        self.assertEqual([d['bytes'] for d in before if d['path'] == a], [size])
+        self.assertTrue(all(d['removed'] for d in self.done('prune')))
+        self.assertEqual(self.last_run()['end']['result'], 'ok')
+        self.assertEqual([f for f, _ in back.copies(config.load())], [copy, c])
+
+    def test_nothing_is_pruned_after_a_failed_verify(self):
+        a, b, c = (self.old_copy(f'2026010{n}T000000Z') for n in (1, 2, 3))
+        self.rehearsed()
+        self.mode = 'never'
+        with self.assertRaises(RuntimeError):
+            self.switch()
+        self.assertEqual(self.pruned(), [])
+        for folder in (a, b, c):
+            self.assertTrue(os.path.isdir(folder))
+
+    def test_a_stop_asked_during_the_switch_prunes_nothing(self):
+        a, b, c = (self.old_copy(f'2026010{n}T000000Z') for n in (1, 2, 3))
+        self.m.write('bin/post', f'#!{sys.executable} -I\nimport os, signal\nos.kill(os.getppid(), signal.SIGHUP)\n',
+                     mode=0o755)  # the run notes it (_Stops) and finishes the switch first
+        self.rehearsed()
+        result = self.switch()
+        self.assertEqual(result['pruned'], [])
+        self.assertEqual(self.pruned(), [])
+        self.assertIn('old copies: not pruned, as a stop was asked', self.said)
+        for folder in (a, b, c):
+            self.assertTrue(os.path.isdir(folder))
+
+    def test_an_unfinished_folder_or_a_copy_not_known_good_is_never_counted_nor_is_an_unfinished_one_removed(self):
+        unfinished = self.old_copy('20260100T000000Z', manifest=False)
+        a = self.old_copy('20260101T000000Z')
+        b = self.old_copy('20260102T000000Z', good=False)  # its copy run never verified
+        c = self.old_copy('20260103T000000Z', journalled=False)  # an older kit's: no run in this journal
+        self.rehearsed()
+        result = self.switch()
+        self.assertEqual(result['pruned'], [])  # the switch's own copy and a are the 2 known good: nothing older
+        for folder in (unfinished, a, b, c):
+            self.assertTrue(os.path.isdir(folder))
+        self.configure(keepCopies=1)
+        p = switch.prune.plan(config.load())
+        self.assertEqual(p['good'], 1)
+        self.assertEqual(sorted(p['remove']), sorted([(a, 'copy'), (b, 'copy'), (c, 'copy')]))  # never unfinished
+
+    def test_never_the_copy_the_live_server_came_from_nor_the_one_back_names(self):
+        self.old_copy('20260101T000000Z')
+        self.rehearsed()
+        switched = self.switch()['copy']
+        newer = self.old_copy('20990101T000000Z')  # a practice copy after the switch: W1's newest
+        self.configure(keepCopies=1)
+        cfg = config.load()
+        self.assertEqual(back.ways(cfg, self.adapter)['w1']['copy'], newer)
+        p = switch.prune.plan(cfg, keep=())
+        self.assertEqual(p['keep'], [newer, switched])
+        self.assertEqual(p['remove'], [(self.m.path(f'backups/t3-copy-20260101T000000Z-{fx.LIVE}'), 'copy')])
+
+    def test_a_half_removed_folder_is_never_counted_and_the_next_prune_finishes_it(self):
+        a = self.old_copy('20260101T000000Z')
+        b = self.old_copy('20260102T000000Z')
+        self.rehearsed()
+        real = shutil.rmtree
+
+        def stops_half_way(path, *args, **kw):  # the machine goes down mid-removal: part of the folder is gone
+            if not os.path.basename(path).startswith(coldcopy.REMOVING):
+                return real(path, *args, **kw)
+            os.unlink(os.path.join(path, 'userdata/statev2.sqlite'))
+            raise Killed(path)
+        with mock.patch.object(switch.prune.shutil, 'rmtree', stops_half_way):
+            with self.assertRaises(Killed):
+                self.switch()
+        half = os.path.join(self.m.backups, coldcopy.REMOVING + os.path.basename(a))
+        self.assertTrue(os.path.exists(os.path.join(half, coldcopy.MANIFEST)))  # a whole manifest, all the same
+        run = self.last_run()
+        self.assertEqual([p for p, _ in self.pruned(run)], [a])
+        self.assertEqual(self.done('prune', run), [])
+        cfg = config.load()
+        self.assertNotIn(half, [f for f, _ in back.copies(cfg)])  # never a copy to back, rehearse or the count
+        self.assertEqual(coldcopy.leftovers(self.m.backups), [half])
+        self.assertTrue(switch.final(run))  # verified: the guard puts nothing back
+        journal.settle(self.m.state, 'looked: the switch verified, a prune stopped')
+        p = switch.prune.plan(cfg)
+        self.assertEqual(p['remove'], [(half, 'unfinished removal')])
+        self.assertEqual(p['good'], 2)  # the switch's copy and b; not the half-removed one
+        with journal.run(self.m.state, 'switch') as r:
+            switch.prune.after_switch(r, cfg, self.started_data('stopping', run)['copy'], self.said.append)
+        self.assertFalse(os.path.lexists(half))
+        self.assertTrue(os.path.isdir(b))
+        with journal.run(self.m.state, 'switch') as r:  # runs again: nothing to do
+            self.assertEqual(switch.prune.after_switch(r, cfg, self.started_data('stopping', run)['copy'],
+                                                       self.said.append), [])
+        self.assertEqual(self.pruned(), [])
+
+    def test_an_empty_or_missing_backup_dir_and_a_folder_with_a_mount_or_a_link_are_left(self):
+        self.rehearsed()
+        self.switch()
+        self.assertEqual(switch.prune.plan(config.load())['remove'], [])  # one copy: nothing older
+        target = self.old_copy('20260101T000000Z')
+        self.configure(keepCopies=1)
+        with mock.patch.object(switch.prune.osadapter, 'mount_points', return_value=[os.path.join(target, 'userdata')]):
+            p = switch.prune.plan(config.load())
+        self.assertEqual((p['remove'], p['skip']), ([], [(target, 'a mount point is in it')]))
+        os.rename(target, self.m.path('elsewhere'))
+        os.symlink(self.m.path('elsewhere'), target)  # a link named as a copy
+        p = switch.prune.plan(config.load())
+        self.assertEqual((p['remove'], p['skip']), ([], [(target, 'a link or not a folder')]))
+        os.unlink(target)
+        os.rename(self.m.path('elsewhere'), target)
+        self.assertEqual(switch.prune.plan(config.load())['remove'], [(target, 'copy')])
+        shutil.rmtree(self.m.backups)
+        self.assertEqual(switch.prune.plan(config.load())['remove'], [])
+        os.makedirs(self.m.backups)
+        self.assertEqual(switch.prune.plan(config.load())['remove'], [])
+
+    def test_a_restore_stopped_half_way_or_an_unreadable_journal_prunes_nothing(self):
+        self.old_copy('20260101T000000Z')
+        self.rehearsed()
+        self.switch()
+        self.configure(keepCopies=1)
+        self.m.write(f'home/userdata/{coldcopy.RESTORE_MARK}', '{}')
+        self.assertIn('restore stopped half-way', switch.prune.plan(config.load())['why'])
+        os.unlink(self.m.path(f'home/userdata/{coldcopy.RESTORE_MARK}'))
+        with mock.patch.object(switch.prune.osadapter, 'mount_points',
+                               side_effect=switch.prune.osadapter.Unsupported('no list')):
+            self.assertIn('mount list', switch.prune.plan(config.load())['why'])
+        with open(os.path.join(self.m.state, 'journal.jsonl'), 'ab') as f:
+            f.write(b'not json\n{"also": "bad"}\n')
+        p = switch.prune.plan(config.load())
+        self.assertIn('journal cannot be read', p['why'])
+        self.assertEqual(p['remove'], [])
+
+    def test_keep_copies_defaults_to_2_and_an_out_of_range_value_is_refused_not_clamped(self):
+        self.assertEqual(config.load().keep_copies, 2)
+        for bad in (0, -1, '2', True, 1.5):
+            self.configure(keepCopies=bad)
+            with self.subTest(bad), self.assertRaisesRegex(config.machine_file.MachineFileError, 'keepCopies'):
+                config.load()
+        self.configure(keepCopies=1)
+        self.assertEqual(config.load().keep_copies, 1)
 
 
 if __name__ == '__main__':

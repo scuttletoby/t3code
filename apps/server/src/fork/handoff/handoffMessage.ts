@@ -62,6 +62,14 @@ export function fencedNotes(
 export const HANDOFF_RULES =
   "This is context, not a request. Reply with one line and stop. Act on the next message or event. Earlier history: t3_thread_read.";
 
+/** After a run stopped at the usage limit, with the person's auto-resume on: carry it on. */
+export const HANDOFF_LIMIT_RESUME_RULES =
+  "The last request stopped at a usage limit before it finished. Carry it on from where it stopped, from the recent conversation above. Earlier history: t3_thread_read.";
+
+/** After a run stopped at the usage limit, with auto-resume off: say so and wait. */
+export const HANDOFF_LIMIT_WAIT_RULES =
+  "This is context, not a request. The last request stopped at a usage limit and is not done; it goes on when a person asks. Reply with one line that says so, and stop. Act on the next message or event. Earlier history: t3_thread_read.";
+
 export function handoffMessageText(input: {
   readonly records: Pick<
     OrchestrationV2ThreadProjection,
@@ -74,8 +82,15 @@ export function handoffMessageText(input: {
   readonly modelSelection: ModelSelection;
   /** Why the new session runs on this account, when the account order moved it or could not. */
   readonly accountNote?: string | undefined;
+  /** What the model policy did to the new session's model, when it changed it or could not. */
+  readonly modelNote?: string | undefined;
   /** The clean pause's "Paused before tool X" line, when this handoff ends a held turn. */
   readonly pauseNote?: string | undefined;
+  /**
+   * The source run failed at its account's usage limit before it finished. `autoResume` is the
+   * person's `autoResumeLimitedThreads`: on, the new session carries the request on; off, it waits.
+   */
+  readonly stoppedAtLimit?: { readonly autoResume: boolean } | undefined;
   /** The `command` source's result. */
   readonly command?: HandoffCommandResult | undefined;
   /** The `agent` source's result: the old session's reply to the write turn. */
@@ -95,7 +110,13 @@ export function handoffMessageText(input: {
     `[T3 handoff ${input.number}] Thread ${thread.id}, made from run ${input.sourceRunId} at ${input.nowIso}.`,
     `Model: ${model.instanceId} ${model.model}, ${effort === undefined ? "no effort set (warning)" : `effort ${String(effort)}`}.`,
     ...(input.accountNote === undefined ? [] : [`Account order: ${input.accountNote}`]),
+    ...(input.modelNote === undefined ? [] : [`Model policy: ${input.modelNote}`]),
     ...(input.pauseNote === undefined ? [] : [`Clean pause: ${input.pauseNote}`]),
+    ...(input.stoppedAtLimit === undefined
+      ? []
+      : [
+          `Run ${input.sourceRunId} stopped at its account's usage limit before it finished: its request is not done.`,
+        ]),
     children.length === 0
       ? "Open child tasks: none."
       : [
@@ -148,6 +169,10 @@ export function handoffMessageText(input: {
             )
           : `The handoff command failed (${input.command.reason}), so this handoff has T3's state and the recent conversation only.`,
     `Recent conversation:\n${renderHistory(selected.messages, selected.context)}`,
-    HANDOFF_RULES,
+    input.stoppedAtLimit === undefined
+      ? HANDOFF_RULES
+      : input.stoppedAtLimit.autoResume
+        ? HANDOFF_LIMIT_RESUME_RULES
+        : HANDOFF_LIMIT_WAIT_RULES,
   ].join("\n\n");
 }

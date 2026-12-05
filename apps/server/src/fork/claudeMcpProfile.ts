@@ -836,12 +836,32 @@ const makeLineageReadsWith = Effect.fnUntraced(function* (override?: FindThread)
 const makeLineageReads = makeLineageReadsWith();
 
 /**
+ * The store's read of a parent thread, as the profile reads use it (`undefined`: no store and no
+ * settings service, upstream's adapter tests); `override` is a test's store.
+ */
+export const makeLineageFindThread = (override?: FindThread) =>
+  Effect.map(makeLineageReadsWith(override), ({ findThread }) => findThread);
+
+/**
  * One settings read, or a refusal, then threads' resolved profiles (or refusals) from it: two
  * threads compared against one file. Settings as {@link makeMcpProfileSettings} reads them; without
  * the settings service (tests), the default settings' (`all`, cut to a profile another machine
  * carried).
  */
 export const makeThreadMcpProfileReads = Effect.map(makeLineageReads, ({ reads }) => reads);
+
+/**
+ * {@link makeThreadMcpProfileReads} with the `threadRoles.assistant` of the same settings read, so a
+ * role check and the profiles it lets through never come from two reads.
+ */
+export const makeThreadMcpProfileRoleReads = Effect.map(
+  makeLineageReads,
+  ({ readBoth, forThread }) =>
+    Effect.map(readBoth, ([settings, marked]) => ({
+      profileFor: (thread: LineageThread) => forThread(settings, marked, thread),
+      assistantThreadId: settings.threadRoles.assistant,
+    })),
+);
 
 /**
  * A thread's resolved profile, or a refusal, from the settings {@link makeMcpProfileSettings}

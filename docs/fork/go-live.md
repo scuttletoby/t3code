@@ -129,8 +129,10 @@ kept aside). One exception: when the build before the switch was the very nightl
 goes back to that same build, and `back` then refuses W1 ("not older than the t3 now"). Upstream's `update` to
 the build that already runs may do nothing, so it would not start the T3 that W1 stopped. So if the data
 itself is wrong, take W1 first, not W2. Without the kept runtime (deleted, or damaged), W1 is gone after
-the switch, W2 or W3, and `back` says so (and `status` fails `way back W1` while a damaged one is there). The kit deletes no copy, no file it moved aside and no kept runtime; `status` lists them
-with their sizes, to remove by hand once sure.
+the switch, W2 or W3, and `back` says so (and `status` fails `way back W1` while a damaged one is there). A switch whose verify passed keeps the newest
+`keepCopies` (default 2) known-good copies and removes older ones, never the copy W1 would restore
+(fork-kit/golive/README.md, "Backups and disk"). The kit deletes no file it moved aside, no incomplete copy and
+no kept runtime; `status` lists them with their sizes, to remove by hand once sure.
 
 ## Then: one feature at a time
 
@@ -169,4 +171,4 @@ the newest fork release at a quiet point; off again: `false`), and `"modelPolicy
 or `"enforce"` and its `allow` rows (the server checks each agent pick against the rows: `advise` notes and
 logs one outside them, `enforce` refuses it; a child whose call names its model keeps only the options the
 call names; off again: `"mode": "off"`). What each setting does:
-[the fork's settings](README.md#each-setting).
+[the fork's settings](settings/README.md).

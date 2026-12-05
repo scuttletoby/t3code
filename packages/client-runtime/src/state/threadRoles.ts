@@ -4,21 +4,36 @@
  * never stored. A pointer to a missing, deleted, archived or child thread, or to another project's
  * thread for an orchestrator, counts as no role; the pointer itself is left alone.
  */
+/* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import {
   type EnvironmentId,
   isListedThreadLineage,
   type OrchestrationV2ThreadShell,
   type ProjectId,
+  type ServerSettingsPatch,
   type ThreadId,
+  type ThreadRoleProblem,
   type ThreadRoles,
+  type ThreadRoleSubject,
   threadRoleProblem,
+  threadRoleTitle,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 
-/** A thread's role. `child`: a sub-agent, side chat or delegated task, shown inside its parent. */
-export type ThreadRole = "assistant" | "orchestrator" | "child" | "plain";
+/**
+ * A thread's role. `child`: a sub-agent, side chat or delegated task, shown inside its parent.
+ * `subOrchestrator` (fork issue 1533): works under its project's orchestrator, which lists it.
+ * `gardener` (fork issue 1548): the project's one gardener thread, also listed by its orchestrator.
+ */
+export type ThreadRole =
+  | "assistant"
+  | "orchestrator"
+  | "subOrchestrator"
+  | "gardener"
+  | "child"
+  | "plain";
 
 /** What the role rule reads of a thread: a live shell (dates) or a list row (text) both fit. */
 export interface ThreadRoleCandidate {
@@ -35,11 +50,20 @@ export interface ResolvedThreadRoles {
   readonly assistant: ThreadId | null;
   /** Project id to its orchestrator thread. */
   readonly orchestrators: ReadonlyMap<ProjectId, ThreadId>;
+  /**
+   * A sub-orchestrator thread to the orchestrator thread (of its own project) it works under.
+   * Absent: none.
+   */
+  readonly subOrchestrators?: ReadonlyMap<ThreadId, ThreadId>;
+  /** A gardener thread to its orchestrator thread: at most one per orchestrator. Absent: none. */
+  readonly gardeners?: ReadonlyMap<ThreadId, ThreadId>;
 }
 
 export const NO_THREAD_ROLES: ResolvedThreadRoles = Object.freeze({
   assistant: null,
   orchestrators: new Map<ProjectId, ThreadId>(),
+  subOrchestrators: new Map<ThreadId, ThreadId>(),
+  gardeners: new Map<ThreadId, ThreadId>(),
 });
 
 const NO_ROLES_BY_ENVIRONMENT: ReadonlyMap<EnvironmentId, ResolvedThreadRoles> = new Map();
@@ -91,9 +115,41 @@ export function resolveThreadRoles(
       }
     }
   }
+  // A sub-orchestrator: a thread able to hold a role in the project its orchestrator (a resolved
+  // one) leads, and neither the assistant nor an orchestrator itself.
+  const subOrchestrators = new Map<ThreadId, ThreadId>();
+  const leaders = new Map([...orchestrators].map(([projectId, id]) => [id, projectId] as const));
+  if (isRecord(raw.subOrchestrators)) {
+    for (const [threadId, parentId] of Object.entries(raw.subOrchestrators)) {
+      if (!isIdText(threadId) || !isIdText(parentId)) continue;
+      const projectId = leaders.get(parentId as ThreadId);
+      if (projectId === undefined || leaders.has(threadId as ThreadId)) continue;
+      if (threadId === assistant) continue;
+      if (canHoldRole(threads.get(threadId as ThreadId), projectId)) {
+        subOrchestrators.set(threadId as ThreadId, parentId as ThreadId);
+      }
+    }
+  }
+  // A gardener: as a sub-orchestrator, but not one, and one per orchestrator (a hand edit that
+  // names two: the first by thread id holds it, so every reader picks the same one).
+  const gardeners = new Map<ThreadId, ThreadId>();
+  if (isRecord(raw.gardeners)) {
+    const taken = new Set<string>();
+    const entries = Object.entries(raw.gardeners).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const [threadId, parentId] of entries) {
+      if (!isIdText(threadId) || !isIdText(parentId) || taken.has(parentId)) continue;
+      const projectId = leaders.get(parentId as ThreadId);
+      if (projectId === undefined || leaders.has(threadId as ThreadId)) continue;
+      if (threadId === assistant || subOrchestrators.has(threadId as ThreadId)) continue;
+      if (canHoldRole(threads.get(threadId as ThreadId), projectId)) {
+        gardeners.set(threadId as ThreadId, parentId as ThreadId);
+        taken.add(parentId);
+      }
+    }
+  }
   return assistant === null && orchestrators.size === 0
     ? NO_THREAD_ROLES
-    : { assistant, orchestrators };
+    : { assistant, orchestrators, subOrchestrators, gardeners };
 }
 
 /**
@@ -109,6 +165,14 @@ export function threadRole(
   if (roles === undefined || !canHoldRole(thread, null)) return "plain";
   if (roles.assistant === thread.id) return "assistant";
   if (roles.orchestrators.get(thread.projectId) === thread.id) return "orchestrator";
+  const leader = roles.subOrchestrators?.get(thread.id);
+  if (leader !== undefined && roles.orchestrators.get(thread.projectId) === leader) {
+    return "subOrchestrator";
+  }
+  const gardenerOf = roles.gardeners?.get(thread.id);
+  if (gardenerOf !== undefined && roles.orchestrators.get(thread.projectId) === gardenerOf) {
+    return "gardener";
+  }
   return "plain";
 }
 
@@ -139,10 +203,9 @@ export interface CalmRoleRow<T> {
 }
 
 /**
- * `off`: the list as given (calm off, or no threads). `no-roles`: no row holds a role; the list as
- * given plus a hint, never all folded. `calm`: role rows on top (assistants, then orchestrators, in list order), every
- * other thread in `otherThreads` in list order. A view counts its own waiting threads with
- * `isWaitingOnPerson`, over the rows it folds.
+ * `off`: the list as given. `no-roles`: the list plus a hint, never all folded. `calm`: role rows
+ * on top (assistants, then orchestrators), sub-orchestrators and gardeners apart (never listed), every other
+ * thread in `otherThreads`, each in list order. A view counts waiting threads itself.
  */
 export type CalmPartition<T> =
   | { readonly kind: "off"; readonly threads: ReadonlyArray<T> }
@@ -151,6 +214,9 @@ export type CalmPartition<T> =
       readonly kind: "calm";
       readonly roleRows: ReadonlyArray<CalmRoleRow<T>>;
       readonly otherThreads: ReadonlyArray<T>;
+      readonly subOrchestrators: ReadonlyArray<T>;
+      /** Gardeners: never listed either, as sub-orchestrators (fork issue 1548). */
+      readonly gardeners: ReadonlyArray<T>;
     };
 
 /**
@@ -169,14 +235,24 @@ export function calmPartition<
   const assistants: Array<CalmRoleRow<T>> = [];
   const orchestrators: Array<CalmRoleRow<T>> = [];
   const otherThreads: Array<T> = [];
+  const subOrchestrators: Array<T> = [];
+  const gardeners: Array<T> = [];
   for (const thread of threads) {
     const role = threadRole(thread, rolesByEnvironment.get(thread.environmentId));
     if (role === "assistant") assistants.push({ thread, role });
     else if (role === "orchestrator") orchestrators.push({ thread, role });
+    else if (role === "subOrchestrator") subOrchestrators.push(thread);
+    else if (role === "gardener") gardeners.push(thread);
     else otherThreads.push(thread);
   }
   if (assistants.length === 0 && orchestrators.length === 0) return { kind: "no-roles", threads };
-  return { kind: "calm", roleRows: [...assistants, ...orchestrators], otherThreads };
+  return {
+    kind: "calm",
+    roleRows: [...assistants, ...orchestrators],
+    otherThreads,
+    subOrchestrators,
+    gardeners,
+  };
 }
 
 function sameRoles(a: ResolvedThreadRoles, b: ResolvedThreadRoles): boolean {
@@ -184,6 +260,18 @@ function sameRoles(a: ResolvedThreadRoles, b: ResolvedThreadRoles): boolean {
   if (a.assistant !== b.assistant || a.orchestrators.size !== b.orchestrators.size) return false;
   for (const [projectId, threadId] of a.orchestrators) {
     if (b.orchestrators.get(projectId) !== threadId) return false;
+  }
+  const aSubs = a.subOrchestrators ?? NO_THREAD_ROLES.subOrchestrators!;
+  const bSubs = b.subOrchestrators ?? NO_THREAD_ROLES.subOrchestrators!;
+  if (aSubs.size !== bSubs.size) return false;
+  for (const [threadId, parentId] of aSubs) {
+    if (bSubs.get(threadId) !== parentId) return false;
+  }
+  const aGardeners = a.gardeners ?? NO_THREAD_ROLES.gardeners!;
+  const bGardeners = b.gardeners ?? NO_THREAD_ROLES.gardeners!;
+  if (aGardeners.size !== bGardeners.size) return false;
+  for (const [threadId, parentId] of aGardeners) {
+    if (bGardeners.get(threadId) !== parentId) return false;
   }
   return true;
 }
@@ -217,9 +305,10 @@ const hasPointer = (roles: ThreadRoles | null | undefined): boolean => {
  */
 export function createThreadRolesAtom(input: {
   readonly catalogValueAtom: Atom.Atom<EnvironmentCatalogState>;
-  readonly settingsValueAtom: (
-    environmentId: EnvironmentId,
-  ) => Atom.Atom<{ readonly threadRoles?: ThreadRoles } | null>;
+  readonly settingsValueAtom: (environmentId: EnvironmentId) => Atom.Atom<{
+    readonly threadRoles?: ThreadRoles;
+    readonly assistant?: { readonly enabled?: boolean };
+  } | null>;
   readonly environmentThreadIndexAtom: (
     environmentId: EnvironmentId,
   ) => Atom.Atom<ReadonlyMap<ThreadId, ThreadRoleCandidate>>;
@@ -228,7 +317,14 @@ export function createThreadRolesAtom(input: {
   return Atom.make((get) => {
     const next = new Map<EnvironmentId, ResolvedThreadRoles>();
     for (const environmentId of enabledEnvironmentIds(get(input.catalogValueAtom))) {
-      const roles = get(input.settingsValueAtom(environmentId))?.threadRoles;
+      const settings = get(input.settingsValueAtom(environmentId));
+      const rawRoles = settings?.threadRoles;
+      const roles =
+        rawRoles == null
+          ? rawRoles
+          : settings?.assistant?.enabled === false
+            ? { ...rawRoles, assistant: null }
+            : rawRoles;
       if (!hasPointer(roles)) continue;
       const resolved = resolveThreadRoles(
         roles,
@@ -240,4 +336,195 @@ export function createThreadRolesAtom(input: {
     previous = next.size === 0 ? NO_ROLES_BY_ENVIRONMENT : next;
     return previous;
   }).pipe(Atom.withLabel("fork-thread-roles"));
+}
+
+// The Settings list of `threadRoles` (web Settings and the phone's Calm view section): one line per
+// pointer, each marked when its thread cannot hold the role now (contracts threadRoles.ts, the rule
+// the calm view and `t3_thread_roles` read too). A marked pointer still counts as no role.
+
+/** What the list reads of a thread (a client thread shell fits). */
+export interface RoleListThread extends ThreadRoleSubject {
+  readonly id: string;
+  readonly title: string;
+  /** Orders the threads offered for a role, newest first. */
+  readonly updatedAt?: string;
+}
+
+/** Why a pointer gives no role now; `null`: it does. */
+export type RoleProblem = ThreadRoleProblem | null;
+
+export interface RoleListEntry {
+  readonly key: string;
+  readonly role: "assistant" | "orchestrator";
+  /** The project an orchestrator pointer is for. */
+  readonly projectId: string | null;
+  readonly threadId: string;
+  /** The thread's title; `null` while this client does not have the thread, or it was deleted. */
+  readonly title: string | null;
+  readonly problem: RoleProblem;
+}
+
+const roleKey = (role: RoleListEntry["role"], projectId: string | null) =>
+  role === "assistant" ? "assistant" : `orchestrator:${projectId}`;
+
+/** The pointers of one server's roles, the assistant first, orchestrators in the file's order. */
+export function roleListEntries(
+  roles: ThreadRoles | null | undefined,
+  threads: ReadonlyArray<RoleListThread>,
+): ReadonlyArray<RoleListEntry> {
+  if (roles == null) return [];
+  const byId = new Map(threads.map((thread) => [thread.id, thread] as const));
+  const entry = (
+    role: RoleListEntry["role"],
+    projectId: string | null,
+    threadId: string,
+  ): RoleListEntry => {
+    const thread = byId.get(threadId);
+    return {
+      key: roleKey(role, projectId),
+      role,
+      projectId,
+      threadId,
+      title: threadRoleTitle(thread),
+      problem: threadRoleProblem(thread, projectId),
+    };
+  };
+  return [
+    ...(roles.assistant == null ? [] : [entry("assistant", null, roles.assistant)]),
+    ...Object.entries(roles.orchestrators ?? {}).map(([projectId, threadId]) =>
+      entry("orchestrator", projectId, threadId),
+    ),
+  ];
+}
+
+const PROBLEM_TEXT: Record<Exclude<RoleProblem, null>, string> = {
+  missing: "missing: no such thread here",
+  deleted: "missing: the thread was deleted",
+  archived: "paused: the thread is archived (unarchive it to bring the role back)",
+  child: "not used: a sub-agent, side chat or delegated task cannot hold a role",
+  moved: "not used: the thread is in another project now",
+};
+
+/** A role as the list names it: "Assistant", or the orchestrator of a project. */
+export function roleTitle(
+  role: RoleListEntry["role"],
+  projectId: string | null,
+  projectTitle: (projectId: string) => string | null,
+): string {
+  return role === "assistant"
+    ? "Assistant"
+    : `Orchestrator of ${projectTitle(projectId!) ?? `project ${projectId}`}`;
+}
+
+/** One entry as the list shows it. */
+export function roleEntryText(
+  entry: RoleListEntry,
+  projectTitle: (projectId: string) => string | null,
+): { readonly role: string; readonly thread: string; readonly problem: string | null } {
+  return {
+    role: roleTitle(entry.role, entry.projectId, projectTitle),
+    thread: entry.title ?? `thread ${entry.threadId}`,
+    problem: entry.problem === null ? null : PROBLEM_TEXT[entry.problem],
+  };
+}
+
+/** Remove clears this one pointer; a concurrent change to another pointer stays. */
+export function removeRolePatch(
+  entry: Pick<RoleListEntry, "role" | "projectId">,
+): ServerSettingsPatch {
+  return (
+    entry.role === "assistant"
+      ? { threadRoles: { assistant: null } }
+      : { threadRoles: { orchestrators: { [entry.projectId!]: null } } }
+  ) as ServerSettingsPatch;
+}
+
+/**
+ * A role a person may set from a list: the assistant, or one project's orchestrator, with the
+ * pointer that holds it now (`entry`, `null` for none).
+ */
+export interface RoleSlot {
+  readonly key: string;
+  readonly role: RoleListEntry["role"];
+  readonly projectId: string | null;
+  readonly entry: RoleListEntry | null;
+  /**
+   * `false`: a leftover pointer the list does not offer (a scratch, archived or unknown project);
+   * it can only be removed.
+   */
+  readonly listed: boolean;
+}
+
+/**
+ * The roles one server's list offers: the assistant, then each project that is neither archived nor
+ * scratch (a scratch project gets no orchestrator), in the given order, then each other pointer (a
+ * scratch, archived or unknown project) as a leftover, so it can be removed.
+ * Empty while the server's settings are not loaded or predate roles.
+ */
+export function roleSlots(
+  roles: ThreadRoles | null | undefined,
+  threads: ReadonlyArray<RoleListThread>,
+  projects: ReadonlyArray<{
+    readonly id: string;
+    readonly archivedAt?: string | null;
+    readonly isScratch?: boolean;
+  }>,
+): ReadonlyArray<RoleSlot> {
+  if (roles == null) return [];
+  const entries = new Map(roleListEntries(roles, threads).map((entry) => [entry.key, entry]));
+  const slot = (role: RoleSlot["role"], projectId: string | null): RoleSlot => {
+    const key = roleKey(role, projectId);
+    const entry = entries.get(key) ?? null;
+    entries.delete(key);
+    return { key, role, projectId, entry, listed: true };
+  };
+  const listed = [
+    slot("assistant", null),
+    ...projects
+      .filter((project) => project.archivedAt == null && project.isScratch !== true)
+      .map((project) => slot("orchestrator", project.id)),
+  ];
+  return [
+    ...listed,
+    ...[...entries.values()].map((entry) => ({
+      key: entry.key,
+      role: entry.role,
+      projectId: entry.projectId,
+      entry,
+      listed: false,
+    })),
+  ];
+}
+
+/**
+ * The threads a slot offers, newest first, at most `limit`: each thread that would hold the role
+ * (a live, unarchived top-level thread; for an orchestrator, of its project), without the one that
+ * holds it now. A leftover slot offers none.
+ */
+export function roleCandidates(
+  slot: RoleSlot,
+  threads: ReadonlyArray<RoleListThread>,
+  limit = 20,
+): ReadonlyArray<RoleListThread> {
+  if (!slot.listed) return [];
+  // `filter` makes a copy, so `sort` leaves the caller's list alone (the phone's Hermes has no `toSorted`).
+  return threads
+    .filter(
+      (thread) =>
+        thread.id !== slot.entry?.threadId && threadRoleProblem(thread, slot.projectId) === null,
+    )
+    .sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""))
+    .slice(0, limit);
+}
+
+/** The settings patch that gives a slot's role to `threadId` (its old holder loses it). */
+export function setRolePatch(
+  slot: Pick<RoleSlot, "role" | "projectId">,
+  threadId: ThreadId,
+): ServerSettingsPatch {
+  return (
+    slot.role === "assistant"
+      ? { threadRoles: { assistant: threadId } }
+      : { threadRoles: { orchestrators: { [slot.projectId!]: threadId } } }
+  ) as ServerSettingsPatch;
 }
