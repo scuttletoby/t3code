@@ -1,0 +1,7 @@
+{
+  "why": "Per-machine Update/Retry button inside the auto-balance composer update banner popover alongside Update all (#1560; components/fork/perMachineUpdate/ForkBannerMachineUpdate.tsx): one namespace import and one element per machine row. Inert for manual, disconnected, or running machines; warns before restarting the web UI host.",
+  "added": [
+    "import * as ForkUpdate from \"../fork/perMachineUpdate/ForkBannerMachineUpdate\"; // Fork",
+    "<ForkUpdate.Action machine={machine} environments={environments} />"
+  ]
+}

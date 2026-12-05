@@ -1,0 +1,7 @@
+{
+  "why": "\"Copy path\" on a files viewer tab for a file on another environment (#1046) copies the file's path on that environment, as the link's chip does, not the /t3-environment/<id>/... link path (#1250): one fork line turns the tab path into that path before upstream's copy (forkEnvironmentFileSurface.ts).",
+  "added": [
+    "import { environmentFileTabCopyPath } from \"../../forkEnvironmentFileSurface\"; // Fork",
+    "relativePath = environmentFileTabCopyPath(relativePath); // Fork: the path on its environment"
+  ]
+}
