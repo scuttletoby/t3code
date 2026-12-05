@@ -9430,6 +9430,10 @@ def bash_env_reason(value, ctx):
         value = home + value[1:]
     if value in ('', '/dev/null'):
         return None
+    if not value.startswith('/'):   # round 2: each bash looks for it in the folder it starts in, after any cd
+        return reason(f'BASH_ENV set to {redact(value)}, a path relative to the folder each bash the command starts '
+                      'runs in (after a cd in the text or in a script it runs): the guard does not know which file '
+                      'that is', 'Set BASH_ENV to a full path.')
     files = cmd_files(value, ctx, True)
     if not files:
         return reason(f'BASH_ENV set to {redact(value)}, a file the guard cannot read: every bash the command '
