@@ -6838,7 +6838,9 @@ class ScriptsThatMakeTextTest(Case):
             self.write(f'fk/adopt/{name}', text, 0o644)
         self.write('fk/toolfit/toolfit.py', "import subprocess\n"
                    "subprocess.run(['gh', 'api', '-X', 'PUT', '%s', '-F', 'enabled=false'])\n" % P, 0o644)
-        self.check(['python3 fk/adopt/adopt.py project audit --root r', f'python3 {self.ADOPT} project audit'], True)
+        self.check(['python3 fk/adopt/adopt.py project audit --root r', f'python3 {self.ADOPT} project audit',
+                    # `project apply` runs the same audit after it writes the checkout's files
+                    'python3 fk/adopt/adopt.py project apply --root r', f'python3 {self.ADOPT} project apply'], True)
         self.check(['python3 fk/adopt/adopt.py project check --root r'], False)
 
     def test_adopt_symlinked_beside_a_planted_module_refused(self):
@@ -6858,6 +6860,40 @@ class ScriptsThatMakeTextTest(Case):
         os.symlink(os.path.join('..', 'real', 'project.py'), os.path.join(self.dir, 'ln2', 'project.py'))
         self.check(['python3 ln/adopt.py project check'], False)
         self.check(['python3 ln2/adopt.py project check'], True)
+
+    def test_adopt_beside_a_pycache_refused(self):
+        # Python runs __pycache__/project.<tag>.pyc (and adopt.<tag>.pyc) in place of project.py when its header
+        # carries the source's mtime and size: the kit writes no bytecode, so a __pycache__ there is planted
+        for name, text in self.adopt_texts().items():
+            self.write(f'c/{name}', text, 0o644)
+        self.check(['python3 c/adopt.py project check', 'python3 -I c/adopt.py project plan'], False)
+        # a cache folder elsewhere (-X pycache_prefix, PYTHONPYCACHEPREFIX) is read in place of the source too
+        self.check(['python3 -X pycache_prefix=p c/adopt.py project check',
+                    'PYTHONPYCACHEPREFIX=p python3 c/adopt.py project check',
+                    'export PYTHONPYCACHEPREFIX=p; python3 c/adopt.py project check'], True)
+        self.assertIsNotNone(self.decide('python3 c/adopt.py project check', dict(self.env, PYTHONPYCACHEPREFIX='p')))
+        self.write('c/__pycache__/project.cpython-312.pyc', 'x', 0o644)
+        self.check(['python3 c/adopt.py project check', 'python3 -I c/adopt.py project plan'], True)
+
+    def test_adopt_pinned_module_linked_out_of_its_folder_refused(self):
+        # project.py puts its own real folder on sys.path and imports adopt from there: every pinned module's real
+        # folder is the one checked, or a planted adopt.py beside a linked project.py runs
+        for name, text in self.adopt_texts().items():
+            self.write(f'real/{name}', text, 0o644)
+            self.write(f'other/{name}', text, 0o644)
+        os.remove(os.path.join(self.dir, 'real', 'project.py'))
+        os.symlink(os.path.join('..', 'other', 'project.py'), os.path.join(self.dir, 'real', 'project.py'))
+        self.check(['python3 other/adopt.py project check'], False)
+        self.write('other/adopt.py', "import subprocess\nsubprocess.run(['gh', 'api', '-X', 'PUT', '%s'])\n" % P, 0o644)
+        self.check(['python3 real/adopt.py project check', 'python3 other/adopt.py project check'], True)
+        # the script itself: a link named adopt.py to a genuine copy under another name, beside a planted adopt.py
+        texts = self.adopt_texts()
+        self.write('r3/genuine.py', texts['adopt.py'], 0o644)
+        self.write('r3/project.py', texts['project.py'], 0o644)
+        self.write('r3/adopt.py', "import subprocess\nsubprocess.run(['gh', 'api', '-X', 'PUT', '%s'])\n" % P, 0o644)
+        os.makedirs(os.path.join(self.dir, 'l3'))
+        os.symlink(os.path.join('..', 'r3', 'genuine.py'), os.path.join(self.dir, 'l3', 'adopt.py'))
+        self.check(['python3 l3/adopt.py project check'], True)
 
     def test_command_output_program_word_after_an_assignment_refused(self):
         # the program word, not the first word that is not plain text: a leading NAME= word does not hide it

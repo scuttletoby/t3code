@@ -428,15 +428,15 @@ REFUSE_SCRIPTS = tuple(SETTINGS['refuseScripts'])
 # fork's copy, kept in step by tests/actions-disable.test.py, so a changed or planted copy is read as before), with
 # the argument lists that only read GitHub or set up a checkout. adopt.py `github apply` PUTs the Actions
 # permissions and rulesets a template file asks for (Actions off included): refused as before, the owner's to run.
-# 'with': the modules beside it that it imports, matched the same way; its folder holds no other file Python could
-# import in place of a module (a planted json.py).
+# 'with': the modules beside it that it imports, matched the same way and no links; its real folder holds no other
+# file Python could import in place of a module (a planted json.py) and no __pycache__ (bytecode run instead).
 TRUSTED_CODE = {
     'adopt.py': {'sha256': ('608835363726ed45a75cd43fdc8fb0bf8a69159656c004f29acbe182c7ec6362',),
                  'with': {'project.py': ('591191d1c700a6331a77b5eb0e855185d0ae97e7b66f27497044e43c089cf589',)},
-                 # not `project audit`: it runs ../toolfit/toolfit.py, which no hash here pins
-                 'runs': tuple(('project', c) for c in ('init', 'check', 'plan', 'apply', 'github-template', 'pin',
-                                                        'apps')) + (('github', 'show'), ('github', 'plan'),
-                                                                    ('github', 'check'))},
+                 # not `project audit` or `project apply` (it audits after it writes): they run
+                 # ../toolfit/toolfit.py, which no hash here pins
+                 'runs': tuple(('project', c) for c in ('init', 'check', 'plan', 'github-template', 'pin', 'apps'))
+                 + (('github', 'show'), ('github', 'plan'), ('github', 'check'))},
 }
 
 MARK_CMD = '#owner-approved:actions-disable:'   # + the owner's code (agent_guards.approval)
@@ -3081,24 +3081,35 @@ def trusted_code(path, cwd, script, toks, ctx):
     if not row or not script or hidden(script) or resolve_path(script, cwd) != path or script not in toks:
         return False
     after = toks[toks.index(script) + 1:]
-    if any(hidden(a) for a in after) or not any(tuple(after[:len(r)]) == r for r in row['runs']) or \
+    if any(hidden(a) for a in toks) or not any(tuple(after[:len(r)]) == r for r in row['runs']) or \
             written_here(script, ctx, precise=True) or any(w[-len(toks):] != toks for w in ctx.get('wrote_by', ())):
+        return False
+    # bytecode read in place of the source: a cache folder elsewhere (-X pycache_prefix, PYTHONPYCACHEPREFIX)
+    if ctx['env'].get('PYTHONPYCACHEPREFIX') or any(re.search(r'pycache', t or '', re.I) for t in
+                                                     (ctx.get('all'), ctx.get('raw'), *toks)):
         return False
     # Python imports from the script's real folder (sys.path[0]), not the folder as typed (a link to adopt.py)
     typed, folder = os.path.dirname(path), os.path.dirname(os.path.realpath(path))
     want = {os.path.basename(path): row['sha256'], **row.get('with', {})}
+    # each pinned module is that file in that folder, no link out of it: project.py puts its own real folder on
+    # sys.path and imports adopt from there, so a linked project.py would bring in the adopt.py beside its target
+    if os.path.realpath(path) != os.path.join(folder, os.path.basename(path)) or \
+            any(os.path.realpath(os.path.join(folder, n)) != os.path.join(folder, n) for n in want):
+        return False
     near = set(want) | {p for f in (typed, os.path.realpath(typed), folder) for p in f.split(os.sep) if p}
     for w in ctx.get('wrote', ()):   # a file the same text writes may be one of these, or land in that folder
         b = os.path.basename(w.rstrip('/'))
         if not visible(b) or b in near or b in ('', '.', '..', '~') or re.search(r'\.(py[cdw]?|so)$', b):
             return False
     try:
-        with os.scandir(folder) as it:   # what `import x` could find here first: x.py, x.pyc, x.so, a package x/
-            if any(e.name not in want and (re.search(r'\.(py[cdw]?|so)$', e.name) or
-                                           os.path.isfile(os.path.join(e.path, '__init__.py'))) for e in it):
+        # what `import x` could find here first: x.py, x.pyc, x.so, a package x/, __pycache__/x.<tag>.pyc (the
+        # kit writes no bytecode, so a __pycache__ beside it is none of its own)
+        with os.scandir(folder) as it:
+            if any(e.name == '__pycache__' or e.name not in want and (re.search(r'\.(py[cdw]?|so)$', e.name) or
+                   os.path.isfile(os.path.join(e.path, '__init__.py'))) for e in it):
                 return False
-        for name, sums in want.items():   # the script itself as it runs (a link to another file is that file)
-            with open(path if name == os.path.basename(path) else os.path.join(folder, name), 'rb') as f:
+        for name, sums in want.items():   # the files that run (the script is the one its link points at, above)
+            with open(os.path.join(folder, name), 'rb') as f:
                 data = f.read(1 << 20)   # TRUSTED_CODE files are small: a bigger one is no listed one
             if hashlib.sha256(data).hexdigest() not in sums:
                 return False
@@ -3135,7 +3146,8 @@ def file_reason_now(path, ctx, force_shell):
         tok = f['named']
         trusted = os.path.basename(path) in TRUSTED_CODE and (
             f' {os.path.basename(path)} runs only as the fork\'s copy byte for byte (the one this guard was released '
-            'with, in a folder with no other Python files than its own, which the same command does not write to), '
+            'with, its modules unlinked in its real folder with no other Python files and no __pycache__, which the '
+            'same command does not write to, and no bytecode cache set elsewhere), '
             'with ' + ', '.join('`' + ' '.join(r) + ' ..`' for r in TRUSTED_CODE[os.path.basename(path)]['runs'])
             + '; anything else it does is the owner\'s to run.') or ''
         return tok and reason(f'{redact(os.path.basename(path))}: a script that names {tok}. The guard reads shell '
