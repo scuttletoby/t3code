@@ -43,6 +43,7 @@ import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
 import * as PromptMirror from "./promptMirror.ts";
 import * as RemoteTaskMachineLost from "./remoteTaskMachineLost.ts";
+import * as NeedsYouRoutes from "./needsYou/needsYouRoutes.ts";
 import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
 import * as RunRecorder from "./runRecords/RunRecorder.ts";
 import * as OutsideInputMarks from "./outsideInputMarks.ts";
@@ -172,6 +173,9 @@ export const layerRoutes = Layer.mergeAll(
   LocalTaskPromptWakes.layer,
   // GET /api/fork/prompt-mirror: what a parent's open tasks wait on, here and on linked machines.
   PromptMirror.layer,
+  // GET /api/fork/needs-you-steps and POST .../done: steps only a person at this machine can take,
+  // for the Waiting on you page; a signed-in session only.
+  NeedsYouRoutes.layer,
   // A pull request a delegated child links is watched for its parent (childPullRequestWatch; off).
   ChildPullRequestWatch.layer,
   // Armed pull requests that cannot merge by themselves: their thread woken once per head and reason.

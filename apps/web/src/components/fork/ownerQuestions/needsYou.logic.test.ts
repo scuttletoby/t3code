@@ -12,6 +12,7 @@ import {
   needsYouCountText,
   needsYouMachines,
   type NeedsYouMachine,
+  waitingEmptyTitle,
 } from "./needsYou.logic";
 
 const laptop = EnvironmentId.make("laptop");
@@ -142,23 +143,69 @@ describe("needsYouMachines", () => {
 });
 
 describe("needsYouCountText", () => {
-  it("keeps the owner-question line when no sign-in waits", () => {
-    expect(needsYouCountText(1, 0)).toBe("1 open owner question across your projects.");
-    expect(needsYouCountText(0, 0)).toBe("0 open owner questions across your projects.");
+  it("keeps the owner-question line when nothing waits on a machine", () => {
+    expect(needsYouCountText(1, 0, 0)).toBe("1 open owner question across your projects.");
+    expect(needsYouCountText(0, 0, 0)).toBe("0 open owner questions across your projects.");
   });
 
   it("adds the sign-ins that wait on the owner's machines", () => {
-    expect(needsYouCountText(0, 1)).toBe(
+    expect(needsYouCountText(0, 1, 0)).toBe(
       "0 open owner questions across your projects, and 1 sign-in on your machines.",
     );
-    expect(needsYouCountText(2, 3)).toBe(
+    expect(needsYouCountText(2, 3, 0)).toBe(
       "2 open owner questions across your projects, and 3 sign-ins on your machines.",
     );
   });
 
-  it("gives only the sign-ins when this server cannot read issues", () => {
-    expect(needsYouCountText(0, 0, false)).toBe("No sign-in waits on your machines.");
-    expect(needsYouCountText(0, 1, false)).toBe("1 sign-in waits on your machines.");
-    expect(needsYouCountText(0, 2, false)).toBe("2 sign-ins wait on your machines.");
+  it("gives only what waits on the machines when this server cannot read issues", () => {
+    expect(needsYouCountText(0, 0, 0, false)).toBe("No sign-in waits on your machines.");
+    expect(needsYouCountText(0, 1, 0, false)).toBe("1 sign-in waits on your machines.");
+    expect(needsYouCountText(0, 2, 0, false)).toBe("2 sign-ins wait on your machines.");
+    expect(needsYouCountText(0, 0, 1, false)).toBe("1 step waits on your machines.");
+    expect(needsYouCountText(0, 1, 1, false)).toBe("1 sign-in and 1 step wait on your machines.");
+  });
+
+  it("adds the steps a person must take at a machine", () => {
+    expect(needsYouCountText(0, 0, 1)).toBe(
+      "0 open owner questions across your projects, and 1 step on your machines.",
+    );
+  });
+
+  it("counts sign-ins and machine steps in one line, so neither drops the other", () => {
+    expect(needsYouCountText(1, 1, 1)).toBe(
+      "1 open owner question across your projects, and 1 sign-in and 1 step on your machines.",
+    );
+    expect(needsYouCountText(2, 3, 4)).toBe(
+      "2 open owner questions across your projects, and 3 sign-ins and 4 steps on your machines.",
+    );
+  });
+});
+
+describe("waitingEmptyTitle", () => {
+  const steps = (nothingWaits: boolean, rows = 0) => ({
+    rows: Array.from({ length: rows }, (_, i) => ({
+      id: String(i),
+      title: "Needs you at Desk",
+      step: "Do it",
+      detail: "",
+    })),
+    problem: null,
+    nothingWaits,
+  });
+
+  it("says nothing waits only when no sign-in waits and the steps were read as none", () => {
+    expect(waitingEmptyTitle(0, steps(true))).toBe("Nothing is waiting on you");
+  });
+
+  it("stays neutral while a sign-in or a step waits", () => {
+    expect(waitingEmptyTitle(1, steps(true))).toBe("No owner question is waiting");
+    expect(waitingEmptyTitle(0, steps(false, 1))).toBe("No owner question is waiting");
+  });
+
+  it("stays neutral while the steps load or cannot be read", () => {
+    expect(waitingEmptyTitle(0, { ...steps(false), problem: "cannot be read" })).toBe(
+      "No owner question is waiting",
+    );
+    expect(waitingEmptyTitle(0, steps(false))).toBe("No owner question is waiting");
   });
 });

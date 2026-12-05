@@ -570,6 +570,8 @@ const ASSISTANT_TOOLS = [
   // every profile keeps these
   "request_secret",
   "send_to_user",
+  // fork, issue 808: a step only a person at the machine can take
+  "needs_you_step",
   "tool_search",
 ];
 
@@ -949,7 +951,13 @@ describe("the assistant's tools, without a socket (#980)", () => {
         expect(whole, name).toContain(name);
       }
       expect(allowed(["message"])).toEqual(
-        ["request_secret", "send_to_user", "t3_thread_send", "tool_search"].toSorted(),
+        [
+          "needs_you_step",
+          "request_secret",
+          "send_to_user",
+          "t3_thread_send",
+          "tool_search",
+        ].toSorted(),
       );
     }),
   );
