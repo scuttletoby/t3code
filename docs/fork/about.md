@@ -95,7 +95,8 @@ has no row yet: set it in `settings.json` ([where settings live](README.md#where
   behind this app or whose update failed, with an Update button (or the command to run there; the
   row stays until the versions match), and pairing steps that wait on you under **Pairing that needs
   you** (a machine where this device waits for approval, and a machine link that expired or ends
-  soon). Everything that waits on you is in one inbox.
+  soon), and the steps an agent says only you can take at its machine (an OS dialog, say), each with
+  **Done**. Everything that waits on you is in one inbox.
   **Post answer** posts the comment "Owner decision: ..." as the account the server signs in with
   and takes the label `status:needs-owner-decision` off. On by default; Settings → Fork → Issues
   page turns it off for upstream's Issues page. On the phone: _coming soon_

@@ -92,6 +92,7 @@ export * from "./forkFleetUsage.ts";
 export * from "./forkHostTools.ts";
 export * from "./forkIssuesConfig.ts";
 export * from "./forkMcpProfileFacts.ts";
+export * from "./forkNeedsYouSteps.ts";
 export * from "./forkOwnerQuestions.ts";
 export * from "./forkPromptMirror.ts";
 export * from "./forkWorkPanel.ts";
