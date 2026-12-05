@@ -146,6 +146,20 @@ it.effect("refuses an agent settling its own thread while it is its project's or
   }),
 );
 
+it.effect("refuses an agent settling its own thread while it is a sub-orchestrator", () =>
+  Effect.gen(function* () {
+    const { result, settled } = yield* settle({
+      orchestrators: { [PROJECT]: OTHER },
+      subOrchestrators: { [OWN]: OTHER },
+    });
+    expect(declaredFailure(result)).toMatchObject({
+      code: "invalid_request",
+      message: refusalMessage("subOrchestrator"),
+    });
+    expect(settled).toEqual([]);
+  }),
+);
+
 it.effect(
   "refuses when a stale pointer from the thread's old project comes before the live one",
   () =>

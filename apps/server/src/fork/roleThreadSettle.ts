@@ -1,8 +1,7 @@
 /**
  * Fork (calm sidebar, issue 1222): an agent's `t3_thread_organize` settle of its own thread is
- * refused while that thread holds a role (`threadRoles`, the contracts threadRoles.ts rule). The
- * person's client, the CLI and a settle of another thread are not checked.
- * Docs: docs/fork/settings/server.threadRoles.md.
+ * refused while that thread holds any `threadRoles` role. The person's client, the CLI and a
+ * settle of another thread are not checked. Docs: docs/fork/settings/server.threadRoles.md.
  */
 import {
   OrchestratorMcpFailure,
@@ -20,8 +19,21 @@ import * as ServerSettings from "../serverSettings.ts";
 /** What the check reads of the thread being settled. */
 export type SettledThread = ThreadRoleSubject & { readonly id: ThreadId };
 
-/** The role `thread` holds now by `roles`, or `null`: a pointer whose thread fails the rule gives none. */
-function heldRole(roles: ThreadRoles, thread: SettledThread): "assistant" | "orchestrator" | null {
+/** A role a thread can hold by `threadRoles`. */
+type HeldRole = "assistant" | "orchestrator" | "subOrchestrator";
+
+const ROLE_NAMES: Record<HeldRole, string> = {
+  assistant: "assistant",
+  orchestrator: "project orchestrator",
+  subOrchestrator: "sub-orchestrator",
+};
+
+/**
+ * The role `thread` holds now by `roles`, or `null`: a pointer whose thread fails the rule gives
+ * none. Reads every role field `ThreadRoles` has (assistant, orchestrators, subOrchestrators), as
+ * the client's `threadRole` does; a key this server does not know (a newer server's role) is not read.
+ */
+function heldRole(roles: ThreadRoles, thread: SettledThread): HeldRole | null {
   if (roles.assistant === thread.id && threadRoleProblem(thread, null) === null) {
     return "assistant";
   }
@@ -31,11 +43,20 @@ function heldRole(roles: ThreadRoles, thread: SettledThread): "assistant" | "orc
       threadId === thread.id && threadRoleProblem(thread, projectId) === null,
   );
   if (holdsOrchestrator) return "orchestrator";
+  // A sub-orchestrator holds its role only while its orchestrator is its own project's orchestrator.
+  const leader = roles.subOrchestrators?.[thread.id];
+  if (
+    leader !== undefined &&
+    roles.orchestrators[thread.projectId as keyof ThreadRoles["orchestrators"]] === leader &&
+    threadRoleProblem(thread, thread.projectId) === null
+  ) {
+    return "subOrchestrator";
+  }
   return null;
 }
 
-export const refusalMessage = (role: "assistant" | "orchestrator") =>
-  `This thread holds the ${role === "assistant" ? "assistant" : "project orchestrator"} role, so it does not settle itself: leave it active. Only the person settles a role thread, or moves the role first (the thread's menu, Role, or Settings).`;
+export const refusalMessage = (role: HeldRole) =>
+  `This thread holds the ${ROLE_NAMES[role]} role, so it does not settle itself: leave it active. Only the person settles a role thread, or moves the role first (the thread's menu, Role, or Settings).`;
 
 /**
  * Refuses the settle when the caller settles its own thread and that thread holds a role. A host
