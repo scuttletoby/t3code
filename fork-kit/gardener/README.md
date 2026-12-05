@@ -263,16 +263,21 @@ All report only, and none needs root. Options as in each script's header.
 - **checkouts**: local checkouts of the project's repositories (`checkouts`: paths, or `{path, remote` `origin`,
   `branch` (default `<remote>/HEAD`), `fix` `false}`; given in the machine file, never in the kit), so a checkout
   that briefs or tools point at does not quietly go weeks old. Each is fetched first (`git fetch --prune`, no prompt,
-  `fetchTimeoutSeconds` 60; `fetch` false, or a dry run: the last fetch). Warnings: `checkouts.behind` (more than
+  `fetchTimeoutSeconds` 60; `fetch` false, or a dry run: the last fetch; a checkout's own `core.sshCommand` is
+  used, else ssh in BatchMode; no hook runs). All git commands of a run share `timeoutSeconds` (240, under the
+  check's own `checks[].timeoutSeconds`, so the findings so far show); git runs in the check's process group, so the
+  runner's stop ends it and what it started. Warnings: `checkouts.behind` (more than
   `maxBehindCommits`, 50, commits behind the remote default branch, or missing work older than `maxBehindDays`, 7),
   `dirty` (uncommitted or untracked files), `upstream-gone` (the current branch's upstream was deleted),
   `diverged` (the default branch has commits the remote lacks: local work, or a rebased remote), `in-progress` (a
   rebase, merge, cherry-pick, revert or bisect: nothing else is read), `fetch-failed` (network down, a login: judged
-  on the last fetch, whose age it names), `no-default`, `missing`, `not-a-repo`, `unreadable`; one entry's trouble
-  never stops the others. Fix (the check's `"fix": true` and the entry's `fix`): `git merge --ff-only` to the
+  on the last fetch, whose age it names), `no-default`, `missing`, `not-a-repo`, `unreadable`, `out-of-time` (the
+  run's `timeoutSeconds` was spent first); one entry's trouble never stops the others. `git status` takes no index
+  lock. Fix (the check's `"fix": true` and the entry's `fix`): `git merge --ff-only --no-overwrite-ignore` to the
   remote default branch, only for a clean checkout on its default branch (its upstream is it) with no commit of its
   own; never a reset, rebase, merge commit or stash, so a dirty tree, another branch, a detached head and a rebased
-  remote are reported and left as they are (`checkouts.fast-forwarded` note, `fix-failed` warning). Running twice
+  remote are reported and left as they are, and an ignored local file (a `.env`) the remote starts tracking is never
+  overwritten (`checkouts.fast-forwarded` note, `fix-failed` warning). Running twice
   is safe: the second run fetches again and finds only what is left. `where` is the checkout folder, a machine path,
   so the issue only counts them.
 - **reservations**: the memory reservations of the [heavy](../heavy/README.md) kit's `t3-capacity` gate

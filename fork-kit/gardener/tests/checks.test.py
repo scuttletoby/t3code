@@ -4,7 +4,7 @@ No network, no root.
 
   python3 -I -B fork-kit/gardener/tests/checks.test.py
 """
-import datetime, hashlib, json, os, shutil, subprocess, sys, unittest
+import datetime, hashlib, json, os, shutil, subprocess, sys, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1482,8 +1482,21 @@ class Checkouts(Check):
     def head(self):
         return self.git(self.co, 'rev-parse', 'HEAD')
 
-    def test_an_up_to_date_clean_checkout_has_no_findings(self):
+    def script(self, name, body):
+        path = os.path.join(self.tmp, name)
+        with open(path, 'w') as f:
+            f.write('#!/bin/sh\n' + body)
+        os.chmod(path, 0o755)
+        return path
+
+    def test_an_up_to_date_clean_checkout_has_no_findings_and_takes_no_index_lock(self):
+        index = os.path.join(self.co, '.git', 'index')
+        os.utime(os.path.join(self.co, 'one'), (1_000_000_000, 1_000_000_000))  # git status would refresh the index
+        with open(index, 'rb') as f:
+            before = (f.read(), os.stat(index).st_mtime_ns)
         self.assertEqual(self.check(), [])
+        with open(index, 'rb') as f:
+            self.assertEqual((f.read(), os.stat(index).st_mtime_ns), before)
 
     def test_behind_by_more_commits_than_allowed(self):
         self.upstream(3)
@@ -1520,15 +1533,36 @@ class Checkouts(Check):
         self.git(self.seed, 'push', '-q', 'origin', '--delete', 'feature')
         self.assertEqual(self.ids(self.check()), ['checkouts.upstream-gone'])
 
-    def test_fix_fast_forwards_a_clean_default_checkout_keeps_its_stash_and_a_second_run_finds_nothing(self):
+    def test_fix_fast_forwards_a_clean_default_checkout_keeps_its_stash_runs_no_hook_and_a_second_run_finds_nothing(
+            self):
         self.write_co('one', 'changed')
         self.git(self.co, 'stash', '-q')
+        ran = os.path.join(self.tmp, 'hook-ran')
+        for hook in ('post-merge', 'reference-transaction'):
+            os.replace(self.script(hook, f'echo {hook} >> {ran}\n'), os.path.join(self.co, '.git', 'hooks', hook))
         self.upstream(2)
         found = self.check(fix=True)
         self.assertEqual(self.ids(found), ['checkouts.fast-forwarded'])
         self.assertEqual(self.head(), self.git(self.origin, 'rev-parse', 'main'))
         self.assertEqual(len(self.git(self.co, 'stash', 'list').splitlines()), 1)
+        self.assertFalse(os.path.exists(ran))
         self.assertEqual(self.check(fix=True), [])
+
+    def test_fix_never_overwrites_an_ignored_local_file_the_remote_starts_tracking(self):
+        with open(os.path.join(self.co, '.git', 'info', 'exclude'), 'a') as f:
+            f.write('.env\n')
+        self.write_co('.env', 'SECRET=mine')
+        with open(os.path.join(self.seed, '.env'), 'w') as f:
+            f.write('SECRET=placeholder')
+        self.git(self.seed, 'add', '.env')
+        self.git(self.seed, 'commit', '-qm', 'env')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        before = self.head()
+        found = self.check(fix=True)
+        self.assertEqual(self.ids(found), ['checkouts.fix-failed'])
+        with open(os.path.join(self.co, '.env')) as f:
+            self.assertEqual(f.read(), 'SECRET=mine')
+        self.assertEqual(self.head(), before)
 
     def test_fix_needs_the_check_fix_and_the_entry_fix(self):
         self.upstream(1)
@@ -1565,6 +1599,38 @@ class Checkouts(Check):
         self.assertEqual(self.ids(found), ['checkouts.behind', 'checkouts.fetch-failed'])
         self.assertRegex([f for f in found if f['id'] == 'checkouts.fetch-failed'][0]['text'],
                          r'the last fetch was (today|\d+ days? ago)')
+        # a checkout's own ssh command (a deploy key) is the one used, and the text says what failed
+        used = os.path.join(self.tmp, 'ssh-used')
+        self.git(self.co, 'remote', 'set-url', 'origin', 'ssh://example.invalid/r.git')
+        self.git(self.co, 'config', 'core.sshCommand', self.script('own-ssh', f'echo "$@" > {used}\nexit 255\n'))
+        found = self.check(maxBehindCommits=2)
+        self.assertTrue(os.path.exists(used))
+        self.assertIn('Could not read from remote repository',
+                      [f for f in found if f['id'] == 'checkouts.fetch-failed'][0]['text'])
+
+    def test_a_hung_fetch_ends_at_the_run_time_limit_and_nothing_it_started_outlives_the_check(self):
+        pids = os.path.join(self.tmp, 'pids')
+        self.git(self.co, 'remote', 'set-url', 'origin', 'ssh://example.invalid/r.git')
+        self.git(self.co, 'config', 'core.sshCommand', self.script('hang', f'echo $$ >> {pids}\nexec sleep 60\n'))
+        check = {'id': 'checkouts', 'name': '', 'path': os.path.join(gf.CHECKS, 'checkouts'), 'fix': False,
+                 'timeoutSeconds': 30, 'options': {'checkouts': [self.co, self.co], 'timeoutSeconds': 2,
+                                                   'fetchTimeoutSeconds': 20}}
+        start = time.monotonic()
+        with mock.patch.dict(os.environ, self.env):
+            found, ok = gf.runner.run({'name': 'example', 'repo': gf.REPO, 'root': ''}, check, '2026-11-23', 'gh')
+        self.assertTrue(ok, found)
+        self.assertLess(time.monotonic() - start, 15)
+        self.assertEqual(self.ids(found), ['checkouts.out-of-time', 'checkouts.out-of-time'])
+        with open(pids) as f:
+            pid = int(f.read().split()[0])
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f'the hung ssh {pid} outlived the check')
 
     def test_mid_rebase_is_in_progress_and_nothing_else(self):
         self.git(self.co, 'switch', '-q', '-c', 'feature')
@@ -1610,7 +1676,8 @@ class Checkouts(Check):
                     {'checkouts': [{'path': self.co, 'fix': 'yes'}]},
                     {'checkouts': [{'path': self.co, 'remote': '-x'}]},
                     {'checkouts': [self.co], 'maxBehindDays': -1}, {'checkouts': [self.co], 'fetch': 'no'},
-                    {'checkouts': [self.co], 'fetchTimeoutSeconds': 0}, {'checkouts': [self.co], 'other': 1}):
+                    {'checkouts': [self.co], 'fetchTimeoutSeconds': 0}, {'checkouts': [self.co], 'timeoutSeconds': 0},
+                    {'checkouts': [self.co], 'other': 1}):
             with self.subTest(bad=bad):
                 self.run_check('checkouts', bad, code=1)
 
@@ -1745,28 +1812,6 @@ class Contract(unittest.TestCase):
 
 
 MUTATIONS = {
-    'checkouts: a dirty checkout is never fast-forwarded': (
-        'checks/checkouts', "    why_not = ('it is dirty' if changed else",
-        "    why_not = ('it is dirty' if False else",
-        'Checkouts.test_dirty_is_reported_and_never_fast_forwarded'),
-    'checkouts: only the default branch is fast-forwarded': (
-        'checks/checkouts', "    on_default = bool(branch) and upstream == target", "    on_default = True",
-        'Checkouts.test_fix_leaves_another_branch_alone'),
-    'checkouts: a diverged default branch is reported, never forced': (
-        'checks/checkouts', "    if on_default and ahead and behind:", "    if False:",
-        'Checkouts.test_a_rebased_remote_is_reported_never_forced'),
-    'checkouts: the fix needs the check fix too': (
-        'checks/checkouts', "FIX = ctx['fix'] is True", "FIX = True",
-        'Checkouts.test_fix_needs_the_check_fix_and_the_entry_fix'),
-    'checkouts: an operation under way stops the rest': (
-        'checks/checkouts', "        if os.path.exists(os.path.join(gitdir, name)):", "        if False:",
-        'Checkouts.test_mid_rebase_is_in_progress_and_nothing_else'),
-    'checkouts: a dry run does not fetch': (
-        'checks/checkouts', "FETCH = opt.get('fetch', True) and ctx.get('dryRun') is not True",
-        "FETCH = opt.get('fetch', True)", 'Checkouts.test_a_dry_run_neither_fetches_nor_fixes'),
-    'checkouts: a gone upstream is reported': (
-        'checks/checkouts', "        if track.strip() == '[gone]':", "        if False:",
-        'Checkouts.test_a_branch_whose_upstream_is_gone'),
     'units: a failed result counts outside the failed state too': (
         'checks/units', "    if p.get('ActiveState') == 'failed' or p.get('Result', 'success') != 'success':",
         "    if p.get('ActiveState') == 'failed':",

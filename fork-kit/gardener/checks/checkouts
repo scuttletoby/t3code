@@ -15,14 +15,18 @@ entry's "fix" are true; then the one fix below.
   checkouts.missing        warn   the path is not a folder
   checkouts.not-a-repo     warn   the folder is not a git checkout git can read
   checkouts.unreadable     warn   a git command on it failed (no commit yet, a broken ref, a lock): the others go on
+  checkouts.out-of-time    warn   the run's timeoutSeconds was spent before this checkout was checked to the end
   checkouts.fast-forwarded info   the fix moved the checkout forward
   checkouts.fix-failed     warn   the fix was tried and git refused
 
-The fix (both "fix" true, the gardener run is no dry run): `git merge --ff-only` to <remote>/<default>, and only for a
-checkout that is on its default branch (the local branch whose upstream is <remote>/<default>), clean (no uncommitted
-change, no untracked file), with no operation under way and no commit of its own. Never a reset, a rebase, a merge
-commit or a stash (autostash off whatever the user's git config says); a dirty tree, another branch, a detached head
-or a diverged branch is reported and left as it is.
+The fix (both "fix" true, the gardener run is no dry run): `git merge --ff-only --no-overwrite-ignore` to
+<remote>/<default>, and only for a checkout that is on its default branch (the local branch whose upstream is
+<remote>/<default>), clean (no uncommitted change, no untracked file), with no operation under way and no commit of
+its own. Never a reset, a rebase, a merge commit or a stash (autostash off whatever the user's git config says); a
+dirty tree, another branch, a detached head or a diverged branch is reported and left as it is. An ignored local file
+(a `.env`) that the remote starts tracking is never overwritten: git refuses, and that is fix-failed. No hook of the
+checkout runs (core.hooksPath=/dev/null, for the fetch too). The merge gets the rest of the run's time, and is not
+started with less than MERGE_MIN_SECONDS left (out-of-time instead), so it is never cut half-way through the files.
 
 Each run fetches every checkout first (`git fetch --prune <remote>`, no prompt, `fetchTimeoutSeconds` each), so
 "behind" and "gone" are as of now; a dry run does not fetch (it writes nothing) and compares with the last fetch.
@@ -31,6 +35,14 @@ Network down: one fetch-failed warning per checkout (its last fetch's age) and t
 nothing is fixed on old news except a fast-forward to what was fetched before, which is still a fast-forward.
 Mid-rebase: in-progress, nothing else read or touched. A missing path: missing; the other entries still run.
 Each finding's `where` is the checkout's folder, a machine path, so the report issue only counts them.
+`git status` takes no index lock (GIT_OPTIONAL_LOCKS=0), so a commit in the checkout at that moment is not refused.
+A checkout's own ssh command (core.sshCommand, a deploy key) is used; only when neither it, GIT_SSH nor
+GIT_SSH_COMMAND is set is ssh run with BatchMode, so it never prompts.
+
+Time: all git commands of one run share timeoutSeconds (keep it under the check's own checks[].timeoutSeconds, 300 by
+default, so the findings so far show instead of a failed check); each fetch also stops at fetchTimeoutSeconds. Git
+runs in the check's own process group: past its time git is stopped, and anything it started (ssh, a remote helper)
+ends with the check, when the runner stops the group, as does git itself if the runner's timeout comes first.
 
 Options:
   checkouts         required: [path or {"path", "remote" ("origin"), "branch" (default: <remote>/HEAD), "fix" (false)}];
@@ -38,16 +50,17 @@ Options:
   maxBehindDays     7: behind when the oldest missing commit is older than this; 0: days are not counted
   maxBehindCommits  50: behind when more commits than this are missing; 0: any missing commit
   fetch             true: fetch before judging; false: judge on the last fetch only
-  fetchTimeoutSeconds  60 (1 to 600): per fetch; then the fetch and what it started are stopped
+  fetchTimeoutSeconds  60 (1 to 600): per fetch; then the fetch is stopped (fetch-failed)
+  timeoutSeconds    240 (1 to 3600): all git commands of the run together; the checkouts left get out-of-time
 """
-import datetime, os, re, shlex, signal, subprocess, sys
+import datetime, os, re, shlex, subprocess, sys, time
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(_kit, 'lib'))
 from gardener.contract import emit, read_context  # noqa: E402
 
 ctx = read_context()
 opt = ctx['options']
-KNOWN = ('checkouts', 'fetch', 'fetchTimeoutSeconds', 'maxBehindCommits', 'maxBehindDays')
+KNOWN = ('checkouts', 'fetch', 'fetchTimeoutSeconds', 'maxBehindCommits', 'maxBehindDays', 'timeoutSeconds')
 unknown = sorted(set(opt) - set(KNOWN))
 if unknown:
     sys.exit(f'unknown option {unknown[0]!r} (known: {", ".join(KNOWN)})')
@@ -95,42 +108,65 @@ CHECKOUTS = [entry(i, e) for i, e in enumerate(opt['checkouts'])]
 MAX_DAYS = number('maxBehindDays', 7, 0, 3650)
 MAX_COMMITS = number('maxBehindCommits', 50, 0, 1 << 20)
 FETCH_TIMEOUT = number('fetchTimeoutSeconds', 60, 1, 600)
+RUN_TIMEOUT = number('timeoutSeconds', 240, 1, 3600)
+DEADLINE = time.monotonic() + RUN_TIMEOUT
+MERGE_MIN_SECONDS = 30
 if not isinstance(opt.get('fetch', True), bool):
     sys.exit('fetch must be true or false')
 FETCH = opt.get('fetch', True) and ctx.get('dryRun') is not True
 FIX = ctx['fix'] is True
 today = datetime.date.fromisoformat(ctx['today'])
-# no prompt, no pager, fixed words; the user's autostash, gc and maintenance never run from here
+# no prompt, no pager, no hook, fixed words; the user's autostash, gc and maintenance never run from here
 GIT = ['git', '-c', 'merge.autoStash=false', '-c', 'rebase.autoStash=false', '-c', 'gc.auto=0',
-       '-c', 'maintenance.auto=false', '-c', 'core.pager=cat']
-ENV = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_ASKPASS='', SSH_ASKPASS='', LC_ALL='C',
-           GIT_SSH_COMMAND=os.environ.get('GIT_SSH_COMMAND', 'ssh -o BatchMode=yes'))
+       '-c', 'maintenance.auto=false', '-c', 'core.pager=cat', '-c', 'core.hooksPath=/dev/null']
+ENV = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_ASKPASS='', SSH_ASKPASS='', LC_ALL='C', GIT_OPTIONAL_LOCKS='0')
 
 
 class GitError(Exception):
     pass
 
 
-def git(repo, *args, ok=(0,), timeout=60):
-    """A git command in repo, in its own process group (stopped with what it started past its timeout)."""
+class OutOfTime(Exception):
+    pass
+
+
+def git(repo, *args, ok=(0,), timeout=60, env=ENV):
+    """A git command in repo, in the check's own process group: the runner's stop reaches it and what it started.
+    It stops at its timeout or at the run's deadline (OutOfTime), whichever comes first."""
+    left = DEADLINE - time.monotonic()
+    if left <= 0:
+        raise OutOfTime()
     try:
         p = subprocess.Popen([*GIT, '-C', repo, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True, env=ENV, start_new_session=True)
+                             stderr=subprocess.PIPE, text=True, env=env)
     except OSError as e:
         raise GitError(f'git could not start ({e.strerror or e})')
     try:
-        out, err = p.communicate(timeout=timeout)
+        out, err = p.communicate(timeout=min(timeout, left))
     except subprocess.TimeoutExpired:
+        p.kill()
         try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        p.communicate()
+            p.communicate(timeout=2)
+        except subprocess.TimeoutExpired:      # what git started still holds its output: it ends with the check
+            p.stdout.close()
+            p.stderr.close()
+            p.wait()
+        if left < timeout:
+            raise OutOfTime()
         raise GitError(f'git {args[0]} did not finish within {timeout} s')
     if p.returncode not in ok:
-        said = [ln for ln in (err or out).splitlines() if ln.strip()]
-        raise GitError(f'git {args[0]}: {(said[-1] if said else f"exit {p.returncode}")[:200]}')
+        said = [ln.strip() for ln in (err or out).splitlines() if ln.strip()]
+        first = next((ln for ln in said if ln.startswith(('fatal:', 'error:'))), said[-1] if said else '')
+        raise GitError(f'git {args[0]}: {(first or f"exit {p.returncode}")[:200]}')
     return p.returncode, out
+
+
+def fetch_env(folder):
+    """The fetch's environment: ssh in BatchMode, unless the checkout or the caller names its own ssh command."""
+    if os.environ.get('GIT_SSH_COMMAND') or os.environ.get('GIT_SSH'):
+        return ENV
+    code, out = git(folder, 'config', '--get', 'core.sshCommand', ok=(0, 1))
+    return ENV if code == 0 and out.strip() else dict(ENV, GIT_SSH_COMMAND='ssh -o BatchMode=yes')
 
 
 def qp(p):
@@ -160,7 +196,8 @@ def judge(c):
                        f'finish or abort it in {qp(path)}')
     if FETCH:
         try:
-            git(folder, 'fetch', '--quiet', '--prune', '--no-recurse-submodules', '--', remote, timeout=FETCH_TIMEOUT)
+            git(folder, 'fetch', '--quiet', '--prune', '--no-recurse-submodules', '--', remote, timeout=FETCH_TIMEOUT,
+                env=fetch_env(folder))
         except GitError as e:
             try:
                 age = (today - datetime.datetime.fromtimestamp(
@@ -212,15 +249,18 @@ def judge(c):
     why_not = ('it is dirty' if changed else 'it is not on its default branch' if not on_default
                else 'it has commits of its own' if ahead else '')
     if c['fix'] and FIX and not why_not:
+        if DEADLINE - time.monotonic() < MERGE_MIN_SECONDS:
+            raise OutOfTime()
         try:
-            git(folder, 'merge', '--ff-only', '--quiet', target)
+            git(folder, 'merge', '--ff-only', '--no-overwrite-ignore', '--quiet', target, timeout=RUN_TIMEOUT)
         except GitError as e:
             return say('fix-failed', 'warn', f'{where_on}: {behind} commits behind; the fast-forward failed ({e})',
-                       f'{g} merge --ff-only {q(remote + "/" + default)} by hand and fix why it fails')
+                       f'{g} merge --ff-only --no-overwrite-ignore {q(remote + "/" + default)} by hand and fix why it '
+                       'fails (an ignored local file in the way: move it aside, keep a copy)')
         return say('fast-forwarded', 'info', f'{where_on}: fast-forwarded {plural(behind, "commit")} to '
                    f'{remote}/{default}')
     if behind > MAX_COMMITS or (MAX_DAYS and days > MAX_DAYS):
-        hint = (f'{g} merge --ff-only {q(remote + "/" + default)}' if not why_not else
+        hint = (f'{g} merge --ff-only --no-overwrite-ignore {q(remote + "/" + default)}' if not why_not else
                 f'not fast-forwarded: {why_not}; bring it up to date by hand')
         say('behind', 'warn', f'{where_on}: {plural(behind, "commit")} behind {remote}/{default}, the oldest from '
             f'{plural(days, "day")} ago', hint)
@@ -228,8 +268,12 @@ def judge(c):
 
 
 for c in CHECKOUTS:
+    folder = os.path.expanduser(c['path']) if c['path'].startswith('~/') else c['path']
     try:
         judge(c)
     except GitError as e:
-        folder = os.path.expanduser(c['path']) if c['path'].startswith('~/') else c['path']
         emit('checkouts.unreadable', 'warn', f'git could not read it ({e})', folder, 'look at the checkout by hand')
+    except OutOfTime:
+        emit('checkouts.out-of-time', 'warn', f'not checked to the end: the run\'s {RUN_TIMEOUT} s (timeoutSeconds) '
+             'for all git commands were spent', folder, 'raise timeoutSeconds (under the check\'s own '
+             'checks[].timeoutSeconds), lower fetchTimeoutSeconds, or list fewer checkouts')
