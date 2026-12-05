@@ -537,8 +537,11 @@ describe("SlotGate observe mode", () => {
           kind: "agent-light",
         });
       }).pipe(
-        Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-slot-observe-" })),
-        Effect.provide(NodeServices.layer),
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-slot-observe-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
       ),
   );
 

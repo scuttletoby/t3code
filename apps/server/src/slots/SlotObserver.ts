@@ -46,8 +46,8 @@ import * as Effect from "effect/Effect";
 import * as FiberSet from "effect/FiberSet";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import * as NodePath from "node:path";
 
 import * as ServerConfig from "../config.ts";
 
@@ -73,6 +73,8 @@ export const OBSERVE_MAX_HANGING = 2;
 export const OBSERVE_LOG_FILE = "slot-observe.ndjson";
 export const OBSERVE_LOG_MAX_BYTES = 4 * 1024 * 1024;
 export const OBSERVE_LOG_MAX_FILES = 2;
+
+const encodeLogLine = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 /** One slot decision, as the gate saw it before it changed its records. */
 export interface SlotObserveInput {
@@ -136,7 +138,7 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
     onSome: ({ logsDir }) => {
       try {
         return new RotatingFileSink({
-          filePath: NodePath.join(logsDir, OBSERVE_LOG_FILE),
+          filePath: `${logsDir}/${OBSERVE_LOG_FILE}`,
           maxBytes: OBSERVE_LOG_MAX_BYTES,
           maxFiles: OBSERVE_LOG_MAX_FILES,
         });
@@ -361,8 +363,10 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
         readings: read.readings,
       });
       if (observeLog !== undefined) {
-        const line = `${JSON.stringify({ ...observation, kind: decision.kind })}\n`;
-        yield* Effect.try({ try: () => observeLog.write(line), catch: () => "unwritten" }).pipe(
+        yield* encodeLogLine({ ...observation, kind: decision.kind }).pipe(
+          Effect.flatMap((line) =>
+            Effect.try({ try: () => observeLog.write(`${line}\n`), catch: () => "unwritten" }),
+          ),
           Effect.ignore,
         );
       }
