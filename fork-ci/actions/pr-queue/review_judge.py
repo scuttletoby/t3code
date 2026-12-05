@@ -195,8 +195,12 @@ def catch_all(review):
 # `ref: '<sha>' # ci/vN`), the pin file (`.github/fork-ci.json`: sha, tag and the blob ids of `files`) and the project
 # index (`.t3code/project.json`: forkCi.sha and forkCi.tag). Only these lines may change, each in its sha and tag only,
 # each where GitHub reads it as a pin (workflow_keys), and all of them naming the fork CI repository the base names.
+# Also the checkout-state lint's config (`.github/checkout-state.json`, issue #1719): the `uses` value of a reviewed
+# `reusable` or `actions` entry, `<owner>/<repo>/(fork-ci|.github/workflows)/<path>@<40-hex>` (no tag in that file),
+# its sha moved to the new sha of the pin file in the same change (state_pins).
 PIN_WORKFLOW_RE = re.compile(r'\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml')
 PIN_FILE, PIN_INDEX = '.github/fork-ci.json', '.t3code/project.json'
+CHECKOUT_STATE = '.github/checkout-state.json'
 PIN_MODES = ('100644', '100755')
 # head_check.pin_sides reads no side larger than this, nor more than the second in all (the sides and the base's pin
 # file and index): a pin file is a few KiB.
@@ -213,6 +217,9 @@ REPOSITORY_RE = re.compile(rb'[ \t]*repository:[ \t]*(?P<q>["\']?)' + _REPO + rb
 CHECKOUT_RE = re.compile(rb'[ \t]*(?:-[ \t]+)?uses:[ \t]*(?P<q>["\']?)actions/checkout@[A-Za-z0-9._-]+(?P=q)'
                          rb'(?:[ \t]+#.*)?')
 JSON_PIN_RE = re.compile(rb'[ \t]*"[A-Za-z0-9_./-]+":[ \t]*"(?P<value>[0-9a-f]{40}|ci/v[1-9][0-9]{0,8})",?[ \t]*')
+_STATE_USES = _REPO + rb'/(?:fork-ci|\.github/workflows)/[A-Za-z0-9._/-]+@' + _SHA
+STATE_LINE_RE = re.compile(rb'[ \t]*"uses":[ \t]*"' + _STATE_USES + rb'",?[ \t]*')
+STATE_USES_RE = re.compile(_STATE_USES.decode())
 SHA_RE, TAG_RE, REPO_RE = re.compile(_SHA.decode()), re.compile(_TAG.decode()), re.compile(_REPO.decode())
 
 
@@ -231,7 +238,8 @@ def pin_files(changes):
     """The changed paths, each once, when the names alone allow a pin-only change: at least one, every one an edit
     ('M') of a file that can hold the pin. None for anything else (an add, delete, rename, copy or type change, another
     file, an empty diff): then no side is read."""
-    if not changes or any(s != 'M' or not (PIN_WORKFLOW_RE.fullmatch(ps[0]) or ps[0] in (PIN_FILE, PIN_INDEX))
+    if not changes or any(s != 'M' or not (PIN_WORKFLOW_RE.fullmatch(ps[0])
+                                           or ps[0] in (PIN_FILE, PIN_INDEX, CHECKOUT_STATE))
                           for s, ps in changes):
         return None
     return list(dict.fromkeys(ps[0] for _, ps in changes))
@@ -290,6 +298,45 @@ def _json_pin(path, old, new):
     if 'sha' not in a or 'tag' not in a or not isinstance(a.get('repo'), str):
         return None, f'{path} has no repo, sha and tag'
     return (a['repo'], (a['sha'], b['sha'], a['tag'], b['tag'])), None
+
+
+def state_pins(path, old, new):
+    """([(repo, new sha)], None) when the two sides of the checkout-state config differ only in the sha of `uses`
+    values of its `reusable` and `actions` entries (each `<owner>/<repo>/(fork-ci|.github/workflows)/<path>@<40-hex>`
+    on both sides), one pair per changed value; else (None, why): a changed `why` or other value, an entry added or
+    removed, a key added, removed or renamed."""
+    try:
+        a, b = (json.loads(x.decode('utf-8'), object_pairs_hook=_no_twice) for x in (old, new))
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
+        return None, f'{path} is not one JSON object with each key once ({str(e)[:80]})'
+    out = []
+
+    def walk(x, y, at):
+        if type(x) is not type(y):
+            return f'{path} changes the type of a value'
+        if isinstance(x, dict):
+            if list(x) != list(y):
+                return f'{path} adds, removes or renames a key'
+            return next((w for k in x if (w := walk(x[k], y[k], (*at, k)))), None)
+        if isinstance(x, list):
+            if len(x) != len(y):
+                return f'{path} adds or removes an entry'
+            return next((w for i, (u, v) in enumerate(zip(x, y)) if (w := walk(u, v, (*at, i)))), None)
+        if x == y:
+            return None
+        if not (len(at) == 3 and at[0] in ('reusable', 'actions') and isinstance(at[1], int) and at[2] == 'uses'):
+            return f'{path} changes {".".join(map(str, at)) or "its value"}, not the uses of an entry'
+        m, n = STATE_USES_RE.fullmatch(x), STATE_USES_RE.fullmatch(y)
+        if not (m and n and x[:m.start('sha')] == y[:n.start('sha')]):
+            return f'{path} changes {".".join(map(str, at))} in more than its sha'
+        out.append((m['repo'], n['sha']))
+        return None
+
+    try:
+        why = walk(a, b, ())
+    except RecursionError:   # walk nests deeper than json.loads: judge by path, never crash the gate
+        return None, f'{path} is nested too deeply to compare'
+    return (None, why) if why else (out, None)
 
 
 def base_fork_repo(base_pins):
@@ -477,6 +524,9 @@ def pin_only_problem(changes, sides, exact=frozenset()):
         actions/checkout step whose own `with.repository` line, unchanged, names `<owner>/<repo>`;
       - in the pin file or the index, a `"<key>": "<40-hex or ci/vN>"` line, and the two parsed JSON sides differ in
         nothing but the pin's sha and tag (and the pin file's blob ids under `files`);
+      - in the checkout-state config, a `"uses": "<owner>/<repo>/(fork-ci|.github/workflows)/<path>@<40-hex>"` line,
+        and the two parsed JSON sides differ in nothing but the sha of `reusable` and `actions` entries' `uses`
+        (state_pins), each moved to the new sha of the pin file, which the change also moves;
     the new line being the old one with only the sha and the tag changed. All of them name the fork CI repository the
     base names (base_fork_repo) and make one move: one old sha and tag to one new sha and a higher tag. Bytes are
     compared as they are: a changed line ending is a changed line, and no shape above allows one. Not checked here
@@ -495,7 +545,7 @@ def pin_only_problem(changes, sides, exact=frozenset()):
     by = {s.path: s for s in sides.files}
     if sorted(by) != sorted(paths) or len(sides.files) != len(paths):
         return 'the sides read are not those of the changed files', ''
-    repos, moves = set(), set()
+    repos, moves, state_shas = set(), set(), set()
     for p in paths:
         s = by[p]
         if p in exact:
@@ -508,6 +558,16 @@ def pin_only_problem(changes, sides, exact=frozenset()):
         changed = [i for i, (x, y) in enumerate(zip(old, new)) if x != y]
         if not changed:
             return f'{p} changes no line', ''
+        if p == CHECKOUT_STATE:
+            i = next((i for i in changed if _swap(STATE_LINE_RE, old[i], new[i]) is None), None)
+            if i is not None:
+                return f'line {i + 1} of {shown(p)} is no fork CI pin swap', ''
+            pins, why = state_pins(p, s.old, s.new)
+            if why:
+                return why, ''
+            repos.update(r for r, _ in pins)
+            state_shas.update(sha for _, sha in pins)
+            continue
         if p in (PIN_FILE, PIN_INDEX):
             if any(_swap(JSON_PIN_RE, old[i], new[i]) is None for i in changed):
                 i = next(i for i in changed if _swap(JSON_PIN_RE, old[i], new[i]) is None)
@@ -539,6 +599,8 @@ def pin_only_problem(changes, sides, exact=frozenset()):
         return f'the pins name more than one repository ({", ".join(sorted(repos))})', ''
     if repos != {fork}:
         return f'the pins name {next(iter(repos))}, not the fork CI repository the base names ({fork})', ''
+    if state_shas and PIN_FILE not in paths:
+        return f'{CHECKOUT_STATE} moves a sha but {PIN_FILE} does not change', ''
     if len(moves) != 1:
         return 'the pins do not all make one move from one release to one other', ''
     old_sha, new_sha, old_tag, new_tag = moves.pop()
@@ -546,6 +608,8 @@ def pin_only_problem(changes, sides, exact=frozenset()):
         return 'a pin keeps its sha or its tag', ''
     if int(new_tag[4:]) < int(old_tag[4:]):
         return f'the pins move down, from {old_tag} to {new_tag}: only an upgrade is pin-only', ''
+    if state_shas - {new_sha}:
+        return f'{CHECKOUT_STATE} moves a uses to a sha other than the new pin sha of {PIN_FILE}', ''
     return None, f'{old_tag} to {new_tag}'
 
 
