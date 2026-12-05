@@ -245,6 +245,8 @@
         { "root": "~/example-project/plugins/*/run", "holds": ["server.properties"], "days": 14 }
       ]
     },
+    "clones": { "roots": [{ "root": "~/work", "regenerable": ["node_modules"] }], "usedHours": 24 },
+    "backups": { "folder": "~/backups/app-updates", "keep": 2 },
     "report": { "warnFreeGB": 60 },
     "daily": {
       "mode": "compare",
