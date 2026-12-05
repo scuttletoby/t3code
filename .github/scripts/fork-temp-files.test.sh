@@ -276,7 +276,7 @@ git clone -q https://github.com/up/t3code.git "$root/work" 2> /dev/null
   git remote set-url origin https://github.com/me/t3code.git
   git checkout -q -B main v0.1.10
   mkdir -p .github/scripts
-  cp "$here/fork-schema-check.cjs" "$here/fork-seam-check.cjs" .github/scripts/
+  cp "$here/fork-schema-check.cjs" "$here/fork-seam-check.cjs" "$here/fork-follow-config.cjs" .github/scripts/
   echo '{"files":{}}' > .github/fork-seams.json
   printf 'jobs:\n  desktop:\n    uses: ./.github/workflows/release-desktop.yml\n' > .github/workflows/fork-release.yml
   echo "# upstream workflow files the fork deletes" > .github/fork-removed-workflows.txt
