@@ -125,7 +125,7 @@ Fail open: on its own failure (broken input, a bug) it writes one line to stderr
 as a hook error and then runs the command. Exit 2 (refuse) is only ever the answer to a pattern it found. It writes
 nothing. Tests: fork-kit/agent-guards/tests/rule-guard.test.py (and fast.test.py: the fast path).
 """
-import fnmatch, itertools, json, os, re, shlex, shutil, stat, subprocess, sys
+import fnmatch, json, os, re, shlex, shutil, stat, subprocess, sys
 
 NAME = 'rule-guard'
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead')
@@ -289,11 +289,131 @@ SSH_NOT_KEY = re.compile(r'.*\.pub|known_hosts.*|config|authorized_keys.*|enviro
 TEMPLATE = re.compile(r'.*[._-](?:example|sample|template|tmpl|tpl|dist|defaults)|(?:example|sample|template)\.env'
                       r'|.*\.d\.[cm]?ts')
 BACKUP = re.compile(r'(?:~|\.(?:bak|backup|orig|old|save|sav|swp|copy|\d+))+$')   # a copy: `.env~`, `x.key.bak`
-SECRET_PROBES = ('.env', '.env.local', 'prod.env', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', 'x.pem', 'x.key',
-                 'x.p12', 'x.pfx', 'x.ppk', 'x.jks', 'x.keystore', '.netrc', '_netrc', '.git-credentials', '.pgpass',
-                 'credentials', 'hosts.yml', '.env-local', '.env_local', '.credentials.json', 'auth.json')
+# secretRead: every name a secrets or key file can have, as globs (lower case; secret_file's rules: env files, key
+# stores, ssh keys, credentials files), each also with a backup's ending (BACKUP: `.env~`, `x.key.bak`). A glob word is
+# judged by whether one name can match both it and one of these (globs_meet), not by trying sample names.
+SECRET_GLOBS = tuple(g + end for g in (
+    '.env', '.env.*', '.env-*', '.env_*', '*.env', '*.pem', '*.key', '*.p12', '*.pfx', '*.ppk', '*.jks', '*.keystore',
+    '.netrc', '_netrc', '.git-credentials', '.pgpass', *(f'id_{k}{sk}' for k in ('rsa', 'dsa', 'ecdsa', 'ed25519')
+                                                          for sk in ('', '_sk')))
+    for end in ('', '~', '.[0-9]', '.[0-9][0-9]',
+                *(f'.{b}' for b in ('bak', 'backup', 'orig', 'old', 'save', 'sav', 'swp', 'copy'))))
+SSH_PUBLIC = re.compile(r'.*\.pub|known_hosts.*|authorized_keys.*')   # a glob in `.ssh` that names no key
+# the usual env files by name: a tool's glob with a leading `*` is judged against these, not `.env.*` (secret_glob)
+ENV_NAMES = tuple(f'.env{sep}{n}' for sep in '.-_' for n in (
+    'local', 'dev', 'development', 'prod', 'production', 'stage', 'staging', 'test', 'ci'))
+ANY = (True, frozenset())   # a glob position: (whether it is any character but `chars`, chars); ANY is `?`
+PATTERN_TOKENS = {}   # globs_meet's patterns, read once
+
+
+def glob_tokens(text):
+    """The glob `text` as a list of positions: '*', or (negated, characters) for `?`, `[a-z]`, `[!x]`, `[^x]` and a
+    plain or `\\`-escaped character. A `[` with no `]` is a plain `[`; a list with a POSIX class (`[[:alpha:]]`) is
+    any character."""
+    out, i = [], 0
+    while i < len(text):
+        ch, i = text[i], i + 1
+        if ch == '*':
+            if not out or out[-1] != '*':
+                out.append('*')
+        elif ch == '?':
+            out.append(ANY)
+        elif ch == '\\' and i < len(text):
+            out.append((False, frozenset(text[i])))
+            i += 1
+        elif ch == '[' and text.find(']', i + 1 + (text[i:i + 1] in ('!', '^'))) > 0:
+            neg = text[i] in ('!', '^')
+            first = i + neg
+            end = first + (text[first:first + 1] == ']')   # (a `]` first is a plain `]`; a class's `:]` ends no list)
+            while end < len(text) and text[end] != ']':
+                end = text.find(':]', end) + 2 if text.startswith('[:', end) and ':]' in text[end:] else end + 1
+            body, i = text[first:end], end + 1
+            if '[:' in body:
+                out.append(ANY)
+                continue
+            chars, k = set(), 0
+            while k < len(body):
+                if k + 2 < len(body) and body[k + 1] == '-':
+                    chars.update(map(chr, range(ord(body[k]), min(ord(body[k + 2]), ord(body[k]) + 256) + 1)))
+                    k += 3
+                else:
+                    chars.add(body[k])
+                    k += 1
+            out.append((neg, frozenset(chars)))
+        else:
+            out.append((False, frozenset(ch)))
+    return out
+
+
+def _meet(x, y):
+    """The characters both glob positions take (as a position)."""
+    (nx, cx), (ny, cy) = x, y
+    if nx and ny:
+        return True, cx | cy
+    if nx or ny:
+        return False, (cy - cx) if nx else (cx - cy)
+    return False, cx & cy
+
+
+def globs_meet(glob, pattern, dot_ok=True):
+    """Whether one file name matches both the shell glob `glob` and the glob `pattern`. Without dot_ok a name that
+    starts with `.` must have the `.` written in `glob` (bash's `*` and `?` never match it, unless dotglob is on)."""
+    a = glob if isinstance(glob, list) else glob_tokens(glob)   # (secret_glob reads its glob once)
+    b = PATTERN_TOKENS.get(pattern) or PATTERN_TOKENS.setdefault(pattern, glob_tokens(pattern))
+    k = 1   # quick no: the fixed ends (`*.md`, `*.pem`) cannot meet
+    while k <= min(len(a), len(b)) and a[-k] != '*' != b[-k]:
+        if _meet(a[-k], b[-k]) == (False, frozenset()):
+            return False
+        k += 1
+    todo, seen = [(0, 0, False)], set()
+    while todo:
+        state = todo.pop()
+        if state in seen:
+            continue
+        seen.add(state)
+        i, j, started = state
+        if i == len(a) and j == len(b):
+            return True
+        if i < len(a) and a[i] == '*':
+            todo.append((i + 1, j, started))
+        if j < len(b) and b[j] == '*':
+            todo.append((i, j + 1, started))
+        if i == len(a) or j == len(b) or a[i] == b[j] == '*':
+            continue
+        both = _meet(ANY if a[i] == '*' else a[i], ANY if b[j] == '*' else b[j])
+        if not started and not dot_ok and (a[i] == '*' or a[i] == ANY):
+            both = _meet(both, (True, frozenset('.')))
+        if both[0] or both[1]:
+            todo.append((i + (a[i] != '*'), j + (b[j] != '*'), True))
+    return False
+
+
+def secret_glob(name, folder, dot_ok=True):
+    """Whether the glob `name` (lower case, a backup's ending taken off) in `folder` (a name, a glob or '') can match
+    a secrets or key file: one of SECRET_GLOBS, one of SECRET_IN's names in its folder, or, in a folder that can be
+    `.ssh`, any name but a public key's, known_hosts and authorized_keys. dot_ok None (a tool's glob): a leading
+    `*`/`?` may match a dot for a fixed name (`*env` can be `.env`) but not for a name pattern (`*.ts` is not
+    taken as `.env.ts`, but as one of ENV_NAMES: `*.local`)."""
+    glob = glob_tokens(name)
+    if any(globs_meet(glob, g, ('*' not in g) if dot_ok is None else dot_ok) for g in SECRET_GLOBS):
+        return True
+    if dot_ok is None and any(globs_meet(glob, g) for g in ENV_NAMES):
+        return True
+    dot_ok = dot_ok is not False
+    if any(globs_meet(folder, f, dot_ok) and globs_meet(glob, n, dot_ok) for f, n in sorted(SECRET_IN)):
+        return True
+    return globs_meet(folder, '.ssh', dot_ok) and not SSH_PUBLIC.fullmatch(name)
+
+
+def secret_folder(folder, dot_ok=True):
+    """Whether the folder name `folder` (a name, a glob or '') can be one that holds secrets by name: `.ssh`, or one of
+    SECRET_IN's folders (`.aws`, `gh`)."""
+    return any(globs_meet(folder, f, dot_ok is not False) for f in sorted({'.ssh'} | {f for f, _ in SECRET_IN}))
+
+
 ENV_FILE = re.compile(r'\.env(?:[._-]|$)|.*\.env$')   # `.env`, `.env.local`, `.env-production`, `prod.env`
 MAX_BRACES = 64
+GLOB_DOTS = None   # whether a glob's `*` matches a leading `.`: None in a tool's path (secret_glob), else dotglob
 # gh's flags that take a value, from gh's own flag tables (`gh <group> <verb> --help`, gh 2.45), of the commands this
 # guard judges: the word after one is its value, so a `--help` there is no help. Long ones (and the few that are a
 # switch in one command), and per command its one-letter ones (a command not listed: every letter listed here).
@@ -454,12 +574,14 @@ class Reader:
         finally:
             self.cwd, self.remote, self.unknown, self.env, self.sure, self.frames = saved
 
-    def child(self, read, *args, **kw):
+    def child(self, read, *args, fresh=False, **kw):
         """read(*args, **kw) of text that runs in a child shell (`$(..)`, backticks, `<(..)`, `bash -c`, a heredoc
         into a shell, watch): it starts with this shell's folder and exports, and its `cd`, exports and unsets stay
-        there. Returns what read returns."""
+        there. Returns what read returns. fresh: a new shell process (`bash -c`, watch, a heredoc into a shell),
+        which gets no variable the shell did not export (a mktemp Made)."""
         saved = self.cwd, self.unknown, self.env, self.sure, self.frames
-        self.env, self.sure, self.frames = dict(self.env), True, []
+        self.env = {k: UNSURE if fresh and isinstance(v, Made) else v for k, v in self.env.items()}
+        self.sure, self.frames = True, []
         try:
             return read(*args, **kw)
         finally:
@@ -497,7 +619,7 @@ class Reader:
             if base(w) in SHELLS and not w.startswith('-'):
                 shell = base(w)
             elif shell and C_FLAG.match(w) and n + 1 < len(ws):
-                self.child(self.read, ws[n + 1], depth=depth + 1)
+                self.child(self.read, ws[n + 1], fresh=True, depth=depth + 1)
                 break
         if k < len(ws):
             word, args = base(ws[k]), ws[k + 1:]
@@ -512,7 +634,7 @@ class Reader:
             elif word in TEXT_ARGS:
                 for a in args:
                     if ' ' in a:
-                        self.child(self.read, a, depth=depth + 1)
+                        self.child(self.read, a, fresh=True, depth=depth + 1)
             elif word == 'find':   # find .. -exec CMD .. ; runs CMD
                 raws = list(args)
                 i = 0
@@ -736,8 +858,8 @@ class Reader:
                 j += 1
             if j == len(cmd):   # NAME=value alone: the shell's variable, in the environment only if exported
                 m = MKTEMP_SET.fullmatch(rs[0]) if len(cmd) == 1 == len(rs) and sep == '&&' else None
-                if m and place(sep) != 'unsure':   # rmVar: `tmp=$(mktemp -d) &&`, for what comes after in this shell
-                    put(m.group(1), Made(HID), place(sep))
+                if m and place(sep) != 'unsure':   # rmVar: `tmp=$(mktemp -d) &&`, for the rest of this && chain
+                    put(m.group(1), Made(HID), 'chain')
                     return
                 for w in cmd:
                     if ASSIGN.match(w):
@@ -849,7 +971,7 @@ class Reader:
                         if owner.get('remote') or (owner.get('cmd') and owner['cmd'].remote):
                             self.remote_read(body, depth)
                         else:
-                            self.child(self.read, body, depth=depth + 1)
+                            self.child(self.read, body, fresh=True, depth=depth + 1)
                 pending = []
             elif c == ';':
                 end(';')
@@ -974,16 +1096,20 @@ def _at(where, path):
 
 
 def read_regular(path):
-    """The text of the regular file `path` (up to MAX_FILE characters and whether it was all of it), or None: a pipe
+    """The text of the regular file `path` (up to MAX_FILE bytes and whether it was all of it), or None: a pipe
     or a device would block the hook to its timeout and then let the call run."""
-    try:
-        if not stat.S_ISREG(os.stat(path).st_mode):
-            return None
-        with open(path, encoding='utf-8', errors='replace') as f:
-            text = f.read(MAX_FILE + 1)
+    try:   # opened without waiting (a pipe or device never blocks), then judged by what was opened, not its name
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except (OSError, ValueError):
         return None
-    return text[:MAX_FILE], len(text) <= MAX_FILE
+    with os.fdopen(fd, 'rb') as f:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            data = f.read(MAX_FILE + 1)   # bytes: the limit is the file's size
+        except OSError:
+            return None
+    return data[:MAX_FILE].decode('utf-8', 'replace'), len(data) <= MAX_FILE
 
 
 def read_file(path, where):
@@ -2010,7 +2136,7 @@ def gh_alias_reason(cmd, ws, raws, k, ctx, depth):
         if len(pos) < 2:
             return None
         text = known_stdin(cmd, ctx) if pos[1] == '-' else pos[1]   # `-`: the expansion comes on stdin
-        if text is None:
+        if text is None or (pos[1] == '-' and not text.strip()):   # an empty stdin: refused, as said
             return unread_alias()
         text = text.strip()
         shell = text.startswith('!') or bool({'-s', '--shell'} & set(args[2:]))
@@ -2160,18 +2286,19 @@ def secret_file(path, expand=True):
     if len(alts) > 1 or alts[0] != path:
         return any(secret_file(a, False) for a in alts)
     # any case (a case-insensitive disk opens `.ENV` as `.env`), and a backup copy as the file (`.env~`, `x.key.bak`)
-    parts = [p for p in path.replace('\\', '/').lower().split('/') if p]
+    parts = [p for p in path.replace('\\', '/').lower().split('/') if p not in ('', '.')]
     if not parts:
         return False
     name, folder = BACKUP.sub('', parts[-1].split(HID)[-1]), (parts[-2] if len(parts) > 1 else '')
     if not name:
         return False
-    if any(ch in name for ch in '*?['):   # a glob: judged by what it would match, unless it is nearly all glob (`*`;
-        # but `.*` matches `.env`, and anything in `.ssh` a key)
-        if len(re.sub(r'[*?]|\[[^]]*\]', '', name)) < 2 and not name.startswith('.') and not (
-                folder.startswith('.') and fnmatch.fnmatch('.ssh', folder)):
+    if any(ch in name + folder for ch in '*?['):   # a glob: judged by what it would match, unless the name is nearly
+        # all glob (`*`; but `.*` matches `.env`, and anything in `.ssh` a key)
+        # (with dotglob on, `*` matches `.env` too)
+        if len(re.sub(r'[*?]|\[[^]]*\]', '', name)) < 2 and not name.startswith('.') and GLOB_DOTS is not True and (
+                not secret_folder(folder, GLOB_DOTS is not False)):
             return False
-        return any(secret_file('/'.join(parts[:-1] + [p])) for p in fnmatch.filter(SECRET_PROBES, name))
+        return secret_glob(name, folder, GLOB_DOTS)
     if TEMPLATE.fullmatch(name):
         return False
     if ENV_FILE.match(name):
@@ -2180,6 +2307,13 @@ def secret_file(path, expand=True):
         return not SSH_NOT_KEY.fullmatch(name)
     return (bool(SSH_KEY.fullmatch(name)) or name.endswith(SECRET_EXT) or name in SECRET_NAMES
             or (folder, name) in SECRET_IN)
+
+
+def secret_here(path, cwd):
+    """secret_file for `path` as read in `cwd` too, when it is relative and cwd is known: `cd ~/.ssh && cat *`."""
+    return secret_file(path) or bool(
+        isinstance(path, str) and path and cwd and HID not in cwd and not path.startswith(('/', '~'))
+        and secret_file(os.path.join(cwd, path)))
 
 
 SECRET_REASON = (f'Refused by {NAME}: {{}} prints the secret file `{{}}` into the transcript, which is kept and can '
@@ -2270,34 +2404,207 @@ _SED_ADDR = r'(?:\d+|\$|/(?:\\.|[^/\\\n])*/I?)'
 _SED_CMD = (rf'(?:{_SED_ADDR}(?:\s*,\s*{_SED_ADDR})?)?\s*!?\s*'
             r'(?:s([^\\\n])(?:\\.|(?!\1)[^\n])*\1(?:\\.|(?!\1)[^\n])*\1[gIiMmp0-9]*|d)')
 SED_CMD = re.compile(rf'\s*{_SED_CMD}\s*')
-# readers whose program can write elsewhere than stdout (awk's `print > "/dev/stderr"`, jq's debug) or that are
-# editors and pagers: output to a file does not keep them from printing
-OWN_OUTPUT = {'awk', 'gawk', 'mawk', 'jq', 'yq', 'view', 'vim', 'vi', 'nvim', 'nano', 'emacs', 'less', 'more', 'most',
-              'zless', 'zmore'}
+# secretRead: the only readers that count as printing nothing of a file when their stdout goes to a regular file
+# (an allow list: every other reader, and these with any other flag, print as before). Each one writes its stdout
+# and nothing else, and the flags named here keep it so. {program: (one-letter flags, one-letter flags that take a
+# value, long flags, long flags that take a value, the most operands or None)}. Left out on purpose: tee and
+# `sort -o`/`uniq IN OUT`/`xxd IN OUT`/`iconv -o` (a second output), `sort -c` (prints the first unsorted line on
+# stderr), `sed --debug` (prints each line), awk and jq (their programs write anywhere), editors and pagers.
+_GREP_TO_FILE = ('EFGPivwxyclLoqsbHhnTZzUaIrR', 'efmABCdD', {
+    '--extended-regexp', '--fixed-strings', '--basic-regexp', '--perl-regexp', '--ignore-case', '--no-ignore-case',
+    '--invert-match', '--word-regexp', '--line-regexp', '--count', '--files-with-matches', '--files-without-match',
+    '--only-matching', '--quiet', '--silent', '--no-messages', '--byte-offset', '--with-filename', '--no-filename',
+    '--line-number', '--initial-tab', '--null', '--null-data', '--text', '--recursive', '--dereference-recursive',
+    '--line-buffered'}, {'--regexp', '--file', '--max-count', '--after-context', '--before-context', '--context',
+                         '--directories', '--devices', '--include', '--exclude', '--exclude-from', '--exclude-dir',
+                         '--label', '--color', '--colour', '--binary-files'}, None)
+_HEAD_TO_FILE = ('qvz', 'nc', {'--quiet', '--silent', '--verbose', '--zero-terminated'}, {'--lines', '--bytes'}, None)
+TO_FILE = {
+    **dict.fromkeys(('grep', 'egrep', 'fgrep'), _GREP_TO_FILE),
+    'cat': ('AbeEnstTuv', '', {'--show-all', '--number-nonblank', '--number', '--squeeze-blank', '--show-ends',
+                               '--show-tabs', '--show-nonprinting'}, set(), None),
+    'tac': ('br', 's', {'--before', '--regex'}, {'--separator'}, None),
+    'head': _HEAD_TO_FILE, 'tail': _HEAD_TO_FILE,
+    'cut': ('snz', 'bcfd', {'--complement', '--only-delimited', '--zero-terminated'},
+            {'--bytes', '--characters', '--fields', '--delimiter', '--output-delimiter'}, None),
+    'sort': ('bdfgiMhnRrsuVz', 'ktST', {
+        '--ignore-leading-blanks', '--dictionary-order', '--ignore-case', '--general-numeric-sort',
+        '--ignore-nonprinting', '--month-sort', '--human-numeric-sort', '--numeric-sort', '--random-sort', '--reverse',
+        '--version-sort', '--stable', '--unique', '--zero-terminated'},
+        {'--key', '--field-separator', '--buffer-size', '--temporary-directory', '--parallel', '--sort'}, None),
+    'uniq': ('cdDiuz', 'fsw', {'--count', '--repeated', '--ignore-case', '--unique', '--zero-terminated'},
+             {'--skip-fields', '--skip-chars', '--check-chars'}, 1),   # a second operand is uniq's output file
+    'tr': ('cCdst', '', {'--complement', '--delete', '--squeeze-repeats', '--truncate-set1'}, set(), None),
+    'sed': ('nrEsuzi', 'el', {'--quiet', '--silent', '--regexp-extended', '--separate', '--unbuffered', '--null-data',
+                              '--posix', '--follow-symlinks', '--sandbox', '--in-place'},
+            {'--expression', '--line-length'}, None),   # with a SED_CMD script only (sed_safe)
+    # with -q/--brief (diff_quiet): it says only whether the files differ, wherever its stdout goes
+    'diff': ('abBdEiNprsTtwZq', '', {'--brief', '--recursive', '--text', '--ignore-case', '--ignore-all-space',
+                                     '--ignore-space-change', '--ignore-blank-lines', '--ignore-tab-expansion',
+                                     '--ignore-trailing-space', '--strip-trailing-cr', '--new-file',
+                                     '--unidirectional-new-file', '--report-identical-files', '--no-dereference',
+                                     '--minimal', '--speed-large-files'}, set(), None)}
+
+
+def to_file_flags(prog, args):
+    """The flags of `prog ARGS` (letters and long names, values skipped) when every one is TO_FILE's for it and its
+    operands are no more than it allows, else None. sed's -i takes the rest of its word as a backup suffix (`-i.bak`),
+    `--in-place=SUFFIX` too; head, tail and grep take `-NUM`."""
+    shorts, short_values, longs, long_values, most = TO_FILE[prog]
+    seen, operands, i = set(), 0, 0
+    while i < len(args):
+        a = args[i]
+        if a == '--':
+            operands += len(args) - i - 1
+            break
+        if a.startswith('--'):
+            name, eq, _ = a.partition('=')
+            if name in long_values:
+                i += 0 if eq else 1
+            elif name not in longs or (eq and not (prog == 'sed' and name == '--in-place')):
+                return None
+            seen.add(name)
+        elif a.startswith('-') and len(a) > 1:
+            if a[1:].isdigit() and prog in ('head', 'tail', 'grep', 'egrep', 'fgrep'):
+                i += 1
+                continue
+            for j, ch in enumerate(a[1:], 1):
+                if ch not in shorts and ch not in short_values:
+                    return None
+                seen.add(ch)
+                if ch in short_values:
+                    i += 0 if a[j + 1:] else 1
+                    break
+                if prog == 'sed' and ch == 'i':   # -i[SUFFIX]
+                    break
+        else:
+            operands += 1
+        i += 1
+    return seen if most is None or operands <= most else None
+
+
+SPECIAL_DIRS = ('dev', 'proc', 'sys')
+
+
+def real_path(path):
+    """The absolute `path` with `.`, `..`, `//` and links resolved one part at a time as the kernel does, but never
+    through /dev, /proc or /sys (their links name this guard's own fds, not the command's): such a path is given back
+    by its name. None: a link loop, or a `..` out of /dev that cannot be followed."""
+    done, todo, hops = '', [p for p in path.split('/') if p], 0
+    while todo:
+        part = todo.pop(0)
+        if part == '.':
+            continue
+        if part == '..':
+            done = done.rpartition('/')[0]
+            continue
+        nxt = done + '/' + part
+        if nxt.split('/')[1] in SPECIAL_DIRS:
+            named = os.path.normpath(nxt + ''.join('/' + q for q in todo))
+            return named if named.split('/')[1] in SPECIAL_DIRS else None
+        if os.path.islink(nxt):
+            hops += 1
+            if hops > 40:
+                return None
+            link = os.readlink(nxt)
+            todo = [q for q in link.split('/') if q] + todo
+            done = '' if link.startswith('/') else done
+            continue
+        done = nxt
+    return done or '/'
+
+
+def regular_target(t, cmd, ctx):
+    """Whether the redirection target `t` of `cmd` is a regular file (or /dev/null): judged on its real path (`//`,
+    `/./`, `..`, `~` and a link already there resolved), so no spelling of /dev/stderr, /proc/../fd/2 or a pipe counts.
+    A target it cannot know (a variable, `>(..)`, a folder after `cd "$X"`, another machine) and one an earlier
+    command of this call names (it may have made it a link or a pipe: `ln -s /dev/stderr o; .. > o`) do not count."""
+    if not t or HID in t or cmd.remote or ctx is None:
+        return False
+    path = os.path.expanduser(t)
+    if not os.path.isabs(path):
+        if not cmd.cwd or cmd.unknown:
+            return False
+        path = os.path.join(cmd.cwd, path)
+    real = real_path(path)
+    if real == '/dev/null':
+        return True
+    if real is None or real.split('/')[1] in SPECIAL_DIRS:
+        return False
+    try:
+        if not stat.S_ISREG(os.stat(real).st_mode):
+            return False
+    except OSError:   # not there yet: the shell makes a regular file
+        pass
+    here = real_path(cmd.cwd) or '/'
+    me = cmd.origin or cmd
+    for c in ctx.cmds:
+        if c is me:
+            break
+        for w in c.words:
+            if not w or w.startswith('-') or HID in w or not c.cwd:
+                continue
+            named = real_path(os.path.join(c.cwd, os.path.expanduser(w)))
+            if named is None:
+                continue
+            if named == real or (real.startswith(named.rstrip('/') + '/') and not (
+                    here == named or here.startswith(named.rstrip('/') + '/'))):
+                return False
+    return True
+
+
+def stdout_to_file(cmd, ctx):
+    """Whether the last redirection of `cmd`'s stdout (fd 1: `>`, `>>`, `>|`, `&>`, `>& FILE`, `1<>`) goes to a
+    regular_target. A dup (`>&2`, `1>&3`, `>&-`) or anything else does not."""
+    to_file = False
+    for op, t in cmd.redirs:
+        m = re.fullmatch(r'(\d*)(.*)', op)
+        fd, body = m.group(1), m.group(2)
+        if body in ('&>', '&>>'):
+            to_file = regular_target(t, cmd, ctx)
+            continue
+        if (fd or ('0' if body.startswith('<') else '1')) != '1':
+            continue
+        if body in ('>', '>>', '>|', '<>') or (body == '>&' and not fd and not (t.isdigit() or t == '-')):
+            to_file = regular_target(t, cmd, ctx)
+        else:   # `>&2`, `1>&3`, `1<&0`, `1< F`: a dup or a read-only stdout
+            to_file = False
+    return to_file
 
 
 def sed_safe(args):
-    """Whether every script of `sed ARGS` (-e/--expression values, else its first operand) is SED_SAFE."""
-    scripts, pos, skip = [], [], None
-    for a in args:
-        if skip:
-            (scripts if skip == 'e' else pos).append(a)
-            skip = None
-        elif a == '--':
-            skip = 'end'
-        elif a.startswith('--expression'):
-            scripts += [a.partition('=')[2]] if '=' in a else []
-            skip = None if '=' in a else 'e'
-        elif a.startswith(('--file', '-f')) or (a.startswith('-') and not a.startswith('--') and 'f' in a[1:]):
-            return False   # a script file: not read here
-        elif a.startswith('-') and not a.startswith('--') and len(a) > 1 and 'e' in a[1:]:
-            rest = a[a.index('e', 1) + 1:]
-            scripts += [rest] if rest else []
-            skip = None if rest else 'e'
-        elif a.startswith('-') and len(a) > 1 and skip != 'end':
-            skip = 'l' if a in ('-l', '--line-length') else None
-        else:
+    """Whether every script of `sed ARGS` (-e/--expression values, else its first operand) is SED_CMDs only. A word of
+    short flags is read letter by letter as sed reads it: -i takes the rest of the word as its suffix (`-ies/x/y/` is
+    no -e), -e and -l the rest or the next word; a script file (-f, --file) is not read here."""
+    scripts, pos, i, ended = [], [], 0, False
+    while i < len(args):
+        a = args[i]
+        nxt = args[i + 1] if i + 1 < len(args) else ''
+        if ended or a == '-' or not a.startswith('-'):
             pos.append(a)
+        elif a == '--':
+            ended = True
+        elif a.startswith('--'):
+            name, eq, value = a.partition('=')
+            if name == '--file':
+                return False
+            if name in ('--expression', '--line-length') and not eq:
+                value, i = nxt, i + 1
+            if name == '--expression':
+                scripts.append(value)
+        else:
+            for j, ch in enumerate(a[1:], 1):
+                if ch == 'i':
+                    break
+                if ch == 'f':
+                    return False
+                if ch in 'el':
+                    value = a[j + 1:]
+                    if not value:
+                        value, i = nxt, i + 1
+                    scripts += [value] if ch == 'e' else []
+                    break
+        i += 1
     if not scripts:
         scripts = pos[:1]
     return bool(scripts) and all(HID not in t and sed_script_safe(t) for t in scripts)
@@ -2321,42 +2628,33 @@ def sed_script_safe(text):
             return True
 
 
-def prints_nothing(cmd, prog, args):
-    """Whether a reader prints none of a file it reads: its stdout goes to a file (`grep -v K .env > tmp`) and it
-    writes nowhere else, sed edits in place with a script that writes nowhere else (`sed -i 's/^K=.*/K=1/' .env`),
-    or `diff -q` (it says only whether they differ)."""
-    flags = list(itertools.takewhile(lambda a: a != '--', args))
-    if prog == 'diff' and any(a == '--brief' or re.match(r'-[abBdEeHilNnPprsTtuwyZ]*q', a) for a in flags):
-        return True
-    if prog in OWN_OUTPUT or (prog == 'sed' and not sed_safe(args)):
+def prints_nothing(cmd, prog, args, ctx=None):
+    """Whether a reader prints none of a file it reads (an allow list, TO_FILE): `diff -q` (it says only whether they
+    differ), `sed -i` with a SED_CMD script (it writes only the file), or one of TO_FILE's readers with only its flags
+    and its stdout going to a regular file (`grep -v K .env > tmp`)."""
+    if prog not in TO_FILE:
         return False
-    if prog == 'sed' and any(a.startswith('--in-place') or re.match(r'-[nrsuzE]*i', a) for a in flags):
-        return True
-    to_file = False
-    for op, t in cmd.redirs:   # the last redirection of stdout counts
-        if op in ('>', '>>', '>|', '&>', '&>>'):
-            to_file = HID not in t and (t == '/dev/null' or not t.startswith(('/dev/', '/proc/')))
-        elif op == '>&':   # `>&2` prints; `>& FILE` is `&> FILE`
-            to_file = HID not in t and not (t.isdigit() or t == '-')
-    return to_file
+    seen = to_file_flags(prog, args)
+    if seen is None:
+        return False
+    if prog == 'diff':
+        return bool(seen & {'q', '--brief'})
+    if prog == 'sed':
+        if not sed_safe(args):
+            return False
+        if seen & {'i', '--in-place'}:
+            return True
+    return stdout_to_file(cmd, ctx)
 
 
-def exec_fds(cmd, ctx):
-    """{fd: file} opened by an `exec N< FILE` before `cmd` in this call."""
-    fds, me = {}, cmd.origin or cmd
-    for c in ctx.cmds:
-        if c is me:
-            break
-        ws, k = command_at(c.words)
-        if ws and k >= len(ws) and base(ws[0]) == 'exec':
-            fds.update((m.group(1), t) for op, t in c.redirs for m in [re.fullmatch(r'(\d+)<>?', op)] if m)
-    return fds
+INPUT_OP = re.compile(r'\d*<>?')   # an input redirection on any fd: `< F`, `3< F`, `<> F`
 
 
 def fed_secret_reason(cmd, ws, k, ctx):
     """A secrets or key file fed in another way than a reader's operand: the file xargs takes its arguments from
     (`-a FILE`, `--arg-file`, its stdin; it hands them to a command that may print them, echo when none), and
-    `exec < FILE` (the stdin of every command after it)."""
+    an `exec` that opens one on any fd (`exec < F`, `exec 3< F`, `exec {fd}< F`): every command after it can read
+    that fd (`cat <&3`, `/dev/fd/3`, `/proc/$$/fd/3`)."""
     files, what = [], None
     i = next((j for j in range(min(k, len(ws))) if base(ws[j]) == 'xargs'), None)
     if i is not None:
@@ -2373,18 +2671,18 @@ def fed_secret_reason(cmd, ws, k, ctx):
                         files += [value] if ch == 'a' else []
                         break
             j += 1
-    elif ws and k >= len(ws) and base(ws[0]) == 'exec':
-        what, files = '`exec <`', [t for op, t in cmd.redirs if op in ('<', '<>')]
-    return next((secret_reason(what, f) for f in files if secret_file(f)), None)
+    elif ws and base(ws[0]) == 'exec' and all(re.fullmatch(r'\{\w+\}', w) for w in ws[1:]):
+        what, files = '`exec <`', [t for op, t in cmd.redirs if INPUT_OP.fullmatch(op)]
+    return next((secret_reason(what, f) for f in files if secret_here(f, cmd.cwd)), None)
 
 
 def secret_read_reason(cmd, ws, p, ctx=None):
-    """A program at ws[p] that prints a file's text, given a secrets or key file as an operand or as its stdin (also
-    an fd an `exec N< FILE` opened); also `cp FILE /dev/stdout` and `dd if=FILE` (with no `of=` or one to stdout).
-    What prints nothing passes: a grep's -q, -c, -l, output to a file, an edit in place (prints_nothing)."""
+    """A program at ws[p] that prints a file's text, given a secrets or key file as an operand or as an input
+    redirection on any fd (`< F`, `3< F` read as `<&3` or `/dev/fd/3`); also `cp FILE /dev/stdout` and `dd if=FILE`
+    (with no `of=` or one to stdout). What prints nothing passes: a grep's -q, -c, -l, prints_nothing."""
     prog, args = base(ws[p]), ws[p + 1:]
     if prog in READERS or prog in STDIN_READERS:
-        if (prog in GREPS and grep_quiet(prog, args)) or prints_nothing(cmd, prog, args):
+        if (prog in GREPS and grep_quiet(prog, args)) or prints_nothing(cmd, prog, args, ctx):
             return None
     if prog in READERS:
         words = reader_files(prog, args)
@@ -2398,14 +2696,9 @@ def secret_read_reason(cmd, ws, p, ctx=None):
         words = [given['if']] if 'if' in given and given.get('of', '/dev/stdout') in STDOUT_FILES else []
     else:
         return None
-    words = words + [t for op, t in cmd.redirs if op in ('<', '<>')]
-    if ctx is not None and (prog in READERS or prog in STDIN_READERS):   # `exec 3<.env; cat <&3`
-        fds = exec_fds(cmd, ctx)
-        words += [fds.get(t, '') for op, t in cmd.redirs if op == '<&']
-        words += [fds.get(m.group(1), '') for w in words for m in [re.fullmatch(r'/(?:dev|proc/self)/fd/(\d+)', w)]
-                  if m]
+    words = words + [t for op, t in cmd.redirs if INPUT_OP.fullmatch(op)]
     for w in words:
-        if not w.startswith('-') and secret_file(w):
+        if not w.startswith('-') and secret_here(w, cmd.cwd):
             return secret_reason(f'`{prog}`', w)
     return None
 
@@ -2569,7 +2862,17 @@ def unquoted_backtick(text):
 def decide(command, cwd=None):
     """The refusal reason for a Bash command, or None. Every part is judged: a part that fails to be judged skips no
     other; when nothing refuses, its error is raised (the hook fails open and says so)."""
+    global GLOB_DOTS
     _CONFIG.clear()
+    # bash's globs match a leading `.` only when written, unless dotglob (or GLOBIGNORE) is on
+    GLOB_DOTS = bool(re.search(r'dotglob|globignore', command, re.I))
+    try:
+        return _decide(command, cwd)
+    finally:
+        GLOB_DOTS = None
+
+
+def _decide(command, cwd):
     r = Reader(cwd)
     r.read(command)
     if 'heredoc' not in OFF:

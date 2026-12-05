@@ -20,7 +20,7 @@ The hook decides everything the fast check does not; its answer is the answer. A
 check (a broken event, a machine file problem to report, a missing lib part) goes to the hook, never to a pass.
 tests/fast.test.py runs every case of the hooks' tests both ways and expects the same answer.
 """
-import fnmatch, io, json, os, re, select, signal, sys, time
+import io, json, os, re, select, signal, sys, time
 
 TEXT_TOOLS = ('Bash', 'Monitor')   # the tools whose tool_input.command is shell text
 # Seconds for reading stdin and the fast check (ms when all is well). Past it the hook decides on its own clock: the
@@ -139,29 +139,154 @@ READ_WORDS = re.compile(r'(?<![A-Za-z0-9_.-])(?:' + '|'.join('''cat tac head tai
     hexdump strings base64 base32 grep egrep fgrep zgrep rg ag ack sed awk gawk mawk cut sort uniq jq yq diff column
     fold fmt paste view vim vi nvim nano emacs rev pr expand unexpand iconv look zcat bzcat xzcat zstdcat zless zmore
     tee tr cp dd comm join sdiff xargs'''.split()) + r')(?![A-Za-z0-9_-])|<')
-# rule-guard's (fast.test.py checks they are the same): the names a glob is tried against, and a backup's ending
-SECRET_PROBES = ('.env', '.env.local', 'prod.env', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', 'x.pem', 'x.key',
-                 'x.p12', 'x.pfx', 'x.ppk', 'x.jks', 'x.keystore', '.netrc', '_netrc', '.git-credentials', '.pgpass',
-                 'credentials', 'hosts.yml', '.env-local', '.env_local', '.credentials.json', 'auth.json')
+# rule-guard's (fast.test.py checks they are the same): the secret names as globs, how a glob is matched against them,
+# and a backup's ending
+SECRET_IN = {('.aws', 'credentials'), ('gh', 'hosts.yml'), ('.claude', '.credentials.json'),
+             ('.codex', 'auth.json')}   # (folder, name)
+# secretRead: every name a secrets or key file can have, as globs (lower case; secret_file's rules: env files, key
+# stores, ssh keys, credentials files), each also with a backup's ending (BACKUP: `.env~`, `x.key.bak`). A glob word is
+# judged by whether one name can match both it and one of these (globs_meet), not by trying sample names.
+SECRET_GLOBS = tuple(g + end for g in (
+    '.env', '.env.*', '.env-*', '.env_*', '*.env', '*.pem', '*.key', '*.p12', '*.pfx', '*.ppk', '*.jks', '*.keystore',
+    '.netrc', '_netrc', '.git-credentials', '.pgpass', *(f'id_{k}{sk}' for k in ('rsa', 'dsa', 'ecdsa', 'ed25519')
+                                                          for sk in ('', '_sk')))
+    for end in ('', '~', '.[0-9]', '.[0-9][0-9]',
+                *(f'.{b}' for b in ('bak', 'backup', 'orig', 'old', 'save', 'sav', 'swp', 'copy'))))
+SSH_PUBLIC = re.compile(r'.*\.pub|known_hosts.*|authorized_keys.*')   # a glob in `.ssh` that names no key
+# the usual env files by name: a tool's glob with a leading `*` is judged against these, not `.env.*` (secret_glob)
+ENV_NAMES = tuple(f'.env{sep}{n}' for sep in '.-_' for n in (
+    'local', 'dev', 'development', 'prod', 'production', 'stage', 'staging', 'test', 'ci'))
+ANY = (True, frozenset())   # a glob position: (whether it is any character but `chars`, chars); ANY is `?`
+PATTERN_TOKENS = {}   # globs_meet's patterns, read once
+
+
+def glob_tokens(text):
+    """The glob `text` as a list of positions: '*', or (negated, characters) for `?`, `[a-z]`, `[!x]`, `[^x]` and a
+    plain or `\\`-escaped character. A `[` with no `]` is a plain `[`; a list with a POSIX class (`[[:alpha:]]`) is
+    any character."""
+    out, i = [], 0
+    while i < len(text):
+        ch, i = text[i], i + 1
+        if ch == '*':
+            if not out or out[-1] != '*':
+                out.append('*')
+        elif ch == '?':
+            out.append(ANY)
+        elif ch == '\\' and i < len(text):
+            out.append((False, frozenset(text[i])))
+            i += 1
+        elif ch == '[' and text.find(']', i + 1 + (text[i:i + 1] in ('!', '^'))) > 0:
+            neg = text[i] in ('!', '^')
+            first = i + neg
+            end = first + (text[first:first + 1] == ']')   # (a `]` first is a plain `]`; a class's `:]` ends no list)
+            while end < len(text) and text[end] != ']':
+                end = text.find(':]', end) + 2 if text.startswith('[:', end) and ':]' in text[end:] else end + 1
+            body, i = text[first:end], end + 1
+            if '[:' in body:
+                out.append(ANY)
+                continue
+            chars, k = set(), 0
+            while k < len(body):
+                if k + 2 < len(body) and body[k + 1] == '-':
+                    chars.update(map(chr, range(ord(body[k]), min(ord(body[k + 2]), ord(body[k]) + 256) + 1)))
+                    k += 3
+                else:
+                    chars.add(body[k])
+                    k += 1
+            out.append((neg, frozenset(chars)))
+        else:
+            out.append((False, frozenset(ch)))
+    return out
+
+
+def _meet(x, y):
+    """The characters both glob positions take (as a position)."""
+    (nx, cx), (ny, cy) = x, y
+    if nx and ny:
+        return True, cx | cy
+    if nx or ny:
+        return False, (cy - cx) if nx else (cx - cy)
+    return False, cx & cy
+
+
+def globs_meet(glob, pattern, dot_ok=True):
+    """Whether one file name matches both the shell glob `glob` and the glob `pattern`. Without dot_ok a name that
+    starts with `.` must have the `.` written in `glob` (bash's `*` and `?` never match it, unless dotglob is on)."""
+    a = glob if isinstance(glob, list) else glob_tokens(glob)   # (secret_glob reads its glob once)
+    b = PATTERN_TOKENS.get(pattern) or PATTERN_TOKENS.setdefault(pattern, glob_tokens(pattern))
+    k = 1   # quick no: the fixed ends (`*.md`, `*.pem`) cannot meet
+    while k <= min(len(a), len(b)) and a[-k] != '*' != b[-k]:
+        if _meet(a[-k], b[-k]) == (False, frozenset()):
+            return False
+        k += 1
+    todo, seen = [(0, 0, False)], set()
+    while todo:
+        state = todo.pop()
+        if state in seen:
+            continue
+        seen.add(state)
+        i, j, started = state
+        if i == len(a) and j == len(b):
+            return True
+        if i < len(a) and a[i] == '*':
+            todo.append((i + 1, j, started))
+        if j < len(b) and b[j] == '*':
+            todo.append((i, j + 1, started))
+        if i == len(a) or j == len(b) or a[i] == b[j] == '*':
+            continue
+        both = _meet(ANY if a[i] == '*' else a[i], ANY if b[j] == '*' else b[j])
+        if not started and not dot_ok and (a[i] == '*' or a[i] == ANY):
+            both = _meet(both, (True, frozenset('.')))
+        if both[0] or both[1]:
+            todo.append((i + (a[i] != '*'), j + (b[j] != '*'), True))
+    return False
+
+
+def secret_glob(name, folder, dot_ok=True):
+    """Whether the glob `name` (lower case, a backup's ending taken off) in `folder` (a name, a glob or '') can match
+    a secrets or key file: one of SECRET_GLOBS, one of SECRET_IN's names in its folder, or, in a folder that can be
+    `.ssh`, any name but a public key's, known_hosts and authorized_keys. dot_ok None (a tool's glob): a leading
+    `*`/`?` may match a dot for a fixed name (`*env` can be `.env`) but not for a name pattern (`*.ts` is not
+    taken as `.env.ts`, but as one of ENV_NAMES: `*.local`)."""
+    glob = glob_tokens(name)
+    if any(globs_meet(glob, g, ('*' not in g) if dot_ok is None else dot_ok) for g in SECRET_GLOBS):
+        return True
+    if dot_ok is None and any(globs_meet(glob, g) for g in ENV_NAMES):
+        return True
+    dot_ok = dot_ok is not False
+    if any(globs_meet(folder, f, dot_ok) and globs_meet(glob, n, dot_ok) for f, n in sorted(SECRET_IN)):
+        return True
+    return globs_meet(folder, '.ssh', dot_ok) and not SSH_PUBLIC.fullmatch(name)
+
+
+def secret_folder(folder, dot_ok=True):
+    """Whether the folder name `folder` (a name, a glob or '') can be one that holds secrets by name: `.ssh`, or one of
+    SECRET_IN's folders (`.aws`, `gh`)."""
+    return any(globs_meet(folder, f, dot_ok is not False) for f in sorted({'.ssh'} | {f for f, _ in SECRET_IN}))
+
+
 BACKUP = re.compile(r'(?:~|\.(?:bak|backup|orig|old|save|sav|swp|copy|\d+))+$')
 
 
-def glob_hint(text):
+def glob_hint(text, dots=None):
     """Whether a word of `text` with a glob or a brace may match a secrets or key file, as rule-guard's secret_file
-    judges it: a brace list or range and a variable go to it; a glob name only when it matches one of SECRET_PROBES
-    (`.e*`, `id_*`, not `*.md`), or is nearly all glob in a dot folder that may be `.ssh` (`~/.s*/*`)."""
+    judges it: a brace list or range and a variable go to it; a glob when one name can match both it and a secret's
+    name (secret_glob: `.e*`, `id_*`, `~/.s*/x`, not `*.md`), unless the name is nearly all glob and its folder cannot
+    be `.ssh`. `dots` is rule-guard's GLOB_DOTS: None for a tool's path, else whether dotglob is on."""
     for word in re.split(r'[\s;&|()<>`]+', text.lower()):
         if not GLOB.search(word):
             continue
         if '$' in word or ('{' in word and (',' in word or '..' in word)):
             return True
-        parts = [p for p in word.split('/') if p]
+        parts = [p for p in word.split('/') if p not in ('', '.')]
         name = BACKUP.sub('', parts[-1].rpartition('=')[2]) if parts else ''
         folder = parts[-2] if len(parts) > 1 else ''
-        if folder.startswith('.') and GLOB.search(folder) and fnmatch.fnmatch('.ssh', folder):
-            return True
-        if any(c in name for c in '*?[') and fnmatch.filter(SECRET_PROBES, name) and not (
-                len(re.sub(r'[*?]|\[[^]]*\]', '', name)) < 2 and not name.startswith('.')):
+        if not name or not any(c in name + folder for c in '*?['):
+            continue
+        if len(re.sub(r'[*?]|\[[^]]*\]', '', name)) < 2 and not name.startswith('.') and dots is not True and (
+                not secret_folder(folder, dots is not False)):
+            continue
+        if secret_glob(name, folder, dots):
             return True
     return False
 
@@ -195,7 +320,8 @@ def rule(data, env):
     plain = cmd.replace('\\\n', '').replace('\\', '').replace("'", '').replace('"', '')
     found = re.compile(r'(?<![A-Za-z0-9_.-])(' + '|'.join(re.escape(w) for w in sorted(words)) + r')(?![A-Za-z0-9_-])')
     return ('<<' not in plain and not found.search(plain) and not SECRET_HINT.search(plain)
-            and not (READ_WORDS.search(plain) and glob_hint(plain)))
+            and not (GLOB.search(plain) and READ_WORDS.search(plain)
+                     and glob_hint(plain, bool(re.search(r'dotglob|globignore', plain, re.I)))))
 
 
 FAST = {'actions-disable-guard': actions_disable, 'capacity-pipe-guard': capacity_pipe,

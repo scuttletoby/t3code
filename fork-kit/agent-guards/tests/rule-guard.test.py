@@ -262,6 +262,43 @@ REFUSED = [
     ('secretRead', 'yq .env'),                                       # yq FILE alone reads it
     ('secretRead', "awk -F = '{print $2}' .env"),
     ('secretRead', 'sed -e p .env'),
+    # #1693 fix round 1: "prints nothing" is an allow-list (known programs, known flags, stdout to a real file),
+    # input fds are followed, the mktemp proof ends at `;`/`||` and in a new shell, a glob is judged by whether
+    # one name can match it and a secret's name
+    ('secretRead', 'cat 3<.env <&3'),                                # an input fd on the command itself
+    ('secretRead', 'cat 3<.env /dev/fd/3'),
+    ('secretRead', 'exec {fd}<.env; cat <&$fd'),                     # any exec that opens a secret
+    ('secretRead', 'exec 3<.env; cat /proc/$$/fd/3'),
+    ('secretRead', 'exec 3< ~/.ssh/id_rsa'),
+    ('secretRead', 'tee /dev/stderr < .env > /dev/null'),            # a second output: not on the allow-list
+    ('secretRead', 'sort .env -o /dev/stderr > out'),
+    ('secretRead', 'uniq .env /dev/stderr > out'),
+    ('secretRead', 'xxd .env /dev/stderr > out'),
+    ('secretRead', 'iconv -f utf-8 -t utf-8 -o /dev/stderr .env > out'),
+    ('secretRead', 'grep -v X .env > //dev/stderr'),                 # the target on a normalised path
+    ('secretRead', 'grep -v X .env > /./dev/stderr'),
+    ('secretRead', 'grep -v X .env > /tmp/a/../../dev/stderr'),
+    ('secretRead', 'grep -v X .env > >(cat)'),                       # a process substitution
+    ('secretRead', 'ln -s /dev/stderr o; grep -v X .env > o'),       # a target an earlier command makes
+    ('secretRead', 'diff --label -q .env /dev/null'),                # `-q` is a label there
+    ('secretRead', 'diff -L -q .env /dev/null'),
+    ('secretRead', "sed -i --debug 's/a/b/' .env"),
+    ('secretRead', "sed -ies/x/y/ 'w /dev/stdout' .env"),            # `-i`'s suffix is `es/x/y/`, not a script
+    ('secretRead', 'cat .env.prod*'),                                # globs no sample name matched
+    ('secretRead', 'cat .e*.prod'),
+    ('secretRead', 'cat .[^x]nv'),
+    ('secretRead', 'cat ~/.a*/c*'),
+    ('secretRead', 'cat ~/.s*/deploy'),
+    ('secretRead', 'cat ~/.ssh/deploy*'),
+    ('secretRead', 'cat .e[[:alpha:]]v'),                            # a POSIX class
+    ('secretRead', 'shopt -s dotglob; cat *'),                       # dotglob: `*` matches `.env`
+    ('secretRead', 'cat ~/.s*/./*'),                                 # `.` is no folder
+    ('secretRead', 'cat ~/.config/g?/h*'),
+    ('secretRead', 'cd ~/.ssh && cat *'),                            # judged in the folder it runs in
+    ('rmVar', 'tmp=$(mktemp -d) && true; rm -rf "$tmp/x"'),
+    ('rmVar', 'tmp=$(mktemp -d) && true || rm -rf "$tmp/x"'),
+    ('rmVar', 'tmp=$(mktemp -d) && bash -c \'rm -rf "$tmp/x"\''),    # not exported: empty in the new shell
+    ('prMerge', "echo '' | gh alias set m -"),                       # empty stdin: the alias text is unread
 ]
 
 # passes with the defaults: what only mentions a command, the read-only forms, narrowed runs, quoted heredocs
@@ -433,6 +470,9 @@ PASSED = [
     'diff -q .env .env.example',                          # says only whether they differ
     'cat .env-example',
     "echo 'pr view' | gh alias set v -",
+    'cat .claude/*.json',                                 # bash's `*` and `?` never match a leading `.`
+    'jq . ~/.claude/*.json',
+    'cat ?env',
 ]
 
 
@@ -534,6 +574,7 @@ class Tools(unittest.TestCase):
                 ('Grep', {'pattern': 'K', 'path': '/w', 'glob': '.e*', 'output_mode': 'content'}),
                 ('Grep', {'pattern': 'K', 'path': '/w', 'glob': '*.{env,ts}', 'output_mode': 'content'}),
                 ('Grep', {'pattern': 'K', 'path': '/w', 'glob': '{.env,x}', 'output_mode': 'content'}),
+                ('Grep', {'pattern': 'K', 'path': '/w', 'glob': '*.local', 'output_mode': 'content'}),
                 ('Read', {'file_path': '/repo/.ENV'}), ('Read', {'file_path': '/repo/.env~'}),
                 ('Read', {'file_path': '/w/tls/private.key.bak'})):
             with self.subTest(tool_input=tool_input):
