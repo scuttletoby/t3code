@@ -25,5 +25,6 @@ is not JSON or holds a key twice, and a `files` map in `.github/fork-seams.json`
 
 Merge `main`; `.github/fork-seams.json` conflicts. Keep main's copy of that file, and write each entry
 the pull request added or changed to its own file here (the entry's object, as it was under its path
-in `files`). A pull request whose own list still holds `files` is refused with "still holds "files"",
-and says where the entries go.
+in `files`). A pull request whose own list still holds `files` is refused with "still holds "files"":
+update the branch from main first, which is all one that changes only `pending`, `forkFiles` or
+`lost` needs.
