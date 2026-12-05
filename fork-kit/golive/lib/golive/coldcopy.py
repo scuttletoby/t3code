@@ -287,6 +287,19 @@ def incomplete_copies(backup_dir):
     return found
 
 
+REMOVING = '.removing-'  # a copy folder renamed so before its removal (prune.py): no copy any more
+
+
+def leftovers(backup_dir):
+    """Read only: the copy folders whose removal (prune.py) stopped half-way; the next verified switch finishes them."""
+    try:
+        names = sorted(os.listdir(backup_dir))
+    except FileNotFoundError:
+        return []
+    return [os.path.join(backup_dir, n) for n in names
+            if n.startswith(REMOVING) and n[len(REMOVING):].startswith(('t3-copy-', 't3-switch-'))]
+
+
 def kept_files(home):
     """Read only: [(path, bytes)] of the files restores kept in userdata/ (<name>.golive-aside-<time>[-n]), each
     as big as what it kept. Never copied and never removed by the kit: the owner removes them once sure, except
