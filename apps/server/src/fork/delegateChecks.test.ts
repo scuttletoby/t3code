@@ -27,11 +27,16 @@ import * as Layer from "effect/Layer";
 
 import * as ServerConfig from "../config.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
+import type { InstancePace } from "../usage/UsagePacer.ts";
+import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as DelegateChecks from "./delegateChecks.ts";
+import * as PacingExemption from "./pacingExemption.ts";
 import * as PlacementAdvice from "./placementAdvice.ts";
 import { STARTER_MCP_PROFILES_FILE } from "./starterMcpProfiles.ts";
 
@@ -77,6 +82,9 @@ describe("fork delegation checks: upstream seat calls", () => {
       remoteWorktree: [delegateTask, 1],
       // A remote task's status reads its prompts there, over upstream's fixed false/null.
       remotePrompts: [remoteReadBody(source), 1],
+      // delegate_task's blocking wait ends when a person's steer arrives, and says so (steerIn.ts).
+      steerEndsWait: [source, 1],
+      steerNote: [source, 1],
     } as const;
     for (const [seat, [body, expected]] of Object.entries(seats)) {
       assert.strictEqual(count(body, `delegateChecks.${seat}(`), expected, `seat ${seat}`);
@@ -114,10 +122,10 @@ describe("fork delegation checks: upstream seat calls", () => {
 
   it("the fork lines in the upstream file stay pinned", () => {
     // New fork lines go through fork/delegateChecks.ts; raise this only with a reason in the PR.
-    // 8: endsTaskWait's seat (a module function) is one call. 9: seat 2's command id and input
-    // (the sub-agent's MCP profile pick: the child's id follows from the command id). 11: placement
-    // P7, seat 1's isolation and the remote path's pushed worktree child.
-    assert.strictEqual(count(source, "// Fork:"), 11);
+    // 8: endsTaskWait's seat. 9: seat 2's command id and input (the sub-agent's MCP profile).
+    // 11: placement P7 (seat 1's isolation, the remote pushed worktree child). 13: a person's
+    // steer ends the task wait, and its read says so (fork/steerIn.ts).
+    assert.strictEqual(count(source, "// Fork:"), 13);
   });
 });
 
@@ -199,7 +207,8 @@ describe("fork delegation checks: runs again", () => {
     Effect.gen(function* () {
       const checks = yield* DelegateChecks.make(host);
       // A target without options reads nothing on a retry; a new thread reads the settings for
-      // its MCP profile (launchMcpProfile.ts) and for the model policy (off: nothing more).
+      // its MCP profile (launchMcpProfile.ts), its outside input mark (outsideInputMarks.ts), the
+      // account order (empty: nothing more) and the model policy (off: nothing more).
       const fresh = yield* checks.beforeCreateThread({
         isRetry: false,
         child,
@@ -208,7 +217,7 @@ describe("fork delegation checks: runs again", () => {
         target,
       });
       assert.deepStrictEqual(fresh, { target });
-      assert.strictEqual(reads.count, 2);
+      assert.strictEqual(reads.count, 4);
       const result = yield* checks.beforeCreateThread({
         isRetry: true,
         child,
@@ -237,7 +246,7 @@ describe("fork delegation checks: runs again", () => {
         target: withAgent,
       });
       assert.deepStrictEqual(before, { target: withAgent });
-      assert.strictEqual(reads.count, 2, "the retries read nothing");
+      assert.strictEqual(reads.count, 4, "the retries read nothing");
     }).pipe(Effect.provide(settingsCounted(reads))),
   );
 });
@@ -542,8 +551,9 @@ describe("fork delegation checks: a child's own options", () => {
     Effect.gen(function* () {
       const checks = yield* DelegateChecks.make(host);
       const own = agentTarget([effort]);
-      // create_threads reads settings twice per thread: its MCP profile check and the model policy
-      // (off here, so no provider is read).
+      // create_threads reads settings four times per thread: its MCP profile check, its outside
+      // input mark, the account order (empty here, so no pace is read) and the model policy (off,
+      // so no provider is read).
       const cases = [requested, undefined, { options: [effort] }];
       for (const req of cases) {
         const created = yield* checks.beforeCreateThread({
@@ -555,17 +565,37 @@ describe("fork delegation checks: a child's own options", () => {
         });
         assert.strictEqual(created.target, own);
       }
-      assert.strictEqual(reads.count, 2 * cases.length);
+      assert.strictEqual(reads.count, 4 * cases.length);
       const named = { model: "m", options: [agent] };
       assert.strictEqual(yield* checks.remoteTarget(named), named);
       const unnamed = { options: [agent] };
       assert.strictEqual(yield* checks.remoteTarget(unnamed), unnamed);
       assert.strictEqual(
         reads.count,
-        2 * cases.length + 2,
+        4 * cases.length + 2,
         "a remote target reads settings once, for the model policy alone",
       );
     }).pipe(Effect.provide(settingsCounted(reads))),
+  );
+
+  const dropReads = { count: 0 };
+  it.effect("create_threads reads settings once for its own options and the account order", () =>
+    Effect.gen(function* () {
+      const checks = yield* DelegateChecks.make(host);
+      // The call names its model but not the `agent` option, which could be dropped: the one read
+      // that serves the account order says the policy is off, so the option stays. The other reads
+      // are the MCP profile check, the outside input mark and the model policy.
+      const given = agentTarget([effort, agent]);
+      const created = yield* checks.beforeCreateThread({
+        isRetry: false,
+        child,
+        parent,
+        requested: { model: "big-pickle", options: [effort] },
+        target: given,
+      });
+      assert.strictEqual(created.target, given);
+      assert.strictEqual(dropReads.count, 4);
+    }).pipe(Effect.provide(settingsCounted(dropReads))),
   );
 });
 
@@ -707,4 +737,187 @@ describe("fork delegation checks: the account order that applies (#881)", () => 
     ]);
     assert.isUndefined(read([], { [PROJECT]: { accountOrder: null } }));
   });
+});
+
+describe("fork delegation checks: usage pacing exemptions (#1638)", () => {
+  // Over the even pace (16% used, 3% target), not in the reserve; no other account, no effort step.
+  const ahead: InstancePace = {
+    instanceId: target.modelSelection.instanceId,
+    verdict: "ahead",
+    reservePercent: 0,
+    burnFirst: false,
+    burnFirstWindows: [],
+    noLimits: false,
+    checkedAt: null,
+    windows: [
+      {
+        id: "weekly",
+        kind: "weekly",
+        label: "Weekly",
+        verdict: "ahead",
+        usedPercent: 16,
+        pacePercent: 3,
+        effectiveReservePercent: 0,
+        targetPercent: 3,
+        burnPercentPerHour: null,
+        resetsAt: "2099-01-01T00:00:00.000Z",
+        checkedAt: null,
+        resetDetectedAt: null,
+      },
+    ],
+  };
+  /** gh's answer per issue: its labels, or a failure (an unreadable label). */
+  const LABELS: Record<string, ReadonlyArray<string> | "fail"> = {
+    "7": ["speed-first"],
+    "8": ["bug"],
+    "9": "fail",
+  };
+  const ghCalls: Array<string> = [];
+  const output = (stdout: string, code: number) =>
+    ({
+      stdout,
+      stderr: "",
+      code,
+      timedOut: false,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      stdoutInvalidUtf8: false,
+      stderrInvalidUtf8: false,
+    }) as unknown as ProcessRunner.ProcessRunOutput;
+  const pacedWith = (
+    exempt: { lenses?: boolean; issueLabels?: ReadonlyArray<string> } | undefined,
+  ) =>
+    Layer.mergeAll(
+      Layer.mock(ServerSettings.ServerSettingsService)({
+        getSettings: Effect.succeed({
+          ...DEFAULT_SERVER_SETTINGS,
+          usagePacingGate: "enforce",
+          agentSlots: { ...DEFAULT_SERVER_SETTINGS.agentSlots, enabled: false },
+          ...(exempt === undefined
+            ? {}
+            : {
+                usagePacingExempt: {
+                  ...DEFAULT_SERVER_SETTINGS.usagePacingExempt,
+                  ...exempt,
+                },
+              }),
+        }),
+      }),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({
+        getProviders: Effect.succeed([] as ReadonlyArray<ServerProvider>),
+      }),
+      Layer.mock(SlotGate.SlotGate)({}),
+      Layer.mock(UsagePacer.UsagePacer)({ paceOf: () => Effect.succeed(ahead) }),
+      Layer.mock(ProjectService.ProjectService)({
+        getShell: () =>
+          Effect.succeedSome({
+            workspaceRoot: "/repo",
+            repositoryIdentity: {
+              canonicalKey: "github.com/owner/repo",
+              provider: "github",
+              owner: "owner",
+              name: "repo",
+            },
+          } as never),
+      }),
+      Layer.mock(ProcessRunner.ProcessRunner)({
+        run: (input) =>
+          Effect.sync(() => {
+            const path = input.args[1] ?? "";
+            ghCalls.push(path);
+            const labels = LABELS[path.split("/").at(-1) ?? ""];
+            return labels === undefined || labels === "fail"
+              ? output("", 1)
+              : output(JSON.stringify(labels), 0);
+          }),
+      }),
+    );
+  type Checks = Effect.Success<ReturnType<typeof DelegateChecks.make>>;
+  const start = (tie: PacingExemption.PacingTie | undefined, made?: Checks) =>
+    Effect.gen(function* () {
+      const checks = made ?? (yield* DelegateChecks.make(host));
+      const asked = checks.beforeWorkspace({
+        isRetry: false,
+        parent,
+        requested: undefined,
+        runtimeMode: undefined,
+        cwd: undefined,
+        target,
+      });
+      return yield* (
+        tie === undefined
+          ? asked
+          : asked.pipe(Effect.provideService(PacingExemption.CurrentPacingTie, tie))
+      ).pipe(
+        Effect.map((result) => ({ held: false as const, text: result.note ?? "" })),
+        Effect.catch((failure) =>
+          Effect.succeed({ held: failure.code === "usage_pacing_hold", text: failure.message }),
+        ),
+      );
+    });
+  const lens: PacingExemption.PacingTie = {
+    kind: "lens",
+    prs: [{ number: 12, head: "abc1234def" }],
+  };
+  const issue = (number: number): PacingExemption.PacingTie => ({ kind: "issue", number });
+  const labelled = { issueLabels: ["speed-first"] };
+
+  it.effect("a lens reviewer runs as asked, and the reply says exempt (why)", () =>
+    Effect.gen(function* () {
+      const answer = yield* start(lens);
+      assert.isFalse(answer.held, answer.text);
+      assert.include(answer.text, "exempt (lens reviewer of #12 at abc1234");
+      assert.include(answer.text, "its usage still counted in the pace");
+    }).pipe(Effect.provide(pacedWith({ lenses: true }))),
+  );
+
+  it.effect("a queue item for a labelled issue runs as asked; its labels are read once", () =>
+    Effect.gen(function* () {
+      ghCalls.length = 0;
+      const checks = yield* DelegateChecks.make(host);
+      for (const _ of [1, 2]) {
+        const answer = yield* start(issue(7), checks);
+        assert.isFalse(answer.held, answer.text);
+        assert.include(answer.text, "exempt (#7 is labelled speed-first");
+      }
+      assert.deepStrictEqual(ghCalls, ["repos/owner/repo/issues/7"]);
+    }).pipe(Effect.provide(pacedWith(labelled))),
+  );
+
+  it.effect("a queue item for an issue without the label is held, saying why", () =>
+    Effect.gen(function* () {
+      const answer = yield* start(issue(8));
+      assert.isTrue(answer.held, answer.text);
+      assert.include(answer.text, "Not exempt: #8 carries none of usagePacingExempt.issueLabels.");
+    }).pipe(Effect.provide(pacedWith(labelled))),
+  );
+
+  it.effect("a label that cannot be read is held", () =>
+    Effect.gen(function* () {
+      const answer = yield* start(issue(9));
+      assert.isTrue(answer.held, answer.text);
+      assert.include(answer.text, "Not exempt: the labels of #9 could not be read");
+    }).pipe(Effect.provide(pacedWith(labelled))),
+  );
+
+  it.effect("off by default: lenses and labelled items are held as today, no label is read", () =>
+    Effect.gen(function* () {
+      ghCalls.length = 0;
+      for (const tie of [lens, issue(7), undefined]) {
+        const answer = yield* start(tie);
+        assert.isTrue(answer.held, answer.text);
+        assert.notInclude(answer.text, "exempt");
+      }
+      assert.deepStrictEqual(ghCalls, []);
+    }).pipe(Effect.provide(pacedWith(undefined))),
+  );
+
+  it.effect("an agent's own call carries no tie, so it is paced even with both on", () =>
+    Effect.gen(function* () {
+      const answer = yield* start(undefined);
+      assert.isTrue(answer.held, answer.text);
+      assert.notInclude(answer.text, "exempt");
+    }).pipe(Effect.provide(pacedWith({ lenses: true, ...labelled }))),
+  );
 });

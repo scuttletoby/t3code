@@ -11,7 +11,11 @@ import {
 
 import { HANDOFF_MODE_OPTIONS } from "./handoffSettings.logic";
 import { MODEL_POLICY_MODE_OPTIONS } from "./modelPolicySettings.logic";
-import { formatLowerEffort, USAGE_PACING_GATE_OPTIONS } from "./usagePacingSettings.logic";
+import {
+  formatExemptLabels,
+  formatLowerEffort,
+  USAGE_PACING_GATE_OPTIONS,
+} from "./usagePacingSettings.logic";
 
 const D = DEFAULT_SERVER_SETTINGS;
 const onOff = (on: boolean) => (on ? "on" : "off");
@@ -27,10 +31,14 @@ export const FORK_DEFAULT_TEXT = {
   automaticUpdatesQuietCommand: textOrEmpty(D.automaticUpdatesQuietCommand),
   usagePacingGate: labelOf(USAGE_PACING_GATE_OPTIONS, D.usagePacingGate),
   usagePacingLowerEffort: textOrEmpty(formatLowerEffort(D.usagePacingLowerEffort)),
+  usagePacingExemptLenses: onOff(D.usagePacingExempt.lenses),
+  usagePacingExemptLabels: textOrEmpty(formatExemptLabels(D.usagePacingExempt.issueLabels)),
   usagePacingAccount: `${pacingAccount.reservePercent}% kept, ${
     pacingAccount.burnFirst ? "use this account first" : "no account first"
   }`,
   accountOrder: textOrEmpty(D.accountOrder.join(", ")),
+  // No entry: every thread follows the order.
+  accountThreadRules: Object.keys(D.accountThreadRules).length === 0 ? "none" : "set",
   waitFor: onOff(D.waitFor.enabled),
   agentSlots: onOff(D.agentSlots.enabled),
   // No account named: every account's limit is 0, no limit.
@@ -45,6 +53,10 @@ export const FORK_DEFAULT_TEXT = {
   mcpProfile: D.mcpProfile,
   mcpSubagentProfile: D.mcpSubagentProfile,
   mcpThreadProfiles: Object.keys(D.mcpThreadProfiles).length === 0 ? "none" : "set",
+  hostTools:
+    Object.keys(D.hostTools.computers).length === 0 && D.hostTools.projects.length === 0
+      ? "every computer on, no project allowed"
+      : "set",
 } as const;
 
 export type ForkDefaultTextKey = keyof typeof FORK_DEFAULT_TEXT;

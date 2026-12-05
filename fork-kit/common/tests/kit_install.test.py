@@ -5,7 +5,7 @@ and shows its test then fails.
 
   python3 -I -B fork-kit/common/tests/kit_install.test.py
 """
-import contextlib, errno, fcntl, os, shutil, subprocess, sys, unittest
+import contextlib, errno, fcntl, os, shutil, stat, subprocess, sys, tempfile, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -14,6 +14,7 @@ import install_fixture as fx  # noqa: E402
 SHA1, SHA2 = fx.SHA1, fx.SHA2
 KITS = {
     'agent-guards': os.path.join(fx.FORK_KIT, 'agent-guards', 'sbin', 'agent-guards-install'),
+    'ci-lane': os.path.join(fx.FORK_KIT, 'ci-lane', 'sbin', 'ci-lane-install'),
     'claude-login': os.path.join(fx.FORK_KIT, 'claude-login', 'sbin', 'claude-login-install'),
     'cleaner': os.path.join(fx.FORK_KIT, 'cleaner', 'sbin', 'fork-cleaner-install'),
     'gardener': os.path.join(fx.FORK_KIT, 'gardener', 'sbin', 'gardener-install'),
@@ -637,6 +638,10 @@ class Golive(Contract, fx.FakeHost):
     KIT_DIR, INSTALLER = os.path.join(fx.FORK_KIT, 'golive'), KITS['golive']
 
 
+class CiLane(Contract, fx.FakeHost):
+    KIT_DIR, INSTALLER = os.path.join(fx.FORK_KIT, 'ci-lane'), KITS['ci-lane']
+
+
 class ScheduleKick(Contract, fx.FakeHost):
     KIT_DIR, INSTALLER = os.path.join(fx.FORK_KIT, 'schedule-kick'), KITS['schedule-kick']
 
@@ -656,7 +661,7 @@ class Bootstrap(fx.FakeHost):
 
     def test_the_kit_is_one_it_knows(self):
         self.assertEqual(self.refused('--repo', 'a/b', '--sha', SHA1), 'fork-kit-bootstrap: --kit must be one of: '
-                         'agent-guards claude-login cleaner gardener golive schedule-kick update-policy')
+                         'agent-guards ci-lane claude-login cleaner gardener golive schedule-kick update-policy')
         self.assertIn('--kit must be one of', self.refused('--kit', '../heavy', '--repo', 'a/b', '--sha', SHA1))
         self.assertEqual(self.refused('--repo', 'a/b', '--sha', SHA1, '--kit'),
                          'fork-kit-bootstrap: --kit needs a value')
@@ -664,7 +669,8 @@ class Bootstrap(fx.FakeHost):
     def test_only_the_kit_options_are_passed_on(self):
         """Nothing reaches the installer unchecked: a second --source would install a folder the release check
         never saw."""
-        for kit in ('agent-guards', 'claude-login', 'cleaner', 'gardener', 'golive', 'schedule-kick', 'update-policy'):
+        for kit in ('agent-guards', 'ci-lane', 'claude-login', 'cleaner', 'gardener', 'golive', 'schedule-kick',
+                    'update-policy'):
             for extra in (['--source', '/elsewhere'], ['--x']):
                 with self.subTest(kit=kit, extra=extra):
                     err = self.refused('--kit', kit, '--repo', 'a/b', '--sha', SHA1, *extra)
@@ -677,24 +683,92 @@ class Bootstrap(fx.FakeHost):
             self.assertEqual(self.refused(timer, '--kit', 'golive', '--repo', 'a/b', '--sha', SHA1),
                              f'fork-kit-bootstrap: {timer} is not an option of --kit golive')
         for kit, opt in (('agent-guards', '--timer'), ('agent-guards', '--no-timer'), ('cleaner', '--settings'),
-                         ('schedule-kick', '--no-settings'), ('golive', '--settings'), ('update-policy', '--settings'),
-                         ('gardener', '--settings'), ('claude-login', '--settings')):
+                         ('schedule-kick', '--no-settings'), ('ci-lane', '--settings'), ('golive', '--settings'),
+                         ('update-policy', '--settings'), ('gardener', '--settings'), ('claude-login', '--settings')):
             with self.subTest(kit=kit, opt=opt):
                 self.assertEqual(self.refused('--kit', kit, opt, '--repo', 'a/b', '--sha', SHA1),
                                  f'fork-kit-bootstrap: {opt} is not an option of --kit {kit}')
-        for kit in ('agent-guards', 'claude-login', 'cleaner', 'gardener', 'golive', 'schedule-kick'):  # --force: update-policy's only
+        # --force: update-policy's only
+        for kit in ('agent-guards', 'ci-lane', 'claude-login', 'cleaner', 'gardener', 'golive', 'schedule-kick'):
             with self.subTest(kit=kit, opt='--force'):
                 self.assertEqual(self.refused('--kit', kit, '--force', '--repo', 'a/b', '--sha', SHA1),
                                  f'fork-kit-bootstrap: --force is not an option of --kit {kit}')
         if os.geteuid() != 0:                                    # as root it would go on to download
             for args in (['--kit', 'cleaner', '--timer'], ['--no-timer', '--kit', 'cleaner'], ['--kit', 'golive'],
                          ['--kit', 'update-policy', '--timer', '--force'],
-                         ['--kit', 'schedule-kick', '--timer'], ['--kit', 'update-policy', '--timer'],
+                         ['--kit', 'schedule-kick', '--timer'], ['--kit', 'ci-lane', '--no-timer'],
+                         ['--kit', 'update-policy', '--timer'],
                          ['--kit', 'gardener', '--timer'], ['--kit', 'claude-login', '--timer'],
                          ['--kit', 'agent-guards', '--settings'],
                          ['--no-settings', '--kit', 'agent-guards']):
                 with self.subTest(args=args):
                     self.assertIn('run this as root', self.refused('--repo', 'a/b', '--sha', SHA1, *args))
+
+
+class SelfTestRuns(unittest.TestCase):
+    """The fixture's self-test runs: a pass is run once per command and tree, wherever the tree is; a failure, or any
+    change to the tree or the command, runs again (so the shortcut never hides a broken copy)."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='self-test-runs-')
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.count = os.path.join(self.dir, 'count')           # outside the tree: not part of its digest
+        self.tree = os.path.join(self.dir, 'tree')
+        os.mkdir(self.tree)
+        self.write('ok.py', 'usage\n')
+        self.runs = fx.SelfTestRuns(passed={})
+
+    def write(self, name, says, code=0, tree=None):
+        with open(os.path.join(tree or self.tree, name), 'w') as f:
+            f.write(f'import sys\nopen({self.count!r}, "a").write("x")\nprint({says!r}, end="")\nsys.exit({code})\n')
+
+    def run_in(self, tree, name='ok.py', *args):
+        return self.runs.run([sys.executable, '-I', '-B', os.path.join(tree, name), *args], capture_output=True,
+                             text=True, timeout=60, stdin=subprocess.DEVNULL, cwd=tree)
+
+    def ran(self):
+        with open(self.count) as f:
+            return len(f.read())
+
+    def test_a_pass_runs_once_for_the_same_tree_wherever_it_is(self):
+        self.assertEqual(self.run_in(self.tree).stdout, 'usage\n')
+        other = os.path.join(self.dir, 'other')
+        shutil.copytree(self.tree, other)
+        os.chmod(other, os.stat(self.tree).st_mode)
+        for tree in (self.tree, other):
+            done = self.run_in(tree)
+            self.assertEqual((done.returncode, done.stdout), (0, 'usage\n'))
+        self.assertEqual(self.ran(), 1)
+
+    def test_a_failure_always_runs_again(self):
+        self.write('bad.py', 'broken', code=1)
+        for _ in range(2):
+            self.assertEqual(self.run_in(self.tree, 'bad.py').returncode, 1)
+        self.assertEqual(self.ran(), 2)
+
+    def test_a_changed_tree_or_command_runs_again(self):
+        self.run_in(self.tree)
+        self.write('ok.py', 'usage!\n')                         # a byte
+        self.assertEqual(self.run_in(self.tree).stdout, 'usage!\n')
+        ok = os.path.join(self.tree, 'ok.py')
+        os.chmod(ok, stat.S_IMODE(os.stat(ok).st_mode) ^ 0o100)  # a mode
+        self.run_in(self.tree)
+        with open(os.path.join(self.tree, 'new.py'), 'w'):      # a file
+            pass
+        self.run_in(self.tree)
+        self.run_in(self.tree, 'ok.py', '--help')               # the command
+        self.assertEqual(self.ran(), 5)
+
+    def test_other_commands_are_the_real_subprocess(self):
+        self.assertIs(self.runs.DEVNULL, subprocess.DEVNULL)
+        for _ in range(2):                                      # no cwd: not a self-test run
+            subprocess_run = self.runs.run([sys.executable, '-I', '-B', os.path.join(self.tree, 'ok.py')],
+                                           capture_output=True, text=True, timeout=60)
+            self.assertEqual(subprocess_run.returncode, 0)
+        self.assertEqual(self.ran(), 2)
+
+    def test_the_engine_runs_its_self_tests_through_it(self):
+        self.assertIs(fx.load(KITS['cleaner']).kit_install.subprocess, fx.SELF_TEST_RUNS)
 
 
 MUTATIONS = {
@@ -802,7 +876,7 @@ MUTATIONS = {
         'bootstrap', ' [ -z "$opt" ] || die "$opt is not an option of --kit golive" ;;', ' ;;',
         'test_only_the_kit_options_are_passed_on'),
     'bootstrap: an unknown kit is refused': (
-        'bootstrap', '  *) die "--kit must be one of: agent-guards claude-login cleaner gardener golive schedule-kick update-policy" ;;', '  *) installer=x ;;',
+        'bootstrap', '  *) die "--kit must be one of: agent-guards ci-lane claude-login cleaner gardener golive schedule-kick update-policy" ;;', '  *) installer=x ;;',
         'test_the_kit_is_one_it_knows'),
     'bootstrap: --settings is kept, nothing after it passed on': (
         'bootstrap', '    --settings|--no-settings) opt="$1"; shift ;;', '    --settings|--no-settings) break ;;',

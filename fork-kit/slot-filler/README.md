@@ -1,12 +1,15 @@
 # slot-filler
 
-Fills free agent slots from a queue folder, by code: a timer runs `slot-filler` every minute, it counts the live
-children of one parent (orchestrator) thread per machine from T3 itself, and starts the highest-priority ready
-items until every machine is full. Slots that no queue item fits take standing work from a backlog folder, and
+Fills free agent slots from a queue folder, by code: a queue change or a 15 s timer runs
+`slot-filler`, it reads each online machine's memory and counts the live children of one parent (orchestrator)
+thread per machine from T3 itself, and starts the highest-priority ready items, each on the machine with the most
+memory left, until nothing more fits ([Placement by memory](#placement-by-memory)). Slots that no queue item fits take standing work from a backlog folder, and
 slots that stay idle with nothing ready for them make the filler tell the parent. A PR that items wait on and whose CI
 check failed gets one fix-red writer ([Red PRs](#red-prs)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
-One file, Python 3 standard library only: `bin/slot-filler`. Tests: `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
+Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or keep
+`common/t3_codex_usage.py` inside the kit next to `bin/` when copying it out.
+Run its tests with `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
 ## How it starts a task
 
@@ -15,8 +18,10 @@ be a thread with an active run (the parent). The fork adds one small route that 
 `delegate_task` as the parent thread (`apps/server/src/fork/fillerDelegate.ts`, the same path the lens starter
 uses):
 
-- `POST /api/fork/delegate` `{parentThreadId, requestId, wake?, task}` where `task` is `delegate_task`'s input
-  (task text, title, `target: {environmentId?, providerInstanceId, model, options}`, role, isolation). It returns
+- `POST /api/fork/delegate` `{parentThreadId, requestId, wake?, issue?, task}` where `task` is `delegate_task`'s input
+  (task text, title, `target: {environmentId?, providerInstanceId, model, options}`, role, isolation). `issue`: the
+  issue or pull request number the task is for, which T3's pacing gate reads labels of
+  ([`usagePacingExempt`](../../docs/fork/settings/server.usagePacingExempt.md)). It returns
   `{state: "started", taskId, childThreadId}` or `{state: "refused", code, message}`. When the parent has no run,
   the route sends it one short queued message (once per parent, request id and half hour) so it gets one, then
   starts the task in that run. All of `delegate_task`'s checks apply (slot gate, environments, providers). The route looks the
@@ -24,6 +29,8 @@ uses):
   again never starts a second one. One whose start was refused for good answers `request_rejected` (use a new id).
   A remote start also needs a parent run, so an idle parent takes one short wake turn per start (this uses usage).
   With `lookupOnly: true` it only answers what the id started (`not_found` when nothing yet), and never starts.
+  `GET` on a gone parent answers 404 `parent_missing`; for an archived or deleted thread the answer still lists
+  its children, so their slots stay counted until each ends.
 - `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` sends the parent one message the way the
   wake is sent (queued after its run, once per request id and half hour, through the slot gate): `{state: "sent"}`
   or `{state: "refused", code, message}`. The idle alarm uses it.
@@ -67,10 +74,21 @@ without printing it).
   `ciCheck` on the PR's current head succeeded; the PR is open), or `{"type": "pr-merged", "pr": n}`. A `head`
   field pins `pr-green` to one head. `{"type": "pr-red", "pr": n, "head": "<sha>"}` (the filler's own fix-red
   items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on that head failed; a rerun makes it wait.
-- `machines`: allowed machines, in order of preference (default: every machine in the config that takes the
-  item's kind, in config order). Leave it out unless the work really needs one machine: an item pinned to one
-  machine waits for that machine while the others sit idle. `account`, `model`, `effort` default from the
+- `machines`: allowed machines (default: every machine in the config that takes the item's kind). Among them the
+  item goes to the one with the most memory left after its start. Leave it out unless the work really needs one
+  machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
+  (fix-red, autostep lenses and writers, catch-up) carry none. `account`, `model`, `effort` default from the
   config's `defaults`.
+- `needs` (optional): what the item needs of a machine beyond memory. `["workflowPush"]`: the machine can push
+  `.github/workflows/` changes (`canPushWorkflows`, see [Workflow push](#workflow-push-canpushworkflows)). A machine
+  without it is skipped ("cannot push workflow files"); when no machine has it, the item waits, never placed where its
+  push must fail. An item needs it without saying so when its brief (or `prompt`) names `.github/workflows`, or a PR
+  of its `pr`/`prs` changes a file there (gh cannot list them: it needs it too); lenses never do. A brief that only
+  says "do not touch .github/workflows/" also waits for such a machine: drop the path from the brief if that matters.
+  The fix-red and autostep writers of a PR that touches `.github/workflows/` get it by themselves, and so does one
+  whose PR's files gh cannot list (fail closed). That one is a guess, marked `"needsUnsure": true`: before a machine
+  is skipped for it, gh is asked again (once a run), and once it answers the queue file keeps `needs` only for a
+  workflow change.
 - `account` (in an item or in `defaults`): one account, or a list in order of preference, e.g.
   `["claudeAgent_claude_annemette", "claudeAgent"]`. On each machine the filler uses the first account that passes
   the usage rules below; when none does, the item waits and the log line gives each account's reason. The account
@@ -90,17 +108,103 @@ without printing it).
   rule (...) does not end in an MB number to replace"); a machine with no capacity rule checks nothing, for this
   item as for every other. A bad value (0, a negative or fractional number, a string) refuses the item when it is
   read (logged once, kept). Items without it are checked with the kind's rule as before.
+- `issue` (optional, a whole number above 0): the issue or pull request the item is for, in the parent's project's
+  repository; without it, the item's `pr`. It is sent as the start's `issue`, so T3's pacing gate lets the task through
+  while its account is ahead of pace when that issue carries a `usagePacingExempt.issueLabels` label (fork issue #1638).
+- `parentThreadId` (optional): the thread the child reports to (see [Several parent threads](#several-parent-threads)).
+  Default: the config's `parentThreadId`. `parentEnvironmentId` (optional): the environment that thread lives on;
+  only this T3's own (the config's `environmentId`) is taken.
 - The task text is "Act as the `<kind>` sub-agent for this task. Read `<brief>` fully and do what it says. It is
   your whole brief." (`taskTemplate` changes it).
 
-A started item moves to `<queueDir>/started/<id>.json` with `taskId`, `childThreadId`, `machine`, `requestId` and
-`startedAt`. An id that is already in `started/` is refused: use a new id.
+A started item moves to `<queueDir>/started/<id>.json` with `taskId`, `childThreadId`, `machine`, `requestId`,
+`parentThreadId` and `startedAt`. An id that is already in `started/` is refused: use a new id.
 
 Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code", "focus": "..."}], "priority",
 "maxRounds": 2, "machines"?}`. When the PR's CI check is green on its head, it writes one brief per lens
 (`<queueDir>/briefs/lens-<pr>-<lens>-<head7>.md`: PR, head, lens, focus, and the text of `<lensRules>`, so a
 lens on another machine needs no file of this one) and queues one `lens` item pinned to that head, with role
 `review`. A new head is a new round; at most `maxRounds` rounds per lens. Delete the watch file when the PR is done.
+A watch file's `parentThreadId` (and `parentEnvironmentId`) goes into each lens item it queues.
+
+## Several parent threads
+
+One filler serves several parent threads: an overseer (the config's `parentThreadId`) and sub-orchestrators, one
+per workstream, that each queue their own work and get their own children's results. An item names its parent with
+`parentThreadId`; an item without one reports to the config's. A sub-orchestrator queues work for itself like this
+(written whole, e.g. to a temporary name in the same folder and then renamed):
+
+```json
+{
+  "id": "rev-fix-round-412",
+  "title": "Fix round for #412",
+  "kind": "writer",
+  "brief": "/abs/path/briefs/rev-fix-round-412.md",
+  "priority": 4,
+  "parentThreadId": "<the sub-orchestrator's own thread id>"
+}
+```
+
+- **One pool:** slots, caps, memory, usage pacing and priority are shared: the filler counts the children of every
+  parent it knows (the config's, the `parents` list, and each queued, backlog, in-flight and started item's) and
+  places the items of all parents in the one order (priority, then age).
+- **Who is allowed:** with a `parents` list (`[{"id": "<thread id>", "name": "<workstream>"}]`) only the threads it
+  names, and the config's, may be named; an item naming another is refused and kept ("its parent thread X is not
+  in the config's "parents" list"). Without the list any thread id is taken. A `parentThreadId` that is empty or
+  has spaces around it is refused and kept too, never asked of T3. A left-over start (marker) whose parent left
+  the list since is only looked up, never started.
+- **A parent settled by hand or gone** stops only its items: they stay in the queue with the reason in the log
+  ("waiting `<id>`: its parent thread X was settled by hand ..." or "... is gone or archived ..."). The other
+  parents' items start as before. A parent that answers `parent_missing` at a start is marked gone for the rest of
+  that run, so its other items are not asked. Archiving a parent frees no slot: T3 still lists its children, and
+  they count until each ends.
+- **A parent on another machine** (`parentEnvironmentId` other than the config's `environmentId`): refused and kept.
+  This T3 starts children only as its own threads; queue such an item in the filler of the machine that runs that
+  thread.
+- **What the filler queues itself:** a fix-red writer reports to the parent its waiting items share (else
+  `fixRed.parentThreadId`, else the config's); autostep items to `autostep.parentThreadId`, catch-up writers to
+  `catchUp.writer.parentThreadId`, lens items to their watch file's `parentThreadId` (each: else the config's).
+- **Ids:** the queue is one folder and the id is the file name, so ids must be unique across parents: start each
+  with the workstream's short name (`rev-`, `ops-`).
+
+## Adding an item: `slot-filler add`
+
+```
+slot-filler add ITEM.json        # or - for stdin
+slot-filler add --backlog ITEM.json
+slot-filler add --check ITEM.json
+```
+
+Checks one item at once with the rules the timer applies when it reads the queue, so a bad field is refused when the
+item is added, not minutes later in the log (or never: a kind no machine takes just waits). On top of those rules it
+refuses what the timer would only find out later:
+
+- a field the README does not list for an item (a misspelt `machine` or `readywhen` is otherwise ignored without a
+  word), and the fields the filler writes itself (`fixRed`, `autostep`, `backlog`); `repeat` and `expires` only with
+  `--backlog`;
+- `model`, `effort` or `role` that is not a non-empty string, and an `isolation` other than `shared` or `worktree`;
+- a `kind` that no allowed machine takes (`machines`, else every machine, and their `kinds`);
+- a `provider`, `jobKind` or `account` that none of those machines has an account for (their `providers` and
+  `accounts`, and `modelTiers`), and `needs: ["workflowPush"]` when each of them is known not to have it: this
+  machine's `canPushWorkflows` as last measured (`<stateDir>/capabilities.json`, while kept). A linked machine's facts are
+  read only by a run, so `add` counts a linked machine as one that may have it;
+- an id that is taken: in `started/` with other content (already started: use a new id), a start in flight
+  (`stateDir/inflight/`) of another item, an item of the other folder with the same id (queue and backlog), or a file of that id with
+  other content;
+- an id that clashes with a repeating backlog item's run ids (`<id>.r<n>`), both ways, by the same rule the timer
+  uses: an item `foo.r3` (queue or backlog) while the backlog has a repeating `foo`, and a repeating backlog `bar`
+  while a queue or backlog item `bar.r<n>` is there. Both would share one `started/` record, and the timer refuses
+  that repeating item for as long as the other is there.
+
+It writes the item as given (not with the defaults filled in) to `<queueDir>/<id>.json`, or the backlog folder with
+`--backlog`, and prints the path. `--check` checks only and writes nothing: it takes no lock and creates no folder or
+file (not `stateDir` nor `filler.lock`), so a run at the same moment can make its answer stale. Exit codes: 0 added
+(or the same item is there already, its start is in flight, or it already started: `started/<id>.json` is that
+item, apart from the `account`, `provider`, `model` and `effort` the start recorded from T3's answer and the config's
+`parentThreadId` for an item without one, so a retry after a timeout is not a refusal; the `provider`, `model` and
+`effort` the item itself asked for, which a start keeps in the record's `itemAsked`, must be the same, so an item that
+asks for another model under that id is refused: use a new id; with `--check`: it would be added), 3 refused (the reason on stderr; nothing written), 4 a filler run
+held the lock for 120 s (nothing written: try again), 2 a bad config, command line or unreadable file.
 
 ## Red PRs
 
@@ -232,7 +336,7 @@ on GitHub next sweep, and a lost or broken file starts again empty without queue
 - `repeat`: minutes. A repeating item stays in the folder and runs again: each run gets the id `<id>.r<n>`
   (its record `started/<id>.r<n>.json`), and a new run starts only when the last one is no longer live in T3 and
   `repeat` minutes have passed since it started. A last run started under another parent (before a handover) is
-  looked up under that parent; when that thread is gone or archived, its runs count as ended. Only the newest 5
+  looked up under that parent, also when that thread is gone or archived (T3 still lists its children). Only the newest 5
   run records per item are kept in `started/`. Without `repeat` the item is a one-off: it moves to
   `started/<id>.json` like a queue item.
 - `expires`: an ISO UTC time; after it the item is not started (logged once, kept: delete it).
@@ -248,6 +352,32 @@ account, usage and capacity rules apply, with the same request ids, markers and 
 the same id as a queue item is refused, and so is a repeating item when another queue or backlog item is named
 like its runs (`<id>.r<digits>`): the two would share one `started/` record. Lens items never come from the
 backlog.
+
+## Workflow push (`canPushWorkflows`)
+
+GitHub refuses a push that changes `.github/workflows/` from a token without the `workflow` scope (classic) or the
+"Workflows: write" permission (fine-grained). Each machine's answer is measured, never listed by hand, and an answer
+nobody measured counts as "cannot".
+
+- **This machine:** its record in `<stateDir>/capabilities.json`, `{canPushWorkflows: true | false | null, how,
+  token, at}`. `token` is a fingerprint (`sha256:` and 12 hex digits of the token's hash), never the token; nothing
+  prints or stores the token. A classic token answers from its `X-OAuth-Scopes` (`gh api -i /`). A token without
+  that header (fine-grained) gets the push probe: one root commit that adds only `.github/workflows/probe.yml` (a
+  workflow that runs only by hand, so its push starts no run) goes to `refs/heads/probe/workflows-<machine>` and is
+  deleted at once. Pushed: yes; refused for the workflow permission: no; anything else (no network, no access):
+  unknown. The record is kept 6 hours (10 minutes while unknown) and measured again at once when `gh auth token`
+  gives another token (another fingerprint), or when the record carries a `refusedAt` as new as itself.
+- **A linked machine:** the placement label `github-scope:workflow` its T3 reports. Its `factsCommand` (see
+  [placement-facts](../placement-facts/README.md)) prints it with one line: `slot-filler probe-workflows --label`.
+  That needs only a config with `stateDir` (and `repo`) there, prints `github-token:<fingerprint>`, and adds
+  `github-scope:workflow` while that machine's record says yes for that same token and is kept (under 6 hours old,
+  no newer refused push). It measures nothing (a facts read must answer within 5 seconds), so run
+  `slot-filler probe-workflows` on that machine from its timer, more often than every 6 hours (a record past its age
+  drops the label until it is measured again; a fine-grained token keeps its fingerprint when its workflow
+  permission is taken away, so only a new measurement sees that): one line, exit 0 when it can, 1 when not or
+  unknown.
+- **The machine list:** `slot-filler status` shows each machine's answer: `workflow push yes (push probe, token
+  sha256:…, measured …)` here (from the record, measuring nothing), `workflow push no (its facts)` on a linked one.
 
 ## Offline machines
 
@@ -278,6 +408,8 @@ items wait, cut here: the slot filler log names them" instead. It sends again at
 `idleAlarm.everyMinutes` (15) while that lasts, and logs every alarm, delivered or not ("idle alarm NOT
 delivered (...)": a T3 without the notify route, or no slot to wake the parent). A busy run, or full slots,
 restarts the count. `"idleAlarm": {"enabled": false}` turns it off. The state is in `stateDir/idle.json`.
+`idleAlarm.to` (a list of thread ids, default: the config's `parentThreadId`) names who gets it; one that is settled
+by hand or gone is skipped ("idle alarm NOT sent to X: ...").
 
 `slot-filler status` (read only) prints each machine's live agents and writers from T3, its free slots, the
 queue, backlog and in-flight counts, and an `idle:` line per idle machine (free slots, since when, the runs counted,
@@ -295,6 +427,8 @@ the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
   "stateDir": "~/.local/state/slot-filler",
   "log": "~/.local/state/slot-filler/filler.log",
   "parentThreadId": "<orchestrator thread id>",
+  "parents": [{ "id": "<sub-orchestrator thread id>", "name": "reviews" }],
+  "environmentId": "<this T3's environment id (optional)>",
   "server": { "url": "http://127.0.0.1:3773", "tokenFile": "~/.config/slot-filler/token" },
   "repo": "owner/repo",
   "ciCheck": "fork-ci-result",
@@ -309,8 +443,6 @@ the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
   "unknownKindCountsAs": "writer",
   "machines": {
     "main": {
-      "maxAgents": 10,
-      "maxWriters": 4,
       "capacity": {
         "writer": { "command": ["t3-capacity", "3072"] },
         "default": {
@@ -321,8 +453,6 @@ the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
     },
     "spare": {
       "environmentId": "<linked environment id>",
-      "maxAgents": 6,
-      "maxWriters": 3,
       "accounts": { "claudeAgent_second": "claudeAgent", "antigravity": null },
       "kinds": ["lens", "other"],
       "inlinePreamble": {
@@ -333,17 +463,16 @@ the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
     "wsl": {
       "environmentId": "<linked environment id>",
       "projectId": "<that machine's project id>",
-      "maxAgents": 2,
-      "maxWriters": 1
+      "memoryFloorMb": 2048
     },
     "mac": {
       "environmentId": "<linked environment id>",
       "projectId": "<that machine's project id>",
       "worktreeIsolation": false,
-      "maxAgents": 2,
-      "maxWriters": 1
+      "maxAgents": 2
     }
-  }
+  },
+  "memory": { "floorMb": 1024, "settleSeconds": 120, "costMb": { "writer": 1536, "light": 322 } }
 }
 ```
 
@@ -362,6 +491,10 @@ checkout:
 ```
 
 - A machine without `environmentId` is the server's own machine.
+- `maxAgents`, `maxWriters` (optional, whole numbers): a count cap, an owner setting only. Without them there is
+  none and memory decides ([Placement by memory](#placement-by-memory)). With `maxAgents`, a start also needs a free
+  count slot (`maxWriters`, default `maxAgents`, for writers); memory is still checked when it can be read.
+- `memoryFloorMb` (optional): this machine's safety floor instead of `memory.floorMb`.
 - `offline: true` parks a machine: nothing is asked there and its in-flight starts wait (see
   [Offline machines](#offline-machines)). Use it instead of removing the machine while starts still name it.
 - `projectId`: the project the child runs in, sent as `target.projectId`. A linked machine needs it; without it,
@@ -425,14 +558,157 @@ checkout:
   machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
   Each entry must be absolute after `~` and `$VAR` are expanded (a relative one is refused when the config loads).
 - Children the filler did not start count as `unknownKindCountsAs` (default `writer`, the safe side).
-- Slots are counted only from this parent's children. Agents of other parents on the same machine are not seen
+- Slots are counted from the children of every parent the filler knows (see
+  [Several parent threads](#several-parent-threads)). Agents of other threads on the same machine are not seen
   here; the server's own slot gate still counts them and refuses a start over its limit.
+
+## Codex queue items
+
+Set `"provider": "codex"` on a queue or backlog item to use that machine's
+`machines.<name>.providers.codex` instance. Supply `model` and `effort` to choose a model and reasoning
+effort, or omit either to let T3 select it. A machine without a Codex mapping is skipped for that item.
+Items with no `provider` use the existing account selection.
+
+```json
+{
+  "id": "fix-login",
+  "title": "Fix the login retry",
+  "kind": "writer",
+  "brief": "/abs/path/brief.md",
+  "provider": "codex",
+  "model": "<codex model id>",
+  "effort": "high"
+}
+```
+
+Add these fields to the local filler config and replace the example instance IDs with the IDs for those
+environments. Keep the rest of each machine's config.
+
+```json
+{
+  "machines": {
+    "local": { "providers": { "codex": "codex_local_example" } },
+    "linked": {
+      "environmentId": "<linked environment id>",
+      "providers": { "codex": "codex_linked_example" }
+    }
+  },
+  "usage": { "guardConfig": "~/.config/usage-guard/config.json" }
+}
+```
+
+The [usage guard config](../agent-guards/README.md#usage-guard) supplies `unsupportedCooldownHours` (4 by
+default), the local meter and database paths, and `remoteCodexUsage` for linked environments. The same
+fields can be set directly in the filler's `usage` object. When the instance's cache reports unsupported
+usage with no windows, a typed usage-limit failure on that instance holds new starts until the cooldown
+expires. The cooldown uses the failed run's completion time and works without a reported reset time.
+
+A pending Codex start keeps its original target across filler restarts and mapping edits. While the
+instance is held, the filler can recover an already-started task by its request ID and waits to dispatch
+any start that T3 has yet to record.
+
+## Model tiers
+
+Set `"jobKind"` (or `"tier"`) on a queue or backlog item to route it through the ordered model-tier table instead
+of pinning one provider and model. The filler walks the job kind's allowed models best-first and picks the first
+entry whose provider is configured on a fitting machine and has usage room under both its cap (`maxUsedPercent` /
+`maxUsedPercentByAccount`) and its pace line (when `usage.pacing` or `usage.usagePacing` is configured). If no
+allowed model has room, the item waits (logged once; repeat runs stay quiet) and starts automatically on a later
+pass when usage returns — it is never downgraded to an unallowed model. Items without `jobKind`/`tier` keep
+existing behavior unchanged.
+
+Default kinds in the fork kit (`normal-review`, `critical-review-second`, `writer`, `mechanical`, `design`,
+`claude-refused`) match existing defaults. Projects override or add kinds in `modelTiers` in the filler config:
+
+```json
+{
+  "machines": {
+    "local": {
+      "providers": {
+        "claude": ["claudeAgent_a", "claudeAgent_b"],
+        "codex": "codex_local_example",
+        "antigravity": ["antigravity", "antigravity_alt"]
+      }
+    }
+  },
+  "modelTiers": {
+    "writer": [
+      { "provider": "claude", "model": "claude-opus-5-5", "effort": "high", "family": "claude" },
+      { "provider": "codex", "model": "gpt-6.2-sol", "effort": "high", "family": "openai" }
+    ],
+    "critical-review-second": {
+      "soleReviewer": false,
+      "requiresDifferentFamily": true,
+      "models": [
+        {
+          "provider": "antigravity",
+          "model": "gemini-4-neon",
+          "effort": "high",
+          "family": "google",
+          "soleReviewer": false
+        },
+        {
+          "provider": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high",
+          "family": "openai",
+          "soleReviewer": false
+        }
+      ]
+    }
+  },
+  "usage": {
+    "guardConfig": "~/.config/usage-guard/config.json",
+    "usageReadingsDir": "~/.t3/userdata/usage-readings",
+    "pacing": { "enabled": true, "reservePercent": 5 }
+  }
+}
+```
+
+- **Multiple instances per provider:** `machines.<name>.providers.<provider>` (`claude`, `codex`, `antigravity`)
+  accepts either one instance ID or a non-empty ordered list; when the first account is full or paced, the filler
+  tries the next instance on that machine. Outgoing tiered targets pin `providerInstanceId`, `driverKind`, `model`,
+  and `options`.
+- **Usage & pacing:** Claude, Codex, and Antigravity readings fail closed on missing, stale, future-dated,
+  corrupt, all-expired, or `probeFailed` data (preserving Codex's explicit `unsupported` cooldown fallback).
+  Antigravity reads T3's usage cache (`<cacheDir>/<meter>.json`) and/or history
+  (`<usageReadingsDir>/<meter>.jsonl`) and requires fresh matching bucket evidence for the requested model
+  (`gemini-*`, `gemini-argon-*`, `gemini-carbon-*`, or `3p-*`). Pace math matches T3's `UsagePacer` (no window
+  duration inference, `burnFirstWindows: []` applies even pace to all windows). Repeat runs stay quiet while held
+  even when usage or pace percentages tick under the same hold reason.
+- **Review seat rules:** families normalize to canonical names (`claude`, `openai`, `google`, accepting common
+  aliases such as `anthropic`, `chatgpt`/`codex`, and `gemini`/`antigravity`; unrecognized labels are rejected).
+  An item's `excludeFamilies` (list) or `otherReviewerFamily` (string) excludes matching families, and second-seat
+  critical tiers (`requiresDifferentFamily: true` / `critical-review-second`) require valid family evidence and
+  fail closed when it is missing. A tier's `"soleReviewer": true` requirement is non-overridable (items may tighten
+  to `true`, never relax to `false`), so an entry with `"soleReviewer": false` never fills a sole-reviewer seat.
+- **Crash recovery & isolation:** an in-flight start stores its complete `target` (`providerInstanceId`,
+  `driverKind`, `model`, `options`) and `tierChoice` in `stateDir/inflight/<id>.json` and retries with the same
+  target and request ID — never switching models mid-start. Incomplete or mismatched tiered markers are held for
+  recovery instead of falling back to the legacy builder. A malformed `modelTiers` override, queue item field, or
+  provider meter reading fails closed in isolation without stopping unrelated work in the pass.
+- **Run & finding ledger:** each started job records its effective `providerInstanceId`, `driverKind`, `model`, and
+  `options` in `started/<id>.json` (`chosenModel`) and idempotently appends a compact JSONL line (deduplicated by
+  `requestId`/`taskId` and guarded against torn final lines) to `<stateDir>/tier-runs.jsonl`, recovering the ledger
+  row if a stop happens right after writing `started/<id>.json`. Record confirmed findings against a run or reviewer
+  model for data-driven tuning with:
+  `slot-filler record-finding --config <config> --run-id <id> --severity blocker --summary "<short summary>"`
+  (cross-checked against recorded run metadata when `--run-id` or `--task-id` is given).
 
 ## The state question
 
-- **Runs again:** one run at a time (a lock in `stateDir`; a second run exits at once). A run with nothing new
+- **Runs again:** one run at a time (a lock in `stateDir`; a second run exits at once). `slot-filler add` takes the same lock from its
+  check to its write (waiting up to 120 s for a run), so no run starts or moves an item of that id in between; a run
+  that finds the lock held by an add exits and the next one goes on. Adding the same item again prints that it is
+  there (or its start is in flight, or it already started) and changes nothing; an item with other content under a taken id is refused, never written over. A run with nothing new
   writes nothing: a waiting or refused item is logged once and again only when its reason changes
-  (`stateDir/notes.json`).
+  (`stateDir/notes.json`). The T3 fork's side panel (fleet activity) reads that file, keyed `item/<name>.json`
+  and `backlog/<name>.json` with lines `waiting <id>: <why>`, and the queue files, to show why queued work waits:
+  keep those keys and that line form.
+- **`add` stops half-way:** it writes `<id>.json.tmp-<pid>` whole, then links it to `<id>.json` (a link never replaces a
+  file, so a file someone wrote meanwhile wins and the add is refused). A stop before the link leaves only the
+  `.tmp-<pid>` file, which no run reads as an item; the next `add` into that folder removes it once it is 5 minutes
+  old. A stop after the link leaves the whole item. A missing queue or backlog folder is made.
 - **Stops half-way:** each queue item gets one request id, kept in `stateDir/requests/<id>.json` and reused on
   every run until the item started or left the queue. Before asking T3 it writes `stateDir/inflight/<id>.json`
   with that id (written whole or not at all: a stop inside the write leaves only `<id>.json.tmp-<pid>`, which no
@@ -461,7 +737,8 @@ checkout:
   the item again with the same request id, so a task the first try made is found, not started twice.
 - **A stop and then a handover:** the marker and request file keep their parent. A left-over start whose parent is
   not the configured one is only looked up there (`lookupOnly`). It is never started again: when it is not found,
-  the item waits with a note to check that thread's children and then delete the marker. If the started record was written before the stop, it only finishes the
+  the item waits with a note to check that thread's children and then delete the marker. When that old thread is
+  gone or archived and the lookup finds no task, the marker is dropped and the item starts under the current one. If the started record was written before the stop, it only finishes the
   move. The queue file moves only after T3 returned a task id. Every file it writes is written atomically.
 - **T3 down or the token bad:** the run stops at its first call, logs it once, and keeps everything. When T3 answers
   again it logs that and carries on.
@@ -496,6 +773,13 @@ checkout:
 - **A stale reading:** "usage reading for X is N min old" is logged once; the minutes growing is not a new
   reason.
 - **Brief deleted:** the item is refused and kept until the brief is back.
+- **Workflow push (`canPushWorkflows`):** measured again only when its record is stale, so a run, `status` or a
+  second `probe-workflows` asks nothing (`status` and `--label` never measure). A probe stopped half-way leaves
+  either no record (measured again next time) or a probe ref on GitHub, which the next probe force-pushes and
+  deletes; the record is written whole after the probe. An old record without `canPushWorkflows` (scopes only) is
+  measured again before a workflow item is placed; until then `add` still reads its scopes. A changed token (another
+  fingerprint) is measured again at once, and `--label` drops `github-scope:workflow` until it is. A broken or
+  missing `capabilities.json` is measured again; nothing unknown counts as "can".
 - **Autostep runs again, stops half-way, or meets an old or empty state file:** a step is written down as done
   (`stateDir/autostep.json`, `{version, lastSweepAt, done: {"<pr>@<head>:<step>[:r<round>]": when}}`) only after
   all its items were queued or its label added. The item ids come from the pull request, head and step, so a step
@@ -514,9 +798,27 @@ checkout:
   an older filler (no `prompt`) is checked as a new start before it is asked again.
 - **PR closed:** `pr-green` and `pr-merged` items wait with a log line ("closed without a merge"). Delete them
   by hand.
-- **Parent thread gone:** the run stops, logs it and starts nothing.
-- **Parent handed over:** a parent settled by hand is taken as handed over to a new orchestrator. The run stops
-  before it asks anything (left-over starts too) with "set parentThreadId to the orchestrator that runs now".
+- **Parent thread gone, or settled by hand (handed over):** only the items that report to it stop. They stay in the
+  queue, logged once with the reason ("set parentThreadId (the item's, or the config's for items without one) to
+  the thread that runs now"); every other parent's items go on in the same run. Its children still hold their
+  slots until they end.
+- **A parent settled half-way:** an item started before is recorded as usual. A left-over start (marker) of that
+  parent is only looked up (`lookupOnly`) on its machine with its request id: a task its first try made is found
+  and recorded in `started/`, and when none is found the marker stays and nothing starts under that parent (the
+  log line names the marker to delete). Its queued items wait. A parent gone or archived: when the lookup finds
+  no task, the marker is dropped ("dropped the intent for `<id>` ... is gone or archived") and the item waits in
+  its file, so giving it another `parentThreadId` starts it there. When the parent is unsettled, or the items name another, they start. A marker of an item
+  without its own parent, after the config's `parentThreadId` changed, is only looked up, as after a handover.
+- **An old item without `parentThreadId`:** it reports to the config's `parentThreadId`, as before. Old markers,
+  request files and started records without one are read as the config's.
+- **A crash between the start and the move to `started/`:** the marker keeps the request id and the parent it
+  asked under. The next run asks that parent again with that id, and T3 answers with the task it already started,
+  so the move is finished, never a second start. The marker keeps the item as it was asked: a `parentThreadId`
+  edited in the queue file meanwhile does not move that start to another parent.
+- **Two parents queue the same id:** there is one queue file per id, so the last one written wins and the other is
+  lost; one written after the first started is refused ("started/`<id>`.json exists ... use a new id"). Keep ids
+  unique per workstream (a prefix). A request file made under one parent is replaced by a new request id when the
+  item now names another.
 - **Empty, broken or incomplete queue file:** refused with the reason, logged once, and kept.
 - **Missing queue folder, empty queue:** nothing to do. A missing backlog folder (an old config without
   `backlogDir`) is an empty backlog; the filler never makes it.
@@ -555,13 +857,70 @@ checkout:
   never makes a queued item look deleted. A start removes the queue file only after its started record is
   written, so a started item never looks deleted either.
 - **Fix-red, two items waiting on one PR** (two lens items, a lens-watch file and a writer, ...): one fix-red item
-  for the PR head, on the machines of all of them, named in its brief.
+  for the PR head, named in its brief, on no machine list: it goes wherever it fits.
+- **Placement by memory, runs again mid-start:** the lock holds the second run off; a queue file written meanwhile
+  gives the first run one more pass at once. A start that has no clear answer yet keeps its marker; its cost counts
+  as pending on its machine (from the marker) until settleSeconds, so a second run does not place on memory that
+  start will use.
+- **Stops after a start, before recording it:** the marker stays; the next run asks again only there with the same
+  request id (T3 answers the task it made), and the marker's cost counts as pending meanwhile.
+- **An old config with `maxAgents`/`maxWriters`:** still a cap there, an owner setting; memory is also checked when
+  read. A config without them has no cap.
+- **An empty queue:** nothing is placed; memory is read only for the idle alarm's free-room check.
+- **A machine goes offline between the reading and the start:** the start goes through T3 as before: a refusal
+  backs off on that machine, an unclear answer keeps the marker and is asked again only there; the next run's link
+  list marks it offline and nothing more is asked there.
+- **A pending reservation left by a crash:** it is read from the record's or marker's own time, so it ends after
+  settleSeconds (or at once when the task has ended, or when its time is more than 60 s ahead); it never blocks for
+  good.
+- **A reading that fails** (this machine's `/proc/meminfo`, or one linked machine's): that machine is skipped for
+  that run only; the others still fill.
+
+## Placement by memory
+
+Each run reads every online machine's memory once, when an item could start there or the idle alarm asks: this
+machine's from `/proc/meminfo` (`MemAvailable`, `SwapFree`) and `/proc/pressure/memory` in-process, the linked
+ones in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s each). A start there fits when
+
+`available - pending - cost - floor >= 0`
+
+- `cost`: the item kind's cost, `memory.costMb.writer` (default 1536) for a writer, `memory.costMb.light` (default 322) for any other kind, or the item's `capacityMb` when that is more. The defaults are the measured cold costs
+  (one constant in the code) until the learned per-kind costs (#882 D5) are read.
+- `pending`: the cost of each start on that machine whose task is still live, until that task ends (a task that
+  runs on under the old parent after a handover too). A writer's memory comes late (its tests run minutes after it
+  starts) and the reading cannot tell which task uses what, so its early use counts twice, the safe side. A live child counts twice on purpose: its cost stays pending and its
+  own use is in the reading too. So after the first fill (about `(available - floor) / cost` writers), refills run
+  at about half that rate until counted tasks end: slow, not a stall. A start whose task T3 does not show yet (its started record or
+  in-flight marker) counts for `memory.settleSeconds` (default 120). A record whose task ended, one older than that
+  whose task T3 does not show live, and one more than 60 s in the future (a wrong clock) count for nothing, so a
+  crash never leaves a reservation that blocks for good.
+- `floor`: `memoryFloorMb` of the machine, else `memory.floorMb` (default 1024): memory (and swap, where the machine
+  has swap: free swap must stay at least the floor or half the swap) every start leaves. earlyoom stays the last
+  guard.
+- Memory pressure (PSI `some` avg10 >= 10 % or `full` >= 2 %, or the level a linked T3 reports) at `elevated` or
+  `severe` starts nothing there this run.
+
+The item goes to the machine with the most memory left after its start (ties: the item's or the config's order),
+the machine is read again after each start here, and the run goes on until no ready item fits. A machine whose
+reading fails is skipped for that run only, never taken as free or full after it. A linked machine on an older
+T3 has no reading (this T3 has no route, or that machine's environment read carries no memory): with `maxAgents`
+it is placed by its count alone, as before; without, it waits (logged once). Capacity rules (`capacity.<kind>`)
+still run when set, after memory, as the outer guard: the example keeps `t3-capacity` on `main` for that.
+
+A run takes the lock; a queue or backlog file written while it runs makes it run once more at once (at most 3
+more), so an item written during a run does not wait for the timer.
 
 ## Install
 
+Install this filler before a config without `maxAgents`: an older filler reads a missing `maxAgents` as 0 and
+starts nothing. A linked machine without `maxAgents` also waits until this machine's T3 has the memory route.
+
 The units belong to the machine's private config: a user service running
-`/usr/bin/python3 -I -B <path>/bin/slot-filler --config <config>` (`Type=oneshot`), and a timer with
-`OnUnitActiveSec=60s`. Enable with `systemctl --user enable --now slot-filler.timer`.
+`/usr/bin/python3 -I -B <path>/bin/slot-filler --config <config>` (`Type=oneshot`), a path unit that starts it
+when the queue or backlog folder changes (`PathChanged=`, so a queued item runs it at once), and a timer with
+`OnUnitInactiveSec=15s` as the fallback: a child that ends shows only in T3's answer, so its freed memory is used
+within 15 s (a completion event from T3 is a follow-up). Enable with `systemctl --user enable --now slot-filler.timer slot-filler.path`. A run with nothing
+to start reads, counts and writes nothing new; it takes well under a second (its time is T3's answers).
 
 ## After an upstream catch-up: `catch-up-rebase`
 
