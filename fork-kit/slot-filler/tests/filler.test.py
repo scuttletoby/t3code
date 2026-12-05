@@ -369,6 +369,15 @@ class Caps(Base):
         self.assertEqual((rec['taskId'], rec['machine']), ('task-1', 'north'))
         self.assertFalse(os.path.exists(os.path.join(self.q, 'w1.json')))
 
+    def test_the_start_names_the_items_issue_or_pr_for_the_pacing_gate(self):
+        # fork issue #1638: T3's pacing gate reads that issue's labels; nothing is guessed from the brief.
+        self.item('w1', issue=1638, pr=41)
+        self.item('w2', pr=41)
+        self.item('w3', issue='1638')        # not a number, and no pr: nothing sent
+        self.run_filler()
+        sent = {b['task']['title']: b.get('issue') for b in self.w.api.starts}
+        self.assertEqual(sent, {'Task w1': 1638, 'Task w2': 41, 'Task w3': None})
+
     def test_a_local_start_names_the_brief_and_a_long_inline_brief_is_refused(self):
         self.item('w1', machines=['local'])
         self.item('w2', machines=['north'])
