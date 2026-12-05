@@ -63,6 +63,7 @@ describe("Fork settings help: the default it names", () => {
     );
     expect(FORK_DEFAULT_TEXT.modelPolicy.toLowerCase()).toBe(pinned("modelPolicy").mode);
     expect(FORK_DEFAULT_TEXT.handoff.toLowerCase()).toBe(pinned("handoff").mode);
+    expect(FORK_DEFAULT_TEXT.placement.toLowerCase()).toBe(pinned("placement").mode);
     expect(FORK_DEFAULT_TEXT.reviewRules).toBe(pinned("reviewRules").preset);
     expect(FORK_DEFAULT_TEXT.mcpProfile).toBe(DEFAULT_SERVER_SETTINGS.mcpProfile);
     expect(FORK_DEFAULT_TEXT.mcpSubagentProfile).toBe(DEFAULT_SERVER_SETTINGS.mcpSubagentProfile);

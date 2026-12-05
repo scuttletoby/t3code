@@ -26,7 +26,7 @@ const PLACEMENT_LABEL_MAX_LENGTH = 64;
 /** At most this many `never` groups. */
 const PLACEMENT_NEVER_GROUPS_MAX = 32;
 /** At most this many linked machines with a weight. */
-const PLACEMENT_WEIGHTS_MAX = 256;
+export const PLACEMENT_WEIGHTS_MAX = 256;
 /** At most this many characters in `factsCommand`. */
 const FACTS_COMMAND_MAX_LENGTH = 1000;
 
@@ -206,17 +206,42 @@ export const PlacementSettingsFromSettingsFile = Schema.Unknown.pipe(
   ),
 );
 
+/** A save's weights: one entry per machine it changes, `null` removes that machine's weight. */
+const PlacementWeightsPatch = Schema.Record(
+  PlacementWeightKey,
+  Schema.NullOr(PlacementWeight),
+).check(
+  Schema.makeFilter(
+    (weights: { readonly [id: string]: unknown }) =>
+      Object.keys(weights).length <= PLACEMENT_WEIGHTS_MAX,
+    { expected: `at most ${PLACEMENT_WEIGHTS_MAX} machine weights` },
+  ),
+);
+
 const PlacementPatchFields = Schema.Struct({
   mode: Schema.optionalKey(PlacementRules.mode),
   labels: Schema.optionalKey(PlacementRules.labels),
   factsCommand: Schema.optionalKey(PlacementRules.factsCommand),
   never: Schema.optionalKey(PlacementRules.never),
-  weights: Schema.optionalKey(PlacementRules.weights),
-} satisfies Record<keyof typeof PlacementStored.fields, unknown>);
+  weights: Schema.optionalKey(PlacementWeightsPatch),
+  /**
+   * The kept unreadable text a whole save replaces, as the client showed it. The server takes the
+   * save only while that very text is stored (else another window changed it: reload). Never stored.
+   */
+  unreadable: Schema.optionalKey(Schema.Unknown),
+} satisfies Record<keyof typeof PlacementStored.fields | "unreadable", unknown>).check(
+  Schema.makeFilter(
+    (patch: { readonly [field: string]: unknown }) =>
+      !Object.hasOwn(patch, "unreadable") ||
+      Object.keys(PlacementStored.fields).every((field) => patch[field] !== undefined),
+    { expected: "unreadable only in a save of every placement field" },
+  ),
+);
 const decodePatchFields = Schema.decodeUnknownEffect(PlacementPatchFields);
 
 /**
- * A save's value: a field left out keeps its stored value (`[]`, `""` or `{}` clears one). Strict:
+ * A save's value: a field left out keeps its stored value (`[]`, `""` or `{}` clears one; other
+ * `weights` merge per machine, `null` removing one). Strict:
  * a bad field and an unknown key are refused, never dropped or read as off.
  */
 export const PlacementSettingsPatch = Schema.Unknown.pipe(
@@ -249,6 +274,29 @@ export const placementFactsCommandProblem = (
   factsCommand === "" || isPlaytestProgramFullyQualified(factsCommand, platform)
     ? undefined
     : `factsCommand "${factsCommand}" is not a full path on this server's OS: give the program's full path (${platform === "win32" ? "C:\\… or \\\\server\\…" : "/…"})`;
+
+/** An option after a space in the path's last part (`/opt/facts.sh --json`): arguments. */
+const ARGUMENTS_IN_PATH = /\s-{1,2}[^\s\\/-][^\\/]*$/u;
+
+/**
+ * Why a save may not set `factsCommand` on `platform`: {@link placementFactsCommandProblem}, then
+ * what the runner refuses anyway (arguments after the path; on Windows, not an `.exe`). Save-only:
+ * a stored value reads as before.
+ */
+export const placementFactsCommandSaveRefusal = (
+  factsCommand: string,
+  platform: string,
+): string | undefined => {
+  const problem = placementFactsCommandProblem(factsCommand, platform);
+  if (problem !== undefined || factsCommand === "") return problem;
+  if (ARGUMENTS_IN_PATH.test(factsCommand)) {
+    return `factsCommand "${factsCommand}" has arguments after the path: placement runs one program with no arguments, so put them in a small wrapper program and give its path`;
+  }
+  if (platform === "win32" && !/\.exe$/iu.test(factsCommand)) {
+    return `factsCommand "${factsCommand}" is not an .exe: on Windows a .cmd, .bat or script needs a shell, which placement never uses`;
+  }
+  return undefined;
+};
 
 /**
  * `placement` as this machine (`platform`) reads it: one whose `factsCommand` this OS cannot run

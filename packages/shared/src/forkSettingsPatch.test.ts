@@ -192,10 +192,10 @@ describe("fork settings patch", () => {
         expect(Object.keys(next)).toHaveLength(MCP_THREAD_PROFILES_MAX + 1);
       });
 
-      it("refuses the save that would go over, saying to remove old picks first", () => {
+      it("refuses the save that would go over, saying to remove old ones first", () => {
         const patch = { mcpThreadProfiles: { [t("new")]: "t3-only" } };
         expect(forkSettingsWriteProblem(full, after(full, patch))).toBe(
-          `mcpThreadProfiles would hold ${MCP_THREAD_PROFILES_MAX + 1} entries, more than the ${MCP_THREAD_PROFILES_MAX} allowed: remove old picks first, then save again.`,
+          `mcpThreadProfiles would hold ${MCP_THREAD_PROFILES_MAX + 1} entries, more than the ${MCP_THREAD_PROFILES_MAX} allowed: remove old ones first, then save again.`,
         );
       });
 
@@ -232,7 +232,7 @@ describe("fork settings patch", () => {
         ).toBeUndefined();
         expect(
           forkSettingsWriteProblem(over, after(over, { mcpThreadProfiles: { [t("new")]: "all" } })),
-        ).toMatch(/remove old picks first/);
+        ).toMatch(/remove old ones first/);
       });
     });
 
