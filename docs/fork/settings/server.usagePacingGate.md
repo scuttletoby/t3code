@@ -1,6 +1,6 @@
 # `server.usagePacingGate`
 
-Default: `"off"`, which leaves the machine as upstream's. Decided in [#73](https://github.com/scuttletoby/t3code/issues/73).
+Default: `"advise"`, which differs from upstream's. Decided in [#1556](https://github.com/scuttletoby/t3code/issues/1556).
 
 What happens when an agent starts a task with `delegate_task`. `"off"`: nothing, as upstream.
 `"advise"`: the task starts as asked and the reply carries a note about the pace. `"enforce"`: a task

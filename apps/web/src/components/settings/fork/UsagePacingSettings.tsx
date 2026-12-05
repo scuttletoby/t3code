@@ -1,7 +1,7 @@
 /**
  * Fork: usage pacing (`usagePacingGate`, `usagePacingLowerEffort`, `usagePacingExempt`, `usagePacing`) and the account
  * order (`accountOrder`) with its per-thread rules (`accountThreadRules`). Pacing is server-wide, so a project screen does not show it; the account
- * order is the one row a project may set for itself ({@link AccountOrderSettings}). Every write is
+ * order is the one row a project may set for itself ({@link AccountOrderProjectRow}). Every write is
  * an ordinary settings patch from the person at the screen; agents cannot change it.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
@@ -54,6 +54,27 @@ import { defaultIs } from "./forkDefaultText.logic";
 type UpdateSettings = ReturnType<typeof useUpdateScopedSettings>;
 
 const MIXED = "The selected environments have different values. Select one environment to edit it.";
+
+export function UsagePacingPrimaryRows() {
+  const updateSettings = useUpdateScopedSettings();
+  return (
+    <>
+      <GateRow updateSettings={updateSettings} />
+      <AccountOrderRows updateSettings={updateSettings} isProjectScope={false} />
+    </>
+  );
+}
+
+export function UsagePacingAdvancedRows() {
+  const updateSettings = useUpdateScopedSettings();
+  return (
+    <>
+      <AccountRows updateSettings={updateSettings} />
+      <AccountThreadRulesRow />
+      <LowerEffortRow updateSettings={updateSettings} />
+    </>
+  );
+}
 
 export function UsagePacingSettings() {
   const updateSettings = useUpdateScopedSettings();
@@ -140,13 +161,9 @@ function GateRow({ updateSettings }: { readonly updateSettings: UpdateSettings }
  * the project's delegated tasks (an empty one moves nothing by order; the pacing gate, when on,
  * can still move a task); the row's reset gives it back.
  */
-export function AccountOrderSettings() {
+export function AccountOrderProjectRow() {
   const updateSettings = useUpdateScopedSettings();
-  return (
-    <SettingsSection id="account-order-section" title="Account order">
-      <AccountOrderRows updateSettings={updateSettings} isProjectScope />
-    </SettingsSection>
-  );
+  return <AccountOrderRows updateSettings={updateSettings} isProjectScope />;
 }
 
 function AccountOrderRows({

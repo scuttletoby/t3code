@@ -909,7 +909,7 @@ describe("t3_thread_launch through the agent slot gate (#706)", () => {
     Effect.gen(function* () {
       const slots = world([BUSY]);
       const off = harness(
-        { agentSlots: { mode: "fixed", maxPerMachine: 1 } } as unknown as Settings,
+        { agentSlots: { enabled: false, mode: "fixed", maxPerMachine: 1 } } as unknown as Settings,
         { slots },
       );
       expect(refusal(yield* off.launch({}))).toBeUndefined();
