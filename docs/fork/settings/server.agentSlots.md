@@ -248,14 +248,19 @@ refused.
 
 `mode` says how the gate decides. `"fixed"`: by the numbers above, nothing else. `"observe"`: by the
 same numbers, and a capacity rule (`packages/shared/src/capacity/`) runs beside each decision on live
-memory readings and only records what it would have answered: one log line per decision, and the
+memory readings and only records what it would have answered: one log line per decision, the same
+line with its kind in `logs/slot-observe.ndjson` (beside the server trace, which rotates in about
+half an hour; this one keeps about a day at a busy rate and never takes more than 12 MB), and the
 last result with counts under `slotRule` in `wait_list`. It never changes or delays a decision; a
 reading that fails or takes over 2 seconds counts as "unreadable". While switched off the gate keeps
 no records of new agents, so the rule counts each agent allowed in the last `startGraceSeconds` as
 starting. `"enforce"`: the capacity rule decides. Every agent still starting owes its full cost
 (two starts in one second both count, and a held slot owes a writer's), costs come from the rule
 file (light 384 MB, writer 768 MB), and an agent's kind comes from its task `role` (`research`,
-`review` and `design` are light, anything else or no role is a writer). A role can be wrong: a
+`review` and `design` are light, anything else or no role is a writer). A light (read-only) start is
+not held by "elevated" alone, in `"observe"` and `"enforce"` alike: it starts while available memory
+and free swap are both at least 1024 MB and its light cost fits the budget; "severe", a ceiling,
+unreadable readings and no swap still hold it, as before. A role can be wrong: a
 running agent that uses more than a light cost counts as a writer, and so does one whose memory
 cannot be read, whatever its role (it is taken to use a light cost already, so it is never counted
 twice). So where agent memory cannot be read, every agent counts as a writer (768 MB, of which 384
