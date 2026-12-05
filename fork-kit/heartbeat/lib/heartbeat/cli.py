@@ -5,8 +5,8 @@ not. It restarts, stops and signals nothing (fork-kit/heartbeat/README.md).
   t3-heartbeat status   the settings, the kept state and one read now; changes nothing
 
 Settings: the machine file's "heartbeat" section (fork-kit/common/README.md). Exit codes: 0 done (whatever T3's
-health), 2 the machine file, the state folder or the state file cannot be used. Lines go to stdout, which the timer's unit sends to
-the journal; a good read says nothing."""
+health), 2 the machine file, the state folder or the state file cannot be used. Lines go to stdout, which the
+timer's unit sends to the journal; a good read says nothing."""
 import fcntl, json, os, socket, sys, tempfile, time
 
 import machine_file

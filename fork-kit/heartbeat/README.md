@@ -51,13 +51,13 @@ one check at a time (`<stateDir>/lock`; a second one at the same moment reads no
 
 The machine file's `"heartbeat"` section ([fork-kit/common/README.md](../common/README.md)):
 
-| Key              | Default                       | What                                                            |
-| ---------------- | ----------------------------- | --------------------------------------------------------------- |
-| `home`           | (required)                    | The T3 home (the folder holding `userdata/`)                    |
-| `reads`          | 3                             | Failed reads in a row that start an episode, good ones that end it (2 to 60) |
-| `timeoutSeconds` | 10                            | How long one probe waits (1 to 30)                              |
-| `heartbeatFile`  | `<home>/userdata/supervisor-heartbeat.json` | The supervisor's heartbeat                        |
-| `stateDir`       | `~/.local/state/t3-heartbeat` | The state file and the lock                                     |
+| Key              | Default                                     | What                                                                         |
+| ---------------- | ------------------------------------------- | ---------------------------------------------------------------------------- |
+| `home`           | (required)                                  | The T3 home (the folder holding `userdata/`)                                 |
+| `reads`          | 3                                           | Failed reads in a row that start an episode, good ones that end it (2 to 60) |
+| `timeoutSeconds` | 10                                          | How long one probe waits (1 to 30)                                           |
+| `heartbeatFile`  | `<home>/userdata/supervisor-heartbeat.json` | The supervisor's heartbeat                                                   |
+| `stateDir`       | `~/.local/state/t3-heartbeat`               | The state file and the lock                                                  |
 
 The alert goes through the machine file's `"alert"` section (event `unhealthy`), with the host name in the text.
 Without one, episodes are in the journal only. `t3-heartbeat status` shows the settings, the state and one read

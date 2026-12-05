@@ -308,8 +308,13 @@ class Main(Home):
         self.assertFalse(os.path.exists(self.cfg['stateDir']))
 
     def test_help(self):
-        self.assertEqual(cli.main(['--help']), 0)
-        self.assertEqual(cli.main(['restart']), 2)
+        import contextlib, io
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(['--help']), 0)
+            self.assertEqual(cli.main(['restart']), 2)
+        self.assertIn('t3-heartbeat check', out.getvalue())
+        self.assertIn('t3-heartbeat check', err.getvalue())
 
 
 if __name__ == '__main__':
