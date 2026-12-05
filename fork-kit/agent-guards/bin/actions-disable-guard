@@ -896,6 +896,12 @@ class Lex:
                 else:
                     self.cur['pat'] = True
                     self.end_cmd()
+                    # `*/*|*\\*)`: the alternatives before the last are patterns too, not a pipe into it (a pnpm
+                    # bin shim's `case` ran `*/*` as a command: every executable file below the folder)
+                    k = len(self.cmds) - 2
+                    while k >= 0 and self.cmds[k].get('pipe') and not self.cmds[k].get('pat'):
+                        self.cmds[k]['pat'], self.cmds[k]['pipe'] = True, False
+                        k -= 1
                 i += 1
         self.end_cmd()
 
@@ -3070,9 +3076,9 @@ def trusted_code(path, cwd, script, toks, ctx):
         if not visible(b) or b in near or b in ('', '.', '..', '~') or re.search(r'\.(py[cdw]?|so)$', b):
             return False
     try:
-        for e in os.scandir(folder):   # what `import x` could find here first: x.py, x.pyc, x.so, a package x/
-            if e.name not in want and (re.search(r'\.(py[cdw]?|so)$', e.name) or
-                                       os.path.isfile(os.path.join(e.path, '__init__.py'))):
+        with os.scandir(folder) as it:   # what `import x` could find here first: x.py, x.pyc, x.so, a package x/
+            if any(e.name not in want and (re.search(r'\.(py[cdw]?|so)$', e.name) or
+                                           os.path.isfile(os.path.join(e.path, '__init__.py'))) for e in it):
                 return False
         for name, sums in want.items():
             with open(os.path.join(folder, name), 'rb') as f:
@@ -8971,7 +8977,9 @@ def built_reason(runs, env, text, ctx, hows, feeds_at, loose, tgts):
             if r:
                 return in_script(r, script_line(text, cmd) if top else '') if in_file else r
             r = not later and not data and not braced and program_reason(toks)
-            if r and in_file and not may_reach_github(ctx):
+            made = next((w for w in cmd['words'] if any(q[0] != 'L' for q in w)), [])
+            if r and in_file and not any(q[0] == 'H' for q in made) and not may_reach_github(ctx):
+                # `exec "$JAVACMD" "$@"` (Gradle) passes; `$(echo ghx | tr -d x) ..` stays refused in a script
                 ctx['flow']['unknown'] = 'a command word a script makes at run time'
                 r = None
             if r:

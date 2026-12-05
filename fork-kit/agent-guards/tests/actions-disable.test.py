@@ -6764,6 +6764,14 @@ class ScriptsThatMakeTextTest(Case):
 
     def test_case_and_printf_script_passes(self):
         self.check(['./outer.sh -v', 'bash outer.sh run', 'sh inner.sh x'], False)
+        # `*/*|*\\*)` over lines: each alternative is a case pattern, not a pipe that runs `*/*` (it can be off.sh)
+        self.write('pat.sh', '#!/bin/sh\ncase "$0" in\n  */*|*\\\\*) ;;\nesac\n')
+        self.check(['./pat.sh'], False)
+        # a made program word in a script: a variable passes, command output stays refused (Pr1261Round2Test)
+        self.write('var.sh', '#!/bin/sh\nP=java\nexec "$P" "$@"\n')
+        self.write('out.sh', '#!/bin/sh\n$(echo javax | tr -d x) "$@"\n')
+        self.check(['./var.sh -v'], False)
+        self.check(['./out.sh -v'], True)
 
     def test_syntax_check_never_refused(self):
         self.write('ev.sh', "#!/bin/sh\neval \"$(printf 'gh workflow dis%sable 1' '')\"\n")
@@ -6780,7 +6788,7 @@ class ScriptsThatMakeTextTest(Case):
                     'eval "$(rev x.rev)"', './off.sh'], True)
 
     def test_shim_whose_made_target_holds_a_token_refuses(self):
-        # the depth limit now reads each file a made script name can be for tokens, as for a written-out name
+        # the shim runs a made program name; one of the files it can be holds a token
         self.write('node_modules/.bin/node', f'#!/bin/sh\n{self.DIS}\n')
         self.check(['./build.sh fmt'], True)
 
