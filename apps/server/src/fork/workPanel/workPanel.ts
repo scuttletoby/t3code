@@ -4,6 +4,7 @@
  * server without it answers no lines (unknown in the panel). Built in forkLayers.ts.
  */
 import {
+  type ForkGardenerRun,
   type ForkHostKit,
   type ForkMachineCapacity,
   type ForkSlotQueue,
@@ -37,6 +38,7 @@ import {
   repoQueueKey,
 } from "./repoQueue.ts";
 import { capacityFromFacts } from "./capacity.ts";
+import { readGardenerRuns } from "./gardenerRuns.ts";
 import { readSlotQueue } from "./slotQueue.ts";
 
 /** The most repositories one read shows: those with the most linked pull requests first. */
@@ -73,8 +75,9 @@ const subtreeLinks = (threadId: string, shells: ReadonlyArray<OrchestrationV2Thr
 
 /**
  * The answer: with `threadId`, CI for its family, given its shells and the shared cache; without
- * it, this machine's capacity (when `readCapacity` is given) and slot filler queue (when
- * `readQueue` is given and a filler runs here).
+ * it, this machine's capacity (when `readCapacity` is given), slot filler queue (when
+ * `readQueue` is given and a filler runs here) and gardeners (when `readGardeners` is given and a
+ * gardener is set up here).
  */
 export const makeRead = (
   readFamily: (
@@ -83,16 +86,22 @@ export const makeRead = (
   cache: Effect.Success<ReturnType<typeof makeRepoQueueCache>>,
   readCapacity?: Effect.Effect<ForkMachineCapacity>,
   readQueue?: Effect.Effect<ForkSlotQueue | undefined>,
+  readGardeners?: Effect.Effect<ReadonlyArray<ForkGardenerRun> | undefined>,
 ) =>
   Effect.fn("ForkWorkPanel.read")(function* (input: ForkWorkPanelInput) {
     // CI with a thread, capacity without one: never both, so neither waits on the other.
     const family = input.threadId === undefined ? null : yield* readFamily(input.threadId);
-    const [capacity, slotQueue] =
+    const [capacity, slotQueue, gardeners] =
       input.threadId === undefined
-        ? yield* Effect.all([readCapacity ?? Effect.undefined, readQueue ?? Effect.undefined], {
-            concurrency: "unbounded",
-          })
-        : [undefined, undefined];
+        ? yield* Effect.all(
+            [
+              readCapacity ?? Effect.undefined,
+              readQueue ?? Effect.undefined,
+              readGardeners ?? Effect.undefined,
+            ],
+            { concurrency: "unbounded" },
+          )
+        : [undefined, undefined, undefined];
     const shells = family ?? [];
     const links = input.threadId === undefined ? [] : subtreeLinks(input.threadId, shells);
     const byRepo = new Map<string, { host: string; repository: string; count: number }>();
@@ -122,6 +131,7 @@ export const makeRead = (
       pullRequests,
       ...(capacity === undefined ? {} : { capacity }),
       ...(slotQueue === undefined ? {} : { slotQueue }),
+      ...(gardeners === undefined ? {} : { gardeners }),
     } satisfies ForkWorkPanelAnswer;
   });
 
@@ -222,7 +232,7 @@ export const layer = Layer.effect(
         Effect.orElseSucceed(() => null),
       );
     return ForkWorkPanel.of({
-      read: makeRead(readFamily, cache, readCapacity, readSlotQueue()),
+      read: makeRead(readFamily, cache, readCapacity, readSlotQueue(), readGardenerRuns()),
     });
   }),
 );
