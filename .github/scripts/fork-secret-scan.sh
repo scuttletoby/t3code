@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Fork only: the scan job of fork-secret-scan.yml. Picks the commits a pull request or a push adds
+# The scan job of fork-secret-scan.yml, and of the fork-ci secret-scan action
+# (fork-ci/actions/secret-scan) in the repositories that adopt the fork kit. Picks the commits a pull request or a push adds
 # (or, in the daily sweep, every ref of origin holds but pull request heads) and runs gitleaks over
 # their changes and their commit objects (message, author, committer). Tests:
 # fork-secret-scan.test.sh.
@@ -32,6 +33,8 @@
 #                default branch
 #   UPSTREAM     owner/name of the repository this fork follows (the workflow reads this fork's
 #                parent, as fork-follow.yml does); empty when it could not be read
+#   NO_UPSTREAM  1: this repository follows no upstream (the secret-scan action for a repository that
+#                names none), so no range leaves anything out and none warns that it could not
 #   UPSTREAM_URL git URL of upstream (default https://github.com/$UPSTREAM.git, as in
 #                fork-follow.sh)
 #   FETCH_RETRY_DELAY  seconds between tries of an earlier head's fetch, times the try (default 5)
@@ -185,7 +188,9 @@
 # job's token there (persist-credentials, on); the workflow's step right after the checkout takes it
 # out and fails if any extraheader is left (#317), so origin fetches here carry none. That works for a
 # public repository; a private one would need its own token for these fetches (they fail without
-# one, and so does the scan). gitleaks reads a view without that config (below).
+# one, and so does the scan). The secret-scan action takes it out the same way, then hands this script
+# the token again for origin's URL only, in the environment (GIT_CONFIG_*), so a private repository's
+# fetches work and the upstream fetch carries none. gitleaks reads a view without that config (below).
 #
 # Contents: git log runs with --text, so a file git takes for binary (a NUL byte in it) still shows
 # its lines. A path whose contents in the range start with a UTF-16 byte-order mark goes through a
@@ -389,6 +394,7 @@ tip_refs() {
 # unknown or cannot be fetched, nothing is left out, with a warning.
 without_upstream() {
   local full="$range" reason
+  if [[ "${NO_UPSTREAM:-}" == 1 ]]; then return 0; fi
   if fetch_upstream; then
     upstream_used=1
     range="$range --not --glob=refs/scan-upstream"

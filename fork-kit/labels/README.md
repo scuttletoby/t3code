@@ -39,7 +39,8 @@ The names and colours are SkyRPG's, so a project that already uses them needs no
 | `status` | `status:needs-owner-decision`, `status:blocked`, `status:in-progress`, `status:needs-labels`         | set by tools |
 | (none)   | `fork:merge-ready`, `fork:merge-blocked`, `fork:merge-first` (pull requests, the merge conveyor)     |              |
 
-Tools check some of these by name, so the names stay: `status:needs-owner-decision` is the owner-question rule's
+`fork-adopt github plan` and `apply` create the missing ones in an adopting repository from this same list
+([adopt](../adopt/README.md)). Tools check some of these by name, so the names stay: `status:needs-owner-decision` is the owner-question rule's
 default label, `fork:merge-*` the conveyor's. "Ready" is no label: an open issue with no `status:*` label.
 `fork:merge-first` goes on a `fork:merge-ready` pull request that should land before the others (for example the fix of
 a flaky test that keeps turning trains red): once it is green the conveyor tests and merges it alone first, then
