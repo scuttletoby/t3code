@@ -9,6 +9,13 @@ inputs:
     description: The checkout path or paths (actions/checkout's path), one per line, relative to the workspace.
     required: false
     default: "."
+  keep-objects:
+    description: >-
+      "true": keep each checkout path's git object store (everything else in .git and the work tree goes), so the
+      checkout fetches only what is new. "false" empties the whole workspace. Empty (the default): the runner's
+      FORK_CI_GIT_CLEAN_KEEP_OBJECTS, else "false". README.
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
@@ -16,4 +23,11 @@ runs:
       shell: bash
       env:
         CHECKOUT_PATH: ${{ inputs.path }}
-      run: exec python3 -I "$GITHUB_ACTION_PATH/git_clean.py" prepare --path "$CHECKOUT_PATH"
+        KEEP_OBJECTS: ${{ inputs.keep-objects }}
+      run: |
+        case "${KEEP_OBJECTS:-${FORK_CI_GIT_CLEAN_KEEP_OBJECTS:-false}}" in
+          true) keep=--keep-objects ;;
+          false) keep= ;;
+          *) echo "::error::git-clean: keep-objects (or FORK_CI_GIT_CLEAN_KEEP_OBJECTS) is true or false"; exit 2 ;;
+        esac
+        exec python3 -I "$GITHUB_ACTION_PATH/git_clean.py" prepare --path "$CHECKOUT_PATH" $keep
