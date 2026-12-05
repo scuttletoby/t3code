@@ -1,0 +1,9 @@
+{
+  "why": "Fleet activity (fork issue 1533): in a project orchestrator's or sub-orchestrator's panel it takes the lineage list's place (side chats stay), with each machine's capacity on its line (fork issue 1572, which removed the separate work panel): one import, one hook call after upstream's first hook, one element below the ordered blocks, and one spread after ThreadRelationshipsPanel's props in the relationships block that turns its lineage list off while the fleet view shows; all inert while workPanelEnabled is off (components/fork/fleetActivity).",
+  "added": [
+    "import * as ForkFleet from \"../fork/fleetActivity/ForkFleetActivity\"; // Fork (fleet activity)",
+    "const forkFleet = ForkFleet.useTakesLineage(props); // Fork (fleet activity)",
+    "<ForkFleet.ForkFleetActivity {...props} density={density} />",
+    "{...(forkFleet ? { showLineage: false } : {})} // Fork (fleet activity)"
+  ]
+}

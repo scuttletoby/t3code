@@ -1,0 +1,8 @@
+{
+  "why": "Per-machine Update buttons in the sidebar update dialog alongside Update all (#1560; components/fork/perMachineUpdate/ForkUpdateMachinesDialog.tsx): one namespace import, one props object, and one early return when title is unset (track switches pass a title and stay upstream's). Keeps every upstream line intact.",
+  "added": [
+    "import * as ForkUpdate from \"../fork/perMachineUpdate/ForkUpdateMachinesDialog\"; // Fork",
+    "const forkProps = { open, onOpenChange, cancelRef, ...content }; // Fork: per-machine update",
+    "if (!content.title) return <ForkUpdate.Dialog {...forkProps} />; // Fork: per-machine update"
+  ]
+}

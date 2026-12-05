@@ -1,0 +1,12 @@
+{
+  "why": "The thread details card's machine load covers the whole fleet (fork issue 1531): with two or more machines online it hands over to components/fork/fleetLoad/ForkFleetMachineLoad.tsx (one CPU bar and one memory bar for every online machine, a colored part and a legend entry per machine; the disk row stays the thread's machine's). One namespace import, and after upstream's hooks one read of the fleet atom and one early return; with one machine online upstream's card renders as before. Tested in components/fork/fleetLoad (fleetLoad.logic.test.ts, ForkFleetMachineLoad.browser.test.tsx).",
+  "added": [],
+  "announced": {
+    "since": "2026-11-30",
+    "added": [
+      "import * as ForkFleet from \"../fork/fleetLoad/ForkFleetMachineLoad\"; // Fork (fleet machine load)",
+      "const fleet = useAtomValue(ForkFleet.loadAtom); // Fork: every online machine (fork issue 1531)",
+      "if (fleet.length > 1) return <ForkFleet.Card environmentId={environmentId} machines={fleet} />;"
+    ]
+  }
+}

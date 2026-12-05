@@ -1,0 +1,11 @@
+{
+  "why": "The fork's Settings page \"Fork\" (/settings/fork) is one more SettingsPath, so it needs its label, its place in the nav (the Agents group) and its search scope here; its rows are the fork's own search items (forkSettingsSearchItems.ts), spread in at one place. The import and the spread predate the list (they were \"pending\").",
+  "added": [
+    "import { FORK_SETTINGS_LABEL, FORK_SETTINGS_SEARCH_ITEMS } from \"./forkSettingsSearchItems\"; // Fork",
+    "| \"/settings/fork\" // Fork",
+    "\"/settings/fork\": FORK_SETTINGS_LABEL, // Fork",
+    "\"/settings/fork\", // Fork",
+    "\"/settings/fork\": null, // Fork",
+    "...FORK_SETTINGS_SEARCH_ITEMS, // Fork: the rows of the Fork page."
+  ]
+}
