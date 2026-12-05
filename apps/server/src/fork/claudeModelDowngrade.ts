@@ -1,61 +1,73 @@
 /**
- * Fork: a Claude run never finishes on another model than it asked for.
- *
- * Claude Code retries a request its safeguards refused on a fallback model and keeps the
- * session there (`switchModelsOnFlag`, on by default). T3 asks Claude Code not to, and the
- * adapter fails the run when a downgrade still happens or a refusal ends the turn.
+ * Fork: a Claude run never finishes on another model than it asked for. Claude Code's refusal
+ * fallback is turned off, and a turn fails when a downgrade still happens or a refusal ends it.
+ * The adapter calls `turnFallbackOff`, `make`, `observe` and `settle`, one seam line each.
  */
+import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import * as Effect from "effect/Effect";
+import * as Ref from "effect/Ref";
 
 import {
   type ClaudeModelCatalog,
   resolveClaudeCatalogModel,
 } from "../provider/ClaudeModelCatalog.ts";
 
-/** Flag settings beat the host user's settings.json, so this holds whatever they say. */
-export const CLAUDE_NO_MODEL_SWITCH_SETTINGS = { switchModelsOnFlag: false } as const;
+/** Claude Code's switch that turns the refusal fallback off. */
+const NO_REFUSAL_FALLBACK_ENV = "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK";
 
-/** Claude Code's switch that turns the refusal fallback off whatever the settings say. */
-export const CLAUDE_NO_REFUSAL_FALLBACK_ENV = {
-  CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",
-} as const;
+/**
+ * Sets the env switch on the query options. It goes in the process env, not the flag settings,
+ * so a `--settings <file>` launch argument keeps working and recorded `query.open` frames stay
+ * as they are.
+ */
+export function turnFallbackOff(options: { env?: NodeJS.ProcessEnv | undefined }): void {
+  options.env = { ...(options.env ?? process.env), [NO_REFUSAL_FALLBACK_ENV]: "1" };
+}
 
-export const MODEL_DOWNGRADE_REFUSED_CODE = "model_downgrade_refused";
-export const MODEL_REFUSED_CODE = "model_refused";
+/** Why a model id cannot be compared: a custom model, or an id the catalog does not list. */
+type UnplacedKind = "custom" | "not-in-catalog";
 
-/** Where `<synthetic>` (CLI notices) and unknown ids land: no comparable model. */
-function catalogSlug(catalog: ClaudeModelCatalog, model: string): string | undefined {
+function catalogSlug(
+  catalog: ClaudeModelCatalog,
+  model: string,
+): { readonly slug: string } | { readonly unplaced: UnplacedKind } {
   // `[1m]` and other context-window suffixes name the same model.
   const unsuffixed = model.replace(/\[[^\]]*\]$/, "").trim();
-  if (unsuffixed.length === 0 || unsuffixed === "<synthetic>") return undefined;
   const entry =
     resolveClaudeCatalogModel(catalog, unsuffixed) ??
     // Claude reports dated ids, such as `claude-opus-4-5-20251101`.
     resolveClaudeCatalogModel(catalog, unsuffixed.replace(/-\d{8}$/, ""));
+  if (entry === undefined) return { unplaced: "not-in-catalog" };
   // A custom model can borrow an alias's name; only first-party models compare.
-  return entry === undefined || entry.model.isCustom === true ? undefined : entry.model.slug;
+  return entry.model.isCustom === true ? { unplaced: "custom" } : { slug: entry.model.slug };
 }
 
 /**
  * Whether Claude reported running a first-party model T3 never asked for: neither the turn's
  * model nor the one T3 last set on the live process (a live switch that failed keeps the old
- * one). Aliases resolve through the catalog; a model T3 cannot place (a gateway or backend id,
- * a custom model) is never called a downgrade.
+ * one). Aliases resolve through the catalog. A model T3 cannot place (a gateway or backend id,
+ * a custom model) is never a downgrade: the check is skipped, and says which side and why.
  */
-export function isClaudeModelDowngrade(
+function claudeModelDowngradeCheck(
   catalog: ClaudeModelCatalog,
   askedFor: ReadonlyArray<string>,
   reported: string,
-): boolean {
-  const reportedSlug = catalogSlug(catalog, reported);
-  if (reportedSlug === undefined) return false;
-  const askedSlugs = askedFor.map((model) => catalogSlug(catalog, model));
-  return (
-    askedSlugs.length > 0 &&
-    askedSlugs.every((slug) => slug !== undefined) &&
-    !askedSlugs.includes(reportedSlug)
-  );
+):
+  | { readonly downgrade: boolean }
+  | { readonly skipped: { readonly side: "reported" | "requested"; readonly kind: UnplacedKind } } {
+  const reportedPlace = catalogSlug(catalog, reported);
+  if ("unplaced" in reportedPlace) {
+    return { skipped: { side: "reported", kind: reportedPlace.unplaced } };
+  }
+  const askedSlugs: Array<string> = [];
+  for (const model of askedFor) {
+    const place = catalogSlug(catalog, model);
+    if ("unplaced" in place) return { skipped: { side: "requested", kind: place.unplaced } };
+    askedSlugs.push(place.slug);
+  }
+  return { downgrade: askedSlugs.length > 0 && !askedSlugs.includes(reportedPlace.slug) };
 }
 
 const categoryNote = (category: string | null | undefined) =>
@@ -63,14 +75,14 @@ const categoryNote = (category: string | null | undefined) =>
     ? ""
     : ` (safeguard category: ${category})`;
 
-export function claudeModelDowngradeFailure(input: {
+function claudeModelDowngradeFailure(input: {
   readonly requested: string;
   readonly ran: string;
   readonly category?: string | null | undefined;
 }): OrchestrationV2ProviderFailure {
   return makeProviderFailure({
     class: "provider_error",
-    code: MODEL_DOWNGRADE_REFUSED_CODE,
+    code: "model_downgrade_refused",
     retryable: false,
     message:
       `Refused: model downgrade. Claude switched from ${input.requested} to ${input.ran}` +
@@ -79,13 +91,13 @@ export function claudeModelDowngradeFailure(input: {
   });
 }
 
-export function claudeModelRefusalFailure(input: {
+function claudeModelRefusalFailure(input: {
   readonly model: string;
   readonly category?: string | null | undefined;
 }): OrchestrationV2ProviderFailure {
   return makeProviderFailure({
     class: "provider_error",
-    code: MODEL_REFUSED_CODE,
+    code: "model_refused",
     retryable: false,
     message:
       `Refused: Claude's safeguards declined this request on ${input.model}` +
@@ -93,3 +105,131 @@ export function claudeModelRefusalFailure(input: {
       "Rephrase it, or pick another model or provider on purpose.",
   });
 }
+
+/** The adapter's turn context, as far as this file reads it. */
+interface TurnLike {
+  readonly input: { readonly modelSelection: { readonly model: string } };
+}
+
+/** The adapter's live query; `selection` is what T3 last set on the process. */
+interface LiveLike {
+  selection: { readonly queryIdentity: string; readonly apiModelId: string };
+}
+
+type TurnStatus = "completed" | "interrupted" | "failed" | "cancelled";
+
+/**
+ * One adapter's downgrade guard. `stop` is the adapter's stalled-turn stop: it interrupts the
+ * turn, and when Claude does not confirm, closes the process and settles the turn.
+ */
+export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends TurnLike, E>(
+  catalog: ClaudeModelCatalog,
+  stop: (
+    context: C,
+    failure: OrchestrationV2ProviderFailure,
+    stillRunning: Effect.Effect<boolean>,
+  ) => Effect.Effect<void, E>,
+  activeTurn: Ref.Ref<C | null>,
+) {
+  const scope = yield* Effect.scope;
+  // Set once Claude ran another model in a turn; the turn settles failed with it.
+  const downgraded = new WeakMap<C, OrchestrationV2ProviderFailure>();
+  // A safeguard refusal ended a reply; without a fallback the turn is blocked.
+  const refused = new WeakMap<
+    C,
+    { readonly model: string; readonly category?: string | null | undefined }
+  >();
+  // Processes that had a refusal: their later replies from an unasked model are downgrades.
+  const refusedProcesses = new WeakSet<LiveLike>();
+
+  const refuse = Effect.fn("ClaudeModelDowngrade.refuse")(function* (
+    context: C,
+    live: LiveLike,
+    failure: OrchestrationV2ProviderFailure,
+  ) {
+    if (downgraded.has(context)) return;
+    downgraded.set(context, failure);
+    // A cleared identity makes the next turn call setModel, undoing Claude's session swap.
+    live.selection = { ...live.selection, queryIdentity: "" };
+    yield* Effect.logWarning("orchestration-v2.claude-model-downgrade-refused", {
+      requestedModel: context.input.modelSelection.model,
+      code: failure.code,
+    });
+    if ((yield* Ref.get(activeTurn)) !== context) return;
+    // The stop waits on frames the caller's handler reads, so it runs on its own fiber.
+    const stillRunning = Effect.map(Ref.get(activeTurn), (active) => active === context);
+    yield* stop(context, failure, stillRunning).pipe(Effect.forkIn(scope));
+  });
+
+  /** Reads one SDK frame of `context`'s turn; history replayed on resume is skipped. */
+  const observe = (
+    context: C,
+    live: LiveLike,
+    message: SDKMessage,
+    replayed: boolean | undefined,
+  ): Effect.Effect<void> => {
+    if (replayed === true) return Effect.void;
+    const requested = context.input.modelSelection.model;
+    if (message.type === "system" && message.subtype === "model_refusal_fallback") {
+      refusedProcesses.add(live);
+      const failure = claudeModelDowngradeFailure({
+        requested: message.original_model,
+        ran: message.fallback_model,
+        category: message.api_refusal_category,
+      });
+      return refuse(context, live, failure);
+    }
+    if (message.type === "system" && message.subtype === "model_refusal_no_fallback") {
+      refusedProcesses.add(live);
+      const category = message.api_refusal_category;
+      refused.set(context, { model: message.original_model, category });
+      return Effect.void;
+    }
+    if (message.type !== "assistant" || message.parent_tool_use_id !== null) return Effect.void;
+    const reported = message.message.model;
+    const known = typeof reported === "string" && reported !== "<synthetic>";
+    if (message.message.stop_reason === "refusal") {
+      refusedProcesses.add(live);
+      if (!refused.has(context)) refused.set(context, { model: known ? reported : requested });
+      return Effect.void;
+    }
+    if (!known || !refusedProcesses.has(live)) return Effect.void;
+    const asked = [requested, live.selection.apiModelId];
+    const check = claudeModelDowngradeCheck(catalog, asked, reported);
+    if ("skipped" in check) {
+      // Ids are not logged: a gateway id can name a private deployment.
+      return Effect.logInfo("orchestration-v2.claude-model-downgrade-check-skipped", {
+        side: check.skipped.side,
+        kind: check.skipped.kind,
+      });
+    }
+    return check.downgrade
+      ? refuse(context, live, claudeModelDowngradeFailure({ requested, ran: reported }))
+      : Effect.void;
+  };
+
+  /**
+   * The turn's settlement: a downgraded turn never completes, and a refused one that would
+   * complete is blocked. A cancelled turn stays cancelled.
+   */
+  const settle = <
+    T extends {
+      readonly context: C;
+      readonly status: TurnStatus;
+      readonly failure?: OrchestrationV2ProviderFailure;
+    },
+  >(
+    requested: T,
+  ): T => {
+    if (requested.status === "cancelled") return requested;
+    const refusal = refused.get(requested.context);
+    const failure =
+      downgraded.get(requested.context) ??
+      (requested.status === "completed" && refusal !== undefined
+        ? claudeModelRefusalFailure(refusal)
+        : undefined);
+    return failure === undefined ? requested : { ...requested, status: "failed", failure };
+  };
+
+  return { observe, settle };
+});

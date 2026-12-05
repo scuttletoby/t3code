@@ -1,4 +1,4 @@
-- Change: A Claude run never finishes on another model than it asked for: T3 turns Claude Code's refusal fallback off (`switchModelsOnFlag: false`, `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`), and a fallback or a reply from another model still fails the run (`model_downgrade_refused`); a safeguard refusal without a fallback fails it as blocked (`model_refused`).
+- Change: A Claude run never finishes on another model than it asked for: every query sets `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`; a refusal fallback (session or subagent), or a reply from a model T3 never asked for after a refusal, fails the run (`model_downgrade_refused`), and a refusal without a fallback fails it as blocked (`model_refused`).
 - Why: A review verdict from a silently downgraded model was accepted as the requested model's.
 - Setting: none
 - Default: always

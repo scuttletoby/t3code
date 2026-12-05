@@ -434,24 +434,9 @@ async function waitForReplayDelay(afterMs: number, signal: AbortSignal): Promise
   }
 }
 
-// Fork: every query carries switchModelsOnFlag; recorded frames predate it.
-function withoutForkModelSwitchSetting(
-  settings: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions["settings"],
-): ClaudeAdapterV2.ClaudeAgentSdkQueryOptions["settings"] {
-  if (typeof settings !== "object" || settings === null || !("switchModelsOnFlag" in settings)) {
-    return settings;
-  }
-  const { switchModelsOnFlag: _switchModelsOnFlag, ...rest } = settings;
-  return Object.keys(rest).length === 0 ? undefined : rest;
-}
-
 function stableClaudeQueryOptions(
-  input: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions,
+  options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions,
 ): ClaudeAdapterV2.ClaudeAgentSdkQueryOptions {
-  const settings = withoutForkModelSwitchSetting(input.settings);
-  const { settings: _settings, ...withoutSettings } = input;
-  const options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions =
-    settings === undefined ? withoutSettings : { ...withoutSettings, settings };
   const stable = {
     model: options.model,
     tools: options.tools,

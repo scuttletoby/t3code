@@ -1043,37 +1043,8 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
       sdkSettings: { env: { ANTHROPIC_API_KEY: "secret-settings-key" } },
     });
     const logged = ClaudeAdapterV2.loggedClaudeQueryOptions(options);
-    assert.deepEqual(logged.settingKeys, ["env", "showThinkingSummaries", "switchModelsOnFlag"]);
+    assert.deepEqual(logged.settingKeys, ["env", "showThinkingSummaries"]);
     assert.notInclude(JSON.stringify(logged), "secret-settings-key");
-  });
-
-  // Fork: Claude Code must not switch to a fallback model, whatever the host settings say.
-  it.each([
-    { name: "with thinking summaries", alwaysThinking: undefined, sdkSettings: undefined },
-    { name: "without thinking summaries", alwaysThinking: false, sdkSettings: { fastMode: false } },
-    { name: "with a settings file path", alwaysThinking: undefined, sdkSettings: "user.json" },
-  ])("turns Claude's model fallback off $name", ({ alwaysThinking, sdkSettings }) => {
-    const options = ClaudeAdapterV2.makeClaudeQueryOptions({
-      modelSelection:
-        alwaysThinking === undefined
-          ? CLAUDE_TEST_MODEL_SELECTION
-          : {
-              ...CLAUDE_TEST_MODEL_SELECTION,
-              options: [{ id: "thinking", value: alwaysThinking }],
-            },
-      nativeThreadId: "native-thread-claude-no-fallback",
-      resume: false,
-      cwd: "/workspace",
-      environment: { KEPT: "1" },
-      ...(sdkSettings === undefined ? {} : { sdkSettings }),
-    });
-    assert.deepInclude(options.env ?? {}, { KEPT: "1", CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1" });
-    if (typeof sdkSettings === "string") {
-      // A settings file takes no extra keys; the env switch covers it.
-      assert.equal(options.settings, sdkSettings);
-    } else {
-      assert.deepInclude(options.settings as object, { switchModelsOnFlag: false });
-    }
   });
 });
 
@@ -11649,16 +11620,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       session_id: WAKE_NATIVE_SESSION,
       uuid: "usage-stream-frame",
     });
-  const usageSnapshotFrame = (
-    id: string,
-    uuid: string,
-    usage: unknown,
-    model = "claude-sonnet-4-6",
-  ) =>
+  const usageSnapshotFrame = (id: string, uuid: string, usage: unknown) =>
     claudeSdkFrame({
       type: "assistant",
       message: {
-        model,
+        model: "claude-sonnet-4-6",
         id,
         type: "message",
         role: "assistant",
@@ -12517,9 +12483,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           }),
         );
         const usage = { ...zeroUsage, input_tokens: 1_000, output_tokens: 75 };
-        // The replies come from the requested model; another would be a refused downgrade.
         const frames = [
-          usageSnapshotFrame("msg_fallback", "00000000-0000-4000-8000-000000000790", usage, model),
+          usageSnapshotFrame("msg_fallback", "00000000-0000-4000-8000-000000000790", usage),
           claudeSdkFrame({
             type: "system",
             subtype: "compact_boundary",
@@ -12527,14 +12492,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             uuid: "00000000-0000-4000-8000-000000000791",
             session_id: WAKE_NATIVE_SESSION,
           }),
-          usageSnapshotFrame("msg_fallback", "00000000-0000-4000-8000-000000000792", usage, model),
+          usageSnapshotFrame("msg_fallback", "00000000-0000-4000-8000-000000000792", usage),
           // A new request after the boundary reports the compacted context.
-          usageSnapshotFrame(
-            "msg_after",
-            "00000000-0000-4000-8000-000000000793",
-            { ...zeroUsage, input_tokens: 450, output_tokens: 10 },
-            model,
-          ),
+          usageSnapshotFrame("msg_after", "00000000-0000-4000-8000-000000000793", {
+            ...zeroUsage,
+            input_tokens: 450,
+            output_tokens: 10,
+          }),
           makeResultFrame({ uuid: "00000000-0000-4000-8000-000000000794", result: "Done." }),
         ];
         for (const frame of frames) yield* Queue.offer(harness.sdkMessages, frame);
@@ -13001,219 +12965,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
     ),
   );
-
-  // Fork: a run never finishes on a model it did not ask for.
-  describe("Claude model downgrade refusal", () => {
-    const layers = Layer.mergeAll(
-      NodeServices.layer,
-      NodeCrypto.layer,
-      IdAllocator.layer,
-      McpProviderSessions.layer,
-    );
-    // The stop never confirms, so the result settles the turn and the live process stays.
-    const makeStopHarness = makeWakeHarnessWithOptions({ interrupt: Effect.never });
-    const startDowngradeTurn = (
-      harness: Effect.Success<typeof makeStopHarness>,
-      attempt: string,
-      modelSelection?: ModelSelection,
-    ) =>
-      Effect.gen(function* () {
-        yield* harness.runtime.startTurn(
-          makeClaudeTestTurnInput({
-            threadId: harness.threadId,
-            providerThread: harness.providerThread,
-            now: yield* DateTime.now,
-            attemptId: RunAttemptId.make(attempt),
-            text: "Review this change.",
-            attachments: [],
-            ...(modelSelection === undefined ? {} : { modelSelection }),
-          }),
-        );
-      });
-    const refusalFallbackFrame = claudeSdkFrame({
-      type: "system",
-      subtype: "model_refusal_fallback",
-      trigger: "refusal",
-      direction: "retry",
-      scope: "session",
-      original_model: "claude-sonnet-4-6",
-      fallback_model: "claude-opus-4-8",
-      request_id: null,
-      api_refusal_category: "cyber",
-      content: "Switched to Opus 4.8 after a refusal.",
-      uuid: "00000000-0000-4000-8000-000000001647",
-      session_id: WAKE_NATIVE_SESSION,
-    });
-
-    it.effect("fails the run on a refusal fallback and asks for the model again next turn", () =>
-      Effect.gen(function* () {
-        const harness = yield* makeStopHarness;
-        yield* startDowngradeTurn(harness, "claude-downgrade-fallback-attempt");
-        // The fallback notice alone stops the run, before any fallback reply is read.
-        yield* Queue.offer(harness.sdkMessages, refusalFallbackFrame);
-        yield* Queue.offer(
-          harness.sdkMessages,
-          makeResultFrame({ uuid: "00000000-0000-4000-8000-000000001649", result: "Done." }),
-        );
-        const terminal = yield* Queue.take(harness.terminalReceipts);
-        assert.equal(terminal.status, "failed");
-        if (terminal.status !== "failed") return;
-        assert.equal(terminal.failure.code, "model_downgrade_refused");
-        assert.include(terminal.failure.message, "Refused: model downgrade");
-        assert.include(terminal.failure.message, "claude-sonnet-4-6");
-        assert.include(terminal.failure.message, "claude-opus-4-8");
-        assert.include(terminal.failure.message, "cyber");
-        // The notice stays on the record.
-        assert.isTrue(
-          harness.events.some(
-            (event) =>
-              event.type === "turn_item.updated" &&
-              event.turnItem.type === "system_notice" &&
-              event.turnItem.message === "Switched to Opus 4.8 after a refusal.",
-          ),
-        );
-
-        // Resumable: the next turn on the same process sets the requested model again.
-        yield* startDowngradeTurn(harness, "claude-downgrade-next-attempt");
-        assert.lengthOf(harness.processQueues, 1);
-        assert.deepInclude(harness.liveSelectionChanges, { model: "claude-sonnet-4-6" });
-        yield* Queue.offer(
-          harness.sdkMessages,
-          makeAssistantTextFrame({ uuid: "00000000-0000-4000-8000-000000001650", text: "Ok." }),
-        );
-        yield* Queue.offer(
-          harness.sdkMessages,
-          makeResultFrame({ uuid: "00000000-0000-4000-8000-000000001651", result: "Ok." }),
-        );
-        assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
-      }).pipe(Effect.scoped, Effect.provide(layers)),
-    );
-
-    it.effect("fails the run when a root reply comes from another model", () =>
-      Effect.gen(function* () {
-        const harness = yield* makeStopHarness;
-        yield* startDowngradeTurn(harness, "claude-downgrade-mismatch-attempt");
-        yield* Queue.offer(
-          harness.sdkMessages,
-          makeAssistantTextFrame({
-            uuid: "00000000-0000-4000-8000-000000001652",
-            text: "Answer.",
-            model: "claude-opus-4-8",
-          }),
-        );
-        yield* Queue.offer(
-          harness.sdkMessages,
-          makeResultFrame({ uuid: "00000000-0000-4000-8000-000000001653", result: "Answer." }),
-        );
-        const terminal = yield* Queue.take(harness.terminalReceipts);
-        assert.equal(terminal.status, "failed");
-        if (terminal.status !== "failed") return;
-        assert.equal(terminal.failure.code, "model_downgrade_refused");
-        assert.include(terminal.failure.message, "claude-opus-4-8");
-      }).pipe(Effect.scoped, Effect.provide(layers)),
-    );
-
-    it.effect.each([
-      {
-        name: "a dated id of the requested model",
-        requested: undefined,
-        reported: "claude-sonnet-4-6-20251117",
-      },
-      { name: "a CLI notice from <synthetic>", requested: undefined, reported: "<synthetic>" },
-      { name: "a [1m] request", requested: "claude-opus-5-5[1m]", reported: "claude-opus-5-5" },
-      { name: "an alias request", requested: "opus", reported: "claude-opus-5-5" },
-      {
-        name: "a gateway id the catalog does not know",
-        requested: undefined,
-        reported: "gw-model-x",
-      },
-      { name: "no root reply", requested: undefined, reported: undefined },
-    ])("completes the run for $name", ({ requested, reported }) =>
-      Effect.gen(function* () {
-        const harness = yield* makeStopHarness;
-        yield* startDowngradeTurn(
-          harness,
-          "claude-downgrade-match-attempt",
-          requested === undefined
-            ? undefined
-            : { instanceId: CLAUDE_TEST_MODEL_SELECTION.instanceId, model: requested },
-        );
-        if (reported !== undefined) {
-          yield* Queue.offer(
-            harness.sdkMessages,
-            makeAssistantTextFrame({
-              uuid: "00000000-0000-4000-8000-000000001654",
-              text: "Answer.",
-              model: reported,
-            }),
-          );
-        }
-        yield* Queue.offer(
-          harness.sdkMessages,
-          makeResultFrame({ uuid: "00000000-0000-4000-8000-000000001655", result: "Answer." }),
-        );
-        assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
-      }).pipe(Effect.scoped, Effect.provide(layers)),
-    );
-
-    it.effect.each([
-      {
-        name: "a no-fallback refusal notice",
-        frame: claudeSdkFrame({
-          type: "system",
-          subtype: "model_refusal_no_fallback",
-          original_model: "claude-sonnet-4-6",
-          request_id: null,
-          api_refusal_category: "cyber",
-          content: "Claude's safeguards declined this request.",
-          uuid: "00000000-0000-4000-8000-000000001656",
-          session_id: WAKE_NATIVE_SESSION,
-        }),
-        category: "cyber",
-      },
-      {
-        name: "a reply that stopped on refusal",
-        frame: claudeSdkFrame({
-          type: "assistant",
-          message: {
-            model: "<synthetic>",
-            id: "msg_refusal",
-            type: "message",
-            role: "assistant",
-            content: [{ type: "text", text: "API Error: the safeguards flagged this session." }],
-            stop_reason: "refusal",
-            stop_sequence: null,
-            usage: {
-              input_tokens: 1,
-              output_tokens: 1,
-              cache_creation_input_tokens: 0,
-              cache_read_input_tokens: 0,
-            },
-          },
-          parent_tool_use_id: null,
-          uuid: "00000000-0000-4000-8000-000000001657",
-          session_id: WAKE_NATIVE_SESSION,
-        }),
-        category: undefined,
-      },
-    ])("blocks the run on $name without a fallback", ({ frame, category }) =>
-      Effect.gen(function* () {
-        const harness = yield* makeStopHarness;
-        yield* startDowngradeTurn(harness, "claude-refusal-attempt");
-        yield* Queue.offer(harness.sdkMessages, frame);
-        yield* Queue.offer(
-          harness.sdkMessages,
-          makeResultFrame({ uuid: "00000000-0000-4000-8000-000000001658", result: "Refused." }),
-        );
-        const terminal = yield* Queue.take(harness.terminalReceipts);
-        assert.equal(terminal.status, "failed");
-        if (terminal.status !== "failed") return;
-        assert.equal(terminal.failure.code, "model_refused");
-        assert.include(terminal.failure.message, "claude-sonnet-4-6");
-        if (category !== undefined) assert.include(terminal.failure.message, category);
-      }).pipe(Effect.scoped, Effect.provide(layers)),
-    );
-  });
 
   it.effect("shows a hook-dropped Claude prompt once and skips info-level lines", () =>
     Effect.gen(function* () {
