@@ -1,6 +1,6 @@
 # `client.workPanelEnabled`
 
-Default: `false`, which leaves the machine as upstream's. Decided in [#1136](https://github.com/scuttletoby/t3code/issues/1136).
+Default: `true`, which differs from upstream's. Decided in [#1556](https://github.com/scuttletoby/t3code/issues/1556).
 
 Turns on the fleet activity view on this device
 ([#1533](https://github.com/scuttletoby/t3code/issues/1533); trimmed to the fleet view and one
@@ -49,4 +49,4 @@ sub-orchestrator's panel shows only what works under it.
 The server still answers `fork.workPanel` with a thread (its pull requests' CI, read from GitHub at
 most once a minute) for clients of older versions; this version's panel no longer asks it.
 
-Off (the default): upstream's side panel. A client settings file without it reads as off.
+Off: upstream's side panel. A client settings file without it reads as off.

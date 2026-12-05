@@ -108,9 +108,20 @@ without printing it).
   rule (...) does not end in an MB number to replace"); a machine with no capacity rule checks nothing, for this
   item as for every other. A bad value (0, a negative or fractional number, a string) refuses the item when it is
   read (logged once, kept). Items without it are checked with the kind's rule as before.
+- `repo` (optional, `"owner/name"`): the repository the item's PRs live in (its `pr`, `prs` and `readyWhen` PR).
+  Default: the config's `repo`, so an item without it behaves exactly as before. Every PR read of the item asks
+  this repository (`gh pr view -R <repo>`, its check runs), so `example/lib#7` and the config's `#7` are two PRs and
+  never confused (case does not matter). The item also runs only in a project for this repository, never in
+  another (see `projects` in [Config](#config)): a machine with none is skipped ("`north` has no project for
+  example/lib (its "projects")"), and the item waits for one that has it. A repository gh's token cannot read holds
+  only that item, logged once ("waiting `<id>`: PR example/private#7 unreadable (...); can gh's token here read
+  example/private?"); the other items start as before. `slot-filler add` refuses an item that no allowed machine
+  has a project for.
 - `issue` (optional, a whole number above 0): the issue or pull request the item is for, in the parent's project's
   repository; without it, the item's `pr`. It is sent as the start's `issue`, so T3's pacing gate lets the task through
   while its account is ahead of pace when that issue carries a `usagePacingExempt.issueLabels` label (fork issue #1638).
+  Only when the item's `repo` is the parent's project's repository (the parent's `repo` in `parents`, else the
+  config's): another repository's number would name another issue there, so none is sent.
 - `parentThreadId` (optional): the thread the child reports to (see [Several parent threads](#several-parent-threads)).
   Default: the config's `parentThreadId`. `parentEnvironmentId` (optional): the environment that thread lives on;
   only this T3's own (the config's `environmentId`) is taken.
@@ -148,6 +159,11 @@ per workstream, that each queue their own work and get their own children's resu
 - **One pool:** slots, caps, memory, usage pacing and priority are shared: the filler counts the children of every
   parent it knows (the config's, the `parents` list, and each queued, backlog, in-flight and started item's) and
   places the items of all parents in the one order (priority, then age).
+- **Another project's orchestrator** (its PRs in another repository): its entry in `parents` names that repository,
+  `{"id": "<thread id>", "name": "lib", "repo": "example/lib"}`, and its items set `"repo": "example/lib"`. A child
+  on the server's own machine runs in its parent thread's project, so it starts there only when the item's `repo`
+  is its parent's (`parents[].repo`, else the config's `repo`); a linked machine needs that repository in its
+  `projects`.
 - **Who is allowed:** with a `parents` list (`[{"id": "<thread id>", "name": "<workstream>"}]`) only the threads it
   names, and the config's, may be named; an item naming another is refused and kept ("its parent thread X is not
   in the config's "parents" list"). Without the list any thread id is taken. A `parentThreadId` that is empty or
@@ -215,6 +231,12 @@ writer item `fix-red-<n>-<head7>` and logs it ("queued fix-red-41-abc1234: PR #4
 abc1234 and nobody works on it (waiting on it: ...; run 1 of 2)"). Off without a `fixRed` block or with
 `"enabled": false`.
 
+- **Another repository:** an item with its own `repo` waits on that repository's PR, and its fix-red writer is
+  `fix-red-<owner>.<name>-<n>-<head7>` (e.g. `fix-red-example.lib-7-abc1234`) with that `repo`, `{repo}` in its
+  brief, and the title "Fix the red CI of example/lib#7 (...)"; the config's repository keeps
+  `fix-red-<n>-<head7>`. Only items and started records of the same repository count as working on it; a live child
+  the orchestrator started names another repository's PR by `owner/name#<n>` in its title. Lens-watch files are
+  for the config's repository. Its line in `fix-red.json` and `status` is keyed `owner/name#<n>`.
 - **Nobody works on it:** no queued item names the PR (as catch-up-rebase reads it: a `pr` field, an id like
   `w-fix-<n>`, `#<n>` in the title, or `#<n>`, `PR <n>` or `pull/<n>` in its brief), leaving out lens items and
   items that only wait for the PR to go green or be merged; no started record like that whose task T3 lists as
@@ -366,7 +388,8 @@ nobody measured counts as "cannot".
   workflow that runs only by hand, so its push starts no run) goes to `refs/heads/probe/workflows-<machine>` and is
   deleted at once. Pushed: yes; refused for the workflow permission: no; anything else (no network, no access):
   unknown. The record is kept 6 hours (10 minutes while unknown) and measured again at once when `gh auth token`
-  gives another token (another fingerprint), or when the record carries a `refusedAt` as new as itself.
+  gives another token (another fingerprint), or after a writer's push from it was refused (`refusedAt`, see
+  [Refused pushes](#refused-pushes-recovery-branches)).
 - **A linked machine:** the placement label `github-scope:workflow` its T3 reports. Its `factsCommand` (see
   [placement-facts](../placement-facts/README.md)) prints it with one line: `slot-filler probe-workflows --label`.
   That needs only a config with `stateDir` (and `repo`) there, prints `github-token:<fingerprint>`, and adds
@@ -378,6 +401,40 @@ nobody measured counts as "cannot".
   unknown.
 - **The machine list:** `slot-filler status` shows each machine's answer: `workflow push yes (push probe, token
   sha256:…, measured …)` here (from the record, measuring nothing), `workflow push no (its facts)` on a linked one.
+
+## Refused pushes (recovery branches)
+
+Nobody can reach a linked machine's disk (no ssh to it by design), so a writer's work that is only there is lost when
+its push is refused. A writer's task text for a machine with an inlined brief ends with a "Push safety" part:
+
+- push the branch early and often (after the first commit and after each fix), not only at the end;
+- when a push is refused, run the shell lines it gives (`RECOVERY_SH` in `bin/slot-filler`) in the checkout. They
+  bundle the branch's commits that origin lacks (`git bundle create … --not --remotes=origin`) and push a root commit
+  holding only `recovery/<branch>.bundle` to `recovery/<item id>`. It touches no workflow path, so the same token
+  can push it. The push is `--force-with-lease` on the value just read, on that item's own branch only;
+- if that push is refused too, send the bundle to the parent thread as a T3 attachment;
+- the final report says where the work is.
+
+While a writer started on a linked machine in the last 24 hours (its `started/` record), each run lists GitHub's
+`recovery/*` branches (`gh api repos/<repo>/git/matching-refs/…`, one call). For one that
+belongs to an item in `started/`, it logs, tells the item's parent once per branch tip (the same message route as
+the idle alarm) and marks the machine's record `refusedAt`. This machine is then measured again before its next
+workflow item. A linked machine takes no workflow item for 6 hours while its facts name the same token
+(`refusedToken`). Branches of no started item (another writer's, a person's) are left alone.
+
+To put the work back, on a machine that can push it, in a checkout of the repo:
+
+```
+slot-filler restore <item id> [--repo-dir DIR]
+```
+
+It fetches the branch, checks each bundle (`git bundle verify`), and pushes the item's own branch only: the one the
+recovery commit names (`slot-filler recovery of <branch> (<item id>)`, written by the recovery lines). It never
+forces: a branch that moved on meanwhile is reported and left to a person. Any other branch a bundle holds is
+refused and not pushed, and so is the repo's default branch even when the commit names it (a writer that committed
+on `main` gets its work reviewed by a person, not fast-forwarded). Then it deletes the recovery branch. Exit 0 done,
+1 not (the reason printed, the recovery branch kept). `restore` needs no config. The work is also kept in the
+checkout as `refs/recovered/<branch>`, replaced by a later restore of the same branch.
 
 ## Offline machines
 
@@ -497,8 +554,19 @@ checkout:
 - `memoryFloorMb` (optional): this machine's safety floor instead of `memory.floorMb`.
 - `offline: true` parks a machine: nothing is asked there and its in-flight starts wait (see
   [Offline machines](#offline-machines)). Use it instead of removing the machine while starts still name it.
-- `projectId`: the project the child runs in, sent as `target.projectId`. A linked machine needs it; without it,
-  T3 refuses the start ("Pass target.projectId").
+- `projects` (a linked machine only): `{"owner/name": "<that machine's project id>"}`, the project with each
+  repository's checkout there (`t3_project_list` with its `environmentId` lists them). An item runs there in the
+  project of its `repo`, sent as `target.projectId`, and a machine without one for that repository is skipped for
+  the item (logged with the item's waiting line), never given another project. On the server's own machine a child
+  runs in its parent thread's project, so `projects` is refused there (set `parents[].repo`).
+- `projectId`: the project of the config's `repo` there (as if listed in `projects`), sent only for an item of
+  that repository (on the server's own machine too: an item of another repository runs in its parent's project
+  with none sent). Without `projects`, a linked machine without it sends none, as before, but only for an item
+  whose repository is its parent's: T3 then takes the project there with the parent's repository, or refuses ("No
+  project there has this repository"). An item whose parent is another repository's is skipped there ("`north`
+  has no project for ..."). With `projects`, the config's repository needs an entry or `projectId`. Check that it
+  is that repository's checkout: a `projectId` of another project (an empty scratch project) sends every item of
+  the config's repository there.
 - `worktreeIsolation` (default: false when the machine has an `environmentId`, else true): whether T3 can give a
   child its own worktree there. Set it to false for a project that is not a git checkout. An item with
   `"isolation": "worktree"` is refused when it is read (logged once, kept) if one of the machines it names, or
@@ -780,6 +848,16 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   measured again before a workflow item is placed; until then `add` still reads its scopes. A changed token (another
   fingerprint) is measured again at once, and `--label` drops `github-scope:workflow` until it is. A broken or
   missing `capabilities.json` is measured again; nothing unknown counts as "can".
+- **Recovery branches:** a writer that saves again pushes to the same `recovery/<id>`, replacing its own stale one
+  (lease on the value it just read). A bundle is complete or absent: it is written whole, then committed and pushed
+  in one push. The filler writes `stateDir/recovery.json` (the tip it told the parent about, per id) only when that
+  changes, and before it tells anyone, so a run with nothing new writes nothing, a stop after the write never tells
+  twice, and a stop before it tells again with the same request id (T3 sends one message per id). A missing or broken `recovery.json` is a first check: each started item's
+  branch is told once more. A `started/` record that is not a JSON object is skipped
+  with one log line; the others are still checked. `restore` run again after it finished finds no branch and changes
+  nothing; stopped half-way (or refused on another branch in the bundle), it kept the recovery branch, so running it
+  again pushes the item's branch again (an unchanged push is a no-op) and replaces its own `refs/recovered/<branch>`
+  from an earlier run.
 - **Autostep runs again, stops half-way, or meets an old or empty state file:** a step is written down as done
   (`stateDir/autostep.json`, `{version, lastSweepAt, done: {"<pr>@<head>:<step>[:r<round>]": when}}`) only after
   all its items were queued or its label added. The item ids come from the pull request, head and step, so a step
@@ -798,6 +876,16 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   an older filler (no `prompt`) is checked as a new start before it is asked again.
 - **PR closed:** `pr-green` and `pr-merged` items wait with a log line ("closed without a merge"). Delete them
   by hand.
+- **Items of another repository (`repo`):** an old item, record or marker without `repo` is the config's
+  repository, so it reads, matches and is placed exactly as before; old fix-red ids, `fix-red.json` keys and
+  autostep state are unchanged. A repository gh cannot read holds only its items (each logged once, kept) and stops
+  nothing else; a run that reads it again logs nothing new. One PR number in two repositories is two PRs: each run
+  reads each (repository, number) once, fix-red ids and state keys carry the repository, and a writer of one
+  repository never holds back another's fix-red, autostep step or catch-up rebase. The filler running twice changes
+  nothing here (one run at a time, ids per repository and head). An item whose `repo` no machine has a project
+  for waits in the queue with each machine's reason; `add` refuses it at once. A start left in flight is asked again
+  only on its machine with its request id (T3 answers the task it already started), so a `projects` change made
+  meanwhile never starts it a second time elsewhere.
 - **Parent thread gone, or settled by hand (handed over):** only the items that report to it stop. They stay in the
   queue, logged once with the reason ("set parentThreadId (the item's, or the config's for items without one) to
   the thread that runs now"); every other parent's items go on in the same run. Its children still hold their

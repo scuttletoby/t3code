@@ -1,14 +1,14 @@
 /**
- * Fork (prompt mirror): the prompt mirror's shape, written once. `GET /api/fork/prompt-mirror` lists
- * what a parent thread's open delegated tasks wait on as read-only cards (machine, kind, label,
- * status); the server writes it (apps/server/src/fork/promptMirror.ts) and the web reads it
- * (apps/web/src/components/fork/promptMirror). No secret value, pairing code or answer is in it.
+ * Fork (prompt mirror): the shapes of `GET /api/fork/prompt-mirror` (a thread's cards: its tasks'
+ * prompts and the prompt index's) and `GET /api/fork/prompt-index` (every open prompt with the
+ * thread that shows it). Written by apps/server/src/fork, read by the web. Never a value.
  */
 import * as Schema from "effect/Schema";
 
 import { EnvironmentId, NodeId, ThreadId } from "./baseSchemas.ts";
 
 export const PROMPT_MIRROR_PATH = "/api/fork/prompt-mirror";
+export const PROMPT_INDEX_PATH = "/api/fork/prompt-index";
 
 export const MirrorKind = Schema.Literals(["question", "approval", "secret", "pairing"]);
 export type MirrorKind = typeof MirrorKind.Type;
@@ -23,21 +23,26 @@ export const MirrorUnknownReason = Schema.Literals([
 ]);
 export type MirrorUnknownReason = typeof MirrorUnknownReason.Type;
 
-/** One card: a prompt that is open, or a task whose prompts are not known now. */
+/**
+ * One card: a prompt that is open, one last seen open on a machine that is offline now, or a task
+ * whose prompts are not known now.
+ */
 export const MirrorEntry = Schema.Struct({
-  taskId: NodeId,
-  /** The task's title or prompt, short. */
+  /** `null`: a thread's own prompt (the prompt index), not a delegated task's. */
+  taskId: Schema.NullOr(NodeId),
+  /** The task's (or, with no task, the thread's) title or prompt, short. */
   task: Schema.NullOr(Schema.String),
   /** `null`: this machine. */
   machine: Schema.NullOr(Schema.Struct({ environmentId: EnvironmentId, label: Schema.String })),
-  /** The task's thread, on its machine: where the prompt is answered. */
+  /** The asking thread (the task's), on its machine: where the prompt is answered. */
   childThreadId: ThreadId,
   /** The prompt's id on its machine (request or card); `null` when not known. */
   promptId: Schema.NullOr(Schema.String),
   kind: Schema.NullOr(MirrorKind),
   /** A secret's or pairing card's label, an approval's kind; never a value. */
   label: Schema.NullOr(Schema.String),
-  status: Schema.Literals(["open", "unknown"]),
+  /** `offline`: open when its machine last answered; it cannot be answered until it is back. */
+  status: Schema.Literals(["open", "unknown", "offline"]),
   reason: Schema.NullOr(MirrorUnknownReason),
 });
 export type MirrorEntry = typeof MirrorEntry.Type;
@@ -47,3 +52,19 @@ export const PromptMirror = Schema.Struct({
   entries: Schema.Array(MirrorEntry),
 });
 export type PromptMirror = typeof PromptMirror.Type;
+
+/** Where a prompt shows: a thread, by its machine; `null`: no thread, the "Waiting on you" list. */
+export const PromptIndexReading = Schema.NullOr(
+  Schema.Struct({
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    /** The thread's title, when it is on the machine that answered. */
+    title: Schema.NullOr(Schema.String),
+  }),
+);
+export type PromptIndexReading = typeof PromptIndexReading.Type;
+
+export const PromptIndex = Schema.Struct({
+  entries: Schema.Array(Schema.Struct({ entry: MirrorEntry, reading: PromptIndexReading })),
+});
+export type PromptIndex = typeof PromptIndex.Type;

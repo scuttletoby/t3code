@@ -12,6 +12,7 @@ import {
   type WaitForSettings,
   WaitCheck as WaitCheckSchema,
 } from "@t3tools/contracts/waitFor";
+import { agentSlotsMode } from "@t3tools/shared/agentSlots";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
@@ -192,19 +193,43 @@ export function waitForDescription(settings: WaitForSettings): string {
 }
 
 export function agentSlotsSummary(settings: AgentSlotsSettings): string {
-  if (!settings.enabled) return "Off";
+  const enforce = agentSlotsMode(settings) === "enforce";
+  if (!settings.enabled) {
+    return enforce ? "On: capacity rule" : "Off";
+  }
   const accounts = Object.values(settings.maxPerAccount).filter((limit) => limit > 0).length;
   const parts = [
     ...(settings.maxPerMachine > 0 ? [`${settings.maxPerMachine} per machine`] : []),
     ...(accounts > 0 ? [`${accounts} ${accounts === 1 ? "account" : "accounts"} limited`] : []),
     ...(settings.minFreeMemoryMb > 0 ? [`${settings.minFreeMemoryMb} MB floor`] : []),
+    ...(enforce ? ["capacity rule"] : []),
   ];
   return parts.length === 0 ? "On, no limit set" : `On: ${parts.join(" · ")}`;
 }
 
+export function agentSlotsSwitchLabel(settings: AgentSlotsSettings, mixed = false): string {
+  if (!mixed && agentSlotsMode(settings) === "enforce") {
+    return settings.enabled
+      ? "Limit running agents with typed caps (capacity rule also active)"
+      : "Apply typed agent slot limits (capacity rule stays active)";
+  }
+  return "Limit running agents";
+}
+
 export function agentSlotsDescription(settings: AgentSlotsSettings): string {
+  const enforce = agentSlotsMode(settings) === "enforce";
   if (!settings.enabled) {
+    if (enforce) {
+      return `Typed limits below are off, but mode is set to "enforce", so the capacity rule still refuses new sub-agents when the machine is full. Set mode to "fixed" or "observe" in settings.json to let every sub-agent start. Running agents are never stopped. ${defaultIs("agentSlots")}`;
+    }
     return `On: a new sub-agent is refused while a limit below is reached, and the agent can wait for a free slot. Off: every sub-agent starts. Running agents are never stopped. ${defaultIs("agentSlots")}`;
+  }
+  if (enforce) {
+    const accounts = Object.values(settings.maxPerAccount).filter((limit) => limit > 0).length;
+    const hasTyped = settings.maxPerMachine > 0 || accounts > 0 || settings.minFreeMemoryMb > 0;
+    return hasTyped
+      ? `On: a new sub-agent is refused while a limit below is reached or the capacity rule ("enforce") says the machine is full, and the agent can wait for a free slot. Running agents are never stopped. ${defaultIs("agentSlots")}`
+      : `On: mode is set to "enforce", so the capacity rule refuses new sub-agents when the machine is full even with no typed limit below. Running agents are never stopped. ${defaultIs("agentSlots")}`;
   }
   return agentSlotsSummary(settings) === "On, no limit set"
     ? `On, but no limit is set, so every sub-agent still starts. Set a limit below. ${defaultIs("agentSlots")}`

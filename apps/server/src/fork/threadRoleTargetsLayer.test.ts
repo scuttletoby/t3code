@@ -129,11 +129,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
       return JSON.parse(yield* fs.readFileString(config.settingsPath)) as Record<string, unknown>;
     });
 
+    const INITIAL_SETTINGS = { assistant: { enabled: false } };
+
     const loadThenSave = (patch: unknown) =>
       Effect.gen(function* () {
         const config = yield* ServerConfig.ServerConfig;
         const fs = yield* FileSystem.FileSystem;
-        yield* fs.writeFileString(config.settingsPath, "{}");
+        yield* fs.writeFileString(config.settingsPath, JSON.stringify(INITIAL_SETTINGS));
         const service = yield* ServerSettingsModule.ServerSettingsService;
         yield* service.getSettings;
         return yield* service.updateSettings(decodePatch(patch));
@@ -144,7 +146,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         const error = yield* loadThenSave(patch).pipe(Effect.flip);
         assert.instanceOf(error, ServerSettingsError);
         assert.instanceOf(error.cause, ForkSettingsWriteError);
-        assert.deepStrictEqual(yield* readFile, {});
+        assert.deepStrictEqual(yield* readFile, INITIAL_SETTINGS);
         return (error.cause as Error).message;
       });
 

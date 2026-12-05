@@ -409,15 +409,22 @@ const failureOf = (
 };
 
 const slots = (agentSlots: DeepPartial<ServerSettingsValue["agentSlots"]>) => ({
-  agentSlots: { enabled: true, ...agentSlots },
+  agentSlots: {
+    enabled: true,
+    mode: "fixed",
+    maxPerMachine: 0,
+    minFreeMemoryMb: 0,
+    ...agentSlots,
+  },
+  waitFor: { enabled: false },
 });
 
 describe("OrchestratorMcpService agent slot gate", () => {
   it.effect("off: neither the projection nor memory is read (T19, fixed mode)", () =>
     Effect.gen(function* () {
       for (const settings of [
-        { agentSlots: { mode: "fixed" } },
-        { agentSlots: { mode: "fixed", maxPerMachine: 1, minFreeMemoryMb: 1 } },
+        { agentSlots: { enabled: false, mode: "fixed" } },
+        { agentSlots: { enabled: false, mode: "fixed", maxPerMachine: 1, minFreeMemoryMb: 1 } },
       ]) {
         const world = newWorld();
         world.running = [{ id: "busy", instanceId: MAIN }];
@@ -433,13 +440,15 @@ describe("OrchestratorMcpService agent slot gate", () => {
     }),
   );
 
-  it.effect("off without a mode (the default): delegates as before, never reads memory", () =>
+  it.effect("off in observe mode: delegates as before, never reads memory", () =>
     Effect.gen(function* () {
       const world = newWorld();
       world.running = [{ id: "busy", instanceId: MAIN }];
       world.freeMemoryBytes = 0;
       const result = yield* delegate("slot-observe").pipe(
-        Effect.provide(serverLayer(world, {}, roomy)),
+        Effect.provide(
+          serverLayer(world, { agentSlots: { enabled: false, mode: "observe" } }, roomy),
+        ),
       );
       // The rule only observes, off the decision path (see slots/SlotObserver.test.ts).
       assert.strictEqual(result._tag, "Success");
@@ -1019,7 +1028,7 @@ describe("create_threads through the agent slot gate", () => {
         world.running = [{ id: "busy", instanceId: MAIN }];
         // Off (fixed mode, as in T19 above), or on with a limit but no gate on the server.
         const settings = options.withGate
-          ? { agentSlots: { mode: "fixed" as const, maxPerMachine: 1 } }
+          ? { agentSlots: { enabled: false, mode: "fixed" as const, maxPerMachine: 1 } }
           : slots({ maxPerMachine: 1 });
         const result = yield* createThreads("create-off", ["Work on it."]).pipe(
           Effect.provide(serverLayer(world, settings, roomy, options)),

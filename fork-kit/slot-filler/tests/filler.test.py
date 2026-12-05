@@ -158,7 +158,9 @@ class FakeApi:
 class FakeWorld:
     def __init__(self):
         self.api = FakeApi()
-        self.prs = {}           # n -> {'state', 'headRefOid', 'checks': [..]}
+        self.prs = {}           # n -> {'state', 'headRefOid', 'checks': [..]} (the config's repo, and any other)
+        self.repos = {}         # another repo (owner/name) -> its own {n -> PR}, read only when gh names it
+        self.unreadable = set() # repos gh's token cannot read
         self.gh_calls = []
         self.gh_down = False
         self.files_down = False   # gh cannot list a pull request's files
@@ -175,6 +177,7 @@ class FakeWorld:
         self.token_fp = 'sha256:aaaaaaaaaaaa'   # this machine's token fingerprint (None: gh has no token)
         self.probe_answer = None                # the push probe's answer (True, False, None: unknown)
         self.probes = []                        # the machine of every push probe
+        self.refs = []                          # GitHub's recovery/* branches (matching-refs rows)
 
     def fingerprint(self):
         return self.token_fp
@@ -193,14 +196,25 @@ class FakeWorld:
         self.scope_reads += 1
         return self.token_scopes
 
+    def prs_of(self, args):
+        """The PRs of the repo gh is asked about (`-R owner/name` or `repos/owner/name/...`)."""
+        m = re.match(r'^repos/([^/]+/[^/]+)/', args[1]) if len(args) > 1 else None
+        repo = args[args.index('-R') + 1] if '-R' in args else m.group(1) if m else ''
+        if repo in self.unreadable:
+            raise RuntimeError(f'gh: GraphQL: Could not resolve to a Repository with the name {repo!r}')
+        return self.repos.get(repo, self.prs)
+
     def gh(self, args):
         self.gh_calls.append(args)
         if self.gh_down:
             raise RuntimeError('gh: could not connect')
+        if len(args) > 1 and '/git/matching-refs/heads/recovery/' in args[1]:
+            return list(self.refs)
+        prs = self.prs_of(args)
         if args[0] == 'pr':
             if self.files_down and 'files' in args:
                 raise RuntimeError('gh: HTTP 502')
-            p = self.prs[int(args[2])]
+            p = prs[int(args[2])]
             return {'state': p['state'], 'headRefOid': p['headRefOid'], 'isDraft': p.get('draft', False),
                     'labels': [{'name': x} for x in p.get('labels', [])],
                     'files': [{'path': x} for x in p.get('files', [])]}
@@ -216,7 +230,7 @@ class FakeWorld:
                     'head': {'sha': p['headRefOid'], 'repo': {'full_name': p.get('headRepo', 'example/app')}},
                     'base': {'repo': {'full_name': 'example/app'}},
                     'labels': [{'name': x} for x in p.get('labels', [])]}
-        for n, p in self.prs.items():
+        for n, p in prs.items():
             if f'/commits/{p["headRefOid"]}/' in args[1]:
                 return p.get('checks', [])
         return []
@@ -1028,6 +1042,136 @@ class LinkedMachines(Base):
         self.assertIn('w3', self.started_ids())
 
 
+class OtherRepos(Base):
+    """An item's own `repo` (owner/name, default: the config's): its PRs are read there, and a machine runs it only
+    in its project for that repo, never in another project (the 12-05 writer that landed in an empty project)."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['machines']['north']['projects'] = {'example/app': 'project-app', 'example/lib': 'project-lib'}
+
+    def test_an_item_without_repo_reads_the_configs_repo_as_before(self):
+        self.w.prs[7] = green()
+        self.item('w1', readyWhen={'type': 'pr-green', 'pr': 7})
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(self.w.gh_calls[0][:5], ['pr', 'view', '7', '-R', 'example/app'])
+        self.assertTrue(self.w.gh_calls[1][1].startswith('repos/example/app/commits/'))
+
+    def test_one_pr_number_in_two_repos_is_two_prs(self):
+        self.w.prs[7] = red()                                    # example/app#7: red
+        self.w.repos['example/lib'] = {7: green(HEAD2)}          # example/lib#7: green
+        self.item('app7', readyWhen={'type': 'pr-green', 'pr': 7})
+        self.item('lib7', readyWhen={'type': 'pr-green', 'pr': 7}, repo='Example/Lib')   # GitHub ignores case
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['lib7'])
+        self.assertTrue(any('waiting app7: PR #7 fork-ci-result not green on a1b2c3d' in l for l in self.log_lines()))
+        self.assertIn(['pr', 'view', '7', '-R', 'example/lib', '--json', 'state,headRefOid,isDraft,labels'],
+                      self.w.gh_calls)
+
+    def test_a_repo_gh_cannot_read_holds_only_its_item_and_is_logged_once(self):
+        self.w.unreadable.add('example/private')
+        self.item('p1', readyWhen={'type': 'pr-merged', 'pr': 7}, repo='example/private')
+        self.item('w1')
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.started_ids(), ['w1'])
+        lines = self.log_lines()
+        hold = [l for l in lines if 'waiting p1: PR example/private#7 unreadable (gh: GraphQL: Could not resolve' in l]
+        self.assertEqual(len(hold), 1)
+        self.assertIn("can gh's token here read example/private?", hold[0])
+        self.assertEqual(self.run_filler(), 0)                    # runs again: nothing new
+        self.assertEqual(self.log_lines(), lines)
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'p1.json')))
+
+    def test_a_repo_that_is_not_owner_name_is_refused_and_kept(self):
+        self.item('bad', repo='example')
+        self.run_filler()
+        self.assertTrue(any('refused bad.json: "repo" must be owner/name' in l for l in self.log_lines()))
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'bad.json')))
+
+    def test_an_item_without_pr_goes_to_its_repos_project_on_a_linked_machine(self):
+        self.cfg['machines']['north']['maxWriters'] = 2
+        self.item('w-app', machines=['north'])                    # no pr, no repo: the config's repo
+        self.item('w-lib', machines=['north'], repo='example/lib')
+        self.run_filler()
+        targets = {b['task']['title']: b['task']['target'] for b in self.w.api.starts}
+        self.assertEqual(targets['Task w-app']['projectId'], 'project-app')
+        self.assertEqual(targets['Task w-lib']['projectId'], 'project-lib')
+
+    def test_a_linked_machine_without_the_repos_project_is_skipped_never_another_project(self):
+        self.cfg['machines']['north']['projects'] = {'example/lib': 'project-lib'}   # nothing of example/app there
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.item('w-app', machines=['north'])
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(any('waiting w-app' in l and 'north has no project for example/app (its "projects")' in l
+                            for l in self.log_lines()))
+
+    def test_a_child_here_runs_only_for_its_parents_repo(self):
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.item('w-lib', machines=['local'], repo='example/lib')
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(any("local runs a child in its parent thread's project (example/app), not one of example/lib"
+                            in l for l in self.log_lines()))
+        self.cfg['parents'] = [{'id': 'thread-lib', 'name': 'lib', 'repo': 'example/lib'}]
+        self.w.api.own = {'thread-lib': []}
+        self.item('w-lib2', machines=['local'], repo='example/lib', parentThreadId='thread-lib')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w-lib2'])
+        self.assertNotIn('projectId', self.w.api.starts[0]['task']['target'])
+
+    def test_an_old_linked_machine_sends_no_project_only_for_an_item_of_its_parents_repo(self):
+        del self.cfg['machines']['north']['projects']             # an old entry: neither projects nor projectId
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['parents'] = [{'id': 'thread-lib', 'name': 'lib', 'repo': 'example/lib'}]
+        self.w.api.own = {'thread-lib': []}
+        # example/app's item under lib's parent: with no projectId T3 would run it in lib's checkout there
+        self.item('w-app-lib', machines=['north'], parentThreadId='thread-lib')
+        self.item('w-app', machines=['north'])                    # the config's parent: none sent, as before
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w-app'])
+        self.assertNotIn('projectId', self.w.api.starts[0]['task']['target'])
+        self.assertTrue(any('waiting w-app-lib' in l and 'north has no project for example/app (its "projects")'
+                            in l for l in self.log_lines()))
+
+    def test_the_servers_machine_sends_its_project_id_only_for_the_configs_repo(self):
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.cfg['machines']['local'].update(projectId='project-app', maxAgents=2)
+        self.cfg['parents'] = [{'id': 'thread-lib', 'name': 'lib', 'repo': 'example/lib'}]
+        self.w.api.own = {'thread-lib': []}
+        self.item('w-lib', machines=['local'], repo='example/lib', parentThreadId='thread-lib')
+        self.item('w-app', machines=['local'])
+        self.run_filler()
+        targets = {b['task']['title']: b['task'].get('target') or {} for b in self.w.api.starts}
+        self.assertNotIn('projectId', targets['Task w-lib'])      # T3 refuses another project for a local child
+        self.assertEqual(targets['Task w-app'].get('projectId'), 'project-app')
+
+    def test_the_pacing_gate_gets_no_pr_number_of_another_repo(self):
+        self.w.prs[42] = green()
+        self.w.repos['example/lib'] = {41: green()}
+        self.item('lib', machines=['north'], repo='example/lib', pr=41)
+        self.item('app', machines=['local'], pr=42)
+        self.run_filler()
+        bodies = {b['task']['title']: b for b in self.w.api.starts}
+        self.assertNotIn('issue', bodies['Task lib'])
+        self.assertEqual(bodies['Task app']['issue'], 42)
+
+    def test_config_projects_only_on_a_linked_machine_and_owner_name_repos(self):
+        for name, bad in (('local', {'projects': {'example/app': 'p'}}),     # a child here: its parent's project
+                          ('north', {'projects': {'example': 'p'}}),
+                          ('north', {'projects': {'example/app': ''}})):
+            with self.subTest(bad=bad):
+                cfg = json.loads(json.dumps(self.cfg))
+                cfg['machines'][name].update(bad)
+                with self.assertRaises(sf.ConfigError):
+                    sf.load_config(self.write('cfg.json', json.dumps(cfg)))
+        with self.assertRaises(sf.ConfigError):
+            sf.load_config(self.write('cfg.json', json.dumps(dict(self.cfg, parents=[
+                {'id': 'thread-lib', 'repo': 'lib'}]))))
+
+
 class ReadyWhen(Base):
     def setUp(self):
         super().setUp()
@@ -1724,6 +1868,14 @@ class AddItem(Base):
         rec.pop('itemAsked')                                       # a record from before itemAsked: picks skipped
         sf.write_json(done, rec)
         self.assertEqual(self.add(dict(it, model='other-model'))[0], 0)
+
+    def test_an_item_of_a_repo_no_machine_has_a_project_for_is_refused(self):
+        rc, out, err = self.add(self.spec('lib1', repo='example/lib'))
+        self.assertEqual((rc, out), (3, ''))
+        self.assertIn('no machine can run an item of example/lib: local runs a child in its parent thread', err)
+        self.assertIn('north has no project for example/lib', err)
+        self.cfg['machines']['north']['projects'] = {'example/lib': 'project-lib'}
+        self.assertEqual(self.add(self.spec('lib2', repo='example/lib'))[0], 0)
 
     def test_an_item_no_allowed_machine_can_run_is_refused(self):
         # Q: is an item refused at add when its provider, jobKind or needs leave no allowed machine that could run
@@ -2896,6 +3048,26 @@ class Autostep(Base):
         self.run_filler()
         self.assertEqual([i for i in self.ids() if i.startswith('auto-')], [])
 
+    def test_hand_work_of_another_repository_holds_no_step(self):
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.item('w-fix-7-ci', title='Fix the CI of #7', pr=7, repo='example/lib')   # example/lib#7, not ours
+        self.item('w-fix-8-ci', title='Fix the CI of #8', pr=8, repo='Example/App')   # ours, in other case
+        self.w.api.live = [{'taskId': 'task-h', 'status': 'running', 'live': True,
+                            'title': 'Fix the red CI of example/lib#9 (abc1234)'}]   # example/lib#9, not ours
+        fail = {'type': 'fix', 'failing': []}
+        self.w.api.steps = [row(7, fail), row(8, fail), row(9, fail)]
+        self.run_filler()
+        self.assertEqual([i for i in self.ids() if i.startswith('auto-')], [f'auto-7-{H7}-fix', f'auto-9-{H7}-fix'])
+
+    def test_an_item_reads_its_pull_request_again_in_autosteps_repository(self):
+        self.cfg['autostep']['repository'] = 'example/lib'
+        self.w.repos['example/lib'] = {7: green()}
+        del self.w.prs[7]                                        # example/app has no #7
+        self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [f'auto-7-{H7}-lens-r1-code-opus'])
+
     def test_a_catch_up_rebase_writer_holds_the_autostep_rebase_and_the_reverse(self):
         rebase = {'type': 'rebase', 'why': 'conflicts with its base', 'conflicting': True}
         # catch-up-rebase queued and ran its writer for this head already (#1268): no second writer
@@ -3245,7 +3417,7 @@ class AnyMachine(Base):
         sent = [b['task']['task'] for b in self.w.api.starts if not b.get('lookupOnly')]
         self.assertEqual(len(sent), 2)
         self.assertEqual(sent[0], sent[1])
-        self.assertLessEqual(len(sent[1]), sf.MAX_INLINE + len(sf.INLINE_TASK) + 200)
+        self.assertLessEqual(len(sent[1]), sf.MAX_INLINE + len(sf.INLINE_TASK) + len(sf.writer_safety('w1')) + 200)
         self.assertEqual(len(self.w.api.by_request), 1)
         self.assertEqual(self.started_ids(), ['w1'])
         self.assertEqual(self.inflight(), [])
@@ -3785,6 +3957,45 @@ class FixRed(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d', 'w-fix-7'])
 
+    def test_a_red_pr_of_another_repo_gets_its_own_fix_red_writer_never_confused_with_ours(self):
+        self.cfg['machines']['north'].update(maxAgents=2, projects={'example/lib': 'project-lib'})
+        self.w.prs[7] = green()                                  # example/app#7: green
+        self.w.repos['example/lib'] = {7: red()}                 # example/lib#7: red
+        self.item('lib7', readyWhen={'type': 'pr-green', 'pr': 7}, repo='example/lib')
+        self.item('w-fix-7')                                     # works on example/app#7, not on example/lib#7
+        self.run_filler()
+        iid = 'fix-red-example.lib-7-a1b2c3d'
+        self.assertIn(iid, self.started_ids())
+        rec = self.started(iid)
+        self.assertEqual((rec['repo'], rec['pr'], rec['title']),
+                         ('example/lib', 7, 'Fix the red CI of example/lib#7 (a1b2c3d)'))
+        self.assertIn(') in example/lib.', self.text(rec['brief']))
+        start = [b for b in self.w.api.starts if b['task']['title'] == rec['title']][0]
+        self.assertEqual(start['task']['target']['projectId'], 'project-lib')
+        self.assertNotIn('issue', start)                         # #7 of the parent's repo is another PR
+        self.run_filler()
+        self.run_filler()                                        # runs again: never a second one
+        self.assertEqual([i for i in self.started_ids() if i.startswith('fix-red')], [iid])
+
+    def test_a_writer_holds_back_only_the_fix_red_of_its_own_repo(self):
+        self.cfg['machines']['north'].update(maxAgents=2, projects={'example/lib': 'project-lib'})
+        self.w.prs[7] = red()
+        self.w.repos['example/lib'] = {7: red()}
+        self.item('lib7', readyWhen={'type': 'pr-green', 'pr': 7}, repo='example/lib')
+        self.item('w-fix-7', repo='example/lib')                 # works on example/lib#7 only
+        self.run_filler()
+        self.assertIn('fix-red-7-a1b2c3d', self.started_ids())
+        self.assertFalse(any(i.startswith('fix-red-example.lib') for i in self.queued_ids() + self.started_ids()))
+        self.assertTrue(any('not queueing a fix-red writer for PR example/lib#7: queued w-fix-7 works on it' in l
+                            for l in self.log_lines()))
+
+    def test_a_live_child_named_owner_name_n_holds_back_only_that_repos_pr(self):
+        self.w.prs[7] = red()
+        self.w.api.live.append({'taskId': 'task-lib', 'status': 'running', 'live': True,
+                                'title': 'Fix the red CI of example/lib#7 (abc1234)'})   # not example/app#7
+        self.run_filler()
+        self.assertIn('fix-red-7-a1b2c3d', self.started_ids())
+
     def test_two_items_waiting_on_one_pr_get_one_writer_on_their_machines_above_every_lens(self):
         self.w.prs[7] = red()
         self.w.prs[8] = pending(HEAD2)
@@ -4057,6 +4268,33 @@ class FixRed(Base):
 
 
 MUTATIONS = {
+    'repos: one PR number in two repos is two PRs': (
+        'key = (repo.lower(), n)', 'key = n', 'OtherRepos.test_one_pr_number_in_two_repos_is_two_prs'),
+    'repos: a machine without the project of the repo is skipped': (
+        "        _, why = self.project_on(name, it)\n        if why:\n            return why\n", "",
+        'OtherRepos.test_a_linked_machine_without_the_repos_project_is_skipped_never_another_project'),
+    'repos: the pacing gate gets only numbers of the parent repo': (
+        ' and same_repo(self.item_repo(it), self.parent_repo(parent))', '',
+        'OtherRepos.test_the_pacing_gate_gets_no_pr_number_of_another_repo'),
+    'repos: an old linked machine sends no project only for its parent\'s repo': (
+        "if config_repo and 'projects' not in m and same_repo(repo, own):", "if config_repo and 'projects' not in m:",
+        'OtherRepos.test_an_old_linked_machine_sends_no_project_only_for_an_item_of_its_parents_repo'),
+    'repos: the server\'s machine sends its projectId only for the config\'s repo': (
+        "(m.get('projectId') if config_repo else None)", "m.get('projectId')",
+        'OtherRepos.test_the_servers_machine_sends_its_project_id_only_for_the_configs_repo'),
+    'repos: a child named owner/name#n holds back only that repo\'s fix-red': (
+        "title_names_pr(title, n, repo):", "title_names_pr(title, n):",
+        'FixRed.test_a_live_child_named_owner_name_n_holds_back_only_that_repos_pr'),
+    'repos: a child named owner/name#n holds back only that repo\'s step': (
+        "PR_REF_RE.findall(without_other_repos(it.get('title'), repo))",
+        "PR_REF_RE.findall(str(it.get('title') or ''))",
+        'Autostep.test_hand_work_of_another_repository_holds_no_step'),
+    'autostep: an item reads its pull request in autostep\'s repository': (
+        "p = self.pr(n, (self.autostep_cfg()[0] or {}).get('repository'))", "p = self.pr(n)",
+        'Autostep.test_an_item_reads_its_pull_request_again_in_autosteps_repository'),
+    'repos: a writer holds back only the fix-red of its own repo': (
+        "if self.item_repo(it) != repo or it.get('kind') == 'lens' or (", "if it.get('kind') == 'lens' or (",
+        'FixRed.test_a_red_pr_of_another_repo_gets_its_own_fix_red_writer_never_confused_with_ours'),
     'memory: no count cap without maxAgents': (
         "if 'maxAgents' in m and c['agents'] >= int(m['maxAgents']):", "if c['agents'] >= int(m.get('maxAgents', 0)):",
         'Memory.test_no_count_cap_without_max_agents'),
@@ -4112,11 +4350,20 @@ MUTATIONS = {
     'workflowPush: scopes are kept, not asked every pass': (
         "ttl = CAPS_TTL_S if c.get('canPushWorkflows') in (True, False) else CAPS_RETRY_S", "ttl = 0",
         'Memory.test_a_workflow_writer_goes_only_where_the_token_can_push_workflows'),
+    'recovery: a writer on another machine gets the push-safety text': (
+        "                prompt += writer_safety(it['id'])\n", "                pass\n",
+        'Memory.test_a_writer_on_another_machine_is_told_to_push_early_and_how_to_save_refused_work'),
+    'recovery: a refused machine takes no workflow item while its token is the same': (
+        "and c.get('refusedToken') == tok):", "and False):",
+        'Memory.test_a_recovery_branch_tells_the_parent_once_and_keeps_workflow_items_off_that_machine'),
+    'recovery: the parent is told once per branch tip': (
+        "            if seen.get(iid) != sha:\n", "            if True:\n",
+        'Memory.test_a_recovery_branch_tells_the_parent_once_and_keeps_workflow_items_off_that_machine'),
     'workflowPush: a brief that names .github/workflows/ needs it': (
         "        if WORKFLOWS_PATH.rstrip('/') in text:\n", "        if False:\n",
         'Memory.test_a_writer_whose_brief_names_workflows_skips_a_machine_that_cannot_and_lands_on_one_that_can'),
     'workflowPush: an item whose PR changes workflows needs it': (
-        "            if self.workflow_answers[n] is not False:\n", "            if False:\n",
+        "            if self.workflow_answer(n, self.item_repo(it)) is not False:\n", "            if False:\n",
         'Memory.test_a_writer_whose_pr_changes_workflows_waits_while_no_machine_can_push_them'),
     'workflowPush: a new token is measured again': (
         "c.get('token') == fp and isinstance(at", "isinstance(at",
@@ -4500,7 +4747,7 @@ MUTATIONS = {
         "        sp = ['~', self.q, self.state] + (sp or [])\n",
         'AnyMachine.test_server_only_paths_can_be_configured'),
     'no account there is not waiting work there': (
-        "        if not self.accounts_on(name, it):\n            return False\n        try:\n", "        try:\n",
+        " or not self.accounts_on(name, it):\n", ":\n",
         'AnyMachine.test_an_item_with_no_account_there_is_not_waiting_work_for_the_idle_alarm'),
     'a brief refused there is not waiting work there': (
         "            self.body(it, name, '', '', target={'providerInstanceId': 'check'} if job_kind_of(it) is not None else None)\n",
@@ -4544,8 +4791,7 @@ MUTATIONS = {
         "            if False:\n                self.note(key, f'not queueing",
         'FixRed.test_a_queued_or_live_writer_on_the_pr_holds_it_back'),
     'fix-red: an item that waits on the PR does not work on it': (
-        "if it.get('kind') == 'lens' or (rw.get('type') in ('pr-green', 'pr-merged') and rw.get('pr') == n):",
-        "if it.get('kind') == 'lens':",
+        "        rw.get('type') in ('pr-green', 'pr-merged') and rw.get('pr') == n):", "        False):",
         'FixRed.test_two_items_waiting_on_one_pr_get_one_writer_on_their_machines_above_every_lens'),
     'fix-red: one per head': (
         "(a new head gets a new one)' if iid in runs else", "(a new head gets a new one)' if False else",
@@ -4558,13 +4804,13 @@ MUTATIONS = {
         "        return 'failure'\n",
         'FixRed.test_pending_green_or_no_waiter_queues_nothing'),
     'fix-red: a rerun makes it wait': (
-        "                return None if self.ci_failed(n) else", "                return None if True else",
+        "return None if self.ci_failed(n, repo) else", "return None if True else",
         'FixRed.test_a_rerun_keeps_it_waiting_and_green_or_a_new_head_or_a_closed_pr_cancels_it'),
     'fix-red: green, moved or closed cancels ours': (
         "            if why:\n                self.cancel_fix_red(path, it, iid, why)\n", "",
         'FixRed.test_a_rerun_keeps_it_waiting_and_green_or_a_new_head_or_a_closed_pr_cancels_it'),
     'fix-red: a start in flight is never cancelled': (
-        "if not m or not isinstance(fx, dict) or iid in pinned:", "if not m or not isinstance(fx, dict):",
+        "if not ref or not isinstance(fx, dict) or iid in pinned:", "if not ref or not isinstance(fx, dict):",
         'FixRed.test_a_start_in_flight_or_unreadable_github_is_never_cancelled'),
     'fix-red: above every lens': (
         "priority = max(num(fr.get('priority')) or 0, max(prios) + 1 if prios else 0)",
@@ -4588,8 +4834,8 @@ MUTATIONS = {
         "        return path\n",
         'FixRed.test_a_stop_during_our_cancel_and_old_unmarked_cancelled_files'),
     'fix-red: a child titled PR n or pull/n': (
-        "    return re.search(rf'(#|\\bpull/|\\bPR\\s+#?){n}(?![0-9])', str(title or '')) is not None\n",
-        "    return re.search(rf'#{n}(?![0-9])', str(title or '')) is not None\n",
+        "    return re.search(rf'(#|\\bpull/|\\bPR\\s+#?){n}(?![0-9])', title) is not None\n",
+        "    return re.search(rf'#{n}(?![0-9])', title) is not None\n",
         'FixRed.test_a_hand_started_child_named_pr_n_or_pull_n_holds_it_back'),
     'the readyWhen refusal names pr-red': (
         '"pr-green"|"pr-merged"|"pr-red","pr":<n>}', '"pr-green"|"pr-merged","pr":<n>}',
@@ -4935,6 +5181,39 @@ class Memory(Base):
         self.w.token_fp = 'sha256:aaaaaaaaaaaa'
         self.w.now = lambda: NOW + datetime.timedelta(hours=7)   # the same token's yes, past its age: no scope label
         self.assertEqual(probe(label=True)[1], 'github-token:sha256:aaaaaaaaaaaa\n')
+
+    def test_a_writer_on_another_machine_is_told_to_push_early_and_how_to_save_refused_work(self):
+        self.item('w-far', machines=['north'])
+        self.item('w-here', machines=['local'])
+        self.item('lens-far', kind='lens', machines=['north'])
+        self.run_filler()
+        tasks = {b['task']['title']: b['task']['task'] for b in self.w.api.starts if not b.get('lookupOnly')}
+        self.assertIn('Push your branch early and often', tasks['Task w-far'])
+        self.assertIn('git push --force-with-lease="refs/heads/recovery/w-far:$old"', tasks['Task w-far'])
+        self.assertIn('slot-filler restore w-far', tasks['Task w-far'])
+        self.assertNotIn('Push safety', tasks['Task w-here'])        # its disk is this one: nothing is lost
+        self.assertNotIn('Push safety', tasks['Task lens-far'])      # a lens pushes nothing
+
+    def test_a_recovery_branch_tells_the_parent_once_and_keeps_workflow_items_off_that_machine(self):
+        self.w.api.mem['env-north']['labels'] = ['github-scope:workflow', 'github-token:sha256:cccccccccccc']
+        self.write('queue/started/w0.json', json.dumps({'id': 'w0', 'kind': 'writer', 'machine': 'north',
+                                                        'taskId': 'task-0', 'parentThreadId': 'thread-sub',
+                                                        'startedAt': '2026-11-21T11:00:00Z'}))
+        self.w.refs = [{'ref': 'refs/heads/recovery/w0', 'object': {'sha': 'a' * 40}},
+                       {'ref': 'refs/heads/recovery/not-ours', 'object': {'sha': 'b' * 40}}]
+        self.item('w1', needs=['workflowPush'])
+        self.run_filler()
+        self.assertEqual([(p, r) for p, r, _ in self.w.api.notified], [('thread-sub', 'recovery:w0:' + 'a' * 12)])
+        self.assertIn('run `slot-filler restore w0`', self.w.api.notified[0][2])
+        self.assertNotIn('w1', self.started_ids())       # north's push was refused with the token it still has
+        self.assertTrue(any('north cannot push workflow files (a push of its writer was refused' in l
+                            for l in self.log_lines()))
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=6)
+        self.run_filler()
+        self.assertEqual(len(self.w.api.notified), 1)    # the same tip: told once
+        self.w.api.mem['env-north']['labels'] = ['github-scope:workflow', 'github-token:sha256:dddddddddddd']
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'north')  # a new token there, measured yes: it may go again
 
     def test_an_item_written_while_a_pass_runs_gets_another_pass_at_once(self):
         self.item('w1')
@@ -5792,6 +6071,117 @@ class WorkflowProbe(unittest.TestCase):
 
     def test_a_remote_that_does_not_answer_is_unknown(self):
         self.assertIsNone(sf.probe_workflow_push(os.path.join(self.tmp, 'missing.git'), self.ref))
+
+
+# What GitHub does for a token without the workflow permission: a new commit that changes .github/workflows/ is refused.
+REFUSE_WORKFLOWS = '''#!/bin/sh
+while read old new ref; do
+  case "$new" in 0000000*) continue;; esac
+  for c in $(git rev-list "$new" --not --all); do
+    if git diff-tree --root --no-commit-id --name-only -r "$c" | grep -q '^\\.github/workflows/'; then
+      echo "refusing to allow a Personal Access Token to create or update workflow without workflow scope" >&2
+      exit 1
+    fi
+  done
+done
+'''
+
+
+class Recovery(unittest.TestCase):
+    """The writer's recovery snippet (from its task text) and `slot-filler restore`, with real git: a bare origin
+    whose hook refuses workflow changes as GitHub does, a writer's clone, and a second clone for the restore."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='slot-filler-recovery-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.origin = os.path.join(self.tmp, 'origin.git')
+        self.writer = os.path.join(self.tmp, 'writer')
+        self.git(self.tmp, 'init', '--bare', '-q', '-b', 'main', self.origin)
+        self.git(self.tmp, 'clone', '-q', self.origin, self.writer)
+        self.write(self.writer, 'README.md', 'one\n')
+        self.git(self.writer, 'add', '-A')
+        self.git(self.writer, 'commit', '-q', '-m', 'one')
+        self.git(self.writer, 'push', '-q', 'origin', 'HEAD:main')
+        self.hook = os.path.join(self.origin, 'hooks', 'pre-receive')
+        with open(self.hook, 'w') as f:
+            f.write(REFUSE_WORKFLOWS)
+        os.chmod(self.hook, 0o755)
+        self.git(self.writer, 'checkout', '-q', '-b', 'fix/ci')
+        self.write(self.writer, '.github/workflows/ci.yml', 'on: push\n')
+        self.git(self.writer, 'add', '-A')
+        self.git(self.writer, 'commit', '-q', '-m', 'ci change')
+        self.head = self.git(self.writer, 'rev-parse', 'HEAD')
+
+    def git(self, cwd, *args, check=True):
+        r = subprocess.run(['git', *args], cwd=cwd, capture_output=True, text=True, env=GIT_ENV)
+        if check and r.returncode:
+            raise AssertionError(f'git {" ".join(args)}: {r.stderr}')
+        return r.stdout.strip() if check else r
+
+    def write(self, root, rel, text):
+        os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+        with open(os.path.join(root, rel), 'w') as f:
+            f.write(text)
+
+    def save(self):
+        return subprocess.run(['sh', '-c', sf.recovery_script('w-fix-9')], cwd=self.writer, capture_output=True,
+                              text=True, env=GIT_ENV)
+
+    def test_a_refused_push_is_saved_as_a_recovery_branch_holding_only_a_valid_bundle(self):
+        self.assertNotEqual(self.git(self.writer, 'push', '-q', 'origin', 'fix/ci', check=False).returncode, 0)
+        r = self.save()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tip = self.git(self.origin, 'rev-parse', 'refs/heads/recovery/w-fix-9')
+        self.assertEqual(self.git(self.origin, 'ls-tree', '-r', '--name-only', tip), 'recovery/fix-ci.bundle')
+        bundle = os.path.join(self.tmp, 'got.bundle')
+        with open(bundle, 'wb') as f:
+            f.write(subprocess.run(['git', 'cat-file', 'blob', f'{tip}:recovery/fix-ci.bundle'], cwd=self.origin,
+                                   capture_output=True, check=True).stdout)
+        self.git(self.origin, 'bundle', 'verify', '-q', bundle)
+        self.assertEqual(self.git(self.origin, 'bundle', 'list-heads', bundle), f'{self.head} refs/heads/fix/ci')
+
+    def test_restore_pushes_the_work_from_a_machine_that_can_and_deletes_the_recovery_branch(self):
+        self.assertEqual(self.save().returncode, 0)
+        os.remove(self.hook)                                  # the restoring machine's token can push workflows
+        other = os.path.join(self.tmp, 'other')
+        self.git(self.tmp, 'clone', '-q', self.origin, other)
+        out = io.StringIO()
+        with patch.dict(os.environ, GIT_ENV):
+            self.assertEqual(sf.restore(other, 'w-fix-9', out), 0, out.getvalue())
+        self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/fix/ci'), self.head)
+        self.assertEqual(self.git(self.origin, 'for-each-ref', 'refs/heads/recovery/'), '')
+        self.assertIn('pushed fix/ci', out.getvalue())
+
+    def test_restore_pushes_only_the_items_own_branch_never_another_one_in_the_bundle(self):
+        self.git(self.writer, 'checkout', '-q', 'main')
+        self.write(self.writer, 'README.md', 'unreviewed\n')
+        self.git(self.writer, 'commit', '-q', '-am', 'on main')
+        self.git(self.writer, 'checkout', '-q', 'fix/ci')
+        main = self.git(self.origin, 'rev-parse', 'refs/heads/main')
+        both = sf.recovery_script('w-fix-9').replace('"$f" "$b"', '"$f" "$b" main')   # a bundle with main too
+        r = subprocess.run(['sh', '-c', both], cwd=self.writer, capture_output=True, text=True, env=GIT_ENV)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        os.remove(self.hook)
+        other = os.path.join(self.tmp, 'other')
+        self.git(self.tmp, 'clone', '-q', self.origin, other)
+        self.git(other, 'update-ref', 'refs/recovered/fix/ci', main)   # left by an earlier restore
+        out = io.StringIO()
+        with patch.dict(os.environ, GIT_ENV):
+            self.assertEqual(sf.restore(other, 'w-fix-9', out), 1, out.getvalue())
+        self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/fix/ci'), self.head)
+        self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/main'), main)
+        self.assertIn('refs/heads/main', out.getvalue())
+        self.assertNotEqual(self.git(self.origin, 'for-each-ref', 'refs/heads/recovery/'), '')
+
+    def test_saving_again_replaces_the_writers_own_stale_recovery_branch(self):
+        self.assertEqual(self.save().returncode, 0)
+        first = self.git(self.origin, 'rev-parse', 'refs/heads/recovery/w-fix-9')
+        self.write(self.writer, 'fix.txt', 'more\n')
+        self.git(self.writer, 'add', '-A')
+        self.git(self.writer, 'commit', '-q', '-m', 'more')
+        r = self.save()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotEqual(self.git(self.origin, 'rev-parse', 'refs/heads/recovery/w-fix-9'), first)
 
 
 class RedCheck(unittest.TestCase):
