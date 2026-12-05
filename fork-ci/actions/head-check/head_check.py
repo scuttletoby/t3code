@@ -17,7 +17,8 @@ read for one thing only: it must parse, under size caps, or the head is refused 
 it would refuse every head after it.
 `--required-lenses` (the project's, per pull request if it likes) adds lenses that must be among the reads.
 The config's optional `review` block (../pr-queue/README.md, "Review rules") names lenses by changed path: the paths
-are `git diff --name-status -M` from the merge base to the head (changed_paths), judged by review_judge.judge. In
+are `git diff --name-status -M` from the merge base to the head (changed_paths), judged by review_judge.judge (with the
+optional `pin_only` key, also the two sides of a change of pin files only: pin_sides, issue #1714). In
 `enforce` its lenses are required too; in `shadow` the summary only says what they would have been. A change it cannot
 judge (no merge base, a failed diff) is refused, never passed. The same block judges the review itself
 (review_judge.judge_rounds, review_rounds): in `enforce` a lens's newest report with a blocker or major finding that
@@ -83,16 +84,18 @@ class Checkout:
         # Bare, git logs in the way the queue does (gh's login, GH_TOKEN), never with a helper of the machine's config.
         self.auth = pr_queue.GIT_AUTH if self.bare else ()
 
-    def git(self, *a, errors='strict', timeout=None, fetch=False):
+    def git(self, *a, errors='strict', timeout=None, fetch=False, binary=False):
         """errors: how git's output is decoded (as UTF-8, whatever the locale); 'surrogateescape' for file names, which
         need not be UTF-8. timeout: seconds, after which git is killed and subprocess.TimeoutExpired raised. fetch: the
         call fetches from `remote` (pr_queue.git_env: what of the job's GIT_RUN it keeps). In checkout mode every call
-        may fetch from the caller's origin (a partial clone's missing object), so each keeps them, as before."""
+        may fetch from the caller's origin (a partial clone's missing object), so each keeps them, as before. binary:
+        the output as bytes, exactly as git wrote it (a file's content: text would read \\r\\n as \\n)."""
         if self.run:
             return self.run(*a)
+        text = {} if binary else {'text': True, 'encoding': 'utf-8', 'errors': errors}
         with tempfile.TemporaryDirectory(prefix='head-check-') as empty:
-            return subprocess.run(['git', *GIT_SAFE, *self.auth, '--git-dir', self.git_dir, *a], cwd=empty, text=True,
-                                  encoding='utf-8', errors=errors, capture_output=True, timeout=timeout,
+            return subprocess.run(['git', *GIT_SAFE, *self.auth, '--git-dir', self.git_dir, *a], cwd=empty,
+                                  capture_output=True, timeout=timeout, **text,
                                   env=pr_queue.git_env(os.environ, self.remote if fetch or not self.bare else None))
 
     def problem(self):
@@ -333,10 +336,49 @@ def path_judgement(checkout, rules, config_path):
     changes, why = changed_paths(checkout, *parents)
     if changes is None:
         return None, why
+    sides = pin_sides(checkout, *parents, changes) if rules.pin_only is not None else None
     try:
-        return review_judge.judge(rules, changes, config_path), None
+        return review_judge.judge(rules, changes, config_path, sides), None
     except review_judge.JudgeError as e:
         return None, str(e)
+
+
+def pin_sides(checkout, base, head, changes):
+    """review_judge.Sides of every changed file, from the merge base of `base` and `head` and from the head, for the
+    pin-only class (review_judge.pin_only_problem); None when the names alone rule the class out
+    (review_judge.pin_files) or git cannot say: more than one merge base, a path that is no blob on a side, a failed
+    read. None is never pin-only: the path rules judge, as without the class."""
+    paths = review_judge.pin_files(changes)
+    if not paths:
+        return None
+    r = checkout.git('merge-base', '--all', base, head)
+    bases = r.stdout.split() if r.returncode == 0 else []
+    if len(bases) != 1 or not SHA.fullmatch(bases[0]):
+        return None
+    sides = []
+    for commit in (bases[0], head):
+        r = checkout.git('ls-tree', '-z', '--full-tree', commit, '--', *paths)
+        if r.returncode != 0 or not r.stdout.endswith('\0'):
+            return None
+        found = {}
+        for entry in r.stdout[:-1].split('\0'):   # `<mode> <type> <object>\t<path>`
+            meta, _, path = entry.partition('\t')
+            mode, kind, oid = (meta.split(' ') + ['', '', ''])[:3]
+            if kind == 'blob' and SHA.fullmatch(oid):
+                found[path] = (mode, oid)
+        if sorted(found) != sorted(paths):
+            return None
+        sides.append(found)
+    out = []
+    for p in paths:
+        content = []
+        for side in sides:
+            r = checkout.git('cat-file', 'blob', side[p][1], binary=True)
+            if r.returncode != 0 or not isinstance(r.stdout, bytes):
+                return None
+            content.append(r.stdout)
+        out.append(review_judge.Sides(p, sides[0][p][0], sides[1][p][0], *content))
+    return tuple(out)
 
 
 def path_row(mode, judgement, warnings=()):

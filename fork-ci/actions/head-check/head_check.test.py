@@ -796,6 +796,26 @@ class PathRules(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn('the path rules decide: light, lenses none', out)
 
+    def test_a_pin_bump_takes_the_pin_only_lenses(self):   # #1714: read from git, one sha in several workflow files
+        cfg = review_cfg(pin_only={'lenses': ['code']})
+
+        def tree(sha, tag, **more):
+            step = f'      - uses: owner/ci/fork-ci/actions/docs-scope@{sha} # {tag}\n'
+            pins = {'.github/workflows/a.yml': 'on: push\njobs:\n  a:\n    steps:\n' + step,
+                    '.github/workflows/b.yml': 'on: push\njobs:\n  b:\n    steps:\n' + step + step,
+                    '.github/fork-ci.json': json.dumps({'repo': 'owner/ci', 'sha': sha, 'tag': tag}, indent=2) + '\n'}
+            return base_files(cfg_raw=cfg, **{**PROMPTS, **self.STORE, **pins, **more})
+        base = self.w.commit(tree(A, 'ci/v40'), [self.m0])
+        head = self.w.commit(tree(B, 'ci/v49'), [base])
+        code, out = self.check(base, head, ['code'])
+        self.assertEqual(code, 0, out)
+        self.assertIn('the path rules decide: pin-only, lenses code (every changed line moves the fork CI pin from '
+                      'ci/v40 to ci/v49; by path: critical, lenses data-1, data-2, code (3 changed paths', out)
+        more = self.w.commit(tree(B, 'ci/v49', **{'src/app.py': 'a\n'}), [base])   # one more file: judged by path
+        code, out = self.check(base, more, ['code'])
+        self.assertEqual(code, 1, out)
+        self.assertIn('required lens without a read: data-1, data-2', out)
+
     def test_the_rules_are_the_bases_never_the_heads(self):   # a head that weakens the rules is judged by the old ones
         base = self.base()
         weak = review_cfg(rules=[{'name': 'ci', 'weight': 'critical', 'paths': ['ci/**'],

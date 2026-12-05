@@ -13,6 +13,18 @@ nothing.
 
 ## After ci/v14
 
+### pr-queue and head-check: `pin_only`, a review class for a change that only moves the fork CI pin (#1714)
+
+With the optional `review.pin_only` key (`{"lenses": [...]}`), a pull request whose every changed line moves the fork
+CI pin (workflow `uses: ...@<sha> # ci/vN` lines, the pin workflow's runtime checkout, `.github/fork-ci.json`,
+`.t3code/project.json`; sha and tag only, one move for all) takes those lenses instead of the critical lenses its
+workflow files need. The gate reads both sides of each such file for it; anything it cannot prove is a pin swap is
+judged by path as before, and the summary says why. The review kit's `plan --base` judges it the same way. Without
+the key nothing changes.
+
+**Upgrade**: nothing. To use it, add the key only once the gate's pin is at a release that has it: an older gate
+refuses the unknown key, and so every head.
+
 ### git-clean: `keep-objects`, a wipe that keeps the git object store (#428)
 
 With `keep-objects: true` (or `FORK_CI_GIT_CLEAN_KEEP_OBJECTS=true` in a runner's environment), git-clean keeps each

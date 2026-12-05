@@ -167,6 +167,121 @@ class Refusals(unittest.TestCase):
                 rc.parse_review({**block, 'rules': rules})
 
 
+# --- the pin-only class (issue #1714): a pull request that only moves the fork CI pin -------------------------------
+FORK = 'owner/fork-ci'
+OLD, NEW, THIRD = 'a1b2' * 10, 'c3d4' * 10, 'e5f6' * 10
+BLOB_OLD, BLOB_NEW = '0789' * 10, '9870' * 10   # a pinned file's blob id at each release
+
+
+def pin_tree(sha, tag, blob):
+    """A consumer's files that hold the fork CI pin, as fork-kit's `project pin --open-pr` moves them
+    (fork-kit/adopt/project.py, upgrade_files): workflows that call the fork at one sha (twice in one file), the
+    scheduled pin workflow's runtime checkout, the pin file with its blob ids, and the project index."""
+    return {
+        '.github/workflows/ci.yml': (
+            'name: CI\non: [pull_request]\njobs:\n'
+            f'  project:\n    uses: {FORK}/.github/workflows/fork-project-ci.yml@{sha} # {tag}\n'
+            '  scope:\n    runs-on: ubuntu-latest\n    steps:\n'
+            f'      - uses: {FORK}/fork-ci/actions/docs-scope@{sha} # {tag}\n'
+            '      - run: echo done\n'),
+        '.github/workflows/gate.yml': (
+            'name: Gate\non: [pull_request_target]\njobs:\n'
+            f'  gate:\n    uses: "{FORK}/.github/workflows/fork-head-gate.yml@{sha}" # {tag}\n'),
+        '.github/workflows/fork-pin-bump.yml': (
+            'name: Update fork CI pin\njobs:\n  pin:\n    steps:\n      - uses: actions/checkout@' + 'f' * 40 + '\n'
+            f'        with:\n          repository: {FORK}\n          ref: \'{sha}\' # {tag}\n'
+            '          path: .fork-adopt-runtime\n'),
+        '.github/fork-ci.json': json.dumps({'repo': FORK, 'sha': sha, 'tag': tag,
+                                            'files': {'pinned/pinned.py': blob}}, indent=2) + '\n',
+        '.t3code/project.json': json.dumps({'version': 1, 'repository': 'owner/proj',
+                                            'forkCi': {'repo': FORK, 'tag': tag, 'sha': sha}}, indent=2) + '\n',
+    }
+
+
+PIN_BASE, PIN_HEAD = pin_tree(OLD, 'ci/v40', BLOB_OLD), pin_tree(NEW, 'ci/v49', BLOB_NEW)
+PIN_ONLY = rc.parse_review({**VECTORS['configs']['basic'], 'pin_only': {'lenses': ['code']}})
+
+
+def bump(old=PIN_BASE, new=PIN_HEAD, modes=('100644', '100644')):
+    """(changes, sides) of a pull request from the `old` files to the `new` ones, as head_check reads them."""
+    changes, sides = [], []
+    for p in sorted(set(old) | set(new)):
+        if old.get(p) != new.get(p):
+            changes.append(('A' if p not in old else 'D' if p not in new else 'M', (p,)))
+            if p in old and p in new:
+                sides.append(rj.Sides(p, *modes, old[p].encode(), new[p].encode()))
+    return changes, tuple(sides)
+
+
+def edited(path, old, new, tree=PIN_HEAD):
+    assert old in tree[path], (path, old)
+    return {**tree, path: tree[path].replace(old, new)}
+
+
+class PinOnly(unittest.TestCase):
+    """judge with the two sides of every changed file: a change whose every changed line moves the fork CI pin takes
+    the consumer's `pin_only` lenses; anything else, or no key, is judged by path as before."""
+    def test_a_fork_kit_pin_bump_takes_the_pin_only_lenses(self):
+        changes, sides = bump()
+        j = rj.judge(PIN_ONLY, changes, CONFIG_PATH, sides)
+        self.assertEqual((j.lenses, j.paths, j.pin_only), (('code',), 5, ''))
+        self.assertTrue(j.text().startswith('pin-only, lenses code (every changed line moves the fork CI pin from '
+                                            'ci/v40 to ci/v49; by path: critical, lenses data-1, data-2, code'),
+                        j.text())
+
+    def test_without_the_key_a_pin_bump_stays_critical(self):   # old config: no behaviour change
+        changes, sides = bump()
+        j = rj.judge(CONFIGS['basic'], changes, CONFIG_PATH, sides)
+        self.assertEqual((j.weight, j.lenses, j.pin_only), ('critical', ('data-1', 'data-2', 'code'), None))
+        self.assertEqual(j, rj.judge(CONFIGS['basic'], changes, CONFIG_PATH))
+        self.assertNotIn('pin-only', j.text())
+
+    def test_anything_but_a_pin_swap_is_judged_by_path(self):
+        ci, pinfile, index = '.github/workflows/ci.yml', '.github/fork-ci.json', '.t3code/project.json'
+        uses = f'{FORK}/fork-ci/actions/docs-scope@{NEW}'
+        cases = {
+            'one more changed line': bump(new=edited(ci, 'echo done', 'echo gone')),
+            'another owner/repo in uses': bump(new=edited(ci, uses, uses.replace(FORK, 'other/fork-ci'))),
+            'another action path in uses': bump(new=edited(ci, uses, uses.replace('docs-scope', 'pinned'))),
+            'a ref that is no 40-hex sha': bump(new=edited(ci, uses, uses.replace(NEW, 'main'))),
+            'a short sha': bump(new=edited(ci, uses, uses.replace(NEW, NEW[:12]))),
+            'an added file': bump(new={**PIN_HEAD, '.github/workflows/new.yml': 'on: push\n'}),
+            'a pin moved to a second release': bump(new=edited('.github/workflows/gate.yml', NEW, THIRD)),
+            'a sha moved without its tag': bump(new=pin_tree(NEW, 'ci/v40', BLOB_NEW)),
+            'a checkout of another repository': bump(
+                edited('.github/workflows/fork-pin-bump.yml', f'repository: {FORK}', 'repository: other/x', PIN_BASE),
+                edited('.github/workflows/fork-pin-bump.yml', f'repository: {FORK}', 'repository: other/x')),
+            'the pin file names another repository': bump(edited(pinfile, FORK, 'other/x', PIN_BASE),
+                                                          edited(pinfile, FORK, 'other/x')),
+            'a hex value outside the pin in the index': bump(
+                {**PIN_BASE, index: PIN_BASE[index].replace('"version": 1', f'"build": "{OLD}"')},
+                {**PIN_HEAD, index: PIN_HEAD[index].replace('"version": 1', f'"build": "{NEW}"')}),
+            'a line ending changed': bump(new=edited(ci, f'{uses} # ci/v49\n', f'{uses} # ci/v49\r\n')),
+            'a mode change': bump(modes=('100644', '100755')),
+            'the sides unread': (bump()[0], None),
+        }
+        for name, (changes, sides) in cases.items():
+            with self.subTest(name):
+                j = rj.judge(PIN_ONLY, changes, CONFIG_PATH, sides)
+                self.assertEqual((j.weight, j.lenses[:2]), ('critical', ('data-1', 'data-2')))
+                if name == 'an added file':   # the names rule it out: nothing read, the summary as without the key
+                    self.assertEqual(j, rj.judge(CONFIGS['basic'], changes, CONFIG_PATH))
+                else:   # the summary says why a change of pin files takes the path rules' lenses
+                    self.assertTrue(j.pin_only, 'a reason it is not pin-only')
+                    self.assertIn('; not pin-only: ', j.text())
+
+    def test_the_pin_only_lenses_are_checked_like_a_rules(self):
+        block = VECTORS['configs']['basic']
+        self.assertIsNone(rc.parse_review(block).pin_only)   # absent: no class, pin bumps stay critical
+        self.assertEqual(rc.parse_review({**block, 'pin_only': {'lenses': ['code', 'data-1']}}).pin_only,
+                         ('code', 'data-1'))
+        for bad in ({'lenses': ['gate-ops']}, {'lenses': []}, {'lenses': 'code'}, {}, {'lenses': ['code'], 'x': 1},
+                    {'lenses': ['code', 'code']}, {'lenses': ['Code', 'code']}, {'lenses': ['<lens>']}, ['code'], None):
+            with self.subTest(bad), self.assertRaises(config.ConfigError) as e:
+                rc.parse_review({**block, 'pin_only': bad})
+            self.assertIn('pin_only', str(e.exception))
+
+
 # --- findings and rounds (issues #99, #100): judge_rounds on lens comments ---------------------------------------
 H1, H2, H3, H4, H5 = (c * 40 for c in 'abcde')
 BASIC = CONFIGS['basic']   # findings true, rounds approach_at 3, max 4, approach lens `approach`, no override_authors

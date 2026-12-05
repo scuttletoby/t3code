@@ -22,6 +22,9 @@ then only reports what it would ask for. Start from the gate's
 - `findings: true`: the gate holds a head while a lens's newest read has an open blocker or major.
 - `state_line: true`: the gate parses it but does not enforce it yet; the kit's `check` does, with the gate's own
   rule for what counts as a `state:` line (`review_judge.has_state_line`).
+- `pin_only` (optional): `{"lenses": [...]}`, the lenses of a pull request that only moves the fork CI pin (every
+  changed line a pin swap; the gate README, "Review rules"). Left out, a pin bump is critical like any workflow
+  change. Writing it is the project's decision to review pin bumps with fewer lenses than critical.
 
 Also set the queue config's `lens_format_doc` (a text the gate only quotes in its comments) to where agents read
 the format: the kit's [COMMENTS.md](COMMENTS.md) at the fork tag the project pins, or the project's adapter skill
