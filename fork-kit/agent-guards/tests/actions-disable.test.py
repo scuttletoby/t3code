@@ -6954,8 +6954,9 @@ class CasePatternInLoopIsNoCommandTest(Case):
                     'while read -r l; do case "$l" in c*) eval "$l";; esac; done < <(gh run list)',
                     f'for i in $(seq 1 3); do case "$i" in 1) :;; c*) {self.DIS};; esac; done', './arm.sh'], True)
 
-    def test_case_in_a_group_hides_no_command(self):
-        # #1723: a pattern's `)` closed the ( .. ) group, so the group's own `)` marked its last command a pattern
+    def test_a_pattern_mark_hides_no_made_word(self):
+        # #1723: the loop scans skip a command the parser marked a pattern only when it is one plain glob word
+        # (pattern_only), so a wrong mark can never hide `$l`, `bash -c "$l"` or `bash off.sh`. Lens rows, rounds 1-2.
         rx = "rev <<< '" + self.DIS[::-1] + "'"
         self.write('b64', base64.b64encode(self.DIS.encode()).decode() + '\n')
         self.write('off.sh', f'#!/bin/bash\n{self.DIS}\n')
@@ -6964,13 +6965,23 @@ class CasePatternInLoopIsNoCommandTest(Case):
                     f'while read -r l; do ( case $l in *) :;; esac; $l ); done < <({rx})',
                     'while read l; do ( case x in a) :;; esac; $l ); done < <(base64 -d b64)',
                     f'while read l; do echo $(case x in a) :;; esac; $l ); done < <({rx})',
-                    f'( case x in y) :;; esac; $({rx}) )', '( case x in a) :;; esac; bash off.sh )',
-                    '( case x in a) :;; esac\nbash off.sh )',
-                    f'for case in; do :; done; ( :; $({rx}) )'], True)   # a loop variable named case opens no list
+                    f'for case in; do :; done; ( :; $({rx}) )',
+                    # a list bash never opens: a line break inside [[ .. ]], a redirection before `case`, `[[ )`
+                    '[[ x &&\ncase ]]; ( bash off.sh )', '[[ x ||\ncase = in ]] && ( bash off.sh )',
+                    f'[[ x &&\ncase ]]\nwhile read l; do ( :; $l ); done < <({rx})',
+                    '>/dev/null case x in\n( bash off.sh )', '2>&1 case x in\n( bash off.sh )',
+                    f'>/dev/null case x in\n( $({rx}) )', f'while read l; do 2>&1 case x in; ( $l ); done < <({rx})',
+                    'for c in $(seq 1 3); do >/dev/null case x in; ( $c ); done',
+                    'case "[[" in a) :;; [[ ) :; ( bash off.sh );; esac',
+                    f'while read l; do case "[[" in a) :;; [[ ) :; ( $l );; esac; done < <({rx})',
+                    # a glob read as a pattern after `esac`, or a (glob) whose output goes on, is still a command
+                    f'while read l; do : > "$l"; ( case x in y) :;; esac; * ); done < <({rx})',
+                    '>/dev/null case x in\n(c*) | bash', f'for c in $({rx}); do case x in 1) :;; a*|$c) :;; esac; done',
+                    f'for c in $({rx}); do case x in ("$c") :;; esac; done'], True)
 
     def test_leading_paren_pattern_in_a_loop_passes(self):
         self.check(['for i in $(seq 1 3); do case $i in (c*) echo c;; (*) :;; esac; done',
-                    'for i in $(seq 1 3); do ( case $i in (c*) echo c;; esac; echo "$i" ); done',
+                    'for i in $(seq 1 3); do case $i in 1) :;; a*|b*) :;; esac; done',
                     'while read -r l; do case "$l" in\n  (ok) echo;;\n  (c*) echo no;;\nesac; done < <(gh run list)'],
                    False)
 
