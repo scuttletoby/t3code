@@ -14,39 +14,44 @@ Options:
   path         the folder whose filesystem is read; default heavy.disk.path of the machine file, else "~"
   floorGb      default heavy.disk.floorGb of the machine file, else 25 (the heavy kit's default); 0: no floor
   warnFreeGB   60: under this much free disk it warns; 0: no warning
-The machine file is read only for an option not given; a broken heavy section fails the check.
+  heavyKit     "/usr/local/libexec/heavy/current": the heavy kit whose own code reads the machine file
+The machine file is read only for an option not given, by the heavy kit's own code (lib/heavy_facts.py
+gate_disk_settings, the very function t3-capacity calls): whatever makes the gate refuse the heavy section (an
+unknown key such as "dsik", "disk": null, a bad floor) fails this check too, never a healthy report on the default.
+No heavy kit there: no gate, so no floor (unless floorGb is given) and path "~".
+
+"~" is the home folder of the user this check runs as; t3-capacity reads it as its caller's. When the gardener runs
+as another user than the agents that ask t3-capacity, set heavy.disk.path to an absolute folder (or give path).
 """
 import os, sys
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(_kit, 'lib'))
-_common = os.path.join(_kit, 'common')
-sys.path.insert(0, _common if os.path.isfile(os.path.join(_common, 'machine_file.py'))
-                else os.path.join(os.path.dirname(_kit), 'common'))
 from gardener.contract import emit, read_context  # noqa: E402
-import machine_file  # noqa: E402
 
-FLOOR_GB = 25           # the heavy kit's DISK_FLOOR_GB: the default when neither the option nor the machine file sets it
 GIB = 1 << 30
+HEAVY_KIT = '/usr/local/libexec/heavy/current'
 
 ctx = read_context()
 opt = ctx['options']
-unknown = sorted(set(opt) - {'path', 'floorGb', 'warnFreeGB'})
+unknown = sorted(set(opt) - {'path', 'floorGb', 'warnFreeGB', 'heavyKit'})
 if unknown:
-    sys.exit(f'unknown option {unknown[0]!r} (known: floorGb, path, warnFreeGB)')
+    sys.exit(f'unknown option {unknown[0]!r} (known: floorGb, heavyKit, path, warnFreeGB)')
 
 
 def heavy_disk():
-    """heavy.disk of the machine file, checked as the heavy kit's gate checks it (its DISK_SPEC): a key the gate
-    refuses (it then says NOT OK to all work) fails this check too, never a healthy report on the default floor."""
+    """heavy.disk as the gate reads it, by the gate's own code; {'floorGb': 0, 'path': '~'} without a heavy kit."""
+    kit = opt.get('heavyKit', HEAVY_KIT)
+    if not (isinstance(kit, str) and os.path.isabs(kit)):
+        sys.exit('heavyKit must be an absolute folder')
+    lib = os.path.join(kit, 'lib')
+    if not os.path.isfile(os.path.join(lib, 'heavy_facts.py')):
+        return {'floorGb': 0, 'path': '~'}
     try:
-        heavy = machine_file.read_section('heavy', optional=True) or {}
-        if not isinstance(heavy, dict):
-            raise machine_file.MachineFileError('heavy: must be a JSON object')
-        return machine_file.fields(heavy.get('disk') or {}, {
-            'floorGb': (int, FLOOR_GB, lambda v: None if 0 <= v <= 1 << 20 else 'must be 0 (off) to 1048576'),
-            'path': (str, '~', None)}, 'heavy.disk')
-    except machine_file.MachineFileError as e:
-        sys.exit(f'cannot read the heavy kit\'s disk floor: {e}')
+        sys.path.insert(0, lib)
+        import heavy_facts, heavy_queue
+        return heavy_facts.gate_disk_settings(heavy_queue)
+    except Exception as e:
+        sys.exit(f'cannot read the heavy kit\'s disk floor: {e.__class__.__name__}: {e}')
 
 
 disk = heavy_disk() if not ('path' in opt and 'floorGb' in opt) else {}
@@ -58,9 +63,9 @@ def gb(key, value):
     return value
 
 
-floor = gb('floorGb', opt['floorGb'] if 'floorGb' in opt else disk.get('floorGb', FLOOR_GB))
+floor = gb('floorGb', opt['floorGb'] if 'floorGb' in opt else disk['floorGb'])
 warn = gb('warnFreeGB', opt.get('warnFreeGB', 60))
-path = opt['path'] if 'path' in opt else disk.get('path', '~')
+path = opt['path'] if 'path' in opt else disk['path']
 if not (isinstance(path, str) and (os.path.isabs(path) or path == '~' or path.startswith('~/')) and '\0' not in path):
     sys.exit('path must be an absolute path, "~" or start with "~/"')
 folder = os.path.expanduser(path)
