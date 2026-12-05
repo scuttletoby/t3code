@@ -20,6 +20,7 @@ import * as UsageReadingsHistory from "../usage/UsageReadingsHistory.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as ActivityProbe from "./activityProbe.ts";
 import * as AgentSlotsCountFile from "./agentSlotsCountFile.ts";
+import * as ArmedSweep from "./armedSweep/ArmedSweepLayer.ts";
 import * as AssistantKeeper from "./assistantKeeper.ts";
 import * as AssistantSenderRole from "./assistantSenderRole.ts";
 import * as ChildPullRequestWatch from "./childPullRequestWatch.ts";
@@ -173,6 +174,8 @@ export const layerRoutes = Layer.mergeAll(
   PromptMirror.layer,
   // A pull request a delegated child links is watched for its parent (childPullRequestWatch; off).
   ChildPullRequestWatch.layer,
+  // Armed pull requests that cannot merge by themselves: their thread woken once per head and reason.
+  ArmedSweep.layer,
 );
 
 /**
