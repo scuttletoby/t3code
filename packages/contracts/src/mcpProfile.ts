@@ -101,13 +101,15 @@ export const MCP_T3_NARROW_GROUPS: Readonly<
 };
 
 /**
- * T3 tools every profile keeps, in no group: the two message tools, and `tool_search`, which only
- * finds tools the thread may already use (the server's T3 tool filter leaves the others out of its
+ * T3 tools every profile keeps, in no group: the two message tools, `needs_you_step` (a step only a
+ * person at the machine can take, which any agent may meet), and `tool_search`, which only finds
+ * tools the thread may already use (the server's T3 tool filter leaves the others out of its
  * results).
  */
 export const MCP_T3_UNGROUPED_TOOLS: ReadonlyArray<string> = [
   "request_secret",
   "send_to_user",
+  "needs_you_step",
   "tool_search",
 ];
 
