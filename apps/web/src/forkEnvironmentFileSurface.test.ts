@@ -65,7 +65,7 @@ describe("a files viewer tab for a file on another environment", () => {
 
   it("is told from workspace file tabs, folders and attachments", () => {
     const file = (relativePath: string) => ({
-      id: `file:${relativePath}`,
+      id: `file:${relativePath}` as const,
       kind: "file" as const,
       relativePath,
       revealLine: null,
