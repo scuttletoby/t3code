@@ -543,6 +543,12 @@ class CatchUp(Base):
         self.run_tool()
         self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
 
+    def test_a_writer_of_another_repository_does_not_block(self):
+        self.repo.catch_up()
+        self.put('w-fix-1', {'id': 'w-fix-1', 'kind': 'writer', 'pr': 1, 'title': '#1 fix', 'repo': 'o/other'})
+        self.run_tool()
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
     def test_started_writer_blocks_while_live_only(self):
         self.repo.catch_up()
         self.put('w-fix-1', {'id': 'w-fix-1', 'kind': 'writer', 'taskId': 't1', 'parentThreadId': 'p'},
