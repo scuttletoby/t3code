@@ -38,7 +38,15 @@ KEYS = ('version', 'mode', 'rules', 'lenses', 'min_lenses', 'rounds', 'findings'
 # login, and once it is listed every one of them would at once clear older reports and pass the round cap. The gate
 # reads no listing time today, so that change adds the input and a shared review.vectors.json case for it ("an
 # override older than the listing of its author does not count").
-OPTIONAL = ('override_authors',)
+#
+# pin_only (issue #1714): {"lenses": [...]}, the lenses of a change whose every changed line moves the fork CI pin
+# (review_judge.pin_only_problem says what counts). Left out: no such class, and a pin bump is judged by its paths
+# (workflow files: critical). The lenses are checked as a rule's are, but the class has no weight and min_lenses does
+# not apply: taking fewer lenses than critical for a pin move is the consumer's own decision, made by writing the key.
+# They replace only what the catch-all rule and the protected paths add: a rule of the consumer's own that matches the
+# files keeps its lenses (review_judge.own_rules).
+OPTIONAL = ('override_authors', 'pin_only')
+PIN_ONLY_KEYS = ('lenses',)
 LOGIN_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}')
 MAX_OVERRIDE_AUTHORS = 20
 RULE_KEYS = ('name', 'weight', 'paths', 'lenses')
@@ -99,6 +107,7 @@ class ReviewRules:
     # The rule-order problems themselves, in either mode (enforce_order_problems): empty in a parsed enforce block.
     order: tuple = ()
     override_authors: tuple = ()   # GitHub logins as written, each once (case-insensitive); empty: no person's override
+    pin_only: 'tuple | None' = None   # the pin-only class's lens names; None: no such class (the key is left out)
 
     def lens(self, name):
         return next((x for x in self.lenses if x.name == name), None)
@@ -481,6 +490,7 @@ def parse_review(obj, where='review'):
     rules = _rules(obj['rules'], declared, mins, problems) if 'rules' in obj else ()
     rounds = _rounds(obj['rounds'], declared, problems) if 'rounds' in obj else None
     authors = _override_authors(obj.get('override_authors', []), problems)
+    pin_only = _pin_only(obj['pin_only'], declared, problems) if 'pin_only' in obj else None
     # Rule order: refused in enforce (the rules decide), a warning in shadow (they only say what they would have said).
     order = _shadowed(rules)
     warnings = tuple(f'{w}; {SWITCH}' for w in order) if obj.get('mode') == 'shadow' else ()
@@ -489,7 +499,24 @@ def parse_review(obj, where='review'):
     if problems:
         raise ConfigError(f'{where}: ' + '; '.join(problems))
     return ReviewRules(obj['version'], obj['mode'], rules, tuple(Lens(n, p) for n, p in lenses.items()), mins,
-                       rounds, obj['findings'], obj['state_line'], warnings, tuple(order), authors)
+                       rounds, obj['findings'], obj['state_line'], warnings, tuple(order), authors, pin_only)
+
+
+def _pin_only(raw, declared, problems):
+    """The pin_only block's lens names: at least one, each declared in `lenses`, each lens once as the gate reads
+    names (lens.lens_key)."""
+    if not _keys(raw, PIN_ONLY_KEYS, 'pin_only', problems):
+        return None
+    names = raw.get('lenses')
+    if 'lenses' in raw and (not isinstance(names, list) or names == []):
+        problems.append(f'pin_only.lenses is {_show(names)}: must be a non-empty list of lens names')
+        return None
+    good = [n for n in names or () if _lens_name(n, 'pin_only.lenses:', problems)]
+    problems.extend(f'pin_only.lenses: {n!r} has no entry in lenses' for n in good if n not in declared)
+    if len({lens.lens_key(n) for n in good}) != len(good):
+        problems.append('pin_only.lenses names one lens twice (names that differ only in case, blanks or a round '
+                        'marker such as r2 are one lens)')
+    return tuple(names) if names else None
 
 
 def _override_authors(raw, problems):
