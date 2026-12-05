@@ -4632,7 +4632,9 @@ printf 'token: %s characters\n' "${#token}"
                     'echo "$(grep case a)"; case 1 in 1) echo ok;; esac',
                     'x=$(grep -l case *.txt); case "$x" in "") echo none;; esac',
                     'kind=$(file -b x | grep -o case); case $kind in *) :;; esac',
-                    'echo "$(echo use case)"; echo esac'], False)
+                    'echo "$(echo use case)"; echo esac',
+                    # round 2 (lens b): BASH_ENV taken away, or a harmless file under ~ (HOME is the test folder)
+                    'unset BASH_ENV; bash ok.sh', 'export BASH_ENV=~/okrc.sh; bash ok.sh'], False)
         case_rows += [
             # blocker (both lenses): past 100 nested $(..) (also a decoy) or 400 pieces, the rest is not skipped
             'echo ' + '$(' * 101 + ':' + ')' * 101 + '; bash g.sh', 'echo ' + '$(echo ' * 101 + 'x' + ')' * 101 +

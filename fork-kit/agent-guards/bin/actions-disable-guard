@@ -9411,7 +9411,8 @@ def hands_on(runs):
                         k += 1
                         fn = fn or k < len(args) and (args[k] == 'allexport' or hidden(args[k]))
                     k += 1
-            elif word in TAINTERS and any(re.fullmatch(r'(?:-v)?BASH_ENV(?:\[.*)?', a, re.S) for a in args):
+            elif word in TAINTERS - {'unset'} and any(re.fullmatch(r'(?:-v)?BASH_ENV(?:\[.*)?', a, re.S)
+                                                     for a in args):   # unset BASH_ENV: none runs (round 2)
                 fn = True   # printf -v BASH_ENV f, read BASH_ENV: a value the guard does not know
                 envs.append(None)
     return fn, envs
@@ -9424,6 +9425,9 @@ def bash_env_reason(value, ctx):
     if value is None or hidden(value):
         return reason('BASH_ENV set to a value the guard cannot know: every bash the command starts runs that file '
                       'first', hint)
+    home = ctx['env'].get('HOME') or ''
+    if home and re.match(r'~(?:/|$)', value):   # export BASH_ENV=~/rc.sh: bash puts $HOME there (round 2)
+        value = home + value[1:]
     if value in ('', '/dev/null'):
         return None
     files = cmd_files(value, ctx, True)
