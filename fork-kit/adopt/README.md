@@ -34,6 +34,16 @@ at `.t3code/tool-fit.json` (or the `toolFitReport` path in your index), the comm
 remains and exits 2. Run `project audit` again once an agent has collected evidence and written the report. An audit
 needs evidence from the project and its tools, so an empty project file never passes as a completed audit.
 
+## Secret scan
+
+`project plan` offers `.github/workflows/fork-secret-scan.yml`, which runs the fork's
+[secret-scan action](../../fork-ci/actions/secret-scan/README.md) pinned to the index's release: gitleaks (pinned by
+version and checksum) over each pull request's and default-branch push's commits, and weekly or by hand over the whole
+history. Run it once by hand after `project apply` to scan the history. A `.gitleaks.toml` on the default branch is
+optional. `apply` refuses a pin whose release has no secret-scan action (update the pin first). When another workflow
+of the project runs gitleaks itself, `plan` and `apply` print `replace local copy: <file>` and `plan` exits 2 until
+that job is removed. Set `"secretScan": false` in the index to keep a scan of your own instead.
+
 ## Set up or bring GitHub up to date
 
 After the project CI workflow exists on the default branch and reports the expected check, generate the GitHub
@@ -46,6 +56,13 @@ python3 -I "$ADOPT" project github-template > github-template.json
 python3 -I "$ADOPT" github plan --repo "$PROJECT" --template github-template.json
 python3 -I "$ADOPT" github apply --repo "$PROJECT" --template github-template.json
 ```
+
+With `"labels": true` (the generated template has it) `plan` and `apply` also bring the fork kit's general label
+set, [`fork-kit/labels/general.json`](../labels/general.json) (the labels fork CI, the merge conveyor and the
+owner-question rule read), to the repository: each missing label is a change to create. A label the repository has is
+kept: one whose colour, description or name's case differs is listed as left alone, and changes only with
+`--update-labels`. Labels the set does not know are counted, never touched. A label someone creates between the read
+and the write is kept, never made twice. The project's own labels stay with the [labels kit](../labels/README.md).
 
 `github apply` prints its plan, applies the named ruleset and Actions differences, then reads them again. GitHub App
 creation and secret values are owner steps. Put required App slugs in the index's `apps` list and run `project apps` for
@@ -101,6 +118,7 @@ is read-only by default and cannot approve pull requests.
 | `rulesets` | the repository's own rulesets, in GitHub's shape: `name`, `target` (`branch`, `tag`), `enforcement` (`active` by default, `evaluate`, `disabled`), `conditions.ref_name.include` and `exclude`, `rules` (`type` and optional `parameters`), `bypass_actors` (`[]`, nobody, by default) |
 | `actions`  | `enabled`, `allowed_actions` (`all`, `local_only`, `selected`), `default_workflow_permissions` (`read`, `write`), `can_approve_pull_request_reviews`; only the ones named are compared                                                                                                 |
 | `secrets`  | Actions secrets the repository needs: `name` and `why`; their values are never read or written (`plan` says which ones to add by hand)                                                                                                                                                 |
+| `labels`   | `true`: the fork kit's general label set (above); left out or `false`: labels are not read or compared                                                                                                                                                                                 |
 
 Every key may be left out. A template is refused with a plain message when it has an unknown key at any level
 (except inside a rule's `parameters`, which are GitHub's own), a wrong type, an empty rule list, a ruleset or rule

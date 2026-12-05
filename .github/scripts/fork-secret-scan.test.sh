@@ -476,6 +476,10 @@ UPSTREAM_URL="file://$root/no-such-upstream.git" BEFORE="$old_series" AFTER="$re
   check "force push, upstream cannot be fetched: the full range, with a warning" 1 "::warning.*could not be fetched"
 UPSTREAM="" BEFORE="$old_series" AFTER="$rebased" \
   check "force push, upstream unknown: the full range, with a warning" 1 "::warning.*not known"
+# The secret-scan action in a repository that follows no upstream: the full range, and no warning about it.
+NO_UPSTREAM=1 UPSTREAM="" BEFORE="$old_series" AFTER="$rebased" \
+  check "force push, no upstream (secret-scan action): the full range, no upstream warning" 1 "" \
+  "::warning.*(not known|could not be fetched)"
 BEFORE="$old_series" AFTER="$rebased" \
   check "force push: upstream reachable again, the scan passes again" 0
 # A push to another branch leaves upstream's commits out too: the branch on upstream's stable tag

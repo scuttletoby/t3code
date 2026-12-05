@@ -1,11 +1,13 @@
 """adopt.py github: the template check (every refusal), `show` and `plan` against a fake `gh api` that holds one
 repository's rulesets, Actions settings and secret names and fails on any write, and the state question: plan writes
 nothing, a repository that matches has nothing to change (GitHub's added fields are not differences), show's output
-with each "why" filled in plans to nothing, a refused read stops the run with nothing guessed.
+with each "why" filled in plans to nothing, a refused read stops the run with nothing guessed. The fork's label set:
+created when missing, kept when it differs unless --update-labels, never made twice. `project`: the starter files, the
+offered secret scan and the local copy it replaces, pin updates.
 
   python3 -I -B fork-kit/adopt/tests/adopt.test.py
 """
-import contextlib, copy, io, json, os, subprocess, sys, tempfile, unittest
+import contextlib, copy, io, json, os, subprocess, sys, tempfile, unittest, urllib.parse
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,6 +20,14 @@ import project  # noqa: E402
 
 EXAMPLE = os.path.join(KIT, 'github.example.json')
 R = 'owner/repo'
+GENERAL = adopt.general_labels()   # the fork kit's one list (fork-kit/labels/general.json)
+
+
+def gh_labels(drop=(), change=None, extra=()):
+    """The repository's labels as the read returns them: the general set but `drop`, with `change` {name: fields}
+    applied, and `extra` labels the set does not know."""
+    out = [{**l, **(change or {}).get(l['name'], {})} for l in GENERAL if l['name'] not in drop]
+    return out + [{'name': n, 'color': 'ededed', 'description': ''} for n in extra]
 
 
 def gh_ruleset(rid, name, target, include, rules, enforcement='active', exclude=(), bypass=()):
@@ -54,8 +64,9 @@ class FakeGh:
     """One repository. `rulesets` as GitHub returns them, `permissions` and `workflow` the two Actions endpoints,
     `secrets` the names. `refuse` makes reads of a path part fail as gh does. Any write fails the test."""
 
-    def __init__(self, rulesets=(), permissions=None, workflow=None, secrets=(), refuse=None):
+    def __init__(self, rulesets=(), permissions=None, workflow=None, secrets=(), refuse=None, labels=None):
         self.rulesets = copy.deepcopy(list(rulesets))
+        self.labels = copy.deepcopy(gh_labels() if labels is None else list(labels))
         self.permissions = permissions if permissions is not None else \
             {'enabled': True, 'allowed_actions': 'all', 'selected_actions_url': 'https://x', 'sha_pinning_required': False}
         self.workflow = workflow if workflow is not None else \
@@ -86,6 +97,9 @@ class FakeGh:
         if parts == ['actions', 'secrets']:
             assert '--paginate' in args
             return done(''.join(json.dumps(n) + '\n' for n in self.secrets))
+        if parts == ['labels']:
+            assert '--paginate' in args
+            return done(''.join(json.dumps(l) + '\n' for l in self.labels))
         raise AssertionError(f'unexpected read {args}')
 
 
@@ -142,7 +156,7 @@ class Template(unittest.TestCase):
         self.assertEqual(raw['rulesets'][0]['rules'][2]['parameters']['do_not_enforce_on_create'], False)
 
     def test_an_empty_template_is_allowed(self):
-        self.assertEqual(adopt.parse_template({}), {'rulesets': [], 'actions': {}, 'secrets': []})
+        self.assertEqual(adopt.parse_template({}), {'rulesets': [], 'actions': {}, 'secrets': [], 'labels': False})
 
     def test_every_refusal(self):
         good = example()['rulesets'][0]
@@ -158,6 +172,7 @@ class Template(unittest.TestCase):
 
         self.refused([], 'template: must be an object')
         self.refused({'branches': []}, "unknown key 'branches'")
+        self.refused({'labels': 'general'}, '"labels" must be true')
         self.refused({'rulesets': {}}, '"rulesets" must be a list')
         self.refused(ruleset(source='x'), "unknown key 'source'")
         self.refused(ruleset(rules=None), "missing 'rules'")
@@ -241,7 +256,8 @@ class Plan(unittest.TestCase):
         self.assertEqual(sorted(gh.reads), sorted([
             f'repos/{R}/rulesets?includes_parents=false&per_page=100', f'repos/{R}/rulesets/1',
             f'repos/{R}/rulesets/2', f'repos/{R}/rulesets/3', f'repos/{R}/actions/permissions',
-            f'repos/{R}/actions/permissions/workflow', f'repos/{R}/actions/secrets?per_page=100']))
+            f'repos/{R}/actions/permissions/workflow', f'repos/{R}/actions/secrets?per_page=100',
+            f'repos/{R}/labels?per_page=100']))
 
     def test_an_empty_repository_gets_every_ruleset_and_setting(self):
         gh = FakeGh(workflow={'default_workflow_permissions': 'write', 'can_approve_pull_request_reviews': True})
@@ -447,10 +463,11 @@ class Show(unittest.TestCase):
 
 
 class ApplyingGh(FakeGh):
-    def __init__(self, *args, fail_method=None, **kwargs):
+    def __init__(self, *args, fail_method=None, made_meanwhile=(), **kwargs):
         super().__init__(*args, **kwargs)
         self.writes = []
         self.fail_method = fail_method
+        self.made_meanwhile = set(made_meanwhile)   # labels someone makes between the read and the write
 
     def __call__(self, *args, input=None):
         if input is None:
@@ -462,7 +479,15 @@ class ApplyingGh(FakeGh):
         if method == self.fail_method:
             return subprocess.CompletedProcess(args, 1, '', 'temporary failure')
         body = json.loads(input)
-        if endpoint.endswith('/actions/permissions/workflow'):
+        if endpoint.endswith('/labels') and body['name'] in self.made_meanwhile:
+            self.labels.append({'name': body['name'], 'color': '123456', 'description': 'a person made it'})
+            return subprocess.CompletedProcess(args, 1, '', 'gh: Validation Failed (HTTP 422) already_exists')
+        if endpoint.endswith('/labels'):
+            self.labels.append(body)
+        elif '/labels/' in endpoint:
+            row = next(l for l in self.labels if l['name'] == urllib.parse.unquote(endpoint.split('/')[-1]))
+            row.update(name=body['new_name'], color=body['color'], description=body['description'])
+        elif endpoint.endswith('/actions/permissions/workflow'):
             self.workflow.update(body)
         elif endpoint.endswith('/actions/permissions'):
             self.permissions.update(body)
@@ -513,6 +538,61 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(gh.writes, [])
 
 
+class Labels(unittest.TestCase):
+    """The fork's label set: plan names what it creates, apply creates only that, a second run changes nothing."""
+    ARGV = ['--repo', R, '--template', EXAMPLE]
+    SOME = dict(drop=('fork:merge-ready', 'status:needs-owner-decision'),
+                change={'prio:low': {'color': 'FFFFFF', 'description': 'later'}}, extra=('bug',))
+
+    def test_a_repository_with_some_labels_gets_the_missing_ones_and_keeps_the_rest(self):
+        code, out, _ = run(['github', 'plan', *self.ARGV], FakeGh(matching_rulesets(), labels=gh_labels(**self.SOME)))
+        self.assertEqual(code, 2)
+        self.assertEqual(out[1:3], [
+            '1. label "status:needs-owner-decision": create (#e99695, "Waits on the owner\'s answer")',
+            '2. label "fork:merge-ready": create (#0E8A16, "Merge conveyor: lenses done, merge when green (PRs)")'])
+        self.assertEqual(out[3], 'left alone (not in the template): label "prio:low" (colour #FFFFFF -> #fef2c0;'
+                                 ' description "later" -> "When convenient"; --update-labels changes it);'
+                                 ' 1 label not in the fork\'s set')
+
+    def test_update_labels_makes_a_differing_label_a_change(self):
+        gh = FakeGh(matching_rulesets(), labels=gh_labels(change={'prio:low': {'color': 'FFFFFF'}}))
+        code, out, _ = run(['github', 'plan', *self.ARGV, '--update-labels'], gh)
+        self.assertEqual((code, out[1]), (2, '1. label "prio:low": colour #FFFFFF -> #fef2c0'))
+
+    def test_apply_twice_creates_once_and_changes_no_existing_label_without_the_flag(self):
+        gh = ApplyingGh(matching_rulesets(), labels=gh_labels(**self.SOME))
+        argv = ['github', 'apply', *self.ARGV]
+        self.assertEqual(run(argv, gh)[0], 0)
+        self.assertEqual([(m, e.rsplit('/', 1)[1], b['name']) for m, e, b in gh.writes],
+                         [('POST', 'labels', 'status:needs-owner-decision'), ('POST', 'labels', 'fork:merge-ready')])
+        self.assertEqual(next(l for l in gh.labels if l['name'] == 'prio:low')['color'], 'FFFFFF')
+        self.assertEqual(run(argv, gh)[0], 0)
+        self.assertEqual(len(gh.writes), 2)
+
+    def test_apply_with_the_flag_updates_the_differing_label(self):
+        gh = ApplyingGh(matching_rulesets(), labels=gh_labels(change={'prio:low': {'color': 'FFFFFF'}}))
+        self.assertEqual(run(['github', 'apply', *self.ARGV, '--update-labels'], gh)[0], 0)
+        self.assertEqual([(m, e.rsplit('/', 1)[1]) for m, e, _ in gh.writes], [('PATCH', 'prio%3Alow')])
+        self.assertEqual(next(l for l in gh.labels if l['name'] == 'prio:low')['color'], 'fef2c0')
+
+    def test_a_label_made_meanwhile_is_kept_not_made_twice(self):
+        gh = ApplyingGh(matching_rulesets(), labels=gh_labels(drop=('fork:merge-ready',)),
+                        made_meanwhile=('fork:merge-ready',))
+        code, out, err = run(['github', 'apply', *self.ARGV], gh)
+        self.assertEqual((code, err), (0, []))
+        self.assertIn('label "fork:merge-ready" exists already: kept', out)
+        self.assertEqual([l['name'] for l in gh.labels].count('fork:merge-ready'), 1)
+
+    def test_a_template_without_labels_reads_and_plans_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            raw = example()
+            del raw['labels']
+            gh = FakeGh(matching_rulesets(), labels=[])
+            code, out, _ = run(['github', 'plan', '--repo', R, '--template', template_file(d, raw)], gh)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(f'repos/{R}/labels?per_page=100', gh.reads)
+
+
 class ProjectTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -523,7 +603,7 @@ class ProjectTests(unittest.TestCase):
 
     def test_setup_fresh_rerun_and_drift(self):
         files, conflicts = project.setup_plan(self.root, self.index)
-        self.assertEqual(set(files), {project.INDEX, project.STARTER, project.PIN_WORKFLOW})
+        self.assertEqual(set(files), {project.INDEX, project.STARTER, project.PIN_WORKFLOW, project.SECRET_SCAN})
         self.assertEqual(conflicts, [])
         project.write_files(self.root, files, create=True)
         self.assertEqual(project.setup_plan(self.root, self.index), ({}, []))
@@ -639,6 +719,54 @@ class ProjectTests(unittest.TestCase):
         params = template['rulesets'][0]['rules'][2]['parameters']
         self.assertEqual(params['required_status_checks'], [{'context': 'Integration'}, {'context': 'Build'}])
         self.assertEqual([secret['name'] for secret in template['secrets']], ['FORK_ADOPT_TOKEN'])
+        self.assertIs(template['labels'], True)
+
+    def plan(self, index, command='plan', gh=None):
+        path = self.root / 'index.json'
+        path.write_text(project.file_text(index))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = project.main([command, '--root', str(self.root), '--template', str(path)], gh=gh or FakeGh())
+        return code, out.getvalue() + err.getvalue()
+
+    def test_the_secret_scan_is_offered_pinned_to_the_index_release_and_can_be_declined(self):
+        text = project.setup_plan(self.root, self.index)[0][project.SECRET_SCAN]
+        self.assertIn(f'- uses: owner/fork/{project.SECRET_SCAN_ACTION}@{"a" * 40} # ci/v2\n', text)
+        self.assertIn('fetch-depth: 0', text)
+        index = project.parse_index({**self.index, 'secretScan': False})
+        self.assertNotIn(project.SECRET_SCAN, project.setup_plan(self.root, index)[0])
+
+    def test_plan_says_replace_local_copy_until_the_local_gitleaks_job_is_gone(self):
+        ci = self.root / '.github/workflows/ci.yml'
+        ci.parent.mkdir(parents=True)
+        ci.write_text('jobs:\n  secrets:\n    steps:\n      - run: ./gitleaks git --redact\n')
+        project.write_files(self.root, project.setup_plan(self.root, self.index)[0], create=True)
+        code, out = self.plan(self.index)
+        self.assertEqual(code, 2)
+        self.assertIn('replace local copy: .github/workflows/ci.yml runs gitleaks itself', out)
+        self.assertNotIn(project.SECRET_SCAN + ' runs', out)   # the generated scan is no local copy
+        self.assertEqual(project.local_secret_scans(self.root, {**self.index, 'secretScan': False}), [])
+        ci.write_text('jobs: {}\n')
+        self.assertEqual(self.plan(self.index), (0, ''))
+
+    def test_apply_refuses_a_pin_without_the_secret_scan_action_and_writes_nothing(self):
+        def gh(*args):
+            path = next(x for x in args if x.startswith('repos/'))
+            if '/git/ref/tags/' in path:
+                return subprocess.CompletedProcess(args, 0, json.dumps({'object': {'type': 'commit', 'sha': 'a' * 40}}), '')
+            if '/compare/' in path:
+                return subprocess.CompletedProcess(args, 0, json.dumps({'status': 'ahead'}), '')
+            return subprocess.CompletedProcess(args, 1, '', 'gh: Not Found (HTTP 404)')
+        code, out = self.plan(self.index, 'apply', gh)
+        self.assertEqual(code, 1)
+        self.assertIn(f'ci/v2 has no {project.SECRET_SCAN_ACTION}. Update the pin first', out)
+        self.assertFalse((self.root / project.SECRET_SCAN).exists())
+
+    def test_a_pin_update_moves_the_secret_scan_pin_too(self):
+        project.write_files(self.root, {project.SECRET_SCAN: project.secret_scan_workflow(self.index['forkCi'])})
+        new = {**self.index['forkCi'], 'tag': 'ci/v4', 'sha': 'b' * 40}
+        updates = project.upgrade_files(self.root, self.index, new, None)
+        self.assertEqual(updates[project.SECRET_SCAN], project.secret_scan_workflow(new))
 
     def test_pin_pr_recovers_after_push_without_creating_a_second_branch(self):
         files = {project.INDEX: 'planned index\n'}

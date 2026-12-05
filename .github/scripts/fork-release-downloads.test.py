@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Every pinned release download in the fork's workflows (gitleaks, actionlint, shellcheck): one curl with the same
+"""Every pinned release download in the fork's workflows and fork-ci's actions (gitleaks, actionlint, shellcheck): one curl with the same
 bounded retries on every error (GitHub's release downloads now and then answer 403, 429 or 5xx for a moment, which
 curl's plain --retry does not retry for a 403), then the pinned SHA256 checked before anything is unpacked, so a
-mismatch fails the step. End to end: each step's own run text, against a local HTTP server that answers with errors
+mismatch fails the step, and every gitleaks step has the same pin. End to end: each step's own run text, against a local HTTP server that answers with errors
 first (a curl on PATH sends the step's own flags there instead of to github.com). Nothing reaches GitHub.
 Run: python3 <this>. Needs PyYAML."""
 import concurrent.futures, fcntl, functools, gzip, hashlib, lzma, http.server, io, os, pathlib, re, shutil, subprocess, sys, tarfile, tempfile
@@ -13,6 +13,7 @@ import yaml
 sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
+ACTIONS = ROOT / "fork-ci/actions"
 # The one download line every such step uses, flags in this order.
 CURL = ('curl -fsSL --retry 5 --retry-all-errors --retry-max-time 120 --connect-timeout 20 --max-time 120 \\\n'
         '-o "$RUNNER_TEMP/$archive" \\\n')
@@ -23,7 +24,8 @@ VERSION = "9.9.9"
 
 
 def download_steps():
-    """(label, step) for every step of a fork workflow whose run downloads a GitHub release."""
+    """(label, step) for every step of a fork workflow or a fork-ci composite action whose run downloads a GitHub
+    release."""
     found = []
     for path in sorted(WORKFLOWS.glob("fork-*.y*ml")):
         wf = yaml.safe_load(path.read_text())
@@ -31,6 +33,10 @@ def download_steps():
             for step in job.get("steps") or []:
                 if "releases/download/" in str(step.get("run", "")):
                     found.append((f"{path.name}/{job_id}/{step.get('name')}", step))
+    for path in sorted(ACTIONS.glob("*/action.y*ml")):
+        for step in (yaml.safe_load(path.read_text()).get("runs") or {}).get("steps") or []:
+            if "releases/download/" in str(step.get("run", "")):
+                found.append((f"{path.parent.name}/{step.get('name')}", step))
     return found
 
 
@@ -188,7 +194,12 @@ def tools(tmp):
 class Flags(unittest.TestCase):
     def test_found(self):
         names = [label for label, _ in download_steps()]
-        self.assertEqual(len(names), 4, names)  # two gitleaks (scan, tests), actionlint, shellcheck
+        self.assertEqual(len(names), 5, names)  # three gitleaks (scan, tests, the secret-scan action), actionlint, shellcheck
+
+    def test_every_gitleaks_step_has_the_same_pin(self):
+        # One version and checksum: the fork's scan and the secret-scan action other repositories use.
+        pins = {(str(s["env"]["VERSION"]), s["env"]["SHA256"]) for label, s in download_steps() if "gitleaks" in s["run"]}
+        self.assertEqual(len(pins), 1, pins)
 
     def test_each_step_retries_and_checks_before_unpacking(self):
         for label, step in download_steps():
@@ -236,6 +247,15 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((len(writes), len(spawns)), (len(steps), len(steps)), seen)
         self.assertLess(max(writes), min(spawns), f"a fake curl written after a process started: {seen}")
         self.assertEqual([fds for kind, fds in seen if kind == "spawn" and fds], [], "a fake curl open at a start")
+
+    def test_a_download_that_keeps_failing_fails_the_step(self):
+        # Never a pass without gitleaks: after the last retry the step fails, with nothing unpacked.
+        label, step = next((label, s) for label, s in download_steps() if label.startswith("secret-scan/"))
+        p, requests, tmp = run_step(step["run"], [503] * 10)
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(requests, 6)  # the first try and 5 retries
+        self.assertEqual(tools(tmp), [])
+        shutil.rmtree(tmp)
 
     def test_checksum_mismatch_fails_closed(self):
         for label, step in download_steps():
