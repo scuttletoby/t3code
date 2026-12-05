@@ -1560,21 +1560,34 @@ class KeepObjects(Base):
         found = re.search(r'Total (\d+)', out.stderr)
         return out.returncode, int(found.group(1)) if found else None
 
-    def checkout_steps(self, repo, remote, steps=('clean', 'reset', 'fetch', 'checkout')):
-        """actions/checkout's reuse path in `repo`, step by step (`clean: false` skips clean and reset; `checkout same`
-        checks out HEAD's own commit, detached, as a pull request job that runs again on one merge commit does): the
-        first step that fails, which stops it as there, else None. Each step starts on a new clock tick, as a real one
-        would."""
+    REUSE = ('clean', 'reset', 'fetch', 'sparse', 'checkout')
+    FRESH = ('init', 'fetch', 'sparse', 'checkout')   # its path into an empty folder
+
+    def checkout_steps(self, repo, remote, steps=REUSE):
+        """actions/checkout's reuse path in `repo`, step by step, in its order (`clean: false` skips clean and reset;
+        `sparse` is its `git sparse-checkout disable`, run whenever its sparse-checkout input is empty, which writes
+        the index; `checkout same` checks out HEAD's own commit, detached, as a pull request job that runs again on one
+        merge commit does; `status` is a later step's `git status`): the first step that fails, which stops it there,
+        else None. Each step starts on a new clock tick, as a real one would."""
         for step in steps:
             time.sleep(0.05)
             if step == 'fetch':
                 code = self.fetch(repo, remote)[0]
+            elif step == 'init':
+                os.makedirs(repo, exist_ok=True)
+                git(repo, 'init', '-q')
+                git(repo, 'remote', 'add', 'origin', self.URL)
+                code = 0
             else:
+                same = step.startswith('checkout same') and git(repo, 'rev-parse', 'HEAD')
                 code = subprocess.run(['git', *{'clean': ['clean', '-ffdx'], 'reset': ['reset', '--hard', 'HEAD'],
+                                                'sparse': ['sparse-checkout', 'disable'], 'status': ['status'],
+                                                'pack refs': ['pack-refs', '--all'],
                                                 'checkout': ['checkout', '--progress', '--force', '-B', 'main',
                                                              'refs/remotes/origin/main'],
-                                                'checkout same': ['checkout', '--progress', '--force',
-                                                                  git(repo, 'rev-parse', 'HEAD')]}[step]],
+                                                'checkout same': ['checkout', '--progress', '--force', same],
+                                                'checkout same branch': ['checkout', '--progress', '--force', '-B',
+                                                                         'main', same]}[step]],
                                       cwd=repo, env=GIT_ENV, capture_output=True).returncode
             if code:
                 return step
@@ -1648,7 +1661,7 @@ class KeepObjects(Base):
         self.assertGreaterEqual(fetch(fresh), 9)
 
     def test_a_half_deleted_git_falls_back_to_the_full_wipe(self):
-        for case in ('HEAD', 'config', 'objects', 'marker', 'head-no-commit'):
+        for case in ('HEAD', 'config', 'objects', 'marker', 'head-no-commit', 'head-tree-unreadable'):
             with self.subTest(case):
                 repo = self.used()
                 dot = os.path.join(repo, '.git')
@@ -1658,6 +1671,11 @@ class KeepObjects(Base):
                 elif case == 'head-no-commit':
                     with open(os.path.join(dot, 'HEAD'), 'w') as f:
                         f.write('1' * 40 + '\n')
+                elif case == 'head-tree-unreadable':   # git 2.43's checkout --force moves HEAD onto it, exit 0
+                    tree = git(repo, 'rev-parse', 'HEAD^{tree}')
+                    path = os.path.join(dot, 'objects', tree[:2], tree[2:])
+                    os.chmod(path, 0o644)
+                    open(path, 'w').close()
                 else:
                     self.rm(os.path.join(dot, case)) if case == 'objects' else os.remove(os.path.join(dot, case))
                 out = self.keep()
@@ -1722,13 +1740,17 @@ class KeepObjects(Base):
         cannot see it without hashing every object. So a store git-clean kept before is kept again only when a checkout
         has completed on it since (checked_out); else it is wiped whole and the next checkout fetches everything: one
         checkout fails on it, not every later one. A checkout that fails on a broken object still writes the index and
-        moves HEAD, but not that file. Runs again with no checkout in between: wiped whole too."""
+        moves HEAD, but not that file. Runs again with no checkout in between: wiped whole too. HEAD still at the commit
+        git-clean left: wiped whole, whatever wrote the index since (round 2: checkout's own sparse step does), and so
+        is the same commit checked out again, detached (the price: the job after it fetches everything)."""
         broken = 'a broken object (clean: false, so no reset)'
-        full = ('clean', 'reset', 'fetch', 'checkout')
+        full = self.REUSE
         kept = {'the checkout completed': full, 'then the job fetched again': (*full, 'fetch'),
-                'the same commit checked out again': ('clean', 'reset', 'fetch', 'checkout same')}
+                'the same commit checked out again on a branch': (*full[:-1], 'checkout same branch')}
         cases = {'runs again, no checkout between': (), 'the fetch failed': ('clean', 'reset'),
-                 'stopped before the checkout step': ('clean', 'reset', 'fetch'), broken: ('fetch', 'checkout'), **kept}
+                 'stopped before the checkout step': full[:-1], broken: ('fetch', 'sparse', 'checkout'),
+                 'the same commit checked out again, detached': (*full[:-1], 'checkout same'),
+                 'stopped before the checkout step, then refs packed': (*full[:-1], 'pack refs'), **kept}
         for case, steps in cases.items():
             with self.subTest(case):
                 self.rm(self.ws)
@@ -1755,6 +1777,47 @@ class KeepObjects(Base):
                     self.assertEqual(os.listdir(self.ws), [])
                 self.assert_outside_kept()
 
+    def test_a_broken_tree_or_commit_fails_one_checkout_not_every_later_one(self):
+        """Round 2: an earlier job's fetch (fetch-depth: 0) brought the new commit as loose objects, and a crash left
+        its tree or commit object empty. git 2.50 fails the checkout: it moves no HEAD and writes no file, but a later
+        git call rewrites the index (checkout's own `sparse-checkout disable`, or a `git status` in an `if: always()`
+        step); HEAD still at git-clean's commit: wiped whole. git 2.43 `checkout --force` instead says `error:` and
+        exits 0 with HEAD on the commit and an empty work tree (and its fetch fails on a broken commit); HEAD's
+        trees cannot be read: wiped whole. Either way the next checkout (from nothing) and every one after it pass.
+        Three runs in a row."""
+        for broken, after in (('tree', 'sparse'), ('commit', 'sparse'), ('tree', 'status')):
+            with self.subTest(broken=broken, written_by=after):
+                self.rm(self.ws)
+                os.makedirs(self.ws)
+                repo = self.used()
+                remote = self.origin(repo)
+                self.fetch(repo, remote)   # exits 1 (its prune meets the job's packed-refs.lock), after the objects
+                oid = git(repo, 'rev-parse', f'refs/remotes/origin/main^{{{broken}}}')
+                path = os.path.join(repo, '.git', 'objects', oid[:2], oid[2:])
+                self.assertTrue(os.path.isfile(path), 'a small fetch is unpacked: a loose object')
+                os.chmod(path, 0o644)
+                open(path, 'w').close()
+                if os.path.exists(self.marker):
+                    os.remove(self.marker)   # that fetch ran the job's own planted fsmonitor, before any wipe
+                self.assertIn('kept the git objects', self.keep())   # the first keep cannot know
+                for run in (1, 2, 3):
+                    reuse = os.path.lexists(os.path.join(repo, '.git'))
+                    steps = self.REUSE if reuse else self.FRESH
+                    if after == 'status':   # no sparse step: the status alone writes the index
+                        steps = tuple(s for s in steps if s != 'sparse')
+                    failed = self.checkout_steps(repo, remote, steps)
+                    if after == 'status':
+                        self.checkout_steps(repo, remote, ('status',))
+                    completed = failed is None and os.path.isfile(os.path.join(repo, 'c.txt'))
+                    self.assertEqual((run, completed), (run, run != 1), failed)
+                    out = self.keep()
+                    if run == 1:
+                        self.assertNotIn('kept the git objects', out)
+                        self.assertEqual(os.listdir(self.ws), [])
+                    else:
+                        self.assertIn('kept the git objects', out)
+                self.assert_outside_kept()
+
     @staticmethod
     def readme_section():
         """The README's "Keep the object store" section, its whitespace folded."""
@@ -1775,6 +1838,14 @@ class KeepObjects(Base):
         text = self.readme_section()
         for said in ('Kept objects survive into the next job.', 'which can read it with `git cat-file`',
                      "every job that shares a runner's object store needs the same data-access rule"):
+            self.assertIn(said, text)
+
+    def test_the_readme_says_which_jobs_gain_nothing(self):
+        """Round 2: a job's own fetch with --filter or --depth after its checkout makes the clone partial or shallow,
+        so the next wipe is full; and a same-commit detached checkout costs the job after it one full fetch."""
+        text = self.readme_section()
+        for said in ('**Job shapes that gain nothing.**', 'runs its own `git fetch` with `--filter` or `--depth`',
+                     'fork-secret-scan', 'the same commit again, detached'):
             self.assertIn(said, text)
 
     def test_each_checkout_path_keeps_its_own_and_other_repositories_go(self):

@@ -559,33 +559,40 @@ def keepable(dot, env):
 
 def checked_out(dot, fmt, env):
     """Whether a checkout has completed in the `.git` folder `dot` (since rebuild wrote it, when it did). rebuild leaves
-    no index, no FETCH_HEAD and HEAD detached at a commit of refs/git-clean; actions/checkout's reuse path then runs
-    `reset --hard HEAD` (writes the index), the fetch (FETCH_HEAD) and the checkout of the new commit (the index again,
-    and HEAD; its first checkout into an empty folder runs only the last two).
-    Completed: there is an index; every file it lists is in the work tree (a checkout that fails on a broken object
-    still writes the index and moves HEAD, but not that file); and HEAD has left git-clean's commit or, checked out on
-    that same commit again, the index was written after the fetch (a tie on a coarse clock does not count). Anything
-    else (no checkout, a fetch or checkout that failed, a step that did not run) is not."""
-    def plain(name):
-        try:
-            st = os.lstat(os.path.join(dot, name))
-        except OSError:
-            return None
-        return st if stat.S_ISREG(st.st_mode) else None
-
-    index, fetched = plain('index'), plain('FETCH_HEAD')
-    if not index or index.st_size > INDEX_LIMIT:
+    no index and HEAD detached at a commit of refs/git-clean; actions/checkout's reuse path then runs `reset --hard
+    HEAD`, the fetch, `sparse-checkout disable` and the checkout of the new commit (each but the fetch writes the index;
+    the last moves HEAD; its first checkout into an empty folder runs only the last three).
+    Completed: there is an index; every file it lists is in the work tree (a checkout that fails on a broken blob
+    still writes the index and moves HEAD, but not that file); and HEAD has left git-clean's commit. A checkout that
+    fails on a broken tree or commit moves no HEAD, and any later git call may write the index, so no file's age can
+    tell it from a checkout of that same commit again, detached: both count as not completed (rebuild then checks that
+    HEAD's trees can all be read, for the git that moves HEAD anyway)."""
+    try:
+        index = os.lstat(os.path.join(dot, 'index'))
+    except OSError:
+        return False
+    if not stat.S_ISREG(index.st_mode) or index.st_size > INDEX_LIMIT:
         return False
     try:
         with open(os.open(os.path.join(dot, 'HEAD'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
             head = f.read(100).decode('ascii', 'replace').strip()
     except OSError:
         return False
-    stayed = bool(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', head)) and os.path.lexists(
-        os.path.join(dot, *KEPT_REFS.split('/')[:2], head))
-    if stayed and not (fetched and index.st_mtime_ns > fetched.st_mtime_ns):
+    if re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', head) and kept_ref(dot, head):
         return False
     return worktree_whole(dot, fmt, env)
+
+
+def kept_ref(dot, oid):
+    """Whether the `.git` folder `dot` holds `refs/git-clean/<oid>`, loose or packed (a job's `git gc` packs it)."""
+    if os.path.lexists(os.path.join(dot, *KEPT_REFS.split('/')[:2], oid)):
+        return True
+    try:
+        with open(os.open(os.path.join(dot, 'packed-refs'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+            packed = f.read(INDEX_LIMIT)
+    except OSError:
+        return False
+    return f' {KEPT_REFS}{oid}\n'.encode() in packed.replace(b'\r\n', b'\n') + b'\n'
 
 
 def worktree_whole(dot, fmt, env):
@@ -685,10 +692,14 @@ def rebuild(env, real, parts, facts):
             pass
         r = git(env, '--git-dir', dot, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}')
         head = r.stdout.decode('ascii', 'replace').strip() if r.returncode == 0 else ''
-        if not head:
+        # git 2.43's `checkout --force` that cannot read a tree says `error:`, exits 0 and moves HEAD onto it.
+        why = ('is no commit it holds' if not head else
+               '' if git(env, '--git-dir', dot, 'ls-tree', '-r', '-z', '--name-only', head).returncode == 0 else
+               'has a tree git cannot read (a broken object)')
+        if why:
             os.close(fd)
             fd = None
-            say(f'git-clean: {dot}: HEAD is no commit it holds: its objects are not kept either')
+            say(f'git-clean: {dot}: HEAD {why}: its objects are not kept either')
             outer = below(env, parts[:-1])
             try:
                 empty(below(env, parts), dot)
