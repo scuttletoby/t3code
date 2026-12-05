@@ -95,8 +95,15 @@ has no row yet: set it in `settings.json` ([where settings live](README.md#where
   behind this app or whose update failed, with an Update button (or the command to run there; the
   row stays until the versions match), and pairing steps that wait on you under **Pairing that needs
   you** (a machine where this device waits for approval, and a machine link that expired or ends
-  soon), and the steps an agent says only you can take at its machine (an OS dialog, say), each with
-  **Done**. Everything that waits on you is in one inbox.
+  soon), every open prompt of any thread (question, approval, secret or sign-in card, pairing card)
+  with the thread that shows it, and the steps an agent says only you can take at its machine (an OS
+  dialog, say), each with **Done**. Everything that waits on you is in one inbox.
+- **Prompts where you read.** A prompt opened by a thread an orchestrator launched, its sub-agents
+  or a linked machine's thread shows as a card in the thread you read for it (up the chain of who
+  started what, else the project's orchestrator, then the assistant), answered there: approvals and
+  secret, sign-in and pairing cards in the card, a question by opening its thread. A secret goes
+  from this app straight to the machine that asked, never through an agent; no agent is woken for
+  these cards. A card of a machine that went offline stays, marked that it cannot be answered now.
   **Post answer** posts the comment "Owner decision: ..." as the account the server signs in with
   and takes the label `status:needs-owner-decision` off. On by default; Settings → Fork → Issues
   page turns it off for upstream's Issues page. On the phone: _coming soon_

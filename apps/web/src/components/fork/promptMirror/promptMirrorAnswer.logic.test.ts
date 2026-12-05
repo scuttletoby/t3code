@@ -53,7 +53,29 @@ describe("answerHere", () => {
     expect(answerHere(entry(), PARENT, connected())).toBeNull();
   });
 
-  it("questions, approvals, unknown cards and cards with no id are never answered here", () => {
+  it("a thread's own question or approval (an index card) is answered here; offline, not", () => {
+    const all = connected("env-a", "env-b");
+    const indexed = (patch: Partial<Record<keyof MirrorEntry, unknown>>) =>
+      entry({ taskId: null, task: "launched work", ...patch });
+    expect(answerHere(indexed({ kind: "approval", promptId: "a-1" }), PARENT, all)).toEqual({
+      threadRef: { environmentId: "env-a", threadId: "thread-child" },
+      kind: "approval",
+      promptId: "a-1",
+    });
+    expect(
+      answerHere(indexed({ kind: "question", promptId: "q-1", machine: BUILD_BOX }), PARENT, all),
+    ).toEqual({
+      threadRef: { environmentId: "env-b", threadId: "thread-child" },
+      kind: "question",
+      promptId: "q-1",
+    });
+    expect(answerHere(indexed({ kind: "secret", status: "offline" }), PARENT, all)).toBeNull();
+    expect(
+      answerHere(indexed({ kind: "approval", machine: BUILD_BOX }), PARENT, connected("env-a")),
+    ).toBeNull();
+  });
+
+  it("a task's questions, approvals, unknown cards and cards with no id are not answered here", () => {
     const all = connected("env-a", "env-b");
     expect(answerHere(entry({ kind: "question" }), PARENT, all)).toBeNull();
     expect(answerHere(entry({ kind: "approval" }), PARENT, all)).toBeNull();
