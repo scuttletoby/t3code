@@ -39,6 +39,7 @@ import { issueEnvironment, useIssueList } from "~/state/issues";
 import { needsYou, needsYouCountText, needsYouMachines, waitingEmptyTitle } from "./needsYou.logic";
 import { NeedsYouOnMachines } from "./NeedsYouOnMachines";
 import { NeedsYouPairing, usePairingWaits } from "./NeedsYouPairing";
+import { NeedsYouPrompts, usePromptIndexRows } from "./NeedsYouPrompts";
 import { NeedsYouServerUpdates, useServerUpdatesNeedingYou } from "./NeedsYouServerUpdates";
 import { NeedsYouSteps, useNeedsYouSteps } from "./NeedsYouSteps";
 import { OwnerQuestionAnswer } from "./OwnerQuestionAnswer";
@@ -133,6 +134,7 @@ export function WaitingOnYouPage() {
     (environmentId) => providersByEnvironment.get(environmentId),
   );
   const pairing = usePairingWaits();
+  const promptRows = usePromptIndexRows();
 
   const targets = ownerQuestionTargets(
     environments
@@ -206,7 +208,10 @@ export function WaitingOnYouPage() {
         <EmptyHeader>
           <EmptyTitle>
             {waitingEmptyTitle(
-              onMachines.signedOut.length + serverUpdates.rows.length + pairing.count,
+              onMachines.signedOut.length +
+                serverUpdates.rows.length +
+                pairing.count +
+                promptRows.length,
               machineSteps.view,
             )}
           </EmptyTitle>
@@ -310,6 +315,7 @@ export function WaitingOnYouPage() {
                 {error.projectTitle}: {error.message}
               </p>
             ))}
+            <NeedsYouPrompts rows={promptRows} />
             <NeedsYouOnMachines view={onMachines} />
             <NeedsYouServerUpdates view={serverUpdates} environments={environments} />
             <NeedsYouPairing view={pairing} />
