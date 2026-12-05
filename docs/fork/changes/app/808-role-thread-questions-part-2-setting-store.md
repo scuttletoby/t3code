@@ -1,4 +1,4 @@
-- Change: Role-thread questions, part 2: the setting `roleQuestionsWait` (on: a question from the assistant or an orchestrator thread waits, as upstream's does) and the store for kept owner questions, one file per record under the state folder. A record is only inserted under a new id, so a replayed call never reopens an answered or withdrawn question, and it is written before the "not answered yet" reply. No provider reads it yet.
+- Change: Role-thread questions, part 2: the setting `roleQuestionsWait` (on: a question from the assistant or an orchestrator thread waits, as upstream's does) and the store for kept owner questions, one file per record under the state folder. A record is only inserted under a new id, and a replayed call is answered from its stored record whatever the setting or role is now, so it never reopens or re-asks an answered or withdrawn question, and it is written before the "not answered yet" reply. No provider reads it yet.
 - Why: One blocking question froze an orchestrator for a night and its queue ran dry.
 - Setting: `server.roleQuestionsWait`
 - Default: off (`true`: questions wait)
