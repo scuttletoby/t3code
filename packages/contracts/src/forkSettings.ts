@@ -347,6 +347,7 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
       assistant: "replace",
       orchestrators: { replaceEntries: {} },
       subOrchestrators: { replaceEntries: {} },
+      gardeners: { replaceEntries: {} },
     },
   },
   assistant: "merge-fields",

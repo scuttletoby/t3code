@@ -9,6 +9,7 @@ import {
   type FleetThread,
   fleetActivityView,
   fleetCountsText,
+  gardenerRunText,
 } from "./fleetActivity.logic";
 
 const here = EnvironmentId.make("env-here");
@@ -38,12 +39,14 @@ const ROLES: ReadonlyMap<EnvironmentId, ResolvedThreadRoles> = new Map([
         [ThreadId.make("sub-a"), ThreadId.make("lead")],
         [ThreadId.make("sub-gone"), ThreadId.make("lead")],
       ]),
+      gardeners: new Map([[ThreadId.make("tend"), ThreadId.make("lead")]]),
     },
   ],
 ]);
 const SHELLS = [
   thread("lead", { running: true }),
   thread("sub-a", { running: true }),
+  thread("tend", { running: false }),
   // Under sub-a: a writer here, its own sub-agent, and a delegate on the far machine.
   thread("writer", { parent: "sub-a", running: true }),
   thread("writer-helper", { parent: "writer", running: true }),
@@ -80,6 +83,17 @@ const MACHINES: ReadonlyArray<FleetMachineInput> = [
       ["w-2", "lead", null],
       ["w-other", "someone-else", "no room"],
     ]),
+    gardeners: [
+      {
+        name: "game",
+        threadId: ThreadId.make("tend"),
+        lastRunAt: 1_000,
+        result: "findings",
+        findings: 4,
+        why: null,
+        reportUrl: "https://github.com/owner/repo/issues/7",
+      },
+    ],
   },
   { environmentId: far, label: "far", online: true },
   { environmentId: EnvironmentId.make("env-off"), label: "laptop", online: false },
@@ -102,6 +116,16 @@ describe("fleetActivityView", () => {
     const shown = view("lead");
     expect(shown).toEqual({
       subOrchestrators: [{ ...ref("sub-a"), running: true, runningUnder: 3 }],
+      gardener: {
+        ...ref("tend"),
+        running: false,
+        name: "game",
+        lastRunAt: 1_000,
+        result: "findings",
+        findings: 4,
+        why: null,
+        reportUrl: "https://github.com/owner/repo/issues/7",
+      },
       machines: [
         {
           environmentId: far,
@@ -134,6 +158,7 @@ describe("fleetActivityView", () => {
   it("a sub-orchestrator: only what works under it; any other thread: none", () => {
     const shown = view("sub-a");
     expect(shown?.subOrchestrators).toEqual([]);
+    expect(shown?.gardener).toBeNull();
     expect(shown?.machines.flatMap((m) => m.groups.flatMap((g) => g.threads))).toEqual([
       ref("far-lens", far),
       ref("writer"),
@@ -143,6 +168,31 @@ describe("fleetActivityView", () => {
     expect(fleetCountsText(shown!)).toBe("3 running · 1 queued");
     expect(view("writer")).toBeNull();
     expect(view("missing")).toBeNull();
+  });
+
+  it("the gardener row: its result and last run, or why it has none", () => {
+    const gardener = view("lead")!.gardener!;
+    const hour = 60 * 60 * 1000;
+    expect(gardenerRunText(gardener, 1_000 + 3 * hour)).toBe("4 findings · last run 3 h ago");
+    expect(gardenerRunText({ ...gardener, result: "ok", findings: 0 }, 1_000 + hour)).toBe(
+      "ok · last run 1 h ago",
+    );
+    expect(
+      gardenerRunText({ ...gardener, result: "failed", why: "no run for over two days." }, 1_000),
+    ).toBe("failed · last run less than a minute ago · no run for over two days.");
+    expect(gardenerRunText({ ...gardener, result: null, lastRunAt: null }, 0)).toBe("no run yet");
+    expect(
+      gardenerRunText({ ...gardener, result: "failed", lastRunAt: null, why: "broken." }, 0),
+    ).toBe("failed: broken.");
+    // A gardener thread no machine-file project names: the row says how to link it.
+    const unnamed = fleetActivityView({
+      open: { environmentId: here, threadId: ThreadId.make("lead") },
+      shells: SHELLS,
+      roles: ROLES,
+      machines: MACHINES.map((machine) => ({ ...machine, gardeners: undefined })),
+    })!.gardener!;
+    expect(unnamed.name).toBeNull();
+    expect(gardenerRunText(unnamed, 0)).toMatch(/names this thread/u);
   });
 
   it("says what the queue read left out: the server's caps and items past the list", () => {
