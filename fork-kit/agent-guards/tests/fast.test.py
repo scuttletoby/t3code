@@ -252,6 +252,30 @@ class RuleContractTest(unittest.TestCase):
             self.assertFalse(fast.rule(event(cmd), {}), cmd)
         self.assertTrue(fast.rule(event('git stash', 'Read'), {}))
         self.assertTrue(fast.rule(event('ls -la'), {}))
+
+    def test_a_read_or_grep_naming_a_secret_file_goes_to_the_hook(self):
+        """#870: rule-guard reads Read and Grep too; the fast path passes only a path that names no secret file."""
+        fx.use_machine(fx.NO_MACHINE)
+        g = fx.load_hook('rule-guard')
+        cases = [('Read', {'file_path': p}) for p in (
+            '/w/.env', '/w/.env.local', '/h/.ssh/id_ed25519', '/h/.ssh/deploy_key', '/w/x.pem', '/w/tls/a.key',
+            '/h/.netrc', '/h/.config/gh/hosts.yml', '/h/.aws/credentials', '/h/.git-credentials', '/w/x.p12',
+            '/w/src/env.ts', '/w/README.md', '/w/.env.example', '/h/.ssh/id_ed25519.pub')] + [
+            ('Grep', {'pattern': 'K', 'path': p, 'output_mode': 'content'}) for p in ('/w/.env', '/w/src')] + [
+            ('Grep', {'pattern': 'K', 'path': '/w', 'glob': '.env*', 'output_mode': 'content'})]
+        for tool, tool_input in cases:
+            with self.subTest(tool=tool, tool_input=tool_input):
+                ev = json.dumps({'session_id': 't', 'hook_event_name': 'PreToolUse', 'tool_name': tool,
+                                 'tool_input': tool_input}).encode()
+                if fast.rule(ev, {}):
+                    self.assertIsNone(g.decide_tool(tool, tool_input))
+                else:
+                    self.assertTrue(any(k in json.dumps(tool_input) for k in ('env', 'ssh', 'key', 'pem', 'p12',
+                                                                              'netrc', 'cred', 'hosts')))
+                if g.decide_tool(tool, tool_input):
+                    self.assertFalse(fast.rule(ev, {}))
+        self.assertTrue(fast.rule(json.dumps({'tool_name': 'Read', 'tool_input': {'file_path': '/w/a.ts'}}).encode(),
+                                  {}))
         self.assertFalse(fast.passes('/x/rule-guard', b'{"tool_name": ["Bash"]}', {}))
 
     def test_the_machines_names_are_words_too(self):

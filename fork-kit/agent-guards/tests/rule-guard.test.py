@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Tests of fork-kit/agent-guards/bin/rule-guard (the Claude Code PreToolUse hook for the written rules that cost a lot
 when broken once, #1220): a CI-skip marker in a commit message, `git stash` in a shared worktree, a T3 CLI that is not
-the running server's, a write to the upstream repo, a whole-repo knip or test run, an unquoted heredoc with backticks.
+the running server's, a write to the upstream repo, a whole-repo knip or test run, an unquoted heredoc with backticks,
+a PR merged or its branch updated with gh, a recursive rm of a path with an unguarded variable, reading a secrets or
+key file (Bash, and the Read and Grep tools; #870).
 The guard is loaded with no machine file (the defaults: no upstream repo, no T3 binary) and, in Configured, with one.
 The real git runs in temporary repositories (no network). Its settings entry is tested in wiring.test.py; the fast
 path in fast.test.py.
@@ -118,6 +120,51 @@ REFUSED = [
     ('heredoc', 'tee /tmp/b.md >/dev/null <<END\nthe `x` word\nEND'),
     ('heredoc', 'gh issue comment 5 --body "$(cat <<EOF\nsee `facts`\nEOF\n)"'),
     ('heredoc', "bash -c 'cat > b.md <<EOF\nuse `vp`\nEOF'"),
+    # #870: merges go through the conveyor's label, not gh
+    ('prMerge', 'gh pr merge 12 --squash'),
+    ('prMerge', 'gh pr merge 12 --auto --squash'),
+    ('prMerge', 'gh pr merge https://github.com/o/r/pull/12 --merge --delete-branch'),
+    ('prMerge', 'gh pr update-branch 12'),
+    ('prMerge', 'gh pr update-branch 12 --rebase'),
+    ('prMerge', 'gh api -X PUT repos/o/r/pulls/12/merge'),
+    ('prMerge', 'gh api --method=PUT /repos/o/r/pulls/12/update-branch'),
+    ('prMerge', "gh api repos/{owner}/{repo}/pulls/12/merge -f merge_method=squash"),
+    ('prMerge', "bash -c 'gh pr merge 12 --squash'"),
+    ('prMerge', 'cd ~/w && gh pr merge 12 -s'),
+    # #870: recursive rm of a path with a variable that may be empty
+    ('rmVar', 'rm -rf $WT'),
+    ('rmVar', 'rm -rf "$WT/build"'),
+    ('rmVar', 'rm -fr "${WT}/build"'),
+    ('rmVar', 'rm -r -f "$1"'),
+    ('rmVar', 'rm --recursive --force -- "$dir"'),
+    ('rmVar', 'rm -Rf "${WT%/}"'),
+    ('rmVar', 'rm -rf "${A:?}/$B"'),                  # one guarded, one not
+    ('rmVar', 'rm -rf "${WT:-}"'),                    # a default that is empty
+    ('rmVar', "bash -c 'rm -rf \"$TMP/x\"'"),
+    ('rmVar', 'sudo rm -rf "$HOME/.cache/x"'),
+    ('rmVar', 'for d in a b; do rm -rf "$d"; done'),
+    # #870: secrets and keys are not printed into a transcript
+    ('secretRead', 'cat .env'),
+    ('secretRead', 'cat ./apps/server/.env.local'),
+    ('secretRead', 'head -n 5 prod.env'),
+    ('secretRead', 'cat ~/.ssh/id_ed25519'),
+    ('secretRead', 'less "$HOME/.ssh/id_rsa"'),
+    ('secretRead', 'cat ~/.ssh/deploy_key'),
+    ('secretRead', 'grep TOKEN .env'),
+    ('secretRead', 'rg -n KEY apps/web/.env.production'),
+    ('secretRead', 'tail -f server.key'),
+    ('secretRead', 'base64 tls/cert.pem'),
+    ('secretRead', 'xxd store.p12'),
+    ('secretRead', 'cat ~/.netrc'),
+    ('secretRead', 'cat ~/.git-credentials'),
+    ('secretRead', 'cat ~/.aws/credentials'),
+    ('secretRead', 'cat ~/.config/gh/hosts.yml'),
+    ('secretRead', 'cat .env*'),
+    ('secretRead', 'sed -n 1,5p .env'),
+    ('secretRead', "awk -F= '{print $1}' .env"),
+    ('secretRead', 'jq . < .env.json'),
+    ('secretRead', 'export $(cat .env | xargs)'),
+    ('secretRead', "ssh host 'cat ~/.ssh/id_rsa'"),
 ]
 
 # passes with the defaults: what only mentions a command, the read-only forms, narrowed runs, quoted heredocs
@@ -166,7 +213,6 @@ PASSED = [
     "cat > /tmp/b.md <<'EOF'\ngit stash\nt3 serve\nvp test\ngit commit -m 'x [skip ci]'\nEOF",
     'cat <<< "`ls`"',
     '# git stash\nls',
-    'gh pr merge 12 --squash --subject "x"',
     'git push origin HEAD',
     'gh pr create -R example-up/repo --title x --body y',   # no upstream repo set: that rule does nothing
     'git stash --help',
@@ -190,6 +236,47 @@ PASSED = [
     'vp test --reporter verbose src/x.test.ts',
     'vp test --coverage src/x.test.ts',                     # a flag with no value: the file after it narrows
     'vp check --fix apps/web/src/x.ts',
+    # #870: reading a PR, a local merge, help and the conveyor's label pass
+    'gh pr view 12',
+    'gh pr checks 12',
+    'gh pr merge --help',
+    'gh pr update-branch -h',
+    'gh pr merge 12 --disable-auto',                      # takes auto-merge off: merges nothing
+    'gh pr edit 12 --add-label fork:merge-ready',
+    'gh api repos/o/r/pulls/12/merge',                    # GET: is it merged?
+    'git merge origin/main',
+    'echo "gh pr merge 12"',
+    # #870: rm with no variable, a guarded one, or not recursive
+    'rm -rf build dist',
+    'rm -rf "${WT:?}/build"',
+    'rm -rf "${WT:?no worktree}"',
+    'rm -rf /tmp/x.$$',                                   # the shell's pid is never empty
+    "rm -rf '$WT'",                                       # single quotes: no variable
+    'rm -f "$LOG"',                                       # not recursive: one file at most
+    'rm "$F"',
+    'echo rm -rf "$WT"',
+    'rm -rf "$(mktemp -d)"',                              # not covered: a command's output, not a variable
+    # #870: templates, public keys, names only, loading without printing
+    'cat .env.example',
+    'cat apps/web/.env.sample',
+    'cat .env.template',
+    'cat ~/.ssh/id_ed25519.pub',
+    'cat ~/.ssh/known_hosts',
+    'cat ~/.ssh/config',
+    'ls -la ~/.ssh',
+    'test -f .env && echo yes',
+    'grep -q ^TOKEN= .env',
+    'grep -c TOKEN .env',
+    'grep -l TOKEN .env apps/web/.env',
+    'set -a; . ./.env; set +a',
+    'source .env',
+    'cp .env.example .env',
+    'echo "FOO=1" >> .env',
+    'chmod 600 ~/.ssh/id_ed25519',
+    'cat README.md environment.ts',
+    'cat src/keyboard.ts src/env.ts',
+    'grep -rn TOKEN docs',
+    'cat "$F"',                                           # a file it cannot know
 ]
 
 
@@ -197,7 +284,8 @@ class Rules(unittest.TestCase):
 
     def test_each_rule_refuses_its_pattern_with_the_reason_and_the_fix(self):
         words = {'ciSkip': 'CI-skip marker', 'gitStash': 'git stash', 't3Cli': 'T3 CLI', 'heavy': 'whole',
-                 'heredoc': 'unquoted heredoc'}
+                 'heredoc': 'unquoted heredoc', 'prMerge': 'fork:merge-ready', 'rmVar': ':?}',
+                 'secretRead': 'secret'}
         for rule, cmd in REFUSED:
             with self.subTest(cmd=cmd):
                 why = G.decide(cmd, '/tmp')
@@ -215,10 +303,12 @@ class Rules(unittest.TestCase):
             for text, want in (('subject\n\nbody [skip ci]\n', True), ('subject\n\nbody\n', False)):
                 with open(os.path.join(d, 'msg.txt'), 'w') as f:
                     f.write(text)
-                for cmd in ('git commit -F msg.txt', f'git commit --file={d}/msg.txt', f'git -C {d} commit -F msg.txt',
-                            'gh pr merge 3 --squash --body-file msg.txt'):
+                for cmd in ('git commit -F msg.txt', f'git commit --file={d}/msg.txt', f'git -C {d} commit -F msg.txt'):
                     with self.subTest(cmd=cmd, want=want):
                         self.assertEqual(G.decide(cmd, d) is not None, want)
+                # gh pr merge is refused anyway (prMerge); the marker's reason comes first
+                why = G.decide('gh pr merge 3 --squash --body-file msg.txt', d)
+                self.assertIn('CI-skip marker' if want else 'fork:merge-ready', why)
             self.assertIsNone(G.decide('git commit -F missing.txt', d))   # nothing to read: no marker found
             with open(os.path.join(d, 'msg.txt'), 'w') as f:
                 f.write('subject [skip ci]\n')
@@ -242,6 +332,49 @@ class Rules(unittest.TestCase):
         self.assertIn("<<'EOF'", G.decide('cat > b <<EOF\n`x`\nEOF'))
         self.assertIn('vp test run <file>', G.decide('vp test'))
         self.assertIn('ruleGuard.t3Binaries', G.decide('t3 serve'))
+        self.assertIn('fork:merge-ready', G.decide('gh pr merge 3 --squash'))
+        self.assertIn('git merge origin/main', G.decide('gh pr update-branch 3'))
+        self.assertIn('"${WT:?}/build"', G.decide('rm -rf "$WT/build"'))
+        self.assertIn('`$WT`', G.decide('rm -rf "$WT/build"'))
+        self.assertIn('set -a', G.decide('cat .env'))
+        self.assertIn('`.env`', G.decide('cat .env'))
+
+
+class Tools(unittest.TestCase):
+    """#870: the Read and Grep tools read a file too: a secrets or key file is refused there, as for cat."""
+
+    def test_read_of_a_secret_or_key_file_is_refused(self):
+        for path in ('/w/.env', '/w/apps/server/.env.local', '/home/a/.ssh/id_ed25519', '/home/a/.ssh/deploy_key',
+                     '/w/tls/server.key', '/w/x.pem', '/home/a/.netrc', '/home/a/.config/gh/hosts.yml'):
+            with self.subTest(path=path):
+                why = G.decide_tool('Read', {'file_path': path})
+                self.assertIsNotNone(why, path)
+                self.assertTrue(why.startswith('Refused by rule-guard: '), why)
+                self.assertIn('secret', why)
+
+    def test_read_of_a_template_public_key_or_plain_file_passes(self):
+        for path in ('/w/.env.example', '/w/.env.sample', '/home/a/.ssh/id_ed25519.pub', '/home/a/.ssh/known_hosts',
+                     '/w/src/env.ts', '/w/README.md', '/w/keys.ts', '/w/.envrc.md'):
+            with self.subTest(path=path):
+                self.assertIsNone(G.decide_tool('Read', {'file_path': path}), path)
+        self.assertIsNone(G.decide_tool('Read', {}))
+        self.assertIsNone(G.decide_tool('Read', {'file_path': 3}))
+
+    def test_grep_printing_lines_of_a_secret_file_is_refused_names_and_counts_pass(self):
+        self.assertIsNotNone(G.decide_tool('Grep', {'pattern': 'KEY', 'path': '/w/.env', 'output_mode': 'content'}))
+        self.assertIsNotNone(G.decide_tool('Grep', {'pattern': 'KEY', 'path': '/w', 'glob': '.env*',
+                                                    'output_mode': 'content'}))
+        self.assertIsNone(G.decide_tool('Grep', {'pattern': 'KEY', 'path': '/w/.env'}))   # names only (default)
+        self.assertIsNone(G.decide_tool('Grep', {'pattern': 'KEY', 'path': '/w/.env', 'output_mode': 'count'}))
+        self.assertIsNone(G.decide_tool('Grep', {'pattern': 'KEY', 'path': '/w/src', 'output_mode': 'content'}))
+
+    def test_off_passes(self):
+        with mock.patch.object(G, 'OFF', {'secretRead'}):
+            self.assertIsNone(G.decide_tool('Read', {'file_path': '/w/.env'}))
+            self.assertIsNone(G.decide('cat .env'))
+        with mock.patch.object(G, 'OFF', {'prMerge', 'rmVar'}):
+            self.assertIsNone(G.decide('gh pr merge 3 --squash'))
+            self.assertIsNone(G.decide('rm -rf "$WT"'))
 
     def test_the_fallback_defaults_are_the_configs(self):
         """A copy without the kit's lib uses FALLBACK: the same values as config.SPEC's defaults."""
@@ -807,6 +940,16 @@ class Hook(unittest.TestCase):
         r = self.run_it('git stash list')
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
         r = self.run_it('git stash', tool='Read')
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
+
+    def test_a_read_of_a_secret_file_is_refused(self):
+        ev = {'hook_event_name': 'PreToolUse', 'tool_name': 'Read', 'tool_input': {'file_path': '/w/.env'},
+              'session_id': 'rule-guard-test', 'cwd': '/tmp'}
+        r = fx.run_hook('rule-guard', ev, fx.NO_MACHINE)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn('Refused by rule-guard', r.stderr)
+        ev['tool_input'] = {'file_path': '/w/.env.example'}
+        r = fx.run_hook('rule-guard', ev, fx.NO_MACHINE)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
 
     def test_broken_input_fails_open(self):

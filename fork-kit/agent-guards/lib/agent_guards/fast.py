@@ -127,14 +127,17 @@ def leak(data, env):
 
 # rule-guard's words: a command with none of them anywhere in its text (quotes and backslashes taken out, as for
 # leak-guard) and no `<<` (a heredoc) breaks none of its rules. The T3 names and the heavy commands' first words come
-# from the machine file; the package runners can start either
-RULE_WORDS = ('git', 'gh', 'curl', 'wget', 'npx', 'bunx', 'pnpm', 'npm', 'bun', 'yarn', 'vp')
+# from the machine file; the package runners can start either. rm: rmVar (#870)
+RULE_WORDS = ('git', 'gh', 'curl', 'wget', 'npx', 'bunx', 'pnpm', 'npm', 'bun', 'yarn', 'vp', 'rm')
+# secretRead (#870): a command or a Read/Grep path with none of these in it names no secrets or key file
+SECRET_HINT = re.compile(r'\.env|\.ssh|id_|\.pem|\.key|\.p12|\.pfx|\.ppk|\.jks|keystore|netrc|credentials|pgpass|'
+                         r'hosts\.yml')
 
 
 def rule(data, env):
     """rule-guard's own first step, as a word search: a Bash or Monitor command that names none of the programs its
-    rules read (git, gh, curl, wget, a T3 name, a heavy command, a package runner; with testJobs on, a test command)
-    and holds no heredoc."""
+    rules read (git, gh, curl, wget, rm, a T3 name, a heavy command, a package runner; with testJobs on, a test
+    command), holds no heredoc and no hint of a secrets or key file; a Read or Grep whose path holds no such hint."""
     from agent_guards import config
     settings, problem = config.load('ruleGuard')
     if problem:   # the guard says so in its answer
@@ -142,9 +145,14 @@ def rule(data, env):
     ev = json.loads(_text(data))
     if not isinstance(ev, dict):
         return False
-    if ev.get('tool_name') not in {'Bash', 'Monitor'}:
+    tool, tool_input = ev.get('tool_name'), ev.get('tool_input') or {}
+    if tool in ('Read', 'Grep'):
+        return not (isinstance(tool_input, dict) and any(
+            isinstance(tool_input.get(k), str) and SECRET_HINT.search(tool_input[k])
+            for k in ('file_path', 'path', 'glob')))
+    if tool not in {'Bash', 'Monitor'}:
         return True
-    cmd = (ev.get('tool_input') or {}).get('command')
+    cmd = tool_input.get('command') if isinstance(tool_input, dict) else None
     if not isinstance(cmd, str):
         return True
     words = set(RULE_WORDS) | set(settings['t3Names']) | {r['words'][0] for r in settings['heavyCommands']}
@@ -152,7 +160,7 @@ def rule(data, env):
         words |= {r['words'][0] for r in settings['testCommands']}
     plain = cmd.replace('\\\n', '').replace('\\', '').replace("'", '').replace('"', '')
     found = re.compile(r'(?<![A-Za-z0-9_.-])(' + '|'.join(re.escape(w) for w in sorted(words)) + r')(?![A-Za-z0-9_-])')
-    return '<<' not in plain and not found.search(plain)
+    return '<<' not in plain and not found.search(plain) and not SECRET_HINT.search(plain)
 
 
 FAST = {'actions-disable-guard': actions_disable, 'capacity-pipe-guard': capacity_pipe,
