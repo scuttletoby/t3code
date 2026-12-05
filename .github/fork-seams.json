@@ -3,16 +3,12 @@
   "files": {
     "apps/web/src/components/chat/ThreadRelationshipsControl.tsx": {
       "why": "A lineage row for a task delegated to a linked machine (RemoteSubagentRow, fork issue 1599) drew a plain robot icon while that machine could not be reached, as its provider came only from the machine there, and looked like a normal running row. One import, one hook call after upstream's connected read, one spread after the icon's provider prop that sets its driver from the hook when it finds one (the machine there's provider while known, else the parent machine's provider with the task record's instance, else that instance's own driver name), and an \"offline\" mark after the machine's label while that machine's connection is down or failing (components/fork/remoteChild). Tested in remoteChildLook.logic.test.ts. Drop these lines if upstream keeps the record's provider for remote rows.",
-      "added": [],
-      "announced": {
-        "since": "2026-12-04",
-        "added": [
-          "import * as ForkRemoteChild from \"../fork/remoteChild/ForkRemoteChildLook\"; // Fork (remote child look)",
-          "const forkLook = ForkRemoteChild.useRemoteChildLook(props); // Fork (fork issue 1599)",
-          "{...(forkLook.driver ? { driver: forkLook.driver } : {})} // Fork (fork issue 1599): else from the task record",
-          "{forkLook.offline ? <ForkRemoteChild.OfflineMark /> : null}"
-        ]
-      }
+      "added": [
+        "import * as ForkRemoteChild from \"../fork/remoteChild/ForkRemoteChildLook\"; // Fork (remote child look)",
+        "const forkLook = ForkRemoteChild.useRemoteChildLook(props); // Fork (fork issue 1599)",
+        "{...(forkLook.driver ? { driver: forkLook.driver } : {})} // Fork (fork issue 1599): else from the task record",
+        "{forkLook.offline ? <ForkRemoteChild.OfflineMark /> : null}"
+      ]
     },
     "apps/web/src/components/chat/ThreadDetailsMachineLoad.tsx": {
       "why": "The thread details card's machine load covers the whole fleet (fork issue 1531): with two or more machines online it hands over to components/fork/fleetLoad/ForkFleetMachineLoad.tsx (one CPU bar and one memory bar for every online machine, a colored part and a legend entry per machine; the disk row stays the thread's machine's). One namespace import, and after upstream's hooks one read of the fleet atom and one early return; with one machine online upstream's card renders as before. Tested in components/fork/fleetLoad (fleetLoad.logic.test.ts, ForkFleetMachineLoad.browser.test.tsx).",
@@ -755,7 +751,7 @@
       ]
     },
     "apps/web/src/components/ChatView.tsx": {
-      "why": "A thread whose handoff waits shows it in the composer's banners (handoff, HO5): one hook call and its items spread into both banner lists (fork/handoff/useForkHandoffWaitingItems.ts). A thread whose playtest session is on shows the Playtest chip with its End button in the composer's banners (playtest F5, #889): one hook call and its items spread into both banner lists (fork/playtest/usePlaytestChipItems.tsx). A thread whose next turn names no effort while the model policy is on shows a warning in the composer's banners (model policy, #876): one hook call and its items spread into both banner lists (fork/modelPolicy/useForkNoEffortItems.tsx). A parent thread shows what its open delegated tasks wait on as read-only banners the same way: one hook call reading GET /api/fork/prompt-mirror and its items spread into both lists (fork/promptMirror/useForkPromptMirrorItems.ts). Announced (#879 item 17, quick replies): in the assistant thread's texting look, the buttons a reply offers send through the composer, so one import, one hook call after onComposerSendStable (the composer handle, the send, the thread key) and one fork context wrapped around ThreadTimeline (its open and close tags) hand the send to the timeline rows (fork/assistantLook/quickReplies.ts); with the look off the context holds null and the rows draw nothing. Also announced: a send the composer would refuse for a reason that passes on its own (the machine reconnecting, the previous message still sending, the messages loading or the thread catching up after a reconnect, the machine or worktree being prepared, a rewind or a feedback upload) is held and sent once that reason ends and no approval, question or other upstream state owns the send, in the mode a press would get then (send when ready, #1499): one hook call after onComposerSendStable that reads those reasons, the approval and question state and the follow-up setting, and returns composer props, spread last into ChatComposer (fork/sendWhenReady/useForkSendWhenReady.tsx).",
+      "why": "A thread whose handoff waits shows it in the composer's banners (handoff, HO5): one hook call and its items spread into both banner lists (fork/handoff/useForkHandoffWaitingItems.ts). A thread whose playtest session is on shows the Playtest chip with its End button in the composer's banners (playtest F5, #889): one hook call and its items spread into both banner lists (fork/playtest/usePlaytestChipItems.tsx). A thread whose next turn names no effort while the model policy is on shows a warning in the composer's banners (model policy, #876): one hook call and its items spread into both banner lists (fork/modelPolicy/useForkNoEffortItems.tsx). A parent thread shows what its open delegated tasks wait on as read-only banners the same way: one hook call reading GET /api/fork/prompt-mirror and its items spread into both lists (fork/promptMirror/useForkPromptMirrorItems.ts). Announced (#879 item 17, quick replies): in the assistant thread's texting look, the buttons a reply offers send through the composer, so one import, one hook call after onComposerSendStable (the composer handle, the send, the thread key) and one fork context wrapped around ThreadTimeline (its open and close tags) hand the send to the timeline rows (fork/assistantLook/quickReplies.ts); with the look off the context holds null and the rows draw nothing. Also: a send the composer would refuse for a reason that passes on its own (the machine reconnecting, the previous message still sending, the messages loading or the thread catching up after a reconnect, the machine or worktree being prepared, a rewind or a feedback upload) is held and sent once that reason ends and no approval, question or other upstream state owns the send, in the mode a press would get then (send when ready, #1499): one hook call after onComposerSendStable that reads those reasons, the approval and question state and the follow-up setting, and returns composer props, spread last into ChatComposer (fork/sendWhenReady/useForkSendWhenReady.tsx).",
       "added": [
         "import { useForkPlaytestItems } from \"./fork/playtest/usePlaytestChipItems\"; // Fork (playtest)",
         "const forkPlaytestItems = useForkPlaytestItems(routeThreadRef); // Fork (playtest)",
@@ -772,6 +768,30 @@
         "import { useForkPromptMirrorItems } from \"./fork/promptMirror/useForkPromptMirrorItems\"; // Fork (prompt mirror)",
         "const forkPromptMirrorItems = useForkPromptMirrorItems(routeThreadRef); // Fork (prompt mirror)",
         "...forkPromptMirrorItems, // Fork (prompt mirror)",
+        "import { useForkSendWhenReady } from \"./fork/sendWhenReady/useForkSendWhenReady\"; // Fork (send when ready)",
+        "const forkSendProps = useForkSendWhenReady({",
+        "target: composerDraftTarget, // Fork (send when ready)",
+        "send: onComposerSendStable, // Fork (send when ready)",
+        "bannerItems: isDraftHeroState ? EMPTY_COMPOSER_BANNER_ITEMS : composerBannerItems, // Fork (send when ready)",
+        "disconnected: activeEnvironmentUnavailable, // Fork (send when ready)",
+        "environmentLabel: activeEnvironmentUnavailableLabel, // Fork (send when ready)",
+        "previousSend: isSendBusy && !sendQueuesBehindSetup, // Fork (send when ready)",
+        "syncPhase: threadSyncPhase, // Fork (send when ready)",
+        "preparingMachine: isEnvironmentChanging, // Fork (send when ready)",
+        "preparingWorktree: worktreeSetupBlocksSend, // Fork (send when ready)",
+        "rewinding: isRevertingCheckpoint, // Fork (send when ready)",
+        "sendingFeedback: feedbackUploading, // Fork (send when ready)",
+        "canOperate: canOperateThread, // Fork (send when ready)",
+        "approvalPending: activePendingApproval !== null, // Fork (send when ready)",
+        "questionPending: pendingUserInputs.length > 0, // Fork (send when ready)",
+        "editingQueued: queuedRunEdit.isEditing || queuedRunEdit.isSaving, // Fork (send when ready)",
+        "cloneBlocked: Boolean(projectCloneSendBlockReason), // Fork (send when ready)",
+        "busyElsewhere: isResuming || setupQueueSendThreadKey !== null, // Fork (send when ready)",
+        "running: phase === \"running\" || phase === \"connecting\", // Fork (send when ready)",
+        "canSteer, // Fork (send when ready)",
+        "followUpBehavior: settings.followUpBehavior, // Fork (send when ready)",
+        "}); // Fork (send when ready)",
+        "{...forkSendProps}",
         "...forkPromptMirrorItems, // Fork (prompt mirror)"
       ],
       "announced": {
@@ -780,31 +800,7 @@
           "import { ForkQuickReply, useForkQuickReply } from \"./fork/assistantLook/quickReplies\"; // Fork (quick replies)",
           "const forkQuickReply = useForkQuickReply(routeThreadKey, composerRef, onComposerSendStable); // Fork (quick replies)",
           "<ForkQuickReply value={forkQuickReply}>",
-          "</ForkQuickReply>",
-          "import { useForkSendWhenReady } from \"./fork/sendWhenReady/useForkSendWhenReady\"; // Fork (send when ready)",
-          "const forkSendProps = useForkSendWhenReady({",
-          "target: composerDraftTarget, // Fork (send when ready)",
-          "send: onComposerSendStable, // Fork (send when ready)",
-          "bannerItems: isDraftHeroState ? EMPTY_COMPOSER_BANNER_ITEMS : composerBannerItems, // Fork (send when ready)",
-          "disconnected: activeEnvironmentUnavailable, // Fork (send when ready)",
-          "environmentLabel: activeEnvironmentUnavailableLabel, // Fork (send when ready)",
-          "previousSend: isSendBusy && !sendQueuesBehindSetup, // Fork (send when ready)",
-          "syncPhase: threadSyncPhase, // Fork (send when ready)",
-          "preparingMachine: isEnvironmentChanging, // Fork (send when ready)",
-          "preparingWorktree: worktreeSetupBlocksSend, // Fork (send when ready)",
-          "rewinding: isRevertingCheckpoint, // Fork (send when ready)",
-          "sendingFeedback: feedbackUploading, // Fork (send when ready)",
-          "canOperate: canOperateThread, // Fork (send when ready)",
-          "approvalPending: activePendingApproval !== null, // Fork (send when ready)",
-          "questionPending: pendingUserInputs.length > 0, // Fork (send when ready)",
-          "editingQueued: queuedRunEdit.isEditing || queuedRunEdit.isSaving, // Fork (send when ready)",
-          "cloneBlocked: Boolean(projectCloneSendBlockReason), // Fork (send when ready)",
-          "busyElsewhere: isResuming || setupQueueSendThreadKey !== null, // Fork (send when ready)",
-          "running: phase === \"running\" || phase === \"connecting\", // Fork (send when ready)",
-          "canSteer, // Fork (send when ready)",
-          "followUpBehavior: settings.followUpBehavior, // Fork (send when ready)",
-          "}); // Fork (send when ready)",
-          "{...forkSendProps}"
+          "</ForkQuickReply>"
         ]
       }
     },
@@ -1080,10 +1076,8 @@
       ]
     },
     "apps/web/src/components/chat/ThreadDetailsPanel.tsx": {
-      "why": "The work panel (fork issue 1136) sits in the thread's side panel right after its sub-agents (ThreadRelationshipsPanel): one import and one element, which renders nothing while the client fork setting workPanelEnabled is off (components/fork/workPanel). Fleet activity (fork issue 1533): in a project orchestrator's or sub-orchestrator's panel it takes the lineage list's place (side chats stay): one import, one hook call after upstream's first hook, one element right after the work panel's, below the ordered blocks, and one spread after ThreadRelationshipsPanel's props in the relationships block that turns its lineage list off while the fleet view shows; all inert while workPanelEnabled is off (components/fork/fleetActivity).",
+      "why": "Fleet activity (fork issue 1533): in a project orchestrator's or sub-orchestrator's panel it takes the lineage list's place (side chats stay), with each machine's capacity on its line (fork issue 1572, which removed the separate work panel): one import, one hook call after upstream's first hook, one element below the ordered blocks, and one spread after ThreadRelationshipsPanel's props in the relationships block that turns its lineage list off while the fleet view shows; all inert while workPanelEnabled is off (components/fork/fleetActivity).",
       "added": [
-        "import { ForkWorkPanel } from \"../fork/workPanel/ForkWorkPanel\"; // Fork (work panel)",
-        "<ForkWorkPanel {...props} density={density} />",
         "import * as ForkFleet from \"../fork/fleetActivity/ForkFleetActivity\"; // Fork (fleet activity)",
         "const forkFleet = ForkFleet.useTakesLineage(props); // Fork (fleet activity)",
         "<ForkFleet.ForkFleetActivity {...props} density={density} />",
