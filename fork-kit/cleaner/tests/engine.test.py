@@ -125,10 +125,170 @@ class Tmp(Case):
         refusal = self.c.rules.recheck(cfg, facts, self.c.rules.Item('path', outside, 'tmp', '', 0))
         self.assertEqual(refusal.code, 'not a candidate')
 
+    def test_test_prefixes_are_only_reported_until_enforced(self):
+        """#1604: what tests leave in the temp folder, by name start, after 2 days unless the machine file says more;
+        a pattern that matches first counts; kept as `report only` (the last check too) until tmp.tests.enforce."""
+        link = self.path('tmp', 'ci-run-link')
+        os.symlink(self.old_dir('elsewhere-1', 1), link)
+        os.utime(link, (self.now - 30 * fx.DAY,) * 2, follow_symlinks=False)
+        young, other = self.old_dir('ci-run-2', 1.5), self.old_dir('other-1', 400)
+        for name, tests, patterns, want in (
+                ('report only by default', {'prefixes': ['ci-run-']}, {}, 'report only'),
+                ('enforced', {'prefixes': ['ci-run-'], 'enforce': True}, {}, 'deletes'),
+                ('more days', {'prefixes': ['ci-run-'], 'days': 5, 'enforce': True}, {}, None),
+                ('a pattern first', {'prefixes': ['ci-run-'], 'enforce': True}, {'ci-run-*': 30}, None),
+                ('no prefix', {'enforce': True}, {}, None)):
+            with self.subTest(name):
+                old = self.old_dir('ci-run-1', 3)                      # again after a run that deleted it
+                cfg = self.cfg(tmp={'root': self.tmp, 'patterns': patterns, 'tests': tests})
+                plan = self.plan(cfg)
+                for path in (young, other):
+                    self.assertNotCandidate(plan, path)
+                if want is None:
+                    self.assertNotCandidate(plan, old)
+                elif want == 'report only':
+                    self.assertIn('ci-run-*: 2 days', self.assertKept(plan, old, 'report only').detail)
+                    refusal = self.c.rules.recheck(cfg, self.facts(cfg), self.c.rules.Item('path', old, 'tmp', '', 0))
+                    self.assertEqual(refusal.code, 'not a candidate')
+                else:
+                    self.assertDeletes(plan, old, 'tmp')
+                if want is not None:
+                    self.assertKept(plan, link, 'symbolic link')
+                code, lines = self.run_cleaner(cfg)
+                self.assertEqual((code, os.path.isdir(old)), (0, want != 'deletes'), lines)
+                self.assertTrue(os.path.isdir(young) and os.path.isdir(other) and os.path.islink(link))
+        with self.subTest('a file'):            # a test prefix takes folders only; a pattern still takes a file
+            shutil.rmtree(self.tmp)
+            self.mkdir('tmp')
+            folder, file = self.old_dir('ci-run-d', 10), self.file(self.path('tmp', 'ci-run-f'), days=10)
+            job = self.file(self.path('tmp', 'job-f'), days=10)
+            cfg = self.cfg(tmp={'root': self.tmp, 'patterns': {'job-*': 7},
+                                'tests': {'prefixes': ['ci-run-'], 'enforce': True}})
+            plan = self.plan(cfg)
+            self.assertEqual(sorted(i.path for i in plan.items), [folder, job])
+            self.assertKept(plan, file, 'not a folder')
+            refusal = self.c.rules.recheck(cfg, self.facts(cfg), self.c.rules.Item('path', file, 'tmp', '', 0))
+            self.assertEqual(refusal.code, 'not a folder')
+            code, lines = self.run_cleaner(cfg)
+            self.assertEqual((code, os.path.lexists(folder), os.path.lexists(job), os.path.isfile(file)),
+                             (0, False, False, True), lines)
+
+    def test_a_large_temp_folder_is_judged_max_entries_at_a_time(self):
+        """#1604: at most tmp.maxEntries old entries a plan or run, this user's oldest first (a link is no one's
+        own), and one line says how many wait; entries too new are not counted."""
+        link = self.path('tmp', 'job-0-link')
+        os.symlink(self.old_dir('elsewhere-1', 1), link)
+        os.utime(link, (self.now - 90 * fx.DAY,) * 2, follow_symlinks=False)
+        jobs = [self.old_dir(f'job-{n}', days) for n, days in ((1, 10), (2, 40), (3, 20), (4, 30), (5, 2))]
+        cfg = self.cfg(tmp={'root': self.tmp, 'patterns': {'job-*': 7}, 'maxEntries': 2})
+        plan = self.plan(cfg)
+        self.assertEqual(sorted(i.path for i in plan.items), [jobs[1], jobs[3]])
+        self.assertIn('3 more old entries than tmp.maxEntries (2)', self.assertKept(plan, self.tmp, 'left for a later run').detail)
+        for left, gone in ((jobs[0], [jobs[1], jobs[3]]), (link, [jobs[0], jobs[2]])):
+            code, lines = self.run_cleaner(cfg)
+            self.assertEqual(code, 0, lines)
+            self.assertFalse(any(os.path.lexists(p) for p in gone), lines)
+            self.assertTrue(os.path.lexists(left))
+        plan = self.plan(cfg)
+        self.assertKept(plan, link, 'symbolic link')
+        self.assertEqual([k.code for k in plan.kept if k.path == self.tmp], [])
+        self.assertTrue(os.path.isdir(jobs[4]))
+        # Older entries the cleaner keeps on every run take no delete slot, so a newer deletable one still goes.
+        for name, code, older in (
+                ('report-only test folders', 'report only', lambda n: self.old_dir(f'ci-{n}', 30)),
+                ('KEEP files', 'KEEP file', lambda n: self.file(os.path.join(self.old_dir(f'job-k{n}', 0), 'KEEP'))),
+                ('credential names', 'credential name', lambda n: self.old_dir(f'job-c{n}', 0, inside='token')),
+                ('in use', 'in use', lambda n: self.busy.update(self.c.facts.ancestors(self.old_dir(f'job-u{n}', 0))))):
+            with self.subTest(name):
+                shutil.rmtree(self.tmp)
+                self.mkdir('tmp')
+                self.busy.clear()
+                for n in range(3):
+                    older(n)
+                kept = sorted(self.path('tmp', e) for e in os.listdir(self.tmp))
+                for path in kept:
+                    self.age(path, 32 - kept.index(path))                 # the first is the oldest
+                job = self.old_dir('job-1', 10)
+                cfg = self.cfg(tmp={'root': self.tmp, 'patterns': {'job-*': 7}, 'tests': {'prefixes': ['ci-']},
+                                    'maxEntries': 2})
+                self.forget_the_start(cfg)
+                plan = self.plan(cfg)
+                # Two kept entries spend this run's reads of kept entries; the next run goes on after them.
+                self.assertEqual(([i.path for i in plan.items], sorted(k.path for k in plan.kept if k.code == code)),
+                                 ([job], kept[:2]) if code == 'report only' else ([], kept[:2]))
+                self.assertIn('1 more report-only entry than tmp.maxEntries (2)' if code == 'report only' else
+                              '2 more old entries than tmp.maxEntries (2)',
+                              self.assertKept(plan, self.tmp, 'left for a later run').detail)
+                for _ in range(3):
+                    code_, lines = self.run_cleaner(cfg)
+                    self.assertEqual(code_, 0, lines)
+                self.assertEqual((os.path.isdir(job), [p for p in kept if os.path.isdir(p)]), (False, kept), lines)
+        with self.subTest('half deleted'):      # the journal's entries are finished (finish_tmp) and take no slot
+            shutil.rmtree(self.tmp)
+            self.mkdir('tmp')
+            halves = [self.old_dir(f'job-h{n}', 30) for n in range(2)]
+            reported = self.old_dir('ci-h0', 30)  # a test prefix's, not enforced: only reported, never finished
+            jobs = [self.old_dir(f'job-{n}', 10) for n in range(1, 4)]
+            cfg = self.cfg(tmp={'root': self.tmp, 'patterns': {'job-*': 7}, 'tests': {'prefixes': ['ci-']},
+                                'maxEntries': 2})
+            self.forget_the_start(cfg)
+            os.makedirs(os.path.dirname(cfg.journal_file), exist_ok=True)
+            with open(cfg.journal_file, 'w') as f:
+                f.writelines(json.dumps({'kind': 'path', 'path': h, 'rule': 'tmp', 'at': '2026-01-01T00:00:00Z'}) + '\n'
+                             for h in halves + [reported])
+            code, lines = self.run_cleaner(cfg)
+            self.assertEqual(code, 1, lines)
+            finished = [line for line in lines if line.startswith('deleted ') and 'an earlier run began its delete' in line]
+            self.assertEqual(len(finished), 2, lines)
+            self.assertEqual(len([p for p in jobs if os.path.lexists(p)]), 1, lines)     # both slots went to jobs
+            for _ in range(2):
+                code, lines = self.run_cleaner(cfg)
+                self.assertEqual(code, 1, lines)
+                halved = [line for line in lines if line.startswith('kept ') and 'half deleted' in line]
+                self.assertEqual([line.split()[1] for line in halved], [reported], lines)
+            self.assertEqual(([p for p in jobs + halves if os.path.lexists(p)], os.path.isdir(reported)), ([], True),
+                             lines)
+        with self.subTest('written inside'):    # an old folder written inside is read whole: it counts as read
+            shutil.rmtree(self.tmp)
+            self.mkdir('tmp')
+            busy = []
+            for name in [f'job-n{n}' for n in range(10)] + [f'ci-{n}' for n in range(10)]:
+                busy.append(self.old_dir(name, 30))
+                self.age(os.path.join(busy[-1], 'data.bin'), 0)
+            job = self.old_dir('job-1', 10)
+            cfg = self.cfg(tmp={'root': self.tmp, 'patterns': {'job-*': 7}, 'tests': {'prefixes': ['ci-']},
+                                'maxEntries': 2})
+            self.forget_the_start(cfg)
+            real, read = self.c.guard.examine, []
+
+            def examine(cfg, facts, path, *args, **kwargs):
+                read.append(os.path.basename(path))
+                return real(cfg, facts, path, *args, **kwargs)
+            with mock.patch.object(self.c.guard, 'examine', examine):
+                for _ in range(6):
+                    del read[:]
+                    code, lines = self.run_cleaner(cfg)
+                    self.assertEqual(code, 0, lines)
+                    self.assertLessEqual(len([n for n in read if n.startswith('job-n')]), 2, read)
+                    self.assertLessEqual(len([n for n in read if n.startswith('ci-')]), 2, read)
+            self.assertEqual((os.path.lexists(job), [p for p in busy if os.path.isdir(p)]), (False, busy), lines)
+
+    def forget_the_start(self, cfg):
+        """No place an earlier run of this test left for the tmp rule's next run (cfg.tmp_start_file)."""
+        try:
+            os.unlink(cfg.tmp_start_file)
+        except FileNotFoundError:
+            pass
+
     def test_bad_patterns_are_refused(self):
         for patterns in ({'job-*': 0}, {'job-*': -1}, {'job-*': 1.5}, {'job-*': '7'}, {'a/b': 7}, {'': 7}, {'..': 7}, {'.': 7}):
             with self.subTest(patterns=patterns), self.assertRaises(machine_file.MachineFileError):
                 self.cfg(tmp={'root': self.tmp, 'patterns': patterns})
+        for tmp in ({'tests': {'prefixes': ['ci-*']}}, {'tests': {'prefixes': ['a/b']}}, {'tests': {'prefixes': ['']}},
+                    {'tests': {'prefixes': ['ci[1]']}}, {'tests': {'prefixes': 'ci-'}}, {'tests': {'days': 0}},
+                    {'tests': {'enforce': 'yes'}}, {'tests': {'prefix': ['ci-']}}, {'maxEntries': 0}, {'tests': []}):
+            with self.subTest(tmp=tmp), self.assertRaises(machine_file.MachineFileError):
+                self.cfg(tmp={'root': self.tmp, **tmp})
         for root in ('/', 'tmp', self.home, os.path.dirname(self.home), self.tmp + '/../tmp'):
             with self.subTest(root=root), self.assertRaises(machine_file.MachineFileError):
                 self.cfg(tmp={'root': root, 'patterns': {'*': 7}})
@@ -875,7 +1035,7 @@ class Config(Case):
         repo or a clones root, layered) take plain names only (worktrees.test.py, clones.test.py). A new key fails here until it is placed and argued for."""
         cf = self.c.config
         keys = set(cf.SPEC) | {f'worktrees.{k}' for k in cf.WORKTREES_SPEC} | {f'repos.{k}' for k in cf.REPO_SPEC} \
-            | {f'docker.{k}' for k in cf.DOCKER_SPEC} | {f'tmp.{k}' for k in cf.TMP_SPEC} \
+            | {f'docker.{k}' for k in cf.DOCKER_SPEC} | {f'tmp.{k}' for k in cf.TMP_SPEC} | {f'tests.{k}' for k in cf.TMP_TESTS_SPEC} \
             | {f'daily.{k}' for k in cf.DAILY_SPEC} | {f'compare.{k}' for k in cf.COMPARE_SPEC} \
             | {f'compressCold.{k}' for k in cf.COMPRESS_SPEC} | {f'folders.{k}' for k in cf.FOLDER_SPEC} \
             | {f'agentScratch.{k}' for k in cf.SCRATCH_SPEC} | {f'keepFirst.{k}' for k in cf.KEEP_FIRST_SPEC} \
@@ -900,8 +1060,8 @@ class Config(Case):
 
 
 MUTATIONS = {
-    'tmp: no patterns, nothing': ('rules', 'if not cfg.tmp_patterns:', 'if False:', Tmp, 'test_no_patterns_means_nothing_is_looked_at'),
-    'tmp: the days of the pattern': ('rules', 'if age < days * DAY:\n        return None', 'if False:\n        return None', Tmp, 'test_a_pattern_gives_the_days'),
+    'tmp: no patterns, nothing': ('rules', 'if not cfg.tmp_patterns and not cfg.tmp_tests:', 'if False:', Tmp, 'test_no_patterns_means_nothing_is_looked_at'),
+    'tmp: the days of the pattern': ('rules', 'if age < days * DAY:\n        return None', 'if False:\n        return None', Tmp, 'test_the_newest_change_inside_counts'),
     'tmp: only names a pattern matches': ('rules', 'match = None', "match = ('*', 1)", Tmp, 'test_a_pattern_gives_the_days'),
     'tmp: the first pattern': ('rules', 'for pattern, days in cfg.tmp_patterns:', 'for pattern, days in reversed(cfg.tmp_patterns):',
                                Tmp, 'test_the_first_pattern_that_matches_counts'),
@@ -909,7 +1069,7 @@ MUTATIONS = {
     'tmp: the inode time counts': ('guard', 'return max(st.st_mtime, st.st_ctime)', 'return st.st_mtime',
                                    Tmp, 'test_a_folder_copied_today_with_old_dates_is_not_old'),
     'tmp: names it never takes': ('rules', 'if matches(name, TMP_NEVER):', 'if False:', Tmp, 'test_names_it_never_takes'),
-    'tmp: the hard refusals': ('rules', "look = guard.examine(cfg, facts, path, 'path', orphans=True)\n    age", 'look = guard.Look(size=1, newest=0.0)\n    age',
+    'tmp: the hard refusals': ('rules', "look = guard.examine(cfg, facts, path, 'path', orphans=True, folders=folders)\n    age", 'look = guard.Look(size=1, newest=0.0)\n    age',
                                Tmp, 'test_the_hard_refusals_hold_here_too'),
     'tmp: the last check before a delete': ('engine', 'refusal = rules.recheck(cfg, facts, item)', 'refusal = None',
                                             Tmp, 'test_everything_is_read_again_just_before_the_delete'),
@@ -963,7 +1123,7 @@ MUTATIONS = {
     'the last check: could not read fails the run': ('engine', "               if item.refusal.code == 'could not read']", '               if False]',
                                                      Engine, 'test_what_it_could_not_read_at_the_last_check_makes_the_run_fail'),
     'half deleted: noted before the delete': ('engine', 'journal.append(entry)', 'pass', Engine, 'test_a_delete_that_stopped_part_way_is_named_and_kept'),
-    'half deleted: never deleted again': ('engine', "plan.items = [item for item in plan.items if item.kind == 'volume' or item.path not in halves or item in finish]", 'pass',
+    'half deleted: never deleted again': ('engine', 'halves = {kept.path for kept in half} | {item.path for item in finish}', 'halves = set()',
                                           Engine, 'test_a_run_that_was_killed_leaves_its_delete_named'),
     'half deleted: fails the run': ('engine', "UNREAD = ('could not read', 'half deleted')", "UNREAD = ('could not read',)",
                                     Engine, 'test_a_delete_that_stopped_part_way_is_named_and_kept'),
@@ -988,7 +1148,7 @@ MUTATIONS = {
     'the log: its owner': ('engine', "if st.st_uid != os.getuid():", 'if False:', Engine, 'test_a_log_of_another_owner_is_not_the_cleaners'),
     'the log: its folder through links': ('config', 'os.path.join(os.path.realpath(os.path.dirname(log)), os.path.basename(log))', 'log',
                                           Engine, 'test_the_log_is_never_in_a_must_keep_path_or_a_root'),
-    'the log: lock and journal never in a must-keep path': ('config', 'for own in (self.log_file, self.lock_file, self.journal_file, self.report_file, self.report_lock_file,\n                    self.dedupe_cache, self.dedupe_own):',
+    'the log: lock and journal never in a must-keep path': ('config', 'for own in (self.log_file, self.lock_file, self.journal_file, self.report_file, self.report_lock_file,\n                    self.dedupe_cache, self.dedupe_own, self.tmp_start_file):',
                                                             'for own in (self.log_file,):', Engine, 'test_the_log_is_never_in_a_must_keep_path_or_a_root'),
     'delete: the entry the last check judged': ('rules', 'if (st.st_dev, st.st_ino) != look.ident:  # ident', 'if False:',
                                                 Tmp, 'test_an_entry_swapped_after_the_last_check_is_never_followed'),
@@ -1009,6 +1169,9 @@ MUTATIONS = {
     'half deleted: a temp entry judged again': ('rules', "FINISH = {SCRATCH: finish_scratch, 'tmp': finish_tmp}",
                                                 'FINISH = {SCRATCH: finish_scratch}', Engine,
                                                 'test_a_half_deleted_temp_entry_is_judged_again'),
+    'half deleted: a report-only test entry is not finished': ('rules', '    if answer is None or not answer[2]:     # a test prefix',
+                                                               '    if answer is None:     # a test prefix', Tmp,
+                                                               'test_a_large_temp_folder_is_judged_max_entries_at_a_time'),
     'half deleted: a temp entry judged by every check': ('rules', "        return Kept(path, 'tmp', look.refusal.code, look.refusal.detail)\n    return Item('path', path, 'tmp', why + '; an earlier",
                                                          "        pass\n    return Item('path', path, 'tmp', why + '; an earlier", Engine,
                                                          'test_a_half_deleted_temp_entry_is_judged_again'),
