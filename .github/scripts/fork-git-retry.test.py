@@ -29,8 +29,8 @@ OWN_HANDLING = {
     ("fork-secret-scan.sh", 'if err="$(timeout 300 git fetch --no-tags --quiet --filter=blob:none origin "$1" 2>&1)" '
                             '&& have "$1"; then'):
         "fetch_earlier: its own 4 tries, telling a tip origin no longer has from any other failure",
-    ("fork-secret-scan.sh", 'timeout 600 git fetch --no-tags --quiet --filter=blob:none origin "${missing[@]}" '
-                            '2> /dev/null || true'):
+    ("fork-secret-scan.sh", "timeout 600 git fetch --no-tags --quiet --filter=blob:none origin --stdin "
+                            "2> /dev/null || true"):
         "the batch that may fail: each tip is then fetched by fetch_earlier, with its tries",
     ("fork-secret-scan.yml", '&& ! timeout 600 git fetch --quiet --no-tags --filter=blob:none origin "${shown[@]}" '
                              '2> /dev/null; then'):
