@@ -1,14 +1,13 @@
 /**
- * Fork (prompt mirror): which secret and link cards of a parent's tasks the owner can
- * answer in the parent thread, and the task's own card to answer them with. The card is upstream's,
- * bound to the task's machine and thread, so the answer goes from this app straight to the machine
- * that asked; the parent's machine and its model never see it. Pure.
+ * Fork (prompt mirror): which cards the owner answers in the thread they read, bound to the asking
+ * machine and thread so the answer goes straight there: a task's secret and link cards, and any
+ * card of the prompt index (upstream shows those nowhere here). Pure.
  */
 import type { ThreadStructureVisibleTurnItem } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId, MirrorEntry, ScopedThreadRef } from "@t3tools/contracts";
 
-/** A card the owner answers: upstream shows neither kind in the parent. */
-export type AnswerKind = "secret" | "pairing";
+/** A card the owner answers here; a question is answered by opening its thread. */
+export type AnswerKind = "secret" | "pairing" | "approval" | "question";
 
 export interface AnswerHere {
   /** The task's thread, on the machine that asked. */
@@ -19,16 +18,18 @@ export interface AnswerHere {
 }
 
 /**
- * Where an open secret or link card is answered from this app: the task's thread on its machine,
- * when that machine is the parent's or one this app is connected to now. `null`: answered there.
+ * Where an open card is answered from this app: the asking thread on its machine, when that
+ * machine is the parent's or one this app is connected to now. A task's question or approval is
+ * left to upstream's cards; a card last seen on an offline machine is not answered. `null`:
+ * answered there.
  */
 export function answerHere(
   entry: MirrorEntry,
   parent: ScopedThreadRef,
   connected: ReadonlyArray<EnvironmentId>,
 ): AnswerHere | null {
-  if (entry.status !== "open" || entry.promptId === null) return null;
-  if (entry.kind !== "secret" && entry.kind !== "pairing") return null;
+  if (entry.status !== "open" || entry.promptId === null || entry.kind === null) return null;
+  if (entry.taskId !== null && entry.kind !== "secret" && entry.kind !== "pairing") return null;
   const environmentId = entry.machine === null ? parent.environmentId : entry.machine.environmentId;
   if (!connected.includes(environmentId)) return null;
   return {
@@ -51,7 +52,7 @@ export type AnswerCardItem = ThreadStructureVisibleTurnItem & {
  */
 export function answerCardItem(
   items: ReadonlyArray<ThreadStructureVisibleTurnItem>,
-  kind: AnswerKind,
+  kind: "secret" | "pairing",
   promptId: string,
 ): AnswerCardItem | null {
   const type = kind === "secret" ? "secret_request" : "link_request";
