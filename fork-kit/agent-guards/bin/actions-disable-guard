@@ -9324,7 +9324,8 @@ def fn_exports(text):
 
 
 EXPORTERS = {'export', 'declare', 'typeset', 'local', 'readonly'}
-START_NAME = re.compile(r'(?:BASH_ENV|ENV|BASH_FUNC_.*)', re.S)   # what a shell it starts runs or defines first
+# what a shell it starts runs or defines first (SHELLOPTS=keyword: a BASH_ENV=f word after its command word counts)
+START_NAME = re.compile(r'(?:BASH_ENV|ENV|BASH_FUNC_.*|SHELLOPTS)', re.S)
 # a word that may set BASH_ENV: NAME=, a for/select loop, ${NAME:=}, arithmetic (x op= y), NAME[k]=, ${!n:=} (round 2)
 BASH_ENV_SET = re.compile(r'(?<![\w$])(?:for|select)\s+BASH_ENV(?!\w)|\$\{![^}]*?:?=|(?<![\w$])BASH_ENV'
                           r'(?:\s*\[[^]]*\])?\s*:?\s*(?:[-+*/%^|&]|<<|>>)?=(?!=)')
@@ -9337,11 +9338,9 @@ def hands_on(runs, text, exported=False):
     `export "$n=f"` with n=BASH_ENV or made, `export BASH_ENV+=f`, `printf -v BASH_ENV`, `env B""ASH_ENV=f`.
     exported: BASH_ENV may be exported already, by the caller's environment or the text that started this shell
     (fn_open). Then, as after `export BASH_ENV` or `set -a`, a value set other than by a NAME=value word read here,
-    such as `for BASH_ENV in f` or `${BASH_ENV:=f}`, is one the guard cannot know (round 2)."""
-    fn, envs, seen = False, [], 0   # seen: the BASH_ENV=value words read
-
-    def counted(t):   # a BASH_ENV=value word, for the text's count below
-        return int(t.partition('=')[0].rstrip('+') == 'BASH_ENV' and '=' in t)
+    such as `for BASH_ENV in f` or `${BASH_ENV:=f}`, is one the guard cannot know (round 2). So is a BASH_ENV=f word
+    after a command word under `set -k` (keyword: it is in that command's environment), which is never read here."""
+    fn, envs, seen, tally, v = False, [], 0, {}, 0   # seen: the BASH_ENV=value words read as assignments
 
     def may_start(name):   # a name with made parts that may spell BASH_ENV, ENV or BASH_FUNC_x (not GIT_X_$i)
         pat = ''.join('.*' if ch in (HID, WILD) else re.escape(ch) for ch in name)
@@ -9358,14 +9357,14 @@ def hands_on(runs, text, exported=False):
         elif START_NAME.fullmatch(name):
             fn = True
             if name == 'BASH_ENV' and eq:
+                tally[v] = tally.get(v, 0) + 1
                 envs.append(None if t[len(name)] == '+' or hidden(value) else value)
     for c, variants in runs:
         if c.get('pat') or c.get('array'):
             continue
-        most = 0
-        for toks in (t for t in variants if t):
+        tally = {}
+        for v, toks in enumerate(t for t in variants if t):
             i, mine = 0, len(envs)
-            most = max(most, sum(counted(t) for t in toks))
             while i < len(toks):   # NAME=v prefixes and the wrappers that run the word after them
                 t = toks[i]
                 if ASSIGN.match(t):
@@ -9388,6 +9387,7 @@ def hands_on(runs, text, exported=False):
             del envs[mine:]
             word, args = os.path.basename(toks[i]), toks[i + 1:]
             if hidden(word):   # a command word made at run time: its words say what it may be
+                exported = True   # $s -k: may be set -k
                 if any('BASH_ENV' in a or 'BASH_FUNC_' in a or 'allexport' in a for a in args):
                     fn = True
                     envs += [None] if any('BASH_ENV' in a for a in args) else []
@@ -9418,18 +9418,18 @@ def hands_on(runs, text, exported=False):
                         break
                     if a in ('-', '--') or not a.startswith(('-', '+')):
                         break
-                    if a[0] == '-' and 'a' in a[1:]:
+                    if a[0] == '-' and ('a' in a[1:] or 'k' in a[1:]):   # set -k: keyword (round 2)
                         fn = exported = True
                     if 'o' in a[1:]:
                         k += 1
-                        if k < len(args) and (args[k] == 'allexport' or hidden(args[k])):
+                        if k < len(args) and (args[k] in ('allexport', 'keyword') or hidden(args[k])):
                             fn = exported = True
                     k += 1
             elif word in TAINTERS - {'unset'} and any(re.fullmatch(r'(?:-v)?BASH_ENV(?:\[.*)?', a, re.S)
                                                      for a in args):   # unset BASH_ENV: none runs (round 2)
                 fn = True   # printf -v BASH_ENV f, read BASH_ENV: a value the guard does not know
                 envs.append(None)
-        seen += most
+        seen += max(tally.values(), default=0)
     if exported:   # set and exported: each word that may set it is one read above, or its value is not known
         for t in (text, re.sub(r'[\'"]', '', re.sub(r'\\(.)', r'\1', text.replace('\\\n', ''), flags=re.S))):
             words = [m.group() for m in BASH_ENV_SET.finditer(t)]

@@ -4621,6 +4621,7 @@ printf 'token: %s characters\n' "${#token}"
         self.write('d/okrc.sh', 'bash ../g.sh\n')   # a harmless okrc.sh here, a harmful one in d/
         self.write('d/ok.sh', 'echo hi\n')
         self.write('be.sh', f'for BASH_ENV in {gr}; do :; done\nbash ok.sh\n')   # sets it; exported by the caller
+        self.write('kw.sh', f'bash ok.sh BASH_ENV={gr}\n')   # an argument, or under set -k its environment
         self.check(['echo "$(f() case x in x) :;; esac; f; echo hi)"', 'echo "$(function f case x in x) :;; esac)"',
                     'echo "$(coproc c case x in x) :;; esac)"', 'echo "$(time -p -- case x in x) :;; esac; echo hi)"',
                     'echo "$(\\\ncase a in a) :;; esac; echo hi)"', 'echo "$(cat <<E\na\\\nb\nE\n)"',
@@ -4643,7 +4644,10 @@ printf 'token: %s characters\n' "${#token}"
                     # round 2 (lens b): BASH_ENV set by a loop or ${..:=} but not exported; exported, and only read
                     f'for BASH_ENV in {gr}; do :; done; bash ok.sh', f': ${{BASH_ENV:={gr}}}; bash ok.sh',
                     'export BASH_ENV=/dev/null; echo "$BASH_ENV" ${BASH_ENV:-none}; bash ok.sh',
-                    'set -a; X=1; for f in a; do :; done; bash ok.sh', 'bash be.sh'], False)
+                    'set -a; X=1; for f in a; do :; done; bash ok.sh', 'bash be.sh',
+                    # round 2 (lens b): a BASH_ENV=f word after the command word is an argument, unless set -k
+                    f'bash ok.sh BASH_ENV={gr}', 'set -k; bash ok.sh', 'set -k; BASH_ENV=/dev/null bash ok.sh',
+                    'echo BASH_ENV=x; bash ok.sh', 'bash kw.sh'], False)
         case_rows += [
             # blocker (both lenses): past 100 nested $(..) (also a decoy) or 400 pieces, the rest is not skipped
             'echo ' + '$(' * 101 + ':' + ')' * 101 + '; bash g.sh', 'echo ' + '$(echo ' * 101 + 'x' + ')' * 101 +
@@ -4678,6 +4682,10 @@ printf 'token: %s characters\n' "${#token}"
             f'set -a; : ${{BASH_ENV:={gr}}}; bash ok.sh', f'set -a; for BASH_ENV in {gr}; do :; done; bash ok.sh',
             f'n=BASH_ENV; set -a; : ${{!n:={gr}}}; bash ok.sh',
             f'export BASH_ENV=/dev/null; for BASH_ENV in {gr}; do :; done; bash ok.sh', 'export BASH_ENV; bash be.sh',
+            # round 2 (lens b): under set -k (keyword) a BASH_ENV=f word anywhere is in that command's environment
+            f'set -k; bash ok.sh BASH_ENV={gr}', f'set -o keyword; bash ok.sh BASH_ENV={gr}',
+            f'set -ek; env x=1 bash ok.sh BASH_ENV={gr}', f'o=keyword; set -o $o; bash ok.sh BASH_ENV={gr}',
+            'set -k; source kw.sh', 'export SHELLOPTS=keyword; bash kw.sh', 'SHELLOPTS=keyword bash kw.sh',
             # b major 3: a piped or backgrounded for loop sets nothing for the caller
             'C=$(cat ga.txt) bash sw.sh', 'C=$(cat ga.txt) bash sk.sh',
             # a M5, b major 4: PWD/OLDPWD set in the text, or a cd to a folder whose name is code
