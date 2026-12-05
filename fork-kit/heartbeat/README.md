@@ -2,7 +2,7 @@
 
 `t3-heartbeat check`, run every minute by a user timer, asks whether the T3 server of one home still answers and
 whether its supervisor ([#1627](https://github.com/scuttletoby/t3code/issues/1627)) still beats. When either has
-failed for `reads` reads in a row, it tells the owner once, through the machine's alert channel. It is the last step
+failed `reads` of the last 2 × `reads` reads, it tells the owner once, through the machine's alert channel. It is the last step
 of #1627's reaction ladder: the one that needs no agent and no T3, for when the server or the supervisor itself hangs.
 
 **It only tells.** It never restarts, stops, kills or signals anything (the only signal it sends is signal 0, which
@@ -36,11 +36,18 @@ one check at a time (`<stateDir>/lock`; a second one at the same moment reads no
 - **Runs again** (the timer, or by hand): each read is one step of the same count. Installing again changes
   nothing (`t3-heartbeat-install`, as every kit on [kit_install.py](../common/kit_install.py)).
 - **Stops half-way**: the state is saved before the alert is sent and again after. A run stopped in between sends
-  the alert on the next run: at least once, never lost. A broken state file starts the count again (said in the
-  journal); one of a newer version than the kit knows is refused and left as it is.
-- **Server restarting**: one episode, one alert. An episode starts at `reads` failed reads in a row and ends at
-  `reads` good reads in a row, so a restart shorter than `reads` minutes says nothing, and a server that keeps
-  restarting is one episode however often it comes back for a moment. The episode's key is in the state file. An
+  the alert on the next run: at least once, never lost. A broken state file, or one of an older version, starts
+  the count again (said in the journal); one of a newer version than the kit knows is refused and left as it is.
+- **The check cannot run** (a bad `"heartbeat"` section, an unusable `stateDir`, a state file of a newer version):
+  it exits 2 and tells the owner once through the alert channel (event `check-failed`), when the `"alert"` section
+  can still be read. The cause's key is kept in the runtime folder (`$XDG_RUNTIME_DIR/t3-heartbeat-broken.json`):
+  another cause alerts again, so does the same one after a check that ran or after a reboot. A channel that fails
+  is tried at most 3 times.
+- **Server restarting**: one episode, one alert. An episode starts at `reads` failed reads among the last
+  2 × `reads` and ends at `reads` good reads in a row, which also forget the failures before them. So a restart
+  shorter than `reads` minutes says nothing, a crash loop (down 2 minutes, up 1, again and again) is an episode
+  although its failures never come `reads` in a row, and a server that keeps restarting is one episode however
+  often it comes back for a moment. The episode's key is in the state file. An
   alert the channel could not take is tried again on the next reads, at most 3 times in all; then the journal is
   the only record. The end of an episode goes to the journal only.
 - **Machine asleep**: only awake reads count. A failed read right after a resume or a boot (the suspended time
@@ -51,13 +58,13 @@ one check at a time (`<stateDir>/lock`; a second one at the same moment reads no
 
 The machine file's `"heartbeat"` section ([fork-kit/common/README.md](../common/README.md)):
 
-| Key              | Default                                     | What                                                                         |
-| ---------------- | ------------------------------------------- | ---------------------------------------------------------------------------- |
-| `home`           | (required)                                  | The T3 home (the folder holding `userdata/`)                                 |
-| `reads`          | 3                                           | Failed reads in a row that start an episode, good ones that end it (2 to 60) |
-| `timeoutSeconds` | 10                                          | How long one probe waits (1 to 30)                                           |
-| `heartbeatFile`  | `<home>/userdata/supervisor-heartbeat.json` | The supervisor's heartbeat                                                   |
-| `stateDir`       | `~/.local/state/t3-heartbeat`               | The state file and the lock                                                  |
+| Key              | Default                                     | What                                                                                                 |
+| ---------------- | ------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `home`           | (required)                                  | The T3 home (the folder holding `userdata/`)                                                         |
+| `reads`          | 3                                           | Failed reads (of the last 2 × reads) that start an episode, good ones in a row that end it (2 to 60) |
+| `timeoutSeconds` | 10                                          | How long one probe waits (1 to 30)                                                                   |
+| `heartbeatFile`  | `<home>/userdata/supervisor-heartbeat.json` | The supervisor's heartbeat                                                                           |
+| `stateDir`       | `~/.local/state/t3-heartbeat`               | The state file and the lock                                                                          |
 
 The alert goes through the machine file's `"alert"` section (event `unhealthy`), with the host name in the text.
 Without one, episodes are in the journal only. `t3-heartbeat status` shows the settings, the state and one read
@@ -83,3 +90,7 @@ refuses while the alert channel names a command or a secret file only root can u
 - A planned stop longer than `reads` minutes (a go-live cold copy, maintenance) is an episode too. Stop the timer
   for it (`systemctl --user stop t3-heartbeat.timer`) and start it again after.
 - It checks one home per user.
+- It asks on loopback only. A server bound only to a non-loopback address (`T3CODE_HOST` set to a LAN or Tailscale
+  IP, [background-service.md](../../docs/user/background-service.md)) never answers it: an episode that never ends.
+  Its alert then says the recorded origin is not loopback. Bind the server to loopback too (or to `0.0.0.0`), or do
+  not use this kit on that machine.

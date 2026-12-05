@@ -4,21 +4,30 @@ The state is one small JSON object, kept by cli.py in the state file:
 
   bootId, suspended   the boot and its total suspended seconds at the last read (read_counts, clocks)
   seen                the supervisor heartbeat's writtenAt and the awake clock when it was first seen
-  bad, good           failed reads and good reads in a row
-  episode             None, or the open episode: key, since, why, tries, sent
+  recent              the last counted reads, oldest first, True for a failed one (at most window(reads))
+  good                good reads in a row
+  episode             None, or the open episode: key, since, why, failed (of the last
+                      `of` reads at its start), tries, sent
 
-One episode is one stretch of trouble, from `reads` counted failed reads in a row to `reads` good reads in a row.
-It sends one alert, keyed by the episode, tried again at most MAX_TRIES times when the alert channel fails. A good
-read in between does not end it, so a server that restarts over and over is one episode, not an alert each time."""
+One episode is one stretch of trouble, from `reads` counted failed reads among the last window(reads) (2 x reads)
+to `reads` good reads in a row. `reads` good reads in a row also forget the failures before them. So a restart
+shorter than `reads` reads says nothing, but a server in a crash loop (down 2 minutes, up 1, again and again) starts
+an episode even though no `reads` failures come in a row. It sends one alert, keyed by the episode, tried again at
+most MAX_TRIES times when the alert channel fails. A good read in between does not end it, so a server that
+restarts over and over is one episode, not an alert each time."""
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 MAX_TRIES = 3
 SLEEP_SLACK = 5.0   # seconds of suspend between two reads that still count as awake (clock reads are not exact)
 
 
 def new_state():
-    return {'version': STATE_VERSION, 'bootId': None, 'suspended': None, 'seen': None, 'bad': 0, 'good': 0,
+    return {'version': STATE_VERSION, 'bootId': None, 'suspended': None, 'seen': None, 'recent': [], 'good': 0,
             'episode': None}
+
+
+def window(reads):
+    return 2 * reads
 
 
 def read_counts(state, boot_id, suspended):
@@ -58,9 +67,9 @@ def heartbeat_verdict(heartbeat, seen, now_wall, now_mono):
     return True, 'supervisor heartbeat fresh', seen
 
 
-def _alert_text(episode, bad):
-    return (f'T3 health check: {episode["why"]} ({bad} reads in a row). Nothing was restarted; this is the only '
-            f'alert until {bad} good reads in a row end it.')
+def _alert_text(episode, reads):
+    return (f'T3 health check: {episode["why"]} ({episode["failed"]} of the last {episode["of"]} reads failed). '
+            f'Nothing was restarted; this is the only alert until {reads} good reads in a row end it.')
 
 
 def step(state, reading, reads):
@@ -70,7 +79,8 @@ def step(state, reading, reads):
     state, lines = dict(state), []
     episode = state['episode']
     if not reading['problems']:
-        state['bad'], state['good'] = 0, state['good'] + 1
+        state['good'] += 1
+        state['recent'] = [] if state['good'] >= reads else (state['recent'] + [False])[-window(reads):]
         if episode is not None and state['good'] >= reads:
             lines.append(f'recovered: {state["good"]} good reads in a row end episode {episode["key"]}')
             state['episode'] = episode = None
@@ -80,14 +90,16 @@ def step(state, reading, reads):
         if not reading['counts']:
             lines.append(f'not counted (the machine slept or started since the last read): {why}')
         else:
-            state['bad'] += 1
-            if episode is None and state['bad'] >= reads:
+            recent = state['recent'] = (state['recent'] + [True])[-window(reads):]
+            failed = sum(recent)
+            if episode is None and failed >= reads:
                 since = reading['now']
-                episode = {'key': f'episode-{int(since)}', 'since': since, 'why': why, 'tries': 0, 'sent': False}
+                episode = {'key': f'episode-{int(since)}', 'since': since, 'why': why, 'failed': failed,
+                           'of': len(recent), 'tries': 0, 'sent': False}
                 state['episode'] = episode
                 lines.append(f'episode {episode["key"]} starts: {why}')
             else:
-                lines.append(f'failed read {state["bad"]}: {why}')
+                lines.append(f'failed read ({failed} of the last {len(recent)}): {why}')
     to_send = []
     if episode is not None and not episode['sent'] and episode['tries'] < MAX_TRIES:
         to_send.append((episode['key'], _alert_text(episode, reads)))
