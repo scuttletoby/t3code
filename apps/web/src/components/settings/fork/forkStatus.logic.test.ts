@@ -47,6 +47,7 @@ describe("forkFeatureStatuses", () => {
         stopFinishedChildren: { enabled: true },
         armedSweep: { mode: "dry" },
         childPullRequestWatch: true,
+        armedSweep: { mode: "dry" },
         handoff: { mode: "compact", threads: { "thread-1": "handoff", "thread-2": "compact" } },
       }),
     );

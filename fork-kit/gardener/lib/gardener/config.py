@@ -31,8 +31,8 @@ REQ = machine_file.REQUIRED
 MachineFileError = machine_file.MachineFileError
 
 CHECKS_DIR = os.path.join(_kit, 'checks')
-GENERAL_CHECKS = ('context-budget', 'facts', 'install-drift', 'machine-tools', 'reservations', 'review-tiers',
-                  'units', 'workflows-off', 'worktrees')
+GENERAL_CHECKS = ('ci-cost', 'context-budget', 'disk', 'facts', 'install-drift', 'machine-tools', 'reservations',
+                  'review-tiers', 'units', 'workflows-off', 'worktrees')
 NAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$')
 TIME_RE = re.compile(r'^([01][0-9]|2[0-3]):([0-5][0-9])$')
@@ -57,6 +57,11 @@ def _name(value):
 def _repo(value):
     return None if not value or (REPO_RE.match(value) and value.split('/')[1] not in ('.', '..')) else \
         'must be OWNER/REPO'
+
+
+def _thread_or_empty(value):
+    return None if not value or (value.strip() == value and len(value) <= 200 and not any(c.isspace() for c in value)) \
+        else 'must be a T3 thread id (no blanks, at most 200 characters)'
 
 
 def _time(value):
@@ -152,6 +157,7 @@ def project(obj, where):
         'timeZone': (str, '', _zone),
         'model': (dict, None, None),
         'checks': (list, REQ, None),
+        'thread': (str, '', _thread_or_empty),
     }, where)
     if p['pull'] and not p['root']:
         raise MachineFileError(f'{where}.pull: needs "root" (the git checkout to bring up to date)')

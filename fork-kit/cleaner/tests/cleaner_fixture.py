@@ -191,6 +191,13 @@ class Case(unittest.TestCase):
                                            'HOME': self.home})
         env.start()
         self.addCleanup(env.stop)
+        # A command reads its config from the machine file, and the home folder is then the running user's own: the
+        # report would measure (and on a low disk walk) the runner's real home. It is the test's own home instead.
+        kit = getattr(self, 'c', None)
+        if kit is not None:
+            home = mock.patch.object(kit.config, 'HOME', self.home)
+            home.start()
+            self.addCleanup(home.stop)
         # The runner's GIT_CONFIG_COUNT/KEY/VALUE and GIT_TEMPLATE_DIR stay: git's auto maintenance off (.github/scripts/fork-ci-tests.cjs).
         for name in [n for n in os.environ if n.startswith('GIT_') and n not in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM')
                      and not n.startswith(('GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_', 'GIT_CONFIG_VALUE_', 'GIT_TEMPLATE_DIR'))]:

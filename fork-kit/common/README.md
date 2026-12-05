@@ -55,7 +55,8 @@ EOF
 
 One command per machine that every kit with something to say runs: the machine file's `"alert"` section, read
 by [alert.py](alert.py). A kit that alerts (today [update-policy](../update-policy/README.md), for restarts, drift
-and exposure, and [cleaner](../cleaner/README.md), for a failed daily run) uses it unless its own section names a
+and exposure, [cleaner](../cleaner/README.md), for a failed daily run, and [heartbeat](../heartbeat/README.md),
+when T3 stops answering) uses it unless its own section names a
 command of its own (`alertCommand`), which wins, so a file from before the channel works as before. With neither,
 the kit's alerts go only to the journal, and the kit's daily check reports the missing channel.
 
@@ -111,6 +112,14 @@ user.
 
 The "is this machine free?" contract, its one reader and example scripts: [FREE.md](FREE.md).
 
+## T3's agent count
+
+[t3_slot_count.py](t3_slot_count.py) is the one reader of T3's own count of running agents (`server.agentSlots`,
+from the `agent-slots.json` the server writes beside `server-runtime.json`). `read(runtime_path)` returns
+`{'used', 'max'}` (`max` None: no machine limit) or why it is not read (a string): only for the pid in
+`server-runtime.json`, under 90 s old, never through a link or a pipe, at most 64 KiB, and it never raises. Both
+`agent-slots` hooks (fork-kit/agent-guards and fork-kit/heavy) call it, so they cannot disagree (#849).
+
 ## Loader
 
 ```python
@@ -128,7 +137,7 @@ standard library.
 
 ## The installer
 
-`kit_install.py` is the installer of the agent-guards, cleaner, gardener, golive, schedule-kick and update-policy kits; each kit's `sbin/<kit>-install` is a small
+`kit_install.py` is the installer of the agent-guards, cleaner, gardener, golive, heartbeat, schedule-kick and update-policy kits; each kit's `sbin/<kit>-install` is a small
 subclass that names its paths, links, files and modules, and adds its own steps. `install --source FOLDER --sha
 SHA`, as root:
 
@@ -164,7 +173,7 @@ root's `uninstall` can then wait there forever, with both locks held (as it can 
 process whose memory is FUSE-backed). It fails safe: nothing is removed yet, and Ctrl-C ends it and frees the
 locks. Updates go through the bootstrap.
 
-`bootstrap.sh --kit agent-guards|cleaner|gardener|golive|schedule-kick|update-policy --repo OWNER/REPO --sha SHA [kit options]` checks the commit is on the protected
+`bootstrap.sh --kit agent-guards|cleaner|gardener|golive|heartbeat|schedule-kick|update-policy --repo OWNER/REPO --sha SHA [kit options]` checks the commit is on the protected
 release branch, downloads exactly that commit and runs the kit's installer; it passes on only the kit's own options.
 
 ## Tests

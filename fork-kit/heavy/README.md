@@ -15,23 +15,23 @@ Linux with systemd (user manager) and cgroup v2 only. Python 3 standard library 
 
 ## Use
 
-| Command                      | What happens                                                                                 |
-| ---------------------------- | -------------------------------------------------------------------------------------------- |
-| `heavy <command> [args...]`  | runs the command in `heavy-<name>-<random>.scope` in the slice; stops leftovers when it ends |
-| `heavy --wait S <command>`   | the same; waits at most S seconds (default 7200) for the capacity rule first (below)         |
-| `HEAVY_KEEP=1 heavy <cmd>`   | the same in `heavy-keep-<name>-<random>.scope`, but leftovers keep running (a daemon)        |
-| `heavy --self-check`         | checks the config, the slice's limit and the installed files; warns on another `t3-capacity` |
-| `systemctl --user stop UNIT` | stops what `HEAVY_KEEP=1` kept (the name is in heavy's message)                              |
-| `heavy sweep [--dry-run]`    | one leftover sweep (below); the user timer runs it every 5 minutes                           |
-| `heavy sweep --json`         | looks only: what a sweep would stop or report, as JSON                                       |
-| `heavy leftovers`            | looks only: each leftover older than a limit, with its owner and age (below)                 |
-| `heavy docker-label`         | the owner label for a container a test starts (below)                                        |
-| `heavy --kind K <cmd>`       | waits in the memory queue until the job fits, then runs it (`--mb`, `--wait`: below)         |
-| `heavy queue [--json]`       | what the memory queue runs and holds, and the figures behind it                              |
-| `heavy waits [--days N]`     | minutes waited for memory per day (`--json` too)                                             |
-| `heavy --measure K <cmd>`    | runs it as usual and records its peak memory under the kind K (below)                        |
-| `heavy capacity ...`         | the front of the machine's capacity check: a kind becomes its measured MB (below)            |
-| `heavy -- <command>`         | runs a command named like one of the words above                                             |
+| Command                      | What happens                                                                                       |
+| ---------------------------- | -------------------------------------------------------------------------------------------------- |
+| `heavy <command> [args...]`  | runs the command in `heavy-<name>-<random>.scope` in the slice; stops leftovers when it ends       |
+| `heavy --wait S <command>`   | the same; waits at most S seconds (default 7200) for the capacity rule first (below)               |
+| `HEAVY_KEEP=1 heavy <cmd>`   | the same in `heavy-keep-<name>-<random>.scope`, but leftovers keep running (a daemon)              |
+| `heavy --self-check`         | checks the config, the slice's limit and the installed files; warns on another `t3-capacity`       |
+| `systemctl --user stop UNIT` | stops what `HEAVY_KEEP=1` kept (the name is in heavy's message)                                    |
+| `heavy sweep [--dry-run]`    | one leftover sweep (below); the user timer runs it every 5 minutes                                 |
+| `heavy sweep --json`         | looks only: what a sweep would stop or report, as JSON                                             |
+| `heavy leftovers`            | looks only: each leftover older than a limit, with its owner and age (below)                       |
+| `heavy docker-label`         | the owner label for a container a test starts (below)                                              |
+| `heavy --kind K <cmd>`       | waits in the memory queue until the job fits, then runs it (`--mb`, `--wait`, `--stall`, `--step`) |
+| `heavy queue [--json]`       | what the memory queue runs and holds, and the figures behind it                                    |
+| `heavy waits [--days N]`     | minutes waited for memory per day (`--json` too)                                                   |
+| `heavy --measure K <cmd>`    | runs it as usual and records its peak memory under the kind K (below)                              |
+| `heavy capacity ...`         | the front of the machine's capacity check: a kind becomes its measured MB (below)                  |
+| `heavy -- <command>`         | runs a command named like one of the words above                                                   |
 
 The command gets the same folder, environment, stdin, stdout, stderr and open files. heavy exits with the command's
 exit code, or dies of the same signal (a shell sees `128+N`), so scripts and `make` see what they saw before. The
@@ -121,20 +121,55 @@ when that fits; the others wait in order. Without `--kind` a job does not queue:
 rule (Capacity first, above), and still counts (its real use is in the slice's figures, and `heavy facts` counts
 its scope as a job).
 
-- **What a job reserves:** `--mb` (the project's start value for the kind), else 3072 MB, raised by what the kind
-  has used. While a queued job runs, heavy samples its scope's memory every second and once more when the command
-  ends; the highest sample of every run goes into the kind's history (`peaks.json`, last 20 runs), failed and
-  OOM-killed runs too (they often peak highest). The reservation is the highest of those peaks x 1.15, rounded up
-  to 128 MB, never below the start value, at most 4x it, and a learned value at most the budget minus `vmReserveMb`.
-  That last cap keeps one run that leaked (and hit the slice's `memory.high`) from learning a value at or above the
-  budget, which could then only run while the slice is near empty and so never while plain `heavy` jobs run: the
-  kind would give up with 76 again and again and never record a lower peak. It is the one case where the
-  reservation can be below a real peak; the slice's `memory.high`/`memory.max` still catch a real overrun. A start
-  value above the budget stays as set. Kinds and start values are project facts: they live in the project's config,
-  which passes them as `--kind`/`--mb`.
+- **What a job reserves:** `--mb` (the project's start value for the kind), else 3072 MB, raised by what the kind has
+  used. While a queued job runs, heavy samples its scope's memory every second and once more when the command ends;
+  the highest sample of every run (or, when higher, its need from the kernel's `memory.peak`) goes into the kind's
+  history (`peaks.json`, last 20 runs), failed and OOM-killed runs too (they often peak highest). The reservation is
+  the highest of those peaks x 1.15, rounded up to 128 MB, never below the start value, at most 4x it, and a learned
+  value at most the budget minus `vmReserveMb`. That last cap keeps one run that leaked (and hit the slice's
+  `memory.high`) from learning a value at or above the budget, which could then only run while the slice is near empty
+  and so never while plain `heavy` jobs run: the kind would give up with 76 again and again and never record a lower
+  peak. It is the one case where the reservation can be below a real peak; the slice's `memory.high`/`memory.max`
+  still catch a real overrun. A start value above the budget stays as set. Kinds and start values are project facts:
+  they live in the project's config, which passes them as `--kind`/`--mb`.
+- **Dotted sub-kinds (`A.B`):** a queue kind may have dot-separated segments (lower-case letters, digits, `_`, `-`,
+  each segment starting with a letter or digit, at most 40 chars; leading/trailing dots and empty segments are
+  refused). It keeps its own peak history in `peaks.json` (and `measured.jsonl` / `waits.log`) under its full name
+  `A.B` (never inheriting `A`'s or a sibling `A.C`'s peak), while `heavy facts` resolves its capacity-rule kind by
+  exact match first and then the longest matching dotted job-kind prefix (`test.unit` and `test.unit.fast` resolve to
+  `job-test`; an unknown base `nosuch.sub` or a malformed name fails closed to `unknownKinds.job`, and shared rule
+  limits such as `maxAtOnce` on `job-typecheck` still apply across sub-kinds of that rule kind). Existing flat keys
+  in `peaks.json` continue working unchanged.
+- **One kind, many steps:** a kind that many small commands share (every light CI step under one `ci-light`
+  kind with `--mb 1536`) would make each of them wait for room for its largest one. So each job also has a
+  **step**: `--step KEY` (letters, digits, `_ . : -`, at most 80), else its command line (the program's name and a
+  hash of its arguments, for example `node-3f2a9c01b4e7`). A step keeps its own last 20 peaks in `peaks.json`, next
+  to its kind's (every run still goes into the kind's history too). A step's peak is the job's need from the
+  kernel's `memory.peak` (its high-water mark, so a spike between two samples counts), at least the highest sample.
+  Once one of a step's last 20 runs exited 0 by itself with such a figure, that step reserves its own highest peak
+  x 1.15, rounded up to 128 MB, **below the start value too**, with the same 4x and budget caps; a new step, or one
+  with only failed or stopped runs (they may have ended before their real peak) or runs without `memory.peak` (an
+  older kernel, a `HEAVY_KEEP=1` job), gets the kind's reservation as its first-run default. Those runs still raise a
+  step. A step that peaked at 300 MB then reserves 384 MB and starts at once in 970 MB of room, where the shared
+  1536 MB would wait. At most 200 steps per kind are kept (the least recently run go first). Things to know:
+  - The derived key is the command line only. The same command in two folders (`pnpm test` in two packages, one
+    build in two worktrees) shares one step, and a value that changes every run (a temporary path, a SHA) makes a
+    new step each run (the kind's value, no learning). Give `--step` in both cases.
+  - The highest of the last 20 runs decides, so a step that is usually small and sometimes big (a cache hit vs a
+    cold run) drops to its small value after 20 small runs, and its next big run reserves too little. Give the big
+    case its own `--step` (for example `build:cold`).
+  - A step that has learned a value ignores a later, higher `--mb` (that only moves its 4x cap). To start
+    one step over (after an out-of-memory kill, or a raised start value), give it a new `--step` key (`engine:2`):
+    it starts from the kind's value again, and the old key ages out of the 200.
 - **Sampling limits:** a spike shorter than a second can be missed, and a job that is killed for memory is seen at its
-  last sample, not at the moment it was killed. That is why the reservation keeps a margin and never drops under
-  the start value: set the start value from a real peak, not a typical run.
+  last sample, not at the moment it was killed. That is why a kind's reservation keeps a margin and never drops
+  under the start value: set the start value from a real peak, not a typical run. A step may drop under it because
+  it learns from the kernel's `memory.peak`, which keeps those spikes, and only from a run that has that figure.
+  Two cases still come out a little low for a step (see "What the need can miss"): a spike shorter than a second
+  right after which file cache grows by about as much (the cache hides the drop from the spike), and growth in the
+  last second before the scope ends (its `memory.peak` is gone by heavy's last look). Both are rare and small, the
+  highest of the last 20 runs covers them once one run's look sees the spike, and the slice's
+  `memory.high`/`memory.max` still stop a real overrun.
 - **When it fits:** reservation <= budget - used - owed, and <= MemAvailable - `vmReserveMb` - owed, the slice is
   not under memory pressure, and swap free is at least `swapFreeMinMb` (skipped on a machine without swap). budget
   = the slice's `memory.high` (else `memory.max`, else `budgetMb`) minus `headroomMb`; used = the slice's memory
@@ -166,8 +201,10 @@ its scope as a job).
 - **Waiting** is a poll of the real figures every `pollSeconds` (2 s). heavy prints the reason and the position
   when they change and once a minute, for example
   `heavy: waiting for memory: typecheck needs 3072 MB, room 1108 MB (budget 4608 MB, used 3500, reserved not yet
-  used 0, available 9000); position 1 of 2, waited 1m00s`. After `--wait` seconds (default 7200) it gives up with
-  exit 76 and the line `heavy: gave up after waiting ...` on stderr, and does not run the command. A command that
+  used 0, available 9000); position 1 of 2, waited 1m00s`. After `--wait` seconds (default 7200) — or after `--stall`
+  seconds with no improvement in queue position or available room (at least 64 MB above the best room seen, to ignore
+  background jitter) — it gives up with exit 76 and the line `heavy: gave up after waiting ...` on stderr (naming
+  `stalled` when `--stall` triggered), releases its ticket, and does not run the command. A command that
   exits 76 by itself has no such line: a caller that must tell them apart reads stderr. INT, TERM or HUP while
   waiting end it as they would end the command.
 - **The queue's lock is never waited on without an end:** a lock held by a stuck process ends the wait with exit 76
@@ -229,9 +266,19 @@ refuses it.
   when it is not the user's own). A missing wait log or peak history starts empty.
 - **Old or garbled state:** a live ticket that cannot be read (garbled, or another version's) counts as admitted at
   3072 MB, with a note in `heavy queue`. A broken `peaks.json` starts a new history; one written by a newer heavy is
-  neither used nor changed. Links and other files in the folder are not followed.
+  neither used nor changed. Links and other files in the folder are not followed. A `peaks.json` without steps (an
+  older heavy's, which also drops them when it writes the file) or with a garbled step: those steps get their
+  kind's value again until they run once more, the safe side (never less than before steps were learned).
+- **A step stops half-way:** a run heavy stopped, or one that failed, only ever raises its step; only a run that
+  exited 0 can lower it, so a step timeout or a Ctrl-C a few seconds in never teaches a small peak. When heavy
+  stops a command that is still running, it writes the peak before it stops the scope, so a heavy that is killed
+  during the stop (a CI runner's KILL a few seconds after its TERM) still leaves the run that raises its step.
 - **Two callers at the same instant:** taking a place and every admission happen under one `flock` on the queue's
-  `lock` file, so two callers always get two places, in order.
+  `lock` file, so two callers always get two places, in order. `peaks.json` is one file per user for every slice:
+  a run's peak is written under the queue's lock and the `peaks.lock` next to the file, so two jobs of two slices
+  that end together keep both records when both run this kit or a newer one. An older kit in another slice takes
+  neither lock: a write that overlaps one of its writes can lose one record, and its own rewrite drops every step.
+  Either way the result lands on the kind's value, the safe side.
 - **heavy itself is killed** (`kill -9`) after its job was admitted: the command inherits the ticket's lock, so the
   job keeps its reservation until the processes it started are gone, which heavy's guard sees to at once. (Those
   processes have one more open file than before: the ticket; the guard holds none.)
@@ -276,7 +323,8 @@ line is appended to `~/.local/state/heavy/measured.jsonl` (the home folder comes
 ```
 
 `end` is `exited` (the command ended by itself) or `stopped` (heavy was signalled and stopped it); `code` is the
-command's exit code (negative: the signal it died of), so fast failures can be told apart later. A nested heavy and
+command's exit code (negative: the signal it died of; `null` when heavy stopped a command that was still running,
+since the record is written before the scope stop), so fast failures can be told apart later. A nested heavy and
 `HEAVY_KEEP=1` record nothing. A failed write is one `heavy:` line on stderr, never a failed job.
 
 **What the need can miss** (the margin is the only cover for these):
@@ -576,12 +624,16 @@ agent scopes (every scope right below an
 `app-t3code*.slice` of the user manager, whatever its name, an escaped label too; a `t3code-*.scope` elsewhere
 below the manager counts as well, with a note; no kind label yet, so each counts as a writer), and the same two
 of every other user, read from their user managers' cgroups (so a CI runner under its own user sees this user's
-work, and the other way round). Learned job costs come from the queue's `peaks.json`; a job owes its kind's cost, or
+work, and the other way round). A listed scope with no process left (`cgroup.events` says `populated 0`; systemd
+can keep such a scope active, as it did with hundreds of tmux panes' `tmux-spawn-*.scope` below one agent slice)
+counts nothing, with one note giving the number; a missing or unreadable `cgroup.events` still counts it, and a live
+ticket owes its cost however its scope reads. Learned job costs come from the queue's `peaks.json`; a job owes its kind's cost, or
 heavy's own reservation for it (its `--mb` or learned peak) when that is more (the rule counts a piece's declared
 size as a floor of its cost). The object adds `fits` (how many more of each kind would start, one
 after another, up to the group's ceiling), the memory budget, the queue and notes.
 
-- **--kind K:** does the rule admit one piece of K (`agent-writer`, `job-build`, or heavy's own `build`). **--mb
+- **--kind K:** does the rule admit one piece of K (`agent-writer`, `job-build`, heavy's own `build`, or a dotted
+  job sub-kind like `test.unit`, which maps to `job-test` and uses its own `peaks.json` entry). **--mb
   MB** alone: do MB fit the free budget at level "ok"; with --kind, the piece declares MB (a floor of its cost) and
   the rule alone decides, its job floor too (one job may start above the free budget while nothing else runs and
   the level is not severe).
@@ -606,7 +658,7 @@ after another, up to the group's ceiling), the memory budget, the queue and note
 - **T3's slot gate asks it too** (#882 D8): in `agentSlots` `enforce` mode, each agent start T3's own rule lets
   through also needs `heavy facts --kind <kind> --mb <MB>` from `current/bin/heavy` (run from `/`, 5 s) to answer
   free; `--mb` is what T3 counts that the kit cannot see yet, as the cost of one piece. No answer: T3's own rule
-  decides, with a warning, and T3 does not ask again for 30 s (docs/fork/README.md, `server.agentSlots`, "The host kit").
+  decides, with a warning, and T3 does not ask again for 30 s (docs/fork/settings/server.agentSlots.md, "The host kit").
 - **Tiers:** full with cgroup v2 and a systemd user manager. Machine with cgroup v2 and `user.slice` but no user
   manager of the caller's (a CI runner's user without lingering or a login session): it has no agents or heavy
   jobs of its own, every user's are counted as usual, and so are other people's reservations (`tier: "machine"`, a
@@ -633,6 +685,24 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   exists but cannot be listed is Basic too. heavy's own check refuses at once where the machine's cgroups make it
   Basic (Memory queue, above), as no wait would change them.
 
+- **Agent costs are learned:** each reading of the caller's own machine keeps, in `agent-runs.json` (heavy's state
+  folder, beside its peaks), the highest demand (anon + shmem + swap from `memory.stat`, never `memory.peak`,
+  which counts file cache) of each live agent scope whose unit names its kind: `t3code-claude-writer-<8 hex>.scope` or `...-light-...`. T3 names a unit so only
+  for an agent's own scope whose slot its gate started with a kind (`delegate_task`'s role), which are the runs
+  the server learns from; `packages/shared/src/capacity/agent-units.json` is the one list of agent names and tags
+  both read. A live tagged scope owes its own kind's cost whatever is asked (a light agent the learned light cost); a terminal, the
+  preview browser, a shared (Codex) or untagged agent scope owes as a writer but is never a run. A scope that is surely gone becomes one finished run of its kind, and writers and light agents
+  are learned apart, so light runs never lower the writer cost. As in T3's gate, a run whose readings span less
+  than 30 s (read once, a failed start) counts only when it raises its kind's cost. Each kind costs what T3's own agent learning
+  gives for its runs (the highest of the last 20 runs x 1.15, rounded up to 128 MB; the start cost until 10 runs,
+  then never below half of it, never above 4x it; one shared case file, `agent-learning.json`, checks both). Two
+  readers at once record a run once: under the file lock a scope that is no longer followed is followed again
+  only while its cgroup is still there. Growth between two readings, or after a scope's last one, is not seen; a
+  scope whose `memory.stat` cannot be read teaches nothing, so the cost stays as it was. Other users' agents cost
+  the start cost, never a learned one (the rule's `unlearned` piece): this user's runs are no evidence about
+  theirs. A missing or broken `agent-units.json` learns nothing and says so in one note. A fresh machine, a missing, broken, older
+  or newer file all cost the start value; a newer file is never overwritten; a run that stopped half-way leaves
+  the old file whole; a busy lock skips one reading's learning.
 - **Unreadable signals** (PSI, a box with a live piece but without its `memory.pressure`, or with no folder at
   all) give "elevated", never "ok"; a missing MemAvailable or a container limit that cannot be read gives busy for
   every kind. A box with no live piece of its own passes no box pressure (as the server's observer). A piece whose
@@ -773,7 +843,10 @@ Two thin callers come with it:
   here) the wall clock alone counts, and any question's time in the future starts again now.
 - `bin/agent-slots` (not linked onto PATH: a host wires it in itself): a Claude Code hook (UserPromptSubmit, Stop)
   for orchestrator sessions: free agent slots are the smaller of the process limit and the machine's `fits` for
-  its kind. `--help` prints its usage: heavy-install's self-test starts each of the three commands of a new copy
+  its kind. With `t3_server_state` (the T3 home's `userdata/server-runtime.json`) in its config, the running agents
+  and the limit are T3's slot gate's own count (`server.agentSlots`), read by `fork-kit/common/t3_slot_count.py`
+  (the reader agent-guards' hook uses too, #849); a stale or unreadable count falls back to the process count and
+  the line says why. `--help` prints its usage: heavy-install's self-test starts each of the three commands of a new copy
   (`bin/heavy`, `bin/t3-capacity`, `bin/agent-slots`) with it before the copy is switched in.
 
 A `heavy facts` that does not answer within 5 s (it is killed), fails or prints something else is never free for

@@ -15,6 +15,22 @@ export const HANDOFF_IDLE_LEAD_MS: Readonly<Record<HandoffSource, number>> = {
   command: 2 * 60_000,
 };
 
+/**
+ * How far a fresh session must grow past its own start (about 54K) before a size or idle handoff
+ * is due again: under this, a handoff's note turn and fresh cache write are not won back.
+ */
+const HANDOFF_MIN_GROWTH_TOKENS = 30_000;
+
+/**
+ * The size at which a threshold (`sizeTokens` or `idleTokens`) is due: a fresh session is due only
+ * once it grew `HANDOFF_MIN_GROWTH_TOKENS` past its own start (`startTokens`).
+ */
+export function handoffDueAt(threshold: number, startTokens: number | undefined): number {
+  return startTokens !== undefined && Number.isFinite(startTokens)
+    ? Math.max(threshold, startTokens + HANDOFF_MIN_GROWTH_TOKENS)
+    : threshold;
+}
+
 /** `turn-end`: a run finished. `idle-timer`: the timer set at a turn end fired. `asked`: a person. */
 export type HandoffTrigger = "turn-end" | "idle-timer" | "asked";
 
@@ -51,6 +67,12 @@ export interface HandoffFacts {
     | undefined;
   /** The last provider turn's `usedTokens`; absent when the provider reports none. */
   readonly usedTokens?: number | undefined;
+  /**
+   * The current session's size at its start (its handoff run's first reading); absent for a
+   * thread never handed off. A size or idle handoff waits until the session grew
+   * `HANDOFF_MIN_GROWTH_TOKENS` past it.
+   */
+  readonly startTokens?: number | undefined;
   /** When the prompt cache expires (ms); absent when unknown. */
   readonly cacheExpiresAtMs?: number | undefined;
   readonly nowMs: number;
@@ -61,6 +83,11 @@ export interface HandoffFacts {
    * (`handoffAccountPlan`'s `due`): a turn end hands off now, below the size backstop too.
    */
   readonly accountDue?: boolean | undefined;
+  /**
+   * The last run failed at its account's usage limit (its root error's class `usage_limit`). With
+   * `accountDue` (the order has another account with room), its turn end hands off (`limit`).
+   */
+  readonly lastRunLimitHit?: boolean | undefined;
 }
 
 export type HandoffSkipReason =
@@ -78,8 +105,11 @@ export type HandoffSkipReason =
   | "cache-expired"
   | "busy";
 
-/** `account`: the thread's account is spent and the order moves the new session (`accountDue`). */
-export type HandoffReason = "size" | "idle" | "asked" | "account";
+/**
+ * `account`: the thread's account is spent and the order moves the new session (`accountDue`).
+ * `limit`: the last run already failed at the usage limit, and the order moves the new session.
+ */
+export type HandoffReason = "size" | "idle" | "asked" | "account" | "limit";
 
 export type HandoffDecision =
   /** Nothing now; the next turn end decides again. */
@@ -109,8 +139,14 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
   // Its size may still be the one before the compaction.
   if (run.kind === "compact") return skip("last-run-compact");
   const asked = facts.trigger === "asked";
-  // A failed run (a usage limit too) or an interrupted one is never handed off unasked.
-  if (!asked && run.state !== "completed") return skip("last-run-not-completed");
+  // A run that failed at the usage limit, with an account in the order that has room: its turn end
+  // moves the thread there. Any other failed run, or an interrupted one, is never handed off unasked.
+  const limitMove =
+    facts.trigger === "turn-end" &&
+    run.state === "failed" &&
+    facts.lastRunLimitHit === true &&
+    facts.accountDue === true;
+  if (!asked && run.state !== "completed" && !limitMove) return skip("last-run-not-completed");
   // A reading that is not a number (NaN, Infinity) counts as missing: comparisons with it lie.
   const finite = (value: number | undefined) =>
     value !== undefined && Number.isFinite(value) ? value : undefined;
@@ -118,6 +154,9 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
   const cacheExpiresAtMs = finite(facts.cacheExpiresAtMs);
   if (size === undefined && !asked) return skip("no-size");
   if (size !== undefined && size < HANDOFF_MIN_TOKENS) return skip("too-small");
+  // A threshold at or under a fresh session's start would hand off again at once: it is due only
+  // once the session grew a real amount past its own start.
+  const dueAt = (threshold: number) => handoffDueAt(threshold, facts.startTokens);
 
   const handoff = (reason: HandoffReason): HandoffDecision =>
     facts.blockers.length > 0
@@ -129,13 +168,16 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
           messageId: `handoff:${facts.threadId}:${run.id}`,
         };
   if (asked) return handoff("asked");
-  if (facts.trigger === "turn-end" && (size ?? 0) >= facts.sizeTokens) return handoff("size");
+  if (limitMove) return handoff("limit");
+  if (facts.trigger === "turn-end" && (size ?? 0) >= dueAt(facts.sizeTokens)) {
+    return handoff("size");
+  }
   // Before the account runs out: the next turn would spend the reserve the order keeps.
   if (facts.trigger === "turn-end" && facts.accountDue === true) return handoff("account");
 
   // The idle trigger: only while the cache is warm, and only at a quiet thread.
   if (facts.idleTokens === 0) return skip("idle-off");
-  if ((size ?? 0) < facts.idleTokens) return skip("too-small");
+  if ((size ?? 0) < dueAt(facts.idleTokens)) return skip("too-small");
   if (cacheExpiresAtMs === undefined) return skip("cache-expiry-unknown");
   if (facts.nowMs >= cacheExpiresAtMs) return skip("cache-expired");
   const windowStartMs = cacheExpiresAtMs - HANDOFF_IDLE_LEAD_MS[facts.source];
@@ -143,4 +185,13 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
   if (facts.nowMs < windowStartMs) return { kind: "sleep", untilMs: windowStartMs };
   // Inside the window a busy thread is not waited for: its next turn end starts over.
   return facts.blockers.length > 0 ? skip("busy") : handoff("idle");
+}
+
+/**
+ * The turn end's decision if the turn under way ended now: the clean pause holds a call only when
+ * this hands off. The caller reads the facts as at that run's end (`recordsAtRunEnd`): only its
+ * own activity is gone, so a queued follow-up is still the newer run and still a blocker.
+ */
+export function handoffAtTurnEnd(facts: Omit<HandoffFacts, "trigger">): HandoffDecision {
+  return handoffDecision({ ...facts, trigger: "turn-end" });
 }

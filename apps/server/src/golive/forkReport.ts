@@ -112,6 +112,8 @@ export interface ForkReport {
       readonly armedSweep: "off" | "dry" | "on";
       /** Watching a pull request a delegated child links, for its parent. */
       readonly childPullRequestWatch: "on" | "off";
+      /** The armed pull request sweep's mode: `dry` lists and logs, `on` also wakes. */
+      readonly armedSweep: "off" | "dry" | "on";
     };
     readonly featuresOn: ReadonlyArray<string>;
     /**
@@ -555,6 +557,7 @@ function readSettings(
     stopFinishedChildren: onOff("stopFinishedChildren"),
     armedSweep: settings.armedSweep.mode,
     childPullRequestWatch: onOff("childPullRequestWatch"),
+    armedSweep: settings.armedSweep.mode,
   } as const;
   return {
     settings: {
@@ -592,6 +595,7 @@ function readSettings(
         ),
         usagePacingGate: settings.usagePacingGate,
         usagePacingLowerEffort: settings.usagePacingLowerEffort,
+        usagePacingExempt: settings.usagePacingExempt,
         accountOrder: settings.accountOrder,
         waitFor: settings.waitFor,
         waitCheckNames: Object.keys(settings.waitChecks).toSorted(),
