@@ -12,7 +12,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import back_fixture as bx  # noqa: E402
 import golive_fixture as fx  # noqa: E402
-from golive import back, check, coldcopy, config, handoff, journal, keptruntime, live, switch  # noqa: E402
+from golive import back, check, coldcopy, config, handoff, journal, keptruntime, live, strays, switch  # noqa: E402
 
 HOOK = '''#!{python} -I
 import json, sys
@@ -386,6 +386,58 @@ class Switch(SwitchBase):
         with mock.patch.object(coldcopy, 'wait_quiet', side_effect=lambda *a: self.m.set_report(more)):
             self.assertEqual(self.switch()['verified'], fx.TARGET)
         self.assertEqual(self.done('before')[0]['reportCounts']['threads'], 41)
+
+    def stray_at_the_stop(self, times=1):
+        """At the switch's stop a desktop app's SSH launch starts a stray server, `times` times, each one after the
+        switch stopped the last. The strays started, for the test to look at."""
+        started = []
+
+        def comes_up():
+            if started:
+                return  # the way back's stop
+            for _ in range(times):
+                started.append(self.m.spawn_stray())
+                started[-1].wait(timeout=20)  # the switch's watch stops it
+        self.adapter.on['stop'] = comes_up
+        self.enterContext(mock.patch.object(strays, 'POLL', 0.05))
+        return started
+
+    def test_a_stray_that_comes_up_while_t3_is_stopped_is_stopped_journalled_and_the_switch_goes_on(self):
+        self.rehearsed()
+        started = self.stray_at_the_stop()
+        self.assertEqual(self.switch()['verified'], fx.TARGET)
+        [record] = self.done('stray-stopped')[0]['straysStopped']
+        self.assertEqual((record['pid'], record['signal']), (started[0].pid, 'TERM'))
+        self.assertIn('serve --base-dir', record['what'])
+        self.assertLess(self.names().index('stray-stopped'), self.names().index('verify'))
+        self.assertTrue(any(f'pid {started[0].pid}' in line for line in self.said))
+
+    def test_a_stray_that_ran_on_the_home_after_the_copy_began_ends_the_switch(self):
+        # Its writes may be missing from the copy W1 restores: the switch goes back before the update.
+        self.rehearsed()
+        self.enterContext(mock.patch.object(strays, 'POLL', 0.05))
+        copy = coldcopy.copy_userdata
+
+        def copying(*a):
+            self.m.spawn_stray().wait(timeout=20)  # the switch's watch stops it
+            return copy(*a)
+        with mock.patch.object(coldcopy, 'copy_userdata', side_effect=copying):
+            with self.assertRaises(RuntimeError) as cm:
+                self.switch()
+        self.assertIn('ran on this home after the copy began', str(cm.exception))
+        self.assertNotIn('update', self.names('started'))
+        self.assertEqual(self.server()['version'], fx.LIVE)
+
+    def test_a_stray_that_keeps_coming_back_ends_the_switch_the_normal_way_back_and_says_why(self):
+        self.rehearsed()
+        self.stray_at_the_stop(times=strays.COMEBACK_LIMIT)
+        with self.assertRaises(RuntimeError) as cm:
+            self.switch()
+        self.assertIn(f'came up on this home {strays.COMEBACK_LIMIT} times', str(cm.exception))
+        self.assertIn(f'started t3 {fx.LIVE} again; nothing it reads was changed', str(cm.exception))  # (way back)
+        self.assertEqual(self.server()['version'], fx.LIVE)
+        stopped = [r for d in self.done('stray-stopped') for r in d['straysStopped']]
+        self.assertEqual(len(stopped), strays.COMEBACK_LIMIT)
 
     def test_verify_counts_from_after_the_stop_may_grow_but_never_shrink(self):
         # check saw 40 threads; one more was written before the stop; the target shows 41 of the 42.
