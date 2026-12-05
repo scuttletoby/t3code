@@ -5898,6 +5898,27 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.git(self.origin, 'for-each-ref', 'refs/heads/recovery/'), '')
         self.assertIn('pushed fix/ci', out.getvalue())
 
+    def test_restore_pushes_only_the_items_own_branch_never_another_one_in_the_bundle(self):
+        self.git(self.writer, 'checkout', '-q', 'main')
+        self.write(self.writer, 'README.md', 'unreviewed\n')
+        self.git(self.writer, 'commit', '-q', '-am', 'on main')
+        self.git(self.writer, 'checkout', '-q', 'fix/ci')
+        main = self.git(self.origin, 'rev-parse', 'refs/heads/main')
+        both = sf.recovery_script('w-fix-9').replace('"$f" "$b"', '"$f" "$b" main')   # a bundle with main too
+        r = subprocess.run(['sh', '-c', both], cwd=self.writer, capture_output=True, text=True, env=GIT_ENV)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        os.remove(self.hook)
+        other = os.path.join(self.tmp, 'other')
+        self.git(self.tmp, 'clone', '-q', self.origin, other)
+        self.git(other, 'update-ref', 'refs/recovered/fix/ci', main)   # left by an earlier restore
+        out = io.StringIO()
+        with patch.dict(os.environ, GIT_ENV):
+            self.assertEqual(sf.restore(other, 'w-fix-9', out), 1, out.getvalue())
+        self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/fix/ci'), self.head)
+        self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/main'), main)
+        self.assertIn('refs/heads/main', out.getvalue())
+        self.assertNotEqual(self.git(self.origin, 'for-each-ref', 'refs/heads/recovery/'), '')
+
     def test_saving_again_replaces_the_writers_own_stale_recovery_branch(self):
         self.assertEqual(self.save().returncode, 0)
         first = self.git(self.origin, 'rev-parse', 'refs/heads/recovery/w-fix-9')

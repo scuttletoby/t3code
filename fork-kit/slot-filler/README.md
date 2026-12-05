@@ -398,9 +398,13 @@ To put the work back, on a machine that can push it, in a checkout of the repo:
 slot-filler restore <item id> [--repo-dir DIR]
 ```
 
-It fetches the branch, checks each bundle (`git bundle verify`), and pushes each branch a bundle holds, never
-forced: a branch that moved on meanwhile is reported and left to a person. Then it deletes the recovery branch.
-Exit 0 done, 1 not (the reason printed, the recovery branch kept). `restore` needs no config.
+It fetches the branch, checks each bundle (`git bundle verify`), and pushes the item's own branch only: the one the
+recovery commit names (`slot-filler recovery of <branch> (<item id>)`, written by the recovery lines). It never
+forces: a branch that moved on meanwhile is reported and left to a person. Any other branch a bundle holds is
+refused and not pushed, and so is the repo's default branch even when the commit names it (a writer that committed
+on `main` gets its work reviewed by a person, not fast-forwarded). Then it deletes the recovery branch. Exit 0 done,
+1 not (the reason printed, the recovery branch kept). `restore` needs no config. The work is also kept in the
+checkout as `refs/recovered/<branch>`, replaced by a later restore of the same branch.
 
 ## Offline machines
 
@@ -808,9 +812,11 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   in one push. The filler writes `stateDir/recovery.json` (the tip it told the parent about, per id) only when that
   changes, and before it tells anyone, so a run with nothing new writes nothing, a stop after the write never tells
   twice, and a stop before it tells again with the same request id (T3 sends one message per id). A missing or broken `recovery.json` is a first check: each started item's
-  branch is told once more. `restore` run again after it finished finds no branch and changes nothing; stopped
-  half-way, it pushed some branches (each push is whole) and kept the recovery branch, so running it again pushes
-  the rest.
+  branch is told once more. A `started/` record that is not a JSON object is skipped
+  with one log line; the others are still checked. `restore` run again after it finished finds no branch and changes
+  nothing; stopped half-way (or refused on another branch in the bundle), it kept the recovery branch, so running it
+  again pushes the item's branch again (an unchanged push is a no-op) and replaces its own `refs/recovered/<branch>`
+  from an earlier run.
 - **Autostep runs again, stops half-way, or meets an old or empty state file:** a step is written down as done
   (`stateDir/autostep.json`, `{version, lastSweepAt, done: {"<pr>@<head>:<step>[:r<round>]": when}}`) only after
   all its items were queued or its label added. The item ids come from the pull request, head and step, so a step

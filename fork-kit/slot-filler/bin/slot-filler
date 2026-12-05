@@ -1098,51 +1098,87 @@ def writer_safety(iid):
             f'`{branch}` (the parent restores it with `slot-filler restore {iid}`) or the attachment.')
 
 
+RECOVERY_SUBJECT = re.compile(r'slot-filler recovery of (\S+) \((\S+)\)$')   # RECOVERY_SH's commit message
+
+
 def restore(repo_dir, iid, out=None):
     """`slot-filler restore ID`: puts back the work a writer saved in recovery/ID after its push was refused. In a
-    checkout of the repo on a machine that can push it: fetches the branch, checks each bundle in it, pushes each
-    branch a bundle holds (never forced: a branch that moved on meanwhile is left to a person), then deletes the
-    recovery branch. 0 done, 1 not (the reason printed; the recovery branch is kept)."""
+    checkout of the repo on a machine that can push it: fetches the branch, checks each bundle in it, and pushes the
+    item's own branch only (the one RECOVERY_SH named in the recovery commit), never forced: a branch that moved on
+    meanwhile is left to a person. Any other branch in a bundle, and the repo's default branch even when named, is
+    refused and not pushed. Then deletes the recovery branch. 0 done, 1 not (the reason printed; the recovery branch
+    is kept)."""
     out = out or sys.stdout
     git = ['git', '-C', repo_dir]
 
     def run(*args):
         return subprocess.run(git + list(args), capture_output=True, text=True, timeout=600)
+
+    def why(r):
+        return ((r.stderr or '').strip() or (r.stdout or '').strip() or f'exit {r.returncode}')[:300]
     ref = f'refs/heads/{RECOVERY_PREFIX}{iid}'
     r = run('fetch', '-q', 'origin')            # the bundle's prerequisites: commits origin had when it was made
     if r.returncode == 0:
         r = run('fetch', '-q', 'origin', ref)
     if r.returncode:
-        print(f'restore {iid}: cannot fetch {ref}: {r.stderr.strip()[:300]}', file=out)
+        print(f'restore {iid}: cannot fetch {ref}: {why(r)}', file=out)
         return 1
     tip = run('rev-parse', 'FETCH_HEAD').stdout.strip()
+    m = RECOVERY_SUBJECT.match(run('log', '-1', '--format=%s', tip).stdout.strip())
+    if not m or m.group(2) != iid:
+        print(f'restore {iid}: {ref} does not name the item\'s branch (its commit message is not the one the '
+              'recovery lines write); nothing pushed', file=out)
+        return 1
+    branch = m.group(1)
+    r = run('ls-remote', '--symref', 'origin', 'HEAD')
+    default = next((x.split()[1][len('refs/heads/'):] for x in r.stdout.splitlines()
+                    if x.startswith('ref: ') and len(x.split()) > 1 and x.split()[1].startswith('refs/heads/')), None)
+    if r.returncode or not default:
+        print(f'restore {iid}: cannot tell origin\'s default branch ({why(r)}); nothing pushed', file=out)
+        return 1
+    if branch == default:
+        print(f'restore {iid}: the item\'s branch is {branch}, the repo\'s default branch: not pushed; a person '
+              f'reviews the bundle in {ref}', file=out)
+        return 1
     names = [n for n in run('ls-tree', '--name-only', f'{tip}:recovery').stdout.splitlines() if n.endswith('.bundle')]
     if not names:
         print(f'restore {iid}: {ref} holds no recovery/*.bundle', file=out)
         return 1
+    refused, pushed = [], False
     with tempfile.TemporaryDirectory(prefix='slot-filler-restore-') as d:
         for n in names:
             path = os.path.join(d, n)
             with open(path, 'wb') as fh:
                 fh.write(subprocess.run(git + ['cat-file', 'blob', f'{tip}:recovery/{n}'], capture_output=True,
                                         timeout=600).stdout)
-            for args in (('bundle', 'verify', '-q', path), ('fetch', '-q', path, 'refs/heads/*:refs/recovered/*')):
-                r = run(*args)
-                if r.returncode:
-                    print(f'restore {iid}: {n}: git {args[0]} failed: {r.stderr.strip()[:300]}', file=out)
-                    return 1
+            r = run('bundle', 'verify', '-q', path)
+            if r.returncode:
+                print(f'restore {iid}: {n}: git bundle verify failed: {why(r)}', file=out)
+                return 1
             for line in run('bundle', 'list-heads', path).stdout.splitlines():
                 sha, _, head = line.partition(' ')
-                if not head.startswith('refs/heads/'):
+                if head != f'refs/heads/{branch}':
+                    refused.append(f'{head} ({n})')
                     continue
+                # forced into this checkout's own namespace only: a ref left by an earlier restore never blocks it
+                r = run('fetch', '-q', path, f'+{head}:refs/recovered/{branch}')
+                if r.returncode:
+                    print(f'restore {iid}: {n}: git fetch failed: {why(r)}', file=out)
+                    return 1
                 r = run('push', '-q', 'origin', f'{sha}:{head}')
                 if r.returncode:
-                    print(f'restore {iid}: push of {head[11:]} refused: {r.stderr.strip()[:300]}', file=out)
+                    print(f'restore {iid}: push of {branch} refused: {why(r)}', file=out)
                     return 1
-                print(f'restore {iid}: pushed {head[11:]} at {sha[:12]}', file=out)
+                print(f'restore {iid}: pushed {branch} at {sha[:12]}', file=out)
+                pushed = True
+    if refused or not pushed:
+        print(f'restore {iid}: ' + (f'not pushed, not the item\'s branch {branch}: {", ".join(refused)}. '
+                                    if refused else f'no bundle holds {branch}. ') +
+              f'{ref} kept for a person', file=out)
+        return 1
     r = run('push', '-q', f'--force-with-lease={ref}:{tip}', 'origin', f':{ref}')
     print(f'restore {iid}: deleted {ref}' if r.returncode == 0 else
-          f'restore {iid}: work pushed; {ref} not deleted ({r.stderr.strip()[:200]})', file=out)
+          f'restore {iid}: work pushed; {ref} not deleted ({why(r)[:200]})', file=out)
     return 0
 
 
@@ -2802,7 +2838,10 @@ class Filler:
                 rec = read_json(os.path.join(self.started_dir, n))
             except (OSError, ValueError):
                 continue
-            t = parse_time(rec.get('startedAt')) if isinstance(rec, dict) else None
+            if not isinstance(rec, dict):
+                self.note(f'recovery/started/{n}', f'started/{n} is not a JSON object: skipped by the recovery check')
+                continue
+            t = parse_time(rec.get('startedAt'))
             if (rec.get('kind') == 'writer' and rec.get('machine') in linked and t is not None
                     and 0 <= now - t.timestamp() < RECOVERY_WINDOW_S):
                 return True
