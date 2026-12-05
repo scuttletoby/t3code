@@ -956,6 +956,8 @@ def status(cfg, adapter):
                          f'{(m.get("bytes") or 0) / MB:.1f} MB')
         notes += [f'incomplete copy (never used) {f}: {b / MB:.1f} MB' for f, b in
                   coldcopy.incomplete_copies(cfg.backup_dir)]
+        notes += [f'removal stopped half-way (never used; the next verified switch finishes it) {f}' for f in
+                  coldcopy.leftovers(cfg.backup_dir)]
         notes += [f'kept by a restore {f}: {b / MB:.1f} MB' for f, b in coldcopy.kept_files(cfg.home)]
         for v, f, b, why in keptruntime.listing(cfg):
             notes.append(f'kept runtime of t3 {v} (for W1) {f}: {b / MB:.1f} MB' + (f'; NOT usable: {why}' if why
@@ -972,7 +974,9 @@ def status(cfg, adapter):
             'restarting': f'T3 is restarting or starting ({failed})', 'down': f'T3 is DOWN ({failed or "stopped"})',
             'unknown': f'T3 state unknown ({failed})'}[verdict]
     lines = [head] + [f'{"ok  " if good else "FAIL"}  {name}: {detail}' for good, name, detail in checks]
-    return (0 if ok else 1), lines + [f'note  {n}' for n in notes] + ['note  the kit deletes no copy or kept file']
+    return (0 if ok else 1), lines + [f'note  {n}' for n in notes] + [
+        f'note  a verified switch keeps the newest {cfg.keep_copies} known-good copies (keepCopies) and removes older '
+        'ones; the kit deletes no incomplete copy, kept file or kept runtime']
 
 
 def main(args, cfg, adapter, out=sys.stdout, err=sys.stderr):

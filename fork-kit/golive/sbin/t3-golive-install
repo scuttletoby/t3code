@@ -49,7 +49,7 @@ class GoliveInstaller(kit_install.Installer):
     EXECUTABLE = frozenset({'bin/t3-golive', 'sbin/t3-golive-install'})
     PACKAGE = 'golive'
     MODULES = ('__init__', 'back', 'check', 'coldcopy', 'config', 'handoff', 'journal', 'keptruntime', 'live',
-               'osadapter', 'rehearse', 'strays', 'switch')
+               'osadapter', 'prune', 'rehearse', 'strays', 'switch')
     HELP = ('bin/t3-golive', 'switch-guard')
     SYSTEM_UID = 0          # tests only: root, as the owner of a link make_lock goes along, and of a folder it makes
                             # no lock in
