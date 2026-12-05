@@ -6,7 +6,7 @@ the installer and shows its test then fails.
 
   python3 -I -B fork-kit/gardener/tests/install.test.py
 """
-import json, os, shutil, sys, unittest
+import json, os, re, shutil, sys, unittest
 from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -197,6 +197,20 @@ MUTATIONS = {
         'installer', "        if ours:\n            self.say(f'the timer goes: each user who enabled it runs `{DISABLE}` first')\n",
         '', 'test_timer_kept_by_an_upgrade_and_removed_by_no_timer_and_uninstall'),
 }
+
+
+class GeneralChecks(unittest.TestCase):
+    def test_every_installed_check_can_be_named_in_a_machine_file(self):
+        """The general checks a machine file may name (config.GENERAL_CHECKS) are exactly the ones the installer
+        copies and the kit ships in checks/: a shipped check missing from the list (cleaner-daily was) is installed
+        but no machine can turn it on."""
+        sys.path.insert(0, os.path.join(KIT, 'lib'))
+        from gardener import config
+        with open(os.path.join(KIT, 'sbin', 'gardener-install')) as f:
+            installed = sorted(set(re.findall(r"'checks/([a-z0-9._-]+)'", f.read())))
+        shipped = sorted(os.listdir(os.path.join(KIT, 'checks')))
+        self.assertEqual(sorted(config.GENERAL_CHECKS), shipped)
+        self.assertEqual(installed, shipped)
 
 
 class RedCheck(unittest.TestCase):
