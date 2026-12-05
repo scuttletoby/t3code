@@ -132,9 +132,9 @@ export function readingThread(asking: ChainThread, world: ReadingWorld): Reading
         broken: null,
       };
     }
-    // A dead edge (an archived or deleted thread) gives way to the next one: a stale pointer must
-    // not hide a live starter or parent. Only when all are dead does the chain break.
-    let dead: "deleted" | "archived" | null = null;
+    // A dead edge (an archived, deleted or unreadable thread) gives way to the next one: a stale
+    // pointer must not hide a live starter or parent. Only when all are dead does the chain break.
+    let dead: "deleted" | "archived" | "missing" | null = null;
     let next: ChainThread | null = null;
     for (const edge of edges) {
       if (edge.environmentId !== world.here) {
@@ -145,7 +145,10 @@ export function readingThread(asking: ChainThread, world: ReadingWorld): Reading
       if (seen.has(edge.threadId)) return fallback(asking, world, "loop");
       if (seen.size > READING_CHAIN_MAX) return fallback(asking, world, "too_deep");
       const target = world.thread(edge.threadId);
-      if (target === null) return fallback(asking, world, "missing");
+      if (target === null) {
+        dead ??= "missing";
+        continue;
+      }
       if (target.deleted || target.archived) {
         dead ??= target.deleted ? "deleted" : "archived";
         continue;

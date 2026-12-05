@@ -166,6 +166,12 @@ const CASES: ReadonlyArray<Case> = [
     expected: chain(TOP),
   },
   {
+    name: "a starter that is not here is skipped for the live lineage parent",
+    threads: [thread(ASKING, { parentThreadId: TOP }), thread(TOP)],
+    starters: { [ASKING]: local(LAUNCHER) },
+    expected: chain(TOP),
+  },
+  {
     name: "a starter that is not here: the project's orchestrator",
     threads: [thread(ASKING), ...FALLBACK_THREADS],
     starters: { [ASKING]: local(LAUNCHER) },
