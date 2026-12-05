@@ -160,7 +160,8 @@ whole). Then (`review_judge.py`, `review_glob.py`):
 - pin-only ([issue 1714](https://github.com/scuttletoby/t3code/issues/1714)),
   only with the `pin_only` key: when every changed path is an edit of a
   workflow file (`.github/workflows/<name>.yml`), the pin file
-  (`.github/fork-ci.json`) or the project index (`.t3code/project.json`), the
+  (`.github/fork-ci.json`), the project index (`.t3code/project.json`) or the
+  checkout-state lint's config (`.github/checkout-state.json`), the
   gate reads both sides of each file (from the one merge base and the head, as
   bytes, at most 256 KiB a file and 1 MiB in all) and the base tip's pin file
   and index, and the change takes the `pin_only` lenses instead of those the
@@ -172,7 +173,13 @@ whole). Then (`review_judge.py`, `review_glob.py`):
   `with.ref` input of an `actions/checkout` step whose own
   `with.repository` line (unchanged) names `<owner>/<repo>`, or a pin value of
   the pin file or the index (sha, tag, the pin file's blob ids), with only the
-  sha and the tag changed. The gate reads each workflow's YAML structure for
+  sha and the tag changed, or ([issue 1719](https://github.com/scuttletoby/t3code/issues/1719))
+  a `"uses": "<owner>/<repo>/(fork-ci|.github/workflows)/<path>@<40-hex>"`
+  line of the checkout-state config (no tag there) that is the `uses` of one
+  of its `reusable` or `actions` entries, with only the sha changed, to the
+  new sha of the pin file, which the change also moves (a `why`, an entry
+  added or removed, a key changed, another repository's entry moved or a sha
+  other than the pin's: not pin-only). The gate reads each workflow's YAML structure for
   this and refuses what it does not read exactly (a tab, an anchor, alias or
   tag, quoted or flow text over several lines, a plain value that runs on, a
   duplicate key, a line break other than `\n`, text that is not UTF-8); a
@@ -195,8 +202,9 @@ whole). Then (`review_judge.py`, `review_glob.py`):
   as before. The weight stays the path rules' and the summary says
   `pin-only, lenses ... (... by path: ...)`, or, for a change of pin files
   only that fails a test, `not pin-only: <why>`. These are the files fork-kit's
-  `project pin --open-pr` moves; one that also moves other copies of the sha
-  (issue 1707) is not pin-only.
+  `project pin --open-pr` moves, and the checkout-state config a consumer moves
+  with them; one that also moves other copies of the sha (issue 1707) is not
+  pin-only.
 
   What the gate cannot check without the network, the `pin_only` lens must:
   that the new sha is the commit the new `ci/vN` tag names in the fork CI
