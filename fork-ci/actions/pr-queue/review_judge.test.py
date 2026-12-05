@@ -266,6 +266,9 @@ class PinOnly(unittest.TestCase):
         self.assertNotIn('pin-only', j.text())
 
     def test_anything_but_a_pin_swap_is_judged_by_path(self):   # each row checked to fail for its own reason
+        def bare(sha):   # every pin moved to `sha`, the checkout ref written with no quotes
+            return edited(BUMP, f"'{sha}'", sha, pin_tree(sha, 'ci/v49', BLOB_NEW))
+
         uses = f'{FORK}/fork-ci/actions/docs-scope@{NEW}'
         pin = f'{FORK}/fork-ci/actions/docs-scope@{{sha}} # {{tag}}'
         third = 'on: push\njobs:\n  a:\n    uses: third/party/.github/workflows/w.yml@{} # {}\n'
@@ -273,6 +276,7 @@ class PinOnly(unittest.TestCase):
         scalar = ('on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n'
                   '        with:\n          repository: other/thing\n          sparse-checkout: |\n'
                   f'            repository: {FORK}\n' "          ref: '{}' # {}\n")
+        DIGITS = '1234567890' * 4   # YAML reads it bare as an integer; the runner then formats a number
         not_a_key = 'is a uses: line that is no job\'s or step\'s uses key'
         unread = 'holds YAML the gate does not read'
         cases = {
@@ -348,6 +352,16 @@ class PinOnly(unittest.TestCase):
             'a move to a lower release': (bump(PIN_HEAD, PIN_BASE),
                                           'the pins move down, from ci/v49 to ci/v40: only an upgrade is pin-only'),
             # round 1, Sol blocker 2: pin_sides says the base changed the file since the merge base
+            # round 2, Sol major 2: a bare ref GitHub reads as a number may check out another commit than it names
+            'a bare all-digit checkout ref': (
+                bump(edited(BUMP, f"'{OLD}'", OLD, PIN_BASE), bare(DIGITS)),
+                'line 23 of .github/workflows/fork-pin-bump.yml is no fork CI pin swap'),
+            'a bare checkout ref in exponent form': (
+                bump(edited(BUMP, f"'{OLD}'", OLD, PIN_BASE), bare('1e' + '7' * 38)),
+                'line 23 of .github/workflows/fork-pin-bump.yml is no fork CI pin swap'),
+            'a bare hex checkout ref on both sides': (
+                bump(edited(BUMP, f"'{OLD}'", OLD, PIN_BASE), edited(BUMP, f"'{NEW}'", NEW)),
+                'line 23 of .github/workflows/fork-pin-bump.yml is no fork CI pin swap'),
             'a base that changed a pin file since the merge base': (
                 (bump()[0], rj.PinSides(bump()[1].files, bump()[1].base_pins, 'the base abc changed ci.yml')),
                 'the base abc changed ci.yml'),
@@ -374,6 +388,17 @@ class PinOnly(unittest.TestCase):
         changes, sides = bump(without(PIN_BASE, GATE), without(PIN_HEAD, GATE))   # the rule's file unchanged
         j = rj.judge(review, changes, CONFIG_PATH, sides)
         self.assertEqual((j.pin_only, j.lenses, j.kept), ('', ('code',), ()))
+
+    def test_a_rule_that_names_a_workflow_beside_the_catch_all_glob_keeps_its_lenses(self):   # round 2, Sol major 1
+        block = VECTORS['configs']['basic']
+        last = {'name': 'code', 'weight': 'critical', 'paths': [GATE, '**'], 'lenses': ['data-1', 'data-2']}
+        review = rc.parse_review({**block, 'rules': [*block['rules'][:2], last], 'pin_only': {'lenses': ['code']}})
+        changes, sides = bump({**PIN_HEAD, GATE: PIN_BASE[GATE]}, PIN_HEAD)   # only the gate workflow changed
+        j = rj.judge(review, changes, CONFIG_PATH, sides)
+        self.assertEqual((j.pin_only, j.by_path, j.lenses, j.kept), ('', ('data-1', 'data-2'),
+                                                                     ('code', 'data-1', 'data-2'), ('code',)))
+        changes, sides = bump()   # a rule is the catch-all only when every glob of it matches every path
+        self.assertEqual(rj.judge(review, changes, CONFIG_PATH, sides).lenses, ('code', 'data-1', 'data-2'))
 
     def test_workflow_keys_reads_where_each_key_sits(self):
         keys = rj.workflow_keys(PIN_BASE[BUMP])

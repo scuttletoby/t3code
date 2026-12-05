@@ -206,7 +206,9 @@ _REPO = rb'(?P<repo>[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100})'
 USES_RE = re.compile(rb'[ \t]*(?:-[ \t]+)?uses:[ \t]*(?P<q>["\']?)' + _REPO
                      + rb'/(?:fork-ci|\.github/workflows)/[A-Za-z0-9._/-]+@' + _SHA + rb'(?P=q)[ \t]+#[ \t]*' + _TAG
                      + rb'[ \t]*')
-REF_RE = re.compile(rb'[ \t]*ref:[ \t]*(?P<q>["\']?)' + _SHA + rb'(?P=q)[ \t]+#[ \t]*' + _TAG + rb'[ \t]*')
+# Quoted only: a bare 40-hex sha of digits (or `1e…`) is a YAML number, which the runner formats into another ref than
+# the line names. fork-kit writes it quoted.
+REF_RE = re.compile(rb'[ \t]*ref:[ \t]*(?P<q>["\'])' + _SHA + rb'(?P=q)[ \t]+#[ \t]*' + _TAG + rb'[ \t]*')
 REPOSITORY_RE = re.compile(rb'[ \t]*repository:[ \t]*(?P<q>["\']?)' + _REPO + rb'(?P=q)[ \t]*')
 CHECKOUT_RE = re.compile(rb'[ \t]*(?:-[ \t]+)?uses:[ \t]*(?P<q>["\']?)actions/checkout@[A-Za-z0-9._-]+(?P=q)'
                          rb'(?:[ \t]+#.*)?')
@@ -549,12 +551,13 @@ def pin_only_problem(changes, sides, exact=frozenset()):
 
 def own_rules(review, changes):
     """The rules whose lenses a pin-only change keeps: each the first rule whose own globs match a changed path, unless
-    it is a catch-all (a glob that matches every path). The class replaces only what the catch-all and the protected
-    paths would require; a rule the consumer wrote for these files (a deploy workflow's) keeps its lenses."""
+    it is the catch-all as a whole (every glob of it matches every path). The class replaces only what the catch-all
+    and the protected paths would require; a rule the consumer wrote for these files (a deploy workflow's) keeps its
+    lenses, also when it lists `**` beside them (`[".github/workflows/deploy.yml", "**"]`)."""
     first = {next((r.name for r in review.rules if review_glob.matches_any(r.paths, p)), None)
              for _, ps in changes for p in ps}
     return tuple(r for r in review.rules
-                 if r.name in first and not any(review_config.matches_every_path(g) for g in r.paths))
+                 if r.name in first and not all(review_config.matches_every_path(g) for g in r.paths))
 
 
 def judge(review, changes, config_path, sides=None):

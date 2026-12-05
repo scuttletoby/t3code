@@ -168,7 +168,8 @@ whole). Then (`review_judge.py`, `review_glob.py`):
   differs moves the fork CI pin where GitHub reads one: a
   `uses: <owner>/<repo>/(fork-ci|.github/workflows)/<path>@<40-hex> # ci/vN`
   line that is a job's or a step's `uses` key, a `ref: '<40-hex>' # ci/vN`
-  line that is the `with.ref` input of an `actions/checkout` step whose own
+  line (the sha quoted: bare, a sha of digits is a YAML number) that is the
+  `with.ref` input of an `actions/checkout` step whose own
   `with.repository` line (unchanged) names `<owner>/<repo>`, or a pin value of
   the pin file or the index (sha, tag, the pin file's blob ids), with only the
   sha and the tag changed. The gate reads each workflow's YAML structure for
@@ -187,6 +188,8 @@ whole). Then (`review_judge.py`, `review_glob.py`):
   the base's new text), the change is not pin-only. A rule of the consumer's
   own whose globs match one of the files (a deploy workflow's rule, not the
   catch-all) keeps its lenses: they are required with the `pin_only` lenses.
+  Only a rule whose every glob matches every path counts as the catch-all here:
+  a rule that lists a workflow beside `**` keeps its lenses.
   Anything else (an added, deleted or renamed file, another line, a line
   ending, more than one merge base, a side git cannot read) is judged by path
   as before. The weight stays the path rules' and the summary says
