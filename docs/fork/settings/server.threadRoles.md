@@ -11,6 +11,10 @@ that holds a role now; the calm sidebar (`client.calmSidebarEnabled`) puts those
 The MCP profile check reads `assistant`: that thread never gets more than the profile `assistant`
 ([assistant.md](../assistant.md)). Agents read the roles with the T3 tool `t3_thread_roles`, each
 marked as in Settings ([assistant.md](../assistant.md#finding-the-orchestrators)); it changes nothing.
+An agent cannot settle its own thread while that thread holds a role (assistant, project orchestrator or sub-orchestrator): `t3_thread_organize`'s
+`settle` refuses it and says to leave the thread active
+([#1222](https://github.com/scuttletoby/t3code/issues/1222)). The person settles a role thread as
+any other, and an agent that settles another thread is not checked.
 
 **Setting a role.** A thread's menu (the sidebar's and the thread title's) has **Role**: Make
 project orchestrator, Replace (naming the thread that holds it now) when another thread does, and
