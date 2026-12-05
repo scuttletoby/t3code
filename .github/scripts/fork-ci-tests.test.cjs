@@ -1818,6 +1818,17 @@ test("command: Python through the counting shim; an own run as root through sudo
     "L",
   ]);
   assert.equal(root.env.FORK_CI_TEST_RECORDS, undefined);
+  // The test's own TMPDIR (#1604), removed with what it leaves; not as root, whose files this user cannot remove.
+  for (const [run, want] of [
+    [null, "/c/tmp"],
+    [{ root: false, vars: [], only: null }, "/c/tmp"],
+    [{ root: true, vars: [], only: null }, undefined],
+  ]) {
+    const made = command("fork-ci/a.test.py", run, env, "/c/n.jsonl", "/c/tmp");
+    assert.equal(made.env.TMPDIR, want, JSON.stringify(run));
+    assert.equal(made.argv.includes("TMPDIR=/c/tmp"), false);
+  }
+  assert.equal(command("fork-ci/a.test.py", null, { TMPDIR: "/t" }, null).env.TMPDIR, "/t");
   const user = command("fork-ci/a.test.cjs", { root: false, vars: ["A_TESTS=x"], only: null }, env);
   assert.deepEqual(user.argv, ["node", "--test", "fork-ci/a.test.cjs"]);
   assert.equal(user.env.A_TESTS, "x");
