@@ -1505,6 +1505,22 @@ class Status(BackBase):
         code, out = self.status()
         self.assertIn(f'FAIL  t3 link: {link} -> t3 {fx.LIVE}', out)
 
+    def test_a_half_removed_copy_is_never_a_way_back_and_status_names_it(self):
+        """#1628: a prune renames a copy to .removing-<name> before it removes it; stopped half-way, the folder may
+        still hold a whole (and newer) manifest, but no way back takes it."""
+        half = os.path.join(self.m.backups, f'{coldcopy.REMOVING}t3-copy-20990101T000000Z-{fx.LIVE}')
+        shutil.copytree(self.copy, half)
+        with open(os.path.join(half, coldcopy.MANIFEST)) as f:
+            m = json.load(f)
+        with open(os.path.join(half, coldcopy.MANIFEST), 'w') as f:
+            json.dump({**m, 'createdAt': '20990101T000000Z'}, f)
+        cfg = config.load()
+        self.assertEqual([f for f, _ in back.copies(cfg)], [self.copy])
+        self.assertEqual(back.ways(cfg, self.adapter)['w1']['copy'], self.copy)
+        code, out = self.status()
+        self.assertIn(f'removal stopped half-way (never used; the next verified switch finishes it) {half}', out)
+        self.assertIn('a verified switch keeps the newest 2 known-good copies (keepCopies)', out)
+
     def test_a_failed_back_is_named_by_status_never_up(self):
         self.live_report()
         self.m.stage_release(bx.BASE)

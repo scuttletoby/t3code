@@ -1819,5 +1819,187 @@ class Pieces(unittest.TestCase):
                 check.main(gone, out=out, err=io.StringIO())
 
 
+class Prune(SwitchBase):
+    """#1628: a verified switch keeps the newest keepCopies known-good copies and removes the rest, last."""
+
+    def old_copy(self, created, name=None, good=True, journalled=True, manifest=True):
+        """A copy folder in backupDir from an earlier `t3-golive copy` run (journalled=False: one this journal does
+        not hold, as an older kit or a journal moved aside leaves it). good=False: its run never verified."""
+        dest = os.path.join(self.m.backups, name or f't3-copy-{created}-{fx.LIVE}')
+        self.m.write(os.path.join(dest, 'userdata/statev2.sqlite'), b'old copy' * 100)
+        m = {'manifestVersion': coldcopy.MANIFEST_VERSION, 'complete': True, 'createdAt': created, 'home': self.m.home,
+             'liveVersion': fx.LIVE, 'bytes': 800, 'files': [], 'runId': 'not-in-this-journal'}
+        if not journalled:
+            if manifest:
+                self.m.write(os.path.join(dest, coldcopy.MANIFEST), json.dumps(m))
+            return dest
+        with journal.run(self.m.state, 'copy') as r:
+            for step in ('cold-copy', 'read-back', 'manifest', 'verify'):
+                if step == 'verify' and not good or step == 'manifest' and not manifest:
+                    continue
+                with r.step(step, **({'dest': dest} if step == 'cold-copy' else {})):
+                    if step == 'manifest':
+                        coldcopy.write_manifest(r, dest, {**m, 'runId': r.id})
+        return dest
+
+    def pruned(self, run=None):
+        return [(s['data']['path'], s['data']['kind']) for s in (run or self.last_run())['steps']
+                if (s['step'], s['phase']) == ('prune', 'started')]
+
+    def test_a_verified_switch_prunes_to_keep_copies_last(self):
+        a, b, c = (self.old_copy(f'2026010{n}T000000Z') for n in (1, 2, 3))
+        old_zst, new_zst = (self.m.write(f'backups/hand-{n}.tar.zst', b'z' * 50) for n in (0, 1))
+        os.utime(old_zst, (1, 1))  # older than every kept copy; hand-1 is newer than the oldest kept one
+        os.utime(new_zst, (2 ** 31,) * 2)
+        self.m.write(f'backups/{switch.prune.rehearse.REHEARSAL}/{switch.prune.rehearse.MARK}', '{}')
+        self.m.write(f'backups/{switch.prune.rehearse.REHEARSAL}/home/userdata/statev2.sqlite', 'clone')
+        size = 800 + os.path.getsize(os.path.join(a, coldcopy.MANIFEST))
+        self.rehearsed()
+        result = self.switch()
+        copy = result['copy']
+        self.assertEqual(self.names()[-1 - len(result['pruned']):], ['post-hooks'] + ['prune'] * 4)
+        self.assertEqual(sorted(self.pruned()), sorted([(a, 'copy'), (b, 'copy'), (old_zst, 'archive'),
+                                                        (self.m.path('backups/t3-rehearsal'), 'rehearsal')]))
+        self.assertEqual(sorted(result['pruned']), sorted(p for p, _ in self.pruned()))
+        self.assertEqual(sorted(os.listdir(self.m.backups)), sorted(os.path.basename(p) for p in (c, copy, new_zst)))
+        before = [s['data'] for s in self.last_run()['steps'] if (s['step'], s['phase']) == ('prune', 'started')]
+        self.assertEqual([d['bytes'] for d in before if d['path'] == a], [size])
+        self.assertTrue(all(d['removed'] for d in self.done('prune')))
+        self.assertEqual(self.last_run()['end']['result'], 'ok')
+        self.assertEqual([f for f, _ in back.copies(config.load())], [copy, c])
+
+    def test_nothing_is_pruned_after_a_failed_verify(self):
+        a, b, c = (self.old_copy(f'2026010{n}T000000Z') for n in (1, 2, 3))
+        self.rehearsed()
+        self.mode = 'never'
+        with self.assertRaises(RuntimeError):
+            self.switch()
+        self.assertEqual(self.pruned(), [])
+        for folder in (a, b, c):
+            self.assertTrue(os.path.isdir(folder))
+
+    def test_a_stop_asked_during_the_switch_prunes_nothing(self):
+        a, b, c = (self.old_copy(f'2026010{n}T000000Z') for n in (1, 2, 3))
+        self.m.write('bin/post', f'#!{sys.executable} -I\nimport os, signal\nos.kill(os.getppid(), signal.SIGHUP)\n',
+                     mode=0o755)  # the run notes it (_Stops) and finishes the switch first
+        self.rehearsed()
+        result = self.switch()
+        self.assertEqual(result['pruned'], [])
+        self.assertEqual(self.pruned(), [])
+        self.assertIn('old copies: not pruned, as a stop was asked', self.said)
+        for folder in (a, b, c):
+            self.assertTrue(os.path.isdir(folder))
+
+    def test_an_unfinished_folder_or_a_copy_not_known_good_is_never_counted_nor_is_an_unfinished_one_removed(self):
+        unfinished = self.old_copy('20260100T000000Z', manifest=False)
+        a = self.old_copy('20260101T000000Z')
+        b = self.old_copy('20260102T000000Z', good=False)  # its copy run never verified
+        c = self.old_copy('20260103T000000Z', journalled=False)  # an older kit's: no run in this journal
+        self.rehearsed()
+        result = self.switch()
+        self.assertEqual(result['pruned'], [])  # the switch's own copy and a are the 2 known good: nothing older
+        for folder in (unfinished, a, b, c):
+            self.assertTrue(os.path.isdir(folder))
+        self.configure(keepCopies=1)
+        p = switch.prune.plan(config.load())
+        self.assertEqual(p['good'], 1)
+        self.assertEqual(sorted(p['remove']), sorted([(a, 'copy'), (b, 'copy'), (c, 'copy')]))  # never unfinished
+
+    def test_never_the_copy_the_live_server_came_from_nor_the_one_back_names(self):
+        self.old_copy('20260101T000000Z')
+        self.rehearsed()
+        switched = self.switch()['copy']
+        newer = self.old_copy('20990101T000000Z')  # a practice copy after the switch: W1's newest
+        self.configure(keepCopies=1)
+        cfg = config.load()
+        self.assertEqual(back.ways(cfg, self.adapter)['w1']['copy'], newer)
+        p = switch.prune.plan(cfg, keep=())
+        self.assertEqual(p['keep'], [newer, switched])
+        self.assertEqual(p['remove'], [(self.m.path(f'backups/t3-copy-20260101T000000Z-{fx.LIVE}'), 'copy')])
+
+    def test_a_half_removed_folder_is_never_counted_and_the_next_prune_finishes_it(self):
+        a = self.old_copy('20260101T000000Z')
+        b = self.old_copy('20260102T000000Z')
+        self.rehearsed()
+        real = shutil.rmtree
+
+        def stops_half_way(path, *args, **kw):  # the machine goes down mid-removal: part of the folder is gone
+            if not os.path.basename(path).startswith(coldcopy.REMOVING):
+                return real(path, *args, **kw)
+            os.unlink(os.path.join(path, 'userdata/statev2.sqlite'))
+            raise Killed(path)
+        with mock.patch.object(switch.prune.shutil, 'rmtree', stops_half_way):
+            with self.assertRaises(Killed):
+                self.switch()
+        half = os.path.join(self.m.backups, coldcopy.REMOVING + os.path.basename(a))
+        self.assertTrue(os.path.exists(os.path.join(half, coldcopy.MANIFEST)))  # a whole manifest, all the same
+        run = self.last_run()
+        self.assertEqual([p for p, _ in self.pruned(run)], [a])
+        self.assertEqual(self.done('prune', run), [])
+        cfg = config.load()
+        self.assertNotIn(half, [f for f, _ in back.copies(cfg)])  # never a copy to back, rehearse or the count
+        self.assertEqual(coldcopy.leftovers(self.m.backups), [half])
+        self.assertTrue(switch.final(run))  # verified: the guard puts nothing back
+        journal.settle(self.m.state, 'looked: the switch verified, a prune stopped')
+        p = switch.prune.plan(cfg)
+        self.assertEqual(p['remove'], [(half, 'unfinished removal')])
+        self.assertEqual(p['good'], 2)  # the switch's copy and b; not the half-removed one
+        with journal.run(self.m.state, 'switch') as r:
+            switch.prune.after_switch(r, cfg, self.started_data('stopping', run)['copy'], self.said.append)
+        self.assertFalse(os.path.lexists(half))
+        self.assertTrue(os.path.isdir(b))
+        with journal.run(self.m.state, 'switch') as r:  # runs again: nothing to do
+            self.assertEqual(switch.prune.after_switch(r, cfg, self.started_data('stopping', run)['copy'],
+                                                       self.said.append), [])
+        self.assertEqual(self.pruned(), [])
+
+    def test_an_empty_or_missing_backup_dir_and_a_folder_with_a_mount_or_a_link_are_left(self):
+        self.rehearsed()
+        self.switch()
+        self.assertEqual(switch.prune.plan(config.load())['remove'], [])  # one copy: nothing older
+        target = self.old_copy('20260101T000000Z')
+        self.configure(keepCopies=1)
+        with mock.patch.object(switch.prune.osadapter, 'mount_points', return_value=[os.path.join(target, 'userdata')]):
+            p = switch.prune.plan(config.load())
+        self.assertEqual((p['remove'], p['skip']), ([], [(target, 'a mount point is in it')]))
+        os.rename(target, self.m.path('elsewhere'))
+        os.symlink(self.m.path('elsewhere'), target)  # a link named as a copy
+        p = switch.prune.plan(config.load())
+        self.assertEqual((p['remove'], p['skip']), ([], [(target, 'a link or not a folder')]))
+        os.unlink(target)
+        os.rename(self.m.path('elsewhere'), target)
+        self.assertEqual(switch.prune.plan(config.load())['remove'], [(target, 'copy')])
+        shutil.rmtree(self.m.backups)
+        self.assertEqual(switch.prune.plan(config.load())['remove'], [])
+        os.makedirs(self.m.backups)
+        self.assertEqual(switch.prune.plan(config.load())['remove'], [])
+
+    def test_a_restore_stopped_half_way_or_an_unreadable_journal_prunes_nothing(self):
+        self.old_copy('20260101T000000Z')
+        self.rehearsed()
+        self.switch()
+        self.configure(keepCopies=1)
+        self.m.write(f'home/userdata/{coldcopy.RESTORE_MARK}', '{}')
+        self.assertIn('restore stopped half-way', switch.prune.plan(config.load())['why'])
+        os.unlink(self.m.path(f'home/userdata/{coldcopy.RESTORE_MARK}'))
+        with mock.patch.object(switch.prune.osadapter, 'mount_points',
+                               side_effect=switch.prune.osadapter.Unsupported('no list')):
+            self.assertIn('mount list', switch.prune.plan(config.load())['why'])
+        with open(os.path.join(self.m.state, 'journal.jsonl'), 'ab') as f:
+            f.write(b'not json\n{"also": "bad"}\n')
+        p = switch.prune.plan(config.load())
+        self.assertIn('journal cannot be read', p['why'])
+        self.assertEqual(p['remove'], [])
+
+    def test_keep_copies_defaults_to_2_and_an_out_of_range_value_is_refused_not_clamped(self):
+        self.assertEqual(config.load().keep_copies, 2)
+        for bad in (0, -1, '2', True, 1.5):
+            self.configure(keepCopies=bad)
+            with self.subTest(bad), self.assertRaisesRegex(config.machine_file.MachineFileError, 'keepCopies'):
+                config.load()
+        self.configure(keepCopies=1)
+        self.assertEqual(config.load().keep_copies, 1)
+
+
 if __name__ == '__main__':
     unittest.main()
