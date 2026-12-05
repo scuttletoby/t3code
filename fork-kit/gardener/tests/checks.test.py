@@ -1443,6 +1443,175 @@ class Disk(Check):
                 self.run_check('disk', bad, code=1)
 
 
+class Checkouts(Check):
+    """Local checkouts of project repositories: behind the remote default branch, dirty, or on a gone upstream; the
+    fix only fast-forwards a clean checkout on its default branch."""
+
+    env = {'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
+
+    def setUp(self):
+        super().setUp()
+        self.origin = os.path.join(self.tmp, 'origin.git')
+        seed = os.path.join(self.tmp, 'seed')
+        subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', self.origin], check=True, env=GIT_ENV)
+        subprocess.run(['git', 'init', '-q', '-b', 'main', seed], check=True, env=GIT_ENV)
+        self.commit(seed, 'one')
+        self.git(seed, 'remote', 'add', 'origin', self.origin)
+        self.git(seed, 'push', '-q', 'origin', 'main')
+        self.seed = seed
+        self.co = os.path.join(self.tmp, 'co')
+        subprocess.run(['git', 'clone', '-q', self.origin, self.co], check=True, capture_output=True, env=GIT_ENV)
+
+    def commit(self, repo, name, date=None):
+        with open(os.path.join(repo, name), 'w') as f:
+            f.write(name)
+        self.git(repo, 'add', name)
+        env = dict(GIT_ENV, **({'GIT_COMMITTER_DATE': date, 'GIT_AUTHOR_DATE': date} if date else {}))
+        subprocess.run(['git', '-C', repo, 'commit', '-q', '-m', name], check=True, env=env)
+
+    def upstream(self, n, date=None):
+        """n new commits on the remote's main."""
+        for i in range(n):
+            self.commit(self.seed, f'up{i}-{date or "now"}', date)
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+
+    def check(self, fix=False, entry=None, code=0, **opts):
+        return self.run_check('checkouts', dict({'checkouts': [entry or dict(path=self.co, fix=fix)]}, **opts),
+                              fix=fix, code=code)
+
+    def head(self):
+        return self.git(self.co, 'rev-parse', 'HEAD')
+
+    def test_an_up_to_date_clean_checkout_has_no_findings(self):
+        self.assertEqual(self.check(), [])
+
+    def test_behind_by_more_commits_than_allowed(self):
+        self.upstream(3)
+        self.assertEqual(self.check(maxBehindCommits=5), [])
+        found = self.check(maxBehindCommits=2)
+        self.assertEqual(self.ids(found), ['checkouts.behind'])
+        self.assertEqual(found[0]['where'], self.co)
+        self.assertIn('3 commits behind origin/main', found[0]['text'])
+        self.assertIn('merge --ff-only', found[0]['fix'])
+
+    def test_behind_by_more_days_than_allowed(self):
+        self.upstream(1, date='2026-11-01T12:00:00+00:00')
+        found = self.check(maxBehindDays=7)
+        self.assertEqual(self.ids(found), ['checkouts.behind'])
+        self.assertIn('22 days ago', found[0]['text'])
+        self.assertEqual(self.check(maxBehindDays=30), [])
+
+    def test_dirty_is_reported_and_never_fast_forwarded(self):
+        self.upstream(1)
+        before = self.head()
+        self.write_co('new.txt', 'x')
+        found = self.check(fix=True, maxBehindCommits=0)
+        self.assertEqual(self.ids(found), ['checkouts.behind', 'checkouts.dirty'])
+        self.assertIn('it is dirty', [f for f in found if f['id'] == 'checkouts.behind'][0]['fix'])
+        self.assertEqual(self.head(), before)
+
+    def write_co(self, rel, text):
+        with open(os.path.join(self.co, rel), 'w') as f:
+            f.write(text)
+
+    def test_a_branch_whose_upstream_is_gone(self):
+        self.git(self.co, 'switch', '-q', '-c', 'feature')
+        self.git(self.co, 'push', '-q', '-u', 'origin', 'feature')
+        self.git(self.seed, 'push', '-q', 'origin', '--delete', 'feature')
+        self.assertEqual(self.ids(self.check()), ['checkouts.upstream-gone'])
+
+    def test_fix_fast_forwards_a_clean_default_checkout_keeps_its_stash_and_a_second_run_finds_nothing(self):
+        self.write_co('one', 'changed')
+        self.git(self.co, 'stash', '-q')
+        self.upstream(2)
+        found = self.check(fix=True)
+        self.assertEqual(self.ids(found), ['checkouts.fast-forwarded'])
+        self.assertEqual(self.head(), self.git(self.origin, 'rev-parse', 'main'))
+        self.assertEqual(len(self.git(self.co, 'stash', 'list').splitlines()), 1)
+        self.assertEqual(self.check(fix=True), [])
+
+    def test_fix_needs_the_check_fix_and_the_entry_fix(self):
+        self.upstream(1)
+        before = self.head()
+        self.run_check('checkouts', {'checkouts': [{'path': self.co, 'fix': True}]}, fix=False)
+        self.run_check('checkouts', {'checkouts': [{'path': self.co}]}, fix=True)
+        self.assertEqual(self.head(), before)
+
+    def test_fix_leaves_another_branch_alone(self):
+        self.git(self.co, 'switch', '-q', '-c', 'feature')
+        self.upstream(1)
+        before = self.head()
+        found = self.check(fix=True, maxBehindCommits=0)
+        self.assertEqual(self.ids(found), ['checkouts.behind'])
+        self.assertIn('not on its default branch', found[0]['fix'])
+        self.assertEqual(self.head(), before)
+
+    def test_a_rebased_remote_is_reported_never_forced(self):
+        self.upstream(1)
+        self.check(fix=True)                                   # up to date with the first history
+        self.git(self.seed, 'reset', '-q', '--hard', 'HEAD~1')
+        self.commit(self.seed, 'rewritten')
+        self.git(self.seed, 'push', '-q', '--force', 'origin', 'main')
+        before = self.head()
+        found = self.check(fix=True)
+        self.assertEqual(self.ids(found), ['checkouts.diverged'])
+        self.assertEqual(self.head(), before)
+
+    def test_network_down_judges_on_the_last_fetch(self):
+        self.upstream(3)
+        self.git(self.co, 'fetch', '-q')
+        shutil.rmtree(self.origin)
+        found = self.check(maxBehindCommits=2)
+        self.assertEqual(self.ids(found), ['checkouts.behind', 'checkouts.fetch-failed'])
+        self.assertRegex([f for f in found if f['id'] == 'checkouts.fetch-failed'][0]['text'],
+                         r'the last fetch was (today|\d+ days? ago)')
+
+    def test_mid_rebase_is_in_progress_and_nothing_else(self):
+        self.git(self.co, 'switch', '-q', '-c', 'feature')
+        self.write_co('one', 'mine')
+        self.git(self.co, 'commit', '-qam', 'mine')
+        with open(os.path.join(self.seed, 'one'), 'w') as f:
+            f.write('theirs')
+        self.git(self.seed, 'commit', '-qam', 'theirs')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        self.git(self.co, 'fetch', '-q')
+        subprocess.run(['git', '-C', self.co, 'rebase', 'origin/main'], capture_output=True, env=GIT_ENV)
+        self.assertTrue(os.path.isdir(os.path.join(self.co, '.git', 'rebase-merge')))
+        before = self.head()
+        self.assertEqual(self.ids(self.check(fix=True)), ['checkouts.in-progress'])
+        self.assertEqual(self.head(), before)
+
+    def test_a_missing_path_and_a_folder_that_is_no_checkout_and_the_rest_still_run(self):
+        self.upstream(1)
+        plain = os.path.join(self.tmp, 'plain')
+        os.makedirs(plain)
+        found = self.run_check('checkouts', {'maxBehindCommits': 0, 'checkouts': [
+            os.path.join(self.tmp, 'gone'), plain, self.co]})
+        self.assertEqual(self.ids(found), ['checkouts.behind', 'checkouts.missing', 'checkouts.not-a-repo'])
+
+    def test_a_dry_run_neither_fetches_nor_fixes(self):
+        self.upstream(1)
+        before = self.head()
+        found = self.run_check('checkouts', {'maxBehindCommits': 0, 'checkouts': [{'path': self.co, 'fix': True}]},
+                               fix=True, dryRun=True)
+        self.assertEqual(found, [])                             # nothing fetched: origin/main is still the old one
+        self.assertEqual(self.head(), before)
+
+    def test_no_known_default_branch(self):
+        self.git(self.co, 'remote', 'set-head', 'origin', '-d')
+        self.assertEqual(self.ids(self.check()), ['checkouts.no-default'])
+        self.assertEqual(self.check(entry={'path': self.co, 'branch': 'main'}), [])
+
+    def test_bad_options_fail_the_check(self):
+        for bad in ({}, {'checkouts': []}, {'checkouts': ['relative']}, {'checkouts': [{'path': self.co, 'x': 1}]},
+                    {'checkouts': [{'path': self.co, 'fix': 'yes'}]},
+                    {'checkouts': [{'path': self.co, 'remote': '-x'}]},
+                    {'checkouts': [self.co], 'maxBehindDays': -1}, {'checkouts': [self.co], 'fetch': 'no'},
+                    {'checkouts': [self.co], 'fetchTimeoutSeconds': 0}, {'checkouts': [self.co], 'other': 1}):
+            with self.subTest(bad=bad):
+                self.run_check('checkouts', bad, code=1)
+
+
 class Units(Check):
     """Units whose last run failed: the daily report is the alert for a timer's job that fails in silence."""
 
@@ -1573,6 +1742,28 @@ class Contract(unittest.TestCase):
 
 
 MUTATIONS = {
+    'checkouts: a dirty checkout is never fast-forwarded': (
+        'checks/checkouts', "    why_not = ('it is dirty' if changed else",
+        "    why_not = ('it is dirty' if False else",
+        'Checkouts.test_dirty_is_reported_and_never_fast_forwarded'),
+    'checkouts: only the default branch is fast-forwarded': (
+        'checks/checkouts', "    on_default = bool(branch) and upstream == target", "    on_default = True",
+        'Checkouts.test_fix_leaves_another_branch_alone'),
+    'checkouts: a diverged default branch is reported, never forced': (
+        'checks/checkouts', "    if on_default and ahead and behind:", "    if False:",
+        'Checkouts.test_a_rebased_remote_is_reported_never_forced'),
+    'checkouts: the fix needs the check fix too': (
+        'checks/checkouts', "FIX = ctx['fix'] is True", "FIX = True",
+        'Checkouts.test_fix_needs_the_check_fix_and_the_entry_fix'),
+    'checkouts: an operation under way stops the rest': (
+        'checks/checkouts', "        if os.path.exists(os.path.join(gitdir, name)):", "        if False:",
+        'Checkouts.test_mid_rebase_is_in_progress_and_nothing_else'),
+    'checkouts: a dry run does not fetch': (
+        'checks/checkouts', "FETCH = opt.get('fetch', True) and ctx.get('dryRun') is not True",
+        "FETCH = opt.get('fetch', True)", 'Checkouts.test_a_dry_run_neither_fetches_nor_fixes'),
+    'checkouts: a gone upstream is reported': (
+        'checks/checkouts', "        if track.strip() == '[gone]':", "        if False:",
+        'Checkouts.test_a_branch_whose_upstream_is_gone'),
     'units: a failed result counts outside the failed state too': (
         'checks/units', "    if p.get('ActiveState') == 'failed' or p.get('Result', 'success') != 'success':",
         "    if p.get('ActiveState') == 'failed':",
