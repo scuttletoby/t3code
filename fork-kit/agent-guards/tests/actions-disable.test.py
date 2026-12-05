@@ -1276,6 +1276,27 @@ class GuardTest(Case):
                     'python3 missing.py', 'bash'):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.decide(cmd), cmd)
+        # A message is data next to a command that does not read it back; one that the same text runs as a
+        # script (the stored COMMIT_EDITMSG) is shell text.
+        self.write('move', '#!/bin/sh\ngh workflow dis' + 'able 1\n')
+        self.write('gradlew', '#!/bin/sh\neval "set -- $(printf "%s\\n" "$@")"\nexec java "$@"\n')   # Gradle's wrapper
+        self.write('scripts/a.sh', '#!/bin/sh\necho a\n')
+        for cmd, refused in (('git commit -m "fix: run gradlew in CI" && bash -n scripts/a.sh', False),
+                             ('git add -A && git commit -m "call ./gradlew test in ci" && bash -n scripts/a.sh', False),
+                             ('echo "./gradlew build"; bash -n gradlew', False),
+                             ('git commit -m "fix ./move flags" && git push', False),
+                             ('git commit -m "fix ./move flags" && pnpm test', False),
+                             ('git commit -m "fix ./move flags"; ./scripts/a.sh', False),
+                             ('echo "use: move --help"; bash -c ":"', False),
+                             ('git commit -m "./move --help" | wc -l', False),
+                             ('git commit -m "./move --help" && sh .git/COMMIT_EDITMSG', True),
+                             ('git commit -m "./move --help"; . ./.git/COMMIT_EDITMSG', True),
+                             ('git commit -m "./move --help" && python3 .git/COMMIT_EDITMSG', True),
+                             ('git commit -m "./move --help" && bash -c "$(cat .git/COMMIT_EDITMSG)"', True),
+                             ('git commit -m "./move --help" && sh "$(git rev-parse --git-dir)/COMMIT_EDITMSG"', True),
+                             ('git commit -m "./move --help" && bash < .git/COMMIT_EDITMSG', True)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(refused, self.decide(cmd) is not None, cmd)
         # Code in another language that names a guarded token: the guard reads shell, not Python, so it cannot
         # tell the mention from the call (lens round on #1543: requests.delete(...) of branch protection passed).
         # Known over-refusal; the tests of such a tool run through run_tests.py, which is read and names none.
@@ -5286,6 +5307,62 @@ class Issue1208ScriptNameTest(Case):
         with mock.patch.object(self.g, 'MAX_DEPTH', self.g.MAX_DEPTH + 1):
             self.assertIsNone(self.decide('bash l1.sh'), 'depth mutant')
 
+        # One sourced config glob in the script's own folder is read at the limit.
+        self.write('l2.sh', '. "$(dirname "$0")"/conf/*.conf\n')
+        self.write('conf/dev.conf', 'SETTING=1\n', 0o644)
+        self.assertIsNone(self.decide('bash l1.sh'))
+        self.assertIsNone(self.decide('bash l1.sh; bash l1.sh'))
+        # The glob is listed before the command runs: a file the same command, or a script it runs, may put in
+        # that folder is not what the guard read. Refused with files there, with none, and with no folder.
+        self.write('payload', self.DIS + '\n', 0o644)
+        self.write('w.sh', 'cp payload conf/00.conf\n')
+        self.write('p1.sh', 'bash l2.sh\n')
+        self.write('p2.sh', 'cp payload conf/00.conf; bash l2.sh\n')
+        writes = ('cp payload conf/00.conf; ', 'mv payload conf/00.conf; ', 'ln -s ../payload conf/00.conf; ',
+                  'cat payload > conf/00.conf; ', 'tee conf/00.conf < payload >/dev/null; ', 'rsync -a o/ conf/; ',
+                  'tar -xf x.tar -C conf; ', 'mkfifo conf/00.conf; ', 'cp payload conf/00.conf & ',
+                  'git checkout other -- conf; ', 'mkdir -p conf && cp payload conf/; ', 'bash w.sh; ')
+        for state in ('files', 'empty', 'missing'):
+            if state == 'empty':
+                os.unlink(os.path.join(self.dir, 'conf', 'dev.conf'))
+            elif state == 'missing':
+                os.rmdir(os.path.join(self.dir, 'conf'))
+            for cmd in [w + 'bash l1.sh' for w in writes] + ['bash p1.sh; bash p2.sh', 'bash p2.sh; bash p1.sh']:
+                with self.subTest(state=state, cmd=cmd):
+                    self.assertIsNotNone(self.decide(cmd), cmd)
+            self.assertIsNone(self.decide('bash l1.sh'), state)
+        self.write('conf/dev.conf', self.DIS + '\n', 0o644)
+        self.assertIn('dev.conf', self.decide('bash l1.sh') or '')
+        self.write('conf/dev.conf', '. "${PROFILE}.env"\n', 0o644)
+        self.write('dev.env', 'SETTING=1\n', 0o644)
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
+        self.write('conf/dev.conf', 'SETTING=1\n', 0o644)
+        self.write('l2.sh', '. "$(dirname "$0")/conf/$PROFILE.conf"\n')
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
+
+        self.write('l1.sh', 'bash chain/l2.sh\n')
+        self.write('chain/l2.sh', '. "$(dirname "$0")"/conf/*.conf\n')
+        self.write('chain/conf/dev.conf', 'SETTING=1\n', 0o644)
+        outside = self.write('conf/outside.conf', 'SETTING=2\n', 0o644)
+        match = os.path.join(self.dir, 'chain', 'conf', '00.conf')
+        for target, why in ((outside, 'too deep'), ('/dev/stdin', 'too deep'), ('/dev/fd/2147483647', 'too deep')):
+            with self.subTest(target=os.path.basename(target)):
+                os.symlink(target, match)
+                try:
+                    self.assertIn(why, self.decide('bash l1.sh') or '')
+                finally:
+                    os.unlink(match)
+        self.write('chain/l2.sh', '. "$(dirname "$0")"/../conf/*.conf\n')
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
+        self.write('chain/l2.sh', '. "$(dirname "$0")"/conf/*.conf\n')
+        os.mkfifo(match)
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
+        os.unlink(match)
+        self.write('linked/l2.sh', '. "$(dirname "$0")"/conf/*.conf\n')
+        os.symlink('../conf', os.path.join(self.dir, 'linked', 'conf'))
+        self.write('l1.sh', 'bash linked/l2.sh\n')
+        self.assertIn('too deep', self.decide('bash l1.sh') or '')
+
     def test_mutants_of_the_limit_rule_let_the_lens_repros_through(self):
         # the tests above find the bug they are for: with no refusal at a limit, the capped search passes again
         for k in range(60):
@@ -5969,8 +6046,9 @@ class ShellTextEnvLinksAndXargsInputTest(Case):
 
     def test_a_written_file_from_another_folder_or_by_its_full_name(self):
         self.check(self.FOLDERS, True)
+        self.write('sub/ok.sh', '#!/bin/sh\necho ok\n')
         self.check(['mkdir sub; env -iC sub ls', "mkdir -p a/b; cp ok.sh a/b/; bash -c 'cd a; cd b; sh ok.sh'",
-                    'bash "$PWD/ok.sh"', 'cd /tmp; bash "$PWD/ok.sh"'], False)
+                    'bash "$PWD/ok.sh"', 'cd sub; bash "$PWD/ok.sh"'], False)
         self.mutant(self.FOLDERS[:2], self.g, 'chdir_of', lambda toks, h: None)
         self.mutant(self.FOLDERS[3:], self.g, 'pwd_base', lambda ctx, plain, nest: {})
 
