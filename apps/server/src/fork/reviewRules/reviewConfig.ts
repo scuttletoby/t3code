@@ -25,7 +25,7 @@ const KEYS = [
  * posted before the listing (older than the base commit that adds it): agents have posted overrides as the owner's
  * login, and listed, each would clear older reports and pass the round cap (review_config.py OPTIONAL says the same).
  */
-/** pin_only (issue #1714): the lenses of a change that only moves the fork CI pin; review_config.py OPTIONAL says more. */
+/** pin_only: the lenses of a change that only moves the fork CI pin; review_config.py OPTIONAL says more. */
 const OPTIONAL = ["override_authors", "pin_only"];
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/u;
 const MAX_OVERRIDE_AUTHORS = 20;
