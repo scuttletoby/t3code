@@ -106,6 +106,10 @@ for js, jsx, ts, tsx, mjs, cjs, mts, cts; `it(` and `test(` with a string name).
 - The comment starts with `<!-- fork-ci weakened-tests -->`; the action edits the oldest such comment by
   `comment-author` and never another login's. A re-run with the same result edits nothing; a new push or a body edit
   that changes the result edits the same comment.
+- Only a run whose `head` is the pull request's current head writes the comment. A run for an older head (a manual
+  re-run of an old run, a run whose head a push replaced while it ran) writes only its job summary and logs "comment
+  left alone"; the newer head's run, which the concurrency group starts after it, writes the comment. A pull request
+  that cannot be read leaves the comment alone too, with a warning.
 - The change is computed afresh on every run from the base and the head, so a force push is compared with the base
   again; a test that a later push restores drops off the list and the comment says none are left.
 - Nothing to list and no comment yet: no comment (the job summary still says none). A run that stops before it
