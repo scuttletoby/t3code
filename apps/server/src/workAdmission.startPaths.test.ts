@@ -119,6 +119,12 @@ describe("agent turn start paths stay behind the work gate", () => {
         // outbox effect.
         "fork/handoff/HandoffService.ts",
         "fork/handoff/handoffOwner.ts",
+        // Fork: only hands the registry to the handoff checks above; its resume is a
+        // `message.dispatch` command (an outbox effect) from a scheduler sweep.
+        "fork/limitResumeAccount.ts",
+        // Fork: only reads the target run's turn capabilities; it moves parked steers into a run
+        // that is already starting or running by `queued-message.promote-to-steer` commands.
+        "fork/steerIn.ts",
         // Lists provider instances.
         "mcp/OrchestratorMcpService.ts",
         // Reads capabilities; turns are outbox effects.
@@ -174,7 +180,8 @@ describe("agent turn start paths stay behind the work gate", () => {
   });
 
   // Every timed source (scheduled tasks, webhook coalescing, waits, usage-limit recovery, usage
-  // refresh, the playtest sweep, the agent slot note cleanup) registers with the shared scheduler, which runs none of them when held from boot.
+  // refresh, the playtest sweep, the agent slot note cleanup, the usage-limit resume on the next
+  // account) registers with the shared scheduler, which runs none of them when held from boot.
   it("timed sources run only through the shared scheduler, which the held gate pauses", () => {
     const scheduler = read("scheduling/Scheduler.ts");
     expect(scheduler).toMatch(/admission\.register\("scheduler"\)/);
@@ -182,6 +189,8 @@ describe("agent turn start paths stay behind the work gate", () => {
     expect(filesMatching(/\bscheduler\.register\(/i).toSorted()).toEqual(
       [
         "fork/agentSlotRoutes.ts",
+        // Fork: the usage-limit resume on the next account in the order.
+        "fork/limitResumeAccount.ts",
         "orchestration-v2/UsageLimitRecoveryWorker.ts",
         "playtest/PlaytestLayer.ts",
         "scheduledTasks/ScheduledTaskService.ts",

@@ -102,6 +102,7 @@ Needs PyYAML, git and bash. Each check prints ok/FAIL; any FAIL exits 1.
 """
 
 import ast
+import atexit
 import copy
 import hashlib
 import importlib.util
@@ -457,6 +458,7 @@ check("checkout: a copy with a token in its env fails",
 # End to end: the shared step as Actions runs it (bash -e -o pipefail), against a local origin
 # whose tree has gitlinks under .repos/ and no .gitmodules, like upstream's.
 work = pathlib.Path(tempfile.mkdtemp(prefix="fork-contracts-"))
+atexit.register(shutil.rmtree, work, True)
 stub = work / "bin"
 stub.mkdir()
 (stub / "gh").write_text("#!/bin/sh\necho 'fork-contracts.test.py: no gh here' >&2\nexit 97\n")
@@ -594,6 +596,12 @@ SHELL_CHANGE = re.compile(r"GITHUB_ENV|GITHUB_PATH|BASH_ENV|BASH_FUNC_|^\s*(?:fu
                           re.M)
 
 
+# The shared checkout's copy of git_retry (fork-git-retry.sh's function, word for word): a
+# function that lives and dies inside its own step, not a change to the shell of later steps.
+GIT_RETRY_FUNCTION = re.search(r"^git_retry\(\) \{\n.*?^\}\n",
+                               (root / ".github" / "scripts" / "fork-git-retry.sh").read_text(), re.M | re.S).group(0)
+
+
 def shell_env_keys(env):
     return {k for k in env or {} if k in SHELL_ENV or str(k).startswith("BASH_FUNC_")}
 
@@ -602,7 +610,7 @@ def earlier_step_problem(step, shared_run):
     run = str(step.get("run", ""))
     if "uses" in step:
         return f"an action ({step['uses']}) can write GITHUB_ENV"
-    if SHELL_CHANGE.search(run):
+    if SHELL_CHANGE.search(run.replace(GIT_RETRY_FUNCTION, "")):
         return "writes GITHUB_ENV/GITHUB_PATH/BASH_ENV or defines a shell function"
     if run == shared_run or is_refusal(step):
         return None
@@ -1369,7 +1377,7 @@ esac
 # the list itself: a misread tip is only looked up, or counted unscanned.
 declare -A reviewed=()
 if [[ ${#missing[@]} -gt 0 ]]; then
-git fetch --quiet --no-tags --filter=blob:none origin "+refs/heads/$CONFIG_BRANCH:refs/scan-script/head"
+git_retry fetch --quiet --no-tags --filter=blob:none origin "+refs/heads/$CONFIG_BRANCH:refs/scan-script/head"
 while read -r tip; do reviewed[$tip]=1; done < <(git show "refs/scan-script/head:.github/fork-secret-sweep-gone-tips.txt" 2> /dev/null \
 | sed -nE 's/^([0-9a-f]{40})[[:space:]].*/\1/p')
 fi
@@ -1529,7 +1537,7 @@ export UPSTREAM OLD_HEADS_FILE="${RUNNER_TEMP:?}/old-heads" SCANNED_GONE_FILE="$
 DELETED_TIPS_FILE="${RUNNER_TEMP:?}/deleted-tips"
 if [[ ${#OLD_HEADS} -le 100000 ]]; then export OLD_HEADS; fi
 if [[ ${#SCANNED_GONE} -le 100000 ]]; then export SCANNED_GONE; fi
-git fetch --quiet --no-tags --filter=blob:none origin "+refs/heads/$CONFIG_BRANCH:refs/scan-script/head"
+git_retry fetch --quiet --no-tags --filter=blob:none origin "+refs/heads/$CONFIG_BRANCH:refs/scan-script/head"
 git show "refs/scan-script/head:.github/scripts/fork-secret-scan.sh" > "${RUNNER_TEMP:?}/scan-from-default-branch.sh"
 # A default branch's script from before the files reads only the variables: a list too
 # long to export would reach it as an empty list, so a tip it names would go unscanned.
@@ -1796,7 +1804,7 @@ def secret_scan_problems(wfs):
         problems.append(f"{SCAN_FILE}: no step runs the scan script")
     for j, step in runs:
         run = str(step.get("run", ""))
-        fetched = re.search(r'git fetch [^\n]*"\+refs/heads/\$CONFIG_BRANCH:([^"\s]+)"', run)
+        fetched = re.search(r'git(?:_retry)? fetch [^\n]*"\+refs/heads/\$CONFIG_BRANCH:([^"\s]+)"', run)
         if re.search(r"(?<!:\.github/scripts/)fork-secret-scan\.sh", run):
             problems.append(f"{SCAN_FILE}/{j}: names the checkout's scan script (run the default branch's copy)")
         if not fetched or f'git show "{fetched.group(1)}:.github/scripts/fork-secret-scan.sh"' not in run:
@@ -2150,12 +2158,20 @@ check("secret-scan: the sweep's activity lookup (#239) in its exact form passes"
 # Also: run again (same clone, or a new runner with the record), stopped half-way (before or while
 # writing the record), the first run (no record), a record that cannot be read, a tip that comes
 # back, no tips at all, and no clone.
+def step_git_retry(run):
+    """The step's own git_retry (defined at its top, before the part a harness runs alone): that part
+    calls it, so the harness puts it in front."""
+    fn = re.search(r"^ *git_retry\(\) \{\n.*?^ *\}\n", run, re.M | re.S)
+    return fn.group(0) if fn else ""
+
+
 def sweep_lookup_code(run):
     start, end = run.find('SCANNED_GONE=""\n'), run.find("unset LOOKUP_TOKEN\n")
-    return run[start:end] if 0 <= start < end else "exit 99\n"
+    return step_git_retry(run) + run[start:end] if 0 <= start < end else "exit 99\n"
 
 
 sweep_work = pathlib.Path(tempfile.mkdtemp(prefix="fork-contracts-sweep-"))
+atexit.register(shutil.rmtree, sweep_work, True)
 sweep_origin = sweep_work / "origin"
 sweep_origin.mkdir()
 git(sweep_origin, "init", "-q", "-b", "main")
@@ -2765,6 +2781,7 @@ check("secret-scan e2e: no clone (cat-file fails): the job fails before asking G
 # (#992). The stub applies the API's status filter, as GitHub does. Run again, stopped half-way (a zip or
 # record left in RUNNER_TEMP), a link where the record's folder goes, reset_record, a tag: the same.
 read_work = pathlib.Path(tempfile.mkdtemp(prefix="fork-contracts-read-"))
+atexit.register(shutil.rmtree, read_work, True)
 read_stub = read_work / "bin"
 read_stub.mkdir()
 (read_stub / "gh").write_text(r"""#!/usr/bin/env bash
@@ -3359,7 +3376,7 @@ for what, old, new in (
 # (#691) a default branch whose script predates the files: a list too long to export fails the job.
 def handoff_code(run):
     start = run.find("unset LOOKUP_TOKEN\n")
-    return run[start:] if start >= 0 else "exit 99\n"
+    return step_git_retry(run) + run[start:] if start >= 0 else "exit 99\n"
 
 
 handoff_origin = sweep_work / "handoff-origin"
@@ -3731,12 +3748,12 @@ for label, mutate in {
 # Not checked here: what a step that is not a test step does to the next one's interpreter or files (beyond
 # GITHUB_ENV, GITHUB_PATH and BASH_ENV); a test that needs a switch it does not declare skips, which its record shows.
 
-# The tests .github/fork-ci-tests.txt lists, read by fork-ci-tests.cjs's own readList (which spells each `run by`
-# path one way: `./a/b` is `a/b`), and those it says this file runs.
+# The listed tests (.github/fork-ci-tests.txt and the entry files under docs/fork/ci-tests/), read by fork-ci-tests.cjs's
+# own readEntries (which spells each `run by` path one way: `./a/b` is `a/b`), and those it says this file runs.
 LISTED = json.loads(subprocess.run(
-    ["node", "-e", "const fs = require('fs'); const { readList } = require(process.argv[1]); "
-     "console.log(JSON.stringify(readList(fs.readFileSync(process.argv[2], 'utf8'))))",
-     str(scripts_dir / "fork-ci-tests.cjs"), str(root / ".github/fork-ci-tests.txt")],
+    ["node", "-e", "const { readEntries } = require(process.argv[1]); "
+     "console.log(JSON.stringify(readEntries(process.argv[2])))",
+     str(scripts_dir / "fork-ci-tests.cjs"), str(root)],
     check=True, capture_output=True, text=True).stdout)
 RUN_BY_HERE = [e["file"] for e in LISTED if e["runBy"] == ".github/workflows/fork-tests.yml"]
 LISTED_FILES = {e["file"] for e in LISTED}
@@ -3759,7 +3776,7 @@ _OWN = json.loads(subprocess.run(
     ["node", "-e", "const fs = require('fs'); const path = require('path'); const r = require(process.argv[1]); "
      "const read = (f) => { try { return fs.readFileSync(path.join(process.argv[2], f), 'utf8'); } "
      "catch { return null; } }; "
-     "console.log(JSON.stringify(r.readList(read('.github/fork-ci-tests.txt'))"
+     "console.log(JSON.stringify(r.readEntries(process.argv[2])"
      ".filter((e) => !e.runBy || e.runBy === '.github/workflows/fork-tests.yml')"
      ".map((e) => [e.file, r.ownRuns(e, read(e.file))])))",
      str(scripts_dir / "fork-ci-tests.cjs"), str(root)],
@@ -3956,11 +3973,11 @@ def part_problems(calls_by_job):
     wrong = json.loads(subprocess.run(
         ["node", "-e", "const fs = require('fs'); const r = require(process.argv[1]); "
          "const calls = JSON.parse(process.argv[3]); "
-         "const listed = r.readList(fs.readFileSync(process.argv[2], 'utf8')).map((e) => e.file); "
+         "const listed = r.readEntries(process.argv[2]).map((e) => e.file); "
          "const files = [...new Set([...listed, ...r.presentTests()])]; "
          "console.log(JSON.stringify(files.map((f) => [f, calls.filter((parts) => r.inPart(f, parts))])"
          ".filter(([, parts]) => parts.length !== 1)))",
-         str(scripts_dir / "fork-ci-tests.cjs"), str(root / ".github/fork-ci-tests.txt"), json.dumps(calls)],
+         str(scripts_dir / "fork-ci-tests.cjs"), str(root), json.dumps(calls)],
         check=True, capture_output=True, text=True).stdout)
     for file, parts in wrong:
         where = "; ".join(" ".join(p) or "all" for p in parts)
@@ -4086,6 +4103,9 @@ def check_script(run):
 # without the shim failed every Python test).
 RUNNER_FILES = [".github/fork-ci-tests.txt", RUNNER, ".github/scripts/fork-ci-unittest.py",
                 ".github/scripts/fork-ci-node-counts.cjs"]
+# A job that runs a part (RUNNER_PARTS) also reads the tests' entry files (#1390); a `--run`-only job reads only the
+# list file, which holds every `run by` test.
+PART_FILES = ["docs/fork/ci-tests/x.txt"]
 
 
 def checks_out(step, path):
@@ -4130,10 +4150,12 @@ def record_problems(wf, record_jobs):
                             f"pinned: {RECORD_UPLOAD}")
         elif uploads[0] < max(runner_steps):
             problems.append(f"fork-tests.yml/{j}: its records upload step comes before its last runner step")
-        missing = [f for f in RUNNER_FILES for st in job_steps if not checks_out(st, f)]
+        missing = [f for f in RUNNER_FILES + (PART_FILES if j in RUNNER_PARTS else []) for st in job_steps
+                   if not checks_out(st, f)]
         if missing:
             problems.append(f"fork-tests.yml/{j}: calls the runner, but its checkout leaves out {sorted(set(missing))} "
-                            "(the runner's own files: its list, itself, fork-ci-unittest.py and fork-ci-node-counts.cjs)")
+                            "(the runner's own files: its list, itself, fork-ci-unittest.py and fork-ci-node-counts.cjs; "
+                            "a job that runs a part, the entry files under docs/fork/ci-tests/ too)")
     result = jobs.get("fork_ci_result") or {}
     steps = result.get("steps") or []
     downloads = [i for i, st in enumerate(steps) if st == RECORD_DOWNLOAD]
@@ -4502,6 +4524,23 @@ for label, pairs in QUIET_TEXT_REFUSED.items():
     found = quiet_problems(yaml.safe_load(text))
     check(f"quiet: {label} fails", text != fork_tests_text and any("runner parts" in p for p in found),
           "; ".join(found))
+# A part job reads the entry files under docs/fork/ci-tests/ (#1390): its checkout without them is refused; the kit root
+# job (`--run` only, its tests `run by` lines in the list file) needs none.
+_ENTRIES = json.loads(subprocess.run(
+    ["node", "-e", "const r = require(process.argv[1]); console.log(JSON.stringify(r.entryFile?.('x') ?? null))",
+     str(scripts_dir / "fork-ci-tests.cjs")], check=True, capture_output=True, text=True).stdout)
+check("records: the entry files a part job's checkout must hold are where the runner reads them",
+      _ENTRIES == PART_FILES[0] and (root / "docs/fork/ci-tests/README.md").is_file(), json.dumps(_ENTRIES))
+check("records: every real runner job's checkout holds what it reads",
+      not [p for p in quiet_problems(fork_tests) if "checkout leaves out" in p])
+_KIT_SPARSE = "            /.github/\n            /.t3code/issues.json\n            /docs/fork/\n"
+_kit_job = fork_tests_text[fork_tests_text.index("\n  kit_tests:\n"):fork_tests_text.index("\n  kit_root_tests:\n")]
+check("records: the kit job's checkout is as the mutant expects", _kit_job.count(_KIT_SPARSE) == 1)
+_found = quiet_problems(yaml.safe_load(fork_tests_text.replace(
+    _kit_job, _kit_job.replace(_KIT_SPARSE, "            /.github/\n            /.t3code/issues.json\n"))))
+check("records: a part job whose checkout leaves out docs/fork/ci-tests/ fails",
+      any(p.startswith("fork-tests.yml/kit_tests: calls the runner, but its checkout leaves out "
+                       "['docs/fork/ci-tests/x.txt']") for p in _found), "; ".join(_found))
 check("quiet: the real runner calls are the pinned ones, read from the accepted lines",
       not part_problems(RUNNER_PARTS) and any(st.get("run", "").strip() == KIT
                                               for st in fork_tests["jobs"]["kit_tests"]["steps"]))
@@ -5725,7 +5764,6 @@ check("review-kit: every lens of a critical change, its code lens too, runs on O
       and all(f"  {n}: prompt .github/fork-lens-{n}.md; runner claude-opus-5-5 high\n" in out
               for n in ("merge-path", "state", "code")), out + err)
 
-shutil.rmtree(work, ignore_errors=True)
 if failures:
     print(f"{len(failures)} failed")
     sys.exit(1)
