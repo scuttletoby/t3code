@@ -36,15 +36,17 @@ if unknown:
 
 
 def heavy_disk():
-    """heavy.disk of the machine file ({} when the file, section or key is not there)."""
+    """heavy.disk of the machine file, checked as the heavy kit's gate checks it (its DISK_SPEC): a key the gate
+    refuses (it then says NOT OK to all work) fails this check too, never a healthy report on the default floor."""
     try:
         heavy = machine_file.read_section('heavy', optional=True) or {}
+        if not isinstance(heavy, dict):
+            raise machine_file.MachineFileError('heavy: must be a JSON object')
+        return machine_file.fields(heavy.get('disk') or {}, {
+            'floorGb': (int, FLOOR_GB, lambda v: None if 0 <= v <= 1 << 20 else 'must be 0 (off) to 1048576'),
+            'path': (str, '~', None)}, 'heavy.disk')
     except machine_file.MachineFileError as e:
         sys.exit(f'cannot read the heavy kit\'s disk floor: {e}')
-    disk = heavy.get('disk') if isinstance(heavy, dict) else None
-    if disk is not None and not isinstance(disk, dict):
-        sys.exit('heavy.disk in the machine file must be an object')
-    return disk or {}
 
 
 disk = heavy_disk() if not ('path' in opt and 'floorGb' in opt) else {}
