@@ -439,6 +439,30 @@ TRUSTED_CODE = {
                  + (('github', 'show'), ('github', 'plan'), ('github', 'check'))},
 }
 
+# GitHub's runner scripts whose own-folder block the guard follows (runner_pinned): sha256 of the whole file -> its
+# name. Another release is read as any script (its `cd "$DIR"` is not known). To add one: README "Runner scripts".
+RUNNER_SCRIPTS = {
+    '4ad01727c3f29a0b6473d625412af6bdefc6c077763a6410f359c764fc0b3ae8': 'config.sh',   # actions/runner v2.338.2
+    'b39d7e0ca921a3189f7fe4e0a2f686b46719d4ccc2647f156f14407ec4517e8f': 'run.sh',      # actions/runner v2.338.2
+}
+# what a pinned run.sh runs: `cp -f "$DIR"/run-helper.sh.template "$DIR"/run-helper.sh`, then "$DIR"/run-helper.sh
+RUNNER_HELPERS = {
+    '6e75e623cfe41831aae5dc4b059d0869a93355eff995fcbb23e38eda424d82f1': 'run-helper.sh',   # actions/runner v2.338.2
+}
+RUNNER_BLOCK = ('SOURCE="${BASH_SOURCE[0]}"\n', '\ndone\nDIR="$( cd -P "$( dirname "$SOURCE" )" && pwd )"\n')
+# The typed command: `cd <dir> && [NAME=<value> ..] ./config.sh ..` or `[NAME=<value> ..] <dir>/config.sh ..` (or
+# run.sh), at the start of the text; a value is plain or quoted text or a $( ) (judged as usual) with no " inside.
+_RUN_SUB = r'''\$\((?:[^()`"'\\]|'[^']*')*\)'''
+_RUN_VAL = r'''(?:[\w./+@%:,=~-]|'[^']*'|"[^"$`\\]*"|''' + _RUN_SUB + '|"' + _RUN_SUB + '")*'
+RUNNER_TYPED = re.compile(
+    r'''[ \t\n]*(?:cd[ \t]+(?P<cd>[\w.~/+@%:,][\w./+@%:,-]*|'[^'~]+'|"[^"$`\\~]+")[ \t]*&&[ \t\n]*)?'''
+    r'(?P<env>(?:[A-Za-z_]\w*=' + _RUN_VAL + r'[ \t]+)*)'
+    r'(?P<script>[\w.~/+@%:,][\w./+@%:,-]*/(?:config|run)\.sh)(?=[\s;&|<>]|$)')
+# names a typed prefix may not set: they change how bash starts, finds programs or reads words
+RUNNER_BAD_NAME = re.compile(r'(?:PATH|BASH_ENV|ENV|CDPATH|SHELLOPTS|BASHOPTS|IFS|GLOBIGNORE|PS4|BASH_\w*|LD_\w*)$')
+# names in the hook's environment that bash or the loader would load (BASH_FUNC_* and a set CDPATH are checked too)
+RUNNER_BAD_ENV = re.compile(r'(?:BASH_ENV|ENV|SHELLOPTS|BASHOPTS|BASH_FUNC_.*|LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT)$')
+
 MARK_CMD = '#owner-approved:actions-disable:'   # + the owner's code (agent_guards.approval)
 # Marks inside a word (private-use characters; the same characters in a command read as hidden text too):
 HID = ''    # text the guard cannot know, as one piece of this word
@@ -3059,7 +3083,7 @@ def file_reason(path, ctx, force_shell=False, source_at_limit=False):
     key = (path, force_shell, ctx['depth'], tuple(folders(ctx)), tuple(ctx.get('cfg', ())),
            bool(ctx.get('cfg_hidden')), repr(ctx.get('gh_set', ())), bool(ctx.get('built_args')),
            ctx.get('fn_texts', ()), bool(ctx.get('cwd_lost')), bool(ctx.get('sourcing')),
-           ctx.get('me') if ctx.get('sourcing') else None, source_at_limit,
+           ctx.get('me') if ctx.get('sourcing') else None, source_at_limit, ctx.get('runner'),
            ctx.get('chain') if ctx['depth'] == MAX_DEPTH - 1 else None)   # its sourced globs: who wrote around it
     if key not in memo:
         memo[key] = None   # a script that runs itself: the run that is being read already answers for it
@@ -3118,6 +3142,109 @@ def trusted_code(path, cwd, script, toks, ctx):
     return True
 
 
+def runner_pinned(path, text, ctx):
+    """#1716: GitHub's runner scripts (config.sh, run.sh) find their real folder with a symlink loop (SOURCE from
+    ${BASH_SOURCE[0]}, while [ -h ] .. readlink .. done, DIR="$( cd -P "$( dirname "$SOURCE" )" && pwd )") that the
+    guard cannot follow. The text with that block swapped for `DIR=<the real folder>` when all of these hold, else
+    the text as it is (main's answer):
+    - the whole file is a known release (RUNNER_SCRIPTS: sha256 of its bytes), so nothing else in it can change DIR;
+    - it is the typed command's first command, in one of the shapes RUNNER_TYPED reads, with no prefix name that
+      changes how bash starts or finds programs (RUNNER_BAD_NAME), and the typed text writes no file;
+    - the hook's environment has nothing bash would load at start (RUNNER_BAD_NAME, BASH_FUNC_*, a set CDPATH), and
+      `dirname` and `readlink` are root's files in root's folders on an absolute-only PATH;
+    - bash's loop, followed here step by step, ends in the folder the guard read the file from.
+    Also the run-helper.sh a pinned run.sh runs (ctx 'runner': its folder): it and the template run.sh copies over
+    it first are the listed bytes, in that folder. Returns (text, the pinned folder or None)."""
+    sha = hashlib.sha256(text.encode('utf-8')).hexdigest()
+    folder = os.path.dirname(os.path.realpath(path))
+    if ctx.get('runner'):   # run.sh's "$DIR"/run-helper.sh: the same environment, the folder run.sh was pinned to
+        helper = os.path.join(ctx['runner'], 'run-helper.sh')
+        try:
+            with open(helper + '.template', 'rb') as f:
+                same = hashlib.sha256(f.read()).hexdigest() == sha
+        except OSError:
+            same = False
+        if path != helper or folder != ctx['runner'] or RUNNER_HELPERS.get(sha) != 'run-helper.sh' or not same:
+            return text, None
+        return runner_block(text, folder), None
+    if ctx['depth'] or ctx.get('sourcing') or ctx.get('wrote') or RUNNER_SCRIPTS.get(sha) != os.path.basename(path):
+        return text, None
+    m = RUNNER_TYPED.match(ctx['all'])
+    if not m:
+        return text, None
+    cwd = ctx['cwd']   # already the folder after the typed `cd <dir> &&`
+    script = m['script']
+    # a command of the text that may write any file is only this run (trusted_code does the same)
+    if resolve_path(script, cwd) != path or os.path.basename(script) != os.path.basename(path) or \
+            (m['cd'] and '/' in script[2:]) or \
+            any(resolve_path(runner_cmd(w), cwd) != path for w in ctx.get('wrote_by', ())) or \
+            any(RUNNER_BAD_NAME.match(n) for n in re.findall(r'([A-Za-z_]\w*)=', m['env'])):
+        return text, None
+    env = ctx['env']
+    if any(RUNNER_BAD_ENV.match(n) for n in env) or env.get('CDPATH') or \
+            not all(root_tool(n, env.get('PATH', '')) for n in ('dirname', 'readlink')) or \
+            runner_loop_dir(script, cwd) != folder:
+        return text, None
+    return runner_block(text, folder), folder if os.path.basename(path) == 'run.sh' else None
+
+
+def runner_block(text, folder):
+    """The listed text with its own-folder block (SOURCE= .. done, DIR=..) as `DIR=<folder>`."""
+    start, end = text.find(RUNNER_BLOCK[0]), text.find(RUNNER_BLOCK[1])
+    if start < 0 or end < start or '\n' in folder:
+        return text
+    return text[:start] + 'DIR=' + shlex.quote(folder) + '\n' + text[end + len(RUNNER_BLOCK[1]):]
+
+
+def runner_cmd(words):
+    """The command word of a simple command's words: the first word after any NAME=value words."""
+    words = list(itertools.dropwhile(lambda w: re.match(r'[A-Za-z_]\w*=', w), words))
+    return words[0] if words else ''
+
+
+def root_tool(name, path_var):
+    """Whether bash finds `name` on PATH (only absolute entries) as a file root owns, with every folder above the
+    file (as found and as resolved) root's and not writable by group or others: nobody else can swap it."""
+    dirs = path_var.split(':')
+    if not path_var or any(not d.startswith('/') for d in dirs):
+        return False
+    hit = next((os.path.join(d, name) for d in dirs if os.path.isfile(os.path.join(d, name)) and
+                os.access(os.path.join(d, name), os.X_OK)), None)
+    if not hit:
+        return False
+    try:
+        for p in (hit, os.path.realpath(hit)):
+            while True:
+                st = os.stat(p)
+                if st.st_uid != 0 or st.st_mode & 0o022:
+                    return False
+                if p == '/':
+                    break
+                p = os.path.dirname(p)
+    except OSError:
+        return False
+    return True
+
+
+def runner_loop_dir(source, cwd):
+    """The folder bash's runner loop ends in, step by step as bash does it; None where $( ) would strip a newline
+    or the loop does not end."""
+    for _ in range(40):
+        here = os.path.realpath(os.path.join(cwd, os.path.dirname(source) or '.'))   # cd -P "$(dirname ..)" && pwd
+        if '\n' in here:
+            return None
+        if not os.path.islink(os.path.join(cwd, source)):
+            return here
+        try:
+            target = os.readlink(os.path.join(cwd, source))
+        except OSError:
+            return None
+        if '\n' in target or target.endswith('/'):
+            return None
+        source = target if target.startswith('/') else here + '/' + target
+    return None
+
+
 def deep_reason(path, ctx):
     """A script too deep to read as shell: it and the scripts it names are read for tokens only; anything further
     counts as a program the guard does not know. A file it names that cannot be opened is no script here."""
@@ -3157,12 +3284,13 @@ def file_reason_now(path, ctx, force_shell):
     text = body(path, ctx)
     if text is None:
         return unread(path, any_file=force_shell)
+    text, runner = runner_pinned(path, text, ctx)
     # $0 and ${BASH_SOURCE[0]} in it (Lex.self_dir): the script's own path; a sourced script keeps its caller's $0
     me = ctx.get('me') or (None, None, None, None)
     me = (me[0], os.path.dirname(path), me[2], path) if ctx.get('sourcing') else \
         (os.path.dirname(path), os.path.dirname(path), path, path)
     sub_ctx = dict(ctx, depth=ctx['depth'] + 1, raw=text, nest=0, script=os.path.basename(path), me=me,
-                   sourcing=False, file_text_nest=1 if ctx.get('sourcing') else None,
+                   runner=runner, sourcing=False, file_text_nest=1 if ctx.get('sourcing') else None,
                    chain=ctx.get('chain', ()) + (os.path.realpath(path),))
     inner = decide_text(text, sub_ctx, scan_raw=False)
     if inner:   # say what in the script is refused, not only that something is
