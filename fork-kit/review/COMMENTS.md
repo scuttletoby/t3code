@@ -5,7 +5,7 @@ with fixed rules. A comment that carries the lens marker (below) is a lens repor
 that is not exactly one valid read blocks the head. A comment without the marker that looks like a report is no lens
 report and never reads. It blocks only when it holds an open finding (a `blocker:` or `major:` line that is not
 `none`, NOT SAFE on its first two lines or a `verdict:` line, or `not safe to merge` on any line outside a fenced code
-block): then it is most likely a real report with a broken header, so it holds the head whatever an older or newer
+block, also hard-wrapped over the lines of one paragraph): then it is most likely a real report with a broken header, so it holds the head whatever an older or newer
 read of that lens says, until it is deleted, starts with `not a lens:`, or is edited so it holds no open finding (the
 same people could delete it). One with no open finding never blocks, and the gate's summary names it
 `not a lens report` with the reason.
@@ -351,6 +351,22 @@ The gate reads: `reads nothing, no lens marker`
 
 covered: the retry path
 checks: ran the tests
+```
+
+So does `not safe to merge` hard-wrapped over the lines of one paragraph, read as GitHub renders it: a trailing
+backslash (a hard line break), a `<br>`, or a link or tag over the line end still reads as the words it shows. A blank
+line, a heading, a table row or a new list item ends a paragraph, so words split over two of them are no wrapped
+sentence. A wrapped `safe to merge` also makes a comment look like a report, as it does on one line. Words inside a multi-line
+HTML comment (`<!--` ... `-->`) still count, though GitHub hides them: the rule fails closed there.
+
+The gate reads: `reads nothing, no lens marker`
+
+```text
+## Lens A, round 2
+
+I read the retry path end to end.
+The change is not safe
+to merge: a second run loses the saved rows.
 ```
 
 A note between rounds (for example from the orchestrator, after it checked a fix diff) opts out with `not a lens:`

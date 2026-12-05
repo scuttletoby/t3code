@@ -8,6 +8,7 @@ import { assert, describe, it } from "@effect/vitest";
 
 import { NO_HEADER, NO_MARKER, REPOST, lensKey, lensScan } from "./lensComment.ts";
 import { readFindings } from "./findings.ts";
+import { gateRounds } from "./lensArm.ts";
 import { byCodePoint } from "./pyText.ts";
 import { vectorPosts, type VectorPost } from "./vectors.testkit.ts";
 import {
@@ -361,9 +362,11 @@ describe("lens_start reads the posts as the gate does (the shared `reads` vector
         {
           reads: Object.fromEntries([...reads].map(([key, r]) => [key, r.sha])),
           again: [...again.keys()].toSorted(byCodePoint),
+          // head_check: the verdict and every round problem (an open finding too), as review_judge.test.py replays it
           passes:
             again.size === 0 &&
-            gateReadsPass(reads, (v.required as string[]).map(lensKey), v.head, sameChange),
+            gateReadsPass(reads, (v.required as string[]).map(lensKey), v.head, sameChange) &&
+            gateRounds(review, posts, v.head, sameChange, undefined, prefix).problems.length === 0,
         },
         v.expect,
         v.name,

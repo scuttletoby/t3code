@@ -1,5 +1,5 @@
 {
-  "about": "Shared test vectors of the review rules (README.md, \"Review rules\"). The Python tests (review_glob.test.py, review_judge.test.py) read this file, and the TypeScript side reads the same file: a change to the matching or the judge that updates one side only fails the other side's tests. Paths are made up. `globs`: [glob, path, matches]. `cases`: a config from `configs` (a whole `review` block, which must parse), the changed paths as `git diff --name-status -M` prints them ([status, path] or [R<score>|C<score>, old, new]), and the expected weight, required lenses (in order), rules hit (in rule order) and protected paths (in diff order). The config file is `config_path`. `findings`: a lens report body and what review_judge.read_findings reads in it ([kind, line] of each blocker or major, and whether it has a findings section); `group` says which rule it shows. `scans`: counted posts (by the lens author association, in order, one second apart, `edited` and `hidden` as GitHub records them) and what lens.Review.lens_scan reads with `override_prefix` (the history of [name, sha] and each lens key's newest [sha, why]; a lens report, one with the lens marker, that is not one valid read is a `comment without a first-line lens header` entry that reads nothing, and so is a post without the marker that looks like a report and holds an open finding (a blocker or major, or NOT SAFE, as review_judge.read_findings reads it); `not_lens`, when there is one: [where, why] of each post that looks like a report but has no lens marker, so is no lens report, as lens.Review.not_lens_reports names them). `round_configs`: a `review.rounds` value put into the `basic` config, and whether the config then `reads` (review_config.parse_review takes it; T3's parseQueueConfig reads the same, with the same numbers) or is refused by both; JSON cannot tell 2.0 from 2 on the TypeScript side, so no vector writes a whole number with a fraction part. `rounds`: review_judge.judge_rounds on a history, each lens key's newest entry [how, body], `decided`, and `changes` (sha -> what the pull request changes at it; a sha not listed is its own change). `reads`: posts as in `scans` (each by its `author`, else `someone`; an override comment is `<override_prefix> <sha>: ...`), the `head`, the reads that are its change merged with the base (`same`) and `override_authors`, under the `basic` rules in enforce with findings judged: lens.Review.lens_reads (each lens key's sha), the keys head_check.review_rounds fails until that lens posts again (`again`: UNREAD, or a report with no findings section) and whether head_check.verdict with the `required` lenses and the rounds pass (`passes`); T3's lens_start reads the same (lensStart.ts), and its vectors hold no finding in a report that counts and stay under the round cap. `unicode`: `refused` is what T3 refuses on a runtime that assigns those code points (a letter, number, mark, format character or space there), as written or as an HTML number reference writes it (`&#x1C89;`; only the findings rules, which fold the text, read a reference): a new symbol reads alike on both sides. `written`: a report a lens child hands T3's lens_report (`body`, by `reviewer`, for lens `lens` at `head`), the `comment` T3 posts (its header line, a blank line, the report without leading blank lines or trailing space) and `refused` (null: posted; else part of why T3 refuses it), and `expect`: what the gate reads of that comment as the only post, as in `reads` with `required` the lens; a report T3 posts reads the head. Every section is run by both sides: a test fails if one side meets a section or a vector it does not run. How a vector is made: README.md, \"Review rules\".",
+  "about": "Shared test vectors of the review rules (README.md, \"Review rules\"). The Python tests (review_glob.test.py, review_judge.test.py) read this file, and the TypeScript side reads the same file: a change to the matching or the judge that updates one side only fails the other side's tests. Paths are made up. `globs`: [glob, path, matches]. `cases`: a config from `configs` (a whole `review` block, which must parse), the changed paths as `git diff --name-status -M` prints them ([status, path] or [R<score>|C<score>, old, new]), and the expected weight, required lenses (in order), rules hit (in rule order) and protected paths (in diff order). The config file is `config_path`. `findings`: a lens report body and what review_judge.read_findings reads in it (with `unmarked`: as it reads a comment without the lens marker) ([kind, line] of each blocker or major, and whether it has a findings section); `group` says which rule it shows. `scans`: counted posts (by the lens author association, in order, one second apart, `edited` and `hidden` as GitHub records them) and what lens.Review.lens_scan reads with `override_prefix` (the history of [name, sha] and each lens key's newest [sha, why]; a lens report, one with the lens marker, that is not one valid read is a `comment without a first-line lens header` entry that reads nothing, and so is a post without the marker that looks like a report and holds an open finding (a blocker or major, or NOT SAFE, as review_judge.read_findings reads it); `not_lens`, when there is one: [where, why] of each post that looks like a report but has no lens marker, so is no lens report, as lens.Review.not_lens_reports names them). `round_configs`: a `review.rounds` value put into the `basic` config, and whether the config then `reads` (review_config.parse_review takes it; T3's parseQueueConfig reads the same, with the same numbers) or is refused by both; JSON cannot tell 2.0 from 2 on the TypeScript side, so no vector writes a whole number with a fraction part. `rounds`: review_judge.judge_rounds on a history, each lens key's newest entry [how, body], `decided`, and `changes` (sha -> what the pull request changes at it; a sha not listed is its own change). `reads`: posts as in `scans` (each by its `author`, else `someone`; an override comment is `<override_prefix> <sha>: ...`), the `head`, the reads that are its change merged with the base (`same`) and `override_authors`, under the `basic` rules in enforce with findings judged: lens.Review.lens_reads (each lens key's sha), the keys head_check.review_rounds fails until that lens posts again (`again`: UNREAD, or a report with no findings section) and whether head_check.verdict with the `required` lenses and the rounds pass (`passes`); T3's lens_start reads the same (lensStart.ts), and its vectors hold no finding in a report that counts and stay under the round cap. `unicode`: `refused` is what T3 refuses on a runtime that assigns those code points (a letter, number, mark, format character or space there), as written or as an HTML number reference writes it (`&#x1C89;`; only the findings rules, which fold the text, read a reference): a new symbol reads alike on both sides. `written`: a report a lens child hands T3's lens_report (`body`, by `reviewer`, for lens `lens` at `head`), the `comment` T3 posts (its header line, a blank line, the report without leading blank lines or trailing space) and `refused` (null: posted; else part of why T3 refuses it), and `expect`: what the gate reads of that comment as the only post, as in `reads` with `required` the lens; a report T3 posts reads the head. Every section is run by both sides: a test fails if one side meets a section or a vector it does not run. How a vector is made: README.md, \"Review rules\".",
   "config_path": ".github/pr-queue.json",
   "override_prefix": "override for head",
   "globs": [
@@ -1619,6 +1619,203 @@
       "body": "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nblocker: &#65358;&#65359;&#65358;&#65349;\nmajor: none",
       "findings": [],
       "section": true
+    },
+    {
+      "name": "not safe to merge wrapped over two lines is a blocker at the line it starts on",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nI read the retry path end to end.\nThe change is not safe\nto merge: a re-run loses data.",
+      "unmarked": true,
+      "findings": [
+        [
+          "blocker",
+          "the report says NOT SAFE: The change is not safe to merge: a re-run loses data."
+        ]
+      ],
+      "section": false
+    },
+    {
+      "name": "not safe to merge wrapped over three lines",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nI read the retry path end to end.\nThe change is not\nsafe to\nmerge as it stands.",
+      "unmarked": true,
+      "findings": [
+        ["blocker", "the report says NOT SAFE: The change is not safe to merge as it stands."]
+      ],
+      "section": false
+    },
+    {
+      "name": "a list item's indented next line goes on with it",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nNotes:\n- the retry is not safe\n  to merge as it stands",
+      "unmarked": true,
+      "findings": [
+        ["blocker", "the report says NOT SAFE: the retry is not safe to merge as it stands"]
+      ],
+      "section": false
+    },
+    {
+      "name": "two wrapped sentences in one paragraph are two blockers",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nNotes first.\nThe retry is not safe\nto merge, and the sweep is not\nsafe to merge either.",
+      "unmarked": true,
+      "findings": [
+        [
+          "blocker",
+          "the report says NOT SAFE: The retry is not safe to merge, and the sweep is not"
+        ],
+        [
+          "blocker",
+          "the report says NOT SAFE: to merge, and the sweep is not safe to merge either."
+        ]
+      ],
+      "section": false
+    },
+    {
+      "name": "not safe to merge on one line keeps the line rule's text",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nNotes first.\nThe change is not safe to merge\nas it stands.",
+      "unmarked": true,
+      "findings": [["blocker", "the report says NOT SAFE: The change is not safe to merge"]],
+      "section": false
+    },
+    {
+      "name": "a wrap that reaches a finding line adds nothing",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nNotes first.\nblocker: the retry is not safe\nto merge as it stands",
+      "unmarked": true,
+      "findings": [["blocker", "blocker: the retry is not safe"]],
+      "section": false
+    },
+    {
+      "name": "two list items are two paragraphs",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nNotes:\n- the old retry was not safe\n- to merge, rebase first",
+      "unmarked": true,
+      "findings": [],
+      "section": false
+    },
+    {
+      "name": "a blank line ends a paragraph",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nNotes:\nthe old retry was not safe\n\nto merge, rebase first",
+      "unmarked": true,
+      "findings": [],
+      "section": false
+    },
+    {
+      "name": "a heading ends a paragraph",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nNotes:\nthe old retry was not safe\n### to merge, rebase first",
+      "unmarked": true,
+      "findings": [],
+      "section": false
+    },
+    {
+      "name": "a table row ends a paragraph",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nNotes:\nthe old retry was not safe\n| to merge | rebase first |",
+      "unmarked": true,
+      "findings": [],
+      "section": false
+    },
+    {
+      "name": "a fenced block is no paragraph",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nThe old log said:\n```\nnot safe\nto merge\n```\nIt reads clean now.",
+      "unmarked": true,
+      "findings": [],
+      "section": false
+    },
+    {
+      "name": "a trailing backslash hard break inside not safe to merge is a blocker",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nI read the retry path end to end.\nThe change is not safe\\\nto merge: a re-run loses data.",
+      "unmarked": true,
+      "findings": [
+        [
+          "blocker",
+          "the report says NOT SAFE: The change is not safe to merge: a re-run loses data."
+        ]
+      ],
+      "section": false
+    },
+    {
+      "name": "an escaped backslash at a line end is no hard break: no blocker",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nI read the retry path end to end.\nThe change is not safe\\\\\nto merge: a re-run loses data.",
+      "unmarked": true,
+      "findings": [],
+      "section": false
+    },
+    {
+      "name": "a wrapped not safe to merge only the narrow tag reading shows is a blocker",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nI read the retry path end to end.\nCheck `x <a` — the change is not safe <span></span>\nto merge: a re-run loses data.",
+      "unmarked": true,
+      "findings": [
+        [
+          "blocker",
+          "the report says NOT SAFE: Check x <a — the change is not safe to merge: a re-run loses data."
+        ]
+      ],
+      "section": false
+    },
+    {
+      "name": "a table row whose not safe to merge only the narrow tag reading shows is a blocker",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nI read the retry path end to end.\n| `x <a` not safe to merge <span></span> | retry |",
+      "unmarked": true,
+      "findings": [["blocker", "the report says NOT SAFE: x <a not safe to merge retry"]],
+      "section": false
+    },
+    {
+      "name": "a br between not safe and to merge is a blocker",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nI read the retry path end to end.\nThe change is not safe<br>to merge: a re-run loses data.",
+      "unmarked": true,
+      "findings": [
+        [
+          "blocker",
+          "the report says NOT SAFE: The change is not safe to merge: a re-run loses data."
+        ]
+      ],
+      "section": false
+    },
+    {
+      "name": "a br at a line end inside not safe to merge is a blocker",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nI read the retry path end to end.\nThe change is not safe<br/>\nto merge as it stands.",
+      "unmarked": true,
+      "findings": [
+        ["blocker", "the report says NOT SAFE: The change is not safe to merge as it stands."]
+      ],
+      "section": false
+    },
+    {
+      "name": "a link over a line end inside not safe to merge is a blocker",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nI read the retry path end to end.\nThe change is not safe [to\nmerge](https://example.com): a re-run loses data.",
+      "unmarked": true,
+      "findings": [
+        [
+          "blocker",
+          "the report says NOT SAFE: The change is not safe to merge: a re-run loses data."
+        ]
+      ],
+      "section": false
+    },
+    {
+      "name": "a tag over a line end inside not safe to merge is a blocker",
+      "group": "wrapped",
+      "body": "## Lens code, round 2\nI read the retry path end to end.\nThe change is not safe <span\n>to merge</span>: a re-run loses data.",
+      "unmarked": true,
+      "findings": [
+        [
+          "blocker",
+          "the report says NOT SAFE: The change is not safe to merge: a re-run loses data."
+        ]
+      ],
+      "section": false
     }
   ],
   "scans": [
@@ -2922,6 +3119,185 @@
           "no lens marker (no line starts with `lens:`, and no `read at` or lens field names a sha); it looks like one: starts with '# Lens code'"
         ]
       ]
+    },
+    {
+      "name": "an unmarked report whose not safe to merge wraps over two lines holds the head (#888)",
+      "posts": [
+        {
+          "body": "## Lens code, round 2\nI read the retry path end to end.\nThe change is not safe\nto merge: a re-run loses data."
+        }
+      ],
+      "history": [],
+      "entries": {
+        "comment without a first-line lens header (by someone at 2026-01-01T00:00:00Z, no lens marker (no line starts with `lens:`, and no `read at` or lens field names a sha), but it holds an open blocker: post a NEW comment whose first line is `lens: <name> \u00b7 reviewer: <who> \u00b7 read at: <sha>` (editing the marker into an old comment does not count), and delete the old one or edit it to start with `not a lens` and a colon; it looks like one: starts with '## Lens code, round 2')": [
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "name": "an unmarked report whose not safe to merge wraps over three lines holds the head",
+      "posts": [
+        {
+          "body": "## Lens code, round 2\nI read the retry path end to end.\nThe change is not\nsafe to\nmerge as it stands."
+        }
+      ],
+      "history": [],
+      "entries": {
+        "comment without a first-line lens header (by someone at 2026-01-01T00:00:00Z, no lens marker (no line starts with `lens:`, and no `read at` or lens field names a sha), but it holds an open blocker: post a NEW comment whose first line is `lens: <name> \u00b7 reviewer: <who> \u00b7 read at: <sha>` (editing the marker into an old comment does not count), and delete the old one or edit it to start with `not a lens` and a colon; it looks like one: starts with '## Lens code, round 2')": [
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "name": "a list item's indented next line goes on with it: a wrapped not safe to merge holds the head",
+      "posts": [
+        {
+          "body": "## Lens code, round 2\nNotes:\n- the retry is not safe\n  to merge as it stands"
+        }
+      ],
+      "history": [],
+      "entries": {
+        "comment without a first-line lens header (by someone at 2026-01-01T00:00:00Z, no lens marker (no line starts with `lens:`, and no `read at` or lens field names a sha), but it holds an open blocker: post a NEW comment whose first line is `lens: <name> \u00b7 reviewer: <who> \u00b7 read at: <sha>` (editing the marker into an old comment does not count), and delete the old one or edit it to start with `not a lens` and a colon; it looks like one: starts with '## Lens code, round 2')": [
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "name": "not safe and to merge in two list items are no wrapped sentence: no open finding",
+      "posts": [
+        {
+          "body": "## Lens code, round 2\nNotes:\n- the old retry was not safe\n- to merge, rebase first"
+        }
+      ],
+      "history": [],
+      "entries": {},
+      "not_lens": [
+        [
+          "by someone at 2026-01-01T00:00:00Z",
+          "no lens marker (no line starts with `lens:`, and no `read at` or lens field names a sha); it looks like one: starts with '## Lens code, round 2'"
+        ]
+      ]
+    },
+    {
+      "name": "not safe and to merge in two paragraphs are no wrapped sentence: no open finding",
+      "posts": [
+        {
+          "body": "## Lens code, round 2\nNotes:\nthe old retry was not safe\n\nto merge, rebase first"
+        }
+      ],
+      "history": [],
+      "entries": {},
+      "not_lens": [
+        [
+          "by someone at 2026-01-01T00:00:00Z",
+          "no lens marker (no line starts with `lens:`, and no `read at` or lens field names a sha); it looks like one: starts with '## Lens code, round 2'"
+        ]
+      ]
+    },
+    {
+      "name": "not safe and to merge wrapped in a fenced block are no finding",
+      "posts": [
+        {
+          "body": "## Lens code, round 2\nThe old log said:\n```\nnot safe\nto merge\n```\nIt reads clean now."
+        }
+      ],
+      "history": [],
+      "entries": {},
+      "not_lens": [
+        [
+          "by someone at 2026-01-01T00:00:00Z",
+          "no lens marker (no line starts with `lens:`, and no `read at` or lens field names a sha); it looks like one: starts with '## Lens code, round 2'"
+        ]
+      ]
+    },
+    {
+      "name": "an unmarked comment whose only cue is a wrapped not safe to merge holds the head",
+      "posts": [
+        {
+          "body": "NOT SAFE\nto merge (code lens, round 2)\nmore below"
+        }
+      ],
+      "history": [],
+      "entries": {
+        "comment without a first-line lens header (by someone at 2026-01-01T00:00:00Z, no lens marker (no line starts with `lens:`, and no `read at` or lens field names a sha), but it holds an open blocker: post a NEW comment whose first line is `lens: <name> · reviewer: <who> · read at: <sha>` (editing the marker into an old comment does not count), and delete the old one or edit it to start with `not a lens` and a colon; it looks like one: starts with 'NOT SAFE')": [
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "name": "an unmarked comment whose not safe to merge wraps, with no other cue, holds the head",
+      "posts": [
+        {
+          "body": "I read the retry path end to end.\nThe change is not safe\nto merge: a re-run loses data."
+        }
+      ],
+      "history": [],
+      "entries": {
+        "comment without a first-line lens header (by someone at 2026-01-01T00:00:00Z, no lens marker (no line starts with `lens:`, and no `read at` or lens field names a sha), but it holds an open blocker: post a NEW comment whose first line is `lens: <name> · reviewer: <who> · read at: <sha>` (editing the marker into an old comment does not count), and delete the old one or edit it to start with `not a lens` and a colon; it looks like one: starts with 'I read the retry path end to end.')": [
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "name": "a wrapped safe to merge with no open finding is no lens report, named",
+      "posts": [
+        {
+          "body": "Notes on the retry path.\nThe change is safe\nto merge as it stands."
+        }
+      ],
+      "history": [],
+      "entries": {},
+      "not_lens": [
+        [
+          "by someone at 2026-01-01T00:00:00Z",
+          "no lens marker (no line starts with `lens:`, and no `read at` or lens field names a sha); it looks like one: starts with 'Notes on the retry path.'"
+        ]
+      ]
+    },
+    {
+      "name": "a wrapped safe to merge in a quote looks like no report, as on one line",
+      "posts": [
+        {
+          "body": "Notes on the retry path.\n> The change is safe\n> to merge as it stands."
+        }
+      ],
+      "history": [],
+      "entries": {}
+    },
+    {
+      "name": "an unmarked report whose not safe to merge has a hard break holds the head",
+      "posts": [
+        {
+          "body": "## Lens code, round 2\n\nI read the retry path end to end.\nThe change is not safe\\\nto merge: a re-run loses data."
+        }
+      ],
+      "history": [],
+      "entries": {
+        "comment without a first-line lens header (by someone at 2026-01-01T00:00:00Z, no lens marker (no line starts with `lens:`, and no `read at` or lens field names a sha), but it holds an open blocker: post a NEW comment whose first line is `lens: <name> · reviewer: <who> · read at: <sha>` (editing the marker into an old comment does not count), and delete the old one or edit it to start with `not a lens` and a colon; it looks like one: starts with '## Lens code, round 2')": [
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "name": "an unmarked report whose not safe only the narrow tag reading shows holds the head",
+      "posts": [
+        {
+          "body": "## Lens code, round 2\n\nI read the retry path end to end.\nCheck `x <a` — the change is not safe <span></span>\nto merge: a re-run loses data."
+        }
+      ],
+      "history": [],
+      "entries": {
+        "comment without a first-line lens header (by someone at 2026-01-01T00:00:00Z, no lens marker (no line starts with `lens:`, and no `read at` or lens field names a sha), but it holds an open blocker: post a NEW comment whose first line is `lens: <name> · reviewer: <who> · read at: <sha>` (editing the marker into an old comment does not count), and delete the old one or edit it to start with `not a lens` and a colon; it looks like one: starts with '## Lens code, round 2')": [
+          null,
+          null
+        ]
+      }
     }
   ],
   "rounds": [
@@ -3695,6 +4071,70 @@
         ],
         "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
+    },
+    {
+      "name": "a loose comment without the marker under an agent's override holds on its wrapped not safe to merge",
+      "config": "basic",
+      "history": [],
+      "reports": {
+        "x": [
+          "loose",
+          "## Lens code, round 2\nI read the retry path end to end.\nThe change is not safe\nto merge: a re-run loses data."
+        ]
+      },
+      "expect": {
+        "round": 0,
+        "approach": false,
+        "over_cap": false,
+        "findings": [
+          [
+            "x",
+            "blocker",
+            "the report says NOT SAFE: The change is not safe to merge: a re-run loses data."
+          ]
+        ],
+        "problems": [
+          "lens x reported a blocker that no later round cleared (issue #99): 'the report says NOT SAFE: The change is not safe to merge: a re-run loses data.'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        ],
+        "text": "round 0 of 4; lens x reported a blocker that no later round cleared (issue #99): 'the report says NOT SAFE: The change is not safe to merge: a re-run loses data.'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+      }
+    },
+    {
+      "name": "a loose comment without the marker under an agent's override holds on its title line",
+      "config": "basic",
+      "history": [],
+      "reports": {
+        "x": ["loose", "## Lens code, round 2\nNOT SAFE: a re-run loses data."]
+      },
+      "expect": {
+        "round": 0,
+        "approach": false,
+        "over_cap": false,
+        "findings": [["x", "blocker", "the report says NOT SAFE: NOT SAFE: a re-run loses data."]],
+        "problems": [
+          "lens x reported a blocker that no later round cleared (issue #99): 'the report says NOT SAFE: NOT SAFE: a re-run loses data.'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        ],
+        "text": "round 0 of 4; lens x reported a blocker that no later round cleared (issue #99): 'the report says NOT SAFE: NOT SAFE: a re-run loses data.'; fix it, and lens x posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+      }
+    },
+    {
+      "name": "a loose comment with the marker reads no not safe to merge prose",
+      "config": "basic",
+      "history": [],
+      "reports": {
+        "x": [
+          "loose",
+          "lens: code r2 · read at: abc1234\nI read the retry path end to end.\nThe change is not safe to merge."
+        ]
+      },
+      "expect": {
+        "round": 0,
+        "approach": false,
+        "over_cap": false,
+        "findings": [],
+        "problems": [],
+        "text": "round 0 of 4; no blocker or major open"
+      }
     }
   ],
   "reads": [
@@ -4407,6 +4847,58 @@
         "again": [],
         "passes": true
       }
+    },
+    {
+      "name": "an agent's override clears no held unmarked report: a wrapped not safe to merge still holds the head",
+      "posts": [
+        {
+          "body": "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nstate: fine\nblocker: none\nmajor: none"
+        },
+        {
+          "body": "## Lens code, round 2\nI read the retry path end to end.\nThe change is not safe\nto merge: a re-run loses data."
+        },
+        {
+          "body": "override for head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: nit-only fix"
+        }
+      ],
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "same": [],
+      "override_authors": [],
+      "required": ["code"],
+      "expect": {
+        "reads": {
+          "code": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "comment without a first-line lens header (by someone at 2026-01-01T00:00:01Z, no lens marker (no line starts with `lens:`, and no `read at` or lens field names a sha), but it holds an open blocker: post a NEW comment whose first line is `lens: <name> · reviewer: <who> · read at: <sha>` (editing the marker into an old comment does not count), and delete the old one or edit it to start with `not a lens` and a colon; it looks like one: starts with '## Lens code, round 2')": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "again": [],
+        "passes": false
+      }
+    },
+    {
+      "name": "an agent's override clears no held unmarked report: not safe to merge on one line still holds the head",
+      "posts": [
+        {
+          "body": "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nstate: fine\nblocker: none\nmajor: none"
+        },
+        {
+          "body": "## Lens code, round 2\nI read the retry path end to end.\nThe change is not safe to merge: a re-run loses data."
+        },
+        {
+          "body": "override for head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: nit-only fix"
+        }
+      ],
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "same": [],
+      "override_authors": [],
+      "required": ["code"],
+      "expect": {
+        "reads": {
+          "code": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "comment without a first-line lens header (by someone at 2026-01-01T00:00:01Z, no lens marker (no line starts with `lens:`, and no `read at` or lens field names a sha), but it holds an open blocker: post a NEW comment whose first line is `lens: <name> · reviewer: <who> · read at: <sha>` (editing the marker into an old comment does not count), and delete the old one or edit it to start with `not a lens` and a colon; it looks like one: starts with '## Lens code, round 2')": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "again": [],
+        "passes": false
+      }
     }
   ],
   "linear": [
@@ -4718,6 +5210,61 @@
         false
       ],
       "ms": 500
+    },
+    {
+      "name": "unmarked, one paragraph of many not safe lines",
+      "fn": "read_findings_unmarked",
+      "parts": [
+        ["x\ny\n", 1],
+        ["not safe\n", 30000],
+        ["x", 1]
+      ],
+      "expect": [[], false],
+      "ms": 2000
+    },
+    {
+      "name": "unmarked, a long run of br starts with no end",
+      "fn": "read_findings_unmarked",
+      "parts": [
+        ["x\ny\n", 1],
+        ["<br ", 30000],
+        ["x", 1]
+      ],
+      "expect": [[], false],
+      "ms": 2000
+    },
+    {
+      "name": "unmarked, a long run of backslashes, then to merge",
+      "fn": "read_findings_unmarked",
+      "parts": [
+        ["x\ny\nnot safe", 1],
+        ["\\", 100001],
+        ["\nto merge", 1]
+      ],
+      "expect": [[], false],
+      "ms": 2000
+    },
+    {
+      "name": "unmarked, many lines of open tags and links",
+      "fn": "read_findings_unmarked",
+      "parts": [
+        ["x\ny\n", 1],
+        ["not safe <a [to\n", 20000],
+        ["x", 1]
+      ],
+      "expect": [[], false],
+      "ms": 2000
+    },
+    {
+      "name": "one paragraph of many safe lines, no lens cue",
+      "fn": "lens_problem",
+      "parts": [
+        ["x\n", 1],
+        ["safe\n", 30000],
+        ["to x", 1]
+      ],
+      "expect": null,
+      "ms": 2000
     }
   ],
   "py_unicode": {
