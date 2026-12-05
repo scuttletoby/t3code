@@ -836,6 +836,13 @@ def disk_settings(mf, section_spec, path=None, owner_uid=0):
     return mf.fields(section.get('disk') or {}, DISK_SPEC, f'{where}: heavy.disk')
 
 
+def gate_disk_settings(hq):
+    """heavy.disk exactly as t3-capacity reads it (hq: heavy_queue, whose SECTION is the gate's rule for the whole
+    heavy section): the gardener's disk check calls this too, so the two never read the file differently."""
+    mf = hq.machine_file
+    return disk_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None, os.getuid() if ROOT else 0)
+
+
 def disk_free_mb(folder):
     """MB this user may still write on the filesystem of folder (statvfs f_bavail: root's reserve left out). Tests
     set HEAVY_FACTS_DISK_FREE_MB (with HEAVY_TESTING=1). Raises OSError when it cannot be read."""
@@ -850,9 +857,8 @@ def disk_check(hq):
     """t3-capacity's disk floor (#982): (the token for its first line, why it is NOT OK or None). Free disk below
     heavy.disk.floorGb on the filesystem of heavy.disk.path is NOT OK; so is a disk or a setting it cannot read.
     A floor of 0 is off: the disk is not read at all (`disk=off`)."""
-    mf = hq.machine_file
     try:
-        s = disk_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None, os.getuid() if ROOT else 0)
+        s = gate_disk_settings(hq)
     except Exception as e:
         return 'disk=?', f'{e.__class__.__name__}: {e}'
     if s['floorGb'] == 0:
