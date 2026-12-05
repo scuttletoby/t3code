@@ -130,7 +130,7 @@ READ_ONLY_COMMANDS = ['cat', 'head', 'tail', 'sed', 'grep', 'egrep', 'fgrep', 'r
                       'git', 'facts', 'true']
 
 
-RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc')   # rule-guard's patterns (ruleGuard.off)
+RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead')   # rule-guard's patterns (ruleGuard.off)
 # rule-guard's heavyCommands: whole-repo runs that belong to CI, not to a shared machine (#1220). A row's "words" are
 # the command's first words (globs allowed), its "scopedBy" the flags that narrow it to a part; any other argument
 # that is no flag (a file, a filter) narrows it too

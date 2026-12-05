@@ -52,7 +52,7 @@ class Entries(unittest.TestCase):
                                 for e, xs in wiring.hooks().items() for x in xs),
                          sorted([('PreToolUse', 'Write|Edit|MultiEdit', [5]), ('PreToolUse', 'Bash|Monitor', [10]),
                                  ('PreToolUse', 'Bash|Monitor', [10]), ('PreToolUse', 'Bash|Monitor', [10]),
-                                 ('PreToolUse', 'Bash|Monitor', [10]),   # rule-guard (#1220)
+                                 ('PreToolUse', 'Bash|Monitor|Read|Grep', [10]),   # rule-guard (#1220, #870)
                                  ('PreToolUse', leak.POST_TOOLS_MATCHER, [10]),
                                  ('PreToolUse', 'Bash', [5]), ('PreToolUse', 'Read', [5]),
                                  ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [5]),
