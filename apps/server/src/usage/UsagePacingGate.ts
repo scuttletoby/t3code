@@ -244,6 +244,17 @@ export interface GateInput<Target, R, E = never> {
    * scan first, so the advice says what `enforce` would do.
    */
   readonly targetOn: (instanceId: ProviderInstanceId) => Effect.Effect<TargetOn<Target>, E, R>;
+  /**
+   * Whether the owner exempts this start (`usagePacingExempt`, `fork/pacingExemption.ts`): run only
+   * when the task would otherwise be held or lowered, so a label is read only then. Exempt: it runs
+   * as asked (enforce), or the advice says enforce would. Not exempt: the reply says why. Absent or
+   * undefined: the gate answers as before.
+   */
+  readonly exemption?: Effect.Effect<
+    { readonly exempt: boolean; readonly why: string } | undefined,
+    never,
+    R
+  >;
 }
 
 /**
@@ -396,17 +407,34 @@ export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R, 
       note: `${lead}: ${ahead} and ${noRoom}. The usagePacingLowerEffort setting lets ${step.optionId} ${step.from} run.${orderOnly}${wouldScan.length === 0 ? "" : ` ${enforceWould("run it as asked")}`}`,
     };
   }
+  // Only now, as the task would be lowered or held: an exemption lets it run as asked. It lets a
+  // start past the even pace only: the owner's reserve (and a full window) stays theirs.
+  const asked = input.exemption === undefined ? undefined : yield* input.exemption;
+  const exemption =
+    asked?.exempt === true && standing.hard
+      ? { exempt: false, why: `${asked.why}, but an exemption does not reach into the reserve` }
+      : asked;
+  if (exemption?.exempt === true) {
+    const exempt = `exempt (${exemption.why})`;
+    return {
+      action: "pass",
+      note: advising
+        ? `${lead}: ${ahead} and ${noRoom}; ${exempt}, so ${enforceWould("run it as asked, its usage still counted in the pace")}${orderOnly}`
+        : `${lead}: ${ahead} and ${noRoom}; ${exempt}, so this task runs as asked, its usage still counted in the pace.${orderOnly}`,
+    };
+  }
+  const notExempt = exemption === undefined ? "" : ` Not exempt: ${exemption.why}.`;
   if (step !== undefined) {
     const change = `${step.optionId} ${step.to} instead of ${step.from} (usagePacingLowerEffort setting)`;
     return advising
       ? {
           action: "pass",
-          note: `${lead}: ${ahead} and ${noRoom}.${orderOnly} ${enforceWould(`run this task at ${change}`)}`,
+          note: `${lead}: ${ahead} and ${noRoom}.${orderOnly} ${enforceWould(`run this task at ${change}`)}${notExempt}`,
         }
       : {
           action: "lowerEffort",
           step,
-          note: `${lead}: ${ahead} and ${noRoom}, so this task runs at ${change}.${orderOnly}`,
+          note: `${lead}: ${ahead} and ${noRoom}, so this task runs at ${change}.${orderOnly}${notExempt}`,
         };
   }
 
@@ -430,11 +458,11 @@ export const decide = Effect.fn("UsagePacingGate.decide")(function* <Target, R, 
   return advising
     ? {
         action: "pass",
-        note: `${lead}: ${ahead}. ${elsewhere} ${enforceWould(HOLD)} ${when}`,
+        note: `${lead}: ${ahead}. ${elsewhere} ${enforceWould(HOLD)} ${when}${notExempt}`,
       }
     : {
         action: "hold",
-        message: `${held}: ${ahead}. ${elsewhere} ${when}`,
+        message: `${held}: ${ahead}. ${elsewhere} ${when}${notExempt}`,
         notBefore,
       };
 });
