@@ -52,22 +52,26 @@ def _zombie(pid):
 
 def stop(mark, grace=10.0, skip=()):
     """TERM every process with `mark`, KILL what is left after `grace` seconds. True when none is left."""
-    skip = set(skip) | {os.getpid()}
+    skip, waiting = set(skip) | {os.getpid()}, set()
     for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 5.0)):
-        pids = [p for p in marked(mark, skip) if not _zombie(p)]
-        if not pids:
-            return True
-        for pid in pids:
-            try:
-                os.kill(pid, sig)
-            except OSError:
-                pass
-        end = time.monotonic() + wait
-        while time.monotonic() < end:
-            if not [p for p in marked(mark, skip) if not _zombie(p)]:
+        sent, end = set(), time.monotonic() + wait
+        while True:
+            # An exiting process loses its environment before it closes its sockets: wait for each pid signalled to
+            # be gone (or a zombie). Look again for the mark each time: a child forked meanwhile carries it too.
+            new = [p for p in marked(mark, skip) if p not in sent and not _zombie(p)]
+            for pid in new:
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+            sent.update(new)
+            waiting.update(new)
+            if all(_zombie(p) for p in waiting):
                 return True
+            if time.monotonic() >= end:
+                break
             time.sleep(0.1)
-    return not [p for p in marked(mark, skip) if not _zombie(p)]
+    return all(_zombie(p) for p in waiting)
 
 
 def port_free(port):
