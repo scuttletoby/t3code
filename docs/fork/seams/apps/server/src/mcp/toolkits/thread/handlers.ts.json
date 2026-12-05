@@ -1,0 +1,18 @@
+{
+  "why": "t3_thread_transfer's fork from a thread whose MCP profile is narrower than \"all\" is refused when the fork would get more than the caller's profile, and run_scheduled_task_now on a task whose runs would start such a thread (fork/launchMcpProfile.ts, #693); run_scheduled_task_now refused by the agent slot gate answers slots_full (fork/agentSlotRoutes.ts, #706; the prettier-ignore keeps upstream's run_scheduled_task_now lines as they are, since a second pipe step would make the formatter reflow them). An agent's t3_thread_configure that changes a thread's model is checked against the model policy before it is dispatched; the owner's client is not (fork/modelPolicyCheck.ts, #731). Prompts row 4 (fork issue 808): t3_pending_request's list adds the thread's pending approvals, and a respond with a decision goes to fork/pendingRequestDecision.ts, which answers it only by fork/childPromptAnswer.ts's rules (own delegated task, one request, accept only from full access, never the owner's approvals). An agent's t3_thread_organize settle of its own thread is refused while that thread holds a role in threadRoles; the person's client and a settle of another thread are not checked (fork/roleThreadSettle.ts, #1222).",
+  "added": [
+    "import * as LaunchMcpProfile from \"../../../fork/launchMcpProfile.ts\"; // Fork: MCP profile launch",
+    "yield* LaunchMcpProfile.checkForkMcpProfile(projection.thread, targetThreadId); // Fork: MCP profile launch",
+    "yield* LaunchMcpProfile.checkScheduleRunMcpProfile(input.taskId); // Fork: MCP profile launch",
+    "import * as AgentSlotRoutes from \"../../../fork/agentSlotRoutes.ts\"; // Fork: agent slots",
+    "// prettier-ignore",
+    "Effect.mapError(AgentSlotRoutes.runNowSlotRefusal), // Fork: agent slots",
+    "import * as ModelPolicyCheck from \"../../../fork/modelPolicyCheck.ts\"; // Fork: model policy",
+    "yield* ModelPolicyCheck.checkConfigure(modelSelection); // Fork: model policy",
+    "import * as ForkApprovals from \"../../../fork/pendingRequestDecision.ts\"; // Fork: task approvals",
+    "...(yield* ForkApprovals.listApprovals(input.threadId)), // Fork: task approvals",
+    "if (input.decision !== undefined) return yield* ForkApprovals.decide(input); // Fork: task approvals",
+    "import * as RoleThreadSettle from \"../../../fork/roleThreadSettle.ts\"; // Fork: calm sidebar",
+    "yield* RoleThreadSettle.refuseOwnRoleSettle(caller?.id, projection.thread); // Fork: calm sidebar"
+  ]
+}

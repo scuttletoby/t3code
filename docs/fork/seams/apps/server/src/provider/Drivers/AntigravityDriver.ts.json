@@ -1,0 +1,7 @@
+{
+  "why": "Antigravity limits come from the CLI's own `/usage` report since upstream stopped reading Google's internal quota API (upstream pull request 43026). The fork's overlay (fork/antigravityUsage) wraps the instance's snapshot service with one spread after upstream's snapshot line, reusing the driver's spawn setup.",
+  "added": [
+    "import * as ForkLimits from \"../../fork/antigravityUsage/antigravityLimits.ts\"; // Fork: limits",
+    "...(yield* ForkLimits.overlay(provider.snapshot, settings, prepareSpawn, processEnvironment)),"
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "why": "#959: a link the peer turned away ends here as an expired one (fork/peerLinkRevoke.ts makeLinkRevokes). recordRevoked moves expires_at to now, only for the linked_at the refused call resolved, so a link made again since keeps its end. A renewal that answers a call made before the refusal (recordExpiry) skips the ended link's linked_at, so it cannot bring that link back; a link made again renews as before. Tested in apps/server/src/fork/peerLinkRevoke.test.ts.",
+  "added": [
+    "import * as ForkLinkRevoke from \"../fork/peerLinkRevoke.ts\";",
+    "/** Fork: ends `link` here once the peer turns it away (fork/peerLinkRevoke.ts). */",
+    "readonly recordRevoked: (link: PeerLink) => Effect.Effect<void>;",
+    "const revokes = ForkLinkRevoke.makeLinkRevokes(sql);",
+    "${revokes.notEnded(environmentId)}",
+    "recordRevoked: revokes.record,"
+  ]
+}

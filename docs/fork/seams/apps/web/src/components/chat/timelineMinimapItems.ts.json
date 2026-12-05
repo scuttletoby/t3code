@@ -1,0 +1,7 @@
+{
+  "why": "The minimap's hover preview shows a handoff's first message as its short label (\"Context handed off\" with token estimate) and leaves out the write turn's prompt and its notes reply, as the thread view does. One call after upstream's push replaces or drops the item it pushed (fork/handoff/handoffNotes.tsx), so no upstream line changes (#1529).",
+  "added": [
+    "import { forkHandoffMinimapItem } from \"../fork/handoff/handoffNotes\"; // Fork (handoff line)",
+    "forkHandoffMinimapItem(items, row); // Fork (handoff line)"
+  ]
+}

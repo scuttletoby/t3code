@@ -1,0 +1,18 @@
+{
+  "why": "Usage pacing's note on a delegate_task result and the two refusal codes of the fork's delegation gates (usage pacing, agent slots), from before every upstream file was counted. The linked-child prompt fields (#817, design in #808) come in as one spread of the fork's own struct fields (forkOrchestratorMcp.ts), so later fork fields on this result need no new line here. MCP profiles PR 6 (#875, owner decision #102): delegate_task takes the fork's own input fields with one spread of forkOrchestratorMcp.ts's ForkDelegateTaskInputFields (first `mcpProfile`, a narrower profile for the sub-agent), so later fork fields on this input need no new line here. Placement P7 (#883): the refusal code of a worktree child for a linked machine whose parent commit is not on its remote.",
+  "added": [
+    "// Fork: set only on the delegate_task call the usage pacing gate acted on or could not judge.",
+    "usagePacingNote: Schema.optional(Schema.String).annotate({",
+    "description: \"What usage pacing did with this task (moved it, lowered its effort, or why not).\",",
+    "}),",
+    "// Fork: the usage pacing gate held a delegated task; the message says until when.",
+    "\"usage_pacing_hold\",",
+    "// Fork: the agent slot gate refused a new delegated agent; the message names the rule.",
+    "\"slots_full\",",
+    "import * as ForkOrchestratorMcp from \"./forkOrchestratorMcp.ts\"; // Fork: its result fields",
+    "...ForkOrchestratorMcp.ForkDelegateTaskResultFields,",
+    "...ForkOrchestratorMcp.ForkDelegateTaskInputFields, // Fork: the sub-agent's MCP profile",
+    "// Fork: a worktree child for a linked machine whose parent commit is not on its remote.",
+    "\"parent_not_pushed\","
+  ]
+}

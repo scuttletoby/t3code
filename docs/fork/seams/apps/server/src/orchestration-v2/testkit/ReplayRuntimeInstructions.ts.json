@@ -1,0 +1,13 @@
+{
+  "why": "Replay current shared runtime guidance in ACP and Muse fixtures while preserving provider-specific request fields and partial text matchers.",
+  "added": [
+    "import { materializeMuseReplayRuntimeInstructions } from \"./forkMuseReplayRuntimeInstructions.ts\";",
+    "if (runtime.driver === \"muse\") return materializeMuseReplayRuntimeInstructions(transcript);",
+    "// Fork: refresh concrete recordings when shared runtime instructions change.",
+    "if (recordedNotes !== expected && recordedNotes?.includes(\"</runtime_info>\") === true) {",
+    "const refreshedPrompt = [...prompt.slice(0, -1), { type: \"text\", text: expected }];",
+    "const refreshedParams = { ...frame.params, prompt: refreshedPrompt };",
+    "return { ...entry, frame: { ...frame, params: refreshedParams } };",
+    "} // Fork: retain wildcard patterns for intentionally partial recordings."
+  ]
+}

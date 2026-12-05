@@ -1,0 +1,8 @@
+{
+  "why": "#978 (model policy): the hook that checks Claude's Skill tool reads a skill's frontmatter with the skill list's own parser, so the repair of an unquoted \": \" in a value (which Claude Code accepts) is one source. parseSkillFrontmatter is exported, and its parsed result also carries the whole frontmatter record (fork/claudeAgentModelPolicy.ts reads context, model and effort from it). Tested in apps/server/src/fork/claudeAgentModelPolicy.test.ts.",
+  "added": [
+    "readonly record: Record<string, unknown>; // Fork: for the model policy's skill check",
+    "record, // Fork: the model policy reads context, model and effort from it",
+    "export { parseSkillFrontmatter }; // Fork: one frontmatter read for skills and the model policy"
+  ]
+}
