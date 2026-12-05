@@ -203,7 +203,9 @@ describe("the backstop refuses an agent's settle of the orchestrator (#870)", ()
 });
 
 describe("an orchestrator settling its own thread mid-turn (#870)", () => {
-  it.effect("is refused at once, not queued to settle when its turn ends", () => {
+  // Upstream defers the settle to the end of the turn; the settle it then dispatches goes through
+  // ThreadManagementService.dispatch, whose one fork step (the backstop) refuses it.
+  it.effect("is deferred, and the settle dispatched when its turn ends is refused", () => {
     const dispatched: Array<string> = [];
     const layer = ThreadManagementService.layer.pipe(
       Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
@@ -230,17 +232,25 @@ describe("an orchestrator settling its own thread mid-turn (#870)", () => {
     );
     return Effect.gen(function* () {
       const threads = yield* ThreadManagementService.ThreadManagementService;
+      const answer = yield* threads
+        .settleThread({
+          commandId: CommandId.make("command:own-settle"),
+          threadId: ORCH,
+          byOwnAgent: true,
+        })
+        .pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, agentScope));
+      assert.deepStrictEqual(answer, { settlesWhenTurnEnds: true });
       const refused = yield* Effect.flip(
         threads
-          .settleThread({
-            commandId: CommandId.make("command:own-settle"),
+          .dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make("server:settle-after-run:run:1:1"),
             threadId: ORCH,
-            byOwnAgent: true,
           })
           .pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, agentScope)),
       );
       assert.strictEqual(refused._tag, "OrchestratorCommandRejectedError");
-      assert.deepStrictEqual(dispatched, []);
+      assert.notInclude(dispatched, "thread.settle");
     }).pipe(Effect.provide(layer));
   });
 });

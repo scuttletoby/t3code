@@ -1379,13 +1379,6 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const shell = input.byOwnAgent ? yield* orchestrator.getThreadShell(input.threadId) : null;
     if (shell != null && shell.activeRunId !== null) {
-      // Fork: the deferred settle is checked now, while the agent's call can still be told.
-      yield* ModelPolicyBackstop.check(
-        { type: "thread.settle", commandId: input.commandId, threadId: input.threadId },
-        orchestrator,
-        receipts,
-        serverSettings,
-      );
       yield* settleAfterRun({
         projectId: shell.projectId,
         threadId: shell.id,
