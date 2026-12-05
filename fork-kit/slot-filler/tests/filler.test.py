@@ -175,6 +175,7 @@ class FakeWorld:
         self.token_fp = 'sha256:aaaaaaaaaaaa'   # this machine's token fingerprint (None: gh has no token)
         self.probe_answer = None                # the push probe's answer (True, False, None: unknown)
         self.probes = []                        # the machine of every push probe
+        self.refs = []                          # GitHub's recovery/* branches (matching-refs rows)
 
     def fingerprint(self):
         return self.token_fp
@@ -197,6 +198,8 @@ class FakeWorld:
         self.gh_calls.append(args)
         if self.gh_down:
             raise RuntimeError('gh: could not connect')
+        if len(args) > 1 and '/git/matching-refs/heads/recovery/' in args[1]:
+            return list(self.refs)
         if args[0] == 'pr':
             if self.files_down and 'files' in args:
                 raise RuntimeError('gh: HTTP 502')
@@ -3245,7 +3248,7 @@ class AnyMachine(Base):
         sent = [b['task']['task'] for b in self.w.api.starts if not b.get('lookupOnly')]
         self.assertEqual(len(sent), 2)
         self.assertEqual(sent[0], sent[1])
-        self.assertLessEqual(len(sent[1]), sf.MAX_INLINE + len(sf.INLINE_TASK) + 200)
+        self.assertLessEqual(len(sent[1]), sf.MAX_INLINE + len(sf.INLINE_TASK) + len(sf.writer_safety('w1')) + 200)
         self.assertEqual(len(self.w.api.by_request), 1)
         self.assertEqual(self.started_ids(), ['w1'])
         self.assertEqual(self.inflight(), [])
@@ -4112,6 +4115,15 @@ MUTATIONS = {
     'workflowPush: scopes are kept, not asked every pass': (
         "ttl = CAPS_TTL_S if c.get('canPushWorkflows') in (True, False) else CAPS_RETRY_S", "ttl = 0",
         'Memory.test_a_workflow_writer_goes_only_where_the_token_can_push_workflows'),
+    'recovery: a writer on another machine gets the push-safety text': (
+        "                prompt += writer_safety(it['id'])\n", "                pass\n",
+        'Memory.test_a_writer_on_another_machine_is_told_to_push_early_and_how_to_save_refused_work'),
+    'recovery: a refused machine takes no workflow item while its token is the same': (
+        "and c.get('refusedToken') == tok):", "and False):",
+        'Memory.test_a_recovery_branch_tells_the_parent_once_and_keeps_workflow_items_off_that_machine'),
+    'recovery: the parent is told once per branch tip': (
+        "            if seen.get(iid) != sha:\n", "            if True:\n",
+        'Memory.test_a_recovery_branch_tells_the_parent_once_and_keeps_workflow_items_off_that_machine'),
     'workflowPush: a brief that names .github/workflows/ needs it': (
         "        if WORKFLOWS_PATH.rstrip('/') in text:\n", "        if False:\n",
         'Memory.test_a_writer_whose_brief_names_workflows_skips_a_machine_that_cannot_and_lands_on_one_that_can'),
@@ -4935,6 +4947,39 @@ class Memory(Base):
         self.w.token_fp = 'sha256:aaaaaaaaaaaa'
         self.w.now = lambda: NOW + datetime.timedelta(hours=7)   # the same token's yes, past its age: no scope label
         self.assertEqual(probe(label=True)[1], 'github-token:sha256:aaaaaaaaaaaa\n')
+
+    def test_a_writer_on_another_machine_is_told_to_push_early_and_how_to_save_refused_work(self):
+        self.item('w-far', machines=['north'])
+        self.item('w-here', machines=['local'])
+        self.item('lens-far', kind='lens', machines=['north'])
+        self.run_filler()
+        tasks = {b['task']['title']: b['task']['task'] for b in self.w.api.starts if not b.get('lookupOnly')}
+        self.assertIn('Push your branch early and often', tasks['Task w-far'])
+        self.assertIn('git push --force-with-lease="refs/heads/recovery/w-far:$old"', tasks['Task w-far'])
+        self.assertIn('slot-filler restore w-far', tasks['Task w-far'])
+        self.assertNotIn('Push safety', tasks['Task w-here'])        # its disk is this one: nothing is lost
+        self.assertNotIn('Push safety', tasks['Task lens-far'])      # a lens pushes nothing
+
+    def test_a_recovery_branch_tells_the_parent_once_and_keeps_workflow_items_off_that_machine(self):
+        self.w.api.mem['env-north']['labels'] = ['github-scope:workflow', 'github-token:sha256:cccccccccccc']
+        self.write('queue/started/w0.json', json.dumps({'id': 'w0', 'kind': 'writer', 'machine': 'north',
+                                                        'taskId': 'task-0', 'parentThreadId': 'thread-sub',
+                                                        'startedAt': '2026-11-21T11:00:00Z'}))
+        self.w.refs = [{'ref': 'refs/heads/recovery/w0', 'object': {'sha': 'a' * 40}},
+                       {'ref': 'refs/heads/recovery/not-ours', 'object': {'sha': 'b' * 40}}]
+        self.item('w1', needs=['workflowPush'])
+        self.run_filler()
+        self.assertEqual([(p, r) for p, r, _ in self.w.api.notified], [('thread-sub', 'recovery:w0:' + 'a' * 12)])
+        self.assertIn('run `slot-filler restore w0`', self.w.api.notified[0][2])
+        self.assertNotIn('w1', self.started_ids())       # north's push was refused with the token it still has
+        self.assertTrue(any('north cannot push workflow files (a push of its writer was refused' in l
+                            for l in self.log_lines()))
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=6)
+        self.run_filler()
+        self.assertEqual(len(self.w.api.notified), 1)    # the same tip: told once
+        self.w.api.mem['env-north']['labels'] = ['github-scope:workflow', 'github-token:sha256:dddddddddddd']
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'north')  # a new token there, measured yes: it may go again
 
     def test_an_item_written_while_a_pass_runs_gets_another_pass_at_once(self):
         self.item('w1')
@@ -5792,6 +5837,117 @@ class WorkflowProbe(unittest.TestCase):
 
     def test_a_remote_that_does_not_answer_is_unknown(self):
         self.assertIsNone(sf.probe_workflow_push(os.path.join(self.tmp, 'missing.git'), self.ref))
+
+
+# What GitHub does for a token without the workflow permission: a new commit that changes .github/workflows/ is refused.
+REFUSE_WORKFLOWS = '''#!/bin/sh
+while read old new ref; do
+  case "$new" in 0000000*) continue;; esac
+  for c in $(git rev-list "$new" --not --all); do
+    if git diff-tree --root --no-commit-id --name-only -r "$c" | grep -q '^\\.github/workflows/'; then
+      echo "refusing to allow a Personal Access Token to create or update workflow without workflow scope" >&2
+      exit 1
+    fi
+  done
+done
+'''
+
+
+class Recovery(unittest.TestCase):
+    """The writer's recovery snippet (from its task text) and `slot-filler restore`, with real git: a bare origin
+    whose hook refuses workflow changes as GitHub does, a writer's clone, and a second clone for the restore."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='slot-filler-recovery-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.origin = os.path.join(self.tmp, 'origin.git')
+        self.writer = os.path.join(self.tmp, 'writer')
+        self.git(self.tmp, 'init', '--bare', '-q', '-b', 'main', self.origin)
+        self.git(self.tmp, 'clone', '-q', self.origin, self.writer)
+        self.write(self.writer, 'README.md', 'one\n')
+        self.git(self.writer, 'add', '-A')
+        self.git(self.writer, 'commit', '-q', '-m', 'one')
+        self.git(self.writer, 'push', '-q', 'origin', 'HEAD:main')
+        self.hook = os.path.join(self.origin, 'hooks', 'pre-receive')
+        with open(self.hook, 'w') as f:
+            f.write(REFUSE_WORKFLOWS)
+        os.chmod(self.hook, 0o755)
+        self.git(self.writer, 'checkout', '-q', '-b', 'fix/ci')
+        self.write(self.writer, '.github/workflows/ci.yml', 'on: push\n')
+        self.git(self.writer, 'add', '-A')
+        self.git(self.writer, 'commit', '-q', '-m', 'ci change')
+        self.head = self.git(self.writer, 'rev-parse', 'HEAD')
+
+    def git(self, cwd, *args, check=True):
+        r = subprocess.run(['git', *args], cwd=cwd, capture_output=True, text=True, env=GIT_ENV)
+        if check and r.returncode:
+            raise AssertionError(f'git {" ".join(args)}: {r.stderr}')
+        return r.stdout.strip() if check else r
+
+    def write(self, root, rel, text):
+        os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+        with open(os.path.join(root, rel), 'w') as f:
+            f.write(text)
+
+    def save(self):
+        return subprocess.run(['sh', '-c', sf.recovery_script('w-fix-9')], cwd=self.writer, capture_output=True,
+                              text=True, env=GIT_ENV)
+
+    def test_a_refused_push_is_saved_as_a_recovery_branch_holding_only_a_valid_bundle(self):
+        self.assertNotEqual(self.git(self.writer, 'push', '-q', 'origin', 'fix/ci', check=False).returncode, 0)
+        r = self.save()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tip = self.git(self.origin, 'rev-parse', 'refs/heads/recovery/w-fix-9')
+        self.assertEqual(self.git(self.origin, 'ls-tree', '-r', '--name-only', tip), 'recovery/fix-ci.bundle')
+        bundle = os.path.join(self.tmp, 'got.bundle')
+        with open(bundle, 'wb') as f:
+            f.write(subprocess.run(['git', 'cat-file', 'blob', f'{tip}:recovery/fix-ci.bundle'], cwd=self.origin,
+                                   capture_output=True, check=True).stdout)
+        self.git(self.origin, 'bundle', 'verify', '-q', bundle)
+        self.assertEqual(self.git(self.origin, 'bundle', 'list-heads', bundle), f'{self.head} refs/heads/fix/ci')
+
+    def test_restore_pushes_the_work_from_a_machine_that_can_and_deletes_the_recovery_branch(self):
+        self.assertEqual(self.save().returncode, 0)
+        os.remove(self.hook)                                  # the restoring machine's token can push workflows
+        other = os.path.join(self.tmp, 'other')
+        self.git(self.tmp, 'clone', '-q', self.origin, other)
+        out = io.StringIO()
+        with patch.dict(os.environ, GIT_ENV):
+            self.assertEqual(sf.restore(other, 'w-fix-9', out), 0, out.getvalue())
+        self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/fix/ci'), self.head)
+        self.assertEqual(self.git(self.origin, 'for-each-ref', 'refs/heads/recovery/'), '')
+        self.assertIn('pushed fix/ci', out.getvalue())
+
+    def test_restore_pushes_only_the_items_own_branch_never_another_one_in_the_bundle(self):
+        self.git(self.writer, 'checkout', '-q', 'main')
+        self.write(self.writer, 'README.md', 'unreviewed\n')
+        self.git(self.writer, 'commit', '-q', '-am', 'on main')
+        self.git(self.writer, 'checkout', '-q', 'fix/ci')
+        main = self.git(self.origin, 'rev-parse', 'refs/heads/main')
+        both = sf.recovery_script('w-fix-9').replace('"$f" "$b"', '"$f" "$b" main')   # a bundle with main too
+        r = subprocess.run(['sh', '-c', both], cwd=self.writer, capture_output=True, text=True, env=GIT_ENV)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        os.remove(self.hook)
+        other = os.path.join(self.tmp, 'other')
+        self.git(self.tmp, 'clone', '-q', self.origin, other)
+        self.git(other, 'update-ref', 'refs/recovered/fix/ci', main)   # left by an earlier restore
+        out = io.StringIO()
+        with patch.dict(os.environ, GIT_ENV):
+            self.assertEqual(sf.restore(other, 'w-fix-9', out), 1, out.getvalue())
+        self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/fix/ci'), self.head)
+        self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/main'), main)
+        self.assertIn('refs/heads/main', out.getvalue())
+        self.assertNotEqual(self.git(self.origin, 'for-each-ref', 'refs/heads/recovery/'), '')
+
+    def test_saving_again_replaces_the_writers_own_stale_recovery_branch(self):
+        self.assertEqual(self.save().returncode, 0)
+        first = self.git(self.origin, 'rev-parse', 'refs/heads/recovery/w-fix-9')
+        self.write(self.writer, 'fix.txt', 'more\n')
+        self.git(self.writer, 'add', '-A')
+        self.git(self.writer, 'commit', '-q', '-m', 'more')
+        r = self.save()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotEqual(self.git(self.origin, 'rev-parse', 'refs/heads/recovery/w-fix-9'), first)
 
 
 class RedCheck(unittest.TestCase):
