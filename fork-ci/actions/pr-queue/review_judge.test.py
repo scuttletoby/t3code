@@ -204,14 +204,29 @@ def pin_tree(sha, tag, blob):
                                             'files': {'pinned/pinned.py': blob}}, indent=2) + '\n',
         '.t3code/project.json': json.dumps({'version': 1, 'repository': 'owner/proj',
                                             'forkCi': {'repo': FORK, 'tag': tag, 'sha': sha}}, indent=2) + '\n',
+        '.github/checkout-state.json': state_config(sha),
     }
+
+
+def state_config(sha, why='its checkouts go to path: caller, a nested repository of its own'):
+    """The checkout-state lint's config (fork-ci/actions/checkout-state) as a consumer keeps it (issue #1719): reviewed
+    entries for the fork's reusable workflow and action at the pin sha (no tag in that file), and one entry of another
+    repository that a pin bump leaves alone."""
+    return json.dumps({
+        'workflows': ['ci/workflows/*.yml'],
+        'reusable': [{'workflow': '.github/workflows/ci.yml', 'job': 'project',
+                      'uses': f'{FORK}/.github/workflows/fork-project-ci.yml@{sha}', 'why': why,
+                      'runner-input': 'runs-on'}],
+        'actions': [{'uses': f'{FORK}/fork-ci/actions/docs-scope@{sha}', 'why': 'one bash step; its git calls only read'},
+                    {'uses': f'third/party/act@{"77" * 20}', 'why': 'reads only'}],
+    }, indent=2) + '\n'
 
 
 CHECKOUT = 'actions/checkout@' + 'd2' * 20 + '  # v6'
 PIN_BASE, PIN_HEAD = pin_tree(OLD, 'ci/v40', BLOB_OLD), pin_tree(NEW, 'ci/v49', BLOB_NEW)
 PIN_ONLY = rc.parse_review({**VECTORS['configs']['basic'], 'pin_only': {'lenses': ['code']}})
 CI, GATE, BUMP = '.github/workflows/ci.yml', '.github/workflows/gate.yml', '.github/workflows/fork-pin-bump.yml'
-PINFILE, INDEX = '.github/fork-ci.json', '.t3code/project.json'
+PINFILE, INDEX, STATE = '.github/fork-ci.json', '.t3code/project.json', '.github/checkout-state.json'
 
 
 def raw(text):
@@ -251,11 +266,11 @@ class PinOnly(unittest.TestCase):
     def test_a_fork_kit_pin_bump_takes_the_pin_only_lenses(self):
         changes, sides = bump()
         j = rj.judge(PIN_ONLY, changes, CONFIG_PATH, sides)
-        self.assertEqual((j.lenses, j.paths, j.pin_only), (('code',), 5, ''))
+        self.assertEqual((j.lenses, j.paths, j.pin_only), (('code',), 6, ''))
         self.assertTrue(j.text().startswith('pin-only, lenses code (every changed line moves the fork CI pin from '
                                             'ci/v40 to ci/v49; by path: critical, lenses data-1, data-2, code'),
                         j.text())
-        changes, sides = bump(without(PIN_BASE, PINFILE), without(PIN_HEAD, PINFILE))   # the index alone names it
+        changes, sides = bump(without(PIN_BASE, PINFILE, STATE), without(PIN_HEAD, PINFILE, STATE))   # the index alone
         self.assertEqual(rj.judge(PIN_ONLY, changes, CONFIG_PATH, sides).pin_only, '')
 
     def test_without_the_key_a_pin_bump_stays_critical(self):   # old config: no behaviour change
@@ -264,6 +279,64 @@ class PinOnly(unittest.TestCase):
         self.assertEqual((j.weight, j.lenses, j.pin_only), ('critical', ('data-1', 'data-2', 'code'), None))
         self.assertEqual(j, rj.judge(CONFIGS['basic'], changes, CONFIG_PATH))
         self.assertNotIn('pin-only', j.text())
+
+    def test_a_deeply_nested_checkout_state_config_is_judged_by_path_not_a_crash(self):
+        deep = json.dumps({'about': json.loads('[' * 600 + ']' * 600)}).encode()
+        self.assertEqual(rj.state_pins(STATE, deep, deep), (None, f'{STATE} is nested too deeply to compare'))
+
+    def test_the_checkout_state_config_moves_with_the_pin_file(self):   # issue #1719, one row per case
+        def state(new, old=PIN_BASE):   # (changes, sides) of the pin bump with the head's checkout-state replaced
+            return bump(old, {**PIN_HEAD, STATE: new})
+
+        swap = 'is no fork CI pin swap'
+        added = json.loads(PIN_HEAD[STATE])
+        added['actions'].append({'uses': f'{FORK}/fork-ci/actions/pinned@{NEW}', 'why': 'reads only'})
+        cases = {
+            'the real shape': (bump(), None),
+            'the config alone beside the pin file': (
+                bump({p: PIN_BASE[p] for p in (PINFILE, STATE)}, {p: PIN_HEAD[p] for p in (PINFILE, STATE)}), None),
+            'a changed why': (state(state_config(NEW, why='reviewed again')), f'line 10 of {STATE} {swap}'),
+            'an added entry': (state(json.dumps(added, indent=2) + '\n'), f'{STATE} adds or removes lines'),
+            'a removed entry': (bump({**PIN_BASE, STATE: json.dumps(added, indent=2).replace(NEW, OLD) + '\n'}),
+                                f'{STATE} adds or removes lines'),
+            'a renamed key': (state(PIN_HEAD[STATE].replace('"runner-input"', '"runner_input"')),
+                              f'line 11 of {STATE} {swap}'),
+            'another repository': (
+                both(STATE, f'"uses": "{FORK}/fork-ci/actions/docs-scope@{{sha}}"',
+                     '"uses": "other/fork-ci/fork-ci/actions/docs-scope@{sha}"'),
+                'the pins name more than one repository (other/fork-ci, owner/fork-ci)'),
+            'a moved uses of another repository': (
+                state(PIN_HEAD[STATE].replace('77' * 20, '88' * 20)), f'line 20 of {STATE} {swap}'),
+            'a sha other than the pin': (state(state_config(THIRD)),
+                                         f'{STATE} moves a uses to a sha other than the new pin sha of {PINFILE}'),
+            'a sha moved back': (state(state_config(OLD), {**PIN_BASE, STATE: state_config(NEW)}),
+                                 f'{STATE} moves a uses to a sha other than the new pin sha of {PINFILE}'),
+            'a changed action path': (state(PIN_HEAD[STATE].replace('docs-scope@', 'pinned@')),
+                                      f'line 16 of {STATE} {swap}'),
+            'a tag beside the sha': (state(PIN_HEAD[STATE].replace(f'docs-scope@{NEW}', f'docs-scope@{NEW} # ci/v49')),
+                                     f'line 16 of {STATE} {swap}'),
+            'a uses outside an entry': (
+                both(STATE, '"workflows": [', '"uses": "' + FORK + '/fork-ci/x@{sha}",\n  "workflows": ['),
+                f'{STATE} changes uses, not the uses of an entry'),
+            'the config without the pin file': (
+                bump(without(PIN_BASE, PINFILE), without(PIN_HEAD, PINFILE)),
+                f'{STATE} moves a sha but {PINFILE} does not change'),
+            'the config alone': (bump({STATE: PIN_BASE[STATE], INDEX: PIN_BASE[INDEX]},
+                                      {STATE: PIN_HEAD[STATE], INDEX: PIN_BASE[INDEX]}),
+                                 f'{STATE} moves a sha but {PINFILE} does not change'),
+            'an escaped slash': (state(PIN_HEAD[STATE].replace(f'{FORK}/fork-ci/actions', f'{FORK}\\/fork-ci/actions')),
+                                 f'line 16 of {STATE} {swap}'),
+            'a key written twice': (both(STATE, '"workflows": [', '"actions": [],\n  "workflows": ['),
+                                    f'{STATE} is not one JSON object with each key once'),
+        }
+        for name, ((changes, sides), why) in cases.items():
+            with self.subTest(name):
+                j = rj.judge(PIN_ONLY, changes, CONFIG_PATH, sides)
+                if why is None:
+                    self.assertEqual((j.lenses, j.pin_only), (('code',), ''), j.text())
+                else:
+                    self.assertEqual(j.lenses, rj.judge(CONFIGS['basic'], changes, CONFIG_PATH).lenses, j.text())
+                    self.assertIn(why, j.pin_only)
 
     def test_anything_but_a_pin_swap_is_judged_by_path(self):   # each row checked to fail for its own reason
         def bare(sha):   # every pin moved to `sha`, the checkout ref written with no quotes
