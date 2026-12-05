@@ -25,6 +25,8 @@ sys.dont_write_bytecode = True   # importing fork-fleet.py must not leave __pyca
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 LAUNCH = os.path.join(HERE, 'fork-fleet-launch.sh')
+with open(LAUNCH) as _f:
+    OOM_RAISE = re.search(r"^OOM_RAISE='([^']*)'$", _f.read(), re.M).group(1)   # how a job unit starts its job
 
 
 def job_paths():
@@ -542,22 +544,23 @@ class UpstreamSync(unittest.TestCase):
     """made_by_the_sync itself, with the real git: the push run of a commit the upstream sync tagged never uses the
     fleet (owner decision: upstream code runs on GitHub-hosted runners only); any doubt refuses."""
 
-    def call(self, sha, code=2, error=None):
+    def call(self, sha, code=2, error=None, stderr=''):
         calls = []
 
         def run(argv, **kw):
             calls.append((argv, kw))
             if error:
                 raise error
-            return subprocess.CompletedProcess(argv, code, '', '')
+            return subprocess.CompletedProcess(argv, code, '', stderr)
         return REAL_MADE_BY_THE_SYNC(CFG, sha, run=run), calls
 
     def test_it_asks_this_repository_anonymously_for_the_one_tag(self):
         why, calls = self.call(SHA)
         self.assertIsNone(why)
         (argv, kw), = calls
-        self.assertEqual(argv, ['git', '-c', 'protocol.version=2', 'ls-remote', '--exit-code',
-                                f'https://github.com/{REPO}.git', f'refs/tags/{SYNC_TAG}{SHA}'])
+        # HTTP/1.1: over HTTP/2 GitHub refused this anonymous read most of the time on one host (#1636).
+        self.assertEqual(argv, ['git', '-c', 'protocol.version=2', '-c', 'http.version=HTTP/1.1', 'ls-remote',
+                                '--exit-code', f'https://github.com/{REPO}.git', f'refs/tags/{SYNC_TAG}{SHA}'])
         self.assertEqual(kw['env']['GIT_CONFIG_GLOBAL'], '/dev/null')   # no config, helper or token of the caller
         self.assertEqual(kw['env']['GIT_CONFIG_NOSYSTEM'], '1')
         self.assertEqual(kw['env']['GIT_TERMINAL_PROMPT'], '0')
@@ -567,13 +570,18 @@ class UpstreamSync(unittest.TestCase):
         self.assertTrue(0 < kw['timeout'] <= 60)
 
     def test_a_tagged_commit_and_any_doubt_are_refused(self):
-        cases = {'tagged': (SHA, 0, None, 'pushed by the upstream sync'),
-                 'git fails': (SHA, 128, None, 'cannot be told (git ls-remote exit 128)'),
-                 'git hangs': (SHA, 0, subprocess.TimeoutExpired('git', 30), 'cannot be told (TimeoutExpired)'),
-                 'no git': (SHA, 0, FileNotFoundError('git'), 'cannot be told (FileNotFoundError)')}
-        for name, (sha, code, error, words) in cases.items():
+        said = '\n  fatal: unable to access \'x\': The requested URL returned error: 401\x1b[0m  \nsecond line\n'
+        cases = {'tagged': (SHA, 0, None, '', 'pushed by the upstream sync'),
+                 'git fails': (SHA, 128, None, '', 'cannot be told (git ls-remote exit 128)'),
+                 'git fails and says why': (SHA, 128, None, said, "cannot be told (git ls-remote exit 128: fatal: "
+                                            "unable to access 'x': The requested URL returned error: 401[0m)"),
+                 'any other exit': (SHA, 1, None, 'error: x', 'cannot be told (git ls-remote exit 1: error: x)'),
+                 'git hangs': (SHA, 0, subprocess.TimeoutExpired('git', 30), '', 'cannot be told (TimeoutExpired)'),
+                 'no git': (SHA, 0, FileNotFoundError('git'), '', 'cannot be told (FileNotFoundError)')}
+        for name, (sha, code, error, stderr, words) in cases.items():
             with self.subTest(name):
-                self.assertIn(words, self.call(sha, code, error)[0])
+                self.assertIn(words, self.call(sha, code, error, stderr)[0])
+        self.assertLessEqual(len(self.call(SHA, 128, stderr='x' * 1000)[0]), 300)   # one short line, whatever git says
         for sha in (None, '', SHA[:12], SHA.upper(), SHA + '0', '-' + SHA[1:], f'{SHA[:39]}\n'):
             with self.subTest(sha=sha):
                 why, calls = self.call(sha)
@@ -1685,7 +1693,9 @@ class Launcher(unittest.TestCase):
                      f'else printf %s {shlex.quote(SHOWN)}; fi; }} | if [[ " $* " == *" --all "* ]]; then cat; '
                      'else grep -v "=$"; fi; exit 0; fi; '
                      'cat -- "$REC/user-${!#}" 2>/dev/null; exit 0 ;; '
-                     'stop) printf "%s\\n" "$*" >> "$REC/stopped" ;; '
+                     # $REC/stop-not-loaded: systemd no longer has the unit (exit 5, as systemctl says so).
+                     'stop) printf "%s\\n" "$*" >> "$REC/stopped"; [[ ! -e $REC/stop-not-loaded ]] || '
+                     '{ echo "Failed to stop ${!#}: Unit ${!#} not loaded." >&2; exit 5; } ;; '
                      # $REC/kill-leaves: the name of a file the kill makes (procs-UID: that user's processes
                      # stay; pgrep-fails); $REC/systemctl-hangs: kill and kill_unit's show never answer.
                      'kill) printf "%s\\n" "$*" >> "$REC/killed"; [[ ! -e $REC/systemctl-hangs ]] || exec sleep 60; '
@@ -1730,11 +1740,16 @@ class Launcher(unittest.TestCase):
     OWN_URLS = 'https://own-a.test/,https://own-b.test/'
     WALL_PROPS = ('RestrictAddressFamilies=~AF_VSOCK',
                   'SystemCallFilter=~io_uring_setup:ENOSYS io_uring_enter:ENOSYS io_uring_register:ENOSYS',
-                  'SystemCallArchitectures=native')
+                  'RestrictNamespaces=~user', 'SystemCallArchitectures=native')
     USERS = ('nobody', 'daemon')   # two slots: two users of their own (in CI and here, each in its own group only)
     # A job unit's own limits with no JOB_* settings: (16000 MB MemTotal - 2048 RESERVE_MB) / 2 RUNNER_USERS.
     LIMITS = ('-p', 'MemoryMax=6976M', '-p', 'MemoryHigh=6278M', '-p', 'MemorySwapMax=0M', '-p', 'CPUWeight=50',
-              '-p', 'CPUQuota=', '-p', 'OOMScoreAdjust=500', '-p', 'OOMPolicy=kill')
+              '-p', 'CPUQuota=', '-p', 'OOMPolicy=kill')
+
+    @staticmethod
+    def job(*command, score='500'):
+        """What a job unit runs: the job raises its own OOM score (the launcher's OOM_RAISE), then execs `command`."""
+        return ['--', '/bin/bash', '-c', OOM_RAISE, 'fork-fleet-job', score, *command]
     NAME = 'fleet-vm-t3code-11'
     JIT = 'SklUc2VjcmV0'
     INPUT = f'ACTIONS_RUNNER_INPUT_JITCONFIG={JIT}\nFORK_FLEET_RUN=5\nFORK_FLEET_ATTEMPT=1\n'
@@ -1821,7 +1836,7 @@ class Launcher(unittest.TestCase):
         too, of this host's files only the allow list (job_fs: its own root, the system paths read-only
         and one mount each, its copy, no mount of the host's later), its own /run, /dev/shm, /tmp and /var/tmp (so
         root never cleans a shared one), no /home, no other user's processes, its own IPC, only the pseudo devices,
-        and the walls (no AF_VSOCK, io_uring or 32-bit system calls)."""
+        and the walls (no AF_VSOCK, io_uring, 32-bit system calls or user namespaces)."""
         deny = f'{self.PRIVATE4} {self.OWN} ::/0' if own else f'{self.PRIVATE4} ::/0'
         props = (f'NetworkNamespacePath=/run/netns/fork-fleet-{user}', f'IPAddressDeny={deny}',
                  'IPAddressAllow=localhost', f'RootDirectory={root}', 'MountAPIVFS=yes', 'MountFlags=private',
@@ -1872,7 +1887,7 @@ class Launcher(unittest.TestCase):
                                 *self.sandbox('nobody', f'{run_dir}/{self.NAME}.root', dest),
                                 '-p', f'ReadWritePaths={dest}', *self.LIMITS,
                                 '-p', 'RuntimeMaxSec=3600', '-p', 'TimeoutStopSec=90',
-                                '-p', 'TimeoutAbortSec=90', '--', f'{dest}/run.sh'])
+                                '-p', 'TimeoutAbortSec=90', *self.job(f'{dest}/run.sh')])
         # HOME and TMPDIR inside the copy, which goes once its unit is gone: nothing of a job reaches the next one.
         self.assertEqual(self.rec_text('env'), self.INPUT + f'HOME={dest}/home\nTMPDIR={dest}/tmp\n'
                                                             f'ACTIONS_RUNNER_HOOK_JOB_STARTED={self.hook}\n')
@@ -1894,18 +1909,23 @@ class Launcher(unittest.TestCase):
 
     def test_a_job_unit_gets_memory_cpu_and_oom_limits_of_its_own(self):
         """Fix 2: a job that runs away is held (MemoryHigh, CPUWeight), killed alone (MemoryMax, no swap, OOMPolicy=kill)
-        and, should the host itself run out, killed before the host's own processes (OOMScoreAdjust). launch.conf sets
-        each; a value that would let a job outlive the host's own work, or that is not a number, refuses every start.
+        and, should the host itself run out, killed before the host's own processes (the job raises its own OOM score
+        as it starts: test_a_job_raises_its_own_oom_score_and_runs_whatever_the_write_says). launch.conf sets each; a
+        value that would let a job outlive the host's own work, or that is not a number, refuses every start.
         State: each start reads the conf and MemTotal again, so a changed setting reaches the next job."""
         def limits():
-            return [w for w in self.rec_text('systemd-run').splitlines() if w.split('=')[0] in {
+            args = self.rec_text('systemd-run').splitlines()
+            return [w for w in args if w.split('=')[0] in {
                 'MemoryMax', 'MemoryHigh', 'MemorySwapMax', 'CPUWeight', 'CPUQuota', 'OOMScoreAdjust', 'OOMPolicy'}]
         self.conf(JOB_MEMORY_MAX_MB='4096', JOB_SWAP_MAX_MB='512', JOB_CPU_WEIGHT='20', JOB_CPU_QUOTA='300',
                   JOB_OOM_SCORE_ADJUST='1000')
         got = self.launch('start', self.NAME, stdin=self.INPUT)
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertEqual(limits(), ['MemoryMax=4096M', 'MemoryHigh=3686M', 'MemorySwapMax=512M', 'CPUWeight=20',
-                                    'CPUQuota=300%', 'OOMScoreAdjust=1000', 'OOMPolicy=kill'])
+                                    'CPUQuota=300%', 'OOMPolicy=kill'])
+        args = self.rec_text('systemd-run').splitlines()
+        self.assertEqual(args[args.index('--'):], self.job(f"{self.path(f'var/runners/{self.NAME}')}/run.sh",
+                                                           score='1000'))
         refused = {'JOB_OOM_SCORE_ADJUST': ['0', '-500', '1001', 'x'], 'JOB_CPU_WEIGHT': ['0', '10001', '08'],
                    'JOB_CPU_QUOTA': ['0', '50.5', '1%'], 'JOB_MEMORY_MAX_MB': ['1e3', '-1', '012'],
                    'JOB_SWAP_MAX_MB': ['', 'all']}
@@ -1933,6 +1953,34 @@ class Launcher(unittest.TestCase):
                 self.assertIn(why, got.stderr)
                 self.assertIsNone(self.rec_text('systemd-run'))
 
+
+    def test_a_job_raises_its_own_oom_score_and_runs_whatever_the_write_says(self):
+        """Issue #1635: the job unit has no OOMScoreAdjust= (a score root sets is also the lowest the job may ever set,
+        so a test of code that sets a lower score of its own fails); the job raises its own score as it starts, as its
+        own user, and execs the job in the same process with its arguments. A write that fails still runs the job,
+        with one line said. State: each start runs the wrapper anew; a unit from an older launcher had
+        OOMScoreAdjust=, ended, and is gone (collected) or only read (a lane's), never reused."""
+        with open('/proc/self/oom_score_adj') as f:
+            start = int(f.read())
+        show = ('printf "%s\\n" "$$" "$(cat /proc/self/oom_score_adj)" "$@"; '
+                'echo "$0" >/proc/self/oom_score_adj && cat /proc/self/oom_score_adj')
+        for score in ('500', 'x'):   # x: a write the kernel refuses (the conf never allows it, but it shows a refusal)
+            with self.subTest(score=score):
+                job = self.job('/bin/sh', '-c', show, str(start), 'a b', '$HOME', score=score)[1:]
+                proc = subprocess.Popen(job, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                out, err = proc.communicate(timeout=30)
+                self.assertEqual(proc.returncode, 0, err)
+                pid, now, *args, back = out.splitlines()
+                self.assertEqual(int(pid), proc.pid)   # exec: the job is the unit's main process, not a child
+                self.assertEqual(args, ['a b', '$HOME'])
+                if score == 'x':
+                    self.assertEqual(int(now), start)
+                    self.assertEqual(err.splitlines(), [f'fork-fleet: could not set the job oom_score_adj to x: '
+                                                        f'it runs with {start}'])
+                else:
+                    self.assertEqual((int(now), err), (500, ''))
+                # The minimum stays where it was: the job sets its starting score again (an agent's lower one, #1635).
+                self.assertEqual(int(back), start)
     def test_start_kills_a_unit_whose_applied_stop_timeouts_are_over_stop_max(self):
         """Issues #365 item 1, #636: start reads what systemd really applies to the unit it just started (a drop-in or a
         default can change what it asked for) and kills the unit, stops it and refuses the start when either stop
@@ -3109,7 +3157,7 @@ class Launcher(unittest.TestCase):
             '-p', f'EnvironmentFile={run_dir}/{self.LANE_NAME}.env',
             *self.sandbox('nobody', f'{run_dir}/{self.LANE_NAME}.root', dest), '-p', f'ReadWritePaths={dest}',
             *self.LIMITS, '-p', 'RuntimeMaxSec=3600', '-p', 'TimeoutStopSec=90', '-p', 'TimeoutAbortSec=90',
-            '--', '/bin/bash', '/fork-lane-job.sh'])
+            *self.job('/bin/bash', '/fork-lane-job.sh')])
         self.assertEqual(self.rec_text('env'), self.LANE_INPUT + f'FORK_LANE_REPO={self.LANE_REPO}\n'
                                                                  f'HOME={dest}/home\nTMPDIR={dest}/tmp\n')
         self.assertEqual(sorted(os.listdir(dest)), ['home', 'tmp'])
@@ -3397,6 +3445,14 @@ class Launcher(unittest.TestCase):
         os.remove(os.path.join(self.rec, 'systemd-run'))
         self.assertEqual(self.launch('stop', self.LANE_NAME).returncode, 0)
         self.assertEqual(self.lane_result(), {'state': 'gone'})
+        # A stop that died after systemctl stop, before it kept gone: the next stop, which systemd answers not
+        # loaded (exit 5), keeps it then. A runner's NAME not loaded still fails.
+        os.remove(self.path(f'run/{self.LANE_NAME}.result'))
+        self.write('rec/stop-not-loaded', '', 0o644)
+        self.assertEqual(self.launch('stop', self.LANE_NAME).returncode, 0)
+        self.assertEqual(self.lane_result(), {'state': 'gone'})
+        self.assertEqual(self.launch('stop', self.NAME).returncode, 5)
+        os.remove(os.path.join(self.rec, 'stop-not-loaded'))
         os.remove(os.path.join(self.rec, 'units'))                         # let go: no unit of that name left
         self.assertEqual(self.launch('prune').returncode, 0)
         self.assertFalse(os.path.exists(self.path(f'var/runners/{self.LANE_NAME}')))
@@ -3937,7 +3993,8 @@ class Launcher(unittest.TestCase):
         got = self.check_net(f'127.0.0.1:{port}')
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertIn('the runners reach https://example.com/ and none of the 1 services named nor this host\'s own '
-                      'public address; AF_VSOCK, io_uring and 32-bit system calls are closed', got.stdout)
+                      'public address; AF_VSOCK, io_uring, 32-bit system calls and user namespaces are closed',
+                      got.stdout)
         self.assertIn('host: io_uring ', got.stdout)   # the control, outside: what this host has
         args = self.waited('fork-fleet-check-net')
         dash = args.index('--')
@@ -4561,7 +4618,8 @@ class Launcher(unittest.TestCase):
 
     def test_the_walls_hold_in_a_real_systemd_unit(self):
         """The walls' probe in a real unit of this user's systemd, with the walls check-net gives it: AF_VSOCK,
-        io_uring and 32-bit system calls are closed. Without them (the red check) the probe fails on this host."""
+        io_uring, 32-bit system calls and user namespaces are closed. Without them (the red check) the probe fails on
+        this host."""
         port = self.server()
         self.write('rec/probe-exit', '0', 0o644)
         self.assertEqual(self.check_net(f'127.0.0.1:{port}').returncode, 0)
@@ -4583,15 +4641,16 @@ def real_walls(test, args, systemd_run, *more, full=False):
     mount the host makes after the unit started does not reach it (the red check: without MountFlags=private it does).
     With full, the canaries are the launcher's own (make_canaries for the unit's user), and canaries_read proves on
     the host that this user reads both, the second through its group alone, before the probe finds neither inside.
-    Then without the walls: where this host has io_uring, the probe fails."""
+    Then without the walls: where this host has io_uring or user namespaces, the probe fails."""
     if subprocess.run([*systemd_run, '--wait', '--quiet', '--collect', '--', '/bin/true'], capture_output=True,
                       timeout=60).returncode != 0:
         test.skipTest(f'no systemd to run a unit with: {" ".join(systemd_run)}')
     dash = args.index('--')
     props = [args[i + 1] for i in range(dash) if args[i] == '-p']
     walls = [p for p in props if p.split('=')[0] in
-             ('RestrictAddressFamilies', 'SystemCallFilter', 'SystemCallArchitectures', 'NoNewPrivileges')]
-    test.assertEqual(len(walls), 4, walls)
+             ('RestrictAddressFamilies', 'SystemCallFilter', 'RestrictNamespaces', 'SystemCallArchitectures',
+              'NoNewPrivileges')]
+    test.assertEqual(len(walls), 5, walls)
     if full:
         walls = [p for p in props if p.split('=')[0] not in ('NetworkNamespacePath', 'IPAddressDeny', 'IPAddressAllow')]
     unit = [*systemd_run, '--wait', '--pipe', '--quiet', '--collect', *more, *(a for w in walls for a in ('-p', w))]
@@ -4606,10 +4665,11 @@ def real_walls(test, args, systemd_run, *more, full=False):
     got = subprocess.run([*unit, '--', *probe], capture_output=True, text=True, timeout=120)
     test.assertRegex(got.stdout, r'ok    AF_VSOCK is refused')
     test.assertIn('ok    io_uring is refused (ENOSYS)', got.stdout)
+    test.assertIn('ok    user namespaces are refused', got.stdout)
     if os.uname().machine == 'x86_64':
         test.assertRegex(got.stdout, r'ok    i386 system calls (end the process \(SIGSYS\)|do not work on this kernel)')
         test.assertRegex(got.stdout, r'ok    x32 system calls (end the process \(SIGSYS\)|do not work on this kernel)')
-    test.assertNotRegex(got.stdout, r'FAIL  (AF_VSOCK|io_uring|i386|x32)')
+    test.assertNotRegex(got.stdout, r'FAIL  (AF_VSOCK|io_uring|i386|x32|user namespaces)')
     if full:
         test.assertEqual(got.returncode, 0, got.stdout + got.stderr)
         test.assertNotIn('FAIL', got.stdout)
@@ -4628,9 +4688,12 @@ def real_walls(test, args, systemd_run, *more, full=False):
         hidden_from_job(test, unit, walls)
     bare = subprocess.run([*systemd_run, '--wait', '--pipe', '--quiet', '--collect', *more, '-p', 'NoNewPrivileges=yes',
                            '--', *probe], capture_output=True, text=True, timeout=120)
-    if 'io_uring gives a ring' in subprocess.run(probe, capture_output=True, text=True, timeout=60).stdout:
+    outside = subprocess.run(probe, capture_output=True, text=True, timeout=60).stdout
+    if 'io_uring gives a ring' in outside:
         test.assertEqual(bare.returncode, 1, bare.stdout + bare.stderr)
         test.assertIn('FAIL  io_uring gives a ring inside', bare.stdout)
+    if 'FAIL  user namespaces open inside' in outside:   # this host allows them: without the wall, so does the unit
+        test.assertIn('FAIL  user namespaces open inside', bare.stdout)
 
 
 LATE = """import json, os, sys

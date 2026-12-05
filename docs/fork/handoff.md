@@ -164,6 +164,15 @@ account with room that lists the same model (the reason `limit`), at any size fr
 - **Its account counts as spent**, whatever its usage reading says (stale, not read yet, or room
   left): the failure is newer. The `Account order:` line then says `its last run stopped at the
   usage limit` where it would name the spent windows.
+- **Until the error's reset time.** When the limit error gives a reset time (`failure.resetAt`),
+  the failure counts only until then: a turn end that waited past it, or a restart after it, finds
+  the account with room again and hands off nothing for the failure. An error with no reset time
+  counts as before.
+- **The account that failed is remembered.** The move it causes is kept until the later of the
+  error's reset time and the reading's (see the once-per-window rule above), so a later failure on
+  the new account does not send the thread back to the failed one before it resets, even when the
+  failed account's reading shows room. An error with no reset time and a reading with none keep
+  the move only until that reading shows room, so the thread may then go back once.
 - **No write turn.** It would run on the spent account and fail too, so with the `agent` source the
   message says the old session wrote none and carries parts 1, 3 and 4. The `command` source still
   runs (it uses no account).

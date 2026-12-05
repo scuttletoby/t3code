@@ -172,6 +172,16 @@ class FakeWorld:
         self.memory_reads = 0
         self.token_scopes = ['repo']
         self.scope_reads = 0
+        self.token_fp = 'sha256:aaaaaaaaaaaa'   # this machine's token fingerprint (None: gh has no token)
+        self.probe_answer = None                # the push probe's answer (True, False, None: unknown)
+        self.probes = []                        # the machine of every push probe
+
+    def fingerprint(self):
+        return self.token_fp
+
+    def push_probe(self, machine):
+        self.probes.append(machine)
+        return self.probe_answer
 
     def memory(self):
         self.memory_reads += 1
@@ -368,6 +378,16 @@ class Caps(Base):
         rec = json.load(open(os.path.join(self.q, 'started', 'w1.json')))
         self.assertEqual((rec['taskId'], rec['machine']), ('task-1', 'north'))
         self.assertFalse(os.path.exists(os.path.join(self.q, 'w1.json')))
+
+    def test_the_start_names_the_items_issue_or_pr_for_the_pacing_gate(self):
+        # fork issue #1638: T3's pacing gate reads that issue's labels; nothing is guessed from the brief.
+        self.w.prs[41] = green()        # its files are readable: no workflow change, so any machine may take it
+        self.item('w1', issue=1638, pr=41)
+        self.item('w2', pr=41)
+        self.item('w3', issue='1638')        # not a number, and no pr: nothing sent
+        self.run_filler()
+        sent = {b['task']['title']: b.get('issue') for b in self.w.api.starts}
+        self.assertEqual(sent, {'Task w1': 1638, 'Task w2': 41, 'Task w3': None})
 
     def test_a_local_start_names_the_brief_and_a_long_inline_brief_is_refused(self):
         self.item('w1', machines=['local'])
@@ -1551,6 +1571,310 @@ class BrokenQueueFiles(Base):
         self.run_filler()
         self.assertEqual(len(self.w.api.starts), 1)
         self.assertTrue(any('refused w1.json: started/w1.json exists' in l for l in self.log_lines()))
+
+
+class AddItem(Base):
+    """`slot-filler add`: an item is checked with the timer's own rules when it is added, not later at a start."""
+
+    def spec(self, iid, kind='writer', **extra):
+        brief = self.write(f'briefs/{iid}.md', f'Brief for {iid}.\n')
+        it = {'id': iid, 'title': f'Task {iid}', 'kind': kind, 'brief': brief}
+        it.update(extra)
+        return it
+
+    def add(self, it, **kw):
+        out, err = io.StringIO(), io.StringIO()
+        text = it if isinstance(it, str) else json.dumps(it)
+        rc = sf.add(self.cfg, text, world=self.w, out=out, err=err, **kw)
+        return rc, out.getvalue(), err.getvalue()
+
+    def queue_names(self, d=None):
+        d = d or self.q
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_a_good_item_is_written_as_given_and_the_timer_starts_it(self):
+        it = self.spec('w1', priority=3, readyWhen={'type': 'none'})
+        rc, out, err = self.add(it)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('w1: added to the queue', out)
+        self.assertEqual(sf.read_json(os.path.join(self.q, 'w1.json')), it)
+        self.assertEqual(self.queue_names(), ['w1.json'])     # no temporary file left
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_the_item_fields_the_timer_takes_are_known_to_add(self):
+        it = self.spec('w2', parentThreadId='thread-sub', excludeFamilies=['openai'], soleReviewer=True,
+                       needs=['workflowPush'])
+        rc, out, err = self.add(it)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertEqual(sf.read_json(os.path.join(self.q, 'w2.json')), it)
+
+    def test_bad_fields_are_refused_at_once_and_nothing_is_written(self):
+        missing = os.path.join(self.tmp, 'gone.md')
+        cases = (
+            ('{"id": ', 'not JSON'),
+            ('[1]', 'not a JSON object'),
+            ({'title': 't'}, '"id" is required'),
+            ({'id': 'a/b', 'title': 't'}, '"id" is required'),
+            (dict(self.spec('k1'), kind='writr'), '"kind" must be one of'),
+            (dict(self.spec('b1'), brief=missing), 'is missing'),
+            (dict(self.spec('b2'), brief='rel/brief.md'), '"brief" must be a valid absolute path'),
+            (self.spec('m1', machines=['south']), '"machines" must list'),
+            (self.spec('c1', capacityMb=0), '"capacityMb" must be'),
+            (self.spec('r1', readyWhen={'type': 'pr-green'}), '"readyWhen" must be'),
+            (self.spec('u1', machine=['north']), 'unknown field machine'),
+            (self.spec('u2', repeat=30), 'unknown field repeat'),       # a backlog field, in the queue
+            (self.spec('u3', fixRed={'pr': 1}), 'unknown field fixRed'),
+            (self.spec('e1', effort=''), '"effort" must be a non-empty string'),
+            (self.spec('e2', model=5), '"model" must be a string'),
+            (self.spec('i1', isolation='own'), '"isolation" must be "shared" or "worktree"'),
+        )
+        for it, why in cases:
+            with self.subTest(why=why):
+                rc, out, err = self.add(it)
+                self.assertEqual(rc, 3, err)
+                self.assertIn(why, err)
+                self.assertTrue(err.rstrip().endswith('nothing written'), err)
+                self.assertEqual(out, '')
+        self.assertEqual(self.queue_names(), [])
+
+    def test_a_kind_no_allowed_machine_takes_is_refused(self):
+        self.cfg['machines']['local']['kinds'] = ['lens', 'other']
+        self.cfg['machines']['north']['kinds'] = ['writer']
+        rc, _, err = self.add(self.spec('w1', machines=['local']))
+        self.assertEqual(rc, 3)
+        self.assertIn('no machine of local takes "writer" items', err)
+        self.assertEqual(self.add(self.spec('w2'))[0], 0)          # north takes writers
+        self.cfg['machines']['north']['kinds'] = ['lens']
+        rc, _, err = self.add(self.spec('w3'))
+        self.assertIn('no machine of local, north takes "writer" items', err)
+        self.assertEqual(self.queue_names(), ['w2.json'])
+
+    def test_an_id_that_is_taken_is_refused_and_the_same_item_again_is_fine(self):
+        it = self.spec('w1')
+        self.assertEqual(self.add(it)[0], 0)
+        before = self.snapshot()
+        rc, out, err = self.add(it)                                # runs again: the same item
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('already in the queue, the same item', out)
+        rc, _, err = self.add(dict(it, title='Another task'))
+        self.assertEqual(rc, 3)
+        self.assertIn('exists with other content', err)
+        self.assertEqual(self.snapshot(), before)                  # nothing was replaced
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        before = self.snapshot()
+        rc, out, err = self.add(it)                                # a retry after the start: the same item
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('w1: already started, the same item', out)
+        self.assertEqual(self.snapshot(), before)                  # nothing written, nothing starts again
+        rc, _, err = self.add(dict(it, title='Another task'))      # other content: a new id is needed
+        self.assertEqual(rc, 3)
+        self.assertIn('started/w1.json exists (already started): use a new id', err)
+        self.write('state/inflight/w2.json', '{}')
+        rc, _, err = self.add(self.spec('w2'))
+        self.assertEqual(rc, 3)
+        self.assertIn('a start of w2 is in flight', err)
+        self.assertEqual(self.queue_names(), ['started'])
+
+    def test_a_retry_while_its_start_is_in_flight_is_the_same_item(self):
+        # Q: is a retried add of the same item fine (exit 0, nothing written) while its start is in flight, and
+        # other content under that id still refused?
+        it = self.spec('w9')
+        self.assertEqual(self.add(it)[0], 0)
+        self.write('state/inflight/w9.json', '{}')         # T3's answer was unclear: queue file and marker both stay
+        before = self.snapshot()
+        rc, out, err = self.add(it)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('w9: a start of it is in flight, the same item', out)
+        self.assertEqual(self.snapshot(), before)
+        rc, out, err = self.add(dict(it, title='Another task'))
+        self.assertEqual((rc, out), (3, ''))
+        self.assertIn('a start of w9 is in flight', err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_retry_after_its_start_must_ask_for_the_same_provider_model_and_effort(self):
+        # Q: after a start, is an add that asks for another model or effort under that id refused, while the same
+        # item is still fine when T3 answered with a model and effort of its own?
+        it = self.spec('w8', model='claude-opus-5-5', effort='high')
+        self.assertEqual(self.add(it)[0], 0)
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.w.api.resolved_override = lambda _body: {
+            'providerInstanceId': 'claudeAgent', 'driverKind': 'claudeAgent', 'model': 'claude-opus-5-5-resolved',
+            'options': [{'id': 'effort', 'value': 'medium'}]}
+        self.run_filler()
+        self.w.api.resolved_override = None
+        self.assertEqual(self.started_ids(), ['w8'])
+        done = os.path.join(self.q, 'started', 'w8.json')
+        rec = sf.read_json(done)
+        self.assertEqual((rec['model'], rec['effort']), ('claude-opus-5-5-resolved', 'medium'))  # T3's picks
+        before = self.snapshot()
+        rc, out, err = self.add(it)                                # the same item: T3's picks are not its own
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('w8: already started, the same item', out)
+        other = {k: v for k, v in it.items() if k != 'effort'}
+        for changed in (dict(it, model='other-model'), dict(it, effort='low'), other, dict(it, provider='claude')):
+            with self.subTest(item=changed):
+                rc, out, err = self.add(changed)
+                self.assertEqual((rc, out), (3, ''), err)
+                self.assertIn('started/w8.json exists (already started): use a new id', err)
+        self.assertEqual(self.snapshot(), before)
+        rec.pop('itemAsked')                                       # a record from before itemAsked: picks skipped
+        sf.write_json(done, rec)
+        self.assertEqual(self.add(dict(it, model='other-model'))[0], 0)
+
+    def test_an_item_no_allowed_machine_can_run_is_refused(self):
+        # Q: is an item refused at add when its provider, jobKind or needs leave no allowed machine that could run
+        # it (the timer would wait for ever), and taken once one machine could?
+        rc, out, err = self.add(self.spec('p1', provider='codex'))
+        self.assertEqual((rc, out), (3, ''))
+        self.assertIn('no machine of local, north can run it: no "codex" account there', err)
+        self.cfg['machines']['north']['providers'] = {'codex': 'codex_north'}
+        self.assertEqual(self.add(self.spec('p2', provider='codex'))[0], 0)
+        rc, _, err = self.add(self.spec('p3', provider='codex', machines=['local']))
+        self.assertIn('no machine of local can run it', err)
+        self.cfg['modelTiers'] = {'cx': [{'provider': 'codex', 'model': 'gpt-test-codex', 'effort': 'high',
+                                          'family': 'openai'}]}
+        rc, _, err = self.add(self.spec('j1', jobKind='cx', machines=['local']))
+        self.assertEqual(rc, 3)
+        self.assertIn('no model of jobKind "cx" it may use has an account there', err)
+        self.assertEqual(self.add(self.spec('j2', jobKind='cx'))[0], 0)            # north has a codex account
+        self.write('state/capabilities.json', json.dumps({'local': {'scopes': ['repo'],
+                                                                    'at': self.w.now().timestamp()}}))
+        rc, _, err = self.add(self.spec('n1', needs=['workflowPush'], machines=['local']))
+        self.assertEqual(rc, 3)
+        self.assertIn('it needs workflowPush, and no machine of local can push workflow files', err)
+        self.assertEqual(self.add(self.spec('n2', needs=['workflowPush']))[0], 0)   # north's facts: not read here
+        self.write('state/capabilities.json', json.dumps({'local': {'scopes': ['repo', 'workflow'],
+                                                                    'at': self.w.now().timestamp()}}))
+        self.assertEqual(self.add(self.spec('n3', needs=['workflowPush'], machines=['local']))[0], 0)
+        self.write('state/capabilities.json', json.dumps({'local': {         # a no for another token: not known
+            'canPushWorkflows': False, 'how': 'push probe', 'token': 'sha256:0000ffff0000', 'at': self.w.now().timestamp()}}))
+        self.assertEqual(self.add(self.spec('n4', needs=['workflowPush'], machines=['local']))[0], 0)
+        self.assertEqual(self.queue_names(), ['j2.json', 'n2.json', 'n3.json', 'n4.json', 'p2.json'])
+
+    def test_check_writes_nothing(self):
+        it = self.spec('w1')
+        before = self.snapshot()
+        rc, out, _ = self.add(it, check=True)
+        self.assertEqual(rc, 0)
+        self.assertIn('w1: ok, would be added to the queue', out)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(os.path.exists(self.state))               # no state folder, no lock file
+        self.assertEqual(self.queue_names(), [])
+        rc, _, err = self.add(dict(it, kind='nope'), check=True)
+        self.assertEqual(rc, 3)
+        self.assertIn('"kind" must be one of', err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_file_written_meanwhile_is_never_replaced(self):
+        it = self.spec('w1')
+        other = dict(it, title='Written by hand meanwhile')
+        real_link = os.link
+
+        def link_after_another_writer(src, dst):
+            with open(dst, 'w') as f:
+                json.dump(other, f)
+            return real_link(src, dst)
+
+        sf.os.link = link_after_another_writer
+        try:
+            rc, _, err = self.add(it)
+        finally:
+            sf.os.link = real_link
+        self.assertEqual(rc, 3)
+        self.assertIn('was written meanwhile with other content', err)
+        self.assertEqual(sf.read_json(os.path.join(self.q, 'w1.json')), other)
+        self.assertEqual(self.queue_names(), ['w1.json'])
+
+    def test_a_stopped_add_leaves_no_item_and_the_next_add_cleans_it(self):
+        old = self.write('queue/w0.json.tmp-123', '{"id": "w0", "tit')     # cut short by a stop
+        new = self.write('queue/w9.json.tmp-456', '{"id": "w9"}')          # another add, still writing
+        t = time.time() - sf.TMP_STALE_S - 60
+        os.utime(old, (t, t))
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])                            # never read as an item
+        self.assertEqual(self.add(self.spec('w1'))[0], 0)
+        self.assertEqual(self.queue_names(), ['w1.json', 'w9.json.tmp-456'])
+
+    def test_a_running_filler_holds_the_add_until_it_ends(self):
+        os.makedirs(self.state, exist_ok=True)
+        fd = os.open(os.path.join(self.state, 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        rc, _, err = self.add(self.spec('w1'), wait_s=0.3)
+        self.assertEqual(rc, 4)
+        self.assertIn('held its lock', err)
+        self.assertEqual(self.queue_names(), [])
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertEqual(self.add(self.spec('w1'), wait_s=0.3)[0], 0)
+
+    def test_backlog_items_and_ids_shared_with_the_queue(self):
+        rc, out, err = self.add(self.spec('daily', repeat=60, expires='2026-12-01T00:00:00Z'), backlog=True)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('added to the backlog', out)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, 'backlog', 'daily.json')))
+        rc, _, err = self.add(self.spec('bad', repeat=-1), backlog=True)
+        self.assertIn('"repeat" must be', err)
+        rc, _, err = self.add(self.spec('daily'))                          # the queue: same id as a backlog item
+        self.assertIn('the backlog has an item with the id daily', err)
+        self.assertEqual(self.add(self.spec('w1'))[0], 0)
+        rc, _, err = self.add(self.spec('w1'), backlog=True)
+        self.assertIn('the queue has an item with the id w1', err)
+
+    def timer_refuses_runs_of(self, bid):
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.run_filler()
+        return any(f'refused backlog/{bid}.json: another item is named like its runs' in l for l in self.log_lines())
+
+    def test_an_id_named_like_the_runs_of_a_repeating_backlog_item_is_refused(self):
+        self.assertEqual(self.add(self.spec('foo', repeat=30), backlog=True)[0], 0)
+        self.assertEqual(self.add(self.spec('once'), backlog=True)[0], 0)          # a one-off: no runs named .r<n>
+        for it, backlog in ((self.spec('foo.r3'), False), (self.spec('foo.r1', repeat=5), True)):
+            with self.subTest(id=it['id'], backlog=backlog):
+                rc, out, err = self.add(it, backlog=backlog)
+                self.assertEqual((rc, out), (3, ''), err)
+                self.assertIn(f'{it["id"]} is named like the runs of the repeating backlog item foo', err)
+        self.assertEqual(self.queue_names(), [])
+        self.assertEqual(self.add(self.spec('once.r1'))[0], 0)
+        self.assertEqual(self.add(self.spec('foo.rx'))[0], 0)                      # not <id>.r<n>
+        self.assertFalse(self.timer_refuses_runs_of('foo'))                        # the standing item still runs
+        self.item('foo.r3')                                                        # the refused one, by hand
+        self.assertTrue(self.timer_refuses_runs_of('foo'))                         # the timer refuses the same clash
+
+    def test_a_repeating_backlog_item_whose_runs_an_item_is_named_like_is_refused(self):
+        self.assertEqual(self.add(self.spec('bar.r1'))[0], 0)
+        self.assertEqual(self.add(self.spec('baz.r2'), backlog=True)[0], 0)
+        for bid, other in (('bar', 'bar.r1'), ('baz', 'baz.r2')):
+            with self.subTest(id=bid):
+                rc, out, err = self.add(self.spec(bid, repeat=30), backlog=True)
+                self.assertEqual((rc, out), (3, ''), err)
+                self.assertIn(f'its runs would be named like {other}', err)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'backlog', 'bar.json')))
+        self.assertEqual(self.add(self.spec('bar'), backlog=True)[0], 0)           # a one-off: no runs
+        os.remove(os.path.join(self.tmp, 'backlog', 'bar.json'))
+        self.item('bar', folder=os.path.join(self.tmp, 'backlog'), repeat=30)     # the refused one, by hand
+        self.assertTrue(self.timer_refuses_runs_of('bar'))                         # the timer refuses the same clash
+
+    def test_add_from_the_command_line(self):
+        path = self.write('cfg.json', json.dumps(self.cfg))
+        it = self.spec('w1')
+        r = subprocess.run([sys.executable, '-I', '-B', BIN, 'add', '-', '--config', path], input=json.dumps(it),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sf.read_json(os.path.join(self.q, 'w1.json')), it)
+        f = self.write('item.json', json.dumps(dict(self.spec('w2'), kind='nope')))
+        r = subprocess.run([sys.executable, '-I', '-B', BIN, 'add', f, '--config', path], capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 3)
+        self.assertIn('"kind" must be one of', r.stderr)
+        r = subprocess.run([sys.executable, '-I', '-B', BIN, 'add', '--config', path], capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('add takes one FILE', r.stderr)
 
 
 class ItemCapacity(Base):
@@ -3783,11 +4107,30 @@ MUTATIONS = {
         "return None, None if self.capped(name) else (", "return None, None if True else (",
         'Memory.test_an_older_t3_without_the_memory_route_waits_unless_it_keeps_a_count'),
     'workflowPush: only a token with the workflow scope': (
-        "        if 'workflow' in c['scopes']:\n", "        if True:\n",
+        "can, how = 'workflow' in scopes, 'token scopes'", "can, how = True, 'token scopes'",
         'Memory.test_a_workflow_writer_goes_only_where_the_token_can_push_workflows'),
     'workflowPush: scopes are kept, not asked every pass': (
-        "ttl = CAPS_TTL_S if isinstance(c.get('scopes'), list) else CAPS_RETRY_S", "ttl = 0",
+        "ttl = CAPS_TTL_S if c.get('canPushWorkflows') in (True, False) else CAPS_RETRY_S", "ttl = 0",
         'Memory.test_a_workflow_writer_goes_only_where_the_token_can_push_workflows'),
+    'workflowPush: a brief that names .github/workflows/ needs it': (
+        "        if WORKFLOWS_PATH.rstrip('/') in text:\n", "        if False:\n",
+        'Memory.test_a_writer_whose_brief_names_workflows_skips_a_machine_that_cannot_and_lands_on_one_that_can'),
+    'workflowPush: an item whose PR changes workflows needs it': (
+        "            if self.workflow_answers[n] is not False:\n", "            if False:\n",
+        'Memory.test_a_writer_whose_pr_changes_workflows_waits_while_no_machine_can_push_them'),
+    'workflowPush: a new token is measured again': (
+        "c.get('token') == fp and isinstance(at", "isinstance(at",
+        'Memory.test_a_new_token_or_an_old_record_without_the_answer_is_measured_again'),
+    'workflowPush: a token without scopes takes the push probe': (
+        "can, how = w.push_probe(name), 'push probe'", "can, how = True, 'push probe'",
+        'Memory.test_a_token_without_scopes_is_measured_by_the_push_probe'),
+    'workflowPush: the scope label only while the measured token\'s yes is kept': (
+        "if fp and fresh and c.get('canPushWorkflows') is True:\n", "if fp and c.get('canPushWorkflows') is True:\n",
+        'Memory.test_probe_workflows_label_prints_the_fingerprint_and_the_scope_only_for_the_measured_token'),
+    'workflowPush: add ignores a no measured for another token': (
+        "    if c.get('token') is not None and c.get('token') != f.w.fingerprint():   # measured for another token\n"
+        "        return False\n", "",
+        'AddItem.test_an_item_no_allowed_machine_can_run_is_refused'),
     'workflowPush: a fix-red writer for a workflow change needs it': (
         "            self.mark_workflow_push(item, n)\n", "",
         'FixRed.test_a_fix_red_writer_for_a_workflow_change_needs_a_machine_that_can_push_workflows'),
@@ -3797,6 +4140,45 @@ MUTATIONS = {
     'an item written during a pass gets another pass': (
         "            if n == RERUNS or not f.arrived():", "            if True:",
         'Memory.test_an_item_written_while_a_pass_runs_gets_another_pass_at_once'),
+    'add never writes over a file': (
+        "            os.link(tmp, path)       # never over a file", "            os.replace(tmp, path)       # x",
+        'AddItem.test_a_file_written_meanwhile_is_never_replaced'),
+    'add holds the run lock': (
+        "                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n                break\n",
+        "                break\n",
+        'AddItem.test_a_running_filler_holds_the_add_until_it_ends'),
+    'add refuses a field it does not know': (
+        "    if odd:\n", "    if False:\n", 'AddItem.test_bad_fields_are_refused_at_once_and_nothing_is_written'),
+    'add refuses an id named like the runs of a repeating backlog item': (
+        "bid in queue_ids or not f.runs_named_like(bid, {iid}):", "True:",
+        'AddItem.test_an_id_named_like_the_runs_of_a_repeating_backlog_item_is_refused'),
+    'add refuses a repeating backlog item an item is named like the runs of': (
+        "        clash = f.runs_named_like(iid, queue_ids | backlog_ids)\n", "        clash = []\n",
+        'AddItem.test_a_repeating_backlog_item_whose_runs_an_item_is_named_like_is_refused'),
+    'the timer refuses a repeating backlog item an item is named like the runs of': (
+        "            clash = self.runs_named_like(bid, others) if rep is not None else []\n", "            clash = []\n",
+        'AddItem.test_a_repeating_backlog_item_whose_runs_an_item_is_named_like_is_refused'),
+    'add of the same item after its start is fine': (
+        "is None) and same_started(done, it):", "is None) and False:",
+        'AddItem.test_an_id_that_is_taken_is_refused_and_the_same_item_again_is_fine'),
+    'add of the same item while its start is in flight is fine': (
+        "if not why and os.path.exists(marker) and same_item(path, raw):", "if False:",
+        'AddItem.test_a_retry_while_its_start_is_in_flight_is_the_same_item'),
+    'add after a start compares what the item asked for': (
+        "    if isinstance(asked, dict) and any(", "    if False and any(",
+        'AddItem.test_a_retry_after_its_start_must_ask_for_the_same_provider_model_and_effort'),
+    'a start records what the item asked for': (
+        "        rec[ITEM_ASKED] = {k: it[k] for k in ITEM_ASKED_FIELDS if k in it}\n", "",
+        'AddItem.test_a_retry_after_its_start_must_ask_for_the_same_provider_model_and_effort'),
+    'add refuses an item no allowed machine has an account for': (
+        "    runs = [m for m in takers if f.accounts_on(m, it)]\n", "    runs = takers\n",
+        'AddItem.test_an_item_no_allowed_machine_can_run_is_refused'),
+    'add refuses workflowPush no allowed machine has': (
+        "and all(lacks_workflow_known(f, m) for m in runs):", "and False:",
+        'AddItem.test_an_item_no_allowed_machine_can_run_is_refused'),
+    'add --check takes no lock': (
+        "    if check:\n        return add_locked(", "    if False:\n        return add_locked(",
+        'AddItem.test_check_writes_nothing'),
     'an item asks for its own capacityMb': (
         "            command[-1] = str(max(mb, int(command[-1])))\n", "            pass\n",
         'ItemCapacity.test_an_item_with_capacity_mb_waits_while_that_number_is_refused_and_starts_when_it_passes'),
@@ -4454,12 +4836,105 @@ class Memory(Base):
         self.w.token_scopes = None
         self.item('w1', needs=['workflowPush'])
         self.run_filler()
-        self.assertTrue(any('local token scopes unknown' in l for l in self.log_lines()))
+        self.assertTrue(any('local cannot say whether it can push workflow files (push probe: no answer)' in l
+                            for l in self.log_lines()))
         self.w.token_scopes = ['workflow']
         self.w.now = lambda: NOW + datetime.timedelta(minutes=11)
         self.run_filler()
         self.assertEqual(self.machine_of('w1'), 'local')
         self.assertEqual(self.w.scope_reads, 2)
+
+    def test_a_writer_whose_brief_names_workflows_skips_a_machine_that_cannot_and_lands_on_one_that_can(self):
+        self.w.local_memory['availableMb'] = 60000          # local has the most room, but cannot push workflows
+        self.w.api.mem['env-north']['labels'] = ['github-scope:workflow']
+        self.item('w1')
+        self.write('briefs/w1.md', 'Fix the cache step in .github/workflows/ci.yml.\n')
+        self.item('w2')
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'north')
+        self.assertEqual(self.machine_of('w2'), 'local')    # a brief that names no workflow goes by room alone
+
+    def test_a_writer_whose_pr_changes_workflows_waits_while_no_machine_can_push_them(self):
+        self.w.prs[7] = dict(green(), files=['.github/workflows/ci.yml'])
+        self.item('w1', pr=7)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])            # waits: placed nowhere it must fail
+        self.assertTrue(any('north cannot push workflow files' in l for l in self.log_lines()))
+        self.w.token_scopes = ['repo', 'workflow']
+        self.write('state/capabilities.json', '{}')         # measured again (as after a token change)
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'local')
+
+    def test_a_new_token_or_an_old_record_without_the_answer_is_measured_again(self):
+        self.w.api.mem = {}
+        self.write('state/capabilities.json', json.dumps({'local': {'scopes': ['repo', 'workflow'],
+                                                                    'at': NOW.timestamp()}}))
+        self.item('w1', needs=['workflowPush'])
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])            # the old record said yes; measured again: no
+        self.assertEqual(self.w.scope_reads, 1)
+        self.w.token_scopes = ['repo', 'workflow']
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])            # same token: the record is kept, not asked again
+        self.w.token_fp = 'sha256:bbbbbbbbbbbb'
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'local')    # another token: measured again at once
+        self.assertEqual(self.w.scope_reads, 2)
+        with open(os.path.join(self.state, 'capabilities.json')) as f:
+            rec = json.load(f)['local']
+        self.assertEqual(rec, {'canPushWorkflows': True, 'how': 'token scopes', 'token': 'sha256:bbbbbbbbbbbb',
+                               'at': NOW.timestamp()})
+
+    def test_a_token_without_scopes_is_measured_by_the_push_probe(self):
+        self.w.api.mem = {}
+        self.w.token_scopes = None                          # a fine-grained token: gh api -i / lists no scopes
+        self.w.probe_answer = False
+        self.item('w1', needs=['workflowPush'])
+        self.run_filler()
+        self.assertEqual(self.w.probes, ['local'])
+        self.assertTrue(any('local cannot push workflow files (GitHub refused its probe push' in l
+                            for l in self.log_lines()))
+        self.w.probe_answer = True
+        self.w.now = lambda: NOW + datetime.timedelta(hours=7)
+        self.meter('claudeAgent', 40, age_min=-415)
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'local')
+        self.w.token_fp = None                              # gh has no token: unknown, so it cannot
+        self.item('w2', needs=['workflowPush'])
+        self.run_filler()
+        self.assertNotIn('w2', self.started_ids())
+        self.assertEqual(self.w.probes, ['local', 'local'])
+
+    def test_the_machine_list_shows_whether_each_machine_can_push_workflows(self):
+        self.w.api.mem['env-north']['labels'] = ['github-scope:workflow', 'github-token:sha256:cccccccccccc']
+        self.write('state/capabilities.json', json.dumps({'local': {
+            'canPushWorkflows': False, 'how': 'push probe', 'token': 'sha256:aaaaaaaaaaaa', 'at': NOW.timestamp()}}))
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        text = out.getvalue()
+        self.assertIn('workflow push no (push probe, token sha256:aaaaaaaaaaaa, measured 2026-11-21T12:00:00Z)', text)
+        self.assertIn('workflow push yes (its facts, token sha256:cccccccccccc)', text)
+        self.assertEqual(self.w.probes, [])                 # status measures nothing
+
+    def test_probe_workflows_label_prints_the_fingerprint_and_the_scope_only_for_the_measured_token(self):
+        path = self.write('cfg.json', json.dumps({'stateDir': self.state, 'repo': 'example/app'}))
+        self.w.token_scopes = None
+        self.w.probe_answer = True
+
+        def probe(*args, **kw):
+            out = io.StringIO()
+            return sf.probe_workflows(path, *args, world=self.w, out=out, **kw), out.getvalue()
+        self.assertEqual(probe(label=True), (0, 'github-token:sha256:aaaaaaaaaaaa\n'))   # not measured yet
+        self.assertEqual(self.w.probes, [])
+        rc, line = probe()
+        self.assertEqual((rc, self.w.probes), (0, ['this']))
+        self.assertIn('this: workflow push yes (push probe, token sha256:aaaaaaaaaaaa', line)
+        self.assertEqual(probe(label=True)[1], 'github-token:sha256:aaaaaaaaaaaa\ngithub-scope:workflow\n')
+        self.w.token_fp = 'sha256:bbbbbbbbbbbb'             # a new token: no scope label until measured again
+        self.assertEqual(probe(label=True)[1], 'github-token:sha256:bbbbbbbbbbbb\n')
+        self.w.token_fp = 'sha256:aaaaaaaaaaaa'
+        self.w.now = lambda: NOW + datetime.timedelta(hours=7)   # the same token's yes, past its age: no scope label
+        self.assertEqual(probe(label=True)[1], 'github-token:sha256:aaaaaaaaaaaa\n')
 
     def test_an_item_written_while_a_pass_runs_gets_another_pass_at_once(self):
         self.item('w1')
@@ -5197,6 +5672,7 @@ class ModelTiers(Base):
             'model': 'claude-opus-5-5',
             'options': [{'id': 'effort', 'value': 'medium'}],
         }
+        self.w.prs[77] = green()        # its files are readable: no workflow change, so any machine may take it
         self.item('rev-paced', kind='writer', jobKind='writer', pr=77)
         self.run_filler()
         self.w.api.resolved_override = None
@@ -5265,6 +5741,57 @@ class ModelTiers(Base):
             rec3 = json.load(f)
         self.assertEqual((rec3['chosenModel']['providerInstanceId'], rec3['chosenModel']['model']),
                          ('claude_a', 'claude-opus-5-5'))
+
+
+GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@invalid', GIT_COMMITTER_NAME='t',
+               GIT_COMMITTER_EMAIL='t@invalid', GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+
+
+class WorkflowProbe(unittest.TestCase):
+    """The real push probe against a local bare repository standing in for GitHub; its pre-receive hook refuses a
+    new workflow commit with GitHub's words, as GitHub does for a token without the workflow permission."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='slot-filler-probe-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.remote = os.path.join(self.tmp, 'remote.git')
+        subprocess.run(['git', 'init', '--bare', '-q', self.remote], check=True)
+        self.ref = sf.probe_ref('my pc')
+
+    def git(self, *args, stdin=None):
+        return subprocess.run(['git', '-C', self.remote, *args], input=stdin, capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    def test_a_push_that_goes_through_is_yes_and_leaves_no_ref(self):
+        self.assertEqual(self.ref, 'refs/heads/probe/workflows-my-pc')
+        seen = os.path.join(self.tmp, 'seen')
+        hook = os.path.join(self.remote, 'hooks', 'pre-receive')
+        with open(hook, 'w') as f:
+            f.write(f'#!/bin/sh\nwhile read old new ref; do\n  case "$new" in 0000000*) ;; *)\n'
+                    f'    git diff-tree --root --no-commit-id --name-only -r "$new" >> "{seen}";;\n  esac\ndone\n')
+        os.chmod(hook, 0o755)
+        self.assertIs(sf.probe_workflow_push(self.remote, self.ref), True)
+        with open(seen) as f:
+            self.assertEqual(f.read(), '.github/workflows/probe.yml\n')    # a workflow change, nothing else
+        self.assertEqual(self.git('for-each-ref'), '')
+
+    def test_a_refusal_for_the_workflow_permission_is_no_and_a_ref_left_by_a_stopped_probe_goes(self):
+        blob = self.git('hash-object', '-w', '--stdin', stdin='left over\n')
+        tree = self.git('mktree', stdin=f'100644 blob {blob}\tleft-over.txt\n')
+        commit = subprocess.run(['git', '-C', self.remote, 'commit-tree', tree, '-m', 'left over'], capture_output=True,
+                                text=True, check=True, env=GIT_ENV).stdout.strip()
+        self.git('update-ref', self.ref, commit)
+        hook = os.path.join(self.remote, 'hooks', 'pre-receive')
+        with open(hook, 'w') as f:
+            f.write('#!/bin/sh\nwhile read old new ref; do\n  case "$new" in 0000000*) ;; *)\n'
+                    '    echo "refusing to allow a Personal Access Token to create or update workflow '
+                    '.github/workflows/probe.yml without workflow scope" >&2; exit 1;;\n  esac\ndone\n')
+        os.chmod(hook, 0o755)
+        self.assertIs(sf.probe_workflow_push(self.remote, self.ref), False)
+        self.assertEqual(self.git('for-each-ref'), '')
+
+    def test_a_remote_that_does_not_answer_is_unknown(self):
+        self.assertIsNone(sf.probe_workflow_push(os.path.join(self.tmp, 'missing.git'), self.ref))
 
 
 class RedCheck(unittest.TestCase):

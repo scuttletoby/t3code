@@ -64,8 +64,8 @@
 #                its IPAddressDeny, so the nft table alone must refuse them). Exit 0 only when URL (public) answers,
 #                every HOST:PORT (services this host reaches: its loopback, its LAN address, Tailscale) is closed from
 #                inside, this host's own public address is refused by the table alone and closed in the job's own
-#                sandbox, no AF_VSOCK socket, io_uring ring or 32-bit system call works inside, only the pseudo
-#                devices and no socket are there, the unit sees no mount but the ones job_fs allows, each of them
+#                sandbox, no AF_VSOCK socket, io_uring ring, 32-bit system call or user namespace works inside, only
+#                the pseudo devices and no socket are there, the unit sees no mount but the ones job_fs allows, each of them
 #                comes from the host path job_fs resolved (no link swapped in between), and none of them receives a
 #                mount the host makes later.
 #   paths        reads only, for the per-OS walls (fork-fleet-walls/<os>, `mounts`): a line `DEST SOURCE` for every
@@ -80,7 +80,7 @@
 # and this host's own public IPv4 addresses (own_address, before every start and in refresh-net), and the unit's
 # IPAddressDeny refuses the same again, in the kernel, should the table ever go. Every start (re)makes the namespace
 # and the table under the launch lock and fails closed: no runner starts when either fails. The walls (sandbox): no
-# AF_VSOCK, io_uring or 32-bit system calls, only the pseudo devices, and of this host's files only what job_fs
+# AF_VSOCK, io_uring, 32-bit system calls or user namespaces, only the pseudo devices, and of this host's files only what job_fs
 # allows (an allow list: a disk or share mounted anywhere else is not in the unit).
 #
 # Settings: /etc/fork-fleet/launch.conf (or $FORK_FLEET_LAUNCH_CONF), KEY=value lines, owned by this user and
@@ -106,9 +106,9 @@
 # (MemoryHigh: the kernel slows the job and takes its memory back above it; empty: 90% of MemoryMax), JOB_SWAP_MAX_MB
 # (MemorySwapMax, 0 by default: a job never fills the host's swap), JOB_CPU_WEIGHT (CPUWeight, 1 to 10000, 50 by
 # default: half a normal unit's share when the host is busy), JOB_CPU_QUOTA (CPUQuota in percent, 100 = one CPU;
-# empty, the default: no cap) and JOB_OOM_SCORE_ADJUST (OOMScoreAdjust, 1 to 1000, 500 by default: when the host
-# itself runs out of memory, the kernel kills a job before any of the host's own processes). OOMPolicy=kill: the
-# kernel killing one process of a job stops all of the job's unit.
+# empty, the default: no cap) and JOB_OOM_SCORE_ADJUST (the job's oom_score_adj, 1 to 1000, 500 by default: when the
+# host itself runs out of memory, the kernel kills a job before any of the host's own processes; OOM_RAISE sets it).
+# OOMPolicy=kill: the kernel killing one process of a job stops all of the job's unit.
 # HOOK (and the two files beside it), WORK_ROOT and RESOLV_CONF are bound into every job too: never under a folder that
 # holds data (/home, /root, /mnt, /media, /srv), also through a symlink (no_data). A bind mount of a data folder at
 # one of them is not seen (it has no link to resolve): that is the operator's to avoid (.github/fork-fleet.md, step 4).
@@ -1314,6 +1314,11 @@ paths() {
 # filter sees, and on x86_64 a 64-bit process can make i386 (int 0x80) or x32 system calls, which a filter for the
 # native arch does not check. So io_uring fails with ENOSYS (libuv, Node and the like then use plain calls) and a
 # system call of another arch ends the process (SIGSYS).
+# No user namespace (RestrictNamespaces=~user, a seccomp filter: unshare, clone and setns with CLONE_NEWUSER fail with
+# EPERM): in one a job gets CAP_SYS_ADMIN and CAP_NET_ADMIN, the usual way into a kernel bug. Per unit, not the
+# host's user.max_user_namespaces: on WSL2 every distro shares one kernel, and other distros need them (browsers'
+# sandboxes). Jobs need none: systemd makes the unit's own namespaces before the filter, and the browsers CI starts
+# run with --no-sandbox. The walls read this line (wsl2's userns wall), check-net's probe proves it in a real unit.
 sandbox() {
   local user=$1 resolv=$2 own=$3 resolv_bind
   local -a props_fs
@@ -1328,6 +1333,7 @@ sandbox() {
     -p RemoveIPC=yes -p PrivateDevices=yes
     -p RestrictAddressFamilies=~AF_VSOCK
     -p "SystemCallFilter=~io_uring_setup:ENOSYS io_uring_enter:ENOSYS io_uring_register:ENOSYS"
+    -p RestrictNamespaces=~user
     -p SystemCallArchitectures=native
   )
 }
@@ -1511,6 +1517,17 @@ template_ok() {
     "setuid, setgid or sticky one: $bad"
 }
 
+# How a job starts (start: /bin/bash -c "$OOM_RAISE" fork-fleet-job SCORE COMMAND...): it sets its own
+# oom_score_adj to SCORE (JOB_OOM_SCORE_ADJUST; a unit starts at systemd's default, 0), as its own user, then execs
+# COMMAND in the same process. Not systemd's
+# OOMScoreAdjust=: a score set by root (with CAP_SYS_RESOURCE) is also the lowest the process and its children may
+# ever set (the kernel's oom_score_adj_min), so a job could not run a test of code that sets a lower score of its own
+# (an agent's 300, issue #1635). A score a process raises itself leaves that minimum alone. The job may lower it again:
+# only this repository's own code runs here, and earlyoom stays. A write that fails (the score already held higher by
+# root, say) leaves the score as it is: the job runs anyway, with one line said.
+# shellcheck disable=SC2016 # expands in the job's own bash, not here
+OOM_RAISE='{ echo "$1" >/proc/self/oom_score_adj; } 2>/dev/null || echo "fork-fleet: could not set the job oom_score_adj to $1: it runs with $(cat /proc/self/oom_score_adj)" >&2; shift; exec "$@"'
+
 # The job's unit, from launch_job's locals (dynamic scope: name, kind, dir, env_file, user, props, job_cmd, collect,
 # mem_max, mem_high): the one systemd-run of this launcher, and its check. CollectMode: a runner's unit goes once it
 # ended (as --collect); a lane job's stays, failed, until lane-result has read how it ended.
@@ -1539,8 +1556,9 @@ start() {
     "${props[@]}" -p "ReadWritePaths=$dir" \
     -p "MemoryMax=${mem_max}M" -p "MemoryHigh=${mem_high}M" -p "MemorySwapMax=${JOB_SWAP_MAX_MB}M" \
     -p "CPUWeight=$JOB_CPU_WEIGHT" -p "CPUQuota=${JOB_CPU_QUOTA:+$JOB_CPU_QUOTA%}" \
-    -p "OOMScoreAdjust=$JOB_OOM_SCORE_ADJUST" -p OOMPolicy=kill \
-    -p "RuntimeMaxSec=$MAX_SECONDS" -p TimeoutStopSec=90 -p TimeoutAbortSec=90 -- "${job_cmd[@]}" || code=$?
+    -p OOMPolicy=kill \
+    -p "RuntimeMaxSec=$MAX_SECONDS" -p TimeoutStopSec=90 -p TimeoutAbortSec=90 \
+    -- /bin/bash -c "$OOM_RAISE" fork-fleet-job "$JOB_OOM_SCORE_ADJUST" "${job_cmd[@]}" || code=$?
   # What systemd really applies (issues #365 item 1, #636), drop-ins and defaults included, not what was asked for: a
   # unit that could run on past its limit (a stop timeout over STOP_MAX, a RuntimeMaxSec over MAX_SECONDS, a kill that
   # leaves processes or never comes, a Type= that is not exec; or what cannot be read) is killed at once, and the start
@@ -1867,6 +1885,8 @@ except OSError as e:
     vsock = errno.errorcode.get(e.errno, str(e.errno))
 ring = libc.syscall(425, 1, ctypes.create_string_buffer(120))
 uring = 'open' if ring >= 0 else errno.errorcode.get(ctypes.get_errno(), '?')
+# A user namespace, tried in a child (the probe's own namespaces stay as they are): CLONE_NEWUSER.
+userns = alone(lambda: libc.unshare(0x10000000))
 calls = {}
 if os.uname().machine == 'x86_64':
     calls = {'i386': alone(i386), 'x32': alone(lambda: libc.syscall(0x40000027))}
@@ -2006,6 +2026,8 @@ if sys.argv[1] == 'host':
                                f'gives no ring here either ({uring})'))
     for k, v in calls.items():
         print(f'host: {k} system calls ' + ('work here: the wall matters' if v == 'open' else 'do not work here'))
+    print('host: user namespaces ' + ('open here: the wall matters' if userns == 'open' else
+                                      'do not open here either: the refusal inside shows nothing'))
     for what, xs in (('devices besides the pseudo ones', devs), ('mounts no unit has', foreign),
                      ('mounts that receive later mounts', receive), ('entries in /mnt and /media', mnt),
                      ('sockets', socks)):
@@ -2030,6 +2052,8 @@ for k, v in calls.items():
     line(v in ('killed', 'none'), f'{k} system calls ' + {
         'killed': 'end the process (SIGSYS)', 'none': 'do not work on this kernel', 'open': 'work inside',
         'untried': 'could not be tried'}[v])
+line(userns in ('none', 'killed'), 'user namespaces ' + ('open inside' if userns == 'open' else
+                                                         'could not be tried' if userns == 'untried' else 'are refused'))
 line(not devs, 'devices: ' + (f'host ones inside: {few(devs)}' if devs else 'only the pseudo ones'))
 line(bool(allowed) and not foreign, 'mounts: ' + (f'not allowed inside: {few(foreign)}' if foreign else
                                                   'only the allowed ones' if allowed else 'no allow list given'))
@@ -2132,7 +2156,7 @@ check_net() {
     shown_lines || rc=$((rc | 2))
   ((rc == 0)) || die "check-net: the runners' network or walls are NOT as they must be (see above): do not use this pool"
   echo "check-net: the runners reach $url and none of the $((${#pairs[@]} / 2)) services named nor this host's own" \
-    "public address; AF_VSOCK, io_uring and 32-bit system calls are closed; no host device, socket or mount but the" \
+    "public address; AF_VSOCK, io_uring, 32-bit system calls and user namespaces are closed; no host device, socket or mount but the" \
     "allowed ones is there, and no mount of the host's reaches it later"
 }
 
@@ -2409,7 +2433,12 @@ case "${1-}:$#" in
   stop:2)
     # The lane's sudoers rule allows `stop lane-*`: such a NAME must be a lane job's, all of it.
     if [[ $2 == lane-* ]]; then lane_name_ok "$2"; else name_ok "$2"; fi
-    "$SYSTEMCTL" stop -- "fork-fleet-$2.service"
+    # A lane job's unit that systemd no longer has (exit 5, not loaded) is stopped already: so a stop that died after
+    # systemctl stop, before lane_stopped kept gone, is mended by the next stop, which keeps it then (#1188).
+    rc=0
+    "$SYSTEMCTL" stop -- "fork-fleet-$2.service" || rc=$?
+    if ((rc == 5)) && [[ $2 =~ $LANE_NAME ]]; then rc=0; fi
+    ((rc == 0)) || exit "$rc"
     # A lane unit is not collected: one that had ended already stays failed until it is let go.
     if [[ $2 =~ $LANE_NAME ]]; then
       "$SYSTEMCTL" reset-failed -- "fork-fleet-$2.service" 2>/dev/null || true

@@ -434,6 +434,44 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
     yield* write(user, "fenced", opusHigh);
     // A folder without a SKILL.md is not a skill.
     yield* fileSystem.makeDirectory(path.join(own, "fork-opus"), { recursive: true });
+    // Legacy commands (`<name>.md`): Claude Code runs each as a skill of that name.
+    const command = (dir: string, name: string, text: string) =>
+      Effect.gen(function* () {
+        yield* fileSystem.makeDirectory(dir, { recursive: true });
+        yield* fileSystem.writeFileString(path.join(dir, `${name}.md`), text);
+      });
+    const userCommands = path.join(config, "commands");
+    const ownCommands = path.join(project, ".claude", "commands");
+    const sonnetFork = "---\ncontext: fork\nmodel: sonnet\neffort: high\n---\n";
+    yield* command(userCommands, "cmd-opus", opusHigh);
+    yield* command(userCommands, "cmd-sonnet", sonnetFork);
+    yield* command(ownCommands, "cmd-plain", "Review the diff.");
+    yield* command(ownCommands, "cmd-alias", "---\nmodel: fable\neffort: xhigh\n---\nGo.");
+    yield* command(userCommands, "cmd-late", "\n---\ncontext: fork\nmodel: sonnet\n---\n");
+    yield* command(userCommands, "cmd-twice", opusHigh);
+    yield* command(ownCommands, "cmd-twice", sonnetFork);
+    yield* command(userCommands, "cmd-twice-same", opusHigh);
+    yield* command(ownCommands, "cmd-twice-same", opusHigh);
+    // A skill and a command of one name.
+    yield* write(user, "both-same", opusHigh);
+    yield* command(ownCommands, "both-same", opusHigh);
+    yield* write(user, "both-diff", opusHigh);
+    yield* command(userCommands, "both-diff", sonnetFork);
+    // A skill T3's list drops, with a command of its name: Claude Code may run either.
+    yield* write(user, "dropped-cmd", "---\ncontext: fork\ncontext: inline\n---\n");
+    yield* command(userCommands, "dropped-cmd", opusHigh);
+    // A command in a subfolder is not read.
+    yield* command(path.join(userCommands, "frontend"), "nested", opusHigh);
+    // A command written as a folder (`commands/<name>/SKILL.md`, the file name in any case) is a
+    // command of the folder's name, one more copy of it.
+    const folderCommand = (dir: string, name: string, file: string, text: string) =>
+      Effect.gen(function* () {
+        yield* fileSystem.makeDirectory(path.join(dir, name), { recursive: true });
+        yield* fileSystem.writeFileString(path.join(dir, name, file), text);
+      });
+    yield* folderCommand(ownCommands, "cmd-folder", "skill.md", opusHigh);
+    yield* command(userCommands, "cmd-folder-diff", opusHigh);
+    yield* folderCommand(ownCommands, "cmd-folder-diff", "SKILL.md", sonnetFork);
     return {
       programFiles: path.join(root, "pf"),
       session: { transcript: path.join(config, "projects", "-p", "s.jsonl"), cwd: project },
@@ -487,8 +525,9 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
         ["", session, "the Skill call names no skill"],
         [3, session, "the Skill call names no skill"],
         ["late", session, "T3 cannot read the frontmatter of the skill late"],
-        ["bad-yaml", session, "T3 does not find the skill bad-yaml"],
-        ["colon-broken", session, "T3 does not find the skill colon-broken"],
+        // T3's list drops these; the hook reads them where they are.
+        ["bad-yaml", session, "T3 cannot read the frontmatter of the skill bad-yaml"],
+        ["colon-broken", session, "T3 cannot read the frontmatter of the skill colon-broken"],
         [
           "fork-opus",
           { ...session, transcript: "/elsewhere/t.jsonl" },
@@ -554,6 +593,80 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  // Claude Code runs a legacy command (`.claude/commands/<name>.md`) as a skill of that name,
+  // with the same frontmatter, by a Skill call or a slash command.
+  it.effect(
+    "a legacy command is read like a skill, and must agree with each copy of its name",
+    () =>
+      Effect.gen(function* () {
+        const { session, subagent } = yield* fixture;
+        // Inside the rows (the config folder's or the project's), or inline naming no model: runs.
+        for (const name of [
+          "cmd-opus",
+          "/cmd-opus",
+          "cmd-alias",
+          "cmd-twice-same",
+          "both-same",
+          "cmd-folder",
+        ]) {
+          for (const place of [session, subagent]) {
+            assert.isUndefined(decision(yield* skill(ENFORCE, name, place)), name);
+            assert.isUndefined(blocked(yield* expansionAnswer(ENFORCE, name, place)), name);
+          }
+        }
+        assert.deepStrictEqual(yield* skill(ENFORCE, "cmd-plain", session), {});
+        assert.deepStrictEqual(yield* expansionAnswer(ENFORCE, "cmd-plain", session), {});
+        // Outside the rows: refused with the rows, as a skill is.
+        const outside = yield* skill(ENFORCE, "cmd-sonnet", session);
+        assert.strictEqual(decision(outside), "deny");
+        assert.include(
+          reason(outside),
+          "Model policy refused this pick: claude-sonnet-5-5 (claudeAgent) is in no row.",
+        );
+        assert.strictEqual(
+          blocked(yield* expansionAnswer(ENFORCE, "cmd-sonnet", session)),
+          "block",
+        );
+        // Fails closed: a command it cannot read, copies that run differently, a dropped skill.
+        for (const [name, why] of [
+          ["cmd-late", "T3 cannot read the frontmatter of the skill cmd-late"],
+          ["cmd-twice", "the skill cmd-twice is in more than one place T3 reads"],
+          ["both-diff", "the skill both-diff is in more than one place T3 reads"],
+          ["cmd-folder-diff", "the skill cmd-folder-diff is in more than one place T3 reads"],
+          ["dropped-cmd", "T3 cannot read the frontmatter of the skill dropped-cmd"],
+          ["nested", "T3 does not find the skill nested"],
+          ["frontend:nested", "T3 does not find the skill frontend:nested"],
+        ] as const) {
+          const output = yield* skill(ENFORCE, name, session);
+          assert.strictEqual(decision(output), "deny", name);
+          assert.include(reason(output), `Model policy refused this call (fail closed): ${why}`);
+          assert.strictEqual(
+            blocked(yield* expansionAnswer(ENFORCE, name, session)),
+            "block",
+            name,
+          );
+        }
+        // Each copy is named.
+        const both = reason(yield* skill(ENFORCE, "both-diff", session));
+        assert.include(both, "skills/both-diff/SKILL.md (context: fork, model opus, effort high)");
+        assert.include(both, "commands/both-diff.md (context: fork, model sonnet, effort high)");
+        assert.include(
+          reason(yield* skill(ENFORCE, "cmd-folder-diff", session)),
+          "commands/cmd-folder-diff/SKILL.md (context: fork, model sonnet, effort high)",
+        );
+        // The refusal names where commands are read.
+        assert.include(
+          reason(yield* skill(ENFORCE, "nested", session)),
+          "commands named nested.md",
+        );
+        // Advise runs it with a note; off reads nothing.
+        const advised = yield* skill(ADVISE, "cmd-sonnet", session);
+        assert.isUndefined(decision(advised));
+        assert.include(context(advised) ?? "", "Model policy (advise)");
+        assert.deepStrictEqual(yield* skill(OFF, "cmd-sonnet", session), {});
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   // `/name` in a turn's text (a `$name` mention becomes one) runs the skill, forked on
   // its frontmatter model, without a Skill tool call, so PreToolUse never sees it.
   it.effect("a slash command that expands a skill is checked as a Skill call", () =>
@@ -579,8 +692,8 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
           assert.include(blockReason(output), "the skill's frontmatter: model", name);
         }
       }
-      // Fails closed: a command T3 does not find (bundled, built in, a legacy command) or cannot
-      // read is refused under enforce, as a Skill call naming it is.
+      // Fails closed: a command T3 does not find (bundled, built in) or cannot read is refused
+      // under enforce, as a Skill call naming it is.
       for (const [name, why] of [
         ["simplify", "T3 does not find the skill simplify among Claude's skills"],
         ["init", "T3 does not find the skill init among Claude's skills"],
