@@ -67,37 +67,39 @@ name:
 {
   "enabled": true,
   "claim": {
-    "argv": ["/usr/local/bin/playtest-web", "claim", "--project", "kanapals"],
+    "argv": ["/usr/local/bin/playtest-web", "claim", "--project", "example-app"],
     "timeoutSeconds": 120
   },
   "renew": {
-    "argv": ["/usr/local/bin/playtest-web", "renew", "--project", "kanapals"],
+    "argv": ["/usr/local/bin/playtest-web", "renew", "--project", "example-app"],
     "timeoutSeconds": 60
   },
   "push": [
     {
       "name": "serve",
-      "argv": ["/usr/local/bin/playtest-web", "push", "--project", "kanapals"],
+      "argv": ["/usr/local/bin/playtest-web", "push", "--project", "example-app"],
       "timeoutSeconds": 120
     }
   ],
   "release": {
-    "argv": ["/usr/local/bin/playtest-web", "release", "--project", "kanapals"],
+    "argv": ["/usr/local/bin/playtest-web", "release", "--project", "example-app"],
     "timeoutSeconds": 60
   }
 }
 ```
 
-| Step      | Exit 0                                                                       | Exit 10                                                                  |
-| --------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `claim`   | the server answers on its port; the same session again: nothing changed      | every port of the range is in use, or the target is not one of `targets` |
-| `renew`   | the expiry moved forward (never back), also while the server is down         | the session holds no claim (released, or it expired)                     |
-| `push`    | the claim is this session's and this worktree's, and the server runs (again) | the session holds no claim, or its claim is for another worktree         |
-| `release` | the server is stopped and the port free; also with no claim, and run again   | (never)                                                                  |
+| Step      | Exit 0                                                                       | Exit 10                                                                                                               |
+| --------- | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `claim`   | the server listens on its port; the same session again: nothing changed      | every port of the range is in use, the target is not one of `targets`, or the session's claim is for another worktree |
+| `renew`   | the expiry moved forward (never back), also while the server is down         | the session holds no claim (released, or it expired)                                                                  |
+| `push`    | the claim is this session's and this worktree's, and the server runs (again) | the session holds no claim, or its claim is for another worktree                                                      |
+| `release` | the server is stopped and the port free; also with no claim, and run again   | (never)                                                                                                               |
 
-Any other exit is a failure (a bad project file, a server that does not answer in `readySeconds`, a lock another
-step held for 30 s). `push` is the guard and goes first; a project that needs more per round (a database
-migration) adds its own step after it, an installed script of its own, never a command from the worktree.
+Any other exit is a failure (a bad project file, a server that does not listen in `readySeconds`, a server that
+listens beyond loopback or beside another program on its port, a lock another step held for 30 s, a server that
+did not stop: the claim is then kept so the next `release` finds it). `push` is the guard and goes first; a project
+that needs more per round (a database migration) adds its own step after it, an installed script of its own, never a
+command from the worktree.
 
 `push` prints the server's address, `url: http://localhost:<port>/`, which the agent sees in the round's answer.
 `playtest-web status --project NAME` lists the project's claims on the machine (session, address, running, minutes
@@ -110,7 +112,10 @@ agent with `preview_open`, the person from the thread's browser. On web and mobi
 host; on desktop it loads locally through the preview tunnel, and the port can be forwarded from the thread's
 **Servers** list or **Forwarded ports** ([remote access](../../docs/user/remote-access.md#browser-on-a-remote-environment)).
 So it works from any linked device, and the port never has to be open on the network: give the server
-`--hostname 127.0.0.1` (or its tool's option) where it would listen on every address.
+`--hostname 127.0.0.1` (or its tool's option) where it would listen on every address. The kit checks it: the server
+is ready when a process of the claim listens on the port, and only on loopback (`127.0.0.1`, `::1`); a server that
+listens on another address (`0.0.0.0`, `::`), or another program on the same port, fails `claim` (or `push`) and is
+stopped.
 
 ## How it holds up
 
@@ -121,13 +126,23 @@ The steps follow [What every step must survive](../../docs/fork/playtest.md#what
   supervisor starts the dev server in the worktree and stays with it.
 - **A mark, not a pid.** Every process of a claim carries a random mark in its environment
   (`PLAYTEST_WEB_CLAIM`). "Running" and "stop" look for that mark among the user's processes, so a reused pid,
-  another project's server or a child that left the process group is never mistaken; nothing is killed by name.
+  another project's server or a child that left the process group is never mistaken; nothing is killed by name. A
+  signal goes through a handle on the process (a pidfd), taken before the mark is read again, so a pid given to
+  another process between the look and the signal gets nothing, and "stopped" waits on those handles. A daemon the
+  dev server starts (a build daemon, a file watcher) carries the mark too and stops with it.
+- **Its own environment.** The supervisor runs with the step's environment; the env file reaches only the server,
+  so nothing in it (`XDG_STATE_HOME`, `HOME`) moves the supervisor's state folder. The server stops when its
+  supervisor ends (killed), so the lease never has nobody to end it.
 - **One lock per project.** Every step and the supervisor change claims only under
   `<state>/<project>/lock`, so a step a crashed T3 left running and the `release` that follows never both act.
   Claims are files, `<state>/<project>/claims/<session>.json` (`<state>`: `$XDG_STATE_HOME/playtest-web`, else
   `~/.local/state/playtest-web`), written whole and renamed into place; the server's log is beside them in `logs/`.
 - **It expires by itself.** The supervisor stops the server and frees the port once `leaseMinutes` pass with no
-  renew (T3 gone, the machine asleep and back); the next `claim` also ends an expired claim it finds.
+  renew (T3 gone, the machine asleep and back); the next `claim` also ends an expired claim it finds. A claim is
+  removed only once its server stopped: an end whose stop failed keeps the record (and its mark) and is tried again.
+- **One port, one claim.** A port is picked under a lock of all the user's projects and is never one another
+  project's claim names, so two projects whose ranges meet never start on the same port.
 - **Old state.** A claim of another session is never taken over: the next port is used, or `claim` exits 10. A
-  record that does not read (a hand edit) counts as no claim. A server that died between rounds keeps its port
-  (`renew` says so); the next `push` starts it again.
+  record that does not read (a hand edit) counts as no claim; one with a field of the wrong kind counts as expired
+  (its server, found by its mark, is stopped), so it never blocks the project. A server that died between rounds
+  keeps its port (`renew` says so); the next `push` starts it again.

@@ -97,19 +97,25 @@ def load(name):
 def read_env_file(path, worktree):
     """KEY=VALUE lines (blank lines and # comments aside), no shell, no quotes taken off. The file must be outside
     the worktree, a plain file (no link), owned by root or by the user who runs the step, and not writable by others,
-    so the agent cannot swap it from the worktree."""
-    real = os.path.realpath(path)
+    so the agent cannot swap it from the worktree. Where it is is checked by the file opened (its folders' links may
+    change between a check by name and the open), and the open never waits (O_NONBLOCK: a FIFO is refused, not read)."""
     tree = os.path.realpath(worktree) + os.sep
-    if real.startswith(tree):
+    if os.path.realpath(path).startswith(tree):
         raise ConfigError(f'{path}: the env file must not be in the worktree (the agent edits it)')
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     except OSError as e:
         raise ConfigError(f'{path}: cannot be read ({e.strerror or e})') from None
     with os.fdopen(fd, 'rb') as f:
         st = os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode):
             raise ConfigError(f'{path}: not a plain file')
+        try:
+            opened = os.readlink(f'/proc/self/fd/{f.fileno()}')
+        except OSError as e:
+            raise ConfigError(f'{path}: where the file opened is cannot be read ({e.strerror or e})') from None
+        if (opened + os.sep).startswith(tree) or not os.path.isabs(opened):
+            raise ConfigError(f'{path}: the env file must not be in the worktree (the agent edits it)')
         if st.st_uid not in (OWNER_UID, os.geteuid()) or st.st_mode & 0o022:
             raise ConfigError(f'{path}: must be owned by root or this user and not writable by group or others')
         raw = f.read(MAX_ENV_BYTES + 1)

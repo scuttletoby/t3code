@@ -17,15 +17,12 @@ PROJECT = '/etc/fork-kit/playtest-web/demo.json'
 class Install(fx.FakeHost):
     KIT_DIR, INSTALLER = KIT, os.path.join(KIT, 'sbin', 'playtest-web-install')
 
-    def test_install_links_the_command_and_writes_no_project_file(self):
+    def test_install_writes_no_project_file(self):
+        """The links, the copy and the self-check are the shared contract's (kit_install.test.py, PlaytestWeb); the
+        project files are the owner's alone."""
         code, _, err = self.install()
         self.assertEqual(code, 0, err)
-        self.assertTrue(os.path.islink(self.path('/usr/local/bin/playtest-web')))
-        version = self.version()
-        for name in ('bin/playtest-web', 'lib/playtestweb/steps.py', 'common/machine_file.py', 'project.example.json'):
-            self.assertTrue(os.path.isfile(os.path.join(version, name)), name)
         self.assertFalse(os.path.exists(self.path('/etc/fork-kit/playtest-web')))
-        self.assertEqual(self.run_main('self-check')[0], 0)
 
     def test_uninstall_leaves_the_owners_project_files(self):
         self.assertEqual(self.install()[0], 0)

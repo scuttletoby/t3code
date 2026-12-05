@@ -5,7 +5,7 @@ The kit reads the project file at its fixed folder; a test points config.CONFIG_
 folder, owned by the user who runs it (config.OWNER_UID). The steps run in this process (steps.main with an
 environment of the test's own, as T3 would pass it); the supervisor a claim starts is a real process of the kit's
 bin/playtest-web, in its own session, as on a host. Every server a test starts is stopped by its mark at the end."""
-import contextlib, io, json, os, shutil, signal, socket, sys, tempfile, time, unittest, urllib.request
+import contextlib, io, json, os, shutil, signal, socket, subprocess, sys, tempfile, time, unittest, urllib.request
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -18,13 +18,14 @@ from playtestweb import config, procs, state, steps  # noqa: E402,F401
 SESSION, OTHER = 'pt_abcdefgh23', 'pt_zyxwvuts72'
 
 # The dev server: answers / with the worktree's index.html (read again on every request, like a hot-reload server)
-# and /env with the environment the kit gave it.
+# and /env with the environment the kit gave it. Listens on 127.0.0.1, or on the address given after the port.
 DEV_SERVER = '''
 import http.server, json, os, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/env':
-            body = json.dumps({k: os.environ.get(k) for k in ('PORT', 'GREETING', 'PLAYTEST_WEB_CLAIM')}).encode()
+            body = json.dumps({k: os.environ.get(k) for k in ('PORT', 'GREETING', 'PLAYTEST_WEB_CLAIM',
+                                                              'XDG_STATE_HOME')}).encode()
         else:
             with open('index.html', 'rb') as f:
                 body = f.read()
@@ -33,7 +34,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
     def log_message(self, *a):
         pass
-http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+http.server.HTTPServer((sys.argv[2] if len(sys.argv) > 2 else '127.0.0.1', int(sys.argv[1])), H).serve_forever()
 '''
 
 
@@ -92,13 +93,13 @@ class Temp(unittest.TestCase):
             f.write(text)
         os.chmod(path, mode)
 
-    def write_project(self, **over):
+    def write_project(self, name='demo', **over):
         data = {'version': 1, 'command': [sys.executable, '-I', self.server, '{port}'],
                 'ports': {'from': self.base, 'to': self.base + self.PORTS - 1}, 'targets': ['web'],
                 'leaseMinutes': 30, 'readySeconds': 15}
         data.update(over)
         data = {k: v for k, v in data.items() if v is not None}
-        self.write(os.path.join(self.etc, 'demo.json'), json.dumps(data))
+        self.write(os.path.join(self.etc, f'{name}.json'), json.dumps(data))
 
     def env(self, session=SESSION, worktree=None, step='claim', target='web', round_='0'):
         return {'HOME': self.tmp, 'XDG_STATE_HOME': os.path.join(self.tmp, 'state'),
@@ -107,7 +108,7 @@ class Temp(unittest.TestCase):
                 'T3_PLAYTEST_STEP': step, 'T3_PLAYTEST_ROUND': round_, 'T3_PLAYTEST_PROJECT': 'p1',
                 'T3_PLAYTEST_THREAD': 't1', 'T3_PLAYTEST_NOTE': ''}
 
-    def step(self, name, session=SESSION, cwd=None, **kw):
+    def step(self, name, session=SESSION, cwd=None, project='demo', **kw):
         """(exit code, stdout, stderr) of one step, run as T3 runs it: in the worktree (claim, push) or in T3's own
         folder (renew, release), with the session's facts in the environment."""
         out, err = io.StringIO(), io.StringIO()
@@ -117,7 +118,7 @@ class Temp(unittest.TestCase):
         os.chdir(cwd)
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = steps.main([name, '--project', 'demo'], env=self.env(session, step=name, **kw))
+                code = steps.main([name, '--project', project], env=self.env(session, step=name, **kw))
         finally:
             os.chdir(old)
         return code, out.getvalue(), err.getvalue()
@@ -144,6 +145,32 @@ class Temp(unittest.TestCase):
         self.assertTrue(wait_until(lambda: not steps.running(rec) and self.record(session).get('exited') is not None))
         self.assertFalse(procs.answers(rec['port']))
 
+    @contextlib.contextmanager
+    def v6_listener(self, port):
+        """A program that listens on [::1]:`port` only (skips the test on a host without IPv6)."""
+        with socket.socket(socket.AF_INET6) as s:
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(('::1', port))
+            except OSError as e:
+                raise unittest.SkipTest(f'no IPv6 loopback here ({e})') from None
+            s.listen()
+            yield
+
+    def marked_process(self, mark):
+        """A process of this user that carries `mark` (as a server a claim started would), stopped at the end."""
+        p = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)'],
+                             env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), procs.MARK: mark})
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.assertTrue(wait_until(lambda: procs.marked(mark) == [p.pid]))
+        return p
+
     def stop_everything(self):
-        for rec in self.store.all():
-            procs.stop(rec.get('mark'), grace=1)
+        root = state.root(self.env())
+        for project in os.listdir(root) if os.path.isdir(root) else ():
+            if not os.path.isdir(os.path.join(root, project, 'claims')):
+                continue
+            for rec in state.Store(self.env(), project).all():
+                procs.stop(rec.get('mark'), grace=1)
