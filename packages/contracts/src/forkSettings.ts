@@ -39,6 +39,7 @@ import {
   PlacementNeedsFromSettingsFile,
   PlacementNeedsPatch,
   PlacementNeedsProjectPatch,
+  PLACEMENT_WEIGHTS_MAX,
   PlacementSettingsFromSettingsFile,
   PlacementSettingsPatch,
 } from "./placement.ts";
@@ -296,7 +297,7 @@ export type ForkPatchRule =
   | "replace"
   | "merge-fields"
   | { readonly mergeEntries: Readonly<Record<string, unknown>> }
-  | { readonly replaceEntries: { readonly maxEntries?: number } }
+  | { readonly replaceEntries: { readonly maxEntries?: number; readonly emptyClears?: true } }
   | { readonly fields: Readonly<Record<string, ForkPatchRule>> };
 
 /** One rule per fork patch field. */
@@ -337,8 +338,14 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   // one wins. The patch has no defaults, so a save that leaves out `mode` or `allow` is refused.
   modelPolicy: "replace",
   // A field left out keeps its value. Over a kept unreadable value only a save of every field is
-  // taken (it replaces the text); the save check refuses a partial one (forkSettingsPatch.ts).
-  placement: "merge-fields",
+  // taken (it replaces the text); the save check refuses a partial one, and a save whose
+  // `unreadable` is not the stored text (a stale window's, forkSettingsPatch.ts). One weight per
+  // machine, so two windows setting different machines keep both (`null` removes one, `{}` all).
+  placement: {
+    fields: {
+      weights: { replaceEntries: { maxEntries: PLACEMENT_WEIGHTS_MAX, emptyClears: true } },
+    },
+  },
   placementNeeds: "replace",
   // One orchestrator per project entry, so two people setting different projects keep both; two
   // saves of the same project, the last one wins.
