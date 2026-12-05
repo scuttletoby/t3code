@@ -25,7 +25,8 @@ const KEYS = [
  * posted before the listing (older than the base commit that adds it): agents have posted overrides as the owner's
  * login, and listed, each would clear older reports and pass the round cap (review_config.py OPTIONAL says the same).
  */
-const OPTIONAL = ["override_authors"];
+/** pin_only: the lenses of a change that only moves the fork CI pin; review_config.py OPTIONAL says more. */
+const OPTIONAL = ["override_authors", "pin_only"];
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/u;
 const MAX_OVERRIDE_AUTHORS = 20;
 const RULE_KEYS = ["name", "weight", "paths", "lenses"];
@@ -402,6 +403,24 @@ function overrideAuthorsOk(raw: unknown, problems: string[]): void {
   }
 }
 
+/** review_config._pin_only: at least one lens, each declared, each lens once as the gate reads names. */
+function pinOnlyOk(raw: unknown, declared: ReadonlySet<string>, problems: string[]): void {
+  if (!keysOk(raw, ["lenses"], "pin_only", problems)) return;
+  const names = raw.lenses;
+  if (has(raw, "lenses") && (!Array.isArray(names) || names.length === 0)) {
+    problems.push(`pin_only.lenses is ${show(names)}: must be a non-empty list of lens names`);
+    return;
+  }
+  const good = (Array.isArray(names) ? names : []).filter((n): n is string =>
+    lensNameOk(n, "pin_only.lenses:", problems),
+  );
+  for (const n of good)
+    if (!declared.has(n))
+      problems.push(`pin_only.lenses: ${JSON.stringify(n)} has no entry in lenses`);
+  if (new Set(good.map(lensKey)).size !== good.length)
+    problems.push("pin_only.lenses names one lens twice");
+}
+
 /** review_config._shadowed: a rule above another that takes paths the lower one names with fewer lenses. */
 function shadowed(rules: ReadonlyArray<Rule>): string[] {
   const out: string[] = [];
@@ -455,6 +474,7 @@ export function reviewBlockProblems(obj: unknown): string[] {
   const rules = has(obj, "rules") ? rulesOf(obj.rules, declared, mins, problems) : [];
   if (has(obj, "rounds")) roundsOk(obj.rounds, declared, problems);
   overrideAuthorsOk(has(obj, "override_authors") ? obj.override_authors : [], problems);
+  if (has(obj, "pin_only")) pinOnlyOk(obj.pin_only, declared, problems);
   if (obj.mode !== "shadow") problems.push(...shadowed(rules));
   return problems;
 }
