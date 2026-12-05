@@ -54,17 +54,57 @@ checked.
 `fetch-depth: 0`, the whole history), as a GitHub-hosted job does.
 
 Long-lived runners can keep the `.git` a trusted job left instead: see [As a job-started hook](#as-a-job-started-hook-heal).
+Or keep only the object store, after any job: see [Keep the object store](#keep-the-object-store).
 
 **Where it is not needed:** a runner whose disk does not outlive the job. In this fork that is every GitHub-hosted
 job and the fleet runners `fork-tests.yml` routes jobs to: one-job (JIT) runners of trusted runs, each started from a
 fresh copy that is removed afterwards (`.github/fork-fleet.md`). `fork-pr-queue.yml`'s `queue` job does reuse its
 disk, but it takes no `pull_request` job and its git runs only in its own checked cache (`../pr-queue/README.md`).
 
-| Input  | Default | Meaning                                                              |
-| ------ | ------- | -------------------------------------------------------------------- |
-| `path` | `.`     | the checkout path or paths (actions/checkout's `path`), one per line |
+| Input          | Default | Meaning                                                              |
+| -------------- | ------- | -------------------------------------------------------------------- |
+| `path`         | `.`     | the checkout path or paths (actions/checkout's `path`), one per line |
+| `keep-objects` | empty   | `true`: keep the git object store ([below](#keep-the-object-store))  |
 
 No outputs. A refusal fails the step, so the checkout and every later step do not run.
+
+## Keep the object store
+
+Opt-in. With `keep-objects: true`, or `FORK_CI_GIT_CLEAN_KEEP_OBJECTS=true` in the runner's environment (its `.env`:
+to try it on one runner; the input wins when it is set), the wipe keeps each checkout path's git object store and
+removes everything else. actions/checkout then reuses the objects and fetches only what is new.
+
+- **Kept:** in `<path>/.git/objects`, loose objects (`xx/<rest of the id>`) and each `pack/pack-<id>.pack` with its
+  `.idx`, plain files only.
+- **Removed:** every other file of the workspace (tracked, untracked, ignored), and in `.git` everything else: config,
+  hooks (the samples too), info (exclude, attributes, sparse-checkout, grafts), refs and packed-refs, index, every
+  lock file, logs, worktrees, modules, `objects/info` (alternates, commit-graph), multi-pack-index, bitmaps, `.rev`,
+  `.promisor`, `.keep`, temporary packs, symlinks.
+- **Written new:** a `config` with `core` (format version, `filemode`, `bare`, `logallrefupdates`; the sha256 object
+  format when the old one had it) and `remote.origin` (the old url, which must be one checkout writes, and the default
+  fetch refspec); `HEAD` detached at the old HEAD's commit; and `refs/git-clean/<commit>` for HEAD and each old
+  `refs/remotes/*` tip. A fetch offers only refs as what it already has (not a detached HEAD), so without them the
+  checkout would fetch everything again. They are no branch, tag or remote-tracking ref, but `git log --all` and
+  `git for-each-ref` list them.
+
+actions/checkout finds a `.git` with its own url and takes its reuse path: `git clean -ffdx`, `git reset --hard HEAD`
+(it writes the old commit's files once more), the fetch (only what is new) and the checkout of the new commit.
+
+**Wiped whole instead** (the next checkout fetches everything, as without the input): a `.git` that is not a folder;
+a shallow clone (checkout's default `fetch-depth: 1`: the mode gains only with `fetch-depth: 0`); a partial clone
+(`filter`); one with `commondir`, grafts, alternates or `info/attributes`; one without `HEAD`, `config` or `objects`
+(half deleted); an origin url checkout does not write; a HEAD that is no commit it holds; and every `.git` while
+`.<workspace>.git-clean-wiping` is there (a wipe that stopped half-way). A `.git` on no checkout path goes too.
+
+**Accepted risk: the kept objects are trusted as they are.** git does not hash an object again when it reads one. A
+job that rewrites an object file (the blob of a file of the default branch, say) changes what the next checkout
+writes, and the fetch does not notice: it fetches only what the kept refs do not reach already. Only `git fsck`
+(which hashes every object) would see it, and that costs most of what the mode saves. So keep-objects removes what an
+ordinary job leaves (a hook, a config key, a file, a ref, a lock, an index flag), not what a job that sets out to
+attack the next one writes. Such a job can do as much without it: it runs as the runner user, who owns the runner
+folder (see "Not a boundary against a malicious job" under heal). Use it where pull request jobs come from people
+with write access only, as for heal. An object a job deleted makes the checkout fail (a missing object), not write
+other files; run once with `keep-objects: false` (or empty the workspace) to start again.
 
 ## As a job-started hook (`heal`)
 
@@ -210,6 +250,12 @@ The refusal says what to do either way: a key an earlier job left needs git-clea
   mount, a subvolume) repeats on every run until a person fixes it; it never removes anything it refused.
 - **Stops half-way:** a delete that fails stops the step red, so no checkout runs on a half-empty workspace. The next
   run removes what is left, at any depth.
+- **keep-objects, runs again:** with no checkout in between, the same objects, HEAD and `refs/git-clean/*` stay (no
+  remote branch is left to read, so its own refs are kept). **Stops half-way:** the wiping file stays until the new
+  `.git` is written, so the next run wipes everything. Without it (the folder above the workspace not writable), a
+  `.git` cut off half-way lacks its `config` or `HEAD` and is wiped whole, or has both and is kept again.
+- **keep-objects, another repository** at a checkout path: its objects stay, and actions/checkout, seeing another
+  url, empties the folder itself and fetches from nothing.
 - **Old workspace** (from before git-clean, or any earlier job): emptied like any other; a `.git` in it never reaches
   a checkout.
 - **Empty workspace:** passes; the actions' own check (`--require`) then refuses a missing `.git`.

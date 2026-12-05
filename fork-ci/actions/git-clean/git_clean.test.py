@@ -1482,6 +1482,255 @@ class Heal(Base):
         self.assertFalse(os.path.lexists(G.wiping(self.ws)))
 
 
+class KeepObjects(Base):
+    """prepare --keep-objects: the object store of each checkout path's .git stays, so the next checkout fetches only
+    what is new; a hook, the config, refs, the index, locks and every file of the work tree go. One test a behaviour."""
+
+    URL = 'https://github.com/owner/repo'
+
+    def used(self, path='.'):
+        """A checkout the way a pull request job leaves it: one commit packed and one loose, remote branch tips, a
+        branch and a tag, a planted hook and config key, an untracked and an ignored file, locks and a worktree."""
+        repo = self.checkout(path)
+        git(repo, 'gc', '-q')
+        with open(os.path.join(repo, 'b.txt'), 'w') as f:
+            f.write('b\n')
+        git(repo, 'add', 'b.txt')
+        git(repo, 'commit', '-q', '-m', 'b')
+        git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+        git(repo, 'update-ref', 'refs/remotes/origin/old', 'HEAD~1')
+        git(repo, 'tag', 'v1', 'HEAD~1')
+        git(repo, 'branch', 'topic')
+        dot = os.path.join(repo, '.git')
+        os.makedirs(os.path.join(dot, 'hooks'), exist_ok=True)
+        hook = os.path.join(dot, 'hooks', 'post-checkout')
+        with open(hook, 'w') as f:
+            f.write(f'#!/bin/sh\n{self.touch_cmd()}\n')
+        os.chmod(hook, 0o755)
+        self.plant(repo, ('core.fsmonitor', self.touch_cmd()))
+        os.makedirs(os.path.join(dot, 'info'), exist_ok=True)
+        with open(os.path.join(dot, 'info', 'exclude'), 'a') as f:
+            f.write('ignored.txt\n')
+        os.makedirs(os.path.join(dot, 'worktrees', 'wt'))
+        for name in ('untracked.txt', 'ignored.txt', '.git/index.lock', '.git/packed-refs.lock',
+                     '.git/worktrees/wt/gitdir', '.git/objects/pack/tmp_pack_x', '.git/objects/info/commit-graph'):
+            path = os.path.join(repo, *name.split('/'))
+            if os.path.lexists(path):
+                os.remove(path)   # gc writes a read-only commit-graph
+            with open(path, 'w') as f:
+                f.write('x\n')
+        if os.path.exists(self.marker):
+            os.remove(self.marker)
+        return repo
+
+    @staticmethod
+    def objects(dot):
+        """The object files of `dot`: loose objects and pack/idx pairs."""
+        found = []
+        for root, _, files in os.walk(os.path.join(dot, 'objects')):
+            for f in files:
+                rel = os.path.relpath(os.path.join(root, f), dot)
+                if re.fullmatch(r'objects/[0-9a-f]{2}/[0-9a-f]{38}|objects/pack/pack-[0-9a-f]{40}\.(pack|idx)', rel):
+                    found.append(rel)
+        return sorted(found)
+
+    def keep(self, *paths):
+        code, out = self.run_cli('prepare', *(x for p in (paths or ('.',)) for x in ('--path', p)), '--keep-objects')
+        self.assertEqual(code, 0, out)
+        return out
+
+    def test_a_hook_goes(self):
+        repo = self.used()
+        self.keep()
+        self.assertFalse(os.path.lexists(os.path.join(repo, '.git', 'hooks')))
+        git(repo, 'checkout', '-q', '-B', 'main', 'HEAD')   # what the checkout runs: no hook, no fsmonitor
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_the_config_is_new_and_minimal(self):
+        repo = self.used()
+        self.keep()
+        self.assertEqual(G.entries(os.path.join(repo, '.git', 'config'), {'PATH': os.environ['PATH']}), [
+            ('core.repositoryformatversion', '0'), ('core.filemode', 'true'), ('core.bare', 'false'),
+            ('core.logallrefupdates', 'true'), ('remote.origin.url', self.URL),
+            ('remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')])
+        self.assertEqual(self.run_cli('check', '--path', '.', '--require')[0], 0)
+
+    def test_tracked_untracked_and_ignored_files_go(self):
+        repo = self.used()
+        self.keep()
+        self.assertEqual(os.listdir(repo), ['.git'])
+        self.assert_outside_kept()
+
+    def test_index_locks_info_logs_and_worktrees_go(self):
+        repo = self.used()
+        self.keep()
+        dot = os.path.join(repo, '.git')
+        self.assertEqual(sorted(os.listdir(dot)), ['HEAD', 'config', 'objects', 'refs'])
+        self.assertEqual(sorted(os.listdir(os.path.join(dot, 'objects', 'pack'))),
+                         sorted(os.path.basename(p) for p in self.objects(dot) if p.startswith('objects/pack/')))
+        self.assertFalse(os.path.lexists(os.path.join(dot, 'objects', 'info')))
+
+    def test_objects_are_kept(self):
+        repo = self.used()
+        dot = os.path.join(repo, '.git')
+        before, head, old = self.objects(dot), git(repo, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'HEAD~1')
+        self.assertTrue(any('/pack/' in p for p in before) and any('/pack/' not in p for p in before), before)
+        self.assertIn('kept the git objects of .', self.keep())
+        self.assertEqual(self.objects(dot), before)
+        self.assertEqual(git(repo, 'rev-parse', '--symbolic-full-name', 'HEAD'), 'HEAD')   # detached
+        self.assertEqual(git(repo, 'rev-parse', 'HEAD'), head)
+        self.assertEqual(git(repo, 'for-each-ref', '--format=%(refname)').split(),
+                         sorted([f'refs/git-clean/{head}', f'refs/git-clean/{old}']))   # no branch, tag or remote
+        git(repo, 'fsck', '--no-dangling')
+
+    def test_the_checkout_fetches_only_what_is_new(self):
+        """actions/checkout's reuse path: the url matches, HEAD is detached, clean and reset pass; the fetch then
+        offers the kept tips and gets only the new commit's objects. A checkout from nothing gets them all."""
+        repo = self.used()
+        remote = os.path.join(self.d, 'remote.git')
+        git(self.d, 'clone', '-q', '--bare', repo, remote)
+        work = os.path.join(self.d, 'work')
+        git(self.d, 'clone', '-q', remote, work)
+        with open(os.path.join(work, 'c.txt'), 'w') as f:
+            f.write('c\n')
+        git(work, 'add', 'c.txt')
+        git(work, 'commit', '-q', '-m', 'c')
+        git(work, 'push', '-q', 'origin', 'HEAD:main')
+        self.keep()
+        self.assertEqual(git(repo, 'config', '--local', '--get', 'remote.origin.url'), self.URL)
+        git(repo, 'clean', '-ffdx')
+        git(repo, 'reset', '--hard', 'HEAD')
+
+        def fetch(at):
+            out = subprocess.run(['git', '-c', f'url.file://{remote}.insteadOf={self.URL}', 'fetch', '--progress',
+                                  '--prune', 'origin', '+refs/heads/*:refs/remotes/origin/*',
+                                  '+refs/tags/*:refs/tags/*'], cwd=at, env=GIT_ENV, text=True, capture_output=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return int(re.search(r'Total (\d+)', out.stderr).group(1))
+
+        self.assertLessEqual(fetch(repo), 3)   # c.txt's blob, its tree, its commit
+        git(repo, 'checkout', '-q', '--force', '-B', 'main', 'refs/remotes/origin/main')
+        self.assertEqual(sorted(os.listdir(repo)), ['.git', 'a.txt', 'b.txt', 'c.txt'])
+        fresh = os.path.join(self.d, 'fresh')
+        git(self.d, 'init', '-q', fresh)
+        git(fresh, 'remote', 'add', 'origin', self.URL)
+        self.assertGreaterEqual(fetch(fresh), 9)
+
+    def test_a_half_deleted_git_falls_back_to_the_full_wipe(self):
+        for case in ('HEAD', 'config', 'objects', 'marker', 'head-no-commit'):
+            with self.subTest(case):
+                repo = self.used()
+                dot = os.path.join(repo, '.git')
+                if case == 'marker':   # an earlier wipe stopped half-way
+                    with open(G.wiping(self.ws), 'w'):
+                        pass
+                elif case == 'head-no-commit':
+                    with open(os.path.join(dot, 'HEAD'), 'w') as f:
+                        f.write('1' * 40 + '\n')
+                else:
+                    self.rm(os.path.join(dot, case)) if case == 'objects' else os.remove(os.path.join(dot, case))
+                out = self.keep()
+                self.assertNotIn('kept the git objects', out)
+                self.assertEqual(os.listdir(self.ws), [])
+                self.assertFalse(os.path.lexists(G.wiping(self.ws)))
+                self.assert_outside_kept()
+
+    def test_what_is_not_a_whole_full_clone_is_wiped_whole(self):
+        def shallow(dot):
+            with open(os.path.join(dot, 'shallow'), 'w') as f:
+                f.write(git(os.path.dirname(dot), 'rev-parse', 'HEAD') + '\n')
+
+        def alternates(dot):
+            with open(os.path.join(dot, 'objects', 'info', 'alternates'), 'w') as f:
+                f.write(self.outside + '\n')
+
+        def partial(dot):
+            self.plant(os.path.dirname(dot), ('remote.origin.promisor', 'true'))
+
+        def other_url(dot):
+            git(os.path.dirname(dot), 'config', 'remote.origin.url', 'ext::sh -c touch% /tmp/x')
+
+        def link(dot):
+            os.rename(dot, os.path.join(self.outside, 'moved.git'))
+            os.symlink(os.path.join(self.outside, 'moved.git'), dot)
+
+        for change in (shallow, alternates, partial, other_url, link):
+            with self.subTest(change.__name__):
+                repo = self.used()
+                change(os.path.join(repo, '.git'))
+                self.assertNotIn('kept the git objects', self.keep())
+                self.assertEqual(os.listdir(self.ws), [])
+                self.rm(os.path.join(self.outside, 'moved.git'))
+                self.assert_outside_kept()
+
+    def test_a_workspace_that_is_no_repository_is_emptied(self):
+        os.makedirs(os.path.join(self.ws, 'sub'))
+        with open(os.path.join(self.ws, 'sub', 'f'), 'w') as f:
+            f.write('x')
+        self.keep()
+        self.assertEqual(os.listdir(self.ws), [])
+
+    def test_a_symlink_in_the_object_store_is_removed_not_followed(self):
+        repo = self.used()
+        dot = os.path.join(repo, '.git')
+        before = self.objects(dot)
+        loose = next(p for p in before if '/pack/' not in p)
+        fake = os.path.join(dot, *loose.split('/'))[:-1] + ('0' if loose[-1] != '0' else '1')
+        os.symlink(os.path.join(self.outside, 'keep'), fake)
+        pack = os.path.join(dot, 'objects', 'pack', 'pack-' + '0' * 40)
+        os.symlink(os.path.join(self.outside, 'keep'), pack + '.pack')
+        with open(pack + '.idx', 'w') as f:
+            f.write('x')
+        self.keep()
+        self.assertFalse(os.path.lexists(fake))
+        self.assertEqual(self.objects(dot), before)   # the idx whose pack is a symlink goes too
+        self.assert_outside_kept()
+
+    def test_runs_twice(self):
+        repo = self.used()
+        self.keep()
+        dot = os.path.join(repo, '.git')
+        first = (self.objects(dot), git(repo, 'rev-parse', 'HEAD'), git(repo, 'for-each-ref'))
+        self.keep()
+        self.assertEqual((self.objects(dot), git(repo, 'rev-parse', 'HEAD'), git(repo, 'for-each-ref')), first)
+
+    def test_each_checkout_path_keeps_its_own_and_other_repositories_go(self):
+        a, b, c = self.used('a'), self.used('b'), self.used('c')
+        heads = {p: git(p, 'rev-parse', 'HEAD') for p in (a, b)}
+        self.keep('a', 'b')
+        self.assertEqual(sorted(os.listdir(self.ws)), ['a', 'b'])
+        for p in (a, b):
+            self.assertEqual((os.listdir(p), git(p, 'rev-parse', 'HEAD')), (['.git'], heads[p]))
+
+    def test_without_it_the_whole_workspace_goes(self):
+        self.used()
+        self.assertEqual(self.run_cli('prepare', '--path', '.')[0], 0)
+        self.assertEqual(os.listdir(self.ws), [])
+
+    def test_the_action_input_and_the_runner_variable(self):
+        with open(os.path.join(HERE, 'action.yml'), encoding='utf-8') as fh:
+            run = fh.read().split('      run: |\n', 1)[1]
+        script = '\n'.join(line[8:] for line in run.splitlines())
+        stub = os.path.join(self.d, 'stub')
+        os.makedirs(stub)
+        with open(os.path.join(stub, 'git_clean.py'), 'w') as f:
+            f.write('import sys\nprint(" ".join(sys.argv[1:]))\n')
+        keep = 'prepare --path . --keep-objects'
+        for given, runner, want in (('', None, 'prepare --path .'), ('true', None, keep), ('', 'true', keep),
+                                    ('false', 'true', 'prepare --path .'), ('yes', None, None)):
+            with self.subTest(given=given, runner=runner):
+                env = {'PATH': os.environ['PATH'], 'GITHUB_ACTION_PATH': stub, 'CHECKOUT_PATH': '.',
+                       'KEEP_OBJECTS': given, **({'FORK_CI_GIT_CLEAN_KEEP_OBJECTS': runner} if runner else {})}
+                r = subprocess.run(['bash', '-c', script], env=env, text=True, capture_output=True)
+                if want is None:
+                    self.assertEqual(r.returncode, 2, r.stdout)
+                else:
+                    self.assertEqual((r.returncode, r.stdout.strip()), (0, want), r.stderr)
+
+    def assert_outside_kept(self):
+        Wipe.assert_outside_kept(self)
+
+
 class FixedGitConfig(Base):
     """Every fork-ci git call that reads a checkout runs with no global or system config and the safe flags: a broken
     global/system config (any key in it would be read) breaks nothing, a planted fsmonitor runs nothing."""
