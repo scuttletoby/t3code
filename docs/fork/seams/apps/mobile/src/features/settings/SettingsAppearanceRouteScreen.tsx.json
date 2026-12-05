@@ -1,0 +1,7 @@
+{
+  "why": "The assistant texting look's switch on the phone (#879 item 18; fork/assistantLook/ForkAssistantLookSection.tsx): one section on the Appearance page after upstream's last section. The switch is per device and kept in the fork's own store, so upstream's mobile preferences are untouched.",
+  "added": [
+    "import { ForkAssistantLookSection } from \"../../fork/assistantLook/ForkAssistantLookSection\"; // Fork (assistant look)",
+    "<ForkAssistantLookSection />"
+  ]
+}

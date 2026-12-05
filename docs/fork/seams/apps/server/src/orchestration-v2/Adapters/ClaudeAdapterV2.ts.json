@@ -1,0 +1,32 @@
+{
+  "why": "MCP profiles part 2: a Claude thread's MCP profile is applied to its session (strict MCP mode or an allowlist of outside servers, from apps/server/src/fork/claudeMcpProfile.ts), is part of the live-query key, refuses the turn when it cannot be applied, and adds a PreToolUse hook (merged into the adapter's hooks) that refuses a call to a server outside the profile. Additions only; tested in apps/server/src/fork/claudeMcpProfile.adapter.test.ts. Background wait (F7, #1094): each task_notification is recorded in the ended-task memory of apps/server/src/fork/backgroundWait.ts, so a later t3_background_wait on that task answers it under \"ended\"; tested in apps/server/src/fork/backgroundWait.test.ts. Announced, role-thread questions (fork issue 808): an AskUserQuestion call from a thread that holds a role now (the assistant or a project orchestrator) is kept as an open owner question and answered at once with \"not answered yet\" (apps/server/src/fork/roleQuestionSeat.ts, on roleQuestionKeep.ts), so the thread does not wait for the owner; with roleQuestionsWait on (the default), no role, or anything failing, the call waits as upstream's does. One import, the seat made beside mcpProfiles, and two lines first in the AskUserQuestion branch of canUseTool. No model downgrade (fork issue 1647): apps/server/src/fork/claudeModelDowngrade.ts sets CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK on every query, makes a guard beside failStalledTurn, reads each SDK frame (a refusal fallback, or a reply from a model T3 never asked for after a refusal, stops the turn) and settles the turn failed with the reason in finalizeActiveTurn; one line each, tested in apps/server/src/fork/claudeModelDowngrade.adapter.test.ts.",
+  "added": [
+    "import * as ClaudeMcpProfile from \"../../fork/claudeMcpProfile.ts\";",
+    "readonly mcpProfileOptions?: ClaudeMcpProfile.ClaudeMcpProfilePlan[\"options\"];",
+    "...input.mcpProfileOptions,",
+    "mcpProfile: ClaudeMcpProfile.planKeyFor(mcpOverrides),",
+    "const mcpProfiles = yield* ClaudeMcpProfile.makeClaudeMcpProfiles;",
+    "// Fork: a profile that cannot apply refuses here, before the live process is replaced.",
+    "const mcpProfile = yield* mcpProfiles(turnInput.appThread, mcpOverrides);",
+    "const checkMcpProfile = ClaudeMcpProfile.checkClaudeSession(mcpProfile, mcpOverrides);",
+    "mcpProfileOptions: mcpProfile.options,",
+    "...input.mcpProfileOptions?.hooks,",
+    "Effect.tap(({ querySession }) => checkMcpProfile(querySession)),",
+    "import * as BackgroundWait from \"../../fork/backgroundWait.ts\"; // Fork: background wait (F7)",
+    "yield* BackgroundWait.remember(input.nativeThreadId, message); // Fork: background wait (F7)",
+    "import * as Downgrade from \"../../fork/claudeModelDowngrade.ts\"; // Fork: no model downgrade",
+    "Downgrade.turnFallbackOff(options); // Fork: no model downgrade",
+    "const downgrades = yield* Downgrade.make(modelCatalog, failStalledTurn, activeTurn); // Fork: no model downgrade",
+    "requested = downgrades.settle(requested); // Fork: no model downgrade",
+    "yield* downgrades.observe(context, liveQuery, message, input.replayed); // Fork: no model downgrade"
+  ],
+  "announced": {
+    "since": "2026-12-05",
+    "added": [
+      "import * as RoleQuestionSeat from \"../../fork/roleQuestionSeat.ts\"; // Fork: role-thread questions",
+      "const roleQuestions = yield* RoleQuestionSeat.make; // Fork: role-thread questions",
+      "const kept = yield* roleQuestions.claude(context, callbackOptions, toolInput); // Fork: role-thread questions",
+      "if (kept !== null) return kept; // Fork: role-thread questions"
+    ]
+  }
+}

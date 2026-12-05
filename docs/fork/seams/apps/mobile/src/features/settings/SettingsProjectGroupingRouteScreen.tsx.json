@@ -1,0 +1,7 @@
+{
+  "why": "The calm view's switch on the phone (#878 CAL5; fork/calmSidebar/ForkCalmHomeSettings.tsx): one section on the General page after upstream's Sidebar section. The switch is per device and kept in the fork's own store, so upstream's mobile preferences are untouched.",
+  "added": [
+    "import { ForkCalmHomeSettings } from \"../../fork/calmSidebar/ForkCalmHomeSettings\"; // Fork (calm sidebar)",
+    "<ForkCalmHomeSettings />"
+  ]
+}

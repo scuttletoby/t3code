@@ -1,0 +1,7 @@
+{
+  "why": "The thread header shows the thread's role badge, Assistant or Orchestrator (calm sidebar, #878 CAL3): one import and one element after upstream's linked-environment badge, hidden while the title is renamed; the badge and its rule are in fork/calmSidebar/ForkThreadRoleBadge.tsx.",
+  "added": [
+    "import { ForkThreadRoleBadge } from \"../fork/calmSidebar/ForkThreadRoleBadge\"; // Fork (calm sidebar)",
+    "{renamingTitle === null ? <ForkThreadRoleBadge threadRef={activeThreadRef} /> : null}"
+  ]
+}

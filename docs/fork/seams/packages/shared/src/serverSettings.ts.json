@@ -1,0 +1,9 @@
+{
+  "why": "A settings patch's fork fields are applied by forkSettingsPatch.ts, by the rules in forkSettings.ts.",
+  "added": [
+    "import { applyForkSettingsPatch, splitForkSettingsPatch } from \"./forkSettingsPatch.ts\";",
+    "const [forkPatch, upstreamPatch] = splitForkSettingsPatch(patch); // Fork: forkSettingsPatch.ts",
+    "} = upstreamPatch;",
+    "...applyForkSettingsPatch(current, forkPatch),"
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "why": "Fix for #846 (an upstream bug, not reported upstream). At a turn's end the ACP adapter caches the provider thread as active; usage and session info an agent (Kiro, Kimi) sends after the prompt settles re-send that snapshot session-scoped, which the server writes unguarded, so a race with the run's final write can leave an ended thread active. The cached snapshot is settled (idle) like the server's final write; a broken thread keeps upstream's error. One override line after upstream's status line, so no upstream line changes.",
+  "added": [
+    "// Fork: settled like the run's final write, since later usage updates re-send this.",
+    "...(threadDisposition === \"broken\" ? {} : { status: \"idle\" as const }),"
+  ]
+}

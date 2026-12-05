@@ -1,0 +1,7 @@
+{
+  "why": "The fork settings that read a bad value (null included) as off or a default can only be managed as a whole, since upstream refuses a path inside a setting that can be empty; the list of manageable settings stops at them (policy/forkManagedSettings.ts). A policy path inside one is still refused, as upstream does.",
+  "added": [
+    "import { FORK_WHOLE_MANAGED_SETTINGS } from \"./forkManagedSettings.ts\"; // Fork: lenient settings",
+    "if (FORK_WHOLE_MANAGED_SETTINGS.has(path)) return [[path, value]]; // Fork: lenient settings"
+  ]
+}

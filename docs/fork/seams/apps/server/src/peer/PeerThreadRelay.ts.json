@@ -1,0 +1,7 @@
+{
+  "why": "#977: a linked-thread read the peer refuses with 401 ends the link here the way an agent's call does (fork/peerLinkRevokeCheck.ts confirm): only when a fresh MCP session started right after, at the same address with the same token, is refused with 401 too, and only for the linked_at the refused read resolved. A 403 never ends it. Tested in apps/server/src/fork/peerLinkRevoke.reads.test.ts.",
+  "added": [
+    "import * as ForkRevokeCheck from \"../fork/peerLinkRevokeCheck.ts\";",
+    "if (response.status === 401) yield* ForkRevokeCheck.confirm(links, httpClient, resolved);"
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "why": "#977: since #964 a session store failure dies with a 503 response (fork/authUnavailable.ts), so the 30 s recheck of an open linked-thread stream ended the stream with an error. It ends it cleanly again, as before #964; the linking environment reconnects. Tested in apps/server/src/fork/peerLinkRevoke.reads.test.ts.",
+  "added": [
+    "Effect.catchDefect(() => Effect.void), // Fork: a store failure ends the stream cleanly"
+  ]
+}

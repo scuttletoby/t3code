@@ -1,0 +1,8 @@
+{
+  "why": "Prompts row 4 (fork issue 808): t3_pending_request takes the fork's decision field (one spread, counted in forkAgentContextBudget.json through fork/forkToolInputFields.ts, so upstream's tool-list budget stays as it is) and its list result may carry approvals (the fork's struct first in the union, so encoding keeps them; an older machine's result without them still decodes). Upstream's description stays for the same budget; the decision field's own description says what it does. Additions only.",
+  "added": [
+    "import * as ForkApprovals from \"../../../fork/pendingRequestDecision.ts\"; // Fork: task approvals",
+    "...ForkApprovals.parameterFields, // Fork: task approvals",
+    "ForkApprovals.ListSuccess, // Fork: task approvals"
+  ]
+}

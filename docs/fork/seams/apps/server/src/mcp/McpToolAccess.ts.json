@@ -1,0 +1,9 @@
+{
+  "why": "A thread whose MCP profile is narrower than \"all\" cannot start a thread on another machine, which would get that machine's profile (#681). Upstream's caller check stays as it is: startsThreads' own path marks its caller (startsHere), and working out the modes refuses a narrowed caller nothing marked (refuseUnlessHere), so its remote check refuses; a forwarded fork, scheduled task change or run now from a narrowed caller is refused too (checkForwarded, #693); the logic is in fork/launchMcpProfile.ts. checkForwarded also gets the machine the call goes to, so an approval's decision is sent only for a task the calling thread delegated to that machine (prompts row 4, fork issue 808; fork/pendingRequestDecision.ts).",
+  "added": [
+    "import * as LaunchMcpProfile from \"../fork/launchMcpProfile.ts\"; // Fork: MCP profile launch",
+    "yield* LaunchMcpProfile.refuseUnlessHere(caller); // Fork: MCP profile launch",
+    "LaunchMcpProfile.startsHere(caller); // Fork: MCP profile launch",
+    "yield* LaunchMcpProfile.checkForwarded(name, params, target); // Fork: MCP profile launch"
+  ]
+}
