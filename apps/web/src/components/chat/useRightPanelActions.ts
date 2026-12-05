@@ -55,6 +55,7 @@ import { openDeviceSetupDialog } from "./ChatOverlayHosts";
 import { previewEnvironment } from "../../state/preview";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
+import { environmentFileTabCopyPath } from "../../forkEnvironmentFileSurface"; // Fork
 interface RightPanelActionsInput {
   readonly activeThreadRef: ScopedThreadRef | null;
   readonly activeProject: EnvironmentProject | null;
@@ -329,6 +330,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   };
   const moveRightPanelSurfacesStable = useStableCallback(moveRightPanelSurfaces);
   const copyRightPanelFilePath = (relativePath: string) => {
+    relativePath = environmentFileTabCopyPath(relativePath); // Fork: the path on its environment
     const cwd = gitCwd ?? activeProjectCwd;
     const clipboardPath = formatFilePathForClipboard(
       cwd ? resolveWorkspaceFilePath(relativePath, cwd) : relativePath,
