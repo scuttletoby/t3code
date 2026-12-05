@@ -27,7 +27,8 @@ Each run (one at a time: a flock; a second run exits at once):
     the first one with usage left on that machine is used, and kept in the marker; a machine's `accounts` map runs
     an account as the one that machine has (or never, null), and its `kinds` say what it takes. A brief for another
     machine goes inline (with the machine's `inlinePreamble`), and a new start is refused there when it names a file
-    in this machine's own folders (`serverOnlyPaths`). Each start writes the intent
+    in this machine's own folders (`serverOnlyPaths`). An item's PRs live in its `repo` (default: the config's);
+    a machine runs it only in its project for that repo (`projects`), never in another. Each start writes the intent
     marker first, then asks
     POST /api/fork/delegate (the server's own delegate_task as the parent thread), then moves the item to started/
     with the task id, then removes the marker;
@@ -151,7 +152,11 @@ def refusal_case(code, msg):
     return ''
 
 
-FIX_RED_RE = re.compile(r'^fix-red-([0-9]+)-[0-9a-f]{7}$')
+# fix-red-<n>-<head7> for a PR of the config's repo; fix-red-<owner>.<name>-<n>-<head7> for another repo's (a GitHub
+# owner has no '.', so the first '.' parts owner from name, and the PR number and head close the id).
+FIX_RED_RE = re.compile(r'^fix-red-(?:([A-Za-z0-9-]+)\.([A-Za-z0-9_.-]+)-)?([0-9]+)-[0-9a-f]{7}$')
+# An item's own `repo`: owner/name as GitHub allows them (an owner is letters, digits and '-').
+ITEM_REPO_RE = re.compile(r'^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$')
 FIX_RED_KEYS = re.compile(r'\{(pr|head|head7|repo|check|conclusion|waiting|runs)\}')
 FIX_RED_RUNS = 2       # fix-red runs on red heads of one PR before it is listed in status instead
 FIX_RED_BY = 'slot-filler'   # `cancelled.by` in a fix-red item the filler itself moved to the cancelled folder
@@ -169,9 +174,29 @@ def names_pr(item, iid, n, brief_text=''):
     return re.search(rf'(#|/pull/|\bPR\s+#?){n}(?![0-9])', brief_text) is not None
 
 
-def title_names_pr(title, n):
-    """Whether a child's title names PR n: `#<n>`, `PR <n>` or `pull/<n>`."""
-    return re.search(rf'(#|\bpull/|\bPR\s+#?){n}(?![0-9])', str(title or '')) is not None
+def title_names_pr(title, n, repo=None):
+    """Whether a child's title names PR n: `#<n>`, `PR <n>` or `pull/<n>`. With `repo`, an `owner/name#<n>` of
+    another repository names none of repo's."""
+    title = str(title or '') if repo is None else without_other_repos(title, repo)
+    return re.search(rf'(#|\bpull/|\bPR\s+#?){n}(?![0-9])', title) is not None
+
+
+def without_other_repos(title, repo):
+    """The title without its `owner/name#<n>` references to repositories other than repo (case ignored)."""
+    return OWNER_REF_RE.sub(lambda m: m.group(0) if same_repo(m.group(1), repo) else ' ', str(title or ''))
+
+
+def same_repo(a, b):
+    """Whether two owner/name strings are one repository (GitHub ignores case)."""
+    return isinstance(a, str) and isinstance(b, str) and a.lower() == b.lower()
+
+
+def fix_red_pr(iid, config_repo):
+    """(repo, PR number) a fix-red item id is for, or None when iid is no fix-red id."""
+    m = FIX_RED_RE.match(str(iid))
+    if not m:
+        return None
+    return (f'{m.group(1)}/{m.group(2)}' if m.group(1) else config_repo), int(m.group(3))
 
 
 DEFAULT_LENS_BRIEF = ('PR #{pr} at head {head}, lens {lens}.{focus}\n\n'
@@ -275,6 +300,7 @@ HEAD_RE = re.compile(r'^[0-9a-f]{40}$')
 TAG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,30}$')
 # Every pull request a title names: `#n`, `PR n`, `PR #n`, `pull/n`; and an id's number segments (`w-fix-1270`).
 PR_REF_RE = re.compile(r'(?:#|\bPR\s*#?|/pull/)(\d+)\b', re.I)
+OWNER_REF_RE = re.compile(r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#\d+')
 ID_NUM_RE = re.compile(r'(?:^|-)(\d+)(?=-|$)')
 HANDS_OFF_RE = re.compile(r'^(merged|closed|draft|labelled |its head is in another repository)')
 JOB_RE = re.compile(r'/job/(\d+)')
@@ -759,6 +785,10 @@ def load_config(path):
             isinstance(p, dict) and thread_id_ok(p.get('id')) for p in parents)):
         raise ConfigError(f'config {path}: "parents" must list the parent threads items may name, as '
                           '[{"id": "<thread id>", "name": "<workstream>"}]')
+    for p in parents or []:
+        if 'repo' in p and not (isinstance(p['repo'], str) and ITEM_REPO_RE.match(p['repo'])):
+            raise ConfigError(f'config {path}: "parents" entry {p["id"]}: "repo" must be owner/name (the '
+                              'repository of that thread\'s project)')
     to = (c.get('idleAlarm') or {}).get('to') if isinstance(c.get('idleAlarm'), dict) else None
     if to is not None and not (isinstance(to, list) and all(isinstance(x, str) and x for x in to)):
         raise ConfigError(f'config {path}: "idleAlarm.to" must list the parent threads the idle alarm goes to')
@@ -805,6 +835,15 @@ def load_config(path):
             if k in m and (whole_mb(m[k]) is None or m[k] < 0):
                 raise ConfigError(f'config {path}: "machines.{name}.{k}" must be a whole number, 0 or more (or left '
                                   f'out: {"no count cap, memory decides" if k != "memoryFloorMb" else "memory.floorMb"})')
+        projects = m.get('projects')
+        if projects is not None:
+            if not m.get('environmentId'):
+                raise ConfigError(f'config {path}: "machines.{name}.projects" is for a linked machine (a child here '
+                                  'runs in its parent thread\'s project: set "repo" in the config\'s "parents")')
+            if not (isinstance(projects, dict) and all(
+                    ITEM_REPO_RE.match(str(k)) and isinstance(v, str) and v.strip() for k, v in projects.items())):
+                raise ConfigError(f'config {path}: "machines.{name}.projects" must map each repository (owner/name) '
+                                  'to the id of that machine\'s project with its checkout')
         kinds = m.get('kinds')
         if kinds is not None and not (isinstance(kinds, list) and kinds and all(k in KINDS for k in kinds)):
             raise ConfigError(f'config {path}: "machines.{name}.kinds" must list kinds from {", ".join(KINDS)}')
@@ -1265,7 +1304,7 @@ class Filler:
         self.idle_path = os.path.join(self.state, 'idle.json')
         self.live_tasks = set()
         self.parents = {}         # parent thread -> T3's answer for it (ask_parent), read once per run
-        self.workflow_answers = {}   # PR -> touches .github/workflows/ (None: gh could not say), this run
+        self.workflow_answers = {}   # (repo, PR) -> touches .github/workflows/ (None: gh could not say), this run
         self.workflow_caps = {}      # machine -> its workflow-push record (workflow_record), read once per run
         self.waiting_repeats = []  # (backlog file, machines, why): repeats that wait only for their gap or last run
         self.inflight_dir = os.path.join(self.state, 'inflight')
@@ -1389,6 +1428,8 @@ class Filler:
         if rw.get('head') is not None and not isinstance(rw['head'], str):
             return None, '"readyWhen" must give a string for "head" when set'
         it['readyWhen'] = rw
+        if 'repo' in it and not (isinstance(it['repo'], str) and ITEM_REPO_RE.match(it['repo'])):
+            return None, '"repo" must be owner/name (the repository its PRs live in), or left out (the config\'s)'
         if 'autostep' in it and not autostep_mark_ok(it['autostep']):
             return None, '"autostep" must give a positive PR number and a non-empty head and key'
         priority = it.get('priority', 0)
@@ -1540,35 +1581,92 @@ class Filler:
         return {c.get('taskId') for c in self.ask_parent(parent)['children']
                 if c.get('live', c.get('status') not in SETTLED)}
 
+    # --- repositories ----------------------------------------------------------------------------------------
+    def item_repo(self, it):
+        """The repository (owner/name) an item's PRs live in: its own `repo`, else the config's. Every read of an
+        item's `pr`, `prs` or readyWhen PR asks this repository. Another repo comes back in lower case (GitHub
+        ignores case), so one repo is one key however an item spells it."""
+        r = it.get('repo') if isinstance(it, dict) else None
+        if not (isinstance(r, str) and r) or same_repo(r, self.cfg.get('repo')):
+            return self.cfg.get('repo')
+        return r.lower()
+
+    def parent_repo(self, parent):
+        """The repository of the parent thread's project: its `repo` in the config's `parents`, else the config's."""
+        for p in self.cfg.get('parents') or []:
+            if p.get('id') == parent and p.get('repo'):
+                return p['repo']
+        return self.cfg.get('repo')
+
+    def pr_label(self, n, repo=None):
+        """`#41` for a PR of the config's repo (the log's words as before), `owner/name#41` for another's."""
+        return f'#{n}' if repo is None or same_repo(repo, self.cfg.get('repo')) else f'{repo}#{n}'
+
+    def project_on(self, name, it):
+        """(project id to send or None to send none, None) or (None, why the machine cannot run the item's repo).
+        A child here runs in its parent thread's project, so the item's repo must be that project's (as before,
+        a `projectId` here is sent and T3 checks it). A linked machine runs it in its project for the item's repo:
+        `projects`, else for the config's repo the machine's `projectId`, else none when the item's repo is the
+        parent's (T3 then takes the project there with the parent's repository, or refuses). Never another repo's
+        project."""
+        m, repo = self.cfg['machines'][name], self.item_repo(it)
+        own = self.parent_repo(self.parent_of(it))
+        config_repo = same_repo(repo, self.cfg.get('repo'))
+        if not m.get('environmentId'):
+            if same_repo(repo, own):
+                # projectId is the config repo's project: T3 refuses it for a parent of another repo's project
+                return (m.get('projectId') if config_repo else None), None
+            return None, f'{name} runs a child in its parent thread\'s project ({own}), not one of {repo}'
+        projects = m.get('projects') or {}
+        pid = next((v for k, v in projects.items() if same_repo(k, repo)), None)
+        if pid:
+            return pid, None
+        if config_repo and m.get('projectId'):
+            return m['projectId'], None
+        if config_repo and 'projects' not in m and same_repo(repo, own):
+            return None, None    # an old config: none, and T3 takes the parent's repo's project there, as before
+        return None, f'{name} has no project for {repo} (its "projects")'
+
     # --- GitHub ----------------------------------------------------------------------------------------------
-    def pr(self, n):
-        if n not in self.pr_cache:
-            repo = self.cfg.get('repo')
-            if not repo:
-                raise RuntimeError('config has no "repo" for PR checks')
+    def pr(self, n, repo=None):
+        """The PR's state, head, draft and labels, read once per run per repo and number. `repo`: the item's (default:
+        the config's), so one number in two repos is two PRs."""
+        repo = repo or self.cfg.get('repo')
+        if not repo:
+            raise RuntimeError('config has no "repo" for PR checks')
+        key = (repo.lower(), n)
+        if key not in self.pr_cache:
             d = self.w.gh(['pr', 'view', str(n), '-R', repo, '--json', 'state,headRefOid,isDraft,labels'])
             labels = d.get('labels') if isinstance(d.get('labels'), list) else None
-            self.pr_cache[n] = {'state': d.get('state'), 'head': d.get('headRefOid'), 'green': None,
-                                'draft': d.get('isDraft'),
-                                'labels': None if labels is None else [x.get('name') for x in labels
-                                                                       if isinstance(x, dict)]}
-        return self.pr_cache[n]
+            self.pr_cache[key] = {'state': d.get('state'), 'head': d.get('headRefOid'), 'green': None,
+                                  'draft': d.get('isDraft'), 'repo': repo,
+                                  'labels': None if labels is None else [x.get('name') for x in labels
+                                                                         if isinstance(x, dict)]}
+        return self.pr_cache[key]
 
-    def touches_workflows(self, n):
+    def touches_workflows(self, n, repo=None):
         """Whether the pull request changes a file under .github/workflows/: its writer must push from a machine
         whose token has the workflow scope (GitHub refuses the push otherwise). None when gh cannot say."""
         try:
-            d = self.w.gh(['pr', 'view', str(n), '-R', self.cfg.get('repo') or '', '--json', 'files'])
+            d = self.w.gh(['pr', 'view', str(n), '-R', repo or self.cfg.get('repo') or '', '--json', 'files'])
         except Exception:  # noqa: BLE001 - unknown files: the caller decides (it fails closed)
             return None
         files = d.get('files') if isinstance(d, dict) else None
         return any(isinstance(f, dict) and str(f.get('path') or '').startswith('.github/workflows/')
                    for f in files or [])
 
+    def workflow_answer(self, n, repo):
+        """touches_workflows of PR n in repo, asked once per run."""
+        key = (repo.lower() if repo else None, n)
+        if key not in self.workflow_answers:
+            self.workflow_answers[key] = self.touches_workflows(n, repo)
+        return self.workflow_answers[key]
+
     def mark_workflow_push(self, it, n):
-        """Sets `needs` on an item the filler writes for PR n. When gh cannot list the files it fails closed: the
-        item needs workflowPush, marked `needsUnsure`, and lacks asks gh again before it skips a machine for it."""
-        t = self.touches_workflows(n)
+        """Sets `needs` on an item the filler writes for PR n (of the item's repo). When gh cannot list the files it
+        fails closed: the item needs workflowPush, marked `needsUnsure`, and lacks asks gh again before it skips a
+        machine for it."""
+        t = self.touches_workflows(n, self.item_repo(it))
         if t is not False:
             it['needs'] = ['workflowPush']
         if t is None:
@@ -1580,9 +1678,7 @@ class Filler:
         n = it.get('pr')
         if not it.get('needsUnsure') or not isinstance(n, int) or isinstance(n, bool):
             return
-        if n not in self.workflow_answers:
-            self.workflow_answers[n] = self.touches_workflows(n)
-        t = self.workflow_answers[n]
+        t = self.workflow_answer(n, self.item_repo(it))
         if t is None:
             return
         for d in [it] + [x for x in [self.queue_item_json(it.get('id'))] if x is not None]:
@@ -1595,8 +1691,8 @@ class Filler:
                     d.pop('needs')
             if d is not it:
                 write_json(os.path.join(self.q, d['id'] + '.json'), d)
-        self.log(f'{it.get("id")}: PR #{n} {"touches" if t else "does not touch"} .github/workflows/ (gh read its '
-                 'files again)')
+        self.log(f'{it.get("id")}: PR {self.pr_label(n, self.item_repo(it))} {"touches" if t else "does not touch"} '
+                 '.github/workflows/ (gh read its files again)')
 
     def queue_item_json(self, iid):
         """The queue file of item iid as it is on disk, or None (no such file, or not one item object)."""
@@ -1608,22 +1704,22 @@ class Filler:
             return None
         return d if isinstance(d, dict) and d.get('id') == iid else None
 
-    def ci_green(self, n):
-        p = self.pr(n)
+    def ci_green(self, n, repo=None):
+        p = self.pr(n, repo)
         if p['green'] is None:
             name = self.cfg.get('ciCheck', 'fork-ci-result')
-            runs = self.w.gh(['api', f'repos/{self.cfg["repo"]}/commits/{p["head"]}/check-runs?check_name={name}'
+            runs = self.w.gh(['api', f'repos/{p["repo"]}/commits/{p["head"]}/check-runs?check_name={name}'
                               '&filter=latest&per_page=20', '--jq', '[.check_runs[]|{id,status,conclusion}]']) or []
             newest = max(runs, key=lambda r: r.get('id') or 0) if runs else None
             p['newest'] = newest
             p['green'] = bool(newest and newest.get('status') == 'completed' and newest.get('conclusion') == 'success')
         return p['green']
 
-    def ci_failed(self, n):
+    def ci_failed(self, n, repo=None):
         """The conclusion of the newest run of the CI check on the PR's head when it failed (one of
         fixRed.conclusions, default failure), else None: green, pending (a rerun) or no run yet."""
-        self.ci_green(n)
-        newest = self.pr(n).get('newest') or {}
+        self.ci_green(n, repo)
+        newest = self.pr(n, repo).get('newest') or {}
         bad = (self.cfg.get('fixRed') or {}).get('conclusions') or ['failure']
         c = newest.get('conclusion')
         return c if newest.get('status') == 'completed' and c in bad else None
@@ -1638,23 +1734,24 @@ class Filler:
         rw = it['readyWhen']
         if rw['type'] == 'none':
             return None
-        n = rw['pr']
+        n, repo = rw['pr'], self.item_repo(it)
+        pr, check = f'PR {self.pr_label(n, repo)}', self.cfg.get('ciCheck', 'fork-ci-result')
         try:
-            p = self.pr(n)
+            p = self.pr(n, repo)
             if rw['type'] == 'pr-merged':
                 if p['state'] == 'MERGED':
                     return None
-                return f'PR #{n} is closed without a merge' if p['state'] == 'CLOSED' else f'PR #{n} not merged yet'
+                return f'{pr} is closed without a merge' if p['state'] == 'CLOSED' else f'{pr} not merged yet'
             if p['state'] != 'OPEN':
-                return f'PR #{n} is {str(p["state"]).lower()}'
+                return f'{pr} is {str(p["state"]).lower()}'
             if rw.get('head') and rw['head'] != p['head']:
-                return f'PR #{n} head moved from {rw["head"][:7]} to {str(p["head"])[:7]}'
+                return f'{pr} head moved from {rw["head"][:7]} to {str(p["head"])[:7]}'
             if rw['type'] == 'pr-red':
-                return None if self.ci_failed(n) else (f'PR #{n} {self.cfg.get("ciCheck", "fork-ci-result")} not '
-                                                       f'failed on {str(p["head"])[:7]}')
-            return None if self.ci_green(n) else f'PR #{n} {self.cfg.get("ciCheck", "fork-ci-result")} not green on {str(p["head"])[:7]}'
-        except Exception as e:  # noqa: BLE001 - GitHub down: wait, log it
-            return f'PR #{n} unreadable ({str(e)[:120]})'
+                return None if self.ci_failed(n, repo) else f'{pr} {check} not failed on {str(p["head"])[:7]}'
+            return None if self.ci_green(n, repo) else f'{pr} {check} not green on {str(p["head"])[:7]}'
+        except Exception as e:  # noqa: BLE001 - GitHub down, or a repo gh cannot read: wait, log it
+            hint = '' if pr == f'PR #{n}' else f'; can gh\'s token here read {repo}?'
+            return f'{pr} unreadable ({str(e)[:120]}){hint}'
 
     def still_wanted(self, mark):
         """None when an autostep item's pull request is still open, not a draft, hands-off or moved from the item's
@@ -1662,7 +1759,7 @@ class Filler:
         cancels it)."""
         n = mark['pr']
         try:
-            p = self.pr(n)
+            p = self.pr(n, (self.autostep_cfg()[0] or {}).get('repository'))   # autostep's repo, as it read it
         except Exception as e:  # noqa: BLE001 - GitHub down: never start on an unknown state
             return f'PR #{n} unreadable ({str(e)[:120]})'
         if p['state'] != 'OPEN':
@@ -1800,34 +1897,36 @@ class Filler:
         return tuple(fields.get(k, '') for k in PARENT_KEYS)
 
     def red_waiters(self, queued, started_ids):
-        """{pr: [(label, machines or None, priority, pinned head or None, parent fields)]}: the queue items that
-        wait for the PR to go green (readyWhen pr-green) and the lens-watch files (each waits for green to render
-        its lenses)."""
+        """{(repo, pr): [(label, machines or None, priority, pinned head or None, parent fields)]}: the queue items
+        that wait for the PR to go green (readyWhen pr-green; the PR of the item's repo) and the lens-watch files
+        (each waits for green to render its lenses; the config's repo)."""
         out = {}
         for iid, it, _ in queued:
             rw = it.get('readyWhen') if isinstance(it.get('readyWhen'), dict) else {}
             if (rw.get('type') == 'pr-green' and pr_number_ok(rw.get('pr')) and iid not in started_ids
                     and (rw.get('head') is None or isinstance(rw['head'], str))):
-                out.setdefault(rw['pr'], []).append((iid, it.get('machines'), it.get('priority'), rw.get('head'),
-                                                     self.parent_fields(it)))
+                out.setdefault((self.item_repo(it), rw['pr']), []).append(
+                    (iid, it.get('machines'), it.get('priority'), rw.get('head'), self.parent_fields(it)))
         for path in self.queue_files(os.path.join(self.q, 'lens-watch')):
             try:
                 lw = read_json(path)
             except (OSError, ValueError):
                 continue
             if isinstance(lw, dict) and pr_number_ok(lw.get('pr')) and lw.get('lenses'):
-                out.setdefault(lw['pr'], []).append((f'lens-watch/{os.path.basename(path)}', lw.get('machines'),
-                                                     lw.get('priority'), None, self.parent_fields(lw)))
+                out.setdefault((self.cfg.get('repo'), lw['pr']), []).append(
+                    (f'lens-watch/{os.path.basename(path)}', lw.get('machines'), lw.get('priority'), None,
+                     self.parent_fields(lw)))
         return out
 
-    def fix_red_busy(self, n, children, queued, started, briefs):
-        """Who works on PR n already: a queued item that names it (not a lens, and not one that only waits for it
-        to go green or be merged), a started record that names it whose task is live, or a live child whose
-        title names it (one the orchestrator started itself)."""
+    def fix_red_busy(self, repo, n, children, queued, started, briefs):
+        """Who works on PR n of repo already: a queued item of that repo that names it (not a lens, and not one
+        that only waits for it to go green or be merged), a started record like that whose task is live, or a live
+        child whose title names it (one the orchestrator started itself; another repo's PR only as owner/name#n)."""
         busy = []
         for iid, it, _ in queued:
             rw = it.get('readyWhen') if isinstance(it.get('readyWhen'), dict) else {}
-            if it.get('kind') == 'lens' or (rw.get('type') in ('pr-green', 'pr-merged') and rw.get('pr') == n):
+            if self.item_repo(it) != repo or it.get('kind') == 'lens' or (
+                    rw.get('type') in ('pr-green', 'pr-merged') and rw.get('pr') == n):
                 continue
             if names_pr(it, iid, n, self.brief_of(it.get('brief'), briefs)):
                 busy.append(f'queued {iid}')
@@ -1836,14 +1935,16 @@ class Filler:
             if not rec.get('taskId'):
                 continue
             ours.add(rec['taskId'])
-            if rec.get('kind') != 'lens' and names_pr(rec, iid, n, self.brief_of(rec.get('brief'), briefs)) \
-                    and self.run_live(rec):
+            if self.item_repo(rec) == repo and rec.get('kind') != 'lens' and \
+                    names_pr(rec, iid, n, self.brief_of(rec.get('brief'), briefs)) and self.run_live(rec):
                 busy.append(f'started {iid}')
+        other = repo != self.cfg.get('repo')
         for c in children:
             if c.get('taskId') in ours or not c.get('live', c.get('status') not in SETTLED):
                 continue
-            if title_names_pr(c.get('title'), n):
-                busy.append(f'live child "{str(c.get("title"))[:80]}"')
+            title = str(c.get('title') or '')
+            if re.search(rf'{re.escape(repo)}#{n}(?![0-9])', title, re.I) if other else title_names_pr(title, n, repo):
+                busy.append(f'live child "{title[:80]}"')
         return busy
 
     def cancel_fix_red(self, path, it, iid, why):
@@ -1886,12 +1987,12 @@ class Filler:
                 continue                  # started, or cancelled (by us or by hand)
             d = self.cancelled_dir()
             os.makedirs(d, exist_ok=True)
-            n = int(FIX_RED_RE.match(iid).group(1))
+            repo, n = fix_red_pr(iid, self.cfg.get('repo'))
             write_json(os.path.join(d, iid + '.json'),
                        {'id': iid, 'fixRed': {'pr': n, 'head': head},
                         'droppedByHand': f'its queue file was deleted by hand (seen {iso(self.w.now())})'})
-            self.log(f'{iid} was deleted from the queue by hand: recorded in {d}; PR #{n} gets no fix-red writer '
-                     f'for {str(head)[:7]} (a new head gets one)')
+            self.log(f'{iid} was deleted from the queue by hand: recorded in {d}; PR {self.pr_label(n, repo)} gets '
+                     f'no fix-red writer for {str(head)[:7]} (a new head gets one)')
         return out
 
     def queue_fix_red(self, children):
@@ -1907,15 +2008,16 @@ class Filler:
         check = self.cfg.get('ciCheck', 'fork-ci-result')
         pinned = self.pinned()
         for iid, it, path in self.raw_items(self.q):
-            m, fx = FIX_RED_RE.match(iid), it.get('fixRed')
-            if not m or not isinstance(fx, dict) or iid in pinned:
+            ref, fx = fix_red_pr(iid, self.cfg.get('repo')), it.get('fixRed')
+            if not ref or not isinstance(fx, dict) or iid in pinned:
                 continue                  # not ours, or being started: left alone
-            n = int(m.group(1))
+            repo, n = ref
+            pr = f'PR {self.pr_label(n, repo)}'
             try:
-                p = self.pr(n)
-                why = (f'PR #{n} is {str(p["state"]).lower()}' if p['state'] != 'OPEN' else
-                       f'PR #{n} head moved to {str(p["head"])[:7]}' if p['head'] != fx.get('head') else
-                       f'PR #{n} {check} is green on {str(p["head"])[:7]}' if self.ci_green(n) else None)
+                p = self.pr(n, repo)
+                why = (f'{pr} is {str(p["state"]).lower()}' if p['state'] != 'OPEN' else
+                       f'{pr} head moved to {str(p["head"])[:7]}' if p['head'] != fx.get('head') else
+                       f'{pr} {check} is green on {str(p["head"])[:7]}' if self.ci_green(n, repo) else None)
             except Exception:  # noqa: BLE001 - GitHub unreadable: nothing is known, keep it (ready() logs it)
                 continue
             if why:
@@ -1938,39 +2040,42 @@ class Filler:
         old = old if isinstance(old, dict) else {}
         stuck, briefs = {}, {}
         max_runs = int(fr.get('maxRuns') or FIX_RED_RUNS)
-        for n in sorted(waiters):
-            key = f'fix-red/{n}'
+        for repo, n in sorted(waiters):
+            other = repo != self.cfg.get('repo')
+            # state keys: the PR number for the config's repo (as before), owner/name#n for another repo's
+            sk = f'{repo}#{n}' if other else str(n)
+            key, pr = f'fix-red/{sk}', f'PR {self.pr_label(n, repo)}'
             try:
-                p = self.pr(n)
-                ws = sorted(w for w in waiters[n] if not w[3] or w[3] == p['head'])
-                conclusion = self.ci_failed(n) if p['state'] == 'OPEN' and ws else None
+                p = self.pr(n, repo)
+                ws = sorted(w for w in waiters[(repo, n)] if not w[3] or w[3] == p['head'])
+                conclusion = self.ci_failed(n, repo) if p['state'] == 'OPEN' and ws else None
             except Exception:  # noqa: BLE001 - GitHub unreadable: keep what the last run knew
-                if str(n) in old:
-                    stuck[str(n)] = old[str(n)]
+                if sk in old:
+                    stuck[sk] = old[sk]
                 continue
             if not conclusion:
                 continue
             head = p['head']
-            iid = f'fix-red-{n}-{head[:7]}'
+            iid = f'fix-red-{repo.replace("/", ".", 1) + "-" if other else ""}{n}-{head[:7]}'
             if os.path.exists(os.path.join(self.q, iid + '.json')):
                 continue                  # queued for this head: it waits or starts
             dropped = self.dropped_by_hand(iid)
             if dropped:
                 why = f'{iid} was dropped by hand ({dropped}); a new head gets a new one'
-                stuck[str(n)] = {'head': head, 'why': why}
-                self.note(key, f'not queueing a fix-red writer for PR #{n}: {why}')
+                stuck[sk] = {'head': head, 'why': why}
+                self.note(key, f'not queueing a fix-red writer for {pr}: {why}')
                 continue
-            busy = self.fix_red_busy(n, children, queued, started, briefs)
+            busy = self.fix_red_busy(repo, n, children, queued, started, briefs)
             if busy:
-                self.note(key, f'not queueing a fix-red writer for PR #{n}: {"; ".join(busy)} works on it')
+                self.note(key, f'not queueing a fix-red writer for {pr}: {"; ".join(busy)} works on it')
                 continue
-            runs = sorted(i for i, _, _ in started if (FIX_RED_RE.match(i) or [None, None])[1] == str(n))
+            runs = sorted(i for i, _, _ in started if fix_red_pr(i, self.cfg.get('repo')) == (repo, n))
             why = (f'{iid} ran on this head and it is still red (a new head gets a new one)' if iid in runs else
                    f'{len(runs)} fix-red runs on red heads already ({", ".join(runs)}); not queued again: look at '
                    'it by hand' if len(runs) >= max_runs else None)
             if why:
-                stuck[str(n)] = {'head': head, 'why': why}
-                self.note(key, f'not queueing a fix-red writer for PR #{n}: {why}')
+                stuck[sk] = {'head': head, 'why': why}
+                self.note(key, f'not queueing a fix-red writer for {pr}: {why}')
                 continue
             template = expand(fr.get('brief'))
             if not isinstance(template, str) or not os.path.isabs(template) or not os.path.isfile(template):
@@ -1982,16 +2087,19 @@ class Filler:
             labels = ', '.join(w[0] for w in ws)
             with open(template, errors='replace') as f:
                 text = f.read()
-            vals = {'pr': str(n), 'head': head, 'head7': head[:7], 'repo': str(self.cfg.get('repo')), 'check': check,
+            vals = {'pr': str(n), 'head': head, 'head7': head[:7], 'repo': str(repo), 'check': check,
                     'conclusion': conclusion, 'waiting': labels, 'runs': str(len(runs))}
             brief = os.path.join(self.q, 'briefs', iid + '.md')
             os.makedirs(os.path.dirname(brief), exist_ok=True)
             with open(brief + '.tmp', 'w') as f:
                 f.write(FIX_RED_KEYS.sub(lambda mt: vals[mt.group(1)], text))
             os.replace(brief + '.tmp', brief)
-            item = {'id': iid, 'title': f'Fix the red CI of #{n} ({head[:7]})', 'kind': 'writer', 'pr': n,
-                    'brief': brief, 'priority': priority, 'readyWhen': {'type': 'pr-red', 'pr': n, 'head': head},
+            item = {'id': iid, 'title': f'Fix the red CI of {self.pr_label(n, repo)} ({head[:7]})', 'kind': 'writer',
+                    'pr': n, 'brief': brief, 'priority': priority,
+                    'readyWhen': {'type': 'pr-red', 'pr': n, 'head': head},
                     'fixRed': {'pr': n, 'head': head, 'for': [w[0] for w in ws]}}
+            if other:
+                item['repo'] = repo
             # No machine list (#882): the writer goes to the machine with the most memory that can finish it.
             self.mark_workflow_push(item, n)
             mine = {w[4] for w in ws}
@@ -2002,7 +2110,7 @@ class Filler:
                     item[k] = fr[k]
             write_json(os.path.join(self.q, iid + '.json'), item)
             known[iid] = head
-            self.log(f'queued {iid}: PR #{n} {check} {conclusion} on {head[:7]} and nobody works on it (waiting on '
+            self.log(f'queued {iid}: {pr} {check} {conclusion} on {head[:7]} and nobody works on it (waiting on '
                      f'it: {labels}; run {len(runs) + 1} of {max_runs})')
         if stuck != old or known != old_known:
             write_json(self.fix_red_path(), {'stuck': stuck, 'queued': known})
@@ -2121,7 +2229,7 @@ class Filler:
                 continue
             rows.append((row['number'], row['head'], row['step'], row))
         self.cancel_stale(a, st, {n: (head, step) for n, head, step, _ in rows}, bool(ans.get('cut')))
-        busy = self.busy_prs(children)
+        busy = self.busy_prs(children, a['repository'])
         for n, head, step, row in rows:
             key = step_key(n, head, step)
             t = step['type']
@@ -2241,12 +2349,13 @@ class Filler:
         return any(os.path.exists(os.path.join(d, iid + '.json'))
                    for d in (self.q, self.started_dir, self.inflight_dir))
 
-    def busy_prs(self, children):
+    def busy_prs(self, children, repo):
         """{pr: names of the work in flight for it}: queue and backlog items, starts without a clear answer, live
         children (a live child the filler started is named by its item id) and lens-watch files. An item names a
         pull request by its `pr`/`prs`, readyWhen or autostep field, every `#n`/`PR n`/`pull/n` in its title, and
         every number segment of its id (`w-fix-1270`, `rebase-1270-<head7>`): one dedupe by number, whoever queued
-        it (catch-up-rebase names its items the same way)."""
+        it (catch-up-rebase names its items the same way). An item whose own `repo` is not `repo` (autostep's)
+        names none of its pull requests."""
         out = {}
 
         def add(ns, name):
@@ -2256,7 +2365,7 @@ class Filler:
 
         def prs_of(it, iid=None):
             got = set()
-            if not isinstance(it, dict):
+            if not isinstance(it, dict) or (isinstance(it.get('repo'), str) and not same_repo(it['repo'], repo)):
                 return got
             rw = it.get('readyWhen') if isinstance(it.get('readyWhen'), dict) else {}
             pr = rw.get('pr')
@@ -2269,7 +2378,7 @@ class Filler:
                 got.add(it['pr'])
             if isinstance(it.get('prs'), list):
                 got.update(x for x in it['prs'] if pr_number_ok(x))
-            got.update(int(m) for m in PR_REF_RE.findall(str(it.get('title') or '')))
+            got.update(int(m) for m in PR_REF_RE.findall(without_other_repos(it.get('title'), repo)))
             got.update(int(m) for m in ID_NUM_RE.findall(str(iid or it.get('id') or '')))
             if rw.get('type') == 'pr-merged' and pr_number_ok(pr):
                 got.discard(pr)   # it waits for that pull request to merge: it never holds its steps
@@ -2810,9 +2919,7 @@ class Filler:
             return True
         prs = [it.get('pr')] + (it['prs'] if isinstance(it.get('prs'), list) else [])
         for n in (x for x in prs if pr_number_ok(x)):
-            if n not in self.workflow_answers:
-                self.workflow_answers[n] = self.touches_workflows(n)
-            if self.workflow_answers[n] is not False:
+            if self.workflow_answer(n, self.item_repo(it)) is not False:
                 return True
         return False
 
@@ -2918,6 +3025,9 @@ class Filler:
         machine can push .github/workflows/ changes, measured, not listed by hand: here its record in
         capabilities.json (workflow_record), on a linked machine the label LABEL_WORKFLOW its T3 reports (its
         placement facts, which `slot-filler probe-workflows --label` prints there)."""
+        _, why = self.project_on(name, it)
+        if why:
+            return why
         if not self.needs_workflow_push(it):
             return None
         if self.cfg['machines'][name].get('environmentId'):
@@ -3382,7 +3492,7 @@ class Filler:
             allowed.append(entry)
         return allowed, skipped
 
-    def target_for_entry(self, entry, name, instance):
+    def target_for_entry(self, entry, name, instance, it):
         d = self.cfg['defaults']
         provider = entry['provider']
         opts = [dict(o) for o in (entry.get('options') or [])]
@@ -3398,11 +3508,16 @@ class Filler:
             'model': entry['model'],
             'options': opts,
         }
+        return self.place_target(target, name, it)
+
+    def place_target(self, target, name, it):
+        """The target with the machine's environment and its project for the item's repo (project_on)."""
         m = self.cfg['machines'].get(name, {})
         if m.get('environmentId'):
             target['environmentId'] = m['environmentId']
-        if m.get('projectId'):
-            target['projectId'] = m['projectId']
+        pid, _ = self.project_on(name, it)
+        if pid:
+            target['projectId'] = pid
         return target
 
     def accounts(self, it):
@@ -3468,11 +3583,7 @@ class Filler:
                       'model': it.get('model') or d.get('model', 'claude-opus-5-5'),
                       'options': [{'id': d.get('effortOptionIds', {}).get(acct, 'effort'),
                                    'value': it.get('effort') or d.get('effort', 'high')}]}
-        if self.cfg['machines'].get(name, {}).get('environmentId'):
-            target['environmentId'] = self.cfg['machines'][name]['environmentId']
-        if self.cfg['machines'].get(name, {}).get('projectId'):
-            target['projectId'] = self.cfg['machines'][name]['projectId']
-        return target
+        return self.place_target(target, name, it)
 
     def body(self, it, name, request_id, parent, lookup=False, prompt=None, target=None):
         """The POST body. `prompt`: the task text a left-over marker kept (its first try checked and sent it, and may
@@ -3521,8 +3632,8 @@ class Filler:
         # The issue or PR the item is for (its `issue`, else its `pr`): T3's pacing gate reads its labels
         # (usagePacingExempt.issueLabels, fork issue #1638). Never guessed from the brief.
         tie = it.get('issue') if pr_number_ok(it.get('issue')) else it.get('pr')
-        if pr_number_ok(tie):
-            body['issue'] = tie
+        if pr_number_ok(tie) and same_repo(self.item_repo(it), self.parent_repo(parent)):
+            body['issue'] = tie     # the gate reads the parent's project's repository: never another repo's number
         return body
 
     def local_files(self, text):
@@ -3541,9 +3652,9 @@ class Filler:
         return any(path == d or path.startswith(d + '/') for d in self.server_only)
 
     def fits(self, it, name):
-        """Whether a new start of the item could go to that machine: an account of it runs there and its brief can
-        go there."""
-        if not self.accounts_on(name, it):
+        """Whether a new start of the item could go to that machine: it has a project for the item's repo, an account
+        of it runs there and its brief can go there."""
+        if self.project_on(name, it)[1] or not self.accounts_on(name, it):
             return False
         try:
             self.body(it, name, '', '', target={'providerInstanceId': 'check'} if job_kind_of(it) is not None else None)
@@ -4311,7 +4422,7 @@ class Filler:
                     entry_reasons.append(f'no {prov} instance on {name}')
                     continue
                 for inst in instances:
-                    tgt = self.target_for_entry(entry, name, inst)
+                    tgt = self.target_for_entry(entry, name, inst, it)
                     r = self.held(it['id'], name, inst, model) or self.usage(
                         name, inst, model, tgt if prov == 'codex' else None, provider=prov, require_active=True)
                     if r:
@@ -4692,9 +4803,10 @@ def status(cfg, world=None, out=None):
         print(f'idle: none (last run){alarm}', file=out)
     stuck = f.read_fix_red().get('stuck')
     stuck = stuck if isinstance(stuck, dict) else {}
-    for n, v in sorted(stuck.items(), key=lambda x: int(x[0]) if x[0].isdigit() else 0):
+    for n, v in sorted(stuck.items(), key=lambda x: (not x[0].isdigit(), int(x[0]) if x[0].isdigit() else x[0])):
         v = v if isinstance(v, dict) else {}
-        print(f'fix-red: PR #{n} red on {str(v.get("head"))[:7]}: {v.get("why")}', file=out)
+        print(f'fix-red: PR {"#" if n.isdigit() else ""}{n} red on {str(v.get("head"))[:7]}: {v.get("why")}',
+              file=out)
     if not stuck and f.fix_red_cfg() is not None:
         print('fix-red: no red PR left without a writer (last run)', file=out)
     return rc
@@ -4966,7 +5078,7 @@ ADD_LOCK_WAIT_S = 120
 # The fields `add` takes: the ones README.md documents for an item. The timer itself ignores any other field; `add`
 # refuses one, since a misspelt field (`machine`, `readywhen`) would be ignored without a word.
 ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'priority', 'readyWhen', 'machines', 'account', 'model', 'effort', 'role',
-              'isolation', 'capacityMb', 'pr', 'prs', 'needs', 'provider', 'jobKind', 'tier', 'excludeFamilies',
+              'isolation', 'capacityMb', 'pr', 'prs', 'repo', 'needs', 'provider', 'jobKind', 'tier', 'excludeFamilies',
               'otherReviewerFamily', 'soleReviewer') + PARENT_KEYS
 # What a start may record from T3's answer (or its own pick) in place of the item's value: a retry after a start
 # cannot tell these from the item's, so same_started does not compare them (account: only that it is one of the item's).
@@ -5003,6 +5115,9 @@ def add_problem(f, it, backlog):
                 else f'no "{it["provider"]}" account there (their "providers")' if it.get('provider')
                 else f'none of its accounts runs there (their "accounts")')
         return f'no machine of {", ".join(takers)} can run it: {what}: name other machines or another model'
+    no_project = [why for why in (f.project_on(m, it)[1] for m in runs) if why]
+    if len(no_project) == len(runs):
+        return f'no machine can run an item of {f.item_repo(it)}: {"; ".join(no_project)}'
     if 'workflowPush' in (it.get('needs') or []) and all(lacks_workflow_known(f, m) for m in runs):
         return (f'it needs workflowPush, and no machine of {", ".join(runs)} can push workflow files (their GitHub '
                 f'token scopes, as last measured in {f.caps_path})')
