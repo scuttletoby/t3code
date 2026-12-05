@@ -8,7 +8,7 @@ import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
 
 import { updateClientSettings, useClientSettings } from "../../../hooks/useSettings";
 import { Switch } from "../../ui/switch";
-import { SettingResetButton, SettingsRow, SettingsSection } from "../settingsLayout";
+import { SettingResetButton, SettingsRow } from "../settingsLayout";
 import { useSearchableSetting } from "../settingsSearch";
 
 export function WorkPanelRow() {
@@ -41,13 +41,5 @@ export function WorkPanelRow() {
         />
       }
     />
-  );
-}
-
-export function WorkPanelSettings() {
-  return (
-    <SettingsSection id="work-panel-section" title="Work panel">
-      <WorkPanelRow />
-    </SettingsSection>
   );
 }
