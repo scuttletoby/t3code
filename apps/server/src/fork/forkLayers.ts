@@ -41,6 +41,7 @@ import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
+import * as PromptIndex from "./promptIndex.ts";
 import * as PromptMirror from "./promptMirror.ts";
 import * as RemoteTaskMachineLost from "./remoteTaskMachineLost.ts";
 import * as NeedsYouRoutes from "./needsYou/needsYouRoutes.ts";
@@ -171,8 +172,14 @@ export const layerRoutes = Layer.mergeAll(
   FillerDelegate.layer,
   // A parent here whose task's thread here waits on an approval, secret or pairing card.
   LocalTaskPromptWakes.layer,
-  // GET /api/fork/prompt-mirror: what a parent's open tasks wait on, here and on linked machines.
-  PromptMirror.layer,
+  // GET /api/fork/prompt-mirror: what a parent's open tasks wait on, here and on linked machines,
+  // and the open prompts of every thread whose reading thread it is (the prompt index, issue 808).
+  PromptMirror.layer.pipe(Layer.provide(PromptIndex.layer)),
+  // GET /api/fork/prompt-index (the "Waiting on you" rows; a session) and
+  // /api/fork/prompt-index-peer (a linked machine's index; its token only). One reader with the mirror.
+  PromptIndex.layerRoutes.pipe(Layer.provide(PromptIndex.layer)),
+  // The starter records of deleted threads: swept a minute after start, then daily (issue 808).
+  ThreadStarters.sweepLayer,
   // GET /api/fork/needs-you-steps and POST .../done: steps only a person at this machine can take,
   // for the Waiting on you page; a signed-in session only.
   NeedsYouRoutes.layer,
