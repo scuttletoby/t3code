@@ -384,9 +384,11 @@ def made_by_the_sync(cfg, sha, run=subprocess.run):
     plain = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'GIT_TERMINAL_PROMPT': '0', 'GIT_CONFIG_NOSYSTEM': '1',
              'GIT_CONFIG_GLOBAL': '/dev/null'}   # no git config of whoever runs this (the job hook: a runner user)
     try:
-        got = run(['git', '-c', 'protocol.version=2', 'ls-remote', '--exit-code', SYNC_REMOTE.format(cfg['repository']),
-                   ref], env=plain, cwd='/', stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                  timeout=SYNC_CHECK_SECONDS, check=False)   # cwd: never a checkout, whose .git/config holds a token
+        # HTTP/1.1: over HTTP/2 GitHub answered this anonymous read with 103 then 401 most of the time on one host.
+        got = run(['git', '-c', 'protocol.version=2', '-c', 'http.version=HTTP/1.1', 'ls-remote', '--exit-code',
+                   SYNC_REMOTE.format(cfg['repository']), ref], env=plain, cwd='/', stdin=subprocess.DEVNULL,
+                  capture_output=True, text=True, timeout=SYNC_CHECK_SECONDS,
+                  check=False)   # cwd: never a checkout, whose .git/config holds a token
     except (OSError, subprocess.SubprocessError) as e:
         return f'whether the upstream sync made {sha[:12]} cannot be told ({e.__class__.__name__})'
     if got.returncode == 2:   # --exit-code: the remote has no such ref
@@ -394,7 +396,19 @@ def made_by_the_sync(cfg, sha, run=subprocess.run):
     if got.returncode == 0:
         return (f'commit {sha[:12]} was pushed by the upstream sync (tag {ref}): upstream code runs on '
                 'GitHub-hosted runners only')
-    return f'whether the upstream sync made {sha[:12]} cannot be told (git ls-remote exit {got.returncode})'
+    said = first_line(got.stderr)
+    return (f'whether the upstream sync made {sha[:12]} cannot be told (git ls-remote exit {got.returncode}'
+            f'{": " + said if said else ""})')
+
+
+def first_line(text, limit=200):
+    """The first non-empty line of a tool's output, printable characters only and at most `limit` long, for a log
+    line: never more than one line, so it cannot add a line (a workflow command) of its own."""
+    for line in (text or '').splitlines():
+        line = ''.join(c for c in line if c.isprintable()).strip()
+        if line:
+            return line[:limit]
+    return ''
 
 
 def facts_of_run(run):
