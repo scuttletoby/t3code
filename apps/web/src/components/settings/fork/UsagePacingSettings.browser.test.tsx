@@ -5,9 +5,13 @@ import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../../test/render";
+import type { OnScopedSaveFailed } from "./scopedSaveFailure";
 
 type Settings = ServerSettings;
-type UpdateOptions = { readonly onFailed?: () => void; readonly onSaved?: () => void };
+type UpdateOptions = {
+  readonly onFailed?: OnScopedSaveFailed;
+  readonly onSaved?: () => void;
+};
 
 const state = vi.hoisted(() => ({
   settings: {} as Settings,
@@ -280,6 +284,42 @@ describe("Per-thread account rules", () => {
     await userEvent.click(page.getByRole("option", { name: "Other thread" }));
     await userEvent.click(screen.getByRole("button", { name: "Save rule" }));
     expect(state.update.mock.calls[0]![0]).toEqual({ accountThreadRules: { "t-other": "pin" } });
+  });
+
+  it("is read-only while more than one server is selected, and says why", async () => {
+    setup({ accountThreadRules: { "t-orch": "pin" } });
+    state.environments = [...state.environments, { environmentId: "env-b", providers: [] }];
+    state.shells = [threadShell("t-orch", "Orchestrator"), threadShell("t-other", "Other")];
+    await using screen = await render(<UsagePacingSettings />);
+
+    await expect
+      .element(screen.getByText(/Select one environment to edit its rules/))
+      .toBeVisible();
+    expect(screen.getByRole("button", { name: "Add thread" }).elements()).toHaveLength(0);
+    expect(
+      screen.getByRole("combobox", { name: "Account rule for thread Orchestrator" }).elements(),
+    ).toHaveLength(0);
+    expect(state.update).not.toHaveBeenCalled();
+  });
+
+  it("shows the server's reason when an added rule is refused, and keeps the form open", async () => {
+    setup({});
+    state.shells = [threadShell("t-other", "Other thread")];
+    state.update.mockImplementation((_patch, options) =>
+      options?.onFailed?.({ failed: ["env-a"], saved: [] }, [
+        "accountThreadRules may hold at most 500 entries.",
+      ]),
+    );
+    await using screen = await render(<UsagePacingSettings />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Add thread" }));
+    await userEvent.click(screen.getByRole("combobox", { name: "Thread for a new account rule" }));
+    await userEvent.click(page.getByRole("option", { name: "Other thread" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save rule" }));
+    await expect
+      .element(screen.getByRole("alert"))
+      .toHaveTextContent("Not saved: accountThreadRules may hold at most 500 entries.");
+    await expect.element(screen.getByRole("button", { name: "Save rule" })).toBeEnabled();
   });
 
   it("says every thread follows the order on an empty settings file", async () => {
