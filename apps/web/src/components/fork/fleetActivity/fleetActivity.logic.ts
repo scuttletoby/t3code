@@ -1,7 +1,7 @@
 /**
- * Fork (fleet activity, fork issue 1533): an orchestrator's sub-orchestrators, then per online
- * machine the running threads under them, grouped by the nearest lead, and the slot filler's
- * queued items for them with why each waits. From thread shells, roles and `fork.workPanel`.
+ * Fork (fleet activity, fork issues 1533 and 1599): an orchestrator's sub-orchestrators, per online
+ * machine the running threads under them by nearest lead and the filler's queue for them, and per
+ * offline machine the open thread's unfinished tasks there (from its task records).
  * Fork issue 1548: an orchestrator also shows its project's gardener thread and its last run.
  */
 import type { ResolvedThreadRoles } from "@t3tools/client-runtime/state/thread-roles";
@@ -10,10 +10,11 @@ import type {
   ForkGardenerRun,
   ForkSlotQueue,
   ProjectId,
+  ProviderDriverKind,
   ThreadId,
 } from "@t3tools/contracts";
 
-import { formatAge } from "../workPanel/workPanel.logic";
+import { formatAge } from "../workPanel/capacity.logic";
 
 /** A thread as this view reads it. */
 export interface FleetThread {
@@ -38,6 +39,70 @@ export interface FleetMachineInput {
   readonly slotQueue?: ForkSlotQueue | undefined;
   /** The machine's gardener runs (machine file `gardener` section); absent where none is set up. */
   readonly gardeners?: ReadonlyArray<ForkGardenerRun> | undefined;
+}
+
+/**
+ * A task the open thread delegated to a linked machine, from its own task record: the record
+ * still knows the task while that machine, and so the thread there, cannot be read.
+ */
+export interface FleetRemoteTask {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly title: string;
+  /** The provider's driver for its icon (remoteChildLook.logic.ts); `undefined`: not known. */
+  readonly driver: ProviderDriverKind | undefined;
+  /** The record's status: pending, running or waiting. */
+  readonly status: string;
+}
+
+/** A task record as `fleetRemoteTasks` reads it (`OrchestrationV2Subagent`). */
+export interface FleetTaskRecord {
+  readonly status: string;
+  readonly title: string | null;
+  readonly remoteChild?:
+    | {
+        readonly environmentId: EnvironmentId;
+        readonly threadId: ThreadId;
+        readonly title?: string | undefined;
+      }
+    | undefined;
+}
+
+const FINISHED = new Set(["completed", "failed", "error", "cancelled", "interrupted", "idle"]);
+
+/**
+ * The open thread's tasks on linked machines that have not finished, one per thread there (its
+ * latest record), each with the driver `driverOf` finds for it.
+ */
+export function fleetRemoteTasks<Record extends FleetTaskRecord>(
+  records: ReadonlyArray<Record>,
+  driverOf: (record: Record) => ProviderDriverKind | undefined,
+): ReadonlyArray<FleetRemoteTask> {
+  const latest = new Map<string, Record>();
+  for (const record of records) {
+    if (record.remoteChild === undefined) continue;
+    latest.set(key(record.remoteChild.environmentId, record.remoteChild.threadId), record);
+  }
+  return [...latest.values()].flatMap((record) =>
+    record.remoteChild === undefined || FINISHED.has(record.status)
+      ? []
+      : [
+          {
+            environmentId: record.remoteChild.environmentId,
+            threadId: record.remoteChild.threadId,
+            title: record.remoteChild.title ?? record.title ?? record.remoteChild.threadId,
+            driver: driverOf(record),
+            status: record.status,
+          },
+        ],
+  );
+}
+
+export interface FleetOfflineMachine {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  /** The open thread's unfinished tasks there, which no running count can include. */
+  readonly tasks: ReadonlyArray<FleetRemoteTask>;
 }
 
 export interface FleetThreadRef {
@@ -93,7 +158,8 @@ export interface FleetActivityView {
   readonly gardener: FleetGardener | null;
   /** Online machines, those with work first, then by name. */
   readonly machines: ReadonlyArray<FleetMachineView>;
-  readonly offline: ReadonlyArray<string>;
+  /** Offline machines by name. */
+  readonly offline: ReadonlyArray<FleetOfflineMachine>;
   readonly running: number;
   readonly queued: number;
 }
@@ -118,6 +184,8 @@ export function fleetActivityView(input: {
   readonly shells: ReadonlyArray<FleetThread>;
   readonly roles: ReadonlyMap<EnvironmentId, ResolvedThreadRoles>;
   readonly machines: ReadonlyArray<FleetMachineInput>;
+  /** The open thread's unfinished tasks on linked machines. */
+  readonly remoteTasks?: ReadonlyArray<FleetRemoteTask>;
 }): FleetActivityView | null {
   const byKey = new Map(
     input.shells.map((thread) => [key(thread.environmentId, thread.id), thread]),
@@ -202,10 +270,16 @@ export function fleetActivityView(input: {
   }
 
   const machines: Array<FleetMachineView> = [];
-  const offline: Array<string> = [];
+  const offline: Array<FleetOfflineMachine> = [];
   for (const machine of input.machines) {
     if (!machine.online) {
-      offline.push(machine.label);
+      offline.push({
+        environmentId: machine.environmentId,
+        label: machine.label,
+        tasks: (input.remoteTasks ?? []).filter(
+          (task) => task.environmentId === machine.environmentId,
+        ),
+      });
       continue;
     }
     const groups = [...(running.get(machine.environmentId) ?? new Map()).entries()].map(
@@ -242,7 +316,7 @@ export function fleetActivityView(input: {
       .toSorted((a, b) => a.title.localeCompare(b.title)),
     gardener,
     machines,
-    offline: offline.toSorted((a, b) => a.localeCompare(b)),
+    offline: offline.toSorted((a, b) => a.label.localeCompare(b.label)),
     running: machines.reduce((sum, m) => sum + m.running, 0),
     queued: machines.reduce((sum, m) => sum + m.queued.length, 0),
   };

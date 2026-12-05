@@ -1,27 +1,35 @@
 /**
- * Fork (fleet activity, fork issue 1533): an orchestrator's work on every machine, in place of
- * upstream's lineage list, while `workPanelEnabled` is on and the "lineage" item shows. Upstream's
- * ThreadDetailsPanel.tsx calls `useTakesLineage` and renders it. Logic: fleetActivity.logic.ts.
+ * Fork (fleet activity, fork issues 1533, 1572, 1599): an orchestrator's work on every machine, each
+ * machine one line with its capacity, in place of upstream's lineage list while `workPanelEnabled`
+ * is on and the "lineage" item shows. ThreadDetailsPanel.tsx calls `useTakesLineage` and renders it.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/shell";
 import { threadRole } from "@t3tools/client-runtime/state/thread-roles";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { Link } from "@tanstack/react-router";
 
-import { useNowMinute } from "../../../hooks/useNowMinute";
 import { useClientSettings } from "../../../hooks/useSettings";
-import { useThreadShell, useThreadShells } from "../../../state/entities";
+import { useNowMinute } from "../../../hooks/useNowMinute";
+import { useEnvironmentProviders } from "../../../state/environments";
+import { useQuietThreadProjection, useThreadShell, useThreadShells } from "../../../state/entities";
 import { ThreadDetailsSection } from "../../chat/ThreadDetailsSection";
+import { ThreadRelationshipIcon } from "../../chat/ThreadRelationshipIcon";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../../ui/tooltip";
 import { resolveThreadDetailsVisibility } from "../../chat/threadDetailsItems";
 import { forkThreadRolesAtom } from "../calmSidebar/threadRolesAtom";
+import { isKnownDriver } from "../remoteChild/ForkRemoteChildLook";
+import { remoteChildDriver } from "../remoteChild/remoteChildLook.logic";
+import { capacityLine, machineCapacity } from "../workPanel/capacity.logic";
 import { forkFleetAtom } from "../workPanel/workPanelAtom";
 import {
   type FleetActivityView,
   type FleetThreadRef,
   fleetActivityView,
   fleetCountsText,
+  fleetRemoteTasks,
   gardenerRunText,
 } from "./fleetActivity.logic";
 
@@ -58,7 +66,13 @@ function FleetActivityBody(props: {
 }) {
   const shells = useThreadShells();
   const roles = useAtomValue(forkThreadRolesAtom);
-  const fleet = useAtomValue(forkFleetAtom(props.environmentId));
+  const fleet = useAtomValue(forkFleetAtom);
+  const providers = useEnvironmentProviders();
+  const records =
+    useQuietThreadProjection(scopeThreadRef(props.environmentId, props.threadId))?.projection
+      ?.subagents ?? [];
+  // The minute tick is UTC, truncated to the minute.
+  const now = Date.parse(`${useNowMinute()}:00Z`);
   const view = fleetActivityView({
     open: { environmentId: props.environmentId, threadId: props.threadId },
     shells: shells.map((shell) => ({
@@ -78,15 +92,28 @@ function FleetActivityBody(props: {
       slotQueue: machine.status.kind === "answered" ? machine.status.answer.slotQueue : undefined,
       gardeners: machine.status.kind === "answered" ? machine.status.answer.gardeners : undefined,
     })),
+    remoteTasks: fleetRemoteTasks(records, (record) =>
+      remoteChildDriver({
+        remoteProvider: providers
+          .get(record.remoteChild!.environmentId)
+          ?.find((provider) => provider.instanceId === record.providerInstanceId),
+        providerInstanceId: record.providerInstanceId,
+        parentProviders: providers.get(props.environmentId),
+        isDriver: isKnownDriver,
+      }),
+    ),
   });
   if (view === null) return null;
+  const capacities = new Map(
+    fleet.map((machine) => [machine.environmentId, capacityLine(machineCapacity(machine, now))]),
+  );
   return (
     <ThreadDetailsSection
       headingId="fork-fleet-activity-heading"
       title="Fleet activity"
       data-fork-fleet-activity
     >
-      <FleetActivityList view={view} />
+      <FleetActivityList view={view} capacities={capacities} now={now} />
     </ThreadDetailsSection>
   );
 }
@@ -104,10 +131,14 @@ function ThreadLink(props: { readonly thread: FleetThreadRef; readonly className
   );
 }
 
-function FleetActivityList({ view }: { readonly view: FleetActivityView }) {
-  const now = Date.parse(`${useNowMinute()}:00Z`);
+function FleetActivityList(props: {
+  readonly view: FleetActivityView;
+  readonly capacities: ReadonlyMap<EnvironmentId, ReturnType<typeof capacityLine>>;
+  readonly now: number;
+}) {
+  const { view, now } = props;
   return (
-    <div className="flex flex-col gap-1.5 px-2.5 text-xs">
+    <div className="flex flex-col gap-1 px-2.5 text-xs">
       <p data-testid="fork-fleet-activity-counts">{fleetCountsText(view)}</p>
       {view.subOrchestrators.length > 0 ? (
         <ul className="flex flex-col gap-0.5" aria-label="Sub-orchestrators">
@@ -151,55 +182,100 @@ function FleetActivityList({ view }: { readonly view: FleetActivityView }) {
           </span>
         </div>
       ) : null}
-      {view.machines.map((machine) => (
-        <details
-          key={machine.environmentId}
-          className="group"
-          data-testid="fork-fleet-activity-machine"
-        >
-          <summary className="cursor-pointer list-none text-muted-foreground group-open:text-foreground">
-            <span className="font-medium">{machine.label}</span>: {machine.running} running ·{" "}
-            {machine.queued.length} queued
-          </summary>
-          <div className="mt-1 flex flex-col gap-1 pl-2">
-            {machine.groups.map((group) => (
-              <div key={`${group.lead.environmentId}/${group.lead.threadId}`}>
-                <p className="text-2xs text-muted-foreground">Under {group.lead.title}</p>
-                <ul className="flex flex-col">
-                  {group.threads.map((thread) => (
-                    <li key={thread.threadId} className="flex min-w-0">
-                      <ThreadLink thread={thread} />
+      {view.machines.map((machine) => {
+        const capacity = props.capacities.get(machine.environmentId);
+        const line = (
+          <>
+            <span className="font-medium text-foreground">{machine.label}</span> ·{" "}
+            {capacity?.unknownReason ? (
+              <Tooltip>
+                <TooltipTrigger delay={200} render={<span />}>
+                  {capacity.text}
+                </TooltipTrigger>
+                <TooltipPopup side="left">{capacity.unknownReason}</TooltipPopup>
+              </Tooltip>
+            ) : (
+              (capacity?.text ?? "capacity unknown")
+            )}
+          </>
+        );
+        if (
+          machine.running === 0 &&
+          machine.queued.length === 0 &&
+          machine.queueNote === undefined
+        ) {
+          return (
+            <p
+              key={machine.environmentId}
+              className="truncate text-muted-foreground"
+              data-testid="fork-fleet-activity-machine"
+            >
+              {line}
+            </p>
+          );
+        }
+        return (
+          <details
+            key={machine.environmentId}
+            className="group"
+            data-testid="fork-fleet-activity-machine"
+          >
+            <summary className="cursor-pointer truncate text-muted-foreground">{line}</summary>
+            <div className="flex flex-col gap-0.5 pl-2">
+              {machine.groups.map((group) => (
+                <div key={`${group.lead.environmentId}/${group.lead.threadId}`}>
+                  <p className="text-muted-foreground">Under {group.lead.title}</p>
+                  <ul className="flex flex-col">
+                    {group.threads.map((thread) => (
+                      <li key={thread.threadId} className="flex min-w-0">
+                        <ThreadLink thread={thread} />
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+              {machine.queued.length > 0 ? (
+                <ul className="flex flex-col" aria-label="Queued, not started">
+                  {machine.queued.map((item) => (
+                    <li key={item.id} className="truncate">
+                      {item.id}{" "}
+                      <span className="text-muted-foreground">
+                        queued for {item.lead.title}
+                        {item.why === null ? "" : `: ${item.why}`}
+                      </span>
                     </li>
                   ))}
                 </ul>
-              </div>
-            ))}
-            {machine.queued.length > 0 ? (
-              <ul className="flex flex-col gap-0.5" aria-label="Queued, not started">
-                {machine.queued.map((item) => (
-                  <li key={item.id} className="flex min-w-0 flex-col">
-                    <span className="truncate">
-                      {item.id} <span className="text-muted-foreground">for {item.lead.title}</span>
-                    </span>
-                    <span className="text-2xs text-muted-foreground">
-                      {item.why ?? "starts on the slot filler's next run"}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-            {machine.queueNote === undefined ? null : (
-              <p className="text-2xs text-muted-foreground">{machine.queueNote}</p>
-            )}
-            {machine.running === 0 && machine.queued.length === 0 ? (
-              <p className="text-muted-foreground">Nothing running or queued here.</p>
-            ) : null}
-          </div>
-        </details>
+              ) : null}
+              {machine.queueNote === undefined ? null : (
+                <p className="text-2xs text-muted-foreground">{machine.queueNote}</p>
+              )}
+            </div>
+          </details>
+        );
+      })}
+      {view.offline.map((machine) => (
+        <div key={machine.environmentId} data-testid="fork-fleet-activity-offline">
+          <p className="truncate text-muted-foreground">
+            <span className="font-medium">{machine.label}</span> · offline
+          </p>
+          {machine.tasks.length > 0 ? (
+            <ul className="flex flex-col pl-2" aria-label={`Tasks on ${machine.label}`}>
+              {machine.tasks.map((task) => (
+                <li
+                  key={task.threadId}
+                  className="flex min-w-0 items-center gap-1.5"
+                  data-testid="fork-fleet-activity-offline-task"
+                >
+                  <ThreadRelationshipIcon driver={task.driver} status={task.status} />
+                  <span className="truncate">{task.title}</span>
+                  <span className="shrink-0 text-muted-foreground">· offline</span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
       ))}
-      {view.offline.length > 0 ? (
-        <p className="text-2xs text-muted-foreground">Offline: {view.offline.join(", ")}</p>
-      ) : null}
     </div>
   );
 }
