@@ -12,8 +12,12 @@
 #   seriesBranch  SERIES_BRANCH, the file, then main
 #   channel       FORK_FOLLOW_CHANNEL, the file, then nightly (fork-channel.sh)
 # A variable wins so an owner can switch a fork for a run without a commit; the plan says on
-# stderr when a variable and the file disagree. No file at HEAD keeps the variables and defaults.
-# A file that cannot be used is refused whole, never read in part.
+# stderr when a variable and the file disagree. Not upstream: the seam check counts from the file's
+# upstream only (fork-seam-check.cjs), and the workflows set UPSTREAM to the GitHub parent
+# (fork-follow.yml; fork-release.sh resolve), so an UPSTREAM that differs from the file's is
+# refused: a follow or release from one repository with seams counted from another.
+# No file at HEAD keeps the variables and defaults. A file that cannot be used is refused whole,
+# never read in part.
 #
 # Sourced by fork-follow.sh and fork-release.sh: fork_follow_config sets UPSTREAM and
 # FORK_FOLLOW_CHANNEL from the file where they are unset (or empty), and SERIES_BRANCH too. On a
@@ -40,6 +44,10 @@ fork_follow_config() {
       channel) channel="$value" ;;
     esac
   done <<< "$out"
+  if [[ -n "${UPSTREAM:-}" && -n "$upstream" && "$UPSTREAM" != "$upstream" ]]; then
+    fork_follow_config_error="UPSTREAM ($UPSTREAM, the GitHub parent in a workflow run) is not $fork_follow_config_path's upstream ($upstream), which the seam check counts from: name one repository in both (set the file's upstream to $UPSTREAM, or make $upstream this fork's parent). Nothing was read from it."
+    return 1
+  fi
   fork_follow_config_pick UPSTREAM upstream "$upstream"
   fork_follow_config_pick SERIES_BRANCH seriesBranch "$branch"
   fork_follow_config_pick FORK_FOLLOW_CHANNEL channel "$channel"

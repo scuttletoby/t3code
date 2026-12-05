@@ -76,9 +76,10 @@ minutes, also read only; `false` turns it off.
   lines are the fork's only upstream can tell, so for such a move, and for every seam entry whose
   `added` the pull request's own list changes (a line listed more or less often, or an entry with
   lines added or dropped; a change to `announced` only, or an entry that lists nothing, is not
-  one), fork-checks' run fetches upstream's default branch from the URL in main's
-  `.github/fork-upstream.json` (never the pull request's copy; `--upstream <url>` by hand; only
-  `https://`) read-only (commits only, filter `tree:0`, into
+  one), fork-checks' run fetches upstream's default branch from `https://github.com/<upstream>.git`,
+  the `upstream` main's `.github/fork-follow.json` names (never the pull request's copy; on a
+  commit from before that file, the URL in its old `.github/fork-upstream.json`; `--upstream <url>`
+  by hand; only `https://`) read-only (commits only, filter `tree:0`, into
   `refs/fork-seam-check/upstream`, which each fetch overwrites and each run deletes) and holds each such entry's
   `added` to exactly the head's fork lines counted from the merge-base of main and upstream's
   head, both ways: a line listed more often than the fork adds it (a raised count with no copy
@@ -150,10 +151,11 @@ minutes, also read only; `false` turns it off.
   `node .github/scripts/fork-seam-check.cjs --from-upstream <upstream base> HEAD` once and fixes
   its list (each spare `added` copy it names) with a list-only pull request before the checker
   lands: fork-follow's run before the rebase refuses a spare copy and never lowers it, so an old
-  list with spare copies stops one fork-follow run otherwise. It also adds
-  `.github/fork-upstream.json` naming upstream's `https://` git URL: without it, every pull request
+  list with spare copies stops one fork-follow run otherwise. It also names upstream in
+  `.github/fork-follow.json` (`"upstream": "owner/name"`, below): without it, every pull request
   that moves a pending file or changes a seam's `added`, a ceiling, a `lost` entry or `forkFiles`
-  is refused.
+  is refused, and so is one where that file is refused, names no `upstream`, or sits beside an old
+  `.github/fork-upstream.json` (delete the old file: one file names upstream).
   Dropped lines are counted by text, so where upstream has a listed line too (`}`), a pull request
   may drop upstream's copy instead of the fork's and its run passes it; fork-follow, which counts
   from upstream, refuses it unless the lines left read the same as with the fork's copy dropped. In a pending file it cannot tell
@@ -405,16 +407,26 @@ Every key but `version` may be left out. For each one the first that is set appl
 (`UPSTREAM`, `SERIES_BRANCH` from `FORK_SERIES_BRANCH`, `FORK_FOLLOW_CHANNEL`), then the file, then the default (the GitHub
 parent, `main`, `nightly`). A variable that is set wins, so an owner can switch a fork for one run
 without a commit. When the variable and the file disagree, the plan's log says which one it used.
+Not for `upstream`: the seam check counts from the file's upstream only (below), and the workflows
+set `UPSTREAM` to the GitHub parent (fork-follow's plan; release resolve looks the parent up when
+`UPSTREAM` is unset), so an `UPSTREAM` that differs from the file's `upstream` stops the plan and
+resolve before anything is fetched. Set the file's `upstream` to the parent, or make it the parent.
 With no file nothing changes. A file the check refuses (not JSON, a key given twice, an unknown
 key, version not 1, an upstream that is not `owner/name` or that ends in `.git`, a branch with a
 wildcard, `HEAD` or one `git check-ref-format --branch` refuses, a full ref such as `refs/heads/main`
 or `origin/main` instead of the short branch name, a channel other than `nightly` or `stable`) stops
 the plan and resolve before anything is fetched. Nothing in it is used. An empty file is refused
 too (it is not JSON): delete the file to go back to the variables and defaults.
-`bash .github/scripts/fork-follow-config.sh print` prints the values that apply. This repository
-has no file yet: the workflows still pass the repository variables (and `nightly` and `main` when
-they are unset), and the upstream is still read from the GitHub parent. Wiring the workflows to the
-file comes next (#854).
+`bash .github/scripts/fork-follow-config.sh print` prints the values that apply.
+
+The file's `upstream` is also the one the seam check counts a pull request's list edits from (main's
+copy, above), so a fork names upstream in this one place; the old `.github/fork-upstream.json` is
+read only on commits from before this file. This repository's file names what the workflows already
+use (its GitHub parent, `main`, `nightly`), so a run follows the same upstream, branch and channel as
+before: the workflows still pass the repository variables and the GitHub parent. The parent and the
+file's `upstream` must name the same repository (above), so fork-follow, release and the seam count
+never use two upstreams: a fork of this fork that keeps this file is stopped until it names its own
+parent. Wiring the workflows to the file itself is left for #854.
 
 ### The sync that brings upstream's updater
 
