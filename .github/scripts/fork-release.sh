@@ -17,9 +17,9 @@
 #
 # Environment: FORK_FOLLOW_CHANNEL (nightly or stable, default nightly: which upstream tags a base
 # may be; fork-channel.sh), REPOSITORY (owner/name of this fork; GITHUB_REPOSITORY in a run), UPSTREAM
-# (owner/name; this fork's parent when unset; either may come from .github/fork-follow.json at
-# HEAD instead, fork-follow-config.sh), UPSTREAM_URL (git URL of upstream, default GitHub),
-# ORIGIN (git remote or URL of this fork, default origin). Output goes to $GITHUB_OUTPUT, else stdout.
+# (owner/name; this fork's parent when unset; .github/fork-follow.json at HEAD may name it, and must
+# name the same repository when both are set, fork-follow-config.sh), UPSTREAM_URL (git URL of
+# upstream, default GitHub), ORIGIN (git remote or URL of this fork, default origin). Output goes to $GITHUB_OUTPUT, else stdout.
 set -euo pipefail
 # Refuses outside a GitHub Actions run unless a test runs it under the gh stub (fork-gh-guard.sh).
 . "$(dirname "${BASH_SOURCE[0]}")/fork-gh-guard.sh"
@@ -144,6 +144,12 @@ refuse_older() { # refuse_older VERSION UPSTREAM
 }
 
 cmd_resolve() {
+  # The GitHub parent, as fork-follow.yml passes it to fork-follow: the follow config's upstream
+  # must name the same repository (fork-follow-config.sh), so release and fork-follow agree.
+  if [[ -z "${UPSTREAM:-}" ]]; then
+    UPSTREAM="$(gh api "repos/$REPOSITORY" --jq '.parent.full_name // empty')" \
+      || die "Could not look up the parent of $REPOSITORY; nothing was changed."
+  fi
   follow_config
   local upstream
   upstream="$(upstream_repo)"

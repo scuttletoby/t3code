@@ -164,6 +164,9 @@ FORK_FOLLOW_CHANNEL='' expect_resolved "resolve: the follow config's channel app
 follow_config '{"version": 1, "channel": "nightly"}'
 FORK_FOLLOW_CHANNEL=stable expect_resolved "resolve: a set FORK_FOLLOW_CHANNEL wins over the follow config" 0.1.9-fork.1
 FORK_FOLLOW_CHANNEL='' expect_refused "resolve: the follow config's nightly channel is the one used" "contains no nightly" "$root/work" resolve
+follow_config '{"version": 1, "channel": "stable", "upstream": "other/t3code"}'
+expect_refused "resolve: a follow config naming another upstream than the GitHub parent is refused" \
+  "UPSTREAM (up/t3code, the GitHub parent in a workflow run) is not .github/fork-follow.json's upstream (other/t3code)" "$root/work" resolve
 follow_config '{"version": 1, "channel": "stable", "upstream": "up"}'
 expect_refused "resolve: a follow config it cannot use is refused before anything is read" \
   'fork-follow.json at HEAD cannot be used: "upstream" must be owner/name' "$root/work" resolve

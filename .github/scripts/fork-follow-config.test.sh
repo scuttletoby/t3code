@@ -75,11 +75,16 @@ repo '{"version": 1, "upstream": "up-stream/lib.js", "seriesBranch": "fork/main"
 print
 check "a full file: its values" printed "upstream=up-stream/lib.js${nl}series_branch=fork/main${nl}channel=stable"
 check "a full file and no variables: no note" eval '[[ ! -s "$root/err" ]]'
-print UPSTREAM=a/b FORK_FOLLOW_CHANNEL=nightly
-check "a variable wins over the file, key by key" printed "upstream=a/b${nl}series_branch=fork/main${nl}channel=nightly"
+print SERIES_BRANCH=dev FORK_FOLLOW_CHANNEL=nightly
+check "a variable wins over the file, key by key" printed "upstream=up-stream/lib.js${nl}series_branch=dev${nl}channel=nightly"
 check "a variable that differs from the file is noted, naming both" \
-  eval 'grep -qF "UPSTREAM (a/b) is used, not .github/fork-follow.json'"'"'s upstream (up-stream/lib.js)." "$root/err" \
+  eval 'grep -qF "SERIES_BRANCH (dev) is used, not .github/fork-follow.json'"'"'s seriesBranch (fork/main)." "$root/err" \
     && grep -qF "FORK_FOLLOW_CHANNEL (nightly) is used, not .github/fork-follow.json'"'"'s channel (stable)." "$root/err"'
+# Not upstream: the workflows pass the GitHub parent as UPSTREAM and the seam check counts from the
+# file's upstream, so one that differs would follow one repository and count from another.
+print UPSTREAM=a/b FORK_FOLLOW_CHANNEL=nightly
+check "an UPSTREAM that differs from the file's upstream is refused, naming both" \
+  refused "UPSTREAM (a/b, the GitHub parent in a workflow run) is not .github/fork-follow.json's upstream (up-stream/lib.js), which the seam check counts from"
 print UPSTREAM= SERIES_BRANCH= FORK_FOLLOW_CHANNEL=
 check "an empty variable counts as unset (the workflow passes empty repository variables)" \
   printed "upstream=up-stream/lib.js${nl}series_branch=fork/main${nl}channel=stable"
