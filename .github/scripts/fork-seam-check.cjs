@@ -5,13 +5,17 @@
 
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
+const { check: checkFollowConfig } = require("./fork-follow-config.cjs");
 
 const CONFIG = ".github/fork-seams.json";
 // Upstream workflow files the fork deletes (fork-follow.sh keeps them deleted): with upstream's
 // fork-*.yml, which fork-follow makes the fork delete (that list cannot name them), the only upstream
 // files a change may delete.
 const REMOVED = ".github/fork-removed-workflows.txt";
-// Upstream's git URL, read from the list's commit (never the pull request's) only for a move to "files".
+// Upstream, read from the list's commit (never the pull request's) only for a move to "files": the
+// follow config's "upstream" (FOLLOW_FILE, the one place a fork names it), or on a commit from before
+// that file the old UPSTREAM_FILE's git URL.
+const FOLLOW_FILE = ".github/fork-follow.json";
 const UPSTREAM_FILE = ".github/fork-upstream.json";
 const REMOVED_PATH = /^\.github\/workflows\/[^/,\s]+\.ya?ml$/;
 const FORK_WORKFLOW = /^\.github\/workflows\/fork-[^/]*\.ya?ml$/;
@@ -999,15 +1003,37 @@ const upstreamUrlProblem = (url, where) =>
     : `${where}: "url" must be one https:// git URL`;
 
 /**
- * The upstream git URL UPSTREAM_FILE names at `rev`: { url }, or { problem } when `rev` has no
- * such file or it is malformed. Missing is a problem too: the count it allows cannot be skipped.
+ * The upstream git URL `rev` names: { url }, or { problem } when it names none or cannot be read.
+ * Missing is a problem too: the count it allows cannot be skipped. The follow config names it as
+ * owner/name on GitHub; a commit without that file is read from UPSTREAM_FILE as before.
  */
 function upstreamNamedAt(rev) {
+  const text = textAt(rev, FOLLOW_FILE);
+  if (text === undefined) return upstreamFileAt(rev);
+  const at = `${FOLLOW_FILE} at ${rev.slice(0, 12)}`;
+  if (textAt(rev, UPSTREAM_FILE) !== undefined) {
+    return {
+      problem: `${at} names upstream, so ${UPSTREAM_FILE} there must go (one file names upstream: delete ${UPSTREAM_FILE})`,
+    };
+  }
+  const checked = checkFollowConfig(text);
+  if (checked.problem) return { problem: `${at} cannot be used: ${checked.problem}` };
+  const upstream = checked.lines.find((line) => line.startsWith("upstream="));
+  if (upstream === undefined) {
+    return {
+      problem: `${at} names no "upstream" (add "upstream": "owner/name"; by hand, pass --upstream <url>)`,
+    };
+  }
+  return { url: `https://github.com/${upstream.slice("upstream=".length)}.git` };
+}
+
+/** The old way to name upstream, UPSTREAM_FILE's git URL, for a commit from before FOLLOW_FILE. */
+function upstreamFileAt(rev) {
   const text = textAt(rev, UPSTREAM_FILE);
   const at = `${UPSTREAM_FILE} at ${rev.slice(0, 12)}`;
   if (text === undefined) {
     return {
-      problem: `there is no ${at} (add it, naming upstream's https:// git URL; by hand, pass --upstream <url>)`,
+      problem: `there is no ${FOLLOW_FILE} (or old ${UPSTREAM_FILE}) at ${rev.slice(0, 12)} (add ${FOLLOW_FILE} naming "upstream": "owner/name"; by hand, pass --upstream <url>)`,
     };
   }
   let raw;
@@ -2099,6 +2125,7 @@ module.exports = {
   restorableLost,
   sameLines,
   textAt,
+  FOLLOW_FILE,
   UPSTREAM_FILE,
   UPSTREAM_REF,
   upstreamBase,
