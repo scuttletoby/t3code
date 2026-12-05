@@ -84,6 +84,7 @@ import {
   useEnvironmentLabel,
   useEnvironmentProvidersIgnoringCheckedAt,
 } from "../../state/environments";
+import * as ForkRemoteChild from "../fork/remoteChild/ForkRemoteChildLook"; // Fork (remote child look)
 import { serverEnvironment } from "../../state/server";
 import {
   applyProviderInstanceSettings,
@@ -346,6 +347,7 @@ function RemoteSubagentRow(props: {
   const childRef = scopeThreadRef(remoteChild.environmentId, remoteChild.threadId);
   const childTitle = useQuietThreadShellSelector(childRef, selectShellTitle);
   const connected = useEnvironmentConnected(remoteChild.environmentId);
+  const forkLook = ForkRemoteChild.useRemoteChildLook(props); // Fork (fork issue 1599)
   const titles = useEnvironmentQuery(
     connected && childTitle === null
       ? orchestrationEnvironment.threadTitles({
@@ -386,6 +388,7 @@ function RemoteSubagentRow(props: {
             // The task's own driver here is only a "remote" label.
             driver={props.provider?.driver}
             provider={props.provider}
+            {...(forkLook.driver ? { driver: forkLook.driver } : {})} // Fork (fork issue 1599): else from the task record
             anyInstanceBadge={props.anyInstanceBadge}
             fallbackIcon={BotIcon}
             status={status}
@@ -406,6 +409,7 @@ function RemoteSubagentRow(props: {
                 on <Var>{remoteChild.label}</Var>
               </T>
             </span>
+            {forkLook.offline ? <ForkRemoteChild.OfflineMark /> : null}
             <span className="shrink-0 tabular-nums">
               ·{" "}
               {showElapsed ? (
