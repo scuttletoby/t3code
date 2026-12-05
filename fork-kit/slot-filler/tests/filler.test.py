@@ -1119,6 +1119,32 @@ class OtherRepos(Base):
         self.assertEqual(self.started_ids(), ['w-lib2'])
         self.assertNotIn('projectId', self.w.api.starts[0]['task']['target'])
 
+    def test_an_old_linked_machine_sends_no_project_only_for_an_item_of_its_parents_repo(self):
+        del self.cfg['machines']['north']['projects']             # an old entry: neither projects nor projectId
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['parents'] = [{'id': 'thread-lib', 'name': 'lib', 'repo': 'example/lib'}]
+        self.w.api.own = {'thread-lib': []}
+        # example/app's item under lib's parent: with no projectId T3 would run it in lib's checkout there
+        self.item('w-app-lib', machines=['north'], parentThreadId='thread-lib')
+        self.item('w-app', machines=['north'])                    # the config's parent: none sent, as before
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w-app'])
+        self.assertNotIn('projectId', self.w.api.starts[0]['task']['target'])
+        self.assertTrue(any('waiting w-app-lib' in l and 'north has no project for example/app (its "projects")'
+                            in l for l in self.log_lines()))
+
+    def test_the_servers_machine_sends_its_project_id_only_for_the_configs_repo(self):
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.cfg['machines']['local'].update(projectId='project-app', maxAgents=2)
+        self.cfg['parents'] = [{'id': 'thread-lib', 'name': 'lib', 'repo': 'example/lib'}]
+        self.w.api.own = {'thread-lib': []}
+        self.item('w-lib', machines=['local'], repo='example/lib', parentThreadId='thread-lib')
+        self.item('w-app', machines=['local'])
+        self.run_filler()
+        targets = {b['task']['title']: b['task'].get('target') or {} for b in self.w.api.starts}
+        self.assertNotIn('projectId', targets['Task w-lib'])      # T3 refuses another project for a local child
+        self.assertEqual(targets['Task w-app'].get('projectId'), 'project-app')
+
     def test_the_pacing_gate_gets_no_pr_number_of_another_repo(self):
         self.w.prs[42] = green()
         self.w.repos['example/lib'] = {41: green()}
@@ -3024,10 +3050,20 @@ class Autostep(Base):
         self.cfg['machines']['north']['maxAgents'] = 0
         self.item('w-fix-7-ci', title='Fix the CI of #7', pr=7, repo='example/lib')   # example/lib#7, not ours
         self.item('w-fix-8-ci', title='Fix the CI of #8', pr=8, repo='Example/App')   # ours, in other case
+        self.w.api.live = [{'taskId': 'task-h', 'status': 'running', 'live': True,
+                            'title': 'Fix the red CI of example/lib#9 (abc1234)'}]   # example/lib#9, not ours
         fail = {'type': 'fix', 'failing': []}
-        self.w.api.steps = [row(7, fail), row(8, fail)]
+        self.w.api.steps = [row(7, fail), row(8, fail), row(9, fail)]
         self.run_filler()
-        self.assertEqual([i for i in self.ids() if i.startswith('auto-')], [f'auto-7-{H7}-fix'])
+        self.assertEqual([i for i in self.ids() if i.startswith('auto-')], [f'auto-7-{H7}-fix', f'auto-9-{H7}-fix'])
+
+    def test_an_item_reads_its_pull_request_again_in_autosteps_repository(self):
+        self.cfg['autostep']['repository'] = 'example/lib'
+        self.w.repos['example/lib'] = {7: green()}
+        del self.w.prs[7]                                        # example/app has no #7
+        self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [f'auto-7-{H7}-lens-r1-code-opus'])
 
     def test_a_catch_up_rebase_writer_holds_the_autostep_rebase_and_the_reverse(self):
         rebase = {'type': 'rebase', 'why': 'conflicts with its base', 'conflicting': True}
@@ -3950,6 +3986,13 @@ class FixRed(Base):
         self.assertTrue(any('not queueing a fix-red writer for PR example/lib#7: queued w-fix-7 works on it' in l
                             for l in self.log_lines()))
 
+    def test_a_live_child_named_owner_name_n_holds_back_only_that_repos_pr(self):
+        self.w.prs[7] = red()
+        self.w.api.live.append({'taskId': 'task-lib', 'status': 'running', 'live': True,
+                                'title': 'Fix the red CI of example/lib#7 (abc1234)'})   # not example/app#7
+        self.run_filler()
+        self.assertIn('fix-red-7-a1b2c3d', self.started_ids())
+
     def test_two_items_waiting_on_one_pr_get_one_writer_on_their_machines_above_every_lens(self):
         self.w.prs[7] = red()
         self.w.prs[8] = pending(HEAD2)
@@ -4230,6 +4273,22 @@ MUTATIONS = {
     'repos: the pacing gate gets only numbers of the parent repo': (
         ' and same_repo(self.item_repo(it), self.parent_repo(parent))', '',
         'OtherRepos.test_the_pacing_gate_gets_no_pr_number_of_another_repo'),
+    'repos: an old linked machine sends no project only for its parent\'s repo': (
+        "if config_repo and 'projects' not in m and same_repo(repo, own):", "if config_repo and 'projects' not in m:",
+        'OtherRepos.test_an_old_linked_machine_sends_no_project_only_for_an_item_of_its_parents_repo'),
+    'repos: the server\'s machine sends its projectId only for the config\'s repo': (
+        "(m.get('projectId') if config_repo else None)", "m.get('projectId')",
+        'OtherRepos.test_the_servers_machine_sends_its_project_id_only_for_the_configs_repo'),
+    'repos: a child named owner/name#n holds back only that repo\'s fix-red': (
+        "title_names_pr(title, n, repo):", "title_names_pr(title, n):",
+        'FixRed.test_a_live_child_named_owner_name_n_holds_back_only_that_repos_pr'),
+    'repos: a child named owner/name#n holds back only that repo\'s step': (
+        "PR_REF_RE.findall(without_other_repos(it.get('title'), repo))",
+        "PR_REF_RE.findall(str(it.get('title') or ''))",
+        'Autostep.test_hand_work_of_another_repository_holds_no_step'),
+    'autostep: an item reads its pull request in autostep\'s repository': (
+        "p = self.pr(n, (self.autostep_cfg()[0] or {}).get('repository'))", "p = self.pr(n)",
+        'Autostep.test_an_item_reads_its_pull_request_again_in_autosteps_repository'),
     'repos: a writer holds back only the fix-red of its own repo': (
         "if self.item_repo(it) != repo or it.get('kind') == 'lens' or (", "if it.get('kind') == 'lens' or (",
         'FixRed.test_a_red_pr_of_another_repo_gets_its_own_fix_red_writer_never_confused_with_ours'),
@@ -4763,8 +4822,8 @@ MUTATIONS = {
         "        return path\n",
         'FixRed.test_a_stop_during_our_cancel_and_old_unmarked_cancelled_files'),
     'fix-red: a child titled PR n or pull/n': (
-        "    return re.search(rf'(#|\\bpull/|\\bPR\\s+#?){n}(?![0-9])', str(title or '')) is not None\n",
-        "    return re.search(rf'#{n}(?![0-9])', str(title or '')) is not None\n",
+        "    return re.search(rf'(#|\\bpull/|\\bPR\\s+#?){n}(?![0-9])', title) is not None\n",
+        "    return re.search(rf'#{n}(?![0-9])', title) is not None\n",
         'FixRed.test_a_hand_started_child_named_pr_n_or_pull_n_holds_it_back'),
     'the readyWhen refusal names pr-red': (
         '"pr-green"|"pr-merged"|"pr-red","pr":<n>}', '"pr-green"|"pr-merged","pr":<n>}',

@@ -524,11 +524,14 @@ checkout:
   project of its `repo`, sent as `target.projectId`, and a machine without one for that repository is skipped for
   the item (logged with the item's waiting line), never given another project. On the server's own machine a child
   runs in its parent thread's project, so `projects` is refused there (set `parents[].repo`).
-- `projectId`: the project of the config's `repo` there (as if listed in `projects`). Without `projects`, a linked
-  machine without it sends none, as before: T3 then takes the project there with the parent's repository, or
-  refuses ("No project there has this repository"). With `projects`, the config's repository needs an entry or
-  `projectId`. Check that it is that repository's checkout: a `projectId` of another project (an empty scratch
-  project) sends every item of the config's repository there.
+- `projectId`: the project of the config's `repo` there (as if listed in `projects`), sent only for an item of
+  that repository (on the server's own machine too: an item of another repository runs in its parent's project
+  with none sent). Without `projects`, a linked machine without it sends none, as before, but only for an item
+  whose repository is its parent's: T3 then takes the project there with the parent's repository, or refuses ("No
+  project there has this repository"). An item whose parent is another repository's is skipped there ("`north`
+  has no project for ..."). With `projects`, the config's repository needs an entry or `projectId`. Check that it
+  is that repository's checkout: a `projectId` of another project (an empty scratch project) sends every item of
+  the config's repository there.
 - `worktreeIsolation` (default: false when the machine has an `environmentId`, else true): whether T3 can give a
   child its own worktree there. Set it to false for a project that is not a git checkout. An item with
   `"isolation": "worktree"` is refused when it is read (logged once, kept) if one of the machines it names, or

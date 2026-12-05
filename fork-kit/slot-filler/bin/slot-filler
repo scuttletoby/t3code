@@ -172,9 +172,16 @@ def names_pr(item, iid, n, brief_text=''):
     return re.search(rf'(#|/pull/|\bPR\s+#?){n}(?![0-9])', brief_text) is not None
 
 
-def title_names_pr(title, n):
-    """Whether a child's title names PR n: `#<n>`, `PR <n>` or `pull/<n>`."""
-    return re.search(rf'(#|\bpull/|\bPR\s+#?){n}(?![0-9])', str(title or '')) is not None
+def title_names_pr(title, n, repo=None):
+    """Whether a child's title names PR n: `#<n>`, `PR <n>` or `pull/<n>`. With `repo`, an `owner/name#<n>` of
+    another repository names none of repo's."""
+    title = str(title or '') if repo is None else without_other_repos(title, repo)
+    return re.search(rf'(#|\bpull/|\bPR\s+#?){n}(?![0-9])', title) is not None
+
+
+def without_other_repos(title, repo):
+    """The title without its `owner/name#<n>` references to repositories other than repo (case ignored)."""
+    return OWNER_REF_RE.sub(lambda m: m.group(0) if same_repo(m.group(1), repo) else ' ', str(title or ''))
 
 
 def same_repo(a, b):
@@ -291,6 +298,7 @@ HEAD_RE = re.compile(r'^[0-9a-f]{40}$')
 TAG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,30}$')
 # Every pull request a title names: `#n`, `PR n`, `PR #n`, `pull/n`; and an id's number segments (`w-fix-1270`).
 PR_REF_RE = re.compile(r'(?:#|\bPR\s*#?|/pull/)(\d+)\b', re.I)
+OWNER_REF_RE = re.compile(r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#\d+')
 ID_NUM_RE = re.compile(r'(?:^|-)(\d+)(?=-|$)')
 HANDS_OFF_RE = re.compile(r'^(merged|closed|draft|labelled |its head is in another repository)')
 JOB_RE = re.compile(r'/job/(\d+)')
@@ -1473,20 +1481,25 @@ class Filler:
         """(project id to send or None to send none, None) or (None, why the machine cannot run the item's repo).
         A child here runs in its parent thread's project, so the item's repo must be that project's (as before,
         a `projectId` here is sent and T3 checks it). A linked machine runs it in its project for the item's repo:
-        `projects`, else for the config's repo the machine's `projectId`, else none (T3 then takes the project
-        there with the parent's repository, or refuses). Never another repo's project."""
+        `projects`, else for the config's repo the machine's `projectId`, else none when the item's repo is the
+        parent's (T3 then takes the project there with the parent's repository, or refuses). Never another repo's
+        project."""
         m, repo = self.cfg['machines'][name], self.item_repo(it)
+        own = self.parent_repo(self.parent_of(it))
+        config_repo = same_repo(repo, self.cfg.get('repo'))
         if not m.get('environmentId'):
-            own = self.parent_repo(self.parent_of(it))
             if same_repo(repo, own):
-                return m.get('projectId'), None
+                # projectId is the config repo's project: T3 refuses it for a parent of another repo's project
+                return (m.get('projectId') if config_repo else None), None
             return None, f'{name} runs a child in its parent thread\'s project ({own}), not one of {repo}'
         projects = m.get('projects') or {}
         pid = next((v for k, v in projects.items() if same_repo(k, repo)), None)
         if pid:
             return pid, None
-        if same_repo(repo, self.cfg.get('repo')) and (m.get('projectId') or 'projects' not in m):
-            return m.get('projectId'), None    # the config's repo: its projectId, or none on an old config, as before
+        if config_repo and m.get('projectId'):
+            return m['projectId'], None
+        if config_repo and 'projects' not in m and same_repo(repo, own):
+            return None, None    # an old config: none, and T3 takes the parent's repo's project there, as before
         return None, f'{name} has no project for {repo} (its "projects")'
 
     # --- GitHub ----------------------------------------------------------------------------------------------
@@ -1621,7 +1634,7 @@ class Filler:
         cancels it)."""
         n = mark['pr']
         try:
-            p = self.pr(n)
+            p = self.pr(n, (self.autostep_cfg()[0] or {}).get('repository'))   # autostep's repo, as it read it
         except Exception as e:  # noqa: BLE001 - GitHub down: never start on an unknown state
             return f'PR #{n} unreadable ({str(e)[:120]})'
         if p['state'] != 'OPEN':
@@ -1805,7 +1818,7 @@ class Filler:
             if c.get('taskId') in ours or not c.get('live', c.get('status') not in SETTLED):
                 continue
             title = str(c.get('title') or '')
-            if re.search(rf'{re.escape(repo)}#{n}(?![0-9])', title, re.I) if other else title_names_pr(title, n):
+            if re.search(rf'{re.escape(repo)}#{n}(?![0-9])', title, re.I) if other else title_names_pr(title, n, repo):
                 busy.append(f'live child "{title[:80]}"')
         return busy
 
@@ -2240,7 +2253,7 @@ class Filler:
                 got.add(it['pr'])
             if isinstance(it.get('prs'), list):
                 got.update(x for x in it['prs'] if pr_number_ok(x))
-            got.update(int(m) for m in PR_REF_RE.findall(str(it.get('title') or '')))
+            got.update(int(m) for m in PR_REF_RE.findall(without_other_repos(it.get('title'), repo)))
             got.update(int(m) for m in ID_NUM_RE.findall(str(iid or it.get('id') or '')))
             if rw.get('type') == 'pr-merged' and pr_number_ok(pr):
                 got.discard(pr)   # it waits for that pull request to merge: it never holds its steps
