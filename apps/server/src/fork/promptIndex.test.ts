@@ -226,6 +226,27 @@ describe("the prompt index", () => {
       }),
   );
 
+  it.effect("130 entry threads a linked machine reports leave the orchestrator's local cards", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      // No question of its own: only the walk from the launched thread reads the orchestrator.
+      world.questions = { [LAUNCHED]: ["request:launched-question"] };
+      world.box = Array.from({ length: 130 }, (_, index) => ({
+        threadId: BOX_THREAD,
+        title: "Box work",
+        kind: "approval" as const,
+        promptId: `request:box-${index}`,
+        label: "command",
+        readingThreadId: ThreadId.make(`thread:entry-${index}`),
+      }));
+      const { reader: index } = yield* reader(world);
+      expect(orchestratorCards((yield* index.read).index)).toEqual([
+        [null, LAUNCHED, "request:launched-question", "open"],
+        [null, SUBAGENT, "item:subagent-secret", "open"],
+      ]);
+    }),
+  );
+
   it.effect("a linked machine asks for its own prompts: only those whose chain leads to it", () =>
     Effect.gen(function* () {
       const world = makeWorld();

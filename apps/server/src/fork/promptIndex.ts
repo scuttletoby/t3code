@@ -58,7 +58,7 @@ export const PROMPT_INDEX_PEER_PATH = "/api/fork/prompt-index-peer";
 const MAX_THREADS = 100;
 /** Prompts one linked machine may report; more is refused, as remoteTaskPrompts does. */
 const MAX_PEER_PROMPTS = 200;
-/** Threads one walk reads at most, the fallbacks included. */
+/** Threads one walk visits at most; each walk (one per asking or entry thread) has its own. */
 const MAX_WALK_READS = 4 * READING_CHAIN_MAX;
 const LABEL_MAX = 80;
 const READ_CONCURRENCY = 4;
@@ -115,49 +115,67 @@ export interface LoadedWorld extends ReadingWorld {
   readonly title: (threadId: ThreadId) => string | null;
 }
 
-/** Reads every thread a walk from `asking` may reach (each edge, the fallbacks), then the world. */
+/**
+ * Reads every thread a walk may reach (each edge, the fallbacks), then the world. The role threads
+ * come first, then each walk from `local` (this machine's asking threads), then from `entries`
+ * (where linked machines' chains enter here). Each walk has its own budget, so however many entry
+ * threads a linked machine reports, this machine's own cards still find their thread.
+ */
 const loadWorld = Effect.fn("PromptIndex.loadWorld")(function* (
   sources: WalkSources,
-  asking: Iterable<ThreadId>,
+  local: Iterable<ThreadId>,
+  entries: Iterable<ThreadId>,
 ) {
   const threads = new Map<ThreadId, (ChainThread & { readonly title: string }) | null>();
   const starters = new Map<ThreadId, ThreadStarters.ThreadStarter | null>();
   const lanes = new Map<ProjectId, ReadonlyMap<ThreadId, ThreadId>>();
   const { roles, here } = sources;
-  const queue: Array<ThreadId> = [
-    ...asking,
-    ...Object.values(roles.orchestrators),
-    ...(roles.assistant === null ? [] : [roles.assistant]),
-  ];
-  let reads = 0;
-  while (queue.length > 0 && reads < MAX_WALK_READS) {
-    const threadId = queue.shift()!;
-    if (threads.has(threadId)) continue;
-    reads += 1;
+  const isLocal = (environmentId: EnvironmentId | null | undefined) =>
+    environmentId == null || environmentId === here;
+  /** A thread, read once per index read, with its starter and its project's lanes. */
+  const readThread = Effect.fnUntraced(function* (threadId: ThreadId) {
+    if (threads.has(threadId)) return threads.get(threadId)!;
     const thread = yield* sources.thread(threadId);
     threads.set(threadId, thread);
-    if (thread === null) continue;
-    const starter = yield* sources.startedBy(threadId);
-    starters.set(threadId, starter);
-    let laneStarters = lanes.get(thread.projectId);
-    if (laneStarters === undefined) {
-      laneStarters = yield* sources.laneStarters(thread.projectId);
-      lanes.set(thread.projectId, laneStarters);
+    if (thread === null) return null;
+    starters.set(threadId, yield* sources.startedBy(threadId));
+    if (!lanes.has(thread.projectId)) {
+      lanes.set(thread.projectId, yield* sources.laneStarters(thread.projectId));
     }
-    const local = (environmentId: EnvironmentId | null | undefined) =>
-      environmentId == null || environmentId === here;
-    for (const next of [
-      roles.subOrchestrators?.[threadId],
-      starter !== null && local(starter.environmentId) ? starter.threadId : null,
-      thread.delegatedFrom !== null && local(thread.delegatedFrom.environmentId)
-        ? thread.delegatedFrom.threadId
-        : null,
-      thread.parentThreadId,
-      laneStarters.get(threadId),
-    ]) {
-      if (next != null && !threads.has(next)) queue.push(next);
+    return thread;
+  });
+  /** One walk: at most MAX_WALK_READS threads from `start`, read or already read. */
+  const walk = Effect.fnUntraced(function* (start: ThreadId) {
+    const visited = new Set<ThreadId>();
+    const queue = [start];
+    while (queue.length > 0 && visited.size < MAX_WALK_READS) {
+      const threadId = queue.shift()!;
+      if (visited.has(threadId)) continue;
+      visited.add(threadId);
+      const thread = yield* readThread(threadId);
+      if (thread === null) continue;
+      const starter = starters.get(threadId) ?? null;
+      for (const next of [
+        roles.subOrchestrators?.[threadId],
+        starter !== null && isLocal(starter.environmentId) ? starter.threadId : null,
+        thread.delegatedFrom !== null && isLocal(thread.delegatedFrom.environmentId)
+          ? thread.delegatedFrom.threadId
+          : null,
+        thread.parentThreadId,
+        lanes.get(thread.projectId)?.get(threadId),
+      ]) {
+        if (next != null && !visited.has(next)) queue.push(next);
+      }
     }
+  });
+  // The fallbacks a broken chain reads; few, one per project and the assistant.
+  for (const role of [
+    ...Object.values(roles.orchestrators),
+    ...(roles.assistant === null ? [] : [roles.assistant]),
+  ]) {
+    yield* readThread(role);
   }
+  for (const start of new Set([...local, ...entries])) yield* walk(start);
   return {
     here,
     thread: (threadId) => threads.get(threadId) ?? null,
@@ -621,10 +639,8 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
         roles,
         linked: (environmentId) => linked.has(environmentId),
       }),
-      [
-        ...local.map((prompt) => prompt.threadId),
-        ...peers.flatMap((peer) => peer.prompts.map((prompt) => prompt.readingThreadId)),
-      ],
+      local.map((prompt) => prompt.threadId),
+      peers.flatMap((peer) => peer.prompts.map((prompt) => prompt.readingThreadId)),
     );
     return { index: buildIndex({ local, peers, world }), world };
   });
