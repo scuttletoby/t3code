@@ -919,11 +919,29 @@ test("main's list in entry files judges as the one file did, a branch from befor
     const judged = (head) => run("--config-ref", split, split, head);
     assert.equal(judged(oldOk).status, 0, judged(oldOk).stderr);
     assert.match(judged(oldBad).stderr, /a\.ts: adds `inline: 1,`/);
-    // A branch's list edit in the old file: merged, it would bring "files" back into CONFIG.
-    assert.match(
-      judged(oldList).stderr,
-      /still holds "files": main keeps each entry in its own file/,
+    // A branch's list edit in the old file: merged, it would bring "files" back into CONFIG. An
+    // edit outside "files" merges cleanly, so updating from main comes first.
+    const oldPending = branch(
+      "old-pending",
+      old,
+      seams({ files: { "a.ts": announced }, pending: { "p.ts": 1 } }),
     );
+    for (const head of [oldList, oldPending]) {
+      assert.match(
+        judged(head).stderr,
+        /still holds "files": main keeps each entry in its own file, .*\. Update the branch from main first;/,
+      );
+    }
+    // A split branch's CONFIG that is not JSON, or holds a key twice, is told so, not "files".
+    for (const [text, message] of [
+      ['{"pending": {', /is malformed: .*JSON/],
+      ['{"pending": {}, "pending": {}}', /is malformed: duplicate key "pending"/],
+    ]) {
+      const result = judged(branch("split-bad", split, { [CONFIG]: text }));
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, message);
+      assert.doesNotMatch(result.stderr, /still holds "files"/);
+    }
     assert.equal(judged(branch("new-ok", split, seamLine)).status, 0);
     assert.match(judged(branch("new-bad", split, inline)).stderr, /a\.ts: adds `inline: 1,`/);
     // An entry file alone is a list-only change: it may withdraw an announcement, a code change may not.
@@ -3061,20 +3079,29 @@ test("--write-list writes the list into the tree's own layout, only the files th
     files: { "a.ts": SEAM["a.ts"], "b.ts": { why: "b", added: ["one();"] } },
     pending: { "p.ts": 1 },
   };
+  const git = (...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
   try {
-    // Split: a.ts's entry, the same JSON in the formatter's layout, is left as it is.
-    write(splitSeams(config));
+    // Split: a.ts's entry, the same JSON in the formatter's layout, is left as it is; c.ts's
+    // tracked entry, gone from the list, is removed.
+    git("init", "-q");
+    write(splitSeams({ ...config, files: { ...config.files, "c.ts": SEAM["a.ts"] } }));
     const formatted = JSON.stringify(SEAM["a.ts"], null, 4);
     write({ [`${ENTRIES}a.ts.json`]: formatted, [`${ENTRIES}README.md`]: "x\n" });
+    git("add", "-A");
+    // Untracked files there (a stray .DS_Store, a crashed run's leftover) are neither removed
+    // nor printed: fork-follow's `git add -A -- <path>` of a removed untracked file exits 128.
+    const strays = [`${ENTRIES}.DS_Store`, `${ENTRIES}d.ts.json`];
+    write(Object.fromEntries(strays.map((file) => [file, "{}\n"])));
     fs.writeFileSync(list, JSON.stringify(lowered));
     const result = writeList(list);
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(result.stdout.split("\n").filter(Boolean).sort(), [
-      CONFIG,
-      `${ENTRIES}b.ts.json`,
-    ]);
+    const touched = result.stdout.split("\n").filter(Boolean).sort();
+    assert.deepEqual(touched, [CONFIG, `${ENTRIES}b.ts.json`, `${ENTRIES}c.ts.json`]);
+    git("add", "-A", "--", ...touched);
+    for (const file of strays) assert.ok(fs.existsSync(path.join(dir, file)), file);
     const read = (file) => fs.readFileSync(path.join(dir, file), "utf8");
     assert.equal(read(`${ENTRIES}a.ts.json`), formatted);
+    assert.equal(fs.existsSync(path.join(dir, `${ENTRIES}c.ts.json`)), false);
     const entries = ["a.ts", "b.ts"].map((file) => `${ENTRIES}${file}.json`);
     const back = combineList(
       read(CONFIG),
@@ -3085,6 +3112,7 @@ test("--write-list writes the list into the tree's own layout, only the files th
     // One file (a tree from before the split): the list goes in CONFIG.
     fs.rmSync(path.join(dir, ENTRIES), { recursive: true });
     write(seams(config));
+    git("add", "-A");
     assert.equal(writeList(list).stdout, `${CONFIG}\n`);
     assert.deepEqual(JSON.parse(read(CONFIG)), lowered);
     assert.equal(fs.existsSync(path.join(dir, ENTRIES)), false);
