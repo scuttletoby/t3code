@@ -246,6 +246,7 @@ class Plan(Project):
         self.config({**REVIEW, 'pin_only': {'lenses': ['code']}})
         pin = '      - uses: owner/ci/fork-ci/actions/docs-scope@{} # {}\n'
         self.put('.github/workflows/ci.yml', 'on: push\njobs:\n  a:\n    steps:\n' + pin.format('a1' * 20, 'ci/v40'))
+        self.put('.github/fork-ci.json', {'repo': 'owner/ci', 'sha': 'a1' * 20, 'tag': 'ci/v40'})   # names the fork
         self.git('init', '-q')
         self.git('add', '-A')
         self.git('commit', '-q', '-m', 'base')

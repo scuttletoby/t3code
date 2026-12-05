@@ -344,10 +344,14 @@ def path_judgement(checkout, rules, config_path):
 
 
 def pin_sides(checkout, base, head, changes):
-    """review_judge.Sides of every changed file, from the merge base of `base` and `head` and from the head, for the
-    pin-only class (review_judge.pin_only_problem); None when the names alone rule the class out
-    (review_judge.pin_files) or git cannot say: more than one merge base, a path that is no blob on a side, a failed
-    read. None is never pin-only: the path rules judge, as without the class."""
+    """review_judge.PinSides of a change of pin files only, for the pin-only class (review_judge.pin_only_problem): each
+    changed file as the merge base of `base` and `head` and the head hold it, and the base tip's pin file and index
+    (they name the fork CI repository). The sides judged must be what the merge changes, so the base tip must hold each
+    changed file as the merge base does: one the base changed since (a clean merge would put the head's lines into the
+    base's new text, which the sides never show) gives a PinSides that says so, and so does a file over
+    review_judge.MAX_PIN_FILE_BYTES or reads over MAX_PIN_READ_BYTES in all (nothing is read then). None when the names
+    alone rule the class out (review_judge.pin_files) or git cannot say: more than one merge base, a path that is no
+    blob on a side, a failed or short read. Neither is ever pin-only: the path rules judge, as without the class."""
     paths = review_judge.pin_files(changes)
     if not paths:
         return None
@@ -355,30 +359,54 @@ def pin_sides(checkout, base, head, changes):
     bases = r.stdout.split() if r.returncode == 0 else []
     if len(bases) != 1 or not SHA.fullmatch(bases[0]):
         return None
-    sides = []
-    for commit in (bases[0], head):
-        r = checkout.git('ls-tree', '-z', '--full-tree', commit, '--', *paths)
-        if r.returncode != 0 or not r.stdout.endswith('\0'):
-            return None
-        found = {}
-        for entry in r.stdout[:-1].split('\0'):   # `<mode> <type> <object>\t<path>`
-            meta, _, path = entry.partition('\t')
-            mode, kind, oid = (meta.split(' ') + ['', '', ''])[:3]
-            if kind == 'blob' and SHA.fullmatch(oid):
-                found[path] = (mode, oid)
-        if sorted(found) != sorted(paths):
-            return None
-        sides.append(found)
-    out = []
-    for p in paths:
-        content = []
-        for side in sides:
-            r = checkout.git('cat-file', 'blob', side[p][1], binary=True)
-            if r.returncode != 0 or not isinstance(r.stdout, bytes):
+    pins = [review_judge.PIN_FILE, review_judge.PIN_INDEX]
+    trees = [blob_entries(checkout, commit, sorted(set(paths + pins))) for commit in (bases[0], head, base)]
+    if any(t is None for t in trees):
+        return None
+    old, new, tip = trees
+    if any(p not in old or p not in new for p in paths):
+        return None
+    moved = [p for p in paths if tip.get(p) != old[p]]
+    if moved:
+        return review_judge.PinSides(why=f'the base {base[:12]} changed {review_judge.shown(moved[0])} since the merge '
+                                         f'base {bases[0][:12]}, so the merge is not the change the sides show')
+    reads = [(p, side[p]) for p in paths for side in (old, new)] + [(p, tip[p]) for p in pins if p in tip]
+    if any(e[0] not in review_judge.PIN_MODES for p, e in reads if p in pins and p not in paths):
+        return None
+    big = next((p for p, e in reads if e[2] > review_judge.MAX_PIN_FILE_BYTES), None)
+    if big is not None:
+        return review_judge.PinSides(why=f'{big} is over the {review_judge.MAX_PIN_FILE_BYTES} bytes the gate reads of '
+                                         'a pin file')
+    if sum(e[2] for _, e in reads) > review_judge.MAX_PIN_READ_BYTES:
+        return review_judge.PinSides(why=f'the pin files are over the {review_judge.MAX_PIN_READ_BYTES} bytes the gate '
+                                         'reads in all')
+    content = {}
+    for _, (_, oid, size) in reads:
+        if oid not in content:
+            r = checkout.git('cat-file', 'blob', oid, binary=True)
+            if r.returncode != 0 or not isinstance(r.stdout, bytes) or len(r.stdout) != size:
                 return None
-            content.append(r.stdout)
-        out.append(review_judge.Sides(p, sides[0][p][0], sides[1][p][0], *content))
-    return tuple(out)
+            content[oid] = r.stdout
+    return review_judge.PinSides(
+        tuple(review_judge.Sides(p, old[p][0], new[p][0], content[old[p][1]], content[new[p][1]]) for p in paths),
+        tuple((p, content[tip[p][1]]) for p in pins if p in tip))
+
+
+def blob_entries(checkout, commit, paths):
+    """{path: (mode, oid, size)} of the blobs `commit` holds at `paths` (a path it does not hold is left out), or None
+    when git fails or lists anything else there (a folder, a submodule)."""
+    r = checkout.git('ls-tree', '-z', '-l', '--full-tree', commit, '--', *paths)
+    if r.returncode != 0 or (r.stdout and not r.stdout.endswith('\0')):
+        return None
+    found = {}
+    for entry in filter(None, r.stdout.split('\0')):   # `<mode> <type> <object> <size>\t<path>`
+        meta, _, path = entry.partition('\t')
+        fields = meta.split()
+        if len(fields) != 4 or fields[1] != 'blob' or not SHA.fullmatch(fields[2]) or not fields[3].isdigit() \
+                or path not in paths:
+            return None
+        found[path] = (fields[0], fields[2], int(fields[3]))
+    return found
 
 
 def path_row(mode, judgement, warnings=()):
