@@ -172,6 +172,44 @@ it("refuses a user's change to any field of a whole-locked handoff or modelPolic
   }
 });
 
+it("accepts a whole locked handoff policy encoded without the optional roles field", () => {
+  const withoutRoles = {
+    mode: "off",
+    threads: {},
+    source: "none",
+    instructions: "",
+    sizeTokens: 150_000,
+    idleTokens: 75_000,
+  };
+  const result = makeManagedSettings({
+    handoff: { value: withoutRoles, locked: true },
+  });
+  assert.strictEqual(result._tag, "Valid");
+  if (result._tag !== "Valid") assert.fail(result.reason);
+  const applied = result.settings.applyLocks(DEFAULT_SERVER_SETTINGS);
+  assert.strictEqual(applied.handoff.mode, "off");
+  assert.strictEqual(applied.handoff.source, "none");
+  assert.isUndefined(applied.handoff.roles);
+
+  // Likewise, a whole locked agentSlots policy encoded without optional mode validates cleanly.
+  const slotsWithoutMode = {
+    enabled: true,
+    maxPerMachine: 4,
+    maxPerAccount: {},
+    minFreeMemoryMb: 0,
+    reserveSeconds: 120,
+    startGraceSeconds: 30,
+  };
+  const slotsResult = makeManagedSettings({
+    agentSlots: { value: slotsWithoutMode, locked: true },
+  });
+  assert.strictEqual(slotsResult._tag, "Valid");
+  if (slotsResult._tag !== "Valid") assert.fail(slotsResult.reason);
+  const appliedSlots = slotsResult.settings.applyLocks(DEFAULT_SERVER_SETTINGS);
+  assert.strictEqual(appliedSlots.agentSlots.maxPerMachine, 4);
+  assert.isUndefined(appliedSlots.agentSlots.mode);
+});
+
 // Placement (row P2): a policy locks it as a whole value, labels and never groups included, so no
 // one but the policy's owner relabels the machine or switches the mode. A bad value (`null` too)
 // reads as off, so the policy takes no lock of one field inside it, as for `modelPolicy`.

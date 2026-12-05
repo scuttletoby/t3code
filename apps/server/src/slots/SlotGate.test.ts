@@ -158,7 +158,10 @@ const layerFor = (world: World, settings: DeepPartial<ServerSettingsValue> | "un
     ),
   );
 
-const on = (patch: Partial<AgentSlotsSettings>) => ({ agentSlots: { enabled: true, ...patch } });
+const on = (patch: Partial<AgentSlotsSettings>) => ({
+  agentSlots: { enabled: true, mode: "fixed", maxPerMachine: 0, minFreeMemoryMb: 0, ...patch },
+  waitFor: { enabled: false },
+});
 
 const acquire = (targetInstanceId: ProviderInstanceId = MAIN) =>
   SlotGate.SlotGate.pipe(
@@ -180,8 +183,15 @@ describe("SlotGate", () => {
     () =>
       Effect.gen(function* () {
         for (const settings of [
-          { agentSlots: { mode: "fixed" } },
-          { agentSlots: { mode: "fixed", maxPerMachine: 1, minFreeMemoryMb: 100_000 } },
+          { agentSlots: { enabled: false, mode: "fixed" } },
+          {
+            agentSlots: {
+              enabled: false,
+              mode: "fixed",
+              maxPerMachine: 1,
+              minFreeMemoryMb: 100_000,
+            },
+          },
           on({}),
         ]) {
           const world = newWorld();
@@ -878,8 +888,8 @@ describe("SlotGate", () => {
     it.effect("off, or no limit: every request is 'off', nothing read, nothing held", () =>
       Effect.gen(function* () {
         for (const settings of [
-          { agentSlots: { mode: "fixed" } },
-          { agentSlots: { mode: "fixed" }, waitFor: { enabled: true } },
+          { agentSlots: { enabled: false, mode: "fixed" } },
+          { agentSlots: { enabled: false, mode: "fixed" }, waitFor: { enabled: true } },
           waitsOn({}),
         ]) {
           const world = newWorld();
@@ -1364,7 +1374,11 @@ describe("SlotGate", () => {
         const world = newWorld();
         world.threads = [{ id: "a", instanceId: SECOND }];
         assert.isNull(
-          yield* run(world, {}, SlotGate.SlotGate.pipe(Effect.flatMap((gate) => gate.usage))),
+          yield* run(
+            world,
+            { agentSlots: { enabled: false, mode: "fixed" } },
+            SlotGate.SlotGate.pipe(Effect.flatMap((gate) => gate.usage)),
+          ),
         );
         assert.strictEqual(world.snapshotReads, 0);
         const usage = yield* run(
@@ -1948,7 +1962,7 @@ describe("a message into an existing thread (`intoThreadId`, #711)", () => {
         // Only another account is limited: no count limit applies here, so nothing to refuse.
         const elsewhere = on({ maxPerAccount: { [SECOND]: 1 } });
         assert.strictEqual(yield* run(world, elsewhere, send(bound)), "allow");
-        for (const settings of [{ agentSlots: { mode: "fixed" } }, on({})]) {
+        for (const settings of [{ agentSlots: { enabled: false, mode: "fixed" } }, on({})]) {
           const off = newWorld();
           off.threads = [{ id: other, instanceId: MAIN }];
           assert.strictEqual(yield* run(off, settings, send(bound)), "allow");

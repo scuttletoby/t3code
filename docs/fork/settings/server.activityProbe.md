@@ -1,6 +1,6 @@
 # `server.activityProbe`
 
-Default: `false`, which leaves the machine as upstream's. Decided in [#509](https://github.com/scuttletoby/t3code/issues/509).
+Default: `true`, which differs from upstream's. Decided in [#1556](https://github.com/scuttletoby/t3code/issues/1556).
 
 Lets a program on the same machine ask the running server "is T3 busy?" without touching its data:
 `GET /api/fork/activity` answers with the running, queued and waiting turns, pending approvals and
