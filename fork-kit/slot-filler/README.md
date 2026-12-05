@@ -366,7 +366,8 @@ nobody measured counts as "cannot".
   workflow that runs only by hand, so its push starts no run) goes to `refs/heads/probe/workflows-<machine>` and is
   deleted at once. Pushed: yes; refused for the workflow permission: no; anything else (no network, no access):
   unknown. The record is kept 6 hours (10 minutes while unknown) and measured again at once when `gh auth token`
-  gives another token (another fingerprint), or when the record carries a `refusedAt` as new as itself.
+  gives another token (another fingerprint), or after a writer's push from it was refused (`refusedAt`, see
+  [Refused pushes](#refused-pushes-recovery-branches)).
 - **A linked machine:** the placement label `github-scope:workflow` its T3 reports. Its `factsCommand` (see
   [placement-facts](../placement-facts/README.md)) prints it with one line: `slot-filler probe-workflows --label`.
   That needs only a config with `stateDir` (and `repo`) there, prints `github-token:<fingerprint>`, and adds
@@ -378,6 +379,40 @@ nobody measured counts as "cannot".
   unknown.
 - **The machine list:** `slot-filler status` shows each machine's answer: `workflow push yes (push probe, token
   sha256:…, measured …)` here (from the record, measuring nothing), `workflow push no (its facts)` on a linked one.
+
+## Refused pushes (recovery branches)
+
+Nobody can reach a linked machine's disk (no ssh to it by design), so a writer's work that is only there is lost when
+its push is refused. A writer's task text for a machine with an inlined brief ends with a "Push safety" part:
+
+- push the branch early and often (after the first commit and after each fix), not only at the end;
+- when a push is refused, run the shell lines it gives (`RECOVERY_SH` in `bin/slot-filler`) in the checkout. They
+  bundle the branch's commits that origin lacks (`git bundle create … --not --remotes=origin`) and push a root commit
+  holding only `recovery/<branch>.bundle` to `recovery/<item id>`. It touches no workflow path, so the same token
+  can push it. The push is `--force-with-lease` on the value just read, on that item's own branch only;
+- if that push is refused too, send the bundle to the parent thread as a T3 attachment;
+- the final report says where the work is.
+
+While a writer started on a linked machine in the last 24 hours (its `started/` record), each run lists GitHub's
+`recovery/*` branches (`gh api repos/<repo>/git/matching-refs/…`, one call). For one that
+belongs to an item in `started/`, it logs, tells the item's parent once per branch tip (the same message route as
+the idle alarm) and marks the machine's record `refusedAt`. This machine is then measured again before its next
+workflow item. A linked machine takes no workflow item for 6 hours while its facts name the same token
+(`refusedToken`). Branches of no started item (another writer's, a person's) are left alone.
+
+To put the work back, on a machine that can push it, in a checkout of the repo:
+
+```
+slot-filler restore <item id> [--repo-dir DIR]
+```
+
+It fetches the branch, checks each bundle (`git bundle verify`), and pushes the item's own branch only: the one the
+recovery commit names (`slot-filler recovery of <branch> (<item id>)`, written by the recovery lines). It never
+forces: a branch that moved on meanwhile is reported and left to a person. Any other branch a bundle holds is
+refused and not pushed, and so is the repo's default branch even when the commit names it (a writer that committed
+on `main` gets its work reviewed by a person, not fast-forwarded). Then it deletes the recovery branch. Exit 0 done,
+1 not (the reason printed, the recovery branch kept). `restore` needs no config. The work is also kept in the
+checkout as `refs/recovered/<branch>`, replaced by a later restore of the same branch.
 
 ## Offline machines
 
@@ -780,6 +815,16 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   measured again before a workflow item is placed; until then `add` still reads its scopes. A changed token (another
   fingerprint) is measured again at once, and `--label` drops `github-scope:workflow` until it is. A broken or
   missing `capabilities.json` is measured again; nothing unknown counts as "can".
+- **Recovery branches:** a writer that saves again pushes to the same `recovery/<id>`, replacing its own stale one
+  (lease on the value it just read). A bundle is complete or absent: it is written whole, then committed and pushed
+  in one push. The filler writes `stateDir/recovery.json` (the tip it told the parent about, per id) only when that
+  changes, and before it tells anyone, so a run with nothing new writes nothing, a stop after the write never tells
+  twice, and a stop before it tells again with the same request id (T3 sends one message per id). A missing or broken `recovery.json` is a first check: each started item's
+  branch is told once more. A `started/` record that is not a JSON object is skipped
+  with one log line; the others are still checked. `restore` run again after it finished finds no branch and changes
+  nothing; stopped half-way (or refused on another branch in the bundle), it kept the recovery branch, so running it
+  again pushes the item's branch again (an unchanged push is a no-op) and replaces its own `refs/recovered/<branch>`
+  from an earlier run.
 - **Autostep runs again, stops half-way, or meets an old or empty state file:** a step is written down as done
   (`stateDir/autostep.json`, `{version, lastSweepAt, done: {"<pr>@<head>:<step>[:r<round>]": when}}`) only after
   all its items were queued or its label added. The item ids come from the pull request, head and step, so a step
