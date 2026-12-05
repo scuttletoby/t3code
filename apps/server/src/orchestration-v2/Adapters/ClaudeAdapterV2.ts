@@ -271,6 +271,7 @@ import {
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as BackgroundWait from "../../fork/backgroundWait.ts"; // Fork: background wait (F7)
+import * as ClaudeModelDowngrade from "../../fork/claudeModelDowngrade.ts"; // Fork: refuse a model downgrade
 
 export const CLAUDE_PROVIDER = ProviderDriverKind.make("claudeAgent");
 /** The query exited before the turn attached, so the prompt was never offered. */
@@ -2772,11 +2773,19 @@ export function makeClaudeQueryOptions(input: {
               : {
                   ...effectiveQuerySettings,
                   showThinkingSummaries: true,
+                  ...ClaudeModelDowngrade.CLAUDE_NO_MODEL_SWITCH_SETTINGS, // Fork: no model downgrade
                 },
         }
-      : effectiveQuerySettings === undefined
-        ? {}
-        : { settings: effectiveQuerySettings }),
+      : {
+          // Fork: flag settings outrank the user's, so Claude Code never switches models.
+          settings:
+            typeof effectiveQuerySettings === "string"
+              ? effectiveQuerySettings
+              : {
+                  ...effectiveQuerySettings,
+                  ...ClaudeModelDowngrade.CLAUDE_NO_MODEL_SWITCH_SETTINGS,
+                },
+        }),
     ...(input.onUserDialog === undefined ? {} : { onUserDialog: input.onUserDialog }),
     ...(input.onElicitation === undefined ? {} : { onElicitation: input.onElicitation }),
     ...(input.supportedDialogKinds === undefined
@@ -2785,7 +2794,11 @@ export function makeClaudeQueryOptions(input: {
     ...(input.settings?.binaryPath
       ? { pathToClaudeCodeExecutable: input.settings.binaryPath }
       : {}),
-    ...(input.environment === undefined ? {} : { env: input.environment }),
+    // Fork: the env switch also covers a --settings file path, which takes no extra keys.
+    env: {
+      ...(input.environment ?? process.env),
+      ...ClaudeModelDowngrade.CLAUDE_NO_REFUSAL_FALLBACK_ENV,
+    },
     ...input.mcpProfileOptions,
     ...(input.mcpServers === undefined ? {} : { mcpServers: input.mcpServers }),
     systemPrompt: {
@@ -5882,6 +5895,10 @@ interface ActiveClaudeTurnContext {
   heldResult: SDKResultMessage | undefined;
   // Claude can run another model than requested, such as when an organization disallows it.
   executedModel: string | undefined;
+  // Fork: set once Claude ran another model; the turn settles failed with it.
+  modelDowngradeFailure?: OrchestrationV2ProviderFailure;
+  // Fork: a safeguard refusal ended a reply; without a fallback the turn is blocked.
+  modelRefusal?: { readonly model: string; readonly category: string | null | undefined };
 }
 
 interface ActiveClaudeProviderRetry {
@@ -7426,6 +7443,30 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           yield* finalizeActiveTurnAfterQueryExit(liveQuery);
           yield* endSubagentCallsOfClosedQuery(liveQuery.nativeThreadId, "interrupted");
           yield* Deferred.succeed(liveQuery.closed, undefined);
+        });
+
+        // Fork: Claude ran another model than requested. The turn stops and settles failed
+        // with the reason, whatever its result says; the next turn asks for its own model again.
+        const refuseModelDowngrade = Effect.fnUntraced(function* (
+          context: ActiveClaudeTurnContext,
+          liveQuery: ClaudeLiveQueryContext,
+          failure: OrchestrationV2ProviderFailure,
+        ) {
+          if (context.modelDowngradeFailure !== undefined) return;
+          context.modelDowngradeFailure = failure;
+          // A cleared identity makes the next turn call setModel, undoing Claude's session swap.
+          liveQuery.selection = { ...liveQuery.selection, queryIdentity: "" };
+          yield* Effect.logWarning("orchestration-v2.claude-model-downgrade-refused", {
+            providerTurnId: context.providerTurnId,
+            requestedModel: context.input.modelSelection.model,
+          });
+          if ((yield* Ref.get(activeTurn)) !== context) return;
+          // The stop waits on frames this handler reads, so it runs on its own fiber.
+          yield* failStalledTurn(
+            context,
+            failure,
+            Effect.map(Ref.get(activeTurn), (active) => active === context),
+          ).pipe(Effect.forkIn(sessionScope));
         });
 
         const rememberProviderThread =
@@ -10449,10 +10490,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         }) {
           // A turn stopped by the retry budget settles as failed with the retry's error.
           const retryBudgetFailure = requested.context.retryBudgetFailure;
+          // Fork: a downgraded turn never completes; a refused one is blocked, not done.
+          const modelPolicyFailure =
+            requested.status === "cancelled"
+              ? undefined
+              : (requested.context.modelDowngradeFailure ??
+                (requested.status === "completed" && requested.context.modelRefusal !== undefined
+                  ? ClaudeModelDowngrade.claudeModelRefusalFailure(requested.context.modelRefusal)
+                  : undefined));
           const input =
-            requested.status === "interrupted" && retryBudgetFailure !== undefined
-              ? { ...requested, status: "failed" as const, failure: retryBudgetFailure }
-              : requested;
+            modelPolicyFailure !== undefined
+              ? { ...requested, status: "failed" as const, failure: modelPolicyFailure }
+              : requested.status === "interrupted" && retryBudgetFailure !== undefined
+                ? { ...requested, status: "failed" as const, failure: retryBudgetFailure }
+                : requested;
           input.context.steersClosed = true;
           if ((yield* Ref.get(activeTurn))?.providerTurnId === input.context.providerTurnId) {
             yield* reportStartupPhase(undefined);
@@ -12263,6 +12314,33 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   modelCatalog,
                   message.message.model,
                 );
+                // Fork: the first reply on another model stops the run.
+                if (
+                  ClaudeModelDowngrade.isClaudeModelDowngrade(
+                    modelCatalog,
+                    [context.input.modelSelection.model, liveQuery.selection.apiModelId],
+                    message.message.model,
+                  )
+                ) {
+                  yield* refuseModelDowngrade(
+                    context,
+                    liveQuery,
+                    ClaudeModelDowngrade.claudeModelDowngradeFailure({
+                      requested: context.input.modelSelection.model,
+                      ran: message.message.model,
+                    }),
+                  );
+                }
+              }
+              // Fork: a safeguard refusal ends this reply; a fallback, if any, follows.
+              if (message.message.stop_reason === "refusal") {
+                context.modelRefusal ??= {
+                  model:
+                    message.message.model && message.message.model !== "<synthetic>"
+                      ? message.message.model
+                      : context.input.modelSelection.model,
+                  category: null,
+                };
               }
               // Subagent uuids exist only in the sidechain transcript, so resume and fork cannot target them.
               context.nativeMessageCursor = message.uuid;
@@ -12437,6 +12515,34 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             });
             context.compaction = null;
             return;
+          }
+
+          // Fork: Claude Code moved to a fallback model after a refusal; refuse the
+          // downgrade. The notice below still records it.
+          if (
+            message.type === "system" &&
+            message.subtype === "model_refusal_fallback" &&
+            input.replayed !== true
+          ) {
+            yield* refuseModelDowngrade(
+              context,
+              liveQuery,
+              ClaudeModelDowngrade.claudeModelDowngradeFailure({
+                requested: message.original_model,
+                ran: message.fallback_model,
+                category: message.api_refusal_category,
+              }),
+            );
+          }
+          if (
+            message.type === "system" &&
+            message.subtype === "model_refusal_no_fallback" &&
+            input.replayed !== true
+          ) {
+            context.modelRefusal = {
+              model: message.original_model,
+              category: message.api_refusal_category,
+            };
           }
 
           if (
