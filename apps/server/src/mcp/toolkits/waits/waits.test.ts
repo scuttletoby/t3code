@@ -289,7 +289,9 @@ it.layer(NodeServices.layer)("wait tools", (it) => {
           touched.filter((entry) => WRITES.test(entry)),
           [],
         );
-      }).pipe(Effect.provide(toolsLayer({ filePath, fs })));
+      }).pipe(
+        Effect.provide(toolsLayer({ filePath, fs, settings: { waitFor: { enabled: false } } })),
+      );
       assert.isFalse(yield* exists(filePath));
       assert.deepStrictEqual(yield* (yield* FileSystem.FileSystem).readDirectory(stateDir), []);
     }),
@@ -311,7 +313,7 @@ it.layer(NodeServices.layer)("wait tools", (it) => {
         expect(failed(yield* call("wait_cancel", { threadId: CALLER }))).toMatchObject({
           code: "store_unavailable",
         });
-      }).pipe(Effect.provide(toolsLayer({ filePath })));
+      }).pipe(Effect.provide(toolsLayer({ filePath, settings: { waitFor: { enabled: false } } })));
       assert.strictEqual(yield* fs.readFileString(filePath), "{ not json");
       assert.deepStrictEqual(yield* fs.readDirectory(stateDir), [WAIT_STORE_FILE]);
     }),

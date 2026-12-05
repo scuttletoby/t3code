@@ -1,6 +1,6 @@
 # `server.handoff`
 
-Default: `{"mode":"off"}`, which leaves the machine as upstream's. Decided in [#215](https://github.com/scuttletoby/t3code/issues/215).
+Default: `{"mode":"off","roles":"handoff","source":"agent"}`, which differs from upstream's. Decided in [#1556](https://github.com/scuttletoby/t3code/issues/1556).
 
 Handoff instead of compaction: when a long thread gets big, or sits idle while its prompt cache is
 about to run out, T3 starts a fresh session in the same thread with a written handoff, so the
@@ -11,13 +11,15 @@ Only the person can change it; agents cannot. `mode` is `off` (the default: upst
 settings apply as they are), `handoff` (upstream's idle compaction then skips the thread, so
 only the handoff acts on it), or `compact` (the same as `off`, so one thread can opt out
 of its project's `handoff`). `threads` maps a thread id to a mode and wins over `mode` (at most
-500). `roles` (not set by default) is the mode of a thread that holds a role in
+500). `roles` (`handoff` on fresh installs; omitted on a saved profile falls back to `mode`) is the
+mode of a thread that holds a role in
 [`server.threadRoles`](server.threadRoles.md): the assistant, or its own project's orchestrator. It wins
-over `mode`; a thread's own entry in `threads` wins over it. `source` says who writes the handoff: `none` (the default: T3's state and the recent
-conversation only), `agent` (the old session, in one turn; `instructions` replaces the built-in
-text) or `command` (a program given as `command`, run without a shell in the project folder; it
-must only read and be safe to run twice; its output is the handoff). Settings saved before `none`
-existed have no `source` and read as `none`, so they start no write turns until `agent` is chosen.
+over `mode`; a thread's own entry in `threads` wins over it. `source` says who writes the handoff:
+`none` (T3's state and the recent conversation only), `agent` (the fresh-install default: the old
+session, in one turn; `instructions` replaces the built-in text) or `command` (a program given as
+`command`, run without a shell in the project folder; it must only read and be safe to run twice;
+its output is the handoff). Saved profiles without `source` still read as `none`, so existing
+configurations start no write turns until `agent` is chosen.
 `sizeTokens` (150,000) is the size backstop, `idleTokens` (75,000; `0` never) the
 smallest idle thread handed off before its cache expires, and `modelSelection` the new session's
 model (not set: the thread's current one). A save with a bad value, a field T3 does not know (a

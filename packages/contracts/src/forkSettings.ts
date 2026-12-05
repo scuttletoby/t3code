@@ -10,7 +10,11 @@ import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { TrimmedString } from "./baseSchemas.ts";
-import { HandoffSettingsFromSettingsFile, HandoffSettingsPatch } from "./handoff.ts";
+import {
+  DEFAULT_HANDOFF_SETTINGS,
+  HandoffSettingsFromSettingsFile,
+  HandoffSettingsPatch,
+} from "./handoff.ts";
 import {
   HOST_TOOLS_OUTSIDE_INPUT_MAX,
   HostToolsOutsideInputFromSettingsFile,
@@ -77,6 +81,7 @@ import {
 import {
   AgentSlotsSettings,
   AgentSlotsSettingsPatch,
+  DEFAULT_AGENT_SLOTS_SETTINGS,
   WaitChecks,
   WaitChecksFromSettingsFile,
   WaitForSettings,
@@ -128,12 +133,12 @@ const RoleQuestionsWaitFromSettingsFile = Schema.Unknown.pipe(
 export const ForkServerSettingsFields = {
   /** Optional executable asked before an automatic update; a non-zero exit means "not now". */
   automaticUpdatesQuietCommand: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
-  /** Answers "is T3 busy?" read-only on loopback (GET /api/fork/activity); off: no such route. */
-  activityProbe: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Answers "is T3 busy?" read-only on loopback (GET /api/fork/activity); on by default. */
+  activityProbe: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Usage pacing per provider instance; an instance without an entry has no reserve. */
   usagePacing: UsagePacingFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  /** The usage pacing gate on agent-delegated tasks; `off` keeps upstream's behaviour. */
-  usagePacingGate: UsagePacingGateMode.pipe(Schema.withDecodingDefault(Effect.succeed("off"))),
+  /** The usage pacing gate on agent-delegated tasks; `advise` by default (`off` keeps upstream's behaviour). */
+  usagePacingGate: UsagePacingGateMode.pipe(Schema.withDecodingDefault(Effect.succeed("advise"))),
   /** Effort levels the gate may lower to; empty never lowers one. */
   usagePacingLowerEffort: UsagePacingLowerEffort.pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
@@ -146,15 +151,15 @@ export const ForkServerSettingsFields = {
   accountOrder: AccountOrderFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   /** The owner's rule per thread for the order: `follow` (no entry), `pin` or `pause`. */
   accountThreadRules: AccountThreadRulesFromSettingsFile,
-  /** Waits (`wait_for`); off by default. */
+  /** Waits (`wait_for`); on by default. */
   waitFor: WaitForSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(WaitForSettings)({}))),
   ),
   /** Named check commands for waits; only settings can add one. Bad entries are dropped on read. */
   waitChecks: WaitChecksFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  /** Agent slot limits on `delegate_task`; off by default. */
+  /** Agent slot limits on `delegate_task`; on in `observe` mode with typed defaults on fresh installs. */
   agentSlots: AgentSlotsSettings.pipe(
-    Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(AgentSlotsSettings)({}))),
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_AGENT_SLOTS_SETTINGS)),
   ),
   /** Never more often than `providerHealthRefreshInterval`; 0 turns it off. */
   headlessUsageRefreshInterval: Schema.DurationFromMillis.pipe(
@@ -180,9 +185,11 @@ export const ForkServerSettingsFields = {
   ),
   /** Playtest sessions and their adapter's steps; off by default. A bad value reads as off. */
   playtest: PlaytestSettingsFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  /** Handoff instead of compaction for long threads; off by default. A bad value reads as off. */
-  handoff: HandoffSettingsFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  /** How this machine runs a review lens; off by default. A bad value reads as off, kept as written. */
+  /** Handoff instead of compaction for long threads; ordinary threads off, role threads hand off with agent writer on fresh installs. A bad value reads as off. */
+  handoff: HandoffSettingsFromSettingsFile.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_HANDOFF_SETTINGS)),
+  ),
+  /** How this machine runs a review lens; recommended preset by default. A bad value reads as off, kept as written. */
   reviewRules: ReviewRulesFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   /** Which models agents may pick; off by default. A bad value reads as enforce, nothing allowed. */
   modelPolicy: ModelPolicyFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
@@ -197,7 +204,7 @@ export const ForkServerSettingsFields = {
   ),
   /** Which thread is the assistant and each project's orchestrator; none. A bad entry drops alone. */
   threadRoles: ThreadRolesFromSettingsFile,
-  /** T3 makes and keeps the assistant's thread; off. A bad value reads as off. */
+  /** T3 makes and keeps the assistant's thread; on by default. A bad value reads as off. */
   assistant: AssistantSettingsFromSettingsFile,
   /** Stops a finished delegated child's provider session after a grace time; off. A bad value reads as off. */
   stopFinishedChildren: StopFinishedChildrenSettingsFromSettingsFile,
@@ -385,8 +392,8 @@ export const ForkClientSettingsFields = {
    * upstream's Issues page back. On (owner decision, fork issue 828).
    */
   ownerQuestionsPage: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
-  /** Work panel: CI and capacity in a thread's side panel, next to its sub-agents; off. */
-  workPanelEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Work panel: CI and capacity in a thread's side panel, next to its sub-agents; on. */
+  workPanelEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Assistant chat view: the assistant's thread drawn as text bubbles with its face; on. */
   assistantChatView: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
 };

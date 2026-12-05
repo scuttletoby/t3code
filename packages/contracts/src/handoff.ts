@@ -48,7 +48,7 @@ const HandoffSettingsStruct = Schema.Struct({
       ),
     )
     .pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  // Not `agent`: settings saved before the sources existed must not start write turns unasked.
+  // Not `agent`: settings saved without a source must not start write turns unasked.
   source: HandoffSource.pipe(Schema.withDecodingDefault(Effect.succeed("none"))),
   /**
    * For `source: command`: program and fixed arguments, run without a shell. It must only read and
@@ -69,7 +69,9 @@ const HandoffSettingsStruct = Schema.Struct({
   modelSelection: Schema.optionalKey(ModelSelection),
   /**
    * The mode of a thread that holds a role (`threadRoles`: the assistant, or its project's
-   * orchestrator); wins over `mode`, a thread's own mode wins over it. Not set: `mode`.
+   * orchestrator); wins over `mode`, a thread's own mode wins over it. Not set: `mode` (and the
+   * assistant still hands off by default unless `roles` is explicitly set). Fresh profiles default
+   * to `handoff` ({@link DEFAULT_HANDOFF_SETTINGS}).
    */
   roles: Schema.optionalKey(HandoffMode),
 });
@@ -79,7 +81,8 @@ const STRUCT_DEFAULTS = Schema.decodeSync(HandoffSettingsStruct)({});
 /**
  * Handoff settings: a bad value or `source: command` without a command fails. A save uses
  * {@link HandoffSettingsPatch} and reading the settings file {@link HandoffSettingsFromSettingsFile}:
- * both also refuse a field this build does not know.
+ * both also refuse a field this build does not know. Saved profiles without `source` default to
+ * `none` and without `roles` keep `roles` unset so role threads follow `mode`.
  */
 export const HandoffSettings = HandoffSettingsStruct.check(
   // A save is encoded sparse (defaults left out), so the check fills them in before it looks.
@@ -93,8 +96,15 @@ export const HandoffSettings = HandoffSettingsStruct.check(
 );
 export type HandoffSettings = typeof HandoffSettings.Type;
 
-/** Off, no thread modes, no source (T3's state only), 150K backstop, 75K idle. */
-export const DEFAULT_HANDOFF_SETTINGS: HandoffSettings = Schema.decodeSync(HandoffSettings)({});
+/** Ordinary threads off, role threads handoff, agent writer, 150K backstop, 75K idle. */
+export const DEFAULT_HANDOFF_SETTINGS: HandoffSettings = Schema.decodeSync(HandoffSettings)({
+  mode: "off",
+  roles: "handoff",
+  source: "agent",
+});
+
+/** Fail-safe off value used when a settings file's `handoff` entry is invalid or unreadable. */
+export const OFF_HANDOFF_SETTINGS: HandoffSettings = Schema.decodeSync(HandoffSettings)({});
 
 const decodeHandoffSettingsOption = Schema.decodeUnknownOption(HandoffSettings);
 /** Also refuses an unknown field, nested ones too: a typo would else be dropped quietly. */
@@ -116,8 +126,8 @@ export const HandoffSettingsPatch = Schema.Unknown.check(
 
 /**
  * The settings file's value. A bad one (also an unknown field, as from a newer build) reads as off
- * with a warning, never as `handoff`; the rest of the file still loads, and the next save writes
- * the default in its place. In a project's overrides it reads as off too, never as the server's.
+ * with a warning, never as `handoff`; the rest of the file still loads, and the next save replaces
+ * it. In a project's overrides it reads as off too, never as the server's.
  */
 export const HandoffSettingsFromSettingsFile = Schema.Unknown.pipe(
   Schema.decodeTo(

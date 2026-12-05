@@ -72,18 +72,30 @@ const BAD: ReadonlyArray<readonly [string, unknown]> = [
 ];
 
 describe("reviewRules in the settings file", () => {
-  it("reads an old file without the key, and an empty value, as off", () => {
+  it("defaults to recommended when absent or empty, and respects explicit off", () => {
     expect(decodeServer({}).reviewRules).toEqual(DEFAULT_REVIEW_RULES);
-    expect(decodeServer({ reviewRules: {} }).reviewRules).toEqual({ preset: "off" });
-    expect(effectiveReviewRules(decodeServer({}).reviewRules)).toEqual({ preset: "off" });
+    expect(decodeServer({ reviewRules: {} }).reviewRules).toEqual({ preset: "recommended" });
+    expect(effectiveReviewRules(decodeServer({}).reviewRules)).toEqual(RECOMMENDED);
+    expect(decodeServer({ reviewRules: { preset: "off" } }).reviewRules).toEqual({ preset: "off" });
+    expect(
+      effectiveReviewRules(decodeServer({ reviewRules: { preset: "off" } }).reviewRules),
+    ).toEqual({
+      preset: "off",
+    });
   });
 
-  it("turns the preset on with one value, and keeps it through a save", () => {
+  it("keeps explicit preset and hand-set fields through a save", () => {
     const settings = decodeServer({ reviewRules: ON });
     expect(effectiveReviewRules(settings.reviewRules)).toEqual(RECOMMENDED);
     expect(encodeServer(settings).reviewRules).toEqual(ON);
-    // The writer saves sparse: an off value with a field written out loses only `preset`.
+    // An omitted preset uses the default (`recommended`); explicit `off` stays `off`.
     expect(decodeServer({ reviewRules: { stateQuestion: QUESTION } }).reviewRules).toEqual({
+      preset: "recommended",
+      stateQuestion: QUESTION,
+    });
+    expect(
+      decodeServer({ reviewRules: { preset: "off", stateQuestion: QUESTION } }).reviewRules,
+    ).toEqual({
       preset: "off",
       stateQuestion: QUESTION,
     });

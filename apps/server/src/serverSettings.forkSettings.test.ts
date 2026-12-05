@@ -6,10 +6,12 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DEFAULT_MODEL_POLICY,
+  type ManagedPolicyDocument,
   type ModelPolicy,
   modelPolicyStance,
   ProjectId,
   type ProviderInstanceId,
+  resolveHandoffSettings,
   ServerSettingsError,
   ServerSettingsPatch,
 } from "@t3tools/contracts";
@@ -17,6 +19,7 @@ import {
   clearProjectSettingsOverridesWithForkKeys,
   ForkSettingsWriteError,
 } from "@t3tools/shared/forkSettingsPatch";
+import { agentSlotsMode } from "@t3tools/shared/agentSlots";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { assert, describe, it } from "@effect/vitest";
@@ -37,10 +40,10 @@ import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import * as PlaytestKit from "./playtest/PlaytestService.testkit.ts";
 import * as ServerSettingsModule from "./serverSettings.ts";
 
-const layerServerSettings = () =>
+const layerServerSettings = (policy?: ManagedPolicyDocument) =>
   ServerSettingsModule.layer.pipe(
     Layer.provide(ServerSecretStore.layer),
-    Layer.provide(ManagedPolicy.layerTest()),
+    Layer.provideMerge(ManagedPolicy.layerTest(policy)),
     Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
     Layer.provideMerge(
       Layer.fresh(ServerConfig.layerTest(process.cwd(), { prefix: "t3code-fork-settings-test-" })),
@@ -121,7 +124,7 @@ const savedCheck = (argv: ReadonlyArray<string>, fields: Record<string, unknown>
 const without = (file: Record<string, unknown>, ...keys: ReadonlyArray<string>) =>
   Object.fromEntries(Object.entries(file).filter(([key]) => !keys.includes(key)));
 
-/** FULL_FILE as the build before FS0 saved it (captured from 17ead270c1), pinned. */
+/** FULL_FILE as saved sparsely with current defaults. */
 const SAVED_FULL_FILE: Record<string, unknown> = {
   automaticUpdates: true,
   automaticUpdatesQuietCommand: "/usr/local/bin/quiet-check",
@@ -130,14 +133,18 @@ const SAVED_FULL_FILE: Record<string, unknown> = {
     "claude-a": { reservePercent: 20, burnFirst: true, noLimits: false },
     "codex-b": { reservePercent: 5, burnFirst: false, noLimits: true },
   },
-  usagePacingGate: "advise",
   usagePacingLowerEffort: { high: "medium", xhigh: "high" },
-  waitFor: { enabled: true, maxPerThread: 7, prSweepSeconds: 60 },
+  waitFor: { maxPerThread: 7, prSweepSeconds: 60 },
   waitChecks: {
     "ci-green": savedCheck(["/bin/true"], { maxArgs: 1 }),
     "build-done": savedCheck(["/bin/true"], { intervalSeconds: 60 }),
   },
-  agentSlots: { enabled: true, maxPerMachine: 4, maxPerAccount: { "claude-a": 2, "codex-b": 1 } },
+  agentSlots: {
+    enabled: true,
+    maxPerMachine: 4,
+    maxPerAccount: { "claude-a": 2, "codex-b": 1 },
+    minFreeMemoryMb: 0,
+  },
   projectSettingsOverrides: {
     [PROJECT]: { waitChecks: { "lint-ok": savedCheck(["/bin/true"]) } },
     "project-2": { waitChecks: {} },
@@ -163,10 +170,10 @@ const CASES: ReadonlyArray<{
   {
     name: "a patch on an empty file",
     start: {},
-    patch: { waitFor: { enabled: true }, usagePacing: { "claude-a": { reservePercent: 10 } } },
+    patch: { waitFor: { enabled: false }, usagePacing: { "claude-a": { reservePercent: 10 } } },
     file: {
       usagePacing: { "claude-a": { reservePercent: 10, burnFirst: false, noLimits: false } },
-      waitFor: { enabled: true },
+      waitFor: { enabled: false },
       idleCompaction: "onReturn",
       providerDisplayNamesMigrated: true,
     },
@@ -174,11 +181,11 @@ const CASES: ReadonlyArray<{
   {
     name: "a patch on a file with the old names",
     start: { autoUpdateServer: true, autoUpdateQuietCommand: "/usr/local/bin/quiet-check" },
-    patch: { usagePacingGate: "advise" },
+    patch: { usagePacingGate: "enforce" },
     file: {
       automaticUpdates: true,
       automaticUpdatesQuietCommand: "/usr/local/bin/quiet-check",
-      usagePacingGate: "advise",
+      usagePacingGate: "enforce",
       idleCompaction: "onReturn",
       providerDisplayNamesMigrated: true,
     },
@@ -206,8 +213,13 @@ const CASES: ReadonlyArray<{
     patch: { waitFor: { maxPerThread: 9 }, agentSlots: { maxPerAccount: { "claude-a": 3 } } },
     file: {
       ...SAVED_FULL_FILE,
-      waitFor: { enabled: true, maxPerThread: 9, prSweepSeconds: 60 },
-      agentSlots: { enabled: true, maxPerMachine: 4, maxPerAccount: { "claude-a": 3 } },
+      waitFor: { maxPerThread: 9, prSweepSeconds: 60 },
+      agentSlots: {
+        enabled: true,
+        maxPerMachine: 4,
+        maxPerAccount: { "claude-a": 3 },
+        minFreeMemoryMb: 0,
+      },
     },
   },
   {
@@ -546,7 +558,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork handoff set
   it.effect("saves a value, and the same save again leaves the same file", () =>
     Effect.gen(function* () {
       const once = yield* loadThenPatch(FULL_FILE, { handoff: ON });
-      assert.deepStrictEqual((once as { handoff?: unknown }).handoff, ON);
+      assert.deepStrictEqual((once as { handoff?: unknown }).handoff, {
+        ...ON,
+        source: "none",
+      });
       const service = yield* ServerSettingsModule.ServerSettingsService;
       yield* service.updateSettings(decodePatch({ handoff: ON }));
       assert.deepStrictEqual(yield* readFile, once);
@@ -574,7 +589,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork handoff set
       );
       assert.strictEqual(settings.waitFor.maxPerThread, 7);
       yield* service.updateSettings(decodePatch({ enableAgentBrowserAccess: true }));
-      assert.isFalse("handoff" in ((yield* readFile) as Record<string, unknown>));
+      // Invalid handoff fails safe to off (`mode: "off"`, omitted `roles`, `source: "none"`).
+      assert.deepStrictEqual(((yield* readFile) as Record<string, unknown>).handoff, {
+        source: "none",
+      });
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
@@ -599,6 +617,426 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork handoff set
       assert.isUndefined(read?.handoff);
     }).pipe(Effect.provide(layerServerSettings())),
   );
+
+  it.effect(
+    "preserves legacy sparse handoff and project overrides through load, unrelated save, and reload",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const reload = (raw: string) =>
+          ServerSettingsModule.decodeSettingsFileText(raw, (persisted) => persisted);
+
+        // 1. Legacy server handoff with mode: off, sizeTokens: 100000 -> roles omitted ("Same as above"), source none.
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            handoff: { mode: "off", sizeTokens: 100_000 },
+            projectSettingsOverrides: { [PROJECT]: { handoff: { mode: "compact" } } },
+          }),
+        );
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const loaded = yield* service.getSettings;
+        assert.strictEqual(loaded.handoff.mode, "off");
+        assert.isUndefined(loaded.handoff.roles);
+        assert.strictEqual(loaded.handoff.source, "none");
+        assert.strictEqual(loaded.handoff.sizeTokens, 100_000);
+        const loadedProject = loaded.projectSettingsOverrides[ProjectId.make(PROJECT)]?.handoff;
+        assert.strictEqual(loadedProject?.mode, "compact");
+        assert.isUndefined(loadedProject?.roles);
+        assert.strictEqual(loadedProject?.source, "none");
+
+        // Unrelated save must preserve all of those values across reload.
+        yield* service.updateSettings(decodePatch({ enableAgentBrowserAccess: false }));
+        const reloadedExit = reload(yield* fs.readFileString(config.settingsPath));
+        assert.isTrue(Exit.isSuccess(reloadedExit));
+        if (Exit.isSuccess(reloadedExit)) {
+          assert.strictEqual(reloadedExit.value.handoff.mode, "off");
+          assert.isUndefined(reloadedExit.value.handoff.roles);
+          assert.strictEqual(reloadedExit.value.handoff.source, "none");
+          assert.strictEqual(reloadedExit.value.handoff.sizeTokens, 100_000);
+          assert.strictEqual(
+            resolveHandoffSettings(reloadedExit.value.handoff, undefined, "t-orch", "orchestrator")
+              .mode,
+            "off",
+          );
+          const reloadedProject =
+            reloadedExit.value.projectSettingsOverrides[ProjectId.make(PROJECT)]?.handoff;
+          assert.strictEqual(reloadedProject?.mode, "compact");
+          assert.isUndefined(reloadedProject?.roles);
+          assert.strictEqual(reloadedProject?.source, "none");
+          assert.strictEqual(
+            resolveHandoffSettings(
+              reloadedExit.value.handoff,
+              reloadedProject,
+              "t-orch",
+              "orchestrator",
+            ).mode,
+            "compact",
+          );
+        }
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "preserves legacy sparse mode:handoff (no source) and fresh handoff edits across reload",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const reload = (raw: string) =>
+          ServerSettingsModule.decodeSettingsFileText(raw, (persisted) => persisted);
+
+        // Legacy { handoff: { mode: "handoff" } } keeps source: "none" and omitted roles across unrelated save + reload.
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({ handoff: { mode: "handoff" } }),
+        );
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        assert.strictEqual((yield* service.getSettings).handoff.source, "none");
+        yield* service.updateSettings(decodePatch({ enableAgentBrowserAccess: false }));
+        const legacyReloaded = reload(yield* fs.readFileString(config.settingsPath));
+        assert.isTrue(Exit.isSuccess(legacyReloaded));
+        if (Exit.isSuccess(legacyReloaded)) {
+          assert.strictEqual(legacyReloaded.value.handoff.mode, "handoff");
+          assert.isUndefined(legacyReloaded.value.handoff.roles);
+          assert.strictEqual(legacyReloaded.value.handoff.source, "none");
+          assert.strictEqual(
+            resolveHandoffSettings(
+              legacyReloaded.value.handoff,
+              undefined,
+              "t-orch",
+              "orchestrator",
+            ).mode,
+            "handoff",
+          );
+        }
+
+        // Saving fresh defaults with a single edited field keeps roles: "handoff" and source: "agent" on reload.
+        yield* service.updateSettings(
+          decodePatch({
+            handoff: { mode: "off", roles: "handoff", source: "agent", sizeTokens: 100_000 },
+          }),
+        );
+        const freshReloaded = reload(yield* fs.readFileString(config.settingsPath));
+        assert.isTrue(Exit.isSuccess(freshReloaded));
+        if (Exit.isSuccess(freshReloaded)) {
+          assert.strictEqual(freshReloaded.value.handoff.mode, "off");
+          assert.strictEqual(freshReloaded.value.handoff.roles, "handoff");
+          assert.strictEqual(freshReloaded.value.handoff.source, "agent");
+          assert.strictEqual(freshReloaded.value.handoff.sizeTokens, 100_000);
+        }
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "preserves legacy sparse agentSlots and fresh slot edits through load, unrelated save, and reload",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const reload = (raw: string) =>
+          ServerSettingsModule.decodeSettingsFileText(raw, (persisted) => persisted);
+
+        // Legacy fixed profile without memory floor stays implicit fixed with 0 MB floor across unrelated save + reload.
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({ agentSlots: { enabled: true, maxPerMachine: 4 } }),
+        );
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const loaded = yield* service.getSettings;
+        assert.isUndefined(loaded.agentSlots.mode);
+        assert.strictEqual(agentSlotsMode(loaded.agentSlots), "fixed");
+        assert.strictEqual(loaded.agentSlots.minFreeMemoryMb, 0);
+        yield* service.updateSettings(decodePatch({ enableAgentBrowserAccess: false }));
+        const reloadedFixed = reload(yield* fs.readFileString(config.settingsPath));
+        assert.isTrue(Exit.isSuccess(reloadedFixed));
+        if (Exit.isSuccess(reloadedFixed)) {
+          assert.strictEqual(reloadedFixed.value.agentSlots.enabled, true);
+          assert.isUndefined(reloadedFixed.value.agentSlots.mode);
+          assert.strictEqual(agentSlotsMode(reloadedFixed.value.agentSlots), "fixed");
+          assert.strictEqual(reloadedFixed.value.agentSlots.maxPerMachine, 4);
+          assert.strictEqual(reloadedFixed.value.agentSlots.minFreeMemoryMb, 0);
+        }
+
+        // Turning off a fresh observe profile stays observe (off), never flips to legacy enforce on reload.
+        yield* service.updateSettings(
+          decodePatch({
+            agentSlots: {
+              enabled: false,
+              mode: "observe",
+              maxPerMachine: 10,
+              minFreeMemoryMb: 1024,
+            },
+          }),
+        );
+        const reloadedOffObserve = reload(yield* fs.readFileString(config.settingsPath));
+        assert.isTrue(Exit.isSuccess(reloadedOffObserve));
+        if (Exit.isSuccess(reloadedOffObserve)) {
+          assert.strictEqual(reloadedOffObserve.value.agentSlots.enabled, false);
+          assert.strictEqual(reloadedOffObserve.value.agentSlots.mode, "observe");
+          assert.strictEqual(reloadedOffObserve.value.agentSlots.maxPerMachine, 10);
+          assert.strictEqual(reloadedOffObserve.value.agentSlots.minFreeMemoryMb, 1024);
+        }
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "preserves legacy { agentSlots: { enabled: false } } implicit enforce across reload",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const reload = (raw: string) =>
+          ServerSettingsModule.decodeSettingsFileText(raw, (persisted) => persisted);
+
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({ agentSlots: { enabled: false } }),
+        );
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const loaded = yield* service.getSettings;
+        assert.strictEqual(loaded.agentSlots.enabled, false);
+        assert.isUndefined(loaded.agentSlots.mode);
+        assert.strictEqual(agentSlotsMode(loaded.agentSlots), "enforce");
+        assert.strictEqual(loaded.agentSlots.minFreeMemoryMb, 0);
+        yield* service.updateSettings(decodePatch({ enableAgentBrowserAccess: false }));
+        const reloaded = reload(yield* fs.readFileString(config.settingsPath));
+        assert.isTrue(Exit.isSuccess(reloaded));
+        if (Exit.isSuccess(reloaded)) {
+          assert.strictEqual(reloaded.value.agentSlots.enabled, false);
+          assert.isUndefined(reloaded.value.agentSlots.mode);
+          assert.strictEqual(agentSlotsMode(reloaded.value.agentSlots), "enforce");
+          assert.strictEqual(reloaded.value.agentSlots.maxPerMachine, 0);
+          assert.strictEqual(reloaded.value.agentSlots.minFreeMemoryMb, 0);
+        }
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "does not backfill built-in handoff defaults over a managed handoff default on an unrelated save",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const { settings: managed } = yield* ManagedPolicy.ManagedPolicy;
+
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({ handoff: { mode: "off", sizeTokens: 100_000 } }),
+        );
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const loaded = yield* service.getSettings;
+        assert.strictEqual(loaded.handoff.mode, "off");
+        assert.strictEqual(loaded.handoff.roles, "off");
+        assert.strictEqual(loaded.handoff.source, "none");
+        assert.strictEqual(loaded.handoff.sizeTokens, 100_000);
+
+        // Unrelated save must not write built-in roles:"handoff" or source:"agent" into the file.
+        yield* service.updateSettings(decodePatch({ defaultAutoPull: true }));
+        const raw = yield* fs.readFileString(config.settingsPath);
+        const written = JSON.parse(raw) as { handoff?: Record<string, unknown> };
+        assert.notStrictEqual(written.handoff?.roles, "handoff");
+        assert.notStrictEqual(written.handoff?.source, "agent");
+
+        const reloaded = ServerSettingsModule.decodeSettingsFileText(raw, managed.withDefaults);
+        assert.isTrue(Exit.isSuccess(reloaded));
+        if (Exit.isSuccess(reloaded)) {
+          assert.strictEqual(reloaded.value.handoff.mode, "off");
+          assert.strictEqual(reloaded.value.handoff.roles, "off");
+          assert.strictEqual(reloaded.value.handoff.source, "none");
+          assert.strictEqual(reloaded.value.handoff.sizeTokens, 100_000);
+        }
+      }).pipe(
+        Effect.provide(
+          layerServerSettings({
+            schemaVersion: 1,
+            organization: "Test Org",
+            settings: {
+              handoff: {
+                locked: false,
+                value: {
+                  mode: "off",
+                  threads: {},
+                  source: "none",
+                  instructions: "",
+                  sizeTokens: 150_000,
+                  idleTokens: 75_000,
+                  roles: "off",
+                },
+              },
+            },
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "does not overwrite an inherited managed agentSlots.maxPerMachine default on an unrelated save",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const { settings: managed } = yield* ManagedPolicy.ManagedPolicy;
+
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({ agentSlots: { enabled: true, mode: "fixed" } }),
+        );
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const loaded = yield* service.getSettings;
+        assert.strictEqual(loaded.agentSlots.enabled, true);
+        assert.strictEqual(loaded.agentSlots.mode, "fixed");
+        assert.strictEqual(loaded.agentSlots.maxPerMachine, 4);
+        assert.strictEqual(loaded.agentSlots.minFreeMemoryMb, 0);
+
+        yield* service.updateSettings(decodePatch({ defaultAutoPull: true }));
+        const raw = yield* fs.readFileString(config.settingsPath);
+        const written = JSON.parse(raw) as { agentSlots?: Record<string, unknown> };
+        assert.isUndefined(written.agentSlots?.maxPerMachine);
+
+        const reloaded = ServerSettingsModule.decodeSettingsFileText(raw, managed.withDefaults);
+        assert.isTrue(Exit.isSuccess(reloaded));
+        if (Exit.isSuccess(reloaded)) {
+          assert.strictEqual(reloaded.value.agentSlots.enabled, true);
+          assert.strictEqual(reloaded.value.agentSlots.mode, "fixed");
+          assert.strictEqual(reloaded.value.agentSlots.maxPerMachine, 4);
+          assert.strictEqual(reloaded.value.agentSlots.minFreeMemoryMb, 0);
+        }
+      }).pipe(
+        Effect.provide(
+          layerServerSettings({
+            schemaVersion: 1,
+            organization: "Test Org",
+            settings: {
+              "agentSlots.maxPerMachine": { locked: false, value: 4 },
+            },
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "preserves fresh agentSlots defaults under a managed maxPerMachine default on an unrelated save",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const { settings: managed } = yield* ManagedPolicy.ManagedPolicy;
+
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const loaded = yield* service.getSettings;
+        assert.strictEqual(loaded.agentSlots.enabled, true);
+        assert.strictEqual(loaded.agentSlots.mode, "observe");
+        assert.strictEqual(loaded.agentSlots.maxPerMachine, 4);
+        assert.strictEqual(loaded.agentSlots.minFreeMemoryMb, 1024);
+
+        yield* service.updateSettings(decodePatch({ defaultAutoPull: true }));
+        const raw = yield* fs.readFileString(config.settingsPath);
+        const written = JSON.parse(raw) as { agentSlots?: Record<string, unknown> };
+        assert.isUndefined(written.agentSlots?.maxPerMachine);
+
+        const reloaded = ServerSettingsModule.decodeSettingsFileText(raw, managed.withDefaults);
+        assert.isTrue(Exit.isSuccess(reloaded));
+        if (Exit.isSuccess(reloaded)) {
+          assert.strictEqual(reloaded.value.agentSlots.enabled, true);
+          assert.strictEqual(reloaded.value.agentSlots.mode, "observe");
+          assert.strictEqual(reloaded.value.agentSlots.maxPerMachine, 4);
+          assert.strictEqual(reloaded.value.agentSlots.minFreeMemoryMb, 1024);
+        }
+
+        // Explicitly stored user choice matching the managed default stays preserved with observe fields.
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            agentSlots: {
+              enabled: true,
+              mode: "observe",
+              maxPerMachine: 4,
+              minFreeMemoryMb: 1024,
+            },
+          }),
+        );
+        yield* service.updateSettings(decodePatch({ defaultAutoPull: false }));
+        const rawStored = yield* fs.readFileString(config.settingsPath);
+        const reloadedStored = ServerSettingsModule.decodeSettingsFileText(
+          rawStored,
+          managed.withDefaults,
+        );
+        assert.isTrue(Exit.isSuccess(reloadedStored));
+        if (Exit.isSuccess(reloadedStored)) {
+          assert.strictEqual(reloadedStored.value.agentSlots.enabled, true);
+          assert.strictEqual(reloadedStored.value.agentSlots.mode, "observe");
+          assert.strictEqual(reloadedStored.value.agentSlots.maxPerMachine, 4);
+          assert.strictEqual(reloadedStored.value.agentSlots.minFreeMemoryMb, 1024);
+        }
+      }).pipe(
+        Effect.provide(
+          layerServerSettings({
+            schemaVersion: 1,
+            organization: "Test Org",
+            settings: {
+              "agentSlots.maxPerMachine": { locked: false, value: 4 },
+            },
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "keeps legacy omitted handoff.roles following ordinary mode ('Same as above') and persists choosing 'Same as above' on a fresh profile",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const reload = (raw: string) =>
+          ServerSettingsModule.decodeSettingsFileText(raw, (persisted) => persisted);
+
+        // Legacy profile without roles: roles stays undefined so changing mode also updates role threads.
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({ handoff: { mode: "off", sizeTokens: 100_000 } }),
+        );
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const loaded = yield* service.getSettings;
+        assert.isUndefined(loaded.handoff.roles);
+        assert.strictEqual(
+          resolveHandoffSettings(loaded.handoff, undefined, "t-orch", "orchestrator").mode,
+          "off",
+        );
+
+        // Changing only ordinary mode keeps roles omitted ("Same as above"), so orchestrator follows it.
+        const { roles: _omitted, ...withoutRoles } = loaded.handoff;
+        const updated = yield* service.updateSettings(
+          decodePatch({ handoff: { ...withoutRoles, mode: "handoff" } }),
+        );
+        assert.isUndefined(updated.handoff.roles);
+        assert.strictEqual(
+          resolveHandoffSettings(updated.handoff, undefined, "t-orch", "orchestrator").mode,
+          "handoff",
+        );
+
+        // Explicitly choosing "Same as above" (omitted roles) with all other fresh defaults persists across reload.
+        yield* service.updateSettings(
+          decodePatch({
+            handoff: {
+              mode: "off",
+              threads: {},
+              source: "agent",
+              instructions: "",
+              sizeTokens: 150_000,
+              idleTokens: 75_000,
+            },
+          }),
+        );
+        const reloaded = reload(yield* fs.readFileString(config.settingsPath));
+        assert.isTrue(Exit.isSuccess(reloaded));
+        if (Exit.isSuccess(reloaded)) {
+          assert.isUndefined(reloaded.value.handoff.roles);
+          assert.strictEqual(reloaded.value.handoff.source, "agent");
+        }
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
 });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork review rules", (it) => {
@@ -617,17 +1055,23 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork review rule
           const file = yield* loadThenPatch(start, { enableAgentBrowserAccess: false });
           assert.isFalse("reviewRules" in (file as Record<string, unknown>), JSON.stringify(start));
           const service = yield* ServerSettingsModule.ServerSettingsService;
-          assert.deepStrictEqual((yield* service.getSettings).reviewRules, { preset: "off" });
+          assert.deepStrictEqual((yield* service.getSettings).reviewRules, {
+            preset: "recommended",
+          });
         }
       }).pipe(Effect.provide(layerServerSettings())),
   );
 
   it.effect("saves a value whole, and the same save again leaves the same file", () =>
     Effect.gen(function* () {
-      const once = yield* loadThenPatch({ ...FULL_FILE, reviewRules: CUSTOM }, { reviewRules: ON });
-      assert.deepStrictEqual((once as Record<string, unknown>).reviewRules, ON);
+      const OFF = { preset: "off" as const };
+      const once = yield* loadThenPatch(
+        { ...FULL_FILE, reviewRules: CUSTOM },
+        { reviewRules: OFF },
+      );
+      assert.deepStrictEqual((once as Record<string, unknown>).reviewRules, OFF);
       const service = yield* ServerSettingsModule.ServerSettingsService;
-      yield* service.updateSettings(decodePatch({ reviewRules: ON }));
+      yield* service.updateSettings(decodePatch({ reviewRules: OFF }));
       assert.deepStrictEqual(yield* readFile, once);
     }).pipe(Effect.provide(layerServerSettings())),
   );
@@ -674,9 +1118,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork review rule
           "off",
         );
       }
-      // The person's own save of the key replaces it.
+      // The person's own save of the key replaces it (default `recommended` is written sparsely as omitted).
       yield* service.updateSettings(decodePatch({ reviewRules: ON }));
-      assert.deepStrictEqual(((yield* readFile) as Record<string, unknown>).reviewRules, ON);
+      assert.isFalse("reviewRules" in ((yield* readFile) as Record<string, unknown>));
+      assert.deepStrictEqual((yield* service.getSettings).reviewRules, ON);
     }).pipe(Effect.provide(layerServerSettings())),
   );
 

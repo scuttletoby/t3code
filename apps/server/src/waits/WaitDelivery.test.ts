@@ -534,7 +534,7 @@ it.effect("#711: slots off: a wake-up is sent as before, the count never read", 
       type: "delivered",
     });
     assert.strictEqual(world.reads, 0);
-  }).pipe(Effect.provide(layerOneSlot({ agentSlots: { mode: "fixed" } }))),
+  }).pipe(Effect.provide(layerOneSlot({ agentSlots: { enabled: false, mode: "fixed" } }))),
 );
 
 it.effect("#711: a count that cannot be read holds the wake-up; nothing is sent", () =>

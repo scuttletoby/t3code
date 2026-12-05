@@ -8,39 +8,38 @@ import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
 
 import { updateClientSettings, useClientSettings } from "../../../hooks/useSettings";
 import { Switch } from "../../ui/switch";
-import { SettingResetButton, SettingsRow, SettingsSection } from "../settingsLayout";
+import { SettingResetButton, SettingsRow } from "../settingsLayout";
 import { useSearchableSetting } from "../settingsSearch";
 
-export function AssistantLookSettings() {
+export function AssistantLookRow() {
   const searchableSetting = useSearchableSetting();
   const enabled = useClientSettings((settings) => settings.assistantChatView);
   return (
-    <SettingsSection id="assistant-look-section" title="Assistant chat view">
-      <SettingsRow
-        {...searchableSetting("assistant-look")}
-        description="On (default): the assistant's thread looks like texting, its replies as bubbles on the left with a small face. Only the assistant's thread changes. This device only. Off: as usual."
-        resetAction={
-          enabled !== DEFAULT_CLIENT_SETTINGS.assistantChatView ? (
-            <SettingResetButton
-              ariaLabel="Reset assistant chat view to default"
-              onClick={() =>
-                void updateClientSettings({
-                  assistantChatView: DEFAULT_CLIENT_SETTINGS.assistantChatView,
-                })
-              }
-            />
-          ) : null
-        }
-        control={
-          <Switch
-            checked={enabled}
-            onCheckedChange={(checked) =>
-              void updateClientSettings({ assistantChatView: Boolean(checked) })
+    <SettingsRow
+      {...searchableSetting("assistant-look")}
+      devicePreference
+      description="On (default): the assistant's thread looks like texting, with bubbles on the left and a small face. Off: as usual. This device only."
+      resetAction={
+        enabled !== DEFAULT_CLIENT_SETTINGS.assistantChatView ? (
+          <SettingResetButton
+            ariaLabel="Reset assistant chat view to default"
+            onClick={() =>
+              void updateClientSettings({
+                assistantChatView: DEFAULT_CLIENT_SETTINGS.assistantChatView,
+              })
             }
-            aria-label="Assistant chat view"
           />
-        }
-      />
-    </SettingsSection>
+        ) : null
+      }
+      control={
+        <Switch
+          checked={enabled}
+          onCheckedChange={(checked) =>
+            void updateClientSettings({ assistantChatView: Boolean(checked) })
+          }
+          aria-label="Assistant chat view"
+        />
+      }
+    />
   );
 }

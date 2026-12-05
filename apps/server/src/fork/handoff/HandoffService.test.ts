@@ -2910,12 +2910,12 @@ describe("HandoffService, agent source", () => {
     }),
   );
 
-  it.effect.each([
-    ["the `none` source", { mode: "handoff", source: "none" }],
-    ["a handoff saved before the sources (no source)", { mode: "handoff" }],
-  ] as const)("%s: no write turn; parts 1, 3 and 4 as before", ([, settings]) =>
+  it.effect("the `none` source: no write turn; parts 1, 3 and 4 as before", () =>
     Effect.gen(function* () {
-      const { sent, emit } = yield* harness({ data: projection(usage.size), settings });
+      const { sent, emit } = yield* harness({
+        data: projection(usage.size),
+        settings: { mode: "handoff", source: "none" },
+      });
       yield* turnEnds(emit);
       expect(writes(sent)).toEqual([]);
       expect(part2(sent)).toEqual([

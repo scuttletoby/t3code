@@ -211,7 +211,7 @@ const layerFor = (
     ),
   );
 
-const run = <A, E>(
+const runGate = <A, E>(
   world: World,
   settings: DeepPartial<ServerSettingsValue>,
   body: Effect.Effect<A, E, SlotGate.SlotGate | ServerSettings.ServerSettingsService>,
@@ -221,6 +221,7 @@ const run = <A, E>(
   body.pipe(
     Effect.provide(layerFor(world, settings, ServerSettings.layerTest(settings), peaksFile, kit)),
   );
+const run = runGate;
 
 /** The server's agent peaks file in `baseDir`'s state folder: two gates over one are a restart. */
 const peaksFileIn = (baseDir: string) =>
@@ -291,7 +292,7 @@ const statusAfter = (count: number) =>
   SlotGate.SlotGate.pipe(Effect.flatMap((gate) => counted(gate.observed, count)));
 
 const observe = (patch: Record<string, unknown> = {}) => ({
-  agentSlots: { mode: "observe", ...patch },
+  agentSlots: { enabled: false, mode: "observe", maxPerMachine: 0, minFreeMemoryMb: 0, ...patch },
 });
 
 /** Two running agents without scopes of their own: past the rule's floor of two. */
@@ -322,12 +323,12 @@ describe("SlotGate observe mode", () => {
   it.effect("fixed mode, old files and unknown modes read nothing for the rule", () =>
     Effect.gen(function* () {
       for (const settings of [
-        { agentSlots: { mode: "fixed" } },
-        // A file from before `mode`: switched on with numbers = fixed, exactly those numbers.
-        { agentSlots: { enabled: true, maxPerMachine: 5 } },
+        { agentSlots: { enabled: false, mode: "fixed" } },
+        // Fixed mode with typed numbers.
+        { agentSlots: { enabled: true, mode: "fixed", maxPerMachine: 5 } },
         // A mode of a newer build.
         { agentSlots: { mode: "dynamic", enabled: true, maxPerMachine: 5 } },
-        { agentSlots: { mode: "dynamic" } },
+        { agentSlots: { enabled: false, mode: "dynamic" } },
       ]) {
         const world = newWorld();
         const status = yield* run(
@@ -901,7 +902,13 @@ describe("SlotGate observe mode", () => {
         const status = yield* run(
           world,
           {
-            agentSlots: { mode: "observe", ...entry.agentSlots },
+            agentSlots: {
+              enabled: false,
+              mode: "observe",
+              maxPerMachine: 0,
+              minFreeMemoryMb: 0,
+              ...entry.agentSlots,
+            },
             waitFor: { enabled: entry.waitsOff !== true },
           },
           Effect.gen(function* () {
@@ -944,7 +951,14 @@ describe("SlotGate observe mode", () => {
         const counts = yield* run(
           world,
           {
-            agentSlots: { mode: "observe", startGraceSeconds: 30, ...entry.agentSlots },
+            agentSlots: {
+              enabled: false,
+              mode: "observe",
+              maxPerMachine: 0,
+              minFreeMemoryMb: 0,
+              startGraceSeconds: 30,
+              ...entry.agentSlots,
+            },
             waitFor: { enabled: true },
           },
           Effect.gen(function* () {
@@ -992,7 +1006,16 @@ describe("SlotGate observe mode", () => {
       for (const agentSlots of [{ enabled: true, maxPerMachine: 5 }, {}]) {
         const status = yield* run(
           newWorld(),
-          { agentSlots: { mode: "observe", ...agentSlots }, waitFor: { enabled: true } },
+          {
+            agentSlots: {
+              enabled: false,
+              mode: "observe",
+              maxPerMachine: 0,
+              minFreeMemoryMb: 0,
+              ...agentSlots,
+            },
+            waitFor: { enabled: true },
+          },
           Effect.gen(function* () {
             const gate = yield* SlotGate.SlotGate;
             yield* gate.attachReservations({
@@ -1395,7 +1418,27 @@ describe("SlotGate observe mode", () => {
   });
 });
 
-describe("SlotGate enforce mode (the default)", () => {
+describe("SlotGate enforce mode", () => {
+  const ENFORCE_BASE = {
+    enabled: false,
+    mode: "enforce",
+    maxPerMachine: 0,
+    minFreeMemoryMb: 0,
+  };
+  const run = <A, E>(
+    world: World,
+    settings: DeepPartial<ServerSettingsValue>,
+    body: Effect.Effect<A, E, SlotGate.SlotGate | ServerSettings.ServerSettingsService>,
+    peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile> | null = null,
+    kit: Layer.Layer<KitFacts.KitFacts> | null = null,
+  ) =>
+    runGate(
+      world,
+      { ...settings, agentSlots: { ...ENFORCE_BASE, ...settings.agentSlots } },
+      body,
+      peaksFile,
+      kit,
+    );
   // Literal names (capacity-rule.json), so these fail on a build without the kinds.
   const LIGHT_KIND = "agent-light";
   const WRITER_KIND = "agent-writer";
@@ -2403,7 +2446,10 @@ describe("SlotGate enforce mode (the default)", () => {
             ? Effect.fail(
                 new ServerSettingsError({ settingsPath: "<test>", operation: "read-file" }),
               )
-            : Effect.succeed(DEFAULT_SERVER_SETTINGS),
+            : Effect.succeed({
+                ...DEFAULT_SERVER_SETTINGS,
+                agentSlots: { ...DEFAULT_SERVER_SETTINGS.agentSlots, ...ENFORCE_BASE },
+              }),
         ),
       });
       const [nine, ten, readAgain] = yield* SlotGate.SlotGate.pipe(
@@ -2428,19 +2474,31 @@ describe("SlotGate enforce mode (the default)", () => {
     }),
   );
 
-  it.effect("old and empty settings, and mode fixed: each keeps its own way", () =>
+  it.effect("mode fixed and mode enforce: each keeps its own way", () =>
     Effect.gen(function* () {
       const cases = [
-        // A file from before `mode`, switched on with typed numbers: fixed, exactly those numbers.
-        { settings: { agentSlots: { enabled: true, maxPerMachine: 3 } }, mode: null, limit: 3 },
-        { settings: { agentSlots: { mode: "fixed" } }, mode: null, limit: null },
-        // Empty: the default, the capacity rule.
-        { settings: {}, mode: "enforce", limit: null },
+        // Fixed mode with typed numbers: exact typed limit, no observer.
+        {
+          settings: {
+            agentSlots: { enabled: true, mode: "fixed", maxPerMachine: 3, minFreeMemoryMb: 0 },
+          },
+          mode: null,
+          limit: 3,
+        },
+        { settings: { agentSlots: { enabled: false, mode: "fixed" } }, mode: null, limit: null },
+        // Enforce mode: the capacity rule decides.
+        {
+          settings: {
+            agentSlots: { enabled: false, mode: "enforce", maxPerMachine: 0, minFreeMemoryMb: 0 },
+          },
+          mode: "enforce",
+          limit: null,
+        },
       ];
       for (const entry of cases) {
         const world = enforceWorld(12_000);
         world.threads = [{ id: "a" }, { id: "b" }, { id: "c" }];
-        const [answer, shown] = yield* run(
+        const [answer, shown] = yield* runGate(
           world,
           entry.settings,
           Effect.gen(function* () {

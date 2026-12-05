@@ -1663,7 +1663,7 @@ describe("scheduled runs through the agent slot gate (#706)", () => {
             yield* poll;
             assert.deepEqual(launches(started).length, 1);
           }),
-        { slots, settings: { agentSlots: { mode: "fixed", maxPerMachine: 1 } } },
+        { slots, settings: { agentSlots: { enabled: false, mode: "fixed", maxPerMachine: 1 } } },
       );
       assert.equal(slots.reads, 0);
       yield* withService(({ service, poll, started }) =>

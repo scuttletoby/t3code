@@ -22,42 +22,49 @@ import {
   roleListEntries,
 } from "@t3tools/client-runtime/state/thread-roles";
 
-export function CalmSidebarSettings() {
+export function CalmSidebarRow() {
   const searchableSetting = useSearchableSetting();
   const enabled = useClientSettings((settings) => settings.calmSidebarEnabled);
   return (
-    <SettingsSection id="calm-sidebar-section" title="Calm sidebar">
-      <SettingsRow
-        {...searchableSetting("calm-sidebar")}
-        description="On: the assistant and each project's orchestrator go on top of the sidebar; other threads fold into Other threads, with how many wait on you. This device only. Off (default): as usual."
-        resetAction={
-          enabled !== DEFAULT_CLIENT_SETTINGS.calmSidebarEnabled ? (
-            <SettingResetButton
-              ariaLabel="Reset calm sidebar to default"
-              onClick={() =>
-                void updateClientSettings({
-                  calmSidebarEnabled: DEFAULT_CLIENT_SETTINGS.calmSidebarEnabled,
-                })
-              }
-            />
-          ) : null
-        }
-        control={
-          <Switch
-            checked={enabled}
-            onCheckedChange={(checked) =>
-              void updateClientSettings({ calmSidebarEnabled: Boolean(checked) })
+    <SettingsRow
+      {...searchableSetting("calm-sidebar")}
+      devicePreference
+      description="On: the assistant and each project's orchestrator go on top of the sidebar; other threads fold into Other threads. Off (default): as usual. This device only."
+      resetAction={
+        enabled !== DEFAULT_CLIENT_SETTINGS.calmSidebarEnabled ? (
+          <SettingResetButton
+            ariaLabel="Reset calm sidebar to default"
+            onClick={() =>
+              void updateClientSettings({
+                calmSidebarEnabled: DEFAULT_CLIENT_SETTINGS.calmSidebarEnabled,
+              })
             }
-            aria-label="Calm sidebar"
           />
-        }
-      />
+        ) : null
+      }
+      control={
+        <Switch
+          checked={enabled}
+          onCheckedChange={(checked) =>
+            void updateClientSettings({ calmSidebarEnabled: Boolean(checked) })
+          }
+          aria-label="Calm sidebar"
+        />
+      }
+    />
+  );
+}
+
+export function CalmSidebarSettings() {
+  return (
+    <SettingsSection id="calm-sidebar-section" title="Calm sidebar">
+      <CalmSidebarRow />
       <ThreadRolesRow />
     </SettingsSection>
   );
 }
 
-function ThreadRolesRow() {
+export function ThreadRolesRow() {
   const searchableSetting = useSearchableSetting();
   const updateSettings = useUpdateScopedSettings();
   const { targets } = useSettingsScope();
