@@ -11,6 +11,7 @@ import {
   type ThreadRightPanelState,
   useRightPanelStore,
 } from "./rightPanelStore";
+import { isEnvironmentFileTab } from "./forkEnvironmentFileSurface"; // Fork
 
 export interface ReopenOwnerState {
   environmentKnown: boolean;
@@ -128,6 +129,7 @@ function reopenPanelTab(
   const surface = view.surface;
   if (
     !workspaceAvailable &&
+    !isEnvironmentFileTab(surface) && // Fork: it reads no workspace here
     (surface.kind === "files" || (surface.kind === "file" && !surface.attachment))
   )
     return false;
