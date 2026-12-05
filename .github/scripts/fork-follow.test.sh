@@ -734,6 +734,10 @@ if (at !== -1) {
   fs.writeFileSync(process.argv[at + 1], fs.readFileSync('.github/fork-seams.json', 'utf8') + ' ');
   console.log('Lowered: u2.txt: always');
 }
+if (process.argv[2] === '--write-list') {
+  fs.copyFileSync(process.argv[3], '.github/fork-seams.json');
+  console.log('.github/fork-seams.json');
+}
 JS"
 summary_before="earlier step line" plan
 check "plan: a lowered list that still lowers again stops the plan, naming what was lowered" \
