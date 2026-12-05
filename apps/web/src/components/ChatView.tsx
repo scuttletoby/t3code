@@ -389,6 +389,7 @@ import { useForkPlaytestItems } from "./fork/playtest/usePlaytestChipItems"; // 
 import { useForkNoEffortItems } from "./fork/modelPolicy/useForkNoEffortItems"; // Fork (model policy)
 import { useForkHandoffWaitingItems } from "./fork/handoff/useForkHandoffWaitingItems"; // Fork (HO5)
 import { useForkPromptMirrorItems } from "./fork/promptMirror/useForkPromptMirrorItems"; // Fork (prompt mirror)
+import { useForkSendWhenReady } from "./fork/sendWhenReady/useForkSendWhenReady"; // Fork (send when ready)
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
 import { resolveThreadSyncPhase } from "../threadSync";
@@ -3404,6 +3405,28 @@ export default function ChatView(props: ChatViewProps) {
   };
   const onWorktreeSetupWorkLocallyStable = useStableCallback(onWorktreeSetupWorkLocally);
   const onComposerSendStable = useStableCallback(onSend);
+  const forkSendProps = useForkSendWhenReady({
+    target: composerDraftTarget, // Fork (send when ready)
+    send: onComposerSendStable, // Fork (send when ready)
+    bannerItems: isDraftHeroState ? EMPTY_COMPOSER_BANNER_ITEMS : composerBannerItems, // Fork (send when ready)
+    disconnected: activeEnvironmentUnavailable, // Fork (send when ready)
+    environmentLabel: activeEnvironmentUnavailableLabel, // Fork (send when ready)
+    previousSend: isSendBusy && !sendQueuesBehindSetup, // Fork (send when ready)
+    syncPhase: threadSyncPhase, // Fork (send when ready)
+    preparingMachine: isEnvironmentChanging, // Fork (send when ready)
+    preparingWorktree: worktreeSetupBlocksSend, // Fork (send when ready)
+    rewinding: isRevertingCheckpoint, // Fork (send when ready)
+    sendingFeedback: feedbackUploading, // Fork (send when ready)
+    canOperate: canOperateThread, // Fork (send when ready)
+    approvalPending: activePendingApproval !== null, // Fork (send when ready)
+    questionPending: pendingUserInputs.length > 0, // Fork (send when ready)
+    editingQueued: queuedRunEdit.isEditing || queuedRunEdit.isSaving, // Fork (send when ready)
+    cloneBlocked: Boolean(projectCloneSendBlockReason), // Fork (send when ready)
+    busyElsewhere: isResuming || setupQueueSendThreadKey !== null, // Fork (send when ready)
+    running: phase === "running" || phase === "connecting", // Fork (send when ready)
+    canSteer, // Fork (send when ready)
+    followUpBehavior: settings.followUpBehavior, // Fork (send when ready)
+  }); // Fork (send when ready)
   const sendPreviewAnnotation = (
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
@@ -4289,6 +4312,7 @@ export default function ChatView(props: ChatViewProps) {
                                   queuedRunEdit.canMoveEditToStash
                                 }
                                 onMoveEditingQueuedMessageToStash={queuedRunEdit.removeEditedRun}
+                                {...forkSendProps}
                               />
                             )}
                           </div>
