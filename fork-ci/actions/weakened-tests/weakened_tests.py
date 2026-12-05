@@ -21,8 +21,10 @@ types make the report "could not read", never a quiet empty list; so does a comm
 merge base, a git error, or test files over `max_bytes`.
 
 The report is the job summary and one pull request comment (found by a marker and its author, edited in place: a
-re-run with the same result edits nothing). A run with nothing to list posts no comment until there was one. The PR
-body is read for a "why" per listed test: a body line that names the test (or, for "(file)", the file) counts.
+re-run with the same result edits nothing). A run with nothing to list posts no comment until there was one. Only a
+run whose --head is the pull request's current head writes the comment: a run for an older head (a re-run of an old
+run, a push that landed mid-run) reports in the job summary only. The PR body is read for a "why" per listed test: a
+body line that names the test (or, for "(file)", the file) counts.
 Every error, including one this script did not foresee, is a ::warning:: and exit 0.
 
   python3 -I weakened_tests.py --config .github/weakened-tests.json --repo OWNER/NAME --pr N --base SHA --head SHA
@@ -367,11 +369,40 @@ def gh_run(*args, input=None):
     return subprocess.run(['gh', *args], input=input, text=True, capture_output=True)
 
 
-def read_body(gh, repo, pr):
-    r = gh('api', f'repos/{repo}/pulls/{pr}')
-    if r.returncode:
-        raise RuntimeError(f'could not read the pull request: {(r.stderr or "").strip()[:200]}')
-    return json.loads(r.stdout).get('body') or ''
+def read_pull(gh, a, out):
+    """The pull request as GitHub has it now (its body and its current head), one read; None when it cannot be read."""
+    try:
+        r = gh('api', f'repos/{a.repo}/pulls/{a.pr}')
+        if r.returncode:
+            raise RuntimeError(f'could not read the pull request: {(r.stderr or "").strip()[:200]}')
+        got = json.loads(r.stdout)
+        if not isinstance(got, dict):
+            raise RuntimeError('could not read the pull request: its reply is not an object')
+        return got
+    except Exception as e:   # noqa: BLE001 - report-only
+        out(f'::warning::weakened-tests: {escape(e)}')
+        return None
+
+
+def comment(gh, a, pull, text, quiet, out):
+    """Posts or edits the report comment, only when --head is the pull request's current head (#1447). A run for an
+    older head (a re-run of an old run, a run whose head a push replaced while it ran) leaves the comment alone, so an
+    older head's report never replaces a newer one; its report is its job summary. The newer head's run writes the
+    comment (the caller's concurrency group starts it after this run ends). A pull request that cannot be read leaves
+    the comment alone too: whether this head is current cannot be told."""
+    if pull is None:
+        out('::warning::weakened-tests: comment left alone: the pull request could not be read, so whether this '
+            'run\'s head is its current head cannot be told')
+        return
+    now = str((pull.get('head') or {}).get('sha') or '')
+    if now.lower() != a.head.strip().lower():
+        out(f'weakened-tests: comment left alone: head {escape(a.head[:12])} is not the pull request\'s current head '
+            f'{escape(now[:12]) or "(none)"}, so this report is stale (the job summary has it)')
+        return
+    try:
+        out(f'weakened-tests: comment {publish(gh, a.repo, a.pr, text, a.comment_author, quiet)}')
+    except Exception as e:   # noqa: BLE001
+        out(f'::warning::weakened-tests: {escape(e)}')
 
 
 def publish(gh, repo, pr, text, author, quiet):
@@ -424,12 +455,8 @@ def cli(argv=None, env=None, gh=None, out=print):
         reason = str(e)
     except Exception as e:   # noqa: BLE001 - report-only: an unforeseen error is a "could not read", not a red step
         reason = f'unexpected error: {type(e).__name__}: {e}'
-    body = None
-    if items:
-        try:
-            body = read_body(gh, a.repo, a.pr).replace('\r', '').split('\n')
-        except Exception as e:   # noqa: BLE001
-            out(f'::warning::weakened-tests: {escape(e)}')
+    pull = read_pull(gh, a, out) if items or not a.no_comment else None
+    body = None if pull is None or not items else str(pull.get('body') or '').replace('\r', '').split('\n')
     why = [None if body is None else explained(i, body) for i in items or []]
     text = render(items, reason, why, mb, a.head)
     if items is None:
@@ -446,10 +473,7 @@ def cli(argv=None, env=None, gh=None, out=print):
     except OSError as e:
         out(f'::warning::weakened-tests: could not write the outputs: {escape(e)}')
     if not a.no_comment:
-        try:
-            out(f'weakened-tests: comment {publish(gh, a.repo, a.pr, text, a.comment_author, items == [])}')
-        except Exception as e:   # noqa: BLE001
-            out(f'::warning::weakened-tests: {escape(e)}')
+        comment(gh, a, pull, text, items == [], out)
     return 0
 
 
@@ -462,10 +486,7 @@ def refused(a, env, gh, out):
     except OSError as e:
         out(f'::warning::weakened-tests: could not write the outputs: {escape(e)}')
     if not a.no_comment:
-        try:
-            out(f'weakened-tests: comment {publish(gh, a.repo, a.pr, text, a.comment_author, True)}')
-        except Exception as e:   # noqa: BLE001
-            out(f'::warning::weakened-tests: {escape(e)}')
+        comment(gh, a, read_pull(gh, a, out), text, True, out)
     return 0
 
 
