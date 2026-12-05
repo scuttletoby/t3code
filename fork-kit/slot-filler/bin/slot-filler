@@ -3158,10 +3158,16 @@ class Filler:
         for k in ('role', 'isolation'):
             if it.get(k):
                 task[k] = it[k]
-        return {'parentThreadId': parent, 'requestId': request_id,
+        body = {'parentThreadId': parent, 'requestId': request_id,
                 'wake': f'[slot filler] Starting "{it["title"][:80]}" ({it["id"]}) on {name} as your child; '
                         'nothing to do unless it fails.',
                 'task': task}
+        # The issue or PR the item is for (its `issue`, else its `pr`): T3's pacing gate reads its labels
+        # (usagePacingExempt.issueLabels, fork issue #1638). Never guessed from the brief.
+        tie = it.get('issue') if pr_number_ok(it.get('issue')) else it.get('pr')
+        if pr_number_ok(tie):
+            body['issue'] = tie
+        return body
 
     def local_files(self, text):
         """The paths in `text` (PATH_RE) that are files in this machine's own folders, in order: as written or with
