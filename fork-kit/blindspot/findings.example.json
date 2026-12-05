@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "repo": "owner/name",
+  "date": "2026-11-29",
+  "looked": [
+    { "source": "transcripts", "what": "the last 7 days of agent threads of this project" },
+    {
+      "source": "ci",
+      "what": "workflow runs of the last 7 days: re-runs, cancelled runs, queue times"
+    },
+    { "source": "repos", "what": "the default branch: scripts, kits and workflows" }
+  ],
+  "findings": [
+    {
+      "key": "manual-label-sync",
+      "kind": "manual-work",
+      "title": "Labels are synced by hand after every new project",
+      "what": "Agents ran the same label sync command by hand in four threads; nothing runs it when a project starts.",
+      "evidence": [
+        {
+          "what": "the same labels.py sync command typed by an agent",
+          "where": "4 threads, 11-24 to 11-28"
+        },
+        { "what": "an owner note asking for missing size labels", "where": "issue #12" }
+      ],
+      "size": "small",
+      "type": "ops",
+      "proposal": "Run the label sync from the project kickoff step."
+    },
+    {
+      "key": "ci-rerun-checkout-fetch",
+      "kind": "waste",
+      "title": "One in five CI runs is re-run after a checkout fetch error",
+      "what": "Checkout fetch errors make runs red that pass on a re-run, which costs runner minutes and a wait.",
+      "evidence": [
+        {
+          "what": "12 of 58 runs re-run with the same fetch error",
+          "where": "workflow runs of 11-22 to 11-28"
+        }
+      ],
+      "size": "medium",
+      "type": "tech-debt"
+    }
+  ]
+}
