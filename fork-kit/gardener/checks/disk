@@ -1,0 +1,83 @@
+#!/usr/bin/python3 -IB
+"""disk: free disk on the work filesystem, every day, so a disk that fills up is seen weeks before it is full (one
+reached 97% and a CI job failed with "disk full"). Report only: it never deletes anything.
+
+  disk.free         info   free GB, total GB and the percentage used, every run
+  disk.low          warn   less free than warnFreeGB: the daily early warning
+  disk.under-floor  error  less free than the heavy kit's floor: t3-capacity now refuses every piece of work
+
+"Free" is what this user may still write (statvfs f_bavail, root's reserve left out), as the heavy kit's floor
+reads it. Each finding's `where` is the folder, a machine path, so the report issue only counts them; the local
+report has the numbers.
+
+Options:
+  path         the folder whose filesystem is read; default heavy.disk.path of the machine file, else "~"
+  floorGb      default heavy.disk.floorGb of the machine file, else 25 (the heavy kit's default); 0: no floor
+  warnFreeGB   60: under this much free disk it warns; 0: no warning
+The machine file is read only for an option not given; a broken heavy section fails the check.
+"""
+import os, sys
+_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(_kit, 'lib'))
+_common = os.path.join(_kit, 'common')
+sys.path.insert(0, _common if os.path.isfile(os.path.join(_common, 'machine_file.py'))
+                else os.path.join(os.path.dirname(_kit), 'common'))
+from gardener.contract import emit, read_context  # noqa: E402
+import machine_file  # noqa: E402
+
+FLOOR_GB = 25           # the heavy kit's DISK_FLOOR_GB: the default when neither the option nor the machine file sets it
+GIB = 1 << 30
+
+ctx = read_context()
+opt = ctx['options']
+unknown = sorted(set(opt) - {'path', 'floorGb', 'warnFreeGB'})
+if unknown:
+    sys.exit(f'unknown option {unknown[0]!r} (known: floorGb, path, warnFreeGB)')
+
+
+def heavy_disk():
+    """heavy.disk of the machine file, checked as the heavy kit's gate checks it (its DISK_SPEC): a key the gate
+    refuses (it then says NOT OK to all work) fails this check too, never a healthy report on the default floor."""
+    try:
+        heavy = machine_file.read_section('heavy', optional=True) or {}
+        if not isinstance(heavy, dict):
+            raise machine_file.MachineFileError('heavy: must be a JSON object')
+        return machine_file.fields(heavy.get('disk') or {}, {
+            'floorGb': (int, FLOOR_GB, lambda v: None if 0 <= v <= 1 << 20 else 'must be 0 (off) to 1048576'),
+            'path': (str, '~', None)}, 'heavy.disk')
+    except machine_file.MachineFileError as e:
+        sys.exit(f'cannot read the heavy kit\'s disk floor: {e}')
+
+
+disk = heavy_disk() if not ('path' in opt and 'floorGb' in opt) else {}
+
+
+def gb(key, value):
+    if type(value) is not int or not 0 <= value <= 1 << 20:
+        sys.exit(f'{key} must be a whole number of GB from 0 (off) to 1048576')
+    return value
+
+
+floor = gb('floorGb', opt['floorGb'] if 'floorGb' in opt else disk.get('floorGb', FLOOR_GB))
+warn = gb('warnFreeGB', opt.get('warnFreeGB', 60))
+path = opt['path'] if 'path' in opt else disk.get('path', '~')
+if not (isinstance(path, str) and (os.path.isabs(path) or path == '~' or path.startswith('~/')) and '\0' not in path):
+    sys.exit('path must be an absolute path, "~" or start with "~/"')
+folder = os.path.expanduser(path)
+try:
+    vfs = os.statvfs(folder)
+except OSError as e:
+    sys.exit(f'cannot read the free space of {folder} ({e.strerror or e})')
+free, total = vfs.f_bavail * vfs.f_frsize, vfs.f_blocks * vfs.f_frsize
+used = (vfs.f_blocks - vfs.f_bfree) * vfs.f_frsize
+used_pct = -(-100 * used // (used + free)) if used + free else 0     # df's Use%: rounded up, root's reserve left out
+numbers = f'{free // GIB} GB free of {total // GIB} GB ({used_pct}% used)'
+hint = 'free space: `fork-cleaner report` lists what uses it'
+
+if floor and free < floor * GIB:
+    emit('disk.under-floor', 'error', f'{numbers}, under the floor of {floor} GB: t3-capacity refuses every piece of '
+         'work until there is more', folder, hint)
+elif warn and free < warn * GIB:
+    emit('disk.low', 'warn', f'{numbers}, under {warn} GB: at the floor of {floor} GB t3-capacity refuses all work'
+         if floor else f'{numbers}, under {warn} GB', folder, hint)
+emit('disk.free', 'info', numbers, folder, '')
