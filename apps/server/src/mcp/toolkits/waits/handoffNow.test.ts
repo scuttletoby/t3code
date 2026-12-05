@@ -11,10 +11,13 @@ import * as Layer from "effect/Layer";
 import { McpSchema, McpServer } from "effect/ai";
 
 import { HandoffService, type HandoffRequestAnswer } from "../../../fork/handoff/HandoffService.ts";
+import { LaneStore } from "../../../fork/lanes/LaneStore.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import { Playtest } from "../../../playtest/PlaytestLayer.ts";
+import { ProjectService } from "../../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
 import { Waits } from "../../../waits/WaitWorker.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
@@ -68,6 +71,9 @@ const toolsLayer = (handoff: Layer.Layer<never> | Layer.Layer<HandoffService>) =
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
         Layer.mock(PeerForwarding.PeerForwarding)({}),
         Layer.mock(Playtest)({ filePath: "unused" }),
+        Layer.mock(LaneStore)({}),
+        Layer.mock(ProjectService)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
         handoff,
       ),
     ),
