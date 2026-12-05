@@ -130,10 +130,12 @@ def clock(seconds):
 
 
 class FakeGh:
-    """gh api: the PR (its body), the PR's comments (a list it keeps), POST and PATCH of comments."""
+    """gh api: the PR (its body and current head), the PR's comments (a list it keeps), POST and PATCH of comments.
+    The PR's head is `head` when set, else the head of the run that asks (Cli.run sets it)."""
 
-    def __init__(self, body='', comments=None, fail=()):
+    def __init__(self, body='', comments=None, fail=(), head=None):
         self.body, self.comments, self.fail, self.calls = body, list(comments or []), set(fail), []
+        self.head, self.run_head = head, None
 
     def __call__(self, *args, input=None):
         a = list(args)
@@ -144,7 +146,8 @@ class FakeGh:
         if kind in self.fail:
             return subprocess.CompletedProcess(a, 1, '', 'HTTP 403: Resource not accessible by integration')
         if kind == 'pr':
-            return subprocess.CompletedProcess(a, 0, json.dumps({'body': self.body}), '')
+            return subprocess.CompletedProcess(a, 0, json.dumps(
+                {'body': self.body, 'head': {'sha': self.head or self.run_head}}), '')
         if kind == 'list':
             return subprocess.CompletedProcess(a, 0, ''.join(json.dumps(
                 {'id': c['id'], 'login': c['login'], 'body': c['body']}) + '\n' for c in self.comments), '')
@@ -177,6 +180,8 @@ class Cli:
         for p in (out, summary):
             open(p, 'w').close()
         log = []
+        if isinstance(gh, FakeGh):
+            gh.run_head = head
         code = wt.cli(['--config', CONFIG, '--repo', 'o/r', '--pr', '7', '--base', base or self.repo.base,
                        '--head', head, '--path', self.repo.d, *extra],
                       env={'GITHUB_OUTPUT': out, 'GITHUB_STEP_SUMMARY': summary}, gh=gh, out=log.append)
@@ -585,6 +590,40 @@ class Comment(unittest.TestCase):
         self.assertEqual(len(gh.ours()), 1)
         self.assertIn('None of the existing tests', gh.ours()[0]['body'])
 
+    def test_only_a_run_for_the_pr_s_current_head_writes_the_comment(self):
+        """#1447: a run whose head is no longer the PR's head (a re-run of an old run, two runs ending out of order, a
+        push that landed mid-run) leaves the comment alone and reports in its summary only; so does a run that cannot
+        read the PR. Each row: the PR's head while the run asks, then the comment must still be the newer head's."""
+        r = Repo(self)
+        old = self.weakened(r)
+        new = r.commit({'tests/test_more.py': 'def test_more():\n    assert True\n'})   # a push on top: still listed
+        rows = {   # name: the runs in order, as (the run's head, the PR's head when it asks, --refused)
+            'a re-run of the old head after the new one posted': [(old, old, False), (new, new, False),
+                                                                  (old, new, False)],
+            'the old head\'s run ends after the new head\'s': [(new, new, False), (old, new, False)],
+            'a push lands while the old head\'s run runs': [(old, new, False), (new, new, False)],
+            'a refused re-run of the old head': [(new, new, False), (old, new, True)],
+        }
+        for name, runs in rows.items():
+            with self.subTest(name):
+                gh, c = FakeGh(), Cli(self, r)
+                for head, current, refused in runs:
+                    gh.head = current
+                    writes = len(gh.writes())
+                    out = c.run(head, gh, extra=('--refused',) if refused else ())
+                    self.assertEqual(out['status'], 'refused' if refused else 'ok')
+                    if head != current:
+                        self.assertEqual(len(gh.writes()), writes)
+                        self.assertIn('comment left alone', c.log)
+                        self.assertIn(old[:12], c.summary)   # the stale run still reports, in its summary
+                self.assertEqual(len(gh.ours()), 1)
+                self.assertIn(f'Head `{new[:12]}`', gh.ours()[0]['body'])
+        gh = FakeGh(comments=[{'id': 3, 'login': BOT, 'body': MARK + '\nold list'}], fail=('pr',))
+        c = Cli(self, r)
+        c.run(new, gh)
+        self.assertEqual(gh.writes(), [])   # cannot tell whether `new` is current: no edit
+        self.assertIn('::warning::weakened-tests: comment left alone', c.log)
+
     def test_nothing_found_and_no_comment_yet_posts_nothing(self):
         r = Repo(self)
         r.branch()
@@ -728,7 +767,8 @@ class Action(unittest.TestCase):
         self.addCleanup(shutil.rmtree, files, True)
         gh = os.path.join(files, 'gh')
         with open(gh, 'w') as f:
-            f.write('#!/bin/sh\necho "$*" >> "$GH_LOG"\ncase "$*" in *pulls*) echo \'{"body": ""}\';; esac\n')
+            f.write('#!/bin/sh\necho "$*" >> "$GH_LOG"\ncase "$*" in *pulls*) echo '
+                    f"'{json.dumps({'body': '', 'head': {'sha': head}})}';; esac\n")
         os.chmod(gh, os.stat(gh).st_mode | stat.S_IEXEC)
         given = {'config': CONFIG, 'repo': 'o/r', 'pr': '7', 'base': r.base, 'head': head, 'path': '.',
                  'token': 'x', 'comment': 'true', 'comment-author': BOT}
@@ -762,7 +802,8 @@ class Action(unittest.TestCase):
         gh = os.path.join(files, 'gh')   # the comment list holds the report of an earlier head
         with open(gh, 'w') as f:
             f.write('#!/bin/sh\necho "$*" >> "$GH_LOG"\ncase "$*" in *--paginate*) printf \'%s\\n\' '
-                    f"'{json.dumps({'id': 3, 'login': BOT, 'body': MARK + ' old'})}';; *PATCH*) cat >> \"$GH_LOG\";; esac\n")
+                    f"'{json.dumps({'id': 3, 'login': BOT, 'body': MARK + ' old'})}';; *PATCH*) cat >> \"$GH_LOG\";; "
+                    f"*pulls*) echo '{json.dumps({'head': {'sha': head}})}';; esac\n")
         os.chmod(gh, 0o755)
         given = {'config': CONFIG, 'repo': 'o/r', 'pr': '7', 'base': r.base, 'head': head, 'path': '.',
                  'token': 'x', 'comment': 'true', 'comment-author': BOT}

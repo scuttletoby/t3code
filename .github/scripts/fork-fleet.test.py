@@ -6291,9 +6291,10 @@ class AnyRepository(unittest.TestCase):
             with self.subTest(private=value):
                 self.assertEqual(ff.check_config(dict(CFG, private=value)), [wrong])
                 self.assertIn(wrong, ff.check_config(dict(GEN, private=value)))
+        unsynced = {k: v for k, v in CFG.items() if k != 'upstream_sync'}   # #1626: no sync on a private repository
         for value in (True, False):
             with self.subTest(private=value):
-                self.assertEqual(ff.check_config(dict(CFG, private=value)), [])
+                self.assertEqual(ff.check_config(dict(unsynced, private=value)), [])
                 self.assertNotIn(wrong, ff.check_config(dict(GEN, private=value)))
         self.assertEqual(ff.check_config(GEN), [])
 
@@ -6383,6 +6384,24 @@ class AnyRepository(unittest.TestCase):
         self.assertEqual(ff.check_config(dict(no_ready, hosted='ubuntu-24.04')), [])
         self.assertTrue(any('upstream_sync needs a hosted' in p for p in
                             ff.check_config(dict(GEN, upstream_sync={'tag_prefix': 'synced/'}))))
+
+    def test_upstream_sync_is_refused_on_a_private_repository(self):
+        """#1626: the sync check reads the tags anonymously, which a private repository refuses (every push run would
+        be refused with "cannot be told"). An old config with both now fails its load with this reason."""
+        sync = {'upstream_sync': {'tag_prefix': 'synced/'}}
+        why = 'upstream_sync cannot go with "private": true'
+        for name, cfg, refused in (('private', dict(GEN_HOSTED, **sync), True),
+                                   ('public', dict(GEN_HOSTED, **sync, private=False, pools=GEN['pools'][:1]), False),
+                                   ('not said', dict(CFG, **sync), False),
+                                   ('private, no sync', GEN_HOSTED, False)):
+            with self.subTest(name):
+                self.assertEqual(any(why in p for p in ff.check_config(cfg)), refused, ff.check_config(cfg))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'fleet.json')
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(dict(GEN_HOSTED, **sync), f)
+            with self.assertRaisesRegex(ValueError, 'anonymously'):
+                ff.load(path)
 
     def test_a_re_run_of_failed_jobs_falls_back_to_a_runner_that_exists(self):
         """Lens #53 correctness major 2 / security minor: a re-run of failed jobs does not re-run route, and a run label
