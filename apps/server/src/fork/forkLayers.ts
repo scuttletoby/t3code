@@ -173,14 +173,12 @@ export const layerRoutes = Layer.mergeAll(
   LocalTaskPromptWakes.layer,
   // GET /api/fork/prompt-mirror: what a parent's open tasks wait on, here and on linked machines.
   PromptMirror.layer,
-  // Armed pull requests that cannot merge by themselves: their thread woken once per head and reason.
-  ArmedSweep.layer,
-  // POST /api/fork/pr-steps: each open pull request's next step, for the slot filler; a session token only.
-  PrSteps.layer,
   // A pull request a delegated child links is watched for its parent (childPullRequestWatch; off).
   ChildPullRequestWatch.layer,
   // Armed pull requests that cannot merge by themselves: their thread woken once per head and reason.
   ArmedSweep.layer,
+  // POST /api/fork/pr-steps: each open pull request's next step, for the slot filler; a session token only.
+  PrSteps.layer,
 );
 
 /**

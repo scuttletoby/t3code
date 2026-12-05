@@ -30,7 +30,6 @@ const LABELS: Record<ForkFeature, string> = {
   accountOrder: "Account order",
   agentSlots: "Limit on running agents",
   stopFinishedChildren: "Stop finished sub-agents",
-  armedSweep: "Armed pull request sweep",
   childPullRequestWatch: "Watch sub-agents' pull requests (settings file only)",
   armedSweep: "Armed pull request sweep",
   waitFor: "Agent waits",

@@ -708,7 +708,6 @@ describe("__fork-report on old, newer and empty state", () => {
       modelPolicy: "off",
       activityProbe: "off",
       stopFinishedChildren: "off",
-      armedSweep: "off",
       childPullRequestWatch: "off",
       armedSweep: "off",
     });
