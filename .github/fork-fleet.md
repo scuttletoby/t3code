@@ -81,7 +81,11 @@ follows has the owner as actor and would pass every check above. So
 for the commit it moves `main` to, and moves `main` only when that push
 worked. The rule asks this repository, anonymously
 (`git ls-remote --exit-code`), whether the pushed commit has that tag: if it
-has, or if the answer cannot be read, the run is untrusted. An upstream commit
+has, or if the answer cannot be read, the run is untrusted. Only the
+dispatcher asks again: it reads each run's trust anew on every pass. When
+`route` cannot read the answer, the whole run goes GitHub-hosted, and when the
+gate cannot, it kills the job; neither is tried again.
+An upstream commit
 cannot fake its way past this: only a holder of push rights here (the owner,
 the sync's token) can make a tag in this repository, and nothing in a commit
 (its message, author, files) or upstream (its branches, tags, pull requests)
