@@ -129,7 +129,6 @@ export const USAGE_PACING_GATE_OPTIONS: ReadonlyArray<{
   },
 ];
 
-/** `high=medium, medium=low`, sorted by level, as the effort field shows a map. */
 /** `usagePacingExempt.issueLabels` as the row shows it: comma-separated, in their order. */
 export function formatExemptLabels(labels: ReadonlyArray<string>): string {
   return labels.join(", ");
@@ -149,6 +148,7 @@ export function parseExemptLabels(text: string): ReadonlyArray<string> {
     });
 }
 
+/** `high=medium, medium=low`, sorted by level, as the effort field shows a map. */
 export function formatLowerEffort(map: UsagePacingLowerEffort): string {
   return Object.entries(map)
     .toSorted(([a], [b]) => a.localeCompare(b))

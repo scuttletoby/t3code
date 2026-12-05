@@ -73,9 +73,9 @@ export const exemptionOf = Effect.fn("PacingExemption.exemptionOf")(function* (
 });
 
 /** A read label list is kept this long; GitHub's REST budget is shared with every other gh call. */
-export const LABELS_TTL = Duration.minutes(5);
+const LABELS_TTL = Duration.minutes(5);
 /** A failed read is asked again only after this, so a held item that retries costs few calls. */
-export const LABELS_FAILED_TTL = Duration.minutes(1);
+const LABELS_FAILED_TTL = Duration.minutes(1);
 const GH_TIMEOUT = Duration.seconds(15);
 /** gh's `--jq '[.labels[].name]'` answer. */
 const decodeLabels = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(Schema.String)));
