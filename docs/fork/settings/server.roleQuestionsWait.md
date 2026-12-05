@@ -14,9 +14,12 @@ is not `true` or `false` is refused.
 
 Each kept question is one record, one file under the server's state folder (`owner-questions/`): one
 per thread and tool call, so the same call seen again (a replay, a restart) finds the record it made
-and never opens the question again. The record is written before the "not answered yet" reply, and a
-record that cannot be written leaves the call waiting, so no question is lost. A record file that
-cannot be read is kept as it is and never overwritten.
+and never opens the question again. That replay is answered from the record whatever this setting or
+the thread's role is now, so an answered or dismissed question is never asked again. The record is
+written before the "not answered yet" reply, and a record that cannot be written leaves the call
+waiting, so no question is lost. A record file that cannot be read is kept as it is and never
+overwritten. Open records kept while this was off stay open, listed and answerable after it is set
+back on.
 
 ```json
 { "roleQuestionsWait": false }
