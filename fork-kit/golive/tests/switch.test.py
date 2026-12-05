@@ -1826,6 +1826,18 @@ class Prune(SwitchBase):
         for folder in (a, b, c):
             self.assertTrue(os.path.isdir(folder))
 
+    def test_a_stop_asked_during_the_switch_prunes_nothing(self):
+        a, b, c = (self.old_copy(f'2026010{n}T000000Z') for n in (1, 2, 3))
+        self.m.write('bin/post', f'#!{sys.executable} -I\nimport os, signal\nos.kill(os.getppid(), signal.SIGHUP)\n',
+                     mode=0o755)  # the run notes it (_Stops) and finishes the switch first
+        self.rehearsed()
+        result = self.switch()
+        self.assertEqual(result['pruned'], [])
+        self.assertEqual(self.pruned(), [])
+        self.assertIn('old copies: not pruned, as a stop was asked', self.said)
+        for folder in (a, b, c):
+            self.assertTrue(os.path.isdir(folder))
+
     def test_an_unfinished_folder_or_a_copy_not_known_good_is_never_counted_nor_is_an_unfinished_one_removed(self):
         unfinished = self.old_copy('20260100T000000Z', manifest=False)
         a = self.old_copy('20260101T000000Z')

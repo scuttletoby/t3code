@@ -166,8 +166,8 @@ def plan(cfg, keep=()):
             try:
                 rehearse._guard_old(cfg, root)
                 out['remove'].append((root, 'rehearsal'))
-            except (journal.Refused, OSError) as e:
-                out['skip'].append((root, str(e)))
+            except Exception as e:  # refused, or it cannot tell: left as it is
+                out['skip'].append((root, f'{e}' if isinstance(e, journal.Refused) else f'{type(e).__name__}: {e}'))
     return out
 
 
@@ -192,9 +192,9 @@ def _remove_folder(cfg, path, kind, points):
     return path
 
 
-def after_switch(run, cfg, dest, say):
-    """The last steps of a verified switch (dest: its copy): prune as planned. Returns [removed paths]; never raises
-    an Exception."""
+def after_switch(run, cfg, dest, say, stopped=lambda: False):
+    """The last steps of a verified switch (dest: its copy): prune as planned; stopped() true (a stop signal noted)
+    ends it before the next removal. Returns [removed paths]; never raises an Exception."""
     try:
         p = plan(cfg, keep=(dest,))
     except Exception as e:
@@ -205,6 +205,9 @@ def after_switch(run, cfg, dest, say):
         return []
     removed = []
     for path, kind in p['remove']:
+        if stopped():
+            say('old copies: a stop was asked: the rest is left for the next verified switch')
+            break
         size = _bytes(path)
         with run.step('prune', path=path, bytes=size, kind=kind) as facts:
             try:
