@@ -68,7 +68,7 @@ ENTRIES = (
     ('PreToolUse', 'Read', [('read-size-guard', 5)]),
     ('PreToolUse', 'Bash|Monitor', [('leak-guard', 10)]),
     ('PreToolUse', POST_TOOLS_MATCHER, [('leak-guard', 10)]),   # the fork's GitHub post tools (MCP)
-    ('PreToolUse', 'Bash|Monitor', [('rule-guard', 10)]),
+    ('PreToolUse', 'Bash|Monitor|Read|Grep', [('rule-guard', 10)]),   # Read, Grep: secretRead (#870)
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('memory-index-guard', 5)]),
     ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [('batch-nudge', 5)]),
     ('UserPromptSubmit', None, [('agent-slots', 5)]),
