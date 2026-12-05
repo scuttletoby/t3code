@@ -271,6 +271,26 @@ All report only, and none needs root. Options as in each script's header.
   differ, set `heavy.disk.path` to an absolute folder (or give `path`). The fix hint points at `fork-cleaner report`,
   which lists what uses the disk. `where` is the folder, a machine path, so the issue only counts them; the local
   report has the numbers. Never fixes.
+- **checkouts**: local checkouts of the project's repositories (`checkouts`: paths, or `{path, remote` `origin`,
+  `branch` (default `<remote>/HEAD`), `fix` `false}`; given in the machine file, never in the kit), so a checkout
+  that briefs or tools point at does not quietly go weeks old. Each is fetched first (`git fetch --prune`, no prompt,
+  `fetchTimeoutSeconds` 60; `fetch` false, or a dry run: the last fetch; a checkout's own `core.sshCommand` is
+  used, else ssh in BatchMode; no hook runs). All git commands of a run share `timeoutSeconds` (240, under the
+  check's own `checks[].timeoutSeconds`, so the findings so far show); git runs in the check's process group, so the
+  runner's stop ends it and what it started. Warnings: `checkouts.behind` (more than
+  `maxBehindCommits`, 50, commits behind the remote default branch, or missing work older than `maxBehindDays`, 7),
+  `dirty` (uncommitted or untracked files), `upstream-gone` (the current branch's upstream was deleted),
+  `diverged` (the default branch has commits the remote lacks: local work, or a rebased remote), `in-progress` (a
+  rebase, merge, cherry-pick, revert or bisect: nothing else is read), `fetch-failed` (network down, a login: judged
+  on the last fetch, whose age it names), `no-default`, `missing`, `not-a-repo`, `unreadable`, `out-of-time` (the
+  run's `timeoutSeconds` was spent first); one entry's trouble never stops the others. `git status` takes no index
+  lock. Fix (the check's `"fix": true` and the entry's `fix`): `git merge --ff-only --no-overwrite-ignore` to the
+  remote default branch, only for a clean checkout on its default branch (its upstream is it) with no commit of its
+  own; never a reset, rebase, merge commit or stash, so a dirty tree, another branch, a detached head and a rebased
+  remote are reported and left as they are, and an ignored local file (a `.env`) the remote starts tracking is never
+  overwritten (`checkouts.fast-forwarded` note, `fix-failed` warning). Running twice
+  is safe: the second run fetches again and finds only what is left. `where` is the checkout folder, a machine path,
+  so the issue only counts them.
 - **reservations**: the memory reservations of the [heavy](../heavy/README.md) kit's `t3-capacity` gate
   (`~/.config/t3-capacity/reserve.d`, or `reserveDir`), read by the kit itself (`t3-capacity --reservations`, so
   the rules are the gate's own; `command`, default the kit's
@@ -421,7 +441,12 @@ Files: `/usr/local/libexec/gardener/versions/<sha>/` (code, checks, with `MANIFE
 `/usr/local/bin/gardener`, `/usr/local/sbin/gardener-install`, `/etc/gardener/config.json` (only whether the timer
 units are installed) and `installed.tsv`, and with `--timer` the user units `gardener.service` and `gardener.timer`
 in `/etc/systemd/user/` (hourly, `Nice=10`, idle I/O, `UMask=0077`). `gardener-install self-check` reports drift.
-Upgrade: the bootstrap with the new sha. Remove: first each user runs `systemctl --user disable --now
+Upgrade: the bootstrap with the new sha. **Order**: install the kit that knows a new general check (for
+example `checkouts`) first, then name it in the machine file. A kit that does not know a check name refuses the whole
+`gardener` section (a typo is never ignored), so an older kit given the new name first stops every project, loudly
+(`gardener check` and each run name the unknown check), and changes nothing; installing the new kit, or taking the
+entry out, ends it. A new check's settings live in its entry's `options`, which the config passes on unread, so the
+name is the only thing an older kit sees. Remove: first each user runs `systemctl --user disable --now
 gardener.timer` (the uninstall says so before it removes the units), then `gardener-install uninstall` as root.
 State folders and report issues stay.
 
@@ -437,5 +462,6 @@ copy of the code and shows its test then fails.
 General (this kit): the runner, the check contract, the report issue, the state, the general checks (review-tiers
 too: tiers and how a review is shown come from options, the lens rules from the merge gate) and the timer.
 Project (the machine file only): which projects, their repositories and folders, their schedule, their budgets,
-their review tiers and waiver words, and their own checks, given by path. The kit never names a project or a
+their review tiers and waiver words, the local checkouts `checkouts` watches and which of them it may
+fast-forward, and their own checks, given by path. The kit never names a project or a
 project's check.
