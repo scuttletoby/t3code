@@ -4,7 +4,13 @@
  * Auth as the app's other HTTP calls (environments/primary/httpLayer.ts): the session cookie when
  * the page is served by that server, else the desktop's bearer token.
  */
-import { PROMPT_MIRROR_PATH, PromptMirror, type ScopedThreadRef } from "@t3tools/contracts";
+import {
+  PROMPT_INDEX_PATH,
+  PROMPT_MIRROR_PATH,
+  PromptIndex,
+  PromptMirror,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { readDesktopPrimaryBearerToken } from "../../../environments/primary/desktopAuth";
@@ -12,6 +18,7 @@ import { resolvePrimaryEnvironmentHttpUrl } from "../../../environments/primary/
 import { readPrimaryEnvironmentId } from "../../../state/environments";
 
 const decodeMirror = Schema.decodeUnknownOption(PromptMirror);
+const decodeIndex = Schema.decodeUnknownOption(PromptIndex);
 
 function sameOriginBrowserPrimary(): boolean {
   if (
@@ -68,6 +75,25 @@ export async function readPromptMirror(
       return { type: "failed" };
     }
     return { type: "read", mirror: mirror.value };
+  } catch {
+    return { type: "failed" };
+  }
+}
+
+/** A read of every open prompt with the thread that shows it (the "Waiting on you" rows). */
+export type PromptIndexRead =
+  /** An older server, a refused or failed call, or no primary environment known yet. */
+  { readonly type: "failed" } | { readonly type: "read"; readonly index: PromptIndex };
+
+export async function readPromptIndex(
+  options: { readonly signal?: AbortSignal } = {},
+): Promise<PromptIndexRead> {
+  if (readPrimaryEnvironmentId() === null) return { type: "failed" };
+  try {
+    const response = await primaryGet(PROMPT_INDEX_PATH, {}, options.signal);
+    if (!response.ok) return { type: "failed" };
+    const index = decodeIndex(await response.json());
+    return index._tag === "None" ? { type: "failed" } : { type: "read", index: index.value };
   } catch {
     return { type: "failed" };
   }

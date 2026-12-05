@@ -109,12 +109,18 @@ const harness = (
     readonly baseDir?: string;
     /** One settings service for every call, so a call's save is seen by the next (and the test). */
     readonly settingsService?: ServerSettings.ServerSettingsService["Service"];
+    /** The machine a linked agent's sender thread claims to be on (that machine unless named). */
+    readonly senderEnvironmentId?: typeof HERE;
   } = {},
 ) => {
   const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
   const forwarded: Array<unknown> = [];
   const threadCaller = options.caller === undefined || options.caller === true;
-  const linkSender = { environmentId: THERE, threadId: "thread:sender", title: "Sender" };
+  const linkSender = {
+    environmentId: options.senderEnvironmentId ?? THERE,
+    threadId: "thread:sender",
+    title: "Sender",
+  };
   const base = Layer.mergeAll(
     Layer.mock(ProviderRegistry.ProviderRegistry)({
       getProviders: Effect.succeed(options.providers ?? []),
@@ -1498,6 +1504,18 @@ describe("a launch records the thread that started it (#808)", () => {
         environmentId: THERE,
         threadId: "thread:sender",
       });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a linked machine's sender claiming to be this machine records no starter", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* freshBase;
+      const { launched, launch } = harness(
+        {},
+        { baseDir, caller: "linked agent", senderEnvironmentId: HERE },
+      );
+      expect(refusal(yield* launch({}))).toBe(undefined);
+      expect(yield* starterOf(baseDir, launched)).toBeNull();
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 

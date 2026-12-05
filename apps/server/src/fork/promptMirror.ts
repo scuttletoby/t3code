@@ -1,8 +1,7 @@
 /**
- * Fork: `GET /api/fork/prompt-mirror?threadId=<parent>`, what a parent's open tasks wait on, as
- * read-only cards (machine, kind, label, status). Each prompt keeps its one record where it was
- * asked; this reads it there and keeps nothing. No secret value or pairing code passes through.
- * The card shape is shared with the web: packages/contracts/src/forkPromptMirror.ts.
+ * Fork: `GET /api/fork/prompt-mirror?threadId=<parent>`: a parent's open tasks' prompts and the
+ * prompt index's cards it reads for (promptIndex.ts). Read where each was asked, kept nowhere, no
+ * value passes. Shape shared with the web: packages/contracts/src/forkPromptMirror.ts.
  */
 import {
   AuthOrchestrationReadScope,
@@ -25,6 +24,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as LocalTaskPrompts from "./localTaskPrompts.ts";
+import * as PromptIndex from "./promptIndex.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 
 /** A linked machine's answer is used again for this long: many open views ask it once. */
@@ -124,11 +124,20 @@ const isOpenTask = (task: OrchestrationV2Subagent) =>
   !SETTLED_TASK.has(task.status) &&
   task.completionDelivery?.state !== "disposed";
 
-/** The parent's open tasks' prompts; a task that cannot be read is one unknown card. */
+/** The prompt index as the mirror reads it; without one (a part tested alone) it adds nothing. */
+export type IndexRead = Pick<PromptIndex.PromptIndexReader, "here"> & {
+  readonly read: Effect.Effect<ReadonlyArray<PromptIndex.IndexEntry>>;
+};
+
+/**
+ * The parent's open tasks' prompts, then the index's cards for it; a task that cannot be read is
+ * one unknown card. An index that cannot be read adds none: the task cards stand.
+ */
 const mirrorOf = Effect.fn("fork.promptMirror.read")(function* (
   threads: Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadRecords">,
   readRemote: RemoteTaskPrompts.ReadRemotePrompts,
   parentThreadId: ThreadId,
+  index: IndexRead | null,
 ) {
   const parent = yield* threads.getThreadRecords(parentThreadId, ["subagents"]);
   const tasks = parent.subagents.filter(isOpenTask);
@@ -169,7 +178,36 @@ const mirrorOf = Effect.fn("fork.promptMirror.read")(function* (
     },
     { concurrency: READ_CONCURRENCY },
   );
-  return { threadId: parentThreadId, entries: entries.flat() } satisfies PromptMirror;
+  const taskEntries = entries.flat();
+  if (index === null)
+    return { threadId: parentThreadId, entries: taskEntries } satisfies PromptMirror;
+  const indexed = yield* index.read.pipe(
+    Effect.catchCause((cause) =>
+      Effect.logWarning("prompt mirror: the prompt index cannot be read", { cause }).pipe(
+        Effect.as([] as ReadonlyArray<PromptIndex.IndexEntry>),
+      ),
+    ),
+  );
+  const taskThreads = tasks.flatMap(
+    (task): ReadonlyArray<Pick<MirrorEntry, "machine" | "childThreadId">> =>
+      task.childThreadId !== null
+        ? [{ machine: null, childThreadId: task.childThreadId }]
+        : task.remoteChild !== undefined
+          ? [
+              {
+                machine: { environmentId: task.remoteChild.environmentId, label: "" },
+                childThreadId: task.remoteChild.threadId,
+              },
+            ]
+          : [],
+  );
+  return {
+    threadId: parentThreadId,
+    entries: [
+      ...taskEntries,
+      ...PromptIndex.cardsFor(indexed, index.here, parentThreadId, taskEntries, taskThreads),
+    ],
+  } satisfies PromptMirror;
 });
 
 const text = (body: string, status: number) =>
@@ -183,6 +221,7 @@ export const handlePromptMirror = Effect.fn("fork.promptMirror.handle")(function
     "getThreadShell" | "getThreadRecords"
   >,
   readRemote: RemoteTaskPrompts.ReadRemotePrompts,
+  index: IndexRead | null = null,
 ) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   const session = yield* auth.authenticateHttpRequest(request).pipe(Effect.option);
@@ -195,7 +234,7 @@ export const handlePromptMirror = Effect.fn("fork.promptMirror.handle")(function
   const answer = yield* Effect.gen(function* () {
     const shell = yield* threads.getThreadShell(threadId.value);
     if (shell === null || shell.deletedAt !== null) return Option.none<PromptMirror>();
-    return Option.some(yield* mirrorOf(threads, readRemote, threadId.value));
+    return Option.some(yield* mirrorOf(threads, readRemote, threadId.value, index));
   }).pipe(
     Effect.asSome,
     Effect.catchCause(() => Effect.succeedNone),
@@ -218,10 +257,19 @@ export const layer = Layer.unwrap(
     const threads = yield* ThreadManagement.ThreadManagementService;
     const links = yield* Effect.serviceOption(PeerLinks.PeerLinks);
     const http = yield* Effect.serviceOption(HttpClient.HttpClient);
+    const { reader } = yield* PromptIndex.PromptIndexService;
+    const index: IndexRead = {
+      here: reader.here,
+      read: reader.read.pipe(Effect.map(({ index: entries }) => entries)),
+    };
     const readRemote: RemoteTaskPrompts.ReadRemotePrompts =
       Option.isSome(links) && Option.isSome(http)
         ? cachedReader(RemoteTaskPrompts.makeReader(links.value, http.value))
         : () => Effect.succeed({ type: "unknown", reason: "unlinked" });
-    return HttpRouter.add("GET", PROMPT_MIRROR_PATH, handlePromptMirror(auth, threads, readRemote));
+    return HttpRouter.add(
+      "GET",
+      PROMPT_MIRROR_PATH,
+      handlePromptMirror(auth, threads, readRemote, index),
+    );
   }),
 );
