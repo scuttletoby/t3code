@@ -7,7 +7,7 @@ actionsDisable.refuseScripts names one script (example_garden.py --fix); the run
 
 (a test runner handed the folder, not `python3 this-file` from an agent's shell: the guard reads the script files an
 agent runs, and this one is full of the patterns it refuses.)"""
-import datetime as dt, json, os, re, shlex, subprocess, sys, tempfile, time, unittest
+import base64, datetime as dt, json, os, re, shlex, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -6919,6 +6919,71 @@ class ScriptsThatMakeTextTest(Case):
         t = time.monotonic()
         self.decide('true && ./gradlew build')
         self.assertLess(time.monotonic() - t, 1.0)
+
+
+class CasePatternInLoopIsNoCommandTest(Case):
+    """A `case` pattern inside a loop is matched, never run (#1722): a glob pattern (`completed*)`) is no command word
+    made at run time, so the loop does not run the words it goes over (`for i in $(seq 1 90)`) or the lines it reads.
+    Was refused on main from the second arm of a case on. A made command word in an arm's body still refuses."""
+    DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
+    LOOP = ('for i in $(seq 1 90); do\n  r=$(gh run list -L 5 --json status -q ".[]|select(.a|startswith(\\"$s\\"))'
+            '|.status")\n  case "$r" in\n    "completed success") gh run list; exit 0;;\n    completed*) echo no;'
+            ' exit 1;;\n  esac\n  sleep 60\ndone\n')
+
+    def check(self, cmds, refused):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+
+    def test_glob_pattern_in_a_loop_passes(self):
+        self.write('release.sh', '#!/bin/bash\ns=$1\n' + self.LOOP)
+        self.check(['./release.sh abc', 'bash release.sh abc',
+                    'for i in $(seq 1 90); do r=$(gh run list -L 1 --json status -q .[0].status); case "$r" in '
+                    'success) echo ok; break;; completed*) echo no; break;; esac; sleep 60; done',
+                    'for i in $(seq -w 1 10); do case "$i" in 0*) echo "$i";; *) :;; esac; done',
+                    'while read -r l; do case "$l" in ok) echo;; c*) echo no;; esac; done < <(gh run list)',
+                    "sed -i 's/$(seq 1 90)/$(seq 1 120)/' release.sh", "sed -n '/for i in $(seq/p' release.sh"],
+                   False)
+
+    def test_run_output_and_made_words_in_an_arm_still_refuse(self):
+        self.write('arm.sh', '#!/bin/bash\nfor i in $(seq 1 3); do\n  case "$i" in\n    1) gh run list;;\n'
+                   '    *) $i;;\n  esac\ndone\n')
+        self.check(['$(seq 1 2)', 'eval "$(seq 1 2)"', 'eval $(seq 1 2)', 'bash -c "$(seq 1 2)"', 'source <(seq 1 2)',
+                    'for i in $(seq 1 3); do $i; done',
+                    'for i in $(seq 1 3); do case "$i" in 1) :;; *) $i;; esac; done',
+                    'while read -r l; do case "$l" in c*) eval "$l";; esac; done < <(gh run list)',
+                    f'for i in $(seq 1 3); do case "$i" in 1) :;; c*) {self.DIS};; esac; done', './arm.sh'], True)
+
+    def test_a_pattern_mark_hides_no_made_word(self):
+        # #1723: the loop scans skip a command the parser marked a pattern only when it is one plain glob word
+        # (pattern_only), so a wrong mark can never hide `$l`, `bash -c "$l"` or `bash off.sh`. Lens rows, rounds 1-2.
+        rx = "rev <<< '" + self.DIS[::-1] + "'"
+        self.write('b64', base64.b64encode(self.DIS.encode()).decode() + '\n')
+        self.write('off.sh', f'#!/bin/bash\n{self.DIS}\n')
+        self.check([f'while read -r l; do ( case "$l" in y) :;; esac; $l ); done < <({rx})',
+                    f'while read -r l; do ( case "$l" in y) :;; esac; bash -c "$l" ); done < <({rx})',
+                    f'while read -r l; do ( case $l in *) :;; esac; $l ); done < <({rx})',
+                    'while read l; do ( case x in a) :;; esac; $l ); done < <(base64 -d b64)',
+                    f'while read l; do echo $(case x in a) :;; esac; $l ); done < <({rx})',
+                    f'for case in; do :; done; ( :; $({rx}) )',
+                    # a list bash never opens: a line break inside [[ .. ]], a redirection before `case`, `[[ )`
+                    '[[ x &&\ncase ]]; ( bash off.sh )', '[[ x ||\ncase = in ]] && ( bash off.sh )',
+                    f'[[ x &&\ncase ]]\nwhile read l; do ( :; $l ); done < <({rx})',
+                    '>/dev/null case x in\n( bash off.sh )', '2>&1 case x in\n( bash off.sh )',
+                    f'>/dev/null case x in\n( $({rx}) )', f'while read l; do 2>&1 case x in; ( $l ); done < <({rx})',
+                    'for c in $(seq 1 3); do >/dev/null case x in; ( $c ); done',
+                    'case "[[" in a) :;; [[ ) :; ( bash off.sh );; esac',
+                    f'while read l; do case "[[" in a) :;; [[ ) :; ( $l );; esac; done < <({rx})',
+                    # a glob read as a pattern after `esac`, or a (glob) whose output goes on, is still a command
+                    f'while read l; do : > "$l"; ( case x in y) :;; esac; * ); done < <({rx})',
+                    '>/dev/null case x in\n(c*) | bash', f'for c in $({rx}); do case x in 1) :;; a*|$c) :;; esac; done',
+                    f'for c in $({rx}); do case x in ("$c") :;; esac; done'], True)
+
+    def test_leading_paren_pattern_in_a_loop_passes(self):
+        self.check(['for i in $(seq 1 3); do case $i in (c*) echo c;; (*) :;; esac; done',
+                    'for i in $(seq 1 3); do case $i in 1) :;; a*|b*) :;; esac; done',
+                    'while read -r l; do case "$l" in\n  (ok) echo;;\n  (c*) echo no;;\nesac; done < <(gh run list)'],
+                   False)
 
 
 class RunnerScriptPinTest(Case):
