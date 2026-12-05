@@ -23,6 +23,7 @@
     ".github/scripts/fork-fleet-walls-contract.test.py",
     ".github/scripts/fork-fleet-walls-wsl2.test.py",
     ".github/scripts/fork-gate-trust-docs.test.py",
+    ".github/scripts/fork-git-retry.test.py",
     ".github/scripts/fork-head-gate-workflow.test.py",
     ".github/scripts/fork-follow.test.sh",
     ".github/scripts/fork-follow-config.test.cjs",
@@ -154,6 +155,9 @@
     "fork-kit/gh-apps/tests/run.test.py",
     "fork-kit/gh-apps/tests/wrapper.test.py",
     "fork-kit/gh-apps/tests/root.test.py",
+    "fork-kit/heartbeat/tests/check.test.py",
+    "fork-kit/heartbeat/tests/install.test.py",
+    "fork-kit/heartbeat/tests/judge.test.py",
     "fork-kit/heavy/tests/capacity_rule.test.py",
     "fork-kit/heavy/tests/facts.test.py",
     "fork-kit/heavy/tests/install.test.py",
@@ -703,6 +707,7 @@
         "fork-kit/common/**",
         "fork-kit/gardener/**",
         "fork-kit/golive/**",
+        "fork-kit/heartbeat/sbin/t3-heartbeat-install",
         "fork-kit/schedule-kick/**",
         "fork-kit/update-policy/**",
         "packages/shared/src/capacity/README.md",
@@ -812,6 +817,11 @@
         "fork-kit/gh-apps/**"
       ],
       "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_root_tests/kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/heartbeat/**",
+      "reads": ["fork-kit/heartbeat/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
     },
     {
       "test": "fork-kit/heavy/**",
@@ -1181,6 +1191,11 @@
         "fork-ci/actions/pr-queue/**"
       ],
       "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-git-retry.test.py",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
     },
     {
       "test": ".github/scripts/fork-follow.test.sh",
