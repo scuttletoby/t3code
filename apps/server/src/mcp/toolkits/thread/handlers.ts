@@ -23,6 +23,7 @@ import * as AgentSlotRoutes from "../../../fork/agentSlotRoutes.ts"; // Fork: ag
 import * as LaunchMcpProfile from "../../../fork/launchMcpProfile.ts"; // Fork: MCP profile launch
 import * as ModelPolicyCheck from "../../../fork/modelPolicyCheck.ts"; // Fork: model policy
 import * as ForkApprovals from "../../../fork/pendingRequestDecision.ts"; // Fork: task approvals
+import * as RoleThreadSettle from "../../../fork/roleThreadSettle.ts"; // Fork: calm sidebar
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
@@ -536,6 +537,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       const common = { commandId: yield* newCommandId(), threadId: projection.thread.id };
       const byOwnAgent = caller?.id === projection.thread.id;
       if (input.action === "settle" || (input.action === "archive" && byOwnAgent)) {
+        if (input.action === "settle") yield* RoleThreadSettle.refuseOwnRoleSettle(caller?.id, projection.thread); // Fork: calm sidebar
         return yield* threads
           .closeThread({ ...common, action: input.action, byOwnAgent })
           .pipe(Effect.mapError(dispatchFailure));
