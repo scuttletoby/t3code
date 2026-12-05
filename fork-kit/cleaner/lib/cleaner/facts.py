@@ -1124,6 +1124,63 @@ def read_transcripts(globs):
     return out
 
 
+# The folders T3 runs agents in, by table and column; a row deleted or archived (columns of those names) is not one.
+WORKSPACE_COLUMNS = (('projection_threads', 'worktree_path'), ('projection_projects', 'workspace_root'),
+                     ('orchestration_v2_thread_launch_workflows', 'worktree_path'))
+# The same kept as a key of a JSON column: the current T3 keeps a thread's folder as worktreePath in
+# orchestration_v2_projection_threads.payload_json (projection_threads above is the table an older T3 wrote).
+WORKSPACE_PAYLOADS = (('orchestration_v2_projection_threads', 'payload_json', 'worktreePath'),)
+# The tables (with the column named above) that hold a thread's folder. A database with none of them (an empty file,
+# a layout this code does not know) cannot say which folder a live thread works in: it counts as unreadable.
+THREAD_TABLES = ('projection_threads', 'orchestration_v2_projection_threads')
+
+
+def _workspace_rows(db):
+    """(table, folder) of each live row of the tables above."""
+    found = set()
+    for table, column, key in (*((t, c, None) for t, c in WORKSPACE_COLUMNS), *WORKSPACE_PAYLOADS):
+        columns = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+        if column not in columns:
+            continue
+        found.add(table)
+        live = ' AND '.join(f'{c} IS NULL' for c in ('deleted_at', 'archived_at') if c in columns)
+        query = f'SELECT {column} FROM {table} WHERE {column} IS NOT NULL' + (f' AND {live}' if live else '')
+        for (value,) in db.execute(query):
+            if key is not None:
+                try:
+                    value = json.loads(value)
+                except (TypeError, ValueError):
+                    raise Unreadable(f'{table}.{column}: a row is no JSON') from None
+                value = value.get(key) if isinstance(value, dict) else None
+            if isinstance(value, str) and value.startswith('/'):
+                yield value
+    if not found.intersection(THREAD_TABLES):
+        raise Unreadable(f'none of the thread tables T3 keeps ({", ".join(THREAD_TABLES)})')
+
+
+def read_workspaces(globs):
+    """The folders T3's databases name as a thread's, a project's or a thread launch's workspace, read only (sqlite
+    mode=ro), normalised. Raises Unreadable when a database a pattern matches
+    cannot be read or holds no thread table: a clone some agent may work in is then kept. A pattern that matches
+    nothing is no T3 on this machine: nothing to read."""
+    import glob, sqlite3
+    out = set()
+    for pattern in globs:
+        for path in sorted(glob.glob(pattern)):
+            try:
+                db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=30)
+                try:
+                    for space in _workspace_rows(db):
+                        out.add(os.path.normpath(space))
+                finally:
+                    db.close()
+            except sqlite3.Error as ex:
+                raise Unreadable(f'{path}: {ex}') from None
+            except Unreadable as ex:
+                raise Unreadable(f'{path}: {ex}') from None
+    return out
+
+
 # --- one view of it all -------------------------------------------------------------------------------------------
 class Facts:
     """What one run knows. While planning, the process list and the mounts are read again when they are older than
@@ -1131,7 +1188,8 @@ class Facts:
     it before the last check of each delete, so that check reads the process list, the mounts, the units, the pull
     request lists and Docker's list anew. A reader that failed keeps failing until then."""
 
-    def __init__(self, cfg, processes=None, units=None, prs=None, dangling=None, now=None, mounts=None, transcripts=None):
+    def __init__(self, cfg, processes=None, units=None, prs=None, dangling=None, now=None, mounts=None, transcripts=None,
+                 workspaces=None):
         self.cfg = cfg
         self.now = time.time() if now is None else now
         self._read_processes = processes or read_processes
@@ -1139,11 +1197,12 @@ class Facts:
         self._read_units = units or (lambda: read_units(home=cfg.home))
         self._read_transcripts = transcripts or (lambda: read_transcripts(cfg.transcript_globs))
         self._read_prs = prs or github_prs
+        self._read_workspaces = workspaces or (lambda: read_workspaces(cfg.clone_workspaces))
         self.dangling = dangling or docker_dangling
         self.forget()
 
     def forget(self):
-        self._processes = self._mounts = self._units = self._transcripts = None
+        self._processes = self._mounts = self._units = self._transcripts = self._workspaces = None
         self._prs = {}
 
     @staticmethod
@@ -1178,6 +1237,11 @@ class Facts:
         if self._units is None:
             self._units = (self._answer(self._read_units),)
         return self._give(self._units[0])
+
+    def workspaces(self):
+        if self._workspaces is None:
+            self._workspaces = (self._answer(self._read_workspaces),)
+        return self._give(self._workspaces[0])
 
     def prs(self, repo):
         if repo not in self._prs:

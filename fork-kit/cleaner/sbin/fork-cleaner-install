@@ -49,7 +49,7 @@ class CleanerInstaller(kit_install.Installer):
     EXECUTABLE = frozenset({'bin/fork-cleaner', 'sbin/fork-cleaner-install'})
     PACKAGE = 'cleaner'
     MODULES = ('__init__', 'compare', 'compress', 'config', 'daily', 'dedupe', 'engine', 'facts', 'guard', 'idle',
-               'report', 'rules')
+               'pack', 'report', 'rules')
     HELP = ('bin/fork-cleaner', 'fork-cleaner daily')
     HAS_CONFIG = True
     KIT_STEPS = ('timer-units',)
