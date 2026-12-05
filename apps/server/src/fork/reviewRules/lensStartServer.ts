@@ -32,6 +32,7 @@ import * as ProjectService from "../../project/ProjectService.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import type { WaitDelivery } from "../../waits/WaitDelivery.ts";
 import type { WaitAction } from "../../waits/WaitService.ts";
+import * as PacingExemption from "../pacingExemption.ts";
 import * as LensArmOverrides from "./lensArmOverrides.ts";
 import {
   drivenByAnotherAgent,
@@ -58,6 +59,7 @@ import {
   LensReadError,
   afterCiReport,
   lensStartNamespace,
+  pacingTieOf,
   ownerLineMemory,
   runLensStart,
   type CheckoutState,
@@ -166,6 +168,8 @@ const delegate = (mcp: LensStartMcp, child: LensStartChild) =>
           message: `delegate_task failed: ${String((error as { message?: unknown }).message ?? error)}`,
         }),
       ),
+      // The usage pacing gate reads what this reviewer is for (usagePacingExempt.lenses).
+      Effect.provideService(PacingExemption.CurrentPacingTie, pacingTieOf(child)),
     );
 
 const GH_TIMEOUT = Duration.seconds(60);

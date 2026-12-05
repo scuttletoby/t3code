@@ -996,6 +996,88 @@ describe("UsagePacingGate decide", () => {
       }
     }),
   );
+
+  describe("exemptions (#1638)", () => {
+    const LENS = { exempt: true, why: "lens reviewer of #12 at abc1234, usagePacingExempt.lenses" };
+    /** The exemption as the gate asks for it, counting how often it is read. */
+    const asked = (answer: { exempt: boolean; why: string } | undefined) => {
+      const reads = { count: 0 };
+      return {
+        reads,
+        exemption: Effect.sync(() => {
+          reads.count += 1;
+          return answer;
+        }),
+      };
+    };
+
+    it.effect("enforce, held otherwise: an exempt start runs as asked, saying exempt (why)", () =>
+      Effect.gen(function* () {
+        const { exemption } = asked(LENS);
+        const { outcome } = yield* run([main([weekly(60)])], {
+          exemption,
+          lowerEffort: { high: "medium" },
+        });
+        assert.strictEqual(outcome.action, "pass");
+        assert.include(noteOf(outcome), `exempt (${LENS.why}), so this task runs as asked`);
+        assert.include(noteOf(outcome), "its usage still counted in the pace");
+      }),
+    );
+
+    it.effect("advise reports what enforce would exempt", () =>
+      Effect.gen(function* () {
+        const { exemption } = asked(LENS);
+        const { outcome } = yield* run([main([weekly(60)])], { mode: "advise", exemption });
+        assert.strictEqual(outcome.action, "pass");
+        assert.include(noteOf(outcome), "Usage pacing (advice only, the task runs as asked)");
+        assert.include(noteOf(outcome), `exempt (${LENS.why}), so "enforce" would run it as asked`);
+      }),
+    );
+
+    it.effect.each(MODES)("%s: not exempt is held as before, and says why", (mode) =>
+      Effect.gen(function* () {
+        const { exemption } = asked({ exempt: false, why: "#8 carries none of the labels" });
+        const { outcome } = yield* run([main([weekly(60)])], { mode, exemption });
+        assert.strictEqual(outcome.action, mode === "enforce" ? "hold" : "pass");
+        assert.include(noteOf(outcome), "Not exempt: #8 carries none of the labels.");
+      }),
+    );
+
+    it.effect("an exemption does not reach into the owner's reserve", () =>
+      Effect.gen(function* () {
+        const { exemption } = asked(LENS);
+        const { outcome } = yield* run([main([weekly(85)])], {
+          exemption,
+          pacing: { reservePercent: 20 },
+        });
+        assert.strictEqual(outcome.action, "hold");
+        assert.include(noteOf(outcome), "but an exemption does not reach into the reserve");
+      }),
+    );
+
+    it.effect("read only when the task would be held: not with room or a move", () =>
+      Effect.gen(function* () {
+        const roomy = asked(LENS);
+        yield* run([main([weekly(40)])], { exemption: roomy.exemption });
+        const moved = asked(LENS);
+        const { outcome } = yield* run([main([weekly(60)]), second([weekly(10)])], {
+          exemption: moved.exemption,
+        });
+        assert.strictEqual(outcome.action, "switch");
+        assert.deepStrictEqual([roomy.reads.count, moved.reads.count], [0, 0]);
+      }),
+    );
+
+    it.effect("no exemption to say: today's hold, word for word", () =>
+      Effect.gen(function* () {
+        const before = yield* run([main([weekly(60)])]);
+        const { outcome } = yield* run([main([weekly(60)])], {
+          exemption: asked(undefined).exemption,
+        });
+        assert.deepStrictEqual(outcome, before.outcome);
+      }),
+    );
+  });
 });
 
 describe("UsagePacingGate decide, advice before a folder scan (#616)", () => {
