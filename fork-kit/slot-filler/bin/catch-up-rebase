@@ -366,6 +366,11 @@ class Tool:
         return self._briefs[path]
 
     def names_pr(self, item, iid, n):
+        """Whether a queue item or started record names PR n of this repository. An item of another repository
+        (its own `repo`) never does: its PR numbers are that repository's."""
+        own = item.get('repo')
+        if isinstance(own, str) and own and own.lower() != self.repo.lower():
+            return False
         if item.get('pr') == n:
             return True
         if re.search(rf'(^|-){n}(-|$)', iid):
