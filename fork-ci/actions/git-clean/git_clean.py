@@ -2,7 +2,7 @@
 """A workspace a self-hosted runner reuses is emptied before actions/checkout, and a git config fork-ci did not expect
 is refused before fork-ci's own git calls (README.md).
 
-    git_clean.py prepare [--path DIR]...          first step of a job, before actions/checkout
+    git_clean.py prepare [--path DIR]... [--keep-objects]   first step of a job, before actions/checkout
     git_clean.py check --path DIR [--require]     before git reads a checkout (the actions that read one run this)
     git_clean.py heal --record FILE [--path DIR]... [--then CMD...]    a runner's job-started hook: keep a .git
                                                   trusted jobs left; CMD (record started) runs only when heal passed
@@ -20,6 +20,16 @@ following a symlink. A mount point inside the workspace (in /proc/self/mountinfo
 before anything is removed; a folder on another device found during the walk (a mount made since, a btrfs subvolume)
 is not entered; a folder another process moves out of the workspace during the wipe stops it there (empty). A
 GitHub-hosted runner starts each job on a fresh disk, so nothing is removed there. Then `check` runs on each path.
+
+prepare --keep-objects: the same wipe, but each checkout path's `.git` keeps its object store (loose objects and
+pack/idx pairs, KEEP_OBJECTS), so the next checkout fetches only what is new. Everything else in it goes (config,
+hooks, info, refs, index, locks, logs, worktrees, modules, commit-graph, multi-pack-index, alternates), and a new
+minimal one is written around the objects (rebuild): a config with only the core keys and origin's url, HEAD detached
+at the old HEAD's commit, and one ref `refs/git-clean/<commit>` per old remote branch tip (a fetch offers only refs as
+what it has). A `.git` that is not plainly a whole, full clone (keepable: shallow, partial, alternates, no HEAD or
+config, an origin url checkout does not write), one no checkout has completed on (since git-clean last kept it:
+checked_out; else a broken object it holds would be kept again on every run) or the WIPING file of a wipe that
+stopped half-way: wiped whole.
 
 check: `DIR/.git` must be a folder (not a .git file or symlink, which point git elsewhere), with no `commondir`, none
 of the files that change history or objects (UNTRUSTED_FILES; `shallow` only as a depth-1 checkout writes it), and
@@ -40,7 +50,7 @@ path.
 
 Exit 0: done; 2: refused (the step fails, so the job's checkout and git calls never run).
 """
-import argparse, errno, json, os, re, stat, subprocess, sys, tempfile, time, urllib.request
+import argparse, contextlib, errno, json, os, re, stat, subprocess, sys, tempfile, time, urllib.request
 
 # Every fork-ci git call that reads a checkout runs with this environment and these flags (the actions' modules carry
 # copies: git_clean.test.py pins them to these). No global or system config or attributes (an earlier job may have
@@ -107,6 +117,14 @@ FALSE = re.compile(r'(?i:false|no|off|0|)')
 # until everything else is removed: one that stopped half-way (a delete that failed) leaves it, so heal finishes the
 # wipe even where what is left looks like a clean .git.
 WIPING = '.git-clean-wiping'
+# prepare --keep-objects: what of `.git/objects` stays. Loose objects by name and a pack only with its index (an index
+# without its pack fails every git call); no symlink, no other file (alternates, commit-graph, multi-pack-index,
+# bitmaps, .promisor, .keep, temporary files).
+FANOUT = re.compile(r'[0-9a-f]{2}')
+LOOSE = re.compile(r'[0-9a-f]{38}|[0-9a-f]{62}')
+PACK = re.compile(r'pack-([0-9a-f]{40}|[0-9a-f]{64})\.(pack|idx)')
+KEPT_REFS = 'refs/git-clean/'
+INDEX_LIMIT = 64 << 20   # checked_out: a larger index is not read (one of a checkout of 36 000 files is about 4 MB)
 # The host's record of the job that last ran on this runner (`record`): heal keeps a .git only after a job of one of
 # these events on a trusted ref (the default branch: code that was reviewed in), which finished.
 RECORD_VERSION = 1
@@ -339,7 +357,7 @@ def make_writable(name, mode, fd):
         os.close(p)
 
 
-def empty(fd, top):
+def empty(fd, top, keep=None):
     """Remove everything below the folder open as `fd` (`top` is its path, for messages; `fd` is closed), depth first
     with one folder open at a time and by name relative to it (no recursion, no path longer than a name: any depth
     works). Each folder is listed once. A symlink is removed as a link, never followed; a folder is made writable
@@ -347,11 +365,15 @@ def empty(fd, top):
     system mounted there, a btrfs subvolume) is not entered. Going back up by `..` must land in the folder the
     walk came from (the same device and inode): a folder moved out of `top` while the walk is inside it is emptied
     (it was `top`'s), but the walk stops there, before it removes anything where it landed. Returns how many entries
-    `top` held; raises OSError with the path that failed."""
-    down = []   # down: (name, the folder it is in, that folder's folders left to enter)
+    `top` held; raises OSError with the path that failed. `keep(names below top, lstat, fd of its folder)`, when given,
+    says which files stay and which folders stay after they were emptied of everything else."""
+    down = []   # down: (name, the folder it is in, that folder's folders left to enter, it stays)
 
     def where(name):
         return os.path.join(top, *(d[0] for d in down), name)
+
+    def kept(name, st):
+        return bool(keep) and keep((*(d[0] for d in down), name), st, fd)
 
     def clear():
         """Remove the folder's files and symlinks; ([(name, lstat)] of its folders, how many entries it held)."""
@@ -361,7 +383,7 @@ def empty(fd, top):
                 st = os.lstat(name, dir_fd=fd)
                 if stat.S_ISDIR(st.st_mode):
                     folders.append((name, st))
-                else:
+                elif not kept(name, st):
                     os.unlink(name, dir_fd=fd)
             except OSError as e:
                 e.filename = where(name)
@@ -385,10 +407,11 @@ def empty(fd, top):
                     if inner.st_dev != device:
                         os.close(child)
                         raise OSError(errno.EXDEV, 'another device (a mount or btrfs subvolume): it is not entered')
+                    stays = kept(name, st)
                 except OSError as e:
                     e.filename = where(name)
                     raise
-                down.append((name, here, left))
+                down.append((name, here, left, stays))
                 os.close(fd)
                 fd, here = child, (inner.st_dev, inner.st_ino)
                 left, _ = clear()
@@ -398,12 +421,13 @@ def empty(fd, top):
                 parent = os.open('..', DIR_FLAGS, dir_fd=fd)
                 os.close(fd)
                 fd = parent
-                name, here, left = down.pop()
+                name, here, left, stays = down.pop()
                 try:
                     st = os.fstat(fd)
                     if (st.st_dev, st.st_ino) != here:
                         raise OSError(errno.ESTALE, 'moved out of the workspace during the wipe: stopped there')
-                    os.rmdir(name, dir_fd=fd)
+                    if not stays:
+                        os.rmdir(name, dir_fd=fd)
                 except OSError as e:
                     e.filename = where(name)
                     raise
@@ -411,9 +435,10 @@ def empty(fd, top):
         os.close(fd)
 
 
-def wipe(env):
+def wipe(env, keep_objects=None):
     """Empty the workspace on a self-hosted runner. None when done or not needed, else why it stopped (refused, or a
-    delete failed: what is left is removed by the next run). The WIPING file is written first where it can be: a job
+    delete failed: what is left is removed by the next run). keep_objects: the checkout paths whose object store
+    stays (prepare --keep-objects; None: nothing stays). The WIPING file is written first where it can be: a job
     can make the folder above the workspace read-only or plant something there, and that must not stop the wipe. heal
     does not depend on it: a heal that stopped records no trusted job (its --then does not run), so the next heal
     empties the workspace anyway."""
@@ -445,14 +470,17 @@ def wipe(env):
         except OSError as e:
             os.close(fd)
             return f'refused to empty the workspace: {real} cannot be opened ({e.strerror or e})'
+        marked_before = os.path.lexists(wiping(real))
         try:
             set_mark(parent, mark, wiping(real))
             marked = True
         except OSError as e:
             say(f'git-clean: {wiping(real)} cannot be written ({e.strerror or e}): the wipe goes on without it')
             marked = False
+        gits = {} if keep_objects is None else keep_plan(env, real, keep_objects, marked_before)
         try:
-            count = empty(fd, real)
+            count = empty(fd, real, keeper(gits) if gits else None)
+            gits = [parts for parts, facts in gits.items() if rebuild(env, real, parts, facts)]
             if marked:
                 os.unlink(mark, dir_fd=parent)
         except OSError as e:
@@ -460,13 +488,254 @@ def wipe(env):
                     f'half empty')
     finally:
         os.close(parent)
-    say(f'git-clean: emptied the workspace {real} ({count} entries)')
+    kept = f', kept the git objects of {", ".join(os.path.join(*p[:-1]) if p[:-1] else "." for p in gits)}' if gits \
+        else ''
+    say(f'git-clean: emptied the workspace {real} ({count} entries){kept}')
     return None
 
 
 def wiping(real):
     """The path of the file a wipe of the workspace `real` keeps until it is done."""
     return os.path.join(os.path.dirname(real), f'.{os.path.basename(real)}{WIPING}')
+
+
+def keep_plan(env, real, paths, interrupted):
+    """{the names of a checkout's .git below the workspace: (origin's url, object format)}: the checkouts whose object
+    store prepare --keep-objects keeps. Says why each other .git on a checkout path is wiped whole."""
+    if interrupted:
+        say(f'git-clean: {wiping(real)} is there (an earlier wipe stopped half-way): no git objects are kept')
+        return {}
+    plan = {}
+    for p in paths:
+        repo, why = inside(env, p)
+        if why:
+            continue   # check refuses it after the wipe
+        rel = os.path.relpath(repo, os.path.normpath(env['GITHUB_WORKSPACE']))
+        parts = (*(x for x in rel.split(os.sep) if x != '.'), '.git')
+        folders = [os.path.join(real, *parts[:i]) for i in range(1, len(parts))]
+        dot = os.path.join(real, *parts)
+        if any(os.path.islink(f) or not os.path.isdir(f) for f in folders) or not os.path.lexists(dot):
+            continue   # nothing to keep there
+        facts, why = keepable(dot, env)
+        if why:
+            say(f'git-clean: {dot} {why}: its objects are not kept (the next checkout fetches everything)')
+        else:
+            plan[parts] = facts
+    return plan
+
+
+def keepable(dot, env):
+    """((origin's url, object format), None) when the `.git` folder `dot` is a whole, full clone whose objects can stay,
+    else (None, why not); it also needs a checkout that completed on it (checked_out). Read with Python, `git config
+    --file` and git in another, empty repository only: nothing of the repository runs."""
+    if os.path.islink(dot) or not os.path.isdir(dot):
+        return None, 'is not a folder (a .git file or symlink)'
+    for name in ('shallow', 'commondir', *UNTRUSTED_FILES):
+        if os.path.lexists(os.path.join(dot, *name.split('/'))):
+            return None, f'holds {name} (a shallow clone, or objects or history from elsewhere)'
+    for name, kind in (('HEAD', stat.S_ISREG), ('config', stat.S_ISREG), ('objects', stat.S_ISDIR)):
+        try:
+            if not kind(os.lstat(os.path.join(dot, name)).st_mode):
+                return None, f'holds a {name} of another kind (half deleted?)'
+        except OSError:
+            return None, f'has no {name} (half deleted?)'
+    try:
+        found = entries(os.path.join(dot, 'config'), env)
+    except ValueError as e:
+        return None, f'has a config git cannot read ({e})'
+    urls = [v for k, v in found if k == 'remote.origin.url']
+    if len(urls) != 1 or not re.fullmatch(URL, urls[0]):
+        return None, 'has no origin url actions/checkout writes'
+    if any(k.fullmatch(key) and not (truthy and FALSE.fullmatch(value.strip()))
+           for key, value in found for k, truthy in SPARSE[1:]):
+        return None, 'is a partial clone (objects are missing on purpose)'
+    fmt = [v for k, v in found if k == 'extensions.objectformat'] or ['sha1']
+    if len(fmt) != 1 or fmt[0] not in ('sha1', 'sha256'):
+        return None, 'has an object format git-clean does not know'
+    if not checked_out(dot, fmt[0], env):
+        return None, 'shows no checkout that completed on it (a broken object it holds would be kept again)'
+    return (urls[0], fmt[0]), None
+
+
+def checked_out(dot, fmt, env):
+    """Whether a checkout has completed in the `.git` folder `dot` (since rebuild wrote it, when it did). rebuild leaves
+    no index and HEAD detached at a commit of refs/git-clean; actions/checkout's reuse path then runs `reset --hard
+    HEAD`, the fetch, `sparse-checkout disable` and the checkout of the new commit (each but the fetch writes the index;
+    the last moves HEAD; its first checkout into an empty folder runs only the last three).
+    Completed: there is an index; every file it lists is in the work tree (a checkout that fails on a broken blob
+    still writes the index and moves HEAD, but not that file); and HEAD has left git-clean's commit. A checkout that
+    fails on a broken tree or commit moves no HEAD, and any later git call may write the index, so no file's age can
+    tell it from a checkout of that same commit again, detached: both count as not completed (rebuild then checks that
+    HEAD's trees can all be read, for the git that moves HEAD anyway)."""
+    try:
+        index = os.lstat(os.path.join(dot, 'index'))
+    except OSError:
+        return False
+    if not stat.S_ISREG(index.st_mode) or index.st_size > INDEX_LIMIT:
+        return False
+    try:
+        with open(os.open(os.path.join(dot, 'HEAD'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+            head = f.read(100).decode('ascii', 'replace').strip()
+    except OSError:
+        return False
+    if re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', head) and kept_ref(dot, head):
+        return False
+    return worktree_whole(dot, fmt, env)
+
+
+def kept_ref(dot, oid):
+    """Whether the `.git` folder `dot` holds `refs/git-clean/<oid>`, loose or packed (a job's `git gc` packs it)."""
+    if os.path.lexists(os.path.join(dot, *KEPT_REFS.split('/')[:2], oid)):
+        return True
+    try:
+        with open(os.open(os.path.join(dot, 'packed-refs'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+            packed = f.read(INDEX_LIMIT)
+    except OSError:
+        return False
+    return f' {KEPT_REFS}{oid}\n'.encode() in packed.replace(b'\r\n', b'\n') + b'\n'
+
+
+def worktree_whole(dot, fmt, env):
+    """Whether every file the index of the `.git` folder `dot` lists (but those a sparse checkout leaves out) is in the
+    work tree beside it: `git ls-files --deleted` on a copy of the index, in a new empty repository, so nothing of this
+    repository (its config, hooks or objects) is read. An index git cannot read (another version, a split index) is
+    not whole."""
+    with tempfile.TemporaryDirectory(prefix='git-clean-') as tmp:
+        repo = os.path.join(tmp, 'r')
+        if git(env, 'init', '-q', f'--object-format={fmt}', repo).returncode != 0:
+            return False
+        try:
+            with open(os.open(os.path.join(dot, 'index'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+                data = f.read(INDEX_LIMIT + 1)
+        except OSError:
+            return False
+        if len(data) > INDEX_LIMIT:
+            return False
+        with open(os.path.join(repo, '.git', 'index'), 'wb') as f:
+            f.write(data)
+        r = git(env, '--git-dir', os.path.join(repo, '.git'), '--work-tree', os.path.dirname(dot), 'ls-files',
+                '--deleted', '-z')
+        return r.returncode == 0 and not r.stdout
+
+
+def keeper(gits):
+    """empty()'s keep for prepare --keep-objects: each kept .git's object store (FANOUT/LOOSE files, PACK pairs), the
+    folders on the way to it, and until rebuild has read them its HEAD, packed-refs and refs."""
+    def keep(at, st, fd):
+        folder = stat.S_ISDIR(st.st_mode)
+        for g in gits:
+            if folder and len(at) < len(g) and g[:len(at)] == at:
+                return True
+            if at[:len(g)] != g:
+                continue
+            rest = at[len(g):]
+            if folder:
+                return rest in ((), ('objects',), ('objects', 'pack')) or rest[0] == 'refs' or (
+                    len(rest) == 2 and rest[0] == 'objects' and bool(FANOUT.fullmatch(rest[1])))
+            if not rest or not stat.S_ISREG(st.st_mode):
+                return False
+            if rest in (('HEAD',), ('packed-refs',)) or rest[0] == 'refs':
+                return True
+            if len(rest) == 3 and rest[0] == 'objects' and FANOUT.fullmatch(rest[1]):
+                return bool(LOOSE.fullmatch(rest[2]))
+            m = PACK.fullmatch(rest[2]) if rest[:2] == ('objects', 'pack') and len(rest) == 3 else None
+            if m:
+                try:
+                    pair = os.stat(f'pack-{m[1]}.{"idx" if m[2] == "pack" else "pack"}', dir_fd=fd,
+                                   follow_symlinks=False)
+                except FileNotFoundError:
+                    return False
+                return stat.S_ISREG(pair.st_mode)
+            return False
+        return False
+    return keep
+
+
+def below(env, parts):
+    """An fd of the folder `parts` below the workspace, each name opened without following a symlink."""
+    fd = open_workspace(env)
+    try:
+        for name in parts:
+            child = os.open(name, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def put(fd, name, text):
+    """A new file `name` in the folder `fd` holding `text`: never written through a symlink or over a file."""
+    with open(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd), 'w',
+              encoding='utf-8', newline='\n') as f:
+        f.write(text)
+
+
+def rebuild(env, real, parts, facts):
+    """Write a new minimal .git around the object store the wipe kept at `parts`: a config of the core keys and
+    origin's url only, HEAD detached at the old HEAD's commit, and `refs/git-clean/<commit>` for each old remote
+    branch tip (or, when it has none, each such ref it holds) so the next fetch offers them as what it has.
+    False (and the whole .git goes) when the old HEAD is no commit it holds. Raises OSError."""
+    url, fmt = facts
+    dot = os.path.join(real, *parts)
+    fd = below(env, parts)
+    try:
+        ext = '[extensions]\n\tobjectformat = sha256\n' if fmt == 'sha256' else ''
+        quoted = url.replace('\\', '\\\\').replace('"', '\\"')
+        put(fd, 'config', f'[core]\n\trepositoryformatversion = {1 if ext else 0}\n\tfilemode = true\n'
+                          f'\tbare = false\n\tlogallrefupdates = true\n{ext}[remote "origin"]\n\turl = "{quoted}"\n'
+                          f'\tfetch = +refs/heads/*:refs/remotes/origin/*\n')
+        try:
+            os.mkdir('refs', 0o755, dir_fd=fd)   # git needs it to see a repository
+        except FileExistsError:
+            pass
+        r = git(env, '--git-dir', dot, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}')
+        head = r.stdout.decode('ascii', 'replace').strip() if r.returncode == 0 else ''
+        # git 2.43's `checkout --force` that cannot read a tree says `error:`, exits 0 and moves HEAD onto it.
+        why = ('is no commit it holds' if not head else
+               '' if git(env, '--git-dir', dot, 'ls-tree', '-r', '-z', '--name-only', head).returncode == 0 else
+               'has a tree git cannot read (a broken object)')
+        if why:
+            os.close(fd)
+            fd = None
+            say(f'git-clean: {dot}: HEAD {why}: its objects are not kept either')
+            outer = below(env, parts[:-1])
+            try:
+                empty(below(env, parts), dot)
+                os.rmdir('.git', dir_fd=outer)
+            finally:
+                os.close(outer)
+            return False
+        r = git(env, '--git-dir', dot, 'for-each-ref', '--format=%(objecttype) %(objectname) %(refname)',
+                'refs/remotes/', KEPT_REFS)
+        tips = {'remotes': set(), 'kept': set()}
+        for line in r.stdout.decode('ascii', 'replace').splitlines() if r.returncode == 0 else ():
+            kind, oid, ref = (line.split(' ', 2) + ['', ''])[:3]
+            if kind == 'commit':
+                tips['remotes' if ref.startswith('refs/remotes/') else 'kept'].add(oid)
+        refs = os.open('refs', DIR_FLAGS, dir_fd=fd)
+        empty(refs, os.path.join(dot, 'refs'))
+        for name in ('packed-refs', 'HEAD'):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=fd)
+        refs = os.open('refs', DIR_FLAGS, dir_fd=fd)
+        try:
+            for name in ('heads', 'tags', KEPT_REFS.split('/')[1]):
+                os.mkdir(name, 0o755, dir_fd=refs)
+            kept = os.open(KEPT_REFS.split('/')[1], DIR_FLAGS, dir_fd=refs)
+            try:
+                for oid in sorted((tips['remotes'] or tips['kept']) | {head}):
+                    put(kept, oid, oid + '\n')
+            finally:
+                os.close(kept)
+        finally:
+            os.close(refs)
+        put(fd, 'HEAD', head + '\n')
+        return True
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def set_mark(parent, mark, path):
@@ -850,6 +1119,8 @@ def main(argv=None, env=None):
     sub = p.add_subparsers(dest='cmd', required=True)
     pre = sub.add_parser('prepare', help='empty a self-hosted workspace, then check')
     pre.add_argument('--path', action='append', default=None, help='a checkout path to check (default .)')
+    pre.add_argument('--keep-objects', action='store_true',
+                     help="keep each checkout path's git object store (the rest of .git goes): a fast next checkout")
     heal_ = sub.add_parser('heal', help="a runner's job-started hook: empty the workspace only when it is dirty")
     heal_.add_argument('--path', action='append', default=None, help="a checkout path of the runner's jobs (default .)")
     heal_.add_argument('--record', help='the record file `record` writes (without one, the workspace is emptied)')
@@ -870,7 +1141,7 @@ def main(argv=None, env=None):
         code = heal(env, paths, a.record)
         return after(a.then) if code == 0 and a.then else code
     if a.cmd == 'prepare':
-        why = wipe(env)
+        why = wipe(env, paths if a.keep_objects else None)
         if why:
             say(f'::error::git-clean: {why}')
             return REFUSED
