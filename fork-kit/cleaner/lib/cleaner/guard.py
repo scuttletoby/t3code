@@ -421,7 +421,7 @@ def _in_use(facts, path, inodes):
     return None
 
 
-def _check(cfg, facts, path, kind, look, orphans):
+def _check(cfg, facts, path, kind, look, orphans, folders):
     root = os.path.dirname(path)
     if not (root in cfg.roots() or cfg.session_parent(root)) or os.path.normpath(path) != path:
         return Refusal('not in a configured root', 'only what is directly in a configured folder may go')
@@ -435,6 +435,8 @@ def _check(cfg, facts, path, kind, look, orphans):
         return Refusal('symbolic link', f'{root} is reached through a link')
     if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
         return Refusal('not a file or folder', 'a socket, pipe or device')
+    if folders and not stat.S_ISDIR(st.st_mode):  # this lstat gives look.ident, the inode the delete must find
+        return Refusal('not a folder', 'a test prefix takes folders only')
     uid, dev = os.getuid(), device(rst)
     if owner(st) != uid:
         return Refusal('another owner', f'uid {owner(st)}')
@@ -559,13 +561,13 @@ def _check(cfg, facts, path, kind, look, orphans):
     return _in_use(facts, path, inodes)
 
 
-def examine(cfg, facts, path, kind='path', orphans=False):
+def examine(cfg, facts, path, kind='path', orphans=False, folders=False):
     """Look at one path a rule wants to delete. `kind` is 'path' (a file or folder of no known kind: every git
     folder in it must be clean and pushed), 'worktree' or 'clone' (the worktrees rule has asked git itself).
     `orphans` (the tmp rule): a worktree in it whose git folder is provably gone holds no commit and is passed over
-    (see `orphan_doubt`)."""
+    (see `orphan_doubt`). `folders` (a tmp test prefix, #1604): anything but a folder is refused."""
     look = Look()
-    look.refusal = _check(cfg, facts, path, kind, look, orphans)
+    look.refusal = _check(cfg, facts, path, kind, look, orphans, folders)
     return look
 
 
