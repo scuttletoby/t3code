@@ -27,6 +27,9 @@ describe("thread menu Role entry module", () => {
       orchestratorHolder: null,
       hasSubOrchestratorEntry: false,
       isSubOrchestrator: false,
+      hasGardenerEntry: false,
+      isGardener: false,
+      gardenerHolder: null,
     };
     const run = vi.fn();
     installThreadRoleMenuRuntime({ read: () => state, run });

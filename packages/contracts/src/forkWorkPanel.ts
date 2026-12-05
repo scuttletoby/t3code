@@ -153,6 +153,29 @@ export const ForkSlotQueue = Schema.Struct({
 });
 export type ForkSlotQueue = typeof ForkSlotQueue.Type;
 
+/**
+ * One project's gardener on this machine (fork-kit/gardener, fork issue 1548): its last run as its
+ * own state file says, for the gardener row under the orchestrator. Read from the machine file's
+ * `gardener` section and `<stateDir>/<name>/state.json`; nothing here comes from the fork.
+ */
+export const ForkGardenerRun = Schema.Struct({
+  /** The gardener's project name (`projects[].name`). */
+  name: TrimmedNonEmptyString,
+  /** The thread the config's `thread` names (the gardener thread); `null`: none. */
+  threadId: Schema.NullOr(ThreadId),
+  /** When the last run finished (ms); `null`: no run yet. */
+  lastRunAt: Schema.NullOr(NonNegativeInt),
+  /** `null` while it has not run yet. */
+  result: Schema.NullOr(Schema.Literals(["ok", "findings", "failed"])),
+  /** The last run's finding count. */
+  findings: NonNegativeInt,
+  /** Why the result is `failed`; `null` otherwise. */
+  why: Schema.NullOr(Schema.String),
+  /** The report issue's web address; `null`: none written yet, or no report repository. */
+  reportUrl: Schema.NullOr(Schema.String),
+});
+export type ForkGardenerRun = typeof ForkGardenerRun.Type;
+
 export const ForkWorkPanelAnswer = Schema.Struct({
   /** The server's clock when it answered (ms), for the ages the panel shows. */
   answeredAt: NonNegativeInt,
@@ -163,6 +186,8 @@ export const ForkWorkPanelAnswer = Schema.Struct({
   capacity: Schema.optionalKey(ForkMachineCapacity),
   /** With the capacity read only; absent where no slot filler runs (or an older server). */
   slotQueue: Schema.optionalKey(ForkSlotQueue),
+  /** With the capacity read only; absent where no gardener is set up (or an older server). */
+  gardeners: Schema.optionalKey(Schema.Array(ForkGardenerRun)),
 });
 export type ForkWorkPanelAnswer = typeof ForkWorkPanelAnswer.Type;
 

@@ -81,6 +81,7 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
 | `schedule`                | none                       | `HH:MM`: the timer runs the project after this local time; none: any time                           |
 | `quietHours`              | none                       | `HH:MM-HH:MM` (may wrap past midnight): the timer runs it only inside them                          |
 | `timeZone`                | the machine's              | for the day and the window                                                                          |
+| `thread`                  | none                       | the project's gardener thread id in T3: its fleet activity view shows this project's last run there |
 | `model`                   | none                       | `{endpoint, model, timeoutSeconds 120, maxFiles 5, maxFileBytes 20000}`                             |
 | `checks[].name`           |                            | a general check of this kit (below)                                                                 |
 | `checks[].path`           |                            | a project's own check: an absolute path or `~/...` (exactly one of the two)                         |
