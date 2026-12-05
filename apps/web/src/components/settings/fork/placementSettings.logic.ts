@@ -38,7 +38,8 @@ export const PLACEMENT_MODE_OPTIONS: ReadonlyArray<{
   {
     value: "enforce",
     label: "Enforce",
-    description: "Enforce: not built yet. It reads as Advise, and the reply says so.",
+    description:
+      "Enforce: a worktree child whose call names no machine is sent to the machine the rules pick, from the parent's pushed commit. A retry goes to the same machine.",
   },
 ];
 

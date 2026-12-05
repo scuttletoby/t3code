@@ -389,6 +389,22 @@ describe("UsagePacingGate switchCandidates", () => {
     ]);
   });
 
+  it("with an order: only accounts in it, first to last, whatever their room (#881)", () => {
+    const some = provider(SECOND, [weekly(45)], { email: "second@example.com" });
+    const most = provider(THIRD, [weekly(10)], { email: "third@example.com" });
+    const inOrder = (order: ReadonlyArray<ProviderInstanceId>) =>
+      switchCandidates({
+        current,
+        providers: [current, some, most],
+        paces: [some, most].map((other) => paceOfProvider(other)),
+        nowMs: NOW_MS,
+        order,
+      }).map((candidate) => candidate.instanceId);
+    assert.deepStrictEqual(inOrder([SECOND, THIRD]), [SECOND, THIRD]);
+    assert.deepStrictEqual(inOrder([MAIN, SECOND]), [SECOND]);
+    assert.deepStrictEqual(inOrder([]), []);
+  });
+
   it("never the same account, another provider, or the instance itself", () => {
     const sameLogin = provider(SECOND, [weekly(10)], { email: "Main@Example.com" });
     const otherDriver = provider(THIRD, [weekly(10)], { driver: CODEX, email: "x@example.com" });
@@ -720,6 +736,182 @@ describe("UsagePacingGate decide", () => {
       }),
   );
 
+  it.effect.each(MODES)(
+    "%s, ahead, with an account order: moves only to an account in it, first to last (#881)",
+    (mode) =>
+      Effect.gen(function* () {
+        // claude_third has the most room but is not in the order; claude_second is.
+        const providers = [main([weekly(60)]), second([weekly(45)]), third([weekly(10)])];
+        const { outcome, calls } = yield* run(providers, { mode, order: [MAIN, SECOND] });
+        if (mode === "enforce") {
+          assert.deepStrictEqual(outcome.action === "switch" ? outcome.target : undefined, {
+            on: SECOND,
+          });
+        } else {
+          assert.strictEqual(outcome.action, "pass");
+          assert.include(noteOf(outcome), "claude_second has room");
+        }
+        assert.notInclude(noteOf(outcome), "claude_third");
+        // An account outside the order is not even read.
+        assert.deepStrictEqual(calls.paceOf, [MAIN, SECOND]);
+        assert.deepStrictEqual(calls.targetOn, [SECOND]);
+        // The order wins over room: both have room, the first one in the order takes the task.
+        const ordered = yield* run(providers, { mode, order: [SECOND, THIRD] });
+        assert.deepStrictEqual(ordered.calls.targetOn, [SECOND]);
+        const reversed = yield* run(providers, { mode, order: [THIRD, SECOND] });
+        assert.deepStrictEqual(reversed.calls.targetOn, [THIRD]);
+      }),
+  );
+
+  it.effect.each(MODES)(
+    "%s, ahead, an order that names only another provider's accounts reads as no order (#881)",
+    (mode) =>
+      Effect.gen(function* () {
+        // The order lists only Codex accounts; this Claude task moves as it would with no order.
+        const codexA = ProviderInstanceId.make("codex_a");
+        const codexB = ProviderInstanceId.make("codex_b");
+        const providers = [
+          main([weekly(60)]),
+          second([weekly(45)]),
+          third([weekly(10)]),
+          provider(codexA, [weekly(1)], { driver: CODEX, email: "a@example.com" }),
+          provider(codexB, [weekly(1)], { driver: CODEX, email: "b@example.com" }),
+        ];
+        const { outcome, calls } = yield* run(providers, { mode, order: [codexA, codexB] });
+        if (mode === "enforce") {
+          assert.deepStrictEqual(outcome.action === "switch" ? outcome.target : undefined, {
+            on: THIRD,
+          });
+        } else {
+          assert.strictEqual(outcome.action, "pass");
+          assert.include(noteOf(outcome), "claude_third has room");
+        }
+        assert.deepStrictEqual(calls.paceOf, [MAIN, SECOND, THIRD]);
+        assert.deepStrictEqual(calls.targetOn, [THIRD]);
+        // No room on this provider: worded as with no order, not as the order's.
+        const none = yield* run([main([weekly(60)]), ...providers.slice(3)], {
+          mode,
+          order: [codexA],
+        });
+        assert.include(noteOf(none.outcome), "o other account of this provider has room");
+        // An unknown id is not another provider's account: it still keeps the task in the order.
+        const unknown = yield* run(providers, {
+          mode,
+          order: [codexA, ProviderInstanceId.make("gone")],
+        });
+        assert.include(noteOf(unknown.outcome), "o other account in the account order has room");
+      }),
+  );
+
+  it.effect(
+    "enforce, ahead, an account order with no other account with room: never past it (#881)",
+    () =>
+      Effect.gen(function* () {
+        const providers = [main([weekly(60)]), second([weekly(10)])];
+        for (const order of [[], [MAIN], [ProviderInstanceId.make("gone")]]) {
+          const { outcome, calls } = yield* run(providers, { order });
+          assert.strictEqual(outcome.action, "hold", JSON.stringify(order));
+          // [] and [MAIN] name only ids the server has: nothing follows "has room".
+          assert.include(
+            noteOf(outcome),
+            order.length === 0 || order[0] === MAIN
+              ? "No other account in the account order has room."
+              : "No other account in the account order has room (",
+            JSON.stringify(order),
+          );
+          assert.notInclude(noteOf(outcome), "claude_second");
+          assert.deepStrictEqual(calls.targetOn, []);
+          // With no way out in the order, the owner's lower effort applies, as with no room.
+          const lower = yield* run(providers, { order, lowerEffort: { high: "medium" } });
+          assert.strictEqual(lower.outcome.action, "lowerEffort");
+          assert.include(noteOf(lower.outcome), "no other account in the account order has room");
+        }
+        // Accounts in the order that cannot run the task are named as the order's.
+        const cannot = yield* run(providers, { order: [SECOND], cannotRunOn: [SECOND] });
+        assert.include(
+          noteOf(cannot.outcome),
+          "No other account in the account order can run it (claude_second has room, but it does not list this model).",
+        );
+        // A caller that named its instance hears only of an account T3 would pick itself.
+        const pinned = yield* run([...providers, third([weekly(10)])], {
+          pinned: true,
+          order: [THIRD],
+        });
+        assert.include(noteOf(pinned.outcome), "claude_third has room: pass it");
+        assert.notInclude(noteOf(pinned.outcome), "claude_second");
+        // It is told the list is the order's, so it knows other accounts may have room too.
+        assert.include(
+          noteOf(pinned.outcome),
+          "Only accounts in the account order are named here; one outside it may still have room.",
+        );
+        const pinnedNone = yield* run(providers, { pinned: true, order: [] });
+        assert.include(noteOf(pinnedNone.outcome), "Only accounts in the account order are named");
+        // A caller that did not name its instance is not told: T3 picks only from the order.
+        assert.notInclude(noteOf(cannot.outcome), "Only accounts in the account order");
+      }),
+  );
+
+  it.effect.each(MODES)(
+    "%s, ahead, an order with ids the server lacks: the reply names them (#1257)",
+    (mode) =>
+      Effect.gen(function* () {
+        const gone = ProviderInstanceId.make("gone");
+        const providers = [main([weekly(60)]), second([weekly(10)])];
+        const named = "(the account order also names gone, which this server has no account for)";
+        const held = yield* run(providers, { mode, order: [gone] });
+        assert.include(
+          noteOf(held.outcome),
+          `No other account in the account order has room ${named}.`,
+        );
+        const lower = yield* run(providers, {
+          mode,
+          order: [gone],
+          lowerEffort: { high: "medium" },
+        });
+        assert.include(
+          noteOf(lower.outcome),
+          `no other account in the account order has room ${named}`,
+        );
+        // Every id the server has: nothing extra is said.
+        const known = yield* run(providers, { mode, order: [MAIN] });
+        assert.notInclude(noteOf(known.outcome), "which this server has no account for");
+      }),
+  );
+
+  it.effect.each(MODES)(
+    "%s, ahead, a named instance at a lower effort hears the list is the order's (#1257)",
+    (mode) =>
+      Effect.gen(function* () {
+        const providers = [main([weekly(60)]), second([weekly(10)])];
+        const note =
+          "Only accounts in the account order are named here; one outside it may still have room.";
+        const lowered = yield* run(providers, {
+          mode,
+          pinned: true,
+          order: [],
+          lowerEffort: { high: "medium" },
+        });
+        if (mode === "enforce") assert.strictEqual(lowered.outcome.action, "lowerEffort");
+        assert.include(noteOf(lowered.outcome), note);
+        const asIs = yield* run(providers, {
+          mode,
+          pinned: true,
+          order: [],
+          lowerEffort: { high: "high" },
+        });
+        assert.include(noteOf(asIs.outcome), note);
+        // Not named, or no order: not told.
+        const free = yield* run(providers, { mode, order: [], lowerEffort: { high: "medium" } });
+        assert.notInclude(noteOf(free.outcome), "Only accounts in the account order");
+        const none = yield* run([main([weekly(60)])], {
+          mode,
+          pinned: true,
+          lowerEffort: { high: "medium" },
+        });
+        assert.notInclude(noteOf(none.outcome), "Only accounts in the account order");
+      }),
+  );
+
   it.effect("enforce, over the even pace, no room elsewhere: the effort the owner listed", () =>
     Effect.gen(function* () {
       const { outcome } = yield* run([main([weekly(60)])], { lowerEffort: { high: "medium" } });
@@ -804,6 +996,88 @@ describe("UsagePacingGate decide", () => {
       }
     }),
   );
+
+  describe("exemptions (#1638)", () => {
+    const LENS = { exempt: true, why: "lens reviewer of #12 at abc1234, usagePacingExempt.lenses" };
+    /** The exemption as the gate asks for it, counting how often it is read. */
+    const asked = (answer: { exempt: boolean; why: string } | undefined) => {
+      const reads = { count: 0 };
+      return {
+        reads,
+        exemption: Effect.sync(() => {
+          reads.count += 1;
+          return answer;
+        }),
+      };
+    };
+
+    it.effect("enforce, held otherwise: an exempt start runs as asked, saying exempt (why)", () =>
+      Effect.gen(function* () {
+        const { exemption } = asked(LENS);
+        const { outcome } = yield* run([main([weekly(60)])], {
+          exemption,
+          lowerEffort: { high: "medium" },
+        });
+        assert.strictEqual(outcome.action, "pass");
+        assert.include(noteOf(outcome), `exempt (${LENS.why}), so this task runs as asked`);
+        assert.include(noteOf(outcome), "its usage still counted in the pace");
+      }),
+    );
+
+    it.effect("advise reports what enforce would exempt", () =>
+      Effect.gen(function* () {
+        const { exemption } = asked(LENS);
+        const { outcome } = yield* run([main([weekly(60)])], { mode: "advise", exemption });
+        assert.strictEqual(outcome.action, "pass");
+        assert.include(noteOf(outcome), "Usage pacing (advice only, the task runs as asked)");
+        assert.include(noteOf(outcome), `exempt (${LENS.why}), so "enforce" would run it as asked`);
+      }),
+    );
+
+    it.effect.each(MODES)("%s: not exempt is held as before, and says why", (mode) =>
+      Effect.gen(function* () {
+        const { exemption } = asked({ exempt: false, why: "#8 carries none of the labels" });
+        const { outcome } = yield* run([main([weekly(60)])], { mode, exemption });
+        assert.strictEqual(outcome.action, mode === "enforce" ? "hold" : "pass");
+        assert.include(noteOf(outcome), "Not exempt: #8 carries none of the labels.");
+      }),
+    );
+
+    it.effect("an exemption does not reach into the owner's reserve", () =>
+      Effect.gen(function* () {
+        const { exemption } = asked(LENS);
+        const { outcome } = yield* run([main([weekly(85)])], {
+          exemption,
+          pacing: { reservePercent: 20 },
+        });
+        assert.strictEqual(outcome.action, "hold");
+        assert.include(noteOf(outcome), "but an exemption does not reach into the reserve");
+      }),
+    );
+
+    it.effect("read only when the task would be held: not with room or a move", () =>
+      Effect.gen(function* () {
+        const roomy = asked(LENS);
+        yield* run([main([weekly(40)])], { exemption: roomy.exemption });
+        const moved = asked(LENS);
+        const { outcome } = yield* run([main([weekly(60)]), second([weekly(10)])], {
+          exemption: moved.exemption,
+        });
+        assert.strictEqual(outcome.action, "switch");
+        assert.deepStrictEqual([roomy.reads.count, moved.reads.count], [0, 0]);
+      }),
+    );
+
+    it.effect("no exemption to say: today's hold, word for word", () =>
+      Effect.gen(function* () {
+        const before = yield* run([main([weekly(60)])]);
+        const { outcome } = yield* run([main([weekly(60)])], {
+          exemption: asked(undefined).exemption,
+        });
+        assert.deepStrictEqual(outcome, before.outcome);
+      }),
+    );
+  });
 });
 
 describe("UsagePacingGate decide, advice before a folder scan (#616)", () => {

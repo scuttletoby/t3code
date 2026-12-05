@@ -17,13 +17,16 @@
 #
 # Environment: FORK_FOLLOW_CHANNEL (nightly or stable, default nightly: which upstream tags a base
 # may be; fork-channel.sh), REPOSITORY (owner/name of this fork; GITHUB_REPOSITORY in a run), UPSTREAM
-# (owner/name; this fork's parent when unset), UPSTREAM_URL (git URL of upstream, default GitHub),
+# (owner/name; this fork's parent when unset; either may come from .github/fork-follow.json at
+# HEAD instead, fork-follow-config.sh), UPSTREAM_URL (git URL of upstream, default GitHub),
 # ORIGIN (git remote or URL of this fork, default origin). Output goes to $GITHUB_OUTPUT, else stdout.
 set -euo pipefail
 # Refuses outside a GitHub Actions run unless a test runs it under the gh stub (fork-gh-guard.sh).
 . "$(dirname "${BASH_SOURCE[0]}")/fork-gh-guard.sh"
 # The channel, the fork's release names and version_gt.
 . "$(dirname "${BASH_SOURCE[0]}")/fork-channel.sh"
+# The follow config at HEAD (upstream and channel where no variable sets them).
+. "$(dirname "${BASH_SOURCE[0]}")/fork-follow-config.sh"
 
 REPOSITORY="${REPOSITORY:-${GITHUB_REPOSITORY:?REPOSITORY or GITHUB_REPOSITORY}}"
 ORIGIN="${ORIGIN:-origin}"
@@ -32,6 +35,13 @@ OUTPUT="${GITHUB_OUTPUT:-/dev/stdout}"
 die() {
   printf '::error::%s\n' "$*" >&2
   exit 1
+}
+
+# The follow config at HEAD, before anything reads UPSTREAM or the channel. Resolve only: publish
+# gets resolve's upstream as UPSTREAM.
+follow_config() {
+  fork_follow_config || die "$fork_follow_config_error"
+  printf '%s' "$fork_follow_config_notes" >&2
 }
 
 stable_version_re='^v[0-9]+\.[0-9]+\.[0-9]+$'
@@ -130,6 +140,7 @@ refuse_older() { # refuse_older VERSION UPSTREAM
 }
 
 cmd_resolve() {
+  follow_config
   local upstream
   upstream="$(upstream_repo)"
   local url="${UPSTREAM_URL:-https://github.com/$upstream.git}"

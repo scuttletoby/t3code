@@ -13,6 +13,91 @@ nothing.
 
 ## After ci/v14
 
+### root-cause: a new action for bug-fix pull request bodies (#864)
+
+[root-cause](actions/root-cause/README.md) reads a pull request that carries a bug label or links a bug or flaky-test
+issue of its repository, and names what its body lacks: a **Cause:** part that points at a real `file:line` (a file
+the pull request changes or one at its head, and a line within it), and a **Regression test:** part that names a test
+file the pull request adds or changes. `mode: report` (the default) only warns; `mode: require` fails the step. Its
+caller example also runs on a linked issue's label change and re-runs the linking pull requests' checks (`issue`
+input, `actions: write`; one failed re-run, such as a run older than 30 days, does not stop the others). New, so
+nothing changes for a project that does not add it.
+
+### git-clean: `heal`, a job-started hook mode that keeps a checkout only after a trusted job (#1460)
+
+`git_clean.py heal` is for a long-lived runner's job-started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED`). It checks the
+workspace as the action does. It keeps the reused checkout only when the host's record says the job that last ran on
+the runner was a `push` or `schedule` run (or a dispatch of a listed workflow) of a trusted ref of the same
+repository, which used this workspace and finished. `git_clean.py record`, run by the hooks as a separate user, writes
+that record. It asks the GitHub API for those facts and for the id of the job on this runner, which it trusts once
+only. The job-started hook records a job only when heal passed. Any other job, no record, or dirt (sparse or partial-clone state, a hook, `.git/modules`, a
+wipe that stopped half-way) empties the workspace. So jobs after trusted runs do not fetch everything again. The
+action (`prepare`) is unchanged, except that a wipe now writes `.<workspace>.git-clean-wiping` next to the workspace
+until everything else is removed (where that folder cannot be written, the wipe goes on without it).
+
+**Upgrade:** nothing for the action. To use the hook, set it up as
+[git-clean's README](actions/git-clean/README.md#as-a-job-started-hook-heal) says, and drop the `git-clean` step from
+the jobs of those runners.
+
+### pr-queue: `priority_labels`, a merge priority by label (#862)
+
+New optional config key `priority_labels`: an ordered list of label names. Among armed pull requests that are behind,
+one carrying an earlier label is updated first; ties keep the old order (oldest first). An up-to-date pull request
+(or one in merge state `UNKNOWN`) still holds the queue while its checks run whatever its labels, so a priority pull
+request never costs another one a second CI run. Labels are read from the pull request list each run: a label added
+or removed counts from the next run.
+Without the key (or with `[]`) the order and the `gh pr list` call are exactly as before.
+
+**Upgrade:** move the pin first, then add the key: a release before this one refuses the unknown key (exit 2, no pull
+request touched). The config has no version number; nothing else changes.
+
+### owner-questions: the owner-question template check (#868)
+
+Each waiting question's body is checked against the owner-question template (`docs/fork/owner-questions.md`): the
+job summary's table gets a Template column, the log a `template: owner/repo#N lacks ...` line per question that lacks
+parts, and a new output `incomplete` lists them. It only reports; nothing fails and nothing is written to an issue.
+Indented code blocks are not read (as fenced ones are not), and a paragraph after the options list does not count as
+part of the last option.
+
+**Upgrade:** nothing. A caller that reads the summary table sees a third column; `template: off` keeps the old
+summary.
+
+### frame-time: a p99 frame-time gate per scene (#863)
+
+New action: [`frame-time`](actions/frame-time/README.md). It reads a benchmark step's frame times (one JSON file per
+run, pooled per scene) for the base build and the change, measured on the same machine, and fails when a scene's p99
+frame time is more than `max_slower_pct` percent and more than `min_slower_ms` slower than the base, is over its
+`budget_ms`, or was not measured (missing, or fewer than `min_samples` frames). Files from two machines, in a bad
+format or given twice, and a scene the baseline has no usable frames of (unless the config marks it `budget_only`),
+judge nothing (exit 2).
+
+### deploy: the general deploy flow, project adapters (#856)
+
+New action: [`deploy`](actions/deploy/README.md). It runs build, migrate, install, smoke test and tag for one version
+from a project's config of adapter commands. A failed migrate, install or smoke test always runs the project's
+rollback; a failed build changes nothing; a failed tag keeps the version. Before a step that changes the live system
+starts, a journal in `state-dir` marks its rollback pending, so a run that is killed or cancelled half-way is rolled
+back by the next run (or a `mode: recover` step) before anything new starts, and a rollback that fails is tried again
+first and blocks new deploys. No rollback and no step starts while a process of an earlier step may still run: a
+step's processes are its session's (also work that GNU `timeout` or `set -m` moves to another process group) and
+every process that carries its `DEPLOY_STEP_ID` (also a `setsid` helper), and a step is over only when none is left
+(SIGTERM, then SIGKILL after 30 s, on a timeout or a signal). The journal records each step's session (leader start
+time, boot, PID namespace) before its command starts, so the run after a SIGKILLed one (or `recover`) stops those
+processes first; processes it cannot confirm as the step's are exit 73 with nothing run, and the README says the way
+out. A journal that cannot be written still runs the rollback it asks for, then exits 74; only that rollback's
+session leader holds the deploy lock, never its command or a service it starts. A failed redeploy of the live version goes back to the
+good one before it. A flock keeps two deploys of one live system apart (exit 75). A config key or step this release
+does not know, and a journal it cannot read, run nothing.
+
+**Upgrade:** none (nothing used it before).
+
+### git-clean: allows the `index.sparse` that checkout's own `sparse-checkout disable` writes (#1259)
+
+`git_clean.py check` refused `index.sparse` in `.git/config.worktree`, which git 2.43 (Ubuntu 24.04) writes when
+actions/checkout runs `git sparse-checkout disable` (every checkout without a `sparse-checkout` input). So every
+action that runs the check failed its first step after such a checkout. `index.sparse` with a boolean value now
+passes; any other value is still refused.
+
 ### review rounds: `approach_at: null` is no approach lens
 
 `review.rounds.approach_at` may be `null`: no round requires the approach lens, and `approach_lens` may then be left

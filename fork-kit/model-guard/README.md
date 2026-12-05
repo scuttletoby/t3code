@@ -13,7 +13,29 @@ the self-check are made from it:
 
 Every other tool passes untouched. This is version 0 of the fork's model policy: a hook on the agent's side. The T3
 server checks an agent's pick too, against its own setting (`modelPolicy`, **Settings → Fork → Model policy**, #731):
-`delegate_task`, `create_threads`, `t3_thread_launch` and `t3_thread_configure`. Give both the same rows.
+`delegate_task`, `create_threads`, `t3_thread_launch` and `t3_thread_configure`, and a thread fork
+(`t3_thread_transfer`) by its backstop. Give both the same rows.
+
+**Left to the T3 server once it is locked and loaded.** `delegate_task` and `create_threads` (`SERVER_CHECKED_TOOLS`),
+under T3's own server name (`mcp__t3-code__`; the same tool name on any other MCP server is checked as ever), pass
+the hook untouched while T3's managed policy (`/etc/t3code/policy.json` on Linux, `/Library/Application
+Support/T3Code/policy.json` on macOS) locks `modelPolicy` and the running T3 has loaded it. Then an agent cannot turn
+the server's check off, and each pick is checked once. On every call the hook reads that file, under the same rules as
+its own policy file, and the runtime state of each T3 server the machine file names (`t3ServerStates`, each T3 home's
+`userdata/server-runtime.json`). It fails closed: it keeps checking the two tools when the file is missing, not
+root-owned, writable by group or others, behind a link, not JSON (a key twice included), or not locked. It keeps
+checking them too when the locked value is one T3 reads as `unreadable` (a key T3 does not read, such as this hook's
+`aliases`, a missing `mode` or `allow`, an empty `efforts` list, a `defaultEffort` outside it; the self-check reports
+it, as T3 then refuses every agent pick on its routes), at a mode below the hook's (`advise` under an `enforce` hook,
+or `off`), or with a row or effort no row of the hook's policy covers. Finally, it keeps checking them when no server
+is named, or a named server is not running, did not load this file, started before the file last changed (its mtime
+or, for a file copied in with its old time, its ctime), or did not write `fork-capabilities.json` beside its runtime
+state at that start, naming its own process and both tools (a T3 from before the server checked both loads the lock
+too). T3 reads its managed policy only at start. The runtime files are read as plain files, not through a link and
+without waiting; one the hook cannot read keeps the check, and never crashes the hook. `t3_thread_launch`, `t3_thread_configure` and `t3_thread_transfer` stay the hook's in every case: the
+server does not check them for a client with no calling thread (a Claude Code session T3 did not open).
+`model-guard --self-check` prints which way it goes ("restart T3 first" until T3 has loaded the lock). The lock step
+is in [docs/fork/model-policy.md](../../docs/fork/model-policy.md).
 
 Linux, Python 3 standard library only. No state: the hook reads the machine file and the policy again on every call.
 
@@ -30,7 +52,7 @@ Linux, Python 3 standard library only. No state: the hook reads the machine file
 | the row has efforts and the call names none, or one not in the row                                 | pass   | pass + note                  | refuse, listing the rows  |
 | the row has no `efforts` and the call names an effort (any, `max` too)                             | pass   | pass + note                  | refuse, listing the rows  |
 | ultracode is on (see below) and the row does not list the effort `ultracode`                       | pass   | pass + note                  | refuse, listing the rows  |
-| a T3 pick of a Claude model whose row lacks `ultracode` does not name the option `ultracode`       | pass   | pass + note                  | refuse, listing the rows  |
+| a T3 pick of a Claude model whose row lacks `ultracode` does not name the option `ultracode`       | pass   | fill in `false` + note       | fill in `false` + note    |
 | a T3 option id given twice once trimmed, an empty id, or a value T3 drops (see below)              | pass   | pass + note                  | refuse, listing the rows  |
 | a T3 pick of a row of another driver than Claude names an option id the row cannot read (below)    | pass   | pass + note                  | refuse, listing the rows  |
 | `create_threads`: any thread breaks a rule above, or `threads` is empty                            | pass   | pass + note                  | refuse, listing the rows  |
@@ -75,7 +97,7 @@ Where the effort is read:
   | `claudeAgent` | `effort`          | `apps/server/src/claudeModelOptions.ts`                             |
   | `codex`       | `reasoningEffort` | `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts`       |
   | `fx`          | `effort`          | `packages/provider-fx/src/server/acpSupport.ts`                     |
-  | `grok`        | `reasoningEffort` | `packages/provider-grok/src/server/adapter.ts`                      |
+  | `grok`        | `reasoningEffort` | Retired built-in, kept for older linked servers                     |
   | `kiro`        | `reasoningEffort` | `packages/provider-kiro/src/server/adapter.ts`                      |
   | `muse`        | `reasoningEffort` | `packages/provider-muse/src/server/adapter.ts`                      |
   | `opencode`    | `variant`         | `packages/provider-opencode/src/server/adapter.ts`, `v2/adapter.ts` |
@@ -164,16 +186,29 @@ Where the effort is read:
     (`apps/server/src/provider/ClaudeModelCatalog.ts`, `apps/server/src/claudeModelOptions.ts`). No bundled model
     has that default today; a custom or later one may.
 
-  So a T3 pick of a `claudeAgent` model whose row does not list `ultracode` must name the option itself,
-  `{"ultracode": false}` (or `[{"id": "ultracode", "value": false}]`), next to its effort. Rows of other drivers,
-  and rows that allow `ultracode`, need not.
+  So a T3 pick of a `claudeAgent` model whose row does not list `ultracode` runs with the option off, and **the
+  guard fills it in** (#1630): when such a pick leaves the option out, the hook passes the call with
+  `"ultracode": false` added to its `options`, in the shape the call used (`{"effort": "high", "ultracode":
+  false}`, or `{"id": "ultracode", "value": false}` added to a `[{id, value}]` list; an object when the call gives
+  no `options`). It answers with a `PreToolUse` `updatedInput`, which Claude Code runs in place of the agent's
+  input (the whole input, not merged), and tells the agent and the record what it filled in, naming each target.
+  - **It never weakens a refusal.** The hook checks the call as the agent sent it and fills in afterwards, so a
+    call refused for any other reason (no model, no effort, an effort or option the row does not allow, another
+    thread of `create_threads`) is refused as before and carries no `updatedInput`. A pick that asks for
+    ultracode, `"ultracode": true` or the old effort value `"ultracode"`, is checked as given, never rewritten:
+    refused in `enforce`, noted in `advise`.
+  - **Only that case.** Rows of other drivers, rows that allow `ultracode`, `"ultracodeOption": false` rows (T3
+    refuses the option there) and a pick that names the option itself pass as given. `Agent` and `Workflow` calls
+    have no ultracode option.
+  - **Modes.** `enforce` and `advise` both fill in and say so (`advise` also in a target that breaks another rule,
+    next to its note of what `enforce` would refuse); `off` does nothing.
 
   **What a T3 call must pass in `enforce`** (`delegate_task`, `create_threads`, `t3_thread_launch`,
-  `t3_thread_configure`, a project's `defaultModelSelection`): the model, and in `options` the effort and
-  `"ultracode": false`. For example `{"model": "example-large-1-0", "options": {"effort": "high", "ultracode":
-  false}}`, with no `driverKind` on a model selection. Agent instructions and briefs that make these calls should
-  say so before `enforce` is turned on, or their first call is refused (the refusal says what to add). `Agent` and
-  `Workflow` calls have no ultracode option and need nothing more.
+  `t3_thread_configure`, a project's `defaultModelSelection`): the model, and in `options` the effort. For example
+  `{"model": "example-large-1-0", "options": {"effort": "high"}}`, with no `driverKind` on a model selection; on a
+  Claude row without `ultracode` it runs as `{"effort": "high", "ultracode": false}`. Naming `"ultracode": false`
+  yourself is fine and passes as given. Agent instructions and briefs that make these calls should name the model
+  and effort before `enforce` is turned on, or their first call is refused (the refusal says what to add).
 
   **Models with no ultracode option.** T3 offers the option only to Claude models whose effort list has
   `ultracode` (`ClaudeModelCatalog.ts`, `withUltracodeToggle`), and refuses it for the others ("Unknown option
@@ -192,7 +227,7 @@ Where the effort is read:
     report; that is acceptable for a report, and the copy of the shipped list (step 2, root's) still shows it. When in doubt, leave the key out: the default is the safe side.
   - **Custom models with no options:** T3 checks no options for a model it has no option list for, so it neither
     drops an inherited `ultracode` nor refuses `ultracode: false`. Do not set `"ultracodeOption": false` for one;
-    name `"ultracode": false` in its picks instead.
+    leave the key out, and the guard fills in `"ultracode": false` on its picks.
   - A pick that names `"ultracode": false` passes on a `false` row too, so briefs may keep naming it everywhere.
 
 What v0 does not check:
@@ -401,11 +436,12 @@ mode Advise in T3; both count from the next call.
    }
    ```
 
-   | Key                | Required | What                                                                    |
-   | ------------------ | -------- | ----------------------------------------------------------------------- |
-   | `policyFile`       | yes      | the policy; an absolute path                                            |
-   | `allowOtherHooks`  | no       | `true` accepts user and project hooks next to the guard (default false) |
-   | `t3ModelManifests` | no       | T3's model lists the self-check reads (#600); absolute paths            |
+   | Key                | Required | What                                                                                                                                                                           |
+   | ------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+   | `policyFile`       | yes      | the policy; an absolute path                                                                                                                                                   |
+   | `allowOtherHooks`  | no       | `true` accepts user and project hooks next to the guard (default false)                                                                                                        |
+   | `t3ModelManifests` | no       | T3's model lists the self-check reads (#600); absolute paths                                                                                                                   |
+   | `t3ServerStates`   | no       | each T3 home's `userdata/server-runtime.json`: proof that the running T3 loaded its managed policy and checks the two tools itself (docs/fork/model-policy.md); absolute paths |
 
    `t3ModelManifests` is needed when the policy has an `"ultracodeOption": false` row or a `claudeAgent` row with
    `efforts` (#643), which is nearly every policy, the example one too (the self-check reports it missing
@@ -482,8 +518,8 @@ mode Advise in T3; both count from the next call.
 6. **Try one T3 session with these keys before you rely on them.** They were tried live only with Claude Code on its
    own. T3 may send Claude Code a model id other than the policy's (a `[1m]` suffix, an alias's API id) and maps
    some efforts itself (for example `xhigh` runs as `max` on some models), so start a T3 thread on each Claude row
-   and check that it runs. Make the delegate instructions name `"ultracode": false` (see
-   [Rules](#rules)), then set `"mode": "enforce"`. The change counts from the next call; nothing needs restarting.
+   and check that it runs. Make the delegate instructions name the model and effort (the guard fills in
+   `"ultracode": false`, see [Rules](#rules)), then set `"mode": "enforce"`. The change counts from the next call; nothing needs restarting.
 7. In each T3 on the machine, set its own model policy with the same rows: **Settings → Fork → Model policy**, mode
    `advise`, then **Edit allowed models** (with no rows saved it starts from the fork's start rows, the two of step 1 in the short way above)
    and save. T3 then checks each agent pick on the server (a person's own pick is never refused; Settings marks one
@@ -636,6 +672,15 @@ once the kit is gone: take that entry out too.
 ## Runs again, stops half-way, old or empty state
 
 - **The hook runs again:** it keeps nothing between calls, so the same call with the same files gets the same answer.
+- **The ultracode fill-in** (#1630) runs again as a no-op: a call that already names `"ultracode": false` passes as
+  given, so a filled-in call checked again passes unchanged. Calls made and threads started before it are
+  unchanged; picks that `enforce` used to refuse for leaving the option out now run with it off. The fill-in is
+  only as good as Claude Code running the input it returns. With `allowManagedHooksOnly` off a user or project hook
+  can change that input after the guard ("Turn it on" step 4), as it could drop an `"ultracode": false` the agent
+  typed, so the fill-in does not make that worse. Two hooks that both return an `updatedInput` for one call have no
+  documented winner, so keep any other managed `PreToolUse` hook that rewrites input off the T3 tools in
+  `T3_TOOLS`. Claude Code applies `updatedInput` without a permission decision (the hook still never answers
+  `allow`, so the session's own permission rules run on the filled-in call); this was not tried live.
 - **The files change between calls:** every call reads the machine file and the policy again. A new mode or row
   counts from the next call. A file that is being rewritten and is half-written at that moment is invalid JSON, so
   that call is refused (write the policy to a temporary file and rename it over the old one).

@@ -7,6 +7,7 @@ import {
   HANDOFF_IDLE_LEAD_MS,
   type HandoffBlocker,
   type HandoffFacts,
+  handoffAtTurnEnd,
   handoffDecision,
 } from "./handoffDecision.ts";
 
@@ -39,6 +40,17 @@ describe("handoffDecision: when", () => {
   it("hands off at the size backstop when a turn ends quiet", () => {
     expect(handoffDecision(facts())).toEqual({ kind: "handoff", reason: "size", ...IDS });
     expect(handoffDecision(facts({ usedTokens: 150_000 }))).toMatchObject({ reason: "size" });
+    // A fresh session is due once it grew the minimum past its own start (130K + 30K).
+    expect(handoffDecision(facts({ startTokens: 130_000 }))).toMatchObject({ reason: "size" });
+    // A non-finite start size counts as missing and falls back to the plain thresholds.
+    expect(handoffDecision(facts({ usedTokens: 150_000, startTokens: Number.NaN }))).toMatchObject({
+      reason: "size",
+    });
+    const timer = idle({ trigger: "idle-timer", cacheExpiresAtMs: NOW + 3 * MINUTE });
+    expect(handoffDecision({ ...timer, startTokens: 50_000 })).toMatchObject({ reason: "idle" });
+    expect(handoffDecision({ ...timer, startTokens: Number.NaN })).toMatchObject({
+      reason: "idle",
+    });
   });
 
   it.each<[string, HandoffBlocker]>([
@@ -114,9 +126,141 @@ describe("handoffDecision: when", () => {
     expect(asked({ usedTokens: 20_000 })).toEqual({ kind: "handoff", reason: "asked", ...IDS });
     expect(asked({ usedTokens: undefined })).toMatchObject({ reason: "asked" });
     expect(asked({ usedTokens: 19_999 })).toEqual({ kind: "skip", reason: "too-small" });
+    expect(asked({ usedTokens: 80_000, startTokens: 75_000 })).toMatchObject({ reason: "asked" });
     expect(asked({ blockers: [{ kind: "run-active" }] })).toMatchObject({ kind: "wait" });
     // A person may hand off after a failed run; T3 never does unasked.
     expect(asked({ lastRun: { ...run, state: "failed" } })).toMatchObject({ kind: "handoff" });
+  });
+});
+
+describe("handoffDecision: before the account runs out (the account order)", () => {
+  const due = (over: Partial<HandoffFacts> = {}) =>
+    handoffDecision(idle({ accountDue: true, cacheExpiresAtMs: undefined, ...over }));
+
+  it("hands off at a turn end below the backstop when the order moves the new session", () => {
+    expect(due()).toEqual({ kind: "handoff", reason: "account", ...IDS });
+    // Without it the same facts skip (no cache expiry known): the account fact alone decides.
+    expect(due({ accountDue: false })).toEqual({ kind: "skip", reason: "cache-expiry-unknown" });
+    expect(due({ accountDue: undefined })).toEqual({
+      kind: "skip",
+      reason: "cache-expiry-unknown",
+    });
+    // Over the backstop it is a size handoff, as before.
+    expect(due({ usedTokens: 160_000 })).toMatchObject({ reason: "size" });
+    // Before 30K growth past its start, an account move still runs (even above the raw backstop).
+    expect(due({ startTokens: 75_000 })).toMatchObject({ reason: "account" });
+    expect(due({ usedTokens: 160_000, startTokens: 140_000 })).toMatchObject({ reason: "account" });
+  });
+
+  it("waits on a busy thread, and keeps every never rule", () => {
+    expect(due({ blockers: [{ kind: "run-active" }] })).toEqual({
+      kind: "wait",
+      blockers: [{ kind: "run-active" }],
+    });
+    expect(due({ usedTokens: 19_999 })).toEqual({ kind: "skip", reason: "too-small" });
+    expect(due({ usedTokens: undefined })).toEqual({ kind: "skip", reason: "no-size" });
+    // A run that failed for another reason is still not handed off unasked.
+    expect(due({ lastRun: { ...run, state: "failed" } })).toEqual({
+      kind: "skip",
+      reason: "last-run-not-completed",
+    });
+    expect(due({ lastRun: { ...run, kind: "handoff" } })).toEqual({
+      kind: "skip",
+      reason: "last-run-handoff",
+    });
+    expect(due({ mode: "compact" })).toEqual({ kind: "skip", reason: "mode-not-handoff" });
+  });
+
+  it("only a turn end: the idle timer keeps its own window", () => {
+    expect(due({ trigger: "idle-timer" })).toEqual({
+      kind: "skip",
+      reason: "cache-expiry-unknown",
+    });
+  });
+});
+
+describe("handoffAtTurnEnd: the turn end's decision for a turn still running (clean pause)", () => {
+  // The facts as at the run's end (`recordsAtRunEnd`): completed, its own activity gone.
+  const atEnd = (over: Partial<HandoffFacts> = {}) =>
+    handoffAtTurnEnd(idle({ accountDue: true, cacheExpiresAtMs: undefined, ...over }));
+
+  it("hands off as the turn end would once the run completes", () => {
+    expect(atEnd()).toEqual({ kind: "handoff", reason: "account", ...IDS });
+  });
+
+  it("keeps every rule the turn end skips or waits on", () => {
+    expect(atEnd({ usedTokens: 5_000 })).toEqual({ kind: "skip", reason: "too-small" });
+    expect(atEnd({ usedTokens: undefined })).toEqual({ kind: "skip", reason: "no-size" });
+    expect(atEnd({ accountDue: false })).toMatchObject({ kind: "skip" });
+    expect(atEnd({ lastRun: { ...run, kind: "handoff" } })).toEqual({
+      kind: "skip",
+      reason: "last-run-handoff",
+    });
+    expect(atEnd({ blockers: [{ kind: "goal-active" }] })).toEqual({
+      kind: "wait",
+      blockers: [{ kind: "goal-active" }],
+    });
+    // A queued follow-up is the newer run: its own turn end decides.
+    expect(atEnd({ lastRun: { ...run, id: "run-10" } })).toEqual({
+      kind: "skip",
+      reason: "newer-run",
+    });
+  });
+});
+
+describe("handoffDecision: a run that already failed at the usage limit", () => {
+  const failed = { ...run, state: "failed" } as const;
+  const stopped = (over: Partial<HandoffFacts> = {}) =>
+    handoffDecision(idle({ lastRun: failed, lastRunLimitHit: true, accountDue: true, ...over }));
+
+  it("its turn end hands off when the order has another account with room (reason limit)", () => {
+    expect(stopped()).toEqual({ kind: "handoff", reason: "limit", ...IDS });
+    // Over the backstop too: the failed run is the reason, not its size.
+    expect(stopped({ usedTokens: 160_000 })).toMatchObject({ reason: "limit" });
+    // Decided again for the same run (a second event, a restart): the same ids, sent once.
+    expect(stopped()).toEqual(stopped());
+  });
+
+  it("no account with room, or another failure, or an interrupted run: never unasked", () => {
+    expect(stopped({ accountDue: false })).toEqual({
+      kind: "skip",
+      reason: "last-run-not-completed",
+    });
+    expect(stopped({ accountDue: undefined })).toEqual({
+      kind: "skip",
+      reason: "last-run-not-completed",
+    });
+    expect(stopped({ lastRunLimitHit: false })).toEqual({
+      kind: "skip",
+      reason: "last-run-not-completed",
+    });
+    expect(stopped({ lastRun: { ...run, state: "interrupted" } })).toEqual({
+      kind: "skip",
+      reason: "last-run-not-completed",
+    });
+  });
+
+  it("keeps the other never rules: a busy thread waits, a small or unsized one stays", () => {
+    expect(stopped({ blockers: [{ kind: "request-pending" }] })).toEqual({
+      kind: "wait",
+      blockers: [{ kind: "request-pending" }],
+    });
+    expect(stopped({ usedTokens: 19_999 })).toEqual({ kind: "skip", reason: "too-small" });
+    expect(stopped({ usedTokens: undefined })).toEqual({ kind: "skip", reason: "no-size" });
+    expect(stopped({ lastRun: { ...failed, kind: "handoff" } })).toEqual({
+      kind: "skip",
+      reason: "last-run-handoff",
+    });
+    expect(stopped({ runId: "run-8" })).toEqual({ kind: "skip", reason: "newer-run" });
+  });
+
+  it("only a turn end: the idle timer never hands off a failed run", () => {
+    expect(stopped({ trigger: "idle-timer" })).toEqual({
+      kind: "skip",
+      reason: "last-run-not-completed",
+    });
+    // A person's press still hands off as asked.
+    expect(stopped({ trigger: "asked" })).toMatchObject({ kind: "handoff", reason: "asked" });
   });
 });
 
@@ -138,6 +282,17 @@ describe("handoffDecision: never", () => {
     ["an interrupted run", { lastRun: { ...run, state: "interrupted" } }, "last-run-not-completed"],
     ["no size reading", { usedTokens: undefined }, "no-size"],
     ["under the idle size", { usedTokens: 74_999 }, "too-small"],
+    // A fresh session that starts near a threshold is not due again until it grew past its start.
+    [
+      "a fresh session past the backstop, under its start plus the growth",
+      { startTokens: 130_001 },
+      "too-small",
+    ],
+    [
+      "a fresh session past the idle size, under its start plus the growth",
+      { usedTokens: 80_000, startTokens: 54_000 },
+      "too-small",
+    ],
     ["idle off (0) under the backstop", { usedTokens: 80_000, idleTokens: 0 }, "idle-off"],
     [
       "an unknown cache expiry",

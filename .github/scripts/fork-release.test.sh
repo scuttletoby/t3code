@@ -157,6 +157,17 @@ new_upstream
 reset_api
 new_fork v0.1.9
 expect_resolved "resolve: v0.1.9 plus a fork commit is 0.1.9-fork.1" 0.1.9-fork.1
+# The follow config at HEAD (fork-follow-config.sh): its channel where no variable sets one.
+follow_config() { (cd "$root/work" && mkdir -p .github && printf '%s\n' "$1" > .github/fork-follow.json && git add -A && git commit -q -m "fork: follow config"); }
+follow_config '{"version": 1, "channel": "stable"}'
+FORK_FOLLOW_CHANNEL='' expect_resolved "resolve: the follow config's channel applies where no variable sets one" 0.1.9-fork.1
+follow_config '{"version": 1, "channel": "nightly"}'
+FORK_FOLLOW_CHANNEL=stable expect_resolved "resolve: a set FORK_FOLLOW_CHANNEL wins over the follow config" 0.1.9-fork.1
+FORK_FOLLOW_CHANNEL='' expect_refused "resolve: the follow config's nightly channel is the one used" "contains no nightly" "$root/work" resolve
+follow_config '{"version": 1, "channel": "stable", "upstream": "up"}'
+expect_refused "resolve: a follow config it cannot use is refused before anything is read" \
+  'fork-follow.json at HEAD cannot be used: "upstream" must be owner/name' "$root/work" resolve
+new_fork v0.1.9
 fork_tag v0.1.9-fork.1
 fork_tag v0.1.9-fork.x
 expect_resolved "resolve: the next build counts the fork's numbered tags" 0.1.9-fork.2

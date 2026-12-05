@@ -7,24 +7,27 @@ machine gets work as soon as its facts fit.
 
 Placement starts **off**, and then T3 works as upstream's does: an agent names a machine, or the work
 runs here. Fork issue #883 tracks the rows. The settings reference is
-[`server.placement`](README.md#serverplacement) and [`server.placementNeeds`](README.md#serverplacementneeds).
+[`server.placement`](settings/server.placement.md) and [`server.placementNeeds`](settings/server.placementNeeds.md).
 
 ## What is built
 
-| Row | What it does                                                                                                      | State                       |
-| --- | ----------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| P1  | A task a linked machine sends here passes this machine's agent slots and usage pacing; a refusal has a typed code | built                       |
-| P2  | The `placement` and `placementNeeds` settings                                                                     | built                       |
-| P3  | `t3_environment_read` returns each machine's facts                                                                | built                       |
-| P4  | A facts command per machine, with example scripts                                                                 | built                       |
-| P5  | The rule engine: hard rules H1 to H9, then upstream's ranking                                                     | built                       |
-| P6  | `advise`: the `delegate_task` reply says where a worktree child would run and why                                 | built                       |
-| P7  | A worktree child runs on the picked machine, from a pushed commit                                                 | not yet                     |
-| P8  | `enforce`: the pick is stored, and only a typed refusal moves the task to the next machine                        | not yet (reads as `advise`) |
-| P9  | The Settings panel (Fork page, "Where delegated work runs") and this page                                         | built                       |
+| Row | What it does                                                                                                      | State |
+| --- | ----------------------------------------------------------------------------------------------------------------- | ----- |
+| P1  | A task a linked machine sends here passes this machine's agent slots and usage pacing; a refusal has a typed code | built |
+| P2  | The `placement` and `placementNeeds` settings                                                                     | built |
+| P3  | `t3_environment_read` returns each machine's facts                                                                | built |
+| P4  | A facts command per machine, with example scripts                                                                 | built |
+| P5  | The rule engine: hard rules H1 to H9, then upstream's ranking                                                     | built |
+| P6  | `advise`: the `delegate_task` reply says where a worktree child would run and why                                 | built |
+| P7  | A worktree child runs on the picked machine, from a pushed commit                                                 | built |
+| P8  | `enforce`: the pick is stored, and only a typed refusal moves the task to the next machine                        | built |
+| P9  | The Settings panel (Fork page, "Where delegated work runs") and this page                                         | built |
 
-So today placement **advises**: the reply to each new `delegate_task` names a machine and gives
-the reasons, and the task still runs where it would without placement.
+In `advise` the reply to each new `delegate_task` names a machine and gives the reasons, and the
+task still runs where it would without placement. In `enforce` a worktree child whose call names no
+machine is sent to that machine (full-access links only, from the parent's pushed commit); the pick
+is stored so a retry goes to the same machine, and the next machine is tried only after a typed
+refusal there (`slots_full`, `usage_pacing_hold`).
 
 ## Set up a machine
 

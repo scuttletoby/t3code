@@ -14,12 +14,14 @@
                                   than AGE (seconds, 30m, 2h, 1d), each with its owner and age; needs no settings
   heavy docker-label [--value]    the owner label for a container a test starts, so heavy (when its command ends)
                                   and the sweep can remove it (--owner-pid PID: the long-lived test process; README)
-  heavy --kind <name> [--mb N] [--wait S] [--] <command> [args...]
+  heavy --kind <name> [--mb N] [--wait S] [--stall S] [--step KEY] [--] <command> [args...]
                                   the same, but first wait in the memory queue until the job's memory fits and
                                   the capacity rule admits it (lib/heavy_queue.py; exit 76 after --wait seconds,
-                                  default 7200, with the
+                                  default 7200, or after --stall seconds without progress in position or room, with the
                                   line "heavy: gave up after waiting" on stderr: a command that exits 76 by itself
-                                  has no such line)
+                                  has no such line). Dotted names A.B use the capacity rule kind of A while keeping
+                                  their own peak history under A.B. A step (--step, else the command line) that exited
+                                  0 before reserves its own learned peak, a new step the kind's
   heavy --measure <kind> [--] <command> [args...]
                                   the same, and record the job's peak memory under <kind> for `heavy capacity`
                                   (lib/heavy_measure.py; a --kind job is recorded under its kind too)
@@ -199,13 +201,20 @@ def own_cgroup():
     return cgroup_of('self')
 
 
+def heavy_scope_of(cgroup, slice_cg):
+    """The scope heavy made that `cgroup` is (a heavy-*.scope right below the slice's cgroup), else None. One rule with
+    lib/heavy_facts.py heavy_scope_of (its own job's credit): tests/facts.test.py OneScopeRule checks they agree (the
+    same body, and the same answers); plain heavy loads no kit module, so this copy stays."""
+    if not cgroup or not slice_cg:
+        return None
+    parent, _, leaf = cgroup.rpartition('/')
+    return leaf if parent == slice_cg and leaf.startswith('heavy-') and leaf.endswith('.scope') else None
+
+
 def in_heavy_scope(slice_cg):
-    """True inside a scope a heavy made in this slice (not a service or another tool's scope in the slice)."""
-    own = own_cgroup()
-    if not slice_cg or not own:
-        return False
-    parent, _, leaf = own.rpartition('/')
-    return parent == slice_cg and leaf.startswith('heavy-') and leaf.endswith('.scope')
+    """True inside a scope a heavy made in this slice (not a service or another tool's scope in the slice, not a
+    cgroup below a scope)."""
+    return heavy_scope_of(own_cgroup(), slice_cg) is not None
 
 
 def unit_name(cmd, keep):
@@ -992,10 +1001,13 @@ def run(argv, cfg, job=None):
         try:
             queue = queue_for(hq, cfg, systemctl, slice_cg, limits, capacity=capacity)
             hq.check_kind(job['kind'])
-            mb, _how = queue.reservation(job['kind'], job['mb'])
+            # the job's step (its own learned peak; a new step gets the kind's value): --step, else its command line
+            step = hq.check_step(job['step']) if job.get('step') is not None else hq.step_key(argv)
+            mb, _how = queue.reservation(job['kind'], job['mb'], step=step)
             # admitted: INT/TERM/HUP stay blocked from here until run_scope takes them, so one that comes just after
             # the admission is no traceback; one that came already stops heavy here, before the command starts
-            ticket = queue.enter(job['kind'], mb, unit, os.path.basename(argv[0]), job['wait'], keep_blocked=True)
+            ticket = queue.enter(job['kind'], mb, unit, os.path.basename(argv[0]), job['wait'], keep_blocked=True,
+                                 step=step, stall_s=job.get('stall'))
             hq.stopped_already()
         except OSError as e:
             say(f'memory queue: {e}; not running {argv[0]}')
@@ -1147,15 +1159,14 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
         if pids is None and not cg:
             unchecked(f'{signal.Signals(got).name}: ', unit)
         text = describe(pids) if pids else ''       # names now: the processes are gone after the stop
+        if sampler is not None:         # stop now: the peak of the last look before the scope stop, so a heavy killed
+            sampler.record_soon()       # during the stop still leaves it (no status yet; a stopped run only raises)
         left = stop_scope(systemctl, unit, cg, grace) if cg else []
         try:
             os.kill(child.pid, signal.SIGKILL)      # whatever happened to the scope, never leave the command behind
         except OSError:
             pass
         _, status = os.waitpid(child.pid, 0)
-        if sampler is not None:         # stop now: after the scope stop, and only a short try for the queue lock
-            sampler.status = status
-            sampler.record_soon()
         name = signal.Signals(got).name
         if text:
             say(f'{name}: stopped {text}')
@@ -1262,23 +1273,22 @@ def self_check():
 
 
 def kit_module(name):
-    """lib/<name>.py of this kit, loaded only when a verb or option needs it (plain heavy never does)."""
-    import importlib.machinery, importlib.util
-    kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-    path = os.path.join(kit, 'lib', name + '.py')
-    loader = importlib.machinery.SourceFileLoader(name, path)
-    spec = importlib.util.spec_from_loader(name, loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
+    """lib/<name>.py of this kit, loaded only when a verb or option needs it (plain heavy never does), by the kit's
+    one loader (lib/kit_load.py, #800 item 5)."""
+    lib = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib')
+    sys.path[:] = [lib] + [p for p in sys.path if p != lib]
+    if os.path.dirname(getattr(sys.modules.get('kit_load'), '__file__', None) or '') != lib:
+        sys.modules.pop('kit_load', None)   # another kit copy's (a test's copy, in one process): this kit's own
+    import kit_load
+    return kit_load.load(name, f'lib/{name}.py', __file__)
 
 
 def job_options(argv):
-    """(--kind/--mb/--wait/--measure as a dict, or None without them, or 'usage'; the rest of argv). --mb needs
-    --kind; --measure works alone (no queue) or with --kind (another kind for the record); --wait alone is how long
-    a job without --kind waits for capacity."""
+    """(--kind/--mb/--wait/--stall/--measure/--step as a dict, or None without them, or 'usage'; the rest of argv).
+    --mb, --stall and --step need --kind; --measure works alone (no queue) or with --kind (another kind for the
+    record); --wait alone is how long a job without --kind waits for capacity."""
     opts, rest = {}, list(argv)
-    while rest and rest[0].split('=', 1)[0] in ('--kind', '--mb', '--wait', '--measure'):
+    while rest and rest[0].split('=', 1)[0] in ('--kind', '--mb', '--wait', '--stall', '--measure', '--step'):
         key, eq, value = rest.pop(0).partition('=')
         if not eq:
             if not rest:
@@ -1289,19 +1299,24 @@ def job_options(argv):
         opts[key] = value
     if not opts:
         return None, argv
-    # --mb needs --kind; --measure and --wait (how long a job without --kind waits for capacity, #866) work alone
+    # --mb, --stall and --step need --kind; --measure and --wait (capacity wait, #866) work alone
     if not rest or ('--kind' not in opts and not set(opts) <= {'--measure', '--wait'}):
         return 'usage', argv
     try:
         mb = int(opts.get('--mb', 3072))
         wait = float(opts.get('--wait', DEFAULT_WAIT))
+        stall = float(opts['--stall']) if '--stall' in opts else None
     except ValueError:
         return 'usage', argv
-    if not 64 <= mb <= 1 << 20 or not 0 <= wait <= 7 * 86400:
+    if not 64 <= mb <= 1 << 20 or not 0 <= wait <= 7 * 86400 or (stall is not None and not 0 < stall <= 7 * 86400):
         return 'usage', argv
     job = {'kind': opts.get('--kind'), 'mb': mb, 'wait': wait}
+    if stall is not None:
+        job['stall'] = stall
     if '--measure' in opts:
         job['measure'] = opts['--measure']
+    if '--step' in opts:
+        job['step'] = opts['--step']
     return job, rest
 
 
@@ -1365,7 +1380,8 @@ def main(argv):
         return hm.capacity_main(argv[1:])
     job, argv = job_options(argv)
     if job == 'usage':
-        print('usage: heavy --kind <name> [--mb N] [--wait SECONDS] [--measure <kind>] [--] <command> [args...]\n'
+        print('usage: heavy --kind <name> [--mb N] [--wait SECONDS] [--stall SECONDS] [--measure <kind>] [--step KEY] '
+              '[--] <command> [args...]\n'
               '       heavy --measure <kind> [--] <command> [args...]', file=sys.stderr)
         return 2
     if argv[:1] == ['--']:

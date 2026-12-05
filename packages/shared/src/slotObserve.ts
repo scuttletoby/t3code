@@ -4,6 +4,7 @@
  * `SlotObserver.ts`) passes the facts it read; nothing here reads a clock or the machine.
  */
 import type { SlotRuleObservation } from "@t3tools/contracts/waitFor";
+import * as Effect from "effect/Effect";
 
 import {
   capacityDecision,
@@ -16,6 +17,7 @@ import {
   type CapacityRule,
   type PressureState,
 } from "./capacityRule.ts";
+import agentUnits from "./capacity/agent-units.json" with { type: "json" };
 
 export type SlotAnswer = "allow" | "refuse";
 export type SlotReadings = SlotRuleObservation["readings"];
@@ -41,9 +43,11 @@ export function observeSlotAnswers(
     readonly today: ReadonlyArray<SlotAnswer>;
     readonly previous: PressureState;
     readonly nowMs: number;
+    /** The capacity kind of every ask in this call (`kindOfRole`); absent or unknown: a writer. */
+    readonly kind?: string | undefined;
   },
 ): { readonly decisions: ReadonlyArray<CapacityDecision>; readonly pressure: PressureState } {
-  const kind = rule.unknownKinds.other;
+  const kind = input.kind ?? rule.unknownKinds.other;
   const facts = input.facts ?? NO_FACTS;
   // A copy that grows by each allow; `null` (unread) stays unread.
   const pieces: Array<CapacityPiece> | null = Array.isArray(facts.pieces)
@@ -52,12 +56,15 @@ export function observeSlotAnswers(
   let pressure = input.previous;
   const decisions: Array<CapacityDecision> = [];
   for (const today of input.today) {
-    const decision = capacityDecision(rule, {
-      facts: { ...facts, pieces: pieces === null ? null : [...pieces] },
-      ask: { kind },
-      previous: pressure,
-      nowMs: input.nowMs,
-    });
+    const decision = readOnlyGate(
+      facts,
+      capacityDecision(rule, {
+        facts: { ...facts, pieces: pieces === null ? null : [...pieces] },
+        ask: { kind },
+        previous: pressure,
+        nowMs: input.nowMs,
+      }),
+    );
     decisions.push(decision);
     pressure = decision.pressure;
     if (today === "allow" && pieces !== null) pieces.push({ kind, demandMb: null });
@@ -102,6 +109,94 @@ export const WRITER_KIND = "agent-writer";
  */
 export const kindOfRole = (role: string | undefined): string =>
   role === "research" || role === "review" || role === "design" ? LIGHT_KIND : WRITER_KIND;
+
+/** The read-only gate's floor for available memory and for free swap (the fork's machine rule). */
+const READ_ONLY_FLOOR_MB = 1024;
+
+/**
+ * The read-only gate: a read-only start (`LIGHT_KIND`) the rule refused only for the level
+ * ("elevated") starts while available memory and free swap are both at `READ_ONLY_FLOOR_MB` and its
+ * cost fits the rule's budget (available less margin, owed and reserved). Writers, unknown kinds,
+ * "severe", unreadable readings, a ceiling and no swap keep the rule's answer.
+ */
+function readOnlyGate(facts: CapacityFacts, decision: CapacityDecision): CapacityDecision {
+  if (decision.admit || decision.kind !== LIGHT_KIND || decision.reason !== "elevated") {
+    return decision;
+  }
+  const { freeMb, marginMb, owedMb, reservedMb } = decision;
+  if (freeMb === null || marginMb === null || owedMb === null || reservedMb === null) {
+    return decision;
+  }
+  const swap = facts.swap;
+  const swapFreeMb =
+    typeof swap === "object" &&
+    swap !== null &&
+    Number.isFinite(swap.freeMb) &&
+    Number.isFinite(swap.totalMb) &&
+    swap.freeMb <= swap.totalMb
+      ? Math.floor(swap.freeMb)
+      : 0;
+  const availableMb = freeMb + marginMb + owedMb + reservedMb;
+  if (swapFreeMb < READ_ONLY_FLOOR_MB || availableMb < READ_ONLY_FLOOR_MB) return decision;
+  // At "elevated" the rule stopped before the budget, the only check left for a light agent; its
+  // floor was already tried.
+  return decision.costMb <= freeMb
+    ? { ...decision, admit: true, reason: "read-only" }
+    : { ...decision, reason: "budget" };
+}
+
+/** T3's scope unit names: `t3code-<name>-<8 hex>.scope` (`process/agentScope.ts`). */
+const SCOPE_UNIT = /^t3code-(.+)-[0-9a-f]{8}\.scope$/;
+
+/**
+ * The `<name>` part of the scope unit for `name` of capacity `kind`: an agent of
+ * `capacity/agent-units.json` gets its kind's tag (`claude-writer`), so the host kit learns each
+ * kind from the units alone. Anything else (a terminal, no kind) keeps its plain name: no run.
+ */
+export function agentUnitName(name: string, kind: string | undefined): string {
+  if (kind === undefined || !agentUnits.agents.includes(name)) return name;
+  const tag = Object.entries(agentUnits.kinds).find(([, unitKind]) => unitKind === kind)?.[0];
+  return tag === undefined ? name : `${name}-${tag}`;
+}
+
+/**
+ * What a scope unit's name says: `name` is what launched it (`claude`, `terminal`), `kind` the
+ * capacity kind of a tagged agent unit (`agentUnitName`), else null (never a learned run). Not a
+ * T3 scope unit: null. The host kit's twin is `heavy_facts.agent_unit` (agent-learning.json).
+ */
+export function readAgentUnit(
+  unit: string,
+): { readonly name: string; readonly kind: string | null } | null {
+  const name = SCOPE_UNIT.exec(unit)?.[1];
+  if (name === undefined) return null;
+  for (const agent of agentUnits.agents) {
+    for (const [tag, kind] of Object.entries(agentUnits.kinds)) {
+      if (name === `${agent}-${tag}`) return { name: agent, kind };
+    }
+  }
+  return { name, kind: null };
+}
+
+/**
+ * The kinds the slot gate gave threads' agents (`AgentScopeShape.markKind`), for the unit names of
+ * their scopes (`agentUnitName`). process/agentScope.ts keeps one per service: only an agent's own
+ * scope (a thread's, not shared) carries its kind, as a shared one serves threads of any kind.
+ */
+export function makeAgentUnitKinds() {
+  const kindByThread = new Map<string, string>();
+  return {
+    markKind: (threadId: string, kind: string | undefined): Effect.Effect<void> =>
+      Effect.sync(() => {
+        if (kind === undefined) kindByThread.delete(threadId);
+        else kindByThread.set(threadId, kind);
+      }),
+    unitName: (name: string, threadId: string | undefined, shared: boolean | undefined): string =>
+      agentUnitName(
+        name,
+        threadId === undefined || shared === true ? undefined : kindByThread.get(threadId),
+      ),
+  };
+}
 
 /** Swap with less free than this (percent of swap) that is also filling trips the fallback. */
 const SWAP_FULL_FREE_PERCENT = 10;
@@ -344,21 +439,10 @@ export interface AgentPeaksRead {
  */
 export function decodeAgentPeaks(rule: CapacityRule, text: string): AgentPeaksRead {
   const none = (newer: boolean): AgentPeaksRead => ({ peaks: {}, newer });
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    return none(false);
-  }
+  const value = parseJson(text);
   if (typeof value !== "object" || value === null) return none(false);
   const file = value as { readonly version?: unknown; readonly peaks?: unknown };
-  if (
-    typeof file.version === "number" &&
-    Number.isInteger(file.version) &&
-    file.version > AGENT_PEAKS_FILE_VERSION
-  ) {
-    return none(true);
-  }
+  if (isNewerVersion(file.version)) return none(true);
   if (file.version !== AGENT_PEAKS_FILE_VERSION) return none(false);
   if (typeof file.peaks !== "object" || file.peaks === null || Array.isArray(file.peaks)) {
     return none(false);
@@ -373,6 +457,34 @@ export function decodeAgentPeaks(rule: CapacityRule, text: string): AgentPeaksRe
     }
   }
   return { peaks, newer: false };
+}
+
+/**
+ * A newer server wrote this agent peaks file (a higher version), so it is left as it is. The server
+ * reads it again before each write, so a newer server's file written after this one started is
+ * never written over either (up to the moment between that read and the write).
+ */
+export function isNewerAgentPeaksFile(text: string): boolean {
+  const value = parseJson(text);
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    isNewerVersion((value as { readonly version?: unknown }).version)
+  );
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+function isNewerVersion(version: unknown): boolean {
+  return (
+    typeof version === "number" && Number.isInteger(version) && version > AGENT_PEAKS_FILE_VERSION
+  );
 }
 
 /**
@@ -660,15 +772,18 @@ export function enforceDecision(rule: CapacityRule, input: EnforceInput): Capaci
   ];
   const facts = input.facts;
   const ceilings = enforceCeilings(rule, facts?.cpuCores, input.state.fallback.on, input.tier);
-  const decision = capacityDecision(
-    { ...levelRule(rule, input.strictBefore ?? input.settledBefore), ceilings },
-    {
-      facts: facts === null ? NO_FACTS : { ...facts, pieces },
-      ask: { kind: input.ask },
-      learned,
-      previous: input.previous,
-      nowMs: input.nowMs,
-    },
+  const decision = readOnlyGate(
+    facts ?? NO_FACTS,
+    capacityDecision(
+      { ...levelRule(rule, input.strictBefore ?? input.settledBefore), ceilings },
+      {
+        facts: facts === null ? NO_FACTS : { ...facts, pieces },
+        ask: { kind: input.ask },
+        learned,
+        previous: input.previous,
+        nowMs: input.nowMs,
+      },
+    ),
   );
   if (decision.reason !== "unreadable") return decision;
   // Nothing whole to read: counted agents only, against the floor and then the fixed ceiling.

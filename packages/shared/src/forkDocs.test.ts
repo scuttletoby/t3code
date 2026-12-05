@@ -1,17 +1,18 @@
 // @effect-diagnostics nodeBuiltinImport:off - reads the fork's docs from the repository.
 /// <reference types="vite-plus/client" />
 
-// Fork: the fork's settings docs follow the one pin table (forkDefaults.ts), so a new fork setting
-// without a docs row, or a docs row for a setting that does not exist, fails here. The fork's changes
-// list is checked by .github/scripts/fork-changes-list.test.cjs (Fork tests' `workflows` job), so a pull
-// request that changes only fork-owned files skips this app job.
+// Fork: the settings pages (docs/fork/settings/<id>.md, one per setting so pull requests never edit the
+// same lines) follow the one pin table (forkDefaults.ts): a setting without its page, or a page for none,
+// fails here. The changes list is checked by .github/scripts/fork-changes-list.test.cjs (Fork tests'
+// `workflows` job), so a pull request that changes only fork-owned files skips this app job.
 import { FORK_SETTING_DEFAULTS, type ForkSettingDefault } from "@t3tools/contracts/forkDefaults";
 import * as NodeFS from "node:fs";
 import { describe, expect, it } from "vite-plus/test";
 
-const repoFile = (path: string) =>
-  NodeFS.readFileSync(new URL(`../../../${path}`, import.meta.url), "utf8");
+const repoUrl = (path: string) => new URL(`../../../${path}`, import.meta.url);
+const repoFile = (path: string) => NodeFS.readFileSync(repoUrl(path), "utf8");
 
+const SETTINGS_DIR = "docs/fork/settings";
 const README = repoFile("docs/fork/README.md");
 
 const rowId = (row: ForkSettingDefault) => `${row.scope}.${row.key}`;
@@ -19,72 +20,47 @@ const pinned = FORK_SETTING_DEFAULTS.map(rowId).toSorted();
 const byId = new Map(FORK_SETTING_DEFAULTS.map((row) => [rowId(row), row] as const));
 
 /** A setting as the docs write it: `server.<key>`, `projectOverride.<key>` or `client.<key>`. */
-const SETTING_ID = /`((?:server|projectOverride|client)\.[A-Za-z0-9]+)`/gu;
+const SETTING_ID = /^(?:server|projectOverride|client)\.[A-Za-z0-9]+$/u;
 
-/** The lines of one `## ` section, without its heading. */
-function section(markdown: string, heading: string): ReadonlyArray<string> {
-  const lines = markdown.split("\n");
-  const start = lines.indexOf(`## ${heading}`);
-  if (start === -1) throw new Error(`docs/fork/README.md has no "## ${heading}" section`);
-  const end = lines.findIndex((line, index) => index > start && line.startsWith("## "));
-  return lines.slice(start + 1, end === -1 ? undefined : end);
-}
-
-interface TableRow {
-  readonly line: string;
-  readonly cells: ReadonlyArray<string>;
-}
-
-/** Body rows of the first table in `lines` (no header, no separator). */
-function tableRows(lines: ReadonlyArray<string>): ReadonlyArray<TableRow> {
-  const first = lines.findIndex((line) => line.startsWith("|"));
-  if (first === -1) return [];
-  const table = lines.slice(first);
-  const last = table.findIndex((line) => !line.startsWith("|"));
-  return table.slice(2, last === -1 ? undefined : last).map((line) => ({
-    line,
-    cells: line
-      .split("|")
-      .slice(1, -1)
-      .map((cell) => cell.trim()),
-  }));
-}
-
-/** The default cell as the README writes it: the settings file's JSON, or "not set". */
-const defaultCell = (row: ForkSettingDefault) =>
+/** The default as a page writes it: the settings file's JSON, or "not set". */
+const defaultText = (row: ForkSettingDefault) =>
   row.default === undefined ? "not set" : `\`${JSON.stringify(row.default)}\``;
 
-const settingRows = tableRows(section(README, "Settings"));
+/** The facts line under a page's title, from its pin. */
+const factsLine = (row: ForkSettingDefault) =>
+  `Default: ${defaultText(row)}, ${row.off ? "which leaves the machine as upstream's" : "which differs from upstream's"}. ` +
+  `Decided in [${row.decidedIn}](https://github.com/scuttletoby/t3code/issues/${row.decidedIn.slice(1)}).`;
 
-describe("fork settings docs (docs/fork/README.md)", () => {
-  it("has one table row for each fork setting and none for anything else", () => {
-    // A row whose first cell names no setting counts as "(no setting)" and fails the comparison.
-    const ids = settingRows.map(
-      (row) => [...row.cells[0]!.matchAll(SETTING_ID)][0]?.[1] ?? row.line,
-    );
-    expect(ids.toSorted()).toEqual(pinned);
+const pages = NodeFS.readdirSync(repoUrl(SETTINGS_DIR))
+  .filter((name) => name !== "README.md")
+  .toSorted();
+
+describe("fork settings docs (docs/fork/settings/)", () => {
+  it("has one page for each fork setting and none for anything else", () => {
+    expect(
+      pages.filter((name) => !name.endsWith(".md") || !SETTING_ID.test(name.slice(0, -3))),
+    ).toEqual([]);
+    expect(pages.map((name) => name.slice(0, -3))).toEqual(pinned);
   });
 
-  it.each(settingRows.map((row) => [row.cells[0]!, row] as const))(
-    "row %s matches its pin",
-    (_label, { cells }) => {
-      const id = [...cells[0]!.matchAll(SETTING_ID)][0]?.[1] ?? "";
-      const row = byId.get(id);
-      expect(row, `no fork setting ${id}`).toBeDefined();
-      if (row === undefined) return;
-      expect(cells[0]).toBe(`[\`${id}\`](#${id.toLowerCase().replace(".", "")})`);
-      expect(cells[1]).toBe(defaultCell(row));
-      expect(cells[2]).toBe(row.off ? "yes" : "no");
-      expect(cells[3]).toBe(
-        `[${row.decidedIn}](https://github.com/scuttletoby/t3code/issues/${row.decidedIn.slice(1)})`,
-      );
-    },
-  );
+  it.each(pinned.filter((id) => pages.includes(`${id}.md`)))("page %s matches its pin", (id) => {
+    const row = byId.get(id)!;
+    const [title, blank, facts] = repoFile(`${SETTINGS_DIR}/${id}.md`).split("\n");
+    expect(title).toBe(`# \`${id}\``);
+    expect(blank).toBe("");
+    expect(facts).toBe(factsLine(row));
+  });
 
-  it("has one section for each fork setting", () => {
-    const headings = section(README, "Each setting")
-      .map((line) => /^### `([^`]+)`$/u.exec(line)?.[1])
-      .filter((id) => id !== undefined);
-    expect(headings.toSorted()).toEqual(pinned);
+  // A pull request from before the split may bring back a row or a section in the README; its
+  // setting belongs on its own page.
+  it("leaves no setting row or section in docs/fork/README.md", () => {
+    const leftovers = README.split("\n").filter((line) =>
+      /^(?:\| \[?`|#{2,4} `)(?:server|projectOverride|client)\.[A-Za-z0-9]+`/u.test(line),
+    );
+    expect(
+      leftovers,
+      `a fork setting's docs go on its own page, ${SETTINGS_DIR}/<scope>.<key>.md (see ${SETTINGS_DIR}/README.md), ` +
+        "not in docs/fork/README.md",
+    ).toEqual([]);
   });
 });

@@ -2,16 +2,21 @@
  * Fork: lens_start's reads on a server (lensStartServer.ts), over a fake `gh`/`git` runner: files at the base ref and
  * a 404, GraphQL pages (missing, capped, pending reviews and comments), GitHub's compare (its cap, a missing or
  * nameless file list), whether a stored child still runs, the after-CI start waiting for its thread's run, and
- * lens_report's post (once, also for a repeat, two at once or a post whose answer was lost).
+ * lens_report's post (once, also for a repeat, two at once or a post whose answer was lost), and lens_arm's gh calls.
  */
+import * as NodeOS from "node:os";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@t3tools/contracts";
 import type { WaitRecord } from "@t3tools/contracts/waitFor";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import { TestClock } from "effect/testing";
 
 import { ServerConfig } from "../../config.ts";
@@ -21,9 +26,14 @@ import * as ProcessRunner from "../../processRunner.ts";
 import * as ProjectEnrichmentService from "../../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import type { WaitMessage } from "../../waits/WaitService.ts";
 import type { LensStartChild } from "./lensStart.ts";
 import { lensStartNamespace, type StartAnswer } from "./lensStartRun.ts";
-import { installLensStartServer, makeLensStartServer } from "./lensStartServer.ts";
+import {
+  installLensStartServer,
+  makeLensStartServer,
+  type LensStartRounds,
+} from "./lensStartServer.ts";
 
 const THREAD = ThreadId.make("thread-orchestrator");
 const CHILD_THREAD = "thread-lens-child";
@@ -61,6 +71,13 @@ const scene = (script: { current: Script }, shells: Map<string, unknown>) =>
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
       getThreadShell: (threadId) => Effect.succeed((shells.get(threadId) ?? null) as never),
+      getShellSnapshot: () =>
+        Effect.succeed({
+          schemaVersion: 1,
+          snapshotSequence: 0,
+          threads: [...shells.values()],
+          archivedThreads: [],
+        } as never),
     }),
     Layer.mock(ProjectService.ProjectService)({
       getShell: () =>
@@ -76,11 +93,16 @@ const scene = (script: { current: Script }, shells: Map<string, unknown>) =>
     ServerConfig.layerTest(process.cwd(), { prefix: "lens-start-server-" }),
   );
 
-const make = (script: Script, shells = new Map<string, unknown>()) => {
+const make = (script: Script, shells = new Map<string, unknown>(), rounds?: LensStartRounds) => {
   const current = { current: script };
   return {
     current,
-    server: makeLensStartServer().pipe(Effect.provide(scene(current, shells))),
+    // The scene lives for the caller's scope: its temp folder goes after the server's work ends, never before it.
+    server: Layer.build(scene(current, shells)).pipe(
+      Effect.flatMap((services) =>
+        makeLensStartServer(rounds).pipe(Effect.provideContext(services)),
+      ),
+    ),
   };
 };
 
@@ -92,13 +114,14 @@ const worldOf = (server: Effect.Success<ReturnType<typeof make>["server"]>) =>
   });
 
 /** One GraphQL page answer: the pull request with `connection`'s nodes. */
-const page = (connection: string, nodes: unknown[], next = false) =>
+const page = (connection: string, nodes: unknown[], next = false, head = HEAD) =>
   JSON.stringify({
     data: {
       repository: {
         pullRequest: {
           state: "OPEN",
-          headRefOid: HEAD,
+          isDraft: false,
+          headRefOid: head,
           baseRefName: "main",
           headRefName: "feat/x",
           [connection]: {
@@ -126,6 +149,30 @@ const node = (body: string, extra: Record<string, unknown> = {}) => ({
 });
 
 it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
+  it.effect(
+    "the helper's temp folder lives for its caller's scope: there after setup, gone once it closes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const folders = fs
+          .readDirectory(NodeOS.tmpdir())
+          .pipe(
+            Effect.map(
+              (names) => names.filter((name) => name.startsWith("lens-start-server-")).length,
+            ),
+          );
+        const before = yield* folders;
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* make(() => ({})).server;
+            // A folder removed here would be made again by a later round step's save, and then nothing removes it.
+            assert.strictEqual(yield* folders, before + 1, "the folder is there after setup");
+          }),
+        );
+        assert.strictEqual(yield* folders, before, "the folder is gone once the scope closes");
+      }),
+  );
+
   it.effect("reads a file at the base ref; a 404 is a missing file, other failures refuse", () =>
     Effect.gen(function* () {
       const asked: Array<ReadonlyArray<string>> = [];
@@ -209,6 +256,43 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
       const missing = yield* world.readPull(7).pipe(Effect.flip);
       assert.include(missing.message, "missing from GitHub's answer");
     }),
+  );
+
+  it.effect(
+    "the comments and the reviews must read one pull request: a lost or moved one refuses",
+    () =>
+      Effect.gen(function* () {
+        // The reviews query no longer finds the pull request the comments query read.
+        const { current, server } = make((_, args) =>
+          connectionOf(args) === "comments"
+            ? { stdout: page("comments", []) }
+            : {
+                code: 1,
+                stderr: "GraphQL: Could not resolve to a PullRequest with the number of 7.",
+              },
+        );
+        const world = yield* worldOf(yield* server);
+        const lost = yield* world.readPull(7).pipe(Effect.flip);
+        assert.include(lost.message, "reviews could not be read");
+        // A push between the two queries: the reviews are of another head.
+        current.current = (_, args) =>
+          connectionOf(args) === "comments"
+            ? { stdout: page("comments", []) }
+            : { stdout: page("reviews", [], false, "c".repeat(40)) };
+        const moved = yield* world.readPull(7).pipe(Effect.flip);
+        assert.include(moved.message, "changed between reading its comments and its reviews");
+        // Marked a draft between two pages of one connection.
+        let pages = 0;
+        current.current = (_, args) => {
+          if (connectionOf(args) === "reviews") return { stdout: page("reviews", []) };
+          pages += 1;
+          const answer = JSON.parse(page("comments", [], pages === 1));
+          if (pages > 1) answer.data.repository.pullRequest.isDraft = true;
+          return { stdout: JSON.stringify(answer) };
+        };
+        const torn = yield* world.readPull(7).pipe(Effect.flip);
+        assert.include(torn.message, "changed while its comments were read");
+      }),
   );
 
   it.effect("a review with more than 100 inline comments refuses rather than read part", () =>
@@ -508,5 +592,696 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
         assert.strictEqual(gh.posts.length, 0);
       }),
     );
+  });
+  describe("lens_arm arms a reviewed head (review rules T5 part 2)", () => {
+    const POSTER = "agent-login";
+    const OLD = "b".repeat(40);
+    const CONFIG = JSON.stringify({
+      required_checks: ["test", "head_check"],
+      head_check: "head_check",
+      bot_logins: [],
+      lens_author_associations: ["OWNER"],
+      override: { prefix: "override for head", author_association: "OWNER" },
+      merge_method: "squash",
+      review: {
+        version: 1,
+        mode: "enforce",
+        rules: [
+          {
+            name: "data",
+            weight: "critical",
+            paths: ["src/storage/**"],
+            lenses: ["data-1", "data-2"],
+          },
+          { name: "code", weight: "normal", paths: ["**"], lenses: ["code"] },
+        ],
+        lenses: {
+          "data-1": { prompt: ".github/lenses/data.md" },
+          "data-2": { prompt: ".github/lenses/data.md" },
+          code: { prompt: ".github/lenses/code.md" },
+          approach: { prompt: ".github/lenses/approach.md" },
+        },
+        min_lenses: { critical: 2, normal: 1, light: 0 },
+        rounds: { approach_at: 3, max: 4, approach_lens: "approach" },
+        findings: true,
+        state_line: true,
+      },
+    });
+    /** GitHub with a code lens read of `read`, the comments T3 posted, and what each gh call asked. */
+    const github = (
+      read: string,
+      required = ["test", "head_check"],
+      bypass: string = "never",
+      classic: Record<string, unknown> | null = null,
+    ) => {
+      const comments: Array<string> = [];
+      const posts: Array<ReadonlyArray<string>> = [];
+      const merges: Array<ReadonlyArray<string>> = [];
+      const asked: Array<ReadonlyArray<string>> = [];
+      /** The head check's runs GitHub lists on the head, and the jobs T3 re-ran. */
+      const checkRuns: Array<Record<string, unknown>> = [];
+      const reruns: Array<ReadonlyArray<string>> = [];
+      /** The workflow of each workflow run (absent: its own), all completed, every job its latest attempt. */
+      const workflowOf = new Map<number, number>();
+      const script: Script = (_, args, stdin) => {
+        asked.push(args);
+        if (args[0] === "api" && args[1] === "user") return { stdout: `${POSTER}\n` };
+        if (args[1]?.includes("/check-runs?")) {
+          return {
+            stdout: JSON.stringify({ total_count: checkRuns.length, check_runs: checkRuns }),
+          };
+        }
+        const workflowRunIds = () => [
+          ...new Set(
+            checkRuns.map((run) =>
+              Number(/\/actions\/runs\/(\d+)\//u.exec(String(run.details_url))?.[1]),
+            ),
+          ),
+        ];
+        if (args[0] === "api" && args[1]?.startsWith("repos/owner/repo/actions/runs?head_sha=")) {
+          const ids = workflowRunIds();
+          return {
+            stdout: JSON.stringify({
+              total_count: ids.length,
+              workflow_runs: ids.map((id) => ({
+                id,
+                workflow_id: workflowOf.get(id) ?? id,
+                status: "completed",
+                run_attempt: 1,
+              })),
+            }),
+          };
+        }
+        const latestJobs = /^repos\/owner\/repo\/actions\/runs\/(\d+)\/jobs\?/u.exec(args[1] ?? "");
+        if (args[0] === "api" && latestJobs !== null) {
+          const jobs = checkRuns
+            .filter((run) =>
+              String(run.details_url).includes(`/actions/runs/${latestJobs[1]}/job/`),
+            )
+            .map((run) => ({ id: run.id }));
+          return { stdout: JSON.stringify({ total_count: jobs.length, jobs }) };
+        }
+        if (args[0] === "api" && args[1] === "repos/owner/repo/pulls/7") {
+          return { stdout: JSON.stringify({ number: 7, head: { sha: HEAD } }) };
+        }
+        if (args.includes("POST") && args.some((arg) => arg.includes("/actions/jobs/"))) {
+          reruns.push(args);
+          return { stdout: "" };
+        }
+        if (args[1]?.startsWith("repos/owner/repo/rules/branches/")) {
+          return {
+            stdout: JSON.stringify([
+              {
+                type: "required_status_checks",
+                ruleset_source_type: "Repository",
+                ruleset_id: 41,
+                parameters: { required_status_checks: required.map((context) => ({ context })) },
+              },
+            ]),
+          };
+        }
+        if (args[1] === "repos/owner/repo/rulesets/41") {
+          return { stdout: JSON.stringify({ id: 41, current_user_can_bypass: bypass }) };
+        }
+        if (args[1] === "repos/owner/repo/branches/main") {
+          return {
+            stdout: JSON.stringify({
+              name: "main",
+              protected: true,
+              ...(classic === null ? {} : { protection: { required_status_checks: classic } }),
+            }),
+          };
+        }
+        if (args[0] === "pr" && args[1] === "merge") {
+          merges.push(args);
+          return {};
+        }
+        if (args.includes("POST")) {
+          posts.push(args);
+          comments.push((JSON.parse(stdin ?? "{}") as { body: string }).body);
+          return {
+            stdout: JSON.stringify({
+              id: 9,
+              node_id: "IC_9",
+              html_url: "https://example.test/pull/7#c9",
+            }),
+          };
+        }
+        const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+        if (path.includes("/contents/")) return { stdout: CONFIG };
+        if (path.includes("/compare/")) {
+          return {
+            stdout: JSON.stringify({ files: [{ filename: "src/x.ts", status: "modified" }] }),
+          };
+        }
+        if (connectionOf(args) === "reviews") return { stdout: page("reviews", []) };
+        const answer = JSON.parse(
+          page("comments", [
+            node(
+              `lens: code · reviewer: x · read at: ${read}\nstate: fine\nblocker: none\nmajor: none`,
+              {
+                createdAt: "2026-11-22T12:00:00Z",
+              },
+            ),
+            ...comments.map((body) =>
+              node(body, {
+                createdAt: "2026-11-22T12:05:00Z",
+                author: { login: POSTER, __typename: "User" },
+              }),
+            ),
+          ]),
+        );
+        return { stdout: JSON.stringify(answer) };
+      };
+      return { comments, posts, merges, asked, checkRuns, reruns, workflowOf, script };
+    };
+    /** The orchestrator's own thread: a top-level one no other agent drives. */
+    const orchestrator = () =>
+      new Map<string, unknown>([
+        [
+          THREAD,
+          {
+            id: THREAD,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: THREAD },
+          },
+        ],
+      ]);
+    const MERGE = ["pr", "merge", "7", "--repo", "owner/repo", "--auto", "--squash"];
+
+    it.effect("a head the lens read: auto-merge pinned to it with gh, nothing posted", () =>
+      Effect.gen(function* () {
+        const gh = github(HEAD);
+        const built = yield* make(gh.script, orchestrator()).server;
+        const result = yield* built.arm({ threadId: THREAD, projectId: PROJECT, pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.deepStrictEqual(gh.merges, [[...MERGE, "--match-head-commit", HEAD]]);
+        assert.deepStrictEqual(gh.posts, []);
+        // It asked GitHub what the base requires: the rulesets and the classic protection of main.
+        assert.deepStrictEqual(
+          gh.asked.filter((args) => /\/(rules\/)?branches\//u.test(args[1] ?? "")).map((a) => a[1]),
+          ["repos/owner/repo/rules/branches/main?per_page=100", "repos/owner/repo/branches/main"],
+        );
+        // And the ruleset that requires the checks, for whether T3's login may bypass it.
+        assert.isTrue(gh.asked.some((args) => args[1] === "repos/owner/repo/rulesets/41"));
+      }),
+    );
+
+    it.effect("with a why: the override posted once as an issue comment, then armed", () =>
+      Effect.gen(function* () {
+        const gh = github(OLD);
+        const built = yield* make(gh.script, orchestrator()).server;
+        const call = { threadId: THREAD, projectId: PROJECT, pr: 7, why: "typo fix" };
+        const [first, second] = yield* Effect.all([built.arm(call), built.arm(call)], {
+          concurrency: "unbounded",
+        });
+        assert.strictEqual(first.state, "armed", first.next);
+        assert.strictEqual(second.state, "armed", second.next);
+        assert.deepStrictEqual(gh.comments, [`override for head ${HEAD}: typo fix`]);
+        assert.deepStrictEqual(gh.posts, [
+          ["api", "--method", "POST", "repos/owner/repo/issues/7/comments", "--input", "-"],
+        ]);
+        assert.deepStrictEqual(gh.merges[0], [...MERGE, "--match-head-commit", HEAD]);
+      }),
+    );
+
+    it.effect(
+      "after the override: each workflow's red head_check run on the head is re-run with gh (T5 part 3)",
+      () =>
+        Effect.gen(function* () {
+          const gh = github(OLD);
+          const job = (id: number, workflowRun: number, conclusion: string) => ({
+            id,
+            name: "head_check",
+            status: "completed",
+            conclusion,
+            app: { slug: "github-actions" },
+            check_suite: { id: workflowRun },
+            details_url: `https://github.com/owner/repo/actions/runs/${workflowRun}/job/${id}`,
+          });
+          // Workflow runs 1 and 2 are two workflows; 3 and 4 are two runs of a third, the older one red.
+          gh.checkRuns.push(
+            job(501, 1, "failure"),
+            job(601, 2, "failure"),
+            job(701, 3, "cancelled"),
+            job(801, 4, "success"),
+          );
+          gh.workflowOf.set(3, 300).set(4, 300);
+          const built = yield* make(gh.script, orchestrator()).server;
+          const result = yield* built.arm({
+            threadId: THREAD,
+            projectId: PROJECT,
+            pr: 7,
+            why: "typo fix",
+          });
+          assert.strictEqual(result.state, "armed", result.next);
+          // It asked for every run of the config's head check on the armed head, one page.
+          assert.isTrue(
+            gh.asked.some(
+              (args) =>
+                args[1] ===
+                `repos/owner/repo/commits/${HEAD}/check-runs?check_name=head_check&filter=all&per_page=100`,
+            ),
+          );
+          // One list of the head's workflow runs, read again right before each of the two POSTs, and the latest
+          // jobs of only each workflow's newest red run: none of the superseded or green ones.
+          const listRead = `repos/owner/repo/actions/runs?head_sha=${HEAD}&per_page=100`;
+          assert.strictEqual(gh.asked.filter((args) => args[1] === listRead).length, 3);
+          assert.deepStrictEqual(
+            gh.asked.filter((args) => args[1]?.includes("/jobs?")).map((args) => args[1]),
+            [1, 2].map(
+              (id) => `repos/owner/repo/actions/runs/${id}/jobs?filter=latest&per_page=100`,
+            ),
+          );
+          assert.isFalse(
+            gh.asked.some((args) =>
+              /^repos\/owner\/repo\/actions\/runs\/\d+$/u.test(args[1] ?? ""),
+            ),
+          );
+          // The head is read again with one REST call before the POSTs.
+          assert.isTrue(gh.asked.some((args) => args[1] === "repos/owner/repo/pulls/7"));
+          // The old red run of the third workflow is not re-run: its newer run passed.
+          assert.deepStrictEqual(gh.reruns, [
+            ["api", "--method", "POST", "repos/owner/repo/actions/jobs/501/rerun"],
+            ["api", "--method", "POST", "repos/owner/repo/actions/jobs/601/rerun"],
+          ]);
+          // The re-runs happen only after the merge is armed, and only the override is posted as a comment.
+          const order = gh.asked.map((args) => (args[1] === "merge" ? "merge" : (args[3] ?? "")));
+          assert.isBelow(
+            order.indexOf("merge"),
+            order.indexOf("repos/owner/repo/actions/jobs/501/rerun"),
+          );
+          assert.strictEqual(gh.posts.length, 1);
+        }),
+    );
+
+    it.effect(
+      "a sub-agent's thread arms nothing, stored lens child or not; nor does a thread not found",
+      () =>
+        Effect.gen(function* () {
+          const gh = github(OLD);
+          const shells = orchestrator();
+          // A lens delegate_task started: no lens_start record names it, its own lineage does.
+          shells.set(CHILD_THREAD, {
+            id: CHILD_THREAD,
+            lineage: {
+              parentThreadId: THREAD,
+              relationshipToParent: "subagent",
+              rootThreadId: THREAD,
+            },
+          });
+          const built = yield* make(gh.script, shells).server;
+          for (const threadId of [CHILD_THREAD, "thread-gone"]) {
+            const result = yield* built.arm({
+              threadId: ThreadId.make(threadId),
+              projectId: PROJECT,
+              pr: 7,
+              why: "typo fix",
+            });
+            assert.strictEqual(result.state, "refused", threadId);
+            assert.strictEqual(result.code, "call");
+          }
+          assert.deepStrictEqual([gh.posts, gh.merges], [[], []]);
+        }),
+    );
+
+    it.effect("GitHub does not require head_check on main: nothing posted or armed", () =>
+      Effect.gen(function* () {
+        const gh = github(OLD, ["test"]);
+        const built = yield* make(gh.script, orchestrator()).server;
+        const result = yield* built.arm({
+          threadId: THREAD,
+          projectId: PROJECT,
+          pr: 7,
+          why: "typo fix",
+        });
+        assert.strictEqual(result.code, "gate", result.next);
+        assert.deepStrictEqual([gh.posts, gh.merges], [[], []]);
+      }),
+    );
+
+    it.effect(
+      "head_check required only by a rule T3's login may bypass: nothing posted or armed",
+      () =>
+        Effect.gen(function* () {
+          for (const [bypass, classic] of [
+            ["always", null],
+            ["pull_requests_only", null],
+            // The ruleset binds no head_check; classic protection requires it, but not of admins.
+            ["never", { enforcement_level: "non_admins", contexts: ["head_check"] }],
+          ] as const) {
+            const gh = github(OLD, bypass === "never" ? ["test"] : undefined, bypass, classic);
+            const built = yield* make(gh.script, orchestrator()).server;
+            const result = yield* built.arm({
+              threadId: THREAD,
+              projectId: PROJECT,
+              pr: 7,
+              why: "typo fix",
+            });
+            assert.strictEqual(result.code, "gate", `${bypass}: ${result.next}`);
+            assert.include(result.next, "may bypass");
+            assert.deepStrictEqual([gh.posts, gh.merges], [[], []]);
+          }
+        }),
+    );
+
+    it.effect("classic protection that includes administrators binds T3's login", () =>
+      Effect.gen(function* () {
+        const gh = github(HEAD, ["test"], "never", {
+          enforcement_level: "everyone",
+          contexts: ["head_check"],
+        });
+        const built = yield* make(gh.script, orchestrator()).server;
+        const result = yield* built.arm({ threadId: THREAD, projectId: PROJECT, pr: 7 });
+        assert.strictEqual(result.state, "armed", result.next);
+      }),
+    );
+
+    it.effect("a deleted override is asked for by its id and never posted again", () =>
+      Effect.gen(function* () {
+        const gh = github(OLD);
+        let deleted = false;
+        const script: Script = (command, args, stdin) => {
+          if (args[1] === "repos/owner/repo/issues/comments/9") {
+            return deleted ? { code: 1, stderr: "gh: Not Found (HTTP 404)" } : { stdout: "9" };
+          }
+          if (args[1] === "graphql" && args.some((arg) => arg.includes("minimizeComment"))) {
+            return {
+              stdout: JSON.stringify({
+                data: { minimizeComment: { minimizedComment: { isMinimized: true } } },
+              }),
+            };
+          }
+          // GitHub refuses the merge, so the override stays; then a person deletes it.
+          if (args[0] === "pr" && args[1] === "merge") return { code: 1, stderr: "not allowed" };
+          return gh.script(command, args, stdin);
+        };
+        const built = yield* make(script, orchestrator()).server;
+        const call = { threadId: THREAD, projectId: PROJECT, pr: 7, why: "typo fix" };
+        const first = yield* built.arm(call);
+        assert.strictEqual(first.state, "failed", first.next);
+        assert.strictEqual(gh.comments.length, 1);
+        gh.comments.length = 0;
+        deleted = true;
+        const again = yield* built.arm(call);
+        assert.strictEqual(again.code, "withdrawn", again.next);
+        assert.strictEqual(gh.posts.length, 1);
+      }),
+    );
+
+    describe("a lens report takes the round's next step (review rounds part 2)", () => {
+      const lensChild = {
+        requestId: "lens/owner/repo#7/aaaaaaa/code",
+        key: "code",
+        prs: [{ number: 7, head: HEAD }],
+        taskId: "task-1",
+        childThreadId: CHILD_THREAD,
+        parentThreadId: THREAD,
+        startedAt: "2026-11-22T11:59:30Z",
+      };
+      /** The round step's sends, and a signal once the first is made (the step runs after the report's answer). */
+      const roundsOf = Effect.gen(function* () {
+        const sent: Array<WaitMessage> = [];
+        const first = yield* Deferred.make<void>();
+        const rounds: LensStartRounds = {
+          deliver: (message) =>
+            Effect.sync(() => sent.push(message)).pipe(
+              Effect.andThen(Deferred.succeed(first, undefined)),
+              Effect.as({ type: "delivered" } as const),
+            ),
+        };
+        return { sent, first, rounds };
+      });
+      const report = (built: Effect.Success<ReturnType<typeof make>["server"]>, body: string) =>
+        built.report({
+          threadId: ThreadId.make(CHILD_THREAD),
+          projectId: PROJECT,
+          reviewer: "model-x",
+          pr: 7,
+          body,
+        });
+      /** A thread that links #7 (before the round's lens started, by default): top-level, or a sub-agent of `parent`. */
+      const linked = (
+        id: string,
+        parent: string | null = null,
+        linkedAt = "2026-11-22T11:00:00Z",
+      ) => ({
+        id,
+        lineage: {
+          parentThreadId: parent,
+          relationshipToParent: parent === null ? null : "subagent",
+          rootThreadId: parent ?? id,
+        },
+        pullRequests: [
+          {
+            host: "github.com",
+            repository: "owner/repo",
+            number: 7,
+            url: "https://github.com/owner/repo/pull/7",
+            source: "agent",
+            linkedAt,
+          },
+        ],
+      });
+
+      it.effect(
+        "a clean head on green CI: the orchestrator is told to call lens_arm; nothing armed",
+        () =>
+          Effect.gen(function* () {
+            const gh = github(HEAD);
+            gh.checkRuns.push({
+              id: 801,
+              name: "head_check",
+              status: "completed",
+              conclusion: "success",
+              app: { slug: "github-actions" },
+              check_suite: { id: 4 },
+              details_url: "https://github.com/owner/repo/actions/runs/4/job/801",
+            });
+            const { sent, first, rounds } = yield* roundsOf;
+            const built = yield* make(gh.script, orchestrator(), rounds).server;
+            yield* (yield* worldOf(built)).children.add(lensChild);
+            const answer = yield* report(built, "state: fine\nblocker: none\nmajor: none");
+            assert.strictEqual(answer.type, "posted");
+            yield* Deferred.await(first);
+            assert.deepStrictEqual(
+              sent.map((message) => [message.threadId, message.messageId]),
+              [[THREAD, `review-round-arm:7:${HEAD}:${THREAD}`]],
+            );
+            assert.include(sent[0]?.text, `Call lens_arm for #7 with head ${HEAD}`);
+            assert.deepStrictEqual(gh.merges, []);
+          }),
+      );
+
+      it.effect(
+        "a major on this head: the orchestrator's one linked child gets the fix message",
+        () =>
+          Effect.gen(function* () {
+            const gh = github(OLD);
+            const shells = orchestrator();
+            // The orchestrator and its lens child link the pull request too: neither is the writer.
+            shells.set(THREAD, { ...linked(THREAD), ...(shells.get(THREAD) as object) });
+            shells.set(CHILD_THREAD, linked(CHILD_THREAD, THREAD));
+            shells.set("thread-writer", linked("thread-writer", THREAD));
+            // Threads the orchestrator did not start never count: the lens's own sub-agent, another top-level one.
+            shells.set("thread-lens-helper", linked("thread-lens-helper", CHILD_THREAD));
+            shells.set("thread-elsewhere", linked("thread-elsewhere"));
+            const { sent, first, rounds } = yield* roundsOf;
+            const built = yield* make(gh.script, shells, rounds).server;
+            yield* (yield* worldOf(built)).children.add(lensChild);
+            const answer = yield* report(
+              built,
+              "state: not safe to merge\nblocker: none\nmajor: the cache never expires",
+            );
+            assert.strictEqual(answer.type, "posted");
+            yield* Deferred.await(first);
+            assert.deepStrictEqual(
+              sent.map((message) => message.threadId),
+              ["thread-writer"],
+            );
+            assert.include(sent[0]?.text, "the cache never expires");
+            assert.match(sent[0]?.messageId ?? "", /^review-round-fix:7:a{40}:thread-writer$/u);
+          }),
+      );
+
+      it.effect(
+        "a lens started with plain delegate_task links it after the round began: never the writer",
+        () =>
+          Effect.gen(function* () {
+            const gh = github(OLD);
+            const shells = orchestrator();
+            // The writer has settled (not open); the other lens linked #7 after the round's lens started.
+            shells.set(
+              "thread-plain-lens",
+              linked("thread-plain-lens", THREAD, "2026-11-22T11:59:45Z"),
+            );
+            const { sent, first, rounds } = yield* roundsOf;
+            const built = yield* make(gh.script, shells, rounds).server;
+            yield* (yield* worldOf(built)).children.add(lensChild);
+            const answer = yield* report(
+              built,
+              "state: not safe to merge\nblocker: none\nmajor: the cache never expires",
+            );
+            assert.strictEqual(answer.type, "posted");
+            yield* Deferred.await(first);
+            assert.deepStrictEqual(
+              sent.map((message) => message.threadId),
+              [THREAD],
+            );
+            assert.include(sent[0]?.text, "no open thread you started links this pull request");
+          }),
+      );
+
+      it.effect(
+        "only threads the orchestrator did not start link it: the orchestrator relays the fix",
+        () =>
+          Effect.gen(function* () {
+            const gh = github(OLD);
+            const shells = orchestrator();
+            shells.set("thread-lens-helper", linked("thread-lens-helper", CHILD_THREAD));
+            shells.set("thread-elsewhere", linked("thread-elsewhere"));
+            const { sent, first, rounds } = yield* roundsOf;
+            const built = yield* make(gh.script, shells, rounds).server;
+            yield* (yield* worldOf(built)).children.add(lensChild);
+            const answer = yield* report(
+              built,
+              "state: not safe to merge\nblocker: none\nmajor: the cache never expires",
+            );
+            assert.strictEqual(answer.type, "posted");
+            yield* Deferred.await(first);
+            assert.deepStrictEqual(
+              sent.map((message) => message.threadId),
+              [THREAD],
+            );
+            assert.include(sent[0]?.text, "no open thread you started links this pull request");
+          }),
+      );
+
+      it.effect("a send a restart left pending goes out on start, with no further report", () =>
+        Effect.gen(function* () {
+          const gh = github(HEAD);
+          const { sent, first, rounds } = yield* roundsOf;
+          const key = `review-round-arm:7:${HEAD}`;
+          const pending = {
+            key,
+            idKey: key,
+            projectId: PROJECT,
+            pr: 7,
+            head: HEAD,
+            reporter: CHILD_THREAD,
+            parent: THREAD,
+            role: "parent",
+            to: THREAD,
+            text: "Call lens_arm for #7",
+            fix: null,
+            state: "pending",
+          };
+          yield* Effect.gen(function* () {
+            const config = yield* ServerConfig;
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            yield* fs.makeDirectory(config.stateDir, { recursive: true });
+            yield* fs.writeFileString(
+              path.join(config.stateDir, "review-round-sends.json"),
+              JSON.stringify({ version: 1, sends: [pending] }),
+            );
+            // The server stops (its scope closes) before the state folder goes, as at a real shutdown.
+            yield* Effect.scoped(
+              makeLensStartServer(rounds).pipe(Effect.andThen(Deferred.await(first))),
+            );
+          }).pipe(Effect.provide(scene({ current: gh.script }, orchestrator())));
+          assert.deepStrictEqual(
+            sent.map((message) => [message.threadId, message.messageId]),
+            [[THREAD, `${key}:${THREAD}`]],
+          );
+          // The head was read first: a send for a head that moved would be dropped.
+          assert.isTrue(gh.asked.some((args) => args[1] === "repos/owner/repo/pulls/7"));
+        }),
+      );
+
+      it.effect(
+        "a server stopped half-way through a pending send leaves it pending; the next start sends it",
+        () =>
+          Effect.gen(function* () {
+            const gh = github(HEAD);
+            const key = `review-round-arm:7:${HEAD}`;
+            const pending = {
+              key,
+              idKey: key,
+              projectId: PROJECT,
+              pr: 7,
+              head: HEAD,
+              reporter: CHILD_THREAD,
+              parent: THREAD,
+              role: "parent",
+              to: THREAD,
+              text: "Call lens_arm for #7",
+              fix: null,
+              state: "pending",
+            };
+            const { sent, first, rounds } = yield* roundsOf;
+            // The first server's send never answers: it is under way when the server stops.
+            const entered = yield* Deferred.make<void>();
+            let stopped = false;
+            const hanging: LensStartRounds = {
+              deliver: () =>
+                Deferred.succeed(entered, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.onInterrupt(() =>
+                    Effect.sync(() => {
+                      stopped = true;
+                    }),
+                  ),
+                ),
+            };
+            const stored = yield* Effect.gen(function* () {
+              const config = yield* ServerConfig;
+              const fs = yield* FileSystem.FileSystem;
+              const path = yield* Path.Path;
+              const file = path.join(config.stateDir, "review-round-sends.json");
+              yield* fs.makeDirectory(config.stateDir, { recursive: true });
+              yield* fs.writeFileString(file, JSON.stringify({ version: 1, sends: [pending] }));
+              yield* Effect.scoped(
+                makeLensStartServer(hanging).pipe(Effect.andThen(Deferred.await(entered))),
+              );
+              // Stopped: its send ended with it, and the record still waits.
+              assert.isTrue(stopped, "the stopped server's send was not stopped");
+              const left = JSON.parse(yield* fs.readFileString(file)).sends;
+              // It runs again on the same state folder: the send goes out, once.
+              yield* Effect.scoped(
+                makeLensStartServer(rounds).pipe(Effect.andThen(Deferred.await(first))),
+              );
+              return left;
+            }).pipe(Effect.provide(scene({ current: gh.script }, orchestrator())));
+            assert.deepStrictEqual(
+              stored.map((record: { state: string }) => record.state),
+              ["pending"],
+            );
+            assert.deepStrictEqual(
+              sent.map((message) => [message.threadId, message.messageId]),
+              [[THREAD, `${key}:${THREAD}`]],
+            );
+          }),
+      );
+
+      it.effect("a report no stored child made takes no step: nothing is read or sent", () =>
+        Effect.gen(function* () {
+          const gh = github(HEAD);
+          const { sent, rounds } = yield* roundsOf;
+          const built = yield* make(gh.script, orchestrator(), rounds).server;
+          yield* (yield* worldOf(built)).children.add(lensChild);
+          const answer = yield* built.report({
+            threadId: ThreadId.make("thread-someone-else"),
+            projectId: PROJECT,
+            reviewer: "model-x",
+            pr: 7,
+            body: "state: fine\nblocker: none\nmajor: none",
+          });
+          assert.strictEqual(answer.type, "refused");
+          yield* Effect.yieldNow.pipe(Effect.repeat({ times: 50 }));
+          assert.deepStrictEqual(sent, []);
+          assert.isFalse(gh.asked.some((args) => args[1]?.includes("/check-runs?")));
+        }),
+      );
+    });
   });
 });

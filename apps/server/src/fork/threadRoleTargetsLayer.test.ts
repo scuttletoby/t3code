@@ -5,30 +5,44 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   type OrchestrationV2ThreadShell,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
   ServerSettingsError,
   ServerSettingsPatch,
   type ThreadId,
 } from "@t3tools/contracts";
 import { ForkSettingsWriteError } from "@t3tools/shared/forkSettingsPatch";
 import { assert, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Schema from "effect/Schema";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
+import * as AssistantKeeper from "./assistantKeeper.ts";
 import { ThreadRoleTargets } from "./threadRoleTargets.ts";
 import * as ThreadRoleTargetsLayer from "./threadRoleTargetsLayer.ts";
 
 /** Only the fields the lookup reads; the rest of a shell is never touched. */
 const shell = (
   projectId: string,
-  extra: Partial<Pick<OrchestrationV2ThreadShell, "lineage">> & { delegatedFrom?: unknown } = {},
+  extra: Partial<Pick<OrchestrationV2ThreadShell, "lineage" | "linkOrigin" | "archivedAt">> & {
+    delegatedFrom?: unknown;
+  } = {},
 ): OrchestrationV2ThreadShell =>
   ({
     projectId,
@@ -37,6 +51,7 @@ const shell = (
       relationshipToParent: null,
       rootThreadId: "root" as ThreadId,
     },
+    archivedAt: null,
     ...extra,
   }) as unknown as OrchestrationV2ThreadShell;
 
@@ -70,6 +85,16 @@ const SHELLS: Record<string, OrchestrationV2ThreadShell> = {
   }),
   "thread-delegated": shell("project-1", {
     delegatedFrom: { environmentId: "env-1", threadId: "thread-x", title: "Task" },
+  }),
+  // A thread a link paired below full access started is fenced; a full-access link's is not.
+  "thread-fenced": shell("project-1", {
+    linkOrigin: { sessionId: "session-1", label: "Laptop", access: "read-only" },
+  }),
+  "thread-full-link": shell("project-1", {
+    linkOrigin: { sessionId: "session-2", label: "Desktop", access: "full-access" },
+  }),
+  "thread-archived": shell("project-1", {
+    archivedAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
   }),
 };
 
@@ -132,16 +157,23 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           projectId: "project-1",
           listed: true,
           delegated: false,
+          fenced: false,
+          archived: false,
         });
         assert.deepStrictEqual(yield* find("thread-mcp-launched"), {
           projectId: "project-1",
           listed: true,
           delegated: false,
+          fenced: false,
+          archived: false,
         });
         assert.isTrue((yield* find("thread-forked"))?.listed);
         assert.isFalse((yield* find("thread-subagent"))?.listed);
         assert.isFalse((yield* find("thread-side-chat"))?.listed);
         assert.isTrue((yield* find("thread-delegated"))?.delegated);
+        assert.isTrue((yield* find("thread-fenced"))?.fenced);
+        assert.isFalse((yield* find("thread-full-link"))?.fenced);
+        assert.isTrue((yield* find("thread-archived"))?.archived);
         assert.strictEqual((yield* find("thread-other-project"))?.projectId, "project-2");
       }).pipe(Effect.provide(realTargets)),
     );
@@ -195,6 +227,99 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           /does not exist or is deleted/u,
         );
       }).pipe(Effect.provide(withLookup())),
+    );
+
+    it.effect(
+      "AssistantKeeper.layer saves threadRoles.assistant through the real settings write check",
+      () =>
+        Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const fs = yield* FileSystem.FileSystem;
+          yield* fs.writeFileString(
+            config.settingsPath,
+            JSON.stringify({ assistant: { enabled: true } }),
+          );
+          const created = new Map<string, OrchestrationV2ThreadShell>();
+          const settled = yield* Deferred.make<string>();
+          const settings = yield* ServerSettingsModule.ServerSettingsService;
+          yield* settings.getSettings;
+          const dynamicOrchestrator = Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadShell: (threadId: ThreadId) =>
+              Effect.sync(() => created.get(threadId) ?? null),
+          });
+          const dynamicTargets = ThreadRoleTargetsLayer.layer.pipe(
+            Layer.provide(dynamicOrchestrator),
+          );
+          const mockThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadRecords: (threadId: ThreadId) => {
+              const found = created.get(threadId);
+              return found === undefined
+                ? Effect.fail(
+                    new Orchestrator.OrchestratorProjectionError({
+                      threadId,
+                      cause: new ProjectionStore.ProjectionStoreThreadNotFoundError({ threadId }),
+                    }),
+                  )
+                : Effect.succeed({ thread: found } as never);
+            },
+            dispatch: (command) =>
+              Effect.sync(() => {
+                if (command.type === "thread.create") {
+                  created.set(command.threadId, shell(command.projectId));
+                }
+                return { sequence: 1, storedEvents: [] } as never;
+              }),
+          });
+          const mockFolders = Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/projects",
+            ensureScratchProject: Effect.succeed({
+              projectId: ProjectId.make("project-scratch"),
+            } as never),
+          });
+          const mockRegistry = Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([
+              {
+                instanceId: ProviderInstanceId.make("claudeAgent"),
+                driver: ProviderDriverKind.make("claudeAgent"),
+                enabled: true,
+                availability: "available",
+                models: [
+                  { slug: "claude-opus-5-5", name: "Opus", isDefault: true, isCustom: false },
+                ],
+              } as unknown as ServerProvider,
+            ]),
+          });
+          // Mirror ForkLayers.layerRuntimeServices: provideMerge gives AssistantKeeper ThreadRoleTargets.
+          const keeperLayer = AssistantKeeper.layer.pipe(
+            Layer.provideMerge(dynamicTargets),
+            Layer.provide(Layer.mergeAll(mockThreads, mockFolders, mockRegistry)),
+          );
+          const logger = Logger.layer(
+            [
+              Logger.make((entry) => {
+                const text = Array.isArray(entry.message)
+                  ? entry.message.map(String).join(" ")
+                  : String(entry.message);
+                if (text.startsWith("Assistant keeper")) {
+                  Deferred.doneUnsafe(settled, Effect.succeed(text));
+                }
+              }),
+            ],
+            { mergeWithExisting: false },
+          );
+          const log = yield* Effect.scoped(
+            Effect.gen(function* () {
+              yield* Layer.build(keeperLayer);
+              return yield* Deferred.await(settled);
+            }).pipe(Effect.provide(logger)),
+          );
+          const current = yield* settings.getSettings;
+          assert.strictEqual(current.threadRoles.assistant, "t3-assistant", log);
+          assert.strictEqual(
+            ((yield* readFile).threadRoles as { assistant?: unknown } | undefined)?.assistant,
+            "t3-assistant",
+          );
+        }).pipe(Effect.provide(layerServerSettings())),
     );
   },
 );

@@ -1,0 +1,28 @@
+{
+  "initPermissionMode": "default",
+  "recorded": [
+    {
+      "type": "control_request",
+      "request_id": "0c66af5b-fd84-40f2-8a6d-15f04704986f",
+      "request": {
+        "subtype": "can_use_tool",
+        "tool_name": "Write",
+        "display_name": "Write",
+        "input": {
+          "file_path": "/work/project/notes.txt",
+          "content": "hi"
+        },
+        "description": "notes.txt",
+        "permission_suggestions": [
+          {
+            "type": "setMode",
+            "mode": "acceptEdits",
+            "destination": "session"
+          }
+        ],
+        "server_policy_ask_only": false,
+        "tool_use_id": "toolu_01AiotWAYNZexKtCn7r879h9"
+      }
+    }
+  ]
+}
