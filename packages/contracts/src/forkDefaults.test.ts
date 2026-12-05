@@ -54,15 +54,19 @@ describe("fork setting defaults", () => {
     },
   );
 
-  it("keeps every fork switch off by default but the read-only ones", () => {
-    // Usage refresh and Antigravity limits read usage; agent slots only observe by default (read
-    // only, never decide).
-    // The owner-questions page only changes which page Issues opens (the owner chose it on).
+  it("keeps every fork switch off by default except the decided working-setup defaults", () => {
     expect(FORK_SETTING_DEFAULTS.filter((row) => !row.off).map(rowId)).toEqual([
+      "server.activityProbe",
+      "server.usagePacingGate",
+      "server.waitFor",
+      "server.handoff",
+      "server.reviewRules",
       "server.agentSlots",
       "server.headlessUsageRefreshInterval",
       "server.antigravityUsageLimits",
+      "server.assistant",
       "client.ownerQuestionsPage",
+      "client.workPanelEnabled",
     ]);
   });
 });

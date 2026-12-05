@@ -238,17 +238,18 @@ it.effect("no slot gate, or settings that cannot be read, give no count either",
   }),
 );
 
-it.effect("slots off (an empty or missing settings file) count nothing and limit nothing", () =>
+it.effect("slots off count nothing and limit nothing", () =>
   Effect.gen(function* () {
-    for (const settings of [fromFile({}), fromFile({ agentSlots: { enabled: false } })]) {
-      const { placement } = yield* readFacts({ settings, usage: Effect.die("not asked") });
-      expect(placement).toEqual({
-        labels: [],
-        available: true,
-        reason: EnvironmentFacts.REASON_SLOTS_OFF,
-        factsAt: 0,
-      });
-    }
+    const { placement } = yield* readFacts({
+      settings: fromFile({ agentSlots: { enabled: false } }),
+      usage: Effect.die("not asked"),
+    });
+    expect(placement).toEqual({
+      labels: [],
+      available: true,
+      reason: EnvironmentFacts.REASON_SLOTS_OFF,
+      factsAt: 0,
+    });
   }),
 );
 
@@ -270,7 +271,14 @@ it.effect("a full machine, or one below its memory floor, is not available", () 
       memoryFloorMb: 512,
     });
     const noLimit = yield* readFacts({
-      settings: fromFile({ agentSlots: { enabled: true, maxPerAccount: { codex: 2 } } }),
+      settings: fromFile({
+        agentSlots: {
+          enabled: true,
+          maxPerMachine: 0,
+          minFreeMemoryMb: 0,
+          maxPerAccount: { codex: 2 },
+        },
+      }),
       usage: Effect.succeed({ ...usageOf(1), machine: { used: 1, max: null } }),
     });
     expect(noLimit.placement).toMatchObject({
@@ -418,7 +426,10 @@ it.effect("a full machine whose factsCommand also says no keeps both reasons, sl
 it.effect("slots off, factsCommand says no: not available, the command's reason", () =>
   Effect.gen(function* () {
     const { placement } = yield* readFacts({
-      settings: fromFile({ placement: { factsCommand: "/opt/facts" } }),
+      settings: fromFile({
+        agentSlots: { enabled: false },
+        placement: { factsCommand: "/opt/facts" },
+      }),
       usage: Effect.die("not asked"),
       facts: () => Effect.succeed({ available: false, reason: "factsCommand exited with code 2" }),
     });

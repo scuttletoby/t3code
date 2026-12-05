@@ -18,82 +18,93 @@ import { defaultIs } from "./forkDefaultText.logic";
 
 const MIXED = "The selected environments have different values. Select one environment to edit it.";
 
-export function UpdatesSettings() {
+export function AutomaticUpdatesRow() {
   const searchableSetting = useSearchableSetting();
   const updateSettings = useUpdateScopedSettings();
   const { targets } = useSettingsScope();
   const automatic = useScopedSettings((settings) => settings.automaticUpdates);
-  const quietCommand = useScopedSettings((settings) => settings.automaticUpdatesQuietCommand);
   const automaticMixed = targetsDiffer(targets, (settings) => settings.automaticUpdates);
-  const quietMixed = targetsDiffer(targets, (settings) => settings.automaticUpdatesQuietCommand);
+  return (
+    <SettingsRow
+      serverScoped
+      {...searchableSetting("automatic-updates")}
+      settingKeys={["automaticUpdates"]}
+      mixed={automaticMixed}
+      description={
+        automaticMixed
+          ? MIXED
+          : `On: a boot-service server installs newer fork releases once no thread is working. Off: update manually with t3 update or Update. ${defaultIs("automaticUpdates")}`
+      }
+      resetAction={
+        !automaticMixed && automatic !== DEFAULT_SERVER_SETTINGS.automaticUpdates ? (
+          <SettingResetButton
+            ariaLabel="Reset automatic updates to default"
+            onClick={() =>
+              updateSettings({ automaticUpdates: DEFAULT_SERVER_SETTINGS.automaticUpdates })
+            }
+          />
+        ) : null
+      }
+      control={
+        <Switch
+          mixed={automaticMixed}
+          checked={automaticMixed ? false : automatic}
+          onCheckedChange={(checked) => updateSettings({ automaticUpdates: Boolean(checked) })}
+          aria-label="Update automatically"
+        />
+      }
+    />
+  );
+}
 
+export function AutomaticUpdatesQuietCommandRow() {
+  const searchableSetting = useSearchableSetting();
+  const updateSettings = useUpdateScopedSettings();
+  const { targets } = useSettingsScope();
+  const quietCommand = useScopedSettings((settings) => settings.automaticUpdatesQuietCommand);
+  const quietMixed = targetsDiffer(targets, (settings) => settings.automaticUpdatesQuietCommand);
+  return (
+    <SettingsRow
+      serverScoped
+      {...searchableSetting("automatic-updates-quiet-command")}
+      settingKeys={["automaticUpdatesQuietCommand"]}
+      mixed={quietMixed}
+      description={
+        quietMixed
+          ? MIXED
+          : `A program (its full path) asked before each automatic update; a non-zero exit means not now, so the update waits. Empty: no program is asked. ${defaultIs("automaticUpdatesQuietCommand")}`
+      }
+      resetAction={
+        !quietMixed && quietCommand !== "" ? (
+          <SettingResetButton
+            ariaLabel="Reset quiet check to default"
+            onClick={() => updateSettings({ automaticUpdatesQuietCommand: "" })}
+          />
+        ) : null
+      }
+      control={
+        quietMixed ? null : (
+          <CommitTextField
+            value={quietCommand}
+            ariaLabel="Quiet check before an update"
+            placeholder="/usr/local/bin/quiet-check"
+            onCommit={(text, revert) => {
+              updateSettings({ automaticUpdatesQuietCommand: text.trim() }, { onFailed: revert });
+              return null;
+            }}
+          />
+        )
+      }
+    />
+  );
+}
+
+export function UpdatesSettings() {
   return (
     <SettingsSection id="updates-section" title="Automatic updates">
-      <SettingsRow
-        serverScoped
-        {...searchableSetting("automatic-updates")}
-        settingKeys={["automaticUpdates"]}
-        mixed={automaticMixed}
-        description={
-          automaticMixed
-            ? MIXED
-            : `On: a server that starts with the computer (a boot service) updates itself to the newest fork release once no thread is working. Off: it updates only when you run t3 update or press Update. ${defaultIs("automaticUpdates")}`
-        }
-        resetAction={
-          !automaticMixed && automatic !== DEFAULT_SERVER_SETTINGS.automaticUpdates ? (
-            <SettingResetButton
-              ariaLabel="Reset automatic updates to default"
-              onClick={() =>
-                updateSettings({ automaticUpdates: DEFAULT_SERVER_SETTINGS.automaticUpdates })
-              }
-            />
-          ) : null
-        }
-        control={
-          <Switch
-            mixed={automaticMixed}
-            checked={automaticMixed ? false : automatic}
-            onCheckedChange={(checked) => updateSettings({ automaticUpdates: Boolean(checked) })}
-            aria-label="Update automatically"
-          />
-        }
-      />
+      <AutomaticUpdatesRow />
       <AdvancedSettings targetIds={["automatic-updates-quiet-command"]}>
-        <SettingsRow
-          serverScoped
-          {...searchableSetting("automatic-updates-quiet-command")}
-          settingKeys={["automaticUpdatesQuietCommand"]}
-          mixed={quietMixed}
-          description={
-            quietMixed
-              ? MIXED
-              : `A program (its full path) asked before each automatic update; a non-zero exit means not now, so the update waits. Empty: no program is asked. ${defaultIs("automaticUpdatesQuietCommand")}`
-          }
-          resetAction={
-            !quietMixed && quietCommand !== "" ? (
-              <SettingResetButton
-                ariaLabel="Reset quiet check to default"
-                onClick={() => updateSettings({ automaticUpdatesQuietCommand: "" })}
-              />
-            ) : null
-          }
-          control={
-            quietMixed ? null : (
-              <CommitTextField
-                value={quietCommand}
-                ariaLabel="Quiet check before an update"
-                placeholder="/usr/local/bin/quiet-check"
-                onCommit={(text, revert) => {
-                  updateSettings(
-                    { automaticUpdatesQuietCommand: text.trim() },
-                    { onFailed: revert },
-                  );
-                  return null;
-                }}
-              />
-            )
-          }
-        />
+        <AutomaticUpdatesQuietCommandRow />
       </AdvancedSettings>
     </SettingsSection>
   );
