@@ -462,6 +462,13 @@ RUNNER_TYPED = re.compile(
 RUNNER_BAD_NAME = re.compile(r'(?:PATH|BASH_ENV|ENV|CDPATH|SHELLOPTS|BASHOPTS|IFS|GLOBIGNORE|PS4|BASH_\w*|LD_\w*)$')
 # names in the hook's environment that bash or the loader would load (BASH_FUNC_* and a set CDPATH are checked too)
 RUNNER_BAD_ENV = re.compile(r'(?:BASH_ENV|ENV|SHELLOPTS|BASHOPTS|BASH_FUNC_.*|LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT)$')
+# runner_gh_api (#1727 round 1): gh fills {owner}/{repo}/{branch} and :owner/:repo/:branch (path and -F values) by
+# running git, and that git reads GIT_TRACE2=<file>, GIT_CONFIG_* and ~/.gitconfig's trace2.* (it appends to any
+# file, env.sh included). A word with such a placeholder, or a brace or glob bash may turn into one, gets no pin.
+RUNNER_GH_FILLS = re.compile(r'[{}*?\[]|:(?:owner|repo|branch)', re.I)
+# prefix names (bash hands them to the $(..)) that move gh's config or steer a program gh or git may start:
+# gh's own, git's, XDG dirs, HOME, and D-Bus (the keyring may start a session bus)
+RUNNER_GH_ENV = re.compile(r'(?:^|[ \t])(?:(?:GH|GIT|XDG|DBUS)_\w*|HOME)=')
 
 MARK_CMD = '#owner-approved:actions-disable:'   # + the owner's code (agent_guards.approval)
 # Marks inside a word (private-use characters; the same characters in a command read as hidden text too):
@@ -3194,12 +3201,13 @@ def runner_gh_api(words, prefix, ctx):
     """#1716 follow-up: whether a word list the text may write any file with (ctx 'wrote_by': gh is no data word) is
     `gh api ..` typed as one whole $(..) of the runner prefix (`TOKEN=$(gh api -X POST .../registration-token -q
     .token) ./config.sh`): gh as the first word, found on the absolute-only PATH as root's file (root_tool), no word
-    hidden, no prefix name that moves gh's config (GH_*, XDG_*, HOME), and no gh config alias named `api` (nor one
-    this reader may have missed). `gh api` writes no file a script runs (its flags read files, print, or fill its
-    own cache). What the call does is still judged by the usual rules: a switch-off call in it refuses as anywhere
-    else."""
+    hidden, no gh placeholder (RUNNER_GH_FILLS), no prefix name that moves gh's config or steers what it may start
+    (RUNNER_GH_ENV: bash hands the prefix's names to the $(..)), and no gh config alias named `api` (nor one this
+    reader may have missed). Such a `gh api` starts no program and writes no file a script runs (its flags read
+    files, print, or fill its own cache). What the call does is still judged by the usual rules: a switch-off call
+    in it refuses as anywhere else."""
     if len(words) < 2 or words[0] != 'gh' or words[1] != 'api' or any(hidden(w) for w in words) or \
-            re.search(r'(?:^|[ \t])(?:GH_\w*|XDG_\w*|HOME)=', prefix) or \
+            any(RUNNER_GH_FILLS.search(w) for w in words) or RUNNER_GH_ENV.search(prefix) or \
             not root_tool('gh', ctx['env'].get('PATH', '')):
         return False
     aliases, risky, odd = gh_config(ctx)
