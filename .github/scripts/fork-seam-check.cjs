@@ -1,10 +1,11 @@
 // Usage: [--config-ref <rev>] [--upstream <url> | --no-upstream] <base> <head> | --from-upstream [--after-rebase [--lowered-list <path>]] <upstream> <head>.
 // Refuses <head>'s upstream-file changes beyond the list (.github/fork-seams.json, docs/fork/seams/): a PR uses
-// <base>'s list, and holds each entry its own list changes to upstream (--upstream, else .github/fork-upstream.json).
+// <base>'s list, and holds each entry its own list changes to upstream (--upstream, else .github/fork-follow.json's "upstream").
 // --lowered-list writes the list as one JSON text; --write-list <path> writes one back and prints each path.
 
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
+const { check: checkFollowConfig } = require("./fork-follow-config.cjs");
 
 const CONFIG = ".github/fork-seams.json";
 // Each "files" entry in a file of its own, <ENTRIES><upstream path>.json, so two pull requests that
@@ -17,7 +18,10 @@ const ENTRIES_README = `${ENTRIES}README.md`;
 // fork-*.yml, which fork-follow makes the fork delete (that list cannot name them), the only upstream
 // files a change may delete.
 const REMOVED = ".github/fork-removed-workflows.txt";
-// Upstream's git URL, read from the list's commit (never the pull request's) only for a move to "files".
+// Upstream, read from the list's commit (never the pull request's) only for a move to "files": the
+// follow config's "upstream" (FOLLOW_FILE, the one place a fork names it), or on a commit from before
+// that file the old UPSTREAM_FILE's git URL.
+const FOLLOW_FILE = ".github/fork-follow.json";
 const UPSTREAM_FILE = ".github/fork-upstream.json";
 const REMOVED_PATH = /^\.github\/workflows\/[^/,\s]+\.ya?ml$/;
 const FORK_WORKFLOW = /^\.github\/workflows\/fork-[^/]*\.ya?ml$/;
@@ -1005,15 +1009,37 @@ const upstreamUrlProblem = (url, where) =>
     : `${where}: "url" must be one https:// git URL`;
 
 /**
- * The upstream git URL UPSTREAM_FILE names at `rev`: { url }, or { problem } when `rev` has no
- * such file or it is malformed. Missing is a problem too: the count it allows cannot be skipped.
+ * The upstream git URL `rev` names: { url }, or { problem } when it names none or cannot be read.
+ * Missing is a problem too: the count it allows cannot be skipped. The follow config names it as
+ * owner/name on GitHub; a commit without that file is read from UPSTREAM_FILE as before.
  */
 function upstreamNamedAt(rev) {
+  const text = textAt(rev, FOLLOW_FILE);
+  if (text === undefined) return upstreamFileAt(rev);
+  const at = `${FOLLOW_FILE} at ${rev.slice(0, 12)}`;
+  if (textAt(rev, UPSTREAM_FILE) !== undefined) {
+    return {
+      problem: `${at} names upstream, so ${UPSTREAM_FILE} there must go (one file names upstream: delete ${UPSTREAM_FILE})`,
+    };
+  }
+  const checked = checkFollowConfig(text);
+  if (checked.problem) return { problem: `${at} cannot be used: ${checked.problem}` };
+  const upstream = checked.lines.find((line) => line.startsWith("upstream="));
+  if (upstream === undefined) {
+    return {
+      problem: `${at} names no "upstream" (add "upstream": "owner/name"; by hand, pass --upstream <url>)`,
+    };
+  }
+  return { url: `https://github.com/${upstream.slice("upstream=".length)}.git` };
+}
+
+/** The old way to name upstream, UPSTREAM_FILE's git URL, for a commit from before FOLLOW_FILE. */
+function upstreamFileAt(rev) {
   const text = textAt(rev, UPSTREAM_FILE);
   const at = `${UPSTREAM_FILE} at ${rev.slice(0, 12)}`;
   if (text === undefined) {
     return {
-      problem: `there is no ${at} (add it, naming upstream's https:// git URL; by hand, pass --upstream <url>)`,
+      problem: `there is no ${FOLLOW_FILE} (or old ${UPSTREAM_FILE}) at ${rev.slice(0, 12)} (add ${FOLLOW_FILE} naming "upstream": "owner/name"; by hand, pass --upstream <url>)`,
     };
   }
   let raw;
@@ -1434,13 +1460,18 @@ function parseConfig(text) {
   }
   // Last: the structure above is JSON.parse's reading, which keeps only the last of two equal keys
   // (two pull requests that each add an entry for one file): the other is shown but never applies.
+  refuseDuplicateKey(text);
+  return { files, pending, forkFiles: config.forkFiles ?? [], lost };
+}
+
+/** Throws when an object of `text` (valid JSON) has a key twice (findDuplicateKey). */
+function refuseDuplicateKey(text) {
   const duplicate = findDuplicateKey(text);
   if (duplicate !== undefined) {
     throw new Error(
       `${CONFIG}: duplicate key ${JSON.stringify(duplicate)} (JSON keeps only the last, so the other is shown but never applies): merge them into one entry`,
     );
   }
-  return { files, pending, forkFiles: config.forkFiles ?? [], lost };
 }
 
 /**
@@ -1485,6 +1516,12 @@ function ownListProblem(text, unreadable) {
   if (text === undefined && unreadable === undefined) return `${own}: this change deletes it.`;
   try {
     if (unreadable !== undefined) throw unreadable;
+    // A split list's CONFIG has no "files"; combineList leaves one with a key twice as it is, and
+    // that key, not the missing "files", is what to fix.
+    const config = JSON.parse(text);
+    if (config !== null && typeof config === "object" && !Object.hasOwn(config, "files")) {
+      refuseDuplicateKey(text);
+    }
     parseConfig(text);
     return undefined;
   } catch (error) {
@@ -1671,6 +1708,25 @@ function combineList(text, entries) {
   return { text: `${JSON.stringify(combined, null, 2)}\n`, split: true };
 }
 
+/**
+ * Whether `text` is a list in the one-file layout: a JSON object with "files" and no key twice.
+ * Any other text that combineList left unsplit is malformed, which ownListProblem names.
+ */
+function holdsFiles(text) {
+  try {
+    const config = JSON.parse(text);
+    return (
+      config !== null &&
+      typeof config === "object" &&
+      !Array.isArray(config) &&
+      Object.hasOwn(config, "files") &&
+      findDuplicateKey(text) === undefined
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** The list at `rev` ({ text, split }, see combineList), or undefined when `rev` has no CONFIG. */
 function readList(rev) {
   const text = textAt(rev, CONFIG);
@@ -1703,9 +1759,9 @@ function splitList(text, split) {
 }
 
 /**
- * Writes the list in `listFile` (one JSON text, as --lowered-list writes it) into the working tree
- * in the layout the tree's own list has, and returns every path it wrote or removed (for git add).
- * fork-follow commits a lowered list so.
+ * Writes the list in `listFile` (one JSON text, as --lowered-list writes it) into the checkout in
+ * its own list's layout; returns each path written or removed, for git add (fork-follow). Removes
+ * tracked entry files only: an untracked one there is left alone, as git add could not take it.
  */
 function writeList(listFile, root = ".") {
   const text = fs.readFileSync(listFile, "utf8");
@@ -1713,20 +1769,14 @@ function writeList(listFile, root = ".") {
   const own = fs.readFileSync(`${root}/${CONFIG}`, "utf8");
   const split = !Object.hasOwn(JSON.parse(own), "files");
   const want = splitList(text, split);
-  const have = [];
-  const walk = (dir) => {
-    if (!fs.existsSync(`${root}/${dir}`)) return;
-    for (const item of fs.readdirSync(`${root}/${dir}`, { withFileTypes: true })) {
-      const file = `${dir}${item.name}`;
-      if (item.isDirectory()) walk(`${file}/`);
-      else if (file !== ENTRIES_README) have.push(file);
-    }
-  };
-  if (split) walk(ENTRIES);
+  // The index, not the folder: what the commit holds. A file deleted but not staged is still here.
+  const tracked = new Set(
+    git(["ls-files", "-z", "--", CONFIG, ENTRIES], { cwd: root }).split("\0").filter(Boolean),
+  );
   const touched = [];
-  for (const file of have) {
-    if (want.has(file)) continue;
-    fs.rmSync(`${root}/${file}`);
+  for (const file of tracked) {
+    if (!split || !file.startsWith(ENTRIES) || file === ENTRIES_README || want.has(file)) continue;
+    fs.rmSync(`${root}/${file}`, { force: true });
     touched.push(file);
   }
   // The same JSON in another layout (the formatter's) is left as it is.
@@ -1740,7 +1790,9 @@ function writeList(listFile, root = ".") {
   };
   for (const [file, content] of want) {
     const at = `${root}/${file}`;
-    if (fs.existsSync(at) && same(at, content)) continue;
+    // An untracked file is written and returned even when it already reads the same: else the
+    // commit would miss it.
+    if (tracked.has(file) && fs.existsSync(at) && same(at, content)) continue;
     fs.mkdirSync(at.slice(0, at.lastIndexOf("/")), { recursive: true });
     fs.writeFileSync(at, content);
     touched.push(file);
@@ -1903,9 +1955,12 @@ function check(argv) {
     ? undefined
     : own.error !== undefined
       ? ownListProblem(undefined, own.error)
-      : own.list !== undefined && !own.list.split && readList(configRef).split
+      : own.list !== undefined &&
+          !own.list.split &&
+          holdsFiles(ownList) &&
+          readList(configRef).split
         ? printable(
-            `this change's own ${CONFIG} still holds "files": main keeps each entry in its own file, ${ENTRIES}<upstream path>${ENTRY_SUFFIX}; move each entry there (${ENTRIES_README}).`,
+            `this change's own ${CONFIG} still holds "files": main keeps each entry in its own file, ${ENTRIES}<upstream path>${ENTRY_SUFFIX}. Update the branch from main first; if ${CONFIG} then conflicts, keep main's copy and write each entry this change added or changed to its own file there (${ENTRIES_README}).`,
           )
         : ownListProblem(ownList);
   // A pull request that moves fork lines out of a "pending" file lowers its ceiling in its own
@@ -2280,6 +2335,7 @@ module.exports = {
   sameLines,
   splitList,
   textAt,
+  FOLLOW_FILE,
   UPSTREAM_FILE,
   UPSTREAM_REF,
   upstreamBase,
