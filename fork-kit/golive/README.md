@@ -16,6 +16,7 @@ fork build), with a cold copy of the data first and a way back. It is built in s
 | `back`, `status`  | `lib/golive/back.py`        | the way back (W1-W3); read only: is T3 up and right?         |
 | kept runtime      | `lib/golive/keptruntime.py` | the old build's runtime, kept for W1 (upstream prunes it)    |
 | strays            | `lib/golive/strays.py`      | servers the boot service did not start; their SSH clients    |
+| prune             | `lib/golive/prune.py`       | old copies beyond `keepCopies`, one journaled step each      |
 | `switch`, verify  | `lib/golive/switch.py`      | the move itself, verify, the automatic way back, the guard   |
 | installer         | `sbin/t3-golive-install`    | the version folder, the links, the install record            |
 
