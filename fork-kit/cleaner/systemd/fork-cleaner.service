@@ -6,7 +6,7 @@ ConditionPathExists=/usr/local/libexec/fork-cleaner/current/bin/fork-cleaner
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/fork-cleaner/current/bin/fork-cleaner daily
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/fork-cleaner/current/bin/fork-cleaner daily --hourly
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=2h

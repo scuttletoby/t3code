@@ -4,7 +4,7 @@ No network, no root.
 
   python3 -I -B fork-kit/gardener/tests/checks.test.py
 """
-import datetime, hashlib, json, os, shutil, subprocess, sys, unittest
+import datetime, hashlib, json, os, shutil, subprocess, sys, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1290,6 +1290,76 @@ class ReviewTiers(Check):
             self.assertNotIn('secret words', f.read())
 
 
+class CleanerDaily(Check):
+    """A failed or missing daily run of the cleaner reaches the orchestrator as a finding of the gardener's issue."""
+
+    NOW = 1795867200.0      # 2026-11-28T12:00:00Z
+
+    def setUp(self):
+        super().setUp()
+        self.status = os.path.join(self.tmp, 'daily', 'last.json')
+        self.cmd = os.path.join(self.tmp, 'fork-cleaner')
+        self.env = {'GARDENER_TEST_NOW': str(self.NOW)}
+
+    def opts(self, **kw):
+        return dict({'statusFile': self.status, 'installed': self.cmd}, **kw)
+
+    def wrote(self, hours_ago=2, **fields):
+        os.makedirs(os.path.dirname(self.status), exist_ok=True)
+        at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.NOW - hours_ago * 3600))
+        status = dict({'version': 1, 'at': at, 'mode': 'run', 'exit': 0, 'summary': 'fork-cleaner daily: done',
+                       'unread': []}, **fields)
+        with open(self.status, 'w') as f:
+            json.dump(status, f)
+
+    def test_a_good_recent_run_has_no_finding(self):
+        self.wrote()
+        self.assertEqual(self.run_check('cleaner-daily', self.opts()), [])
+        self.wrote(exit=3)          # compare mode: new-only paths are no failure
+        self.assertEqual(self.run_check('cleaner-daily', self.opts()), [])
+
+    def test_a_refused_run_is_an_error_with_its_reason(self):
+        self.wrote(exit=2, summary='fork-cleaner daily: refuses to delete while an old timer is on: old-prune.timer')
+        found = self.run_check('cleaner-daily', self.opts())
+        self.assertEqual(self.ids(found), ['cleaner-daily.failed'])
+        self.assertEqual(found[0]['severity'], 'error')
+        self.assertIn('exit 2', found[0]['text'])
+        self.assertIn('old-prune.timer', found[0]['text'])
+        self.assertIn('journalctl --user -u fork-cleaner', found[0]['fix'])
+
+    def test_a_failed_run_names_what_it_could_not_read(self):
+        self.wrote(exit=1, summary='fork-cleaner daily: exit 1: something failed',
+                   unread=['  could not read /work/a (Permission denied)', '  half deleted /work/b'])
+        found = self.run_check('cleaner-daily', self.opts())
+        self.assertEqual(self.ids(found), ['cleaner-daily.failed'])
+        self.assertIn('/work/a (Permission denied)', found[0]['text'])
+        self.assertIn('half deleted /work/b', found[0]['text'])
+
+    def test_an_old_status_is_late(self):
+        self.wrote(hours_ago=31)
+        found = self.run_check('cleaner-daily', self.opts())
+        self.assertEqual(self.ids(found), ['cleaner-daily.late'])
+        self.assertEqual(self.run_check('cleaner-daily', self.opts(maxAgeHours=48)), [])
+        self.wrote(at='not a time')
+        self.assertEqual(self.ids(self.run_check('cleaner-daily', self.opts())), ['cleaner-daily.late'])
+
+    def test_no_status_warns_only_where_the_cleaner_is_installed(self):
+        self.assertEqual(self.run_check('cleaner-daily', self.opts()), [])
+        with open(self.cmd, 'w') as f:
+            f.write('#!/bin/sh\n')
+        found = self.run_check('cleaner-daily', self.opts())
+        self.assertEqual(self.ids(found), ['cleaner-daily.no-status'])
+        self.assertEqual(found[0]['severity'], 'warn')
+
+    def test_a_broken_or_other_version_status_is_an_error(self):
+        os.makedirs(os.path.dirname(self.status))
+        with open(self.status, 'w') as f:
+            f.write('{half')
+        self.assertEqual(self.ids(self.run_check('cleaner-daily', self.opts())), ['cleaner-daily.unreadable'])
+        self.wrote(version=2)
+        self.assertEqual(self.ids(self.run_check('cleaner-daily', self.opts())), ['cleaner-daily.unreadable'])
+
+
 HEAVY = os.path.join(os.path.dirname(gf.KIT), 'heavy')
 T3CAP = os.path.join(HEAVY, 'bin', 't3-capacity')
 sys.path.insert(0, os.path.join(HEAVY, 'tests'))
@@ -1771,6 +1841,19 @@ MUTATIONS = {
         'checks/machine-tools', "        emit('machine-tools.no-source', 'warn',",
         "        continue\n        emit('machine-tools.no-source', 'warn',",
         'MachineTools.test_every_entry_needs_a_source'),
+    'cleaner-daily: a refused run is a finding': (
+        'checks/cleaner-daily', "FAILED = {1: 'something failed or could not be read', 2: 'it refused to run'}",
+        "FAILED = {1: 'something failed or could not be read'}",
+        'CleanerDaily.test_a_refused_run_is_an_error_with_its_reason'),
+    'cleaner-daily: the paths it could not read are named': (
+        'checks/cleaner-daily', "    if unread:\n        text +=", "    if False:\n        text +=",
+        'CleanerDaily.test_a_failed_run_names_what_it_could_not_read'),
+    'cleaner-daily: an old status is late': (
+        'checks/cleaner-daily', "if at is None or now - at > max_age * 3600:", "if at is None:",
+        'CleanerDaily.test_an_old_status_is_late'),
+    'cleaner-daily: no status where the cleaner is installed': (
+        'checks/cleaner-daily', "    if os.path.lexists(installed):\n        emit(", "    if False:\n        emit(",
+        'CleanerDaily.test_no_status_warns_only_where_the_cleaner_is_installed'),
     'machine-tools: a copy of a committed file has a source': (
         'checks/machine-tools', '        if same:\n            continue', '        if False:\n            continue',
         'MachineTools.test_a_copy_of_a_committed_file_has_a_source'),

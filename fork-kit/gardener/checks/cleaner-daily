@@ -1,0 +1,70 @@
+#!/usr/bin/python3 -IB
+"""cleaner-daily: the last daily run of the fork-kit cleaner (`fork-cleaner daily`). Report only.
+
+Each whole daily run writes its status file (fork-kit/cleaner, daily.py STATUS_FILE: version, at, mode, exit, summary,
+unread). A run that ended 1 (something failed or could not be read) or 2 (it refused to run, for example while an
+old timer is on) is an error here, with its last line and the paths it could not read: the gardener's issue is how
+the orchestrator hears of it, also on a machine whose machine.json has no alert channel (the cleaner's own alert,
+one per failed run, goes through that channel). A
+status file older than maxAgeHours is an error too (the timer stopped, or every run fails before it writes one).
+The cleaner installed with no status file at all is a warning; a machine without the cleaner gets no finding.
+
+Options:
+  statusFile   "~/.local/state/fork-cleaner/daily/last.json" (the cleaner's daily.outDir + /last.json)
+  maxAgeHours  30: older than this, the daily run is late
+  installed    "/usr/local/bin/fork-cleaner": the cleaner's command; not there means no cleaner, no finding
+"""
+import calendar, json, os, sys, time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+from gardener.contract import emit, read_context  # noqa: E402
+
+STATUS_VERSION = 1      # fork-kit/cleaner daily.py STATUS_VERSION
+FAILED = {1: 'something failed or could not be read', 2: 'it refused to run'}
+FIX = 'journalctl --user -u fork-cleaner; fork-cleaner plan'
+
+ctx = read_context()
+opt = ctx['options']
+status_file = os.path.expanduser(opt.get('statusFile') or '~/.local/state/fork-cleaner/daily/last.json')
+installed = opt.get('installed') or '/usr/local/bin/fork-cleaner'
+max_age = float(opt.get('maxAgeHours') or 30)
+now = float(os.environ.get('GARDENER_TEST_NOW') or time.time())     # tests only: the clock
+
+
+def seconds(stamp):
+    try:
+        return float(calendar.timegm(time.strptime(stamp, '%Y-%m-%dT%H:%M:%SZ')))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+try:
+    with open(status_file, encoding='utf-8') as f:
+        status = json.load(f)
+except FileNotFoundError:
+    if os.path.lexists(installed):
+        emit('cleaner-daily.no-status', 'warn', 'the cleaner is installed, but no daily run has written its status',
+             status_file, 'systemctl --user list-timers fork-cleaner.timer; ' + FIX)
+    sys.exit(0)
+except (OSError, ValueError) as ex:
+    emit('cleaner-daily.unreadable', 'error',
+         f'the daily status file cannot be read ({getattr(ex, "strerror", None) or "not JSON"})', status_file, FIX)
+    sys.exit(0)
+
+if not isinstance(status, dict) or status.get('version') != STATUS_VERSION:
+    emit('cleaner-daily.unreadable', 'error', 'the daily status file is not one this check reads (another version)',
+         status_file, 'install the gardener and the cleaner from the same release')
+    sys.exit(0)
+
+at = seconds(status.get('at'))
+code = status.get('exit')
+if code in FAILED:
+    unread = [str(line).strip() for line in status.get('unread') or []][:20]
+    text = (f'the daily run of {status.get("at")} ({status.get("mode")}) ended with exit {code}: {FAILED[code]}. '
+            f'{status.get("summary") or ""}'.strip())
+    if unread:
+        text += '\n' + '\n'.join(unread)
+    emit('cleaner-daily.failed', 'error', text, status_file, FIX)
+if at is None or now - at > max_age * 3600:
+    emit('cleaner-daily.late', 'error',
+         f'the last daily run is from {status.get("at") or "an unknown time"}, more than {max_age:g} h ago',
+         status_file, 'systemctl --user list-timers fork-cleaner.timer; ' + FIX)

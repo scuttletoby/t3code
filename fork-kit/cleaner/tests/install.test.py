@@ -80,11 +80,11 @@ class Install(fx.FakeHost):
         with open(self.path(UNITS[0])) as f:
             text = f.read()
         self.assertIn('ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/fork-cleaner/current/bin/fork-cleaner '
-                      'daily\n', text)
+                      'daily --hourly\n', text)
         self.assertNotIn(' run\n', text)
         with open(self.path(UNITS[1])) as f:
             text = f.read()
-        self.assertIn('OnCalendar=', text)
+        self.assertIn('OnCalendar=*-*-* *:30:00\n', text)       # every hour: daily --hourly decides what runs
         self.assertIn('WantedBy=timers.target\n', text)
         names = os.listdir(self.path('/etc/systemd/user'))
         self.assertEqual(sorted(n for n in names if n.endswith('.timer')), ['fork-cleaner.timer'])   # one timer only

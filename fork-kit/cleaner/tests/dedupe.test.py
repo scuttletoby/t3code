@@ -749,8 +749,9 @@ class Writes(Case):
                 code, lines = self.run_cleaner(older)
                 self.assertEqual(code, 1, lines)
                 said = [line for line in lines if 'dedupe.writtenInPlace is missing' in line]
-                self.assertEqual(len(said), 1, lines)
+                self.assertEqual(len(said), 2, lines)          # its kept line, and once more in the closing list
                 self.assertTrue(said[0].startswith(f'kept {self.dd} (dedupe: could not read: '), said)
+                self.assertTrue(said[1].startswith(f'  {self.dd} (dedupe: could not read: '), said)
                 self.assertEqual(len({self.ino(p) for p in (a, b, c, d)}), 4)
                 self.assertFalse(os.path.exists(gone))
         plan = self.plan(older)
