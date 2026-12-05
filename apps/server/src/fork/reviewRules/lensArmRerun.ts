@@ -110,17 +110,27 @@ export function parseWorkflowRuns(answer: unknown): ReadonlyArray<ListedWorkflow
   return runs;
 }
 
-/** The job ids of a workflow run's latest attempt (`jobs?filter=latest`); null: not that shape, or a part page. */
-export function parseLatestJobs(answer: unknown): ReadonlyArray<number> | null {
+/** A workflow run's latest jobs (`jobs?filter=latest`). */
+export interface LatestJobs {
+  /** Their job ids. */
+  readonly jobs: ReadonlyArray<number>;
+  /** The newest `run_attempt` among them: the run's latest attempt when they were read; null: none said. */
+  readonly attempt: number | null;
+}
+
+/** The latest jobs of a workflow run (`jobs?filter=latest`); null: not that shape, or a part page. */
+export function parseLatestJobs(answer: unknown): LatestJobs | null {
   if (!isRecord(answer) || !Array.isArray(answer.jobs)) return null;
   if (typeof answer.total_count === "number" && answer.total_count > answer.jobs.length)
     return null;
-  const ids: number[] = [];
+  const jobs: number[] = [];
+  let attempt: number | null = null;
   for (const job of answer.jobs) {
     if (!isRecord(job) || typeof job.id !== "number") return null;
-    ids.push(job.id);
+    jobs.push(job.id);
+    if (typeof job.run_attempt === "number") attempt = Math.max(attempt ?? 0, job.run_attempt);
   }
-  return ids;
+  return { jobs, attempt };
 }
 
 /** What T3 knows of one workflow run on the head. */
@@ -139,6 +149,11 @@ export interface WorkflowRunRead {
    * only for the newest run of a workflow that has a red run of the check).
    */
   readonly jobs?: ReadonlyArray<number>;
+  /**
+   * The attempt those jobs belong to (LatestJobs.attempt), which may be newer than `attempt`: a re-run can start
+   * between the list and the jobs read. Absent or null: not said.
+   */
+  readonly jobsAttempt?: number | null;
 }
 
 export interface HeadCheckReruns {
@@ -171,6 +186,7 @@ export interface HeadCheckReruns {
    */
   readonly stale: ReadonlyArray<{
     readonly workflowRun: number;
+    /** The attempt of the latest jobs read (not of the list: a re-run may have started between the two). */
     readonly attempt: number | null;
     readonly older: HeadCheckRun;
   }>;
@@ -268,7 +284,10 @@ export function planHeadCheckReruns(
     const latest = new Set(read.jobs);
     const current = inRun.filter((run) => latest.has(run.job));
     if (current.length > 0) deciding.push(...current);
-    else stale.push({ workflowRun, attempt: read.attempt ?? null, older: newestRun(inRun) });
+    // This trusts GitHub's latest-jobs list to keep the jobs a partial re-run did not touch (say "re-run this job"
+    // on another job), under their old job ids. Were they left out, a red run of an earlier attempt would be stale
+    // on every call and never re-run.
+    else stale.push({ workflowRun, attempt: read.jobsAttempt ?? null, older: newestRun(inRun) });
   }
   // Any other run: the newest of its check suite.
   const newestInSuite = new Map<string, HeadCheckRun>();
@@ -310,7 +329,7 @@ export interface HeadCheckWorld {
     sha: string,
   ) => Effect.Effect<ReadonlyArray<ListedWorkflowRun>, LensReadError>;
   /** A workflow run's latest jobs (parseLatestJobs). */
-  readonly latestJobs: (id: number) => Effect.Effect<ReadonlyArray<number>, LensReadError>;
+  readonly latestJobs: (id: number) => Effect.Effect<LatestJobs, LensReadError>;
   /** The pull request's head sha now; null: GitHub gave none. */
   readonly pullHead: (number: number) => Effect.Effect<string | null, LensReadError>;
   /** `POST repos/<repo>/actions/jobs/<job>/rerun`: that job again, on the same commit. */
@@ -419,7 +438,13 @@ export const rerunRedHeadChecks = Effect.fn("lensArm.rerunHeadChecks")(function*
             },
           }),
         );
-        if (jobs !== null) workflowRuns.set(id, { ...workflowRuns.get(id)!, jobs });
+        if (jobs !== null) {
+          workflowRuns.set(id, {
+            ...workflowRuns.get(id)!,
+            jobs: jobs.jobs,
+            jobsAttempt: jobs.attempt,
+          });
+        }
       }
     }
     const plan = planHeadCheckReruns(runs, workflowRuns);
