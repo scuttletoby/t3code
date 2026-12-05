@@ -498,7 +498,7 @@ describe("a thread the assistant launches gets the owner's rule (#980)", () => {
     projectSettingsOverrides: { [NARROW_PROJECT]: { mcpProfile: "tiny" } },
   } as unknown as Settings;
   const freshBase = Effect.flatMap(FileSystem.FileSystem, (fs) =>
-    fs.makeTempDirectory({ prefix: "t3-assistant-marks-" }),
+    fs.makeTempDirectoryScoped({ prefix: "t3-assistant-marks-" }),
   );
   /** The state folder `ServerConfig.layerTest` makes under `baseDir`, and the marks file in it. */
   const stateOf = (baseDir: string) =>
@@ -1474,7 +1474,7 @@ describe("a launch records the thread that started it (#808)", () => {
       ),
     );
   const freshBase = Effect.flatMap(FileSystem.FileSystem, (fs) =>
-    fs.makeTempDirectory({ prefix: "t3-thread-starters-launch-" }),
+    fs.makeTempDirectoryScoped({ prefix: "t3-thread-starters-launch-" }),
   );
 
   it.effect("a thread's launch records that thread", () =>
