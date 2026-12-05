@@ -79,14 +79,16 @@ without printing it).
   machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
   (fix-red, autostep lenses and writers, catch-up) carry none. `account`, `model`, `effort` default from the
   config's `defaults`.
-- `needs` (optional): what the item needs of a machine beyond memory. `["workflowPush"]`: the machine's GitHub
-  token can push `.github/workflows/` changes, measured, not listed by hand: on this machine the token's
-  `X-OAuth-Scopes` (`gh api -i /`, kept 6 hours in `<stateDir>/capabilities.json`, asked again after 10 minutes
-  when gh did not say), on a linked machine the placement label `github-scope:workflow` its T3 reports (its
-  `factsCommand` prints it). A machine without it is skipped ("cannot push workflow files"). The fix-red and
-  autostep writers of a PR that touches `.github/workflows/` get it by themselves, and so does one whose PR's files
-  gh cannot list (fail closed). That one is a guess, marked `"needsUnsure": true`: before a machine is skipped for
-  it, gh is asked again (once a run), and once it answers the queue file keeps `needs` only for a workflow change.
+- `needs` (optional): what the item needs of a machine beyond memory. `["workflowPush"]`: the machine can push
+  `.github/workflows/` changes (`canPushWorkflows`, see [Workflow push](#workflow-push-canpushworkflows)). A machine
+  without it is skipped ("cannot push workflow files"); when no machine has it, the item waits, never placed where its
+  push must fail. An item needs it without saying so when its brief (or `prompt`) names `.github/workflows`, or a PR
+  of its `pr`/`prs` changes a file there (gh cannot list them: it needs it too); lenses never do. A brief that only
+  says "do not touch .github/workflows/" also waits for such a machine: drop the path from the brief if that matters.
+  The fix-red and autostep writers of a PR that touches `.github/workflows/` get it by themselves, and so does one
+  whose PR's files gh cannot list (fail closed). That one is a guess, marked `"needsUnsure": true`: before a machine
+  is skipped for it, gh is asked again (once a run), and once it answers the queue file keeps `needs` only for a
+  workflow change.
 - `account` (in an item or in `defaults`): one account, or a list in order of preference, e.g.
   `["claudeAgent_claude_second", "claudeAgent"]`. On each machine the filler uses the first account that passes
   the usage rules below; when none does, the item waits and the log line gives each account's reason. The account
@@ -184,7 +186,7 @@ refuses what the timer would only find out later:
 - a `kind` that no allowed machine takes (`machines`, else every machine, and their `kinds`);
 - a `provider`, `jobKind` or `account` that none of those machines has an account for (their `providers` and
   `accounts`, and `modelTiers`), and `needs: ["workflowPush"]` when each of them is known not to have it: this
-  machine's token scopes as last measured (`<stateDir>/capabilities.json`, while kept). A linked machine's facts are
+  machine's `canPushWorkflows` as last measured (`<stateDir>/capabilities.json`, while kept). A linked machine's facts are
   read only by a run, so `add` counts a linked machine as one that may have it;
 - an id that is taken: in `started/` with other content (already started: use a new id), a start in flight
   (`stateDir/inflight/`) of another item, an item of the other folder with the same id (queue and backlog), or a file of that id with
@@ -350,6 +352,32 @@ account, usage and capacity rules apply, with the same request ids, markers and 
 the same id as a queue item is refused, and so is a repeating item when another queue or backlog item is named
 like its runs (`<id>.r<digits>`): the two would share one `started/` record. Lens items never come from the
 backlog.
+
+## Workflow push (`canPushWorkflows`)
+
+GitHub refuses a push that changes `.github/workflows/` from a token without the `workflow` scope (classic) or the
+"Workflows: write" permission (fine-grained). Each machine's answer is measured, never listed by hand, and an answer
+nobody measured counts as "cannot".
+
+- **This machine:** its record in `<stateDir>/capabilities.json`, `{canPushWorkflows: true | false | null, how,
+  token, at}`. `token` is a fingerprint (`sha256:` and 12 hex digits of the token's hash), never the token; nothing
+  prints or stores the token. A classic token answers from its `X-OAuth-Scopes` (`gh api -i /`). A token without
+  that header (fine-grained) gets the push probe: one root commit that adds only `.github/workflows/probe.yml` (a
+  workflow that runs only by hand, so its push starts no run) goes to `refs/heads/probe/workflows-<machine>` and is
+  deleted at once. Pushed: yes; refused for the workflow permission: no; anything else (no network, no access):
+  unknown. The record is kept 6 hours (10 minutes while unknown) and measured again at once when `gh auth token`
+  gives another token (another fingerprint), or when the record carries a `refusedAt` as new as itself.
+- **A linked machine:** the placement label `github-scope:workflow` its T3 reports. Its `factsCommand` (see
+  [placement-facts](../placement-facts/README.md)) prints it with one line: `slot-filler probe-workflows --label`.
+  That needs only a config with `stateDir` (and `repo`) there, prints `github-token:<fingerprint>`, and adds
+  `github-scope:workflow` while that machine's record says yes for that same token and is kept (under 6 hours old,
+  no newer refused push). It measures nothing (a facts read must answer within 5 seconds), so run
+  `slot-filler probe-workflows` on that machine from its timer, more often than every 6 hours (a record past its age
+  drops the label until it is measured again; a fine-grained token keeps its fingerprint when its workflow
+  permission is taken away, so only a new measurement sees that): one line, exit 0 when it can, 1 when not or
+  unknown.
+- **The machine list:** `slot-filler status` shows each machine's answer: `workflow push yes (push probe, token
+  sha256:…, measured …)` here (from the record, measuring nothing), `workflow push no (its facts)` on a linked one.
 
 ## Offline machines
 
@@ -745,6 +773,13 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **A stale reading:** "usage reading for X is N min old" is logged once; the minutes growing is not a new
   reason.
 - **Brief deleted:** the item is refused and kept until the brief is back.
+- **Workflow push (`canPushWorkflows`):** measured again only when its record is stale, so a run, `status` or a
+  second `probe-workflows` asks nothing (`status` and `--label` never measure). A probe stopped half-way leaves
+  either no record (measured again next time) or a probe ref on GitHub, which the next probe force-pushes and
+  deletes; the record is written whole after the probe. An old record without `canPushWorkflows` (scopes only) is
+  measured again before a workflow item is placed; until then `add` still reads its scopes. A changed token (another
+  fingerprint) is measured again at once, and `--label` drops `github-scope:workflow` until it is. A broken or
+  missing `capabilities.json` is measured again; nothing unknown counts as "can".
 - **Autostep runs again, stops half-way, or meets an old or empty state file:** a step is written down as done
   (`stateDir/autostep.json`, `{version, lastSweepAt, done: {"<pr>@<head>:<step>[:r<round>]": when}}`) only after
   all its items were queued or its label added. The item ids come from the pull request, head and step, so a step
