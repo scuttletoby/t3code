@@ -11,6 +11,7 @@ import {
 
 import { HANDOFF_MODE_OPTIONS } from "./handoffSettings.logic";
 import { MODEL_POLICY_MODE_OPTIONS } from "./modelPolicySettings.logic";
+import { PLACEMENT_MODE_OPTIONS } from "./placementSettings.logic";
 import {
   formatExemptLabels,
   formatLowerEffort,
@@ -44,6 +45,7 @@ export const FORK_DEFAULT_TEXT = {
   // No account named: every account's limit is 0, no limit.
   agentSlotsPerAccount: Object.keys(D.agentSlots.maxPerAccount).length === 0 ? "0" : "set",
   modelPolicy: labelOf(MODEL_POLICY_MODE_OPTIONS, D.modelPolicy.mode),
+  placement: labelOf(PLACEMENT_MODE_OPTIONS, D.placement.mode),
   handoff: labelOf(HANDOFF_MODE_OPTIONS, D.handoff.mode),
   handoffInstructions: textOrEmpty(D.handoff.instructions),
   reviewRules: "preset" in D.reviewRules ? String(D.reviewRules.preset) : "off",
