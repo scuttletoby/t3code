@@ -2,7 +2,8 @@
 
 Default: `{"mode":"off"}`, which leaves the machine as upstream's. Decided in [#134](https://github.com/scuttletoby/t3code/issues/134).
 
-What this machine has, and how it places delegated work on linked machines. This machine's facts
+What this machine has, and how it places delegated work on linked machines. Settings: the Fork page,
+"Where delegated work runs"; a guide to setting it up: [placement.md](../placement.md). This machine's facts
 read (`t3_environment_read`, below) reads `labels` and runs `factsCommand`; `advise` and `enforce`
 are read too (below). Fields, each with its
 default:

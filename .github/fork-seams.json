@@ -3,16 +3,12 @@
   "files": {
     "apps/web/src/components/chat/ThreadRelationshipsControl.tsx": {
       "why": "A lineage row for a task delegated to a linked machine (RemoteSubagentRow, fork issue 1599) drew a plain robot icon while that machine could not be reached, as its provider came only from the machine there, and looked like a normal running row. One import, one hook call after upstream's connected read, one spread after the icon's provider prop that sets its driver from the hook when it finds one (the machine there's provider while known, else the parent machine's provider with the task record's instance, else that instance's own driver name), and an \"offline\" mark after the machine's label while that machine's connection is down or failing (components/fork/remoteChild). Tested in remoteChildLook.logic.test.ts. Drop these lines if upstream keeps the record's provider for remote rows.",
-      "added": [],
-      "announced": {
-        "since": "2026-12-04",
-        "added": [
-          "import * as ForkRemoteChild from \"../fork/remoteChild/ForkRemoteChildLook\"; // Fork (remote child look)",
-          "const forkLook = ForkRemoteChild.useRemoteChildLook(props); // Fork (fork issue 1599)",
-          "{...(forkLook.driver ? { driver: forkLook.driver } : {})} // Fork (fork issue 1599): else from the task record",
-          "{forkLook.offline ? <ForkRemoteChild.OfflineMark /> : null}"
-        ]
-      }
+      "added": [
+        "import * as ForkRemoteChild from \"../fork/remoteChild/ForkRemoteChildLook\"; // Fork (remote child look)",
+        "const forkLook = ForkRemoteChild.useRemoteChildLook(props); // Fork (fork issue 1599)",
+        "{...(forkLook.driver ? { driver: forkLook.driver } : {})} // Fork (fork issue 1599): else from the task record",
+        "{forkLook.offline ? <ForkRemoteChild.OfflineMark /> : null}"
+      ]
     },
     "apps/web/src/components/chat/ThreadDetailsMachineLoad.tsx": {
       "why": "The thread details card's machine load covers the whole fleet (fork issue 1531): with two or more machines online it hands over to components/fork/fleetLoad/ForkFleetMachineLoad.tsx (one CPU bar and one memory bar for every online machine, a colored part and a legend entry per machine; the disk row stays the thread's machine's). One namespace import, and after upstream's hooks one read of the fleet atom and one early return; with one machine online upstream's card renders as before. Tested in components/fork/fleetLoad (fleetLoad.logic.test.ts, ForkFleetMachineLoad.browser.test.tsx).",
@@ -80,7 +76,7 @@
       ]
     },
     "apps/mobile/src/features/threads/ThreadFeed.tsx": {
-      "why": "The assistant's thread is drawn as texting on the phone (#879 item 18; fork/assistantLook), as on the web (item 17): one import; one hook call in ThreadFeed, read with the other hooks; one prop through renderFeedEntry (its type field, and a spread after upstream's own props that also narrows the markdown width inside a bubble); one style and one face element on the assistant reply row; and at the top of renderFeedEntry a send_to_user row is drawn through the assistant reply row. While the thread does not hold the assistant role now or the device's switch is off, the hook returns the off look: the style is undefined, the face renders nothing, the spread adds only the prop and the send_to_user row is upstream's, so every row is upstream's. The user's own messages keep upstream's bubbles. Announced: the look joins the list's listAppearanceData (its extraData), so a switch flip or a role move redraws the rows already drawn. Announced (cards beside the face, #879 item 18's later part): in renderFeedEntry, after the send_to_user line, a card row the assistant shows (a visual, an MCP app, an open secret, link or feedback card) is drawn again through renderFeedEntry with the off look and the column's narrower width, inside a fork wrapper that sits it after the face; in getFixedItemSize, before upstream's html-render size, a visual's fixed height at that narrower width; and after upstream's size-cache effect, one fork hook that clears the list's size cache when the look flips while the feed holds a visual. Off, the card helper and the height helper return undefined and the hook clears nothing, so every row and size is upstream's.",
+      "why": "The assistant's thread is drawn as texting on the phone (#879 item 18; fork/assistantLook), as on the web (item 17): one import; one hook call in ThreadFeed, read with the other hooks; one prop through renderFeedEntry (its type field, and a spread after upstream's own props that also narrows the markdown width inside a bubble); one style and one face element on the assistant reply row; and at the top of renderFeedEntry a send_to_user row is drawn through the assistant reply row. While the thread does not hold the assistant role now or the device's switch is off, the hook returns the off look: the style is undefined, the face renders nothing, the spread adds only the prop and the send_to_user row is upstream's, so every row is upstream's. The user's own messages keep upstream's bubbles. The look is also one field of the list's listAppearanceData (its extraData), so a switch flip or a role move redraws the rows already drawn. Announced (cards beside the face, #879 item 18's later part): in renderFeedEntry, after the send_to_user line, a card row the assistant shows (a visual, an MCP app, an open secret, link or feedback card) is drawn again through renderFeedEntry with the off look and the column's narrower width, inside a fork wrapper that sits it after the face; in getFixedItemSize, before upstream's html-render size, a visual's fixed height at that narrower width; and after upstream's size-cache effect, one fork hook that clears the list's size cache when the look flips while the feed holds a visual. Off, the card helper and the height helper return undefined and the hook clears nothing, so every row and size is upstream's.",
       "added": [
         "import * as ForkAssistantLook from \"../../fork/assistantLook/ForkAssistantLook\"; // Fork (assistant look)",
         "readonly forkAssistantLook: ForkAssistantLook.Look; // Fork (assistant look)",
@@ -89,12 +85,12 @@
         "const forkAssistantLook = ForkAssistantLook.useLook(props.environmentId, props.threadId); // Fork (assistant look)",
         "...ForkAssistantLook.rowProps(forkAssistantLook, markdownContentWidth), // Fork (assistant look)",
         "style={props.forkAssistantLook.bubble}",
-        "<ForkAssistantLook.Face look={props.forkAssistantLook} />"
+        "<ForkAssistantLook.Face look={props.forkAssistantLook} />",
+        "forkAssistantLook, // Fork (assistant look): a flip redraws drawn rows"
       ],
       "announced": {
         "since": "2026-11-30",
         "added": [
-          "forkAssistantLook, // Fork (assistant look): a flip redraws drawn rows",
           "const forkCard = ForkAssistantLook.cardBesideFace(info, props); // Fork (assistant look)",
           "if (forkCard) return <ForkAssistantLook.BesideFace row={renderFeedEntry(...forkCard)} />; // Fork (assistant look)",
           "const forkHeight = ForkAssistantLook.cardRowHeight(entry, forkAssistantLook, contentWidth); // Fork (assistant look)",
@@ -104,14 +100,8 @@
       }
     },
     "apps/mobile/vite.config.ts": {
-      "why": "Fork React tests that need the release build's React Compiler (the mobile react project) are listed in reactTests, one line each. Announced: the assistant look's redraw test (fork/assistantLook/assistantLookRedraw.test.tsx), which needs the compiler's memoized extraData to see rows already drawn keep an old look.",
-      "added": [],
-      "announced": {
-        "since": "2026-11-29",
-        "added": [
-          "\"src/fork/assistantLook/assistantLookRedraw.test.tsx\", // Fork (assistant look)"
-        ]
-      }
+      "why": "Fork React tests that need the release build's React Compiler (the mobile react project) are listed in reactTests, one line each: the assistant look's redraw test (fork/assistantLook/assistantLookRedraw.test.tsx), which needs the compiler's memoized extraData to see rows already drawn keep an old look.",
+      "added": ["\"src/fork/assistantLook/assistantLookRedraw.test.tsx\", // Fork (assistant look)"]
     },
     "apps/mobile/src/features/settings/SettingsAppearanceRouteScreen.tsx": {
       "why": "The assistant texting look's switch on the phone (#879 item 18; fork/assistantLook/ForkAssistantLookSection.tsx): one section on the Appearance page after upstream's last section. The switch is per device and kept in the fork's own store, so upstream's mobile preferences are untouched.",
@@ -327,30 +317,26 @@
         "const carried = yield* carryMcpProfile(parent.thread, scope, target, instanceId, input); // Fork: before the launch",
         "...carried, // Fork: the parent's MCP profile",
         "import * as ForkPlacedWorktree from \"../fork/placedWorktree.ts\"; // Fork: placement P7",
-        "...ForkPlacedWorktree.launchWorkspace(input), // Fork: placement P7, the pinned worktree there"
-      ],
-      "announced": {
-        "since": "2026-12-04",
-        "added": [
-          "import * as ForkRemoteParentRun from \"../fork/remoteParentRun.ts\"; // Fork: a settled run",
-          ".concat(yield* ForkRemoteParentRun.settledRun(threads, scope, parent.runs)) // Fork: as a local task",
-          "Effect.catch(ForkRemoteParentRun.refusedRecord(threads, scope.thread.threadId, parentRun.id)), // Fork: refused after the launch"
-        ]
-      }
+        "...ForkPlacedWorktree.launchWorkspace(input), // Fork: placement P7, the pinned worktree there",
+        "import * as ForkRemoteParentRun from \"../fork/remoteParentRun.ts\"; // Fork: a settled run",
+        ".concat(yield* ForkRemoteParentRun.settledRun(threads, scope, parent.runs)) // Fork: as a local task",
+        "Effect.catch(ForkRemoteParentRun.refusedRecord(threads, scope.thread.threadId, parentRun.id)), // Fork: refused after the launch"
+      ]
     },
     "apps/server/src/orchestration-v2/Orchestrator.ts": {
       "why": "#881 (\"Sub-agents that hit a limit report once to the parent, not every turn\", part 2 after #1365): with limitReportOnce on (off by default), planDelegatedCompletionDelivery asks fork/limitReportDelivery.ts, after upstream's own checks (already delivered or disposed, an archived or deleted parent, a settled_only task under its live parent's blocking wait) and before any wake is planned, whether this task stopped on a usage limit of an account the parent was already told of in that reset window (fork/limitReport.ts planLimitReport, records kept per parent). Only then the task is marked delivered with no wake; every other stop, and the first limit stop per account and window, is delivered as upstream delivers it. The fork's service is read with Effect.serviceOption, so the Orchestrator layer needs nothing new, and a failed read or store write delivers as upstream does. This file is on fork-checks' UPSTREAM_FILES, so the change that adds these lines needs the owner. Tested in apps/server/src/fork/limitReportDelivery.test.ts. Also #1282: the record of a remote delegated task (dispatchRemoteDelegatedTaskRequest) accepts a run that is not active when fork/remoteParentRunRecord.ts says so: the parent's settled latest run while a live background subagent of its provider instance outlives it (as upstream's backgroundSubagentOutlivesRun, which the local record uses), or that same run once newer runs followed it while the task launched there (active or settled, however many), while a subagent that run started is still pending on its provider thread (a subagent a newer run started does not count), so a remote delegate_task between the parent's turns is recorded as a local one is. The active run is checked first, so a record under one reads no shell, and a failed read refuses only an inactive run. The fork's test is one line of upstream's ternary under a prettier-ignore on the if, plus its import, so upstream's lines, its refusal of an inactive run without such a subagent among them, stay as they are. This file is on fork-checks' UPSTREAM_FILES, so the change that adds these lines needs the owner. Tested in apps/server/src/fork/remoteParentRun.record.test.ts.",
-      "added": [],
+      "added": [
+        "import * as ForkRemoteParentRunRecord from \"../fork/remoteParentRunRecord.ts\"; // Fork: a remote task under the settled run",
+        "// prettier-ignore",
+        ": !isActiveRun(parentRun) && (yield* ForkRemoteParentRunRecord.recordsUnderSettledRun(projectionStore, parentRun, parentProjection.runs)) ? false // Fork: under the settled run, as a local task"
+      ],
       "announced": {
         "since": "2026-12-04",
         "added": [
           "import * as ForkLimitReport from \"../fork/limitReportDelivery.ts\"; // Fork: a usage limit stop is reported once",
           "const forkLimitReport = yield* ForkLimitReport.make; // Fork: a usage limit stop is reported once",
           "const forkLimitQuiet = yield* forkLimitReport.quietPlan(input); // Fork: a stop on an account the parent was told of",
-          "if (forkLimitQuiet !== undefined) return forkLimitQuiet; // Fork: marked delivered, no wake",
-          "import * as ForkRemoteParentRunRecord from \"../fork/remoteParentRunRecord.ts\"; // Fork: a remote task under the settled run",
-          "// prettier-ignore",
-          ": !isActiveRun(parentRun) && (yield* ForkRemoteParentRunRecord.recordsUnderSettledRun(projectionStore, parentRun, parentProjection.runs)) ? false // Fork: under the settled run, as a local task"
+          "if (forkLimitQuiet !== undefined) return forkLimitQuiet; // Fork: marked delivered, no wake"
         ]
       }
     },
@@ -765,7 +751,7 @@
       ]
     },
     "apps/web/src/components/ChatView.tsx": {
-      "why": "A thread whose handoff waits shows it in the composer's banners (handoff, HO5): one hook call and its items spread into both banner lists (fork/handoff/useForkHandoffWaitingItems.ts). A thread whose playtest session is on shows the Playtest chip with its End button in the composer's banners (playtest F5, #889): one hook call and its items spread into both banner lists (fork/playtest/usePlaytestChipItems.tsx). A thread whose next turn names no effort while the model policy is on shows a warning in the composer's banners (model policy, #876): one hook call and its items spread into both banner lists (fork/modelPolicy/useForkNoEffortItems.tsx). A parent thread shows what its open delegated tasks wait on as read-only banners the same way: one hook call reading GET /api/fork/prompt-mirror and its items spread into both lists (fork/promptMirror/useForkPromptMirrorItems.ts). Announced (#879 item 17, quick replies): in the assistant thread's texting look, the buttons a reply offers send through the composer, so one import, one hook call after onComposerSendStable (the composer handle, the send, the thread key) and one fork context wrapped around ThreadTimeline (its open and close tags) hand the send to the timeline rows (fork/assistantLook/quickReplies.ts); with the look off the context holds null and the rows draw nothing. Also announced: a send the composer would refuse for a reason that passes on its own (the machine reconnecting, the previous message still sending, the messages loading or the thread catching up after a reconnect, the machine or worktree being prepared, a rewind or a feedback upload) is held and sent once that reason ends and no approval, question or other upstream state owns the send, in the mode a press would get then (send when ready, #1499): one hook call after onComposerSendStable that reads those reasons, the approval and question state and the follow-up setting, and returns composer props, spread last into ChatComposer (fork/sendWhenReady/useForkSendWhenReady.tsx).",
+      "why": "A thread whose handoff waits shows it in the composer's banners (handoff, HO5): one hook call and its items spread into both banner lists (fork/handoff/useForkHandoffWaitingItems.ts). A thread whose playtest session is on shows the Playtest chip with its End button in the composer's banners (playtest F5, #889): one hook call and its items spread into both banner lists (fork/playtest/usePlaytestChipItems.tsx). A thread whose next turn names no effort while the model policy is on shows a warning in the composer's banners (model policy, #876): one hook call and its items spread into both banner lists (fork/modelPolicy/useForkNoEffortItems.tsx). A parent thread shows what its open delegated tasks wait on as read-only banners the same way: one hook call reading GET /api/fork/prompt-mirror and its items spread into both lists (fork/promptMirror/useForkPromptMirrorItems.ts). Announced (#879 item 17, quick replies): in the assistant thread's texting look, the buttons a reply offers send through the composer, so one import, one hook call after onComposerSendStable (the composer handle, the send, the thread key) and one fork context wrapped around ThreadTimeline (its open and close tags) hand the send to the timeline rows (fork/assistantLook/quickReplies.ts); with the look off the context holds null and the rows draw nothing. Also: a send the composer would refuse for a reason that passes on its own (the machine reconnecting, the previous message still sending, the messages loading or the thread catching up after a reconnect, the machine or worktree being prepared, a rewind or a feedback upload) is held and sent once that reason ends and no approval, question or other upstream state owns the send, in the mode a press would get then (send when ready, #1499): one hook call after onComposerSendStable that reads those reasons, the approval and question state and the follow-up setting, and returns composer props, spread last into ChatComposer (fork/sendWhenReady/useForkSendWhenReady.tsx).",
       "added": [
         "import { useForkPlaytestItems } from \"./fork/playtest/usePlaytestChipItems\"; // Fork (playtest)",
         "const forkPlaytestItems = useForkPlaytestItems(routeThreadRef); // Fork (playtest)",
@@ -782,6 +768,30 @@
         "import { useForkPromptMirrorItems } from \"./fork/promptMirror/useForkPromptMirrorItems\"; // Fork (prompt mirror)",
         "const forkPromptMirrorItems = useForkPromptMirrorItems(routeThreadRef); // Fork (prompt mirror)",
         "...forkPromptMirrorItems, // Fork (prompt mirror)",
+        "import { useForkSendWhenReady } from \"./fork/sendWhenReady/useForkSendWhenReady\"; // Fork (send when ready)",
+        "const forkSendProps = useForkSendWhenReady({",
+        "target: composerDraftTarget, // Fork (send when ready)",
+        "send: onComposerSendStable, // Fork (send when ready)",
+        "bannerItems: isDraftHeroState ? EMPTY_COMPOSER_BANNER_ITEMS : composerBannerItems, // Fork (send when ready)",
+        "disconnected: activeEnvironmentUnavailable, // Fork (send when ready)",
+        "environmentLabel: activeEnvironmentUnavailableLabel, // Fork (send when ready)",
+        "previousSend: isSendBusy && !sendQueuesBehindSetup, // Fork (send when ready)",
+        "syncPhase: threadSyncPhase, // Fork (send when ready)",
+        "preparingMachine: isEnvironmentChanging, // Fork (send when ready)",
+        "preparingWorktree: worktreeSetupBlocksSend, // Fork (send when ready)",
+        "rewinding: isRevertingCheckpoint, // Fork (send when ready)",
+        "sendingFeedback: feedbackUploading, // Fork (send when ready)",
+        "canOperate: canOperateThread, // Fork (send when ready)",
+        "approvalPending: activePendingApproval !== null, // Fork (send when ready)",
+        "questionPending: pendingUserInputs.length > 0, // Fork (send when ready)",
+        "editingQueued: queuedRunEdit.isEditing || queuedRunEdit.isSaving, // Fork (send when ready)",
+        "cloneBlocked: Boolean(projectCloneSendBlockReason), // Fork (send when ready)",
+        "busyElsewhere: isResuming || setupQueueSendThreadKey !== null, // Fork (send when ready)",
+        "running: phase === \"running\" || phase === \"connecting\", // Fork (send when ready)",
+        "canSteer, // Fork (send when ready)",
+        "followUpBehavior: settings.followUpBehavior, // Fork (send when ready)",
+        "}); // Fork (send when ready)",
+        "{...forkSendProps}",
         "...forkPromptMirrorItems, // Fork (prompt mirror)"
       ],
       "announced": {
@@ -790,31 +800,7 @@
           "import { ForkQuickReply, useForkQuickReply } from \"./fork/assistantLook/quickReplies\"; // Fork (quick replies)",
           "const forkQuickReply = useForkQuickReply(routeThreadKey, composerRef, onComposerSendStable); // Fork (quick replies)",
           "<ForkQuickReply value={forkQuickReply}>",
-          "</ForkQuickReply>",
-          "import { useForkSendWhenReady } from \"./fork/sendWhenReady/useForkSendWhenReady\"; // Fork (send when ready)",
-          "const forkSendProps = useForkSendWhenReady({",
-          "target: composerDraftTarget, // Fork (send when ready)",
-          "send: onComposerSendStable, // Fork (send when ready)",
-          "bannerItems: isDraftHeroState ? EMPTY_COMPOSER_BANNER_ITEMS : composerBannerItems, // Fork (send when ready)",
-          "disconnected: activeEnvironmentUnavailable, // Fork (send when ready)",
-          "environmentLabel: activeEnvironmentUnavailableLabel, // Fork (send when ready)",
-          "previousSend: isSendBusy && !sendQueuesBehindSetup, // Fork (send when ready)",
-          "syncPhase: threadSyncPhase, // Fork (send when ready)",
-          "preparingMachine: isEnvironmentChanging, // Fork (send when ready)",
-          "preparingWorktree: worktreeSetupBlocksSend, // Fork (send when ready)",
-          "rewinding: isRevertingCheckpoint, // Fork (send when ready)",
-          "sendingFeedback: feedbackUploading, // Fork (send when ready)",
-          "canOperate: canOperateThread, // Fork (send when ready)",
-          "approvalPending: activePendingApproval !== null, // Fork (send when ready)",
-          "questionPending: pendingUserInputs.length > 0, // Fork (send when ready)",
-          "editingQueued: queuedRunEdit.isEditing || queuedRunEdit.isSaving, // Fork (send when ready)",
-          "cloneBlocked: Boolean(projectCloneSendBlockReason), // Fork (send when ready)",
-          "busyElsewhere: isResuming || setupQueueSendThreadKey !== null, // Fork (send when ready)",
-          "running: phase === \"running\" || phase === \"connecting\", // Fork (send when ready)",
-          "canSteer, // Fork (send when ready)",
-          "followUpBehavior: settings.followUpBehavior, // Fork (send when ready)",
-          "}); // Fork (send when ready)",
-          "{...forkSendProps}"
+          "</ForkQuickReply>"
         ]
       }
     },
@@ -1090,10 +1076,8 @@
       ]
     },
     "apps/web/src/components/chat/ThreadDetailsPanel.tsx": {
-      "why": "The work panel (fork issue 1136) sits in the thread's side panel right after its sub-agents (ThreadRelationshipsPanel): one import and one element, which renders nothing while the client fork setting workPanelEnabled is off (components/fork/workPanel). Fleet activity (fork issue 1533): in a project orchestrator's or sub-orchestrator's panel it takes the lineage list's place (side chats stay): one import, one hook call after upstream's first hook, one element right after the work panel's, below the ordered blocks, and one spread after ThreadRelationshipsPanel's props in the relationships block that turns its lineage list off while the fleet view shows; all inert while workPanelEnabled is off (components/fork/fleetActivity).",
+      "why": "Fleet activity (fork issue 1533): in a project orchestrator's or sub-orchestrator's panel it takes the lineage list's place (side chats stay), with each machine's capacity on its line (fork issue 1572, which removed the separate work panel): one import, one hook call after upstream's first hook, one element below the ordered blocks, and one spread after ThreadRelationshipsPanel's props in the relationships block that turns its lineage list off while the fleet view shows; all inert while workPanelEnabled is off (components/fork/fleetActivity).",
       "added": [
-        "import { ForkWorkPanel } from \"../fork/workPanel/ForkWorkPanel\"; // Fork (work panel)",
-        "<ForkWorkPanel {...props} density={density} />",
         "import * as ForkFleet from \"../fork/fleetActivity/ForkFleetActivity\"; // Fork (fleet activity)",
         "const forkFleet = ForkFleet.useTakesLineage(props); // Fork (fleet activity)",
         "<ForkFleet.ForkFleetActivity {...props} density={density} />",
