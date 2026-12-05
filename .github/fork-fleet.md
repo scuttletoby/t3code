@@ -86,7 +86,9 @@ cannot fake its way past this: only a holder of push rights here (the owner,
 the sync's token) can make a tag in this repository, and nothing in a commit
 (its message, author, files) or upstream (its branches, tags, pull requests)
 makes or removes one. The only thing a tag does is send a run GitHub-hosted.
-Keep the tags: a run can be re-run for 30 days. What this does not cover: once
+Keep the tags: a run can be re-run for 30 days. A private repository refuses
+that anonymous read, so the config check refuses `upstream_sync` together with
+`"private": true` (#1626). What this does not cover: once
 synced, upstream's code is in `main`, so the owner's later pull requests and
 pushes, which build on it, run it on the fleet.
 
