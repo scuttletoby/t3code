@@ -147,7 +147,13 @@ const personOnlyKeysIn = (tool: Tool.Any): ReadonlyArray<string> =>
   propertyNames(
     withoutMachineOnlyFields(Tool.getJsonSchema(tool) as { [key: string]: unknown }),
   ).flatMap((name) => {
-    if (Object.hasOwn(NARROWING_PICKS, `${tool.name}.${name}`)) return [];
+    const qualified = `${tool.name}.${name}`;
+    if (
+      Object.hasOwn(NARROWING_PICKS, qualified) ||
+      Object.hasOwn(REVIEWED_NON_SETTING_FIELDS, qualified)
+    ) {
+      return [];
+    }
     // A name that only contains a setting's (`narrowMcpProfile`, `mcp_profile_override`) counts too.
     const normalized = normalize(name);
     const key =
@@ -164,6 +170,15 @@ const personOnlyKeysIn = (tool: Tool.Any): ReadonlyArray<string> =>
 const NARROWING_PICKS: Readonly<Record<string, string>> = {
   "delegate_task.narrowMcpProfile":
     "the sub-agent's MCP profile: refused unless within what it gets without it, and cut to that on every read (fork/delegateMcpProfile.ts, mcpProfileResolve.ts starterPick)",
+};
+
+/**
+ * Upstream tool fields whose name happens to contain a fork person-only setting name but never
+ * reads or writes settings.
+ */
+const REVIEWED_NON_SETTING_FIELDS: Readonly<Record<string, string>> = {
+  "t3_thread_import.handoffId":
+    "upstream's cross-environment thread-move idempotency id (source.handoffId); linked callers only, never writes settings",
 };
 
 /** Keys that give a schema a shape; a node with none of them takes any value. */
@@ -253,6 +268,10 @@ const OPEN_KEYS_REVIEWED: Readonly<Record<string, string>> = {
   "create_threads $.threads[].target.options": TARGET_OPTIONS,
   "delegate_task $.target.options": TARGET_OPTIONS,
   "list_issues $.cursors": "paging cursors handed back to the issue tracker; read only",
+  "t3_mcp_server_update $.server.env":
+    "environment variables for one upstream MCP server entry under mcpServers; never merged into fork settings",
+  "t3_mcp_server_update $.server.headers":
+    "HTTP headers for one upstream MCP server entry under mcpServers; never merged into fork settings",
   "t3_pending_request $.answers":
     "a pending question's answers, handed to the provider as the reply; never merged into settings",
   "t3_thread_launch $.outputSchema": OUTPUT_SCHEMA,
@@ -269,6 +288,10 @@ const OPEN_KEYS_REVIEWED: Readonly<Record<string, string>> = {
   "t3_thread_configure $.modelSelection.model": MODEL_SELECTION,
   "t3_thread_configure $.modelSelection.options": MODEL_SELECTION,
   "t3_thread_configure $.modelSelection.provider": MODEL_SELECTION,
+  "t3_thread_import $.modelSelection.instanceId": MODEL_SELECTION,
+  "t3_thread_import $.modelSelection.model": MODEL_SELECTION,
+  "t3_thread_import $.modelSelection.options": MODEL_SELECTION,
+  "t3_thread_import $.modelSelection.provider": MODEL_SELECTION,
   "t3_thread_launch $.modelSelection.instanceId": MODEL_SELECTION,
   "t3_thread_launch $.modelSelection.model": MODEL_SELECTION,
   "t3_thread_launch $.modelSelection.options": MODEL_SELECTION,
@@ -374,8 +397,11 @@ describe("person-only fork settings", () => {
     expect(personOnlyKeysIn(fields("t3_thread_launch", ["narrowMcpProfile"]))).toEqual([
       "mcpProfile",
     ]);
-    // Each reviewed pick is a field its tool really has, so no stale entry lets one through.
-    for (const entry of Object.keys(NARROWING_PICKS)) {
+    // Each reviewed entry is a field its tool really has, so no stale entry lets one through.
+    for (const entry of [
+      ...Object.keys(NARROWING_PICKS),
+      ...Object.keys(REVIEWED_NON_SETTING_FIELDS),
+    ]) {
       const [toolName = "", field = ""] = entry.split(".");
       const tool = tools.get(toolName);
       expect(tool, entry).toBeDefined();
