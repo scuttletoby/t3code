@@ -1,16 +1,14 @@
 // Usage: [--config-ref <rev>] [--upstream <url> | --no-upstream] <base> <head> | --from-upstream [--after-rebase [--lowered-list <path>]] <upstream> <head>.
-// Refuses <head>'s upstream-file changes beyond .github/fork-seams.json and its entry files (docs/fork/seams/): a PR
-// uses <base>'s list, and holds each entry its own list changes (seam counts, ceilings, "lost", "forkFiles") to
-// upstream (--upstream, else the list commit's .github/fork-upstream.json). Writes only --lowered-list's file, the
-// list as one JSON text. --write-list <path> writes such a file into the working tree's list files and prints each
-// path it wrote or removed.
+// Refuses <head>'s upstream-file changes beyond the list (.github/fork-seams.json, docs/fork/seams/): a PR uses
+// <base>'s list, and holds each entry its own list changes to upstream (--upstream, else .github/fork-upstream.json).
+// --lowered-list writes the list as one JSON text; --write-list <path> writes one back and prints each path.
 
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 
 const CONFIG = ".github/fork-seams.json";
 // Each "files" entry in a file of its own, <ENTRIES><upstream path>.json, so two pull requests that
-// change different files' entries never edit the same lines (#1390). Outside .github: a path under
+// change different files' entries never edit the same lines. Outside .github: a path under
 // .github/<folder>/ is a gate path, and an entry is reviewed like the list (the code lens).
 const ENTRIES = "docs/fork/seams/";
 const ENTRY_SUFFIX = ".json";

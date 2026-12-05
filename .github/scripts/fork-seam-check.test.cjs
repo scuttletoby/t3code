@@ -898,11 +898,12 @@ test("a pull request that widens or drops its own list is judged by main's list"
   });
 });
 
-// Main's list moved to one file per entry (#1390); branches made before judge as they did.
+// Main's list moved to one file per entry; branches made before judge as they did.
 test("main's list in entry files judges as the one file did, a branch from before the split too", () => {
-  withRepo(({ git, commit, run }) => {
-    const today = new Date().toISOString().slice(0, 10);
-    const announced = { ...SEAM["a.ts"], announced: { since: today, added: ["later();"] } };
+  withRepo(({ git, commit: commitAt, run }) => {
+    // Every commit on the announcement's day: the check dates it by the list commit.
+    const commit = (files, message) => commitAt(files, message, "2026-11-18T12:00:00Z");
+    const announced = { ...SEAM["a.ts"], announced: { since: "2026-11-18", added: ["later();"] } };
     const old = commit({ ...seams({ files: { "a.ts": announced } }), ...BASE }, "main, one file");
     const seamLine = { "a.ts": BASE["a.ts"].replace("  a: 1,", "  ...fork,\n  a: 1,") };
     const inline = { "a.ts": BASE["a.ts"].replace("  a: 1,", "  inline: 1,\n  a: 1,") };
