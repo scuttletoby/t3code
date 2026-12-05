@@ -1,0 +1,12 @@
+#!/usr/bin/python3 -IB
+"""t3-heartbeat: the heartbeat kit (lib/heartbeat). Tells the owner when the T3 server stops answering or its
+supervisor stops beating; restarts nothing.
+-I: no environment variable, user site folder or current folder changes what Python loads. The code is loaded
+only from this file's real folder (and common/ beside it, or fork-kit/common in a checkout: the machine file and
+the alert channel)."""
+import os, sys
+kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+common = os.path.join(kit, 'common')
+sys.path[:0] = [os.path.join(kit, 'lib'), common if os.path.isdir(common) else os.path.join(os.path.dirname(kit), 'common')]
+from heartbeat import cli  # noqa: E402
+sys.exit(cli.main(sys.argv[1:]))
