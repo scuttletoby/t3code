@@ -26,6 +26,7 @@ import { HttpClient, HttpClientRequest, HttpRouter, type HttpServerRequest } fro
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as PromptIndex from "./promptIndex.ts";
 import * as PromptMirror from "./promptMirror.ts";
 import type * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 
@@ -37,6 +38,7 @@ const childThread = ThreadId.make("thread:mirror-child");
 const childRun = RunId.make("run:mirror-child");
 const childNode = NodeId.make("node:mirror-child-node");
 const box = "environment:mirror-box" as EnvironmentId;
+const HERE = "environment:mirror-here" as EnvironmentId;
 const boxThread = ThreadId.make("thread:mirror-box-child");
 
 const task = (id: NodeId, fields: Record<string, unknown>) => ({
@@ -116,6 +118,8 @@ const layerFakeAuth = Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
 } as unknown as EnvironmentAuth.EnvironmentAuth["Service"]);
 
 interface World {
+  /** The prompt index's entries (promptIndex.ts); `null`: no index (a part tested alone). */
+  index: ReadonlyArray<PromptIndex.IndexEntry> | null;
   parent: "there" | "missing" | "deleted";
   childFails: boolean;
   there: RemoteTaskPrompts.PromptsRead;
@@ -155,7 +159,14 @@ const serve = (world: World) =>
         return HttpRouter.add(
           "GET",
           PROMPT_MIRROR_PATH,
-          PromptMirror.handlePromptMirror(auth, threads, PromptMirror.cachedReader(read)),
+          PromptMirror.handlePromptMirror(
+            auth,
+            threads,
+            PromptMirror.cachedReader(read),
+            world.index === null
+              ? null
+              : { here: HERE, read: Effect.sync(() => world.index ?? []) },
+          ),
         );
       }),
     );
@@ -176,6 +187,7 @@ const serve = (world: World) =>
   });
 
 const makeWorld = (): World => ({
+  index: null,
   parent: "there",
   childFails: false,
   there: {
@@ -242,6 +254,72 @@ describe("the prompt mirror route", () => {
         });
         // A reason the child wrote is not a status: the card has the label only.
         expect(JSON.stringify(mirror)).not.toContain("to ship");
+      }),
+    ),
+  );
+
+  it.effect("the index's cards for this thread follow its task cards, each prompt once", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const world = makeWorld();
+        const launched = ThreadId.make("thread:mirror-launched");
+        const reads = (threadId: ThreadId) =>
+          ({
+            type: "thread",
+            environmentId: HERE,
+            threadId,
+            via: "chain",
+            broken: null,
+          }) as const;
+        const indexCard = (
+          childThreadId: ThreadId,
+          promptId: string,
+          machine: { environmentId: EnvironmentId; label: string } | null = null,
+        ) => ({
+          taskId: null,
+          task: "Launched work",
+          machine,
+          childThreadId,
+          promptId,
+          kind: "question" as const,
+          label: null,
+          status: "open" as const,
+          reason: null,
+        });
+        world.index = [
+          // Shown: a launched thread whose reading thread is this one.
+          { entry: indexCard(launched, "request:launched"), reading: reads(parentThread) },
+          // Not shown: read in another thread.
+          {
+            entry: indexCard(ThreadId.make("thread:elsewhere"), "request:elsewhere"),
+            reading: reads(ThreadId.make("thread:other-parent")),
+          },
+          // Not shown: this thread's own prompt, its own view shows it.
+          { entry: indexCard(parentThread, "request:own"), reading: reads(parentThread) },
+          // Not shown: a task's thread, here or there; its task cards cover it.
+          {
+            entry: indexCard(childThread, "request:mirror-question"),
+            reading: reads(parentThread),
+          },
+          {
+            entry: indexCard(boxThread, "request:box-approval", {
+              environmentId: box,
+              label: "box",
+            }),
+            reading: reads(parentThread),
+          },
+          // Not shown twice: one prompt read twice.
+          { entry: indexCard(launched, "request:launched"), reading: reads(parentThread) },
+          // Not shown: no thread reads it (the "Waiting on you" page lists it).
+          {
+            entry: indexCard(ThreadId.make("thread:orphan"), "request:orphan"),
+            reading: { type: "waiting_list", broken: "missing" },
+          },
+        ];
+        const get = yield* serve(world);
+        const mirror = decodeMirror(yield* (yield* get("reader")).json);
+        expect(mirror.entries.slice(0, 6).every((entry) => entry.taskId !== null)).toBe(true);
+        expect(mirror.entries.slice(6)).toEqual([indexCard(launched, "request:launched")]);
       }),
     ),
   );
