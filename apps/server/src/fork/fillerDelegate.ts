@@ -136,7 +136,7 @@ export const FillerStartInput = Schema.Struct({
   lookupOnly: Schema.optional(Schema.Boolean),
   /**
    * The issue or pull request number the queue item is for, in the parent's project's repository: the usage pacing
-   * gate lets the task through when it carries a `usagePacingExempt.issueLabels` label (#1638).
+   * gate lets the task through when it carries a `usagePacingExempt.issueLabels` label.
    */
   issue: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
   task: OrchestratorMcpDelegateTaskInput,
@@ -266,7 +266,10 @@ export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
       : world
           .delegate(parent, task)
           .pipe(
-            Effect.provideService(PacingExemption.CurrentPacingTie, { kind: "issue", number: issue }),
+            Effect.provideService(PacingExemption.CurrentPacingTie, {
+              kind: "issue",
+              number: issue,
+            }),
           );
   let answer = yield* delegate();
   if (answer.type === "started" || answer.code !== "parent_not_active")

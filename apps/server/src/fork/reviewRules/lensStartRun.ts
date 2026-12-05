@@ -323,7 +323,7 @@ export function delegateInputOf(child: LensStartChild): OrchestratorMcpDelegateT
 }
 
 /**
- * Fork (#1638): what a lens child is for, as the usage pacing gate reads it (`usagePacingExempt.lenses`): a reviewer
+ * Fork: what a lens child is for, as the usage pacing gate reads it (`usagePacingExempt.lenses`): a reviewer
  * of the pull request heads lens_start confirmed open just before the start. Set by the server, never by the agent.
  */
 export const pacingTieOf = (child: LensStartChild): PacingTie => ({

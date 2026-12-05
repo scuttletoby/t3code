@@ -1,24 +1,15 @@
 /**
- * Fork (#1638): the starts the usage pacing gate lets through while their account is ahead of pace
- * (`usagePacingExempt`, off by default). Only explicit signals, set by server code, never read from
- * a brief's text:
- *
- * - a lens reviewer: `lens_start` starts it, for a pull request head it confirmed open just before
- *   (`lensStartServer.ts` provides {@link CurrentPacingTie} around its `delegate_task` call);
- * - a queue item: the slot filler names the item's issue or pull request number on
- *   `POST /api/fork/delegate` (`fillerDelegate.ts`), and that issue carries a listed label.
- *
- * An agent's own `delegate_task` call carries no tie, so it is paced as before. An exempt start is
- * still a start: it runs on its account, and its usage counts toward the pace of everything else.
- * Nothing is stored; the label cache lives in memory.
- */
-import type { ProjectId, ServerSettings } from "@t3tools/contracts";
+ * Fork: the starts the usage pacing gate lets through while ahead of pace (`usagePacingExempt`). Only
+ * signals server code sets (lens_start's tie, the slot filler's issue), never brief text; an agent's
+ * own call has none. Memory only. See docs/fork/settings/server.usagePacingExempt.md.
+ */ import type { ProjectId, ServerSettings } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
@@ -86,6 +77,8 @@ export const LABELS_TTL = Duration.minutes(5);
 /** A failed read is asked again only after this, so a held item that retries costs few calls. */
 export const LABELS_FAILED_TTL = Duration.minutes(1);
 const GH_TIMEOUT = Duration.seconds(15);
+/** gh's `--jq '[.labels[].name]'` answer. */
+const decodeLabels = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 /**
  * Reads an issue's (or pull request's: GitHub's issues API serves both) labels in a project's own
@@ -132,14 +125,8 @@ export const makeLabelReader = Effect.fn("PacingExemption.makeLabelReader")(func
       })
       .pipe(Effect.mapError(() => "gh could not run"));
     if (out.timedOut || out.code !== 0) return yield* Effect.fail("gh failed");
-    const parsed: unknown = yield* Effect.try({
-      try: () => JSON.parse(out.stdout) as unknown,
-      catch: () => "not JSON",
-    });
-    if (!Array.isArray(parsed) || !parsed.every((name) => typeof name === "string")) {
-      return yield* Effect.fail("not a label list");
-    }
-    return parsed as ReadonlyArray<string>;
+    const labels = decodeLabels(out.stdout);
+    return Option.isSome(labels) ? labels.value : yield* Effect.fail("not a label list");
   });
 
   const cache = yield* Cache.makeWith(read, {

@@ -134,7 +134,7 @@ export const ForkServerSettingsFields = {
   usagePacingLowerEffort: UsagePacingLowerEffort.pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
-  /** Starts the gate lets through while ahead of pace (#1638); both off by default. */
+  /** Starts the gate lets through while ahead of pace; both off by default. */
   usagePacingExempt: UsagePacingExempt.pipe(
     Schema.withDecodingDefault(Effect.succeed({ lenses: false, issueLabels: [] })),
   ),

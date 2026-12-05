@@ -155,11 +155,9 @@ export const UsagePacingLowerEffort = Schema.Record(TrimmedNonEmptyString, Trimm
 export type UsagePacingLowerEffort = typeof UsagePacingLowerEffort.Type;
 
 /**
- * Fork (#1638): starts the usage pacing gate lets through while their account is ahead of pace,
- * still counted in the pace. `lenses`: a lens reviewer `lens_start` starts for an open pull
- * request's current head. `issueLabels`: a task the slot filler starts for an issue or pull request
- * that carries one of these labels (read from GitHub; an unreadable label is not exempt). Both off
- * by default: every start is paced as before.
+ * Fork: starts the pacing gate lets through while ahead of pace, still counted. `lenses`: lens_start's
+ * reviewers of an open head. `issueLabels`: slot filler items whose issue carries one (an unreadable
+ * label is not exempt). Both off by default.
  */
 export const UsagePacingExempt = Schema.Struct({
   lenses: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),

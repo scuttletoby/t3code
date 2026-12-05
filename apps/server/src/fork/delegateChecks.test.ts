@@ -24,7 +24,6 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 
 import * as ServerConfig from "../config.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
@@ -812,17 +811,15 @@ describe("fork delegation checks: usage pacing exemptions (#1638)", () => {
       Layer.mock(UsagePacer.UsagePacer)({ paceOf: () => Effect.succeed(ahead) }),
       Layer.mock(ProjectService.ProjectService)({
         getShell: () =>
-          Effect.succeed(
-            Option.some({
-              workspaceRoot: "/repo",
-              repositoryIdentity: {
-                canonicalKey: "github.com/owner/repo",
-                provider: "github",
-                owner: "owner",
-                name: "repo",
-              },
-            } as never),
-          ),
+          Effect.succeedSome({
+            workspaceRoot: "/repo",
+            repositoryIdentity: {
+              canonicalKey: "github.com/owner/repo",
+              provider: "github",
+              owner: "owner",
+              name: "repo",
+            },
+          } as never),
       }),
       Layer.mock(ProcessRunner.ProcessRunner)({
         run: (input) =>

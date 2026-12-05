@@ -168,7 +168,7 @@ const delegate = (mcp: LensStartMcp, child: LensStartChild) =>
           message: `delegate_task failed: ${String((error as { message?: unknown }).message ?? error)}`,
         }),
       ),
-       // The usage pacing gate reads what this reviewer is for (usagePacingExempt.lenses, #1638).
+      // The usage pacing gate reads what this reviewer is for (usagePacingExempt.lenses).
       Effect.provideService(PacingExemption.CurrentPacingTie, pacingTieOf(child)),
     );
 
