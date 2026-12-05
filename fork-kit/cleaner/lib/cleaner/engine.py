@@ -347,14 +347,14 @@ def _execute(cfg, facts, really, say, log):
     half, journal, finish = half_deleted(cfg, entries, facts)
     if really and journal != entries:
         write_journal(cfg, journal)
-    plan = rules.plan(cfg, facts, measure=not really)
+    halves = {kept.path for kept in half} | {item.path for item in finish}
+    plan = rules.plan(cfg, facts, measure=not really, skip=halves)
     plan.items += finish
     if unread_journal:              # a plan only: anything may be half deleted, so nothing would be deleted
         plan.kept += [rules.Kept(item.label, item.rule, 'could not read', 'the journal of deletes in progress cannot '
                                  'be read, and it may name this as half deleted', item.size)
                       for item in plan.items if item.kind != 'volume']
         plan.items = [item for item in plan.items if item.kind == 'volume']
-    halves = {kept.path for kept in half} | {item.path for item in finish}
     plan.items = [item for item in plan.items if item.kind == 'volume' or item.path not in halves or item in finish]
     plan.kept = [kept for kept in plan.kept if kept.rule == 'docker' or kept.path not in halves] + half
     for kept in sorted(plan.kept, key=lambda k: (k.rule, k.path)):
