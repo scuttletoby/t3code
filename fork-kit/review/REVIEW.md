@@ -22,6 +22,15 @@ then only reports what it would ask for. Start from the gate's
 - `findings: true`: the gate holds a head while a lens's newest read has an open blocker or major.
 - `state_line: true`: the gate parses it but does not enforce it yet; the kit's `check` does, with the gate's own
   rule for what counts as a `state:` line (`review_judge.has_state_line`).
+- `pin_only` (optional): `{"lenses": [...]}`, the lenses of a pull request that only moves the fork CI pin (every
+  changed line a pin swap; the gate README, "Review rules"). Left out, a pin bump is critical like any workflow
+  change. Writing it is the project's decision to review pin bumps with fewer lenses than critical. A rule of the
+  project's own for a workflow (a deploy rule) keeps its lenses in a pin-only change. The gate checks where each pin
+  line sits, that it names the fork CI repository the base names and that the tag goes up; it cannot check the
+  release itself, so the `pin_only` lens's prompt must ask it to confirm that the new sha is the commit the new
+  `ci/vN` tag names in that repository (on `ci-release`, not an untagged commit or one of a fork), that the move is
+  an upgrade, and that the pin file's new blob ids are the release's files (fork-kit's `project pin` checks these
+  when it opens the pull request).
 
 Also set the queue config's `lens_format_doc` (a text the gate only quotes in its comments) to where agents read
 the format: the kit's [COMMENTS.md](COMMENTS.md) at the fork tag the project pins, or the project's adapter skill
