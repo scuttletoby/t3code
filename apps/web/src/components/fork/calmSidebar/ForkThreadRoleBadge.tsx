@@ -27,6 +27,10 @@ const TEXT = {
     label: "Sub-orchestrator",
     hint: "This thread works under its project's orchestrator (threadRoles in the settings); the orchestrator's side panel lists it.",
   },
+  gardener: {
+    label: "Gardener",
+    hint: "This thread is its project's gardener (threadRoles in the settings); the orchestrator's side panel shows its last run.",
+  },
 } as const;
 
 export function ForkThreadRoleBadge(props: { readonly threadRef: ScopedThreadRef }) {
@@ -34,7 +38,7 @@ export function ForkThreadRoleBadge(props: { readonly threadRef: ScopedThreadRef
   const roles = useAtomValue(forkThreadRolesAtom);
   if (thread === null) return null;
   const role = threadRole(thread, roles.get(props.threadRef.environmentId));
-  if (role !== "assistant" && role !== "orchestrator" && role !== "subOrchestrator") return null;
+  if (role === "child" || role === "plain") return null;
   return (
     <Tooltip>
       <TooltipTrigger
