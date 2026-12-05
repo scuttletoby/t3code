@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -IB
-"""Claude Code PreToolUse hook (Bash, Monitor): refuse a command that breaks one of the written rules that cost a lot
-when broken once (#1220). Part of fork-kit/agent-guards (README.md there: install, settings entry, the machine file's
-"agent-guards" section, part "ruleGuard").
+"""Claude Code PreToolUse hook (Bash, Monitor; Read and Grep for secretRead): refuse a command that breaks one of the
+written rules that cost a lot when broken once (#1220). Part of fork-kit/agent-guards (README.md there: install,
+settings entry, the machine file's "agent-guards" section, part "ruleGuard").
 
 Why: each of these was only a line in the agents' instructions, and each was broken at least once at a high cost (one
 local whole-repo knip run used 3.4 GB for 14 minutes and filled a machine; a T3 CLI of another version and a brief
@@ -63,6 +63,32 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             `heavy` with no --kind does not (3072 MB, learned as nothing); a test already in a job passes, so a fixed
             command is never wrapped twice. The fix: `heavy --kind <testKind> --mb <testMb> -- <the command>`.
             `--help`/`-h` pass. Not judged in text that runs on another machine.
+  prMerge   (#870) a pull request merged or its branch updated by hand: `gh pr merge` (not with `--disable-auto` or
+            help, as flags: `--subject --help` merges) and `gh pr update-branch`, also with gh's flags before the
+            group or the verb (`gh -R o/r pr merge`, `gh pr --repo=o/r merge`: gh_canon, which the other gh rules
+            read too); `gh api` sending anything but GET to `/pulls/N/merge`, `/pulls/N/update-branch` or
+            `repos/O/R/merges`, or to an endpoint a variable may make one; `gh api graphql` whose query names
+            mergePullRequest, updatePullRequestBranch, enablePullRequestAutoMerge, enqueuePullRequest or
+            mergeBranch, in a field, an `@FILE`, `--input FILE` or stdin it can read (one it cannot: refused); a gh
+            alias that does (`gh alias set|import`, or one of gh's config.yml used). Merges go through the merge
+            conveyor only (the `fork:merge-ready` label). Judged after upstream, so a merge into an upstream repo
+            still says upstream.
+  rmVar     (#870) a recursive `rm` (`-r`, `-R`, `--recursive` or a prefix like `--rec`, in any flag group; also
+            in a `trap` text and run by xargs: the text piped in) of a path whose text holds a variable that may be
+            empty: `$X`, `${X}`, `${X%/}`, `${X:-}`, `$1`, `$@`, or one a shell already expanded (`bash -c "rm -rf
+            $X/y"`); `${X:?..}` passes (the shell stops when it is empty), so do `$$`, `$#`, `$?`, `$!`, `$-`,
+            `$PWD`, a name set only by `NAME=$(mktemp ..) &&` and single-quoted text. Empty, `"$WT/build"` is
+            `/build` and `"$WT"` the folder rm runs in.
+  secretRead (#870) a program that prints a file's text (READERS: cat, head, less, grep, sed, awk, jq, base64, rev,
+            zcat, ...; `grep -q|-c|-l|-L` print none of it) given a secrets or key file as a file operand (not the
+            pattern, program or filter of a grep, sed, awk or jq: reader_files) or a `<` (also tee and tr), `cp
+            FILE /dev/stdout`, `dd if=FILE` and `$(< FILE)` (secret_file, in any case and as a backup copy like
+            `.env~`, `x.key.bak`: `.env`, `.env.*`, `*.env` but not a template like `.env.example` or a `.d.ts`; a
+            private ssh key, `id_*` or any file in `.ssh` but `*.pub`, known_hosts, config, authorized_keys;
+            `*.pem`, `*.key`, `*.p12`, ...; `.netrc`, `.git-credentials`, `.pgpass`, `.aws/credentials`, gh's
+            `hosts.yml`; a glob or a brace by what it matches), also in text that runs on another machine (its
+            output lands in this transcript). The Read tool of such a file and the Grep tool printing its lines
+            (output_mode content, by its path or glob) too: decide_tool.
 
 How it reads a command (the shell reader of capacity-pipe-guard, collecting instead of stopping): quotes,
 backslashes, comments, `&& || ; & |` and newlines; wrappers (sudo, env, timeout, nice, ...) and NAME=value before
@@ -75,19 +101,24 @@ command passes: echo, grep, a heredoc into a file (its text is no command), a co
 marker itself, which is what ciSkip reads).
 
 Not covered (a mistake guard, not a wall): a command built at run time or kept in a variable, a script file, a
-heredoc piped into a shell (`cat <<EOF | bash`), `$(..)` inside `${..}`, the fork's MCP post tools (they are no shell
-text), a remote's URL rewritten by `insteadOf`, a heavy command's flag outside HEAVY_VALUES with its value as the
-next word after the row's words (`vp test --shard 1/4` reads `1/4` as a filter and passes), a message given by `-C|-c
-COMMIT`, a `gh api graphql` mutation (it names a node id, not a repo), a message file written by another program (cp, a
-script) or a `cat` of a file into the message across a pipe of more than one step, xargs reading its command from
-stdin, a shell function or alias of the agent's shell, a package script run through `pnpm -C DIR`, `--prefix`, turbo
-or nx, `pnpm -r test`-style recursion of other runners than vp, GIT_DIR set by `export` in an earlier command, GH_REPO
-set by `read`, `printf -v` or `source` (a plain `GH_REPO=x` and `declare` make it unknown: refused with no
--R) or dropped by `sudo`, a gh flag newer than gh 2.45's tables with `--help` as its value, and
-with an unknown folder (`git -C "$VAR"`, `cd "$VAR"`): a remote other than "upstream" that points upstream only in
-that folder, a gh write naming no repo whose clone the guard sees but that folder's remotes differ (worktrees of one
-clone share them), and a package script from a folder with no package.json above (nothing to look up; with one, the
-workspace root's script is judged, so `cd "$PKG" && vp run test` from the root is refused: the safe side).
+heredoc piped into a shell (`cat <<EOF | bash`), `$(..)` inside `${..}`, the fork's MCP post tools (they are no
+shell text), a remote's URL rewritten by `insteadOf`, a heavy command's flag outside HEAVY_VALUES with its value as
+the next word after the row's words (`vp test --shard 1/4` reads `1/4` as a filter and passes), a message given by
+`-C|-c COMMIT`, a `gh api graphql` mutation for upstream (it names a node id, not a repo), a message file written by
+another program (cp, a script) or a `cat` of a file into the message across a pipe of more than one step, xargs
+reading its command from stdin, a shell function or alias of the agent's shell, a package script run through `pnpm
+-C DIR`, `--prefix`, turbo or nx, `pnpm -r test`-style recursion of other runners than vp, GIT_DIR set by `export`
+in an earlier command, GH_REPO set by `read`, `printf -v` or `source` (a plain `GH_REPO=x` and `declare` make it
+unknown: refused with no -R) or dropped by `sudo`, a gh flag newer than gh 2.45's tables with `--help` as its value,
+and with an unknown folder (`git -C "$VAR"`, `cd "$VAR"`): a remote other than "upstream" that points upstream only
+in that folder, a gh write naming no repo whose clone the guard sees but that folder's remotes differ (worktrees of
+one clone share them), and a package script from a folder with no package.json above (nothing to look up; with one,
+the workspace root's script is judged, so `cd "$PKG" && vp run test` from the root is refused: the safe side); for
+prMerge, curl to the merge API, the fork's MCP merge tool and a gh alias when gh's config cannot be read; for rmVar,
+a `$(..)` in the path (a command's output) and `find -delete`; for secretRead, a file named in a variable (`cat
+"$F"`), a folder searched whole (`grep -r KEY .`), a copy read later (`cp .env x; cat x`), a loop reading it (`while
+read ..; done < .env`), a symlink to one, `git show`/`git diff` of one, `sed 'r FILE'`, awk's getline, openssl `-in`
+and an interpreter that opens it.
 
 ruleGuard.off names rules to turn off. A broken ruleGuard part keeps the built-in defaults and says so on every call.
 Fail open: on its own failure (broken input, a bug) it writes one line to stderr and exits 1, which Claude Code shows
@@ -97,7 +128,7 @@ nothing. Tests: fork-kit/agent-guards/tests/rule-guard.test.py (and fast.test.py
 import fnmatch, json, os, re, shlex, shutil, subprocess, sys
 
 NAME = 'rule-guard'
-RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc')
+RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead')
 
 
 # the built-in defaults, for a copy without the kit's lib (config.SPEC['ruleGuard'] is the same: rule-guard.test.py)
@@ -141,6 +172,7 @@ TEXT_ARGS = {'watch'}
 SSH_VALUES = 'BbcDEeFIiJLlmOoPpQRSWw'   # ssh's one-letter flags that take a value
 FIND_EXEC = {'-exec', '-execdir', '-ok', '-okdir'}
 TOOLS = {'Bash', 'Monitor'}
+FILE_TOOLS = {'Read', 'Grep'}   # secretRead (#870)
 EXPORTS = {'export', 'unset'}
 DECLARES = {'declare', 'typeset', 'local', 'readonly'}   # they set a variable too, or export it (-x)
 LOOPS = {'while', 'until', 'for', 'select'}
@@ -194,6 +226,64 @@ GH_OWN = {'fork', 'create', 'clone', 'set-default', 'view', 'list', 'ls'}   # gh
 GH_API_WRITES = ('-f', '-F', '--field', '--raw-field', '--input')
 GH_OWNER = {'secret': {'--user', '-u', '--org', '-o'}, 'variable': {'--org', '-o'}}   # they name no repo
 GH_OWNER_REPOS = {'--repos', '-r'}   # the repos a user's or an org's secret or variable is for
+# prMerge (#870): gh's verbs that merge a pull request or update its branch, the REST paths and GraphQL mutations
+# that do (a branch merged into another: `POST repos/O/R/merges`, `mergeBranch`), and gh's groups that take a verb
+GH_MERGES = {'merge', 'update-branch'}
+PR_MERGE_PATH = re.compile(r'/pulls/[^/]+/(?:merge|update-branch)/?(?:[?#]|$)|/repos/[^/]+/[^/]+/merges/?(?:[?#]|$)')
+GQL_MERGES = re.compile(r'mergePullRequest|updatePullRequestBranch|enablePullRequestAutoMerge|enqueuePullRequest'
+                        r'|mergeBranch')
+GH_VERB_GROUPS = GH_REPO_GROUPS | {'repo', 'gist', 'alias', 'auth', 'config', 'extension', 'ext', 'codespace', 'cs',
+                                   'org', 'ssh-key', 'gpg-key', 'search'}
+# rmVar (#870): variables that are never empty ($$, $#, $?, $!, $-, $PWD)
+NEVER_EMPTY = set('$#?!-') | {'PWD'}
+GUARDED = re.compile(r'(?:[A-Za-z_]\w*|[0-9]+|[@*]):\?')   # the inside of `${NAME:?..}`
+MKTEMP_SET = re.compile(r'(?<![\w$])([A-Za-z_]\w*)=["\']?\$\(\s*mktemp\b[^()]*\)["\']?\s*&&')   # empty: && stops
+# secretRead (#870): programs that print a file's text (a `grep -q|-c|-l|-L` prints none of it)
+READERS = set('''cat tac head tail less more most bat batcat nl od xxd hexdump strings base64 base32 grep egrep fgrep
+    zgrep rg ag ack sed awk gawk mawk cut sort uniq jq yq diff column fold fmt paste view vim vi nvim nano emacs rev pr
+    expand unexpand iconv look zcat bzcat xzcat zstdcat zless zmore'''.split())
+STDIN_READERS = {'tee', 'tr'}   # they print their stdin; their operands are no input files
+STDOUT_FILES = {'/dev/stdout', '/dev/stderr', '/dev/tty', '/dev/fd/1', '/dev/fd/2', '/proc/self/fd/1',
+                '/proc/self/fd/2'}
+GREP_QUIET = {'-q', '--quiet', '--silent', '-c', '--count', '-l', '--files-with-matches', '-L',
+              '--files-without-match'}
+GREPS = {'grep', 'egrep', 'fgrep', 'zgrep', 'rg', 'ag', 'ack'}
+# readers whose first operand is a pattern, a program or a filter, not a file: (their one-letter flags that take a
+# value, those that give the pattern instead, those whose value is a file read, the same three for long flags)
+_GREP_LONG = {'--regexp', '--file', '--max-count', '--after-context', '--before-context', '--context', '--devices',
+              '--directories', '--label', '--include', '--exclude', '--exclude-dir', '--exclude-from',
+              '--binary-files', '--group-separator'}
+_RG_LONG = _GREP_LONG | {'--glob', '--iglob', '--type', '--type-not', '--type-add', '--type-clear', '--max-columns',
+                         '--threads', '--encoding', '--max-depth', '--replace', '--sort', '--sortr', '--colors',
+                         '--pre', '--pre-glob', '--path-separator', '--context-separator', '--max-filesize',
+                         '--ignore-file', '--engine', '--field-match-separator', '--field-context-separator'}
+_JQ_LONG = {'--from-file', '--indent', '--arg', '--argjson', '--slurpfile', '--rawfile'}
+PATTERN_FIRST = {
+    **dict.fromkeys(('grep', 'egrep', 'fgrep', 'zgrep'), ('ABCDdefm', 'ef', 'f', _GREP_LONG, {'--regexp', '--file'},
+                                                          {'--file'})),
+    'rg': ('ABCdEefgjMmrTt', 'ef', 'f', _RG_LONG, {'--regexp', '--file'}, {'--file'}),
+    'ag': ('ABCGgmp', '', '', _RG_LONG, set(), set()),
+    'ack': ('ABCm', '', '', _GREP_LONG, set(), set()),
+    'sed': ('efl', 'ef', 'f', {'--expression', '--file', '--line-length'}, {'--expression', '--file'}, {'--file'}),
+    **dict.fromkeys(('awk', 'gawk', 'mawk'), ('Fefiv', 'ef', 'f', {'--field-separator', '--assign', '--file',
+                                                                 '--source', '--include'}, {'--file', '--source'},
+                                              {'--file'})),
+    'jq': ('Lf', 'f', 'f', _JQ_LONG, {'--from-file'}, {'--from-file', '--slurpfile', '--rawfile'}),
+    'yq': ('Lf', 'f', 'f', _JQ_LONG, {'--from-file'}, {'--from-file', '--slurpfile', '--rawfile'}),
+    'look': ('t', '', '', set(), set(), set())}
+TWO_VALUES = {'--arg', '--argjson', '--slurpfile', '--rawfile'}   # jq's: NAME VALUE
+SECRET_NAMES = {'.netrc', '_netrc', '.git-credentials', '.pgpass'}
+SECRET_IN = {('.aws', 'credentials'), ('gh', 'hosts.yml')}   # (folder, name)
+SECRET_EXT = ('.pem', '.key', '.p12', '.pfx', '.ppk', '.jks', '.keystore')
+SSH_KEY = re.compile(r'id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?')
+SSH_NOT_KEY = re.compile(r'.*\.pub|known_hosts.*|config|authorized_keys.*|environment|rc')
+TEMPLATE = re.compile(r'.*\.(?:example|sample|template|tmpl|tpl|dist|defaults)|(?:example|sample|template)\.env'
+                      r'|.*\.d\.[cm]?ts')
+BACKUP = re.compile(r'(?:~|\.(?:bak|backup|orig|old|save|sav|swp|copy|\d+))+$')   # a copy: `.env~`, `x.key.bak`
+SECRET_PROBES = ('.env', '.env.local', 'prod.env', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', 'x.pem', 'x.key',
+                 'x.p12', 'x.pfx', 'x.ppk', 'x.jks', 'x.keystore', '.netrc', '_netrc', '.git-credentials', '.pgpass',
+                 'credentials', 'hosts.yml')
+MAX_BRACES = 64
 # gh's flags that take a value, from gh's own flag tables (`gh <group> <verb> --help`, gh 2.45), of the commands this
 # guard judges: the word after one is its value, so a `--help` there is no help. Long ones (and the few that are a
 # switch in one command), and per command its one-letter ones (a command not listed: every letter listed here).
@@ -407,6 +497,8 @@ class Reader:
                     self.read(' '.join(args), depth=depth + 1)
                 finally:
                     self.sure = saved
+            elif word == 'trap' and args and not args[0].startswith('-'):   # its text runs later, in this shell
+                self.child(self.read, args[0], depth=depth + 1)
             elif word in TEXT_ARGS:
                 for a in args:
                     if ' ' in a:
@@ -706,6 +798,10 @@ class Reader:
                             self.unknown = True
                     else:   # what the commands after it get in their environment
                         setter(cmd, sep)
+            elif empty and any(op == '<' for op, _t in mine.get('redirs', ())):   # `$(< FILE)`: the file's text
+                made = Cmd([], [], '', self.cwd, self.remote, self.unknown, self.env)
+                made.redirs = mine['redirs']
+                self.cmds.append(made)
             state['from'] = made if piped else None
             if not piped:
                 state['pipe'] = None
@@ -1410,20 +1506,8 @@ def gh_upstream(words, k, env_repo, where, unknown=False):
             named.append(w)
         i += 1
     if group == 'api':
-        method, writes, endpoint = None, False, None
-        for n, w in enumerate(args[1:], 1):
-            if w in ('-X', '--method') and n + 1 < len(args):
-                method = args[n + 1].upper()
-            elif w.startswith('--method='):
-                method = w.partition('=')[2].upper()
-            elif w.startswith('-X') and len(w) > 2:
-                method = w[2:].upper()
-            elif w.startswith(GH_API_WRITES):
-                writes = True
-            elif endpoint is None and not w.startswith('-') and (n == 1 or not args[n - 1].startswith('-')
-                                                                 or args[n - 1] in GH_API_BOOL):
-                endpoint = w
-        if (method or ('POST' if writes else 'GET')) == 'GET':   # fields only make POST the default; GET sends a query
+        method, endpoint = gh_api_call(args)
+        if method == 'GET':   # fields only make POST the default; GET sends a query
             return None
         if endpoint:
             m = re.match(r'/?repos/([^/]+)/([^/?#]+)', endpoint) or API_URL.search(endpoint)
@@ -1585,8 +1669,11 @@ def fix_upstream(repo):
 class Ctx:
     """One decide(): every command read (a message file written in the same call) and the errors met judging."""
 
-    def __init__(self, cmds):
+    def __init__(self, cmds, command=''):
         self.cmds, self.errors = cmds, []
+        # rmVar: `tmp=$(mktemp -d) && rm -rf "$tmp"`, a name set nowhere else in the command
+        self.safe = {v for v in MKTEMP_SET.findall(command)
+                     if len(re.findall(r'(?<![\w$])' + v + r'\+?=', command)) == 1}
 
     def run(self, fn, *args):
         """fn(*args), or None when it fails: one part that cannot be judged must not skip the others."""
@@ -1651,16 +1738,500 @@ def git_reasons(cmd, ws, raws, k, ctx, depth):
     return None
 
 
+def gh_api_call(args):
+    """(method, endpoint) of `gh api ARGS` (args[0] is `api`): an explicit method, else POST with fields, else GET."""
+    method, writes, endpoint = None, False, None
+    for n, w in enumerate(args[1:], 1):
+        if w in ('-X', '--method') and n + 1 < len(args):
+            method = args[n + 1].upper()
+        elif w.startswith('--method='):
+            method = w.partition('=')[2].upper()
+        elif w.startswith('-X') and len(w) > 2:
+            method = w[2:].upper()
+        elif w.startswith(GH_API_WRITES):
+            writes = True
+        elif endpoint is None and not w.startswith('-') and (
+                n == 1 or not args[n - 1].startswith('-') or args[n - 1] in GH_API_BOOL
+                or '=' in args[n - 1] or (args[n - 1].startswith('-X') and len(args[n - 1]) > 2)):   # a glued value
+            endpoint = w
+    return method or ('POST' if writes else 'GET'), endpoint
+
+
+def gh_canon(args):
+    """The order (indexes into args) in which gh reads `gh ARGS`: its flags before the group or the verb (`gh -R o/r
+    pr merge 1`, `gh pr --repo=o/r merge 1`) moved behind them. Only `-R`/`--repo` and help can stand there, so every
+    one-letter flag but -h takes the next word as its value (#870)."""
+    lead, moved, i, need = [], [], 0, 2
+    while i < len(args) and len(lead) < need:
+        w = args[i]
+        if w == '--':
+            break
+        if w.startswith('-') and len(w) > 1:
+            moved.append(i)
+            value = '=' not in w and (gh_takes_value(w, '', '') if w.startswith('--') else len(w) == 2 and w != '-h')
+            if value and i + 1 < len(args):
+                i += 1
+                moved.append(i)
+        else:
+            lead.append(i)
+            need = 2 if len(lead) > 1 or w in GH_VERB_GROUPS else 1
+        i += 1
+    return lead + moved + list(range(i, len(args)))
+
+
+def gh_given(args, row, flags):
+    """Whether one of `flags` is given to the gh command `row` (args: its words after the verb) as a flag, not as the
+    value of one (`--subject --help` is a subject)."""
+    shorts, prev = GH_SHORT_VALUES.get(row, GH_SHORT_ANY), ''
+    for a in args:
+        if a == '--':
+            return False
+        if a in flags and not gh_takes_value(prev, row, shorts):
+            return True
+        prev = '' if gh_takes_value(prev, row, shorts) else a
+    return False
+
+
+def known_stdin(cmd, ctx):
+    """What `cmd` reads on stdin when the guard can know all of it (heredocs, `<<<`, `< FILE`, a piped echo, printf
+    or cat of files), else None."""
+    parts = list(cmd.docs)
+    for op, target in cmd.redirs:
+        if op in ('<', '<<<'):
+            text = None if HID in target else target if op == '<<<' else known_file(target, cmd.cwd, ctx, cmd)
+            if text is None:
+                return None
+            parts.append(text)
+    prev = cmd.prev
+    if prev is not None:
+        ws, k = command_at(prev.words)
+        prog = base(ws[k]) if k < len(ws) else ''
+        if prog not in ('echo', 'printf', 'cat') or any(HID in w for w in ws[k:]):
+            return None
+        if prog == 'cat':
+            files = _cat_files(ws, k)
+            texts = [known_file(f, prev.cwd, ctx, prev) for f in files if f != '-']
+            if not files or '-' in files or None in texts:
+                return None
+            parts += texts
+        else:
+            parts.append(' '.join(ws[k + 1:]))
+    elif not parts:
+        return None   # the stdin the agent's shell gives: not known
+    return '\n'.join(parts)
+
+
+def known_file(path, where, ctx, reader):
+    """The text of a file `reader` reads when the guard can know it, else None: a file an earlier command of the call
+    writes with cat, echo, printf or tee (file_text), or one on disk it can read."""
+    if HID in path or (where is None and not os.path.isabs(os.path.expanduser(path))):
+        return None
+    if path in ('-', '/dev/stdin'):
+        return known_stdin(reader, ctx)
+    target, origin = _path(path, where), reader.origin or reader
+    for c in ctx.cmds:
+        if c is origin:
+            break
+        ws, k = command_at(c.words)
+        prog = base(ws[k]) if k < len(ws) else ''
+        outs = [t for op, t in c.redirs if op in ('>', '>>', '>|', '&>', '&>>')]
+        if prog == 'tee':
+            outs += [w for w in ws[k + 1:] if not w.startswith('-')]
+        if any(HID not in t and _path(t, c.cwd) == target for t in outs):
+            return file_text(path, where, ctx, reader) if prog in ('cat', 'echo', 'printf', 'tee') else None
+    try:
+        with open(target, encoding='utf-8', errors='replace') as f:
+            return f.read(MAX_FILE)
+    except (OSError, ValueError):
+        return None
+
+
+def gql_texts(args, cmd, ctx):
+    """The texts `gh api graphql ARGS` sends (its fields, `@FILE` and `--input` files), or None when one cannot be
+    known (a variable, stdin from elsewhere, a file it cannot read)."""
+    out, i = [], 1
+    while i < len(args):
+        w = args[i]
+        name, eq, glued = w.partition('=')
+        flag, value = None, None
+        if name in ('-f', '-F', '--raw-field', '--field', '--input'):
+            flag, value = name, glued if eq else (args[i + 1] if i + 1 < len(args) else '')
+            i += 0 if eq else 1
+        elif w[:2] in ('-f', '-F') and len(w) > 2:
+            flag, value = w[:2], w[2:]
+        if flag == '--input':
+            text = known_file(value, cmd.cwd, ctx, cmd)
+            if text is None:
+                return None
+            out.append(text)
+        elif flag:
+            key, _, field = value.partition('=')
+            if HID in key or (key == 'query' and HID in field):   # a variable's value is no query
+                return None
+            if flag in ('-F', '--field') and field.startswith('@'):
+                field = known_file(field[1:], cmd.cwd, ctx, cmd)
+                if field is None:
+                    return None
+            out.append(field)
+        i += 1
+    return out
+
+
+def pr_merge_reason(args, cmd, ctx):
+    """`gh ARGS` (in the order gh reads them: gh_canon): a refusal when it merges a pull request, updates its branch,
+    or merges a branch (#870), by gh pr, REST or GraphQL. Help, and taking auto-merge off, pass. A GraphQL call whose
+    query the guard cannot read is refused."""
+    if args[:1] == ['api']:
+        method, endpoint = gh_api_call(args)
+        if method == 'GET':
+            return None
+        endpoint = '/' + (endpoint or '').lstrip('/')
+        if endpoint.rstrip('/').lower().endswith('/graphql'):
+            texts = gql_texts(args, cmd, ctx)
+            if texts is None:
+                return (f'Refused by {NAME}: this `gh api graphql` call sends a query this guard cannot read (a '
+                        'variable, a file it cannot open, or stdin from elsewhere), so it cannot tell whether it '
+                        'merges a pull request or updates its branch. Write the query in the command (`-f query=..`) '
+                        'or in a file it can read; merges go through the `fork:merge-ready` label only.')
+            m = next((m for t in texts for m in [GQL_MERGES.search(t)] if m), None)
+            if not m:
+                return None
+            what = 'update-branch' if m.group(0) == 'updatePullRequestBranch' else 'merge'
+            verb = f'gh api graphql {m.group(0)}'
+        else:
+            m, segs = PR_MERGE_PATH.search(endpoint), endpoint.strip('/').split('/')
+            # a variable where the merge part could be: the whole endpoint, `repos/O/R/$X`, `pulls/N/$X`
+            if HID in segs[-1] and (len(segs) <= 4 or segs[-3] == 'pulls'):
+                return (f'Refused by {NAME}: `gh api {method}` to an endpoint this guard cannot read (a variable), so '
+                        'it cannot tell whether it merges a pull request or updates its branch. Write the endpoint '
+                        'out; merges go through the `fork:merge-ready` label only.')
+            if not m:
+                return None
+            what = m.group(0).strip('/?#').rpartition('/')[2]
+            verb = f'gh api {method} .../{what}'
+            what = 'merge' if what == 'merges' else what
+    elif args[:1] == ['pr'] and args[1:2] and args[1] in GH_MERGES:
+        row = f'pr.{args[1]}'
+        if gh_given(args[2:], row, HELP) or (args[1] == 'merge' and gh_given(args[2:], row, {'--disable-auto'})):
+            return None
+        what, verb = args[1], f'gh pr {args[1]}'
+    else:
+        return None
+    if what == 'merge':
+        return (f'Refused by {NAME}: `{verb}` merges by hand. Merges go through the merge conveyor '
+                'only: it tests each PR on main\'s tip and merges in order. Add the label instead (`gh pr edit N '
+                '--add-label fork:merge-ready`) and stop; the conveyor merges it when it is green. `gh pr merge N '
+                '--disable-auto` and `--help` pass.')
+    return (f'Refused by {NAME}: `{verb}` updates a pull request\'s branch on GitHub, which only the merge conveyor '
+            'does (it brings each ready PR up to main\'s tip itself). Label the PR `fork:merge-ready` and stop; for '
+            'a conflict, `git fetch origin && git merge origin/main` in your checkout, fix it and push.')
+
+
+def gh_config_aliases():
+    """gh's own aliases ({name: expansion}) from its config.yml (GH_CONFIG_DIR, XDG_CONFIG_HOME/gh, ~/.config/gh);
+    an expansion it cannot read (a YAML block) is HID."""
+    folder = os.environ.get('GH_CONFIG_DIR') or os.path.join(
+        os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'gh')
+    out, inside = {}, False
+    for line in read_file(os.path.join(folder, 'config.yml'), None).splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        if not line[0].isspace():
+            inside = line.split('#')[0].rstrip() == 'aliases:'
+            continue
+        m = inside and re.match(r'\s+("[^"]*"|\'[^\']*\'|[^:\s]+):\s*(.*)$', line)
+        if m:
+            value = m.group(2).strip()
+            if value[:1] in ('"', "'") and value[-1:] == value[:1] and len(value) > 1:
+                value = value[1:-1].replace("''", "'") if value[0] == "'" else value[1:-1].replace('\\"', '"')
+            elif value[:1] in ('|', '>') or not value:
+                value = HID
+            out[m.group(1).strip('\'"')] = value
+    return out
+
+
+def unread_alias():
+    return (f'Refused by {NAME}: a gh alias whose text this guard cannot read, so it cannot tell whether it merges a '
+            'pull request. Write the alias out; merges go through the `fork:merge-ready` label only.')
+
+
+def gh_alias_reason(cmd, ws, raws, k, ctx, depth):
+    """A gh alias that merges (#870): `gh alias set NAME 'pr merge'` (its expansion judged as gh's or, with `!` or
+    --shell, as shell text), `gh alias import` of a file naming a merge (or one it cannot read), and an alias of gh's
+    config used (`gh m 12`), judged as what it expands to."""
+    args = ws[k + 1:]
+    if args[:2] == ['alias', 'set']:
+        pos = [a for a in args[2:] if not a.startswith('-')]
+        if len(pos) < 2:
+            return None
+        text, shell = pos[1], pos[1].startswith('!') or bool({'-s', '--shell'} & set(args[2:]))
+    elif args[:2] == ['alias', 'import']:
+        pos = [a for a in args[2:] if not a.startswith('-') or a == '-']
+        text = known_file(pos[0] if pos else '-', cmd.cwd, ctx, cmd)
+        if text is None or re.search(r'\bmerge\b|update-branch|' + GQL_MERGES.pattern, text):
+            return (f'Refused by {NAME}: `gh alias import` of aliases that may merge a pull request or update its '
+                    'branch (or that this guard cannot read). Merges go through the `fork:merge-ready` label only.')
+        return None
+    elif args and args[0] not in GH_VERB_GROUPS and args[0] != 'api' and depth < MAX_ALIAS:
+        found = gh_config_aliases().get(args[0])
+        if found is None:
+            return None
+        if HID in found:
+            return unread_alias()
+        text, shell = found, found.startswith('!')
+        if not shell:   # $1.. take the arguments, the rest are appended (as gh does)
+            rest, used = args[1:], set()
+            for n in range(len(rest), 0, -1):
+                if f'${n}' in text:
+                    text, used = text.replace(f'${n}', shlex.quote(rest[n - 1])), used | {n}
+            text += ''.join(' ' + shlex.quote(a) for n, a in enumerate(rest, 1) if n not in used)
+        else:
+            text += ''.join(' ' + shlex.quote(a) for a in args[1:])
+    else:
+        return None
+    if HID in text and args[:2] == ['alias', 'set']:
+        return unread_alias()
+    if shell:
+        r = Reader(cmd.cwd, cmd.remote, cmd.unknown)
+        r.read(text.lstrip('!'))
+        return next((why for c in r.cmds for why in [ctx.run(reasons, c, ctx, depth + 1)] if why), None)
+    new = split_string(text)
+    return reasons(cmd.copy(ws[:k + 1] + new, raws[:k + 1] + new), ctx, depth + 1)
+
+
+def unguarded_vars(raw, safe=()):
+    """The variables in a word's source text that may be empty: `$X`, `${X}`, `${X%/}`, `${X:-}`, ... but not
+    `${X:?..}` (the shell stops when it is empty), `$$`, `$#`, `$?`, `$!`, `$-`, `$PWD`, the names in `safe`, nor
+    anything in single quotes. A `$(..)` is a command's output, not a variable (not judged). HID (text the shell
+    handing it on already expanded: `bash -c "rm -rf $X/y"`) may have been empty too."""
+    out, i, n = [], 0, len(raw)
+    while i < n:
+        c = raw[i]
+        if c == HID:
+            out.append('$X')
+            i += 1
+        elif c == '\\':
+            i += 2
+        elif c == "'":
+            j = raw.find("'", i + 1)
+            i = n if j < 0 else j + 1
+        elif c == '$' and raw[i + 1:i + 2] == '{':
+            depth, j = 1, i + 2
+            while j < n and depth:
+                depth += {'{': 1, '}': -1}.get(raw[j], 0)
+                j += 1
+            inside = raw[i + 2:j - 1]
+            if not GUARDED.match(inside) and not inside.startswith('#') and inside not in NEVER_EMPTY | set(safe):
+                out.append('${' + inside + '}')
+            i = j
+        elif c == '$' and raw[i + 1:i + 2] == '(':
+            depth, j = 1, i + 2
+            while j < n and depth:
+                depth += {'(': 1, ')': -1}.get(raw[j], 0)
+                j += 1
+            i = j
+        elif c == '$':
+            m = re.match(r'[A-Za-z_]\w*|[0-9@*$#?!-]', raw[i + 1:])
+            if m and m.group(0) not in NEVER_EMPTY and m.group(0) not in safe:
+                out.append('$' + m.group(0))
+            i += 1 + (len(m.group(0)) if m else 0)
+        else:
+            i += 1
+    return out
+
+
+def rm_var_reason(args, raws, safe=(), piped=None):
+    """`rm ARGS` (raws: their source text): a refusal when it is recursive and a path holds a variable that may be
+    empty (#870), so `rm -rf "$WT/build"` with WT unset deletes `/build`, and `rm -rf "$WT"` the folder it runs in.
+    `safe`: variables set from `$(mktemp ..) &&`; `piped`: the text piped into the xargs that runs rm (its paths)."""
+    recursive, paths, flags = False, [], True
+    for w, raw in zip(args, raws):
+        if flags and w == '--':
+            flags = False
+        elif flags and w.startswith('--'):   # GNU takes a unique prefix: `--rec`, `--r`
+            recursive = recursive or (len(w) > 2 and '--recursive'.startswith(w))
+        elif flags and w.startswith('-') and len(w) > 1:
+            recursive = recursive or 'r' in w or 'R' in w
+        else:
+            paths.append(raw)
+    if not recursive:
+        return None
+    for raw in paths + ([piped] if piped else []):
+        found = unguarded_vars(raw, safe)
+        if found:
+            var = found[0]
+            name = var.strip('${}')
+            name = re.match(r'[A-Za-z_]\w*|[0-9@*]', name)
+            name = name.group(0) if name else 'X'
+            return (f'Refused by {NAME}: `rm -r` of `{raw}`, which holds the unguarded variable `{var}`. When it is '
+                    'empty or unset the path is cut short (`$WT/build` becomes `/build`, `$WT` the folder rm runs '
+                    f'in) and rm deletes the wrong tree. Guard it: `${{{name}:?}}` makes the shell stop with an '
+                    f'error when it is empty, e.g. `rm -rf "${{{name}:?}}/build"`; or write the path out.')
+    return None
+
+
+def braces(word):
+    """The words the shell's brace expansion makes of `word` (`{.env,x}`, `*.{env,ts}`), at most MAX_BRACES; a
+    word without a `{a,b}` is itself."""
+    out, todo = [], [word]
+    while todo and len(out) + len(todo) <= MAX_BRACES:
+        w = todo.pop()
+        start = w.find('{')
+        while start >= 0:
+            depth, j, commas = 0, start, []
+            while j < len(w):
+                depth += {'{': 1, '}': -1}.get(w[j], 0)
+                if w[j] == ',' and depth == 1:
+                    commas.append(j)
+                if not depth:
+                    break
+                j += 1
+            if j < len(w) and commas:
+                cuts = [start] + commas + [j]
+                todo += [w[:start] + w[a + 1:b] + w[j + 1:] for a, b in zip(cuts, cuts[1:])]
+                break
+            start = w.find('{', start + 1)
+        else:
+            out.append(w)
+    return out + todo
+
+
+def secret_file(path, expand=True):
+    """Whether `path` (a word, maybe with HID for what cannot be known, or a glob) names a secrets or key file: an
+    env file (`.env`, `.env.local`, `prod.env`, not a template like `.env.example`), a private ssh key (`id_*`, any
+    file in `.ssh` but public keys, known_hosts, config), a key or certificate store (`.pem`, `.key`, `.p12`, ...)
+    or a credentials file (`.netrc`, `.git-credentials`, `.aws/credentials`, gh's `hosts.yml`)."""
+    if not isinstance(path, str) or not path:
+        return False
+    alts = braces(path) if expand else [path]
+    if len(alts) > 1:
+        return any(secret_file(a, False) for a in alts)
+    # any case (a case-insensitive disk opens `.ENV` as `.env`), and a backup copy as the file (`.env~`, `x.key.bak`)
+    parts = [p for p in path.replace('\\', '/').lower().split('/') if p]
+    if not parts:
+        return False
+    name, folder = BACKUP.sub('', parts[-1].split(HID)[-1]), (parts[-2] if len(parts) > 1 else '')
+    if not name:
+        return False
+    if any(ch in name for ch in '*?['):   # a glob: judged by what it would match, unless it is nearly all glob (`*`;
+        # but `.*` matches `.env`, and anything in `.ssh` a key)
+        if len(re.sub(r'[*?]|\[[^]]*\]', '', name)) < 2 and folder != '.ssh' and not name.startswith('.'):
+            return False
+        return any(secret_file('/'.join(parts[:-1] + [p])) for p in fnmatch.filter(SECRET_PROBES, name))
+    if TEMPLATE.fullmatch(name):
+        return False
+    if name == '.env' or name.startswith('.env.') or name.endswith('.env'):
+        return True
+    if folder == '.ssh':
+        return not SSH_NOT_KEY.fullmatch(name)
+    return (bool(SSH_KEY.fullmatch(name)) or name.endswith(SECRET_EXT) or name in SECRET_NAMES
+            or (folder, name) in SECRET_IN)
+
+
+SECRET_REASON = (f'Refused by {NAME}: {{}} prints the secret file `{{}}` into the transcript, which is kept and can '
+                 'be read later and shared. To use its values, load them without printing (`set -a; . ./.env; set '
+                 '+a`); to check a key is there, `grep -q \'^NAME=\' FILE`; ask the owner for anything you must '
+                 'see. Templates (`.env.example`) and public keys (`*.pub`) pass.')
+
+
+def reader_files(prog, args):
+    """The words of `prog ARGS` (a READERS program) that name a file it reads: its operands, but not the pattern,
+    program or filter of a grep, sed, awk or jq (its first operand, unless a flag like -e or -f gave it), nor a
+    flag's value, but a file given as one (`grep -f FILE`, `jq --rawfile NAME FILE`)."""
+    if prog not in PATTERN_FIRST:
+        return [a for a in args if not a.startswith('-')]
+    shorts, pattern_shorts, file_shorts, longs, pattern_longs, file_longs = PATTERN_FIRST[prog]
+    pos, files, given, i, flags = [], [], False, 0, True
+    while i < len(args):
+        a = args[i]
+        if flags and a == '--':
+            flags = False
+        elif flags and a.startswith('--'):
+            name, eq, value = a.partition('=')
+            if name in longs:
+                n = 2 if name in TWO_VALUES else 1
+                values = ([value] + args[i + 1:i + n]) if eq else args[i + 1:i + 1 + n]
+                i += len(values) - (1 if eq else 0)
+                given = given or name in pattern_longs
+                files += values[-1:] if name in file_longs else []
+        elif flags and a.startswith('-') and len(a) > 1:
+            for j, ch in enumerate(a[1:], 1):
+                if ch in shorts:
+                    value = a[j + 1:] or (args[i + 1] if i + 1 < len(args) else '')
+                    i += 0 if a[j + 1:] else 1
+                    given = given or ch in pattern_shorts
+                    files += [value] if ch in file_shorts else []
+                    break
+        else:
+            pos.append(a)
+        i += 1
+    if prog == 'yq' and pos[:1] and pos[0] in ('e', 'eval', 'ea', 'eval-all'):
+        pos = pos[1:]
+    if not given and not (prog == 'yq' and len(pos) == 1):   # yq FILE alone reads FILE
+        pos = pos[1:]
+    return pos + files
+
+
+def secret_read_reason(cmd, ws, p):
+    """A program at ws[p] that prints a file's text, given a secrets or key file as an operand or as its stdin; also
+    `cp FILE /dev/stdout` and `dd if=FILE` (with no `of=` or one to stdout)."""
+    prog, args = base(ws[p]), ws[p + 1:]
+    if prog in READERS:
+        if prog in GREPS and any(a in GREP_QUIET or (len(a) > 1 and a[0] == '-' and a[1] != '-' and
+                                                     set(a[1:]) & set('qclL')) for a in args):
+            return None
+        words = reader_files(prog, args)
+    elif prog in STDIN_READERS:
+        words = []
+    elif prog == 'cp':
+        ops = [a for a in args if not a.startswith('-')]
+        words = ops[:-1] if ops[-1:] and ops[-1] in STDOUT_FILES else []
+    elif prog == 'dd':
+        given = dict(a.partition('=')[::2] for a in args if '=' in a)
+        words = [given['if']] if 'if' in given and given.get('of', '/dev/stdout') in STDOUT_FILES else []
+    else:
+        return None
+    for w in words + [t for op, t in cmd.redirs if op in ('<', '<>')]:
+        if not w.startswith('-') and secret_file(w):
+            return SECRET_REASON.format(f'`{prog}`', w.split('/')[-1].replace(HID, '$..'))
+    return None
+
+
+def decide_tool(tool, tool_input):
+    """The refusal reason for a Read or Grep tool call (#870), or None: Read of a secrets or key file, or Grep
+    printing lines (output_mode content) of one named by its path or glob."""
+    if 'secretRead' in OFF or not isinstance(tool_input, dict):
+        return None
+    if tool == 'Read':
+        path = tool_input.get('file_path')
+        return SECRET_REASON.format('a Read of it', path.rsplit('/', 1)[-1]) if secret_file(path) else None
+    if tool == 'Grep' and tool_input.get('output_mode') == 'content':
+        for key in ('path', 'glob'):
+            value = tool_input.get(key)
+            if secret_file(value):
+                return SECRET_REASON.format('a Grep of its lines', value.rsplit('/', 1)[-1])
+    return None
+
+
 def reasons(cmd, ctx, depth=0):
     """The refusal reason for one simple command, or None. A part that fails is left out (ctx.errors)."""
     ws, k = command_at(cmd.words)
-    if k >= len(ws):
-        return None
+    if k >= len(ws):   # `$(< .env)` prints the file into the command around it
+        if 'secretRead' in OFF or ws:
+            return None
+        return next((SECRET_REASON.format('`$(< FILE)`', t.split('/')[-1]) for op, t in cmd.redirs
+                     if op == '<' and secret_file(t)), None)
     raws = cmd.raws if len(cmd.raws) == len(ws) else list(ws)   # env -S split the words: no source text for them
     name = base(ws[k])
     if name == 'git':
         return git_reasons(cmd, ws, raws, k, ctx, depth)
     if name == 'gh':
+        order = gh_canon(ws[k + 1:])   # `gh -R o/r pr merge 1` is `gh pr merge -R o/r 1`
+        ws, raws = ws[:k + 1] + [ws[k + 1 + j] for j in order], raws[:k + 1] + [raws[k + 1 + j] for j in order]
+        if 'prMerge' not in OFF:
+            why = ctx.run(gh_alias_reason, cmd, ws, raws, k, ctx, depth)
+            if why:
+                return why
         if 'ciSkip' not in OFF and ws[k + 1:k + 3] == ['pr', 'merge']:
             why = ctx.run(lambda: message_reason(gh_merge_messages(cmd, ws[k + 3:], raws[k + 3:], cmd.cwd, ctx)))
             if why:
@@ -1669,12 +2240,21 @@ def reasons(cmd, ctx, depth=0):
             hit = ctx.run(gh_upstream, ws, k, gh_env_repo(ws, k, cmd.env), cmd.cwd, cmd.unknown)
             if hit:
                 return fix_upstream(hit)
-        return None
+        return ctx.run(pr_merge_reason, ws[k + 1:], cmd, ctx) if 'prMerge' not in OFF else None
     if name in ('curl', 'wget'):
         if 'upstream' not in OFF and SETTINGS['upstreamRepos']:
             hit = ctx.run(net_upstream, name, ws[k + 1:])
             return fix_upstream(hit) if hit else None
         return None
+    if name == 'rm' and 'rmVar' not in OFF:
+        piped = cmd.pipe_in if any(base(w) == 'xargs' for w in ws[:k]) else None
+        why = ctx.run(rm_var_reason, ws[k + 1:], raws[k + 1:], ctx.safe, piped)
+        if why:
+            return why
+    if 'secretRead' not in OFF:   # also on another machine: its text lands in this transcript
+        why = ctx.run(secret_read_reason, cmd, ws, k)
+        if why:
+            return why
     if cmd.remote:   # runs on another machine: its T3 binary and its load are not this machine's
         return None
     p, runner = program(ws, k)
@@ -1782,7 +2362,7 @@ def decide(command, cwd=None):
                         'between them as a command and writes its output instead (a brief\'s code spans run). '
                         'Quote the delimiter (`<<\'EOF\'`) so the text is written as it is; for a command\'s output '
                         'in it, write `$(cmd)`, or escape the backtick (\\`).')
-    ctx = Ctx(r.cmds)
+    ctx = Ctx(r.cmds, command)
     for cmd in r.cmds:
         why = ctx.run(reasons, cmd, ctx)
         if why:
@@ -1805,6 +2385,8 @@ def main(argv=None):
             command = (event.get('tool_input') or {}).get('command')
             cwd = event.get('cwd')
             why = decide(command, cwd if isinstance(cwd, str) else None) if isinstance(command, str) else None
+        elif event.get('tool_name') in FILE_TOOLS:
+            why = decide_tool(event['tool_name'], event.get('tool_input'))
         if not why:
             _say_problem(event)
             return 0
