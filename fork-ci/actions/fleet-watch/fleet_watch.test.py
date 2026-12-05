@@ -763,6 +763,32 @@ class Action(unittest.TestCase):
         with open(self.output) as f:
             self.assertEqual(f.read(), 'rerun=true\npending=true\nreds=[{"run_id":5,"attempt":2}]\n')
 
+    def test_no_file_but_its_config_is_read(self):
+        """Issue #929 item 4 (a state folder pull request jobs could write, read by the job that re-runs cut-off
+        jobs): fleet-watch has none. GitHub's record of each run is its only state; of files, it opens only its config
+        (the caller's checkout of a trusted ref) and GITHUB_OUTPUT, so a note a job left anywhere on a runner reaches
+        none of its verbs."""
+        opened, on = [], [False]
+
+        def hook(event, args):
+            if on[0] and event == 'open' and isinstance(args[0], str):
+                opened.append(os.path.realpath(args[0]))
+        sys.addaudithook(hook)   # stays for the process: it records only while on
+        env = {'GITHUB_OUTPUT': self.output, 'FLEET_VARS': '{}'}
+        for argv in (['watch', '--run-id', '5'], ['pending', '--run-id', '5', '--attempt', '1'], ['sweep']):
+            with self.subTest(argv[0]):
+                gh = FakeGitHub()
+                cut_run(gh)
+                opened.clear()
+                on[0] = True
+                try:
+                    quiet(fw.main, ['--config', self.config, *argv], env, gh, gh.now)
+                finally:
+                    on[0] = False
+                self.assertEqual({p for p in opened if not p.startswith((sys.prefix, sys.base_prefix))} -
+                                 {os.path.realpath(self.config), os.path.realpath(self.output)}, set(), opened)
+                self.assertIn(os.path.realpath(self.config), opened)
+
     def test_watch_and_sweep_refuse_missing_or_garbled_vars(self):
         cases = {'missing': '', 'not json': '{x', 'not an object': '[]', 'not a mode': '{"PROJ_RUNNERS": "flet"}',
                  'not a string': '{"PROJ_RUNNERS": 1}'}
