@@ -681,8 +681,8 @@ NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/for
 # none of them.
 GATE_KITS = ('gh-apps', 'review')
 OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'ci-lane', 'claude-login', 'claude-settings',
-              'cleaner', 'common', 'desk', 'gardener', 'golive', 'heavy', 'homelab', 'labels', 'model-guard',
-              'pc-agents', 'placement-facts', 'schedule-kick', 'slot-filler', 'toolfit', 'update-policy')
+              'cleaner', 'common', 'desk', 'gardener', 'golive', 'heartbeat', 'heavy', 'homelab', 'labels',
+              'model-guard', 'pc-agents', 'placement-facts', 'schedule-kick', 'slot-filler', 'toolfit', 'update-policy')
 # toolfit (#859): a report format, its checker and a skill for project tool fit; it neither decides what the gate checks
 # nor holds its keys, so it stays normal with the code lens.
 
@@ -802,13 +802,15 @@ class ForkConfig(unittest.TestCase):
                 self.assertEqual((j.weight, j.lenses), ('normal', ('code',)))
 
     def test_a_seam_list_change_needs_the_code_lens_and_with_a_gate_file_the_gate_lenses_too(self):   # #1287
-        seams = '.github/fork-seams.json'
-        j = self.judge(seams)   # an announcement alone, a list-only pull request (#1253, #1304)
-        self.assertEqual((j.weight, j.lenses, j.hits[0].rule), ('normal', ('code',), 'code'))
-        j = rj.judge(self.review, [('M', ('apps/server/src/x.ts',)), ('M', (seams,))], FORK_CONFIG)   # #1252, #1296
-        self.assertEqual((j.weight, j.lenses), ('normal', ('code',)))
-        j = rj.judge(self.review, [('M', ('fork-ci/actions/x.py',)), ('M', (seams,))], FORK_CONFIG)   # not weaker
-        self.assertEqual((j.weight, j.lenses), ('critical', ('merge-path', 'state', 'code')))
+        # The list and its entry files (docs/fork/seams/, one per upstream file, #1390) alike.
+        for seams in ('.github/fork-seams.json', 'docs/fork/seams/apps/web/src/main.tsx.json'):
+            with self.subTest(seams):
+                j = self.judge(seams)   # an announcement alone, a list-only pull request (#1253, #1304)
+                self.assertEqual((j.weight, j.lenses, j.hits[0].rule), ('normal', ('code',), 'code'))
+                j = rj.judge(self.review, [('M', ('apps/server/src/x.ts',)), ('M', (seams,))], FORK_CONFIG)
+                self.assertEqual((j.weight, j.lenses), ('normal', ('code',)))   # #1252, #1296
+                j = rj.judge(self.review, [('M', ('fork-ci/actions/x.py',)), ('M', (seams,))], FORK_CONFIG)
+                self.assertEqual((j.weight, j.lenses), ('critical', ('merge-path', 'state', 'code')))   # not weaker
 
     def test_an_app_change_plus_a_gate_file_needs_the_code_lens_and_the_gate_lenses(self):   # #82: one EXTRA review
         for gate in ('.github/workflows/ci.yml', '.github/SECURITY.md', 'fork-ci/actions/x.py',
