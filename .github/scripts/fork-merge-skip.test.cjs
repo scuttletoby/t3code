@@ -178,7 +178,11 @@ test("always-rerun paths: all of .github/, root files, NEVER, critical review pa
     ".github/scripts/fork-typecheck-failures.py",
     ".github/scripts/fork-fleet-desk-agent.py",
     ".github/fork-ci-tests.txt",
+    // The test list's entry files, outside .github.
+    "docs/fork/ci-tests/fork-kit/heavy/tests/facts.test.py.txt",
     ".github/fork-seams.json",
+    // The seam list's entry files, outside .github.
+    "docs/fork/seams/apps/web/src/main.tsx.json",
     ".github/a-file-added-tomorrow.json",
     "native/resource-monitor/Cargo.toml",
     "native/resource-monitor/Cargo.lock",

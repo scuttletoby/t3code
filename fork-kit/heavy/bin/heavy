@@ -14,13 +14,14 @@
                                   than AGE (seconds, 30m, 2h, 1d), each with its owner and age; needs no settings
   heavy docker-label [--value]    the owner label for a container a test starts, so heavy (when its command ends)
                                   and the sweep can remove it (--owner-pid PID: the long-lived test process; README)
-  heavy --kind <name> [--mb N] [--wait S] [--step KEY] [--] <command> [args...]
+  heavy --kind <name> [--mb N] [--wait S] [--stall S] [--step KEY] [--] <command> [args...]
                                   the same, but first wait in the memory queue until the job's memory fits and
                                   the capacity rule admits it (lib/heavy_queue.py; exit 76 after --wait seconds,
-                                  default 7200, with the
+                                  default 7200, or after --stall seconds without progress in position or room, with the
                                   line "heavy: gave up after waiting" on stderr: a command that exits 76 by itself
-                                  has no such line). A step (--step, else the command line) that exited 0 before
-                                  reserves its own learned peak, a new step the kind's
+                                  has no such line). Dotted names A.B use the capacity rule kind of A while keeping
+                                  their own peak history under A.B. A step (--step, else the command line) that exited
+                                  0 before reserves its own learned peak, a new step the kind's
   heavy --measure <kind> [--] <command> [args...]
                                   the same, and record the job's peak memory under <kind> for `heavy capacity`
                                   (lib/heavy_measure.py; a --kind job is recorded under its kind too)
@@ -1006,7 +1007,7 @@ def run(argv, cfg, job=None):
             # admitted: INT/TERM/HUP stay blocked from here until run_scope takes them, so one that comes just after
             # the admission is no traceback; one that came already stops heavy here, before the command starts
             ticket = queue.enter(job['kind'], mb, unit, os.path.basename(argv[0]), job['wait'], keep_blocked=True,
-                                 step=step)
+                                 step=step, stall_s=job.get('stall'))
             hq.stopped_already()
         except OSError as e:
             say(f'memory queue: {e}; not running {argv[0]}')
@@ -1283,11 +1284,11 @@ def kit_module(name):
 
 
 def job_options(argv):
-    """(--kind/--mb/--wait/--measure as a dict, or None without them, or 'usage'; the rest of argv). --mb needs
-    --kind; --measure works alone (no queue) or with --kind (another kind for the record); --wait alone is how long
-    a job without --kind waits for capacity."""
+    """(--kind/--mb/--wait/--stall/--measure/--step as a dict, or None without them, or 'usage'; the rest of argv).
+    --mb, --stall and --step need --kind; --measure works alone (no queue) or with --kind (another kind for the
+    record); --wait alone is how long a job without --kind waits for capacity."""
     opts, rest = {}, list(argv)
-    while rest and rest[0].split('=', 1)[0] in ('--kind', '--mb', '--wait', '--measure', '--step'):
+    while rest and rest[0].split('=', 1)[0] in ('--kind', '--mb', '--wait', '--stall', '--measure', '--step'):
         key, eq, value = rest.pop(0).partition('=')
         if not eq:
             if not rest:
@@ -1298,17 +1299,20 @@ def job_options(argv):
         opts[key] = value
     if not opts:
         return None, argv
-    # --mb needs --kind; --measure and --wait (how long a job without --kind waits for capacity, #866) work alone
+    # --mb, --stall and --step need --kind; --measure and --wait (capacity wait, #866) work alone
     if not rest or ('--kind' not in opts and not set(opts) <= {'--measure', '--wait'}):
         return 'usage', argv
     try:
         mb = int(opts.get('--mb', 3072))
         wait = float(opts.get('--wait', DEFAULT_WAIT))
+        stall = float(opts['--stall']) if '--stall' in opts else None
     except ValueError:
         return 'usage', argv
-    if not 64 <= mb <= 1 << 20 or not 0 <= wait <= 7 * 86400:
+    if not 64 <= mb <= 1 << 20 or not 0 <= wait <= 7 * 86400 or (stall is not None and not 0 < stall <= 7 * 86400):
         return 'usage', argv
     job = {'kind': opts.get('--kind'), 'mb': mb, 'wait': wait}
+    if stall is not None:
+        job['stall'] = stall
     if '--measure' in opts:
         job['measure'] = opts['--measure']
     if '--step' in opts:
@@ -1376,8 +1380,8 @@ def main(argv):
         return hm.capacity_main(argv[1:])
     job, argv = job_options(argv)
     if job == 'usage':
-        print('usage: heavy --kind <name> [--mb N] [--wait SECONDS] [--measure <kind>] [--step KEY] [--] <command> '
-              '[args...]\n'
+        print('usage: heavy --kind <name> [--mb N] [--wait SECONDS] [--stall SECONDS] [--measure <kind>] [--step KEY] '
+              '[--] <command> [args...]\n'
               '       heavy --measure <kind> [--] <command> [args...]', file=sys.stderr)
         return 2
     if argv[:1] == ['--']:

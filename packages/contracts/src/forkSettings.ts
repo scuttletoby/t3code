@@ -51,6 +51,7 @@ import {
 } from "./reviewRules.ts";
 import { ThreadRolesFromSettingsFile, ThreadRolesPatch } from "./threadRoles.ts";
 import { AssistantSettingsFromSettingsFile, AssistantSettingsPatch } from "./assistant.ts";
+import { ArmedSweepSettingsFromSettingsFile, ArmedSweepSettingsPatch } from "./forkArmedSweep.ts";
 import {
   StopFinishedChildrenSettingsFromSettingsFile,
   StopFinishedChildrenSettingsPatch,
@@ -68,6 +69,8 @@ import {
   UsagePacingFromSettingsFile,
   UsagePacingGateMode,
   UsagePacingInstanceSettingsPatch,
+  UsagePacingExempt,
+  UsagePacingExemptPatch,
   UsagePacingLowerEffort,
 } from "./usagePacing.ts";
 import {
@@ -81,6 +84,7 @@ import {
 
 export * from "./assistant.ts";
 export * from "./forkAccountThreadRules.ts";
+export * from "./forkArmedSweep.ts";
 export * from "./forkEnvironmentFileLinks.ts";
 export * from "./forkFeatures.ts";
 export * from "./forkFleetUsage.ts";
@@ -106,6 +110,18 @@ export * from "./usagePacing.ts";
 /** How often usage limits refresh while no client watches; 0 turns it off. */
 const DEFAULT_HEADLESS_USAGE_REFRESH_INTERVAL = Duration.minutes(10);
 
+/** `roleQuestionsWait` read leniently: anything but `false` waits (upstream's behaviour). */
+const RoleQuestionsWaitFromSettingsFile = Schema.Unknown.pipe(
+  Schema.decodeTo(
+    Schema.Boolean,
+    SchemaTransformation.transform({
+      decode: (raw: unknown): boolean => raw !== false,
+      encode: (wait: boolean): unknown => wait,
+    }),
+  ),
+  Schema.withDecodingDefault(Effect.succeed(true)),
+);
+
 /** The server settings file's fork fields; each carries its default. */
 export const ForkServerSettingsFields = {
   /** Optional executable asked before an automatic update; a non-zero exit means "not now". */
@@ -119,6 +135,10 @@ export const ForkServerSettingsFields = {
   /** Effort levels the gate may lower to; empty never lowers one. */
   usagePacingLowerEffort: UsagePacingLowerEffort.pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Starts the gate lets through while ahead of pace; both off by default. */
+  usagePacingExempt: UsagePacingExempt.pipe(
+    Schema.withDecodingDefault(Effect.succeed({ lenses: false, issueLabels: [] })),
   ),
   /** Accounts new delegated work moves through when its own is spent; empty moves nothing. */
   accountOrder: AccountOrderFromSettingsFile.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
@@ -175,7 +195,7 @@ export const ForkServerSettingsFields = {
   ),
   /** Which thread is the assistant and each project's orchestrator; none. A bad entry drops alone. */
   threadRoles: ThreadRolesFromSettingsFile,
-  /** Offers "Make assistant"; off. A bad value reads as off. */
+  /** T3 makes and keeps the assistant's thread; off. A bad value reads as off. */
   assistant: AssistantSettingsFromSettingsFile,
   /** Stops a finished delegated child's provider session after a grace time; off. A bad value reads as off. */
   stopFinishedChildren: StopFinishedChildrenSettingsFromSettingsFile,
@@ -183,6 +203,8 @@ export const ForkServerSettingsFields = {
   childPullRequestWatch: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Lanes under a project's orchestrator (issue 1156); off. A bad value reads as off, a bad lane drops alone. */
   lanes: LanesSettingsFromSettingsFile,
+  /** The armed pull request sweep (issue 880); off. A bad value reads as off. */
+  armedSweep: ArmedSweepSettingsFromSettingsFile,
   /**
    * Host tools (issue 885): which linked computers are off and which projects may use them; no
    * project. A bad value reads as every computer off and no project, kept as written.
@@ -193,6 +215,11 @@ export const ForkServerSettingsFields = {
    * the threads they start; none. A value written another way reads so that no thread loses its mark.
    */
   hostToolsOutsideInput: HostToolsOutsideInputFromSettingsFile,
+  /**
+   * A role thread's question call waits for the owner, as upstream's does (issue 808). `false` keeps
+   * it as an open owner question and the call returns "not answered yet" at once.
+   */
+  roleQuestionsWait: RoleQuestionsWaitFromSettingsFile,
 };
 
 /** A key of {@link ForkServerSettingsFields}. */
@@ -207,6 +234,7 @@ export const ForkServerSettingsPatchFields = {
   ),
   usagePacingGate: Schema.optionalKey(UsagePacingGateMode),
   usagePacingLowerEffort: Schema.optionalKey(UsagePacingLowerEffort),
+  usagePacingExempt: Schema.optionalKey(UsagePacingExemptPatch),
   /** Strict: a save refuses an id that is not an instance id, or one listed twice. */
   accountOrder: Schema.optionalKey(AccountOrder),
   /** Strict: a save refuses a value that is not a rule; `null` removes a thread's rule. */
@@ -250,10 +278,13 @@ export const ForkServerSettingsPatchFields = {
   childPullRequestWatch: Schema.optionalKey(Schema.Boolean),
   /** Strict: a save refuses a bad lane name or definition; `null` removes one lane. */
   lanes: Schema.optionalKey(LanesSettingsPatch),
+  /** Strict: a save refuses a bad value, an unknown field or an interval below 60 seconds. */
+  armedSweep: Schema.optionalKey(ArmedSweepSettingsPatch),
   /** Strict: both fields, a bad time or id, a project listed twice or an unknown key is refused. */
   hostTools: Schema.optionalKey(HostToolsSettingsPatch),
   /** Strict ids; `true` marks a thread, `null` removes its mark. */
   hostToolsOutsideInput: Schema.optionalKey(HostToolsOutsideInputPatch),
+  roleQuestionsWait: Schema.optionalKey(Schema.Boolean),
 } satisfies Record<ForkServerSettingKey, unknown>;
 
 /**
@@ -276,6 +307,8 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   usagePacingGate: "replace",
   // A level left out of the patch is removed.
   usagePacingLowerEffort: "replace",
+  // A field left out keeps its value; the label list is one field, replaced whole.
+  usagePacingExempt: "merge-fields",
   // The order is one list: a save replaces it whole.
   accountOrder: "replace",
   // One rule per thread, so two saves for different threads keep both; a save past the cap is refused.
@@ -309,18 +342,27 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   placementNeeds: "replace",
   // One orchestrator per project entry, so two people setting different projects keep both; two
   // saves of the same project, the last one wins.
-  threadRoles: { fields: { assistant: "replace", orchestrators: { replaceEntries: {} } } },
+  threadRoles: {
+    fields: {
+      assistant: "replace",
+      orchestrators: { replaceEntries: {} },
+      subOrchestrators: { replaceEntries: {} },
+      gardeners: { replaceEntries: {} },
+    },
+  },
   assistant: "merge-fields",
   stopFinishedChildren: "merge-fields",
   childPullRequestWatch: "replace",
   // One lane per entry, so two saves for different lanes keep both.
   lanes: { fields: { enabled: "replace", definitions: { replaceEntries: {} } } },
+  armedSweep: "merge-fields",
   // Whole, as modelPolicy, so a save over a kept unreadable value replaces it and the strict check
   // sees the value that is saved; two saves at once, the last one wins.
   hostTools: "replace",
   // One mark per entry, so two saves for different threads keep both: a stale whole-value save
   // could otherwise remove a mark, which gives its thread the write tools back.
   hostToolsOutsideInput: { replaceEntries: { maxEntries: HOST_TOOLS_OUTSIDE_INPUT_MAX } },
+  roleQuestionsWait: "replace",
 };
 
 /**

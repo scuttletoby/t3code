@@ -125,6 +125,57 @@ export const ForkMachineCapacity = Schema.Struct({
 });
 export type ForkMachineCapacity = typeof ForkMachineCapacity.Type;
 
+/**
+ * One queued item of this machine's slot filler (fork-kit/slot-filler) that has not started, and
+ * why it waits (fork issue 1533): the filler's own current line for it, `null` when it has none
+ * (it starts on the next run).
+ */
+export const ForkSlotQueueItem = Schema.Struct({
+  /** The item's file name without `.json`. */
+  id: TrimmedNonEmptyString,
+  /** `queue`: a one-off item; `backlog`: a standing item that repeats. */
+  source: Schema.Literals(["queue", "backlog"]),
+  /** The thread its child reports to, on this machine; `null`: the filler's config names none. */
+  parentThreadId: Schema.NullOr(ThreadId),
+  why: Schema.NullOr(Schema.String),
+});
+export type ForkSlotQueueItem = typeof ForkSlotQueueItem.Type;
+
+/** The slot filler's queue on this machine, as its state files say now. */
+export const ForkSlotQueue = Schema.Struct({
+  /** When the filler last changed its waiting lines (ms); `null`: it wrote none yet. */
+  notesAt: Schema.NullOr(NonNegativeInt),
+  items: Schema.Array(ForkSlotQueueItem),
+  /** Queued items left out past the list's cap. */
+  more: NonNegativeInt,
+  /** Set when a read cap left files unread (too many, or too big): what was left out. */
+  note: Schema.optionalKey(Schema.String),
+});
+export type ForkSlotQueue = typeof ForkSlotQueue.Type;
+
+/**
+ * One project's gardener on this machine (fork-kit/gardener, fork issue 1548): its last run as its
+ * own state file says, for the gardener row under the orchestrator. Read from the machine file's
+ * `gardener` section and `<stateDir>/<name>/state.json`; nothing here comes from the fork.
+ */
+export const ForkGardenerRun = Schema.Struct({
+  /** The gardener's project name (`projects[].name`). */
+  name: TrimmedNonEmptyString,
+  /** The thread the config's `thread` names (the gardener thread); `null`: none. */
+  threadId: Schema.NullOr(ThreadId),
+  /** When the last run finished (ms); `null`: no run yet. */
+  lastRunAt: Schema.NullOr(NonNegativeInt),
+  /** `null` while it has not run yet. */
+  result: Schema.NullOr(Schema.Literals(["ok", "findings", "failed"])),
+  /** The last run's finding count. */
+  findings: NonNegativeInt,
+  /** Why the result is `failed`; `null` otherwise. */
+  why: Schema.NullOr(Schema.String),
+  /** The report issue's web address; `null`: none written yet, or no report repository. */
+  reportUrl: Schema.NullOr(Schema.String),
+});
+export type ForkGardenerRun = typeof ForkGardenerRun.Type;
+
 export const ForkWorkPanelAnswer = Schema.Struct({
   /** The server's clock when it answered (ms), for the ages the panel shows. */
   answeredAt: NonNegativeInt,
@@ -133,6 +184,10 @@ export const ForkWorkPanelAnswer = Schema.Struct({
   pullRequests: Schema.Array(ForkPullRequestRuns),
   /** Absent from a server that predates the capacity bar: the panel says unknown. */
   capacity: Schema.optionalKey(ForkMachineCapacity),
+  /** With the capacity read only; absent where no slot filler runs (or an older server). */
+  slotQueue: Schema.optionalKey(ForkSlotQueue),
+  /** With the capacity read only; absent where no gardener is set up (or an older server). */
+  gardeners: Schema.optionalKey(Schema.Array(ForkGardenerRun)),
 });
 export type ForkWorkPanelAnswer = typeof ForkWorkPanelAnswer.Type;
 

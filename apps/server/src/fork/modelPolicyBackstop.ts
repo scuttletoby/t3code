@@ -1,9 +1,13 @@
 /**
- * Fork: the model policy's backstop in ThreadManagementService.dispatch. A command an agent's MCP
- * call dispatches with a model, or a thread fork, is checked unless the call's route checked its
- * picks itself or the command is a replay; the owner's client and the server's own work are not read.
+ * Fork: the one step in ThreadManagementService.dispatch. It refuses changes to the kept assistant's
+ * thread, a link's send naming a sender it does not own, an agent's settle or archive of an
+ * orchestrator or a parent of open work, and an agent's model outside the model policy.
  */
-import type { ModelSelection, OrchestrationV2ServerCommand } from "@t3tools/contracts";
+import {
+  EMPTY_THREAD_ROLES,
+  type ModelSelection,
+  type OrchestrationV2ServerCommand,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -15,7 +19,10 @@ import {
   OrchestratorCommandRejectedError,
 } from "../orchestration-v2/Orchestrator.ts";
 import type * as ServerSettings from "../serverSettings.ts";
+import { assistantCommandProblem } from "./assistantKeep.ts";
+import * as LinkedSenderOwner from "./linkedSenderOwner.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
+import * as OrchestratorSettleGuard from "./orchestratorSettleGuard.ts";
 
 /** An agent's call: a thread bound to the session, or a linked machine's call naming its thread. */
 const agentCall = (scope: McpInvocationContext.McpInvocationScope): boolean =>
@@ -118,14 +125,66 @@ const readPick = Effect.fn("ModelPolicyBackstop.readPick")(function* (
  * refuses it (as upstream's rejected command, whose text the MCP reply carries) when the policy
  * refuses its model.
  */
+/**
+ * The assistant's thread while T3 keeps it: settings are read only for the commands that could be
+ * refused. Unreadable settings refuse nothing here (the keeper and the save check still hold).
+ */
+const KEPT_ASSISTANT_TYPES: ReadonlySet<string> = new Set([
+  "thread.archive",
+  "thread.delete",
+  "thread.settle",
+  "thread.auto-settle",
+  "thread.metadata.update",
+]);
+const keptAssistantCheck = Effect.fn("ModelPolicyBackstop.keptAssistant")(function* (
+  command: OrchestrationV2ServerCommand,
+  serverSettings: ServerSettings.ServerSettingsService["Service"],
+) {
+  if (!KEPT_ASSISTANT_TYPES.has(command.type)) return;
+  const settings = yield* serverSettings.getSettings.pipe(Effect.option);
+  if (Option.isNone(settings)) return;
+  const problem = assistantCommandProblem(command, settings.value);
+  if (problem === undefined) return;
+  const rejected = new OrchestratorCommandRejectedError({
+    commandId: command.commandId,
+    commandType: command.type,
+    cause: problem,
+  });
+  refusals.add(rejected);
+  return yield* rejected;
+});
+
+/** An agent's settle or archive: its thread is read only for those; unreadable settings name no role. */
+const settleGuardCheck = Effect.fn("ModelPolicyBackstop.settleGuard")(function* (
+  command: OrchestrationV2ServerCommand,
+  orchestrator: Orchestrator,
+  serverSettings: ServerSettings.ServerSettingsService["Service"],
+) {
+  if (!OrchestratorSettleGuard.SETTLE_GUARD_TYPES.has(command.type)) return;
+  const settings = yield* serverSettings.getSettings.pipe(Effect.option);
+  const roles = Option.isSome(settings) ? settings.value.threadRoles : EMPTY_THREAD_ROLES;
+  const problem = yield* OrchestratorSettleGuard.settleProblemOf(command, roles, orchestrator);
+  if (problem === undefined) return;
+  const rejected = new OrchestratorCommandRejectedError({
+    commandId: command.commandId,
+    commandType: command.type,
+    cause: problem,
+  });
+  refusals.add(rejected);
+  return yield* rejected;
+});
+
 export const check = Effect.fn("ModelPolicyBackstop.check")(function* (
   command: OrchestrationV2ServerCommand,
   orchestrator: Orchestrator,
   receipts: Receipts,
   serverSettings: ServerSettings.ServerSettingsService["Service"],
 ) {
+  yield* keptAssistantCheck(command, serverSettings);
   const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+  yield* LinkedSenderOwner.check(command, Option.getOrUndefined(scope), orchestrator);
   if (Option.isNone(scope) || !agentCall(scope.value)) return;
+  yield* settleGuardCheck(command, orchestrator, serverSettings);
   if (ModelPolicyCheck.routeCheckedCall(scope.value)) return;
   const selection = selectionOf(command, orchestrator);
   if (selection === undefined) return;
