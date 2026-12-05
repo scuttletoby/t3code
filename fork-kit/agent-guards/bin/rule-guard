@@ -125,7 +125,7 @@ Fail open: on its own failure (broken input, a bug) it writes one line to stderr
 as a hook error and then runs the command. Exit 2 (refuse) is only ever the answer to a pattern it found. It writes
 nothing. Tests: fork-kit/agent-guards/tests/rule-guard.test.py (and fast.test.py: the fast path).
 """
-import fnmatch, json, os, re, shlex, shutil, subprocess, sys
+import fnmatch, itertools, json, os, re, shlex, shutil, stat, subprocess, sys
 
 NAME = 'rule-guard'
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead')
@@ -237,16 +237,24 @@ GH_VERB_GROUPS = GH_REPO_GROUPS | {'repo', 'gist', 'alias', 'auth', 'config', 'e
 # rmVar (#870): variables that are never empty ($$, $#, $?, $!, $-, $PWD)
 NEVER_EMPTY = set('$#?!-') | {'PWD'}
 GUARDED = re.compile(r'(?:[A-Za-z_]\w*|[0-9]+|[@*]):\?')   # the inside of `${NAME:?..}`
-MKTEMP_SET = re.compile(r'(?<![\w$])([A-Za-z_]\w*)=["\']?\$\(\s*mktemp\b[^()]*\)["\']?\s*&&')   # empty: && stops
+# a plain `NAME=$(mktemp ARGS)` word with only mktemp's own words inside (no `|| true`, `| head`)
+MKTEMP_SET = re.compile(r'([A-Za-z_]\w*)=(["\']?)\$\(\s*mktemp\b[^()|;&<>`\n]*\)\2')
+
+
+class Made(str):
+    """rmVar: the value of a variable set by `NAME=$(mktemp ARGS) &&` (never empty where the `&&` lets the next
+    command run); its text is unknown (HID)."""
+
+
 # secretRead (#870): programs that print a file's text (a `grep -q|-c|-l|-L` prints none of it)
 READERS = set('''cat tac head tail less more most bat batcat nl od xxd hexdump strings base64 base32 grep egrep fgrep
     zgrep rg ag ack sed awk gawk mawk cut sort uniq jq yq diff column fold fmt paste view vim vi nvim nano emacs rev pr
-    expand unexpand iconv look zcat bzcat xzcat zstdcat zless zmore'''.split())
+    expand unexpand iconv look zcat bzcat xzcat zstdcat zless zmore comm join sdiff'''.split())
 STDIN_READERS = {'tee', 'tr'}   # they print their stdin; their operands are no input files
 STDOUT_FILES = {'/dev/stdout', '/dev/stderr', '/dev/tty', '/dev/fd/1', '/dev/fd/2', '/proc/self/fd/1',
                 '/proc/self/fd/2'}
-GREP_QUIET = {'-q', '--quiet', '--silent', '-c', '--count', '-l', '--files-with-matches', '-L',
-              '--files-without-match'}
+GREP_QUIET = {'--quiet', '--silent', '--count', '--files-with-matches', '--files-without-match'}
+GREP_QUIET_SHORT = {'rg': 'qcl'}   # rg's -L follows links; every other grep: 'qclL'
 GREPS = {'grep', 'egrep', 'fgrep', 'zgrep', 'rg', 'ag', 'ack'}
 # readers whose first operand is a pattern, a program or a filter, not a file: (their one-letter flags that take a
 # value, those that give the pattern instead, those whose value is a file read, the same three for long flags)
@@ -261,7 +269,7 @@ _JQ_LONG = {'--from-file', '--indent', '--arg', '--argjson', '--slurpfile', '--r
 PATTERN_FIRST = {
     **dict.fromkeys(('grep', 'egrep', 'fgrep', 'zgrep'), ('ABCDdefm', 'ef', 'f', _GREP_LONG, {'--regexp', '--file'},
                                                           {'--file'})),
-    'rg': ('ABCdEefgjMmrTt', 'ef', 'f', _RG_LONG, {'--regexp', '--file'}, {'--file'}),
+    'rg': ('ABCdEefgjMmrTt', 'ef', 'f', _RG_LONG | {'--color'}, {'--regexp', '--file'}, {'--file'}),
     'ag': ('ABCGgmp', '', '', _RG_LONG, set(), set()),
     'ack': ('ABCm', '', '', _GREP_LONG, set(), set()),
     'sed': ('efl', 'ef', 'f', {'--expression', '--file', '--line-length'}, {'--expression', '--file'}, {'--file'}),
@@ -273,16 +281,18 @@ PATTERN_FIRST = {
     'look': ('t', '', '', set(), set(), set())}
 TWO_VALUES = {'--arg', '--argjson', '--slurpfile', '--rawfile'}   # jq's: NAME VALUE
 SECRET_NAMES = {'.netrc', '_netrc', '.git-credentials', '.pgpass'}
-SECRET_IN = {('.aws', 'credentials'), ('gh', 'hosts.yml')}   # (folder, name)
+SECRET_IN = {('.aws', 'credentials'), ('gh', 'hosts.yml'), ('.claude', '.credentials.json'),
+             ('.codex', 'auth.json')}   # (folder, name): the agents' own logins too
 SECRET_EXT = ('.pem', '.key', '.p12', '.pfx', '.ppk', '.jks', '.keystore')
 SSH_KEY = re.compile(r'id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?')
 SSH_NOT_KEY = re.compile(r'.*\.pub|known_hosts.*|config|authorized_keys.*|environment|rc')
-TEMPLATE = re.compile(r'.*\.(?:example|sample|template|tmpl|tpl|dist|defaults)|(?:example|sample|template)\.env'
+TEMPLATE = re.compile(r'.*[._-](?:example|sample|template|tmpl|tpl|dist|defaults)|(?:example|sample|template)\.env'
                       r'|.*\.d\.[cm]?ts')
 BACKUP = re.compile(r'(?:~|\.(?:bak|backup|orig|old|save|sav|swp|copy|\d+))+$')   # a copy: `.env~`, `x.key.bak`
 SECRET_PROBES = ('.env', '.env.local', 'prod.env', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', 'x.pem', 'x.key',
                  'x.p12', 'x.pfx', 'x.ppk', 'x.jks', 'x.keystore', '.netrc', '_netrc', '.git-credentials', '.pgpass',
-                 'credentials', 'hosts.yml')
+                 'credentials', 'hosts.yml', '.env-local', '.env_local', '.credentials.json', 'auth.json')
+ENV_FILE = re.compile(r'\.env(?:[._-]|$)|.*\.env$')   # `.env`, `.env.local`, `.env-production`, `prod.env`
 MAX_BRACES = 64
 # gh's flags that take a value, from gh's own flag tables (`gh <group> <verb> --help`, gh 2.45), of the commands this
 # guard judges: the word after one is its value, so a `--help` there is no help. Long ones (and the few that are a
@@ -648,7 +658,7 @@ class Reader:
             return n
         frames = self.frames
         ws, raws, groups, pending = [], [], [], []
-        holder = {}
+        holder, fd = {}, ''   # fd: the number before the next redirection (`2>`, `3<`)
         # op: the operator before the current and-or list item (None: it is the first); chain: variables set behind
         # `&&` (they hold for the rest of the && chain); func: the next group is a function body
         state = {'pipe': i, 'start': None, 'from': None, 'op': None, 'chain': set(), 'func': False, 'closed': False}
@@ -719,12 +729,16 @@ class Reader:
                 state['chain'] = set()
             state['op'] = sep if sep in ('&&', '||') else None
 
-        def setter(cmd, sep):
+        def setter(cmd, sep, rs=()):
             """An export, unset, declare or a plain NAME=value: the variables it sets for the commands after it."""
             j = 0
             while j < len(cmd) and (ASSIGN.match(cmd[j]) or cmd[j] in ('command', 'builtin')):
                 j += 1
             if j == len(cmd):   # NAME=value alone: the shell's variable, in the environment only if exported
+                m = MKTEMP_SET.fullmatch(rs[0]) if len(cmd) == 1 == len(rs) and sep == '&&' else None
+                if m and place(sep) != 'unsure':   # rmVar: `tmp=$(mktemp -d) &&`, for what comes after in this shell
+                    put(m.group(1), Made(HID), place(sep))
+                    return
                 for w in cmd:
                     if ASSIGN.match(w):
                         put(w.partition('=')[0].rstrip('+'), None, 'unsure')
@@ -797,7 +811,7 @@ class Reader:
                         else:   # a folder it cannot know: judged with what it sees, as unknown
                             self.unknown = True
                     else:   # what the commands after it get in their environment
-                        setter(cmd, sep)
+                        setter(cmd, sep, rs)
             elif empty and any(op == '<' for op, _t in mine.get('redirs', ())):   # `$(< FILE)`: the file's text
                 made = Cmd([], [], '', self.cwd, self.remote, self.unknown, self.env)
                 made.redirs = mine['redirs']
@@ -885,6 +899,9 @@ class Reader:
                 if op in ('<', '>') and s[i:i + 1] == '(':
                     i = self.child(self.read, s, i + 1, ')', depth + 1)
                     continue
+                if fd and op[0] in '<>' and not op.startswith('<<') and fd != {'<': '0', '>': '1'}[op[0]]:
+                    op = fd + op   # another fd than the op's own: `2> err` writes no stdout, `3< F` is no stdin
+                fd = ''
                 while i < n and s[i] in ' \t':
                     i += 1
                 at = i
@@ -898,6 +915,8 @@ class Reader:
                 if not (text.isdigit() and s[j:j + 1] in ('<', '>')):
                     ws.append(text)
                     raws.append(s[i:j])
+                else:
+                    fd = text.lstrip('0') or '0'
                 i = max(j, i + 1)
         end()
         return n
@@ -954,12 +973,22 @@ def _at(where, path):
     return None if where is None else os.path.join(where, path)
 
 
-def read_file(path, where):
+def read_regular(path):
+    """The text of the regular file `path` (up to MAX_FILE characters and whether it was all of it), or None: a pipe
+    or a device would block the hook to its timeout and then let the call run."""
     try:
-        with open(os.path.join(where or '/', os.path.expanduser(path)), encoding='utf-8', errors='replace') as f:
-            return f.read(MAX_FILE)
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+        with open(path, encoding='utf-8', errors='replace') as f:
+            text = f.read(MAX_FILE + 1)
     except (OSError, ValueError):
-        return ''
+        return None
+    return text[:MAX_FILE], len(text) <= MAX_FILE
+
+
+def read_file(path, where):
+    got = read_regular(os.path.join(where or '/', os.path.expanduser(path)))
+    return got[0] if got else ''
 
 
 def _path(path, where):
@@ -1669,11 +1698,8 @@ def fix_upstream(repo):
 class Ctx:
     """One decide(): every command read (a message file written in the same call) and the errors met judging."""
 
-    def __init__(self, cmds, command=''):
+    def __init__(self, cmds):
         self.cmds, self.errors = cmds, []
-        # rmVar: `tmp=$(mktemp -d) && rm -rf "$tmp"`, a name set nowhere else in the command
-        self.safe = {v for v in MKTEMP_SET.findall(command)
-                     if len(re.findall(r'(?<![\w$])' + v + r'\+?=', command)) == 1}
 
     def run(self, fn, *args):
         """fn(*args), or None when it fails: one part that cannot be judged must not skip the others."""
@@ -1738,9 +1764,27 @@ def git_reasons(cmd, ws, raws, k, ctx, depth):
     return None
 
 
+GH_API_VALUES = ('-X', '-f', '-F', '-H', '-p', '-q', '-t')
+
+
+def gh_api_args(args):
+    """`gh api ARGS` with short flag clusters split as gh reads them: `-iXPUT` is `-i -XPUT`, `-if` is `-i -f`."""
+    out = []
+    for n, w in enumerate(args):
+        prev = args[n - 1] if n else ''
+        m = re.match(r'-([ih]+)(.*)', w, re.S)
+        if n and m and len(w) > 2 and not (prev in GH_API_VALUES or (
+                prev.startswith('--') and '=' not in prev and prev not in GH_API_BOOL)):
+            out += ['-' + c for c in m.group(1)] + (['-' + m.group(2)] if m.group(2) else [])
+        else:
+            out.append(w)
+    return out
+
+
 def gh_api_call(args):
     """(method, endpoint) of `gh api ARGS` (args[0] is `api`): an explicit method, else POST with fields, else GET."""
     method, writes, endpoint = None, False, None
+    args = gh_api_args(args)
     for n, w in enumerate(args[1:], 1):
         if w in ('-X', '--method') and n + 1 < len(args):
             method = args[n + 1].upper()
@@ -1839,17 +1883,14 @@ def known_file(path, where, ctx, reader):
             outs += [w for w in ws[k + 1:] if not w.startswith('-')]
         if any(HID not in t and _path(t, c.cwd) == target for t in outs):
             return file_text(path, where, ctx, reader) if prog in ('cat', 'echo', 'printf', 'tee') else None
-    try:
-        with open(target, encoding='utf-8', errors='replace') as f:
-            return f.read(MAX_FILE)
-    except (OSError, ValueError):
-        return None
+    got = read_regular(target)
+    return got[0] if got and got[1] else None   # an oversized file: text after MAX_FILE goes unread
 
 
 def gql_texts(args, cmd, ctx):
     """The texts `gh api graphql ARGS` sends (its fields, `@FILE` and `--input` files), or None when one cannot be
     known (a variable, stdin from elsewhere, a file it cannot read)."""
-    out, i = [], 1
+    out, i, args = [], 1, gh_api_args(args)
     while i < len(args):
         w = args[i]
         name, eq, glued = w.partition('=')
@@ -1864,6 +1905,10 @@ def gql_texts(args, cmd, ctx):
             if text is None:
                 return None
             out.append(text)
+            try:   # JSON escapes (`merge\u0050ullRequest`) read as GitHub reads them
+                out.append(json.dumps(json.loads(text), ensure_ascii=False))
+            except ValueError:
+                pass
         elif flag:
             key, _, field = value.partition('=')
             if HID in key or (key == 'query' and HID in field):   # a variable's value is no query
@@ -1886,7 +1931,7 @@ def pr_merge_reason(args, cmd, ctx):
         if method == 'GET':
             return None
         endpoint = '/' + (endpoint or '').lstrip('/')
-        if endpoint.rstrip('/').lower().endswith('/graphql'):
+        if re.split(r'[?#]', endpoint)[0].rstrip('/').lower().endswith('/graphql'):
             texts = gql_texts(args, cmd, ctx)
             if texts is None:
                 return (f'Refused by {NAME}: this `gh api graphql` call sends a query this guard cannot read (a '
@@ -1961,10 +2006,14 @@ def gh_alias_reason(cmd, ws, raws, k, ctx, depth):
     config used (`gh m 12`), judged as what it expands to."""
     args = ws[k + 1:]
     if args[:2] == ['alias', 'set']:
-        pos = [a for a in args[2:] if not a.startswith('-')]
+        pos = [a for a in args[2:] if not a.startswith('-') or a == '-']
         if len(pos) < 2:
             return None
-        text, shell = pos[1], pos[1].startswith('!') or bool({'-s', '--shell'} & set(args[2:]))
+        text = known_stdin(cmd, ctx) if pos[1] == '-' else pos[1]   # `-`: the expansion comes on stdin
+        if text is None:
+            return unread_alias()
+        text = text.strip()
+        shell = text.startswith('!') or bool({'-s', '--shell'} & set(args[2:]))
     elif args[:2] == ['alias', 'import']:
         pos = [a for a in args[2:] if not a.startswith('-') or a == '-']
         text = known_file(pos[0] if pos else '-', cmd.cwd, ctx, cmd)
@@ -2072,8 +2121,12 @@ def rm_var_reason(args, raws, safe=(), piped=None):
 
 def braces(word):
     """The words the shell's brace expansion makes of `word` (`{.env,x}`, `*.{env,ts}`), at most MAX_BRACES; a
-    word without a `{a,b}` is itself."""
-    out, todo = [], [word]
+    word without a `{a,b}` is itself. A range (`.e{m..o}v`) becomes the glob it matches: `[m-o]`, or `*` for
+    numbers of more than one digit."""
+    def span(m):
+        ends = sorted((m.group(1), m.group(2)))
+        return f'[{ends[0]}-{ends[1]}]' if all(len(e) == 1 for e in ends) else '*'
+    out, todo = [], [re.sub(r'\{(-?\w+)\.\.(-?\w+)(?:\.\.-?\d+)?\}', span, word)]
     while todo and len(out) + len(todo) <= MAX_BRACES:
         w = todo.pop()
         start = w.find('{')
@@ -2104,7 +2157,7 @@ def secret_file(path, expand=True):
     if not isinstance(path, str) or not path:
         return False
     alts = braces(path) if expand else [path]
-    if len(alts) > 1:
+    if len(alts) > 1 or alts[0] != path:
         return any(secret_file(a, False) for a in alts)
     # any case (a case-insensitive disk opens `.ENV` as `.env`), and a backup copy as the file (`.env~`, `x.key.bak`)
     parts = [p for p in path.replace('\\', '/').lower().split('/') if p]
@@ -2115,12 +2168,13 @@ def secret_file(path, expand=True):
         return False
     if any(ch in name for ch in '*?['):   # a glob: judged by what it would match, unless it is nearly all glob (`*`;
         # but `.*` matches `.env`, and anything in `.ssh` a key)
-        if len(re.sub(r'[*?]|\[[^]]*\]', '', name)) < 2 and folder != '.ssh' and not name.startswith('.'):
+        if len(re.sub(r'[*?]|\[[^]]*\]', '', name)) < 2 and not name.startswith('.') and not (
+                folder.startswith('.') and fnmatch.fnmatch('.ssh', folder)):
             return False
         return any(secret_file('/'.join(parts[:-1] + [p])) for p in fnmatch.filter(SECRET_PROBES, name))
     if TEMPLATE.fullmatch(name):
         return False
-    if name == '.env' or name.startswith('.env.') or name.endswith('.env'):
+    if ENV_FILE.match(name):
         return True
     if folder == '.ssh':
         return not SSH_NOT_KEY.fullmatch(name)
@@ -2130,8 +2184,22 @@ def secret_file(path, expand=True):
 
 SECRET_REASON = (f'Refused by {NAME}: {{}} prints the secret file `{{}}` into the transcript, which is kept and can '
                  'be read later and shared. To use its values, load them without printing (`set -a; . ./.env; set '
-                 '+a`); to check a key is there, `grep -q \'^NAME=\' FILE`; ask the owner for anything you must '
-                 'see. Templates (`.env.example`) and public keys (`*.pub`) pass.')
+                 '+a`); to check a key is there, `grep -q \'^NAME=\' FILE`; to change one, edit in place without '
+                 'printing (`sed -i \'s/^NAME=.*/NAME=new/\' FILE`, or write the output to a file); ask the owner '
+                 'for anything you must see. Templates (`.env.example`) and public keys (`*.pub`) pass.')
+GLOB_REASON = (f'Refused by {NAME}: {{}} names `{{}}`, a glob or brace that can match a secrets or key file (`.env`, '
+               '`id_rsa`, `*.pem`), so it may print one into the transcript, which is kept and can be read later and '
+               'shared. Name the files you need instead (`cat ~/.ssh/*.pub`; `ls -a DIR` shows the names). Templates '
+               '(`.env.example`) and public keys (`*.pub`) pass.')
+
+
+def secret_reason(what, word):
+    """The refusal for `what` reading the secret file `word`: a glob or brace is named as one, not as the file."""
+    word = word.replace(HID, '$..')
+    name = word.rsplit('/', 1)[-1]
+    if any(ch in name for ch in '*?[') or braces(word) != [word]:
+        return GLOB_REASON.format(what, word)
+    return SECRET_REASON.format(what, name)
 
 
 def reader_files(prog, args):
@@ -2172,14 +2240,153 @@ def reader_files(prog, args):
     return pos + files
 
 
-def secret_read_reason(cmd, ws, p):
-    """A program at ws[p] that prints a file's text, given a secrets or key file as an operand or as its stdin; also
-    `cp FILE /dev/stdout` and `dd if=FILE` (with no `of=` or one to stdout)."""
+def grep_quiet(prog, args):
+    """Whether a grep prints none of its files' lines: -q, -c, -l, -L (in rg -L follows links) given as a flag, not
+    as a flag's value (`-eclass`) nor after `--`."""
+    shorts, longs, quiet, skip = PATTERN_FIRST[prog][0], PATTERN_FIRST[prog][3], GREP_QUIET_SHORT.get(prog, 'qclL'), 0
+    for a in args:
+        if skip:
+            skip = 0
+        elif a == '--':
+            return False
+        elif a.startswith('--'):
+            name, eq, _ = a.partition('=')
+            if name in GREP_QUIET or (prog == 'rg' and name == '--count-matches'):
+                return True
+            skip = name in longs and not eq
+        elif a.startswith('-') and len(a) > 1:
+            for j, ch in enumerate(a[1:], 1):
+                if ch in quiet:
+                    return True
+                if ch in shorts:
+                    skip = not a[j + 1:]
+                    break
+    return False
+
+
+# secretRead: a sed script of only `s///` (flags that write nowhere else: no `w`, no `e`) and `d` commands, with
+# line or /regex/ addresses: it writes only to its own output (the file with -i)
+_SED_ADDR = r'(?:\d+|\$|/(?:\\.|[^/\\\n])*/I?)'
+_SED_CMD = (rf'(?:{_SED_ADDR}(?:\s*,\s*{_SED_ADDR})?)?\s*!?\s*'
+            r'(?:s([^\\\n])(?:\\.|(?!\1)[^\n])*\1(?:\\.|(?!\1)[^\n])*\1[gIiMmp0-9]*|d)')
+SED_CMD = re.compile(rf'\s*{_SED_CMD}\s*')
+# readers whose program can write elsewhere than stdout (awk's `print > "/dev/stderr"`, jq's debug) or that are
+# editors and pagers: output to a file does not keep them from printing
+OWN_OUTPUT = {'awk', 'gawk', 'mawk', 'jq', 'yq', 'view', 'vim', 'vi', 'nvim', 'nano', 'emacs', 'less', 'more', 'most',
+              'zless', 'zmore'}
+
+
+def sed_safe(args):
+    """Whether every script of `sed ARGS` (-e/--expression values, else its first operand) is SED_SAFE."""
+    scripts, pos, skip = [], [], None
+    for a in args:
+        if skip:
+            (scripts if skip == 'e' else pos).append(a)
+            skip = None
+        elif a == '--':
+            skip = 'end'
+        elif a.startswith('--expression'):
+            scripts += [a.partition('=')[2]] if '=' in a else []
+            skip = None if '=' in a else 'e'
+        elif a.startswith(('--file', '-f')) or (a.startswith('-') and not a.startswith('--') and 'f' in a[1:]):
+            return False   # a script file: not read here
+        elif a.startswith('-') and not a.startswith('--') and len(a) > 1 and 'e' in a[1:]:
+            rest = a[a.index('e', 1) + 1:]
+            scripts += [rest] if rest else []
+            skip = None if rest else 'e'
+        elif a.startswith('-') and len(a) > 1 and skip != 'end':
+            skip = 'l' if a in ('-l', '--line-length') else None
+        else:
+            pos.append(a)
+    if not scripts:
+        scripts = pos[:1]
+    return bool(scripts) and all(HID not in t and sed_script_safe(t) for t in scripts)
+
+
+def sed_script_safe(text):
+    """Whether the sed script `text` is SED_CMDs only, split by `;` or new lines."""
+    i = 0
+    while True:
+        m = SED_CMD.match(text, i)
+        if not m:
+            return False
+        i = m.end()   # SED_CMD takes the blanks after it
+        if i == len(text):
+            return True
+        if text[i] not in ';\n':   # two commands need a `;` or a new line between them
+            return False
+        while i < len(text) and text[i] in ' \t\n;':
+            i += 1
+        if i == len(text):
+            return True
+
+
+def prints_nothing(cmd, prog, args):
+    """Whether a reader prints none of a file it reads: its stdout goes to a file (`grep -v K .env > tmp`) and it
+    writes nowhere else, sed edits in place with a script that writes nowhere else (`sed -i 's/^K=.*/K=1/' .env`),
+    or `diff -q` (it says only whether they differ)."""
+    flags = list(itertools.takewhile(lambda a: a != '--', args))
+    if prog == 'diff' and any(a == '--brief' or re.match(r'-[abBdEeHilNnPprsTtuwyZ]*q', a) for a in flags):
+        return True
+    if prog in OWN_OUTPUT or (prog == 'sed' and not sed_safe(args)):
+        return False
+    if prog == 'sed' and any(a.startswith('--in-place') or re.match(r'-[nrsuzE]*i', a) for a in flags):
+        return True
+    to_file = False
+    for op, t in cmd.redirs:   # the last redirection of stdout counts
+        if op in ('>', '>>', '>|', '&>', '&>>'):
+            to_file = HID not in t and (t == '/dev/null' or not t.startswith(('/dev/', '/proc/')))
+        elif op == '>&':   # `>&2` prints; `>& FILE` is `&> FILE`
+            to_file = HID not in t and not (t.isdigit() or t == '-')
+    return to_file
+
+
+def exec_fds(cmd, ctx):
+    """{fd: file} opened by an `exec N< FILE` before `cmd` in this call."""
+    fds, me = {}, cmd.origin or cmd
+    for c in ctx.cmds:
+        if c is me:
+            break
+        ws, k = command_at(c.words)
+        if ws and k >= len(ws) and base(ws[0]) == 'exec':
+            fds.update((m.group(1), t) for op, t in c.redirs for m in [re.fullmatch(r'(\d+)<>?', op)] if m)
+    return fds
+
+
+def fed_secret_reason(cmd, ws, k, ctx):
+    """A secrets or key file fed in another way than a reader's operand: the file xargs takes its arguments from
+    (`-a FILE`, `--arg-file`, its stdin; it hands them to a command that may print them, echo when none), and
+    `exec < FILE` (the stdin of every command after it)."""
+    files, what = [], None
+    i = next((j for j in range(min(k, len(ws))) if base(ws[j]) == 'xargs'), None)
+    if i is not None:
+        what, files = '`xargs`', [t for op, t in cmd.redirs if op in ('<', '<>')]
+        j = i + 1
+        while j < k:
+            w = ws[j]
+            if w.startswith('--arg-file'):
+                files.append(w.partition('=')[2] if '=' in w else (ws[j + 1] if j + 1 < len(ws) else ''))
+            elif w.startswith('-') and not w.startswith('--'):
+                for n, ch in enumerate(w[1:], 1):
+                    if ch in WRAPPERS['xargs']:
+                        value = w[n + 1:] or (ws[j + 1] if j + 1 < len(ws) else '')
+                        files += [value] if ch == 'a' else []
+                        break
+            j += 1
+    elif ws and k >= len(ws) and base(ws[0]) == 'exec':
+        what, files = '`exec <`', [t for op, t in cmd.redirs if op in ('<', '<>')]
+    return next((secret_reason(what, f) for f in files if secret_file(f)), None)
+
+
+def secret_read_reason(cmd, ws, p, ctx=None):
+    """A program at ws[p] that prints a file's text, given a secrets or key file as an operand or as its stdin (also
+    an fd an `exec N< FILE` opened); also `cp FILE /dev/stdout` and `dd if=FILE` (with no `of=` or one to stdout).
+    What prints nothing passes: a grep's -q, -c, -l, output to a file, an edit in place (prints_nothing)."""
     prog, args = base(ws[p]), ws[p + 1:]
-    if prog in READERS:
-        if prog in GREPS and any(a in GREP_QUIET or (len(a) > 1 and a[0] == '-' and a[1] != '-' and
-                                                     set(a[1:]) & set('qclL')) for a in args):
+    if prog in READERS or prog in STDIN_READERS:
+        if (prog in GREPS and grep_quiet(prog, args)) or prints_nothing(cmd, prog, args):
             return None
+    if prog in READERS:
         words = reader_files(prog, args)
     elif prog in STDIN_READERS:
         words = []
@@ -2191,9 +2398,15 @@ def secret_read_reason(cmd, ws, p):
         words = [given['if']] if 'if' in given and given.get('of', '/dev/stdout') in STDOUT_FILES else []
     else:
         return None
-    for w in words + [t for op, t in cmd.redirs if op in ('<', '<>')]:
+    words = words + [t for op, t in cmd.redirs if op in ('<', '<>')]
+    if ctx is not None and (prog in READERS or prog in STDIN_READERS):   # `exec 3<.env; cat <&3`
+        fds = exec_fds(cmd, ctx)
+        words += [fds.get(t, '') for op, t in cmd.redirs if op == '<&']
+        words += [fds.get(m.group(1), '') for w in words for m in [re.fullmatch(r'/(?:dev|proc/self)/fd/(\d+)', w)]
+                  if m]
+    for w in words:
         if not w.startswith('-') and secret_file(w):
-            return SECRET_REASON.format(f'`{prog}`', w.split('/')[-1].replace(HID, '$..'))
+            return secret_reason(f'`{prog}`', w)
     return None
 
 
@@ -2204,12 +2417,14 @@ def decide_tool(tool, tool_input):
         return None
     if tool == 'Read':
         path = tool_input.get('file_path')
-        return SECRET_REASON.format('a Read of it', path.rsplit('/', 1)[-1]) if secret_file(path) else None
+        return secret_reason('a Read of it', path) if secret_file(path) else None
     if tool == 'Grep' and tool_input.get('output_mode') == 'content':
         for key in ('path', 'glob'):
             value = tool_input.get(key)
+            if key == 'glob' and isinstance(value, str) and value.startswith('!'):   # an exclusion reads nothing
+                continue
             if secret_file(value):
-                return SECRET_REASON.format('a Grep of its lines', value.rsplit('/', 1)[-1])
+                return secret_reason('a Grep of its lines', value)
     return None
 
 
@@ -2217,10 +2432,11 @@ def reasons(cmd, ctx, depth=0):
     """The refusal reason for one simple command, or None. A part that fails is left out (ctx.errors)."""
     ws, k = command_at(cmd.words)
     if k >= len(ws):   # `$(< .env)` prints the file into the command around it
-        if 'secretRead' in OFF or ws:
+        if 'secretRead' in OFF:
             return None
-        return next((SECRET_REASON.format('`$(< FILE)`', t.split('/')[-1]) for op, t in cmd.redirs
-                     if op == '<' and secret_file(t)), None)
+        if ws:   # `xargs < .env`, `exec < .env`
+            return ctx.run(fed_secret_reason, cmd, ws, k, ctx)
+        return next((secret_reason('`$(< FILE)`', t) for op, t in cmd.redirs if op == '<' and secret_file(t)), None)
     raws = cmd.raws if len(cmd.raws) == len(ws) else list(ws)   # env -S split the words: no source text for them
     name = base(ws[k])
     if name == 'git':
@@ -2248,11 +2464,12 @@ def reasons(cmd, ctx, depth=0):
         return None
     if name == 'rm' and 'rmVar' not in OFF:
         piped = cmd.pipe_in if any(base(w) == 'xargs' for w in ws[:k]) else None
-        why = ctx.run(rm_var_reason, ws[k + 1:], raws[k + 1:], ctx.safe, piped)
+        safe = {name for name, value in cmd.env.items() if isinstance(value, Made)}   # `tmp=$(mktemp -d) &&`
+        why = ctx.run(rm_var_reason, ws[k + 1:], raws[k + 1:], safe, piped)
         if why:
             return why
     if 'secretRead' not in OFF:   # also on another machine: its text lands in this transcript
-        why = ctx.run(secret_read_reason, cmd, ws, k)
+        why = ctx.run(fed_secret_reason, cmd, ws, k, ctx) or ctx.run(secret_read_reason, cmd, ws, k, ctx)
         if why:
             return why
     if cmd.remote:   # runs on another machine: its T3 binary and its load are not this machine's
@@ -2362,7 +2579,7 @@ def decide(command, cwd=None):
                         'between them as a command and writes its output instead (a brief\'s code spans run). '
                         'Quote the delimiter (`<<\'EOF\'`) so the text is written as it is; for a command\'s output '
                         'in it, write `$(cmd)`, or escape the backtick (\\`).')
-    ctx = Ctx(r.cmds, command)
+    ctx = Ctx(r.cmds)
     for cmd in r.cmds:
         why = ctx.run(reasons, cmd, ctx)
         if why:
