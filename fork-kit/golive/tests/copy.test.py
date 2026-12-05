@@ -8,7 +8,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import golive_fixture as fx  # noqa: E402
-from golive import check, coldcopy, config, journal, live, osadapter  # noqa: E402
+from golive import check, coldcopy, config, journal, live, osadapter, strays  # noqa: E402
 
 # A stub command: appends ["<name>", <env facts>] to the shared call log, then exits with the next code from
 # <name>.codes (one per line; the last one repeats; none: 0).
@@ -43,9 +43,10 @@ time.sleep(60)
 KILLED = '''import os, sys
 sys.path[:0] = {paths!r}
 import golive_fixture as fx
-from golive import coldcopy, config, osadapter
+from golive import coldcopy, config, osadapter, strays
 config.MACHINE_FILE, config.MACHINE_OWNER = {machine!r}, os.getuid()
 osadapter.SYSTEMCTL, osadapter.CGROUP_FILE = {systemctl!r}, {cgroup!r}
+strays.NET_TCP = {net_tcp!r}  # the fixture's: never this machine's own SSH tunnels
 coldcopy.QUIET_GAP, coldcopy.POLL = 0, 0.01
 
 
@@ -145,7 +146,7 @@ class CopyBase(unittest.TestCase):
         """Run a copy in its own process, SIGKILLed where setup says; returns its run from the journal."""
         code = KILLED.format(paths=[os.path.join(fx.KIT, 'lib'), fx.COMMON, os.path.dirname(os.path.abspath(__file__))],
                              machine=config.MACHINE_FILE, systemctl=osadapter.SYSTEMCTL,
-                             cgroup=osadapter.CGROUP_FILE, root=self.m.root, setup=setup)
+                             cgroup=osadapter.CGROUP_FILE, net_tcp=strays.NET_TCP, root=self.m.root, setup=setup)
         p = subprocess.run([sys.executable, '-I', '-B', '-c', code], stdin=subprocess.DEVNULL, capture_output=True,
                            text=True, timeout=60)
         self.assertEqual(p.returncode, -signal.SIGKILL, p.stderr)

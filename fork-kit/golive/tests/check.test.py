@@ -1,7 +1,7 @@
 """t3-golive check on a fake machine (tests/golive_fixture.py): ready, nothing to do, every refusal, and that it
 writes nothing to the T3 home, never stops or starts the service and runs the staged build with an empty HOME and a
 bare PATH. No root, no systemd, no real T3.  python3 -I -B fork-kit/golive/tests/check.test.py"""
-import io, json, os, subprocess, sys, unittest
+import io, json, os, shutil, subprocess, sys, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -323,6 +323,31 @@ class Refusals(CheckBase):
         self.assertEqual(self.m.snapshot(), before)
         self.assertTrue(all(c[1] == 'show' for c in self.m.calls('systemctl-calls.jsonl')))
         return failed
+
+    def test_a_stray_server_on_the_home_refuses_with_the_fix(self):
+        self.m.standard()
+        stray = self.m.spawn_stray()
+        # another tool's `serve` (npm, mkdocs) that inherited T3CODE_HOME is never one: only t3 goes without --base-dir
+        other = self.m.spawn_stray(['serve'], env={**os.environ, 'T3CODE_HOME': self.m.home})
+        failed = self.refused('no stray server', f'kill {stray.pid}')
+        self.assertIn('desktop app connected over SSH', failed['no stray server'])
+        self.assertNotIn(f'pid {other.pid} ', failed['no stray server'])
+        self.assertNotIn(self.m.home, failed['no stray server'])  # the command without its values
+        self.assertIsNone(stray.poll())  # check only names it
+
+    def test_a_desktop_ssh_tunnel_to_the_port_refuses_unless_the_owner_says_it_may(self):
+        self.m.standard()
+        port = 3773  # the fixture's runtime file
+        # A tunnel's client socket (127.0.0.1:40000 -> the T3 port), owned by an sshd session this user cannot read.
+        self.m.write('net/tcp', fx.TCP_HEAD + f'   0: 0100007F:9C40 0100007F:{port:04X} 01 00000000:00000000 '
+                                              f'00:00000000 00000000  {os.getuid()}        0 987654321 1\n')
+        sshd = self.m.write('bin/sshd', open(shutil.which('sleep', path='/usr/bin:/bin'), 'rb').read(), mode=0o755)
+        session = subprocess.Popen([sshd, '600'], stdin=subprocess.DEVNULL)
+        self.addCleanup(fx.kill, session)
+        failed = self.refused('desktop SSH clients', '--ssh-clients-ok')
+        self.assertNotIn('127.0.0.1', failed['desktop SSH clients'])  # pids and the user only, never addresses
+        code, out, err = self.check('--ssh-clients-ok')
+        self.assertEqual(code, 0, out + err)
 
     def test_not_a_boot_service(self):
         self.m.standard()

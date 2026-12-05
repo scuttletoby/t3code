@@ -28,7 +28,7 @@ back` lists the ways by the same rule its `--way` goes by (possible, _follow).
 """
 import functools, http.client, json, os, re, sys, urllib.error, urllib.request
 
-from golive import check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter
+from golive import check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter, strays
 from golive.config import EXACT_VERSION
 from golive.keptruntime import installed_t3
 
@@ -210,6 +210,59 @@ def live_report(cfg, adapter):
         return None, str(e)
     changed = check_mod.server_changed(cfg, adapter, server)
     return (None, changed) if changed else (report, None)
+
+
+def went_forward(cfg, adapter, run):
+    """(version, None) when T3 runs, right now and steadily, the build `run` last updated to: the boot service
+    active, enabled and serving this home, its server on that build with the service state naming it and nothing
+    pending, no markers and no stray server, http answering, and the build's own report reading the home with no
+    pending or unknown migrations, and (a switch) all of its verify's look against the stopped home's facts and
+    the build install-target checked: settle records it as verified (journal.settle). (None, why) when not;
+    (None, None) when the run updated nothing. Never raises."""
+    aimed = next((s['data'].get('version') for s in reversed(run['steps']) if (s['step'], s['phase']) ==
+                  ('update', 'started') and isinstance(s.get('data'), dict)), None)
+    if not aimed:
+        return None, None
+    try:
+        svc = adapter.service()
+        if not (svc['active'] and svc['enabled'] and check_mod._same_dir(svc['home'], cfg.home)):
+            return None, f'{osadapter.UNIT} is not active, enabled and serving this home'
+        server = live.live_server(cfg.home, svc['mainPid'])
+        if server['version'] != aimed:
+            return None, f't3 {server["version"]} runs, not t3 {aimed} (the build the run went to)'
+        found = strays.find(cfg.home)
+        if found:
+            return None, strays.problem(found)
+        ok, said = _http(cfg, server)
+        if not ok:
+            return None, said
+        report, why = live_report(cfg, adapter)  # steady: service state, nothing pending, no markers, unchanged
+        if report is None:
+            return None, why
+        db = _d(report.get('database'))
+        if report.get('ok') is not True or db.get('pendingMigrations') != [] or db.get('unknownMigrations') != []:
+            return None, (f'its report is not clean (ok: {report.get("ok")}, pending migrations: '
+                          f'{db.get("pendingMigrations")}, unknown: {db.get("unknownMigrations")})')
+        done = {s['step']: s['data'] for s in run['steps'] if s['phase'] == 'done' and isinstance(s.get('data'), dict)}
+        if 'before' in done:  # a switch: design 4.5 against the stopped home's facts, and the build it checked
+            from golive import switch as switch_mod  # here: switch imports this module
+            b = done['before']
+            before = {'counts': b.get('reportCounts'), 'providers': b.get('providers'), 'features': b.get('features')}
+            said = switch_mod._look(cfg, adapter, aimed, before, keptruntime.home_t3(cfg.home, aimed),
+                                    done.get('install-target'))
+            if said:
+                return None, '; '.join(said[:7])
+    except Exception as e:  # noqa: BLE001  (settle never fails on this: it only does not record)
+        return None, f'{type(e).__name__}: {e}'
+    return aimed, None
+
+
+def _verified(run):
+    """The build status expects after `run`: what its settle recorded as verified (went_forward), else, when it
+    has a verify that ended, its newest version; else None."""
+    return (_d(run.get('settled')).get('verified') or
+            (_facts(run, 'version') if any(s['step'] == 'verify' and s['phase'] == 'done' for s in run['steps'])
+             else None))
 
 
 def _facts(run, key):
@@ -849,13 +902,14 @@ def _status(cfg, adapter, add, notes, seen):
             add('journal', False, f'{journal.describe(open_run)}; {_rerun_hint(runs)}')
         else:
             add('journal', False, f'{journal.describe(open_run)}; {journal.SETTLE_HINT}')
-    expected = next((_facts(r, 'version') for r in reversed(runs) if any(
-        s['step'] == 'verify' and s['phase'] == 'done' for s in r['steps'])), None)
+    expected = next((v for v in map(_verified, reversed(runs)) if v), None)
     try:
         active, pending = live.service_state(cfg.home)
         expected = expected or active
         add('service state', active == expected and not pending, f'names t3 {active}'
-            + (f', expected t3 {expected} (the last build a golive run verified)' if active != expected else '')
+            + (f', expected t3 {expected} (the last build a golive run verified; if T3 was taken to t3 {active} by '
+               'hand after a run that went there and it is right, `t3-golive settle --reason "<what you did>"` '
+               'records it)' if active != expected else '')
             + (f'; an update to {_d(pending).get("targetVersion")} is pending' if pending else ''))
     except live.NotLive as e:
         add('service state', False, str(e))
