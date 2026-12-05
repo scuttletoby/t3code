@@ -28,7 +28,9 @@ export type CapacityReason =
   | "elevated"
   | "writers"
   | "cores"
-  | "budget";
+  | "budget"
+  /** Admitted by the slot gate's read-only gate (`slotObserve.ts`), never by this rule. */
+  | "read-only";
 
 export interface CapacityKindSpec {
   readonly group: CapacityGroup;

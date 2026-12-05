@@ -43,9 +43,11 @@ export function observeSlotAnswers(
     readonly today: ReadonlyArray<SlotAnswer>;
     readonly previous: PressureState;
     readonly nowMs: number;
+    /** The capacity kind of every ask in this call (`kindOfRole`); absent or unknown: a writer. */
+    readonly kind?: string | undefined;
   },
 ): { readonly decisions: ReadonlyArray<CapacityDecision>; readonly pressure: PressureState } {
-  const kind = rule.unknownKinds.other;
+  const kind = input.kind ?? rule.unknownKinds.other;
   const facts = input.facts ?? NO_FACTS;
   // A copy that grows by each allow; `null` (unread) stays unread.
   const pieces: Array<CapacityPiece> | null = Array.isArray(facts.pieces)
@@ -54,12 +56,15 @@ export function observeSlotAnswers(
   let pressure = input.previous;
   const decisions: Array<CapacityDecision> = [];
   for (const today of input.today) {
-    const decision = capacityDecision(rule, {
-      facts: { ...facts, pieces: pieces === null ? null : [...pieces] },
-      ask: { kind },
-      previous: pressure,
-      nowMs: input.nowMs,
-    });
+    const decision = readOnlyGate(
+      facts,
+      capacityDecision(rule, {
+        facts: { ...facts, pieces: pieces === null ? null : [...pieces] },
+        ask: { kind },
+        previous: pressure,
+        nowMs: input.nowMs,
+      }),
+    );
     decisions.push(decision);
     pressure = decision.pressure;
     if (today === "allow" && pieces !== null) pieces.push({ kind, demandMb: null });
@@ -104,6 +109,41 @@ export const WRITER_KIND = "agent-writer";
  */
 export const kindOfRole = (role: string | undefined): string =>
   role === "research" || role === "review" || role === "design" ? LIGHT_KIND : WRITER_KIND;
+
+/** The read-only gate's floor for available memory and for free swap (the fork's machine rule). */
+const READ_ONLY_FLOOR_MB = 1024;
+
+/**
+ * The read-only gate: a read-only start (`LIGHT_KIND`) the rule refused only for the level
+ * ("elevated") starts while available memory and free swap are both at `READ_ONLY_FLOOR_MB` and its
+ * cost fits the rule's budget (available less margin, owed and reserved). Writers, unknown kinds,
+ * "severe", unreadable readings, a ceiling and no swap keep the rule's answer.
+ */
+function readOnlyGate(facts: CapacityFacts, decision: CapacityDecision): CapacityDecision {
+  if (decision.admit || decision.kind !== LIGHT_KIND || decision.reason !== "elevated") {
+    return decision;
+  }
+  const { freeMb, marginMb, owedMb, reservedMb } = decision;
+  if (freeMb === null || marginMb === null || owedMb === null || reservedMb === null) {
+    return decision;
+  }
+  const swap = facts.swap;
+  const swapFreeMb =
+    typeof swap === "object" &&
+    swap !== null &&
+    Number.isFinite(swap.freeMb) &&
+    Number.isFinite(swap.totalMb) &&
+    swap.freeMb <= swap.totalMb
+      ? Math.floor(swap.freeMb)
+      : 0;
+  const availableMb = freeMb + marginMb + owedMb + reservedMb;
+  if (swapFreeMb < READ_ONLY_FLOOR_MB || availableMb < READ_ONLY_FLOOR_MB) return decision;
+  // At "elevated" the rule stopped before the budget, the only check left for a light agent; its
+  // floor was already tried.
+  return decision.costMb <= freeMb
+    ? { ...decision, admit: true, reason: "read-only" }
+    : { ...decision, reason: "budget" };
+}
 
 /** T3's scope unit names: `t3code-<name>-<8 hex>.scope` (`process/agentScope.ts`). */
 const SCOPE_UNIT = /^t3code-(.+)-[0-9a-f]{8}\.scope$/;
@@ -732,15 +772,18 @@ export function enforceDecision(rule: CapacityRule, input: EnforceInput): Capaci
   ];
   const facts = input.facts;
   const ceilings = enforceCeilings(rule, facts?.cpuCores, input.state.fallback.on, input.tier);
-  const decision = capacityDecision(
-    { ...levelRule(rule, input.strictBefore ?? input.settledBefore), ceilings },
-    {
-      facts: facts === null ? NO_FACTS : { ...facts, pieces },
-      ask: { kind: input.ask },
-      learned,
-      previous: input.previous,
-      nowMs: input.nowMs,
-    },
+  const decision = readOnlyGate(
+    facts ?? NO_FACTS,
+    capacityDecision(
+      { ...levelRule(rule, input.strictBefore ?? input.settledBefore), ceilings },
+      {
+        facts: facts === null ? NO_FACTS : { ...facts, pieces },
+        ask: { kind: input.ask },
+        learned,
+        previous: input.previous,
+        nowMs: input.nowMs,
+      },
+    ),
   );
   if (decision.reason !== "unreadable") return decision;
   // Nothing whole to read: counted agents only, against the floor and then the fixed ceiling.
