@@ -263,8 +263,12 @@ All report only, and none needs root. Options as in each script's header.
   `disk.free` (note): free GB, total GB and the percentage used, as `df` shows them (free is what this user may still
   write). Under `warnFreeGB` (60, 0 off) it is a warning (`disk.low`); under the [heavy](../heavy/README.md) kit's
   floor, where `t3-capacity` refuses every piece of work, an error (`disk.under-floor`). `path` and `floorGb` default
-  to the machine file's `heavy.disk.path` and `heavy.disk.floorGb` (else `~` and 25), the gate's own settings; a
-  broken `heavy` section or a folder it cannot read fails the check. The fix hint points at `fork-cleaner report`,
+  to the machine file's `heavy.disk.path` and `heavy.disk.floorGb` (else `~` and 25), read by the heavy kit's own
+  code (`heavyKit`, default `/usr/local/libexec/heavy/current`; `gate_disk_settings`, the function `t3-capacity`
+  calls): whatever makes the gate refuse the `heavy` section (an unknown key, `"disk": null`, a bad floor) fails the
+  check too, as does a folder it cannot read. No heavy kit there: no gate, so no floor unless `floorGb` is given.
+  `~` is the home folder of the user the gardener runs as, while `t3-capacity` reads it as its caller's: when the two
+  differ, set `heavy.disk.path` to an absolute folder (or give `path`). The fix hint points at `fork-cleaner report`,
   which lists what uses the disk. `where` is the folder, a machine path, so the issue only counts them; the local
   report has the numbers. Never fixes.
 - **reservations**: the memory reservations of the [heavy](../heavy/README.md) kit's `t3-capacity` gate
