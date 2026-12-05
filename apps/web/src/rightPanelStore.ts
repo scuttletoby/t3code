@@ -19,6 +19,7 @@ import {
 } from "./linkedThreadSurface";
 import type { ThreadPanelPresentation } from "./rightPanelLayout";
 import type { ChatFileAttachment } from "./types";
+import { keepEnvironmentFileTabs } from "./forkEnvironmentFileSurface"; // Fork
 
 const RIGHT_PANEL_KINDS = [
   "diff",
@@ -1379,6 +1380,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                 surface.kind !== "files" &&
                 (surface.kind !== "file" || surface.attachment !== undefined),
             );
+            keepEnvironmentFileTabs(current.surfaces, surfaces); // Fork: these read no workspace here
             if (surfaces.length === current.surfaces.length) return current;
             const activeStillExists = surfaces.some(
               (surface) => surface.id === current.activeSurfaceId,
