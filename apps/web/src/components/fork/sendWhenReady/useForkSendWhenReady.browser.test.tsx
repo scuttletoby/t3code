@@ -62,11 +62,14 @@ function Composer(props: Case & { readonly send: () => void }) {
     followUpBehavior: "queue",
   });
   return (
+    // The button comes first: the banner stack tucks under the composer below it (a negative
+    // bottom margin), so a button after it sits beneath the banners and never gets the click.
+    // Its label stays "Send" so the banners alone carry the wait's wording.
     <>
-      <ComposerBannerStack items={fork.bannerItems ?? []} />
       <button type="button" onClick={() => fork.onSend?.(undefined, "auto", "foreground")}>
-        {fork.sendDisabledReason ?? "Send"}
+        Send
       </button>
+      <ComposerBannerStack items={fork.bannerItems ?? []} />
     </>
   );
 }
