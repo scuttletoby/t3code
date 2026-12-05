@@ -224,8 +224,17 @@ seam_check() { # seam_check BASE WHAT [--after-rebase]
   if ((status == 0)) && [[ -f "$logs/seam-lowered.json" ]]; then
     local lowered
     lowered="$(grep '^Lowered: ' "$logs/seam-check.log" | sed 's/^Lowered: /- /')"
-    cp "$logs/seam-lowered.json" .github/fork-seams.json
-    git add -- .github/fork-seams.json
+    # Into the series' own list files: .github/fork-seams.json and one entry file per upstream file
+    # (docs/fork/seams/), only those that change.
+    local written status_write=0
+    written="$(node .github/scripts/fork-seam-check.cjs --write-list "$logs/seam-lowered.json")" || status_write=$?
+    if ((status_write != 0)) || [[ -z "$written" ]]; then
+      fail "$2 needed a lower seam list, and the seam check could not write it into the checkout (exit $status_write):" \
+        "$(quoted "$lowered")" "" "The series was left as it is."
+    fi
+    local written_files
+    mapfile -t written_files <<< "$written"
+    git add -A -- "${written_files[@]}"
     as_fork commit -q -m "fork seams: lower counts after the rebase onto $target_tag" -m "$lowered"
     printf '%s\n' "$2 lowered the seam list (.github/fork-seams.json) in a commit of its own:" "$lowered" >&2
     lowered_summary=("### Seam list lowered: $2" "" "$lowered" "" \

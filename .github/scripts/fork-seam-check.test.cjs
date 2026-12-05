@@ -6,7 +6,9 @@ const path = require("node:path");
 const test = require("node:test");
 const {
   CONFIG,
+  combineList,
   compileForkPattern,
+  ENTRIES,
   findAnnouncementWarnings,
   findExpiredAnnouncements,
   findHiddenUpstreamFiles,
@@ -525,8 +527,27 @@ const readReal = (file) =>
   fs.existsSync(path.join(REPO_ROOT, file))
     ? fs.readFileSync(path.join(REPO_ROOT, file), "utf8")
     : execFileSync("git", ["-C", REPO_ROOT, "show", `HEAD:${file}`], { encoding: "utf8" });
+// The real list as the check reads it: CONFIG and its entry files (from HEAD in a sparse checkout).
+const realList = () => {
+  const dir = path.join(REPO_ROOT, ENTRIES);
+  const entries = fs.existsSync(dir)
+    ? fs
+        .readdirSync(dir, { recursive: true, withFileTypes: true })
+        .filter((item) => item.isFile())
+        .map((item) => path.relative(REPO_ROOT, path.join(item.parentPath, item.name)))
+        .map((file) => file.split(path.sep).join("/"))
+    : execFileSync("git", ["-C", REPO_ROOT, "ls-tree", "-r", "--name-only", "HEAD", ENTRIES], {
+        encoding: "utf8",
+      })
+        .split("\n")
+        .filter(Boolean);
+  return combineList(
+    readReal(CONFIG),
+    entries.map((file) => [file, readReal(file)]),
+  );
+};
 // Read in each test, not at load: a parse error then fails the tests that pin it, not the file.
-const realConfig = () => parseConfig(readReal(CONFIG));
+const realConfig = () => parseConfig(realList().text);
 
 // The options apps/web/vite.config.ts passes to tanstackRouter(...), which dev and builds generate
 // the route tree with. Throws when the call is gone, repeated or not a plain literal.
@@ -774,6 +795,13 @@ function withRepo(body) {
   }
 }
 const seams = (config) => ({ [CONFIG]: JSON.stringify(config) });
+// The same list as main keeps it: each "files" entry in its own file, the rest in CONFIG.
+const splitSeams = ({ files, ...rest }) => ({
+  [CONFIG]: JSON.stringify(rest),
+  ...Object.fromEntries(
+    Object.entries(files).map(([file, seam]) => [`${ENTRIES}${file}.json`, JSON.stringify(seam)]),
+  ),
+});
 
 // Pins main()'s wiring: the proof is compared with the list's commit (main), not the merge-base.
 test("the command line takes the route tree as generated only while the proof is main's", () => {
@@ -870,6 +898,42 @@ test("a pull request that widens or drops its own list is judged by main's list"
   });
 });
 
+// Main's list moved to one file per entry; branches made before judge as they did.
+test("main's list in entry files judges as the one file did, a branch from before the split too", () => {
+  withRepo(({ git, commit: commitAt, run }) => {
+    // Every commit on the announcement's day: the check dates it by the list commit.
+    const commit = (files, message) => commitAt(files, message, "2026-11-18T12:00:00Z");
+    const announced = { ...SEAM["a.ts"], announced: { since: "2026-11-18", added: ["later();"] } };
+    const old = commit({ ...seams({ files: { "a.ts": announced } }), ...BASE }, "main, one file");
+    const seamLine = { "a.ts": BASE["a.ts"].replace("  a: 1,", "  ...fork,\n  a: 1,") };
+    const inline = { "a.ts": BASE["a.ts"].replace("  a: 1,", "  inline: 1,\n  a: 1,") };
+    const branch = (name, from, files) => {
+      git("checkout", "-q", "-f", "-B", name, from);
+      return commit(files, name);
+    };
+    const oldOk = branch("old-ok", old, seamLine);
+    const oldBad = branch("old-bad", old, inline);
+    const oldList = branch("old-list", old, seams({ files: SEAM }));
+    const split = branch("split", old, splitSeams({ files: { "a.ts": announced } }));
+    const judged = (head) => run("--config-ref", split, split, head);
+    assert.equal(judged(oldOk).status, 0, judged(oldOk).stderr);
+    assert.match(judged(oldBad).stderr, /a\.ts: adds `inline: 1,`/);
+    // A branch's list edit in the old file: merged, it would bring "files" back into CONFIG.
+    assert.match(
+      judged(oldList).stderr,
+      /still holds "files": main keeps each entry in its own file/,
+    );
+    assert.equal(judged(branch("new-ok", split, seamLine)).status, 0);
+    assert.match(judged(branch("new-bad", split, inline)).stderr, /a\.ts: adds `inline: 1,`/);
+    // An entry file alone is a list-only change: it may withdraw an announcement, a code change may not.
+    const withdraw = { [`${ENTRIES}a.ts.json`]: JSON.stringify(SEAM["a.ts"]) };
+    assert.equal(judged(branch("withdraw", split, withdraw)).status, 0);
+    const dropped = judged(branch("drops", split, { ...withdraw, ...seamLine }));
+    assert.equal(dropped.status, 1);
+    assert.match(dropped.stderr, /drops the announced line `later\(\);`/);
+  });
+});
+
 // A pull request is judged by main's list, so its own list was never parsed before merge: a
 // malformed one (bad JSON, the old plain-number "lost", an unknown kind, or none) then made every
 // later pull request and fork-follow run crash (exit 3), the pull request that fixes it included.
@@ -899,6 +963,29 @@ test("a pull request's own list is parsed for its format (never its rules) and r
         assert.match(result.stderr, /Fix the list in this change/, what);
         assert.doesNotMatch(result.stderr, /a file of the fork's own/, what);
       }
+    }
+    // Main's list in entry files: an entry file the check cannot take is the own list's problem.
+    git("checkout", "-q", "-f", "-B", "split", main);
+    const split = commit(splitSeams({ files: SEAM }), "main: one file per entry");
+    const entry = `${ENTRIES}a.ts.json`;
+    const splitHeads = {
+      "an entry that is not JSON": [{ [entry]: "{" }, /docs\/fork\/seams\/a\.ts\.json: not JSON/],
+      "an entry with a key twice": [
+        { [entry]: '{"why": "a", "why": "b", "added": []}' },
+        /a\.ts\.json: duplicate key "why"/,
+      ],
+      "another file in the folder": [
+        { [`${ENTRIES}a.ts.txt`]: "x\n" },
+        /a\.ts\.txt: not an entry file/,
+      ],
+      "both layouts": [seams({ files: SEAM }), /"files" is in the list and in docs\/fork\/seams\//],
+    };
+    for (const [what, [files, message]] of Object.entries(splitHeads)) {
+      git("checkout", "-q", "-f", "-B", "pr", split);
+      const result = run("--config-ref", split, split, commit(files, what));
+      assert.equal(result.status, 1, `${what}: ${result.stdout}${result.stderr}`);
+      assert.match(result.stderr, /this change's own \.github\/fork-seams\.json/, what);
+      assert.match(result.stderr, message, what);
     }
     // A well-formed list that widens "pending" or "forkFiles" is counted from upstream too; main
     // names no upstream here, so it is refused as uncountable, never passed or blamed on the list.
@@ -1826,7 +1913,7 @@ test("a pull request's own list with a duplicate key is refused", () => {
   ]) {
     assert.equal(ownListProblem(text), undefined, text);
   }
-  assert.equal(ownListProblem(readReal(CONFIG)), undefined);
+  assert.equal(ownListProblem(realList().text), undefined);
 });
 const OWN = "this change's own .github/fork-seams.json";
 
@@ -2951,6 +3038,59 @@ test("lowerList lowers and removes entries, keeps comments and order, and never 
   ]);
   assert.equal(lowerList(text, { pending: new Map([["e.ts", 9]]), lost: new Map() }), undefined);
   assert.equal(lowerList(text, { pending: new Map(), lost: new Map() }), undefined);
+});
+
+// fork-follow commits a lowered list with --write-list: in the tree's own layout, as few files as change.
+test("--write-list writes the list into the tree's own layout, only the files that change", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fork-seams-write-"));
+  const write = (files) => {
+    for (const [file, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      fs.writeFileSync(path.join(dir, file), text);
+    }
+  };
+  const list = path.join(dir, "lowered.json");
+  const writeList = (...args) =>
+    spawnSync("node", [SCRIPT, "--write-list", ...args], { cwd: dir, encoding: "utf8" });
+  const config = {
+    files: { "a.ts": SEAM["a.ts"], "b.ts": { why: "b", added: ["one();", "two();"] } },
+    pending: { "p.ts": 3 },
+  };
+  const lowered = {
+    files: { "a.ts": SEAM["a.ts"], "b.ts": { why: "b", added: ["one();"] } },
+    pending: { "p.ts": 1 },
+  };
+  try {
+    // Split: a.ts's entry, the same JSON in the formatter's layout, is left as it is.
+    write(splitSeams(config));
+    const formatted = JSON.stringify(SEAM["a.ts"], null, 4);
+    write({ [`${ENTRIES}a.ts.json`]: formatted, [`${ENTRIES}README.md`]: "x\n" });
+    fs.writeFileSync(list, JSON.stringify(lowered));
+    const result = writeList(list);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.stdout.split("\n").filter(Boolean).sort(), [
+      CONFIG,
+      `${ENTRIES}b.ts.json`,
+    ]);
+    const read = (file) => fs.readFileSync(path.join(dir, file), "utf8");
+    assert.equal(read(`${ENTRIES}a.ts.json`), formatted);
+    const entries = ["a.ts", "b.ts"].map((file) => `${ENTRIES}${file}.json`);
+    const back = combineList(
+      read(CONFIG),
+      [...entries, `${ENTRIES}README.md`].map((f) => [f, read(f)]),
+    );
+    assert.deepEqual(JSON.parse(back.text), lowered);
+    assert.equal(writeList(list).stdout, "");
+    // One file (a tree from before the split): the list goes in CONFIG.
+    fs.rmSync(path.join(dir, ENTRIES), { recursive: true });
+    write(seams(config));
+    assert.equal(writeList(list).stdout, `${CONFIG}\n`);
+    assert.deepEqual(JSON.parse(read(CONFIG)), lowered);
+    assert.equal(fs.existsSync(path.join(dir, ENTRIES)), false);
+    assert.equal(writeList().status, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("--lowered-list writes the lowered list after a rebase only, and only when it passes", () => {
