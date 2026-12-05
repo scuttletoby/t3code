@@ -2,4 +2,4 @@
 - Why: Too many agents at once can overload a small machine.
 - Setting: `server.agentSlots`
 - Default: on: capacity rule decides
-- PR: [#84](https://github.com/scuttletoby/t3code/pull/84), [#89](https://github.com/scuttletoby/t3code/pull/89), [#1206](https://github.com/scuttletoby/t3code/pull/1206), [#1230](https://github.com/scuttletoby/t3code/pull/1230), [#1237](https://github.com/scuttletoby/t3code/pull/1237), [#1293](https://github.com/scuttletoby/t3code/pull/1293)
+- PR: [#84](https://github.com/scuttletoby/t3code/pull/84), [#89](https://github.com/scuttletoby/t3code/pull/89), [#1206](https://github.com/scuttletoby/t3code/pull/1206), [#1230](https://github.com/scuttletoby/t3code/pull/1230), [#1237](https://github.com/scuttletoby/t3code/pull/1237), [#1293](https://github.com/scuttletoby/t3code/pull/1293), [#1642](https://github.com/scuttletoby/t3code/pull/1642)
