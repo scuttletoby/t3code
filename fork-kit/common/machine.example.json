@@ -71,7 +71,15 @@
     "postHooks": ["/srv/example/golive/bin/resume-jobs"],
     "quietWaitSeconds": 7200,
     "stopLimitSeconds": 1800,
-    "rehearsalMaxAgeHours": 72
+    "rehearsalMaxAgeHours": 72,
+    "keepCopies": 2
+  },
+  "heartbeat": {
+    "home": "/srv/example/t3-home",
+    "reads": 3,
+    "timeoutSeconds": 10,
+    "heartbeatFile": "/srv/example/t3-home/userdata/supervisor-heartbeat.json",
+    "stateDir": "~/.local/state/t3-heartbeat"
   },
   "pc-agents": {
     "organization": "Example home lab",
@@ -107,7 +115,15 @@
       "heavyCommands": [
         { "words": ["knip"], "scopedBy": ["--workspace", "-W"], "why": "a whole-repo knip run" },
         { "words": ["vp", "test"], "scopedBy": [], "why": "the whole test suite" }
-      ]
+      ],
+      "testJobs": true,
+      "testCommands": [
+        { "words": ["vitest"] },
+        { "words": ["vp", "test"] },
+        { "words": ["python3", "*.test.py"] }
+      ],
+      "testKind": "test",
+      "testMb": 768
     },
     "harnessEnv": [
       { "name": "API_TIMEOUT_MS", "value": "300000" },

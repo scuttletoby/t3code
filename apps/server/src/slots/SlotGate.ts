@@ -40,6 +40,7 @@ import {
   type SlotReservation,
   type StartingEntry,
 } from "@t3tools/shared/agentSlots";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import { CAPACITY_RULE } from "@t3tools/shared/capacityRule";
 import {
   ENFORCE_START,
@@ -196,6 +197,8 @@ export interface SlotUsage {
 export interface SlotPlace {
   readonly key: string;
   readonly staleAfter?: Duration.Input | undefined;
+  /** How long a free slot is kept for it while it does not ask (default `LINE_HOLD`). */
+  readonly holdFor?: Duration.Input | undefined;
   /** When it became due (a scheduled run's due time, a stored delivery's): its age; else now. */
   readonly sinceMs?: number | undefined;
 }
@@ -208,6 +211,16 @@ const LINE_STALE = Duration.seconds(30);
  * seldom (a pull request watch: every 2 min) or that died so leaves no slot idle for long.
  */
 export const LINE_HOLD = Duration.seconds(15);
+
+/**
+ * The stale and hold times of a waiter that asks once every `everyMs`: it misses up to two asks
+ * before it leaves the line, and a slot kept for it lasts until its next ask (one it may just
+ * miss too). Never shorter than the defaults.
+ */
+export const askedEvery = (everyMs: number) => ({
+  staleMs: Math.max(Duration.toMillis(LINE_STALE), 3 * everyMs),
+  holdMs: Math.max(Duration.toMillis(LINE_HOLD), 2 * everyMs),
+});
 /**
  * After the host kit gives no answer (dynamic slots D8), the gate does not ask it again for this
  * long: the gate's own rule decides alone meanwhile. A kit that hangs would otherwise cost every
@@ -364,6 +377,8 @@ const kindOf = (input: SlotAcquireInput) => (input.kind === undefined ? {} : { k
 
 const staleMsOf = (place: SlotPlace) =>
   Duration.toMillis(Duration.fromInputUnsafe(place.staleAfter ?? LINE_STALE));
+const holdMsOf = (place: SlotPlace) =>
+  Duration.toMillis(Duration.fromInputUnsafe(place.holdFor ?? LINE_HOLD));
 
 /**
  * A count refusal says how many of its `used` are waiters in line ahead of it (`inLine`), as
@@ -691,6 +706,13 @@ const make = Effect.gen(function* () {
   /** The kinds of children the gate started, while they run or start; any other agent: a writer. */
   const kinds = new Map<string, string>();
   /**
+   * Where each kept kind is told to the child's agent scope (`markKind`), so its unit name carries
+   * it and the host kit learns each kind from the same runs (dynamic slots D5). None: nothing told.
+   */
+  const agentScope = Option.getOrUndefined(yield* Effect.serviceOption(AgentScope));
+  const markKind = (threadId: string, kind: string | undefined) =>
+    agentScope?.markKind?.(threadId, kind) ?? Effect.void;
+  /**
    * The highest memory demand read of each of those children while it runs (MB, by thread), and
    * when its demand was first and last read (ms).
    */
@@ -805,6 +827,7 @@ const make = Effect.gen(function* () {
     for (const [threadId, kind] of kinds) {
       if (named.has(threadId) || visible.has(threadId)) continue;
       kinds.delete(threadId);
+      yield* markKind(threadId, undefined);
       yield* runEnded(threadId, kind);
     }
   });
@@ -1105,6 +1128,8 @@ const make = Effect.gen(function* () {
     caller?: {
       readonly threadId: string | undefined;
       readonly instanceId: string;
+      /** The start's capacity kind (`kindOfRole`); absent: a writer. */
+      readonly kind: string | undefined;
       readonly untracked: (result: A) => boolean;
       readonly withToken: (result: A, token: SlotToken) => A;
     },
@@ -1129,6 +1154,7 @@ const make = Effect.gen(function* () {
     yield* observer.observe({
       today: answers(result),
       atMs,
+      kind: caller?.kind,
       starting,
       held: Effect.map(heldBefore, (read) => (read.whole ? read.held : undefined)),
       callerThreadId: caller?.threadId,
@@ -1137,7 +1163,12 @@ const make = Effect.gen(function* () {
       ownStart:
         ownToken === null || caller === undefined
           ? undefined
-          : { token: ownToken, instanceId: caller.instanceId, atMs },
+          : {
+              token: ownToken,
+              instanceId: caller.instanceId,
+              atMs,
+              ...(caller.kind === undefined ? {} : { kind: caller.kind }),
+            },
     });
     return ownToken === null || caller === undefined ? result : caller.withToken(result, ownToken);
   });
@@ -1309,7 +1340,7 @@ const make = Effect.gen(function* () {
               sinceMs: place.sinceMs ?? nowMs,
               nowMs,
               staleMs: staleMsOf(place),
-              holdMs: Duration.toMillis(LINE_HOLD),
+              holdMs: holdMsOf(place),
             });
       const allowed = (outcome: SlotAcquire, used: ReadonlyArray<string>) => {
         if (place !== undefined) line.delete(place.key);
@@ -1465,6 +1496,7 @@ const make = Effect.gen(function* () {
       observeBeside(decided, (result) => [result.outcome.type], {
         threadId: input.callerThreadId ?? undefined,
         instanceId: input.targetInstanceId,
+        kind: input.kind,
         untracked: (result) => result.outcome.type === "allow" && result.outcome.token === null,
         withToken: (result, token) => asDecided({ type: "allow", token }, result.used),
       }),
@@ -1522,9 +1554,8 @@ const make = Effect.gen(function* () {
       const grantedThreads = new Set<string>();
       // Every slot wait is in the line at its own age; one the sweep stopped asking for leaves it.
       const sweepMs = settings.value.waitFor.unitSweepSeconds * 1000;
-      const staleMs = Math.max(Duration.toMillis(LINE_STALE), 3 * sweepMs);
       // Asked at each sweep: a slot kept for it is held over one sweep it may just miss.
-      const holdMs = Math.max(Duration.toMillis(LINE_HOLD), 2 * sweepMs);
+      const { staleMs, holdMs } = askedEvery(sweepMs);
       const places = requests.map((request) =>
         joinLine({
           key: request.key,
@@ -1836,7 +1867,10 @@ const make = Effect.gen(function* () {
               if (entry.kind !== undefined) kinds.set(childThreadId, entry.kind);
               return { ...entry, childThreadId };
             }),
-          ).pipe(Effect.andThen(observer.started(token, childThreadId))),
+          ).pipe(
+            Effect.andThen(Effect.suspend(() => markKind(childThreadId, kinds.get(childThreadId)))),
+            Effect.andThen(observer.started(token, childThreadId)),
+          ),
     ),
     release: Effect.fn("SlotGate.release")(function* (
       token: SlotToken | null,

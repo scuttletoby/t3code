@@ -28,6 +28,33 @@ and why, never 0: also a machine that answered before and then fails, or whose l
 more than three minutes ago; the ages count on from when the answer arrived. Only github.com
 repositories are read.
 
+**Fleet activity** ([#1533](https://github.com/scuttletoby/t3code/issues/1533)). In the side panel
+of a project orchestrator or a sub-orchestrator ([`server.threadRoles`](server.threadRoles.md)), a
+Fleet activity part takes the place of the lineage list (side chats stay; it follows the "lineage"
+item of the side panel's menu). One line of counts first: sub-orchestrators, threads running and
+items queued. Then each sub-orchestrator (opens with one click) and how many run under it, then
+one row per online machine that opens to its running threads, grouped by the orchestrator or
+sub-orchestrator they work under (the nearest one up a thread's parents or the thread that
+delegated it, on any machine), and the slot filler's items queued for them that have not started,
+each with the filler's own line for why it waits. An offline machine is named once. The queue is
+read with the capacity read (`fork.workPanel` without a thread): the server reads the slot filler's
+config (`$SLOT_FILLER_CONFIG`, else `~/.config/slot-filler/config.json`), its `queueDir` and
+`backlogDir` items and `stateDir/notes.json` (fork-kit/slot-filler); a machine without that config
+sends no queue. It only reads. A linked item file is read as what it points to, as the filler
+does. Each read takes at most 500 item files per folder (by name), skips an item file over 64 KB and
+a `notes.json` over 1 MB; the machine's row then says what was left out, as it does for items past
+the list's 100. A sub-orchestrator's panel shows only what works under it.
+An orchestrator's panel also shows its project's gardener thread ([#1548](https://github.com/scuttletoby/t3code/issues/1548))
+as its own row: the thread (one click opens it), the gardener project's name, its last run's result
+(ok, the number of findings, or failed with why) and age, and a link to the report issue once that
+run's report is written. The
+capacity read sends each gardener project of that machine (the machine file's `gardener` section and
+each project's `state.json`, fork-kit/gardener); the row takes the project whose `thread` key names
+the gardener thread. Failed: the state file cannot be read or does not say whether the report
+issue was written, the report issue was not written yet (a failed write with tries left) or not at
+all (the gardener gave up after its tries), or no run for over two days. While the run writes its
+report issue the row shows the run's result without a link. It only reads; the gardener runs as before.
+
 Above the CI part, the capacity bar: one bar for the fleet's agent sessions in use of those allowed
 (each machine's slot gate, as placement reads it on `t3_environment_read`), split per machine on
 hover or under **Per machine**, and the memory free of the total (the host sampler). Every machine

@@ -40,6 +40,12 @@ export type CalmSidebarView =
       readonly roleRows: ReadonlyArray<CalmRoleRow<EnvironmentThreadShell>>;
       /** The threads folded into "Other threads", in list order. */
       readonly folded: ReadonlyArray<EnvironmentThreadShell>;
+      /**
+       * Sub-orchestrators (fork issue 1533) and gardeners (fork issue 1548): never listed, also
+       * not pinned, settled or snoozed; their orchestrator's side panel lists them. A search still
+       * finds them.
+       */
+      readonly underOrchestrators: ReadonlyArray<EnvironmentThreadShell>;
       /** How many folded threads wait on the person (approval, question, guest message). */
       readonly waitingCount: number;
       /** The time "snoozed now" was read at. */
@@ -82,7 +88,7 @@ function rolesForCalm(
   for (const [environmentId, value] of roles) {
     if (value.assistant !== null && !assistantOn.has(environmentId)) {
       if (value.orchestrators.size > 0) {
-        filtered.set(environmentId, { assistant: null, orchestrators: value.orchestrators });
+        filtered.set(environmentId, { ...value, assistant: null });
       }
     } else {
       filtered.set(environmentId, value);
@@ -120,6 +126,7 @@ export function calmSidebarView(input: {
     kind: "calm",
     roleRows: partition.roleRows,
     folded,
+    underOrchestrators: [...partition.subOrchestrators, ...partition.gardeners],
     waitingCount: folded.filter(isWaitingOnPerson).length,
     now,
   };
@@ -175,8 +182,10 @@ export function calmListRows(view: CalmSidebarView): ReadonlyArray<CalmListRow> 
 }
 
 /**
- * The thread keys the sidebar's own list leaves out: the role rows (drawn on top) and, while the
- * group is closed, the folded threads but the open one (`routeRowThreadKey`).
+ * The thread keys the sidebar's own list leaves out: the role rows (drawn on top), the
+ * sub-orchestrators and gardeners and, while the group is closed, the folded threads but the open
+ * one
+ * (`routeRowThreadKey`).
  */
 export function calmHiddenKeys(
   view: CalmSidebarView,
@@ -185,6 +194,9 @@ export function calmHiddenKeys(
 ): ReadonlySet<string> {
   if (view.kind !== "calm" && view.kind !== "assistant") return EMPTY_KEYS;
   const hidden = new Set(view.roleRows.map((row) => calmThreadKey(row.thread)));
+  if (view.kind === "calm") {
+    for (const thread of view.underOrchestrators) hidden.add(calmThreadKey(thread));
+  }
   if (view.kind === "calm" && !expanded) {
     for (const thread of view.folded) {
       const key = calmThreadKey(thread);
