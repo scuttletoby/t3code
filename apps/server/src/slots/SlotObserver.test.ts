@@ -16,18 +16,22 @@ import {
 import { type SlotRuleStatus, WaitToolFailure } from "@t3tools/contracts/waitFor";
 import { AgentScope, type AgentScopeShape } from "@t3tools/shared/AgentScope";
 import type { CapacityFileRead, CapacityHost } from "@t3tools/shared/capacityReadings";
+import { CAPACITY_RULE } from "@t3tools/shared/capacityRule";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { AgentPeaks } from "@t3tools/shared/slotObserve";
 import type { DeepPartial } from "@t3tools/shared/Struct";
 import { DISPATCH_SAFETY_MS, type SlotReservation } from "@t3tools/shared/agentSlots";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import { TestClock } from "effect/testing";
 
 import * as ServerConfig from "../config.ts";
@@ -36,9 +40,11 @@ import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ActiveRunShells from "./ActiveRunShells.ts";
 import * as AgentPeaksFile from "./AgentPeaksFile.ts";
+import * as KitFacts from "./KitFacts.ts";
 import * as SlotGate from "./SlotGate.ts";
 import {
   makeSlotObserver,
+  OBSERVE_LOG_FILE,
   OBSERVE_MAX_HANGING,
   OBSERVE_MAX_WAITING,
   OBSERVE_READ_TIMEOUT,
@@ -70,6 +76,8 @@ interface World {
   noScopes?: boolean;
   /** The next this many scope lookups crash (a defect, not a failure). */
   scopeDies?: number;
+  /** What the gate told the agent scopes (`markKind`), in order. */
+  marks?: Array<readonly [string, string | undefined]>;
 }
 
 /** 16 GB, 12 GB available, swap unused, no pressure: everything fits once the level is calm. */
@@ -123,6 +131,10 @@ const scopesOf = (world: World): AgentScopeShape => ({
   kill: () => Effect.succeed(false),
   controlGroups: Effect.undefined,
   clear: () => Effect.void,
+  markKind: (threadId, kind) =>
+    Effect.sync(() => {
+      (world.marks ??= []).push([threadId, kind]);
+    }),
   ...(world.noScopes === true
     ? {}
     : {
@@ -148,11 +160,14 @@ const layerFor = (
   > = ServerSettings.layerTest(settings),
   // The agent peaks file the server's gate has; none: learned costs in memory only.
   peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile> | null = null,
+  // The host kit (dynamic slots D8); none: no kit, the gate's own rule alone.
+  kit: Layer.Layer<KitFacts.KitFacts> | null = null,
 ) =>
   SlotGate.layerOver.pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         peaksFile ?? Layer.empty,
+        kit ?? Layer.empty,
         settingsLayer,
         Layer.mock(ActiveRunShells.ActiveRunShells)({
           read: Effect.suspend(() => {
@@ -201,9 +216,10 @@ const run = <A, E>(
   settings: DeepPartial<ServerSettingsValue>,
   body: Effect.Effect<A, E, SlotGate.SlotGate | ServerSettings.ServerSettingsService>,
   peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile> | null = null,
+  kit: Layer.Layer<KitFacts.KitFacts> | null = null,
 ) =>
   body.pipe(
-    Effect.provide(layerFor(world, settings, ServerSettings.layerTest(settings), peaksFile)),
+    Effect.provide(layerFor(world, settings, ServerSettings.layerTest(settings), peaksFile, kit)),
   );
 
 /** The server's agent peaks file in `baseDir`'s state folder: two gates over one are a restart. */
@@ -214,9 +230,34 @@ const peaksFileIn = (baseDir: string) =>
     Layer.orDie,
   );
 
+/**
+ * `peaksFileIn`, with each finished `save` offered to `saved`: the file is real I/O, which the
+ * scheduler turns of `settle` do not wait for.
+ */
+const peaksFileSavesIn = (baseDir: string, saved: Queue.Queue<boolean>) =>
+  Layer.effect(
+    AgentPeaksFile.AgentPeaksFile,
+    Effect.gen(function* () {
+      const file = yield* AgentPeaksFile.AgentPeaksFile;
+      return {
+        load: file.load,
+        save: (peaks: AgentPeaks) =>
+          file.save(peaks).pipe(Effect.tap((kept) => Queue.offer(saved, kept))),
+      };
+    }),
+  ).pipe(Layer.provide(peaksFileIn(baseDir)));
+
 const acquire = SlotGate.SlotGate.pipe(
   Effect.flatMap((gate) => gate.acquire({ callerThreadId: caller, targetInstanceId: MAIN })),
 );
+
+/** `acquire` for an agent of capacity `kind` (`kindOfRole`). */
+const acquireKind = (kind: string) =>
+  SlotGate.SlotGate.pipe(
+    Effect.flatMap((gate) =>
+      gate.acquire({ callerThreadId: caller, targetInstanceId: MAIN, kind }),
+    ),
+  );
 
 /** The dispatch ended without naming a child (it failed before one existed). */
 const release = (answer: SlotGate.SlotAcquire) =>
@@ -460,6 +501,92 @@ describe("SlotGate observe mode", () => {
       const after = yield* run(world, observe(), Effect.andThen(acquire, statusAfter(1)));
       assert.deepInclude(after.last, { rule: "refuse", reason: "elevated" });
       assert.strictEqual(after.observed, 1);
+    }),
+  );
+
+  it.effect(
+    "a read-only start at elevated with memory and swap to spare: allowed, and logged",
+    () =>
+      Effect.gen(function* () {
+        // A restart: the level is "elevated" until calm; 12 GB available, 4 GB swap free.
+        const world = newWorld();
+        world.threads = TWO_RUNNING;
+        const shown = yield* run(
+          world,
+          observe(),
+          Effect.andThen(acquireKind("agent-light"), statusAfter(1)),
+        );
+        assert.deepInclude(shown.last, {
+          today: "allow",
+          rule: "allow",
+          reason: "read-only",
+          level: "elevated",
+          costMb: CAPACITY_RULE.kinds["agent-light"]!.startMb,
+        });
+        // The observe log keeps the answer, with its kind, past the trace's rotation.
+        const { logsDir } = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const lines = (yield* fs.readFileString(path.join(logsDir, OBSERVE_LOG_FILE)))
+          .trim()
+          .split("\n");
+        assert.strictEqual(lines.length, 1);
+        assert.deepInclude(JSON.parse(lines[0]!), {
+          rule: "allow",
+          reason: "read-only",
+          kind: "agent-light",
+        });
+      }).pipe(
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-slot-observe-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+  );
+
+  it.effect("a read-only start below the read-only floor (512 MB swap free): refused", () =>
+    Effect.gen(function* () {
+      const world = newWorld();
+      world.threads = TWO_RUNNING;
+      const meminfo = world.files.get("/proc/meminfo")!;
+      world.files.set(
+        "/proc/meminfo",
+        meminfo.replace(/SwapFree:\s+\d+ kB/, "SwapFree: 524288 kB"),
+      );
+      const shown = yield* run(
+        world,
+        observe(),
+        Effect.andThen(acquireKind("agent-light"), statusAfter(1)),
+      );
+      assert.deepInclude(shown.last, { rule: "refuse", reason: "elevated", level: "elevated" });
+    }),
+  );
+
+  it.effect("a writer, an unknown kind and no kind at elevated: refused, as before", () =>
+    Effect.gen(function* () {
+      const world = newWorld();
+      world.threads = TWO_RUNNING;
+      const shown = yield* run(
+        world,
+        observe(),
+        Effect.gen(function* () {
+          yield* acquireKind("agent-writer");
+          const writer = yield* statusAfter(1);
+          yield* acquireKind("agent-unknown");
+          const unknown = yield* statusAfter(2);
+          yield* acquire;
+          return [writer, unknown, yield* statusAfter(3)] as const;
+        }),
+      );
+      for (const status of shown) {
+        assert.deepInclude(status.last, {
+          rule: "refuse",
+          reason: "elevated",
+          level: "elevated",
+          costMb: CAPACITY_RULE.kinds["agent-writer"]!.startMb,
+        });
+      }
     }),
   );
 
@@ -1294,11 +1421,11 @@ describe("SlotGate enforce mode (the default)", () => {
     );
   const status = SlotGate.SlotGate.pipe(Effect.flatMap((gate) => gate.observed));
   /**
-   * The first decision after a (re)start is "elevated" (under the floor of two it may still start:
-   * released at once); past the calm wait the rule decides. Its answer.
+   * The first writer decision after a (re)start is "elevated" (under the floor of two it may still
+   * start: released at once); past the calm wait the rule decides. Its answer.
    */
   const warmUp = Effect.gen(function* () {
-    const first = yield* ask(LIGHT_KIND);
+    const first = yield* ask(WRITER_KIND);
     yield* SlotGate.SlotGate.pipe(
       Effect.flatMap((gate) => gate.release(first.type === "allow" ? first.token : null)),
     );
@@ -1409,11 +1536,17 @@ describe("SlotGate enforce mode (the default)", () => {
   );
 
   /**
-   * One light child `id` the gate starts runs at `mb` (read by an ask beside it; `null`: a shared
-   * scope, none of its own, so its memory cannot be read; `"never"`: it never shows a run), then
-   * ends. Two agents run beside it throughout.
+   * One light child `id` the gate starts runs at `mb` (`null`: a shared scope, none of its own, so
+   * its memory cannot be read; `"never"`: it never shows a run), then ends. It lasts `lasts`
+   * seconds: read by an ask beside it at its start and again at its end (`null`: read once, a
+   * child that failed at its start). Two agents run beside it throughout.
    */
-  const lightRun = (world: World, id: string, mb: number | null | "never") =>
+  const lightRun = (
+    world: World,
+    id: string,
+    mb: number | null | "never",
+    lasts: number | null = 30,
+  ) =>
     Effect.gen(function* () {
       const gate = yield* SlotGate.SlotGate;
       const allowed = yield* ask(LIGHT_KIND);
@@ -1424,9 +1557,15 @@ describe("SlotGate enforce mode (the default)", () => {
       if (mb !== "never") {
         world.threads.push(mb === null ? { id } : { id, unit: `${id}.scope` });
         if (mb !== null) scopeFiles(world, `${id}.scope`, mb);
-        // An ask while it runs reads its memory (and its start entry ends: it shows a run).
-        const beside = yield* ask(LIGHT_KIND);
-        yield* gate.release(beside.type === "allow" ? beside.token : null);
+        // Each ask while it runs reads its memory (and its start entry ends: it shows a run).
+        const askBeside = ask(LIGHT_KIND).pipe(
+          Effect.flatMap((beside) => gate.release(beside.type === "allow" ? beside.token : null)),
+        );
+        yield* askBeside;
+        if (lasts !== null) {
+          yield* TestClock.adjust(Duration.seconds(lasts));
+          yield* askBeside;
+        }
       } else {
         // Its start entry ends only past the dispatch's safety time.
         yield* TestClock.adjust(Duration.millis(DISPATCH_SAFETY_MS + 1));
@@ -1441,6 +1580,7 @@ describe("SlotGate enforce mode (the default)", () => {
   const afterRuns = (
     runs: ReadonlyArray<number | null | "never">,
     peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile> | null = null,
+    lasts: number | null = 30,
   ) =>
     Effect.gen(function* () {
       const world = enforceWorld(3_800);
@@ -1450,7 +1590,9 @@ describe("SlotGate enforce mode (the default)", () => {
         {},
         Effect.gen(function* () {
           yield* warmUp;
-          for (const [index, mb] of runs.entries()) yield* lightRun(world, `l${index + 1}`, mb);
+          for (const [index, mb] of runs.entries()) {
+            yield* lightRun(world, `l${index + 1}`, mb, lasts);
+          }
           return [yield* ask(LIGHT_KIND), yield* status] as const;
         }),
         peaksFile,
@@ -1472,7 +1614,7 @@ describe("SlotGate enforce mode (the default)", () => {
       load: () => Effect.succeed({}),
       save: (peaks) =>
         (writable === null ? Effect.void : Deferred.await(writable)).pipe(
-          Effect.andThen(Effect.sync(() => void saves.push(peaks))),
+          Effect.andThen(Effect.sync(() => saves.push(peaks) > 0)),
         ),
     });
 
@@ -1606,6 +1748,29 @@ describe("SlotGate enforce mode (the default)", () => {
     }),
   );
 
+  it.effect("tells a started child's agent scope its kind, and forgets it once the run ended", () =>
+    Effect.gen(function* () {
+      const world = enforceWorld(3_800);
+      world.threads = [...TWO_RUNNING];
+      yield* run(
+        world,
+        {},
+        Effect.gen(function* () {
+          yield* warmUp;
+          yield* lightRun(world, "l1", 1000);
+          // The host kit learns each kind from the units named so (agent-units.json).
+          assert.deepStrictEqual(world.marks, [["l1", LIGHT_KIND]]);
+          yield* TestClock.adjust(Duration.seconds(30));
+          yield* settle;
+          assert.deepStrictEqual(world.marks, [
+            ["l1", LIGHT_KIND],
+            ["l1", undefined],
+          ]);
+        }),
+      );
+    }),
+  );
+
   it.effect("a save that hangs never blocks an admission; the stop still writes the newest", () =>
     Effect.gen(function* () {
       const world = enforceWorld(3_800);
@@ -1689,6 +1854,184 @@ describe("SlotGate enforce mode (the default)", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("a newer server's file written after this server started is never written over", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* stateBase;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = path.join(baseDir, "userdata");
+      const file = path.join(stateDir, AgentPeaksFile.AGENT_PEAKS_FILE);
+      const newer = JSON.stringify({ version: 2, kinds: { [LIGHT_KIND]: { runs: [5000] } } });
+      const world = enforceWorld(3_800);
+      world.threads = [...TWO_RUNNING];
+      yield* run(
+        world,
+        {},
+        Effect.gen(function* () {
+          yield* warmUp;
+          // No file at load; a newer server writes its own before this one's next write.
+          yield* fs.makeDirectory(stateDir, { recursive: true });
+          yield* fs.writeFileString(file, newer);
+          yield* lightRun(world, "l1", 1000);
+          yield* ask(LIGHT_KIND);
+        }),
+        peaksFileIn(baseDir),
+      );
+      // On main: written over as version 1 (the newer file was checked for only at load).
+      assert.strictEqual(yield* fs.readFileString(file), newer);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a peaks file that cannot be read is never written over", () =>
+    Effect.gen(function* () {
+      // As root every file reads: nothing to show.
+      if (process.getuid?.() === 0) return;
+      const baseDir = yield* stateBase;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = path.join(baseDir, "userdata");
+      const file = path.join(stateDir, AgentPeaksFile.AGENT_PEAKS_FILE);
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      const kept = JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: Array(20).fill(5000) } });
+      yield* fs.writeFileString(file, kept);
+      yield* fs.chmod(file, 0o000);
+      // The read fails (EACCES): start costs, learned in memory only...
+      const [next, shown] = yield* afterOneRun(1000, peaksFileIn(baseDir));
+      assert.strictEqual(next.type, "refuse");
+      assert.deepInclude(shown?.last, { reason: "budget", costMb: 1152 });
+      // ...and the twenty runs it holds are still there (on main: replaced by this server's one).
+      yield* fs.chmod(file, 0o600);
+      assert.strictEqual(yield* fs.readFileString(file), kept);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(["stop", "sample"] as const)(
+    "a write that failed is tried again by the %s",
+    (retryBefore) =>
+      Effect.gen(function* () {
+        // The first write fails (a full disk), every later one works.
+        const tries: Array<AgentPeaks> = [];
+        const file = Layer.succeed(AgentPeaksFile.AgentPeaksFile, {
+          load: () => Effect.succeed({}),
+          save: (peaks) => Effect.sync(() => tries.push(peaks) > 1),
+        });
+        const world = enforceWorld(3_800);
+        world.threads = [...TWO_RUNNING];
+        yield* run(
+          world,
+          {},
+          Effect.gen(function* () {
+            yield* warmUp;
+            yield* lightRun(world, "l1", 1000);
+            // This ask ends l1's run; the writer's write fails before the stop.
+            yield* ask(LIGHT_KIND);
+            yield* settle;
+            assert.strictEqual(tries.length, 1);
+            if (retryBefore === "sample") {
+              // The next 30 s reading wakes the writer: it tries again (on main: never).
+              yield* TestClock.adjust(Duration.seconds(30));
+              yield* settle;
+              assert.strictEqual(tries.length, 2);
+            }
+          }),
+          file,
+        );
+        // The second try worked: the stop writes nothing more.
+        // On main: one try; the stop took the failed write for written.
+        assert.deepStrictEqual(tries, [{ [LIGHT_KIND]: [1000] }, { [LIGHT_KIND]: [1000] }]);
+      }),
+  );
+
+  it.effect("runs read only once never lower a cost; one big one still raises it", () =>
+    Effect.gen(function* () {
+      // Ten children that failed soon after starting (one reading each, 200 MB): no runs, the
+      // start cost (on main: lowered to 256 MB, toward the 50 % floor).
+      const saves: Array<AgentPeaks> = [];
+      const [, short] = yield* afterRuns(Array(10).fill(200), memoryPeaksFile(saves), null);
+      assert.deepInclude(short?.last, { rule: "allow", reason: "fits", costMb: 384 });
+      assert.deepStrictEqual(saves, []);
+      // A run read once at 1000 MB raises it at once, as a longer run does. A guard: as on main.
+      const [next, shown] = yield* afterRuns([1000], null, null);
+      assert.strictEqual(next.type, "refuse");
+      assert.deepInclude(shown?.last, { reason: "budget", costMb: 1152 });
+    }),
+  );
+
+  it.effect("runs read twice within one sample interval never lower a cost either", () =>
+    Effect.gen(function* () {
+      // Ten failed starts, each read by two asks a moment apart (a slot filler retrying): no
+      // runs, the start cost (at ecd57978: two readings counted as a real run, 256 MB).
+      const [, quick] = yield* afterRuns(Array(10).fill(200), null, 0);
+      assert.deepInclude(quick?.last, { rule: "allow", reason: "fits", costMb: 384 });
+      const [, almost] = yield* afterRuns(Array(10).fill(200), null, 29);
+      assert.deepInclude(almost?.last, { rule: "allow", reason: "fits", costMb: 384 });
+      // Runs whose readings span the 30 s sample interval lower it (as "ten light runs ...").
+      const [, lasted] = yield* afterRuns(Array(10).fill(200), null, 30);
+      assert.deepInclude(lasted?.last, { rule: "allow", reason: "fits", costMb: 256 });
+    }),
+  );
+
+  it.effect("a peaks file that can no longer be read after load is left alone, logged once", () =>
+    Effect.gen(function* () {
+      if (process.getuid?.() === 0) return;
+      const baseDir = yield* stateBase;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = path.join(baseDir, "userdata");
+      const file = path.join(stateDir, AgentPeaksFile.AGENT_PEAKS_FILE);
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      const kept = JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: [300] } });
+      yield* fs.writeFileString(file, kept);
+      const warnings: Array<string> = [];
+      const saved = yield* Queue.unbounded<boolean>();
+      const world = enforceWorld(3_800);
+      world.threads = [...TWO_RUNNING];
+      yield* run(
+        world,
+        {},
+        Effect.gen(function* () {
+          yield* warmUp;
+          // Read at load; then it can no longer be read (mode changed, EIO).
+          yield* fs.chmod(file, 0o000);
+          yield* lightRun(world, "l1", 1000);
+          yield* ask(LIGHT_KIND);
+          yield* settle;
+          for (let sample = 0; sample < 3; sample += 1) {
+            yield* TestClock.adjust(Duration.seconds(30));
+            yield* settle;
+          }
+          // The writer met the unreadable file (its save is real I/O, not a scheduler turn).
+          yield* Queue.take(saved);
+          // Readable again: memory only still, so nothing is written over.
+          yield* fs.chmod(file, 0o600);
+          yield* TestClock.adjust(Duration.seconds(30));
+          yield* settle;
+        }),
+        peaksFileSavesIn(baseDir, saved),
+      ).pipe(
+        Effect.provide(
+          Logger.layer(
+            [
+              Logger.make((entry) => {
+                const message = String(entry.message);
+                if (message.includes("learned agent costs")) warnings.push(message);
+              }),
+            ],
+            { mergeWithExisting: false },
+          ),
+        ),
+      );
+      // At ecd57978: the same warning at every 30 s reading, and the file written over once
+      // readable again.
+      assert.strictEqual(yield* fs.readFileString(file), kept);
+      assert.strictEqual(
+        warnings.filter((message) => message.includes("could not be read")).length,
+        1,
+        warnings.join("\n"),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("a light role whose growth cannot be read counts as a writer", () =>
     Effect.gen(function* () {
       // Four agents started as light, with no scopes to read (growth unseen): four writers.
@@ -1762,8 +2105,8 @@ describe("SlotGate enforce mode (the default)", () => {
           const thrown = yield* ask(LIGHT_KIND);
           const shown = yield* status;
           world.host = "ok";
-          // Unreadable left the level elevated: calm again before the rule says yes.
-          const calming = yield* ask(LIGHT_KIND);
+          // Unreadable left the level elevated: calm again before the rule says yes to a writer.
+          const calming = yield* ask(WRITER_KIND);
           yield* TestClock.adjust(CALM_WAIT);
           return [thrown, shown, calming, yield* ask(LIGHT_KIND)] as const;
         }),
@@ -2115,4 +2458,310 @@ describe("SlotGate enforce mode (the default)", () => {
       }
     }),
   );
+
+  describe("the host kit (dynamic slots D8)", () => {
+    const KIT_PATH = "/usr/local/libexec/heavy/current/bin/heavy";
+    const WRITER_MB = CAPACITY_RULE.kinds[WRITER_KIND]!.startMb;
+    const LIGHT_MB = CAPACITY_RULE.kinds[LIGHT_KIND]!.startMb;
+    /** A kit that answers `answers` in turn (the last one again after), noting each ask. */
+    const kitSaying = (...answers: ReadonlyArray<KitFacts.KitAnswer>) => {
+      const asked: Array<KitFacts.KitAsk> = [];
+      const layer = Layer.succeed(
+        KitFacts.KitFacts,
+        KitFacts.KitFacts.of({
+          ask: (input) =>
+            Effect.sync(() => {
+              asked.push(input);
+              return answers[Math.min(asked.length, answers.length) - 1]!;
+            }),
+          locate: Effect.succeed({ type: "present", path: KIT_PATH }),
+        }),
+      );
+      return { asked, layer };
+    };
+    const BUSY = {
+      type: "busy",
+      reason: "agent-writer: budget (900 MB free, 1536 MB needed)",
+    } as const;
+
+    it.effect(
+      "a start the gate's rule allows waits when the kit answers busy, with its reason",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          const kit = kitSaying(BUSY);
+          const answer = yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              yield* warmUp;
+              return yield* ask();
+            }),
+            null,
+            kit.layer,
+          );
+          assert.strictEqual(answer.type, "refuse");
+          if (answer.type === "refuse") {
+            assert.include(answer.message, "No free agent slot: the host kit's capacity check");
+            assert.include(answer.message, "900 MB free, 1536 MB needed");
+            assert.deepInclude(answer.refusal, { type: "full" });
+            if (answer.refusal.type === "full") {
+              assert.deepInclude(answer.refusal.decision, { rule: "capacity", capacity: "kit" });
+            }
+          }
+          // Asked once, for the start that the gate's own rule let through (the warm-up was refused).
+          assert.deepStrictEqual(kit.asked, [{ kind: WRITER_KIND, mb: WRITER_MB }]);
+        }),
+    );
+
+    it.effect(
+      "free: it starts, and the next ask tells the kit of the start it cannot see yet",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          const kit = kitSaying({ type: "free" });
+          const [first, second] = yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              yield* warmUp;
+              return [yield* ask(LIGHT_KIND), yield* ask()] as const;
+            }),
+            null,
+            kit.layer,
+          );
+          assert.strictEqual(first.type, "allow");
+          assert.strictEqual(second.type, "allow");
+          assert.deepStrictEqual(kit.asked, [
+            { kind: LIGHT_KIND, mb: LIGHT_MB },
+            { kind: WRITER_KIND, mb: WRITER_MB + LIGHT_MB },
+          ]);
+        }),
+    );
+
+    it.effect("a kit that gives no answer leaves the gate's rule to decide, warned once", () =>
+      Effect.gen(function* () {
+        const world = enforceWorld(12_000);
+        world.threads = TWO_RUNNING;
+        const kit = kitSaying(
+          { type: "unavailable", reason: "heavy facts: exit 1" },
+          { type: "unavailable", reason: "heavy facts: exit 1" },
+          { type: "free" },
+        );
+        const logged: Array<string> = [];
+        const logger = Logger.make(({ logLevel, message }) => {
+          const text = String(Array.isArray(message) ? message[0] : message);
+          if (text.includes("host kit")) logged.push(`${logLevel}: ${text}`);
+        });
+        const answers = yield* run(
+          world,
+          {},
+          Effect.gen(function* () {
+            yield* warmUp;
+            const answers = [];
+            for (let index = 0; index < 3; index += 1) {
+              // Past the back-off after no answer, so each start asks the kit again.
+              if (index > 0) yield* TestClock.adjust(SlotGate.KIT_RETRY_AFTER);
+              const answer = yield* ask(LIGHT_KIND);
+              answers.push(answer.type);
+              yield* release(answer);
+            }
+            return answers;
+          }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false }))),
+          null,
+          kit.layer,
+        );
+        assert.deepStrictEqual(answers, ["allow", "allow", "allow"]);
+        assert.strictEqual(kit.asked.length, 3);
+        assert.deepStrictEqual(logged, [
+          "Warn: agent slots: the host kit's heavy facts gives no answer; the gate's own rule decides until it does",
+          "Info: agent slots: the host kit's heavy facts answers again",
+        ]);
+      }),
+    );
+
+    it.effect(
+      "a kit that keeps giving no answer is not asked again before KIT_RETRY_AFTER has passed",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          // No answer twice, then busy: a hung kit must not cost each start its timeout.
+          const kit = kitSaying(
+            { type: "unavailable", reason: "heavy facts: no answer within 5 s" },
+            { type: "unavailable", reason: "heavy facts: no answer within 5 s" },
+            BUSY,
+          );
+          const answers = yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              yield* warmUp;
+              const answers: Array<string> = [];
+              const start = Effect.gen(function* () {
+                const answer = yield* ask(LIGHT_KIND);
+                answers.push(answer.type);
+                yield* release(answer);
+              });
+              // Three starts close together: only the first asks the kit.
+              yield* start;
+              yield* start;
+              yield* TestClock.adjust(
+                Duration.millis(Duration.toMillis(SlotGate.KIT_RETRY_AFTER) - 1),
+              );
+              yield* start;
+              // The window has passed: asked again (no answer), then held off again.
+              yield* TestClock.adjust(Duration.millis(1));
+              yield* start;
+              yield* start;
+              // Past the next window, the kit answers busy and refuses the start.
+              yield* TestClock.adjust(SlotGate.KIT_RETRY_AFTER);
+              yield* start;
+              return answers;
+            }),
+            null,
+            kit.layer,
+          );
+          assert.deepStrictEqual(answers, ["allow", "allow", "allow", "allow", "allow", "refuse"]);
+          assert.strictEqual(kit.asked.length, 3);
+        }),
+    );
+
+    it.effect("a start the gate's own rule refuses never asks the kit", () =>
+      Effect.gen(function* () {
+        // Room for one light agent (see "two starts in one second"): the second is refused first.
+        const world = enforceWorld(3_800);
+        world.threads = TWO_RUNNING;
+        const kit = kitSaying({ type: "free" });
+        const [first, second] = yield* run(
+          world,
+          {},
+          Effect.gen(function* () {
+            yield* warmUp;
+            return [yield* ask(LIGHT_KIND), yield* ask(LIGHT_KIND)] as const;
+          }),
+          null,
+          kit.layer,
+        );
+        assert.strictEqual(first.type, "allow");
+        assert.strictEqual(second.type, "refuse");
+        if (second.type === "refuse")
+          assert.include(second.message, "only 190 MB of memory is free");
+        assert.strictEqual(kit.asked.length, 1);
+      }),
+    );
+
+    it.effect("the work panel's kit line: no kit service reads as absent, not asked", () =>
+      Effect.gen(function* () {
+        const status = yield* run(
+          enforceWorld(12_000),
+          {},
+          SlotGate.SlotGate.pipe(Effect.flatMap((gate) => gate.kitStatus)),
+        );
+        assert.deepStrictEqual(status, { kit: "absent", path: null, asks: false, last: null });
+      }),
+    );
+
+    it.effect(
+      "the work panel's kit line: the kit's place, whether it is asked, and its last answer",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          const kit = kitSaying(BUSY, { type: "unavailable", reason: "heavy facts: exit 1" });
+          const [before, afterBusy, afterNone, pastWindow, busyAt, noneAt] = yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              const before = yield* gate.kitStatus;
+              yield* warmUp;
+              yield* ask();
+              const busyAt = yield* Clock.currentTimeMillis;
+              const afterBusy = yield* gate.kitStatus;
+              yield* TestClock.adjust(Duration.seconds(1));
+              yield* release(yield* ask(LIGHT_KIND));
+              const noneAt = yield* Clock.currentTimeMillis;
+              const afterNone = yield* gate.kitStatus;
+              yield* TestClock.adjust(SlotGate.KIT_RETRY_AFTER);
+              const pastWindow = yield* gate.kitStatus;
+              return [before, afterBusy, afterNone, pastWindow, busyAt, noneAt] as const;
+            }),
+            null,
+            kit.layer,
+          );
+          // Found and asked in enforce, before any ask too.
+          assert.deepStrictEqual(before, {
+            kit: "present",
+            path: KIT_PATH,
+            asks: true,
+            last: null,
+          });
+          assert.deepStrictEqual(afterBusy.last, {
+            at: busyAt,
+            kind: WRITER_KIND,
+            answer: "busy",
+            reason: BUSY.reason,
+          });
+          assert.isUndefined(afterBusy.retryAt);
+          // No answer: the reason, and when the kit is asked again.
+          assert.deepStrictEqual(afterNone.last, {
+            at: noneAt,
+            kind: LIGHT_KIND,
+            answer: "unavailable",
+            reason: "heavy facts: exit 1",
+          });
+          assert.strictEqual(
+            afterNone.retryAt,
+            noneAt + Duration.toMillis(SlotGate.KIT_RETRY_AFTER),
+          );
+          // Past the window: no back-off shown, the last answer kept.
+          assert.isUndefined(pastWindow.retryAt);
+          assert.deepStrictEqual(pastWindow.last, afterNone.last);
+        }),
+    );
+
+    it.effect("the work panel's kit line: observe and fixed do not ask the kit", () =>
+      Effect.gen(function* () {
+        for (const agentSlots of [{ mode: "observe" }, { mode: "fixed", maxPerMachine: 5 }]) {
+          const status = yield* run(
+            enforceWorld(12_000),
+            { agentSlots } as DeepPartial<ServerSettingsValue>,
+            SlotGate.SlotGate.pipe(Effect.flatMap((gate) => gate.kitStatus)),
+            null,
+            kitSaying(BUSY).layer,
+          );
+          assert.deepStrictEqual(
+            status,
+            { kit: "present", path: KIT_PATH, asks: false, last: null },
+            agentSlots.mode,
+          );
+        }
+      }),
+    );
+
+    it.effect("observe and fixed: the kit is never asked", () =>
+      Effect.gen(function* () {
+        for (const agentSlots of [{ mode: "observe" }, { mode: "fixed", maxPerMachine: 5 }]) {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          const kit = kitSaying(BUSY);
+          const answer = yield* run(
+            world,
+            { agentSlots } as DeepPartial<ServerSettingsValue>,
+            Effect.gen(function* () {
+              yield* TestClock.adjust(CALM_WAIT);
+              return yield* ask();
+            }),
+            null,
+            kit.layer,
+          );
+          assert.strictEqual(answer.type, "allow", agentSlots.mode);
+          assert.deepStrictEqual(kit.asked, [], agentSlots.mode);
+        }
+      }),
+    );
+  });
 });

@@ -56,6 +56,7 @@ does not match itself as a pattern, and the queue then refuses to start.
 | `review`                   | no       | Which changed paths need which lens reads, and the round cap (section "Review rules"). Without it the queue and the gate behave as before.                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `notify_command`           | no       | A command the queue runs once for each new notice it posts on an armed pull request it passes over (a conflict, a red, cancelled or missing check), so that someone learns of it without GitHub notifications: an argv list (no shell), the command a bare name on `PATH` or an absolute path. Section "Notify". Unset: no command, as before.                                                                                                                                                                                                                                          |
 | `notify_timeout_seconds`   | no       | How long `notify_command` may run before it is stopped (default 30, 1-300). Only with `notify_command`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `priority_labels`          | no       | Label names, earliest first, such as `["speed"]`: an armed pull request carrying an earlier one is updated before one without, ties stay oldest first (section "Priority"). Matched as GitHub compares label names (ignoring case); at most 50 characters each. Unset or `[]`: today's order and list call exactly. Add it only after every queue that reads this config runs a release that knows it: an older release refuses an unknown key (exit 2, it touches no pull request).                                                                                                    |
 
 ## Review rules
 
@@ -73,17 +74,17 @@ Every key is required except `override_authors`, and an unknown key is an
 error, as in the rest of the config. A wrong block makes the whole config invalid, naming every problem at
 once.
 
-| Key                | Meaning                                                                                                                                                                                                                                                                                                                       |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `version`          | `1`. Any other version is refused by name (a newer one: update the pinned release first).                                                                                                                                                                                                                                     |
-| `mode`             | `shadow`: the gate keeps judging by its `required-lenses` input and only reports what the path rules would have said. `enforce`: the path rules decide.                                                                                                                                                                       |
-| `rules`            | An ordered list of `{"name", "weight", "paths", "lenses"}`. A changed file belongs to the first rule with a matching glob. `weight` is `critical`, `normal` or `light`; `lenses` are names from `lenses`.                                                                                                                     |
-| `lenses`           | `{"<lens name>": {"prompt": "<file>"}}`: every lens a rule or `rounds` names, with its prompt file (repo-relative, no `..`, no leading `/`, no glob characters).                                                                                                                                                              |
-| `min_lenses`       | `{"critical", "normal", "light"}`: the fewest different lenses a rule of that weight must list, 0-10, never falling with weight.                                                                                                                                                                                              |
-| `rounds`           | `{"approach_at", "max", "approach_lens"}`: from round `approach_at` the approach lens is required too; after round `max` a person must write an override comment or close the pull request. `max` is not below `approach_at`. `approach_at` `null`: no round requires the approach lens, and `approach_lens` may be left out. |
-| `findings`         | `true` or `false`: lens comments carry a findings section (`blocker:` and `major:` lines, or headings), and a blocker or major at the head fails the gate.                                                                                                                                                                    |
-| `override_authors` | Optional, default `[]`: the GitHub logins whose override comment is a person's decision (clears a finding, passes the round cap). `[]`: no override is a person's, so none does that (issue #78).                                                                                                                             |
-| `state_line`       | `true` or `false`: a required lens comment needs a `state:` line to count. Not enforced yet.                                                                                                                                                                                                                                  |
+| Key                | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`          | `1`. Any other version is refused by name (a newer one: update the pinned release first).                                                                                                                                                                                                                                                                                                                                                                                       |
+| `mode`             | `shadow`: the gate keeps judging by its `required-lenses` input and only reports what the path rules would have said. `enforce`: the path rules decide.                                                                                                                                                                                                                                                                                                                         |
+| `rules`            | An ordered list of `{"name", "weight", "paths", "lenses"}`. A changed file belongs to the first rule with a matching glob. `weight` is `critical`, `normal` or `light`; `lenses` are names from `lenses`.                                                                                                                                                                                                                                                                       |
+| `lenses`           | `{"<lens name>": {"prompt": "<file>"}}`: every lens a rule or `rounds` names, with its prompt file (repo-relative, no `..`, no leading `/`, no glob characters).                                                                                                                                                                                                                                                                                                                |
+| `min_lenses`       | `{"critical", "normal", "light"}`: the fewest different lenses a rule of that weight must list, 0-10, never falling with weight.                                                                                                                                                                                                                                                                                                                                                |
+| `rounds`           | `{"approach_at", "max", "approach_lens"}`: from round `approach_at` the approach lens is required too; after round `max` no more rounds start and a person decides: the owner closes the pull request or decides it (an owner question); only a login in `override_authors` decides with an override comment, and with `[]` no override does. `max` is not below `approach_at`. `approach_at` `null`: no round requires the approach lens, and `approach_lens` may be left out. |
+| `findings`         | `true` or `false`: lens comments carry a findings section (`blocker:` and `major:` lines, or headings), and a blocker or major at the head fails the gate.                                                                                                                                                                                                                                                                                                                      |
+| `override_authors` | Optional, default `[]`: the GitHub logins whose override comment is a person's decision (clears a finding, passes the round cap). `[]`: no override is a person's, so none does that (issue #78). The change that first lists a login must make the gate ignore that login's overrides posted before the listing (agents have posted overrides as the owner's login).                                                                                                           |
+| `state_line`       | `true` or `false`: a required lens comment needs a `state:` line to count. Not enforced yet.                                                                                                                                                                                                                                                                                                                                                                                    |
 
 The config is refused when:
 
@@ -707,7 +708,9 @@ gives no clear answer is a warning too. Neither changes what the run does or
 its exit code.
 
 One run looks at the open, non-draft pull requests with auto-merge on, oldest
-first, and acts on the first one it can:
+first (by when the pull request was opened, not when it was armed; with
+`priority_labels`, in the order of section "Priority"), and acts on the first
+one it can:
 
 - up to date with its base: it holds the queue while its required checks run;
 - behind its base: auto-merge off, `gh pr update-branch`, and auto-merge back
@@ -799,6 +802,39 @@ why on the pull request, once per head, check and reason, and passed over (with
   to push or merge the base: a re-run repeats the jobs of the workflow files
   the head was built with, so it cannot add a check those files do not have
   (one added or renamed since).
+- up to date, every required check's newest run passed, and GitHub still says
+  `BLOCKED` while an older run of one of them on the same head failed (one that
+  failed before an override was posted, issue 1608): GitHub may keep it blocked
+  on that old run. The queue cannot tell this `BLOCKED` from another one (an
+  approving review a ruleset wants, a ruleset check missing from
+  `required_checks`), so the notice says both, and the pull request is passed
+  over either way. With `head_check_app` the gate's older runs are read from
+  its App (every run of the check on every page, not only the newest); when
+  that read fails nothing is decided on it, the log says so, and with no other
+  older failed run the pull request holds the queue as before. The queue
+  re-runs only a workflow run the Actions API shows (with the run's read token)
+  is a completed run of this repository on this head, whose latest attempt has
+  the failed job the check's own link names (`.../actions/runs/<run>/job/<job>`,
+  and that job's `check_run_url` is that check run), and no failed gate job on
+  any page of its jobs: a check's link alone is never trusted (its poster
+  chooses it), only a link to this repository's
+  `https://github.com/<repo>/actions/runs/` is read at all, and a link that
+  names no job, a jobs list that cannot all be read, or a job of the same name
+  that is another check run is notice only. The gate's own check, and a run
+  that also failed it, is never re-run (the gate fails a re-run on purpose:
+  `../head-check/README.md`). Each such run gets one notice per head, keyed by
+  its run id, posted first; only the run that posts it, and only while the head
+  is still the same, asks GitHub to re-run its failed jobs (`gh run rerun
+  --failed`): one request per run, however many required jobs of it failed.
+  Before the request the run is added to `STATE.reruns` (repository and run
+  id, under the queue's lock), so no later run, restart or other pull request
+  at that head ever asks for it again, whatever GitHub answered; a record that
+  cannot be read or written asks for nothing. A re-run GitHub refuses (the
+  token needs `actions: write` for it), or an old failure with no such run, is
+  only said: the notice tells to re-run it by hand or push, and to check the
+  pull request's other merge requirements. An old failure whose run the queue
+  already re-ran is not told again. The re-run's own run then holds the queue
+  like any running check.
 
 A head with no check and no workflow run at all still holds the queue: nothing
 tells "not started yet" from "never starts" (every workflow filtered out by
@@ -820,8 +856,9 @@ answers `Resource not accessible by personal access token`). The caller's
 token (`PR_QUEUE_WRITE_TOKEN`) is used only for what needs it: the branch
 update (one by `GITHUB_TOKEN` starts no workflow), auto-merge on (the merge
 it makes must start the base branch's push workflows) and off, the queue's
-comments, and the one read that asks whether the queue already posted a
-notice (`viewerDidAuthor` means that token's own login). A read GitHub
+comments, the re-run of an older failed run that keeps a head blocked, and
+the one read that asks whether the queue already posted a notice
+(`viewerDidAuthor` means that token's own login). A read GitHub
 refuses stops that step as any failed read does: nothing is decided on it,
 and the run names the permissions the job needs. Git fetches into the
 queue's own bare repository (`--cache`) and gets its login from
@@ -931,7 +968,7 @@ is `/` or ends in `..`, a config error, or a git older than 2.43
 (`merge-tree --write-tree` that honours `GIT_ATTR_SOURCE`). A `/` or `/.` at
 the end of `--state-file`, `--cache` or `--lock-file` is dropped: the queue
 names its other files (`CACHE.merge`, `CACHE.new`, `CACHE.old-*`, `STATE.lock`,
-`STATE.fsck-known`, `STATE.bad`, `STATE.bad-*`, `STATE.told-bad`) by adding to those paths, and they belong beside the cache
+`STATE.fsck-known`, `STATE.bad`, `STATE.bad-*`, `STATE.told-bad`, `STATE.reruns`) by adding to those paths, and they belong beside the cache
 and the plan, not inside.
 
 `--state-file` (`STATE`) holds the plan of the run that turned auto-merge off:
@@ -983,6 +1020,59 @@ each queue its own `--state-file` and `--cache`.
 `--lock-file` (default: `STATE.lock`) keeps two runs from overlapping.
 `--dry-run` takes no lock and writes nothing: no `STATE`, no cache, no comment.
 
+## Priority
+
+`priority_labels` lets some pull requests jump the queue, for example the ones
+that make CI or merging faster. The label names are the project's; the
+mechanism is general. Each run sorts the armed pull requests by:
+
+1. up to date with the base first, whatever their labels, and so is merge
+   state `UNKNOWN` (GitHub is still computing it, often a pull request the
+   queue just updated). Such a pull request is or may be in flight: it holds
+   the queue while its checks run (or, when it cannot merge, is told and passed
+   over as before), and `UNKNOWN` is listed again as without the key. A behind
+   priority pull request is not updated meanwhile: with two in flight, the one
+   that merges second is behind again and needs a second CI run. Unlike
+   without the key, this holds whatever the in-flight pull request's age: a
+   younger one that is up to date, or stuck at `UNKNOWN`, also holds the queue,
+   and an armed `UNKNOWN` one makes each run list again (up to the wait for an
+   `UNKNOWN` state, 60 s by default). That costs delay only, never a wrong
+   update.
+2. then the earliest label of the list that the pull request carries (a pull
+   request with `speed` and `usage` counts as the earlier of the two); one with
+   none of them comes after all that carry one;
+3. ties: oldest first, as without the key.
+
+So a priority label decides which behind pull request is updated next; it never
+stops one that is already updating or running its checks, and a plan in
+`STATE` is still finished first.
+
+- A label added or removed while a pull request waits counts from the next run
+  (the next push to the base, or a manual run): the labels are read from the
+  pull request list each run, never kept.
+- Re-arming a pull request does not move it: the order is by when it was
+  opened, with or without priority.
+- A config without the key, or with `[]`: the order and the `gh pr list` call
+  are exactly those of the release before the key (the list asks for `labels`
+  only when the key names one).
+- A label that does not exist in the repository is not an error: the queue
+  reads no label list, so no pull request carries it and it never matches. A
+  typo is therefore silent, and so is a label renamed or deleted later: its
+  pull requests quietly lose their priority. `gh label list` shows the names.
+- There is no ageing: a pull request without a label waits as long as some
+  labelled one that can move is behind on every run. What bounds that wait is
+  only how fast labelled pull requests arrive (a red, conflicting or stuck one
+  is passed over and blocks nothing), so keep the labels for the few that
+  should jump.
+- An up-to-date pull request that stays `BLOCKED` with every check green (for
+  example a ruleset that wants an approving review) holds the queue whatever
+  its age, where before it held only the younger ones. That is the in-flight
+  rule above, on purpose: the queue cannot tell such a wait from checks that
+  have not reported yet. Merge it, or turn its auto-merge off. The one
+  exception: when an older run of a required check on its head failed, it is
+  told and passed over (section "The queue", issue 1608), since the queue
+  cannot tell whether that run or something else blocks it.
+
 ## Notify
 
 An armed pull request the queue passes over (section "The queue": a conflict, a
@@ -1001,7 +1091,7 @@ section "The queue"), with six arguments after the ones in the config:
 | `repo`   | `owner/name`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `pr`     | The pull request number; `0` for `bad-plan` (which pull request the lost plan named is not known).                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `head`   | The full 40-hex head sha the notice is for; empty for `bad-plan`.                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `kind`   | `conflict` (merge state `DIRTY`), `red` (a required check failed), `stuck` (one ended without passing, or never reported), `base-red` (it failed as on its base, and the queue updates it by itself once the base is green), `unicode` (its lens comments hold code points the runner's Python reads otherwise than the review rules) or `bad-plan` (an unreadable plan was kept beside `STATE`: a pull request may still have auto-merge off).                                                    |
+| `kind`   | `conflict` (merge state `DIRTY`), `red` (a required check failed), `stuck` (one ended without passing, or never reported, or an older failed run keeps it blocked), `base-red` (it failed as on its base, and the queue updates it by itself once the base is green), `unicode` (its lens comments hold code points the runner's Python reads otherwise than the review rules) or `bad-plan` (an unreadable plan was kept beside `STATE`: a pull request may still have auto-merge off).           |
 | `reason` | The notice's own words, such as `required check build is red`.                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `link`   | The repository's pull request list (`https://github.com/<repo>/pulls`) for `bad-plan`. Otherwise the page of the check's newest run, or the pull request's page when there is none (a conflict, a check that never reported) or it is not plainly a page of the repository on `https://github.com/` (a status can link any host): printable ASCII only, and no backslash, `.` or `..` path segment (also percent-encoded) or encoded `/` or `\` that a browser would follow to another repository. |
 
@@ -1144,7 +1234,9 @@ The queue needs:
 - a token that can update branches, comment and merge (a fine-grained personal
   access token or a GitHub App token with contents, pull requests and issues
   write, plus workflows write so a branch update can bring in the base's
-  workflow file changes), used only for those writes. Not the run's `GITHUB_TOKEN`: a branch
+  workflow file changes, and actions write so it can re-run an older failed run
+  that keeps an up-to-date pull request blocked: without it that pull request is
+  only told), used only for those writes. Not the run's `GITHUB_TOKEN`: a branch
   update pushed with it starts no workflow, so the updated pull request would
   never get its checks. The action refuses it;
 - read permissions for the run's `GITHUB_TOKEN`, which does every read:

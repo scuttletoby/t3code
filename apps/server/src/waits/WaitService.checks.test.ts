@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 
 import * as ProcessRunner from "../processRunner.ts";
@@ -528,6 +529,105 @@ it.effect(
       const [stored] = store.stored();
       assert.strictEqual(stored?.result?.outcome, "check_error");
       assert.include(stored?.result?.detail ?? "", "not available");
+    }).pipe(Effect.provide(ServerSettingsService.layerTest(ON))),
+);
+
+it.effect(
+  "a unit systemd does not know is refused at registration, met with missing ended, and ended once stored",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const store = memoryStore();
+      const runner = fakeRunner(() => ({
+        code: 0 as ProcessRunner.ProcessRunOutput["code"],
+        stdout: "ActiveState=inactive\nLoadState=not-found\n",
+        stderr: "",
+      }));
+      const unit = yield* makeUnitJudge().pipe(Effect.provide(runner.layer));
+      const service = yield* makeService({ store, judges: { unit } });
+      // A parent that asks before its child started the unit is told so, not woken at once.
+      const refused = yield* service
+        .register({
+          threadId: THREAD,
+          projectId: PROJECT,
+          input: { kind: "unit", unit: { name: "child-job.service" } },
+        })
+        .pipe(Effect.flip);
+      assert.strictEqual(refused.code, "invalid");
+      assert.include(refused.message, "does not know the unit child-job.service");
+      assert.isFalse(store.files.has(filePath));
+
+      const asked = yield* service.register({
+        threadId: THREAD,
+        projectId: PROJECT,
+        input: { kind: "unit", unit: { name: "child-job.service", missing: "ended" } },
+      });
+      assert.strictEqual(asked.state, "met");
+      assert.isTrue(asked.state === "met" && asked.outcome === "ended");
+      assert.isFalse(store.files.has(filePath));
+
+      // A wait stored while the unit ran: systemd forgetting it after it ended is its end.
+      store.seed([
+        checkRecord(1, { kind: "unit", spec: { name: "child-job.service", scope: "system" } }),
+      ]);
+      const restarted = yield* makeService({ store, judges: { unit } });
+      assert.deepStrictEqual(yield* restarted.judgeDue(), { judged: 1, ended: 1 });
+      const [stored] = store.stored();
+      assert.strictEqual(stored?.result?.outcome, "ended");
+    }).pipe(Effect.provide(ServerSettingsService.layerTest(ON))),
+);
+
+it.effect(
+  "a unit wait whose registration check cannot start (unit checks all busy) is refused, not stored unjudged",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const store = memoryStore();
+      const runner = fakeRunner(() => ({
+        code: 0 as ProcessRunner.ProcessRunOutput["code"],
+        stdout: "ActiveState=inactive\nLoadState=not-found\n",
+        stderr: "",
+      }));
+      const real = yield* makeUnitJudge().pipe(Effect.provide(runner.layer));
+      // Two slow systemd reads hold both unit check places.
+      const unit: NonNullable<WaitJudges["unit"]> = (target, context) =>
+        target.spec.name.startsWith("slow-") ? Effect.never : real(target, context);
+      const service = yield* makeService({ store, judges: { unit } });
+      const registerUnit = (name: string, missing?: "ended") =>
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(
+            service.register({
+              threadId: THREAD,
+              projectId: PROJECT,
+              input: {
+                kind: "unit",
+                unit: { name, ...(missing === undefined ? {} : { missing }) },
+              },
+            }),
+          );
+          yield* letFibersRun;
+          yield* stepSeconds(4);
+          return yield* Fiber.join(fiber).pipe(Effect.result);
+        });
+      for (const name of ["slow-a.service", "slow-b.service"]) {
+        const slow = yield* registerUnit(name);
+        assert.isTrue(Result.isSuccess(slow) && slow.success.state === "waiting");
+      }
+      // No place frees up in time: systemd was never asked, so nothing is stored to end at once.
+      const refused = yield* registerUnit("child-job.service");
+      assert.isTrue(Result.isFailure(refused));
+      if (Result.isFailure(refused)) {
+        assert.strictEqual(refused.failure.code, "too_many");
+        assert.include(refused.failure.message, "child-job.service");
+        assert.include(refused.failure.message, "Try again");
+      }
+      assert.deepStrictEqual(
+        store.stored().map((wait) => wait.kind === "unit" && wait.spec.name),
+        ["slow-a.service", "slow-b.service"],
+      );
+      // With missing ended an unknown unit ends anyway, so it is still stored for the next sweep.
+      const ended = yield* registerUnit("child-job.service", "ended");
+      assert.isTrue(Result.isSuccess(ended) && ended.success.state === "waiting");
     }).pipe(Effect.provide(ServerSettingsService.layerTest(ON))),
 );
 

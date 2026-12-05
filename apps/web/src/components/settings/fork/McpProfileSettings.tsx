@@ -14,7 +14,12 @@ import {
 import { useState } from "react";
 
 import { useProjects, useThreadShells } from "../../../state/entities";
-import { threadPickEffect } from "../../fork/mcpProfile/threadMcpProfile.logic";
+import { useMcpProfileFacts } from "../../fork/mcpProfile/mcpProfileFactsAtom";
+import {
+  mcpProfileFactsThreadIds,
+  threadPickEffect,
+  threadPickMark,
+} from "../../fork/mcpProfile/threadMcpProfile.logic";
 import { Button } from "../../ui/button";
 import { Checkbox } from "../../ui/checkbox";
 import { Input } from "../../ui/input";
@@ -290,7 +295,8 @@ export function McpProfileSettings({ isProjectScope }: { readonly isProjectScope
   const projectSettingsOverrides = useScopedSettings(
     (settings) => settings.projectSettingsOverrides,
   );
-  // The assistant thread never runs wider than `assistant`, so a pick's effect depends on it too.
+  // The active assistant thread never runs wider than `assistant`, so a pick's effect depends on it too.
+  const assistant = useScopedSettings((settings) => settings.assistant);
   const threadRoles = useScopedSettings((settings) => settings.threadRoles);
   const threadShells = useThreadShells();
   const projects = useProjects();
@@ -310,6 +316,19 @@ export function McpProfileSettings({ isProjectScope }: { readonly isProjectScope
     readonly profile: string | null;
   } | null>(null);
   const [pickError, setPickError] = useState<string | null>(null);
+  // The threads of the environment these settings are for: a pick's effect depends on its parent,
+  // whose profile has the starters' picks and the assistant's marks only the server has.
+  const shells = threadShells.filter((shell) => shell.environmentId === environment?.environmentId);
+  const facts = useMcpProfileFacts(
+    environment?.environmentId,
+    mcpProfileFactsThreadIds(
+      [
+        ...Object.keys(mcpThreadProfiles),
+        ...(pickDraft === null ? [] : [pickDraft.threadId.trim()]),
+      ],
+      shells,
+    ),
+  );
 
   const settings = { mcpProfiles, mcpProfile, mcpSubagentProfile, mcpThreadProfiles };
   const labels: McpProfileLabels = {
@@ -389,16 +408,24 @@ export function McpProfileSettings({ isProjectScope }: { readonly isProjectScope
   }
 
   const pickRows = mcpThreadPickRows(mcpThreadProfiles, labels.threads);
-  // The threads of the environment these settings are for: a pick's effect depends on its parent.
-  const shells = threadShells.filter((shell) => shell.environmentId === environment?.environmentId);
-  const threadSettings = { ...settings, mcpCarriedProfiles, projectSettingsOverrides, threadRoles };
+  const threadSettings = {
+    ...settings,
+    assistant,
+    mcpCarriedProfiles,
+    projectSettingsOverrides,
+    threadRoles,
+  };
   const pickEffect = (threadId: string, name: string) =>
-    threadPickEffect(threadSettings, threadId, name, shells);
+    threadPickEffect(threadSettings, threadId, name, shells, facts);
   const blankPicks = pickRows.filter((row) => row.pick === null).length;
-  const widerPicks = pickRows.filter(
-    (row) => row.pick !== null && pickEffect(row.threadId, row.pick).widerThanParent,
-  ).length;
-  const pickProblem = mcpPickProblemSummary(blankPicks, widerPicks);
+  const pickEffects = pickRows.flatMap((row) =>
+    row.pick === null ? [] : [pickEffect(row.threadId, row.pick)],
+  );
+  const pickProblem = mcpPickProblemSummary(
+    blankPicks,
+    pickEffects.filter((effect) => effect.widerThanParent).length,
+    pickEffects.filter((effect) => effect.mayBeWiderThanParent).length,
+  );
   const draftEffect =
     pickDraft !== null && pickDraft.threadId.trim() !== "" && pickDraft.profile !== null
       ? pickEffect(pickDraft.threadId.trim(), pickDraft.profile)
@@ -581,7 +608,7 @@ export function McpProfileSettings({ isProjectScope }: { readonly isProjectScope
                   </div>
                   {row.pick === null ? (
                     <p className="text-destructive-foreground">{MCP_BLANK_PICK_ISSUE}</p>
-                  ) : effect?.widerThanParent ? (
+                  ) : effect !== null && threadPickMark(effect) !== null ? (
                     <p className="text-warning-foreground">{effect.text}</p>
                   ) : null}
                 </div>
@@ -630,7 +657,7 @@ export function McpProfileSettings({ isProjectScope }: { readonly isProjectScope
                 {draftEffect !== null ? (
                   <p
                     className={
-                      draftEffect.widerThanParent
+                      threadPickMark(draftEffect) !== null
                         ? "text-warning-foreground"
                         : "text-muted-foreground"
                     }

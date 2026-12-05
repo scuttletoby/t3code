@@ -1,12 +1,13 @@
 /**
  * Fork: `modelPolicy` for calls that start Claude's own sub-agents, as each is made: the Agent tool
- * (Task in older Claude Code), and Skill for a skill that forks or names a model or effort. An alias
- * matches a row naming it or its full id here; a `fork` call must name a model too.
+ * (Task in older Claude Code), Skill for a skill that forks or names a model or effort, and a slash
+ * command's expansion, read like a Skill call. An alias matches a row naming it or its full id here.
  */
 import type {
   HookCallback,
   HookCallbackMatcher,
   PreToolUseHookInput,
+  UserPromptExpansionHookInput,
 } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentInput } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
 import {
@@ -152,47 +153,168 @@ const unreadableSkill = (why: string): ServerPick => ({
   unreadable: `${why}, so T3 cannot tell whether it starts a sub-agent (context: fork) on a model outside the policy. Do the work without it, or a person puts a copy under another name in the project's .claude/skills that names a model from the rows in its frontmatter model and effort (some skills bundled with Claude Code cannot be replaced by a copy of the same name: Claude Code runs its own)`,
 });
 
+/** Where a skill runs from: a Skill tool call, or a slash command Claude Code expands. */
+type SkillCall = {
+  readonly raw: unknown;
+  /** "the Skill call" or "the slash command", for the refusal. */
+  readonly via: string;
+} & Pick<PreToolUseHookInput, "transcript_path" | "cwd">;
+
 /**
- * The pick a Skill call makes: its skill's frontmatter `model` and `effort` when it runs in a
- * sub-agent (`context: fork`) or names either; `undefined` for a skill that runs inline and names
- * neither (it runs on the session's own model). Found as T3 finds Claude's skills
- * (`discoverClaudeSkills`, first name wins); a skill that cannot be found or read is unreadable.
+ * Where T3 reads a skill without a plugin prefix: its skill list's folders in its order (managed,
+ * config, project), and the legacy command folders (`<name>.md` or `<name>/SKILL.md`, run as a skill
+ * of that name). The hook does not see launch args, so `--add-dir` folders are not read, nor are the
+ * folders above the project.
+ */
+function claudeSkillPlaces(
+  path: Path.Path,
+  platform: NodeJS.Platform,
+  environment: NodeJS.ProcessEnv,
+  configDir: string,
+  cwd: string | undefined,
+): { readonly skills: ReadonlyArray<string>; readonly commands: ReadonlyArray<string> } {
+  // As `claudeManagedDirectory` in ClaudeSkills.ts (Windows keys read without case).
+  const programFiles = Object.entries(environment)
+    .find(([key]) => key.toLowerCase() === "programfiles")?.[1]
+    ?.trim();
+  const managed =
+    platform === "darwin"
+      ? "/Library/Application Support/ClaudeCode"
+      : platform === "win32"
+        ? programFiles
+          ? path.join(programFiles, "ClaudeCode")
+          : undefined
+        : "/etc/claude-code";
+  const under = (folder: string) => [
+    ...(managed === undefined ? [] : [path.join(managed, ".claude", folder)]),
+    path.join(configDir, folder),
+    ...(cwd ? [path.join(cwd, ".claude", folder)] : []),
+  ];
+  return { skills: under("skills"), commands: under("commands") };
+}
+
+/** One copy of a skill: what it runs (`undefined` inline on the session's model), or unreadable. */
+type SkillCopy =
+  | { readonly kind: "read"; readonly pick: ServerPick | undefined; readonly text: string }
+  | { readonly kind: "unreadable" };
+
+const readSkillCopy = Effect.fn("readSkillCopy")(function* (
+  catalog: ClaudeModelCatalog,
+  file: string,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const text = yield* fileSystem.readFileString(file).pipe(Effect.orElseSucceed(() => undefined));
+  const frontmatter = text === undefined ? undefined : skillFrontmatter(text);
+  if (frontmatter === undefined) return { kind: "unreadable" } satisfies SkillCopy;
+  const { context, model, effort } = frontmatter;
+  const named = (value: unknown) => value !== undefined && value !== null;
+  const shown = (value: unknown) => (typeof value === "string" ? value : JSON.stringify(value));
+  const inline = context !== "fork" && !named(model) && !named(effort);
+  return {
+    kind: "read",
+    pick: inline ? undefined : claudeModelPick(catalog, model, effort),
+    text: inline
+      ? "runs inline, names no model"
+      : [
+          context === "fork" ? "context: fork" : "inline",
+          named(model) ? `model ${shown(model)}` : "no model",
+          named(effort) ? `effort ${shown(effort)}` : "no effort",
+        ].join(", "),
+  } satisfies SkillCopy;
+});
+
+/** What a copy runs: its model (an alias as its full id here) and effort, or inline. */
+const runsKey = (pick: ServerPick | undefined) =>
+  pick === undefined ? "inline" : JSON.stringify([pick.model ?? null, pick.options ?? null]);
+
+/**
+ * The pick a skill run makes (`undefined`: inline on the session's model): T3's listed skill, else a
+ * legacy command. Unreadable when not found or read, or when copies of the name in the places T3
+ * reads differ, since Claude Code may run another copy than the one T3 reads first.
  */
 const claudeSkillCallPick = Effect.fn("claudeSkillCallPick")(function* (
   catalog: ClaudeModelCatalog,
-  input: Pick<PreToolUseHookInput, "tool_input" | "transcript_path" | "cwd">,
+  input: SkillCall,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const raw = record(input.tool_input).skill;
+  const raw = input.raw;
   const name = typeof raw === "string" ? raw.trim().replace(/^\//, "") : "";
-  if (name === "") return unreadableSkill("the Skill call names no skill");
+  if (name === "") return unreadableSkill(`${input.via} names no skill`);
   const configDir = claudeConfigDirOfTranscript(path, input.transcript_path);
   if (configDir === undefined) {
     return unreadableSkill(`T3 cannot tell which Claude config folder holds the skill ${name}`);
   }
-  const skills = yield* discoverClaudeSkills(
-    { homePath: configDir },
-    input.cwd,
-    yield* HostProcess.Environment,
-  );
-  const skill = skills.find((candidate) => candidate.name === name);
-  if (skill === undefined) {
+  const environment = yield* HostProcess.Environment;
+  const skills = yield* discoverClaudeSkills({ homePath: configDir }, input.cwd, environment);
+  const listed = skills.find((candidate) => candidate.name === name)?.path;
+  // A plugin's skill is named with its plugin's prefix; a folder's by its folder, trimmed as the
+  // skill list does, and a command by its file name or its folder's. A folder without a SKILL.md is
+  // not a skill; a command in a subfolder is not read.
+  const found: Array<string> = listed === undefined ? [] : [listed];
+  if (!name.includes(":")) {
+    const places = claudeSkillPlaces(
+      path,
+      yield* HostProcess.Platform,
+      environment,
+      configDir,
+      input.cwd,
+    );
+    const entriesOf = (folder: string) =>
+      fileSystem.readDirectory(folder).pipe(
+        Effect.map((entries) => [...entries].sort()),
+        Effect.orElseSucceed((): ReadonlyArray<string> => []),
+      );
+    const exists = (file: string) =>
+      fileSystem.exists(file).pipe(Effect.orElseSucceed(() => false));
+    for (const folder of places.skills) {
+      for (const entry of yield* entriesOf(folder)) {
+        if (entry.trim() !== name) continue;
+        const file = path.join(folder, entry, "SKILL.md");
+        if (!found.includes(file) && (yield* exists(file))) found.push(file);
+      }
+    }
+    // A command is `<name>.md`, or a folder `<name>` with a SKILL.md (its file name in any case).
+    for (const folder of places.commands) {
+      for (const entry of yield* entriesOf(folder)) {
+        if (entry === `${name}.md`) {
+          const file = path.join(folder, entry);
+          if (yield* exists(file)) found.push(file);
+        } else if (entry === name) {
+          for (const inner of yield* entriesOf(path.join(folder, entry))) {
+            if (inner.toLowerCase() !== "skill.md") continue;
+            const file = path.join(folder, entry, inner);
+            if (yield* exists(file)) found.push(file);
+          }
+        }
+      }
+    }
+  }
+  const first = found[0];
+  if (first === undefined) {
     return unreadableSkill(
-      `T3 does not find the skill ${name} among Claude's skills it reads (managed, user, project and plugin skills): a skill bundled with Claude Code, an MCP server's, a command or one in another folder cannot be read`,
+      `T3 does not find the skill ${name} among Claude's skills it reads (managed, user, project and plugin skills, and commands named ${name}.md or ${name}/SKILL.md): a skill bundled with Claude Code, an MCP server's, or one in another folder cannot be read`,
     );
   }
-  const text = yield* fileSystem
-    .readFileString(skill.path)
-    .pipe(Effect.orElseSucceed(() => undefined));
-  const frontmatter = text === undefined ? undefined : skillFrontmatter(text);
-  if (frontmatter === undefined) {
-    return unreadableSkill(`T3 cannot read the frontmatter of the skill ${name}`);
+  const copies: Array<{ readonly file: string; readonly copy: SkillCopy & { kind: "read" } }> = [];
+  for (const file of found) {
+    const copy = yield* readSkillCopy(catalog, file);
+    if (copy.kind === "unreadable") {
+      return unreadableSkill(
+        file === first
+          ? `T3 cannot read the frontmatter of the skill ${name}`
+          : `T3 cannot read the frontmatter of the skill ${name} at ${file} (T3 reads ${first} first, and Claude Code may run it)`,
+      );
+    }
+    copies.push({ file, copy });
   }
-  const { context, model, effort } = frontmatter;
-  const named = (value: unknown) => value !== undefined && value !== null;
-  if (context !== "fork" && !named(model) && !named(effort)) return undefined;
-  return claudeModelPick(catalog, model, effort);
+  if (new Set(copies.map(({ copy }) => runsKey(copy.pick))).size > 1) {
+    const shown = copies.map(({ file, copy }) => `${file} (${copy.text})`).join("; ");
+    return unreadableSkill(
+      `the skill ${name} is in more than one place T3 reads, and the copies run differently: ${shown}. Claude Code may run another copy than the first one T3 lists`,
+    );
+  }
+  return copies[0]!.copy.pick;
 });
 
 const deny = (reason: string) => ({
@@ -207,10 +329,28 @@ const note = (text: string) => ({
   hookSpecificOutput: { hookEventName: "PreToolUse" as const, additionalContext: text },
 });
 
+/** A slash command's expansion refused: Claude Code drops the prompt and shows the reason. */
+const blockExpansion = (reason: string) => ({ decision: "block" as const, reason });
+
+const expansionNote = (text: string) => ({
+  hookSpecificOutput: { hookEventName: "UserPromptExpansion" as const, additionalContext: text },
+});
+
+/** The model policy's hooks a query opens with, one per event it reads. */
+export interface ClaudeAgentModelPolicyHooks {
+  /** Claude's Agent, Task and Skill tool calls. */
+  readonly PreToolUse: HookCallbackMatcher;
+  /**
+   * A slash command's expansion: Claude Code runs a `/name` skill (with its `context: fork`,
+   * `model` and `effort`) without a Skill tool call, so PreToolUse never sees it.
+   */
+  readonly UserPromptExpansion: HookCallbackMatcher;
+}
+
 /**
- * The matcher each query opens with. Fails closed: an error while checking refuses (a throw would let
- * the call through), and while a policy is on `onFailure: "block"` refuses a timeout too; off, it is
- * left out, as a Claude Code older than 2.1.295 fails every query that sets it.
+ * The matchers each query opens with. Fails closed: an error while checking refuses (a throw would
+ * let the call through), and while a policy is on `onFailure: "block"` refuses a timeout too; off, it
+ * is left out, as a Claude Code older than 2.1.295 fails every query that sets it.
  */
 export const makeClaudeAgentModelPolicyHook = Effect.gen(function* () {
   const check = yield* makePickCheck;
@@ -226,7 +366,7 @@ export const makeClaudeAgentModelPolicyHook = Effect.gen(function* () {
         Effect.orElseSucceed(() => BUNDLED_CLAUDE_MODEL_CATALOG),
       ),
   });
-  const readSkill = (catalog: ClaudeModelCatalog, input: PreToolUseHookInput) =>
+  const readSkill = (catalog: ClaudeModelCatalog, input: SkillCall) =>
     Option.isSome(fileSystem) && Option.isSome(path)
       ? claudeSkillCallPick(catalog, input).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem.value),
@@ -235,44 +375,89 @@ export const makeClaudeAgentModelPolicyHook = Effect.gen(function* () {
       : Effect.succeed(unreadableSkill("T3 cannot read files here"));
   const run = Effect.runPromiseWith(yield* Effect.context<never>());
 
-  const hook: HookCallback = async (input) => {
+  /** A refusal's text, from the policy check's failure. */
+  const refusal = {
+    OrchestratorMcpFailure: (failure: { readonly message: string }) =>
+      Effect.succeed({ refuse: failure.message }),
+  };
+  const couldNotCheck =
+    "Model policy: T3 could not check this call against the model policy, so it refused it. Try again; if it stays, name a model and effort from the policy's rows.";
+
+  const toolHook: HookCallback = async (input) => {
     try {
       if (input.hook_event_name !== "PreToolUse") return {};
       const skill = input.tool_name === CLAUDE_SKILL_TOOL;
       if (!skill && !CLAUDE_AGENT_TOOLS.includes(input.tool_name)) return {};
+      // Read only while a policy is on: `check` skips it when off.
+      const readPick = Effect.flatMap(loadCatalog, (catalog) =>
+        skill
+          ? readSkill(catalog, {
+              raw: record(input.tool_input).skill,
+              via: "the Skill call",
+              transcript_path: input.transcript_path,
+              cwd: input.cwd,
+            })
+          : Effect.succeed({
+              ...claudeAgentCallPick(catalog, input.tool_input),
+              allowedText: (allow: ReadonlyArray<ModelPolicyRow>) =>
+                claudeAgentPassesText(catalog, allow),
+            }),
+      );
       const route: PolicyRoute = skill ? "Skill" : "Agent";
       const answer = await run(
-        Effect.gen(function* () {
-          // Read only while a policy is on: `check` skips it when off.
-          const readPick = Effect.flatMap(loadCatalog, (catalog) =>
-            skill
-              ? readSkill(catalog, input)
-              : Effect.succeed({
-                  ...claudeAgentCallPick(catalog, input.tool_input),
-                  allowedText: (allow: ReadonlyArray<ModelPolicyRow>) =>
-                    claudeAgentPassesText(catalog, allow),
-                }),
-          );
-          return { note: yield* check(route, readPick) };
-        }).pipe(
-          Effect.catchTags({
-            OrchestratorMcpFailure: (failure) => Effect.succeed({ refuse: failure.message }),
-          }),
+        check(route, readPick).pipe(
+          Effect.map((text) => ({ note: text })),
+          Effect.catchTags(refusal),
         ),
       );
       if ("refuse" in answer) return deny(answer.refuse);
       return answer.note === undefined ? {} : note(answer.note);
     } catch {
-      return deny(
-        "Model policy: T3 could not check this call against the model policy, so it refused it. Try again; if it stays, name a model and effort from the policy's rows.",
-      );
+      return deny(couldNotCheck);
     }
   };
-  const matcher: HookCallbackMatcher = {
-    matcher: `^(${[...CLAUDE_AGENT_TOOLS, CLAUDE_SKILL_TOOL].join("|")})$`,
-    hooks: [hook],
+
+  // A slash command is read as the skill of its name, like a Skill call (a legacy command too): one
+  // T3 does not find (a command bundled with Claude Code, a plugin's) is unreadable, so `enforce`
+  // refuses it. An MCP server's prompt runs inline on the session's model and is not read.
+  const expansionHook: HookCallback = async (input) => {
+    try {
+      if (input.hook_event_name !== "UserPromptExpansion") return {};
+      const expansion: UserPromptExpansionHookInput = input;
+      if (expansion.expansion_type !== "slash_command") return {};
+      const readPick = Effect.flatMap(loadCatalog, (catalog) =>
+        readSkill(catalog, {
+          raw: expansion.command_name,
+          via: "the slash command",
+          transcript_path: expansion.transcript_path,
+          cwd: expansion.cwd,
+        }),
+      );
+      const answer = await run(
+        check("Skill", readPick).pipe(
+          Effect.map((text) => ({ note: text })),
+          Effect.catchTags(refusal),
+        ),
+      );
+      if ("refuse" in answer) return blockExpansion(answer.refuse);
+      return answer.note === undefined ? {} : expansionNote(answer.note);
+    } catch {
+      return blockExpansion(couldNotCheck);
+    }
   };
-  const blocking: HookCallbackMatcher = { ...matcher, onFailure: "block" };
+
+  const matchers = (onFailure: HookCallbackMatcher["onFailure"]): ClaudeAgentModelPolicyHooks => ({
+    PreToolUse: {
+      matcher: `^(${[...CLAUDE_AGENT_TOOLS, CLAUDE_SKILL_TOOL].join("|")})$`,
+      hooks: [toolHook],
+      ...(onFailure === undefined ? {} : { onFailure }),
+    },
+    // Every command: a matcher here would be read against the command's name.
+    UserPromptExpansion: {
+      hooks: [expansionHook],
+      ...(onFailure === undefined ? {} : { onFailure }),
+    },
+  });
   const policyOn = Option.match(settings, {
     onNone: () => Effect.succeed(false),
     onSome: (service) =>
@@ -280,5 +465,5 @@ export const makeClaudeAgentModelPolicyHook = Effect.gen(function* () {
         Exit.isSuccess(read) ? modelPolicyStance(read.value.modelPolicy).mode !== "off" : true,
       ),
   });
-  return Effect.map(policyOn, (on) => (on ? blocking : matcher));
+  return Effect.map(policyOn, (on) => matchers(on ? "block" : undefined));
 });

@@ -75,7 +75,9 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
 | `projects[].name`         | required                   | lower case letters, digits, `.`, `_`, `-`; names the state folder and the marker                    |
 | `repo`                    | none                       | `OWNER/REPO` the checks look at (workflows-off's default)                                           |
 | `reportRepo`              | none                       | `OWNER/REPO` of the report issue; none: `report.md` in the state folder only                        |
+| `reportLabels`            | `[]`                       | the report issue's labels: set when it is opened, a missing one added back on each update           |
 | `root`                    | none                       | the project's folder: each check runs in it; relative check options are inside it                   |
+| `pull`                    | `false`                    | `git pull --ff-only` in `root` before the checks (below)                                            |
 | `schedule`                | none                       | `HH:MM`: the timer runs the project after this local time; none: any time                           |
 | `quietHours`              | none                       | `HH:MM-HH:MM` (may wrap past midnight): the timer runs it only inside them                          |
 | `timeZone`                | the machine's              | for the day and the window                                                                          |
@@ -89,6 +91,19 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
 | `checks[].timeoutSeconds` | `300`                      | 1 to 3600; then the check and everything it started is stopped                                      |
 
 Paths starting with `~/` are in the home of the user that runs the gardener.
+
+`pull`: for a root that is a clone kept only for the gardener (nothing else brings it up to date), so the checks
+read the repository as it is now. A root with uncommitted changes to tracked files (`git status --porcelain
+--untracked-files=no`) is never pulled: not even moved under edits a new commit does not touch. Untracked files do
+not count: git refuses a pull that would overwrite one (the warning names the file), but an ignored file (in
+`.gitignore` or `.git/info/exclude`) at a path the new commit adds is replaced, as a plain `git pull` does. Then
+`git pull --ff-only --no-rebase --no-autostash` with `merge.autoStash` and `rebase.autoStash` off, whatever the
+user's git config says, and without a prompt. A root that is not a folder or not a git checkout, a dirty root,
+local commits, a change git would have to merge over, no upstream branch, a lock file or a remote that wants a
+login: the root is left as it is, and the report gets one warning `gardener.root-not-pulled` (what git said, and
+the reason, go to the local report only); the checks still run, on the root as it was. A dry run never pulls. The
+service's umask makes files the pull writes private to the user, so give `pull` a clone of its own, not a checkout
+people work in.
 
 ## Checks
 
@@ -151,9 +166,58 @@ All report only, and none needs root. Options as in each script's header.
   itself) is not "merged". Fix hints quote every name and keep a leading `~/` expandable. With `fix`, it runs
   `git worktree prune` (records of worktrees whose folder is gone) and nothing
   else; removing worktrees and branches is the [cleaner](../cleaner/README.md) kit's job, or a person's.
+- **units**: systemd units whose last run failed (`units.failed`, error: its result, exit status and since when), so
+  a timer's daily job that fails every day is in the daily report instead of only in its journal. `units` names the
+  services to check (the service a timer starts, not the timer; one the manager does not know is `units.missing`,
+  warn; a name without its suffix is a service and an alias is its unit, as systemctl reads them); without it, every
+  failed unit of `scopes` (`["user"]`, also `"system"`), leaving out the transient units `systemd-run` names
+  `run-u<N>` (`run-u<digits>.<suffix>` only: a failed one stays failed until `reset-failed`; `transient: true` counts
+  them). Other `systemd-run` names such as `run-r<hex>`, and `run-u9backup.service`, are still counted. `ignore`: unit
+  name patterns. `timeoutSeconds` (60): how long all the systemctl calls of one run may take together (one deadline,
+  up to four calls); keep it under the check's own `checks[].timeoutSeconds`, so its one-line message shows instead of
+  the runner's generic timeout. A oneshot job stays failed until its next run, and the next
+  good run clears the finding. A service manager that cannot answer, or hangs, fails the check, never "nothing
+  failed". Fix hints quote unit names. Findings have no `where`, so the issue only counts them; the local report
+  names each unit and how to read its log. Never fixes (no start, stop or reset).
 - **workflows-off**: GitHub Actions workflows of `repos` (default the project's `repo`) that are switched off, by
   hand or for inactivity; `ignore` lists workflow files meant to be off. One API call per repository. Never fixes:
   a workflow someone switched off is never switched on by a tool.
+  With `keepOnStatus` (the path of [schedule-kick](../schedule-kick/README.md#keep-on-turn-workflows-back-on)'s
+  `keep-on-status.json`, absolute or `~/...`; no API call for it) the report is the one place that shows each
+  keep-on entry of these repositories:
+  - a status that is missing, unreadable or of another version (`workflows.keep-on-unreadable`, warn), or whose last
+    pass is older than `keepOnMaxAgeMinutes` (1 to 10080, default 30: `workflows.keep-on-stale`, warn) or more
+    than 5 minutes in the future (a wrong clock: `workflows.keep-on-future`, warn): keep-on has stopped, or may
+    have, and a workflow switched off since then stays off;
+  - a last pass that failed as a whole (it broke, or the config was refused): one warning that quotes its error
+    (`workflows.keep-on-failed`), and the off workflows are reported as if keep-on were not configured;
+  - an entry's errors (`workflows.keep-on-error`, warn), pauses for the API budget and its warnings (notes);
+  - a repository with workflow files that keep-on has no entry for (`workflows.keep-on-none`, note);
+  - an off workflow its entry's `off` list names is a note with the reason (`workflows.off-meant`), not a warning;
+    one held since an `every` entry's first pass stays a warning that says keep-on holds it and why.
+
+  Targets of other repositories in the same status file are left to the project that reads them. Findings name
+  the status file by its base name only (the report may be a public issue).
+
+- **ci-cost**: what GitHub Actions spent on the project's own repository's pull requests merged in the last `days`
+  (7, from today's UTC date; `branch`: only those into one base branch). A pull request's cost is the job time of
+  the runs on its head branch from its opening to its merge (runs of its head repository only): every job of every
+  attempt, completed minus started, skipped jobs not counted. That is runner time, not billed minutes. Earlier
+  attempts of a re-run run are re-run time; the last attempt of a cancelled run is cancelled time.
+  `ci-cost.summary` (info) gives the pull requests, job minutes (total, median, most), runs, re-runs and cancelled
+  runs with their minutes. Thresholds, all off by default: `maxMinutesPerPr` (`ci-cost.pr-over`, warn, `#N`),
+  `maxRerunShare` and `maxCancelledShare` (a share of the window's runs, 0 to 1: `ci-cost.reruns`,
+  `ci-cost.cancelled`, warn). GitHub REST: `gh api rate_limit` (free), the closed pull requests newest first until
+  one was updated before the window, then per merged pull request its branch's runs and per run its jobs, at most
+  `maxCalls` (600) calls a run, none below `minRemaining` (1000) left this hour; give the check about half a second
+  a call in its `timeoutSeconds`. The cache (in `cacheDir`) keeps each finished run's job time and each pull request
+  whose runs were all finished, so a day's run reads only what was merged since, plus the runs listing of each pull
+  request merged in the last 2 days: a run re-run or updated after it was read is read again. A run still going is
+  read again next time, and the report says so (`ci-cost.partial`, warn: its pull request's minutes are of the
+  finished runs only). A run cut off by `maxCalls` or `minRemaining` reports what it read (`ci-cost.partial`) and the
+  next run goes on. A GitHub error fails the check and writes nothing; an old, broken or other-repository cache (one
+  holding a time that is not a valid time, too) is read as empty and rewritten, a newer one is not used and not
+  overwritten. Never fixes.
 - **install-drift**: each fork kit's install record (`/etc/<kit>/installed.tsv`) against the files and links on
   the machine, as the user that runs it (paths it cannot read are one note, not drift). With `release` (a commit),
   kits on another release.
@@ -165,8 +229,13 @@ All report only, and none needs root. Options as in each script's header.
   - a kit's install record (the 3- and 6-column rows install-drift reads, and pc-agents' `sha256<TAB>path` rows);
   - a link to a file committed in a git checkout (one `git ls-files` per checkout);
   - a link into the distribution's own folders (`/usr`, `/lib`, but not `/usr/local`);
-  - a `tools` entry.
+  - a `tools` entry;
+  - a plain copy of a file committed at HEAD in one of the `sources` folders (folders in git checkouts, default
+    none; matched by content, git's own object id, so a renamed copy counts and an edited one does not).
 
+  A file named like a file committed at the top of a `sources` folder (its path there is the name) but with other
+  content is `drift` (warn): a copy that drifted. A file of that name deeper in the folder is another file. A
+  `sources` folder git cannot read is a `source-unreadable` note and gives no source.
   Anything else is one warning per entry:
   - `no-source`: put there by hand, with no review, tests or history;
   - `untracked`: in a checkout, but not committed;
@@ -182,6 +251,16 @@ All report only, and none needs root. Options as in each script's header.
   counts them; the local report names each one. The [machine move](../../docs/fork/machine-move.md) template starts
   from this list. Never fixes.
 
+- **reservations**: the memory reservations of the [heavy](../heavy/README.md) kit's `t3-capacity` gate
+  (`~/.config/t3-capacity/reserve.d`, or `reserveDir`), read by the kit itself (`t3-capacity --reservations`, so
+  the rules are the gate's own; `command`, default the kit's
+  `/usr/local/libexec/heavy/current/bin/t3-capacity`, never a user's wrapper). A reservation keeps memory back from
+  all other work, so one nobody remembers starves the machine: this is the daily reminder. Each active one is a
+  note with its end (`reservations.active`); one that ends within `soonDays` (2) is a warning
+  (`reservations.ending`), and so is one past its end (`reservations.expired`: it holds nothing, delete the line),
+  a line it cannot read (`ignored`, `unreadable`), a folder that no longer exists (`folder-missing`) and a file
+  written in the future (`file-time-future`). No heavy kit: one note. Each finding's `where` is the reservation
+  file, a machine path, so the issue only counts them; the local report names each one. Never fixes.
 - **review-tiers**: merged pull requests (last `days`, 7) of the project's own repository (`repo`; there is no
   option for another one) that had less review than their tier asks for. Without options it judges by the merge
   gate's own `review` block in the queue config (`queueConfig`, default `.github/pr-queue.json`, read from git at
@@ -194,7 +273,9 @@ All report only, and none needs root. Options as in each script's header.
   counted author whose first line starts with one of `waivers` (a person decided, at any time; anyone the queue
   counts for lenses can waive, the pull request's own author too). `exemptLabels`, `exemptAuthors`. Inline review
   comments are not read; a pull request with more than 100 files is judged at the top tier (with the gate's
-  `review` block: as critical).
+  `review` block: as critical). `lensNames` `"topics"` (default `"required"`): a project whose lens names are
+  topics, not duties, is judged by how many distinct reviews (a lens and its `reviewer:`) came before the merge, and
+  no name is required: two reviewers of one lens are two reviews, one reviewer's second round is one.
   Findings: `review-tiers.skipped` (warn) no lens at all before the merge; `review-tiers.short` lenses before the
   merge, but not the ones its tier asks for (warn at the top tier or critical, else info); `review-tiers.late`
   (info) the lenses before and after the merge together are enough: reviewing a pull request after its merge

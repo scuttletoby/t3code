@@ -318,9 +318,37 @@ function readProblem(body: string, narrow: boolean): string | null {
 /**
  * lens.Review.report_problem: [why, kind] for a look-alike (looksProblem), null otherwise. Blocks with the marker
  * (broken), or without it when readFindings sees an open finding (held: an older clean read must not win). Otherwise
- * no lens report (notLens): named, never blocking.
+ * no lens report (notLens): named, never blocking. Remembered by (prefix, body) up to MEMO_BODY_CHARS, as lens.memo;
+ * a body it throws on (PyTextError) is not remembered. Callers must not change the tuple it returns.
  */
 export function reportProblem(
+  body: string,
+  overridePrefix?: string,
+): [why: string, kind: ReportKind] | null {
+  let byBody = reportMemo.get(overridePrefix);
+  if (byBody === undefined) reportMemo.set(overridePrefix, (byBody = new Map()));
+  const known = byBody.get(body);
+  if (known !== undefined) return known;
+  const got = readReportProblem(body, overridePrefix);
+  reportMemoChars += body.length;
+  if (reportMemoChars > MEMO_BODY_CHARS) {
+    reportMemo.clear();
+    reportMemo.set(overridePrefix, byBody);
+    byBody.clear();
+    reportMemoChars = body.length;
+  }
+  byBody.set(body, got);
+  return got;
+}
+
+const MEMO_BODY_CHARS = 1 << 22;
+const reportMemo = new Map<
+  string | undefined,
+  Map<string, [why: string, kind: ReportKind] | null>
+>();
+let reportMemoChars = 0;
+
+function readReportProblem(
   body: string,
   overridePrefix?: string,
 ): [why: string, kind: ReportKind] | null {

@@ -9,6 +9,7 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   EnvironmentId,
   NodeId,
+  type OrchestratorMcpFailure,
   type OrchestratorMcpTarget,
   type OrchestrationV2ThreadProjection,
   ProjectId,
@@ -41,6 +42,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as SlotGate from "../slots/SlotGate.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
@@ -162,17 +164,18 @@ const parentProjection = (
   } as unknown as OrchestrationV2ThreadProjection;
 };
 
-const childProjection = {
-  thread: { id: childThreadId, title: "Child" },
-  runs: [],
-  contextTransfers: [],
-  messages: [],
-  subagents: [],
-  providerThreads: [],
-  providerTurns: [],
-  runtimeRequests: [],
-  turnItems: [],
-} as unknown as OrchestrationV2ThreadProjection;
+const childProjection = (modelSelection?: Dispatched["modelSelection"]) =>
+  ({
+    thread: { id: childThreadId, title: "Child", modelSelection },
+    runs: [],
+    contextTransfers: [],
+    messages: [],
+    subagents: [],
+    providerThreads: [],
+    providerTurns: [],
+    runtimeRequests: [],
+    turnItems: [],
+  }) as unknown as OrchestrationV2ThreadProjection;
 
 interface Dispatched {
   readonly modelSelection: {
@@ -201,10 +204,21 @@ const delegate = (input: {
   readonly pacer?: "real" | "untouched" | "absent" | "failing";
   readonly target?: OrchestratorMcpTarget;
   readonly disabledForProject?: ReadonlyArray<ProviderInstanceId>;
+  /** Instances whose project check dies, as the service does when its settings read fails. */
+  readonly projectCheckDies?: ReadonlyArray<ProviderInstanceId>;
   readonly retryOfAccepted?: boolean;
   /** The options the parent thread runs with (none by default). */
   readonly parentOptions?: ReadonlyArray<{ readonly id: string; readonly value: string }>;
   readonly runtimeMode?: RuntimeMode;
+  /** The tool called: `delegate_task` (default) or `create_threads` (one thread with a prompt). */
+  readonly tool?: "delegate_task" | "create_threads";
+  /** `create_threads`: how many threads with a prompt the call makes (1 by default). */
+  readonly threads?: number;
+  /**
+   * Per-account agent slot limits: the free slots of each account (an account not named has
+   * none). Absent: no slot gate. A start counts on its account until the test ends.
+   */
+  readonly accountSlots?: Partial<Record<ProviderInstanceId, number>>;
   readonly settingsUnreadable?: boolean;
   /** The parent project's folder; without it the project is not found. */
   readonly workspaceRoot?: string;
@@ -258,6 +272,37 @@ const delegate = (input: {
     const enabled = (instanceId: ProviderInstanceId) =>
       input.disabledForProject?.includes(instanceId) !== true;
     const pacer = input.pacer ?? "real";
+    const running = new Map<ProviderInstanceId, number>();
+    const slotGate =
+      input.accountSlots === undefined
+        ? Layer.empty
+        : Layer.mock(SlotGate.SlotGate)({
+            // Allowed only when every start of the call fits its account's free slots.
+            acquire: ({ targetInstanceId, alsoNeeds }) =>
+              Effect.sync(() => {
+                const needs = new Map<ProviderInstanceId, number>();
+                for (const id of [targetInstanceId, ...(alsoNeeds ?? [])]) {
+                  needs.set(id, (needs.get(id) ?? 0) + 1);
+                }
+                const fits = [...needs].every(
+                  ([id, count]) =>
+                    (running.get(id) ?? 0) + count <= (input.accountSlots?.[id] ?? 0),
+                );
+                if (!fits) {
+                  return {
+                    type: "refuse",
+                    message: "No free agent slot on that account.",
+                    refusal: { type: "unread", problem: "error" },
+                  } as const;
+                }
+                running.set(targetInstanceId, (running.get(targetInstanceId) ?? 0) + 1);
+                return { type: "allow", token: 1 } as const;
+              }),
+            // Every thread here has a prompt: each grant is a start that keeps counting (its run
+            // shows), so neither call gives the slot back.
+            started: () => Effect.void,
+            release: () => Effect.void,
+          });
     const layerPacer =
       pacer === "absent"
         ? Layer.empty
@@ -296,10 +341,16 @@ const delegate = (input: {
           Effect.succeed(
             threadId === parentThreadId
               ? parentProjection(dispatched.length > 0 ? [task] : [], input.parentOptions)
-              : childProjection,
+              : childProjection(dispatched.at(-1)?.modelSelection),
           ),
+        getThreadShell: () =>
+          Effect.succeed({
+            modelSelection: dispatched.at(-1)?.modelSelection ?? { instanceId: MAIN, model: MODEL },
+          } as never),
         isProviderInstanceEnabledForProject: ({ instanceId }) =>
-          Effect.succeed(enabled(instanceId)),
+          input.projectCheckDies?.includes(instanceId) === true
+            ? Effect.die(new Error("settings unreadable"))
+            : Effect.succeed(enabled(instanceId)),
         assertProviderInstanceEnabled: ({ projectId, instanceId }) =>
           enabled(instanceId)
             ? Effect.void
@@ -311,7 +362,9 @@ const delegate = (input: {
               ),
         dispatch: (command) =>
           Effect.sync(() => {
-            dispatched.push(command as unknown as Dispatched);
+            // `create_threads` creates the thread, then starts its run: the creation is the pick.
+            if (input.tool !== "create_threads" || command.type === "thread.create")
+              dispatched.push(command as unknown as Dispatched);
             return {
               sequence: 1,
               storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
@@ -388,6 +441,7 @@ const delegate = (input: {
           })
         : ServerSettings.layerTest(input.settings ?? {}),
       layerPacer,
+      slotGate,
     );
     const results = yield* Effect.gen(function* () {
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
@@ -403,13 +457,30 @@ const delegate = (input: {
           yield* TestClock.setTime(NOW_MS + atMs);
         }).pipe(
           Effect.andThen(
-            service.delegateTask(scope, {
-              task: "Review the change.",
-              ...(input.target === undefined ? {} : { target: input.target }),
-              ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
-              mode: "async",
-              clientRequestId: `usage-gate-${index + 1}`,
-            }),
+            (input.tool === "create_threads"
+              ? // Its reply has no note: the pick is read from the created thread.
+                service
+                  .createThreads(scope, {
+                    threads: Array.from({ length: input.threads ?? 1 }, () => ({
+                      prompt: "Review the change.",
+                      ...(input.target === undefined ? {} : { target: input.target }),
+                      ...(input.runtimeMode === undefined
+                        ? {}
+                        : { runtimeMode: input.runtimeMode }),
+                    })),
+                    clientRequestId: `usage-gate-${index + 1}`,
+                  })
+                  .pipe(Effect.as({}))
+              : service.delegateTask(scope, {
+                  task: "Review the change.",
+                  ...(input.target === undefined ? {} : { target: input.target }),
+                  ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
+                  mode: "async",
+                  clientRequestId: `usage-gate-${index + 1}`,
+                })) as Effect.Effect<
+              { readonly usagePacingNote?: string | undefined },
+              OrchestratorMcpFailure
+            >,
           ),
           Effect.result,
         ),
@@ -617,6 +688,19 @@ describe("OrchestratorMcpService usage pacing gate", () => {
         "No other account of this provider can run it (codex-second has room, but this project turned it off).",
       );
       assert.deepStrictEqual(dispatched, []);
+    }),
+  );
+
+  it.effect("enforce, ahead: a project check that cannot read the settings runs as asked", () =>
+    Effect.gen(function* () {
+      const { result, dispatched } = yield* delegate({
+        settings: enforce,
+        providers: [main(60), second(10)],
+        projectCheckDies: [SECOND],
+      });
+      assert.isTrue(result._tag === "Success");
+      assert.strictEqual(textOf(result), "");
+      assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: MAIN, model: MODEL });
     }),
   );
 
@@ -1588,6 +1672,19 @@ describe("OrchestratorMcpService account order", () => {
     }),
   );
 
+  it.effect("a project check that cannot read the settings moves nothing", () =>
+    Effect.gen(function* () {
+      const { result, dispatched } = yield* delegate({
+        settings: order(SECOND, THIRD),
+        providers: [main(100), second(10), third(10)],
+        projectCheckDies: [SECOND],
+      });
+      assert.isTrue(result._tag === "Success");
+      assert.strictEqual(textOf(result), "");
+      assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: MAIN, model: MODEL });
+    }),
+  );
+
   it.effect("a project's own order replaces the server's for that project's tasks", () =>
     Effect.gen(function* () {
       // The server's order names codex-second; the project's names codex-third only.
@@ -1638,14 +1735,267 @@ describe("OrchestratorMcpService account order", () => {
 
   it.effect("with the pacing gate on too, both notes are in the reply", () =>
     Effect.gen(function* () {
-      // The order moves the task to codex-second; the gate then finds it ahead and moves it on.
+      // The order moves the task to codex-second; the gate then finds it ahead and moves it on to
+      // the next account in the order.
       const { result, dispatched } = yield* delegate({
-        settings: { ...order(SECOND), usagePacingGate: "enforce" },
+        settings: { ...order(SECOND, THIRD), usagePacingGate: "enforce" },
         providers: [main(100), second(70), third(10)],
       });
       assert.include(textOf(result), "Account order: codex is at its limit");
       assert.include(textOf(result), "Usage pacing: codex-second is ahead of its usage pace");
       assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: THIRD, model: MODEL });
+    }),
+  );
+
+  it.effect("the pacing gate never moves a task past the server's order (#881)", () =>
+    Effect.gen(function* () {
+      // codex-third has room but is not in the order: the task is held, not moved there.
+      const { result, dispatched } = yield* delegate({
+        settings: { ...order(SECOND), usagePacingGate: "enforce" },
+        providers: [main(100), second(70), third(10)],
+      });
+      assert.isTrue(result._tag === "Failure");
+      assert.include(textOf(result), "No other account in the account order has room.");
+      assert.notInclude(textOf(result), "codex-third");
+      assert.strictEqual(dispatched.length, 0);
+    }),
+  );
+
+  it.effect("the pacing gate moves a task only within its project's own order (#881)", () =>
+    Effect.gen(function* () {
+      // Most room is on codex-second, which only the server's order names.
+      const projectOrder = (accountOrder: ReadonlyArray<ProviderInstanceId>) => ({
+        ...order(SECOND),
+        usagePacingGate: "enforce" as const,
+        projectSettingsOverrides: { [projectId]: { accountOrder } },
+      });
+      const moved = yield* delegate({
+        settings: projectOrder([THIRD]),
+        providers: [main(60), second(10), third(40)],
+      });
+      assert.include(textOf(moved.result), "runs on codex-third");
+      assert.deepStrictEqual(moved.dispatched[0]?.modelSelection, {
+        instanceId: THIRD,
+        model: MODEL,
+      });
+      // A project's empty order: nothing moves, by the order or by the pacing gate.
+      const kept = yield* delegate({
+        settings: projectOrder([]),
+        providers: [main(60), second(10), third(40)],
+      });
+      assert.isTrue(kept.result._tag === "Failure");
+      assert.include(textOf(kept.result), "No other account in the account order has room.");
+      assert.strictEqual(kept.dispatched.length, 0);
+    }),
+  );
+
+  it.effect("an order of only another provider's accounts: the gate moves as before (#881)", () =>
+    Effect.gen(function* () {
+      // The server's order lists only Claude accounts; this Codex task is ahead on codex.
+      const claudeA = ProviderInstanceId.make("claude_a");
+      const claudeB = ProviderInstanceId.make("claude_b");
+      const claude = (instanceId: ProviderInstanceId, email: string): ServerProvider => ({
+        ...provider(instanceId, email, [weekly(1)]),
+        driver: ProviderDriverKind.make("claudeAgent"),
+      });
+      const providers = [
+        main(60),
+        second(40),
+        third(10),
+        claude(claudeA, "a@example.com"),
+        claude(claudeB, "b@example.com"),
+      ];
+      const { result, dispatched } = yield* delegate({
+        settings: { ...order(claudeA, claudeB), usagePacingGate: "enforce" },
+        providers,
+      });
+      assert.include(textOf(result), "runs on codex-third, which has room");
+      assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: THIRD, model: MODEL });
+      // A project's explicit empty order still means "never move", whatever the server's order.
+      const kept = yield* delegate({
+        settings: {
+          ...order(claudeA, claudeB),
+          usagePacingGate: "enforce",
+          projectSettingsOverrides: { [projectId]: { accountOrder: [] } },
+        },
+        providers,
+      });
+      assert.isTrue(kept.result._tag === "Failure");
+      assert.include(textOf(kept.result), "No other account in the account order has room.");
+      assert.strictEqual(kept.dispatched.length, 0);
+    }),
+  );
+
+  it.effect("with no order anywhere, the pacing gate moves a task as before (#881)", () =>
+    Effect.gen(function* () {
+      const { result, dispatched } = yield* delegate({
+        settings: { usagePacingGate: "enforce" },
+        providers: [main(60), second(40), third(10)],
+      });
+      assert.include(textOf(result), "runs on codex-third, which has room");
+      assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: THIRD, model: MODEL });
+    }),
+  );
+});
+
+describe("OrchestratorMcpService account order, create_threads", () => {
+  const order = (...ids: ReadonlyArray<ProviderInstanceId>) => ({ accountOrder: ids });
+  const create = (input: Omit<Parameters<typeof delegate>[0], "tool">) =>
+    delegate({ ...input, tool: "create_threads" });
+  const created = (dispatched: ReadonlyArray<Dispatched>) => {
+    assert.strictEqual(dispatched.length, 1, "one thread is created");
+    return dispatched[0]?.modelSelection;
+  };
+
+  it.effect("account full: the thread starts on the first account in the order with room", () =>
+    Effect.gen(function* () {
+      // The order wins over room: codex-second has more, but codex-third comes first.
+      const { result, dispatched } = yield* create({
+        settings: order(MAIN, THIRD, SECOND),
+        providers: [main(100), second(10), third(50)],
+      });
+      assert.strictEqual(result._tag, "Success");
+      assert.deepStrictEqual(created(dispatched), { instanceId: THIRD, model: MODEL });
+    }),
+  );
+
+  it.effect("account with room, or no order: the thread starts where it would have", () =>
+    Effect.gen(function* () {
+      const room = yield* create({
+        settings: order(MAIN, SECOND),
+        providers: [main(90), second(10)],
+      });
+      assert.deepStrictEqual(created(room.dispatched), { instanceId: MAIN, model: MODEL });
+      const none = yield* create({ providers: [main(100), second(10)] });
+      assert.deepStrictEqual(created(none.dispatched), { instanceId: MAIN, model: MODEL });
+    }),
+  );
+
+  it.effect("all accounts full or unknown: the thread starts as asked", () =>
+    Effect.gen(function* () {
+      const { result, dispatched } = yield* create({
+        settings: order(SECOND, THIRD),
+        providers: [
+          main(100),
+          second(100),
+          {
+            ...third(10),
+            usageLimits: { checkedAt: at(-120 * MINUTE), windows: [weekly(10)] },
+          },
+        ],
+      });
+      assert.strictEqual(result._tag, "Success");
+      assert.deepStrictEqual(created(dispatched), { instanceId: MAIN, model: MODEL });
+    }),
+  );
+
+  it.effect("an instance the caller named is never moved by the order", () =>
+    Effect.gen(function* () {
+      const { dispatched } = yield* create({
+        settings: order(MAIN, SECOND),
+        providers: [main(100), second(10)],
+        target: { providerInstanceId: MAIN },
+      });
+      assert.deepStrictEqual(created(dispatched), { instanceId: MAIN, model: MODEL });
+    }),
+  );
+
+  it.effect("never moves to an account the project turned off", () =>
+    Effect.gen(function* () {
+      const { dispatched } = yield* create({
+        settings: order(SECOND, THIRD),
+        providers: [main(100), second(10), third(10)],
+        disabledForProject: [SECOND],
+      });
+      assert.deepStrictEqual(created(dispatched), { instanceId: THIRD, model: MODEL });
+    }),
+  );
+
+  it.effect("never moves to an account that cannot run the thread's runtime mode", () =>
+    Effect.gen(function* () {
+      const { dispatched } = yield* create({
+        settings: order(SECOND, THIRD),
+        providers: [main(100), second(10, ["approval-required"]), third(10)],
+      });
+      assert.deepStrictEqual(created(dispatched), { instanceId: THIRD, model: MODEL });
+    }),
+  );
+
+  it.effect("a project's own order replaces the server's", () =>
+    Effect.gen(function* () {
+      const { dispatched } = yield* create({
+        settings: {
+          ...order(SECOND),
+          projectSettingsOverrides: { [projectId]: { accountOrder: [THIRD] } },
+        },
+        providers: [main(100), second(10), third(50)],
+      });
+      assert.deepStrictEqual(created(dispatched), { instanceId: THIRD, model: MODEL });
+    }),
+  );
+
+  // The whole-batch slot check counts every thread with a prompt on the account the order moves
+  // it to, decided once before the check (per-account slot limits; the parent's account is spent).
+  it.effect("a batch the order moves fits its slots there: every thread is created", () =>
+    Effect.gen(function* () {
+      const { result, dispatched } = yield* create({
+        settings: order(MAIN, SECOND),
+        providers: [main(100), second(10)],
+        threads: 2,
+        accountSlots: { [SECOND]: 2 },
+      });
+      assert.strictEqual(result._tag, "Success");
+      assert.deepStrictEqual(
+        dispatched.map((command) => command.modelSelection.instanceId),
+        [SECOND, SECOND],
+      );
+    }),
+  );
+
+  it.effect("a batch the order moves that does not fit there: no thread is created", () =>
+    Effect.gen(function* () {
+      const { result, dispatched } = yield* create({
+        settings: order(MAIN, SECOND),
+        providers: [main(100), second(10)],
+        threads: 2,
+        accountSlots: { [MAIN]: 1, [SECOND]: 1 },
+      });
+      assert.strictEqual(result._tag, "Failure");
+      assert.include(textOf(result), "No thread was created");
+      assert.strictEqual(dispatched.length, 0, "nothing is created half-way");
+    }),
+  );
+
+  it.effect("no order: a batch is counted where it asks to run, as before", () =>
+    Effect.gen(function* () {
+      const fits = yield* create({
+        providers: [main(100), second(10)],
+        threads: 2,
+        accountSlots: { [MAIN]: 2 },
+      });
+      assert.strictEqual(fits.result._tag, "Success");
+      assert.deepStrictEqual(
+        fits.dispatched.map((command) => command.modelSelection.instanceId),
+        [MAIN, MAIN],
+      );
+      const full = yield* create({
+        providers: [main(100), second(10)],
+        threads: 2,
+        accountSlots: { [MAIN]: 1, [SECOND]: 2 },
+      });
+      assert.include(textOf(full.result), "No thread was created");
+      assert.strictEqual(full.dispatched.length, 0);
+    }),
+  );
+
+  it.effect("a retry of an accepted creation keeps the account it was created on", () =>
+    Effect.gen(function* () {
+      const { dispatched } = yield* create({
+        settings: order(SECOND),
+        providers: [main(100), second(10)],
+        retryOfAccepted: true,
+      });
+      assert.deepStrictEqual(created(dispatched), { instanceId: MAIN, model: MODEL });
     }),
   );
 });

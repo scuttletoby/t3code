@@ -195,14 +195,44 @@ A blob-less clone (file contents download on demand) at DIR/NAME; DIR is $FORK_W
 is URL, else $FORK_CLONE_REPO, else the origin of the checkout you are in. BRANCH: checked out when the remote has it,
 else made from the remote's default branch. With a pnpm-lock.yaml: when another clone in DIR has the same lockfile
 and its own installed node_modules, the install is offline from the package store those use (seconds); else one
-install. Run again: a clone of the same repository at DIR/NAME is fetched and reused; its checked-out branch is
-fast-forwarded to the remote's when it has no uncommitted changes and no commits of its own (else it is left as it
-was, with a note); the install runs again when it did not finish or when pnpm-lock.yaml is not the one installed. A
-folder that is something else is never touched. A clone stopped half-way is made again."""
+install, with vp, else pnpm, else corepack's pnpm. Run again: a clone of the same repository at DIR/NAME is fetched
+and reused; its checked-out branch is fast-forwarded to the remote's when it has no uncommitted changes and no commits
+of its own (else it is left as it was, with a note); the install runs again when it did not finish or when
+pnpm-lock.yaml is not the one installed. A folder that is something else is never touched. A clone stopped half-way
+is made again."""
 
 
-def _install_cmd():
-    return ['vp', 'install', '--frozen-lockfile'] if shutil.which('vp') else ['pnpm', 'install', '--frozen-lockfile']
+# corepack: never a download prompt (it would wait for an answer no one gives)
+COREPACK = ['env', 'COREPACK_ENABLE_DOWNLOAD_PROMPT=0', 'corepack', 'pnpm']
+NO_INSTALLER = 'none of vp, pnpm or corepack is on PATH: install Node.js (it brings corepack) or pnpm'
+
+
+def installer():
+    """The command that installs a checkout's packages: vp, else pnpm, else corepack's pnpm; None when none is on
+    PATH. The one place the kit picks it (fork-clone's install, and fork-precheck's vp when vp is not on PATH)."""
+    if shutil.which('vp'):
+        return ['vp']
+    if shutil.which('pnpm'):
+        return ['pnpm']
+    return list(COREPACK) if shutil.which('corepack') else None
+
+
+def vp_cmd(top):
+    """vp for fork-precheck: on PATH, else the checkout's own (node_modules/.bin/vp, the vite-plus devDependency an
+    install puts there); (None, why) when neither is there."""
+    if shutil.which('vp'):
+        return ['vp'], None
+    own = os.path.join(top, 'node_modules', '.bin', 'vp')
+    if os.path.isfile(own) and os.access(own, os.X_OK):
+        return [own], None
+    inst = installer()
+    return None, (f'vp is not on PATH and not installed in {top}/node_modules: ' +
+                  (f'run `{shown(inst)} install` there' if inst else NO_INSTALLER))
+
+
+def shown(cmd):
+    """A command as a person types it (corepack's without the env prefix)."""
+    return ' '.join(cmd[2:] if cmd[:2] == COREPACK[:2] else cmd)
 
 
 def same_lock_sibling(work, dest):
@@ -236,7 +266,11 @@ def _install(prog, work, dest):
         _say(prog, f'{mods} is a link to {os.readlink(mods)}: an install would write into that clone; remove the '
                    'link and run fork-clone again', err=True)
         return None
-    sib, cmd = same_lock_sibling(work, dest), _install_cmd()
+    inst = installer()
+    if inst is None:
+        _say(prog, f'cannot install the dependencies: {NO_INSTALLER}; then run fork-clone again', err=True)
+        return None
+    sib, cmd = same_lock_sibling(work, dest), inst + ['install', '--frozen-lockfile']
     started = time.monotonic()
     if sib:
         code, _, err = _run(cmd + ['--offline'], cwd=dest, capture=False)
@@ -245,7 +279,7 @@ def _install(prog, work, dest):
         _say(prog, f'note: the offline install failed (exit {code}): installing online')
     code, _, _ = _run(cmd, cwd=dest, capture=False)
     if code != 0:
-        _say(prog, f'{" ".join(cmd)} failed (exit {code}): run fork-clone again to retry', err=True)
+        _say(prog, f'{shown(cmd)} failed (exit {code}): run fork-clone again to retry', err=True)
         return None
     return f'installed ({time.monotonic() - started:.0f} s)'
 
@@ -410,6 +444,7 @@ TEST_FILE = re.compile(r'\.test\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py|sh)$')
 NODE_TEST_DIRS = ('.github/', 'fork-ci/', 'fork-kit/')   # node --test there (the fork's runner); vitest elsewhere
 SOURCE_EXT = ('.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py', '.sh')
 PRECHECK_USAGE = """usage: fork-precheck [--base REF] [--no-tests] [--no-fork-checks] [--kind KIND]
+       fork-precheck --push [--base REF]
 
 In a checkout: the files changed against REF (default the remote's default branch, fetched first; the base's commit
 and age are printed), from its merge-base: commits, staged, unstaged and new files; deleted ones skipped) are
@@ -418,20 +453,33 @@ runs them (.github/workflows/fork-checks.yml at REF, with REF's scripts): the sc
 and the seam check, on the commits from the merge-base to HEAD (uncommitted changes are not in them); only a failing
 check's lines are printed. Then the test files the change touches (changed test files, and each changed source file's
 own NAME.test.* beside it, else in the nearest tests/ folder: its own folder's, then each one above) run, once the
-machine's capacity check (t3-capacity [--kind KIND], where it is installed) says OK. *.test.py: python3 -B;
+machine's capacity check (t3-capacity [--kind KIND], where it is installed) says OK, each as a heavy job (heavy
+--kind test) where the machine file's ruleGuard.testJobs is on. *.test.py: python3 -B;
 *.test.sh: bash;
 *.test.{js,cjs,mjs} under .github/, fork-ci/ or fork-kit/: node --test; other *.test.*: vp test run.
 --no-fork-checks skips the fork checks (a repository without them; a missing check otherwise fails).
 Exit 0: all passed; 1: a step failed (each step still runs; also when the capacity check then said NOT OK); 2: a
 wrong call, not a checkout, or the capacity check could not answer (any exit but 0 or 1, as a t3-capacity that takes
 no --kind gives) when nothing had failed; 3: the capacity check said NOT OK and nothing had failed (fmt, lint and
-the fork checks ran, no test did: run it again later)."""
+the fork checks ran, no test did: run it again later).
+--push: the step before every push (docs/fork/agent-rules.md), the cheap checks CI would otherwise fail: it fetches
+REF first when it is a remote branch (origin/main; a failed fetch fails), then checks the committed changes only
+(what the push sends): vp fmt --check (it writes nothing), vp lint and the fork checks; no tests. A checked file with
+uncommitted changes fails (fmt and lint read the working tree). For a stacked pull request, --base its base branch.
+Exit 1: CI would be red, do not push."""
 
-# The fork checks fork-checks.yml runs on every pull request (37 of 40 "Fork checks" reds were one of these). Each
-# runs from REF's script with the arguments of REF's workflow step: "$NAME" words come from the step's env (CI's
-# names for the default branch, the base and the head) or from the workflow's own env lines (UPSTREAM_FILES).
-FORK_CHECKS = (('schema', 'fork-schema-check.cjs'), ('upstream-files', 'fork-upstream-files-check.cjs'),
-               ('seam', 'fork-seam-check.cjs'))
+# The fork checks fork-checks.yml runs on every pull request (37 of 40 "Fork checks" reds were one of these): every
+# step of REF's workflow whose run: line is `node .github/scripts/fork-NAME[-check].cjs WORDS` (the workflow is the
+# one list; `node --test` is not such a line), named NAME. Each runs from REF's script with the words of its step:
+# "$NAME" words come from CI's names for the default branch, the base and the head, or from the workflow's own env
+# lines (UPSTREAM_FILES). Fails closed: any other line naming such a script (a `run: |` block, a quoted run:, a
+# second command on the line) means the checks cannot run as CI does, so none is skipped unseen.
+# Limits: env lines are read across the whole file, first one wins (no step sets a name another step sets
+# differently today); a step's if: is not read (a step CI skips would still run here: a false red, never a false
+# green).
+FORK_CHECK_STEP = re.compile(r'^\s+(?:- )?run: node \.github/scripts/(fork-([\w.-]+?)(?:-check)?\.cjs)((?: .*)?)$')
+FORK_CHECK_SCRIPT = re.compile(r'\.github/scripts/fork-[\w.-]+\.cjs')
+SHELL_SYNTAX = re.compile(r'[;&|<>`()]|[$][(]')
 FORK_CHECKS_WORKFLOW = '.github/workflows/fork-checks.yml'
 FORK_SCRIPTS = '.github/scripts/'
 LOCAL_REQUIRE = re.compile(r'require\(\s*["\']\./([^"\']+)["\']\s*\)')
@@ -452,13 +500,21 @@ def fork_check_commands(top, ref, values, tmp):
     env = dict(values)
     for m in re.finditer(r'^\s+([A-Z_]+): (?![$][{])(.+?)\s*$', wf, re.M):
         env.setdefault(m[1], m[2])
-    cmds = []
-    for name, script in FORK_CHECKS:
-        m = re.search(r'^\s+run: node ' + re.escape(FORK_SCRIPTS + script) + r'((?: .*)?)$', wf, re.M)
-        if not m:
-            return None, f'{FORK_CHECKS_WORKFLOW} in {ref} runs no {script}: the {name} check cannot run as CI does'
+    cmds, steps = [], []
+    for n, line in enumerate(wf.splitlines(), 1):
+        named = [m for m in FORK_CHECK_SCRIPT.findall(line) if not m.endswith('.test.cjs')]
+        if not named or line.lstrip().startswith('#'):
+            continue
+        m = FORK_CHECK_STEP.match(line)
+        if not m or len(named) > 1 or SHELL_SYNTAX.search(m[3]):
+            return None, (f'{FORK_CHECKS_WORKFLOW} in {ref}, line {n}: {named[0]} is not in a one-line '
+                          f'`run: node {named[0]} WORDS` step: the fork checks cannot run as CI does')
+        steps.append(m.groups())
+    if not steps:
+        return None, f'{FORK_CHECKS_WORKFLOW} in {ref} runs no node {FORK_SCRIPTS}fork-*.cjs check: none can run as CI does'
+    for script, name, rest in steps:
         try:
-            words = shlex.split(m[1])
+            words = shlex.split(rest)
         except ValueError as e:
             return None, f'{FORK_CHECKS_WORKFLOW} in {ref}: the {script} step cannot be read: {e}'
         argv = []
@@ -519,13 +575,16 @@ def fork_checks(prog, top, base):
         shutil.rmtree(tmp, True)
 
 
-def changed_files(top, base):
+def changed_files(top, base, committed=False):
+    """The files changed against base's merge-base: commits, staged, unstaged and new files; committed: the commits'
+    only (what a push sends). Deleted files are left out."""
     code, mb, err = _run([GIT, '-C', top, 'merge-base', base, 'HEAD'], timeout=30)
     if code != 0:
         return None, f'no merge-base with {base}: {err.strip()[:200]}'
     files = []
-    for cmd in (['diff', '--name-only', '-z', '--diff-filter=ACMR', mb.strip()],
-                ['ls-files', '-z', '--others', '--exclude-standard']):
+    for cmd in ((['diff', '--name-only', '-z', '--diff-filter=ACMR', mb.strip(), 'HEAD'],) if committed else
+                (['diff', '--name-only', '-z', '--diff-filter=ACMR', mb.strip()],
+                 ['ls-files', '-z', '--others', '--exclude-standard'])):
         code, out, err = _run([GIT, '-C', top, *cmd], timeout=60)
         if code != 0:
             return None, err.strip()[:200]
@@ -563,7 +622,7 @@ def touched_tests(top, files):
     return tests
 
 
-def test_commands(tests):
+def test_commands(tests, vp=('vp',)):
     vitest, cmds = [], []
     for t in tests:
         ext = TEST_FILE.search(t)[1]
@@ -575,12 +634,44 @@ def test_commands(tests):
             cmds.append(['node', '--test', t])
         else:
             vitest.append(t)
-    return ([['vp', 'test', 'run', *vitest]] if vitest else []) + cmds
+    return ([[*vp, 'test', 'run', *vitest]] if vitest else []) + cmds
+
+
+def test_job():
+    """The words before a test command (#1538): `heavy --kind K --mb N --` where the machine file's
+    ruleGuard.testJobs is on (heavy works for this machine's agents), [] where it is off, None where it is on and no
+    heavy is on PATH (the tests do not run: never bare)."""
+    from agent_guards import config
+    settings, _problem = config.load('ruleGuard')
+    if not settings['testJobs']:
+        return []
+    heavy = shutil.which('heavy')
+    return [heavy, '--kind', settings['testKind'], '--mb', str(settings['testMb']), '--'] if heavy else None
+
+
+def fetch_base(prog, top, base, push=False):
+    """The default base, and --push's: fetched when it names a remote's branch (origin/main), so the merge-base, the
+    fork checks' default branch and their scripts are the remote's now, as CI's are. A fetch that fails is a note
+    (the last fetch is used), or under --push a failure (returned False): a stale base is what the fetch is for."""
+    code, remotes, _ = _run([GIT, '-C', top, 'remote'], timeout=10)
+    remote, _, branch = base.partition('/')
+    if code != 0 or not branch or remote not in remotes.split():
+        return True
+    code, _, err = _run([GIT, '-C', top, 'fetch', '-q', '--no-tags', remote,
+                         f'+refs/heads/{branch}:refs/remotes/{remote}/{branch}'], timeout=120)
+    if code != 0:
+        why = (err.strip().splitlines() or [f'exit {code}'])[-1][:200]
+        if push:
+            _say(prog, f'cannot fetch {base} ({why}): the checks run against it as last fetched, which CI would not',
+                 err=True)
+            return False
+        _say(prog, f'note: cannot fetch {base} ({why}): it is as last fetched')
+    return True
 
 
 def precheck(argv):
     prog = 'fork-precheck'
-    args, base, tests_on, kind, fork_on = list(argv), None, True, None, True
+    args, base, tests_on, kind, fork_on, push, fetch = list(argv), None, True, None, True, False, False
     while args:
         a = args.pop(0)
         if a in ('-h', '--help'):
@@ -592,6 +683,8 @@ def precheck(argv):
             kind = args.pop(0)
         elif a == '--no-tests':
             tests_on = False
+        elif a == '--push':
+            push, tests_on = True, False
         elif a == '--no-fork-checks':
             fork_on = False
         else:
@@ -605,16 +698,12 @@ def precheck(argv):
     if not base:
         code, head, _ = _run([GIT, '-C', top, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], timeout=10)
         base = head.strip() if code == 0 and head.strip() else 'origin/main'
-        name = base.split('/', 1)[1]
-        code, _, err = _run([GIT, '-C', top, 'fetch', '-q', 'origin', f'+refs/heads/{name}:refs/remotes/{base}'],
-                            timeout=120)
-        if code != 0:
-            _say(prog, f'note: cannot fetch {base} ({(err.strip().splitlines() or [f"exit {code}"])[-1][:200]}): '
-                       'it is as last fetched')
+        fetch = True
+    fetched = fetch_base(prog, top, base, push) if fetch or push else True
     code, when, _ = _run([GIT, '-C', top, 'log', '-1', '--format=%h, committed %cr', base, '--'], timeout=10)
     if code == 0 and when.strip():
         _say(prog, f'base {base}: {when.strip()}')
-    files, problem = changed_files(top, base)
+    files, problem = changed_files(top, base, committed=push)
     if files is None:
         _say(prog, problem, err=True)
         return 2
@@ -623,16 +712,35 @@ def precheck(argv):
         return 0
     _say(prog, f'{len(files)} changed file(s) against {base}')
     paths = [f if not f.startswith('-') else f'./{f}' for f in files]
-    failed = []
-    for step in (['vp', 'fmt', '--no-error-on-unmatched-pattern'], ['vp', 'lint', '--no-error-on-unmatched-pattern']):
-        _say(prog, ' '.join(step[:2]))
-        code, _, _ = _run(step + paths, cwd=top, capture=False)
-        if code != 0:
-            failed.append(f'{step[1]} (exit {code})')
+    failed, differ = ([] if fetched else [f'base fetch ({base})']), []
+    if push:     # fmt and lint read the files on disk: a checked file that differs from HEAD is not what is pushed
+        code, out, err = _run([GIT, '-C', top, 'diff', '--name-only', '-z', 'HEAD', '--', *paths], timeout=60)
+        differ = [f for f in out.split('\0') if f] if code == 0 else None
+        if differ is None:
+            _say(prog, f'cannot compare the checked files with HEAD: {err.strip()[:200]}', err=True)
+            failed.append('uncommitted changes (unknown)')
+        elif differ:
+            _say(prog, f'{len(differ)} checked file(s) differ from the commit ({", ".join(differ[:5])}'
+                       f'{", ..." if len(differ) > 5 else ""}): fmt and lint read the working tree, the push sends '
+                       'the commit; commit or undo them, then run again', err=True)
+            failed.append(f'uncommitted changes to {len(differ)} checked file(s)')
+    vp, why = vp_cmd(top)
+    if vp is None:
+        _say(prog, why, err=True)
+        failed.append('fmt and lint (no vp)')
+    else:
+        fmt = vp + (['fmt', '--check'] if push else ['fmt'])
+        for label, step in (('fmt check' if push else 'fmt', fmt), ('lint', vp + ['lint'])):
+            _say(prog, ' '.join(step))
+            code, _, _ = _run(step + ['--no-error-on-unmatched-pattern'] + paths, cwd=top, capture=False)
+            if code != 0:
+                failed.append(f'{label} (exit {code})')
+    code, dirty, _ = _run([GIT, '-C', top, 'status', '--porcelain', '--untracked-files=no'], timeout=60)
+    if push and not differ and code == 0 and dirty.strip():
+        _say(prog, 'note: uncommitted changes to other files are not in the push and not checked')
     if fork_on:
-        _say(prog, 'fork checks (schema, upstream files, seams; commits to HEAD)')
-        code, dirty, _ = _run([GIT, '-C', top, 'status', '--porcelain', '--untracked-files=no'], timeout=60)
-        if code == 0 and dirty.strip():
+        _say(prog, 'fork checks (fork-checks.yml\'s node steps; commits to HEAD)')
+        if not push and code == 0 and dirty.strip():
             _say(prog, 'note: uncommitted changes are not in the fork checks (they read commits, as CI does)')
         failed += fork_checks(prog, top, base)
     tests = touched_tests(top, files) if tests_on else []
@@ -661,16 +769,23 @@ def precheck(argv):
             _say(prog, f'capacity check: {last}')
         else:
             _say(prog, 'note: no t3-capacity on this machine: the tests run without a capacity check')
-        for cmd in test_commands(tests):
+        job = test_job()
+        if job is None:
+            failed.append(f'the {len(tests)} test file(s) did not run: this machine runs agents\' tests as heavy jobs '
+                          '(ruleGuard.testJobs) and no `heavy` is on PATH; they never run bare')
+        for cmd in test_commands(tests, vp or ['vp']) if job is not None else []:
+            cmd = job + cmd
             _say(prog, ' '.join(cmd))
             code, _, _ = _run(cmd, cwd=top, capture=False)
             if code != 0:
-                failed.append(f'{" ".join(cmd)} (exit {code})')
+                failed.append(f'{" ".join(cmd)} (exit {code}' + (': heavy gave up waiting for memory, heavy.slice is '
+                                                                 'full; run it again later' if job and code == 76
+                                                                 else '') + ')')
     elif tests_on:
         _say(prog, 'no test file is touched by the change')
     if failed:
         _say(prog, 'FAILED: ' + '; '.join(failed))
         return 1
-    done = 'fmt, lint' + (', fork checks' if fork_on else '')
+    done = ('fmt check' if push else 'fmt') + ', lint' + (', fork checks' if fork_on else '')
     _say(prog, f'OK: {done}' + (f' and {len(tests)} test file(s)' if tests else ''))
     return 0

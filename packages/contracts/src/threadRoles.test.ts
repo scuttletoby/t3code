@@ -10,7 +10,13 @@ import {
   ServerSettings,
   ServerSettingsPatch,
 } from "./settings.ts";
-import { EMPTY_THREAD_ROLES, ThreadRolesFromSettingsFile } from "./threadRoles.ts";
+import {
+  EMPTY_THREAD_ROLES,
+  type ThreadRoleSubject,
+  ThreadRolesFromSettingsFile,
+  threadRoleProblem,
+  threadRoleTitle,
+} from "./threadRoles.ts";
 
 const decodeServer = Schema.decodeUnknownSync(ServerSettings);
 const encodeServer = Schema.encodeSync(ServerSettings);
@@ -28,10 +34,18 @@ describe("threadRoles in the server's settings file", () => {
   });
 
   it("reads a good value as written, and writes it back the same", () => {
-    const roles = { assistant: "thread-a", orchestrators: { "project-1": "thread-o" } };
-    const settings = decodeServer({ threadRoles: roles });
-    expect(settings.threadRoles).toEqual(roles);
-    expect(encodeServer(settings).threadRoles).toEqual(roles);
+    for (const roles of [
+      { assistant: "thread-a", orchestrators: { "project-1": "thread-o" } },
+      {
+        assistant: null,
+        orchestrators: { "project-1": "thread-o" },
+        subOrchestrators: { "thread-s": "thread-o" },
+      },
+    ]) {
+      const settings = decodeServer({ threadRoles: roles });
+      expect(settings.threadRoles).toEqual(roles);
+      expect(encodeServer(settings).threadRoles).toEqual(roles);
+    }
   });
 
   it("drops a bad entry alone and keeps the rest of the file", () => {
@@ -47,13 +61,26 @@ describe("threadRoles in the server's settings file", () => {
           "": "thread-x",
           "project-5": null,
         },
+        subOrchestrators: { "thread-s": "thread-o", "thread-t": 9, " ": "thread-o" },
       },
     });
     expect(settings.enableAgentBrowserAccess).toBe(false);
     expect(settings.threadRoles).toEqual({
       assistant: "thread-a",
       orchestrators: { "project-1": "thread-o" },
+      subOrchestrators: { "thread-s": "thread-o" },
     });
+  });
+
+  it("keeps a key it does not know as written, so a save here never drops a newer server's role", () => {
+    const threadRoles = {
+      assistant: "thread-a",
+      orchestrators: { "project-1": "thread-o" },
+      laterRoles: { "thread-l": { kind: "x" } },
+    };
+    const settings = decodeServer({ threadRoles });
+    expect(settings.threadRoles).toEqual(threadRoles);
+    expect(encodeServer(settings).threadRoles).toEqual(threadRoles);
   });
 
   it("reads a bad assistant as none and keeps the orchestrators", () => {
@@ -86,6 +113,11 @@ describe("threadRoles in a save's patch", () => {
         threadRoles: { orchestrators: { "project-1": "thread-o", "project-2": null } },
       }).threadRoles,
     ).toEqual({ orchestrators: { "project-1": "thread-o", "project-2": null } });
+    expect(
+      decodePatch({
+        threadRoles: { subOrchestrators: { "thread-s": "thread-o", "thread-t": null } },
+      }).threadRoles,
+    ).toEqual({ subOrchestrators: { "thread-s": "thread-o", "thread-t": null } });
   });
 
   it("refuses a bad id instead of dropping it", () => {
@@ -95,6 +127,7 @@ describe("threadRoles in a save's patch", () => {
       { orchestrators: { "project-1": "" } },
       { orchestrators: { "project-1": 7 } },
       { orchestrators: { "": "thread-o" } },
+      { subOrchestrators: { "thread-s": "" } },
       "thread-a",
     ]) {
       expect(() => decodePatch({ threadRoles })).toThrow();
@@ -134,5 +167,63 @@ describe("threadRoles as the settings writer saves it", () => {
       expect(encoded).toEqual(sparse);
       expect(decodeRoles(encoded)).toEqual({ ...EMPTY_THREAD_ROLES, ...sparse });
     }
+  });
+});
+
+// The one rule the calm sidebar, its Settings list and the assistant's t3_thread_roles all read.
+describe("whether a role pointer's thread holds the role now", () => {
+  const WHEN = "2026-11-28T00:00:00.000Z";
+  const topLevel = { rootThreadId: "t", parentThreadId: null, relationshipToParent: null } as never;
+  const thread = (changes: Partial<ThreadRoleSubject> = {}): ThreadRoleSubject => ({
+    projectId: "project-web",
+    lineage: topLevel,
+    delegatedFrom: null,
+    archivedAt: null,
+    deletedAt: null,
+    ...changes,
+  });
+
+  it("gives each pointer one mark, in the rule's order of checks", () => {
+    expect(threadRoleProblem(undefined, null)).toBe("missing");
+    expect(threadRoleProblem(null, "project-web")).toBe("missing");
+    // Deleted wins over every other mark.
+    expect(
+      threadRoleProblem(
+        thread({ deletedAt: WHEN, archivedAt: WHEN, projectId: "project-api" }),
+        "project-web",
+      ),
+    ).toBe("deleted");
+    const child = [
+      { rootThreadId: "p", parentThreadId: "p", relationshipToParent: "subagent" },
+      { rootThreadId: "t", parentThreadId: null, relationshipToParent: null, sideChat: true },
+      { rootThreadId: "r", parentThreadId: "r", relationshipToParent: null, workflowStep: true },
+    ];
+    for (const lineage of child) {
+      expect(
+        threadRoleProblem(thread({ lineage: lineage as never, archivedAt: WHEN }), "project-web"),
+      ).toBe("child");
+    }
+    expect(threadRoleProblem(thread({ delegatedFrom: { threadId: "p" } }), "project-web")).toBe(
+      "child",
+    );
+    // Moved before archived: an archived thread in another project is moved.
+    expect(
+      threadRoleProblem(thread({ projectId: "project-api", archivedAt: WHEN }), "project-web"),
+    ).toBe("moved");
+    expect(threadRoleProblem(thread({ archivedAt: WHEN }), "project-web")).toBe("archived");
+    expect(threadRoleProblem(thread(), "project-web")).toBeNull();
+    // A shell from an older server may lack the optional fields: it holds the role.
+    expect(
+      threadRoleProblem({ projectId: "project-web", lineage: topLevel }, "project-web"),
+    ).toBeNull();
+    // The assistant has no project, so any project fits.
+    expect(threadRoleProblem(thread({ projectId: "project-api" }), null)).toBeNull();
+  });
+
+  it("shows no title for a missing or deleted thread", () => {
+    expect(threadRoleTitle(undefined)).toBeNull();
+    expect(threadRoleTitle(null)).toBeNull();
+    expect(threadRoleTitle({ ...thread({ deletedAt: WHEN }), title: "Old" })).toBeNull();
+    expect(threadRoleTitle({ ...thread({ archivedAt: WHEN }), title: "Paused" })).toBe("Paused");
   });
 });

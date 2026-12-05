@@ -148,6 +148,7 @@ export const IssueComment = Schema.Struct({
   reactions: Schema.optional(Schema.Array(IssueReaction)),
   /** Hidden from the customer: a Jira Service Management internal note. */
   internal: Schema.optional(Schema.Boolean),
+  authorAssociation: Schema.optionalKey(Schema.NullOr(Schema.String)), // Fork: owner questions
 });
 export type IssueComment = typeof IssueComment.Type;
 
@@ -268,6 +269,8 @@ export const IssueDetail = Schema.Struct({
   commentAudiences: Schema.optional(Schema.Boolean),
   /** Where older comments carry on; null once the conversation is whole. */
   commentsCursor: Schema.NullOr(TrimmedNonEmptyString),
+  /** The issue was read but its comments were not, so `comments` is not the conversation. */
+  commentsUnavailable: Schema.optionalKey(Schema.Boolean),
   events: Schema.Array(IssueEvent),
   linkedPullRequests: Schema.Array(IssueLinkedPullRequest),
 });

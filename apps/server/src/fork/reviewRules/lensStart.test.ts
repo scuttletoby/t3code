@@ -3,7 +3,7 @@
 // (one source, never copied), so its plan and rounds cannot drift from what the gate requires; a vector it does not
 // run fails the count checks below.
 import * as NodeFS from "node:fs";
-import { effectiveReviewRules } from "@t3tools/contracts";
+import { ProviderDriverKind, effectiveReviewRules } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 
 import { NO_HEADER, NO_MARKER, REPOST, lensKey, lensScan } from "./lensComment.ts";
@@ -673,6 +673,23 @@ describe("lens_start answers the state question", () => {
     const over = planLensStart(input({ pullList: [pull(1, { head: E, posts: four })] }));
     assert.deepStrictEqual(over.starts, []);
     assert.include(over.refused[0]!.reason, "review round 5, past the cap of 4");
+    // The gate's own way out (rounds.personWay): with no listed person an override decides nothing, so the refusal
+    // never tells the agent that asked to write one.
+    assert.include(
+      over.refused[0]!.reason,
+      "close the pull request, or the owner decides it, not an override",
+    );
+    assert.notInclude(over.refused[0]!.reason, "write an override");
+    const listed = planLensStart(
+      input({
+        review: { ...basic, override_authors: ["a-person"] },
+        pullList: [pull(1, { head: E, posts: four })],
+      }),
+    );
+    assert.include(
+      listed.refused[0]!.reason,
+      "an override comment `override for head <head sha>: <why>` for this head by a-person",
+    );
     const marked = planLensStart(
       input({ pullList: [pull(1, { head: B, posts: [report("code r5", A)] })] }),
     );
@@ -871,6 +888,65 @@ describe("lens_start's plan, prompt and refusals", () => {
       late.starts.find((s) => s.lens === "approach")!.runner.model,
       "claude-fable-5-2",
     );
+  });
+
+  it("a second reviewer by weight starts as its own lens, on its own runner, with the other lenses", () => {
+    const OTHER = { driver: ProviderDriverKind.make("codex"), model: "gpt-5.5", effort: "high" };
+    const rules = effectiveReviewRules({
+      preset: "recommended",
+      secondReviewers: { critical: OTHER },
+    });
+    const runners = (plan: LensStartPlan) =>
+      Object.fromEntries(plan.starts.map((s) => [s.lens, s.runner]));
+    const critical = [
+      ["M", "src/storage/x.sql"],
+      ["M", "src/app.ts"],
+    ] as const;
+    const first = planLensStart(input({ rules, pullList: [pull(1, { changes: [...critical] })] }));
+    assert.deepStrictEqual(runners(first), {
+      "data-1": ON.runner,
+      "data-2": ON.runner,
+      code: ON.runner,
+      "second-review": OTHER,
+    });
+    const child = first.starts.find((s) => s.lens === "second-review")!;
+    assert.strictEqual(child.requestId, `lens/${REPO}#1/${A}/second-review`);
+    assert.include(child.prompt, "`second-review` review lens");
+    assert.isTrue(first.notes.some((n) => n.includes("secondReviewers.critical")));
+    // A normal change has no second reviewer here: nothing more starts than without the field.
+    assert.deepStrictEqual(lensesOf(planLensStart(input({ rules }))), ["code"]);
+    // The other lenses read the head already: the second reviewer starts alone.
+    const read = ["data-1", "data-2", "code"].map((lens) => report(lens, A));
+    const alone = planLensStart(
+      input({ rules, pullList: [pull(1, { changes: [...critical], posts: read })] }),
+    );
+    assert.deepStrictEqual(lensesOf(alone), ["second-review"]);
+    // Once it read the head too, nothing starts, and it is counted as read.
+    const all = planLensStart(
+      input({
+        rules,
+        pullList: [
+          pull(1, { changes: [...critical], posts: [...read, report("second-review", A)] }),
+        ],
+      }),
+    );
+    assert.deepStrictEqual(lensesOf(all), []);
+    assert.isTrue(all.alreadyRead.some((r) => r.lens === "second-review"));
+    // Running again is the same plan.
+    assert.deepStrictEqual(
+      planLensStart(input({ rules, pullList: [pull(1, { changes: [...critical] })] })),
+      first,
+    );
+  });
+
+  it("a second reviewer's read of an older head is read again, also once its weight has none", () => {
+    // The gate needs every lens comment to name one head: an old second-review entry is never left stuck.
+    const plan = planLensStart(
+      input({ pullList: [pull(1, { posts: [report("code", B), report("second-review", B)] })] }),
+    );
+    assert.deepStrictEqual(lensesOf(plan).toSorted(), ["code", "second-review"]);
+    assert.deepStrictEqual(plan.refused, []);
+    assert.deepStrictEqual(plan.starts.find((s) => s.lens === "second-review")!.runner, ON.runner);
   });
 
   it("a batch of a critical and a normal change starts the shared lens once per runner", () => {

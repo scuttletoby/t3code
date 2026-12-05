@@ -391,6 +391,21 @@ describe("rounds meet old, repeated, edited, deleted and empty state", () => {
     assert.strictEqual(reportProblem("## Code lens\nAll fine.")?.[1], "notLens");
     assert.strictEqual(reportProblem("Here.\nread at: 1234567")?.[1], "broken");
     assert.isNull(reportProblem(`lens: code · reviewer: a · read at: ${"a".repeat(40)}`));
+    // Remembered by (prefix, body): the same post read again is not read line by line again.
+    const twice = "## Code lens\nblocker: a re-run loses data\nmajor: none";
+    assert.strictEqual(reportProblem(twice), reportProblem(twice));
+    assert.strictEqual(
+      reportProblem(twice, "override for head"),
+      reportProblem(twice, "override for head"),
+    );
+    assert.notStrictEqual(reportProblem(twice), reportProblem(twice, "override for head"));
+    assert.deepStrictEqual(reportProblem(twice), reportProblem(twice, "override for head"));
+    // A body it refuses (this runtime assigns a code point the gate's Python does not) is refused every time.
+    if (!/^\p{Cn}$/u.test("\u{1C89}")) {
+      const refused = "## Code lens\n\u{1C89} major: none";
+      assert.throws(() => reportProblem(refused), PyTextError);
+      assert.throws(() => reportProblem(refused), PyTextError);
+    }
     for (const name of [
       "a clean read then a newer unmarked report with an open blocker holds the head (issue 865)",
       "a clean read then a newer unmarked NOT SAFE verdict holds the head",

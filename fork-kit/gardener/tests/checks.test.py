@@ -4,7 +4,7 @@ No network, no root.
 
   python3 -I -B fork-kit/gardener/tests/checks.test.py
 """
-import hashlib, json, os, shutil, subprocess, sys, unittest
+import datetime, hashlib, json, os, shutil, subprocess, sys, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -199,8 +199,78 @@ class Worktrees(Check):
         found = self.run_check('worktrees', {'staleDays': 14})
         self.assertEqual(sorted((f['id'], f['text']) for f in found),
                          [('branches.no-commits', 'branch old-branch: no commits of its own, made 83 days ago'),
-                          ('worktrees.no-commits',
-                           'worktree of branch old-start: no commits of its own, made 83 days ago')])
+                          ('worktrees.unused',
+                           'worktree of branch old-start: unused, no commits of its own, made 83 days ago')])
+
+    def test_a_worktree_only_rebased_onto_main_is_not_merged(self):
+        """Gardener #1265: a worktree whose branch was made and then rebased onto main has its tip in main and a
+        reflog of more than its creation, but no commit of its own: not merged (the cleaner keeps it too), and with
+        nothing in it and made long ago, only a note."""
+        trees = os.path.join(self.tmp, 'trees')
+        old = dict(GIT_ENV, GIT_COMMITTER_DATE='2026-09-01T12:00:00+00:00')
+        subprocess.run(['git', '-C', self.root, 'worktree', 'add', '-q', '-b', 'rebased', os.path.join(trees, 'r')],
+                       check=True, capture_output=True, env=old)
+        self.write('later.txt', 'later')
+        self.git(self.root, 'add', '.')
+        self.git(self.root, 'commit', '-q', '-m', 'later')
+        self.git(os.path.join(trees, 'r'), 'rebase', '-q', 'main')
+        self.assertIn('rebase', self.git(self.root, 'reflog', 'show', '--format=%gs', 'refs/heads/rebased'))
+        self.assertEqual([(f['id'], f['text']) for f in self.run_check('worktrees', {'staleDays': 14})],
+                         [('worktrees.unused', 'worktree of branch rebased: unused, no commits of its own, made 83 '
+                           'days ago')])
+
+    def test_a_worktree_moved_onto_merged_work_is_merged(self):
+        """#1283 code lens: a branch moved onto a pull request's commits with `reset --hard` (no upstream) holds that
+        work; once it is in main it is merged, not unused."""
+        trees = os.path.join(self.tmp, 'trees')
+        self.git(self.root, 'worktree', 'add', '-q', '-b', 'taken', os.path.join(trees, 't'))
+        self.write('pr.txt', 'pr')
+        self.git(self.root, 'add', '.')
+        self.git(self.root, 'commit', '-q', '-m', 'pr work')
+        self.git(os.path.join(trees, 't'), 'reset', '-q', '--hard', self.git(self.root, 'rev-parse', 'HEAD').strip())
+        self.assertEqual([f['id'] for f in self.run_check('worktrees', {'staleDays': 14})], ['worktrees.merged'])
+
+    def test_a_reflog_cut_short_says_it_cannot_tell(self):
+        """#1342 state lens: expiry drops the oldest reflog entries first, so a branch whose commits went into main
+        long ago and that was reset back one commit reads as a lone `reset: moving to HEAD~1`. Still unused (report
+        only, as before), but the note says the reflog cannot tell and does not call its oldest entry its making."""
+        trees = os.path.join(self.tmp, 'trees')
+        old = dict(GIT_ENV, GIT_COMMITTER_DATE='2026-09-01T12:00:00+00:00', GIT_AUTHOR_DATE='2026-09-01T12:00:00+00:00')
+        tree = os.path.join(trees, 'c')
+        self.git(self.root, 'worktree', 'add', '-q', '-b', 'cut', tree)
+        for name in ('x', 'y'):
+            with open(os.path.join(tree, f'{name}.txt'), 'w') as f:
+                f.write(name)
+            subprocess.run(['git', '-C', tree, 'add', '.'], check=True, env=old)
+            subprocess.run(['git', '-C', tree, 'commit', '-q', '-m', name], check=True, env=old)
+        self.git(self.root, 'merge', '-q', '--ff-only', 'cut')
+        subprocess.run(['git', '-C', tree, 'reset', '-q', '--hard', 'HEAD~1'], check=True, env=old)
+        for _ in range(3):
+            self.git(tree, 'reflog', 'delete', 'refs/heads/cut@{1}')
+        self.assertEqual(self.git(self.root, 'reflog', 'show', '--format=%gs', 'refs/heads/cut').strip(),
+                         'reset: moving to HEAD~1')
+        self.assertEqual([(f['id'], f['text']) for f in self.run_check('worktrees', {'staleDays': 14})],
+                         [('worktrees.unused', 'worktree of branch cut: unused, no commits of its own in its reflog, '
+                           'which cannot tell (its reflog no longer goes back to where the branch was made: expired), '
+                           'oldest entry 83 days ago')])
+
+    def test_no_removal_hint_while_a_worktree_has_uncommitted_files(self):
+        """An unused worktree with files in it is no finding (it may be work just started); a merged one with files
+        in it gets a hint to save them, never `git worktree remove`."""
+        trees = os.path.join(self.tmp, 'trees')
+        old = dict(GIT_ENV, GIT_COMMITTER_DATE='2026-09-01T12:00:00+00:00')
+        subprocess.run(['git', '-C', self.root, 'worktree', 'add', '-q', '-b', 'started', os.path.join(trees, 's')],
+                       check=True, capture_output=True, env=old)
+        with open(os.path.join(trees, 's', 'draft.txt'), 'w') as f:
+            f.write('new work')
+        self.merged('done')
+        self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, 'd'), 'done')
+        with open(os.path.join(trees, 'd', 'one.txt'), 'a') as f:
+            f.write('changed')
+        found = self.run_check('worktrees', {'staleDays': 14})
+        self.assertEqual([f['id'] for f in found], ['worktrees.merged'])
+        self.assertIn('uncommitted or untracked files', found[0]['text'])
+        self.assertNotIn('git ', found[0]['fix'])
 
     def test_a_worktree_made_from_origin_main_is_not_merged_until_pushed(self):
         """`git worktree add -b NAME PATH origin/main` (how agents start work) sets origin/main as the branch's
@@ -300,6 +370,151 @@ class WorkflowsOff(Check):
         self.assertEqual(self.ids(self.run_check('workflows-off', repo='')), ['workflows.no-repo'])
 
 
+class WorkflowsOffKeepOn(Check):
+    """workflows-off with keepOnStatus: the daily report shows each keep-on entry of the check's repositories."""
+
+    APP = [{'name': 'CI', 'path': '.github/workflows/ci.yml', 'state': 'active'},
+           {'name': 'Old', 'path': '.github/workflows/Old.yml', 'state': 'disabled_manually'},
+           {'name': 'Nightly', 'path': '.github/workflows/nightly.yml', 'state': 'disabled_inactivity'},
+           {'name': 'Docs', 'path': '.github/workflows/docs.yml', 'state': 'disabled_manually'}]
+
+    def fake_gh(self, by_repo):
+        return self.script('gh', f'''
+            import json, sys
+            by_repo = {by_repo!r}
+            repo = sys.argv[2][len('repos/'):-len('/actions/workflows?per_page=100')]
+            print(json.dumps({{"workflows": by_repo[repo]}}))
+        ''')
+
+    def status(self, targets, warnings=(), minutes_ago=1, **more):
+        at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes_ago)
+        path = os.path.join(self.tmp, 'keep-on-status.json')
+        with open(path, 'w') as f:
+            json.dump({'version': 1, 'at': at.strftime('%Y-%m-%dT%H:%M:%SZ'), 'ok': True, 'config': '/x.json',
+                       'targets': targets, 'warnings': list(warnings), **more}, f)
+        return path
+
+    def run_keep_on(self, path, by_repo=None, **options):
+        repos = sorted(by_repo or {'example-owner/app': self.APP})
+        return self.run_check('workflows-off', {'repos': repos, 'keepOnStatus': path, **options},
+                              gh=self.fake_gh(by_repo or {'example-owner/app': self.APP}))
+
+    def found(self, found):
+        return sorted((f['id'], f['severity'], f['where'], f['text']) for f in found)
+
+    def test_an_off_workflow_keep_on_means_off_is_a_note_with_its_reason(self):
+        found = self.run_keep_on(self.status({
+            'example-owner/app *': {'result': 'on', 'message': 'active'},
+            'example-owner/app old.yml': {'result': 'off', 'message': 'disabled_manually, as meant: replaced by CI'},
+            'example-owner/app ci.yml': {'result': 'on', 'message': 'active'}}))
+        meant = [f for f in found if f['id'] == 'workflows.off-meant']
+        self.assertEqual([(f['severity'], f['where'], f['text']) for f in meant], [
+            ('info', 'example-owner/app: .github/workflows/Old.yml',
+             'workflow Old is off on purpose (keep-on\'s "off" list): disabled_manually, as meant: replaced by CI')])
+        self.assertEqual(sorted(f['where'] for f in found if f['id'] == 'workflows.off'),
+                         ['example-owner/app: .github/workflows/docs.yml',
+                          'example-owner/app: .github/workflows/nightly.yml'])
+
+    def test_a_held_workflow_says_keep_on_holds_it(self):
+        held = 'disabled_manually at the first pass: not turned on until it is in "off" or the owner runs ...'
+        found = self.run_keep_on(self.status({'example-owner/app *': {'result': 'on', 'message': 'active'},
+                                              'example-owner/app docs.yml': {'result': 'held', 'message': held}}))
+        docs = [f for f in found if f['where'].endswith('docs.yml')]
+        self.assertEqual([(f['id'], f['text']) for f in docs],
+                         [('workflows.off', f'workflow Docs is disabled_manually; keep-on holds it: {held}')])
+        self.assertIn('"off" list with the reason', docs[0]['fix'])
+        self.assertIn('gh workflow enable docs.yml -R example-owner/app', docs[0]['fix'])
+
+    def test_errors_pauses_and_warnings_of_these_repositories_only(self):
+        path = self.status({
+            'example-owner/app *': {'result': 'error', 'message': 'cannot list the workflows: HTTP 403'},
+            'example-owner/lib deploy.yml': {'result': 'paused', 'message': 'GitHub API budget: paused until X'},
+            'other-owner/web *': {'result': 'error', 'message': 'not this project'}},
+            warnings=['Example-Owner/App: "off" names gone.yml, which is not in the repository',
+                      'other-owner/web: "off" names x.yml, which is not in the repository'])
+        found = self.run_keep_on(path, {'example-owner/app': [], 'example-owner/lib': []})
+        self.assertEqual(self.found(found), [
+            ('workflows.keep-on-error', 'warn', 'example-owner/app (every workflow)',
+             'keep-on cannot keep it on: cannot list the workflows: HTTP 403'),
+            ('workflows.keep-on-paused', 'info', 'example-owner/lib deploy.yml',
+             'keep-on is paused: GitHub API budget: paused until X'),
+            ('workflows.keep-on-warning', 'info', 'keep-on-status.json',
+             'keep-on: Example-Owner/App: "off" names gone.yml, which is not in the repository')])
+
+    def test_a_repository_keep_on_has_no_entry_for_is_a_note(self):
+        ci = [{'name': 'CI', 'path': '.github/workflows/ci.yml', 'state': 'active'}]
+        found = self.run_keep_on(self.status({'example-owner/app ci.yml': {'result': 'on', 'message': 'active'}}),
+                                 {'example-owner/app': ci, 'example-owner/lib': ci})
+        self.assertEqual([(f['id'], f['where']) for f in found], [('workflows.keep-on-none', 'example-owner/lib')])
+
+    def test_a_repository_without_workflow_files_needs_no_entry(self):
+        # an `every` entry whose repository has no workflow files left writes no target: nothing is missing
+        ci = [{'name': 'CI', 'path': '.github/workflows/ci.yml', 'state': 'active'}]
+        found = self.run_keep_on(self.status({'example-owner/app ci.yml': {'result': 'on', 'message': 'active'}}),
+                                 {'example-owner/app': ci, 'example-owner/lib': []})
+        self.assertEqual(found, [])
+
+    def test_a_pass_that_broke_or_a_refused_config_is_one_warning_with_its_error(self):
+        now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        broke = {'version': 1, 'at': now, 'ok': False, 'error': 'RuntimeError: boom', 'targets': {}}
+        home = os.path.expanduser('~')
+        refused = {'version': 1, 'at': now, 'ok': False, 'error': f'{home}/kick.json: keepOn[0]: bad', 'entries': {}}
+        for status, error in ((broke, 'RuntimeError: boom'), (refused, '~/kick.json: keepOn[0]: bad')):
+            path = os.path.join(self.tmp, 'keep-on-status.json')
+            with open(path, 'w') as f:
+                json.dump(status, f)
+            found = self.run_keep_on(path)
+            self.assertEqual(self.ids(found), ['workflows.keep-on-failed'] + ['workflows.off'] * 3, error)
+            failed = found[0]
+            self.assertEqual((failed['severity'], failed['where']), ('warn', 'keep-on-status.json'))
+            self.assertIn(error, failed['text'])
+
+    def test_a_last_pass_in_the_future_is_a_warning(self):
+        targets = {'example-owner/app *': {'result': 'on', 'message': 'active'}}
+        self.assertEqual(self.run_keep_on(self.status(targets, minutes_ago=-3), {'example-owner/app': []}), [])
+        found = self.run_keep_on(self.status(targets, minutes_ago=-60), {'example-owner/app': []})
+        self.assertEqual(self.ids(found), ['workflows.keep-on-future'])
+        self.assertEqual((found[0]['severity'], found[0]['where']), ('warn', 'keep-on-status.json'))
+        self.assertIn('in the future', found[0]['text'])
+
+    def test_the_status_path_is_never_shown(self):
+        # the report goes to a public issue: the file's folder (a home path) must not show in it
+        missing = os.path.join(self.tmp, 'missing.json')
+        old = self.status({}, minutes_ago=60, warnings=['example-owner/app: a warning'])
+        for path, name in ((missing, 'missing.json'), (old, 'keep-on-status.json')):
+            found = self.run_keep_on(path, {'example-owner/app': []})
+            self.assertTrue(found, path)
+            for f in found:
+                self.assertNotIn(self.tmp, json.dumps(f), f)
+            self.assertEqual({f['where'] for f in found}, {name})
+
+    def test_an_old_last_pass_means_keep_on_has_stopped(self):
+        targets = {'example-owner/app *': {'result': 'on', 'message': 'active'}}
+        self.assertEqual(self.run_keep_on(self.status(targets, minutes_ago=29), {'example-owner/app': []}), [])
+        found = self.run_keep_on(self.status(targets, minutes_ago=31), {'example-owner/app': []})
+        self.assertEqual(self.ids(found), ['workflows.keep-on-stale'])
+        self.assertIn('keep-on has stopped', found[0]['text'])
+        self.assertEqual(self.ids(self.run_keep_on(self.status(targets, minutes_ago=31), {'example-owner/app': []},
+                                                   keepOnMaxAgeMinutes=60)), [])
+
+    def test_a_missing_or_broken_status_is_a_warning_and_the_off_workflows_still_show(self):
+        broken = os.path.join(self.tmp, 'broken.json')
+        with open(broken, 'w') as f:
+            f.write('{"version": 1, "at": ')
+        other = self.status({}, version=2)
+        for path in (os.path.join(self.tmp, 'missing.json'), broken, other):
+            found = self.run_keep_on(path)
+            self.assertEqual(self.ids(found), ['workflows.keep-on-unreadable'] + ['workflows.off'] * 3, path)
+        self.assertIn('version 2, this check reads 1', [f['text'] for f in found if 'keep-on' in f['id']][0])
+
+    def test_bad_options_fail_the_check(self):
+        for options, why in (({'keepOnStatus': 'relative/status.json'}, 'absolute path'),
+                             ({'keepOnStatus': '/x.json', 'keepOnMaxAgeMinutes': 0}, '1 to 10080'),
+                             ({'keepOnStatus': '/x.json', 'keepOnMaxAgeMinutes': '30'}, '1 to 10080')):
+            self.run_check('workflows-off', options, gh=self.fake_gh({}), code=1)
+            self.assertIn(why, self.last_stderr)
+
+
 class InstallDrift(Check):
 
     def setUp(self):
@@ -354,9 +569,8 @@ class InstallDrift(Check):
 
     def test_a_prefix_option_is_not_read(self):
         """The folder everything is read under is for tests only, so it is an env var, not a check option."""
-        self.env = {}
-        found = self.run_check('install-drift', {'etc': '/etc', 'prefix': self.prefix,
-                                                 'kits': ['gardener-test-no-such-kit']})
+        self.env = {}                                     # kit-a's record is only under the prefix
+        found = self.run_check('install-drift', {'etc': '/etc', 'prefix': self.prefix, 'kits': ['kit-a']})
         self.assertEqual(self.ids(found), ['install-drift.no-record'])
         self.env = {'GARDENER_TEST_PREFIX': self.prefix}
         self.assertEqual(self.run_check('install-drift', self.opts(kits=['kit-a'])), [])
@@ -422,6 +636,49 @@ class MachineTools(Check):
         self.file('/usr/local/libexec/editor-build')
         self.file(self.HOME + '/.local/bin/helper')
         self.assertEqual(self.run_check('machine-tools', {'tools': tools, 'scan': []}), [])
+
+    def write(self, path, text):
+        os.makedirs(os.path.dirname(self.prefix + path), exist_ok=True)
+        with open(self.prefix + path, 'w') as f:
+            f.write(text)
+
+    def test_a_copy_of_a_committed_file_has_a_source(self):
+        """Gardener #1265: a unit or program copied by hand from a file committed in a "sources" folder has that
+        file's review and history: no finding. A copy whose content drifted from the file it is named like is a
+        warning of its own; one that matches nothing stays no-source. Without "sources", all three are no-source."""
+        units = self.HOME + '/src/tools/units'
+        self.write(units + '/runner.service', '[Service]\nExecStart=/bin/true\n')
+        self.write(units + '/guard.service', '[Service]\nExecStart=/bin/false\n')
+        self.git(self.prefix + self.checkout, 'add', 'units')
+        self.git(self.prefix + self.checkout, 'commit', '-q', '-m', 'units')
+        self.write(self.HOME + '/src/tools/units/runner.service', '[Service]\nExecStart=/bin/changed-not-committed\n')
+        self.write('/etc/systemd/system/runner-2.service', '[Service]\nExecStart=/bin/true\n')      # renamed copy
+        self.write('/etc/systemd/system/guard.service', '[Service]\nExecStart=/bin/old\n')          # drifted
+        self.write('/etc/systemd/system/hand.service', '[Service]\nExecStart=/bin/hand\n')
+        scan = {'scan': ['/etc/systemd/system']}
+        self.assertEqual(self.found(**scan), [('machine-tools.no-source', f'/etc/systemd/system/{n}.service')
+                                              for n in ('guard', 'hand', 'runner-2')])
+        self.assertEqual(self.found(sources=['~/src/tools/units'], **scan),
+                         [('machine-tools.drift', '/etc/systemd/system/guard.service'),
+                          ('machine-tools.no-source', '/etc/systemd/system/hand.service')])
+        self.assertIn(('machine-tools.source-unreadable', self.HOME + '/src/none'),
+                      self.found(sources=[self.HOME + '/src/none'], **scan))
+        self.run_check('machine-tools', {'sources': 'x'}, code=1)
+
+    def test_drift_matches_a_name_only_at_the_top_of_a_sources_folder(self):
+        """#1283 code lens: a common name (install) deeper in a sources folder is an unrelated file, not the one a
+        scanned entry was copied from: no-source, not drift. The same name at the top of the folder is drift."""
+        tools = self.HOME + '/src/tools/kit'
+        self.write(tools + '/lib/install', '#!/bin/sh\necho lib\n')
+        self.git(self.prefix + self.checkout, 'add', 'kit')
+        self.git(self.prefix + self.checkout, 'commit', '-q', '-m', 'kit')
+        self.write('/usr/local/bin/install', '#!/bin/sh\necho mine\n')
+        scan = {'scan': ['/usr/local/bin'], 'sources': ['~/src/tools/kit']}
+        self.assertEqual(self.found(**scan), [('machine-tools.no-source', '/usr/local/bin/install')])
+        self.write(tools + '/install', '#!/bin/sh\necho top\n')
+        self.git(self.prefix + self.checkout, 'add', 'kit')
+        self.git(self.prefix + self.checkout, 'commit', '-q', '-m', 'top')
+        self.assertEqual(self.found(**scan), [('machine-tools.drift', '/usr/local/bin/install')])
 
     def test_every_entry_needs_a_source(self):
         self.link(self.HOME + '/.local/bin/from-repo', self.checkout + '/bin/committed')
@@ -742,6 +999,27 @@ class ReviewTiers(Check):
         self.assertIn('less review than critical asks: needs lens state; 2 lens(es), found 1', got['#1']['text'])
         self.assertEqual(got['#4']['text'], 'merged with no review: needs lens code; 1 lens(es), found 0 (normal)')
 
+    def test_lens_names_are_topics_when_lens_names_is_topics(self):
+        """Gardener #1265: a project whose lens names are topics (its rule counts reviewers, not names) sets lensNames
+        "topics": no name is required, and min_lenses counts distinct reviews, a lens and its reviewer. Two reviewers
+        of one lens are two; one reviewer's second round is one. Without the option the gate's names are required."""
+        self.repo(queue=dict(QUEUE, review=REVIEW))
+
+        def by(name, who):
+            return post(f'Lens: {name} · reviewer: {who} · read at {SHA}\n\nNo findings.')
+        gh = self.fake_gh([[
+            pr(1, ['ci/run.sh'], [by('merge-path', 'Opus 5.5 high'), by('merge-path', 'Neon high')]),
+            pr(2, ['ci/run.sh'], [by('code', 'Opus 5.5 high'), by('code', '**Opus 5.5 High** (round 2)')]),
+            pr(3, ['src/a.ts'], [by('state', 'Opus 5.5 medium')]),
+            pr(4, ['src/a.ts']),
+        ]])
+        got = self.by_pr(self.check(gh, {'lensNames': 'topics'}))
+        self.assertEqual(sorted(got), ['#2', '#4'])
+        self.assertIn('less review than critical asks: needs 2 review(s), found 1', got['#2']['text'])
+        self.assertEqual(got['#4']['text'], 'merged with no review: needs 1 review(s), found 0 (normal)')
+        got = self.by_pr(self.check(self.fake_gh([[]]), {}))           # the same cached facts, names required
+        self.assertEqual(sorted(got), ['#1', '#2', '#3', '#4'])
+
     def test_too_many_files_is_judged_critical_by_the_review_block_too(self):
         self.repo(queue=dict(QUEUE, review=REVIEW))
         got = self.by_pr(self.check(self.fake_gh([[pr(1, ['src/a.ts'], [lens_post('code')], files_total=300)]]), {}))
@@ -766,6 +1044,7 @@ class ReviewTiers(Check):
                           ({'tiers': TIERS, 'repo': 'other-owner/secret'}, 'there is no "repo" option'),
                           ({'tiers': TIERS, 'repo': 'example-owner/app'}, 'there is no "repo" option'),
                           ({'tiers': TIERS, 'queueConfig': 'gone.json'}, 'not in the project root'),
+                          ({'tiers': TIERS, 'lensNames': 'names'}, 'lensNames must be'),
                           ({'tiers': dict(TIERS, registry=dict(TIERS['registry'], file='gone.json'))},
                            'not in the project root')):
             with self.subTest(why=why):
@@ -920,12 +1199,16 @@ class ReviewTiers(Check):
         cases = {'empty file': '', 'not JSON': '{', 'a list': '[]', 'no version': {'prs': {}},
                  'an older version': {'version': 0, 'key': key, 'prs': {}, 'from': '2026-11-17',
                                       'searchedDay': '2026-11-23'},
-                 'an entry without the new keys': {'version': 1, 'key': key, 'prs': {'1': good}, 'from': '2026-11-17',
+                 'a version 1 cache (no reviewers)': {
+                     'version': 1, 'key': key, 'from': '2026-11-17', 'searchedDay': '2026-11-23',
+                     'prs': {'1': dict(good, lenses=['code'], lensesAfter=[], override=False, waived=False,
+                                       approvals=0)}},
+                 'an entry without the new keys': {'version': 2, 'key': key, 'prs': {'1': good}, 'from': '2026-11-17',
                                                    'searchedDay': '2026-11-23'},
-                 'another key': {'version': 1, 'key': 'x', 'prs': {}, 'from': '2026-11-17',
+                 'another key': {'version': 2, 'key': 'x', 'prs': {}, 'from': '2026-11-17',
                                  'searchedDay': '2026-11-23'},
-                 'no search day': {'version': 1, 'key': key, 'prs': {}, 'from': '2026-11-17'},
-                 'a day in the future': {'version': 1, 'key': key, 'prs': {}, 'from': '2026-11-17',
+                 'no search day': {'version': 2, 'key': key, 'prs': {}, 'from': '2026-11-17'},
+                 'a day in the future': {'version': 2, 'key': key, 'prs': {}, 'from': '2026-11-17',
                                          'searchedDay': '2026-12-01'}}
         for why, data in cases.items():
             with self.subTest(why=why):
@@ -938,7 +1221,7 @@ class ReviewTiers(Check):
                 with open(self.cache_file()) as f:
                     fresh = json.load(f)
                 self.assertEqual((fresh['version'], fresh['key'], fresh['searchedDay'], sorted(fresh['prs'])),
-                                 (1, key, '2026-11-23', ['5']))
+                                 (2, key, '2026-11-23', ['5']))
 
     def test_a_newer_cache_is_not_used_and_not_overwritten(self):
         os.makedirs(self.cache)
@@ -968,6 +1251,33 @@ class ReviewTiers(Check):
         self.check(self.fake_gh([[]]), script=script)
         self.assertNotIn('updated:', self.queries()[0])                      # the whole window
 
+    def test_two_reviewers_of_one_lens_are_one_lens_as_the_gate_counts(self):   # #1287
+        """A critical change needs each lens its rules name: two reports of merge-path (two reviewers) are one lens,
+        and state is still missing, as the merge gate holds it."""
+        self.repo(queue=dict(QUEUE, review=REVIEW))
+
+        def by(name, who):
+            return post(f'Lens: {name} · reviewer: {who} · read at {SHA}\n\nNo findings.')
+        gh = self.fake_gh([[pr(1, ['ci/run.sh'], [by('merge-path', 'one'), by('merge-path', 'two (second lens)')])]])
+        got = self.by_pr(self.check(gh, {}))
+        self.assertIn('less review than critical asks: needs lens state', got['#1']['text'])
+
+    def test_the_lens_count_is_the_gates_own_function(self):   # #1287: one rule, never a copy
+        """The check asks the gate's review_judge.unread_lenses which lenses are missing: a gate whose rule says
+        otherwise changes this check's verdicts too."""
+        self.repo(queue=dict(QUEUE, review=REVIEW))
+        kit = os.path.join(self.tmp, 'kit')
+        shutil.copytree(gf.CHECKS, os.path.join(kit, 'checks'))
+        shutil.copytree(gf.LIB, os.path.join(kit, 'lib'), ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(os.path.join(os.path.dirname(os.path.dirname(gf.KIT)), 'fork-ci', 'actions', 'pr-queue'),
+                        os.path.join(kit, 'gate'), ignore=shutil.ignore_patterns('__pycache__'))
+        with open(os.path.join(kit, 'gate', 'review_judge.py'), 'a') as f:
+            f.write('\n\ndef unread_lenses(required, read_keys):   # a gate that counts no read\n'
+                    '    return list(dict.fromkeys(required))\n')
+        gh = self.fake_gh([[pr(1, ['ci/run.sh'], [lens_post('merge-path'), lens_post('state')])]])
+        got = self.by_pr(self.check(gh, {}, script=os.path.join(kit, 'checks', 'review-tiers')))
+        self.assertIn('needs lens merge-path, state', got['#1']['text'])
+
     def test_a_dry_run_and_no_cache_folder_write_nothing(self):
         self.check(self.fake_gh([[pr(1, ['mods/chat/C.java'])]]), dryRun=True)
         self.assertFalse(os.path.exists(self.cache))
@@ -978,6 +1288,248 @@ class ReviewTiers(Check):
         self.check(self.fake_gh([[pr(1, ['mods/chat/C.java'], [post('Lens: correctness\nsecret words here')])]]))
         with open(self.cache_file()) as f:
             self.assertNotIn('secret words', f.read())
+
+
+HEAVY = os.path.join(os.path.dirname(gf.KIT), 'heavy')
+T3CAP = os.path.join(HEAVY, 'bin', 't3-capacity')
+sys.path.insert(0, os.path.join(HEAVY, 'tests'))
+import reservation_vectors as rv  # noqa: E402
+
+
+class Reservations(Check):
+    """The daily reminder of memory reservations, over the heavy kit's own t3-capacity --reservations from this
+    checkout, run on fork-kit/heavy/tests/reservation-vectors.json: the rules of a line, one source with the gate."""
+
+    def setUp(self):
+        super().setUp()
+        self.doc = rv.load()
+        self.now = rv.now(self.doc)
+        self.reserve = os.path.join(self.tmp, 'reserve.d')
+        self.env = {'HEAVY_TESTING': '1', 'T3_CAPACITY_NOW': self.doc['now'], 'T3_CAPACITY_RESERVE_DIR': self.reserve}
+
+    def test_every_vector_case(self):
+        for case in self.doc['cases']:
+            with self.subTest(case=case['name']):
+                shutil.rmtree(self.reserve, ignore_errors=True)
+                rv.write_case(case, self.reserve, self.now, os.path.join(self.tmp, 'work'),
+                              os.path.join(self.tmp, 'gone'))
+                found = self.run_check('reservations', {'command': T3CAP, 'soonDays': self.doc['soonDays']})
+                self.assertEqual(self.ids(found), sorted(case['expect']['gardener']), found)
+                for f in found:
+                    self.assertTrue(f['where'].startswith(self.reserve + os.sep), f)
+                    self.assertTrue(f['fix'], f)
+
+    def test_the_finding_names_the_line_its_size_folder_and_end(self):
+        work = os.path.join(self.tmp, 'work')
+        os.makedirs(self.reserve)
+        os.makedirs(work)
+        with open(os.path.join(self.reserve, 'game.conf'), 'w') as f:
+            f.write(f'1536 {work}/ until=2026-12-24\n')
+        [f] = self.run_check('reservations', {'command': T3CAP})
+        self.assertEqual((f['id'], f['severity']), ('reservations.active', 'info'))
+        self.assertEqual(f['text'], f'reservation game.conf:1 holds 1536 MB for {work}/ until 2026-12-24')
+        self.assertEqual(f['where'], os.path.join(self.reserve, 'game.conf'))
+
+    def test_soon_days_decides_ending(self):
+        rv.write_case({'files': {'r.conf': {'text': '1 {work} until=2026-12-01\n', 'ageHours': 1}}}, self.reserve,
+                      self.now, os.path.join(self.tmp, 'work'), '')
+        self.assertEqual(self.ids(self.run_check('reservations', {'command': T3CAP})), ['reservations.active'])
+        self.assertEqual(self.ids(self.run_check('reservations', {'command': T3CAP, 'soonDays': 4})),
+                         ['reservations.ending'])
+        for bad in (-1, 366, 'two', True):
+            with self.subTest(bad=bad):
+                self.run_check('reservations', {'command': T3CAP, 'soonDays': bad}, code=1)
+                self.assertIn('soonDays', self.last_stderr)
+
+    def test_reserve_dir_option_names_the_folder(self):
+        other = os.path.join(self.tmp, 'other.d')
+        rv.write_case({'files': {'r.conf': {'text': '1 /x until=2026-11-01\n', 'ageHours': 1}}}, other, self.now,
+                      os.path.join(self.tmp, 'work'), '')
+        found = self.run_check('reservations', {'command': T3CAP, 'reserveDir': other})
+        self.assertEqual([(f['id'], f['where']) for f in found], [('reservations.expired', other + '/r.conf')])
+        self.run_check('reservations', {'command': T3CAP, 'reserveDir': 'relative/dir'}, code=1)
+
+    def test_no_folder_and_not_installed(self):
+        self.assertEqual(self.run_check('reservations', {'command': T3CAP}), [])
+        found = self.run_check('reservations', {'command': os.path.join(self.tmp, 'no-t3-capacity')})
+        self.assertEqual(self.ids(found), ['reservations.not-installed'])
+
+    def test_a_tool_that_fails_or_prints_no_listing_fails_the_check(self):
+        for name, body, why in (
+                ('crash', 'import sys; sys.exit(3)', 'exited with 3'),
+                ('wrapper', 'print("OK: free=1MB need=1MB available=1MB swapfree=0MB disk=off")', 'gave no listing'),
+                # a whole listing but for its version: only the version test can refuse it
+                ('other', 'print(\'{"v": 2, "at": "2026-11-28T12:00:00+00:00", "entries": []}\')',
+                 'not a reservations/1 listing'),
+                ('state', 'print(\'{"v": 1, "at": "2026-11-28T12:00:00+00:00", "entries": [{"state": "odd"}]}\')',
+                 "state 'odd'")):
+            with self.subTest(name=name):
+                tool = self.script(name, body)
+                self.run_check('reservations', {'command': tool}, code=1)
+                self.assertIn(why, self.last_stderr)
+
+
+# A stand-in for systemctl: the units of each scope come from the JSON file FAKE_UNITS names ({scope: {unit:
+# {property: value}}}); FAKE_SYSTEMCTL_FAIL makes it exit 1. It answers list-units --state=failed and show -p.
+FAKE_SYSTEMCTL = r'''
+import json, os, sys
+args = sys.argv[1:]
+if os.environ.get('FAKE_SYSTEMCTL_FAIL'):
+    sys.stderr.write('Failed to connect to bus: No medium found\n')
+    sys.exit(1)
+if os.environ.get('FAKE_SYSTEMCTL_HANG'):
+    import time
+    time.sleep(30)
+if os.environ.get('FAKE_SYSTEMCTL_SLEEP'):
+    import time
+    time.sleep(float(os.environ['FAKE_SYSTEMCTL_SLEEP']))
+scope = 'user' if '--user' in args else 'system'
+units = json.load(open(os.environ['FAKE_UNITS'])).get(scope, {})
+
+
+def canonical(name):
+    """systemd's own lookup: a name without a unit suffix is a service, an alias is its unit."""
+    full = name if name.rsplit('.', 1)[-1] in ('service', 'timer', 'socket', 'mount', 'target', 'path', 'scope',
+                                               'slice', 'swap', 'device', 'automount') else name + '.service'
+    for unit, props in units.items():
+        if full == unit or full in props.get('Aliases', []):
+            return unit
+    return full
+
+with open(os.environ['FAKE_UNITS'] + '.calls', 'a') as f:
+    f.write(' '.join(args) + '\n')
+if 'list-units' in args:
+    assert '--state=failed' in args and '--plain' in args and '--no-legend' in args, args
+    for name, props in units.items():
+        if props.get('ActiveState') == 'failed':
+            print(f'{name} loaded failed failed {name} job')
+    sys.exit(0)
+assert 'show' in args, args
+props = [a.split('=', 1)[1] for a in args if a.startswith('--property=')][0].split(',')
+names = [a for a in args if not a.startswith('-') and a != 'show']
+blocks = []
+for name in names:
+    name = canonical(name)
+    have = dict({'Id': name, 'LoadState': 'loaded', 'ActiveState': 'inactive', 'Result': 'success',
+                 'ExecMainStatus': '0', 'StateChangeTimestamp': ''}, **units.get(name, {}))
+    have['Names'] = ' '.join([name] + have.pop('Aliases', []))
+    if name not in units:
+        have.update(LoadState='not-found')
+    blocks.append('\n'.join(f'{k}={have[k]}' for k in reversed(props)))   # systemd's own order, not the asked one
+print('\n\n'.join(blocks))
+'''
+
+FAILED = {'ActiveState': 'failed', 'Result': 'exit-code', 'ExecMainStatus': '2',
+          'StateChangeTimestamp': 'Sun 2026-11-29 06:31:12 UTC'}
+
+
+class Units(Check):
+    """Units whose last run failed: the daily report is the alert for a timer's job that fails in silence."""
+
+    def setUp(self):
+        super().setUp()
+        self.tool = self.script('systemctl', FAKE_SYSTEMCTL)
+        self.units = os.path.join(self.tmp, 'units.json')
+        self.env = {'FAKE_UNITS': self.units}
+
+    def given(self, **scopes):
+        with open(self.units, 'w') as f:
+            json.dump(scopes, f)
+
+    def check(self, code=0, **opts):
+        return self.run_check('units', dict({'systemctl': self.tool}, **opts), code=code)
+
+    def test_a_failed_unit_is_an_error_with_its_result_and_how_to_read_its_log(self):
+        self.given(user={'example-cleaner.service': FAILED, 'fine.service': {'ActiveState': 'inactive'}})
+        [f] = self.check()
+        self.assertEqual((f['id'], f['severity'], f['where']), ('units.failed', 'error', ''))
+        self.assertEqual(f['text'], 'example-cleaner.service (user) failed: exit-code, exit status 2, since '
+                                    'Sun 2026-11-29 06:31:12 UTC')
+        self.assertIn('journalctl --user -u example-cleaner.service', f['fix'])
+
+    def test_nothing_failed_is_no_finding(self):
+        self.given(user={'fine.service': {'ActiveState': 'inactive'}})
+        self.assertEqual(self.check(), [])
+        self.given()
+        self.assertEqual(self.check(), [])
+
+    def test_listed_units_are_the_ones_checked_and_an_unknown_one_is_named(self):
+        self.given(user={'example-cleaner.service': FAILED, 'other.service': FAILED})
+        found = self.check(units=['example-cleaner.service', 'typo.service'])
+        self.assertEqual([(f['id'], f['text'].split()[0]) for f in sorted(found, key=lambda f: f['id'])],
+                         [('units.failed', 'example-cleaner.service'), ('units.missing', 'typo.service')])
+
+    def test_a_unit_with_a_failed_result_that_is_not_in_the_failed_state_counts(self):
+        """A oneshot job that failed but was reset or restarted keeps its Result: still the last run's answer."""
+        self.given(user={'job.service': dict(FAILED, ActiveState='inactive')})
+        self.assertEqual(self.ids(self.check(units=['job.service'])), ['units.failed'])
+
+    def test_scopes_and_ignore(self):
+        self.given(user={'a.service': FAILED}, system={'b.service': FAILED, 'snap-x.service': FAILED})
+        self.assertEqual([f['text'].split()[0] for f in self.check()], ['a.service'])
+        found = self.check(scopes=['user', 'system'], ignore=['snap-*'])
+        self.assertEqual(sorted(f['text'].split()[:2] for f in found), [['a.service', '(user)'],
+                                                                         ['b.service', '(system)']])
+        self.assertIn('journalctl --system -u b.service', [f for f in found if 'b.service' in f['text']][0]['fix'])
+
+    def test_a_manager_that_cannot_answer_fails_the_check_never_all_fine(self):
+        self.given(user={'a.service': FAILED})
+        self.env = dict(self.env, FAKE_SYSTEMCTL_FAIL='1')
+        self.check(code=1)
+        self.assertIn('No medium found', self.last_stderr)
+
+    def test_a_listed_name_without_its_suffix_or_an_alias_is_the_unit_it_names(self):
+        """systemctl show answers with the canonical Id: "dbus" is dbus.service, an alias is its unit."""
+        self.given(user={'example-cleaner.service': FAILED, 'other.service': dict(FAILED, Aliases=['alias.service']),
+                         'fine.service': {}})
+        found = self.check(units=['example-cleaner', 'alias.service', 'fine', 'typo'])
+        self.assertEqual(sorted((f['id'], f['text'].split()[0]) for f in found),
+                         [('units.failed', 'alias.service'), ('units.failed', 'example-cleaner'),
+                          ('units.missing', 'typo')])
+        self.assertIn('journalctl --user -u other.service', [f for f in found if 'alias' in f['text']][0]['fix'])
+
+    def test_fix_hints_quote_unit_names(self):
+        name = r'systemd-fsck@dev-disk-by\x2duuid-1.service'
+        self.given(system={name: FAILED})
+        [f] = self.check(scopes=['system'])
+        self.assertIn(f"journalctl --system -u '{name}' -n 20", f['fix'])
+        self.assertIn(f"reset-failed '{name}'", f['fix'])
+
+    def test_transient_run_units_are_left_out_unless_asked_for(self):
+        """A failed systemd-run unit stays failed until reset-failed: it would come back every day."""
+        self.given(user={'run-u123.service': FAILED, 'a.service': FAILED, 'run-up.service': FAILED,
+                         'run-u9backup.service': FAILED, 'run-r0a1b2c.service': FAILED})
+        counted = ['a.service', 'run-r0a1b2c.service', 'run-u9backup.service', 'run-up.service']
+        self.assertEqual(sorted(f['text'].split()[0] for f in self.check()), counted)
+        self.assertEqual(sorted(f['text'].split()[0] for f in self.check(transient=True)),
+                         sorted(counted + ['run-u123.service']))
+        self.assertEqual(self.ids(self.check(units=['run-u123.service'])), ['units.failed'])
+
+    def test_a_hung_service_manager_is_a_one_line_failure_not_a_traceback(self):
+        self.given(user={'a.service': FAILED})
+        self.env = dict(self.env, FAKE_SYSTEMCTL_HANG='1')
+        self.check(code=1, timeoutSeconds=1)
+        self.assertNotIn('Traceback', self.last_stderr)
+        self.assertEqual(self.last_stderr.strip(),
+                         'systemctl --user list-units did not answer within the 1 s of timeoutSeconds')
+
+    def test_timeout_seconds_is_one_deadline_for_all_the_calls_of_a_run(self):
+        """Four calls of 0.8 s each are each under 2 s, but not together: the check stops itself, with its own
+        one-line message, before the runner's generic timeout would."""
+        self.given(user={'a.service': FAILED}, system={'b.service': FAILED})
+        self.env = dict(self.env, FAKE_SYSTEMCTL_SLEEP='0.8')
+        self.check(code=1, scopes=['user', 'system'], timeoutSeconds=2)
+        self.assertNotIn('Traceback', self.last_stderr)
+        self.assertRegex(self.last_stderr.strip(),
+                         r'^systemctl --system (list-units|show) did not answer within the 2 s of timeoutSeconds$')
+
+    def test_bad_options_fail_the_check(self):
+        self.given()
+        for bad in ({'scopes': ['nobody']}, {'scopes': []}, {'units': 'a.service'}, {'units': ['-a']},
+                    {'ignore': [3]}, {'systemctl': 'systemctl'}, {'transient': 'yes'}, {'timeoutSeconds': 0},
+                    {'timeoutSeconds': True}, {'timeoutSeconds': 601}):
+            with self.subTest(bad=bad):
+                self.check(code=1, **bad)
 
 
 class Contract(unittest.TestCase):
@@ -1001,6 +1553,41 @@ class Contract(unittest.TestCase):
 
 
 MUTATIONS = {
+    'units: a failed result counts outside the failed state too': (
+        'checks/units', "    if p.get('ActiveState') == 'failed' or p.get('Result', 'success') != 'success':",
+        "    if p.get('ActiveState') == 'failed':",
+        'Units.test_a_unit_with_a_failed_result_that_is_not_in_the_failed_state_counts'),
+    'units: an unknown listed unit is named': (
+        'checks/units', "    if p.get('LoadState') == 'not-found':", "    if False:",
+        'Units.test_listed_units_are_the_ones_checked_and_an_unknown_one_is_named'),
+    'units: a name is looked up as systemctl answers it': (
+        'checks/units', "        p = lookup(got, unit)\n", "        p = got.get(unit)\n",
+        'Units.test_a_listed_name_without_its_suffix_or_an_alias_is_the_unit_it_names'),
+    'units: names in hints are quoted': (
+        'checks/units', 'q = shlex.quote\n', 'q = str\n', 'Units.test_fix_hints_quote_unit_names'),
+    'units: transient run units are left out by default': (
+        'checks/units', "    if units is None and not transient:", "    if False:",
+        'Units.test_transient_run_units_are_left_out_unless_asked_for'),
+    'units: only run-u<digits>.<suffix> is a transient run unit': (
+        'checks/units', "TRANSIENT = re.compile(r'run-u[0-9]+\\.[a-z]+')", "TRANSIENT = re.compile(r'run-u[0-9].*')",
+        'Units.test_transient_run_units_are_left_out_unless_asked_for'),
+    'units: timeoutSeconds is one deadline for the whole run': (
+        'checks/units', "deadline = time.monotonic() + timeout   #",
+        "deadline = time.monotonic() + 4 * timeout   #",
+        'Units.test_timeout_seconds_is_one_deadline_for_all_the_calls_of_a_run'),
+    'units: a manager that cannot answer fails the check': (
+        'checks/units', "    if r.returncode != 0:", "    if False:",
+        'Units.test_a_manager_that_cannot_answer_fails_the_check_never_all_fine'),
+    'reservations: an entry that ends within soonDays is ending': (
+        'checks/reservations', "    if left <= datetime.timedelta(days=soon_days):", "    if False:",
+        'Reservations.test_soon_days_decides_ending'),
+    'reservations: an expired entry is a warning of its own': (
+        'checks/reservations', "    if state == 'expired':", "    if state == 'never':",
+        'Reservations.test_every_vector_case'),
+    'reservations: a missing folder is reported': (
+        'checks/reservations', "    if e.get('folderMissing'):", "    if False:", 'Reservations.test_every_vector_case'),
+    'reservations: a listing that is not one is a failed check': (
+        'checks/reservations', "listing.get('v') == 1 and", "True and", 'Reservations.test_a_tool_that_fails_or_prints_no_listing_fails_the_check'),
     'review-tiers: only lens comments from before the merge count': (
         'checks/review-tiers', "        keep = [c for c in comments if ((c.get('createdAt') or '') <= merged) == before]",
         "        keep = comments if before else []",
@@ -1033,6 +1620,13 @@ MUTATIONS = {
     'review-tiers: a review after the merge settles it': (
         'checks/review-tiers', "        if f['lensesAfter'] and not verdict(", "        if False and not verdict(",
         'ReviewTiers.test_a_review_after_the_merge_settles_the_warning_as_the_hint_says'),
+    'review-tiers: topics count reviews, not names': (
+        'checks/review-tiers', "if reviews is None else []\n", "\n",
+        'ReviewTiers.test_lens_names_are_topics_when_lens_names_is_topics'),
+    'review-tiers: two reviewers of one lens are two reviews': (
+        'checks/review-tiers', "            out.add(f'{lens.lens_key(header[0])}\\t{reviewer_key(first)}')",
+        "            out.add(lens.lens_key(header[0]))",
+        'ReviewTiers.test_lens_names_are_topics_when_lens_names_is_topics'),
     'review-tiers: no lens at all is told apart': (
         'checks/review-tiers', "emit('review-tiers.skipped' if none else 'review-tiers.short',",
         "emit('review-tiers.short',", 'ReviewTiers.test_no_lens_at_all_is_told_apart_from_a_kind_missing'),
@@ -1063,12 +1657,25 @@ MUTATIONS = {
     'a finding id is a dotted name': (
         'contract', "    if not ID.fullmatch(obj['id']):", "    if False:", 'Contract.test_parse_finding'),
     'a branch with no work of its own is not merged': (
-        'checks/worktrees', "return ('merged', f'merged into {base}') if has else ('empty', days)",
+        'checks/worktrees', "return ('merged', f'merged into {base}') if has else ('empty', why)",
         "return ('merged', f'merged into {base}')", 'Worktrees.test_a_fresh_worktree_is_not_merged'),
+    'a rebase is no commit of its own': (
+        'common/branch_work.py', '    if any(WORK.match(s.strip()) for s in subjects):',
+        "    if any(not s.startswith('branch: Created from') for s in subjects):",
+        'Worktrees.test_a_worktree_only_rebased_onto_main_is_not_merged'),
+    'worktrees: no removal hint while a merged worktree has files in it': (
+        'checks/worktrees', "            if dirty(t['worktree']):\n", '            if False:\n',
+        'Worktrees.test_no_removal_hint_while_a_worktree_has_uncommitted_files'),
+    'worktrees: an unused worktree with files in it is no finding': (
+        'checks/worktrees', "if no_commits(why) and not dirty(t['worktree']):", 'if no_commits(why):',
+        'Worktrees.test_no_removal_hint_while_a_worktree_has_uncommitted_files'),
+    'worktrees: a reflog that cannot tell says so': (
+        'checks/worktrees', '    if doubt:\n        return (', '    if False:\n        return (',
+        'Worktrees.test_a_reflog_cut_short_says_it_cannot_tell'),
     'worktrees: names in hints are quoted': (
         'checks/worktrees', 'q = shlex.quote\n', 'q = str\n', 'Worktrees.test_fix_hints_quote_names'),
     'an upstream that is the base branch is no work of its own': (
-        'checks/worktrees', "    if up and up_branch not in (base_branch, 'HEAD'):", '    if up:',
+        'common/branch_work.py', "    if upstream and up not in (base_branch, 'HEAD'):", '    if upstream:',
         'Worktrees.test_a_worktree_made_from_origin_main_is_not_merged_until_pushed'),
     'worktrees: a ~/ path stays expandable in hints': (
         'checks/worktrees', "    return '~/' + q(p[2:]) if p.startswith('~/') and len(p) > 2 else q(p)",
@@ -1076,6 +1683,46 @@ MUTATIONS = {
     'workflows-off: names in hints are quoted': (
         'checks/workflows-off', "f'gh workflow enable {shlex.quote(name)} -R {shlex.quote(repo)}",
         "f'gh workflow enable {name} -R {repo}", 'WorkflowsOff.test_the_fix_hint_quotes_the_workflow_name'),
+    'workflows-off: the keep-on off list is a note, not a warning': (
+        'checks/workflows-off', "        if t.get('result') == 'off':", "        if False:",
+        'WorkflowsOffKeepOn.test_an_off_workflow_keep_on_means_off_is_a_note_with_its_reason'),
+    'workflows-off: keep-on names match without case': (
+        'checks/workflows-off', "{name.lower()}') or {}", "{name}') or {}",
+        'WorkflowsOffKeepOn.test_an_off_workflow_keep_on_means_off_is_a_note_with_its_reason'),
+    'workflows-off: a held workflow says so': (
+        'checks/workflows-off', "        if t.get('result') == 'held':", "        if False:",
+        'WorkflowsOffKeepOn.test_a_held_workflow_says_keep_on_holds_it'),
+    'workflows-off: an old keep-on pass is a finding': (
+        'checks/workflows-off', '    if age > datetime.timedelta(minutes=max_age):', '    if False:',
+        'WorkflowsOffKeepOn.test_an_old_last_pass_means_keep_on_has_stopped'),
+    'workflows-off: only the keep-on warnings of these repositories': (
+        'checks/workflows-off', "w.partition(':')[0].lower() in mine", 'True',
+        'WorkflowsOffKeepOn.test_errors_pauses_and_warnings_of_these_repositories_only'),
+    'workflows-off: a repository without a keep-on entry is told': (
+        'checks/workflows-off', 'and files and not any(', 'and files and False and not any(',
+        'WorkflowsOffKeepOn.test_a_repository_keep_on_has_no_entry_for_is_a_note'),
+    'workflows-off: a pass that failed is one warning with its error': (
+        'checks/workflows-off', "        if isinstance(status, dict) and (error or", "        if False and (error or",
+        'WorkflowsOffKeepOn.test_a_pass_that_broke_or_a_refused_config_is_one_warning_with_its_error'),
+    'workflows-off: a failed pass shows the home folder as ~': (
+        'checks/workflows-off', ".replace(os.path.expanduser('~') + '/', '~/')[:300]", '[:300]',
+        'WorkflowsOffKeepOn.test_a_pass_that_broke_or_a_refused_config_is_one_warning_with_its_error'),
+    'workflows-off: a last pass in the future is a finding': (
+        'checks/workflows-off', '    elif age < -SKEW:', '    elif False:',
+        'WorkflowsOffKeepOn.test_a_last_pass_in_the_future_is_a_warning'),
+    'workflows-off: the status path is shown by its base name': (
+        'checks/workflows-off', '    where = os.path.basename(path)', '    where = path',
+        'WorkflowsOffKeepOn.test_the_status_path_is_never_shown'),
+    'workflows-off: an OSError is shown without its path': (
+        'checks/workflows-off', 'why = e.strerror or type(e).__name__ if isinstance(e, OSError) else e', 'why = e',
+        'WorkflowsOffKeepOn.test_the_status_path_is_never_shown'),
+    'workflows-off: a repository without workflow files needs no entry': (
+        'checks/workflows-off', 'if targets is not None and files and not any(',
+        'if targets is not None and not any(',
+        'WorkflowsOffKeepOn.test_a_repository_without_workflow_files_needs_no_entry'),
+    'workflows-off: keep-on status version is checked': (
+        'checks/workflows-off', "        if status.get('version') != KEEP_ON_VERSION:", '        if False:',
+        'WorkflowsOffKeepOn.test_a_missing_or_broken_status_is_a_warning_and_the_off_workflows_still_show'),
     'context-budget: a broken skill link is a finding': (
         'checks/context-budget', '        except OSError:                              # a broken link',
         '        except ValueError:                              # a broken link',
@@ -1104,6 +1751,12 @@ MUTATIONS = {
         'checks/machine-tools', "        emit('machine-tools.no-source', 'warn',",
         "        continue\n        emit('machine-tools.no-source', 'warn',",
         'MachineTools.test_every_entry_needs_a_source'),
+    'machine-tools: a copy of a committed file has a source': (
+        'checks/machine-tools', '        if same:\n            continue', '        if False:\n            continue',
+        'MachineTools.test_a_copy_of_a_committed_file_has_a_source'),
+    'machine-tools: a copy that drifted is told apart': (
+        'checks/machine-tools', '        if named:\n', '        if False:\n',
+        'MachineTools.test_a_copy_of_a_committed_file_has_a_source'),
     'install-drift: no prefix option': (
         'checks/install-drift', "prefix = os.environ.get('GARDENER_TEST_PREFIX', '')",
         "prefix = opt.get('prefix') or os.environ.get('GARDENER_TEST_PREFIX', '')",

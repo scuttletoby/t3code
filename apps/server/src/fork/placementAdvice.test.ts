@@ -231,7 +231,6 @@ describe("fork placement advice (P6)", () => {
       );
       // Here has no CPU sample, so it is the fallback after the linked machine.
       assert.include(advice, `Order: Build box (${boxId}), this machine (${hereId}).`);
-      assert.isTrue(advice.endsWith(PlacementAdvice.NOTE_SHARED_STAYS), advice);
       assert.deepStrictEqual(calls.toSorted(), [
         "orchestrator_capabilities",
         "t3_environment_read",
@@ -414,7 +413,7 @@ describe("fork placement advice text", () => {
     rank,
   });
 
-  it("off gives none; none says placing would refuse; enforce says it is not built", () => {
+  it("off gives none; none says placing would refuse; enforce says the call named its machine", () => {
     assert.strictEqual(
       PlacementAdvice.adviceText({ kind: "off", reason: "off" }, names),
       undefined,
@@ -427,7 +426,7 @@ describe("fork placement advice text", () => {
     };
     assert.strictEqual(
       PlacementAdvice.adviceText(none, names, "Asked: none."),
-      `${PlacementAdvice.NOTE_PREFIX} ${PlacementAdvice.NOTE_ENFORCE_NOT_BUILT} no machine fits a worktree child, so placing would refuse it. No machine fits. this machine (a): H4 Busy; Build box (b): H4 Busy. Asked: none. ${PlacementAdvice.NOTE_SHARED_STAYS}`,
+      `${PlacementAdvice.NOTE_PREFIX} ${PlacementAdvice.NOTE_ENFORCE_NAMED} no machine fits a worktree child, so placing would refuse it. No machine fits. this machine (a): H4 Busy; Build box (b): H4 Busy. Asked: none.`,
     );
     // Without verdicts (two machines share an id, say) the engine's reason is all there is.
     assert.include(
@@ -447,7 +446,7 @@ describe("fork placement advice text", () => {
     };
     assert.strictEqual(
       PlacementAdvice.adviceText(picked, names),
-      `${PlacementAdvice.NOTE_PREFIX} a worktree child would run on Build box (b). Build box (b) passes every hard rule. Left out: this machine (a): H4 Busy. ${PlacementAdvice.NOTE_SHARED_STAYS}`,
+      `${PlacementAdvice.NOTE_PREFIX} a worktree child would run on Build box (b). Build box (b) passes every hard rule. Left out: this machine (a): H4 Busy.`,
     );
   });
 });

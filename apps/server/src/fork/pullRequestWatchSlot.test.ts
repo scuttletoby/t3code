@@ -328,13 +328,15 @@ describe("pull request watch wake-ups take an agent slot", () => {
         );
         const forkLayers = yield* read("./forkLayers.ts");
         expect(forkLayers).toMatch(
-          /export const handoffThreadsSkipIdleCompaction = PullRequestWatchSlot\.layer\.pipe\(\s*Layer\.provide\(HandoffOwner\.layer\),\s*Layer\.provide\(WorkerWakeSlots\.layer\),\s*\);/,
+          /export const handoffThreadsSkipIdleCompaction = PullRequestWatchSlot\.layer\.pipe\(\s*Layer\.provide\(AssistantKeeper\.skipAutoSettleLayer\),\s*Layer\.provide\(HandoffOwner\.layer\),\s*Layer\.provide\(WorkerWakeSlots\.layer\),\s*\);/,
         );
         expect(yield* read("./workerWakeSlots.ts")).toMatch(
           /export const layer = layerOver\.pipe\(\s*Layer\.provide\(Layer\.merge\(SlotGate\.layer, ProjectionStore\.layer\)\),\s*\);/,
         );
-        expect(yield* read("./handoff/HandoffService.ts")).toContain(
-          "  Layer.provide(SlotGate.layer),\n);",
+        // The handoff service's own layer (the file's last export) gets the server's one gate.
+        const handoff = yield* read("./handoff/HandoffService.ts");
+        expect(handoff.slice(handoff.lastIndexOf("\nexport const layer = "))).toContain(
+          "\n  Layer.provide(SlotGate.layer),\n",
         );
         const own = yield* read("./pullRequestWatchSlot.ts");
         expect(own).toMatch(
