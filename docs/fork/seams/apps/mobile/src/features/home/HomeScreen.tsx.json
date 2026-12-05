@@ -1,0 +1,9 @@
+{
+  "why": "The calm view on the phone (#878 CAL5; fork/calmSidebar): one hook call, read after the list's clock, and its list props spread after upstream's own on the home list. While the calm view is off the spread is empty and the list is upstream's. While it is on, the rows are the role rows on top (drawn with the list's own row), the Other threads group, then upstream's rows without the role rows and, while the group is closed, without the folded ones; search turns it off.",
+  "added": [
+    "import { useForkCalmHome } from \"../../fork/calmSidebar/useForkCalmHome\"; // Fork (calm sidebar)",
+    "// Fork (calm sidebar): role rows on top, other threads folded (fork/calmSidebar).",
+    "const forkCalm = useForkCalmHome(props, v2ScopedProjectGroup, selectedThreadKey, now);",
+    "{...forkCalm.listProps(threadListV2Items, renderV2Item)}"
+  ]
+}

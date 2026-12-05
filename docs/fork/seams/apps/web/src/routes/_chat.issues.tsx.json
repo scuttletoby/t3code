@@ -1,0 +1,7 @@
+{
+  "why": "The Issues page swaps to the fork's owner-question page (Waiting on you, components/fork/ownerQuestions) while the fork setting ownerQuestionsPage is on (fork issue 828). One import and one spread after upstream's component line, so upstream's page files never change; announced with the page, added with the setting.",
+  "added": [
+    "import { ForkIssuesRoute } from \"../components/fork/ownerQuestions/ForkIssuesRoute\"; // Fork (owner questions)",
+    "...ForkIssuesRoute, // Fork (owner questions): the fork page while ownerQuestionsPage is on"
+  ]
+}

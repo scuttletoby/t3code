@@ -1,0 +1,7 @@
+{
+  "why": "t3_thread_send_attachments from an agent that would start a run in an idle thread takes a slot from the agent slot gate like t3_thread_send, or is refused slots_full and nothing is sent (fork/agentSlotRoutes.ts, #711).",
+  "added": [
+    "import * as AgentSlotRoutes from \"../../../fork/agentSlotRoutes.ts\"; // Fork: agent slots",
+    "yield* AgentSlotRoutes.checkSendSlot(caller?.id, projection.thread.id); // Fork: agent slots"
+  ]
+}

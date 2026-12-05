@@ -1,0 +1,17 @@
+{
+  "why": "#881 (\"Sub-agents that hit a limit report once to the parent, not every turn\", part 2 after #1365): with limitReportOnce on (off by default), planDelegatedCompletionDelivery asks fork/limitReportDelivery.ts, after upstream's own checks (already delivered or disposed, an archived or deleted parent, a settled_only task under its live parent's blocking wait) and before any wake is planned, whether this task stopped on a usage limit of an account the parent was already told of in that reset window (fork/limitReport.ts planLimitReport, records kept per parent). Only then the task is marked delivered with no wake; every other stop, and the first limit stop per account and window, is delivered as upstream delivers it. The fork's service is read with Effect.serviceOption, so the Orchestrator layer needs nothing new, and a failed read or store write delivers as upstream does. This file is on fork-checks' UPSTREAM_FILES, so the change that adds these lines needs the owner. Tested in apps/server/src/fork/limitReportDelivery.test.ts. Also #1282: the record of a remote delegated task (dispatchRemoteDelegatedTaskRequest) accepts a run that is not active when fork/remoteParentRunRecord.ts says so: the parent's settled latest run while a live background subagent of its provider instance outlives it (as upstream's backgroundSubagentOutlivesRun, which the local record uses), or that same run once newer runs followed it while the task launched there (active or settled, however many), while a subagent that run started is still pending on its provider thread (a subagent a newer run started does not count), so a remote delegate_task between the parent's turns is recorded as a local one is. The active run is checked first, so a record under one reads no shell, and a failed read refuses only an inactive run. The fork's test is one line of upstream's ternary under a prettier-ignore on the if, plus its import, so upstream's lines, its refusal of an inactive run without such a subagent among them, stay as they are. This file is on fork-checks' UPSTREAM_FILES, so the change that adds these lines needs the owner. Tested in apps/server/src/fork/remoteParentRun.record.test.ts.",
+  "added": [
+    "import * as ForkRemoteParentRunRecord from \"../fork/remoteParentRunRecord.ts\"; // Fork: a remote task under the settled run",
+    "// prettier-ignore",
+    ": !isActiveRun(parentRun) && (yield* ForkRemoteParentRunRecord.recordsUnderSettledRun(projectionStore, parentRun, parentProjection.runs)) ? false // Fork: under the settled run, as a local task"
+  ],
+  "announced": {
+    "since": "2026-12-04",
+    "added": [
+      "import * as ForkLimitReport from \"../fork/limitReportDelivery.ts\"; // Fork: a usage limit stop is reported once",
+      "const forkLimitReport = yield* ForkLimitReport.make; // Fork: a usage limit stop is reported once",
+      "const forkLimitQuiet = yield* forkLimitReport.quietPlan(input); // Fork: a stop on an account the parent was told of",
+      "if (forkLimitQuiet !== undefined) return forkLimitQuiet; // Fork: marked delivered, no wake"
+    ]
+  }
+}

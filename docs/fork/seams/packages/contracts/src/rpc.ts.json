@@ -1,0 +1,11 @@
+{
+  "why": "The work panel (fork issue 1136) reads one fork RPC, `fork.workPanel`, defined in the fork file forkWorkPanel.ts: one import and one entry in upstream's RPC group, so the method gets upstream's transport, auth middleware and client typing without a second socket. The Usage tab's fleet list (fork issue 1146) reads one fork RPC, `fork.fleetUsage`, defined in the fork file forkFleetUsage.ts: one import and one entry in upstream's RPC group, so the method gets upstream's transport, auth middleware and client typing without a second socket. The thread menu's MCP profile (fork issue 875, the follow-up of PR 6) reads one fork RPC, `fork.mcpProfileFacts`, defined in the fork file forkMcpProfileFacts.ts: one import and one entry in upstream's RPC group, as the two reads above.",
+  "added": [
+    "import { WsForkWorkPanelRpc } from \"./forkWorkPanel.ts\"; // Fork (work panel)",
+    "WsForkWorkPanelRpc, // Fork (work panel)",
+    "import { WsForkFleetUsageRpc } from \"./forkFleetUsage.ts\"; // Fork (fleet usage)",
+    "WsForkFleetUsageRpc, // Fork (fleet usage)",
+    "import { WsForkMcpProfileFactsRpc } from \"./forkMcpProfileFacts.ts\"; // Fork (MCP profile facts)",
+    "WsForkMcpProfileFactsRpc, // Fork (MCP profile facts)"
+  ]
+}
