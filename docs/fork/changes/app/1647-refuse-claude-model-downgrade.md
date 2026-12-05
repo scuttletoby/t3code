@@ -2,4 +2,4 @@
 - Why: A review verdict from a silently downgraded model was accepted as the requested model's.
 - Setting: none
 - Default: always
-- PR: pending
+- PR: [#1649](https://github.com/scuttletoby/t3code/pull/1649)
