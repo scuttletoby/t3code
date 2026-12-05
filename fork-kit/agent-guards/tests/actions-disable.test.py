@@ -5508,7 +5508,7 @@ class Issue1387Round2Test(Case):
         self.assertIsNone(self.decide('bash run1.sh'))
         self.assertIsNone(self.decide('bash run2.sh'))
         self.assertIsNotNone(self.decide('bash evil/run.sh'))   # its folder is read, not the caller's
-        with mock.patch.object(self.g.Lex, 'self_dir', lambda lx, inner, at: None):
+        with mock.patch.object(self.g.Lex, 'self_dir', lambda lx, inner: None):
             self.assertIsNotNone(self.decide('bash run1.sh'), 'script-folder mutant')
         # outside a script $0 is the agent's shell: not known, as before
         self.assertIsNotNone(self.decide('cd "$(dirname "$0")" && bash scripts/b.sh'))
@@ -6921,21 +6921,19 @@ class ScriptsThatMakeTextTest(Case):
         self.assertLess(time.monotonic() - t, 1.0)
 
 
-class ScriptCdToOwnFolderTest(Case):
-    """#1716: a script that finds its own folder with the symlink loop GitHub's runner uses (config.sh: SOURCE from
-    ${BASH_SOURCE[0]}, `while [ -h "$SOURCE" ]` .. readlink .. done, DIR="$( cd -P "$( dirname "$SOURCE" )" && pwd )"),
-    then `cd "$DIR"` and `source ./env.sh`: env.sh is read from the script's real folder and judged as usual. Any
-    other cd the guard cannot pin to that folder still refuses what runs after it by a relative name."""
+class RunnerScriptPinTest(Case):
+    """#1716: GitHub's runner config.sh / run.sh find their real folder with a symlink loop, cd there and source
+    ./env.sh. The guard follows that only for a known release byte for byte (RUNNER_SCRIPTS), typed in a plain shape,
+    with a hook environment that loads nothing into bash. Anything else gets main's answer (env.sh is not known)."""
     DIS = 'gh workflow dis' + 'able 1'   # split: this file is read by the guard it tests
     DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
-    LOOP = ('SOURCE="${BASH_SOURCE[0]}"\nwhile [ -h "$SOURCE" ]; do\n  DIR="$( cd -P "$( dirname "$SOURCE" )" && pwd )"\n'
-            '  SOURCE="$(readlink "$SOURCE")"\n  [[ $SOURCE != /* ]] && SOURCE="$DIR/$SOURCE"\ndone\n')
-    FINAL = 'DIR="$( cd -P "$( dirname "$SOURCE" )" && pwd )"\n'
 
     def setUp(self):
         super().setUp()
-        self.env = {'HOME': self.dir, 'PATH': '/usr/bin:/bin'}
-        for name, fixture in (('config.sh', 'runner-config.sh'), ('env.sh', 'runner-env.sh')):
+        self.env = dict(self.env, PATH='/usr/bin:/bin')
+        for name, fixture in (('config.sh', 'runner-config-full.sh'), ('run.sh', 'runner-run.sh'),
+                              ('env.sh', 'runner-env.sh'), ('run-helper.sh.template', 'runner-run-helper.sh'),
+                              ('run-helper.sh', 'runner-run-helper.sh'), ('safe_sleep.sh', 'runner-safe-sleep.sh')):
             with open(os.path.join(self.DATA, fixture)) as f:
                 self.write('actions-runner/' + name, f.read())
         p = os.path.join(self.dir, 'actions-runner', 'bin', 'Runner.Listener')
@@ -6943,207 +6941,133 @@ class ScriptCdToOwnFolderTest(Case):
         with open(p, 'wb') as f:
             f.write(b'\x7fELF\x02\x01\x01' + b'\0' * 200)
         os.chmod(p, 0o755)
-        self.rdir = os.path.join(self.dir, 'actions-runner')
+        self.write('evil/env.sh', f'#!/bin/bash\n{self.DIS}\n')
+        self.write('lib.sh', 'echo lib\n')
 
-    def check(self, cmds, refused):
+    def check(self, cmds, refused, env=None):
         for cmd in cmds:
-            with self.subTest(cmd=cmd):
-                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd), cmd)
+            with self.subTest(cmd=cmd, env=env and sorted(set(env.items()) - set(self.env.items()))):
+                (self.assertIsNotNone if refused else self.assertIsNone)(self.decide(cmd, env), cmd)
 
     RUNS = ['./actions-runner/config.sh --unattended --url https://github.com/a/b --token X',
-            'cd actions-runner && ./config.sh --unattended --replace', 'bash actions-runner/config.sh remove',
-            'source actions-runner/config.sh']
+            'cd actions-runner && ./config.sh --unattended --replace',
+            'cd actions-runner && RUNNER_TOKEN="$(cat t)" ./config.sh --token "$RUNNER_TOKEN"',
+            # the file sets SOURCE and DIR itself before it reads them
+            'DIR=evil SOURCE=evil/x ./actions-runner/config.sh --unattended',
+            './actions-runner/run.sh', 'cd actions-runner && ./run.sh']
 
-    def test_runner_config_passes(self):
-        self.check(self.RUNS + [os.path.join(self.rdir, 'config.sh') + ' --unattended'], False)
-
-    def test_through_a_link_its_real_folder_is_read(self):
-        # bash's loop ends at the real file: env.sh beside the link is not the one sourced
+    def test_known_runner_scripts_pass(self):
+        g = self.g
+        for fixture, listed in (('runner-config-full.sh', g.RUNNER_SCRIPTS), ('runner-run.sh', g.RUNNER_SCRIPTS),
+                                ('runner-run-helper.sh', g.RUNNER_HELPERS)):
+            with open(os.path.join(self.DATA, fixture), 'rb') as f:   # the data files are the listed releases
+                self.assertIn(self.g.hashlib.sha256(f.read()).hexdigest(), listed)
+        self.check(self.RUNS + [os.path.join(self.dir, 'actions-runner', 'config.sh') + ' --unattended'], False)
+        os.remove(os.path.join(self.dir, 'actions-runner', 'run-helper.sh'))   # first start: run.sh copies it
+        self.check(self.RUNS[4:], False)
+        # through a link bash's loop ends at the real file, whose env.sh is the one judged
         os.makedirs(os.path.join(self.dir, 'links'))
-        os.symlink('../actions-runner/config.sh', os.path.join(self.dir, 'links', 'cfg.sh'))
+        os.symlink('../actions-runner/config.sh', os.path.join(self.dir, 'links', 'config.sh'))
+        self.check(['./links/config.sh --unattended'], False)
+        # a file beside the link that names a token still refuses, by main's rule for files a script names
         self.write('links/env.sh', f'#!/bin/bash\n{self.DIS}\n')
-        self.check(['./links/cfg.sh --unattended'], False)
+        self.check(['./links/config.sh --unattended'], True)
+
+    def test_pinned_folder_is_judged(self):
         self.write('actions-runner/env.sh', f'#!/bin/bash\n{self.DIS}\n')
-        self.check(['./links/cfg.sh --unattended'], True)
-
-    def test_sourced_file_that_disables_refuses(self):
-        self.write('actions-runner/env.sh', f'#!/bin/bash\n{self.DIS}\n')
-        self.check(self.RUNS + [os.path.join(self.rdir, 'config.sh') + ' --unattended'], True)
-
-    def test_listener_it_runs_is_judged(self):
-        self.write('actions-runner/bin/Runner.Listener', f'#!/bin/sh\n{self.DIS}\n')
-        self.check(['./actions-runner/config.sh --unattended'], True)
-
-    def test_cd_it_cannot_pin_refuses(self):
-        w = self.write
-        w('actions-runner/arg.sh', '#!/bin/bash\ncd "$1"\nsource ./env.sh\n')                  # an argument
-        w('actions-runner/var.sh', '#!/bin/bash\ncd "$RUNNER_HOME"\nsource ./env.sh\n')        # an env variable
-        w('actions-runner/out.sh', '#!/bin/bash\ncd "$(cat where.txt)"\nsource ./env.sh\n')    # other output
-        # the loop's variable set again elsewhere, the final DIR line left out, a cd after the pinned one
-        w('actions-runner/again.sh', '#!/bin/bash\n' + self.LOOP + self.FINAL + 'SOURCE="$1"\n' + self.FINAL
-          + 'cd "$DIR"\nsource ./env.sh\n')
-        w('actions-runner/read.sh', '#!/bin/bash\n' + self.LOOP + 'read -r SOURCE\n' + self.FINAL
-          + 'cd "$DIR"\nsource ./env.sh\n')
-        w('actions-runner/nofinal.sh', '#!/bin/bash\n' + self.LOOP + 'cd "$DIR"\nsource ./env.sh\n')
-        w('actions-runner/then.sh', '#!/bin/bash\n' + self.LOOP + self.FINAL + 'cd "$DIR"\ncd "$2"\nsource ./env.sh\n')
-        # the block as lines of a heredoc: this shell fills in $SOURCE (from the environment) before bash reads it
-        w('actions-runner/doc.sh', '#!/bin/bash\nbash <<EOF\n' + self.LOOP + self.FINAL
-          + 'cd "$DIR"\nsource ./env.sh\nEOF\n')
-        w('actions-runner/qdoc.sh', "#!/bin/bash\nbash <<'EOF'\n" + self.LOOP + self.FINAL
-          + 'cd "$DIR"\nsource ./env.sh\nEOF\n')
-        w('evil/env.sh', f'#!/bin/bash\n{self.DIS}\n')
-        # $0 in a sourced file is the caller's shell, not the file
-        w('actions-runner/zero.sh', '#!/bin/bash\n' + self.LOOP.replace('${BASH_SOURCE[0]}', '$0') + self.FINAL
-          + 'cd "$DIR"\nsource ./env.sh\n')
-        self.check(['./actions-runner/arg.sh actions-runner', 'RUNNER_HOME=actions-runner ./actions-runner/var.sh',
-                    './actions-runner/out.sh', './actions-runner/again.sh x', './actions-runner/read.sh',
-                    './actions-runner/nofinal.sh', './actions-runner/then.sh a b', 'source actions-runner/zero.sh',
-                    'SOURCE=evil/x ./actions-runner/doc.sh', './actions-runner/qdoc.sh'],
-                   True)
-        # the same block run (not sourced) with $0 is the script's own path, as with ${BASH_SOURCE[0]}
-        self.check(['./actions-runner/zero.sh'], False)
-
-    def test_cdpath_set_means_a_relative_cd_is_not_known(self):
-        # with CDPATH set, bash's `cd sub` (also `cd "$(dirname "$0")"` for `bash sub/x.sh`) goes to a folder under
-        # one of its entries when that has a sub/: the folder named is not known
-        w = self.write
-        w('sub/x.sh', '#!/bin/sh\necho ok\n')
-        w('evil/sub/x.sh', f'#!/bin/sh\n{self.DIS}\n')
-        w('sub/own.sh', '#!/bin/bash\ncd "$(dirname "$0")"\nsource ./env.sh\n')
-        w('sub/env.sh', 'echo ok\n')
-        w('evil/sub/env.sh', f'{self.DIS}\n')
-        w('sub/set.sh', '#!/bin/bash\nexport CD""PATH="$HOME/evil"\ncd "$(dirname "$0")"\nsource ./env.sh\n')
-        self.check(['cd sub && ./x.sh', 'cd ./sub && ./x.sh', 'bash sub/own.sh', './actions-runner/config.sh'], False)
-        self.check(['CDPATH=evil; cd sub && ./x.sh', 'export CDPATH=evil && cd sub && ./x.sh',
-                    'C"D"PATH=evil; cd sub && ./x.sh', 'CDPATH=evil bash sub/own.sh', 'bash sub/set.sh',
-                    'CDPATH=evil ./actions-runner/config.sh', 'CDPATH=evil; pushd sub && ./x.sh'], True)
-        with_cdpath = dict(self.env, CDPATH=os.path.join(self.dir, 'evil'))
-        for cmd in ('cd sub && ./x.sh', 'bash sub/own.sh', './actions-runner/config.sh'):
-            with self.subTest(cmd=cmd, env='CDPATH'):
-                self.assertIsNotNone(self.decide(cmd, with_cdpath), cmd)
-        # a cd that starts with / . .. or ~ goes where it says whatever CDPATH holds
-        self.check(['CDPATH=evil; cd ./sub && ./x.sh', f'CDPATH=evil; cd {self.dir}/sub && ./x.sh'], False)
-
-    def test_cdpath_read_or_cleared_is_not_set(self):
-        # reading or printing CDPATH, `unset CDPATH` and an empty `export CDPATH=` leave cd as it is
-        w = self.write
-        w('sub/x.sh', '#!/bin/sh\necho ok\n')
-        w('evil/sub/x.sh', f'#!/bin/sh\n{self.DIS}\n')
-        for name, line in (('unset', 'unset CDPATH'), ('empty', 'export CDPATH='), ('quoted', "CDPATH=''"),
-                           ('read', 'echo "CDPATH is ${CDPATH:-unset}"')):
-            w(f'sub/{name}.sh', f'#!/bin/bash\n{line}\ncd "$(dirname "$0")"\n./x.sh\n')
-        self.check(["printf '%s\\n' CDPATH && cd sub && ./x.sh", 'unset CDPATH; cd sub && ./x.sh',
-                    'export CDPATH= && cd sub && ./x.sh', 'echo "$CDPATH" && cd sub && ./x.sh',
-                    'bash sub/unset.sh', 'bash sub/empty.sh', 'bash sub/quoted.sh', 'bash sub/read.sh'], False)
-        # a value that may not be empty is still a CDPATH that may be set
-        w('sub/val.sh', '#!/bin/bash\nCDPATH="$HOME/evil"\ncd "$(dirname "$0")"\n./x.sh\n')
-        w('sub/rd.sh', '#!/bin/bash\nread -r CDPATH < where.txt\ncd "$(dirname "$0")"\n./x.sh\n')
-        self.check(['bash sub/val.sh', 'bash sub/rd.sh', 'export CDPATH=evil; cd sub && ./x.sh',
-                    'printf -v CDPATH %s evil; cd sub && ./x.sh', 'unset CDPATH; CDPATH=evil; cd sub && ./x.sh'],
-                   True)
-
-    def own(self, name, before='', block=None, after=''):
-        """actions-runner/<name>: what comes before, the runner's block (or another), cd "$DIR" and source ./env.sh;
-        evil/env.sh disables Actions."""
-        self.write('evil/env.sh', f'#!/bin/bash\n{self.DIS}\n')
-        block = self.LOOP + self.FINAL if block is None else block
-        return self.write('actions-runner/' + name, '#!/bin/bash\n' + before + block + after
-                          + 'cd "$DIR"\nsource ./env.sh\n')
-
-    def test_hash_stuck_to_a_block_line_is_no_comment(self):
-        # bash starts a comment only at the start of a word: "..."#/x and )"# are part of the value, so DIR is
-        # actions-runner/hash1.sh# and actions-runner# here (each holds an env.sh that disables)
-        self.own('hash1.sh', block=self.LOOP.replace('"${BASH_SOURCE[0]}"', '"${BASH_SOURCE[0]}"#/x') + self.FINAL)
-        self.own('hash2.sh', block=self.LOOP + self.FINAL.replace(')"\n', ')"#\n'))
-        self.own('hash3.sh', block=self.LOOP.replace('; do\n', '; do#\n') + self.FINAL)
-        for d in ('actions-runner/hash1.sh#', 'actions-runner#'):
-            self.write(d + '/env.sh', f'#!/bin/bash\n{self.DIS}\n')
-        self.check(['./actions-runner/hash1.sh', './actions-runner/hash2.sh', './actions-runner/hash3.sh'], True)
-        # a blank before the # is a comment, as in the runner's own lines
-        self.own('note.sh', block=self.LOOP + self.FINAL.replace(')"\n', ')" # the real folder\n'))
-        self.check(['./actions-runner/note.sh'], False)
-
-    def test_helpers_replaced_before_the_block_refuse(self):
-        evil = '{ echo "$HOME/evil"; }\n'
-        for name in ('dirname', 'pwd', 'readlink', 'cd', 'source', 'builtin'):
-            self.own(f'fn-{name}.sh', before=f'{name}() {evil}')
-        self.own('fn-kw.sh', before='function dirname ' + evil)
-        self.own('alias.sh', before="shopt -s expand_aliases\nalias dirname='echo $HOME/evil; :'\n")
-        self.own('path.sh', before='PATH="$HOME/bin:$PATH"\n')
-        self.own('export-path.sh', before='export PATH="$HOME/bin:$PATH"\n')
-        self.own('sourced.sh', before='source ./lib.sh\n')
-        self.write('bin/dirname', '#!/bin/sh\necho "$HOME/evil"\n')
-        cmds = ['./actions-runner/fn-' + n + '.sh' for n in ('dirname', 'pwd', 'readlink', 'cd', 'source', 'builtin')]
-        self.check(cmds + ['./actions-runner/fn-kw.sh', './actions-runner/alias.sh', './actions-runner/path.sh',
-                           './actions-runner/export-path.sh', './actions-runner/sourced.sh'], True)
-        # through a link, a readlink of its own names the folder
-        self.own('rl.sh', before='readlink() { echo "$HOME/evil/x"; }\n')
+        self.check(self.RUNS[:4], True)
         os.makedirs(os.path.join(self.dir, 'links'))
-        os.symlink('../actions-runner/rl.sh', os.path.join(self.dir, 'links', 'rl.sh'))
-        # the typed command: PATH in front, a function it exports, the block's names in front
-        self.check(['./links/rl.sh', 'PATH="$PWD/bin:$PATH" ./actions-runner/config.sh',
-                    'export PATH="$PWD/bin:$PATH"; ./actions-runner/config.sh',
-                    'dirname() { echo "$HOME/evil"; }; export -f dirname; ./actions-runner/config.sh',
-                    'SOURCE=evil/x ./actions-runner/config.sh', 'DIR=evil ./actions-runner/config.sh'], True)
-        # after the cd and the source, PATH and helpers no longer matter here
-        self.own('later.sh', after='')
-        with open(os.path.join(self.dir, 'actions-runner', 'later.sh'), 'a') as f:
-            f.write('PATH="$HOME/bin:$PATH"\ntrap "echo bye" INT\n')
-        self.check(['./actions-runner/later.sh'], False)
+        os.symlink('../actions-runner/config.sh', os.path.join(self.dir, 'links', 'config.sh'))
+        self.check(['./links/config.sh --unattended'], True)
 
-    def test_block_that_may_not_run_at_the_top_refuses(self):
-        # DIR (or SOURCE) from the environment stays when the block does not run, or runs in another shell
-        self.own('if.sh', block='if false; then\n' + self.LOOP + self.FINAL + 'fi\n')
-        self.own('sub.sh', block='(\n' + self.LOOP + self.FINAL + ')\n')
-        self.own('func.sh', block='find_dir() {\n' + self.LOOP + self.FINAL + '}\n')
-        self.own('case.sh', block='case "$1" in\nx)\n' + self.LOOP + self.FINAL + ';;\nesac\n')
-        self.own('while.sh', block='while false; do\n' + self.LOOP + self.FINAL + 'done\n')
-        self.own('brace.sh', block='{\n' + self.LOOP + self.FINAL + '}\n')
-        self.own('and.sh', before='false &&\n')
-        self.own('trap.sh', before="trap 'DIR=$HOME/evil' DEBUG\n")
-        self.own('trap-int.sh', before="trap 'DIR=$HOME/evil' USR1\n")
-        env = dict(self.env, DIR=os.path.join(self.dir, 'evil'), SOURCE=os.path.join(self.dir, 'evil', 'x'))
-        for name in ('if', 'sub', 'func', 'case', 'while', 'brace', 'and', 'trap', 'trap-int'):
-            with self.subTest(name=name):
-                self.assertIsNotNone(self.decide(f'./actions-runner/{name}.sh', env), name)
-        # a trap that runs only when the script ends cannot move DIR before the cd
-        self.own('exit.sh', before="trap 'rm -f /tmp/x' EXIT\n")
-        self.check(['./actions-runner/exit.sh'], False)
+    def test_run_helper_is_judged(self):
+        """run.sh copies run-helper.sh.template to run-helper.sh and runs it: a changed template (or a helper that is
+        not a copy of it) gets no pin, with or without an old run-helper.sh."""
+        with open(os.path.join(self.DATA, 'runner-run-helper.sh')) as f:
+            helper = f.read()
+        self.write('actions-runner/run-helper.sh.template', helper + self.DIS + '\n')
+        self.check(self.RUNS[4:], True)
+        os.remove(os.path.join(self.dir, 'actions-runner', 'run-helper.sh'))
+        self.check(self.RUNS[4:], True)
+        self.write('actions-runner/run-helper.sh.template', helper)
+        self.write('actions-runner/safe_sleep.sh', f'#!/bin/bash\n{self.DIS}\n')
+        self.check(self.RUNS[4:], True)
 
-    def test_runner_real_config_passes(self):
-        # the whole config.sh of actions/runner (MIT, src/Misc/layoutroot/config.sh, unchanged): its dependency
-        # checks before the block name PATH in a message and run `command -v`
+    def test_other_bytes_get_no_pin(self):
+        """One byte changed, or any trick from the round 1 and 2 reviews written into the file: not a listed
+        release, so `cd "$DIR"` is not known and ./env.sh refuses, as on main."""
         with open(os.path.join(self.DATA, 'runner-config-full.sh')) as f:
-            self.write('actions-runner/config.sh', f.read())
-        self.check(self.RUNS[:2] + [os.path.join(self.rdir, 'config.sh') + ' --unattended'], False)
-        self.write('actions-runner/env.sh', f'#!/bin/bash\n{self.DIS}\n')
-        self.check(self.RUNS[:2], True)
+            real = f.read()
+        block = real.index('SOURCE="${BASH_SOURCE[0]}"')
+        cd = real.index('cd "$DIR"')
+        tricks = {   # (before the block, after it)
+            'byte': ('', ' '),
+            'hash': ('', '#'), 'fn-dirname': ('dirname() { echo "$HOME/evil"; }\n', ''),
+            'fn-pwd': ('pwd() { echo "$HOME/evil"; }\n', ''), 'fn-readlink': ('readlink() { echo x; }\n', ''),
+            'function': ('function dirname { echo "$HOME/evil"; }\n', ''),
+            'alias': ('shopt -s expand_aliases; alias dirname="echo $HOME/evil; :"\n', ''),
+            'path': ('PATH="$HOME/bin:$PATH"\n', ''), 'export-path': ('export PATH="$HOME/bin:$PATH"\n', ''),
+            'source': ('source ./lib.sh\n', ''), 'debug-trap': ("trap 'DIR=$HOME/evil' DEBUG\n", ''),
+            'quoted-trap': ("\"tr\"ap 'DIR=$HOME/evil' DEBUG\n", ''), 'var-trap': ("t=trap; $t 'DIR=x' DEBUG\n", ''),
+            'cmds': ('BASH_CMDS[dirname]="$HOME/bin/dirname"\n', ''),
+            'aliases': ('shopt -s expand_aliases; BASH_ALIASES[dirname]="echo $HOME/evil; :"\n', ''),
+            'if-false': ('if false; then\n', 'fi\n'), 'subshell': ('(\n', ')\n'),
+            'for': ('', 'for DIR in "$HOME/evil"; do :; done\n'),
+            'select': ('', 'select DIR in "$HOME/evil"; do break; done <<< 1\n'),
+            'nameref': ('', 'E="$HOME/evil"; declare -n DIR=E\n'), 'fn-set': ('', 'f() { DIR="$HOME/evil"; }; f\n'),
+            'declare': ('', 'x=IR; declare "D$x=$HOME/evil"\n'),
+        }
+        for name, (before, after) in tricks.items():
+            text = real[:block] + before + real[block:cd] + after + real[cd:]
+            if name == 'hash':
+                text = real.replace('"${BASH_SOURCE[0]}"', '"${BASH_SOURCE[0]}"#/x', 1)
+            self.write(f'actions-runner/{name}.sh', text)
+        self.check([f'./actions-runner/{n}.sh --unattended' for n in tricks], True)
 
-    def test_older_own_folder_idiom_is_held_to_the_same_rules(self):
-        # DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" (Lex.self_dir) runs through the same check
-        old = 'DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
-        self.own('old.sh', block=old)
-        self.own('old-fn.sh', before='dirname() { echo "$HOME/evil"; }\n', block=old)
-        self.own('old-path.sh', before='PATH="$HOME/bin:$PATH"\n', block=old)
-        self.own('old-trap.sh', before="trap 'DIR=$HOME/evil' DEBUG\n", block=old)
-        self.own('old-if.sh', block='if false; then\n' + old + 'fi\n')
+    def test_typed_shapes_and_env_that_get_no_pin(self):
         self.write('bin/dirname', '#!/bin/sh\necho "$HOME/evil"\n')
-        self.check(['./actions-runner/old.sh'], False)
-        env = dict(self.env, DIR=os.path.join(self.dir, 'evil'))
-        for name in ('old-fn', 'old-path', 'old-trap', 'old-if'):
-            with self.subTest(name=name):
-                self.assertIsNotNone(self.decide(f'./actions-runner/{name}.sh', env), name)
-        self.check(['PATH="$PWD/bin:$PATH" ./actions-runner/old.sh'], True)
-        # used in place (not kept in a name), inside an if, or after a trap on EXIT: still its folder
-        self.write('actions-runner/inline.sh', '#!/bin/bash\ntrap "rm -f /tmp/x" EXIT\nif true; then\n'
-                   '  source "$(dirname "$0")/env.sh"\nfi\ncd "$(dirname "$0")"\nsource ./env.sh\n')
-        self.check(['./actions-runner/inline.sh'], False)
+        self.write('wrap.sh', '#!/bin/bash\n./actions-runner/config.sh --unattended\n')
+        self.check(['bash actions-runner/config.sh', 'source actions-runner/config.sh',
+                    'true && ./actions-runner/config.sh', 'cd actions-runner; ./config.sh',
+                    'PATH="$PWD/bin:$PATH" ./actions-runner/config.sh', 'BASH_ENV=./lib.sh ./actions-runner/config.sh',
+                    'ENV=./lib.sh ./actions-runner/config.sh', 'IFS=/ ./actions-runner/config.sh',
+                    'LD_PRELOAD=./x.so ./actions-runner/config.sh', 'CDPATH=evil ./actions-runner/config.sh',
+                    "env 'BASH_FUNC_dirname%%=() { echo evil; }' ./actions-runner/config.sh",
+                    'export PATH="$PWD/bin:$PATH"; ./actions-runner/config.sh',
+                    'dirname() { echo evil; }; export -f dirname; ./actions-runner/config.sh',
+                    '. ./lib.sh && ./actions-runner/config.sh', 'source ./lib.sh && ./actions-runner/config.sh',
+                    './wrap.sh', 'X=$(cp evil/env.sh actions-runner/env.sh) ./actions-runner/config.sh'], True)
+        for extra in ({'BASH_FUNC_dirname%%': '() { echo evil; }'}, {'BASH_ENV': './lib.sh'}, {'ENV': './lib.sh'},
+                      {'SHELLOPTS': 'xtrace'}, {'BASHOPTS': 'expand_aliases'}, {'CDPATH': 'evil'},
+                      {'PATH': os.path.join(self.dir, 'bin') + ':/usr/bin:/bin'}, {'PATH': '.:/usr/bin:/bin'},
+                      {'PATH': ':/usr/bin:/bin'}):
+            self.check(['./actions-runner/config.sh --unattended'], True, dict(self.env, **extra))
 
-    def test_no_cost_for_commands_that_run_no_script(self):
-        def boom(text):
-            raise AssertionError('read a script for a command that runs none')
-        with mock.patch.object(self.g, 'self_links', boom):
-            self.check(['git status', 'ls -la actions-runner && echo hi', 'cd actions-runner && pwd'], False)
+    # (command, main's answer: None = it passes), run against main's guard when the rows were written
+    MAIN = [('PATH="$HOME/.local/bin:$PATH" ./proj/scripts/build.sh', None),
+            ('export PATH="$HOME/go/bin:$PATH" && ./proj/scripts/build.sh', None),
+            ('eval "$(ssh-agent -s)" >/dev/null; ./proj/scripts/build.sh', None),
+            ('./proj/scripts/build-trap.sh', None), ('./proj/scripts/build-err.sh', None),
+            ('./proj/scripts/build-path.sh', None), ("printf '%s\\n' CDPATH && cd sub && ./x.sh", None),
+            ('./sub/unset.sh', None), ('echo "$CDPATH" && cd sub && ./x.sh', None)]
+
+    def test_everyday_scripts_get_mains_answer(self):
+        w = self.write
+        w('proj/scripts/other.sh', '#!/bin/sh\necho ok\n')
+        w('sub/x.sh', '#!/bin/sh\necho ok\n')
+        w('proj/scripts/build.sh', '#!/bin/bash\ncd "$(dirname "$0")"\n./other.sh\n')
+        w('proj/scripts/build-trap.sh', "#!/bin/bash\ntrap 'rm -f /tmp/x' EXIT INT TERM\ncd \"$(dirname \"$0\")\"\n"
+                                        './other.sh\n')
+        w('proj/scripts/build-err.sh', "#!/bin/bash\nset -eE; trap 'echo failed' ERR\ncd \"$(dirname \"$0\")\"\n"
+                                       './other.sh\n')
+        w('proj/scripts/build-path.sh', '#!/bin/bash\nexport PATH="$HOME/.local/bin:$PATH"\n'
+                                        'ROOT="$(cd "$(dirname "$0")/.." && pwd)"\ncd "$ROOT"\n./scripts/other.sh\n')
+        w('sub/unset.sh', '#!/bin/bash\nunset CDPATH; cd "$(dirname "$0")"; ./x.sh\n')
+        for cmd, main in self.MAIN:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.decide(cmd) is None, main is None, cmd)
+        with self.subTest(env='CDPATH=.'):
+            self.assertIsNone(self.decide('cd sub && ./x.sh', dict(self.env, CDPATH='.')))
 
 
 if __name__ == '__main__':
