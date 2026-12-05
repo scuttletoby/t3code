@@ -31,6 +31,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
+import * as PacingExemption from "./pacingExemption.ts";
 
 export const FILLER_DELEGATE_PATH = "/api/fork/delegate";
 /** One short message to the parent (the filler's idle alarm), sent as the wake is. */
@@ -133,6 +134,11 @@ export const FillerStartInput = Schema.Struct({
   wake: Schema.optional(Schema.String),
   /** Only say what this request id started (`not_found` when nothing yet); never starts or wakes. */
   lookupOnly: Schema.optional(Schema.Boolean),
+  /**
+   * The issue or pull request number the queue item is for, in the parent's project's repository: the usage pacing
+   * gate lets the task through when it carries a `usagePacingExempt.issueLabels` label.
+   */
+  issue: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
   task: OrchestratorMcpDelegateTaskInput,
 });
 export type FillerStartInput = typeof FillerStartInput.Type;
@@ -252,7 +258,18 @@ export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
     mode: "async",
     clientRequestId: input.requestId,
   };
-  let answer = yield* world.delegate(parent, task);
+  // The item's issue rides to the pacing gate as server-set context, never as task text.
+  const { issue } = input;
+  const delegate = () =>
+    issue === undefined
+      ? world.delegate(parent, task)
+      : world.delegate(parent, task).pipe(
+          Effect.provideService(PacingExemption.CurrentPacingTie, {
+            kind: "issue",
+            number: issue,
+          }),
+        );
+  let answer = yield* delegate();
   if (answer.type === "started" || answer.code !== "parent_not_active")
     return yield* settle(answer);
   const woke = yield* world.wake(parent, input.requestId, wakeTextOf(input));
@@ -264,7 +281,7 @@ export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
   }
   for (let attempt = 0; attempt < PARENT_RUN_TRIES; attempt += 1) {
     yield* world.pause;
-    answer = yield* world.delegate(parent, task);
+    answer = yield* delegate();
     if (answer.type === "started" || answer.code !== "parent_not_active")
       return yield* settle(answer);
   }

@@ -72,6 +72,22 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
   },
   {
+    id: "usage-pacing-exempt-lenses",
+    title: "Exempt lens reviewers",
+    to: FORK_PAGE,
+    searchTerms: ["usagePacingExempt lenses lens_start reviewer exempt pacing"],
+    environmentOnly: true,
+    scope: "environment-defaults",
+  },
+  {
+    id: "usage-pacing-exempt-labels",
+    title: "Exempt issue labels",
+    to: FORK_PAGE,
+    searchTerms: ["usagePacingExempt issueLabels label speed-first exempt pacing slot filler"],
+    environmentOnly: true,
+    scope: "environment-defaults",
+  },
+  {
     id: "usage-pacing-account-order",
     title: "Account order",
     to: FORK_PAGE,

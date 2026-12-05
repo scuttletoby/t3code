@@ -27,11 +27,16 @@ import * as Layer from "effect/Layer";
 
 import * as ServerConfig from "../config.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
+import type { InstancePace } from "../usage/UsagePacer.ts";
+import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as DelegateChecks from "./delegateChecks.ts";
+import * as PacingExemption from "./pacingExemption.ts";
 import * as PlacementAdvice from "./placementAdvice.ts";
 import { STARTER_MCP_PROFILES_FILE } from "./starterMcpProfiles.ts";
 
@@ -732,4 +737,187 @@ describe("fork delegation checks: the account order that applies (#881)", () => 
     ]);
     assert.isUndefined(read([], { [PROJECT]: { accountOrder: null } }));
   });
+});
+
+describe("fork delegation checks: usage pacing exemptions (#1638)", () => {
+  // Over the even pace (16% used, 3% target), not in the reserve; no other account, no effort step.
+  const ahead: InstancePace = {
+    instanceId: target.modelSelection.instanceId,
+    verdict: "ahead",
+    reservePercent: 0,
+    burnFirst: false,
+    burnFirstWindows: [],
+    noLimits: false,
+    checkedAt: null,
+    windows: [
+      {
+        id: "weekly",
+        kind: "weekly",
+        label: "Weekly",
+        verdict: "ahead",
+        usedPercent: 16,
+        pacePercent: 3,
+        effectiveReservePercent: 0,
+        targetPercent: 3,
+        burnPercentPerHour: null,
+        resetsAt: "2099-01-01T00:00:00.000Z",
+        checkedAt: null,
+        resetDetectedAt: null,
+      },
+    ],
+  };
+  /** gh's answer per issue: its labels, or a failure (an unreadable label). */
+  const LABELS: Record<string, ReadonlyArray<string> | "fail"> = {
+    "7": ["speed-first"],
+    "8": ["bug"],
+    "9": "fail",
+  };
+  const ghCalls: Array<string> = [];
+  const output = (stdout: string, code: number) =>
+    ({
+      stdout,
+      stderr: "",
+      code,
+      timedOut: false,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      stdoutInvalidUtf8: false,
+      stderrInvalidUtf8: false,
+    }) as unknown as ProcessRunner.ProcessRunOutput;
+  const pacedWith = (
+    exempt: { lenses?: boolean; issueLabels?: ReadonlyArray<string> } | undefined,
+  ) =>
+    Layer.mergeAll(
+      Layer.mock(ServerSettings.ServerSettingsService)({
+        getSettings: Effect.succeed({
+          ...DEFAULT_SERVER_SETTINGS,
+          usagePacingGate: "enforce",
+          agentSlots: { ...DEFAULT_SERVER_SETTINGS.agentSlots, enabled: false },
+          ...(exempt === undefined
+            ? {}
+            : {
+                usagePacingExempt: {
+                  ...DEFAULT_SERVER_SETTINGS.usagePacingExempt,
+                  ...exempt,
+                },
+              }),
+        }),
+      }),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({
+        getProviders: Effect.succeed([] as ReadonlyArray<ServerProvider>),
+      }),
+      Layer.mock(SlotGate.SlotGate)({}),
+      Layer.mock(UsagePacer.UsagePacer)({ paceOf: () => Effect.succeed(ahead) }),
+      Layer.mock(ProjectService.ProjectService)({
+        getShell: () =>
+          Effect.succeedSome({
+            workspaceRoot: "/repo",
+            repositoryIdentity: {
+              canonicalKey: "github.com/owner/repo",
+              provider: "github",
+              owner: "owner",
+              name: "repo",
+            },
+          } as never),
+      }),
+      Layer.mock(ProcessRunner.ProcessRunner)({
+        run: (input) =>
+          Effect.sync(() => {
+            const path = input.args[1] ?? "";
+            ghCalls.push(path);
+            const labels = LABELS[path.split("/").at(-1) ?? ""];
+            return labels === undefined || labels === "fail"
+              ? output("", 1)
+              : output(JSON.stringify(labels), 0);
+          }),
+      }),
+    );
+  type Checks = Effect.Success<ReturnType<typeof DelegateChecks.make>>;
+  const start = (tie: PacingExemption.PacingTie | undefined, made?: Checks) =>
+    Effect.gen(function* () {
+      const checks = made ?? (yield* DelegateChecks.make(host));
+      const asked = checks.beforeWorkspace({
+        isRetry: false,
+        parent,
+        requested: undefined,
+        runtimeMode: undefined,
+        cwd: undefined,
+        target,
+      });
+      return yield* (
+        tie === undefined
+          ? asked
+          : asked.pipe(Effect.provideService(PacingExemption.CurrentPacingTie, tie))
+      ).pipe(
+        Effect.map((result) => ({ held: false as const, text: result.note ?? "" })),
+        Effect.catch((failure) =>
+          Effect.succeed({ held: failure.code === "usage_pacing_hold", text: failure.message }),
+        ),
+      );
+    });
+  const lens: PacingExemption.PacingTie = {
+    kind: "lens",
+    prs: [{ number: 12, head: "abc1234def" }],
+  };
+  const issue = (number: number): PacingExemption.PacingTie => ({ kind: "issue", number });
+  const labelled = { issueLabels: ["speed-first"] };
+
+  it.effect("a lens reviewer runs as asked, and the reply says exempt (why)", () =>
+    Effect.gen(function* () {
+      const answer = yield* start(lens);
+      assert.isFalse(answer.held, answer.text);
+      assert.include(answer.text, "exempt (lens reviewer of #12 at abc1234");
+      assert.include(answer.text, "its usage still counted in the pace");
+    }).pipe(Effect.provide(pacedWith({ lenses: true }))),
+  );
+
+  it.effect("a queue item for a labelled issue runs as asked; its labels are read once", () =>
+    Effect.gen(function* () {
+      ghCalls.length = 0;
+      const checks = yield* DelegateChecks.make(host);
+      for (const _ of [1, 2]) {
+        const answer = yield* start(issue(7), checks);
+        assert.isFalse(answer.held, answer.text);
+        assert.include(answer.text, "exempt (#7 is labelled speed-first");
+      }
+      assert.deepStrictEqual(ghCalls, ["repos/owner/repo/issues/7"]);
+    }).pipe(Effect.provide(pacedWith(labelled))),
+  );
+
+  it.effect("a queue item for an issue without the label is held, saying why", () =>
+    Effect.gen(function* () {
+      const answer = yield* start(issue(8));
+      assert.isTrue(answer.held, answer.text);
+      assert.include(answer.text, "Not exempt: #8 carries none of usagePacingExempt.issueLabels.");
+    }).pipe(Effect.provide(pacedWith(labelled))),
+  );
+
+  it.effect("a label that cannot be read is held", () =>
+    Effect.gen(function* () {
+      const answer = yield* start(issue(9));
+      assert.isTrue(answer.held, answer.text);
+      assert.include(answer.text, "Not exempt: the labels of #9 could not be read");
+    }).pipe(Effect.provide(pacedWith(labelled))),
+  );
+
+  it.effect("off by default: lenses and labelled items are held as today, no label is read", () =>
+    Effect.gen(function* () {
+      ghCalls.length = 0;
+      for (const tie of [lens, issue(7), undefined]) {
+        const answer = yield* start(tie);
+        assert.isTrue(answer.held, answer.text);
+        assert.notInclude(answer.text, "exempt");
+      }
+      assert.deepStrictEqual(ghCalls, []);
+    }).pipe(Effect.provide(pacedWith(undefined))),
+  );
+
+  it.effect("an agent's own call carries no tie, so it is paced even with both on", () =>
+    Effect.gen(function* () {
+      const answer = yield* start(undefined);
+      assert.isTrue(answer.held, answer.text);
+      assert.notInclude(answer.text, "exempt");
+    }).pipe(Effect.provide(pacedWith({ lenses: true, ...labelled }))),
+  );
 });

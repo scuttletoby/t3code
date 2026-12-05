@@ -45,6 +45,7 @@ import * as LaunchMcpProfile from "./launchMcpProfile.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
 import * as PlacedWorktree from "./placedWorktree.ts";
 import * as PlacementAdvice from "./placementAdvice.ts";
+import * as PacingExemption from "./pacingExemption.ts";
 import { readPlacementForThisOs } from "./placementRead.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 import * as SteerIn from "./steerIn.ts";
@@ -363,6 +364,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   const checkPick = yield* ModelPolicyCheck.makePickCheck;
   const remoteStatus = yield* RemoteTaskPrompts.makeStatusReport();
   const placementAdvice = yield* PlacementAdvice.make();
+  /** Issue labels for `usagePacingExempt.issueLabels`, cached (`pacingExemption.ts`). */
+  const labelsIn = yield* PacingExemption.makeLabelReader();
   const remoteWorktree = yield* PlacedWorktree.makeRemoteWorktree();
   const steerCuts = SteerIn.makeTaskWaitCuts(threadManagement);
   const profileById = yield* makeThreadMcpProfilesById;
@@ -598,6 +601,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     // Read after the target lookup, so any refresh or folder scan it ran is in the list.
     const providers = withFolderModels(yield* providerRegistry.getProviders, input.cwd);
     const provider = providers.find((candidate) => candidate.instanceId === instanceId);
+    // What server code started this for (a lens, a queue item's issue); none for an agent's call.
+    const tie = yield* PacingExemption.CurrentPacingTie;
     const outcome = yield* UsagePacingGate.decide({
       mode: settings.usagePacingGate,
       lowerEffort: settings.usagePacingLowerEffort,
@@ -617,6 +622,11 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
           onSome: (pacer) => pacer.paceOf(id).pipe(Effect.orElseSucceed(() => undefined)),
         }),
       targetOn: targetOnFor(input, settings, providers, nowMs, mayScan),
+      exemption: PacingExemption.exemptionOf(
+        settings.usagePacingExempt,
+        tie,
+        labelsIn(input.parent.thread.projectId),
+      ),
     }).pipe(Effect.catchTags({ SettingsUnreadable: () => Effect.undefined }));
     if (outcome === undefined) return { target: input.target };
     switch (outcome.action) {
