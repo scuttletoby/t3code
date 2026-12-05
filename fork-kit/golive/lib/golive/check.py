@@ -13,7 +13,7 @@ moves a damaged journal aside), so changing runs may start again. It writes only
 import argparse, hashlib, json, os, sys
 
 import machine_file
-from golive import config as config_mod, handoff, journal, live, osadapter
+from golive import config as config_mod, handoff, journal, live, osadapter, strays
 
 MB = 1024 * 1024
 
@@ -27,14 +27,15 @@ def _same_dir(unit_home, home):
         return False
 
 
-def run_check(cfg, adapter, own_run=None):
+def run_check(cfg, adapter, own_run=None, ssh_clients_ok=False):
     """(exit code, result dict).
 
     Alone it holds the kit's lock shared, so it never runs beside a changing run. A changing command that must
     pass the check first (the later `switch`) passes its own open journal.run() as own_run: the check then runs
     under that run's exclusive lock, with no gap between check and change, and does not count that run itself as
     unfinished. own_run must be a run that holds the lock on this stateDir right now (ValueError otherwise), so
-    no one else gets past the lock this way.
+    no one else gets past the lock this way. ssh_clients_ok: the owner accepts SSH clients on the T3 port
+    (--ssh-clients-ok); a stray server is refused all the same (strays.py).
     """
     checks, info = [], []
     result = {'ok': False, 'home': cfg.home, 'target': cfg.target_version, 'checks': checks, 'info': info}
@@ -52,10 +53,10 @@ def run_check(cfg, adapter, own_run=None):
             raise ValueError('own_run must be an open journal.run() on this stateDir')
         if own_run.in_step is not None:  # fork #186: a refused pre-check must not leave a run to settle
             raise ValueError(f'the check runs before the first step, not inside step "{own_run.in_step}"')
-        return _checks(cfg, adapter, result, add, info, own_run.id)
+        return _checks(cfg, adapter, result, add, info, own_run.id, ssh_clients_ok)
     try:
         with journal.lock(cfg.state_dir, 'check', exclusive=False):
-            return _checks(cfg, adapter, result, add, info, None)
+            return _checks(cfg, adapter, result, add, info, None, ssh_clients_ok)
     except journal.Busy as e:
         add('one run at a time', False, str(e))
         return 1, result
@@ -83,7 +84,7 @@ def _journal(cfg, add, info, own_id):
     return add('journal', True, 'no run to settle')
 
 
-def _checks(cfg, adapter, result, add, info, own_id):
+def _checks(cfg, adapter, result, add, info, own_id, ssh_clients_ok=False):
     """Every check, in an order where a refusal always wins: "nothing to do" (exit 0) is answered only when no
     check has failed, and "already on the target" only from a live server started by the boot service."""
     _journal(cfg, add, info, own_id)
@@ -136,6 +137,7 @@ def _checks(cfg, adapter, result, add, info, own_id):
         add('live server', True, f't3 {server["version"]}, pid {server["pid"]}, port {server["port"]}')
     except live.NotLive as e:
         add('live server', False, str(e))
+    clients_problem(cfg, server, ssh_clients_ok, add, info)
 
     try:
         active, pending = live.service_state(cfg.home)
@@ -210,7 +212,27 @@ def _checks(cfg, adapter, result, add, info, own_id):
     return (0 if ok else 1), result
 
 
-STEADY = ('boot service', 'live server', 'no update in flight', 'no half switch', 'no markers')
+def clients_problem(cfg, server, ssh_clients_ok, add, info=None):
+    """The checks for what may start a server of its own on this home while T3 is stopped (strays.py): a stray
+    server now (always refused), and SSH sessions with connections to the T3 port (refused unless ssh_clients_ok).
+    Returns the first refusal, or None."""
+    found = strays.find(cfg.home)
+    if found:
+        add('no stray server', False, strays.problem(found))
+    else:
+        add('no stray server', True, f'no T3 server outside {osadapter.UNIT} serves this home')
+    clients = strays.ssh_clients(server['port']) if server is not None else None
+    if clients is not None and ssh_clients_ok:
+        if info is not None:
+            info.append(f'--ssh-clients-ok: {strays.ssh_problem(clients, server["port"]).split(": most likely")[0]}')
+    elif clients is not None:
+        add('desktop SSH clients', False, strays.ssh_problem(clients, server['port']))
+    if found:
+        return strays.problem(found)
+    return strays.ssh_problem(clients, server['port']) if clients is not None and not ssh_clients_ok else None
+
+
+STEADY = ('boot service', 'live server', 'no stray server', 'no update in flight', 'no half switch', 'no markers')
 # What _report takes from the report into the result.
 REPORT_ANSWERS = ('counts', 'pendingMigrations', 'providers', 'features')
 
@@ -349,21 +371,48 @@ def _print(code, result, out):
 
 def _settle(cfg, reason, out, err):
     stopped = []  # the owner says the home is right: a holder a W1 or switch left (#530) has nothing to keep
+    forward, why_not = None, []
     try:
-        what, value = journal.settle(cfg.state_dir, reason, then=lambda: stopped.append(handoff.stop_holder(cfg.home)))
+        adapter = osadapter.for_this_os()
+    except osadapter.Unsupported as e:
+        why_not.append(f'the service cannot be read here: {e}')
+    else:
+        from golive import back  # it uses this module
+
+        def forward(run):
+            version, why = back.went_forward(cfg, adapter, run)
+            if version is None and why:
+                why_not.append(why)
+            return version
+    try:
+        what, value = journal.settle(cfg.state_dir, reason, then=lambda: stopped.append(handoff.stop_holder(cfg.home)),
+                                     forward=forward)
     except (journal.Busy, journal.Newer, ValueError) as e:
         print(f't3-golive: {e}', file=err)
         return 1
     if stopped and stopped[0] is not None:
         print(f'stopped the kit\'s holder {handoff.holder_unit(cfg.home)} (pid {stopped[0]}): the home is not kept '
               'owned any more, and T3 is left as it is', file=out)
+    verified = ((value or {}).get('settled') or {}).get('verified') if what in ('settled', 'forward') else None
     if what == 'settled':
         print(f'settled: {journal.describe(value)}; reason: {reason.strip()}', file=out)
+    elif what == 'forward':
+        print(f'recorded: run {value["id"]} ({value["command"]}) was settled before, and T3 now runs the build it '
+              f'went to', file=out)
     elif what == 'moved':
         print(f'moved the damaged journal aside to {value}; the next run starts a new journal', file=out)
     else:
         print('nothing to settle: the last run ended ok (or there is none)', file=out)
+    if verified:
+        print(f'went forward: t3 {verified} runs, answers over http and has no pending or unknown migrations, so it '
+              'is recorded as verified (`t3-golive status` expects it from now on)', file=out)
+    elif what == 'settled' and why_not:
+        print(f'not recorded as verified: {why_not[0]}', file=out)
     return 0
+
+
+SSH_OK_HELP = ('go on although SSH sessions hold connections to the T3 port (a T3 desktop app connected over SSH may '
+               'start a server of its own while T3 is stopped; a switch stops such servers)')
 
 
 def main(argv, out=sys.stdout, err=sys.stderr):
@@ -373,10 +422,13 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                        description='Read only: may the live T3 move to the target build now? Exit 0: ready, or '
                                    'nothing to do. 1: refused, with every reason. 2: the kit cannot run here.')
     p.add_argument('--json', action='store_true', help='print the result as JSON')
+    p.add_argument('--ssh-clients-ok', action='store_true', help=SSH_OK_HELP)
     p = sub.add_parser('settle', help='after a run stopped half-way or failed: say the home is right again',
                        description='Record that you put the T3 home right after a run that stopped half-way or '
                                    'ended with an error (or move a damaged journal aside), so runs may start '
-                                   'again. Writes only the kit\'s journal.')
+                                   'again. When T3 then runs the build that run went to (http answers, no pending '
+                                   'or unknown migrations), that build is recorded as verified, also for a run '
+                                   'settled before. Writes only the kit\'s journal.')
     p.add_argument('--reason', required=True, help='what you did to put the T3 home right')
     p = sub.add_parser('copy', help='the practice stop: at a quiet point, stop T3, copy its data, start it again',
                        description='At a quiet point: stop the boot service, copy the T3 home\'s userdata (database '
@@ -385,6 +437,7 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                                    'Runs detached (a transient unit) unless --here.')
     p.add_argument('--owner-says-go', action='store_true',
                    help='do not wait for a quiet point (the owner says now is fine)')
+    p.add_argument('--ssh-clients-ok', action='store_true', help=SSH_OK_HELP)
     p.add_argument('--here', action='store_true',
                    help='what the detached unit runs: refused anywhere but inside its own t3-golive-switch unit')
     p = sub.add_parser('back', help='the way back from a fork build: say which of W1-W3 is possible, or take one',
@@ -419,6 +472,7 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                                    'puts T3 back if the run dies. Runs detached unless --here.')
     p.add_argument('--owner-says-go', action='store_true',
                    help='do not wait for a quiet point (the owner says now is fine)')
+    p.add_argument('--ssh-clients-ok', action='store_true', help=SSH_OK_HELP)
     p.add_argument('--here', action='store_true',
                    help='what the detached unit runs: refused anywhere but inside its own t3-golive-switch unit')
     p = sub.add_parser('switch-guard', help='after a switch run that died: put T3 back as its journal says',
@@ -462,15 +516,17 @@ def main(argv, out=sys.stdout, err=sys.stderr):
             switch.guard(cfg, adapter, args.run, args.wait, say=lambda line: print(line, file=out, flush=True),
                          lose_work_since=args.lose_work_since)
             return 0
-        return switch.main_switch(cfg, adapter, args.here, args.owner_says_go, out, err)
+        return switch.main_switch(cfg, adapter, args.here, args.owner_says_go, out, err,
+                                  ssh_clients_ok=args.ssh_clients_ok)
     if args.command in ('copy', 'guard'):
         from golive import coldcopy  # it uses run_check from this module
         if args.command == 'guard':
             coldcopy.guard(cfg, adapter, args.run)
             return 0
-        return coldcopy.main_copy(cfg, adapter, args.here, args.owner_says_go, out, err)
+        return coldcopy.main_copy(cfg, adapter, args.here, args.owner_says_go, out, err,
+                                  ssh_clients_ok=args.ssh_clients_ok)
     try:
-        code, result = run_check(cfg, adapter)
+        code, result = run_check(cfg, adapter, ssh_clients_ok=args.ssh_clients_ok)
     except Exception as e:  # fork #187: --json always prints JSON; never reads as ok
         code, result = 1, {'ok': False, 'home': cfg.home, 'target': cfg.target_version, 'info': [],
                            'checks': [{'name': 'check ran', 'ok': False, 'detail': f'{type(e).__name__}: {e}'}]}
