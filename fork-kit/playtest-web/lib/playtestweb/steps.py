@@ -282,7 +282,11 @@ def main(argv, env=None):
         if a.step == 'supervise':
             if not (command and a.session and a.mark):
                 return EXIT_USAGE
+            config.path_of(a.project)
             return supervise(a.project, a.session, a.mark, command, env)
+        if a.step == 'release':          # needs no project fact: a project file removed mid-session never blocks it
+            config.path_of(a.project)
+            return release(None, state.Store(env, a.project), env)
         project = config.load(a.project)
         return steps[a.step](project, state.Store(env, project.name), env)
     except Refused as e:

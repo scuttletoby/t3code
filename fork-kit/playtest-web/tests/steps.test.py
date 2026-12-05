@@ -97,6 +97,17 @@ class Release(pf.Temp):
         self.assertEqual(code, 0)
         self.assertIn('nothing to release', out)
 
+    def test_release_needs_no_project_file(self):
+        """The owner removed the project's file mid-session: the session still ends and its server stops."""
+        self.assertEqual(self.step('claim')[0], 0)
+        rec = self.record()
+        os.unlink(os.path.join(self.etc, 'demo.json'))
+        self.assertEqual(self.step('renew')[0], 1)
+        code, _, err = self.step('release')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(procs.marked(rec['mark']), [])
+        self.assertIsNone(self.record())
+
     def test_release_with_no_claim_and_with_a_record_it_cannot_read(self):
         self.assertEqual(self.step('release')[0], 0)
         self.store.ensure()
