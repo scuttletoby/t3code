@@ -332,7 +332,10 @@ def state_pins(path, old, new):
         out.append((m['repo'], n['sha']))
         return None
 
-    why = walk(a, b, ())
+    try:
+        why = walk(a, b, ())
+    except RecursionError:   # walk nests deeper than json.loads: judge by path, never crash the gate
+        return None, f'{path} is nested too deeply to compare'
     return (None, why) if why else (out, None)
 
 

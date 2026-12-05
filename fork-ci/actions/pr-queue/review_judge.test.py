@@ -280,6 +280,10 @@ class PinOnly(unittest.TestCase):
         self.assertEqual(j, rj.judge(CONFIGS['basic'], changes, CONFIG_PATH))
         self.assertNotIn('pin-only', j.text())
 
+    def test_a_deeply_nested_checkout_state_config_is_judged_by_path_not_a_crash(self):
+        deep = json.dumps({'about': json.loads('[' * 600 + ']' * 600)}).encode()
+        self.assertEqual(rj.state_pins(STATE, deep, deep), (None, f'{STATE} is nested too deeply to compare'))
+
     def test_the_checkout_state_config_moves_with_the_pin_file(self):   # issue #1719, one row per case
         def state(new, old=PIN_BASE):   # (changes, sides) of the pin bump with the head's checkout-state replaced
             return bump(old, {**PIN_HEAD, STATE: new})
