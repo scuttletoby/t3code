@@ -1024,7 +1024,7 @@ fi
 fresh_sweep
 script="$root/low-arg-max" OLD_HEADS="" OLD_HEADS_FILE="$root/many-list" EVENT_NAME=schedule \
   check "daily sweep: a list of tips several times ARG_MAX is all scanned (the key in its last tip found)" 1 \
-  "$many tip\\(s\\) no ref holds" "::error" "leaks found: [1-9]"
+  "$many tip\\(s\\) no ref holds" "::error::" "leaks found: [1-9]"
 # Scanning nothing never passes as "no leaks": a gitleaks that reads no commit (as 8.30.1 does when
 # its git fails) or cannot start at all (exit 126, "Argument list too long") fails the sweep.
 cat > "$root/blind-gitleaks" <<BLIND
