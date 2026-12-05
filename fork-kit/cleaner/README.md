@@ -416,21 +416,26 @@ for one test file: a run as root keeps the default temp folder, so a runner kill
 on a host that runs fork-ci. They are taken after `patterns` (a pattern that matches first
 counts) once nothing in them changed for `tmp.tests.days` (2 unless the machine file says more), and only
 reported until `tmp.tests.enforce` is on: `plan` and `run` keep each one as `kept ... (tmp: report only: not
-changed for 3 days (example-test-*: 2 days); it goes once tmp.tests.enforce is on)`. Every refusal above holds for
-them as for any temp entry: in use, another owner, a link, could not read. One that cannot be read in full (a test
+changed for 3 days (example-test-*: 2 days); it goes once tmp.tests.enforce is on)`. A prefix takes folders only:
+a file whose name starts with one is kept as `not a folder`, at the plan and again just before the delete (a
+pattern still takes files). Every refusal above holds for them as for any temp entry: in use, another owner, a
+link, could not read. One that cannot be read in full (a test
 that left a `chmod 000` folder) is kept as `could not read` and exits 1 even while only reported, so `daily` alerts
 until a person looks, as for a pattern's entry.
 
-**A temp folder of many thousands.** A plan or run deletes at most `tmp.maxEntries` entries (1000 unless the
-machine file says otherwise) and reports at most as many `report only` ones. Entries that can be deleted are
-judged first, then the report-only ones; within each, this user's own first, the oldest first. An entry the
-cleaner keeps (in use, `KEEP`, a credential name, could not read, a link, another owner) takes no slot: the next
-one is judged, so entries kept on every run never stop the rule, and a report-only folder never takes a delete's
-place. Each is still read in full and again before its delete; the rest wait for the next run, on one line: `kept
-/tmp (tmp: left for a later run: 2400 more old entries than tmp.maxEntries (1000); 117000 more report-only entries
-than tmp.maxEntries (1000); deletable entries first, this user's oldest first)`. The cost: one listing, one `lstat`
-of each matched name, a full read of up to `maxEntries` deletes and `maxEntries` reports, and a read of each kept
-entry up to the refusal (a lasting refusal is read again every run).
+**A temp folder of many thousands.** A plan or run judges at most `tmp.maxEntries` (1000 unless the machine file
+says otherwise) of each of three kinds: entries it deletes, entries that could be deleted but do not go (kept: in
+use, `KEEP`, a credential name, could not read, a link, another owner; or something inside changed under `days`
+ago), and `report only` entries (whatever their read finds). Entries that can be deleted are judged first, then the
+report-only ones; within each, this user's own first, the oldest first. An entry that does not go takes no delete
+slot, and a report-only folder never takes a delete's place. A run that leaves entries that could be deleted for
+later notes the last one it judged in `<logFile>.tmp-start`, and the next run goes on after it, then from the start
+again, so entries kept on every run never stop the rule (`plan` reads that file and never writes it; a missing or
+unreadable one means the start). An entry the journal names half deleted is not judged and takes no slot. Each
+entry judged is read in full at most, and again before its delete; the rest wait for the next run, on one line:
+`kept /tmp (tmp: left for a later run: 2400 more old entries than tmp.maxEntries (1000); 117000 more report-only
+entries than tmp.maxEntries (1000); deletable entries first, this user's oldest first)`. The cost: one listing, one
+`lstat` of each matched name, and a full read of at most three times `maxEntries` entries.
 
 Never taken, whatever the patterns say: hidden entries, `claude-*`, `tmux-*`, `ssh-*`, `systemd-private-*`,
 `snap-private-tmp`, `snap.*` and `lost+found`. Agent scratch folders have a rule of their own:
@@ -941,7 +946,7 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
 | `tmp.tests.prefixes`                     | none                                      | name starts of the folders tests leave (plain, no wildcard), taken after `patterns`                       |
 | `tmp.tests.days`                         | 2                                         | days without a change for those (1 or more)                                                               |
 | `tmp.tests.enforce`                      | false                                     | off: those are only reported (`report only`); on: deleted like a pattern's                                |
-| `tmp.maxEntries`                         | 1000                                      | temp deletes, and report-only entries, per plan or run; also the entries the report sizes (1 or more)     |
+| `tmp.maxEntries`                         | 1000                                      | temp deletes, kept and report-only entries, each, per plan or run; also the entries the report sizes (1+) |
 | `idle.folders[].root`                    | required                                  | the folders whose direct entries it looks at (`*` and `?` within one part)                                |
 | `idle.folders[].names`                   | all                                       | entry name patterns it looks at (a hidden entry never)                                                    |
 | `idle.folders[].holds`                   | none                                      | plain file names: an entry is taken only when it is a folder holding one                                  |
@@ -1126,8 +1131,8 @@ The installer writes no machine file: the `cleaner` section is the owner's, writ
 - **tmp, a test still uses its folder:** a file it wrote under `days` ago keeps the folder (the newest change
   inside counts), and an open file, a working folder or a command line naming it keeps it as `in use`, at the plan
   and again just before the delete.
-- **tmp, the temp folder holds many thousands of entries:** at most `tmp.maxEntries` deletes and as many
-  reports; an entry it keeps takes no slot, so the next run takes the next oldest that can go.
+- **tmp, the temp folder holds many thousands of entries:** at most `tmp.maxEntries` deletes, as many kept and
+  as many reports; an entry it keeps takes no delete slot, and the next run goes on after the last one judged.
 - **the config is old, empty or wrong:** an empty section does nothing; anything it does not understand stops the
   command before it reads a single folder.
 - **GitHub, git or Docker is down:** everything that needed the answer is kept, and the exit code is 1.

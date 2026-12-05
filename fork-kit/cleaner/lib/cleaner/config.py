@@ -227,7 +227,7 @@ TMP_SPEC = {
     'root': (str, '/tmp', _path),
     'patterns': (dict, {}, _patterns),                  # name pattern -> days without a change; the first match counts
     'tests': (dict, {}, None),
-    'maxEntries': (int, 1000, _at_least(1)),            # old entries judged per plan or run, this user's oldest first
+    'maxEntries': (int, 1000, _at_least(1)),            # deletes, kept and report-only entries per plan or run, each
 }
 # The folders tests leave in the temp folder (#1604): taken after `patterns`, and only reported until `enforce` is on.
 TMP_TESTS_SPEC = {
@@ -458,8 +458,9 @@ class Config:
         self.report_lock_file = self.report_file + '.lock'  # one report at a time (report.py)
         self.dedupe_cache = self.log_file + '.dedupe'           # what dedupe read and linked (dedupe.Cache)
         self.dedupe_own = self.log_file + '.dedupe-own'         # its own links since that was written
+        self.tmp_start_file = self.log_file + '.tmp-start'      # where the tmp rule's next run goes on (rules.py)
         for own in (self.log_file, self.lock_file, self.journal_file, self.report_file, self.report_lock_file,
-                    self.dedupe_cache, self.dedupe_own):
+                    self.dedupe_cache, self.dedupe_own, self.tmp_start_file):
             kept = must_keep_match(self.must_keep, own)
             if kept is not None or any(fnmatch.fnmatchcase(part.lower(), glob) for part in own.split('/') for glob in MUST_KEEP_NAMES):
                 raise machine_file.MachineFileError(f'{where}.logFile: {values["logFile"]} is in a must-keep path, '

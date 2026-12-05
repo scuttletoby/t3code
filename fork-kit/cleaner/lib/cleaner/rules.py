@@ -4,7 +4,7 @@ may go at all is the guard's answer (guard.py), and every rule asks it.
 `plan` reads and decides, and changes nothing. `recheck` reads everything about one item again, just before its
 delete. `delete` is the only code in the kit that removes anything.
 """
-import calendar, errno, fnmatch, hashlib, json, os, re, shutil, stat, sys, time
+import bisect, calendar, errno, fnmatch, hashlib, json, os, re, shutil, stat, sys, tempfile, time
 
 import branch_work  # fork-kit/common, on the path beside machine_file
 
@@ -64,6 +64,7 @@ class Plan:
         self.items, self.kept = [], []
         self.notes = []         # lines the plan and the run print before the items
         self.after = []         # called after a real run; each returns a problem line or None
+        self.skip = frozenset()  # paths the journal names half deleted: the tmp rule judges none (the engine keeps)
 
 
 def human(n):
@@ -98,18 +99,19 @@ def _entries(root):
 
 # --- tmp ----------------------------------------------------------------------------------------------------------
 def tmp_match(cfg, name):
-    """(pattern, days, enforced) of the first pattern, then test prefix, that takes an entry of the temp folder called
-    `name`; None when none matches or none may take it. The disk report's temp class is the entries this takes."""
+    """(pattern, days, enforced, folders) of the first pattern, then test prefix, that takes an entry of the temp
+    folder called `name`; None when none matches or none may take it. `folders`: a test prefix's match, which takes
+    folders only (#1604). The disk report's temp class is the entries this takes."""
     if matches(name, TMP_NEVER):
         return None
     match = None
     for pattern, days in cfg.tmp_patterns:
         if fnmatch.fnmatchcase(name, pattern):
-            match = (pattern, days, True)
+            match = (pattern, days, True, False)
             break
     for pattern, days in () if match else cfg.tmp_tests:
         if fnmatch.fnmatchcase(name, pattern):
-            match = (pattern, days, cfg.tmp_tests_enforce)
+            match = (pattern, days, cfg.tmp_tests_enforce, True)
             break
     return match
 
@@ -120,14 +122,14 @@ def tmp_answer(cfg, facts, path):
     match = tmp_match(cfg, os.path.basename(path))
     if match is None:
         return None
-    pattern, days, enforced = match
+    pattern, days, enforced, folders = match
     try:
         top = guard.changed(os.lstat(path))
     except FileNotFoundError:
         return None
     except OSError as ex:  # tmp entry
         return '', guard.Look(Refusal('could not read', f'{path}: {ex.strerror}')), enforced
-    look = guard.examine(cfg, facts, path, 'path', orphans=True)
+    look = guard.examine(cfg, facts, path, 'path', orphans=True, folders=folders)
     age = facts.now - max(top, look.newest)       # a refusal stops the look early: then the entry's own time counts
     if age < days * DAY:
         return None
@@ -137,16 +139,20 @@ def tmp_answer(cfg, facts, path):
     return why, look, enforced
 
 
-def _old_tmp_entries(cfg, facts, names):
-    """(deletable, path) of the entries a pattern takes whose own time is old enough (the newest change inside is
-    judged later), in the order they are judged (#1604): those that can be deleted this run first (a pattern's, or a
-    test prefix's once tmp.tests.enforce is on), then this user's own, then the oldest."""
+def _old_tmp_entries(cfg, facts, names, skip=(), start=None):
+    """(deletable, key, path) of the entries a pattern takes whose own time is old enough (the newest change inside
+    is judged later), in the order they are judged (#1604): those that can be deleted this run first (a pattern's, or
+    a test prefix's once tmp.tests.enforce is on), then this user's own, then the oldest. `skip`: paths the journal
+    names half deleted, never judged. `start`: the key of the last deletable entry an earlier run judged; the
+    deletable entries after it come first, then those before it, so the queue goes round."""
     old = []
     for name in names:
         match = tmp_match(cfg, name)
         if match is None:
             continue
         path = os.path.join(cfg.tmp_root, name)
+        if path in skip:
+            continue
         try:
             st = os.lstat(path)
         except FileNotFoundError:
@@ -156,44 +162,99 @@ def _old_tmp_entries(cfg, facts, names):
             continue
         top = guard.changed(st)
         if facts.now - top >= match[1] * DAY:
-            old.append((not match[2], stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid(), top, path))
+            later = stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid() or match[3] and not stat.S_ISDIR(st.st_mode)
+            old.append((not match[2], later, top, path))
     old.sort()
-    return [(not later, path) for later, _, _, path in old]
+    if start is not None:
+        deletable = sum(1 for key in old if not key[0])
+        first = min(bisect.bisect_right(old, start), deletable)
+        old = old[first:deletable] + old[:first] + old[deletable:]
+    return [(not key[0], key, key[3]) for key in old]
+
+
+def _tmp_start(cfg):
+    """The key the last run that left deletable entries for later stopped at (cfg.tmp_start_file), or None. It only
+    picks where the queue starts; a file that is missing or not the cleaner's own means the start."""
+    try:
+        key = json.loads(dedupe._read_own_file(cfg.tmp_start_file) or 'null')
+    except ValueError:
+        return None
+    if (isinstance(key, list) and len(key) == 4 and key[0] is False and isinstance(key[1], bool)
+            and isinstance(key[2], (int, float)) and not isinstance(key[2], bool) and isinstance(key[3], str)):
+        return tuple(key)
+    return None
+
+
+def _save_tmp_start(cfg, key):
+    """After a real run: writes `key` (a new file put in place), or removes the file when `key` is None. Returns a
+    problem line or None."""
+    try:
+        if key is None:
+            try:
+                os.unlink(cfg.tmp_start_file)
+            except FileNotFoundError:
+                pass
+            return None
+        fd, new = tempfile.mkstemp(dir=os.path.dirname(cfg.tmp_start_file), prefix='cleaner.tmp-start.')
+        try:
+            with os.fdopen(fd, 'w') as f:
+                json.dump(list(key), f)
+            os.replace(new, cfg.tmp_start_file)
+        except BaseException:
+            try:
+                os.unlink(new)
+            except OSError:
+                pass
+            raise
+    except OSError as ex:
+        return (f'tmp: where the next run goes on could not be written ({cfg.tmp_start_file}: {ex.strerror}): '
+                'it starts at the oldest')
+    return None
 
 
 def plan_tmp(cfg, facts, plan, measure):
-    """At most tmp.maxEntries deletes and tmp.maxEntries report-only entries a plan or run (#1604). A deletable
-    entry the cleaner keeps (in use, KEEP, credential name, could not read, ...) takes no slot: the next one is
-    judged, so entries kept on every run never stop the rule. Report-only entries come last and never take a delete
-    slot."""
+    """Each plan or run judges at most tmp.maxEntries deletes, tmp.maxEntries deletable entries that do not go
+    (kept, changed inside, gone) and tmp.maxEntries report-only entries (#1604), so it reads at most three times
+    tmp.maxEntries trees. A kept entry takes no delete slot, and a run that leaves deletable entries for later notes
+    the last one it judged: the next run goes on after it, so entries kept on every run never stop the rule.
+    Report-only entries come last and never take a delete slot. Entries the journal names half deleted (plan.skip)
+    are not judged: the engine keeps them."""
     if not cfg.tmp_patterns and not cfg.tmp_tests:
         return
     names, problem = _entries(cfg.tmp_root)
     if problem:
         plan.kept.append(Kept(cfg.tmp_root, 'tmp', problem.code, problem.detail))
+    cap = cfg.tmp_max_entries
     kept, items = [], []
     taken = {True: 0, False: 0}                         # deletes, report-only entries
+    held = 0                                            # deletable entries judged that do not go
     left = {True: 0, False: 0}
-    for deletable, path in _old_tmp_entries(cfg, facts, names or ()):
-        if taken[deletable] >= cfg.tmp_max_entries:
+    last = None                                         # the key of the last deletable entry judged
+    for deletable, key, path in _old_tmp_entries(cfg, facts, names or (), plan.skip, _tmp_start(cfg)):
+        if taken[deletable] >= cap or deletable and held >= cap:
             left[deletable] += 1
             continue
+        if deletable:
+            last = key
+        else:
+            taken[False] += 1                           # charged before the read: kept, changed inside or gone
         answer = tmp_answer(cfg, facts, path)
-        if answer is None:
+        if answer is None or answer[1].refusal is not None:
+            held += deletable
+            if answer is not None:
+                look = answer[1]
+                kept.append(Kept(path, 'tmp', look.refusal.code, look.refusal.detail, guard.measure(path) if measure else None))
             continue
         why, look, enforced = answer
         if not enforced:
-            taken[False] += 1                           # a report: every one judged counts, kept or not
-        if look.refusal is not None:
-            kept.append(Kept(path, 'tmp', look.refusal.code, look.refusal.detail, guard.measure(path) if measure else None))
-        elif not enforced:
             kept.append(Kept(path, 'tmp', 'report only', f'{why}; it goes once tmp.tests.enforce is on', look.size))
         else:
             taken[True] += 1
             items.append(Item('path', path, 'tmp', why, look.size, look))
     plan.kept += sorted(kept, key=lambda k: k.path)
     plan.items += sorted(items, key=lambda i: i.path)
-    waiting = [f'{n} more {what} than tmp.maxEntries ({cfg.tmp_max_entries})'
+    plan.after.append(lambda: _save_tmp_start(cfg, last if left[True] else None))
+    waiting = [f'{n} more {what} than tmp.maxEntries ({cap})'
                for n, what in ((left[True], 'old entries' if left[True] > 1 else 'old entry'),
                                (left[False], 'report-only entries' if left[False] > 1 else 'report-only entry')) if n]
     if waiting:
@@ -1551,9 +1612,11 @@ NOUNS = {'compress': 'file', 'part': 'part file', 'branch': 'branch', 'dedupe': 
 KEEPS_CONTENT = ('compress', 'dedupe')
 
 
-def plan(cfg, facts, measure=False):
-    """What every rule wants gone (items) and what it looked at and keeps (kept). `measure` also sizes the kept."""
+def plan(cfg, facts, measure=False, skip=frozenset()):
+    """What every rule wants gone (items) and what it looked at and keeps (kept). `measure` also sizes the kept.
+    `skip`: the paths the journal names half deleted (engine.py)."""
     out = Plan()
+    out.skip = frozenset(skip)
     for planner in RULES.values():
         planner(cfg, facts, out, measure)
     return out
