@@ -1,4 +1,4 @@
-- Change: heartbeat kit: `t3-heartbeat check`, a user timer every minute, tells the owner once per episode (the machine's alert channel) when the T3 server stops answering on loopback or the supervisor's heartbeat file goes stale; it restarts nothing.
+- Change: heartbeat kit: `t3-heartbeat check`, a user timer every minute, tells the owner once per episode (the machine's alert channel) when the T3 server stops answering on loopback or the supervisor's heartbeat file goes stale (`reads` failures among the last 2 × `reads`, so a crash loop counts too); a check that cannot run alerts once per cause; it restarts nothing.
 - Why: when the server or the supervisor itself hangs, nothing inside T3 can notice (#1627, last step of the ladder).
 - Setting: none
 - Default: not installed; installed with the kit's `--timer`, enabled by the T3 user
