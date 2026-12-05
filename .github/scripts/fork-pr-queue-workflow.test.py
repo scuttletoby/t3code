@@ -7,6 +7,7 @@ Needs PyYAML and bash. Each check prints ok/FAIL; any FAIL exits 1. Nothing here
 python3 stands in for the queue's start.
 """
 
+import atexit
 import os
 import pathlib
 import re
@@ -184,6 +185,7 @@ def git(cwd, *a, env=None, ok=True):
 
 GIT_ENV = {"PATH": os.environ["PATH"], "HOME": tempfile.mkdtemp(prefix="fork-pr-queue-home-"),
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+atexit.register(shutil.rmtree, GIT_ENV["HOME"], True)
 
 
 def drop_e2e(run):
@@ -191,6 +193,7 @@ def drop_e2e(run):
     actions/checkout leaves them; returns what went wrong."""
     problems = []
     top = pathlib.Path(tempfile.mkdtemp(prefix="fork-pr-queue-drop-"))
+    atexit.register(shutil.rmtree, top, True)
     ws, tmp = top / "ws", top / "runner-temp"
     tmp.mkdir()
 
@@ -265,7 +268,6 @@ def drop_e2e(run):
     if r.returncode == 0:
         problems.append("a credentials path it cannot remove: the step passes")
     shutil.rmtree(tmp / "git-credentials-stuck.config")
-    shutil.rmtree(top, ignore_errors=True)
     return problems
 
 
@@ -311,6 +313,7 @@ check("the action gives the queue the token secret for writes and the run's GITH
       aenv.get("PR_QUEUE_WRITE_TOKEN") == "${{ inputs.token }}" and aenv.get("PR_QUEUE_READ_TOKEN") == "${{ github.token }}"
       and not {"GH_TOKEN", "GITHUB_TOKEN", "RUN_TOKEN"} & set(aenv), str(sorted(aenv)))
 fake = tempfile.mkdtemp(prefix="fork-pr-queue-bin-")
+atexit.register(shutil.rmtree, fake, True)
 with open(os.path.join(fake, "python3"), "w") as f:
     f.write('#!/bin/sh\necho "started: $*"\n'
             'echo "READ=${PR_QUEUE_READ_TOKEN:+set} WRITE=${PR_QUEUE_WRITE_TOKEN:+set} GH_TOKEN=${GH_TOKEN-unset}"\n')
