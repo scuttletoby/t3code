@@ -220,7 +220,7 @@ for pull requests ready for review.
 | `hosted`               | yes                    | the GitHub-hosted label (`ubuntu-24.04`), or `false` for none (then a static pool must take each kind of run)                            |
 | `private`              | with a static pool     | `true`: the repository is private (static pools serve private repositories only; checked against each event too)                         |
 | `trusted`              | yes                    | `workflows` (paths), `actors` (logins) and `push_branches`: who may use the fleet                                                        |
-| `upstream_sync`        | no                     | `{"tag_prefix": "..."}`: a push commit tagged `<prefix><sha>` stays GitHub-hosted (the fork's upstream sync); not with `"hosted": false` |
+| `upstream_sync`        | no                     | `{"tag_prefix": "..."}`: a push commit tagged `<prefix><sha>` stays GitHub-hosted (the fork's upstream sync); not with `"hosted": false` or `"private": true` |
 | `pools`                | yes                    | tried in order; see below                                                                                                                |
 | `jobs`                 | yes                    | routed jobs, heaviest first: `job` (id), `memory_mb`, optional `shards` (1-999), `gates` and `avoid` (below)                             |
 | `reruns`               | no                     | a dispatcher pool where a trusted person's re-run of failed jobs may go (below)                                                          |
