@@ -21,6 +21,11 @@ Each run derives every test file's inputs from the checkout (never a cache, so t
     function is reached: module-level code, a class, a decorated def, a reached function or another of the test's
     inputs (files under a folder it lists or a glob it names too) says its name; a name it cannot work out (getattr
     or attrgetter by a variable, globals(), sys.modules) counts it whole.
+The declared mode ("mode": "declared") traces nothing: a test's inputs are its own file and the reads of its
+"inputs" entry, which every test must have (a test without one, or a read or no_test_reads glob that names no file of
+the repository, fails the step). A changed path that is no test file, no test's read and none of the config's
+no_test_reads globs (paths no test reads: the app's code) runs every test. For a repository whose tests reach their
+inputs in ways tracing cannot follow (modules loaded by computed names, folders passed in by a caller).
 A test file runs when a changed path is one of its inputs or lies under one of its input folders. A deleted path
 counts as present, so a test that still names a deleted or renamed module or file is chosen (and fails).
 
@@ -44,9 +49,10 @@ misses (every test under strace): run it on the default branch and close each on
 
   python3 -I test_select.py --config .github/test-select.json --event "$GITHUB_EVENT_NAME" [--changed FILE]
 Reads $GITHUB_SHA and $GITHUB_EVENT_PATH (as docs-scope does) unless --changed gives the changed paths (one per line;
-for a local check or a measure, never in CI). Prints why, writes the chosen test files (one per line, config order) to
---out (default $RUNNER_TEMP/test-select.txt), and writes all=true|false, count=<n>, total=<n>, list=<file> and
-reason=<one line> to $GITHUB_OUTPUT. Exit 1 only when the config cannot be read (no test list: the job goes red).
+for a local check, a measure, or a caller that already has its CI's list of changed paths). Prints why, writes the
+chosen test files (one per line, config order) to --out (default $RUNNER_TEMP/test-select.txt), and writes
+all=true|false, count=<n>, total=<n>, list=<file> and reason=<one line> to $GITHUB_OUTPUT. Exit 1 only when the
+config cannot be read (no test list: the job goes red).
 
   python3 -I test_select.py --check-config --runs 'tests/test_*.py' [--runs GLOB]...
 Checks that the config's tests are exactly the files the full run runs (this script's matching, each tracked file
@@ -60,7 +66,8 @@ sys.path.insert(0, os.path.join(HERE, '..', 'docs-scope'))
 import docs_scope   # noqa: E402  (the same release: the change as docs-scope computes it, and its glob rule)
 
 DEFAULT_CONFIG = '.github/test-select.json'
-KEYS = {'tests', 'always_all', 'always_run', 'import_roots', 'inputs', 'follow_calls'}
+KEYS = {'tests', 'always_all', 'always_run', 'import_roots', 'inputs', 'follow_calls', 'mode', 'no_test_reads'}
+MODES = ('traced', 'declared')
 BUILTIN_ALL = (('.github/workflows/**', 'a workflow file (how the tests run, which release judges them)'),)
 SCRIPT_EXT = ('.sh', '.bash', '.mjs', '.cjs', '.js')
 LISTING_CALLS = {'os.walk', 'os.listdir', 'os.scandir', 'glob.glob', 'glob.iglob', 'shutil.copytree', 'listdir',
@@ -1071,8 +1078,11 @@ def concat(a, b):
 # ---------------------------------------------------------------- inputs of a test file
 
 class Graph:
-    def __init__(self, repo, import_roots=(), declared=None, follow=()):
+    def __init__(self, repo, import_roots=(), declared=None, follow=(), partial=False):
         self.repo = repo
+        # partial: an import it cannot place is one more mark (the trace so far is kept), not AllTests; for a check
+        # that measures what a trace finds against what a config declares, never for choosing tests.
+        self.partial = partial
         self.declared = declared or {}   # {test file: (globs it reads, why)}: the config's inputs
         self.follow = set(follow)   # the config's follow_calls: modules whose functions count only when reached
         self.import_roots = [os.path.join(repo.root, r) for r in import_roots]
@@ -1448,8 +1458,11 @@ class Graph:
                             todo.append(test)   # (done: only the follow_calls pass runs again)
         globs.update(declared)
         if unfound:
-            raise AllTests(f'{unfound[0]}: a module of that name is in the repository, but not where this import '
-                           f'looks (sys.path entries it can work out, the file\'s folder)')
+            why = (f'{unfound[0]}: a module of that name is in the repository, but not where this import looks '
+                   f'(sys.path entries it can work out, the file\'s folder)')
+            if not self.partial:
+                raise AllTests(why)
+            always.add(why)
         # A tracked symlink counts as its target, and a target as the links that reach it.
         for f in sorted(files | dirs):
             if f in self.repo.target:
@@ -1556,8 +1569,11 @@ def load_config(root, path):
     tests = c['tests']
     if not isinstance(tests, list) or not tests or not all(isinstance(t, str) and t for t in tests):
         raise SystemExit(f'test-select: {path}: "tests" must be a list of globs')
+    mode = c.get('mode', 'traced')
+    if mode not in MODES:
+        raise SystemExit(f'test-select: {path}: "mode" must be one of {list(MODES)}, not {mode!r}')
     pairs = {}
-    for key in ('always_all', 'always_run', 'follow_calls'):
+    for key in ('always_all', 'always_run', 'follow_calls', 'no_test_reads'):
         always = c.get(key, [])
         if not isinstance(always, list) or not all(
                 isinstance(a, dict) and set(a) == {'glob', 'why'} and all(isinstance(v, str) and v for v in a.values())
@@ -1573,8 +1589,37 @@ def load_config(root, path):
             and isinstance(a['why'], str) and a['why'] and isinstance(a['reads'], list)
             and all(isinstance(g, str) and g for g in a['reads']) for a in inputs):
         raise SystemExit(f'test-select: {path}: "inputs" must be a list of {{"test", "reads": [globs], "why"}}')
+    if mode == 'declared':
+        # Nothing is traced: what tracing needs, or what only a traced run reads, is a mistake here.
+        for key in ('import_roots', 'follow_calls'):
+            if key in c:
+                raise SystemExit(f'test-select: {path}: "{key}" is for the traced mode; a declared config lists '
+                                 f'each test\'s reads in "inputs"')
+    elif 'no_test_reads' in c:
+        raise SystemExit(f'test-select: {path}: "no_test_reads" is for the declared mode ("mode": "declared")')
     return (tests, pairs['always_all'], roots, pairs['always_run'], [(a['test'], a['reads'], a['why']) for a in inputs],
-            pairs['follow_calls'])
+            pairs['follow_calls'], {'mode': mode, 'no_test_reads': pairs['no_test_reads']})
+
+
+def declared_gaps(every, declared, no_test_reads, tracked):
+    """Declared mode: what the config misses, one line each (empty: none). Every test needs an inputs entry (a new test
+    file without one is a gap, not a test that never runs), and every read or no_test_reads glob must name a file of
+    the repository (a renamed file must be renamed there too, or its readers would stop being picked)."""
+    lines = [f'{t}: no "inputs" entry says what it reads (declared mode: every test needs one)'
+             for t in every if t not in declared]
+    seen = set()
+    for t in every:
+        for g in declared.get(t, ((), ''))[0]:
+            if g not in seen:
+                seen.add(g)
+                rx = docs_scope.glob_re(g)
+                if not any(rx.match(f) for f in tracked):
+                    lines.append(f'the read {g!r} (inputs) names no file of the repository')
+    for g, _ in no_test_reads:
+        rx = docs_scope.glob_re(g)
+        if not any(rx.match(f) for f in tracked):
+            lines.append(f'the no_test_reads {g!r} names no file of the repository')
+    return lines
 
 
 def follow_of(follow_calls, tracked, path=DEFAULT_CONFIG):
@@ -1604,12 +1649,14 @@ def check_config(root, config_path, runs):
     matched the way the selector matches)? A file the full run runs that the config misses is never picked on a pull
     request; one the config names that the full run does not run is picked and never run."""
     tracked = tracked_files(root)
-    tests, always, import_roots, always_run, inputs, follow_calls = load_config(root, config_path)
+    tests, always, import_roots, always_run, inputs, follow_calls, extra = load_config(root, config_path)
     every = universe(tests, tracked)
     always_run_of(always_run, every, config_path)
-    declared_of(inputs, every, config_path)
+    declared = declared_of(inputs, every, config_path)
     follow_of(follow_calls, tracked, config_path)
     full, lines = [], []
+    if extra['mode'] == 'declared':
+        lines += declared_gaps(every, declared, extra['no_test_reads'], tracked)
     for g in runs:
         rx = docs_scope.glob_re(g)
         hits = sorted(f for f in tracked if rx.match(f))
@@ -1617,13 +1664,14 @@ def check_config(root, config_path, runs):
             lines.append(f'the full run\'s {g!r} matches no file of the repository')
         full += [h for h in hits if h not in full]
     missed = [f for f in full if f not in every]
-    extra = [t for t in every if t not in full]
+    extra_tests = [t for t in every if t not in full]
     lines += [f'{f}: the full run runs it, but the config\'s tests do not name it (no pull request would pick it)'
               for f in missed]
-    lines += [f'{t}: the config\'s tests name it, but the full run does not run it' for t in extra]
+    lines += [f'{t}: the config\'s tests name it, but the full run does not run it' for t in extra_tests]
     ok = not lines
     head = (f'config ok: its tests name the {len(every)} files the full run runs' if ok else
-            f'config does not match the full run: {len(missed)} missed, {len(extra)} not run')
+            f'config does not match the full run: {len(missed)} missed, {len(extra_tests)} not run, '
+            f'{len(lines) - len(missed) - len(extra_tests)} other problems')
     return ok, [head] + lines
 
 
@@ -1678,9 +1726,9 @@ def universe(tests, tracked):
 
 
 def decide(root, config_path, tests, always, changed, tracked, import_roots=(), always_run=None, declared=None,
-           follow=()):
+           follow=(), no_test_reads=None):
     """(chosen test files, reason lines). always_run: {test file: why}, chosen on every pull request; declared:
-    declared_of(); follow: follow_of()."""
+    declared_of(); follow: follow_of(). no_test_reads not None: the declared mode (no tracing; see declare())."""
     lines = []
     if not changed:
         raise AllTests('the change touches no file')
@@ -1689,6 +1737,8 @@ def decide(root, config_path, tests, always, changed, tracked, import_roots=(), 
         for g, why in rules:
             if docs_scope.glob_re(g).match(c):
                 raise AllTests(f'{c} changed ({why})')
+    if no_test_reads is not None:
+        return declare(tests, changed, always_run or {}, declared or {}, no_test_reads)
     repo = Repo(root, tracked, changed)
     graph = Graph(repo, import_roots, declared, follow)
     chosen = []
@@ -1713,11 +1763,35 @@ def decide(root, config_path, tests, always, changed, tracked, import_roots=(), 
     return chosen, lines
 
 
+def declare(tests, changed, always_run, declared, no_test_reads):
+    """The declared mode's decision: a test's inputs are its own file and its inputs entry's reads, nothing traced. A
+    changed path that is no test file, no test's read and no no_test_reads glob is unmapped: every test runs (a new
+    shared file nobody declared fails closed, never silently picks none)."""
+    reads = [docs_scope.glob_re(g) for t in tests for g in declared.get(t, ((), ''))[0]]
+    free = [docs_scope.glob_re(g) for g, _ in no_test_reads]
+    for c in changed:
+        if c not in tests and not any(rx.match(c) for rx in reads) and not any(rx.match(c) for rx in free):
+            raise AllTests(f'{c} changed: no test declares it and no_test_reads does not name it (an unmapped path)')
+    chosen, lines = [], []
+    for t in tests:
+        if t in always_run:
+            chosen.append(t)
+            lines.append(f'run {t}: always (always_run: {always_run[t]})')
+            continue
+        hit = reaches(changed, {t}, set(), declared.get(t, ((), ''))[0])
+        if hit:
+            chosen.append(t)
+            more = f' (+{len(hit) - 1} more)' if len(hit) > 1 else ''
+            lines.append(f'run {t}: takes in {hit[0]}{more}' + ('' if hit[0] == t else ' (declared in inputs)'))
+    return chosen, lines
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('--config', default=DEFAULT_CONFIG)
     p.add_argument('--event', help='the event name (required unless --check-config)')
-    p.add_argument('--changed', help='a file with the changed paths, one per line (local use; CI reads git)')
+    p.add_argument('--changed', help='a file with the changed paths, one per line (a caller that already has its '
+                   "CI's list of them; else git)")
     p.add_argument('--root', default='.')
     p.add_argument('--out', default='')
     p.add_argument('--check-config', action='store_true',
@@ -1737,11 +1811,17 @@ def main(argv=None):
     if not a.event:
         raise SystemExit('test-select: --event is required')
     tracked = tracked_files(root)
-    tests, always, import_roots, always_run, inputs, follow_calls = load_config(root, a.config)
+    tests, always, import_roots, always_run, inputs, follow_calls, extra = load_config(root, a.config)
     every = universe(tests, tracked)
     always_run = always_run_of(always_run, every, a.config)
     declared = declared_of(inputs, every, a.config)
     follow = follow_of(follow_calls, tracked, a.config)
+    no_test_reads = None
+    if extra['mode'] == 'declared':
+        gaps = declared_gaps(every, declared, extra['no_test_reads'], tracked)
+        if gaps:   # the config cannot say what a test reads: red, never a pick that misses it
+            raise SystemExit(f'test-select: {a.config}: ' + '; '.join(gaps))
+        no_test_reads = extra['no_test_reads']
     try:
         if a.event != 'pull_request':
             raise AllTests(f'a {a.event} run runs every test')
@@ -1760,7 +1840,7 @@ def main(argv=None):
                 os.chdir(cwd)
             changed = sorted({r[0] for r in rows})
         chosen, lines = decide(root, a.config, every, always, changed, tracked, import_roots, always_run, declared,
-                               follow)
+                               follow, no_test_reads)
         everything = False
         head = (f'selected {len(chosen)} of {len(every)} test files' if chosen else
                 f'no tool test touched: 0 of {len(every)} test files take in the {len(changed)} changed paths')
