@@ -542,19 +542,17 @@ const textOf = (
 ) => (result._tag === "Failure" ? result.failure.message : (result.success.usagePacingNote ?? ""));
 
 describe("OrchestratorMcpService usage pacing gate", () => {
-  it.effect("off (the default): no pace is read, even when the account is full", () =>
+  it.effect("off: no pace is read, even when the account is full", () =>
     Effect.gen(function* () {
-      for (const settings of [undefined, { usagePacingGate: "off" } as const]) {
-        const { result, dispatched } = yield* delegate({
-          ...(settings === undefined ? {} : { settings }),
-          providers: [main(100), second(10)],
-          pacer: "untouched",
-        });
-        assert.isTrue(result._tag === "Success");
-        if (result._tag !== "Success") return;
-        assert.isUndefined(result.success.usagePacingNote);
-        assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: MAIN, model: MODEL });
-      }
+      const { result, dispatched } = yield* delegate({
+        settings: { usagePacingGate: "off" },
+        providers: [main(100), second(10)],
+        pacer: "untouched",
+      });
+      assert.isTrue(result._tag === "Success");
+      if (result._tag !== "Success") return;
+      assert.isUndefined(result.success.usagePacingNote);
+      assert.deepStrictEqual(dispatched[0]?.modelSelection, { instanceId: MAIN, model: MODEL });
     }),
   );
 
@@ -1558,7 +1556,10 @@ describe("OrchestratorMcpService account order", () => {
       windows: [{ ...weekly(100), resetsAt: at(-MINUTE) }],
     },
   });
-  const order = (...ids: ReadonlyArray<ProviderInstanceId>) => ({ accountOrder: ids });
+  const order = (...ids: ReadonlyArray<ProviderInstanceId>) => ({
+    usagePacingGate: "off" as const,
+    accountOrder: ids,
+  });
 
   it.effect("account full: the task runs on the first account in the order with room", () =>
     Effect.gen(function* () {
@@ -1839,7 +1840,10 @@ describe("OrchestratorMcpService account order", () => {
 });
 
 describe("OrchestratorMcpService account order, create_threads", () => {
-  const order = (...ids: ReadonlyArray<ProviderInstanceId>) => ({ accountOrder: ids });
+  const order = (...ids: ReadonlyArray<ProviderInstanceId>) => ({
+    usagePacingGate: "off" as const,
+    accountOrder: ids,
+  });
   const create = (input: Omit<Parameters<typeof delegate>[0], "tool">) =>
     delegate({ ...input, tool: "create_threads" });
   const created = (dispatched: ReadonlyArray<Dispatched>) => {

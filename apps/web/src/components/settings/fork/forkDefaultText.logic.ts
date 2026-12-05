@@ -9,7 +9,7 @@ import {
   DEFAULT_USAGE_PACING_INSTANCE_SETTINGS,
 } from "@t3tools/contracts";
 
-import { HANDOFF_MODE_OPTIONS } from "./handoffSettings.logic";
+import { HANDOFF_MODE_OPTIONS, handoffRolesLabel } from "./handoffSettings.logic";
 import { MODEL_POLICY_MODE_OPTIONS } from "./modelPolicySettings.logic";
 import { PLACEMENT_MODE_OPTIONS } from "./placementSettings.logic";
 import {
@@ -47,6 +47,7 @@ export const FORK_DEFAULT_TEXT = {
   modelPolicy: labelOf(MODEL_POLICY_MODE_OPTIONS, D.modelPolicy.mode),
   placement: labelOf(PLACEMENT_MODE_OPTIONS, D.placement.mode),
   handoff: labelOf(HANDOFF_MODE_OPTIONS, D.handoff.mode),
+  handoffRoles: handoffRolesLabel(D.handoff.roles ?? "inherit"),
   handoffInstructions: textOrEmpty(D.handoff.instructions),
   reviewRules: "preset" in D.reviewRules ? String(D.reviewRules.preset) : "off",
   playtest: onOff(D.playtest.enabled),

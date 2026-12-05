@@ -10,6 +10,7 @@ import {
   agentSlotAccountRows,
   agentSlotsDescription,
   agentSlotsSummary,
+  agentSlotsSwitchLabel,
   emptyWaitCheckDraft,
   parseWaitCheckDraft,
   targetsDiffer,
@@ -33,10 +34,10 @@ const claude = ProviderInstanceId.make("claude");
 const codex = ProviderInstanceId.make("codex");
 
 describe("old, newer and empty settings files", () => {
-  it("shows both features off for a settings file written before they existed", () => {
+  it("shows default working-setup values for an empty settings file", () => {
     const settings = decodeSettings({});
-    expect(waitForSummary(settings.waitFor)).toBe("Off");
-    expect(agentSlotsSummary(settings.agentSlots)).toBe("Off");
+    expect(waitForSummary(settings.waitFor)).toBe("On");
+    expect(agentSlotsSummary(settings.agentSlots)).toBe("On: 10 per machine · 1024 MB floor");
     expect(settings.waitChecks).toEqual({});
     expect(agentSlotAccountRows([], settings.agentSlots.maxPerAccount)).toEqual([]);
   });
@@ -44,7 +45,7 @@ describe("old, newer and empty settings files", () => {
   it("reads a file from a newer build: unknown keys are ignored, bad checks dropped, the rest shown", () => {
     const settings = decodeSettings({
       waitFor: { enabled: true, prSweepSeconds: 60, laterKey: 1 },
-      agentSlots: { enabled: true, maxPerMachine: 3, laterKey: "x" },
+      agentSlots: { enabled: true, maxPerMachine: 3, minFreeMemoryMb: 0, laterKey: "x" },
       waitChecks: {
         "build-done": { argv: ["test", "-f", "/done"], laterField: true },
         "Bad Name": { argv: ["true"] },
@@ -62,7 +63,7 @@ describe("old, newer and empty settings files", () => {
   });
 
   it("shows empty limits as no limit", () => {
-    const slots = decodeAgentSlots({ enabled: true });
+    const slots = decodeAgentSlots({ enabled: true, maxPerMachine: 0, minFreeMemoryMb: 0 });
     expect(agentSlotsSummary(slots)).toBe("On, no limit set");
     expect(agentSlotsDescription(slots)).toContain("no limit is set");
     expect(
@@ -74,7 +75,12 @@ describe("old, newer and empty settings files", () => {
 describe("turning a feature off while it runs", () => {
   const running = applyServerSettingsPatch(decodeSettings({}), {
     waitFor: { enabled: true, maxPerThread: 5 },
-    agentSlots: { enabled: true, maxPerMachine: 4, maxPerAccount: { [claude]: 2 } },
+    agentSlots: {
+      enabled: true,
+      maxPerMachine: 4,
+      minFreeMemoryMb: 0,
+      maxPerAccount: { [claude]: 2 },
+    },
   });
 
   it("shows Off at once and keeps every number for when it is turned on again", () => {
@@ -91,6 +97,27 @@ describe("turning a feature off while it runs", () => {
 
     const on = applyServerSettingsPatch(off, { agentSlots: { enabled: true } });
     expect(agentSlotsSummary(on.agentSlots)).toBe("On: 4 per machine · 1 account limited");
+  });
+
+  it("never claims Off or every sub-agent starts when mode is enforce, and clarifies the switch label", () => {
+    const offEnforce = decodeSettings({
+      agentSlots: { enabled: false, mode: "enforce" },
+    }).agentSlots;
+    expect(agentSlotsSummary(offEnforce)).not.toBe("Off");
+    expect(agentSlotsDescription(offEnforce)).not.toContain("Off: every sub-agent starts");
+    expect(agentSlotsDescription(offEnforce)).toContain("capacity rule");
+    expect(agentSlotsSwitchLabel(offEnforce)).toContain("capacity rule stays active");
+
+    const onEnforceNoTyped = decodeSettings({
+      agentSlots: { enabled: true, mode: "enforce", maxPerMachine: 0, minFreeMemoryMb: 0 },
+    }).agentSlots;
+    expect(agentSlotsSummary(onEnforceNoTyped)).not.toBe("On, no limit set");
+    expect(agentSlotsDescription(onEnforceNoTyped)).not.toContain("every sub-agent still starts");
+    expect(agentSlotsDescription(onEnforceNoTyped)).toContain("capacity rule");
+    expect(agentSlotsSwitchLabel(onEnforceNoTyped)).toContain("capacity rule also active");
+
+    const observe = decodeSettings({}).agentSlots;
+    expect(agentSlotsSwitchLabel(observe)).toBe("Limit running agents");
   });
 });
 
