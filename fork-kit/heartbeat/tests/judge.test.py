@@ -104,9 +104,24 @@ class Episodes(unittest.TestCase):
     def test_fewer_than_reads_failures_send_nothing(self):
         state, sends = failing(judge.new_state(), READS - 1)
         self.assertEqual(sends, [])
-        state, to_send, _ = run(state, [], now=5000.0)
+        for i in range(READS):
+            state, to_send, _ = run(state, [], now=5000.0 + i)
         state, sends = failing(state, READS - 1)
-        self.assertEqual(sends, [], 'a good read in between starts the count again')
+        self.assertEqual(sends, [], 'reads good reads in a row start the count again')
+
+    def test_failures_among_the_last_2x_reads_start_one_crash_loop_or_not(self):
+        """A crash loop never fails `reads` in a row: down 2, up 1 still alerts (once); down 1, up 2 does not."""
+        for pattern, alerts in (('FFG', 1), ('FGG', 0)):
+            with self.subTest(pattern=pattern):
+                state, sends = judge.new_state(), []
+                for i, read in enumerate(pattern * 10):
+                    state, to_send, _ = run(state, ['no answer'] if read == 'F' else [], now=1000.0 + 60 * i)
+                    sends += to_send
+                    for key, _ in to_send:
+                        state = judge.sent(state, key, True)
+                self.assertEqual(len(sends), alerts)
+                if alerts:
+                    self.assertIn('(3 of the last 4 reads failed)', sends[0][1])
 
     def test_reads_failures_in_a_row_alert_once_with_a_key(self):
         state, sends = failing(judge.new_state(), READS, problem='server did not answer')
