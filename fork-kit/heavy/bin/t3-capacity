@@ -21,7 +21,10 @@ each such line gets one line on stderr, `t3-capacity: reservation <file>:<line> 
 the reminder shows even with stdout sent to /dev/null. It reads the reservations itself,
 so it needs no wrapper; a wrapper that prints a line of its own before it makes the output two lines. The
 available= and swapfree= values are the ones of the long output's first line, so a reader that takes them from the
-first line with available= in it reads the same numbers.
+first line with available= in it reads the same numbers. Asked from inside a job heavy admitted (the answer's
+ownJob; README: Asked from inside its own heavy job), one line on stderr, `t3-capacity: already admitted by heavy as
+<scope>: run the command directly (...)`: heavy waited for capacity before the job started, that job's own debt is
+left out of the answer, and what it still holds is free to the ask at level ok (#1683), in both outputs.
 --long: the older t3-capacity's output, for people and for scripts that read its lines:
   line 1   available=<MB>MB swapfree=<MB>MB load=<load>/<n>cores agents=<n> jobs=<n> waiting=<n> reserved=<MB>MB
            need=<MB>MB free=<MB>MB level=<level> tier=<tier> disk=<GB>GB   (available: after the reservations
@@ -115,6 +118,9 @@ def main(argv):
         lines.append('fits: ' + ' '.join(f'{k}={n}' for k, n in d['fits'].items()))
         lines.append('OK' if verdict == 'free' else f'NOT OK: {why}')
         print('\n'.join(lines))
+    inside = own_job_line(d)
+    if inside:
+        print(inside, file=sys.stderr)
     if verdict == 'free':
         return 0
     if not sys.stdout.isatty():
@@ -145,6 +151,17 @@ def named(d):
         return ''
     out = [f'{r["name"]}:{"own" if r["own"] else str(r["mb"]) + "MB"}/until-{r["until"]}' for r in rs[:SHORT_NAMED]]
     return ' reservations=' + ','.join(out + ([f'+{len(rs) - SHORT_NAMED}'] if len(rs) > SHORT_NAMED else []))
+
+
+def own_job_line(d):
+    """#1683: the stderr line for a caller inside its own heavy job (the answer's ownJob), or None. heavy already
+    waited for capacity before it started the job, so a gate inside it is not needed: the command can just run."""
+    job = d.get('ownJob') if isinstance(d, dict) else None
+    scope = job.get('scope') if isinstance(job, dict) else None
+    if not isinstance(scope, str) or not scope:
+        return None
+    return (f't3-capacity: already admitted by heavy as {scope[:200]}: run the command directly (this answer leaves '
+            f"that job's own debt out, and what it still holds is free to it)")
 
 
 def until(r, before, after):
