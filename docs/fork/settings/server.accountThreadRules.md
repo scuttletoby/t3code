@@ -18,8 +18,9 @@ resume at the reset. New work (`delegate_task` children and the threads
 an agent creates) starts on a new thread, so a parent's rule does not reach it.
 
 Set in `settings.json`: `"accountThreadRules": { "<thread id>": "pin" }`; `null` in a save removes
-a thread's rule. At most 500 rules are kept: a save that would add more is refused until old rules
-are removed. On read, a `null` entry is dropped and any other value that is not a rule reads as
+a thread's rule. A save that sets a rule also drops the rules of deleted threads (archived ones keep
+theirs). At most 500 rules are kept: a save that would add more is refused until old rules are
+removed. On read, a `null` entry is dropped and any other value that is not a rule reads as
 `pin` with a warning, so a typo never moves its thread; a save with such a value is refused. A
 managed policy can lock it only as a whole value, not one thread's rule.
 
