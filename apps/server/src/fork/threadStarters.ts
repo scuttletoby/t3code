@@ -1,10 +1,12 @@
 /**
  * Fork (issue 808): which thread started a launched, created, forked or scheduled thread, where
  * upstream keeps no starter. One file per started thread at `<stateDir>/thread-starters/`; the
- * first record stays, never changed or removed. readingThread.ts walks these.
+ * first record stays, never changed. A sweep removes the records of deleted threads (`prune`).
+ * readingThread.ts walks these.
  */
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
@@ -13,11 +15,14 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { ServerConfig } from "../config.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { forkParked } from "../serverActivation.ts";
 
 const THREAD_STARTERS_DIRECTORY = "thread-starters";
 const RECORD_VERSION = 1;
@@ -45,6 +50,13 @@ export class ThreadStarters extends Context.Service<
     readonly record: (threadId: ThreadId, startedBy: ThreadStarter) => Effect.Effect<void>;
     /** The record; `null` when none, or when its file cannot be read (logged, kept as it is). */
     readonly startedBy: (threadId: ThreadId) => Effect.Effect<ThreadStarter | null>;
+    /**
+     * Removes each record whose thread `gone` says is gone (`ageMs`: since the record was written);
+     * a file that is not a record is kept. Never fails: a miss is logged. How many it removed.
+     */
+    readonly prune: (
+      gone: (threadId: ThreadId, ageMs: number) => Effect.Effect<boolean>,
+    ) => Effect.Effect<number>;
   }
 >()("t3/fork/threadStarters") {}
 
@@ -117,7 +129,45 @@ export const make = Effect.fn("ThreadStarters.make")(function* (options: {
       ),
     );
 
-  return ThreadStarters.of({ record, startedBy });
+  const prune: ThreadStarters["Service"]["prune"] = Effect.fn("ThreadStarters.prune")(
+    function* (gone) {
+      const names = yield* fs.readDirectory(options.directory).pipe(
+        Effect.catchIf(
+          (error) => error._tag === "PlatformError" && error.reason._tag === "NotFound",
+          () => Effect.succeed([] as Array<string>),
+        ),
+      );
+      const now = yield* Clock.currentTimeMillis;
+      let removed = 0;
+      for (const name of names) {
+        if (!name.endsWith(".json")) continue;
+        const file = path.join(options.directory, name);
+        const swept = yield* Effect.gen(function* () {
+          const record = Option.getOrNull(decodeRecordFile(yield* fs.readFileString(file)));
+          if (record === null) return false;
+          const info = yield* fs.stat(file);
+          const writtenAt = Option.getOrNull(info.mtime)?.getTime() ?? now;
+          if (!(yield* gone(record.threadId, Math.max(0, now - writtenAt)))) return false;
+          // Under the store's lock: a record is never removed while one is written.
+          yield* lock.withPermits(1)(fs.remove(file));
+          return true;
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("thread starters: a record was not swept", { name, cause }).pipe(
+              Effect.as(false),
+            ),
+          ),
+        );
+        if (swept) removed += 1;
+      }
+      return removed;
+    },
+    Effect.catchCause((cause) =>
+      Effect.logWarning("thread starters: the sweep stopped", { cause }).pipe(Effect.as(0)),
+    ),
+  );
+
+  return ThreadStarters.of({ record, startedBy, prune });
 });
 
 /** Over `<stateDir>/thread-starters`. Built once per server: two stores would mean two locks. */
@@ -127,6 +177,44 @@ export const layer = Layer.effect(
     const config = yield* ServerConfig;
     const path = yield* Path.Path;
     return yield* make({ directory: path.join(config.stateDir, THREAD_STARTERS_DIRECTORY) });
+  }),
+);
+
+/** A record younger than this is kept even with no thread: a launch may be making it now. */
+const UNMADE_KEPT_MS = 24 * 60 * 60 * 1000;
+
+/** A record's thread is gone: deleted, or never made here and the record over a day old. */
+export const starterGone = (
+  shell: { readonly deletedAt: unknown } | null,
+  ageMs: number,
+): boolean => (shell === null ? ageMs > UNMADE_KEPT_MS : shell.deletedAt !== null);
+
+/**
+ * Sweeps the records of gone threads a minute after start, then daily, so files do not pile up.
+ * A thread that cannot be read keeps its record. Without the store nothing runs.
+ */
+export const sweepLayer = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const store = yield* Effect.serviceOption(ThreadStarters);
+    if (Option.isNone(store)) return;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const sweep = store.value
+      .prune((threadId, ageMs) =>
+        threads.getThreadShell(threadId).pipe(
+          Effect.map((shell) => starterGone(shell, ageMs)),
+          Effect.orElseSucceed(() => false),
+        ),
+      )
+      .pipe(
+        Effect.flatMap((removed) =>
+          removed === 0
+            ? Effect.void
+            : Effect.logInfo("thread starters: swept records of gone threads", { removed }),
+        ),
+      );
+    yield* forkParked(
+      sweep.pipe(Effect.delay("1 minute"), Effect.repeat(Schedule.spaced("1 day"))),
+    );
   }),
 );
 
@@ -149,7 +237,13 @@ export const recordStartedIn = Effect.fn("ThreadStarters.recordStarted")(functio
   if (threadId === undefined || Option.isNone(store)) return;
   const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
   const client = Option.isSome(scope) ? scope.value.client : undefined;
-  const sender = client?.linked === true ? client.senderThread : undefined;
+  const here = Option.isSome(scope) ? scope.value.environmentId : undefined;
+  // The header is the linked machine's own claim: one naming this machine would make a local edge
+  // to any thread here, so it records nothing.
+  const sender =
+    client?.linked === true && client.senderThread?.environmentId !== here
+      ? client.senderThread
+      : undefined;
   const startedBy: ThreadStarter | null =
     launcher !== undefined
       ? { environmentId: null, threadId: launcher }

@@ -116,8 +116,22 @@ export const openTaskRuns = (
  * that have not ended (a run marked with the task or, for an older task with none marked, only
  * its original run).
  */
-export const localPromptsOf = (task: TaskRef, child: ChildRecords): LocalTaskPrompts => {
-  const taskRuns = openTaskRuns(task, child);
+export const localPromptsOf = (task: TaskRef, child: ChildRecords): LocalTaskPrompts =>
+  promptsInRuns(child, openTaskRuns(task, child));
+
+/** A thread's runs here that have not ended. */
+export const openRuns = (child: Pick<ChildRecords, "runs">): ReadonlySet<RunId> =>
+  new Set(
+    child.runs
+      .filter((run) => !ThreadManagement.isTerminalRunStatus(run.status))
+      .map((run) => run.id),
+  );
+
+/** What a person is waited on for in `runs` of a thread here (`localPromptsOf`'s rule). */
+export const promptsInRuns = (
+  child: Pick<ChildRecords, "nodes" | "runtimeRequests" | "turnItems">,
+  taskRuns: ReadonlySet<RunId>,
+): LocalTaskPrompts => {
   const runOf = (nodeId: NodeId) => child.nodes.find((node) => node.id === nodeId)?.runId ?? null;
   const live = child.runtimeRequests.flatMap((request) => {
     const runId = runOf(request.nodeId);

@@ -25,7 +25,7 @@ vi.mock("../../../environments/primary/desktopAuth", () => ({
 }));
 
 const { readPromptMirror } = await import("./promptMirrorApi");
-const { PROMPT_MIRROR_CARDS_SHOWN, entriesNotShownHere, promptMirrorItems } =
+const { PROMPT_MIRROR_CARDS_SHOWN, entriesNotShownHere, promptIndexShownWhere, promptMirrorItems } =
   await import("./promptMirrorItems");
 const { PromptMirrorAnswer, PromptMirrorMachineName } = await import("./PromptMirrorAnswer");
 const {
@@ -104,6 +104,59 @@ describe("prompt mirror cards", () => {
       title: "Task “fix the login test” on Build box waits on a question",
     });
     expect(here!.id).not.toBe(linked!.id);
+  });
+
+  it("an index card names the asking thread; an offline machine's last card cannot be answered", () => {
+    const offered: MirrorEntry[] = [];
+    const answerCard: AnswerCard = (value) => {
+      offered.push(value);
+      return { card: "the approval buttons", machine: "Studio" };
+    };
+    const [launched, offline] = cards(
+      [
+        entry({ taskId: null, task: "nightly build", childThreadId: "thread-launched" }),
+        entry({
+          taskId: null,
+          task: "box work",
+          kind: "secret",
+          label: "Box key",
+          status: "offline",
+          machine: { environmentId: "env-b", label: "Build box" },
+        }),
+      ],
+      ["env-a", "env-b"],
+      answerCard,
+    );
+    expect(launched).toMatchObject({
+      title: "Thread “nightly build” on this machine waits on an approval: command",
+      children: "the approval buttons",
+    });
+    expect(text(launched!.description)).toBe(
+      "Answer it here or in its own thread. It goes from this app straight to Studio; no agent is woken for it.",
+    );
+    expect(offline).toMatchObject({
+      title: "Thread “box work” on Build box waits on a secret: Box key",
+      description:
+        "Machine offline, cannot be answered now. This was open when it last answered; the card goes or updates once it is back.",
+    });
+    expect(offline!.children).toBeUndefined();
+    // The offline card was never offered an answer.
+    expect(offered.map((value) => value.status)).toEqual(["open"]);
+  });
+
+  it("a Waiting on you row says which thread shows it, or that none does", () => {
+    const launched = entry({ taskId: null, task: "nightly build" });
+    const reading = { environmentId: "env-a", threadId: "thread-orchestrator", title: "Fleet" };
+    expect(promptIndexShownWhere({ entry: launched, reading } as never)).toBe("Shown in “Fleet”.");
+    expect(promptIndexShownWhere({ entry: launched, reading: null })).toMatch(
+      /^No thread shows it/,
+    );
+    expect(
+      promptIndexShownWhere({
+        entry: entry({ taskId: null, status: "offline" }),
+        reading,
+      } as never),
+    ).toMatch(/^Machine offline, cannot be answered now/);
   });
 
   it("a secret or pairing card says only the owner answers it, and never asks for its value", () => {
