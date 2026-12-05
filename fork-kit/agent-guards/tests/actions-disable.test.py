@@ -7,7 +7,7 @@ actionsDisable.refuseScripts names one script (example_garden.py --fix); the run
 
 (a test runner handed the folder, not `python3 this-file` from an agent's shell: the guard reads the script files an
 agent runs, and this one is full of the patterns it refuses.)"""
-import datetime as dt, json, os, re, shlex, subprocess, sys, tempfile, time, unittest
+import base64, datetime as dt, json, os, re, shlex, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -6953,6 +6953,25 @@ class CasePatternInLoopIsNoCommandTest(Case):
                     'for i in $(seq 1 3); do case "$i" in 1) :;; *) $i;; esac; done',
                     'while read -r l; do case "$l" in c*) eval "$l";; esac; done < <(gh run list)',
                     f'for i in $(seq 1 3); do case "$i" in 1) :;; c*) {self.DIS};; esac; done', './arm.sh'], True)
+
+    def test_case_in_a_group_hides_no_command(self):
+        # #1723: a pattern's `)` closed the ( .. ) group, so the group's own `)` marked its last command a pattern
+        rx = "rev <<< '" + self.DIS[::-1] + "'"
+        self.write('b64', base64.b64encode(self.DIS.encode()).decode() + '\n')
+        self.write('off.sh', f'#!/bin/bash\n{self.DIS}\n')
+        self.check([f'while read -r l; do ( case "$l" in y) :;; esac; $l ); done < <({rx})',
+                    f'while read -r l; do ( case "$l" in y) :;; esac; bash -c "$l" ); done < <({rx})',
+                    f'while read -r l; do ( case $l in *) :;; esac; $l ); done < <({rx})',
+                    'while read l; do ( case x in a) :;; esac; $l ); done < <(base64 -d b64)',
+                    f'while read l; do echo $(case x in a) :;; esac; $l ); done < <({rx})',
+                    f'( case x in y) :;; esac; $({rx}) )', '( case x in a) :;; esac; bash off.sh )',
+                    '( case x in a) :;; esac\nbash off.sh )'], True)
+
+    def test_leading_paren_pattern_in_a_loop_passes(self):
+        self.check(['for i in $(seq 1 3); do case $i in (c*) echo c;; (*) :;; esac; done',
+                    'for i in $(seq 1 3); do ( case $i in (c*) echo c;; esac; echo "$i" ); done',
+                    'while read -r l; do case "$l" in\n  (ok) echo;;\n  (c*) echo no;;\nesac; done < <(gh run list)'],
+                   False)
 
 
 if __name__ == '__main__':

@@ -780,13 +780,33 @@ class Lex:
             self.groups.pop()
         if self.cur['words'] or self.cur['redirs'] or any(c is self.cur for _, c, _ in self.pending):
             self.cmds.append(self.cur)
-            plain = [w[0][1] if len(w) == 1 and w[0][0] == 'L' and not w[0][2] else None for w in self.cur['words']]
-            k = next((k for k, w in enumerate(plain) if w not in RESERVED), len(plain))
-            if plain[k:k + 1] == ['case'] and plain[k + 2:k + 3] == ['in']:
-                self.pat_from = len(self.cmds) - 1   # `case W in a|b)`: the list starts in this command
-            elif plain[k:k + 1] == ['esac']:
+            head = self.head()
+            if head[:1] == ['case']:   # `case W in a|b)`: the list starts in this command; `case W` + a line
+                # break: it starts after the `in` on the next line; `case W in esac`: no list at all
+                self.pat_from = len(self.cmds) - 1 if len(head) == 2 or self.case_opens(head) else None
+            elif head[:1] == ['esac']:
                 self.pat_from = None
         self.cur = self.new()
+
+    def head(self):
+        """The current command's plain words from its command word on (reserved words before it left out)."""
+        plain = [w[0][1] if len(w) == 1 and w[0][0] == 'L' and not w[0][2] else None for w in self.cur['words']]
+        return plain[next((k for k, w in enumerate(plain) if w not in RESERVED), len(plain)):]
+
+    @staticmethod
+    def case_opens(head):
+        """Whether head (`case W in ..`) opens a pattern list: `in` and no `esac` right after it."""
+        return head[:1] == ['case'] and head[2:3] == ['in'] and head[3:4] != ['esac']
+
+    def in_patterns(self):
+        """Whether the text here is a `case` pattern: after `case W in` or after `;;`, `;&`, `;;&`, up to the
+        pattern's `)`. There a `)` ends the pattern and a `(` is its optional opening paren, also inside a ( .. )
+        group: the pattern's `)` never closes the group, or the group's real `)` would end a pattern and hide the
+        command before it (#1723). `esac` there ends the `case`, as bash reads it."""
+        head = self.head()
+        if head[:1] == ['case']:
+            return self.case_opens(head)
+        return self.pat_from is not None and head[:1] != ['esac']
 
     def run(self):
         t, n, i = self.t, self.n, 0
@@ -892,19 +912,22 @@ class Lex:
                     self.subs.append(t[i + 1:j])
                     self.word = None
                     i = j + 1
+                elif self.word is None and self.in_patterns() and (not self.cur['words'] or self.head()[3:] == []):
+                    i += 1   # `case $i in (c*)`: the optional `(` before a pattern opens no group
                 else:
                     self.end_cmd()
                     self.depth += 1
                     self.groups.append(next(GROUP_IDS))
                     self.shells.append(self.groups[-1])
                     i += 1
-            else:   # ')': the end of a ( .. ) group, or of a `case` pattern
-                if self.depth:
-                    self.end_cmd()   # the group's last command, still inside it
-                    self.depth -= 1
-                    self.groups.pop() if self.groups else None
-                    self.shells.pop() if self.shells else None
-                    self.closed = True
+            else:   # ')': the end of a `case` pattern, or of a ( .. ) group
+                if not self.in_patterns():
+                    self.end_cmd()   # the group's last command, still inside it; a stray `)` (bash refuses the
+                    if self.depth:   # line) leaves the command before it a command all the same (#1723)
+                        self.depth -= 1
+                        self.groups.pop() if self.groups else None
+                        self.shells.pop() if self.shells else None
+                        self.closed = True
                 else:
                     self.cur['pat'] = True
                     self.end_cmd()
