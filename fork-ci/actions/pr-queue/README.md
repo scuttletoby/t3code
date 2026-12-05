@@ -162,23 +162,46 @@ whole). Then (`review_judge.py`, `review_glob.py`):
   workflow file (`.github/workflows/<name>.yml`), the pin file
   (`.github/fork-ci.json`) or the project index (`.t3code/project.json`), the
   gate reads both sides of each file (from the one merge base and the head, as
-  bytes) and the change takes the `pin_only` lenses instead of the path rules'
-  when every line that differs moves the fork CI pin: a
+  bytes, at most 256 KiB a file and 1 MiB in all) and the base tip's pin file
+  and index, and the change takes the `pin_only` lenses instead of those the
+  catch-all rule and the protected paths would add when every line that
+  differs moves the fork CI pin where GitHub reads one: a
   `uses: <owner>/<repo>/(fork-ci|.github/workflows)/<path>@<40-hex> # ci/vN`
-  line, a `ref: '<40-hex>' # ci/vN` line under an unchanged
-  `repository: <owner>/<repo>` line, or a pin value of the pin file or the
-  index (sha, tag, the pin file's blob ids), with only the sha and the tag
-  changed. All of them name one repository and make one move (one old sha and
-  tag to one new sha and tag, both different), both JSON files parse with
-  nothing else changed, no line is added or removed, no mode changes, and
-  neither the config nor a lens prompt is among the files. Anything else (an
-  added, deleted or renamed file, another line, a line ending, more than one
-  merge base, a side git cannot read) is judged by path as before. The weight
-  stays the path rules' and the summary says `pin-only, lenses ... (... by
-  path: ...)`, or, for a change of pin files only that fails a test,
-  `not pin-only: <why>`. These are the files fork-kit's
+  line that is a job's or a step's `uses` key, a `ref: '<40-hex>' # ci/vN`
+  line that is the `with.ref` input of an `actions/checkout` step whose own
+  `with.repository` line (unchanged) names `<owner>/<repo>`, or a pin value of
+  the pin file or the index (sha, tag, the pin file's blob ids), with only the
+  sha and the tag changed. The gate reads each workflow's YAML structure for
+  this and refuses what it does not read exactly (a tab, an anchor, alias or
+  tag, quoted or flow text over several lines, a plain value that runs on, a
+  duplicate key, a line break other than `\n`, text that is not UTF-8); a
+  pin-shaped line in block scalar text (`run: |`) is text. All of them name the
+  fork CI repository the base names (`repo` of its pin file, `forkCi.repo` of
+  its index; a base with neither, or with two that differ, has no pin-only
+  change) and make one move to a higher `ci/vN` (one old sha and tag to one new
+  sha and tag), both JSON files parse with nothing else changed, no line is
+  added or removed, no mode changes, and neither the config nor a lens prompt
+  is among the files. The sides must be what the merge changes: when the base
+  tip holds a changed file otherwise than the merge base (the base changed it
+  since the branch point, and a clean merge would put the head's lines into
+  the base's new text), the change is not pin-only. A rule of the consumer's
+  own whose globs match one of the files (a deploy workflow's rule, not the
+  catch-all) keeps its lenses: they are required with the `pin_only` lenses.
+  Anything else (an added, deleted or renamed file, another line, a line
+  ending, more than one merge base, a side git cannot read) is judged by path
+  as before. The weight stays the path rules' and the summary says
+  `pin-only, lenses ... (... by path: ...)`, or, for a change of pin files
+  only that fails a test, `not pin-only: <why>`. These are the files fork-kit's
   `project pin --open-pr` moves; one that also moves other copies of the sha
   (issue 1707) is not pin-only.
+
+  What the gate cannot check without the network, the `pin_only` lens must:
+  that the new sha is the commit the new `ci/vN` tag names in the fork CI
+  repository, on its release branch (`ci-release`), and not an untagged commit
+  or a commit of a fork of that repository; and that the pin file's new blob
+  ids are those of the release's files (fork-kit's `project pin` checks both
+  when it opens the pull request; `pinned.verified` checks the blob ids at run
+  time). With fewer lenses than critical, that lens is the only read of it.
 
 `review.vectors.json` holds the shared cases (globs, rule sets, changed paths with
 their status, and the expected weight and lenses; lens report bodies and the

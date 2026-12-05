@@ -43,6 +43,8 @@ KEYS = ('version', 'mode', 'rules', 'lenses', 'min_lenses', 'rounds', 'findings'
 # (review_judge.pin_only_problem says what counts). Left out: no such class, and a pin bump is judged by its paths
 # (workflow files: critical). The lenses are checked as a rule's are, but the class has no weight and min_lenses does
 # not apply: taking fewer lenses than critical for a pin move is the consumer's own decision, made by writing the key.
+# They replace only what the catch-all rule and the protected paths add: a rule of the consumer's own that matches the
+# files keeps its lenses (review_judge.own_rules).
 OPTIONAL = ('override_authors', 'pin_only')
 PIN_ONLY_KEYS = ('lenses',)
 LOGIN_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}')
