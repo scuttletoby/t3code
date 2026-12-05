@@ -33,6 +33,13 @@ export interface TaskRecord {
   readonly id: string;
   readonly parent: string;
   readonly child: string;
+  /**
+   * The task's creation point among its child's runs: the first run that served it. The task's runs
+   * are that one up to the next task's first run on the same child, so an older task's run is never
+   * the newest task's report. `null`: no run has served it yet. Absent: not known; the child's newest
+   * run is the task's, unless its receipt went to another task.
+   */
+  readonly firstRun?: string | null;
 }
 
 export type TargetKind = "task" | "thread" | "wait" | "pr" | "shell" | "prompt" | "slot" | "usage";
@@ -76,6 +83,10 @@ export interface PullRequestRecord {
    */
   readonly blocked: "no" | "checks" | "other";
   readonly checks: ReadonlyArray<CheckRun>;
+  /** The forge says the head conflicts with its base; CI that runs on the merge never starts. */
+  readonly conflicting?: boolean;
+  /** The forge showed no check on the head for the source's grace time; none is coming. */
+  readonly noChecks?: boolean;
 }
 
 /** A target the judge cannot read itself (a shell, an owner prompt, a slot, a usage reset). */
@@ -210,12 +221,16 @@ const red = (run: CheckRun) => run.status === "failure";
 
 /**
  * CI will move the PR on its own: some newest check on the head is still running, or no check has
- * started on a freshly pushed head yet (the writer pushed and waits on CI).
+ * started on a freshly pushed head yet (the writer pushed and waits on CI). A head that conflicts,
+ * or showed no check for the source's grace time, gets none: it is not pending.
  */
 const checksPending = (pr: PullRequestRecord | undefined) =>
   pr !== undefined &&
   (headChecks(pr).newest.some((run) => run.status === "pending") ||
-    (pr.state === "open" && !pr.checks.some((run) => run.head === pr.head)));
+    (pr.state === "open" &&
+      pr.conflicting !== true &&
+      pr.noChecks !== true &&
+      !pr.checks.some((run) => run.head === pr.head)));
 
 /**
  * The forge blocks the open PR on checks, yet nothing is pending or red: the newest run of some
@@ -272,6 +287,21 @@ function judgePullRequest(id: string, pr: PullRequestRecord | undefined): Verdic
       kind: "target_failed",
       episode: `${id}@${pr.head}:red:${runs(newest)}`,
       why: `${failing.join(", ")} ${failing.length === 1 ? "is" : "are"} red on PR ${id} head ${pr.head}`,
+    };
+  }
+  // GitHub runs no pull_request CI on a head that conflicts with its base: nothing will move.
+  if (pr.conflicting === true) {
+    return {
+      kind: "target_failed",
+      episode: `${id}@${pr.head}:conflicting`,
+      why: `PR ${id} head ${pr.head} conflicts with its base, so its CI does not run`,
+    };
+  }
+  if (pr.noChecks === true && !pr.checks.some((run) => run.head === pr.head)) {
+    return {
+      kind: "target_failed",
+      episode: `${id}@${pr.head}:no-checks`,
+      why: `no check started on PR ${id} head ${pr.head}`,
     };
   }
   // The newest run of every check passed, yet the forge's check rollup still blocks the PR on an
@@ -361,12 +391,33 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     });
   };
 
-  /** The child's newest run, unless its receipt went to another task: then this task has none yet. */
-  const runFor = (task: TaskRecord) => {
-    const run = lastRun.get(task.child);
-    return snapshot.receipts.some((entry) => entry.run === run?.id && entry.task !== task.id)
-      ? undefined
-      : run;
+  const runsOf = new Map<string, RunRecord[]>();
+  for (const run of snapshot.runs) runsOf.set(run.thread, [...(runsOf.get(run.thread) ?? []), run]);
+  const tasksOn = new Map<string, TaskRecord[]>();
+  for (const task of snapshot.tasks)
+    tasksOn.set(task.child, [...(tasksOn.get(task.child) ?? []), task]);
+
+  /**
+   * The task's newest run. With a creation point: the last run from its first run up to the next
+   * task's first run on the child. Without: the child's newest run, unless its receipt went to
+   * another task (then this task has none yet).
+   */
+  const runFor = (task: TaskRecord): RunRecord | undefined => {
+    if (task.firstRun === null) return undefined;
+    if (task.firstRun === undefined) {
+      const run = lastRun.get(task.child);
+      return snapshot.receipts.some((entry) => entry.run === run?.id && entry.task !== task.id)
+        ? undefined
+        : run;
+    }
+    const runs = runsOf.get(task.child) ?? [];
+    const window = taskWindow(
+      task.firstRun,
+      (tasksOn.get(task.child) ?? []).map((other) => other.firstRun),
+      runs,
+    );
+    const last = window.at(-1);
+    return last === undefined ? undefined : runs[last];
   };
 
   /**
@@ -374,7 +425,8 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
    * on an open wait (push, wait on CI, end the turn) still works: its wait is its own, not a result.
    */
   const reportDue = (task: TaskRecord) => {
-    if (taskOf.get(task.child) !== task) return undefined;
+    // An older task on a reused child reports only from its own runs, known by its creation point.
+    if (taskOf.get(task.child) !== task && typeof task.firstRun !== "string") return undefined;
     const run = runFor(task);
     if (run === undefined || run.status === "running") return undefined;
     if (receipts.has(`${task.id}\n${run.id}`)) return undefined;
@@ -384,11 +436,11 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
 
   /** The waiter's own task on this child has a report due: that event alone tells it. */
   const reported = (edge: Edge, child: string) => {
-    const task = taskOf.get(child);
+    const task = edge.target.kind === "task" ? tasks.get(edge.target.id) : taskOf.get(child);
     return (
       task !== undefined &&
+      task.child === child &&
       task.parent === edge.waiter &&
-      (edge.target.kind === "thread" || task.id === edge.target.id) &&
       reportDue(task) !== undefined
     );
   };
@@ -437,6 +489,18 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
         };
       } else if (reported(edge, record.id)) {
         settled.add(edge);
+      } else if (
+        task !== undefined &&
+        task.firstRun === undefined &&
+        taskOf.get(task.child) !== task
+      ) {
+        // A newer task took the child and no creation point says which runs were this task's:
+        // told once per task, not again on each new run of the reused child.
+        verdict = {
+          kind: "target_gone",
+          episode: `${id}@superseded`,
+          why: `${kind} ${id} was superseded by task ${taskOf.get(task.child)!.id} on thread ${record.id}`,
+        };
       } else if (record.status === "archived") {
         verdict = {
           kind: "target_gone",
@@ -591,19 +655,21 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
       continue;
     }
     // Steps 4-5: debounce report_undelivered for a just-finished child; hold target_failed while the PR's writer works.
-    const task = taskOf.get(record.id);
-    if (task !== undefined && reportDue(task) !== undefined) {
-      const episode = `${task.id}@${run.id}${watchedHeads(record.id)}`;
+    for (const task of tasksOn.get(record.id) ?? []) {
+      const due = reportDue(task);
+      if (due === undefined) continue;
+      // The PR heads say which push a report alarm is about; an older task's run has its own key.
+      const episode = `${task.id}@${due.id}${due === run ? watchedHeads(record.id) : ""}`;
       const prs = snapshot.pullRequests
         .filter((pr) => pr.owner === record.id)
         .map((pr) => `PR ${pr.id} is ${pr.state} at ${pr.head}`);
       const tail = prs.length > 0 ? ` ${prs.join("; ")}.` : "";
-      if (run.finalMessage) {
+      if (due.finalMessage) {
         emit(
           "report_undelivered",
           subject,
           episode,
-          `Run ${run.id} ${run.status} with a stored final message; ${task.parent} holds no receipt of it.${tail}`,
+          `Run ${due.id} ${due.status} with a stored final message; ${task.parent} holds no receipt of it.${tail}`,
           task.parent,
         );
       } else {
@@ -612,7 +678,7 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
           "ended_no_report",
           subject,
           episode,
-          `Run ${run.id} ended without a report (${run.status}, no final message); ${task.parent} holds no receipt of it.${tail}`,
+          `Run ${due.id} ended without a report (${due.status}, no final message); ${task.parent} holds no receipt of it.${tail}`,
           task.parent,
         );
       }
@@ -645,6 +711,26 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     states,
     events: events.toSorted((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)),
   };
+}
+
+/**
+ * The indexes in `runs` (one child's, in start order) of a task's runs: from its first run up to the
+ * next first run of another task on that child (`others`: every task's first run there).
+ */
+export function taskWindow(
+  firstRun: string,
+  others: ReadonlyArray<string | null | undefined>,
+  runs: ReadonlyArray<{ readonly id: string }>,
+): ReadonlyArray<number> {
+  const start = runs.findIndex((run) => run.id === firstRun);
+  if (start < 0) return [];
+  let end = runs.length;
+  for (const other of others) {
+    if (typeof other !== "string" || other === firstRun) continue;
+    const at = runs.findIndex((run) => run.id === other);
+    if (at > start && at < end) end = at;
+  }
+  return Array.from({ length: end - start }, (_, index) => start + index);
 }
 
 /** Trailing awake ticks with no change in any counter, and the tick of the last change. */
