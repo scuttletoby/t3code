@@ -14,10 +14,6 @@ edit the same lines ([#1390](https://github.com/scuttletoby/t3code/issues/1390))
 not under `.github`, because a path under `.github/<folder>/` is a gate path
 (`.github/fork-pr-queue.json`), and a seam entry is reviewed like the list was: by the code lens.
 
-Until main's entries move here (a pull request of their own, after the check that reads this folder is
-on main), they stay in the `files` map of `.github/fork-seams.json`, and the check reads that layout as
-before.
-
 Only entry files (`*.json`) and this page belong here. The check refuses any other file, an entry that
 is not JSON or holds a key twice, and a `files` map in `.github/fork-seams.json` next to entry files.
 

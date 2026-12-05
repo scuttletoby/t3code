@@ -1,0 +1,7 @@
+{
+  "why": "#977: a client pairing the peer refuses with 401 (EnvironmentHttpUnauthorizedError) ends the link here as a linked-thread read does (fork/peerLinkRevokeCheck.ts onUnauthorized). The request still answers \"refused\"; the next one finds the link expired. Tested in apps/server/src/fork/peerLinkRevoke.reads.test.ts.",
+  "added": [
+    "import * as ForkRevokeCheck from \"../fork/peerLinkRevokeCheck.ts\";",
+    "Effect.tapError(ForkRevokeCheck.onUnauthorized(links, httpClient, peer)),"
+  ]
+}

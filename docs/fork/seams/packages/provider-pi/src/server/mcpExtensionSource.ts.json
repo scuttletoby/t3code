@@ -1,0 +1,9 @@
+{
+  "why": "Give Pi the same agent efficiency guidance through the generated extension system prompt.",
+  "added": [
+    "import * as RuntimeInstructions from \"@t3tools/provider-core/server/runtimeInstructions\";",
+    "const AGENT_WORKFLOW_INSTRUCTIONS = ${JSON.stringify(RuntimeInstructions.AGENT_WORKFLOW_INSTRUCTIONS)};",
+    "sections.t3_code_agent_workflow = AGENT_WORKFLOW_INSTRUCTIONS;",
+    "event = { ...event, systemPrompt: event.systemPrompt + \"\\\\n\\\\n\" + AGENT_WORKFLOW_INSTRUCTIONS };"
+  ]
+}

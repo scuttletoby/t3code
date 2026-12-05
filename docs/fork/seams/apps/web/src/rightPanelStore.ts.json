@@ -1,0 +1,7 @@
+{
+  "why": "A chat file link naming another environment (/t3-environment/<id>/<path>, #1046) opens a files viewer tab that reads through that environment, so it needs no workspace here (#1250): after upstream's filter that drops workspace file tabs from a thread whose project is not loaded or is gone, one fork line puts such tabs back in their places (forkEnvironmentFileSurface.ts), so no upstream line changes.",
+  "added": [
+    "import { keepEnvironmentFileTabs } from \"./forkEnvironmentFileSurface\"; // Fork",
+    "keepEnvironmentFileTabs(current.surfaces, surfaces); // Fork: these read no workspace here"
+  ]
+}

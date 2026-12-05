@@ -1,0 +1,11 @@
+{
+  "why": "The slot observer (apps/server/src/slots/SlotObserver.ts) reads an agent's memory from its own systemd scope; one optional method on upstream's interface asks for it. A second, markKind (dynamic slots D5), lets the slot gate tell the scope service the kind of a thread's agent, which its own scope's unit name then carries (apps/server/src/process/agentScope.ts).",
+  "added": [
+    "/** Fork: the thread's own systemd scope and slice, for reading its memory; none when shared. */",
+    "readonly ownScope?: (",
+    "threadId: string,",
+    ") => Effect.Effect<{ unit: string; slice: string } | undefined>;",
+    "/** Fork (dynamic slots D5): the slot gate's kind for a thread's agent, named by its own scope. */",
+    "readonly markKind?: (threadId: string, kind: string | undefined) => Effect.Effect<void>;"
+  ]
+}
