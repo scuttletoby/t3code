@@ -307,7 +307,8 @@ def features_answer(cfg, target_fork, server):
     (run beside the running T3, like the target's): a switch keeps the features as they are only when both builds
     read the same values in the same places. A target that reads more (a new feature on by default, a key or a
     policy default the old build read otherwise, `usagePacingGate` advise -> enforce) refuses before anything
-    stops. A live build that gives no report of its own (an older report version) passes only with all off."""
+    stops. A feature only one of them knows, and reads off, is no difference (#1757: no setting makes the old build
+    report a new name). A live build that gives no report of its own (an older report version) passes only with all off."""
     state, version = live.features_state(target_fork), server['version']
     if state is None:
         return None, 'the report has no fork.featuresOn list and fork.features map'
@@ -327,14 +328,17 @@ def features_answer(cfg, target_fork, server):
                           'cannot tell whether the target keeps them as they are, and the target reads some on '
                           f'({live.features_on(target_fork)}): switch them off first, as for a first switch')
         return state, f'all off (the live build {version} gives no report of its own: {why})'
-    differ = live.features_differ(was, state, f'in the live {version}', 'in the target')
+    skip = live.features_off_in_one(was, state)
+    known = [{**s, 'values': {k: v for k, v in s['values'].items() if k not in skip}} for s in (was, state)]
+    differ = live.features_differ(*known, f'in the live {version}', 'in the target')
     if differ:
         return None, (f'the target build reads other fork features than the live build: {differ}; the switch would '
                       'go live with them changed: set them in settings so both builds read the same, or switch '
                       'them off')
+    only = f'; off, and known to one of the two builds only: {", ".join(skip)}' if skip else ''
     if state['on']:
-        return state, f'on, kept as they are (the live build reads the same): {live.features_on(target_fork)}'
-    return state, 'all off (the live build reads the same)'
+        return state, f'on, kept as they are (the live build reads the same): {live.features_on(target_fork)}{only}'
+    return state, f'all off (the live build reads the same){only}'
 
 
 def providers_sum(report):
