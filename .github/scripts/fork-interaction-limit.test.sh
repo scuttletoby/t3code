@@ -59,6 +59,7 @@ case "$1 ${2:-}" in
     echo "https://github.example.invalid/o/r/issues/7"
     ;;
   "issue comment") ;;
+  "issue edit") [[ ! -e "$s/edit.fail" ]] || { echo "could not add label: 'type:bug' not found" >&2; exit 1; } ;;
   "issue close")
     [[ -e "$s/close.fail" ]] && exit 1
     jq --argjson n "$3" 'map(select(.number != $n))' "$s/issues.json" > "$s/issues.tmp" && mv "$s/issues.tmp" "$s/issues.json"
@@ -227,6 +228,8 @@ expect "renew --if-under 75: 74 days left renews" 'rc_is 0 && called "-X PUT"'
 reset; printf 'attention\nowner/repo has no interaction limit\n' > "$root/result"; run report "$root/result"
 expect "report: a failed check opens an issue" 'rc_is 1 && called "gh issue create --repo owner/repo --title Interaction limit needs attention"'
 expect "report: and names it" 'says "Opened https://github.example.invalid/o/r/issues/7"'
+expect "report: and labels it" \
+  'called "gh issue edit https://github.example.invalid/o/r/issues/7 --repo owner/repo --add-label type:ops,size:small,area:ci"'
 expect "report: it lists the bot's issues, never through search" \
   'called "issue list --repo owner/repo --state open --author github-actions[bot]" && not_called "--search"'
 expect "report: the issue shows the renew command with the default limit" 'says "renew --repo owner/repo --limit collaborators_only"'
@@ -237,6 +240,10 @@ printf 'ok\nok: fine\n' > "$root/result"; run report "$root/result"
 expect "report: an ok check closes the issue" 'rc_is 0 && called "gh issue close 7"'
 run report "$root/result"
 expect "report: an ok check with no issue does nothing more" 'rc_is 0 && [[ "$(calls | grep -c "issue close")" -eq 1 ]]'
+
+reset; touch "$root/state/edit.fail"; printf 'attention\nx\n' > "$root/result"; run report "$root/result"
+expect "report: a repository without the labels still gets its issue" \
+  'rc_is 1 && says "Opened https://github.example.invalid/o/r/issues/7. Could not label it."'
 
 reset; printf 'attention\nx\n' > "$root/result"; run report "$root/result" --limit contributors_only
 expect "report --limit: the issue shows the configured limit" 'rc_is 1 && says "--limit contributors_only"'
