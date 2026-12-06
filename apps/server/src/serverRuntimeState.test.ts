@@ -339,7 +339,7 @@ it.effect("records workHeld only for a server started with --hold-work", () =>
     });
     yield* ServerRuntimeState.persistServerRuntimeState({ path: statePath, state: held });
     const read = yield* ServerRuntimeState.readPersistedServerRuntimeState(statePath);
-    assert.equal(Option.getOrUndefined(read)?.workHeld, true);
+    assert.equal(read._tag === "Some" ? read.value.workHeld : undefined, true);
     const normal = yield* ServerRuntimeState.makePersistedServerRuntimeState({
       config: { host: undefined, devUrl: undefined },
       port: 3773,
