@@ -330,6 +330,19 @@ describe("lens_start: refusals", () => {
     }),
   );
 
+  it.effect("no repo (no remote, no project repo): refused, saying how to name one", () =>
+    Effect.gen(function* () {
+      const { w, started } = world();
+      const result = yield* runLensStart({ ...w, repo: null }, { pr: 7 });
+      assert.strictEqual(started.length, 0);
+      assert.strictEqual(result.state, "refused");
+      assert.include(
+        result.refused.join(" | "),
+        "projectSettingsOverrides.<project id>.reviewRulesRepo",
+      );
+    }),
+  );
+
   it.effect(
     "some lenses started and one refused: `next` names the refused one too (review r1)",
     () =>
