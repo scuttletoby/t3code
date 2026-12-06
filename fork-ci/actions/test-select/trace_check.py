@@ -211,7 +211,7 @@ def main(argv=None):
         return 1
     root = os.path.realpath(a.root)
     tracked = ts.tracked_files(root)
-    tests, always, import_roots, always_run, inputs, follow_calls = ts.load_config(root, a.config)
+    tests, always, import_roots, always_run, inputs, follow_calls, _extra = ts.load_config(root, a.config)
     every = ts.universe(tests, tracked)
     always_run = ts.always_run_of(always_run, every, a.config)
     declared = ts.declared_of(inputs, every, a.config)

@@ -156,6 +156,13 @@ jobs:
       fleet_mode: ${{ steps.route.outputs.mode }}
       fleet_attempt: ${{ steps.route.outputs.attempt }}
       fleet_watch: ${{ steps.route.outputs.watch || 'false' }}
+      # The fork tooling tests this run runs (the `tooling` step): `all`, or a JSON list of test files
+      # (FORK_CI_TEST_SELECT of fork-ci-tests.cjs). The gates: does each job that runs only tooling tests have one?
+      tooling: ${{ steps.tooling.outputs.tooling || 'all' }}
+      action_tests: ${{ steps.tooling.outputs.action_tests || 'true' }}
+      kit_tests: ${{ steps.tooling.outputs.kit_tests || 'true' }}
+      kit_root_tests: ${{ steps.tooling.outputs.kit_root_tests || 'true' }}
+      secret_tests: ${{ steps.tooling.outputs.secret_tests || 'true' }}
       # The main commit this run tested (the `tested` step; empty when it tested none). fork_ci_result posts it.
       tested_main: ${{ steps.tested.outputs.tested_main }}
       # The git tree of the commit every job tests (the `tree` step). fork_ci_result names its last step after it when
@@ -187,6 +194,12 @@ jobs:
             /.github/fork-fleet.json
             /.github/scripts/fork-fleet.py
             /.github/scripts/fork-tested-tree.py
+            /.github/fork-ci-tests.txt
+            /.github/fork-test-select.json
+            /.github/scripts/fork-tooling-select.py
+            /.github/workflows/fork-tests.yml
+            /fork-ci/actions/test-select/test_select.py
+            /fork-ci/actions/docs-scope/docs_scope.py
             !/.repos/
           sparse-checkout-cone-mode: false
 
@@ -219,6 +232,24 @@ jobs:
             value=true
           fi
           echo "mobile_native=$value" >> "$GITHUB_OUTPUT"
+
+      # Which fork tooling tests this run runs (#1390 tier 1; .github/scripts/fork-tooling-select.py). A pull request
+      # into the default branch runs only the ones its change can affect, by the declared map
+      # .github/fork-test-select.json; everything else runs every one, and so does a pull request that changes a CI
+      # file, the map, a ledger or shared code, or a path only the whole-tree (`**`) tests read that a tooling-only
+      # job checks out (its sparse checkout below: why this job checks out this workflow), has fork:merge-ready when
+      # the run starts (adding the label starts no run: the merge conveyor starts its own full head run), or when the
+      # repository variable FORK_CI_TOOLING_SELECT is `off`. Never fails: any error means every test. Release runs
+      # skip it (every test).
+      - name: Tooling tests to run
+        id: tooling
+        if: inputs.ref == ''
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          FORK_CI_TOOLING_SELECT: ${{ vars.FORK_CI_TOOLING_SELECT }}
+        run: python3 -I .github/scripts/fork-tooling-select.py
 
       # A branch name is resolved once, here: jobs start minutes apart, and a
       # branch that moves in between would otherwise test two commits in one run.
@@ -298,7 +329,8 @@ jobs:
       # and whose second parent must be the head (else: none). A push to the main branch, a head run on it and a
       # release run of the name `main` test main itself, recorded only when the tested commit is the one this run's
       # checks land on (a release run of `main` dispatched on another branch tests main's tip, not that branch's head).
-      # Anything else tested no main commit (a stacked pull request, a train, a release of a SHA or tag): empty. Never
+      # Anything else tested no main commit (a stacked pull request, a train, a release of a SHA or tag, a pull request
+      # run that ran only some fork tooling tests, #1390: the conveyor then sees no full run of that main): empty. Never
       # fails the run; the conveyor checks the commit is on main and reruns when it is not (fail closed). Test:
       # fork-ci-tested-main.test.py.
       - name: Tested main
@@ -314,6 +346,7 @@ jobs:
           RESOLVED: ${{ steps.resolve.outputs.sha }}
           PR_BASE: ${{ steps.resolve.outputs.pr_base }}
           RUN_SHA: ${{ github.sha }}
+          TOOLING: ${{ steps.tooling.outputs.tooling || 'all' }}
         run: |
           tested=$(git rev-parse --verify -q "${RESOLVED:-HEAD}^{commit}" || true)
           base=""
@@ -323,7 +356,7 @@ jobs:
           }
           on_main=false
           [[ -n "$DEFAULT_BRANCH" && "$RUN_REF" == "refs/heads/$DEFAULT_BRANCH" ]] && on_main=true
-          if [[ -z "$tested" || -z "$DEFAULT_BRANCH" ]]; then
+          if [[ -z "$tested" || -z "$DEFAULT_BRANCH" || "${TOOLING:-all}" != all ]]; then
             :
           elif [[ -z "$REF" ]]; then
             if [[ "$EVENT" == pull_request ]]; then
@@ -670,6 +703,7 @@ jobs:
       - name: Fork script tests
         env:
           FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
+          FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}
         run: node .github/scripts/fork-ci-tests.cjs '!fork-kit/' '!fork-ci/' '!.github/scripts/fork-fleet-walls'
 
       # The fleet launcher with real runner users (created and deleted by the test):
@@ -685,6 +719,7 @@ jobs:
       - name: Fleet launcher as root
         env:
           FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
+          FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}
         run: node .github/scripts/fork-ci-tests.cjs --run .github/scripts/fork-fleet.test.py
       # What each fork test of this job ran (fork-ci-tests.cjs's records), for fork-ci-result, keyed by job, leg and
       # attempt so no other job's, leg's or attempt's records can stand in; none fails the job (fork-contracts.test.py).
@@ -720,7 +755,7 @@ jobs:
   # is CPU-bound (all tests at once on the runner's cores), so `workflows` took 3 to 6 minutes.
   action_tests:
     name: Fork action and fleet walls tests
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!needs.changes.outputs.tested_by) }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.action_tests != 'false' && !needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -798,6 +833,7 @@ jobs:
       - name: Fork action and fleet walls tests
         env:
           FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
+          FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}
         run: node .github/scripts/fork-ci-tests.cjs fork-ci/ .github/scripts/fork-fleet-walls
       # What each fork test of this job ran (fork-ci-tests.cjs's records), for fork-ci-result, keyed by job, leg and
       # attempt so no other job's, leg's or attempt's records can stand in; none fails the job (fork-contracts.test.py).
@@ -817,7 +853,7 @@ jobs:
   # its 10. More shards: add a number here; nothing else names them.
   kit_tests:
     name: Fork kit tests ${{ matrix.shard }}
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!needs.changes.outputs.tested_by) }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.kit_tests != 'false' && !needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -900,6 +936,7 @@ jobs:
         env:
           FORK_CI_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
+          FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}
         run: node .github/scripts/fork-ci-tests.cjs fork-kit/
       # What each fork test of this job ran (fork-ci-tests.cjs's records), for fork-ci-result, keyed by job, leg and
       # attempt so no other job's, leg's or attempt's records can stand in; none fails the job (fork-contracts.test.py).
@@ -915,7 +952,7 @@ jobs:
   # change the machine (users, sudoers, linger), and beside the shards they add no time.
   kit_root_tests:
     name: Fork kit tests as root
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!needs.changes.outputs.tested_by) }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.kit_root_tests != 'false' && !needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -945,6 +982,7 @@ jobs:
       - name: gh-apps kit as root
         env:
           FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
+          FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}
         run: node .github/scripts/fork-ci-tests.cjs --run fork-kit/gh-apps/tests/root.test.py
 
       # The heavy kit's wrapper with a real systemd user manager (fork-kit/heavy/README.md):
@@ -966,6 +1004,7 @@ jobs:
       - name: heavy kit with a real systemd user manager
         env:
           FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
+          FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}
         run: XDG_RUNTIME_DIR="/run/user/$(id -u)" node .github/scripts/fork-ci-tests.cjs --run fork-kit/heavy/tests/heavy.test.py
       # What each fork test of this job ran (fork-ci-tests.cjs's records), for fork-ci-result, keyed by job, leg and
       # attempt so no other job's, leg's or attempt's records can stand in; none fails the job (fork-contracts.test.py).
@@ -987,9 +1026,11 @@ jobs:
   secrets:
     name: Secret scan
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (inputs.ref == '' || (inputs.head && github.ref_name != github.event.repository.default_branch)) }}
+    needs: changes
     uses: ./.github/workflows/fork-secret-scan.yml
     with:
-      test: true
+      # The scan's own tests: on a pull request only when they are among its affected tooling tests (#1390).
+      test: ${{ needs.changes.outputs.secret_tests != 'false' }}
       head_ref: ${{ inputs.head && github.ref_name || '' }}
 
   lint:
@@ -1026,6 +1067,13 @@ jobs:
             exit 1
           fi
 
+      # The map of what each tooling test reads (.github/fork-test-select.json, #1390) names exactly the tooling tests
+      # the runner runs, and every one has its reads: a new test that is not in it fails here, and so does a read the
+      # selector's own trace of a test finds that the map lacks (the trace check). Here, not in `workflows`: the trace
+      # follows what a test names into app files that job's sparse checkout leaves out.
+      - name: Tooling test map
+        run: python3 -I .github/scripts/fork-tooling-select.py --check
+
       - name: Setup Vite+
         id: deps
         uses: ./.github/actions/fork-setup-ci-deps
@@ -1035,6 +1083,7 @@ jobs:
       - name: Check that app code reads no fork-owned path
         env:
           FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
+          FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}
         run: node .github/scripts/fork-ci-tests.cjs --run .github/scripts/fork-owned-reads.test.py
       # What each fork test of this job ran (fork-ci-tests.cjs's records), for fork-ci-result, keyed by job, leg and
       # attempt so no other job's, leg's or attempt's records can stand in; none fails the job (fork-contracts.test.py).
@@ -2021,6 +2070,9 @@ jobs:
               then "release run: upstream release.yml has no macOS lint"
               else "no native mobile source, Brewfile or CI workflow changed" end),
             secrets: "release run: the commit was scanned on its way to main",
+            action_tests: "a pull request none of whose affected tooling tests is an action or fleet walls test",
+            kit_tests: "a pull request none of whose affected tooling tests is a kit test",
+            kit_root_tests: "a pull request none of whose affected tooling tests is a root kit test",
             outside_pr: "not a pull request from another fork",
             fleet_watch: "no job of this run went to the fleet",
             fork_checks_ran: "outside pull request: refused above"
@@ -2090,6 +2142,10 @@ jobs:
           SHA: ${{ needs.changes.outputs.sha || github.sha }}
           # Each job that runs listed fork tests, with its number of legs (fork-contracts.test.py keeps it so).
           RECORD_JOBS: '{"workflows": 1, "action_tests": 1, "kit_tests": 3, "kit_root_tests": 1, "lint": 1}'
+          # The tooling tests this run ran (`all`, or a pull request's affected ones: the `tooling` step of `changes`,
+          # #1390), and each job's result: a job that ran only tooling tests skips when its gate says it has none.
+          TOOLING: ${{ needs.changes.outputs.tooling }}
+          RESULTS: ${{ toJSON(needs) }}
         run: |
           python3 -I - <<'CHECK'
           import json, os, re
@@ -2102,6 +2158,24 @@ jobs:
           problems = []
           if not re.fullmatch(r'[0-9a-f]{40}', sha):
               problems.append(f'the commit to compare the records with is {sha!r}, not a full SHA')
+          # A pull request's affected tests (a list of test files), or None: every test. Anything else is red.
+          selected = None
+          tooling = os.environ.get('TOOLING', '')
+          if tooling != 'all':
+              try:
+                  selected = json.loads(tooling)
+              except ValueError:
+                  selected = None
+              if not isinstance(selected, list) or not all(type(t) is str for t in selected):
+                  problems.append(f'the tooling tests to run are {tooling[:80]!r}, not all or a list of test files')
+                  selected = []
+          results = json.loads(os.environ.get('RESULTS') or '{}')
+          gates = (results.get('changes') or {}).get('outputs') or {}
+          # A job with no records to look for: skipped, in a run that ran only some tooling tests, because its gate
+          # said it had none of them (the step above made sure a skip had that reason). Its tests are then not in
+          # `all` below, unless the selection named one: that one is then red (no record).
+          gone = {job for job in legs if selected is not None and (results.get(job) or {}).get('result') == 'skipped'
+                  and gates.get(job) == 'false'}
 
           # The newest attempt's artifact of each job and leg.
           newest = {}
@@ -2114,6 +2188,9 @@ jobs:
               if leg not in newest or at > newest[leg][0]:
                   newest[leg] = (at, name)
           for job, count in sorted(legs.items()):
+              if job in gone:
+                  print(f'{job}: skipped, none of the tooling tests to run is in it')
+                  continue
               for index in range(count):
                   if (job, index) not in newest:
                       problems.append(f'{job} (leg {index + 1} of {count}): uploaded no fork test records')
@@ -2175,11 +2252,17 @@ jobs:
                   if 'parts' in call:
                       if call.get('shard') != f'{index + 1}/{legs[job]}':
                           problems.append(f'{where}: shard {call.get("shard")}, not leg {index + 1}/{legs[job]}')
-                      if not isinstance(body.get('all'), list):
+                      every = body.get('every', body.get('all'))
+                      if not isinstance(body.get('all'), list) or not isinstance(every, list):
                           problems.append(f'{where}: no list of the tests to run')
+                      elif selected is None and body['all'] != every:
+                          problems.append(f'{where}: ran only some tests in a run that runs every one')
+                      elif selected is not None and ('every' not in body or body['all'] != [
+                              k for k in every if isinstance(k, str) and k.split(' ')[0] in selected]):
+                          problems.append(f'{where}: its tests to run are not the selected ones of every test')
                       elif wanted is None:
-                          wanted = (body['all'], where)
-                      elif body['all'] != wanted[0]:
+                          wanted = (body['all'], where, every)
+                      elif body['all'] != wanted[0] or every != wanted[2]:
                           problems.append(f'{where}: its tests to run differ from {wanted[1]}')
                   elif not isinstance(call.get('run'), str):
                       problems.append(f'{where}: neither a part nor an own run')
@@ -2303,7 +2386,9 @@ jobs:
 
           # `changes` outputs that say which jobs run and how much: a full suite has each exactly so.
           FULL = {'typecheck': 'true', 'build': 'true', 'desktop_launch': 'true', 'test': 'true', 'test_web': 'true',
-                  'test_server': 'true', 'rust': 'true', 'release_smoke': 'true', 'test_packages': ''}
+                  'test_server': 'true', 'rust': 'true', 'release_smoke': 'true', 'test_packages': '',
+                  'tooling': 'all', 'action_tests': 'true', 'kit_tests': 'true', 'kit_root_tests': 'true',
+                  'secret_tests': 'true'}
           # `changes` outputs that do not narrow the suite (the macOS lint is judged by its job's result).
           NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
                        'tested_main', 'probe_seconds', 'tested_tree', 'tested_by', 'tested_by_url'}
