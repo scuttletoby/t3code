@@ -70,7 +70,8 @@ learning gives for its own runs (capacity_rule.learned_agent_mb, the same cases 
 cost until 10 runs, never above 4x it; a run read over less than 30 s only raises it. A live agent scope owes its
 unit's kind (none named: a writer). One whose own job waits in this user's queue (a live waiting ticket's pid is in
 its scope) is marked `waiting`: what it owes does not keep the only job out (the rule's job floor, #1762). Other
-users' agents cost the start cost, never a learned one. A missing, broken, older or newer file is no runs (the start cost); a busy file lock skips learning once.
+users' agents cost the start cost, never a learned one. A missing, broken, older or newer file is no
+runs (the start cost); a busy file lock skips learning once.
 """
 import datetime, errno, fcntl, fnmatch, hashlib, json, math, os, pwd, re, select, signal, stat, subprocess, sys, time
 
