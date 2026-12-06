@@ -353,7 +353,7 @@ class Refusals(CheckBase):
 
     def test_a_desktop_ssh_tunnel_to_the_port_refuses_unless_the_owner_says_it_may(self):
         self.m.standard()
-        port = 3773  # the fixture's runtime file
+        port = self.m.port
         # A tunnel's client socket (127.0.0.1:40000 -> the T3 port), owned by an sshd session this user cannot read.
         self.m.write('net/tcp', fx.TCP_HEAD + f'   0: 0100007F:9C40 0100007F:{port:04X} 01 00000000:00000000 '
                                               f'00:00000000 00000000  {os.getuid()}        0 987654321 1\n')
@@ -364,6 +364,16 @@ class Refusals(CheckBase):
         self.assertNotIn('127.0.0.1', failed['desktop SSH clients'])  # pids and the user only, never addresses
         code, out, err = self.check('--ssh-clients-ok')
         self.assertEqual(code, 0, out + err)
+
+    def test_a_t3_that_verify_could_not_ask_refuses_before_anything_stops(self):
+        self.m.listen('127.0.0.2')
+        self.m.standard()
+        self.assertEqual(self.check()[0], 0)
+        # a record without the host (an older build's): only loopback is left to ask, and nothing listens there
+        self.m.runtime_file(pid=self.m.server.pid, serverVersion=fx.LIVE, host=None)
+        failed = self.refused('http')
+        self.assertIn(f'http://127.0.0.1:{self.m.port} does not answer', failed['http'])
+        self.assertIn('a switch could not verify T3 here', failed['http'])
 
     def test_not_a_boot_service(self):
         self.m.standard()

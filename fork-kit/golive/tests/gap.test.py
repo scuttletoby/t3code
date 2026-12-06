@@ -991,7 +991,7 @@ class Holder(back_t.BackBase):
         self.assertEqual(race.log, [('fresh', 'waits: home owned'), ('waited', 'waits: home owned')])
 
     def status(self):
-        with mock.patch.object(back, '_http', return_value=(True, 'answers')):
+        with mock.patch.object(live, 'http_answers', return_value=(True, 'answers')):
             code, out, err = self.main('status')
         return code, out + err
 
