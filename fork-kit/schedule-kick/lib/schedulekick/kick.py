@@ -20,6 +20,9 @@ already started here ends early with `schedule-kick late-check` (late.py) as the
 Two more parts share the config, the GitHub login and the API budget: `heads` (heads.py, in the same tick) sends
 one workflow_dispatch for a trusted head that has no run of the workflow, and `keepOn` (keepon.py, `schedule-kick
 keep-on`, its own timer) turns the named workflows back on when something switches them off.
+
+The GitHub login is `auth`, or for a repository whose owner `authByOwner` names, that owner's: a fine-grained token
+belongs to one owner, so a host that keeps repositories of two owners needs one login per owner (ByOwner below).
 """
 import argparse, datetime, fcntl, json, os, re, stat, sys
 
@@ -42,6 +45,7 @@ MAX_GRACE_MINUTES = 60
 COUNTED_EVENTS = ('schedule', 'workflow_dispatch')
 TRUSTED_OWNERS = (0,)                       # who may own gh-as and the folders above it (root)
 
+OWNER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}\Z')
 REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}\Z')
 WORKFLOW_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.ya?ml\Z')
 REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z')
@@ -56,6 +60,7 @@ MAX_KEEP_ON_OFF = 100                       # an `every` entry's workflows meant
 MAX_OFF_REASON = 200
 KEEP_ON_PER_PASS = 3                        # an `every` entry turns on at most this many a pass (maxPerPass)
 MAX_KEEP_ON_PER_PASS = 20
+MAX_AUTH_BY_OWNER = 20
 
 USAGE = """usage: schedule-kick tick [--config FILE] [--state-dir DIR]
        schedule-kick keep-on [--config FILE] [--state-dir DIR] [--accept OWNER/REPO]
@@ -112,9 +117,28 @@ class KeepOnEntry:
 
 
 class Config:
-    def __init__(self, path, auth, entries, heads=(), keep_on=()):
+    """`auth` (kind, path) is the default login; `auth_by_owner` {lower-case owner: (owner, kind, path)} the login
+    of each owner it names (authByOwner)."""
+
+    def __init__(self, path, auth, entries, heads=(), keep_on=(), auth_by_owner=None):
         self.path, self.auth, self.entries = path, auth, entries
         self.heads, self.keep_on = list(heads), list(keep_on)
+        self.auth_by_owner = dict(auth_by_owner or {})
+
+    def auth_for(self, repo):
+        """(kind, path, label) of the login used for `repo`. The label names the kind and where it comes from (the
+        default `auth` or the owner's authByOwner line), never a token: it goes to the status file and `check`."""
+        own = self.auth_by_owner.get(repo.split('/')[0].lower())
+        if own is not None:
+            owner, kind, path = own
+            return kind, path, f'{kind} (authByOwner {owner})'
+        kind, path = self.auth
+        return kind, path, f'{kind} (auth)'
+
+    def unused_owners(self):
+        repos = {r.split('/')[0].lower() for r in [e.repo for e in self.entries] + [h.repo for h in self.heads]
+                 + [k.repo for k in self.keep_on]}
+        return sorted(owner for key, (owner, _, _) in self.auth_by_owner.items() if key not in repos)
 
 
 def _now():
@@ -175,21 +199,21 @@ def _safe_folder(st):
     return not st.st_mode & 0o022 or (st.st_mode & stat.S_ISVTX and st.st_uid == 0)
 
 
-def gh_as_path(path):
+def gh_as_path(path, where='auth'):
     """The real path of the gh-apps kit's gh-as: a program owned by root (TRUSTED_OWNERS) that group and others
     cannot change, in folders only root can change. A user's own copy (~/.local/bin/gh-as) is refused: it could be
     anything, a shim with the person's own gh login too."""
     if os.path.basename(path) != 'gh-as':
-        raise ConfigError(f'auth.ghAs {path}: must be the gh-apps kit\'s gh-as, never gh itself')
+        raise ConfigError(f'{where}.ghAs {path}: must be the gh-apps kit\'s gh-as, never gh itself')
     real = os.path.realpath(path)
     try:
         st = os.stat(real)
     except OSError:
-        raise ConfigError(f'auth.ghAs {path}: no such program') from None
+        raise ConfigError(f'{where}.ghAs {path}: no such program') from None
     if os.path.basename(real) != 'gh-as' or not stat.S_ISREG(st.st_mode) or not os.access(real, os.X_OK):
-        raise ConfigError(f'auth.ghAs {path}: no such program (it is {real})')
+        raise ConfigError(f'{where}.ghAs {path}: no such program (it is {real})')
     if st.st_uid not in TRUSTED_OWNERS or st.st_mode & 0o022:
-        raise ConfigError(f'auth.ghAs {path}: {real} must be root-owned and not writable by group or others '
+        raise ConfigError(f'{where}.ghAs {path}: {real} must be root-owned and not writable by group or others '
                           '(the gh-apps kit installs it so); a user\'s own copy is never used')
     folder = os.path.dirname(real)
     while True:
@@ -198,24 +222,49 @@ def gh_as_path(path):
         except OSError:
             safe = False
         if not safe:
-            raise ConfigError(f'auth.ghAs {path}: folder {folder} can be changed by someone other than root')
+            raise ConfigError(f'{where}.ghAs {path}: folder {folder} can be changed by someone other than root')
         if folder == os.path.dirname(folder):
             break
         folder = os.path.dirname(folder)
     return real
 
 
-def _auth(raw):
+def _auth(raw, where='auth'):
     if not isinstance(raw, dict) or len(raw) != 1 or set(raw) - {'tokenFile', 'ghAs'}:
-        raise ConfigError('auth must be exactly one of {"tokenFile": "/abs/path"} or {"ghAs": "/abs/path/gh-as"} '
-                          '(a person\'s own gh login is never used)')
+        raise ConfigError(f'{where} must be exactly one of {{"tokenFile": "/abs/path"}} or '
+                          '{"ghAs": "/abs/path/gh-as"} (a person\'s own gh login is never used)')
     (kind, path), = raw.items()
     if not plain(path) or not os.path.isabs(path):
-        raise ConfigError(f'auth.{kind} must be an absolute path (no control characters)')
+        raise ConfigError(f'{where}.{kind} must be an absolute path (no control characters)')
     if kind == 'tokenFile':
         read_token(path)                                        # checked now; read again for each tick
         return ('tokenFile', path)
-    return ('ghAs', gh_as_path(path))
+    return ('ghAs', gh_as_path(path, where))
+
+
+class _Object(dict):
+    """A JSON object that keeps its pairs as written: json.loads keeps only the last of a key given twice."""
+
+    def __init__(self, pairs):
+        super().__init__(pairs)
+        self.pairs = pairs
+
+
+def _auth_by_owner(raw):
+    """authByOwner: {"OWNER": auth} -> {lower-case owner: (OWNER, kind, path)}, each login checked as `auth` is."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or len(raw) > MAX_AUTH_BY_OWNER:
+        raise ConfigError(f'authByOwner must be an object of at most {MAX_AUTH_BY_OWNER} owners, each '
+                          '{"OWNER": {"tokenFile": ...} or {"ghAs": ...}}')
+    out = {}
+    for owner, auth in getattr(raw, 'pairs', raw.items()):
+        if not OWNER_RE.match(owner):
+            raise ConfigError(f'authByOwner: {owner!r} is not a GitHub owner name')
+        if owner.lower() in out:
+            raise ConfigError(f'authByOwner: {owner} is listed twice (owner names do not tell case apart)')
+        out[owner.lower()] = (owner, *_auth(auth, f'authByOwner.{owner}'))
+    return out
 
 
 def _entry(raw, n, default_grace=GRACE_MINUTES):
@@ -354,18 +403,19 @@ def load_config(path):
     if len(data) > MAX_CONFIG_BYTES:
         raise ConfigError(f'{path}: larger than {MAX_CONFIG_BYTES} bytes')
     try:
-        raw = json.loads(data)
+        raw = json.loads(data, object_pairs_hook=_Object)
     except ValueError as e:
         raise ConfigError(f'{path}: not JSON ({e})') from None
     if not isinstance(raw, dict):
         raise ConfigError(f'{path}: must be a JSON object')
-    unknown = set(raw) - {'version', 'auth', 'entries', 'graceMinutes', 'heads', 'keepOn', '//'}
+    unknown = set(raw) - {'version', 'auth', 'authByOwner', 'entries', 'graceMinutes', 'heads', 'keepOn', '//'}
     if unknown:
         raise ConfigError(f'{path}: unknown key {sorted(unknown)[0]!r}')
     if raw.get('version') != VERSION:
         raise ConfigError(f'{path}: version must be {VERSION}')
     try:
         auth = _auth(raw.get('auth'))
+        by_owner = _auth_by_owner(raw.get('authByOwner'))
         default_grace = grace(raw, 'config', GRACE_MINUTES)
         entries = raw.get('entries', [])
         if not isinstance(entries, list) or len(entries) > MAX_ENTRIES:
@@ -384,14 +434,53 @@ def load_config(path):
             raise ConfigError('nothing to do: give entries, heads or keepOn (at least one entry)')
     except ConfigError as e:
         raise ConfigError(f'{path}: {e}') from None
-    return Config(path, auth, out, heads, keep_on)
+    return Config(path, auth, out, heads, keep_on, by_owner)
 
 
-def make_api(cfg):
-    kind, path = cfg.auth
+def _login(kind, path):
     if kind == 'tokenFile':
         return TokenApi(read_token(path))
     return GhAsApi(path, os.path.expanduser('~'))
+
+
+def _budget(name):
+    """An API budget attribute of the login the last call used (kick.py and heads.py read it right after)."""
+    return property(lambda self: getattr(self.last, name, None), lambda self, value: setattr(self.last, name, value))
+
+
+def _routed(name):
+    def call(self, repo, *args, **kwargs):
+        self.last = self.logins[self.cfg.auth_for(repo)[:2]]
+        return getattr(self.last, name)(repo, *args, **kwargs)
+    return call
+
+
+class ByOwner:
+    """Each call goes to the login of its repository's owner (authByOwner, else auth). One client per login, so
+    two owners with the same token file share its budget. `remaining` and the rest are those of the login the last
+    call used. A rate limit or a low budget of any login still pauses every entry (as with one login): never more
+    calls, only fewer."""
+
+    remaining, reset = _budget('remaining'), _budget('reset')
+    graphql_remaining, graphql_reset = _budget('graphql_remaining'), _budget('graphql_reset')
+    runs_since, dispatch = _routed('runs_since'), _routed('dispatch')     # no `run`: nothing calls it here, and
+    # routed to a gh-as login it would reach GhAsApi.run, the subprocess runner, with the repository as the program
+    graphql, workflows, enable = _routed('graphql'), _routed('workflows'), _routed('enable')
+
+    def __init__(self, cfg, login=_login):
+        self.cfg = cfg
+        self.logins = {}
+        for kind, path in [cfg.auth] + [(k, p) for _, k, p in cfg.auth_by_owner.values()]:
+            if (kind, path) not in self.logins:
+                self.logins[(kind, path)] = login(kind, path)
+        self.last = self.logins[cfg.auth]
+
+
+def make_api(cfg):
+    """The default login alone (as before authByOwner), or one login per owner."""
+    if not cfg.auth_by_owner:
+        return _login(*cfg.auth)
+    return ByOwner(cfg)
 
 
 # -- state ----------------------------------------------------------------------------------------------------------
@@ -597,6 +686,8 @@ def _tick(cfg, folder, api, now, out, err, alert=None):
         if json.dumps(state, sort_keys=True) != before:
             write_json(state_path, state)       # after each entry: a stop half-way keeps what is done
         paused = waiting_until(state.get('pauseUntil'), now)
+    for key, _, _, _, item in jobs:
+        status[key]['auth'] = cfg.auth_for(item.repo)[2]       # which login, never a token
     if paused is not None:
         print(f'schedule-kick: GitHub API budget: paused until {iso(paused)}', file=err)
     else:
@@ -710,18 +801,25 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
             return 1
     if a.command == 'check':
         now = _now()
+
+        def login(repo):
+            return f'; auth {cfg.auth_for(repo)[2]}'
         for e in cfg.entries:
             print(f'{e.repo} {e.workflow} ({e.cron.line}, ref {e.ref}, grace {e.grace.seconds // 60} min): '
-                  f'slot to handle now {iso(e.slot(now))}', file=out)
+                  f'slot to handle now {iso(e.slot(now))}{login(e.repo)}', file=out)
         for h in cfg.heads:
             print(f'{h.repo} {h.workflow}: heads without a run get one dispatch after {h.grace.seconds // 60} min, '
-                  f'at most {h.per_pass} a pass', file=out)
+                  f'at most {h.per_pass} a pass{login(h.repo)}', file=out)
         for k in cfg.keep_on:
             if k.every:
                 off = f'{len(k.off)} meant to be off: {", ".join(sorted(k.off))}' if k.off else 'none meant to be off'
-                print(f'{k.repo}: keep-on turns back on every workflow ({off}; at most {k.per_pass} a pass)', file=out)
+                print(f'{k.repo}: keep-on turns back on every workflow ({off}; at most {k.per_pass} a pass)'
+                      f'{login(k.repo)}', file=out)
             else:
-                print(f'{k.repo}: keep-on turns back on {", ".join(k.workflows)}', file=out)
+                print(f'{k.repo}: keep-on turns back on {", ".join(k.workflows)}{login(k.repo)}', file=out)
+        for owner in cfg.unused_owners():
+            print(f'warning: authByOwner {owner}: no entry, heads or keepOn repository of this owner uses it',
+                  file=out)
         if cfg.keep_on:
             # the last keep-on pass's warnings (an `off` name that matches no workflow, workflows held since the
             # first pass): check itself makes no call, so it shows what the last pass saw
@@ -735,7 +833,8 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
                 text = ''.join(c if c.isprintable() else '?' for c in f'(keep-on pass at {last.get("at")}): {w}')
                 print(f'warning {text}', file=out)
         print(f'config fine: {len(cfg.entries)} entries, {len(cfg.heads)} heads, {len(cfg.keep_on)} keepOn, '
-              f'auth {cfg.auth[0]}', file=out)
+              f'auth {cfg.auth[0]}' + ''.join(f', authByOwner {o} {k}' for o, k, _ in cfg.auth_by_owner.values()),
+              file=out)
         return 0
     try:
         api = api_factory(cfg)

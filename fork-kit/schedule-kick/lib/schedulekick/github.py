@@ -112,7 +112,10 @@ class TokenApi:
                 text = self._read(r)
                 return json.loads(text) if text.strip() else None
         except urllib.error.HTTPError as e:
-            self._limits(e.headers, budget)
+            if e.code != 401:
+                # a 401 (a token GitHub does not take) carries the budget of no login at all (60 an hour): read as
+                # this token's, it would pause the entries of every other owner's login too (authByOwner)
+                self._limits(e.headers, budget)
             headers = e.headers or {}
             detail = ''
             try:
