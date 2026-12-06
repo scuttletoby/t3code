@@ -692,8 +692,8 @@ and nothing else from the environment, and dies with the run (`PR_SET_PDEATHSIG`
   feature the kit has no off value for stops the run there. The facts (and the result's `featuresOff`) name the
   features (`featuresOn`), where they were on (`where`) and what got its off value (`switchedOff`: `key` or
   `project:<id>/key`; an older kit deleted the keys and said `removed`). All off: the file is not touched. So a
-  rehearsal never runs the target with the features that go live (`waitFor` on against the migrated database, say): a passed
-  rehearsal says nothing about them, and the switch's verify on the live home is the first run with them on.
+  rehearsal never runs the target with the features that go live (`waitFor` on against the migrated database, say):
+  a passed rehearsal says nothing about them, and the switch's verify on the live home is the first run with them on.
 - **R2**: `<fork t3> auth session list --json --base-dir <clone>`, with no server: a read-only command whose
   database layer migrates under the ownership lock. Timed: seconds, database growth, the migrations (the before
   report's `pendingMigrations`). A report after it must show exactly those applied and none pending (or it says no
