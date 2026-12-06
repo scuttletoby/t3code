@@ -540,7 +540,7 @@ def _check(cfg, facts, path, kind, look, orphans, folders):
                 if not orphans:
                     return Refusal('orphaned worktree', f'{shown}: its git folder {gone} is gone')
                 try:
-                    doubt = orphan_doubt(where, gone, mounts, [repo.root for repo in cfg.repos])
+                    doubt = orphan_doubt(where, gone, mounts, [repo.root for repo in cfg.repos], facts.admins)
                 except Unreadable as ex:
                     return Refusal('could not read', f'{shown}: whether its git folder {gone} is gone ({ex})')
                 if doubt is not None:
