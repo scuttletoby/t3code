@@ -431,7 +431,7 @@ REFUSE_SCRIPTS = tuple(SETTINGS['refuseScripts'])
 # 'with': the modules beside it that it imports, matched the same way and no links; its real folder holds no other
 # file Python could import in place of a module (a planted json.py) and no __pycache__ (bytecode run instead).
 TRUSTED_CODE = {
-    'adopt.py': {'sha256': ('608835363726ed45a75cd43fdc8fb0bf8a69159656c004f29acbe182c7ec6362',),
+    'adopt.py': {'sha256': ('6b5c57bd523232a2da7362e54628911cea0356059df05c7fc557f2886d081cd6',),
                  'with': {'project.py': ('591191d1c700a6331a77b5eb0e855185d0ae97e7b66f27497044e43c089cf589',)},
                  # not `project audit` or `project apply` (it audits after it writes): they run
                  # ../toolfit/toolfit.py, which no hash here pins
