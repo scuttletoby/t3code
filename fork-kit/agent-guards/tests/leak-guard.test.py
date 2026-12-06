@@ -58,6 +58,21 @@ class Case(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.decide(cmd, cwd), cmd)
 
+    def private(self, *repos):
+        """The machine lists `repos` as its private repos. leakGuard.repos (the retired list of PUBLIC repos) is set
+        too, as an old machine file has it: it must change nothing."""
+        self.g.SETTINGS['privateRepos'] = list(repos)
+        self.g.SETTINGS['repos'] = ['o/public', 'pub-org/*']
+
+    def checkout(self, name, *config, remotes=(('origin', 'git@github.com:o/private.git'),)):
+        """A git checkout `name` in the test folder with these remotes and `git config KEY VALUE` pairs."""
+        d = os.path.join(self.dir, name)
+        cmds = [['init', '-q', d]] + [['-C', d, 'remote', 'add', r, u] for r, u in remotes]
+        cmds += [['-C', d, 'config', '--add', k, v] for k, v in config]
+        for args in cmds:
+            subprocess.run(['git', *args], env=self.env, check=True, capture_output=True)
+        return d
+
 
 class PostTest(Case):
     def setUp(self):
@@ -195,34 +210,216 @@ class PostTest(Case):
                      f'git commit -m "$(cat {FAKE_PLACE}/bad)"',
                      f"gh pr comment 1 --body 'log: {place}/c.log' | tee {place}/c.log")
 
-    def test_only_listed_repos_are_checked_when_there_is_a_list(self):
-        """With leakGuard.repos, are only posts to those repos checked, by -R, GH_REPO, the API path or an item's
-        URL (a post whose repo is not known is checked), and does a URL inside the text name no target?"""
-        self.g.SETTINGS['repos'] = ['o/public', 'pub-org/*']
+    def test_only_private_repos_go_unread(self):
+        """With leakGuard.privateRepos, does a post go unread only to a listed repo named for certain (by -R, a
+        literal API path, an item URL, the folder's one remote), while every other repo, and a target that is not
+        known, is read; and does a URL inside the text name no target?"""
+        self.private('o/private')
         body = f"--body '{FAKE_NAME}'"
         self.refused(f'gh pr comment 1 -R o/public {body}', f'gh pr comment 1 --repo pub-org/x {body}',
+                     f'gh pr comment 1 -R o/other {body}',   # not listed: read, whatever its visibility
                      f'GH_REPO=o/public gh pr comment 1 {body}', f'gh api repos/o/public/issues -f body={FAKE_PLACE}',
-                     f'gh pr comment 1 {body}',   # no remote here: not known, checked
+                     f'gh pr comment 1 {body}',   # no remote here: not known, read
                      'gh gist create body.md')
         self.passes(f'gh pr comment 1 -R o/private {body}', f'gh api repos/o/private/issues -f body={FAKE_PLACE}',
-                    f'gh pr comment 1 -R https://github.com/o/private {body}')
-        priv = os.path.join(self.dir, 'priv')
-        for args in (['init', '-q', priv], ['-C', priv, 'remote', 'add', 'origin', 'git@github.com:o/private.git']):
-            subprocess.run(['git', *args], env=self.env, check=True, capture_output=True)
+                    f'gh pr comment 1 -R https://github.com/o/private {body}', f'gh pr comment 1 -R O/Private {body}')
+        priv = self.checkout('priv')
         self.refused(f'gh pr comment https://github.com/o/public/pull/1 {body}',
                      f'gh issue comment https://github.com/o/public/issues/2 -b "{FAKE_NAME}"',
                      f'gh pr review github.com/o/public/pull/3 --approve {body}', cwd=priv)
         self.passes(f'gh pr comment 1 {body}', f'gh pr comment https://github.com/o/private/pull/1 {body}',
                     f"gh pr comment 1 --body 'see https://github.com/o/public/pull/1, {FAKE_NAME}'", cwd=priv)
 
+    def test_a_heredoc_ends_where_bash_ends_it(self):
+        """Major (code): bash ends `<<"E"OF`, `<<E'O'F`, `<<E"OF"` and `<<EO\\F` at a line EOF, but the guard read
+        on as heredoc text and missed a post after it. Is that post read; are the lines after a heredoc that never
+        ends read as commands; does `$(( (1) <<3 ))` start no heredoc; is a `$(...)` in an unquoted heredoc read as
+        the command bash runs; and is an end word the guard cannot read refused?"""
+        self.private('o/private')
+        post = f"gh issue comment 1 -R o/public -b 'see {FAKE_PLACE}'"
+        self.refused(*(f'cat {h} >/dev/null\nhello\nEOF\n{post}' for h in ('<<"E"OF', "<<E'O'F", '<<E"OF"',
+                                                                             '<<EO\\F')),
+                     f'cat <<EOF >/dev/null\nhello\n{post}', f'echo $(( (1) <<3 ))\n{post}\n3',
+                     f'cat <<EOF >/dev/null\n$({post})\nEOF')
+        self.refused(f"cat <<$'EO\\x46' >/dev/null\nEOF\n{post}", says='end word')
+        self.passes(f"cat <<'EOF' >/dev/null\n$({post})\nEOF", f'cat <<"E"OF >/dev/null\n{post}\nEOF')
+
+    def test_a_flag_value_names_no_repo_and_generate_makes_a_new_one(self):
+        """Minor (code): `--label -Ro/private` is a label, not the repo, and `gh api repos/O/N/generate` makes a new
+        repo: is each read?"""
+        self.private('o/private')
+        pub = self.checkout('pub', remotes=(('origin', 'https://github.com/o/public.git'),))
+        self.refused(f"gh issue create --label -Ro/private -t t -b '{FAKE_PLACE}'",
+                     f"gh api repos/o/private/generate -f name=copy -f description='{FAKE_PLACE}'", cwd=pub)
+        self.passes(f"gh issue create -t t -b '{FAKE_PLACE}' -Ro/private", cwd=pub)
+
+    def test_a_post_is_judged_by_where_gh_sends_it(self):
+        """Bug (code, state): a private repo's name posted to that private repo was refused, and agents routed around
+        it with `gh api repos/{owner}/{repo}/...`. Does a post to a private repo pass and the same text into a
+        public one stay refused, every repo a post names counting?"""
+        from unittest import mock
+        self.private('o/private')
+        priv = self.checkout('priv')
+        pub = self.checkout('pub', remotes=(('origin', 'https://github.com/o/public.git'),))
+        body, api = f"-b '{FAKE_PLACE}'", f"-f body='{FAKE_PLACE}'"
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('GH_REPO', None)
+            self.passes(f'gh issue comment 1 -R o/private {body}', f'gh issue comment 1 {body}',
+                        f'gh api repos/{{owner}}/{{repo}}/issues/1/comments {api}',
+                        f'gh api -X POST repos/{{owner}}/private/issues {api}',
+                        f'timeout 30 gh issue comment 1 {body}', f'git add x && gh pr create -t t {body}',
+                        f"gh issue comment 1 -F - <<'E'\n{FAKE_PLACE}\nE",   # a quoted end word: a heredoc body
+                        f'GH_REPO=o/private gh api repos/{{owner}}/{{repo}}/issues {api}', cwd=priv)
+            self.passes(f'GH_REPO=o/private gh api repos/{{owner}}/{{repo}}/issues {api}',
+                        f'gh issue comment 1 --repo github.com/o/private {body}', cwd=pub)
+            self.refused(f'gh issue comment 1 -R o/public {body}',   # private text into the public repo
+                         f'GH_REPO=o/public gh api repos/{{owner}}/{{repo}}/issues {api}',
+                         f'GH_REPO=o/private gh api repos/o/public/issues {api}',   # the endpoint wins, as in gh
+                         f'gh pr comment https://github.com/o/public/pull/1 -R o/private {body}',
+                         f'gh api repos/:owner/:repo/issues {api}',   # gh fills these too: always read
+                         f"gh issue comment 1 -R o/public -F - <<'E'\n{FAKE_PLACE}\nE",
+                         f"gh api graphql -f query='x {FAKE_PLACE}'", f'gh pc 1 {body}',   # an alias: not known
+                         cwd=priv)
+            self.refused(f'gh api repos/{{owner}}/{{repo}}/issues/1/comments {api}', f'gh issue comment 1 {body}',
+                         f'export GH_REPO=o/private; gh issue comment 1 {body}', cwd=pub)
+            self.refused(f'gh api repos/{{owner}}/{{repo}}/issues {api}', cwd=self.dir)   # no checkout: not known
+            os.environ['GH_REPO'] = 'o/public'   # the agent's own environment: the folder is not sure
+            self.refused(f'gh api repos/{{owner}}/{{repo}}/issues {api}', cwd=priv)
+
+    def test_placeholders_after_a_folder_change_are_not_known(self):
+        """Blocker (code): a cd that does not stick (subshell, pipeline, child shell, not run) was taken as if it
+        did, so `{owner}/{repo}` were filled from the wrong folder. Is the repo not known after any cd?"""
+        self.private('o/private')
+        priv = self.checkout('priv')
+        pub = self.checkout('pub', remotes=(('origin', 'https://github.com/o/public.git'),))
+        api = f"gh api repos/{{owner}}/{{repo}}/issues -f body='{FAKE_PLACE}'"
+        self.refused(f'(cd {priv}) ; {api}', f"bash -c 'cd {priv}'; {api}", f'cd {priv} | true; {api}',
+                     f'false && cd {priv}; {api}', f'pushd {priv} >/dev/null; popd; {api}', f'cd {priv} && {api}',
+                     f'(cd {priv}; {api})', cwd=pub)
+
+    def test_placeholders_from_a_git_config_gh_reads_otherwise_are_not_known(self):
+        """Blocker (code, state): the guard read the git config differently from gh: a push URL, an insteadOf
+        rewrite, gh-resolved, a second remote it cannot parse (ssh host alias), or one it cannot parse at all. Is
+        the repo not known unless the checkout's one remote is plainly the same repo every way?"""
+        self.private('o/private')
+        api = f"gh api repos/{{owner}}/{{repo}}/issues -f body='{FAKE_PLACE}'"
+        post = f"gh issue comment 1 -b '{FAKE_PLACE}'"
+        for name, config, remotes in (
+                ('pushurl', [('remote.origin.pushurl', 'git@github.com:o/private.git')],
+                 (('origin', 'https://github.com/o/public'),)),
+                ('insteadof', [('url.https://github.com/o/public.git.insteadOf', 'https://github.com/o/private.git')],
+                 (('origin', 'https://github.com/o/private.git'),)),
+                ('resolved', [('remote.origin.gh-resolved', 'o/public')], (('origin', 'git@github.com:o/private'),)),
+                ('alias', [], (('origin', 'git@github.com:o/private.git'), ('upstream', 'git@gh-alt:o/public.git'))),
+                ('two', [], (('origin', 'git@github.com:o/private.git'), ('upstream', 'git@github.com:o/private.git'))),
+                ('hostalias', [], (('origin', 'git@gh-alt:o/private.git'),))):
+            with self.subTest(name):
+                self.refused(api, post, cwd=self.checkout(name, *config, remotes=remotes))
+
+    def test_placeholders_when_the_command_steers_gh_or_git_are_not_known(self):
+        """Blocker (code, security): the same command changed the remotes, pointed git at another repo or config,
+        or set GH_REPO where the word scan cannot see it. Is the repo not known then?"""
+        self.private('o/private')
+        priv = self.checkout('priv')
+        pub = self.checkout('pub', remotes=(('origin', 'https://github.com/o/public.git'),))
+        self.write('priv/env.sh', 'export GH_REPO=o/public\n')
+        api = f"gh api repos/{{owner}}/{{repo}}/issues -f body='{FAKE_PLACE}'"
+        self.refused(f'git remote set-url origin https://github.com/o/public.git && {api}',
+                     f'git remote add upstream https://github.com/o/public && {api}',
+                     f'git config remote.origin.gh-resolved o/public; {api}',
+                     f'cp {pub}/.git/config .git/config && {api}', f'gh repo set-default o/public && {api}',
+                     f'GIT_DIR={pub}/.git {api}',
+                     f'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.url '
+                     f'GIT_CONFIG_VALUE_0=https://github.com/o/public {api}',
+                     f'. ./env.sh; {api}', f'source env.sh; {api}',
+                     f'printf -v GH_REPO %s o/public; export GH_REPO; {api}',
+                     f'read GH_REPO <<< o/public; export GH_REPO; {api}',
+                     f'GH_HOST=ghe.example.com gh issue comment 1 -R o/private -b {FAKE_PLACE}', cwd=priv)
+
+    def test_a_post_run_elsewhere_or_with_hidden_words_is_not_known(self):
+        """Minors (code, state): a post run by ssh or wsl (another machine's folder and config), xargs or a `$X`
+        that can add `-R`, an alias, and a GH_REPO prefix a wrapper drops (env -i, env -u GH_REPO, sudo): read?"""
+        self.private('o/private')
+        priv = self.checkout('priv')
+        pub = self.checkout('pub', remotes=(('origin', 'https://github.com/o/public.git'),))
+        body = f"-b '{FAKE_PLACE}'"
+        api = f"gh api repos/{{owner}}/{{repo}}/issues -f body='{FAKE_PLACE}'"
+        self.refused(f"ssh box 'gh issue comment 1 {body}'", f'wsl -e gh issue comment 1 {body}',
+                     f'echo -Ro/public | xargs gh issue comment 1 -R o/private {body}',
+                     f'gh issue comment 1 -R o/private $R {body}', f'gh issue comment 1 "$@" {body}',
+                     cwd=priv)
+        self.refused(f'GH_REPO=o/private env -i {api}', f'GH_REPO=o/private env -u GH_REPO {api}',
+                     f'GH_REPO=o/private sudo {api}', cwd=pub)
+
+    def test_repo_values_are_read_as_gh_reads_them(self):
+        """Majors (code): `-Ro/x` and `-R=o/x` (pflag's attached forms) were not seen; `o/public.git` counted as
+        private; another host's value counted as private. Is each read?"""
+        self.private('o/private')
+        priv = self.checkout('priv')
+        body = f"-b '{FAKE_PLACE}'"
+        self.refused(f'gh issue comment 1 -Ro/public {body}', f'gh issue comment 1 -R=o/public {body}',
+                     f'gh issue comment 1 -R o/public.git {body}', f'gh issue comment 1 --repo=o/public.git {body}',
+                     f'gh issue create -wRo/public -t t {body}',
+                     f'gh issue comment 1 -R ghe.example.com/o/private {body}',
+                     f'gh issue comment 1 -R https://github.com/o/public.git {body}',
+                     f'gh pr merge -m https://github.com/o/public/pull/1 {body}',   # -m: the merge flag or a message
+                     f'gh api repos/o/public.git/issues -f body={FAKE_PLACE}', cwd=priv)
+        self.passes(f'gh issue comment 1 -R o/private.git {body}', f'gh issue comment 1 -Ro/private {body}', cwd=priv)
+
+    def test_operators_written_together_still_split_commands(self):
+        """Major (pre-existing, total bypass): `);`, `;(`, `)&&` and `)|` came out of the tokenizer as one word, so
+        the post after them was never seen, with any setting. Is it read?"""
+        body = f"-b '{FAKE_PLACE}'"
+        for private in ((), ('o/private',)):
+            with self.subTest(private=private):
+                self.g.SETTINGS['privateRepos'] = list(private)
+                self.refused(f'(true); gh issue comment 1 -R o/public {body}',
+                             f'true;(gh issue comment 1 -R o/public {body})',
+                             f'(true)&&gh issue comment 1 -R o/public {body}',
+                             f'(echo x)|gh issue comment 1 -R o/public {body}',
+                             f'{{ true;}};gh issue comment 1 -R o/public {body}')
+        self.passes('(true); ls', 'echo a 2>&1 >/dev/null; ls')
+
+    def test_with_no_private_list_every_post_is_read(self):
+        """State: no leakGuard.privateRepos (the default, a missing key, an old machine file that has only the
+        retired public list `repos`): is a post to any repo read, a private one too, and does the refusal tell the
+        owner's fix without naming the repo?"""
+        self.g.SETTINGS['privateRepos'] = []
+        self.g.SETTINGS['repos'] = ['o/public']   # the old public list: never read as a private one
+        self.refused(f"gh issue comment 1 -R o/private -b '{FAKE_PLACE}'",
+                     f"gh api repos/o/private/issues -f body='{FAKE_PLACE}'")
+        ev = {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'session_id': 't', 'cwd': self.dir,
+              'tool_input': {'command': f"gh issue comment 1 -R o/{FAKE_PLACE} -b '{FAKE_PLACE}'"}}
+        for name, section in (('missing key', {}), ('empty', {'privateRepos': []}),
+                              ('old public list', {'repos': [f'o/{FAKE_PLACE}', 'o/*']})):
+            with self.subTest(name):
+                folder = os.path.join(self.dir, name.replace(' ', '-'))
+                os.makedirs(folder)
+                os.chmod(folder, 0o755)   # a machine file's folder others can write is refused
+                machine = fx.machine_file(folder, {'leakGuard': {'patternsFile': self.pfile, **section}})
+                r = fx.run_hook('leak-guard', ev, machine)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn('leakGuard.privateRepos', r.stderr)
+                self.assertEqual('leakGuard.repos (the old list' in r.stderr, 'repos' in section)
+                self.assertQuiet(r.stderr + r.stdout)
+        os.makedirs(os.path.join(self.dir, 'listed'))
+        os.chmod(os.path.join(self.dir, 'listed'), 0o755)
+        listed = fx.machine_file(os.path.join(self.dir, 'listed'),
+                                 {'leakGuard': {'patternsFile': self.pfile, 'privateRepos': ['o/other']}})
+        r = fx.run_hook('leak-guard', ev, listed)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn('only when the guard is sure', r.stderr)
+        self.assertQuiet(r.stderr + r.stdout)
+
     def test_the_check_cases_use_a_repo_the_guard_checks(self):
-        """Does each `agent-guards check` leak case get the answer check expects under a leakGuard.repos list?"""
+        """Does each `agent-guards check` leak case get the answer check expects under a leakGuard.privateRepos
+        list?"""
         from unittest import mock
         from agent_guards import check
-        settings = {'patternsFile': self.pfile, 'repos': ['example/pub-[ab]*', 'o/r']}
+        settings = {'patternsFile': self.pfile, 'privateRepos': ['example/leak-guard-check', 'o/r']}
         with mock.patch.object(check.config, 'load', return_value=(settings, None)):
             cases = check.leak_cases(lambda c: c)
-        self.g.SETTINGS['repos'] = settings['repos']
+        self.g.SETTINGS['privateRepos'] = settings['privateRepos']
         self.assertEqual(len(cases), 2)
         for _, _, label, cmd, want, _ in cases:
             self.assertEqual('refused' if self.decide(cmd) else 'passed', want, label)
@@ -398,16 +595,64 @@ class PushTest(Repo):
                      'git push --follow-tags', cwd=self.repo)
         self.passes('git push origin v3', 'git push origin main', 'git push origin :old', cwd=self.repo)
 
-    def test_pushes_to_unlisted_repos_pass_when_there_is_a_list(self):
-        """With leakGuard.repos, is a push checked only when it goes to a listed GitHub repo (a remote that is no
-        GitHub repo is no listed one)?"""
+    def test_pushes_go_unread_only_to_a_listed_private_repo(self):
+        """With leakGuard.privateRepos, does a push go unread only to a listed GitHub repo, and is one to a remote
+        that is no GitHub repo, to a URL git rewrites, or after the same command changes the remote, read?"""
         self.commit('h.txt', f'{FAKE_NAME}\n', 'notes')
-        self.g.SETTINGS['repos'] = ['o/public']
-        self.passes('git push origin main', cwd=self.repo)
+        self.private('o/private')
+        self.refused('git push origin main', cwd=self.repo)   # a local bare repo: no listed one, read
         self.git('remote', 'add', 'gpub', 'https://github.com/o/public.git')
         self.git('remote', 'add', 'gpriv', 'git@github.com:o/private.git')
-        self.refused('git push gpub main', 'git push https://github.com/O/public main', cwd=self.repo)
-        self.passes('git push gpriv main', cwd=self.repo)
+        self.refused('git remote set-url gpriv https://github.com/o/public.git && git push gpriv main',
+                     cwd=self.repo, says='call of its own')
+        self.refused('git push gpub main', 'git push https://github.com/O/public main',
+                     'git -c remote.gpriv.url=https://github.com/o/public.git push gpriv main',
+                     'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.gpriv.pushurl '
+                     'GIT_CONFIG_VALUE_0=https://github.com/o/public git push gpriv main', cwd=self.repo)
+        self.passes('git push gpriv main', 'git push git@github.com:o/private.git main', 'cd . && git push gpriv main',
+                    cwd=self.repo)
+        self.git('config', 'remote.gpriv.pushurl', 'https://github.com/o/public.git')
+        self.refused('git push gpriv main', cwd=self.repo)
+        self.git('config', '--unset', 'remote.gpriv.pushurl')
+        self.git('config', 'url.https://github.com/o/public.git.pushInsteadOf', 'git@github.com:o/private.git')
+        self.refused('git push gpriv main', 'git push git@github.com:o/private.git main', cwd=self.repo)
+
+
+    def test_a_push_next_to_harmless_steps_goes_unread_to_a_private_repo(self):
+        """Major (code, state): a push to a listed private repo was read when the command named `config` anywhere
+        (a path, a message) or ran git add or a build first. Do those pass, while a step that touches git's config or
+        switches the branch a push with no remote uses refuses with "run the push in a call of its own", and does the
+        hook then give no advice to take details out?"""
+        self.commit('h.txt', f'{FAKE_NAME}\n', 'notes')
+        self.private('o/private')
+        self.git('remote', 'add', 'gpriv', 'git@github.com:o/private.git')
+        self.git('remote', 'add', 'gpub', 'https://github.com/o/public.git')
+        self.git('config', 'branch.main.remote', 'gpriv')
+        self.git('branch', 'other')
+        self.git('config', 'branch.other.remote', 'gpub')
+        self.passes('git add config/app.yml && git push gpriv main', './gradlew build && git push gpriv main',
+                    "git commit --allow-empty -m 'server config' && git push gpriv main",
+                    'npm test > config.log; git push', 'git status && env GIT_TRACE=1 git push', cwd=self.repo)
+        self.refused('git switch other && git push', 'git config remote.gpriv.url x && git push gpriv main',
+                     'cp ../other.cfg .git/config && git push gpriv main', 'export GIT_DIR=x; git push gpriv main',
+                     cwd=self.repo, says='call of its own')
+        machine = fx.machine_file(self.dir, {'leakGuard': {'patternsFile': self.pfile, 'privateRepos': ['o/private']}})
+        r = fx.run_hook('leak-guard', {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'session_id': 't',
+                                       'tool_input': {'command': 'git config x.y z && git push gpriv main'},
+                                       'cwd': self.repo}, machine)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn('call of its own', r.stderr)
+        self.assertNotIn('Take the personal detail out', r.stderr)
+        self.assertQuiet(r.stderr)
+
+    def test_a_push_of_commits_the_same_command_makes_is_refused(self):
+        """Blocker (code): `git commit -am x && git push` was judged by the commits that exist before it runs, so
+        the new commit went out unread. Is a push after a step that makes or moves commits refused?"""
+        with open(os.path.join(self.repo, 'a.txt'), 'w') as f:
+            f.write(f'{FAKE_NAME}\n')
+        self.refused("git commit -qam x && git push origin main", "git -C . commit -am x; git push",
+                     'git pull && git push origin main', 'git tag v9 && git push origin v9',
+                     cwd=self.repo, says='call of its own')
 
 
 class PostToolTest(Case):
@@ -438,15 +683,27 @@ class PostToolTest(Case):
                 self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
 
     def test_only_listed_repos_are_checked_and_a_broken_pattern_file_refuses(self):
+        """Does a post tool's call go unread only when each repo it names (repository, scope, url, key) is a listed
+        private one, and is a value that does not parse, a projectId or no repo at all read?"""
         tool, body = 'mcp__t3-code__pull_request_update', {'title': 't', 'body': f'by {FAKE_NAME}'}
-        self.g.SETTINGS['repos'] = ['o/public']
+        self.private('o/private')
         pats = leak.load(self.pfile)
-        self.assertIsNone(self.g.decide_tool(tool, dict(body, repository='o/private'), pats))
-        self.assertIsNone(self.g.decide_tool(tool, dict(body, url='https://github.com/o/private/pull/2'), pats))
-        for data in (dict(body, repository='o/public'), dict(body, url='https://github.com/O/public/pull/2'), body):
-            why = self.g.decide_tool(tool, data, pats)
-            self.assertIn('matches line 3', why or '')
-            self.assertQuiet(why)
+        for data in (dict(body, repository='o/private'), dict(body, url='https://github.com/o/private/pull/2'),
+                     dict(body, repository='o/private.git'), dict(body, key='o/private#3'),
+                     dict(body, scope='o/private', url='https://github.com/o/private')):
+            self.assertIsNone(self.g.decide_tool(tool, data, pats), data)
+        for data in (dict(body, repository='o/public'), dict(body, url='https://github.com/O/public/pull/2'), body,
+                     dict(body, repository='o/public.git'),   # was taken for a private repo
+                     dict(body, repository='o/private', url='https://github.com/o/public/pull/2'),
+                     dict(body, url='https://github.com/o/private/pull/2', key='o/public#1'),
+                     dict(body, repository='o/public/', url='https://github.com/o/private/pull/2'),   # no parse
+                     dict(body, url='https://ghe.example.com/o/private/pull/2'),
+                     dict(body, projectId='p1', url='https://github.com/o/private/pull/2'),
+                     dict(body, key='ABC-12')):
+            with self.subTest(data=data):
+                why = self.g.decide_tool(tool, data, pats)
+                self.assertIn('matches line 3', why or '')
+                self.assertQuiet(why)
         self.assertIsNone(self.g.decide_tool(tool, {'repository': 'o/public', 'body': 'ok'}, pats))
         broken = leak.load(self.write('private/broken', 're:(\n'))
         self.assertIn('refused', self.g.decide_tool(tool, {'body': 'ok'}, broken) or '')
@@ -527,8 +784,8 @@ class PatternFileTest(Case):
                 self.assertIn('WARNING: leak-guard: the pattern file', ' '.join(notes))
                 self.assertIn('holds no pattern', ' '.join(notes))
         notes = []
-        cli.leak_notes(self.pfile, notes, ['o/public'])
-        self.assertIn('posts and pushes to o/public are checked', ' '.join(notes))
+        cli.leak_notes(self.pfile, notes, ['o/private'])
+        self.assertIn('go unread only to o/private', ' '.join(notes))
         self.write('private/leak-patterns', PATTERNS)
         os.makedirs(os.path.join(self.dir, 'private', '.git'))
         got = cli.leak_notes(self.pfile, [])
