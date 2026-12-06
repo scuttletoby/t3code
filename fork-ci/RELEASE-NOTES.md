@@ -24,8 +24,17 @@ a name written twice and the catch-all rule (it gives way already) are config er
 
 **Upgrade**: nothing. To use it, add `replaces` only once every reader of the queue config has it, or that reader
 refuses the unknown key: the gate's pin (an older gate refuses every head), the T3 app (its lens tools) and the
-installed fork-kit copy on each machine that runs the gardener. Add it in a pull request of its own, after the pin
-move: the gate reads the key from the base only. Before a release without the key is pinned again, take the key out.
+installed fork-kit copy on each machine that runs the gardener or plans and merges reviews. Add it in a pull request of
+its own, after the pin move: the gate reads the key from the base only. Before a release without the key is pinned
+again, or an older app or kit comes back, take the key out.
+
+### issue-state: a new action that keeps issues true (#1769)
+
+[issue-state](actions/issue-state/README.md) has two commands. `check` reads a pull request body and names what is
+missing: each issue it touches as `Fixes #N` or `Part of #N: done S1, S3`, or `No issue: why`. `merge` works merged
+pull requests into those issues: it ticks the steps of an issue's state block, adds new ones and closes a finished
+issue. Off without a `state` section in the project's `.t3code/issues.json`, so nothing changes for a project that does
+not add it. root-cause reads issue links as before; issue-state uses its reader.
 
 ### pr-queue and head-check: `pin_only.links`, the review-kit links a pin PR moves (#1746)
 

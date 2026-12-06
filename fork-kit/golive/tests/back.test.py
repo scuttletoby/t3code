@@ -3,13 +3,13 @@ manager is faked, the T3 home is a temp folder, a stub t3 acts as the fork build
 nightly. Nothing here stops, starts, reads or calls a real T3 or its port.
 python3 -I -B fork-kit/golive/tests/back.test.py
 """
-import hashlib, io, json, os, re, shutil, subprocess, sys, unittest
+import hashlib, io, json, os, re, shutil, socket, subprocess, sys, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import golive_fixture as fx  # noqa: E402
 import back_fixture as bx  # noqa: E402
-from golive import back, check, coldcopy, config, journal, keptruntime, switch  # noqa: E402
+from golive import back, check, coldcopy, config, journal, keptruntime, live  # noqa: E402
 
 # A back run in its own process, SIGKILLed where `setup` says.
 KILLED = '''import os, sys
@@ -686,7 +686,7 @@ class W1(BackBase):
         self.assertEqual(self.db(), self.migrated)
 
     def status(self):
-        with mock.patch.object(back, '_http', return_value=(True, 'answers')):
+        with mock.patch.object(live, 'http_answers', return_value=(True, 'answers')):
             code, out, err = self.main('status')
         return code, out + err
 
@@ -922,7 +922,7 @@ class FollowBase(BackBase):
         self.m.stage_release(bx.BASE)
 
     def status(self):
-        with mock.patch.object(back, '_http', return_value=(True, 'answers')):
+        with mock.patch.object(live, 'http_answers', return_value=(True, 'answers')):
             code, out, err = self.main('status')
         return code, out + err
 
@@ -1527,7 +1527,7 @@ class Status(BackBase):
         self.m.write('update.code', '3')  # upstream fails before it touches the service: the fork build still runs
         with self.assertRaises(RuntimeError):
             self.back('w2')
-        with mock.patch.object(back, '_http', return_value=(True, 'answers')):
+        with mock.patch.object(live, 'http_answers', return_value=(True, 'answers')):
             code, out = self.status()
         self.assertEqual(code, 1, out)
         self.assertIn('FAIL  journal: the last run (back', out)
@@ -1559,7 +1559,7 @@ class Status(BackBase):
         with open(os.path.join(self.m.state, 'kept-runtimes', fx.LIVE, 'runtime', 't3'), 'ab') as f:
             f.write(b'x')
         before = self.m.snapshot()
-        with mock.patch.object(back, '_http', return_value=(True, 'answers')):
+        with mock.patch.object(live, 'http_answers', return_value=(True, 'answers')):
             code, out = self.status()
         self.assertEqual(code, 1, out)
         self.assertTrue(out.startswith(f'T3 is up but not right (way back W1): t3 {fx.TARGET}'), out)
@@ -1578,17 +1578,53 @@ class Status(BackBase):
         self.assertNotIn('run the same', out)
         self.assertIn('take a way back', out)
 
-    def test_http_asks_localhost_only_whatever_origin_the_runtime_file_names(self):
-        self.m.runtime_file(pid=self.m.server.pid, serverVersion=fx.TARGET, port=self.m.port,
-                            origin='http://192.0.2.1:9')
-        asked = []
+    def listens_on(self, host, record_host, says=None):
+        """The live server listens on `host` and its record names `record_host`; returns status's http line."""
+        self.m.listen(host, says)
+        self.m.spawn_server(fx.TARGET)
+        self.m.runtime_file(pid=self.m.server.pid, serverVersion=fx.TARGET, host=record_host)
+        return next(line for line in self.status()[1].splitlines() if ' http: ' in line)
 
-        def opened(opener, url, timeout=None):
-            asked.append(url)
-            raise OSError('not asked for real here')
-        with mock.patch.object(back.urllib.request.OpenerDirector, 'open', opened):
-            self.status()
-        self.assertEqual(asked, [f'http://127.0.0.1:{self.m.port}/'])
+    def test_http_asks_the_recorded_address_and_compares_the_version(self):
+        line = self.listens_on('127.0.0.2', '127.0.0.2', {'serverVersion': fx.TARGET})
+        self.assertEqual(line, f'ok    http: http://127.0.0.2:{self.m.port} answers (HTTP 200)')
+        line = self.listens_on('127.0.0.2', '127.0.0.2', {'serverVersion': fx.LIVE})
+        self.assertIn(f'FAIL  http: http://127.0.0.2:{self.m.port} answers as t3 {fx.LIVE}, not t3 {fx.TARGET}', line)
+
+    def test_http_falls_back_to_loopback_for_a_missing_or_stale_address(self):
+        # 192.0.2.1 (a documentation address) is no address of this machine: it is never asked.
+        for recorded in (None, '', 7, '192.0.2.1', 'no such host'):
+            with self.subTest(recorded):
+                line = self.listens_on('127.0.0.1', recorded)
+                self.assertEqual(line, f'ok    http: http://127.0.0.1:{self.m.port} answers (HTTP 401)')
+
+    def test_http_never_accepts_the_answer_of_another_t3(self):
+        # The live server's address is gone; a T3 of the same version answers on loopback at the same port.
+        self.m.listen('127.0.0.2')
+        self.m.spawn_server(fx.TARGET)
+        self.m.runtime_file(pid=self.m.server.pid, serverVersion=fx.TARGET, host='192.0.2.1')
+        other = fx.listener('127.0.0.1', {'serverVersion': fx.TARGET}, self.m.port)
+        self.addCleanup(other.server_close)
+        self.addCleanup(other.shutdown)
+        code, out = self.status()
+        self.assertEqual(code, 1)
+        self.assertIn(f'FAIL  http: http://127.0.0.1:{self.m.port} is not the live server: pid {self.m.server.pid} '
+                      'does not listen there; the host the server recorded (192.0.2.1) is not an address of this', out)
+
+    def test_http_reaches_a_server_on_all_addresses_over_loopback(self):
+        for host in ('0.0.0.0', '::') if socket.has_dualstack_ipv6() else ('0.0.0.0',):
+            with self.subTest(host):
+                line = self.listens_on(host, host, {'serverVersion': fx.TARGET})
+                self.assertEqual(line, f'ok    http: http://127.0.0.1:{self.m.port} answers (HTTP 200)')
+
+    def test_http_reaches_one_ipv6_address(self):
+        if not socket.has_dualstack_ipv6():
+            self.skipTest('no IPv6 here')
+        try:
+            line = self.listens_on('::1', '::1')
+        except OSError as e:
+            self.skipTest(f'no ::1 here: {e}')
+        self.assertEqual(line, f'ok    http: http://[::1]:{self.m.port} answers (HTTP 401)')
 
     def test_kept_runtimes_are_listed(self):
         code, out = self.status()
@@ -1611,7 +1647,7 @@ class Ready(BackBase):
         self.adapter.stop()
         os.unlink(self.m.path('home/userdata/server-runtime.json'))
         self.adapter._svc(ActiveState='active', MainPID=os.getpid())   # the unit runs, its server not ready yet
-        self.assertTrue(switch.answers(self.m.port))
+        socket.create_connection(('127.0.0.1', self.m.port), timeout=5).close()  # the port is open
         with mock.patch.object(coldcopy, 'START_WAIT', 0.2), \
                 self.assertRaisesRegex(RuntimeError, r'did not come back within .*server-runtime\.json is missing'):
             coldcopy._wait_started(config.load(), self.adapter, None, old)
