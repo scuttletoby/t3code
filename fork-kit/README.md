@@ -37,12 +37,13 @@ Every kit follows the same pattern:
 | [schedule-kick](schedule-kick/README.md)     | `schedule-kick`: start scheduled GitHub workflows on time by `workflow_dispatch` when no run exists for the slot; timer every 5 minutes (Linux, systemd)                                                                                                                                                                    |
 | [slot-filler](slot-filler/README.md)         | `slot-filler`: start queued agent tasks (writers, lenses rendered when CI goes green) into free slots per machine, within caps, capacity (per kind or per item) and usage meters; timer every minute (Linux, systemd)                                                                                                       |
 | [toolfit](toolfit/README.md)                 | The tool-fit report: a skill that rates each feedback loop agents have (build, test, run, see, measure, reach) with evidence and proposes tools for the gaps; `toolfit check` for its format; no installer                                                                                                                  |
+| [turn-end-guard](turn-end-guard/README.md)   | A Claude Code Stop hook that keeps a registered orchestrator thread from ending its turn while something open (a ledger item, an open pull request, a wait that ended silently) has nothing to wake it; fails open, loudly (Linux)                                                                                          |
 | [unit-watch](unit-watch/README.md)           | `unit-watch`: a failed systemd unit (user, and system read-only) sends one message into a T3 thread within minutes (an `OnFailure=` drop-in on every user service, and a timer every 2 minutes), a reminder every 6 hours while it stays failed and a line when it recovers; allowlist in the machine file (Linux, systemd) |
 | [update-policy](update-policy/README.md)     | Restart only when idle at the quiet hour (dev, personal), alert only (live); daily baseline and exposure (KEV, EPSS) checks that report only drift and what needs action (Linux, Debian/Ubuntu, systemd)                                                                                                                    |
 
 [common](common/README.md) is code the kits share, copied into each kit's version folder: the loader of the one
 private machine file (`/etc/fork-kit/machine.json`) where the facts of one machine live, and the installer and
-bootstrap of the agent-guards, ci-lane, claude-login, cleaner, gardener, golive, heartbeat, schedule-kick, unit-watch and
+bootstrap of the agent-guards, ci-lane, claude-login, cleaner, gardener, golive, heartbeat, schedule-kick, turn-end-guard, unit-watch and
 update-policy kits.
 
 [review](review/README.md), [adopt](adopt/README.md), [toolfit](toolfit/README.md), [labels](labels/README.md),
