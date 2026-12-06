@@ -94,6 +94,10 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
 
 Paths starting with `~/` are in the home of the user that runs the gardener.
 
+`unitsCheck` is new in the release of [#1733](https://github.com/scuttletoby/t3code/pull/1733), and the gardener
+refuses a key it does not know (the whole section). Upgrade the gardener before the machine file sets it, and take
+the key out before rolling the gardener back to an older release. Leaving the key out gives the same default.
+
 `pull`: for a root that is a clone kept only for the gardener (nothing else brings it up to date), so the checks
 read the repository as it is now. A root with uncommitted changes to tracked files (`git status --porcelain
 --untracked-files=no`) is never pulled: not even moved under edits a new commit does not touch. Untracked files do

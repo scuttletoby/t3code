@@ -136,7 +136,8 @@ def root_only_problems(section, root_uid=0, where=lambda path: path):
 
 def redact(text):
     """`text` with what looks like a secret replaced by ***: the value after a secret-looking name or a header-style
-    one (x-api-key), a URL's password or token user, a Basic credential, mysql's -pSECRET, and every TOKEN_RES match. Alert text quoted from a log goes through it before it leaves the machine."""
+    one (x-api-key), a URL's password or token user, a Basic credential, mysql's -pSECRET, and every TOKEN_RES match.
+    Alert text quoted from a log goes through it before it leaves the machine."""
     text = SECRET_VALUE_RE.sub(lambda m: m.group(1) + '***', text or '')
     text = URL_PASSWORD_RE.sub(lambda m: m.group(1) + (m.group(2) or '') + '***@', text)
     text = BASIC_RE.sub(r'\1***', text)
