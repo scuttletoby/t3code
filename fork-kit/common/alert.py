@@ -10,6 +10,8 @@ and the kit and event in its environment. A kit may still have its own alert com
   command_problem(argv)          why a command cannot be an alert command, or None
   user_problems(section)         why the user this process runs as cannot run the command or read its readsFiles
   root_only_problems(section)    the command or readsFiles only root can use (an installer of a user-run kit)
+  redact(text)                   text with what looks like a secret masked (a token's shape, the value after a
+                                 secret-looking name), for alert text quoted from a log
 
 Plain Python 3 standard library; the alert itself is run by each kit (its own runner, timeout and log)."""
 import os, re, socket
@@ -28,9 +30,25 @@ MIN_TIMEOUT, MAX_TIMEOUT = 5, 120
 # kits: root reads it too).
 TOKEN_RES = (re.compile(r'(gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}'), re.compile(r'\bsk-[A-Za-z0-9_-]{16,}'),
              re.compile(r'\bxox[abposr]-[A-Za-z0-9-]{8,}'), re.compile(r'\b[0-9a-fA-F]{32,}\b'),
+             re.compile(r'\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'),
              re.compile(r'(?<![/A-Za-z0-9+_=-])(?=[A-Za-z0-9+_=-]*[0-9])(?=[A-Za-z0-9+_=-]*[a-z])'
                         r'(?=[A-Za-z0-9+_=-]*[A-Z])[A-Za-z0-9+_=-]{32,}(?![/A-Za-z0-9+_=-])'))
 EVENT_RE = re.compile(r'^[a-z][a-z0-9-]{0,63}\Z')
+# the value after a secret-looking name (token=X, "password": "X", Authorization: Bearer X), after such a command
+# line option (--api-key X), and after Bearer: plain words after the name ("auth failed") stay
+_SECRET_NAME = (r'(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|auth(?:orization)?|credential|cookie'
+                r'|private[_-]?key)[A-Za-z0-9_-]*')
+SECRET_VALUE_RE = re.compile(r'(?i)((?:' + _SECRET_NAME + r'["\']?\s*[:=]\s*(?:bearer\s+|basic\s+)?["\']?'
+                             r'|--' + _SECRET_NAME + r'\s+["\']?|\bbearer\s+))([^\s"\',;]+)')
+# a URL's userinfo up to the last @ before the host: the password after the user ("user:p@ss@host"), or all of it
+# when there is no colon (a token used as the user)
+URL_PASSWORD_RE = re.compile(r'(://)([^/@:\s]*:)?[^/\s]*@')
+# a word after "Basic" that looks like base64 (a digit, +, / or =), and the value after a header-style name with a
+# separator before key/token/secret/password (x-api-key VALUE, X-Auth-Token VALUE): plain words stay
+BASIC_RE = re.compile(r'(?i)(\bbasic\s+)(?=[A-Za-z0-9+/]*[0-9+/=])[A-Za-z0-9+/]{6,}=*')
+HEADER_VALUE_RE = re.compile(r'(?i)(\b[a-z0-9]+(?:[-_][a-z0-9]+)*[-_](?:key|token|secret|password)\s+)([^\s"\',;:=]+)')
+# the password glued to -p of a MySQL or MariaDB client (mysql -pSECRET)
+MYSQL_PASSWORD_RE = re.compile(r'(\b(?:mysql|mariadb)[a-z-]*\b[^\n]*?\s-p)([^\s]+)')
 
 
 def command_problem(value):
@@ -116,5 +134,19 @@ def root_only_problems(section, root_uid=0, where=lambda path: path):
     return problems
 
 
+def redact(text):
+    """`text` with what looks like a secret replaced by ***: the value after a secret-looking name or a header-style
+    one (x-api-key), a URL's password or token user, a Basic credential, mysql's -pSECRET, and every TOKEN_RES match.
+    Alert text quoted from a log goes through it before it leaves the machine."""
+    text = SECRET_VALUE_RE.sub(lambda m: m.group(1) + '***', text or '')
+    text = URL_PASSWORD_RE.sub(lambda m: m.group(1) + (m.group(2) or '') + '***@', text)
+    text = BASIC_RE.sub(r'\1***', text)
+    text = HEADER_VALUE_RE.sub(r'\1***', text)
+    text = MYSQL_PASSWORD_RE.sub(r'\1***', text)
+    for r in TOKEN_RES:
+        text = r.sub('***', text)
+    return text
+
+
 __all__ = ['SECTION', 'TIMEOUT', 'MIN_TIMEOUT', 'MAX_TIMEOUT', 'TOKEN_RES', 'command_problem', 'read', 'from_file',
-           'environment', 'user_problems', 'root_only_problems']
+           'environment', 'redact', 'user_problems', 'root_only_problems']
