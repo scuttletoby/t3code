@@ -48,9 +48,10 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
       commits change (its non-merge commits, and its own merges where the file differs from every parent: a file
       regenerated while merging main; such a merge counts only when its parents carry no old-series commit that
       is not under the replay base, so a merge of the rewritten main into the old branch that MIXED old and new
-      lines stays stray; main's renames of them since the base or since its fork point on an old series mapped,
-      only between those paths: a bounded diff, worked out before the slot filler's lock). A PR with no change of
-      its own
+      lines stays stray; main's renames of them since the base or since its fork point on an old series mapped:
+      an own path main deleted, against every path main added, counts under a stray new name only when that is
+      git's only match for it; worked out before the slot filler's lock, and not for a PR with no change of its
+      own nor in a dry run). A PR with no change of its own
       (the result's tree is main's, or no own commit: main has it, or all its commits are on a tag) is never
       pushed. Any of these: nothing is pushed, the branch is left, the record says "refused: <why>", and the
       parent thread is woken and a "## Rebase" comment says so, once per head and kind. Otherwise a "## Rebase"
@@ -59,8 +60,9 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
       commit's author and the others get Co-authored-by lines; the committer is user.name/user.email from the
       host's git config (system and global, includes followed, read outside any repository so an includeIf never
       depends on where the tool was started) or GIT_COMMITTER_NAME/EMAIL, passed to git explicitly, never
-      guessed: with no email, nothing is committed (an error, below). The caller's other git variables (config by
-      env, identity, GIT_DIR and the like) never reach git. CI runs again on the push. Its replay is never
+      guessed: with no email, nothing is committed (an error, below). None of the caller's GIT_* variables reaches
+      git (every one is unset; git sees only the ones the tool sets; the push authenticates with the credential
+      helpers of the host's config). CI runs again on the push. Its replay is never
       used (not pushed, and a writer item gets the "do not replay" brief, also when it does not merge cleanly):
       no tag covers the PR's fork point (the base from main is an old upstream point under some tag's series,
       or there is no tag at all; the base from a tag is on main too), or one of the PR's own commits (on its
@@ -90,7 +92,8 @@ conflicts" (it does once the PR's head moved: nothing else would replace it). It
 exits 0 when something was done now (pushed, queued, or a record of its head written) and 3 when nothing was
 (not open, left alone, not CONFLICTING, a writer works on it, tried again later, another run holds the lock, or
 already handled for this head and this main: logged "nothing done").
-`--dry-run` logs what it would do and writes, pushes and posts nothing.
+`--dry-run` logs what it would do and writes, pushes and posts nothing (nor works out the content check's paths,
+whose rename diff fetches blobs: a dry run never gets that far).
 
 State (`<stateDir>/catch-up.json`; what happens when this runs again, stops half-way, or meets old or empty
 state):
@@ -132,13 +135,11 @@ NO_TOKEN = ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN']
 # Git ignores the host's global and system config (hooks, url rewrites, signing, log.showSignature) and replace refs;
 # Tool.user_cfg() hands it the only global settings it uses (credential helpers, the committer's name and email).
 GIT_ENV = ['GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1', 'GIT_NO_REPLACE_OBJECTS=1', 'GIT_TERMINAL_PROMPT=0']
-# The caller's environment that would reach every git call: config given by env (GIT_CONFIG_COUNT/KEY_n/VALUE_n,
-# GIT_CONFIG_PARAMETERS: e.g. a url.insteadOf that sends the fetch and the push elsewhere), the identity (the checked
-# committer is passed explicitly: Tool.ident_env) and another repository, index or object store than the clone.
-# Unset for every git call.
-INHERITED = re.compile(r'GIT_(CONFIG(_[A-Z0-9_]+)?|CONFIG_PARAMETERS|COMMITTER_[A-Z]+|AUTHOR_[A-Z]+|DIR|WORK_TREE|'
-                       r'COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|'
-                       r'CEILING_DIRECTORIES|LITERAL_PATHSPECS|GLOB_PATHSPECS|NOGLOB_PATHSPECS|ICASE_PATHSPECS)$')
+# The caller's git variables reach no git call: EVERY GIT_* variable is unset (config by env, e.g. a url.insteadOf
+# that sends the fetch and the push elsewhere; the identity, passed explicitly: Tool.ident_env; another repository,
+# index, object store or shallow file than the clone's; exec path, ssh/askpass/proxy commands, traces, SSL and attr
+# settings). The only GIT_* values git sees are the ones the tool sets (GIT_ENV, ident_env, a commit's author).
+# The push authenticates with the credential helpers of the host's config (Tool.user_cfg), not with the environment.
 # Which config files are the global and system ones: kept for the identity read (Tool.user_cfg) only.
 CONFIG_FILES = ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM')
 CATCH_UP_MARK = 'catch-up-rebase (fork-kit/slot-filler)'
@@ -175,8 +176,8 @@ PUBLIC_ERROR_DEFAULT = 'a git or GitHub error'
 
 
 def unset_inherited(keep=()):
-    """`env -u` words for the caller's git variables (INHERITED), but `keep`."""
-    return [w for k in sorted(os.environ) if INHERITED.match(k) and k not in keep for w in ('-u', k)]
+    """`env -u` words for every GIT_* variable of the caller, but `keep`."""
+    return [w for k in sorted(os.environ) if k.startswith('GIT_') and k not in keep for w in ('-u', k)]
 
 
 def utc_now():
@@ -519,22 +520,29 @@ class Tool:
         return sorted(stray)
 
     def renamed_onto(self, b, own, stray):
-        """Of `stray`, the paths main made since b by renaming one of the PR's own paths. Only the own paths main
-        deleted since b and the stray paths it added since b go into the rename diff (literal pathspecs): after a
-        catch-up the delta is the whole upstream move (past git's rename limit, and each candidate's blob is fetched
-        in the blob-less clone), this is a handful of files. A path git still cannot pair stays stray (refused)."""
+        """Of `stray`, the paths main made since b by renaming one of the PR's own paths. The sources are the own
+        paths main deleted since b (literal pathspecs: after a catch-up the whole upstream move is past git's rename
+        limit, and each candidate's blob is fetched in the blob-less clone); the targets are EVERY path main added
+        since b (a tree diff: no blob), so a stray file never stands in for the own file's real new name. A stray
+        path counts only when it is git's pick for the source AND its only match: with it left out, git pairs the
+        source with none of main's other added paths (two plausible new names: which one holds the PR's change is a
+        guess). A path that does not count stays stray (refused)."""
         main = f'refs/heads/{self.branch}'
         q = ['core.quotePath=false']
-        st = self.git('--literal-pathspecs', 'diff', '--name-status', '--no-renames', b, main, '--',
-                      *sorted(own | stray), cfg=q).stdout
-        rows = [x.split('\t') for x in st.splitlines()]
-        gone = sorted(r[1] for r in rows if len(r) == 2 and r[0] == 'D' and r[1] in own)
-        new = sorted(r[1] for r in rows if len(r) == 2 and r[0] == 'A' and r[1] in stray)
-        if not gone or not new:
+        gone = sorted(x for x in self.git('--literal-pathspecs', 'diff', '--name-only', '--no-renames',
+                                          '--diff-filter=D', b, main, '--', *sorted(own), cfg=q).stdout.splitlines()
+                      if x in own)
+        added = sorted(set(self.git('diff', '--name-only', '--no-renames', '--diff-filter=A', b, main,
+                                    cfg=q).stdout.splitlines()) - {''})
+        if not gone or not stray & set(added):
             return set()
-        ren = self.git('--literal-pathspecs', 'diff', '--name-status', '-M', '--diff-filter=R', b, main, '--',
-                       *gone, *new, cfg=q).stdout
-        return {p[2] for p in (x.split('\t') for x in ren.splitlines()) if len(p) == 3 and p[1] in own}
+
+        def pairs(sources, targets):
+            ren = self.git('--literal-pathspecs', 'diff', '--name-status', '-M', '--diff-filter=R', b, main, '--',
+                           *sources, *targets, cfg=q).stdout
+            return {(p[1], p[2]) for p in (x.split('\t') for x in ren.splitlines()) if len(p) == 3}
+        picked = {(src, dst) for src, dst in pairs(gone, added) if src in own and dst in stray}
+        return {dst for src, dst in picked if not pairs([src], [a for a in added if a != dst])}
 
     def idents(self, *rev_args):
         """{(author email, author date, subject): commit} of the non-merge commits in the range."""
@@ -849,11 +857,19 @@ class Tool:
     def locked_push(self, st, pr, main, base, tree, why, own_id, tags, one):
         n = pr['number']
         # The content check's paths (its rename diff fetches blobs) before the lock: the filler waits for nothing.
-        stray = self.stray_paths(tree, pr['headRefOid'], base, tags)
+        # Not for a PR push() refuses as "no own change" first, nor in a dry run (push() stops before the check).
+        stray = [] if self.dry or self.no_own_change(pr['headRefOid'], main, tree, tags, one) else \
+            self.stray_paths(tree, pr['headRefOid'], base, tags)
         got = self.locked(n, own_id, lambda: self.push(st, pr, main, base, tree, why, tags, one, stray))
         if isinstance(got, dict):
             self.comment(st, n)   # a GitHub call: outside the lock
         return got
+
+    def no_own_change(self, head, main, tree, tags, one, subjects=None):
+        """The replay is main's tree, or (one commit on main) the head has no commit of its own."""
+        if subjects is None and one:
+            subjects = self.own_commits(head, tags)[0]
+        return tree == self.git('rev-parse', f'{main}^{{tree}}').stdout.strip() or (one and not subjects)
 
     def record(self, st, n, rec, msg):
         self.log(msg)
@@ -875,7 +891,7 @@ class Tool:
         n, head, branch = pr['number'], pr['headRefOid'], pr['headRefName']
         what = 'one commit on' if one else 'a merge of'
         subjects, authors = self.own_commits(head, tags)
-        if tree == self.git('rev-parse', f'{main}^{{tree}}').stdout.strip() or (one and not subjects):
+        if self.no_own_change(head, main, tree, tags, one, subjects):
             return self.refuse(st, n, head, main, 'no own change',
                                f'its replay onto {self.branch} {main[:12]} is {self.branch} itself' if subjects else
                                f'it has no commit of its own (all are on {self.branch} or on an old series tip)')

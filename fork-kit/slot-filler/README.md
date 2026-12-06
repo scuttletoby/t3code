@@ -1053,8 +1053,9 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   differs from every parent, e.g. a generated file regenerated while merging main, counted only when the merge's
   parents carry no old-series commit outside the replay base: a merge of the rewritten main into the old branch
   that mixed old and new lines stays stray; main's renames since the base, or since its fork point on an old
-  series, mapped between those paths only: a small, time-bounded diff, done before the slot filler's lock). A PR with
-  no change of its
+  series, mapped: an own path main deleted, against every path main added, counts under a stray new name only when
+  that is git's only match for it (two plausible new names stay stray); a time-bounded diff, done before the slot
+  filler's lock, and neither for a PR with no change of its own nor in a dry run). A PR with no change of its
   own (the result is main's tree, or it has no own commit: main already has it, or all of it is on a tag) is never
   pushed. Any failed check: nothing is pushed, the branch is left, the record says `refused: <why>`, and the
   parent thread is woken and a "## Rebase" comment says so (once per head and kind). A head with no tagged commit
@@ -1062,8 +1063,10 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   merge: a criss-cross) is refused the same way before any replay (never merged, never a "merge main" brief).
   Git runs without the host's global and system config (only its credential helpers and name and email are
   passed on, includes followed, read in an empty folder outside any repository so an `includeIf` never depends on
-  where the tool was started, and `user.useConfigOnly`) and without the caller's git variables (config by env,
-  `GIT_COMMITTER_*`/`GIT_AUTHOR_*`, `GIT_DIR` and the like); the committer is passed explicitly. With no
+  where the tool was started, and `user.useConfigOnly`) and without ANY of the caller's `GIT_*` variables (every
+  one is unset: config by env, identity, `GIT_DIR`, `GIT_SHALLOW_FILE`, `GIT_EXEC_PATH`, `GIT_SSH_COMMAND`,
+  `GIT_ASKPASS`, `GIT_TRACE*`, `GIT_SSL_*`, ...; git sees only the ones the tool sets); the committer is passed
+  explicitly. The push authenticates with the host config's credential helpers, not with the environment. With no
   `user.email` (nor `GIT_COMMITTER_EMAIL`) nothing is committed, never a guessed login@host. A failed ancestor or
   merge-base check, a git or gh error or a timeout is an error, not "none": that PR is tried again (the others
   still run), and one that keeps failing for `pendingHours` on the same head gets one note to the parent thread
@@ -1092,7 +1095,7 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   Exit 0: something done now (pushed, queued, or its head recorded); 3: nothing done (not open, left alone, not
   CONFLICTING, a writer on it, to try again, another run holds the lock, or already handled for this head and
   this main); 1: refused or stopped.
-  `--dry-run` logs what it would do and changes nothing.
+  `--dry-run` logs what it would do and changes nothing (it fetches no blobs for the content check either).
 - **Config:** a `catchUp` block in this config. No block, or `"enabled": false`: off.
 
 ```json

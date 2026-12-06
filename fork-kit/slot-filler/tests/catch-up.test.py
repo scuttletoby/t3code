@@ -1195,7 +1195,7 @@ class CatchUp(Base):
 
     def test_the_rename_map_is_worked_out_outside_the_filler_lock(self):
         """The rename diff (blobs fetched in a blob-less clone) runs before the slot filler's lock is taken, and
-        only on the paths that matter (the PR's own paths main deleted, the stray paths main added)."""
+        with only the PR's own paths main deleted as sources (the targets: every path main added)."""
         r = self.repo
         pr = self.renamed_by_main(30)
         lock = os.path.join(self.state, 'filler.lock')
@@ -1218,7 +1218,8 @@ class CatchUp(Base):
         self.assertNotEqual(r.branch('pr3'), pr, out)
         self.assertTrue(seen, out)
         self.assertEqual({x[0] for x in seen}, {False}, seen)
-        self.assertTrue(all(x[1] == ['app.txt', 'app_r.txt'] for x in seen), seen)
+        added = ['app_r.txt'] + [f'e/{i}.txt' for i in range(30)]   # every path main added: no source but app.txt
+        self.assertTrue(all(sorted(set(x[1]) - set(added)) == ['app.txt'] for x in seen), seen)
 
     def renamed_by_main(self, count):
         """PR 3 changes app.txt; main then renames it to app_r.txt (inexactly) next to `count` other adds and
@@ -1336,6 +1337,73 @@ class CatchUp(Base):
         rec = self.read_state()['prs']['5']
         self.assertEqual((r.branch('pr5'), rec['against'], rec['kind']), (merged, main_c, 'content'), out)
         self.assertIn('u.txt', rec['refused'])
+
+    def test_an_own_path_main_renamed_is_never_paired_with_a_stray_file(self):
+        """main renamed app.txt to app_r.txt, which already has the PR's change (not stray), and added s.txt, a near
+        copy of app.txt; the head's s.txt carries a line main does not have. Whether app_r.txt is git's best match
+        for app.txt (s.txt changed in 3 lines) or s.txt is (1 line), s.txt stays stray and nothing is pushed (with
+        only the stray paths as rename targets, app.txt was paired with s.txt and the head pushed)."""
+        r = self.repo
+        self.mergeable = {5: 'MERGEABLE'}
+        main_a, main_b, p5, _ = self.landing()
+        app = r.show(main_a, 'app.txt') + '\n'
+        for near in (app.replace('a4', 'a4 s').replace('a5', 'a5 s').replace('a6', 'a6 s'), app.replace('a5', 'a5 s')):
+            main_c = r.commit({'app.txt': None, 'app_r.txt': r.show(p5, 'app.txt') + '\n', 's.txt': near},
+                              'main renames app.txt', parent=main_b)
+            r.g('push', '-q', '-f', 'origin', f'{main_c}:refs/heads/main')
+            t = r.commit({'s.txt': near.replace('a7', 'a7 old')}, 'tree only', parent=main_c)
+            merged = r.g('commit-tree', f'{t}^{{tree}}', '-p', p5, '-p', main_c, '-m', 'Merge main into pr5')
+            r.push_pr(5, merged)
+            out = self.run_tool(only_pr=5)
+            rec = self.read_state()['prs']['5']
+            self.assertEqual((r.branch('pr5'), rec['result'], rec.get('kind')), (merged, 'refused', 'content'), out)
+            self.assertIn('s.txt', rec['refused'])
+
+    def test_no_caller_git_variable_reaches_the_tools_git(self):
+        """Every GIT_* variable of the caller is unset for the tool's git, not only a list of known ones: a trace
+        file (GIT_TRACE) and a shallow file (GIT_SHALLOW_FILE: commits read as having no parents) change nothing."""
+        r = self.repo
+        r.catch_up()
+        self.mergeable = {1: 'CONFLICTING'}
+        heads = {1: r.branch('pr1')}
+        trace = os.path.join(self.tmp, 'trace.log')
+        shallow = os.path.join(self.tmp, 'shallow')
+        with open(shallow, 'w') as f:
+            f.write(r.new_main + '\n' + r.pr_heads[1] + '\n')
+        with mock.patch.dict(os.environ, {'GIT_TRACE': trace, 'GIT_SHALLOW_FILE': shallow}):
+            out = self.run_tool(heads=heads)
+        head = r.branch('pr1')
+        self.assertFalse(os.path.exists(trace), out)
+        self.assertEqual(r.og('rev-list', '--parents', '-n', '1', head).split()[1:], [r.new_main], out)
+        self.assertIn('tA', r.show(head, '.github/fork-ci-tests.txt'))
+
+    def test_no_own_change_is_refused_before_the_content_check_which_a_dry_run_skips(self):
+        """A PR whose replay is main ends as the "no own change" refusal even when the content check would fail
+        (it is not run); a dry run never runs the content check (its rename diff fetches blobs)."""
+        r = self.repo
+        main_a, _, _, _ = self.landing()
+        r.push_pr(7, main_a)
+        self.mergeable = {7: 'CONFLICTING'}
+        ran = []
+
+        class Broken(cu.Tool):
+            def stray_paths(self, *a):
+                ran.append(self.dry)
+                raise RuntimeError('content check broke')
+        out = self.run_tool(tool_cls=Broken)
+        rec = self.read_state()['prs'].get('7', {})
+        self.assertEqual((rec.get('result'), rec.get('kind'), ran), ('refused', 'no own change', []), out)
+        r2 = self.repo
+        p9 = r2.commit({'app.txt': lines('a1', 'a2 by D', *APP[2:])}, 'D', parent=main_a)
+        r2.push_pr(9, p9)
+        self.mergeable = {9: 'CONFLICTING'}
+        self.list_prs()
+        cfg, c = cu.load_config(self.cfg_path)
+        tool = Broken(cfg, c, dry=True, out=[])
+        with mock.patch('builtins.print'):
+            tool.run(only_pr=9)
+        self.assertEqual((ran, r2.branch('pr9')), ([], p9), tool.out)
+        self.assertTrue(any('would push' in x for x in tool.out), tool.out)
 
     def test_committer_identity_ignores_include_if_of_the_callers_directory(self):
         """`--pr` run from inside a checkout whose includeIf gives another identity: the committer is still the
