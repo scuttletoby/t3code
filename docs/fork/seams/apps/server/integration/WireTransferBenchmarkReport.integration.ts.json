@@ -1,0 +1,7 @@
+{
+  "why": "Upstream 5812's wire transfer benchmark (#48543) holds each scenario under a ceiling calibrated on upstream's main. The fork's server settings and server config carry fork fields, so settings-single-field-edit and config-late-discovery send more. ForkWireBenchmarkAllowance.integration.ts (fork-owned) adds the fork's measured extra bytes to upstream's ceilings in place, right after upstream defines them, so upstream's numbers stay as they are and a ceiling upstream lowers still lowers the fork's.",
+  "added": [
+    "import * as ForkWireBenchmarkAllowance from \"./ForkWireBenchmarkAllowance.integration.ts\"; // Fork: wire allowance",
+    "ForkWireBenchmarkAllowance.raise(SCENARIO_CEILINGS); // Fork: room for fork settings and config fields"
+  ]
+}

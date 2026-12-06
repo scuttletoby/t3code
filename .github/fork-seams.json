@@ -65,6 +65,7 @@
     ".gitleaks.toml",
     ".gitleaksignore",
     "apps/desktop/src/settings/DesktopClientSettings.removedKeys.test.ts",
+    "apps/server/integration/ForkWireBenchmarkAllowance*",
     "apps/server/src/cli/connect.holdWork.test.ts",
     "apps/server/src/cli/server.holdWork.test.ts",
     "apps/server/src/cloud/autoUpdate*",
