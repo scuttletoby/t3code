@@ -150,7 +150,7 @@
     "leakGuard": {
       "patternsFile": "/etc/fork-kit/leak-patterns",
       "maxPushBytes": 20000000,
-      "repos": ["example/public-repo"]
+      "repos": ["example/public-fork", "example-org/public-*"]
     },
     "facts": {
       "dirs": ["/etc/fork-kit/facts"],

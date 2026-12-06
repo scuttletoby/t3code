@@ -215,6 +215,58 @@ class PostTest(Case):
         self.passes(f'gh pr comment 1 {body}', f'gh pr comment https://github.com/o/private/pull/1 {body}',
                     f"gh pr comment 1 --body 'see https://github.com/o/public/pull/1, {FAKE_NAME}'", cwd=priv)
 
+    def test_a_post_is_judged_by_where_gh_sends_it(self):
+        """Bug (code, state): a private repo's name posted to that private repo was refused, and agents routed around
+        it with `gh api repos/{owner}/{repo}/...`. Does a post to a private repo pass and the same text into a
+        public one stay refused, with the placeholders filled as gh fills them (GH_REPO, else the folder's remotes),
+        every repo a post names counting, and a target that is not known refused?"""
+        from unittest import mock
+        self.g.SETTINGS['repos'] = ['o/public']
+        priv, pub = os.path.join(self.dir, 'priv'), os.path.join(self.dir, 'pub')
+        for d, url in ((priv, 'git@github.com:o/private.git'), (pub, 'https://github.com/o/public.git')):
+            for args in (['init', '-q', d], ['-C', d, 'remote', 'add', 'origin', url]):
+                subprocess.run(['git', *args], env=self.env, check=True, capture_output=True)
+        body, api = f"-b '{FAKE_PLACE}'", f"-f body='{FAKE_PLACE}'"
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('GH_REPO', None)
+            self.passes(f'gh issue comment 1 -R o/private {body}', f'gh issue comment 1 {body}',
+                        f'gh api repos/{{owner}}/{{repo}}/issues/1/comments {api}',
+                        f'gh api -X POST repos/{{owner}}/private/issues {api}',
+                        f'GH_REPO=o/private gh api repos/{{owner}}/{{repo}}/issues {api}', cwd=priv)
+            self.passes(f'GH_REPO=o/private gh api repos/{{owner}}/{{repo}}/issues {api}',
+                        f'gh issue comment 1 --repo github.com/o/private {body}', cwd=pub)
+            self.refused(f'gh issue comment 1 -R o/public {body}',   # private text into the public repo
+                         f'GH_REPO=o/public gh api repos/{{owner}}/{{repo}}/issues {api}',
+                         f'GH_REPO=o/private gh api repos/o/public/issues {api}',   # the endpoint wins, as in gh
+                         f'gh pr comment https://github.com/o/public/pull/1 -R o/private {body}', cwd=priv)
+            self.refused(f'gh api repos/{{owner}}/{{repo}}/issues/1/comments {api}', f'gh issue comment 1 {body}',
+                         f'export GH_REPO=o/private; gh issue comment 1 {body}', cwd=pub)
+            self.refused(f'gh api repos/{{owner}}/{{repo}}/issues {api}',   # no checkout here: not known
+                         f"gh api graphql -f query='x {FAKE_PLACE}'",
+                         f'cd "$X" && gh issue comment 1 {body}', f'gh issue comment 1 {body}')
+            os.environ['GH_REPO'] = 'o/public'   # the agent's own environment: counts next to the remotes
+            self.refused(f'gh api repos/{{owner}}/{{repo}}/issues {api}', cwd=priv)
+
+    def test_with_no_list_every_repo_counts_as_public(self):
+        """Empty leakGuard.repos (the default, an old machine file): is a post to any repo read, a private one too,
+        and does the refusal tell the owner's fix without naming the repo?"""
+        self.g.SETTINGS['repos'] = []
+        self.refused(f"gh issue comment 1 -R o/private -b '{FAKE_PLACE}'",
+                     f"gh api repos/o/private/issues -f body='{FAKE_PLACE}'")
+        ev = {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'session_id': 't', 'cwd': self.dir,
+              'tool_input': {'command': f"gh issue comment 1 -R o/{FAKE_PLACE} -b '{FAKE_PLACE}'"}}
+        r = fx.run_hook('leak-guard', ev, self.machine)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn('leakGuard.repos', r.stderr)
+        self.assertQuiet(r.stderr + r.stdout)
+        os.makedirs(os.path.join(self.dir, 'listed'))
+        os.chmod(os.path.join(self.dir, 'listed'), 0o755)   # a machine file's folder others can write is refused
+        listed = fx.machine_file(os.path.join(self.dir, 'listed'),
+                                 {'leakGuard': {'patternsFile': self.pfile, 'repos': ['o/*']}})
+        r = fx.run_hook('leak-guard', ev, listed)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertNotIn('leakGuard.repos', r.stderr)
+
     def test_the_check_cases_use_a_repo_the_guard_checks(self):
         """Does each `agent-guards check` leak case get the answer check expects under a leakGuard.repos list?"""
         from unittest import mock
@@ -448,6 +500,9 @@ class PostToolTest(Case):
             self.assertIn('matches line 3', why or '')
             self.assertQuiet(why)
         self.assertIsNone(self.g.decide_tool(tool, {'repository': 'o/public', 'body': 'ok'}, pats))
+        why = self.g.decide_tool(tool, dict(body, repository='o/private', url='https://github.com/o/public/pull/2'),
+                                 pats)   # either repo guarded: read
+        self.assertIn('matches line 3', why or '')
         broken = leak.load(self.write('private/broken', 're:(\n'))
         self.assertIn('refused', self.g.decide_tool(tool, {'body': 'ok'}, broken) or '')
 

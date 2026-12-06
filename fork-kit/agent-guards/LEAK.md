@@ -65,11 +65,30 @@ shell keyword (`if`, `!`, `then`, `do`, `while`, `until`, `{`), on a line contin
   than `maxPushBytes` of changes (default 20 MB), or a push it cannot read in 8 s, is refused: push fewer commits at
   once.
 
-Which repos are guarded: `leakGuard.repos` lists the public ones (`owner/name`, globs allowed, for example
-`["example/public-fork"]`). Empty (the default), every post and push is checked. With a list, a post or push to a
-repo not on it (a private notes repo, a remote that is no GitHub repo) is not checked; one whose repo is not known
-(a gh post with no `-R` outside a checkout, `gh gist`) is. A gh post that names its PR or issue by URL
-(`gh pr comment https://github.com/OWNER/NAME/pull/1`) goes to the URL's repo, not the checkout's.
+**Which repos are guarded.** `leakGuard.repos` lists the **public** repos, the ones whose posts and pushes are read
+(`owner/name`, globs allowed, for example `["example/public-fork", "example-org/public-*"]`). A repo that is not on
+the list counts as private: a post or push to it is not read, so a project may name itself and its private details
+in its own private repo. A post whose repo is not known is read. **Empty (the default), every repo counts as
+public**: every post and push is read, a private repo's too, and a refusal says to list the public repos. List
+every public repo the machine's agents post to, and add a repo the day it is made public: the guard does not look
+visibility up.
+
+Where a post goes, decided the way the program decides it:
+
+- `gh` with `-R`/`--repo` (`OWNER/NAME`, `HOST/OWNER/NAME` or a URL), or naming its PR or issue by URL
+  (`gh pr comment https://github.com/OWNER/NAME/pull/1`): those repos; a URL inside the posted text names none;
+- `gh` without them: `GH_REPO`, else the folder's GitHub remotes. `GH_REPO=x` right before `gh` is the one gh takes;
+  a `GH_REPO` set elsewhere in the command (`export GH_REPO=x;`) or in the agent's environment counts next to the
+  folder's remotes;
+- `gh api ENDPOINT`: the repo of a `repos/OWNER/NAME/...` endpoint (the endpoint wins over `GH_REPO`, as in gh).
+  `{owner}` and `{repo}` placeholders are filled as gh fills them, from `GH_REPO`, else from the folder's remotes,
+  so `gh api repos/{owner}/{repo}/issues/1/comments` is judged like `-R`. Another endpoint (`graphql`, `user/...`)
+  is not known;
+- `git commit` and the like: the checkout's remotes; `git push`: the remote it pushes to; curl and the like: the
+  github URL they name.
+
+When a post names several repos (several remotes, `-R` and an item URL), it is read if any of them is guarded. Not
+known (a gh post outside a checkout with no `-R`, `gh gist`, a folder from a variable): read.
 
 **The fork's own GitHub tools.** T3 Code gives agents MCP tools that post to GitHub. A second settings entry runs
 the hook for `mcp__<server>__create_issue`, `comment_on_issue` and `pull_request_create`, `_update`, `_respond`,

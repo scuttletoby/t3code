@@ -11,7 +11,9 @@ A post is a `gh` command that is not read-only (not `view`, `list`, `status`, `c
 GET), `git commit|push|tag|notes|merge|commit-tree`, or curl/wget/httpie sending data to github, found also behind a
 wrapper (`env -u NAME`, `sudo -u USER`, `timeout -k 5 30`, `xargs -I X`, ...), after a shell keyword (`if !`, `do`),
 inside `bash -c '...'`, `eval`, `$(...)` and backquotes, and run by `ssh HOST`, `find -exec` or `wsl -e`.
-For a command that holds a post to a guarded repo (leakGuard.repos; empty: every repo), it reads:
+For a command that holds a post to a guarded repo, it reads (leakGuard.repos lists the PUBLIC repos, which are
+guarded; a repo not on it counts as private and is not read; a post whose repo is not known is read; empty list:
+every repo counts as public):
   - the command's words (quotes taken off, heredocs included), leaving out only the words that are no text: the
     folder of `cd DIR` and `git -C DIR`, the target of a `>` redirect, the name of a file whose text is read below;
   - the text of the files the post reads: the files it names (`--body-file f`, `-F f`, `-F key=@f`, `< f`, `git -C D
@@ -22,8 +24,10 @@ For a command that holds a post to a guarded repo (leakGuard.repos; empty: every
     (`git log <sources> --not --remotes=<remote>`): message, author, committer, added lines and file paths, and the
     message of an annotated tag it pushes; file paths in a pass of their own (binary, empty, renamed) and what
     merges add (`--cc`); push.followTags, remote.NAME.mirror and push.default=matching widen a plain push.
-A gh post naming its item by URL goes to that URL's repo. The fork's MCP post tools (leak.POST_TOOLS, a settings entry
-of their own): every text of the call's input, for the repo of its `repository` or `url`.
+A gh post goes to its -R and the repo of an item URL it names, else to GH_REPO, else to the folder's remotes; a
+`gh api repos/{owner}/{repo}/...` endpoint is filled the way gh fills it (GH_REPO, else the remotes). The fork's
+MCP post tools (leak.POST_TOOLS, a settings entry of their own): every text of the call's input, for the repos of
+its `repository` and `url`.
 A match with any line of the pattern file refuses the whole command. The answer names the line number only, never
 the pattern or the text: the refusal itself must not leak.
 
@@ -102,6 +106,11 @@ FETCH = (' (if the remote has those commits already, run `git fetch` first: the 
          'as what the remote has)')
 UNREAD = (' A post must name files the guard can read before it runs: write the file in a call of its own, then '
           'post it (a plain `cd DIR`, no variable in the name).')
+# the answer when a machine lists no public repos: every post is read, also one to a private repo (no repo name in
+# it: a private repo's name can be a pattern)
+NO_LIST = (' This machine lists no public repos (agent-guards.leakGuard.repos in the machine file), so a post to any '
+           'repo is read, a private one too: tell the owner, who lists the public repos there. Do not route around '
+           'the guard: `gh api repos/{owner}/{repo}/...` is read the same way.')
 FIX = (' Take the personal detail out (a name, an address, a machine name, a private path) and run it again. The '
        'rule (#892): nothing personal goes into the public fork, its PRs, issues, comments or commits. Text posted '
        'to GitHub keeps its history: an edit does not remove it, so it must not get there.')
@@ -431,29 +440,82 @@ def remotes(cfg):
     return sorted({k.split('.', 1)[1].rsplit('.', 1)[0] for k in cfg if k.startswith('remote.') and k.endswith('.url')})
 
 
-def gh_targets(seg, h, here):
-    """The repos a gh post goes to: its -R, GH_REPO, a `gh api repos/OWNER/NAME` path, else the folder's GitHub
-    remotes (gh picks one of them). None in the list: not known (the post is checked)."""
+# gh api options that take a value (the endpoint is the first word that is neither an option nor such a value)
+GH_API_VALUE = {'-X', '--method', '-H', '--header', '-f', '-F', '--field', '--raw-field', '--input', '-q', '--jq',
+                '-t', '--template', '--cache', '--hostname', '-p', '--preview'}
+API_REPO = re.compile(r'^(?:https?://[^/]*github\.com)?/*repos/([^/?#]+)/([^/?#]+)', re.I)
+OWNER_NAME = re.compile(r'^[\w.-]+/[\w.-]+$')
+
+
+def repo_arg(v):
+    """owner/name of a `-R`/`GH_REPO` value (`[HOST/]OWNER/NAME` or a URL); 'not github' for another host; None:
+    not known."""
+    v = v.strip()
+    if 'github.com' in v.lower():
+        return repo_of(v)
+    parts = v.split('/')
+    if len(parts) == 3 and '.' in parts[0]:
+        return 'not github'
+    return v.lower() if OWNER_NAME.match(v) else None
+
+
+def api_endpoint(args):
+    """The endpoint word of `gh api ARGS`, or None."""
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in GH_API_VALUE:
+            skip = True
+        elif not a.startswith('-') or a == '-':
+            return a
+    return None
+
+
+def gh_targets(seg, h, here, gh_repo=()):
+    """The repos a gh post goes to, the way gh picks them; None in the list: not known (the post is checked). Every
+    repo it names counts (an item URL and -R both): the post is checked when any of them is a guarded one.
+      - `gh api ENDPOINT`: the repo of a `repos/OWNER/NAME/...` endpoint. `{owner}` and `{repo}` in it are filled as
+        gh fills them: from GH_REPO, else from the folder's GitHub remotes (each of them; gh takes one). Another
+        endpoint (graphql, user/...) is not known. gh api has no -R, so one there names nothing;
+      - another gh post: its -R and the repos of the item URLs it names, else GH_REPO, else the folder's remotes.
+    GH_REPO before the gh word (`GH_REPO=x gh ...`) is the one gh takes. Without it, gh_repo (GH_REPO values the
+    command sets elsewhere, `export GH_REPO=x; gh ...`, and the one in the hook's environment) and the folder's
+    remotes all count: which of them gh takes is not known here, so the post is checked if any is guarded."""
     args = seg[h + 1:]
-    for i, a in enumerate(args):
-        if a in GH_REPO_FLAGS and i + 1 < len(args):
-            v = args[i + 1]
-            return [repo_of('github.com/' + v.split('github.com/')[-1]) if '/' in v else None]
-        if a.startswith('--repo='):
-            return [repo_of('github.com/' + a.split('=', 1)[1].split('github.com/')[-1])]
-    for w in seg[:h]:
-        if w.startswith('GH_REPO='):
-            return [repo_of('github.com/' + w.split('=', 1)[1].split('github.com/')[-1])]
+    own = [repo_arg(w.split('=', 1)[1]) for w in seg[:h] if w.startswith('GH_REPO=')]
+
+    def base():
+        return own or [repo_arg(v) for v in gh_repo] + checkout_targets(here)
+
     if args and args[0] == 'api':
-        path = next((a for a in args[1:] if not a.startswith('-') and 'repos/' in a), None)
-        return [repo_of('github.com/' + path.lstrip('/'))] if path else [None]
+        path = api_endpoint(args[1:])
+        m = API_REPO.match(path or '')
+        if not m:
+            return [None]
+        owner, name = m.group(1), m.group(2)
+        if '{' not in owner + name:
+            return [repo_of(f'github.com/{owner}/{name}')]
+        out = []
+        for b in base():
+            if b is None or b == 'not github' or '/' not in b:
+                out.append(None)
+                continue
+            bo, bn = b.split('/', 1)
+            out.append(repo_of('github.com/' + owner.replace('{owner}', bo).replace('{repo}', bn) + '/'
+                               + name.replace('{owner}', bo).replace('{repo}', bn)))
+        return out or [None]
     if args and args[0] in ('gist', 'repo', 'org', 'ssh-key', 'gpg-key', 'secret', 'variable', 'codespace'):
         return [None]
+    named = []
+    for i, a in enumerate(args):
+        if a in GH_REPO_FLAGS:
+            named.append(repo_arg(args[i + 1]) if i + 1 < len(args) else None)
+        elif a.startswith('--repo='):
+            named.append(repo_arg(a.split('=', 1)[1]))
     # `gh pr comment https://github.com/OWNER/NAME/pull/1`: the URL names the repo, not the folder's remotes
-    urls = [repo_of(a) for i, a in enumerate(args) if GH_ITEM_URL.match(a) and (i == 0 or args[i - 1] not in GH_TEXT)]
-    if any(urls):
-        return [u for u in urls if u]
-    return checkout_targets(here)
+    named += [repo_of(a) for i, a in enumerate(args) if GH_ITEM_URL.match(a) and (i == 0 or args[i - 1] not in GH_TEXT)]
+    return named or base()
 
 
 def checkout_targets(here):
@@ -741,6 +803,8 @@ def decide(cmd, cwd, pats):
     if not pats.rows:
         return None
     here, top, group = cwd, cwd, 0
+    gh_repo = [w.split('=', 1)[1] for s in segs for w in s.words if w.startswith('GH_REPO=')]
+    gh_repo += [os.environ['GH_REPO']] if os.environ.get('GH_REPO') else []
     places, checked, files, pushes, unread, written = {}, False, [], [], [], {}
 
     def take(k, i, w, base, strict):
@@ -799,7 +863,7 @@ def decide(cmd, cwd, pats):
             pushes.append((base, no_redirects(seg[h + 1 + git_sub(seg[h + 1:])[1] + 1:])))
         elif p:
             kind = p[0]
-            targets = (gh_targets(seg, h, base) if kind == 'gh' else net_targets(seg, h) if kind == 'net'
+            targets = (gh_targets(seg, h, base, gh_repo) if kind == 'gh' else net_targets(seg, h) if kind == 'net'
                        else checkout_targets(base))
             if any(guarded(t) for t in targets):
                 checked = True
@@ -952,18 +1016,18 @@ def texts(value):
 
 def decide_tool(tool, data, pats):
     """None to let a call of one of the fork's GitHub post tools (leak.POST_TOOLS) run, else the reason: every text
-    of its input is read. Its repo: `repository` (OWNER/NAME) or a GitHub `url`; else not known, and checked."""
+    of its input is read. Its repos: `repository` (OWNER/NAME) and a GitHub `url` (checked if either is guarded);
+    neither: not known, and checked."""
     if pats.problem:
         return (f'{pats.problem} ({pats.path}), so no post can be checked; it is refused until the owner fixes the '
                 'file.')
     if not pats.rows:
         return None
     data = data if isinstance(data, dict) else {}
-    repo = data.get('repository')
-    repo = repo_of('github.com/' + repo) if isinstance(repo, str) and '/' in repo else None
-    url = data.get('url')
-    repo = repo or (repo_of(url) if isinstance(url, str) else None)
-    if not guarded(repo):
+    repo, url = data.get('repository'), data.get('url')
+    targets = [r for r in (repo_arg(repo) if isinstance(repo, str) else None,
+                           repo_of(url) if isinstance(url, str) else None) if r] or [None]
+    if not any(guarded(t) for t in targets):
         return None
     text = '\n'.join(texts(data))
     n = pats.first(text) or ('%' in text and pats.first(unquote(text)))
@@ -1004,7 +1068,8 @@ def main(argv=None):
         sys.stderr.write(f'{PREFIX}the guard failed ({type(e).__name__}); the command is refused.\n')
         return 2
     if why:
-        sys.stderr.write(PREFIX + why + (FIX if 'matches line' in why else '') + '\n')
+        hint = (FIX + ('' if SETTINGS.get('repos') else NO_LIST)) if 'matches line' in why else ''
+        sys.stderr.write(PREFIX + why + hint + '\n')
         if SETTINGS_PROBLEM:
             sys.stderr.write(_problem_text() + '\n')
         return 2
