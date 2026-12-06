@@ -114,7 +114,8 @@ found in `PATH`. It writes only the kit's own lock file. It refuses, with every 
   must be off. While it is a fork build, its own report (the live server's binary, run the same way beside it)
   must read the same values in the same places: a target that reads one otherwise (a new feature on by default, a
   key or policy default the old build read another way, `usagePacingGate` `advise` -> `enforce`) refuses, naming
-  each feature that differs, before anything stops; set it in settings so both builds read the same. A live fork
+  each feature that differs, before anything stops; set it in settings so both builds read the same. A feature only
+  one of the two builds reports, and reports `off`, is no difference (the check names it). A live fork
   build that gives no report this kit reads (an older report version) passes only with all off. It runs only beside a
   T3 that the checks above found running steadily (service active, its own server live, no update pending, no marker): a
   report reading the home while T3 stops keeps SQLite from tidying its WAL at the stop (nothing is lost, but the WAL

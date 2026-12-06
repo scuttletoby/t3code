@@ -136,6 +136,7 @@
       "upstreamRepos": ["example-upstream/repo"],
       "t3Names": ["t3"],
       "t3Binaries": ["/opt/example/t3/bin/t3"],
+      "issueLabels": { "example-owner/repo": ["type:", "size:", "area:"] },
       "heavyCommands": [
         { "words": ["knip"], "scopedBy": ["--workspace", "-W"], "why": "a whole-repo knip run" },
         { "words": ["vp", "test"], "scopedBy": [], "why": "the whole test suite" }
