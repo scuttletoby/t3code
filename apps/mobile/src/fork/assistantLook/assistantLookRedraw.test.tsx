@@ -236,6 +236,15 @@ vi.mock("../../native/SelectableMarkdownText", () => ({
     );
   },
 }));
+// Read aloud loads native speech and crypto modules; a reply shows as its plain markdown here.
+vi.mock("../../features/read-aloud/playback", () => ({
+  readAloudController: { getSnapshot: () => ({ id: null }), stop() {} },
+}));
+vi.mock("../../features/read-aloud/ReadAloudButton", () => ({ ReadAloudButton: () => null }));
+vi.mock("../../features/read-aloud/ReadAloudMarkdownText", async () => ({
+  ReadAloudMarkdownText: (await import("../../native/SelectableMarkdownText"))
+    .SelectableMarkdownText,
+}));
 // As LegendList: a row already drawn is drawn again only when its item or the list's extraData
 // changes (React Compiler keeps extraData's object while none of its fields change).
 vi.mock("@legendapp/list/keyboard", async () => {
