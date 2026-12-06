@@ -17,7 +17,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
     "agentSlots":     {"sessionsFile": "", "queue": "", "t3ServerState": "", "readyHeading": "## Ready", "maxAlive": 10,
                        "processName": "claude", "note": ""},
     "leakGuard":      {"patternsFile": "/etc/fork-kit/leak-patterns", "maxPushBytes": 20000000,
-                       "privateRepos": ["owner/private-repo"]},
+                       "privateRepos": ["owner/private-repo"], "publicRepos": ["owner/public-upstream"]},
     "facts":          {"dirs": [], "staleDays": 30, "maxRows": 60, "indexLines": 40, "indexChars": 4000,
                        "projects": [{"match": "github.com/owner/repo", "dirs": ["/srv/repo-facts"], "text": "",
                                      "name": "repo"}],
@@ -119,7 +119,7 @@ def _repos(value):
 
 def _exact_repos(value):
     for v in value:
-        if not isinstance(v, str) or not re.match(r'^[\w.-]+/[\w.-]+$', v):
+        if not isinstance(v, str) or not re.fullmatch(r'[\w.-]+/[\w.-]+', v):
             return f'every entry must be a GitHub repo as owner/name (no globs), not {v!r}'
     return None
 
@@ -235,6 +235,7 @@ SPEC = {
         'patternsFile': (str, '/etc/fork-kit/leak-patterns', _path),
         'maxPushBytes': (int, 20_000_000, _positive),
         'privateRepos': (list, [], _exact_repos),
+        'publicRepos': (list, [], _exact_repos),
         'repos': (list, [], _repos),   # retired: see RETIRED
     },
     'facts': {
