@@ -84,7 +84,7 @@ once.
 | `rounds`           | `{"approach_at", "max", "approach_lens"}`: from round `approach_at` the approach lens is required too; after round `max` no more rounds start and a person decides: the owner closes the pull request or decides it (an owner question); only a login in `override_authors` decides with an override comment, and with `[]` no override does. `max` is not below `approach_at`. `approach_at` `null`: no round requires the approach lens, and `approach_lens` may be left out. |
 | `findings`         | `true` or `false`: lens comments carry a findings section (`blocker:` and `major:` lines, or headings), and a blocker or major at the head fails the gate.                                                                                                                                                                                                                                                                                                                      |
 | `override_authors` | Optional, default `[]`: the GitHub logins whose override comment is a person's decision (clears a finding, passes the round cap). `[]`: no override is a person's, so none does that (issue #78). The change that first lists a login must make the gate ignore that login's overrides posted before the listing (agents have posted overrides as the owner's login).                                                                                                           |
-| `pin_only`         | Optional: `{"lenses": [...]}`, the lenses of a pin-only change (below, "How the gate judges"), names from `lenses`, at least one, each lens once; `min_lenses` does not apply. Left out: no such class, and a pin bump is judged by its paths (a workflow file: critical).                                                                                                                                                                                                      |
+| `pin_only`         | Optional: `{"lenses": [...], "links": [...]}`, the lenses of a pin-only change (below, "How the gate judges"), names from `lenses`, at least one, each lens once; `min_lenses` does not apply. `links` (optional): at most 20 globs, each once, of the files that link to the review kit at the pinned tag, none that matches every path or only files CI runs. Left out: no such class, and a pin bump is judged by its paths (a workflow file: critical).                     |
 | `state_line`       | `true` or `false`: a required lens comment needs a `state:` line to count. Not enforced yet.                                                                                                                                                                                                                                                                                                                                                                                    |
 
 The config is refused when:
@@ -160,8 +160,9 @@ whole). Then (`review_judge.py`, `review_glob.py`):
 - pin-only ([issue 1714](https://github.com/scuttletoby/t3code/issues/1714)),
   only with the `pin_only` key: when every changed path is an edit of a
   workflow file (`.github/workflows/<name>.yml`), the pin file
-  (`.github/fork-ci.json`), the project index (`.t3code/project.json`) or the
-  checkout-state lint's config (`.github/checkout-state.json`), the
+  (`.github/fork-ci.json`), the project index (`.t3code/project.json`), the
+  checkout-state lint's config (`.github/checkout-state.json`) or a review-kit
+  link file (a file a `pin_only.links` glob names, see below), the
   gate reads both sides of each file (from the one merge base and the head, as
   bytes, at most 256 KiB a file and 1 MiB in all) and the base tip's pin file
   and index, and the change takes the `pin_only` lenses instead of those the
@@ -189,7 +190,27 @@ whole). Then (`review_judge.py`, `review_glob.py`):
   change) and make one move to a higher `ci/vN` (one old sha and tag to one new
   sha and tag), both JSON files parse with nothing else changed, no line is
   added or removed, no mode changes, and neither the config nor a lens prompt
-  is among the files. The sides must be what the merge changes: when the base
+  that no `links` glob names is among the files.
+  Review-kit links ([pull request 1746](https://github.com/scuttletoby/t3code/pull/1746)):
+  a project whose own tests hold its links to the kit to the pin (its lens
+  prompts, its review skill, a comment naming the tag) moves them in the pin
+  pull request; `pin_only.links` names those files. In such a file every line
+  that differs must be the old line with each `ci/vN` token of the pin's old
+  tag moved to the new tag and each token of the old pin sha, or of a prefix of
+  it of at least 7 hex digits, moved to the new sha cut to the same length,
+  and nothing else changed (another tag, a branch such as `main`, a sha of
+  another length or release, a word: not pin-only), and the pin itself must
+  move in the same change (link files alone are no pin move). The pin files
+  are judged as pin files even when a `links` glob matches them, and the
+  config never changes in a pin-only change. No file CI runs is a link file,
+  whatever the globs say: no path under `.github/workflows/` (any name, case or
+  extension) and no `action.yml` or `action.yaml` anywhere, where a moved
+  `ci/vN` may be another repository's tag; such a changed file is judged by its
+  path, and a glob that can only match such files is refused. Name only files
+  whose `ci/vN` tokens name this fork's review kit: a script or Dockerfile
+  that CI runs is not kept out the way workflows are, and in it a moved
+  `ci/vN` may be another repository's tag. The summary adds
+  `(and the review-kit links in N files)`. The sides must be what the merge changes: when the base
   tip holds a changed file otherwise than the merge base (the base changed it
   since the branch point, and a clean merge would put the head's lines into
   the base's new text), the change is not pin-only. A rule of the consumer's
@@ -202,9 +223,9 @@ whole). Then (`review_judge.py`, `review_glob.py`):
   as before. The weight stays the path rules' and the summary says
   `pin-only, lenses ... (... by path: ...)`, or, for a change of pin files
   only that fails a test, `not pin-only: <why>`. These are the files fork-kit's
-  `project pin --open-pr` moves, and the checkout-state config a consumer moves
-  with them; one that also moves other copies of the sha (issue 1707) is not
-  pin-only.
+  `project pin --open-pr` moves, the checkout-state config a consumer moves
+  with them, and the `links` files; one that also moves other copies of the
+  sha (issue 1707) is not pin-only.
 
   What the gate cannot check without the network, the `pin_only` lens must:
   that the new sha is the commit the new `ci/vN` tag names in the fork CI
