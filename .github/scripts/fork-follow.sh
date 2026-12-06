@@ -585,16 +585,33 @@ if ((net_status <= 1)); then
     net_conflicts=("${net_out[@]:1}")
   fi
 fi
-net_conflicted() { local p; for p in ${net_conflicts[@]+"${net_conflicts[@]}"}; do [[ "$p" != "$1" ]] || return 0; done; return 1; }
-# net_mode PATH: the net merge's file mode at PATH ("none" when the merge deletes it), or nothing
-# when that is no plain file or link (a folder or a submodule is never resolved from it).
-net_mode() {
-  local entry
-  entry="$(git ls-tree -z "$net_tree" -- "$1" | tr -d '\0')"
-  [[ -n "$entry" ]] || { echo none; return; }
-  [[ "${entry%% *}" =~ ^(100644|100755|120000)$ && "${entry#*$'\t'}" == "$1" ]] && echo "${entry%% *}"
+# regular_at TREE PATH: whether TREE has a regular file at exactly PATH; sets entry to its
+# "<mode> <blob>". A folder, a link, a submodule, no such name or a git error is a no.
+regular_at() {
+  entry=""
+  IFS= read -r -d '' entry < <(git ls-tree -z "$1" -- "$2" 2> /dev/null) || return 1
+  [[ "${entry#*$'\t'}" == "$2" && "$entry" =~ ^(100644|100755)" blob "([0-9a-f]+)$'\t' ]] || return 1
+  entry="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
 }
-net_resolvable() { [[ -n "$net_tree" ]] && ! net_conflicted "$1" && [[ -n "$(net_mode "$1")" ]]; }
+# net_resolvable PATH STAGES: whether the stop on PATH (STAGES: its unmerged index entries) is a
+# plain content conflict that the net merge has clean; sets entry to the net merge's file. Both
+# merges must be a three-way merge of regular files that all have this very name: the index holds
+# exactly the patch's parent, HEAD and the patch at PATH, and the base, the target, the series head
+# and the net merge have PATH too. Any other conflict (file/directory, a rename, a delete, both
+# added, a link, a submodule) has a name missing there or another type. Git can move such a file
+# to a name of its own, another one in each merge, so the net merge says nothing about it.
+net_resolvable() {
+  local p tree want="" stage=0
+  [[ -n "$net_tree" ]] || return 1
+  for p in ${net_conflicts[@]+"${net_conflicts[@]}"}; do [[ "$p" != "$1" ]] || return 1; done
+  for tree in REBASE_HEAD^ HEAD REBASE_HEAD; do
+    regular_at "$tree" "$1" || return 1
+    stage=$((stage + 1))
+    want+="$entry $stage;"
+  done
+  [[ "$2" == "$want" ]] || return 1
+  for tree in "$base" "$target" "$series_head" "$net_tree"; do regular_at "$tree" "$1" || return 1; done
+}
 net_resolved=()
 rebase_ok=0
 last_log="$logs/rebase.log"
@@ -604,26 +621,33 @@ fi
 steps=0
 resumed="" # the patch whose listed files were deleted last, and the command that went on from it
 while ((!rebase_ok)) && rebasing && ((steps++ <= series_count)); do
+  # The unmerged index entries ("<mode> <blob> <stage>", sorted by path), gathered by path.
   unmerged=()
-  while IFS= read -r -d '' path; do unmerged+=("$path"); done \
-    < <(git -c core.quotepath=off diff -z --name-only --diff-filter=U)
+  stages=()
+  while IFS= read -r -d '' record; do
+    path="${record#*$'\t'}"
+    if ((${#unmerged[@]} == 0)) || [[ "${unmerged[-1]}" != "$path" ]]; then
+      unmerged+=("$path")
+      stages+=("")
+    fi
+    stages[-1]+="${record%%$'\t'*};"
+  done < <(git ls-files -u -z)
   ((${#unmerged[@]})) || break
-  for path in "${unmerged[@]}"; do is_removed "$path" || net_resolvable "$path" || break 2; done
+  from_net=()
+  for i in "${!unmerged[@]}"; do
+    is_removed "${unmerged[i]}" && continue
+    net_resolvable "${unmerged[i]}" "${stages[i]}" || break 2
+    from_net+=("${unmerged[i]}")
+  done
   last_log="$logs/rebase-step-$steps.log"
   resumed="$(git log -1 --format='%h %s' REBASE_HEAD 2> /dev/null || echo "a patch")"
   : > "$last_log"
-  from_net=()
   for path in "${unmerged[@]}"; do
     if is_removed "$path"; then
-      git rm -q --ignore-unmatch -- "$path" >> "$last_log" 2>&1
-      continue
-    fi
-    if [[ "$(net_mode "$path")" == none ]]; then
       git rm -q --ignore-unmatch -- "$path" >> "$last_log" 2>&1
     else
       git checkout "$net_tree" -- "$path" >> "$last_log" 2>&1
     fi
-    from_net+=("$path")
   done
   if ((${#from_net[@]})); then
     net_resolved+=("${from_net[@]}")

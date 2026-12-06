@@ -872,6 +872,33 @@ check "plan: a conflict the net change has too still stops, naming the file" \
   eval '[[ -z "$(out action)" && "$(work_head)" == "$before" && ! -d "$root/work/.git/rebase-merge" ]] \
     && has "stopped at: [0-9a-f]* fork: seam at the end" "$root/report.md" && has "^    long.txt$" "$root/report.md"'
 
+# Only a plain content conflict is resolved so. Any other kind still stops at the patch, although the
+# series takes its change back later and the net merge is clean: git can move such a file aside to
+# another name in the pick than in the net merge, and the plan once deleted it there.
+# Each case: the kind | what upstream's new release does | the fork's first patch | its second one.
+for case in "file/directory|mkdir x && echo up > x/a|echo mine > x|echo other > other.txt" \
+  "modify/delete|git rm -q long.txt|echo fork >> long.txt|git checkout -q v0.1.11 -- long.txt" \
+  "rename/delete|git rm -q long.txt|git mv long.txt mine.txt|git mv mine.txt long.txt" \
+  "rename/rename|git mv long.txt up.txt|git mv long.txt mine.txt|git mv mine.txt long.txt" \
+  "content in a file upstream renamed|git mv long.txt up.txt && echo up >> up.txt|echo fork >> long.txt|git checkout -q v0.1.11 -- long.txt" \
+  "add/add|echo up > new.txt|echo mine > new.txt|git mv new.txt mine.txt" \
+  "symlink|echo up >> long.txt|ln -sf shared.txt long.txt|rm long.txt && git checkout -q v0.1.11 -- long.txt" \
+  "submodule|echo up >> long.txt|rm long.txt && git init -q long.txt && git -C long.txt commit -q --allow-empty -m sub|rm -rf long.txt && git checkout -q v0.1.11 -- long.txt"; do
+  IFS='|' read -r kind up_does fork_does fork_undoes <<< "$case"
+  new_upstream
+  up_release v0.1.11 'seq 1 20 > long.txt'
+  new_fork v0.1.11
+  fork_commit "fork: first" "$fork_does"
+  fork_commit "fork: second" "$fork_undoes"
+  up_release v0.1.12 "$up_does"
+  before="$(work_head)"
+  plan
+  check "plan: a conflict of another kind ($kind) still stops at its patch, nothing is taken from the net change" \
+    eval '[[ -z "$(out action)" && "$(work_head)" == "$before" && ! -d "$root/work/.git/rebase-merge" ]] \
+      && has "stopped at: [0-9a-f]* fork: first$" "$root/report.md" && has "^Conflicting files:" "$root/report.md" \
+      && hasnt "^Took from the net merge" "$root/out"'
+done
+
 # A name with [ ] is that file, never a pattern that also matches a neighbour. The stop on r/[1].txt
 # is resolved alone: r/1.txt does not take its final content in that patch, and keeps its own patch.
 # (git rm stops matching at the exact name, so the neighbour has to sort before it: 1 does.)
