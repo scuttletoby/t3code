@@ -1,10 +1,6 @@
 {
   "why": "Fork React tests that need the release build's React Compiler (the mobile react project) are listed in reactTests, one line each: the assistant look's redraw test (fork/assistantLook/assistantLookRedraw.test.tsx), which needs the compiler's memoized extraData to see rows already drawn keep an old look.",
-  "added": ["\"src/fork/assistantLook/assistantLookRedraw.test.tsx\", // Fork (assistant look)"],
-  "announced": {
-    "since": "2026-12-06",
-    "added": [
-      "\"src/fork/assistantLook/assistantLookRedraw.test.tsx\", // Fork (assistant look): first, away from upstream's additions"
-    ]
-  }
+  "added": [
+    "\"src/fork/assistantLook/assistantLookRedraw.test.tsx\", // Fork (assistant look): first, away from upstream's additions"
+  ]
 }
