@@ -104,7 +104,9 @@ class GardenerInstaller(kit_install.Installer):
                 self.ensure_dir(UNIT_DIR)
                 with open(os.path.join(dest, 'systemd', name), encoding='utf-8') as f:
                     if self.write_file(path, f.read()):
-                        self.say(f'wrote {path}: each user with a config runs `{ENABLE}`')
+                        self.say(f'wrote {path}: each user with a config runs `{ENABLE}`; the units check (failed '
+                                 'systemd units) runs daily by default, unless the machine file\'s gardener section '
+                                 'says "unitsCheck": false')
         if not plan['timer']:
             self.remove_units()
 
