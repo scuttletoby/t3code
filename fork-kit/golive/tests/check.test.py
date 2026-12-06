@@ -151,6 +151,22 @@ class ForkFeatures(CheckBase):
         self.assertNotIn('agentSlots', said)
         self.assertEqual([c['argv'][0] for c in self.m.calls('stub-t3-calls.jsonl')].count('__fork-report'), 2)
 
+    def test_a_feature_only_one_build_knows_passes_when_it_is_off_there(self):
+        # #1757: the old build never reports a new name, so no setting could clear the refusal.
+        new_off = self.fork(features={'newThing': 'off'})
+        for live_fork, target in ((self.fork(), new_off), (new_off, self.fork())):
+            self.live_says(live_fork)
+            result, detail = self.passes(self.LIVE_FORK, target)
+            self.assertIn('known to one of the two builds only: newThing', detail['fork features'])
+            self.assertEqual(result['features']['values'], dict(target['features']))  # what the switch compares later
+        # Anything but plainly off still refuses: another value, or on in a place.
+        self.refused_by_live(self.fork(), self.fork(features={'newThing': 'dry'}), 'newThing: not in its report')
+        self.refused_by_live(self.fork(), self.fork(features={'newThing': 'off'}, featuresOn=[
+            'agentSlots', 'newThing', 'waitFor'], featuresWhere={**self.ON['featuresWhere'], 'newThing': ['project:p1']}),
+            'newThing: not in its report')
+        self.refused_by_live(self.fork(features={'newThing': 'on'}, featuresOn=['agentSlots', 'newThing', 'waitFor']),
+                             self.fork(), 'newThing: "on" in the live')
+
     def test_a_value_change_with_the_same_names_on_refuses(self):
         # usagePacingGate advise -> enforce (design 4.7 stages exactly this): on in both, so the names agree.
         self.refused_by_live(self.fork(featuresOn=['usagePacingGate'], features={'usagePacingGate': 'advise'}),
