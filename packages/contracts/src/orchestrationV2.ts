@@ -1,7 +1,7 @@
+import { isAssistantSender, withAssistantNote } from "./forkAssistantSender.ts"; // Fork: the assistant sender note
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
 import { withCompactShellWire } from "./orchestrationV2ShellWire.ts";
-import { isAssistantSender, withAssistantNote } from "./forkAssistantSender.ts"; // Fork
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
