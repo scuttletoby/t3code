@@ -35,6 +35,7 @@ import {
   type SweepReport,
 } from "./armedSweep.ts";
 import { STATE_FILE } from "./armedState.ts";
+import { sweptRepoOf } from "../reviewRules/lensRepo.ts";
 
 const GH_TIMEOUT = Duration.seconds(60);
 const PROJECT_PAGE = 200;
@@ -77,6 +78,7 @@ const makeLiveWorld = Effect.fn("ArmedSweep.makeLiveWorld")(function* () {
 
   const projectRepositories = Effect.gen(function* () {
     const found: Array<{ repository: string; projectId: ProjectId }> = [];
+    const overrides = (yield* settingsService.getSettings).projectSettingsOverrides;
     let cursor: number | null = 0;
     while (cursor !== null) {
       const page: Effect.Success<ReturnType<typeof projects.listPage>> = yield* projects.listPage({
@@ -85,9 +87,13 @@ const makeLiveWorld = Effect.fn("ArmedSweep.makeLiveWorld")(function* () {
       });
       for (const project of page.projects) {
         const identity = project.repositoryIdentity;
-        if (identity?.provider === "github" && identity.owner && identity.name) {
-          found.push({ repository: `${identity.owner}/${identity.name}`, projectId: project.id });
-        }
+        const repository = sweptRepoOf(
+          identity?.provider === "github" && identity.owner && identity.name
+            ? `${identity.owner}/${identity.name}`
+            : null,
+          overrides[project.id]?.reviewRulesRepo,
+        );
+        if (repository !== null) found.push({ repository, projectId: project.id });
       }
       cursor = page.nextCursor;
     }

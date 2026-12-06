@@ -53,6 +53,7 @@ import {
   ReviewRulesFromSettingsFile,
   ReviewRulesPatch,
   ReviewRulesProjectPatch,
+  ReviewRulesRepoFromSettingsFile,
 } from "./reviewRules.ts";
 import { ThreadRolesFromSettingsFile, ThreadRolesPatch } from "./threadRoles.ts";
 import { AssistantSettingsFromSettingsFile, AssistantSettingsPatch } from "./assistant.ts";
@@ -425,6 +426,12 @@ export const FORK_PROJECT_SCOPED_KEYS = [
   "accountOrder",
 ] as const satisfies ReadonlyArray<ForkServerSettingKey>;
 
+/**
+ * Fork keys only a project has, never the server: a project's fact, not a setting it overrides.
+ * `reviewRulesRepo`: the GitHub repo its lens tools act on when its workspace has no GitHub remote.
+ */
+export const FORK_PROJECT_ONLY_KEYS = ["reviewRulesRepo"] as const;
+
 /** Drops a `null`: it is a save's "clear", never a project's own value. */
 const dropNull = <A>(raw: Option.Option<A>): Option.Option<A> =>
   Option.filter(raw, (entry): boolean => entry !== null);
@@ -471,7 +478,15 @@ export const ForkProjectOverrideFields = {
    * out, so the project uses the server's order.
    */
   accountOrder: nullReadsAsUnset(AccountOrderFromSettingsFile),
-} satisfies Record<(typeof FORK_PROJECT_SCOPED_KEYS)[number], unknown>;
+  /**
+   * Its own key, not in `reviewRules`, so naming it never replaces the server's review rules. A bad
+   * value is kept as written and only the lens tools' repo lookup refuses (reviewRules.ts).
+   */
+  reviewRulesRepo: nullReadsAsUnset(ReviewRulesRepoFromSettingsFile),
+} satisfies Record<
+  (typeof FORK_PROJECT_SCOPED_KEYS)[number] | (typeof FORK_PROJECT_ONLY_KEYS)[number],
+  unknown
+>;
 
 /**
  * Fork project keys a project save keeps when the project's entry leaves them out, each with the
@@ -487,6 +502,7 @@ export const FORK_PROJECT_KEYS_KEPT_WHEN_LEFT_OUT = {
   reviewRules: null,
   placementNeeds: null,
   accountOrder: null,
+  reviewRulesRepo: null,
 } as const satisfies Partial<Record<keyof typeof ForkProjectOverrideFields, "" | null>>;
 
 /** A project's overrides of fork settings in a patch (each project's set is replaced whole). */
@@ -521,6 +537,11 @@ export const ForkProjectOverridePatchFields = {
    * keeps the stored value; `null` clears it (the project then uses the server's order).
    */
   accountOrder: Schema.optionalKey(Schema.NullOr(AccountOrder)),
+  /**
+   * Any text, as reading keeps it: clients resend a project's whole entry. The server refuses only a
+   * changed value that is not `owner/name` (forkSettingsPatch.ts). Left out keeps it; `null` clears it.
+   */
+  reviewRulesRepo: Schema.optionalKey(Schema.NullOr(Schema.String)),
 } satisfies Record<keyof typeof ForkProjectOverrideFields, unknown>;
 
 /**
