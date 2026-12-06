@@ -21,9 +21,11 @@ is read (fails closed; empty list: every post is read). For a post that is read,
     (`cat f | gh ... --body-file -`). A file's text is matched, never its path. A file it cannot read first (a
     name or folder from a variable, one the same command writes with cp/mv/curl -o/...) refuses the post;
   - for `git push`: what that push sends, its refspecs' commits that are not on the remote it pushes to yet
-    (`git log <sources> --not --remotes=<remote>`): message, author, committer, added lines and file paths, and the
-    message of an annotated tag it pushes; file paths in a pass of their own (binary, empty, renamed) and what
-    merges add (`--cc`); push.followTags, remote.NAME.mirror and push.default=matching widen a plain push.
+    (`git log <sources> --not --remotes=<remote>`, and past 50 commits the tips leakGuard.publicRepos lists):
+    message, author, committer, file paths (binary, empty, renamed too), the files (blobs) they send that the
+    remote does not have, each distinct pair of lines once (a blob that matches: the lines its commits add, what
+    merges add with `--cc`), and the message of an annotated tag it pushes; push.followTags, remote.NAME.mirror and
+    push.default=matching widen a plain push.
 Where a gh post goes (gh_targets): its -R and the repo of an item URL it names; else, and for `{owner}`/`{repo}` in
 a `gh api repos/...` endpoint, `GH_REPO=x` right before gh, else the folder's one GitHub remote, and that only for a
 plain command (plain(): no cd, subshell, bash -c, git remote/config change, GH_REPO/GH_HOST/GIT_DIR/GIT_CONFIG_*
@@ -50,7 +52,14 @@ from urllib.parse import unquote
 
 NAME = 'leak-guard'
 START = time.monotonic()
-BUDGET = 8.0          # the settings entry gives 10 s; past this it refuses a push it could not read whole
+BUDGET = 50.0         # the Bash settings entry gives 60 s; past this it refuses a push it could not read whole
+MAX_BLOB = 5_000_000  # a file (blob) a push sends that is bigger than this is not read: the push is refused
+EXACT_AFTER = 1_000_000  # new files over this many bytes: subtract all a known tip reaches, not only the edges
+VERSIONS_PER_BYTE = 4   # the file versions a push sends may total this many times maxPushBytes of distinct text
+PUBLIC_AFTER = 50     # a push of more commits asks leakGuard.publicRepos what they have (no network for a small one)
+PUBLIC_URL = 'https://github.com/{}.git'   # how a repo of leakGuard.publicRepos is asked (anonymously)
+LS_REMOTE_TIME = 10.0  # at most this long per public repo asked
+CHUNK = 1_000_000     # a push's distinct text is matched this many bytes at a time (casefold takes 12 bytes a letter)
 MAX_NAMED = 5_000_000  # a named file bigger than this is not read (an upload, an archive)
 MAX_DEPTH = 4         # bash -c 'bash -c ...': how deep a command string inside a command is read
 TOOLS = {'Bash', 'Monitor'}
@@ -105,6 +114,8 @@ KNOWN_WRITERS = {'echo', 'printf'}   # what they write is their own words, read 
 PREFIX = f'Refused by {NAME}: '
 FETCH = (' (if the remote has those commits already, run `git fetch` first: the guard takes the remote-tracking refs '
          'as what the remote has)')
+LANDING = (' A landing of a public upstream: list it in leakGuard.publicRepos (LEAK.md), so what it already has is '
+           'not read again.')
 UNREAD = (' A post must name files the guard can read before it runs: write the file in a call of its own, then '
           'post it (a plain `cd DIR`, no variable in the name).')
 # the answers when a post to a private repo is read: no repo name in them (a private repo's name can be a pattern)
@@ -1015,15 +1026,72 @@ def left():
     return BUDGET - (time.monotonic() - START)
 
 
-def git(where, *args):
+def git(where, *args, data=None, raw=False):
     """stdout of a git command that runs no program of the repo (no pager, no external diff, no textconv, no
-    fsmonitor), within the time left; raises on failure or when it is out of time."""
-    cmd = ['git', '-C', where, '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat', '--no-pager', *args]
+    fsmonitor), within the time left; raises on failure or when it is out of time. data: its stdin (bytes); raw:
+    the bytes, not text."""
+    # the repo's config shapes nothing read: paths unquoted, text in UTF-8, every path (not those under the folder)
+    cmd = ['git', '-C', where, '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat', '-c', 'core.quotePath=false',
+           '-c', 'i18n.logOutputEncoding=UTF-8', '-c', 'diff.relative=false', '--no-pager', *args]
     env = {k: v for k, v in os.environ.items() if k not in ('GIT_EXTERNAL_DIFF', 'GIT_PAGER', 'PAGER')}
-    r = subprocess.run(cmd, capture_output=True, timeout=max(left(), 0.1), env=env, stdin=subprocess.DEVNULL)
+    env['GIT_NO_LAZY_FETCH'] = '1'   # a partial clone's missing object fails the read (refused), never a fetch
+    # read the objects a push sends: pack transfer ignores replace refs, and no graft file rewrites the history
+    env.update(GIT_NO_REPLACE_OBJECTS='1', GIT_GRAFT_FILE=os.devnull)
+    r = subprocess.run(cmd, capture_output=True, timeout=max(left(), 0.1), env=env,
+                       **({'input': data} if data is not None else {'stdin': subprocess.DEVNULL}))
     if r.returncode:
         raise RuntimeError(f'git {args[0]} failed (exit {r.returncode})')
-    return r.stdout.decode('utf-8', 'replace')
+    return r.stdout if raw else r.stdout.decode('utf-8', 'replace')
+
+
+def out_of_time():
+    """Raised when the Python side of reading a push runs past BUDGET (git's own calls time out by themselves)."""
+    if left() <= 0:
+        raise subprocess.TimeoutExpired('leak-guard', BUDGET)
+
+
+def public_tips(where):
+    """Commits whose whole content anyone can read already: the branch and tag tips that a repo of
+    leakGuard.publicRepos advertises and this clone has. Proof by commit id, never by a ref name or a remote's URL:
+    a ref a fetch refspec, a set-url or `update-ref` wrote counts only when its commit is one of those tips. Each
+    repo is asked as anyone would ask it (see advertised()); no network, a failure or no answer in time: that repo
+    proves nothing, so more is read (fail closed)."""
+    tips = set()
+    for repo in sorted(public_repo_list()):
+        tips |= advertised(PUBLIC_URL.format(repo))
+    return present(where, tips)
+
+
+def present(where, ids):
+    """Those of `ids` that are commits or tags in this clone, sorted."""
+    if not ids:
+        return []
+    out = git(where, 'cat-file', '--batch-check=%(objectname) %(objecttype)', data='\n'.join(sorted(ids)).encode())
+    return sorted(oid for oid, _, kind in (x.partition(' ') for x in out.splitlines()) if kind in ('commit', 'tag'))
+
+
+def public_repo_list():
+    return {r for r in (repo_arg(x) for x in SETTINGS.get('publicRepos') or [] if isinstance(x, str)) if r}
+
+
+def advertised(url):
+    """The object ids `git ls-remote --heads --tags URL` lists, asked as anyone would: outside every repo, with no
+    git config (no URL rewrite, no credential helper), no home folder (no .netrc) and no prompt, so only a repo
+    anyone may read answers. An empty set when it fails or runs out of time."""
+    import shutil, tempfile   # here: most calls never ask, and the hook starts on every command
+    home = tempfile.mkdtemp(prefix='leak-guard-')
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('GIT_', 'SSH_')) and k != 'XDG_CONFIG_HOME'}
+    env.update(HOME=home, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0',
+               GIT_CEILING_DIRECTORIES=os.path.dirname(home), GIT_NO_REPLACE_OBJECTS='1', GIT_GRAFT_FILE=os.devnull)
+    try:
+        r = subprocess.run(['git', 'ls-remote', '--heads', '--tags', url], cwd=home, env=env, capture_output=True,
+                           stdin=subprocess.DEVNULL, timeout=max(min(left() - 5, LS_REMOTE_TIME), 0.1))
+        return {x.split('\t', 1)[0] for x in r.stdout.decode('utf-8', 'replace').splitlines()} if not r.returncode \
+            else set()
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    finally:
+        shutil.rmtree(home, True)
 
 
 def push_args(args):
@@ -1049,11 +1117,13 @@ def push_args(args):
     return pos, opts
 
 
-def push_plan(args, where, sure=True):
+def push_plan(args, where, sure=True, plain=False):
     """What `git push ARGS` sends from `where`: (repo it goes to or None, [rev-list sources], [the --not side],
-    which tags' messages to read: a set of names or 'all'). None: it sends nothing (a delete, a dry run). The repo
-    is None (not known) unless `sure` (the push is a plain command, see plain()) and every URL the remote has, as
-    git rewrites them, is the same plain GitHub repo; a URL given to the push counts only with no url rewrite set."""
+    which tags' messages to read: a set of names or 'all', the URL to ask what it has or None). None: it sends
+    nothing (a delete, a dry run). The repo is None (not known) unless `sure` (the push is a plain command, see
+    plain()) and every URL the remote has, as git rewrites them, is the same plain GitHub repo; a URL given to the
+    push counts only with no url rewrite set. The URL to ask: the GitHub repo every URL is (whoever runs the
+    command: anyone may read what it lists), else, for a `plain` push, the one folder on this machine it writes to."""
     pos, opts = push_args(args)
     if opts & {'-d', '--delete', '-n', '--dry-run'}:
         return None
@@ -1069,6 +1139,7 @@ def push_plan(args, where, sure=True):
     given = bool(specs)
     if remote in names:
         repo, known = remote_target(where, cfg, remote), [f'--remotes={remote}']
+        urls = git(where, 'remote', 'get-url', '--push', '--all', remote).split()
         specs = specs or cfg.get(f'remote.{remote.lower()}.push') or []
         if not given and on(cfg, f'remote.{remote.lower()}.mirror'):
             opts.add('--mirror')
@@ -1076,6 +1147,9 @@ def push_plan(args, where, sure=True):
         same = [r for r in names if remote in remote_urls(cfg, r)]
         repo = None if rewrites(cfg) else remote_repo(remote)
         known = [f'--remotes={same[0]}'] if same else ['--remotes']
+        urls = [] if rewrites(cfg) else [remote]
+    dest = PUBLIC_URL.format(repo) if repo else urls[0] if (sure or plain) and len(urls) == 1 and (
+        urls[0].startswith('file:///') or os.path.isabs(urls[0])) else None
     repo = repo if sure else None
     if on(cfg, 'push.followtags') and '--no-follow-tags' not in opts:
         opts.add('--follow-tags')
@@ -1113,61 +1187,190 @@ def push_plan(args, where, sure=True):
     if '--follow-tags' in opts and tags != 'all':
         # the annotated tags that point into what it pushes; which of them the remote has is not known here
         tags = ('reachable', sources, tags)
-    return repo, sources, known, tags
+    return repo, sources, known, tags, dest
 
 
 def on(cfg, key):
     return (cfg.get(key) or [''])[-1].lower() in ('true', 'yes', 'on', '1')
 
 
-def push_reason(where, args, pats, sure=True):
+def push_reason(where, args, pats, sure=True, plain=False):
     """Why this push may not run, or None."""
+    landing = ''   # added to a refusal for size or time of a push of many commits when no public repo is listed
     try:
-        plan = push_plan(args, where, sure)
+        plan = push_plan(args, where, sure, plain)
         if plan is None:
             return None
-        repo, sources, known, tags = plan
+        repo, sources, known, tags, dest = plan
         if not guarded(repo):
             return None
-        span = [*sources, '--not', *known, '--']
-        meta = git(where, 'log', '--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x01', *span)
+        # span: the commits it sends; tip ids go on stdin (feed), as `^id` lines: a landing lists a thousand
+        span, public, feed = [*sources, '--stdin', '--not', *known, '--'], [], b''
+        if int(git(where, 'rev-list', '--count', *span, data=feed) or 0) > PUBLIC_AFTER:
+            if public_repo_list():
+                public = public_tips(where)   # a big push (a landing): what public repos have is not read
+                feed = ''.join(f'^{t}\n' for t in public).encode()
+            else:
+                landing = LANDING
+        meta = git(where, 'log', '--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x01', *span, data=feed)
         sent = set()
         for entry in filter(str.strip, meta.split('\x01')):
             sha, *fields = entry.strip('\n').split('\x00')
             sent.add(sha)
-            n = pats.first('\n'.join(fields))
+            # a \x01 byte in a message splits an entry: a piece that does not start with a commit id is read whole
+            whole = re.fullmatch(r'[0-9a-f]{40,64}', sha)
+            n = pats.first('\n'.join(fields) if whole else entry)
             if n:
-                return (f'commit {sha[:12]} (its message, author or committer) matches line {n} of the pattern '
-                        f'file{FETCH}')
+                return (f'commit {sha[:12] if whole else "(one with a control byte in its message)"} (its message, '
+                        f'author or committer) matches line {n} of the pattern file{FETCH}')
+        del meta   # a landing's messages run to tens of MB: not held while its files are read
         why = tag_reason(where, tags, pats)
         if why:
             return why
         # every path a commit adds, also a binary or empty file and a rename's new name, and what a merge adds
         # itself (--cc: what differs from all its parents)
         names = git(where, 'log', '--no-renames', '--diff-filter=d', '--cc', '--name-only', '--format=%x01%H',
-                    *span) if sent else ''
-        diff = git(where, 'log', '-p', '--cc', '--no-ext-diff', '--no-textconv', '--no-color', '--format=%x01%H',
-                   *span) if sent else ''
+                    *span, data=feed) if sent else ''
+        for chunk in names.split('\x01'):
+            sha, _, rest = chunk.partition('\n')
+            n = pats.first(rest)
+            if n:
+                return f'commit {sha[:12]} adds a file path that matches line {n} of the pattern file'
+        del names
+        def proven():   # asked only on the exact walk: the one network call of a push
+            return sorted({*public, *(present(where, advertised(dest)) if dest else [])})
+        return blob_reason(where, (span, feed), proven, pats, landing) if sent else None
     except subprocess.TimeoutExpired:
-        return (f'the commits to push could not be read within {BUDGET:g} s; push fewer at once (one commit this '
-                f'big: the owner pushes it){FETCH}')
+        return (f'the commits to push could not be read within {BUDGET:g} s; push in parts, oldest first (`git push '
+                '<remote> <older sha>:refs/heads/<branch>`, then the rest: what one part sends is known to the next), '
+                f'or `git fetch` the refs the remote already has{FETCH}{landing}')
     except (OSError, RuntimeError) as e:
         return f'the commits to push could not be read ({e}); run the push where `git log` works'
-    for chunk in names.split('\x01'):
-        sha, _, rest = chunk.partition('\n')
-        n = pats.first(rest)
-        if n:
-            return f'commit {sha[:12]} adds a file path that matches line {n} of the pattern file'
-    if len(diff.encode()) > SETTINGS['maxPushBytes']:
-        return (f'the commits to push hold more than {SETTINGS["maxPushBytes"]} bytes of changes; push fewer at once '
-                f'(one commit this big: the owner pushes it){FETCH}')
-    for chunk in diff.split('\x01'):
-        sha, _, rest = chunk.partition('\n')
-        added = '\n'.join(x.lstrip('+ ') if x.startswith('++') else x[1:] for x in rest.split('\n')
-                          if x.startswith('+'))
-        n = pats.first(added)
+
+
+def blob_reason(where, span, proven, pats, landing=''):
+    """What the commits add, read as the files (blobs) they send: each new blob once, none the remote or a known
+    tip has already. `rev-list --objects ... --not` drops only what the edge commits hold: after a rebase the old
+    tip is no edge, so every file version of the rebased commits is listed again. When that list is big (or names
+    an object this clone lacks), the guard walks once all that the proven tips reach (proven(): the tips the
+    destination itself lists to anyone, and the public tips; never a tracking ref by its name, which a stale or
+    hand-written ref fakes) and keeps only what they do not reach. Every blob is read, a binary one too, each
+    distinct pair of adjacent lines once. A blob that matches is then checked the precise way: the lines its commits
+    add (`git log -p --cc --find-object`), so text a file already had on the remote (a line next to a changed one)
+    refuses nothing. span: (the rev-list words, their stdin)."""
+    listed = git(where, 'rev-list', '--objects', '--no-object-names', '--missing=print', *span[0],
+                 data=span[1]).split()
+    missing = {x[1:] for x in listed if x.startswith('?')}
+    ids = [x for x in listed if not x.startswith('?')]
+    out_of_time()
+    kinds = git(where, 'cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)',
+                data='\n'.join(ids).encode() + b'\n').split('\n') if ids else []
+    sizes = {}
+    for line in filter(None, kinds):
+        oid, kind, size = (line.split(' ') + ['', ''])[:3]
+        if kind == 'blob':
+            sizes[oid] = int(size)
+        elif kind not in ('commit', 'tree', 'tag'):   # `missing`: never skipped unread
+            return f'the guard cannot read object {oid[:12]} the push sends ({kind or "no answer"}){FETCH}'
+    del listed, ids, kinds   # a landing's object lists are tens of MB: not held through the walk and the read
+    if missing or sum(sizes.values()) > min(EXACT_AFTER, SETTINGS['maxPushBytes']):
+        out_of_time()
+        tips = proven()
+        walk = git(where, 'rev-list', '--objects', '--no-object-names', '--missing=print', '--stdin', '--',
+                   data=''.join(f'{t}\n' for t in tips).encode()) if tips else ''
+        have = {x.lstrip('?') for x in walk.split()}
+        del walk
+        if missing - have:
+            return (f'the push sends {len(missing - have)} object(s) this clone does not have (a partial clone), so '
+                    f'the guard cannot read them; fetch them, or push from a full clone{FETCH}')
+        sizes = {oid: n for oid, n in sizes.items() if oid not in have}
+        del have
+    for oid, n in sizes.items():
+        if n > MAX_BLOB:
+            return (f'the push sends a file of {n} bytes (blob {oid[:12]}), bigger than the guard reads '
+                    f'({MAX_BLOB}): not scanned, too big. The owner pushes it{FETCH}{landing}')
+    too_big = (f'the commits to push hold more than {SETTINGS["maxPushBytes"]} bytes of new text; push fewer at once '
+               f'(one commit this big: the owner pushes it){FETCH}{landing}')
+    if sum(sizes.values()) > VERSIONS_PER_BYTE * SETTINGS['maxPushBytes']:
+        return too_big
+    blobs = list(sizes)
+    del sizes
+    out_of_time()
+    data = git(where, 'cat-file', '--batch', data='\n'.join(blobs).encode() + b'\n', raw=True) if blobs else b''
+    bodies, at = {}, 0   # oid: (start, end) in data, never a copy
+    while at < len(data):
+        head_end = data.index(b'\n', at)
+        oid, _, size = data[at:head_end].decode().split(' ')
+        bodies[oid] = (head_end + 1, head_end + 1 + int(size))   # a binary blob is read too: text after an
+        at = head_end + 1 + int(size) + 1                         # early NUL byte, metadata of a picture
+    # A rebased series holds many versions of one file that share most lines: each distinct pair of adjacent lines
+    # is read once, its two lines kept next to each other, so a pattern across a line break (`re:first\s+last`; git
+    # log -p joined a commit's added lines too) is still found. What counts against maxPushBytes: distinct lines.
+    # The pairs are matched CHUNK bytes at a time, cut at a line end, the last line again first in the next chunk.
+    seen, pairs, chunk, held, size, hit = set(), set(), [], 0, 0, False
+    for start, end in bodies.values():
+        prev, kept = b'', False
+        for line in data[start:end].split(b'\n'):
+            if line not in seen:
+                seen.add(line)
+                size += len(line) + 1
+            pair = prev + b'\n' + line
+            if pair in pairs:
+                kept = False
+            else:
+                pairs.add(pair)
+                if not hit:
+                    if not kept:
+                        chunk.append(prev)
+                        held += len(prev) + 1
+                    chunk.append(line)
+                    held += len(line) + 1
+                    if held > CHUNK:
+                        out_of_time()
+                        hit = bool(pats.first(b'\n'.join(chunk).decode('utf-8', 'replace')))
+                        chunk, held = chunk[-1:], len(chunk[-1]) + 1
+                kept = True
+            prev = line
+    del seen, pairs
+    if size > SETTINGS['maxPushBytes']:
+        return too_big
+    out_of_time()
+    if not hit and not pats.first(b'\n'.join(chunk).decode('utf-8', 'replace')):
+        return None
+    del chunk
+    for oid, (start, end) in bodies.items():   # a match: find its blob and check the lines its commits add
+        out_of_time()
+        why = pats.first(data[start:end].decode('utf-8', 'replace')) and added_match(where, span, oid, pats)
+        if why:
+            return why
+    return None
+
+
+def added_match(where, span, oid, pats):
+    """The refusal when a line the push's commits add to blob `oid` matches, or when the guard cannot find the
+    commit that makes the blob, or git shows its change as binary (it is then refused: never let text through
+    unread); else None. `--text`: a `-diff` or `binary` gitattribute must not hide the lines."""
+    diff = git(where, 'log', '-p', '--text', '--cc', '--full-index', '--no-ext-diff', '--no-textconv', '--no-color',
+               f'--find-object={oid}', '--format=%x01%H', *span[0], data=span[1])
+    found, added = False, {}
+    sha = ''
+    for x in diff.split('\n'):   # line by line: a \x01 byte inside an added line (binary text) splits nothing
+        if x.startswith('\x01'):
+            sha = x[1:]
+        elif x.startswith('index ') and f'..{oid}' in x:
+            found = True
+        elif x.startswith('+'):
+            added.setdefault(sha, []).append(x.lstrip('+ ') if x.startswith('++') else x[1:])
+    for sha, lines in added.items():
+        n = pats.first('\n'.join(lines))
         if n:
             return f'commit {sha[:12]} adds a line or a file path that matches line {n} of the pattern file{FETCH}'
+    if found and any(x.startswith('Binary files') for x in diff.split('\n')):
+        return (f'a file the push sends (blob {oid[:12]}) matches the pattern file and git shows its change only as '
+                f'binary; push it without the attribute that hides it{FETCH}')
+    if not found:
+        return (f'a file the push sends (blob {oid[:12]}) matches the pattern file and the guard cannot find the '
+                f'commit that adds it; push in parts or fetch first{FETCH}')
     return None
 
 
@@ -1183,7 +1386,13 @@ def tag_reason(where, tags, pats):
     text = git(where, 'for-each-ref', 'refs/tags', '--format=%(objecttype)%00%(refname)%00%(*objectname)%00'
                '%(taggername) %(taggeremail)%00%(contents)%01')
     for entry in filter(str.strip, text.split('\x01')):
-        kind, ref, target, *fields = entry.strip('\n').split('\x00')
+        parts = entry.strip('\n').split('\x00')
+        if len(parts) < 4 or not parts[1].startswith('refs/tags/'):   # a \x01 byte in a tag message split it
+            n = pats.first(entry)
+            if n:
+                return f'a tag message or tagger matches line {n} of the pattern file'
+            continue
+        kind, ref, target, *fields = parts
         short = ref[len('refs/tags/'):]
         if kind == 'tag' and (named == 'all' or ref in named or short in named or (reach and target in reach)):
             n = pats.first('\n'.join(fields))
@@ -1331,7 +1540,7 @@ def decide(cmd, cwd, pats):
                     'runs (a name built from a variable, a folder changed by pushd or cd "$VAR", a file the same '
                     'command writes, or no such file).' + UNREAD)
     moved = moves(segs)
-    for (base, args, _), (st, plan) in zip(pushes, states):
+    for (base, args, alone_sure), (st, plan) in zip(pushes, states):
         if st == 'skip':
             continue
         if base is None:
@@ -1340,7 +1549,7 @@ def decide(cmd, cwd, pats):
                     'sends cannot be read; push from a plain `cd DIR &&` at the start, or `git -C DIR`.')
         if 'moved' in moved or ('fetch' in moved and tracking(base, plan)):
             return MOVED
-        why = push_reason(base, args, pats, sure=False)
+        why = push_reason(base, args, pats, sure=False, plain=alone_sure is True)
         if why:
             return NOT_SURE if st == 'alone' and 'matches line' in why else why + f' ({pats.path}).'
     return None

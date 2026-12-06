@@ -23,17 +23,28 @@ class Patterns:
     """rows: [(line number, compiled pattern)]; problem: why the file cannot be used whole (a line that is no valid
     pattern, a file that cannot be read), or None; present: whether there is a file at all."""
 
-    def __init__(self, rows=(), problem=None, present=False, path=''):
+    def __init__(self, rows=(), problem=None, present=False, path='', needles=None):
         self.rows, self.problem, self.present, self.path = list(rows), problem, present, path
+        self.needles = needles or {}   # {line number: folded text} of a plain pattern: a fast check first
 
     def first(self, text):
-        """The line number of the first pattern found in text, or None."""
+        """The line number of the first pattern found in text, or None. A plain pattern is looked for as folded
+        text first (a substring check, hundreds of times faster than the case-blind regex), and only where it
+        occurs does its regex decide."""
         if not text:
             return None
+        folded = fold(text) if self.needles else ''
         for n, rx in self.rows:
-            if rx.search(text):
+            needle = self.needles.get(n)
+            if (needle is None or needle in folded) and rx.search(text):
                 return n
         return None
+
+
+def fold(text):
+    """Text as the fast check compares it: every pair of letters `re.I` takes as one folds to the same text (a
+    dotted capital I and a dotless i fold to two letters or none, so they become i first)."""
+    return text.replace('\u0130', 'i').replace('\u0131', 'i').casefold()
 
 
 def plain(text):
@@ -47,7 +58,7 @@ def plain(text):
 
 
 def parse(text, path=''):
-    rows, bad = [], []
+    rows, bad, needles = [], [], {}
     for n, line in enumerate(text.splitlines(), 1):
         s = line.strip()
         if not s or s.startswith('#'):
@@ -58,12 +69,14 @@ def parse(text, path=''):
             continue
         try:
             rows.append((n, re.compile(s[3:].strip() if regex else plain(s), re.I)))
+            if not regex:
+                needles[n] = fold(s)
         except re.error:
             bad.append(n)
     problem = None
     if bad:
         problem = 'line ' + ', '.join(map(str, bad)) + ' of the pattern file is no valid pattern'
-    return Patterns(rows, problem, True, path)
+    return Patterns(rows, problem, True, path, needles)
 
 
 def load(path):

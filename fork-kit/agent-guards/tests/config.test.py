@@ -122,6 +122,9 @@ class Load(unittest.TestCase):
             'capacityPipe': [{'commands': []}, {'commands': ['a b']}, {'commands': ['/bin/x']}, {'commands': 'x'}],
             'bgGuard': [{'skipSessionsFiles': ['rel']}, {'skipSessionsFiles': ['']}, {'maxBlocks': -1}],
             'agentSlots': [{'processName': 'a b'}, {'maxAlive': 0}, {'queue': 'QUEUE.md'}],
+            # a public repo is one exact owner/name: never a glob or a ref name, and an old knownRefs is not read
+            'leakGuard': [{'publicRepos': ['refs/heads/*']}, {'publicRepos': ['o/*']}, {'publicRepos': ['*']},
+                          {'publicRepos': ['o/up\n']}, {'publicRepos': 'o/up'}, {'knownRefs': ['refs/remotes/*']}],
         }
         for hook, sections in bad.items():
             for s in sections:
