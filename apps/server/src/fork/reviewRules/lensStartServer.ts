@@ -50,6 +50,7 @@ import {
   READING_PAUSE,
 } from "./lensArmRerun.ts";
 import { planLensReport } from "./lensReport.ts";
+import { lensRepoOf, noLensRepoMessage } from "./lensRepo.ts";
 import { makeRoundRunner, type RoundPullWorld } from "./roundRun.ts";
 import * as RoundSends from "./roundSends.ts";
 import type { LensStartChild } from "./lensStart.ts";
@@ -396,9 +397,10 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
     readonly waitForCi?: LensStartWorld["waitForCi"];
   }) {
     const settings = yield* settingsService.getSettings.pipe(Effect.option);
-    const value = Option.isSome(settings)
-      ? resolveProjectSettings(settings.value, args.projectId).settings.reviewRules
+    const resolved = Option.isSome(settings)
+      ? resolveProjectSettings(settings.value, args.projectId)
       : undefined;
+    const value = resolved?.settings.reviewRules;
     const rules = effectiveReviewRules(value ?? undefined);
     const project = Option.flatten(yield* projects.getShell(args.projectId).pipe(Effect.option));
     const shell = yield* threads
@@ -409,12 +411,21 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       ? (project.value.repositoryIdentity ??
         (root === null ? null : yield* enrichment.readRepositoryIdentity(root)))
       : null;
-    const repo =
+    const remote =
       identity?.provider === "github" && identity.owner !== undefined && identity.name !== undefined
         ? `${identity.owner}/${identity.name}`
         : null;
+    // One lookup for lens_start, lens_report and lens_arm (lensRepo.ts).
+    const found = lensRepoOf(remote, resolved?.overrides.reviewRules);
+    if (found.ignoredSetting !== null) {
+      yield* Effect.logWarning(
+        `review rules: project ${args.projectId} names repo ${found.ignoredSetting}, but its workspace remote is ${remote}: the remote is used`,
+      );
+    }
+    const repo = found.repo;
     const cwd = root ?? ".";
-    const checkoutDir = shell?.worktreePath ?? root;
+    // A repo named by the setting is not the workspace's: the workspace is no checkout of it.
+    const checkoutDir = found.source === "setting" ? null : (shell?.worktreePath ?? root);
 
     const readPull = Effect.fn("LensStartServer.readPull")(function* (number: number) {
       if (repo === null) return null;
@@ -724,10 +735,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       reason,
     });
     if (world.repo === null) {
-      return refused(
-        null,
-        "this thread's project has no GitHub repository lens_report can post to",
-      );
+      return refused(null, noLensRepoMessage("lens_report", "post to"));
     }
     const repo = world.repo;
     /** The stored children as the report read them: the reporter's parent, and the lens children to leave out. */

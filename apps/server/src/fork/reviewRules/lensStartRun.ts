@@ -23,6 +23,7 @@ import {
 } from "./lensStart.ts";
 import type { PacingTie } from "../pacingExemption.ts";
 import type { ReviewBlock } from "./plan.ts";
+import { noLensRepoMessage } from "./lensRepo.ts";
 import { reviewBlockProblems } from "./reviewConfig.ts";
 
 /** One comment, review or inline review comment as GitHub gave it, in the gate's list order. */
@@ -472,9 +473,7 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
     ]);
   }
   if (world.repo === null) {
-    return refusedResult(request.pr, null, [
-      "this thread's project has no GitHub repository lens_start can read (its remote)",
-    ]);
+    return refusedResult(request.pr, null, [noLensRepoMessage("lens_start", "read")]);
   }
   const repo = world.repo;
   const read = yield* readPlan(world, request, repo).pipe(

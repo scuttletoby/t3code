@@ -61,6 +61,14 @@ const isRepoRelativePath = (path: string): boolean =>
   !path.split(/[\\/]/u).includes("..") &&
   !/[\u0000-\u001f\u007f]/u.test(path);
 
+/** A GitHub repository as `owner/name`: nothing else (no URL, host, spaces or `..`). */
+export const ReviewRulesRepo = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/u),
+  Schema.makeFilter((repo: string) => !repo.endsWith("/.") && !repo.endsWith("/.."), {
+    expected: "a GitHub repository as owner/name",
+  }),
+);
+
 const ReviewRulesFields = {
   preset: ReviewRulesPreset,
   runner: Schema.optionalKey(ReviewRunner),
@@ -90,6 +98,11 @@ const ReviewRulesFields = {
   reportMaxChars: Schema.optionalKey(
     Schema.Int.check(Schema.isBetween({ minimum: 1000, maximum: 65000 })),
   ),
+  /**
+   * The GitHub repository (`owner/name`) the lens tools act on when the project's workspace has no
+   * GitHub remote. Read only from a project's own value, never the server's; a remote wins.
+   */
+  repo: Schema.optionalKey(ReviewRulesRepo),
 };
 
 /** As the settings file holds it: `preset` defaults to `recommended`, as the writer saves sparse. */

@@ -29,6 +29,7 @@ import {
   type HeadCheckWorld,
   type HeadChecksDone,
 } from "./lensArmRerun.ts";
+import { noLensRepoMessage } from "./lensRepo.ts";
 import { sameLogin } from "./lensStart.ts";
 import { planRoundStep, roundCiOf } from "./roundStep.ts";
 import {
@@ -514,7 +515,7 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
   if (world.repo === null) {
     return result("refused", {
       code: "repo",
-      next: "Nothing armed: this thread's project has no GitHub repository lens_arm can read.",
+      next: `Nothing armed: ${noLensRepoMessage("lens_arm", "read")}.`,
     });
   }
   if (yield* world.callerDelegated) {

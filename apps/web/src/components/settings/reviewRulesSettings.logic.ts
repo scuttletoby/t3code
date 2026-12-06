@@ -49,6 +49,7 @@ const FIELD_LABELS: Readonly<Record<string, string>> = {
   minors: "Small findings",
   configPath: "Repository config",
   reportMaxChars: "Longest report",
+  repo: "GitHub repository",
 };
 
 /** The fields a stored value writes out besides `preset`, in the panel's order. */
@@ -161,6 +162,17 @@ export function effectiveReviewRulesRows(
       value: `${effective.reportMaxChars} characters`,
       fromPreset: !own("reportMaxChars"),
     },
+    // Only a project's own value names one; the lens tools use it when the workspace has no GitHub remote.
+    ...(value.repo === undefined
+      ? []
+      : [
+          {
+            key: "repo",
+            label: "GitHub repository (when the workspace has no GitHub remote)",
+            value: value.repo,
+            fromPreset: false,
+          },
+        ]),
   ];
 }
 

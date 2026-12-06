@@ -66,6 +66,11 @@ const BAD: ReadonlyArray<readonly [string, unknown]> = [
   ["a drive path", { ...ON, configPath: "C:\\pr-queue.json" }],
   ["a report cap too large", { ...ON, reportMaxChars: 70000 }],
   ["a report cap that is not whole", { ...ON, reportMaxChars: 1500.5 }],
+  // The lens tools' repo (projects without a GitHub remote): only `owner/name`.
+  ["an empty repo", { ...ON, repo: "" }],
+  ["a repo given as a URL", { ...ON, repo: "https://github.com/owner/name" }],
+  ["a repo without an owner", { ...ON, repo: "name" }],
+  ["a repo that leaves its owner", { ...ON, repo: "owner/.." }],
   ["a bare string", "recommended"],
   ["null", null],
   ["an array", []],
@@ -93,6 +98,12 @@ describe("reviewRules in the settings file", () => {
       preset: "recommended",
       stateQuestion: QUESTION,
     });
+    expect(decodeServer({ reviewRules: { ...ON, repo: "Owner-1/my.repo_x" } }).reviewRules).toEqual(
+      {
+        ...ON,
+        repo: "Owner-1/my.repo_x",
+      },
+    );
     expect(
       decodeServer({ reviewRules: { preset: "off", stateQuestion: QUESTION } }).reviewRules,
     ).toEqual({

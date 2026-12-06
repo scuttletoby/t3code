@@ -56,8 +56,14 @@ const output = (answer: Answer) =>
     ...answer,
   }) as ProcessRunner.ProcessRunOutput;
 
+/** The project as ProjectService gives it, and the settings file: a GitHub remote and rules on by default. */
+interface SceneSetup {
+  readonly project?: Record<string, unknown>;
+  readonly settings?: Record<string, unknown>;
+}
+
 /** The server's dependencies, with `gh`/`git` answered by `script` and thread shells by `shells`. */
-const scene = (script: { current: Script }, shells: Map<string, unknown>) =>
+const scene = (script: { current: Script }, shells: Map<string, unknown>, setup: SceneSetup = {}) =>
   Layer.mergeAll(
     Layer.mock(ProcessRunner.ProcessRunner)({
       // A few turns before each answer, as a real process takes: two calls at once interleave.
@@ -82,23 +88,35 @@ const scene = (script: { current: Script }, shells: Map<string, unknown>) =>
     Layer.mock(ProjectService.ProjectService)({
       getShell: () =>
         Effect.succeed(
-          Option.some({
-            workspaceRoot: "/nowhere/repo",
-            repositoryIdentity: { provider: "github", owner: "owner", name: "repo" },
-          }) as never,
+          Option.some(
+            setup.project ?? {
+              workspaceRoot: "/nowhere/repo",
+              repositoryIdentity: { provider: "github", owner: "owner", name: "repo" },
+            },
+          ) as never,
         ),
     }),
-    Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({}),
-    ServerSettingsService.layerTest({ reviewRules: { preset: "recommended" } } as never),
+    Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+      // A workspace with no remote: no identity.
+      readRepositoryIdentity: () => Effect.succeed(null),
+    }),
+    ServerSettingsService.layerTest(
+      (setup.settings ?? { reviewRules: { preset: "recommended" } }) as never,
+    ),
     ServerConfig.layerTest(process.cwd(), { prefix: "lens-start-server-" }),
   );
 
-const make = (script: Script, shells = new Map<string, unknown>(), rounds?: LensStartRounds) => {
+const make = (
+  script: Script,
+  shells = new Map<string, unknown>(),
+  rounds?: LensStartRounds,
+  setup?: SceneSetup,
+) => {
   const current = { current: script };
   return {
     current,
     // The scene lives for the caller's scope: its temp folder goes after the server's work ends, never before it.
-    server: Layer.build(scene(current, shells)).pipe(
+    server: Layer.build(scene(current, shells, setup)).pipe(
       Effect.flatMap((services) =>
         makeLensStartServer(rounds).pipe(Effect.provideContext(services)),
       ),
@@ -172,6 +190,60 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
         assert.strictEqual(yield* folders, before, "the folder is gone once the scope closes");
       }),
   );
+
+  describe("the repo the lens tools act on", () => {
+    const NO_REMOTE = { workspaceRoot: "/nowhere/notes" };
+    const projectRules = (reviewRules: unknown) => ({
+      reviewRules: { preset: "recommended" },
+      projectSettingsOverrides: { [PROJECT]: { reviewRules } },
+    });
+    const repoOf = (setup: SceneSetup) =>
+      Effect.gen(function* () {
+        const asked: Array<ReadonlyArray<string>> = [];
+        const world = yield* worldOf(
+          yield* make(
+            (command, args) => {
+              asked.push([command, ...args]);
+              return { stdout: "" };
+            },
+            undefined,
+            undefined,
+            setup,
+          ).server,
+        );
+        yield* world.checkout(HEAD);
+        return { repo: world.repo, gitAsked: asked.some((call) => call[0] === "git") };
+      });
+
+    it.effect("the workspace remote, even when the project's setting names another repo", () =>
+      Effect.gen(function* () {
+        const found = yield* repoOf({
+          settings: projectRules({ preset: "recommended", repo: "other/x" }),
+        });
+        assert.deepStrictEqual(found, { repo: "owner/repo", gitAsked: true });
+      }),
+    );
+
+    it.effect("no remote: the project's own repo, and the workspace is no checkout of it", () =>
+      Effect.gen(function* () {
+        const found = yield* repoOf({
+          project: NO_REMOTE,
+          settings: projectRules({ preset: "recommended", repo: "code-owner/code" }),
+        });
+        assert.deepStrictEqual(found, { repo: "code-owner/code", gitAsked: false });
+      }),
+    );
+
+    it.effect("no remote and no project repo: none (a server-wide repo is not used)", () =>
+      Effect.gen(function* () {
+        const found = yield* repoOf({
+          project: NO_REMOTE,
+          settings: { reviewRules: { preset: "recommended", repo: "server/wide" } },
+        });
+        assert.strictEqual(found.repo, null);
+      }),
+    );
+  });
 
   it.effect("reads a file at the base ref; a 404 is a missing file, other failures refuse", () =>
     Effect.gen(function* () {
