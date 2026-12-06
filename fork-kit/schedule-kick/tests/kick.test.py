@@ -25,6 +25,9 @@ R1, R2 = 'example-owner/app', 'example-owner/tools'
 
 class Temp(unittest.TestCase):
     def setUp(self):
+        # The folders below get the host's umask; at 002 the fake gh-as folder is group-writable and kick (rightly)
+        # refuses it. Fix the umask so the result does not depend on the host.
+        self.addCleanup(os.umask, os.umask(0o022))
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='schedule-kick-test-'))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.state_dir = os.path.join(self.tmp, 'state')
