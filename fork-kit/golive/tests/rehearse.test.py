@@ -1966,6 +1966,29 @@ class FeaturesOff(Base):
                     self.m.write('policy.json', text)
                     self.failed('cannot be read')
 
+    def test_settings_the_target_cannot_read_fail_before_any_server(self):
+        # The off value would replace the bad one: the file reads again, and R4 would pass what the live home fails.
+        self.mode(fx.TARGET, defaultOn=DEFAULT_ON)
+        text = json.dumps({'providerInstances': INSTANCES, 'waitFor': {'maxPerThread': 0}})
+        self.with_settings(text)
+        self.assertIn('maxPerThread', self.failed('would use its defaults', copy_dir=self.copy_dir))
+        self.assertNotIn(('serve', 'started'), self.steps())
+        with open(self.clone_settings()) as f:
+            self.assertEqual(f.read(), text, 'left as it was')
+
+    def test_settings_the_target_cannot_read_after_the_write_fail_before_any_server(self):
+        # A build that refuses a value the kit wrote would run with its defaults: everything on.
+        real, reports = rehearse._report, []
+
+        def report(p):
+            reports.append(real(p))
+            if len(reports) == 2:
+                reports[-1]['settings']['parseWarning'] = 'no worktreeCleanup here'
+            return reports[-1]
+        with mock.patch.object(rehearse, '_report', report):
+            self.failed('no worktreeCleanup here')
+        self.assertNotIn(('serve', 'started'), self.steps())
+
     def test_the_settings_are_never_written_through_a_link_nor_blocked_by_a_leftover(self):
         # A link put at the temporary file's old name after R0, and (next run) a file of that name in the copy itself.
         target, real = self.m.write('outside.json', 'not the clone'), rehearse._r0_clone

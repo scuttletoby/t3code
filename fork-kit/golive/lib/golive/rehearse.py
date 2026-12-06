@@ -651,6 +651,16 @@ def _no_policy_acts():
                      'for the rehearsal; nothing ran on the clone')
 
 
+def _settings_read(p, report):
+    """Failed when the target cannot read the clone's settings.json: its server would use the defaults instead, with
+    features and scripts on again; and a value the kit writes over the bad one would hide it from R4."""
+    settings = report.get('settings') if isinstance(report.get('settings'), dict) else {}
+    if settings.get('parseWarning') is not None:
+        raise Failed(f'R3: the target cannot read the settings.json of the clone and would use its defaults '
+                     f'({settings["parseWarning"]}): correct it in the live home and take a new copy; nothing ran on '
+                     f'{p["home"]}')
+
+
 def _write_settings(path, settings):
     """Replaces the clone's settings.json. The temporary file is a new one under a name of its own (mkstemp: O_EXCL,
     O_NOFOLLOW), so a link is never written through and one a killed run left never blocks; the next run's clone is
@@ -674,6 +684,7 @@ def _features_off(p, before):
     if on is None:
         raise Failed('R3: the report on the clone has no fork.featuresOn list: the rehearsal cannot tell whether '
                      'its server would act; nothing ran on it')
+    _settings_read(p, before)
     _no_policy_acts()
     facts = {'featuresOn': on, 'where': live.features_on(fork), 'switchedOff': [], 'alwaysOff': []}
     path = os.path.join(p['home'], 'userdata', 'settings.json')
@@ -697,6 +708,7 @@ def _features_off(p, before):
     facts['alwaysOff'] = _always_off(settings)
     _write_settings(path, settings)
     after = _report(p)
+    _settings_read(p, after)
     still = live.features_list(after.get('fork') if isinstance(after.get('fork'), dict) else {})
     if still != []:
         unknown = [name for name in still or [] if name not in FEATURE_OFF]
