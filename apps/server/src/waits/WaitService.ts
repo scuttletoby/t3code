@@ -4,7 +4,7 @@
  * except by list and cancel, which never repair. A cancel between a judge and its apply wins. A
  * message's id is written before its first send, so a retry after a crash finds it again.
  */
-import type { ProjectId, ServerSettings, ThreadId } from "@t3tools/contracts";
+import type { ForkSupervisorDryRun, ProjectId, ServerSettings, ThreadId } from "@t3tools/contracts";
 import {
   type WaitCancelResult,
   type WaitForInput,
@@ -65,6 +65,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import { rowsFor } from "../fork/supervise/dryRun.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import type { SlotGate, SlotGrant } from "../slots/SlotGate.ts";
 import type { WaitDelivery, WaitDeliveryResult } from "./WaitDelivery.ts";
@@ -441,6 +442,8 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
   readonly slots?: SlotGate["Service"];
   /** Fork (review rules): runs a wait's `action`; without it such a wait is held, never sent half. */
   readonly action?: WaitAction;
+  /** Fork (supervisor, issue 1627): the supervisor's last dry run, for `wait_list`; none without it. */
+  readonly supervisor?: Effect.Effect<ForkSupervisorDryRun | undefined>;
 }) {
   const onChange = input.onChange ?? Effect.void;
   const settingsService = yield* ServerSettingsService;
@@ -1035,9 +1038,23 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
     const usage =
       input.slots === undefined || !settings.agentSlots.enabled ? null : yield* input.slots.usage;
     const slotRule = input.slots === undefined ? null : yield* input.slots.observed;
+    const dryRun =
+      settings.waitFor.enabled && input.supervisor !== undefined
+        ? yield* input.supervisor
+        : undefined;
     const slots = {
       ...(usage === null ? {} : { slots: usage }),
       ...(slotRule === null ? {} : { slotRule }),
+      ...(dryRun === undefined
+        ? {}
+        : {
+            supervisor: rowsFor(
+              dryRun,
+              request.scope === "project"
+                ? { projectId: request.projectId }
+                : { threadId: request.threadId },
+            ),
+          }),
     };
     if (!loaded.ok) {
       return {

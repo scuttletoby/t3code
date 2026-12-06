@@ -210,6 +210,41 @@ describe("fleetActivityView", () => {
       "2 item files over 64 KB left out. 4 more queued, not listed.",
     );
   });
+
+  it("lists what the machine's supervisor would send about this project, would-send first", () => {
+    const row = (key: string, wouldSend: boolean, projects: ReadonlyArray<string>) => ({
+      kind: "ended_no_report" as const,
+      subject: "thread:writer",
+      evidence: `${key}: ended without a report.`,
+      key,
+      ticks: wouldSend ? 2 : 1,
+      wouldSend,
+      threads: ["writer"],
+      projects: [...projects],
+    });
+    const machine = (supervisor: FleetMachineInput["supervisor"]) =>
+      fleetActivityView({
+        open: { environmentId: here, threadId: ThreadId.make("lead") },
+        shells: SHELLS,
+        roles: ROLES,
+        machines: [{ environmentId: here, label: "home", online: true, supervisor }],
+      })?.machines[0]?.supervisor;
+    const shown = machine({
+      dryRun: true,
+      tickedAt: 0,
+      tick: 2,
+      unread: ["links"],
+      rows: [row("a", false, [game]), row("b", true, [game]), row("c", true, ["project-other"])],
+      silence: [],
+    });
+    expect(shown?.wouldSend).toBe(1);
+    expect(shown?.rows.map((entry) => [entry.key, entry.status])).toEqual([
+      ["b", "would send"],
+      ["a", "seen on 1 tick"],
+    ]);
+    expect(shown?.note).toBe("Not read on its last tick: links.");
+    expect(machine(undefined)).toBeUndefined();
+  });
 });
 
 describe("a task on an offline machine (fork issue 1599)", () => {

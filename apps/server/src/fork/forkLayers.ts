@@ -49,6 +49,7 @@ import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
 import * as RunRecorder from "./runRecords/RunRecorder.ts";
 import * as OutsideInputMarks from "./outsideInputMarks.ts";
 import * as SteerIn from "./steerIn.ts";
+import * as Supervisor from "./supervise/Supervisor.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
 import * as ThreadStarters from "./threadStarters.ts";
@@ -187,6 +188,9 @@ export const layerRoutes = Layer.mergeAll(
   ChildPullRequestWatch.layer,
   // Armed pull requests that cannot merge by themselves: their thread woken once per head and reason.
   ArmedSweep.layer,
+  // The supervisor in dry run (issue 1627): judges the wait graph every minute and writes what it
+  // would send for wait_list and the work panel; sends nothing. With server.waitFor.
+  Supervisor.layer,
 );
 
 /**

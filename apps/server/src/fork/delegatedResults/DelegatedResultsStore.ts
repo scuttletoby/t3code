@@ -9,6 +9,23 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
+/** A delegated task as the supervisor reads it (fork issue 1627): the columns, not the payload. */
+export interface SupervisedTaskRow {
+  readonly id: string;
+  readonly parent: string;
+  readonly child: string | null;
+  readonly remote?: {
+    readonly environmentId: string;
+    readonly threadId: string;
+    readonly runId?: string;
+  };
+  readonly status: string;
+  readonly delivery: string | null;
+  readonly result: boolean;
+  /** The prompt's start, where its role is named. */
+  readonly prompt: string | null;
+}
+
 export interface RemoteChildKey {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -44,6 +61,13 @@ export class DelegatedResultsStore extends Context.Service<
       threadId: ThreadId,
       messageIds: ReadonlyArray<string>,
     ) => Effect.Effect<ReadonlyMap<string, string> | null>;
+    /**
+     * Fork (supervisor, issue 1627): every delegated task that is open, still owes its result, or
+     * ended at or after `sinceIso`, in creation order. Null: unreadable now.
+     */
+    readonly supervisedTasks: (
+      sinceIso: string,
+    ) => Effect.Effect<ReadonlyArray<SupervisedTaskRow> | null>;
   }
 >()("t3/fork/delegatedResults/DelegatedResultsStore") {}
 
@@ -146,11 +170,78 @@ const make = Effect.gen(function* () {
           ),
         );
 
+  const supervisedTasks: DelegatedResultsStore["Service"]["supervisedTasks"] = (sinceIso) =>
+    sql<{
+      readonly id: string;
+      readonly parent: string;
+      readonly child: string | null;
+      readonly status: string;
+      readonly delivery: string | null;
+      readonly environment_id: string | null;
+      readonly remote_thread_id: string | null;
+      readonly remote_run_id: string | null;
+      readonly has_result: number;
+      readonly prompt: string | null;
+    }>`
+      SELECT
+        subagent_id AS id,
+        thread_id AS parent,
+        child_thread_id AS child,
+        status,
+        completion_delivery_state AS delivery,
+        json_extract(payload_json, '$.remoteChild.environmentId') AS environment_id,
+        json_extract(payload_json, '$.remoteChild.threadId') AS remote_thread_id,
+        json_extract(payload_json, '$.remoteChild.runId') AS remote_run_id,
+        json_type(payload_json, '$.result') = 'text' AS has_result,
+        substr(json_extract(payload_json, '$.prompt'), 1, 400) AS prompt
+      FROM orchestration_v2_projection_subagents
+      WHERE origin = 'app_owned'
+        AND (
+          status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
+          OR COALESCE(completion_delivery_state, '') IN ('pending', 'claimed', '')
+          OR COALESCE(completed_at, updated_at) >= ${sinceIso}
+        )
+      ORDER BY COALESCE(started_at, updated_at), subagent_id
+    `.pipe(
+      Effect.map((rows) =>
+        rows.flatMap((row): ReadonlyArray<SupervisedTaskRow> => {
+          const remote =
+            row.environment_id === null || row.remote_thread_id === null
+              ? undefined
+              : {
+                  environmentId: row.environment_id,
+                  threadId: row.remote_thread_id,
+                  ...(row.remote_run_id === null ? {} : { runId: row.remote_run_id }),
+                };
+          // isDelegatedTask: a child thread here or on a linked machine.
+          if (row.child === null && remote === undefined) return [];
+          return [
+            {
+              id: row.id,
+              parent: row.parent,
+              child: row.child,
+              ...(remote === undefined ? {} : { remote }),
+              status: row.status,
+              delivery: row.delivery,
+              result: row.has_result === 1,
+              prompt: row.prompt,
+            },
+          ];
+        }),
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("supervisor: delegated tasks cannot be read", { cause }).pipe(
+          Effect.as(null),
+        ),
+      ),
+    );
+
   return DelegatedResultsStore.of({
     parentsWithUnreadResults,
     remoteChildrenOf,
     sentIds,
     messageTexts,
+    supervisedTasks,
   });
 });
 

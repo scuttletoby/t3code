@@ -1,0 +1,366 @@
+/**
+ * Fork (supervisor step 4, fork issue 1627): the judge's snapshot from the records the server
+ * already keeps. Pure: Supervisor.ts reads the records (threads and runs, delegated tasks and their
+ * delivery state, the wait store, the PR watches, the links) and this maps them, so a test can give
+ * it plain data. Nothing here is registered by an agent; everything is read again each tick.
+ */
+import { parseTaskLabels } from "../runRecords/runRecord.ts";
+import {
+  taskWindow,
+  type LinkRecord,
+  type OtherTarget,
+  type ProgressSample,
+  type PullRequestRecord,
+  type ReceiptRecord,
+  type RunRecord,
+  type SupervisorSnapshot,
+  type TaskRecord,
+  type ThreadRecord,
+  type WaitRecord,
+} from "./judge.ts";
+
+/** A thread shell, as far as the judge needs it. */
+export interface SourceThread {
+  readonly id: string;
+  readonly projectId: string;
+  readonly archived: boolean;
+  /** Its newest run was stopped (the shell's `interrupted`): the wait service holds its messages. */
+  readonly stopped: boolean;
+}
+
+/** A run of a thread here, in start order per thread. */
+export interface SourceRun {
+  readonly id: string;
+  readonly thread: string;
+  /** Upstream's run status, `preparing` to `rolled_back`. */
+  readonly status: string;
+  /** The delegated task this run served (upstream's `delegatedTaskId`). */
+  readonly task: string | null;
+  /** The run stored a non-empty assistant message; only read for runs a report can be due on. */
+  readonly finalMessage: boolean;
+}
+
+/** A delegated task (upstream's subagent row, `isDelegatedTask`). */
+export interface SourceTask {
+  readonly id: string;
+  readonly parent: string;
+  /** The child thread here; null for a task on a linked machine. */
+  readonly child: string | null;
+  readonly remote?: {
+    readonly environmentId: string;
+    readonly threadId: string;
+    /** The run there; absent on rows older than its field. */
+    readonly runId?: string;
+  };
+  readonly status: string;
+  /** `completionDelivery.state`; null: no delivery state. */
+  readonly delivery: string | null;
+  /** The task stored a result text (a linked child's report). */
+  readonly result: boolean;
+  readonly prompt: string | null;
+}
+
+/** An open wait of the wait store. `pr`: `<repository>#<number>` when the wait names its repository. */
+export interface SourceWait {
+  readonly id: string;
+  readonly threadId: string;
+  readonly kind: "pr" | "file" | "unit" | "check" | "slot";
+  readonly pr?: string;
+}
+
+/** A pull request a thread links, with the watch upstream's PR watch keeps on it. */
+export interface SourcePullRequest {
+  readonly thread: string;
+  /** `<repository>#<number>`. */
+  readonly pr: string;
+  /** The link's source: `created` or `agent` means the thread pushed it. */
+  readonly source: string;
+  readonly state: "open" | "closed" | "merged";
+  readonly syncedAt: string;
+  readonly mergeability?: string;
+  /** Absent: the thread does not watch it. */
+  readonly watch?: {
+    readonly headSha: string | null;
+    readonly failedChecks: ReadonlyArray<string>;
+    readonly passedChecks: ReadonlyArray<string>;
+    readonly passed: boolean;
+    readonly conflicting: boolean;
+    /** Absent on a watch not read since the field existed. */
+    readonly checksPending?: boolean;
+  };
+}
+
+export interface SourceLink {
+  readonly machine: string;
+  readonly status: "reachable" | "unreachable" | "expired";
+  readonly lastReachedAt: string | null;
+}
+
+export interface SourceInput {
+  readonly threads: ReadonlyArray<SourceThread>;
+  readonly runs: ReadonlyArray<SourceRun>;
+  readonly tasks: ReadonlyArray<SourceTask>;
+  readonly waits: ReadonlyArray<SourceWait>;
+  readonly pullRequests: ReadonlyArray<SourcePullRequest>;
+  /** Null: the links could not be read, so no thread is judged by its machine on this tick. */
+  readonly links: ReadonlyArray<SourceLink> | null;
+  /** Threads here with a live provider session. */
+  readonly liveSessions: ReadonlySet<string>;
+  readonly samples: ReadonlyArray<ProgressSample>;
+  readonly silenceTicks: Readonly<Record<string, number>>;
+}
+
+const ACTIVE_RUN = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+/** A run in these has its provider session; one still queued or starting has none yet. */
+const IN_SESSION_RUN = new Set(["running", "waiting"]);
+const SETTLED_DELIVERY = new Set(["acknowledged", "delivered", "disposed"]);
+const NOT_STARTED_TASK = new Set(["idle", "pending"]);
+const SETTLED_TASK = new Set(["completed", "failed", "cancelled", "interrupted"]);
+
+export const runStatus = (status: string): RunRecord["status"] =>
+  ACTIVE_RUN.has(status)
+    ? "running"
+    : status === "failed" || status === "cancelled" || status === "interrupted"
+      ? status
+      : "completed";
+
+/** A task's kind for its silence threshold: the role its prompt names, else `task`. */
+export const taskKind = (prompt: string | null): string =>
+  parseTaskLabels(prompt).role?.trim().toLowerCase() || "task";
+
+/**
+ * Each task's creation point: the first run here tagged with it; a task with no tagged run yet is
+ * not started (`null`) where its child's runs carry tags, else unknown. A linked child's run is the
+ * task's own.
+ */
+function firstRunOf(
+  task: SourceTask,
+  runs: ReadonlyArray<Pick<SourceRun, "id" | "task">>,
+): string | null | undefined {
+  if (task.remote !== undefined && task.child === null) {
+    return NOT_STARTED_TASK.has(task.status) ? null : remoteRunId(task);
+  }
+  const tagged = runs.find((run) => run.task === task.id);
+  if (tagged !== undefined) return tagged.id;
+  return NOT_STARTED_TASK.has(task.status) && runs.some((run) => run.task !== null)
+    ? null
+    : undefined;
+}
+
+const remoteRunId = (task: SourceTask) => task.remote?.runId ?? `${task.id}#remote`;
+
+/**
+ * Supervisor.ts reads a final message only for these runs: the newest run of each task's runs,
+ * once it ended (a report can be due on no other).
+ */
+export function reportRuns(
+  tasks: ReadonlyArray<SourceTask>,
+  runs: ReadonlyArray<Omit<SourceRun, "finalMessage">>,
+): ReadonlyArray<{ readonly thread: string; readonly run: string }> {
+  const out: Array<{ thread: string; run: string }> = [];
+  for (const [child, own] of groupBy(tasks, (task) => task.child)) {
+    if (child === null) continue;
+    const childRuns = runs.filter((run) => run.thread === child);
+    const firsts = own.map((task) => firstRunOf(task, childRuns));
+    const picks = new Set<string>();
+    own.forEach((_, index) => {
+      const first = firsts[index];
+      const window =
+        typeof first === "string"
+          ? taskWindow(first, firsts, childRuns).map((at) => childRuns[at]!)
+          : childRuns;
+      const last = window.at(-1);
+      if (last !== undefined && runStatus(last.status) !== "running") picks.add(last.id);
+    });
+    for (const run of picks) out.push({ thread: child, run });
+  }
+  return out;
+}
+
+function groupBy<T, K>(items: ReadonlyArray<T>, key: (item: T) => K): Map<K, T[]> {
+  const groups = new Map<K, T[]>();
+  for (const item of items) groups.set(key(item), [...(groups.get(key(item)) ?? []), item]);
+  return groups;
+}
+
+/** The snapshot, and the project of each thread it names (for the dry run's per-project rows). */
+export function buildSnapshot(input: SourceInput): {
+  readonly snapshot: SupervisorSnapshot;
+  readonly projectOf: ReadonlyMap<string, string>;
+} {
+  const projectOf = new Map(input.threads.map((thread) => [thread.id, thread.projectId]));
+  const runsOf = groupBy(input.runs, (run) => run.thread);
+  const tasksByChild = groupBy(input.tasks, (task) => task.child ?? task.remote?.threadId ?? "");
+
+  const kindOf = new Map<string, string>();
+  for (const task of input.tasks) {
+    const child = task.child ?? task.remote?.threadId;
+    if (child !== undefined) kindOf.set(child, taskKind(task.prompt));
+  }
+
+  const threads: ThreadRecord[] = input.threads.map((thread) => {
+    const runs = runsOf.get(thread.id) ?? [];
+    const newest = runs.at(-1);
+    const inSession = newest !== undefined && IN_SESSION_RUN.has(newest.status);
+    const status = thread.archived ? "archived" : thread.stopped ? "stopped" : "open";
+    return {
+      id: thread.id,
+      kind: kindOf.get(thread.id) ?? "thread",
+      status,
+      // An idle thread is woken by a new turn, which starts its own session, and a queued run
+      // waits for one: only a run that works needs one open now.
+      session: !inSession || input.liveSessions.has(thread.id),
+      since: `${newest?.id ?? "none"}:${status}`,
+    };
+  });
+  const runs: RunRecord[] = input.runs.map((run) => ({
+    id: run.id,
+    thread: run.thread,
+    status: runStatus(run.status),
+    finalMessage: run.finalMessage,
+  }));
+
+  const tasks: TaskRecord[] = [];
+  const receipts: ReceiptRecord[] = [];
+  for (const [child, own] of tasksByChild) {
+    if (child === "") continue;
+    const childRuns = runsOf.get(child) ?? [];
+    const firsts = own.map((task) => firstRunOf(task, childRuns));
+    own.forEach((task, index) => {
+      const firstRun = firsts[index];
+      tasks.push({
+        id: task.id,
+        parent: task.parent,
+        child,
+        ...(firstRun === undefined ? {} : { firstRun }),
+      });
+      if (task.delivery === null || !SETTLED_DELIVERY.has(task.delivery)) return;
+      if (task.child === null) {
+        receipts.push({ task: task.id, run: remoteRunId(task) });
+        return;
+      }
+      // A settled delivery covers the runs the task had ended with; a later run is a new report.
+      const window =
+        typeof firstRun === "string"
+          ? taskWindow(firstRun, firsts, childRuns).map((at) => childRuns[at]!)
+          : childRuns.slice(-1);
+      if (!SETTLED_TASK.has(task.status)) return;
+      for (const run of window) {
+        if (runStatus(run.status) !== "running") receipts.push({ task: task.id, run: run.id });
+      }
+    });
+  }
+
+  // A task on a linked machine: its thread there, its one run read from the task's own status.
+  const linkOf = new Map((input.links ?? []).map((link) => [link.machine, link]));
+  for (const task of input.tasks) {
+    if (task.child !== null || task.remote === undefined) continue;
+    const parentProject = projectOf.get(task.parent);
+    if (parentProject !== undefined && !projectOf.has(task.remote.threadId)) {
+      projectOf.set(task.remote.threadId, parentProject);
+    }
+    if (!threads.some((thread) => thread.id === task.remote!.threadId)) {
+      threads.push({
+        id: task.remote.threadId,
+        kind: taskKind(task.prompt),
+        status: "open",
+        session: true,
+        since: remoteRunId(task),
+        // Links unread: no thread is judged dead by its machine on this tick.
+        ...(input.links === null ? {} : { machine: task.remote.environmentId }),
+      });
+    }
+    if (NOT_STARTED_TASK.has(task.status)) continue;
+    runs.push({
+      id: remoteRunId(task),
+      thread: task.remote.threadId,
+      status: SETTLED_TASK.has(task.status) ? runStatus(task.status) : "running",
+      finalMessage: task.result,
+    });
+  }
+  const machines = new Set(threads.flatMap((thread) => (thread.machine ? [thread.machine] : [])));
+  const links: LinkRecord[] = [...machines].flatMap((machine) => {
+    const link = linkOf.get(machine);
+    return link === undefined
+      ? []
+      : [{ machine, state: link.status, since: link.lastReachedAt ?? "never" }];
+  });
+
+  // PR watches, and one record per PR from the newest read of any thread that links it.
+  const prWatches = input.pullRequests.flatMap((entry) =>
+    entry.watch === undefined
+      ? []
+      : [{ id: `${entry.thread}:${entry.pr}`, watcher: entry.thread, pr: entry.pr }],
+  );
+  const pullRequests: PullRequestRecord[] = [];
+  for (const [pr, entries] of groupBy(input.pullRequests, (entry) => entry.pr)) {
+    const read = entries.toSorted((a, b) => (a.syncedAt < b.syncedAt ? 1 : -1));
+    const watched = read.find((entry) => entry.watch !== undefined);
+    const newest = read[0]!;
+    const watch = watched?.watch;
+    const head = watch?.headSha ?? "unknown";
+    const named = (names: ReadonlyArray<string>, status: "success" | "failure") =>
+      names.map((name) => ({ name, head, order: 1, status }));
+    const checks = watch
+      ? [
+          ...named(watch.failedChecks, "failure"),
+          ...named(watch.passedChecks, "success"),
+          ...(watch.checksPending === true
+            ? [{ name: "(running)", head, order: 1, status: "pending" as const }]
+            : []),
+          ...(watch.passed && watch.passedChecks.length === 0
+            ? [{ name: "(all)", head, order: 1, status: "success" as const }]
+            : []),
+        ]
+      : [];
+    const owner = read.find((entry) => entry.source === "created" || entry.source === "agent");
+    pullRequests.push({
+      id: pr,
+      ...(owner === undefined ? {} : { owner: owner.thread }),
+      state: newest.state,
+      head,
+      // The watch keeps no check rollup or run history, so the stale-run and cancelled-run rules
+      // cannot be read from it: a later source with the rollup sets this.
+      blocked: "no",
+      checks,
+      ...((watch?.conflicting === true || newest.mergeability === "conflicting") && {
+        conflicting: true,
+      }),
+      // Upstream's watch stops counting a head as pending once it showed no check for its grace
+      // time (PULL_REQUEST_WATCH_NO_CHECKS_MS): no check is coming.
+      ...(watch !== undefined &&
+        watch.checksPending === false &&
+        checks.length === 0 && { noChecks: true }),
+    });
+  }
+
+  // Open waits: a PR the watches know is judged; any other target is judged by the wait service
+  // itself, so it stays open here until the wait leaves the store.
+  const known = new Set(pullRequests.map((pr) => pr.id));
+  const targets: OtherTarget[] = [];
+  const waits: WaitRecord[] = input.waits.map((wait) => {
+    if (wait.kind === "pr" && wait.pr !== undefined && known.has(wait.pr)) {
+      return { id: wait.id, waiter: wait.threadId, target: { kind: "pr", id: wait.pr } };
+    }
+    const kind = wait.kind === "slot" ? "slot" : "shell";
+    targets.push({ kind, id: wait.id, state: "open" });
+    return { id: wait.id, waiter: wait.threadId, target: { kind, id: wait.id } };
+  });
+
+  return {
+    snapshot: {
+      threads,
+      runs,
+      tasks,
+      waits,
+      prWatches,
+      pullRequests,
+      targets,
+      receipts,
+      links,
+      samples: input.samples,
+      silenceTicks: input.silenceTicks,
+    },
+    projectOf,
+  };
+}
