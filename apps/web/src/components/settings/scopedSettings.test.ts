@@ -23,6 +23,7 @@ import {
   listProjectOverrides,
   pendingScopedWritesAtom,
   persistScopedSettingsPatch,
+  planProjectOverridesClear,
   planScopedSettingsClear,
   planScopedSettingsPatch,
   resolveScopedSettingsTargets,
@@ -1065,11 +1066,8 @@ describe("review rules at project scope", () => {
         [projectId]: { reviewRules: handSet, pullRequestMergeMethod: "squash" as const },
       },
     } as ServerSettings;
-    const plan = planProjectOverridesClear(
-      withSettings(settings),
-      [{ environmentId, projectId }],
-      ["reviewRules"],
-    );
+    const members = [{ environmentId, projectId }];
+    const plan = planProjectOverridesClear(withSettings(settings), members, ["reviewRules"]);
     expect(serverSave(settings, plan.serverWrites[0]!.patch).projectSettingsOverrides).toEqual({
       [projectId]: { pullRequestMergeMethod: "squash" },
     });
