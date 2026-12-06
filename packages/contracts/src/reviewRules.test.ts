@@ -16,6 +16,7 @@ import {
   reviewLensRunner,
   reviewSecondRunner,
 } from "./reviewRules.ts";
+import { ProjectId } from "./baseSchemas.ts";
 import { ProjectSettingsOverrides, ServerSettings, ServerSettingsPatch } from "./settings.ts";
 
 const decodeServer = Schema.decodeUnknownSync(ServerSettings);
@@ -188,19 +189,20 @@ describe("reviewRulesRepo (a project's repo for the lens tools)", () => {
   });
 
   it("is refused in the review rules, at server and at project level", () => {
+    const p = ProjectId.make("p");
     expect(() => decodePatch({ reviewRules: { ...ON, repo: "owner/name" } })).toThrow();
     expect(() =>
       decodePatch({
-        projectSettingsOverrides: { p: { reviewRules: { ...ON, repo: "owner/name" } } },
+        projectSettingsOverrides: { [p]: { reviewRules: { ...ON, repo: "owner/name" } } },
       }),
     ).toThrow();
     expect(
-      decodePatch({ projectSettingsOverrides: { p: { reviewRulesRepo: "owner/name" } } })
-        .projectSettingsOverrides?.p?.reviewRulesRepo,
+      decodePatch({ projectSettingsOverrides: { [p]: { reviewRulesRepo: "owner/name" } } })
+        .projectSettingsOverrides?.[p]?.reviewRulesRepo,
     ).toBe("owner/name");
     expect(
-      decodePatch({ projectSettingsOverrides: { p: { reviewRulesRepo: null } } })
-        .projectSettingsOverrides?.p?.reviewRulesRepo,
+      decodePatch({ projectSettingsOverrides: { [p]: { reviewRulesRepo: null } } })
+        .projectSettingsOverrides?.[p]?.reviewRulesRepo,
     ).toBeNull();
   });
 });

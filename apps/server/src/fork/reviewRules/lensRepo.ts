@@ -6,7 +6,8 @@
 import { isReviewRulesRepo } from "@t3tools/contracts";
 
 export type LensRepo =
-  | { readonly kind: "remote" | "setting"; readonly repo: string }
+  | { readonly kind: "remote"; readonly repo: string }
+  | { readonly kind: "setting"; readonly repo: string }
   | { readonly kind: "none" }
   /** The project names `setting`, but its workspace remote is another repo. */
   | { readonly kind: "disagree"; readonly setting: string; readonly remote: string }
@@ -15,7 +16,7 @@ export type LensRepo =
 
 /** A lookup that found no repo, with the project it is for (the refusal names its setting). */
 export interface NoLensRepo {
-  readonly found: Exclude<LensRepo, { readonly kind: "remote" | "setting" }>;
+  readonly found: Exclude<LensRepo, { readonly repo: string }>;
   readonly projectId: string;
 }
 
@@ -35,6 +36,19 @@ export function lensRepoOf(remote: string | null, setting: string | null | undef
 
 export const lensRepoValue = (found: LensRepo): string | null =>
   found.kind === "remote" || found.kind === "setting" ? found.repo : null;
+
+export const noLensRepoOf = (found: LensRepo, projectId: string): NoLensRepo | undefined =>
+  found.kind === "remote" || found.kind === "setting" ? undefined : { found, projectId };
+
+/** The server log's line for a setting the lookup cannot use (none: nothing is wrong with it). */
+export const lensRepoWarning = ({ found, projectId }: NoLensRepo): string | null => {
+  if (found.kind === "none") return null;
+  const why =
+    found.kind === "bad"
+      ? `${JSON.stringify(found.setting)} is not owner/name`
+      : `names ${found.setting}, but its workspace remote is ${found.remote}`;
+  return `review rules: project ${projectId}'s projectSettingsOverrides.${projectId}.reviewRulesRepo ${why}: the lens tools refuse for this project; its review rules are unchanged`;
+};
 
 /**
  * The repo the armed sweep files a project's armed pull requests under (for its fallback thread): its

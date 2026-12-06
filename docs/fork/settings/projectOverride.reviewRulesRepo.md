@@ -24,5 +24,6 @@ The value follows GitHub's names: an owner of 1 to 39 letters, digits or `-` tha
 `.git`. A save of a new value that is not one is refused. A hand-edited bad value is kept as written,
 the tools refuse for that project and the server log names the project and this key; the project's
 review rules are not touched. A renamed or unreachable repository fails each read as GitHub answers
-it. The armed pull request sweep and the pacing exemption's issue labels use the same lookup. A
-project save that leaves this key out (an older client) keeps it; `null` clears it.
+it. The pacing exemption reads issue labels in the same repository (none on a disagreement), and the
+armed pull request sweep files a project without a remote under it. A project save that leaves this
+key out (an older client) keeps it; `null` clears it. The settings panel shows it in that project only.

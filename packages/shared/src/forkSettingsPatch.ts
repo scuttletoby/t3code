@@ -529,7 +529,7 @@ export function forkSettingsWriteProblem(
         ? undefined
         : `Project ${projectId}'s placementNeeds sends back unreadable text that is not the one stored for it (it was changed elsewhere): reload the settings and save again, or set the project's needs anew.`,
       // A stored bad value (a hand edit) comes back unchanged with the project's other settings.
-      overrides.reviewRulesRepo === undefined ||
+      overrides.reviewRulesRepo == null ||
         overrides.reviewRulesRepo === stored?.reviewRulesRepo ||
         isReviewRulesRepo(overrides.reviewRulesRepo)
         ? undefined

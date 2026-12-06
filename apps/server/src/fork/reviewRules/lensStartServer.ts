@@ -50,7 +50,13 @@ import {
   READING_PAUSE,
 } from "./lensArmRerun.ts";
 import { planLensReport } from "./lensReport.ts";
-import { lensRepoOf, lensRepoValue, type NoLensRepo, noLensRepoMessage } from "./lensRepo.ts";
+import {
+  lensRepoOf,
+  lensRepoValue,
+  lensRepoWarning,
+  noLensRepoMessage,
+  noLensRepoOf,
+} from "./lensRepo.ts";
 import { makeRoundRunner, type RoundPullWorld } from "./roundRun.ts";
 import * as RoundSends from "./roundSends.ts";
 import type { LensStartChild } from "./lensStart.ts";
@@ -418,19 +424,9 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
     // One lookup for lens_start, lens_report and lens_arm (lensRepo.ts).
     const found = lensRepoOf(remote, resolved?.overrides.reviewRulesRepo);
     const repo = lensRepoValue(found);
-    const noRepo: NoLensRepo | undefined =
-      found.kind === "remote" || found.kind === "setting"
-        ? undefined
-        : { found, projectId: args.projectId };
-    if (found.kind === "bad" || found.kind === "disagree") {
-      yield* Effect.logWarning(
-        `review rules: project ${args.projectId}'s projectSettingsOverrides.${args.projectId}.reviewRulesRepo ` +
-          (found.kind === "bad"
-            ? `${JSON.stringify(found.setting)} is not owner/name`
-            : `names ${found.setting}, but its workspace remote is ${found.remote}`) +
-          ": the lens tools refuse for this project; its review rules are unchanged",
-      );
-    }
+    const noRepo = noLensRepoOf(found, args.projectId);
+    const warning = noRepo === undefined ? null : lensRepoWarning(noRepo);
+    if (warning !== null) yield* Effect.logWarning(warning);
     const cwd = root ?? ".";
     // A repo named by the setting is not the workspace's: the workspace is no checkout of it.
     const checkoutDir = found.kind === "setting" ? null : (shell?.worktreePath ?? root);
