@@ -512,8 +512,13 @@
     },
     {
       "test": "fork-kit/adopt/**",
-      "reads": ["fork-kit/adopt/**", "fork-kit/toolfit/toolfit.py"],
-      "why": "the adopter, its example template and test fixtures, and toolfit, which it runs to render a project"
+      "reads": [
+        ".t3code/issues.json",
+        "fork-kit/adopt/**",
+        "fork-kit/labels/**",
+        "fork-kit/toolfit/toolfit.py"
+      ],
+      "why": "the adopter, its example template and test fixtures, the labels kit (the general label set), and toolfit, which it runs to render a project"
     },
     {
       "test": "fork-kit/agent-guards/**",
@@ -643,6 +648,7 @@
         "fork-kit/desk/**",
         "fork-kit/gh-apps/**",
         "fork-kit/heavy/**",
+        "fork-kit/labels/**",
         "fork-kit/review/**",
         "fork-kit/toolfit/toolfit.py"
       ],
@@ -1352,7 +1358,7 @@
     },
     {
       "test": ".github/scripts/fork-release-downloads.test.py",
-      "reads": [".github/**"],
+      "reads": [".github/**", "fork-ci/actions/**"],
       "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
     },
     {
