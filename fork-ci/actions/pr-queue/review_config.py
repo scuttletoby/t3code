@@ -51,7 +51,7 @@ KEYS = ('version', 'mode', 'rules', 'lenses', 'min_lenses', 'rounds', 'findings'
 # tag and sha (or a prefix of the sha) for the new ones (review_judge.link_line); any other change in it leaves the path
 # judgement. The pin files themselves are always judged as pin files, never as links, and the queue config never
 # changes in a pin-only change. Left out: no link file (a pin PR that moves the links is judged by its paths).
-# pin_only.replaces (optional, issue #1776): names of the consumer's own rules (one over its CI files) whose lenses the
+# pin_only.replaces (optional, issue #1776): names of the consumer's own rules (a `.github/**` rule) whose lenses the
 # pin_only lenses replace too, only in a change already proven pin-only. Every other change, the weight and what counts
 # as pin-only stay as they are. Left out or []: every rule of the consumer's own keeps its lenses.
 OPTIONAL = ('override_authors', 'pin_only')
