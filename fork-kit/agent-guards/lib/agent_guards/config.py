@@ -34,7 +34,10 @@ problem in its answer (systemMessage, and additionalContext where the event take
                        "issueDuplicates": ["owner/name"], "directMergeRepos": ["owner/name"],
                        "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...],
                        "testJobs": false, "testKind": "test", "testMb": 768,
-                       "testCommands": [{"words": ["vitest"]}, {"words": ["python3", "-m", "pytest"]}, ...]}
+                       "testCommands": [{"words": ["vitest"]}, {"words": ["python3", "-m", "pytest"]}, ...]},
+    "budgetedFiles":  {"stateDir": "~/.local/state/budgeted-files", "minIntervalSeconds": 120,
+                       "files": [{"name": "orch-state", "kind": "generated", "path": "~/orch/STATE.md",
+                                  "maxBytes": 15000, "parts": [...]}, ...]}
   }
 
 The three speed hooks (pollLoop, readSize, batchNudge) differ in one way: a problem in their own part, or in the
@@ -207,6 +210,108 @@ def _heavy_problem(k, v):
     return None
 
 
+def _budget_problem(k, v):
+    """The problem of one budgetedFiles.files row, or None (README.md, Budgeted files, has every key)."""
+    kinds = {'generated': {'name', 'kind', 'path', 'maxBytes', 'parts'},
+             'capped-notes': {'name', 'kind', 'path', 'maxBytes', 'noteStart', 'newest', 'keepBytes', 'archiveDir'},
+             'memory-index': {'name', 'kind', 'paths'}}
+    if not isinstance(v, dict):
+        return f'entry {k} must be a JSON object'
+    name, kind = v.get('name'), v.get('kind')
+    if not isinstance(name, str) or not _NAME_RE.match(name):
+        return f'entry {k}: "name" must be one name (letters, digits, . _ -)'
+    if kind not in kinds:
+        return f'entry {k} ({name}): "kind" must be one of {", ".join(kinds)}'
+    if set(v) - kinds[kind]:
+        return f'entry {k} ({name}): unknown key(s) {", ".join(sorted(set(v) - kinds[kind]))} for kind {kind}'
+    num = lambda x: isinstance(x, int) and not isinstance(x, bool) and x > 0   # noqa: E731
+    if kind == 'memory-index':
+        p = _paths(v.get('paths', [])) if isinstance(v.get('paths', []), list) else 'must be a list'
+        return f'entry {k} ({name}): "paths": {p}' if p else None
+    if not isinstance(v.get('path'), str) or not v['path'] or _path(v['path']):
+        return f'entry {k} ({name}): "path" must be an absolute path or start with "~/"'
+    if not num(v.get('maxBytes')):
+        return f'entry {k} ({name}): "maxBytes" must be a number above 0'
+    if kind == 'capped-notes':
+        try:
+            re.compile(v.get('noteStart', '^## '))
+        except (re.error, TypeError):
+            return f'entry {k} ({name}): "noteStart" must be a regular expression'
+        if v.get('newest', 'last') not in ('first', 'last'):
+            return f'entry {k} ({name}): "newest" must be "first" or "last"'
+        if 'keepBytes' in v and not (num(v['keepBytes']) and v['keepBytes'] <= v['maxBytes']):
+            return f'entry {k} ({name}): "keepBytes" must be a number above 0, at most maxBytes'
+        if 'archiveDir' in v and (not isinstance(v['archiveDir'], str) or _path(v['archiveDir'])):
+            return f'entry {k} ({name}): "archiveDir" must be an absolute path or start with "~/"'
+        return None
+    parts = v.get('parts')
+    if not isinstance(parts, list) or not parts:
+        return f'entry {k} ({name}): "parts" must be a list of at least one part'
+    seen = set()
+    for i, part in enumerate(parts):
+        where = f'entry {k} ({name}) part {i}'
+        if not isinstance(part, dict) or set(part) - {'name', 'heading', 'maxLines', 'sources'}:
+            return f'{where} must be {{"name", "heading", "maxLines", "sources"}}'
+        if not isinstance(part.get('name'), str) or not re.match(r'^[A-Za-z0-9_-]{1,40}$', part['name']) \
+                or part['name'] in seen:
+            return f'{where}: "name" must be a new name of letters, digits, _ and -'
+        seen.add(part['name'])
+        if not isinstance(part.get('heading', ''), str) or '\n' in part.get('heading', ''):
+            return f'{where}: "heading" must be one line of text'
+        if 'maxLines' in part and not num(part['maxLines']):
+            return f'{where}: "maxLines" must be a number above 0'
+        srcs = part.get('sources')
+        if not isinstance(srcs, list) or not srcs:
+            return f'{where}: "sources" must be a list of at least one source'
+        for j, src in enumerate(srcs):
+            p = _source_problem(src)
+            if p:
+                return f'{where} source {j}: {p}'
+    return None
+
+
+_SOURCE_KEYS = {'dir': {'type', 'path', 'glob', 'line', 'where', 'sort', 'freshFile', 'staleAfterMinutes'},
+                'prs': {'type', 'repo', 'label', 'line', 'where', 'sort', 'limit', 'check'},
+                'issues': {'type', 'repo', 'label', 'line', 'where', 'sort', 'limit'}}
+
+
+def _source_problem(src):
+    if not isinstance(src, dict) or src.get('type') not in _SOURCE_KEYS:
+        return f'"type" must be one of {", ".join(_SOURCE_KEYS)}'
+    if set(src) - _SOURCE_KEYS[src['type']]:
+        return f'unknown key(s) {", ".join(sorted(set(src) - _SOURCE_KEYS[src["type"]]))}'
+    if not isinstance(src.get('line'), str) or not src['line'] or '\n' in src['line']:
+        return '"line" must be one line of text with {field} names'
+    if src['type'] == 'dir':
+        if not isinstance(src.get('path'), str) or not src['path'] or _path(src['path']):
+            return '"path" must be an absolute path or start with "~/"'
+        if 'freshFile' in src and (not isinstance(src['freshFile'], str) or _path(src['freshFile'])):
+            return '"freshFile" must be an absolute path or start with "~/"'
+        if 'staleAfterMinutes' in src and not (isinstance(src['staleAfterMinutes'], int)
+                                               and not isinstance(src['staleAfterMinutes'], bool)
+                                               and src['staleAfterMinutes'] > 0):
+            return '"staleAfterMinutes" must be a number above 0'
+        if not isinstance(src.get('glob', '*.json'), str):
+            return '"glob" must be text'
+    else:
+        if not isinstance(src.get('repo'), str) or not re.match(r'^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$', src['repo']):
+            return '"repo" must be owner/name'
+        if not isinstance(src.get('label'), str) or not src['label']:
+            return '"label" must be a label name'
+        if 'limit' in src and not (isinstance(src['limit'], int) and not isinstance(src['limit'], bool)
+                                   and 0 < src['limit'] <= 1000):
+            return '"limit" must be a number from 1 to 1000'
+        if not isinstance(src.get('check', ''), str):
+            return '"check" must be a check name'
+    w = src.get('where', {})
+    if not isinstance(w, dict) or not all(isinstance(x, list) and all(isinstance(y, (str, int, bool)) for y in x)
+                                          for x in w.values()):
+        return '"where" must be {"field": [values]}'
+    if not isinstance(src.get('sort', ''), str) or not re.match(r'^-?([A-Za-z_][A-Za-z0-9_.]*)?$', src.get('sort', '')):
+        return '"sort" must be a field name, "-" before it for the largest first'
+    return None
+
+
 def _scripts(value):
     for k, v in enumerate(value):
         p = _row_problem(k, v)
@@ -280,6 +385,11 @@ SPEC = {
         'testCommands': (list, TEST_COMMANDS, None),
         'testKind': (str, 'test', _kind),
         'testMb': (int, 768, _positive),
+    },
+    'budgetedFiles': {
+        'stateDir': (str, '~/.local/state/budgeted-files', _path),
+        'minIntervalSeconds': (int, 120, _positive),
+        'files': (list, [], None),
     },
     'batchNudge': {
         'enabled': (bool, True, None),
@@ -416,7 +526,7 @@ def _record_problem(k, v):
 
 
 ROW_CHECKS = {'refuseScripts': _row_problem, 'projects': _project_problem, 'records': _record_problem,
-              'heavyCommands': _heavy_problem, 'testCommands': _heavy_problem}
+              'heavyCommands': _heavy_problem, 'testCommands': _heavy_problem, 'files': _budget_problem}
 
 
 def _own(section, hook):
