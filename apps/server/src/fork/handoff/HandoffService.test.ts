@@ -18,6 +18,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
@@ -45,6 +46,8 @@ import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService
 import { Waits } from "../../waits/WaitWorker.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
+import { ClaudeProviderCapabilitiesV2 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { continuationStartRetryDelayMs } from "../../orchestration-v2/RestartBackgroundNote.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
@@ -87,9 +90,16 @@ import {
   HANDOFF_LIMIT_WAIT_RULES,
   HANDOFF_RULES,
 } from "./handoffMessage.ts";
+import { HANDOFF_NOT_SENT_TITLE } from "./handoffDispatch.ts";
 import { HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
 import { RELAY_COMPLETION_HOLD_MS } from "./handoffShell.ts";
-import { HANDOFF_FALLBACK_SUFFIX, HANDOFF_LOUD_SUFFIX, handoffWriteIds } from "./handoffFacts.ts";
+import {
+  HANDOFF_AGENT_WAIT_MS,
+  HANDOFF_COMMAND_WAIT_MS,
+  HANDOFF_FALLBACK_SUFFIX,
+  HANDOFF_LOUD_SUFFIX,
+  handoffWriteIds,
+} from "./handoffFacts.ts";
 
 /** The token of part 2's fence in a handoff's `text` (random per message). */
 const fenceToken = (text: string | undefined) =>
@@ -166,6 +176,14 @@ const harness = (state: {
   project?: Partial<HandoffSettings> | undefined;
   /** Runs inside the mocked dispatch, after the command is recorded. */
   onDispatch?: (command: OrchestrationV2ServerCommand) => Effect.Effect<void>;
+  /**
+   * The old session's process. While `busy` (its own background work), a fresh start is refused as
+   * the real orchestrator does (`handoffBusyCheck.test.ts`), also every repeat of a refused command
+   * id; `ended` counts the sessions ended. `stuck`: refused whatever the session does.
+   */
+  session?: { busy: boolean; ended: number; stuck?: boolean };
+  /** The full read (the runs) fails; the size guard's cheap read does not. */
+  runsUnread?: boolean;
   /** The relay's view: read as the records show it (default), missing, or failing. */
   view?: "records" | "missing" | "fails";
   /** The server's provider instances (none: the built-in ones, on). */
@@ -230,7 +248,7 @@ const harness = (state: {
    * The server just started: its active threads list the test thread, last touched this long
    * before the start. None: the list is empty.
    */
-  restart?: { readonly touchedAgoMs: number };
+  restart?: { readonly touchedAgoMs: number; readonly settled?: boolean };
 }) =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW_MS);
@@ -290,6 +308,35 @@ const harness = (state: {
         ],
       };
     };
+    const refused = { count: 0 };
+    const countRefused = Effect.sync(() => (refused.count += 1));
+    const rejected = new Set<string>();
+    const refuseBesideWork = (command: OrchestrationV2ServerCommand) =>
+      Effect.suspend((): Effect.Effect<void, Orchestrator.OrchestratorV2Error> => {
+        const { session } = state;
+        if (session === undefined || command.type !== "message.dispatch") return Effect.void;
+        const { commandId, type: commandType } = command;
+        if (rejected.has(commandId)) {
+          return Effect.fail(
+            new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
+              commandId,
+              commandType,
+              detail: "still running background agents",
+            }),
+          );
+        }
+        if (command.freshContext !== true || !(session.busy || session.stuck === true)) {
+          return Effect.void;
+        }
+        rejected.add(commandId);
+        return Effect.fail(
+          new Orchestrator.OrchestratorDispatchError({
+            commandId,
+            commandType,
+            cause: "still running background agents",
+          }),
+        );
+      });
     const settled = new Map<string, Deferred.Deferred<void>>();
     /** Upstream's effect worker settles a row: its waiters wake, with no thread event. */
     const settleEffect = (effectId: string, status: EffectOutbox.OrchestrationEffectStatusV2) =>
@@ -335,7 +382,7 @@ const harness = (state: {
                     title: state.data.thread.title,
                     lineage: state.data.thread.lineage,
                     settledOverride: null,
-                    settledAt: null,
+                    settledAt: state.restart.settled === true ? at() : null,
                     snoozedUntil: null,
                     updatedAt: at(-state.restart.touchedAgoMs),
                   } satisfies ProjectionStore.ActiveThreadListEntry,
@@ -343,6 +390,7 @@ const harness = (state: {
           ),
         dispatch: (command) =>
           Effect.gen(function* () {
+            yield* refuseBesideWork(command).pipe(Effect.tapError(() => countRefused));
             sent.push(command);
             const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
             if (
@@ -380,18 +428,26 @@ const harness = (state: {
             return state.data.thread;
           }),
         getThreadRecords: (_threadId, fields, options) =>
-          Effect.sync(() => {
+          Effect.suspend(() => {
             reads.count++;
+            if (state.runsUnread === true && (fields as ReadonlyArray<string>).includes("runs")) {
+              return new ProjectionStore.ProjectionStoreReadError({
+                threadId,
+                cause: "database is locked",
+              });
+            }
             if ((fields as ReadonlyArray<string>).includes("attempts")) reads.text++;
             const runIds = options?.turnItemRunIds as ReadonlyArray<string> | undefined;
-            return runIds === undefined
-              ? state.data
-              : {
-                  ...state.data,
-                  turnItems: state.data.turnItems.filter(
-                    (item) => item.runId !== null && runIds.includes(item.runId),
-                  ),
-                };
+            return Effect.succeed(
+              runIds === undefined
+                ? state.data
+                : {
+                    ...state.data,
+                    turnItems: state.data.turnItems.filter(
+                      (item) => item.runId !== null && runIds.includes(item.runId),
+                    ),
+                  },
+            );
           }),
       }),
       Layer.mock(ServerSettings.ServerSettingsService)({
@@ -423,6 +479,20 @@ const harness = (state: {
         })),
       }),
       adapterRegistry(() => state.missing ?? new Set()),
+      Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+        get: () =>
+          Effect.succeedSome({
+            hasPendingBackgroundWork: Effect.sync(() => state.session?.busy === true),
+          } as never),
+        releaseUnlessBusy: ({ keepIf }) =>
+          Effect.gen(function* () {
+            if (state.session === undefined || (yield* keepIf ?? Effect.succeed(false)))
+              return false;
+            state.session.busy = false;
+            state.session.ended += 1;
+            return true;
+          }),
+      }),
       state.gate ?? Layer.empty,
       Layer.mock(ProviderRegistry.ProviderRegistry)({
         getProviders: DateTime.now.pipe(
@@ -549,6 +619,7 @@ const harness = (state: {
       });
     return {
       sent,
+      refused,
       emit,
       reads,
       events,
@@ -562,8 +633,58 @@ const harness = (state: {
       /** The clean pause's answer for a Claude call of the thread, as its hook asks. */
       cleanPause: (tool: { readonly id: string; readonly name: string }) =>
         service.cleanPause(threadId, tool).pipe(Effect.withTracer(tracer)),
+      /** The size guard's answer for a Claude call of the thread (issue 877). */
+      sizeGuard: (tool: { readonly id: string; readonly name: string }, readPath?: string) =>
+        service.sizeGuard(threadId, tool, readPath).pipe(Effect.withTracer(tracer)),
     };
   });
+
+/** At `usedTokens`; Claude compacts at 167K (a 200K window), so the hard line is 155K. */
+const sized = (usedTokens: number, compactAt: number | null = 167_000) => {
+  const data = projection({ usedTokens });
+  const [turn] = data.providerTurns;
+  return {
+    ...data,
+    providerTurns: [
+      {
+        ...turn!,
+        tokenUsage: {
+          ...turn!.tokenUsage!,
+          ...(compactAt === null ? {} : { autoCompactThreshold: compactAt }),
+        },
+      },
+    ],
+  };
+};
+
+const sessionId = ProviderSessionId.make("session-1");
+/** `data` with its one Claude session, which runs a background task of `kind` (null: none). */
+const working = (
+  data: OrchestrationV2ThreadProjection,
+  kind: "command" | "subagent" | null,
+): OrchestrationV2ThreadProjection => ({
+  ...data,
+  providerSessions: [
+    {
+      id: sessionId,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: modelSelection.instanceId,
+      status: "ready",
+      cwd: "/project",
+      model: modelSelection.model,
+      capabilities: ClaudeProviderCapabilitiesV2,
+      createdAt: at(),
+      updatedAt: at(),
+      lastError: null,
+    },
+  ],
+  providerThreads: data.providerThreads.map((one) => ({
+    ...one,
+    providerSessionId: sessionId,
+    pendingBackgroundTasks:
+      kind === null ? [] : [{ taskId: "task-1", kind, description: "the long task" }],
+  })),
+});
 
 /** For a test that hangs, not fails, when a check is gone: it ends in milliseconds when right. */
 const SHORT_TIMEOUT_MS = 5_000;
@@ -1072,6 +1193,103 @@ describe("HandoffService", () => {
             },
           });
           expect(yield* cleanPause(bash)).toEqual({ kind: "run" });
+        }),
+      );
+    });
+
+    describe("the size guard (#877)", () => {
+      const bash = { id: "toolu_1", name: "Bash" };
+      const write = { id: "toolu_2", name: "Write" };
+
+      it.effect("under the size backstop: the call runs, after the cheap read only", () =>
+        Effect.gen(function* () {
+          const { sizeGuard, reads } = yield* harness({ data: sized(140_000), settings: on });
+          expect(yield* sizeGuard(bash)).toEqual({ kind: "run" });
+          expect(reads.count).toBe(1);
+        }),
+      );
+
+      it.effect("past the backstop, under the hard line: a wrap-up note, the call runs", () =>
+        Effect.gen(function* () {
+          const { sizeGuard } = yield* harness({ data: sized(151_000), settings: on });
+          expect(yield* sizeGuard(bash)).toEqual({
+            kind: "note",
+            note: "Context 151K: finish this step, write your state and end the turn; the handoff runs at the turn end. From 155K tool calls are refused except Write and Edit of your own notes.",
+          });
+        }),
+      );
+
+      it.effect("past the hard line: Bash is refused, Write of the notes runs with the note", () =>
+        Effect.gen(function* () {
+          const { sizeGuard } = yield* harness({ data: sized(160_000), settings: on });
+          const refused = yield* sizeGuard(bash);
+          expect(refused.kind === "hold" ? refused.refusal : refused.kind).toMatch(
+            /^Refused: context 160K is past the handoff line \(155K\)/u,
+          );
+          expect((yield* sizeGuard(write)).kind).toBe("note");
+        }),
+      );
+
+      it.effect("past the hard line with background work: refused, though the handoff waits", () =>
+        Effect.gen(function* () {
+          const { sizeGuard } = yield* harness({
+            data: working(sized(160_000), "command"),
+            settings: on,
+          });
+          expect((yield* sizeGuard(bash)).kind).toBe("hold");
+        }),
+      );
+
+      it.effect("a failed read refuses only where the last one said the turn end hands off", () =>
+        Effect.gen(function* () {
+          const state: Parameters<typeof harness>[0] = {
+            data: sized(160_000),
+            settings: on,
+            runsUnread: true,
+          };
+          const { sizeGuard } = yield* harness(state);
+          // Never read: the thread may have a goal, and would then not hand off.
+          expect((yield* sizeGuard(bash)).kind).toBe("run");
+          state.runsUnread = false;
+          expect((yield* sizeGuard(bash)).kind).toBe("hold");
+          state.runsUnread = true;
+          expect((yield* sizeGuard(bash)).kind).toBe("hold");
+          state.runsUnread = false;
+          state.data = {
+            ...state.data,
+            providerThreads: state.data.providerThreads.map((one) => ({
+              ...one,
+              goal: { status: "active" } as never,
+            })),
+          };
+          expect((yield* sizeGuard(bash)).kind).toBe("run");
+          state.runsUnread = true;
+          expect((yield* sizeGuard(bash)).kind).toBe("run");
+        }),
+      );
+
+      it.effect.each([
+        { name: "handoff is off for the thread", patch: { settings: {} } },
+        {
+          name: "the size is not known",
+          patch: {
+            data: {
+              ...sized(160_000),
+              providerTurns: sized(160_000).providerTurns.map(
+                ({ tokenUsage: _tokenUsage, ...turn }) => turn,
+              ),
+            },
+          },
+        },
+        { name: "no compact point is known (no refusal, only the note)", compactAt: null },
+      ])("$name: nothing is refused", ({ patch, compactAt }) =>
+        Effect.gen(function* () {
+          const { sizeGuard } = yield* harness({
+            data: sized(160_000, compactAt),
+            settings: on,
+            ...patch,
+          });
+          expect((yield* sizeGuard(bash)).kind).not.toBe("hold");
         }),
       );
     });
@@ -1830,11 +2048,21 @@ describe("HandoffService", () => {
         userMessageId: handoffMessageId,
         status: "failed",
       });
-      // The failed first send is the latest run, so the busy check lets its retry through.
+      // The failed first send is the latest run, so the busy check lets its retry through. A child
+      // result still landing does not drop it, as it did not drop the first send.
       const state = {
         data: {
           ...data,
-          runs: [...data.runs, failed],
+          runs: [
+            run({
+              delegatedCompletion: {
+                disposition: "open",
+                nextGeneration: 2,
+                delivery: { generation: 1, messageId: MessageId.make("due"), taskIds: [] },
+              },
+            }),
+            failed,
+          ],
           messages: [{ ...data.messages[0]!, id: handoffMessageId, text }],
         },
         settings: on as Partial<HandoffSettings>,
@@ -3927,6 +4155,270 @@ describe("HandoffService, agent source", () => {
   });
 });
 
+describe("HandoffService: background work past the hard line (#877)", () => {
+  const turns = Effect.gen(function* () {
+    for (let i = 0; i < 300; i++) yield* Effect.yieldNow;
+  });
+  /** Time passes in steps of at most a minute; the loop's own work runs after each. */
+  const pass = (ms: number) =>
+    Effect.gen(function* () {
+      for (let left = ms; left > 0; left -= MINUTE_MS) {
+        yield* TestClock.adjust(Math.min(left, MINUTE_MS));
+        yield* turns;
+      }
+    });
+  /** The thread's turn ended at 160K (or `usedTokens`) with `kind` still running. */
+  const endedTurn = (kind: "command" | "subagent" | null, usedTokens = 160_000) =>
+    Effect.gen(function* () {
+      const state = {
+        data: working(sized(usedTokens), kind),
+        settings: { ...on, source: "none" } as Partial<HandoffSettings>,
+        session: { busy: true, ended: 0 } as { busy: boolean; ended: number; stuck?: boolean },
+        runsUnread: false,
+      };
+      const started = yield* harness(state);
+      yield* Queue.offer(started.events, runUpdated(run()));
+      yield* turns;
+      return { ...started, state };
+    });
+
+  it.effect.each([{ usedTokens: 154_000 }, { usedTokens: 160_000 }])(
+    "at $usedTokens the handoff waits for the work and goes once it ended by itself",
+    ({ usedTokens }) =>
+      Effect.gen(function* () {
+        const { state, events, sent, refused, threadState } = yield* endedTurn(
+          "command",
+          usedTokens,
+        );
+        yield* pass(5 * MINUTE_MS);
+        expect(sent).toEqual([]);
+        expect((yield* threadState()).waitingOn).toMatchObject([{ kind: "background-work" }]);
+        state.session.busy = false;
+        state.data = working(state.data, null);
+        yield* Queue.offer(events, threadChanged(state.data));
+        yield* turns;
+        yield* pass(HANDOFF_SETTLE_MS);
+        expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+        expect(messages(sent)[0]?.text).not.toContain("No longer waited for");
+        expect([state.session.ended, refused.count]).toEqual([0, 0]);
+      }),
+  );
+
+  it.effect.each([
+    { kind: "command", source: "none", waitMs: HANDOFF_COMMAND_WAIT_MS },
+    { kind: "subagent", source: "none", waitMs: HANDOFF_AGENT_WAIT_MS },
+    { kind: "command", source: "agent", waitMs: HANDOFF_COMMAND_WAIT_MS },
+  ] as const)(
+    "a $kind that does not end is ended with the old session after its limit (source $source)",
+    ({ kind, source, waitMs }) =>
+      Effect.gen(function* () {
+        const { state, sent, refused } = yield* endedTurn(kind);
+        state.settings = { ...on, source };
+        yield* pass(waitMs - MINUTE_MS);
+        expect([sent.length, state.session.ended]).toEqual([0, 0]);
+        yield* pass(MINUTE_MS);
+        yield* pass(HANDOFF_SETTLE_MS);
+        expect(writes(sent)).toHaveLength(source === "agent" ? 1 : 0);
+        expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+        expect(messages(sent)[0]?.text).toContain(
+          "No longer waited for: background work the long task.",
+        );
+        expect([state.session.ended, refused.count]).toEqual([1, 0]);
+      }),
+  );
+
+  it.effect("a later turn does not restart the wait; its end hands off once", () =>
+    Effect.gen(function* () {
+      const { state, events, sent } = yield* endedTurn("command");
+      yield* pass(6 * MINUTE_MS);
+      // Someone writes: their turn runs on the old session, and its end decides.
+      const second = run({ id: RunId.make("run-2"), ordinal: 2 });
+      const quiet = state.data;
+      state.data = { ...quiet, runs: [...quiet.runs, { ...second, status: "running" }] };
+      yield* Queue.offer(events, runUpdated({ ...second, status: "running" }));
+      yield* pass(5 * MINUTE_MS);
+      expect([sent.length, state.session.ended]).toEqual([0, 0]);
+      state.data = { ...quiet, runs: [...quiet.runs, second] };
+      yield* Queue.offer(events, runUpdated(second));
+      yield* turns;
+      yield* pass(HANDOFF_SETTLE_MS);
+      const once = [`handoff:${threadId}:run-2`];
+      expect(messages(sent).map((message) => message.messageId)).toEqual(once);
+      yield* pass(60 * MINUTE_MS);
+      expect(messages(sent).map((message) => message.messageId)).toEqual(once);
+    }),
+  );
+
+  it.effect("an agent's handoff_now does not make the wait endless", () =>
+    Effect.gen(function* () {
+      const { state, sent, request } = yield* endedTurn("command");
+      expect(yield* request()).toEqual({ kind: "started" });
+      yield* turns;
+      yield* pass(HANDOFF_COMMAND_WAIT_MS - MINUTE_MS);
+      expect(sent).toEqual([]);
+      yield* pass(MINUTE_MS + HANDOFF_SETTLE_MS);
+      expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+      expect(state.session.ended).toBe(1);
+    }),
+  );
+
+  it.effect("a refused send is tried again each minute, and goes once the session allows it", () =>
+    Effect.gen(function* () {
+      // Work the session has but T3 has no row for: only the orchestrator's refusal tells.
+      const { state, events, sent, refused } = yield* endedTurn(null);
+      yield* pass(HANDOFF_SETTLE_MS);
+      expect([sent.length, refused.count]).toEqual([0, 1]);
+      // Events of the thread do not make it try faster.
+      for (let i = 0; i < 20; i++) yield* Queue.offer(events, threadChanged(state.data));
+      yield* turns;
+      expect(refused.count).toBe(1);
+      state.session.busy = false;
+      yield* pass(MINUTE_MS);
+      yield* pass(10 * MINUTE_MS);
+      expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+      expect(state.session.ended).toBe(0);
+    }),
+  );
+
+  it.effect("work only the refusal shows is ended after the longest wait, and named as such", () =>
+    Effect.gen(function* () {
+      const { state, sent } = yield* endedTurn(null);
+      yield* pass(HANDOFF_AGENT_WAIT_MS);
+      expect([sent.length, state.session.ended]).toEqual([0, 0]);
+      yield* pass(2 * MINUTE_MS);
+      expect(messages(sent)).toHaveLength(1);
+      expect(messages(sent)[0]?.text).toContain("background work T3 has no name for");
+      expect(state.session.ended).toBe(1);
+    }),
+  );
+
+  it.effect("a send refused for good stops after the longest wait, with a notice", () =>
+    Effect.gen(function* () {
+      const { state, sent, refused, ended } = yield* endedTurn(null);
+      state.session = { busy: false, ended: 0, stuck: true };
+      yield* pass(HANDOFF_AGENT_WAIT_MS + 2 * MINUTE_MS);
+      expect(ended.get("HandoffDispatch.noticeNotSent")).toBe(1);
+      const tries = refused.count;
+      yield* pass(60 * MINUTE_MS);
+      expect([sent.length, refused.count - tries, state.session.ended]).toEqual([0, 0, 0]);
+    }),
+  );
+
+  it.effect("an agent's handoff_now ends work only the refusal shows, as a size handoff does", () =>
+    Effect.gen(function* () {
+      const { state, sent, request } = yield* endedTurn(null, 100_000);
+      state.data = working(sized(160_000), null);
+      expect(yield* request()).toEqual({ kind: "started" });
+      yield* turns;
+      yield* pass(HANDOFF_AGENT_WAIT_MS + 2 * MINUTE_MS);
+      expect(messages(sent)).toHaveLength(1);
+      expect(messages(sent)[0]?.text).toContain("background work T3 has no name for");
+      expect(state.session.ended).toBe(1);
+    }),
+  );
+
+  it.effect.each(["gives up", "is superseded"] as const)(
+    "work ended for a handoff that %s is not named by the next turn's handoff",
+    (then) =>
+      Effect.gen(function* () {
+        const { state, events, sent } = yield* endedTurn("command");
+        state.session.stuck = true;
+        yield* pass(HANDOFF_COMMAND_WAIT_MS + 2 * MINUTE_MS);
+        expect([sent.length, state.session.ended]).toEqual([0, 1]);
+        state.data = working(state.data, null);
+        if (then === "gives up") yield* pass(HANDOFF_AGENT_WAIT_MS + MINUTE_MS);
+        state.session.stuck = false;
+        const second = run({ id: RunId.make("run-2"), ordinal: 2 });
+        state.data = { ...state.data, runs: [...state.data.runs, second] };
+        yield* Queue.offer(events, runUpdated(second));
+        yield* turns;
+        yield* pass(HANDOFF_SETTLE_MS);
+        expect(messages(sent).map((message) => message.messageId)).toEqual([
+          `handoff:${threadId}:run-2`,
+        ]);
+        expect(messages(sent)[0]?.text).not.toContain("No longer waited for");
+      }),
+  );
+
+  it.effect.each(["archivedAt", "deletedAt"] as const)(
+    "a refused send after the notes turn is not tried again once the thread has %s, with no notice",
+    (gone) =>
+      Effect.gen(function* () {
+        const { state, sent, refused, ended } = yield* endedTurn(null);
+        state.settings = on;
+        yield* pass(HANDOFF_SETTLE_MS + 2 * MINUTE_MS);
+        expect([writes(sent).length, messages(sent).length]).toEqual([1, 0]);
+        const tries = refused.count;
+        expect(tries).toBeGreaterThan(0);
+        state.data = { ...state.data, thread: { ...state.data.thread, [gone]: at() } };
+        yield* pass(HANDOFF_AGENT_WAIT_MS + 2 * MINUTE_MS);
+        expect(refused.count).toBe(tries);
+        expect(ended.get("HandoffService.finishWrite")).toBe(1);
+        expect(ended.get("HandoffDispatch.noticeNotSent")).toBeUndefined();
+      }),
+  );
+
+  it.effect("a failed read does not end the handoff: it is read again a minute later", () =>
+    Effect.gen(function* () {
+      const { state, sent } = yield* endedTurn(null);
+      state.session.busy = false;
+      state.runsUnread = true;
+      yield* pass(3 * MINUTE_MS);
+      expect(sent).toEqual([]);
+      state.runsUnread = false;
+      yield* pass(MINUTE_MS + HANDOFF_SETTLE_MS);
+      expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+    }),
+  );
+
+  it.effect("a failed handoff run reported twice is tried again by one follow-up", () =>
+    Effect.gen(function* () {
+      const failed = run({
+        id: RunId.make("run-2"),
+        ordinal: 2,
+        userMessageId: handoffMessageId,
+        status: "failed",
+      });
+      const data = sized(160_000);
+      const state = {
+        data: {
+          ...data,
+          runs: [run(), failed],
+          messages: [{ ...data.messages[0]!, id: handoffMessageId, text: "[T3 handoff 1]" }],
+        },
+        settings: on,
+        session: { busy: true, ended: 0 },
+      };
+      const { sent, ended, events } = yield* harness(state);
+      const tries = () => ended.get("HandoffDispatch.dispatch") ?? 0;
+      yield* Queue.offer(events, runUpdated(failed));
+      yield* Queue.offer(events, runUpdated(failed));
+      yield* turns;
+      const before = tries();
+      yield* pass(MINUTE_MS);
+      expect(tries() - before).toBe(1);
+      state.session.busy = false;
+      yield* pass(MINUTE_MS);
+      expect(messages(sent).map((message) => message.messageId)).toEqual([
+        `${handoffMessageId}:retry1`,
+      ]);
+    }),
+  );
+
+  it.effect("a restart after the cut short turn hands off without a new turn end", () =>
+    Effect.gen(function* () {
+      const { sent } = yield* harness({
+        data: sized(160_000),
+        settings: { ...on, source: "none" },
+        restart: { touchedAgoMs: MINUTE_MS },
+      });
+      yield* turns;
+      yield* pass(HANDOFF_SETTLE_MS);
+      expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+    }),
+  );
+});
+
 describe("HandoffService: the idle timer after a restart (#877)", () => {
   /**
    * Starts the service as a restart does, and waits until it has looked at the active threads.
@@ -3961,6 +4453,130 @@ describe("HandoffService: the idle timer after a restart (#877)", () => {
         yield* TestClock.adjust(MINUTE_MS);
         yield* settle;
         expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
+
+  /** `data` whose last run is the notes turn of run-1, ended `status` `endedAgoMs` ago. */
+  const withNotes = (
+    data: OrchestrationV2ThreadProjection,
+    endedAgoMs: number,
+    status: OrchestrationV2Run["status"] = "completed",
+  ): OrchestrationV2ThreadProjection => {
+    const notes = run({
+      id: RunId.make("write-2"),
+      ordinal: 2,
+      userMessageId: MessageId.make(handoffWriteIds(threadId, runId, { fallback: true }).messageId),
+      status,
+      requestedAt: at(-endedAgoMs - MINUTE_MS),
+      startedAt: at(-endedAgoMs - MINUTE_MS),
+      completedAt: at(-endedAgoMs),
+    });
+    return {
+      ...data,
+      runs: [...data.runs, notes],
+      turnItems: [
+        turnItem(notes.id, 1, {
+          type: "user_message",
+          messageId: notes.userMessageId,
+          text: "Write it.",
+        }),
+        turnItem(notes.id, 2, { type: "assistant_message", text: WRITTEN }),
+      ],
+    };
+  };
+  const HOUR_MS = 60 * MINUTE_MS;
+
+  it.effect.each([
+    { name: "a second", endedAgoMs: 1000, status: "completed" },
+    { name: "40 minutes (a wait for work)", endedAgoMs: 40 * MINUTE_MS, status: "completed" },
+    { name: "20 hours (a server that was down)", endedAgoMs: 20 * HOUR_MS, status: "completed" },
+    { name: "a minute, failed,", endedAgoMs: MINUTE_MS, status: "failed" },
+  ] as const)(
+    "a restart $name after the notes turn sends its handoff, once",
+    ({ endedAgoMs, status }) =>
+      Effect.gen(function* () {
+        const state = {
+          data: withNotes(projection({ usedTokens: 160_000 }), endedAgoMs, status),
+          settings: on,
+          restart: { touchedAgoMs: endedAgoMs },
+        };
+        const { sent, emit } = yield* restarted(state);
+        yield* emit(null, "finishWrite", 1);
+        expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+        if (status === "completed") expect(messages(sent)[0]?.text).toContain("Goal: ship X.");
+        expect(writes(sent)).toEqual([]);
+        yield* TestClock.adjust(HOUR_MS);
+        expect(messages(sent)).toHaveLength(1);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
+
+  it.effect.each([
+    {
+      name: "the handoff went out before it",
+      after: run({ id: RunId.make("run-3"), ordinal: 3, userMessageId: handoffMessageId }),
+    },
+    {
+      name: "the queued handoff was cancelled for a message since taken back",
+      after: run({
+        id: RunId.make("run-3"),
+        ordinal: 3,
+        userMessageId: handoffMessageId,
+        status: "cancelled",
+        startedAt: null,
+      }),
+    },
+    { name: "the thread moved on", after: run({ id: RunId.make("run-3"), ordinal: 3 }) },
+    { name: "the notes turn ended over a day ago", endedAgoMs: 25 * HOUR_MS, notices: 1 },
+    {
+      name: "the notes turn ended over a day ago and its notice is there",
+      endedAgoMs: 25 * HOUR_MS,
+      noticed: true,
+    },
+    { name: "the notes turn ended over a week ago", endedAgoMs: 8 * 24 * HOUR_MS },
+    { name: "a person stopped the notes turn", status: "interrupted" },
+    { name: "the thread was settled hours ago", endedAgoMs: 3 * HOUR_MS, settled: true },
+  ] as ReadonlyArray<{
+    readonly name: string;
+    readonly after?: OrchestrationV2Run;
+    readonly endedAgoMs?: number;
+    readonly status?: OrchestrationV2Run["status"];
+    readonly settled?: boolean;
+    readonly noticed?: boolean;
+    /** "Handoff not sent" notices written (none: 0). */
+    readonly notices?: number;
+  }>)(
+    "a restart after the notes turn sends nothing when $name",
+    ({ after, endedAgoMs = 10 * MINUTE_MS, status, settled = false, noticed, notices }) =>
+      Effect.gen(function* () {
+        const data = withNotes(projection({ usedTokens: 160_000 }), endedAgoMs, status);
+        const { sent, ended } = yield* restarted({
+          data: {
+            ...data,
+            runs: [...data.runs, ...(after === undefined ? [] : [after])],
+            turnItems: [
+              ...data.turnItems,
+              ...(noticed === true
+                ? [
+                    {
+                      ...turnItem(runId, 9, { type: "assistant_message", text: "unused" }),
+                      type: "system_notice",
+                      title: HANDOFF_NOT_SENT_TITLE,
+                      level: "warning",
+                      message: "Handoff not sent: T3 refused it.",
+                    } as unknown as OrchestrationV2ThreadProjection["turnItems"][number],
+                  ]
+                : []),
+            ],
+          },
+          settings: on,
+          restart: { touchedAgoMs: Math.min(endedAgoMs, 26 * HOUR_MS), settled },
+        });
+        yield* TestClock.adjust(HOUR_MS);
+        yield* settle;
+        expect(sent).toEqual([]);
+        expect(ended.get("HandoffDispatch.noticeNotSent")).toBe(notices);
       }),
     SHORT_TIMEOUT_MS,
   );
@@ -4054,11 +4670,13 @@ describe("HandoffService: the idle timer after a restart (#877)", () => {
   );
 
   it.effect.each([
-    { name: "last touched over an hour before the start", settings: on, touchedAgoMs: 61 },
-    { name: "with handoff off (the default)", settings: {}, touchedAgoMs: 1 },
+    // Its runs only, for notes a restart left unsent.
+    { name: "last touched over an hour before", settings: on, touchedAgoMs: 61, reads: 1 },
+    { name: "last touched over a week before", settings: on, touchedAgoMs: 10_081, reads: 0 },
+    { name: "with handoff off (the default)", settings: {}, touchedAgoMs: 1, reads: 0 },
   ])(
-    "a thread $name is not read",
-    ({ settings, touchedAgoMs }) =>
+    "a thread $name the start is read $reads times",
+    ({ settings, touchedAgoMs, reads: expected }) =>
       Effect.gen(function* () {
         const state = {
           data: projection({ usedTokens: 100_000, cacheExpiresInMs: 10 * MINUTE_MS }),
@@ -4067,7 +4685,7 @@ describe("HandoffService: the idle timer after a restart (#877)", () => {
         };
         const { sent, reads } = yield* restarted(state);
         yield* TestClock.adjust(30 * MINUTE_MS);
-        expect(reads).toMatchObject({ count: 0, thread: 0 });
+        expect(reads).toMatchObject({ count: expected, thread: 0 });
         expect(sent).toEqual([]);
       }),
     SHORT_TIMEOUT_MS,

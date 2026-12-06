@@ -53,7 +53,7 @@ import {
   makeClaudeAgentModelPolicyHook,
 } from "./claudeAgentModelPolicy.ts";
 import { withBackgroundAgentGuidance } from "./claudeBackgroundAgents.ts";
-import { cleanPauseHook } from "./cleanPauseGate.ts";
+import { cleanPauseHook, compactReportHook } from "./cleanPauseGate.ts";
 import {
   assistantThreadMarksUnreadable,
   makeAssistantThreadMarks,
@@ -960,8 +960,9 @@ const withAgentModelPolicy = (
 });
 
 /**
- * A plan with the account order's clean pause last among its PreToolUse hooks (cleanPauseGate.ts):
- * every tool call of the thread, its sub-agents' too, asks before it starts.
+ * A plan with the account order's clean pause and the handoff's wrap-up last among its PreToolUse
+ * hooks (cleanPauseGate.ts): every tool call of the thread, its sub-agents' too, asks before it
+ * starts. Its PreCompact hook reports a compaction to the handoff service.
  */
 const withCleanPause = (plan: ClaudeMcpProfilePlan, threadId: ThreadId): ClaudeMcpProfilePlan => ({
   ...plan,
@@ -970,6 +971,7 @@ const withCleanPause = (plan: ClaudeMcpProfilePlan, threadId: ThreadId): ClaudeM
     hooks: {
       ...plan.options.hooks,
       PreToolUse: [...(plan.options.hooks?.PreToolUse ?? []), cleanPauseHook(threadId)],
+      PreCompact: [...(plan.options.hooks?.PreCompact ?? []), compactReportHook(threadId)],
     },
   },
 });
