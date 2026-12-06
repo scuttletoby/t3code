@@ -11,10 +11,12 @@ import {
   ReviewRulesFromSettingsFile,
   ReviewRulesPatch,
   type ReviewRules,
+  isReviewRulesRepo,
   effectiveReviewRules,
   reviewLensRunner,
   reviewSecondRunner,
 } from "./reviewRules.ts";
+import { ProjectId } from "./baseSchemas.ts";
 import { ProjectSettingsOverrides, ServerSettings, ServerSettingsPatch } from "./settings.ts";
 
 const decodeServer = Schema.decodeUnknownSync(ServerSettings);
@@ -66,6 +68,8 @@ const BAD: ReadonlyArray<readonly [string, unknown]> = [
   ["a drive path", { ...ON, configPath: "C:\\pr-queue.json" }],
   ["a report cap too large", { ...ON, reportMaxChars: 70000 }],
   ["a report cap that is not whole", { ...ON, reportMaxChars: 1500.5 }],
+  // The lens tools' repo is the project's own `reviewRulesRepo`, never a review rule.
+  ["a repo", { ...ON, repo: "owner/name" }],
   ["a bare string", "recommended"],
   ["null", null],
   ["an array", []],
@@ -128,6 +132,79 @@ describe("reviewRules in the settings file", () => {
       expect(JSON.stringify(logged)).toContain("invalid reviewRules read as off");
     }),
   );
+});
+
+describe("reviewRulesRepo (a project's repo for the lens tools)", () => {
+  it.each([
+    ["owner/name"],
+    ["Owner-1/my.repo_x"],
+    [`${"o".repeat(39)}/${"n".repeat(100)}`],
+    ["owner/.github"],
+  ])("takes %s", (repo) => {
+    expect(isReviewRulesRepo(repo)).toBe(true);
+  });
+
+  it.each([
+    ["empty", ""],
+    ["a URL", "https://github.com/owner/name"],
+    ["no owner", "name"],
+    ["a name that leaves its owner", "owner/.."],
+    ["a name of a dot", "owner/."],
+    ["a name ending .git", "owner/name.git"],
+    ["a name ending .GIT", "owner/name.GIT"],
+    ["an owner starting with -", "-owner/name"],
+    ["an owner of 40 characters", `${"o".repeat(40)}/name`],
+    ["a name of 101 characters", `owner/${"n".repeat(101)}`],
+    ["a trailing newline", "owner/name\n"],
+    ["a space", " owner/name"],
+    ["a third part", "owner/name/x"],
+  ])("refuses %s", (_name, repo) => {
+    expect(isReviewRulesRepo(repo)).toBe(false);
+  });
+
+  it("is its own project key: setting it keeps the project's review rules as they were", () => {
+    const project = decodeProject({ reviewRulesRepo: "code-owner/code" });
+    expect(project.reviewRulesRepo).toBe("code-owner/code");
+    expect(project.reviewRules).toBeUndefined();
+    const server = decodeServer({ reviewRules: { ...ON, minors: "issue" } }).reviewRules;
+    expect(effectiveReviewRules(server, project.reviewRules)).toEqual({
+      ...RECOMMENDED,
+      minors: "issue",
+    });
+  });
+
+  it("keeps a bad hand edit as written, and the project's review rules stay on", () => {
+    for (const bad of ["https://github.com/owner/name", "owner/name.git", ""]) {
+      const project = decodeProject({ reviewRules: ON, reviewRulesRepo: bad });
+      expect(project.reviewRulesRepo).toBe(bad);
+      expect(effectiveReviewRules(undefined, project.reviewRules)).toEqual(RECOMMENDED);
+    }
+    // Not text: read as a value no repo can have, and the rest of the entry still loads.
+    const odd = decodeProject({ reviewRules: ON, reviewRulesRepo: 42 });
+    expect(isReviewRulesRepo(odd.reviewRulesRepo ?? "")).toBe(false);
+    expect(odd.reviewRulesRepo).not.toBeUndefined();
+    expect(effectiveReviewRules(undefined, odd.reviewRules)).toEqual(RECOMMENDED);
+    // `null` reads as not set.
+    expect(decodeProject({ reviewRulesRepo: null }).reviewRulesRepo).toBeUndefined();
+  });
+
+  it("is refused in the review rules, at server and at project level", () => {
+    const p = ProjectId.make("p");
+    expect(() => decodePatch({ reviewRules: { ...ON, repo: "owner/name" } })).toThrow();
+    expect(() =>
+      decodePatch({
+        projectSettingsOverrides: { [p]: { reviewRules: { ...ON, repo: "owner/name" } } },
+      }),
+    ).toThrow();
+    expect(
+      decodePatch({ projectSettingsOverrides: { [p]: { reviewRulesRepo: "owner/name" } } })
+        .projectSettingsOverrides?.[p]?.reviewRulesRepo,
+    ).toBe("owner/name");
+    expect(
+      decodePatch({ projectSettingsOverrides: { [p]: { reviewRulesRepo: null } } })
+        .projectSettingsOverrides?.[p]?.reviewRulesRepo,
+    ).toBeNull();
+  });
 });
 
 describe("effectiveReviewRules", () => {

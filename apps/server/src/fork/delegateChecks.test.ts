@@ -784,8 +784,19 @@ describe("fork delegation checks: usage pacing exemptions (#1638)", () => {
       stdoutInvalidUtf8: false,
       stderrInvalidUtf8: false,
     }) as unknown as ProcessRunner.ProcessRunOutput;
+  const REMOTE = {
+    workspaceRoot: "/repo",
+    repositoryIdentity: {
+      canonicalKey: "github.com/owner/repo",
+      provider: "github",
+      owner: "owner",
+      name: "repo",
+    },
+  };
   const pacedWith = (
     exempt: { lenses?: boolean; issueLabels?: ReadonlyArray<string> } | undefined,
+    /** The parent's project as ProjectService gives it, and the project's own `reviewRulesRepo`. */
+    project: { readonly shell?: unknown; readonly reviewRulesRepo?: string } = {},
   ) =>
     Layer.mergeAll(
       Layer.mock(ServerSettings.ServerSettingsService)({
@@ -793,6 +804,13 @@ describe("fork delegation checks: usage pacing exemptions (#1638)", () => {
           ...DEFAULT_SERVER_SETTINGS,
           usagePacingGate: "enforce",
           agentSlots: { ...DEFAULT_SERVER_SETTINGS.agentSlots, enabled: false },
+          ...(project.reviewRulesRepo === undefined
+            ? {}
+            : {
+                projectSettingsOverrides: {
+                  [parent.thread.projectId]: { reviewRulesRepo: project.reviewRulesRepo },
+                },
+              }),
           ...(exempt === undefined
             ? {}
             : {
@@ -810,16 +828,7 @@ describe("fork delegation checks: usage pacing exemptions (#1638)", () => {
       Layer.mock(SlotGate.SlotGate)({}),
       Layer.mock(UsagePacer.UsagePacer)({ paceOf: () => Effect.succeed(ahead) }),
       Layer.mock(ProjectService.ProjectService)({
-        getShell: () =>
-          Effect.succeedSome({
-            workspaceRoot: "/repo",
-            repositoryIdentity: {
-              canonicalKey: "github.com/owner/repo",
-              provider: "github",
-              owner: "owner",
-              name: "repo",
-            },
-          } as never),
+        getShell: () => Effect.succeedSome((project.shell ?? REMOTE) as never),
       }),
       Layer.mock(ProcessRunner.ProcessRunner)({
         run: (input) =>
@@ -899,6 +908,35 @@ describe("fork delegation checks: usage pacing exemptions (#1638)", () => {
       assert.isTrue(answer.held, answer.text);
       assert.include(answer.text, "Not exempt: the labels of #9 could not be read");
     }).pipe(Effect.provide(pacedWith(labelled))),
+  );
+
+  it.effect(
+    "a project without a remote reads labels in the repo it names (the lens tools' lookup)",
+    () =>
+      Effect.gen(function* () {
+        ghCalls.length = 0;
+        const answer = yield* start(issue(7));
+        assert.isFalse(answer.held, answer.text);
+        assert.include(answer.text, "exempt (#7 is labelled speed-first");
+        assert.deepStrictEqual(ghCalls, ["repos/code-owner/code/issues/7"]);
+      }).pipe(
+        Effect.provide(
+          pacedWith(labelled, {
+            shell: { workspaceRoot: null },
+            reviewRulesRepo: "code-owner/code",
+          }),
+        ),
+      ),
+  );
+
+  it.effect("a project whose remote and named repo differ reads no label: held", () =>
+    Effect.gen(function* () {
+      ghCalls.length = 0;
+      const answer = yield* start(issue(7));
+      assert.isTrue(answer.held, answer.text);
+      assert.include(answer.text, "Not exempt: the labels of #7 could not be read");
+      assert.deepStrictEqual(ghCalls, []);
+    }).pipe(Effect.provide(pacedWith(labelled, { reviewRulesRepo: "code-owner/code" }))),
   );
 
   it.effect("off by default: lenses and labelled items are held as today, no label is read", () =>

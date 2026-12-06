@@ -1,4 +1,5 @@
 import {
+  type ProjectId,
   REVIEW_RULES_RECOMMENDED,
   ServerSettings,
   type ReviewRules,
@@ -15,6 +16,7 @@ import {
   planReviewRulesOverrideClear,
   planReviewRulesWrite,
   reviewRulesDescription,
+  reviewRulesRepoRow,
   reviewRulesSaveError,
   reviewRulesState,
   reviewRulesSummary,
@@ -246,5 +248,37 @@ describe("a failed save", () => {
     expect(reviewRulesSaveError({ failed: ["Laptop", "Box"], saved: ["Server"] })).toBe(
       "Not saved on Laptop, Box. Saved on Server.",
     );
+  });
+});
+
+describe("the project's reviewRulesRepo row", () => {
+  const PROJECT = "project-a" as ProjectId;
+  const settings = (overrides: Record<string, unknown>) =>
+    decodeSettings({ projectSettingsOverrides: { [PROJECT]: overrides } });
+
+  it("shows only a project's own value, never in the environment's panel", () => {
+    const named = settings({ reviewRulesRepo: "code-owner/code" });
+    expect(reviewRulesRepoRow({ projectId: PROJECT, settings: named })).toEqual({
+      key: "reviewRulesRepo",
+      label: "GitHub repository (when the workspace has no GitHub remote)",
+      value: "code-owner/code",
+      fromPreset: false,
+    });
+    expect(reviewRulesRepoRow({ projectId: null, settings: named })).toBeNull();
+    expect(reviewRulesRepoRow({ projectId: "project-b" as ProjectId, settings: named })).toBeNull();
+    expect(reviewRulesRepoRow(undefined)).toBeNull();
+  });
+
+  it("says a bad hand edit is not used, and the review rules rows never list a repo", () => {
+    const bad = settings({
+      reviewRulesRepo: "owner/name.git",
+      reviewRules: { preset: "recommended" },
+    });
+    expect(reviewRulesRepoRow({ projectId: PROJECT, settings: bad })?.value).toBe(
+      '"owner/name.git" is not owner/name: the lens tools refuse until it is fixed in the settings file',
+    );
+    expect(
+      effectiveReviewRulesRows(fromFile({ preset: "recommended" })).map((row) => row.key),
+    ).not.toContain("repo");
   });
 });

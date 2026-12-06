@@ -113,6 +113,7 @@ describe("settings saved by an older build", () => {
         "projectOverride.reviewRules",
         "projectOverride.placementNeeds",
         "projectOverride.accountOrder",
+        "projectOverride.reviewRulesRepo",
       ]),
     );
     // A project's saved overrides are read by these names: renaming one loses what projects saved.
@@ -124,6 +125,7 @@ describe("settings saved by an older build", () => {
       "placementNeeds",
       "playtest",
       "reviewRules",
+      "reviewRulesRepo",
       "waitChecks",
     ]);
   });
