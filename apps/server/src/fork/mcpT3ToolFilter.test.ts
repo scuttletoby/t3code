@@ -60,6 +60,7 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import { Waits } from "../waits/WaitWorker.ts";
 import { makeClaudeMcpProfiles } from "./claudeMcpProfile.ts";
 import * as McpT3ToolFilter from "./mcpT3ToolFilter.ts";
@@ -225,6 +226,7 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
           servesProject: () => Effect.succeed(true),
         }),
         Layer.mock(GitManager.GitManager)({}),
+        Layer.mock(WorkspaceFolders.WorkspaceFolders)({}),
         Layer.mock(Orchestrator.OrchestratorV2)({}),
         // What the toolkits of the old whole groups are built with. Their handlers are never
         // called here, so nothing is answered.
