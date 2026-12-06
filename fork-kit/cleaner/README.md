@@ -442,12 +442,23 @@ sight, so it counts as orphaned only when all of this is proven:
 Anything else keeps the entry as `unknown parent` (no error, exit 0): the plan says why, for example `.../.git
 still names it: the repository was moved or renamed (git worktree repair there)`. After `git worktree repair` in
 the moved repository the worktree is judged as any worktree, with its commits. A folder that cannot be searched
-for those lists means `could not read`. A repository moved anywhere else (another filesystem, a folder deeper
-down or far away) cannot be seen: its worktree then counts as orphaned, and the files git never committed go
-like those of any folder the pattern takes; its commits stay in the moved repository. Every other git folder in the entry (a clone inside it, say) is judged as
-always, and every other refusal holds (`KEEP`, credential names, in use). What git cannot tell any more is which of
-its files were never committed: like any folder the pattern takes, it goes once nothing in it changed for the
-pattern's days. The plan says so: `...; orphaned worktree: its git folder <path> is gone, so it holds no commit`.
+for those lists means `could not read`, except root's folder this user may not enter (no search permission, as
+`/tmp/snap-private-tmp` or `/tmp/systemd-private-*` next to a repository that was in `/tmp`): no git this user
+runs can reach a repository in it, this user cannot have moved one into it nor open it up again, so it is passed
+over (#1724). Any other user's folder that is shut to this one still means `could not read`: a user who shares a
+repository may have renamed it there and shut it, and a group joined in a newer login may let this user in. The
+lists are read once a run and checked again before each answer; a folder whose inode, mtime or ctime changed is
+listed again, and before each delete so is each folder in it whose inode, mtime or ctime changed, or those of its
+`.git` (lstat, and the target of a link), so a `.git` folder moved into a folder that was already listed is seen
+before the delete, for every worktree in the entry (#1736).
+A repository moved anywhere else (another filesystem, a folder deeper down or far away) cannot be seen: its
+worktree then counts as orphaned, and the files git never committed go like those of any folder the pattern
+takes; its commits stay in the moved repository. Nor can a git folder that only another mount namespace sees (a
+service with its own `/tmp`, a sandbox): only the in-use and age checks protect that worktree. Every other git
+folder in the entry (a clone inside it, say) is judged as always, and every other refusal holds (`KEEP`,
+credential names, in use). What git cannot tell any more is which of its files were never committed: like any
+folder the pattern takes, it goes once nothing in it changed for the pattern's days. The plan says
+so: `...; orphaned worktree: its git folder <path> is gone, so it holds no commit`.
 The `worktrees` and `agent-scratch` rules still keep an orphaned worktree.
 
 **Test folders (#1604).** `tmp.tests.prefixes` names the folders tests leave behind by how their names start
