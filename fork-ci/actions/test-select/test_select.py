@@ -1277,13 +1277,15 @@ class Graph:
             self.memo[key] = sorted(out)
         return self.memo[key]
 
-    def inputs(self, test):
+    def inputs(self, test, unseen=frozenset()):
         """(files, folders, globs, always-marks) that are the test file's inputs; AllTests when one runs every test.
-        Worked out once per test."""
-        key = ('inputs', test)
+        Worked out once per test (and unseen). unseen: files that are not there where the test runs (a sparse
+        checkout): each still counts as an input, but nothing in it is followed. Any other file that cannot be read
+        runs every test. For a check that knows the test's checkout, never for choosing tests."""
+        key = ('inputs', test, unseen)
         if key not in self.memo:
             try:
-                self.memo[key] = self._inputs(test)
+                self.memo[key] = self._inputs(test, unseen)
             except AllTests as e:
                 self.memo[key] = e
         if isinstance(self.memo[key], AllTests):
@@ -1393,7 +1395,7 @@ class Graph:
                 self.memo[key] = ''
         return self.memo[key]
 
-    def _inputs(self, test):
+    def _inputs(self, test, unseen):
         files, dirs, globs, todo, search, done, unfound = {test}, set(), set(), [test], set(), set(), []
         always, deferred, applied = set(), set(), {}
         declared = self.declared.get(test, ((), ''))[0]
@@ -1419,6 +1421,8 @@ class Graph:
                 done.add(rel)
                 if rel not in self.repo.tracked:
                     continue   # deleted by the change: an input with nothing in it to follow
+                if rel in unseen:
+                    continue   # not there where the test runs: the same
                 kind = self.kind_of(rel)
                 if kind == 'py':
                     pf = self.pyfile(rel)

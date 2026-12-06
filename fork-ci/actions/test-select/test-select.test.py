@@ -334,6 +334,21 @@ class NamedPaths(Repo):
         self.assertIn('conf/a.ini', got)
         self.assertTrue(any('import mod: a module of that name is in the repository' in m for m in marks), marks)
 
+    def test_a_file_that_is_not_there_where_the_test_runs(self):   # inputs(unseen): for a trace check, never a choice
+        self.base({'tools/run.sh': 'cat conf/a.ini\n', 'conf/a.ini': '',
+                   'tests/test_unseen.py': py("open(os.path.join(ROOT, 'tools', 'run.sh'))\n")})
+        graph = TS.Graph(TS.Repo(self.d, set(self.git('ls-files').splitlines())), [])
+        self.assertIn('conf/a.ini', graph.inputs('tests/test_unseen.py')[0])
+        got = graph.inputs('tests/test_unseen.py', frozenset({'tools/run.sh'}))[0]
+        self.assertIn('tools/run.sh', got)
+        self.assertNotIn('conf/a.ini', got)
+        os.remove(os.path.join(self.d, 'tools/run.sh'))
+        graph = TS.Graph(TS.Repo(self.d, set(self.git('ls-files').splitlines())), [])
+        self.assertEqual(graph.inputs('tests/test_unseen.py', frozenset({'tools/run.sh'}))[0], got)
+        for unseen in (frozenset(), frozenset({'conf/a.ini'})):
+            with self.assertRaisesRegex(TS.AllTests, 'cannot read tools/run.sh'):
+                graph.inputs('tests/test_unseen.py', unseen)
+
     def test_a_listed_folder_takes_in_everything_under_it(self):
         self.one("CASES = os.path.join(HERE, 'cases')\nfor n in os.listdir(CASES): pass\n",
                  {'tests/cases/a.json': ''}, 'tests/cases/new.json')

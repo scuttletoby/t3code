@@ -572,6 +572,49 @@ class MapCheck(Fixture):
         rc, text = self.check()
         self.assertIn(f'{other}: the trace reads docs/other.md', text)
 
+    def test_a_file_a_sparse_checkout_leaves_out(self):
+        # Red first: the trace gave up on a script that is in the index but not in the `workflows` job's checkout.
+        other, scan, app = ('.github/scripts/fork-other.test.py', '.github/scripts/fork-secret-scan.test.sh',
+                            'apps/web/tool.mjs')
+        self.write(app, 'import "../../fork-ci/actions/gamma/g.py";\n')
+        self.write('.github/scripts/fork-other.py', f"APP = '{app}'\n")
+        self.write(other, "TOOL = '.github/scripts/fork-other.py'\nRUN = '.github/scripts/run-other'\n")
+        self.write('.github/scripts/run-other', '#!/bin/sh\n')
+        tests = {**TESTS, other: TESTS[other] + ['.github/scripts/run-other']}
+        self.write('.github/fork-test-select.json', json.dumps(config(tests)))
+        self.runner(sorted(TESTS))
+        whole = self.check()
+        self.assertEqual(whole[0], 0, whole[1])   # it does not go on through the app file here either
+        # Deleted, not left out: no job of `other` has it, so nothing changes; a test of a whole-tree job has it.
+        os.remove(os.path.join(self.root, app))
+        self.assertEqual(self.check(), whole)
+        self.write(scan, f'node {app}\n')
+        git(self.root, 'add', scan)
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn(f'{scan}: the trace cannot follow it (cannot read {app}', text)
+        self.assertNotIn(f'{other}: the trace', text)
+        git(self.root, 'checkout', '-q', '--', app)
+        rc, text = self.check()   # the whole tree: followed to the end
+        self.assertEqual(rc, 1, text)
+        self.assertIn(f'{scan}: the trace reads fork-ci/actions/gamma/g.py', text)
+        tests = {**tests, scan: TESTS[scan] + [app, 'fork-ci/actions/gamma/g.py']}
+        self.write('.github/fork-test-select.json', json.dumps(config(tests)))
+        self.lists()
+        self.track()
+        self.assertEqual(self.check(), whole)
+        git(self.root, 'sparse-checkout', 'set', '--no-cone', '/.github/', '/fork-ci/', '/fork-kit/', '/docs/')
+        self.assertFalse(os.path.exists(os.path.join(self.root, app)))
+        self.assertEqual(self.check(), whole)
+        # A script its job does check out, gone from disk: the trace still gives up.
+        for gone, why in (('.github/scripts/run-other', '.github/scripts/run-other, a test input, is in the git index'),
+                          ('.github/scripts/fork-other.py', 'cannot parse .github/scripts/fork-other.py')):
+            os.remove(os.path.join(self.root, gone))
+            rc, text = self.check()
+            self.assertEqual(rc, 1, text)
+            self.assertIn(f'{other}: the trace cannot follow it ({why}', text)
+            git(self.root, 'checkout', '-q', '--', gone)
+
     def test_a_test_the_trace_cannot_follow(self):
         # Red first: a test the trace cannot follow (a module imported by a name it cannot work out) was skipped.
         self.write('fork-kit/alpha/tests/a.test.py', "import importlib, sys\nimportlib.import_module(sys.argv[1])\n")

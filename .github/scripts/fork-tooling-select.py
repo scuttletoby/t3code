@@ -30,7 +30,8 @@ action_tests, kit_tests, kit_root_tests, secret_tests. The jobs that also do oth
 and run only their chosen tests. A gate that wrongly says `false` leaves a chosen test without a record, which fails
 fork-ci-result (the records check), so a mistake here turns the run red, never green.
 
-`--check` (the lint job: the trace follows reads into app files, so it needs the whole tree), exit 1 when one fails:
+`--check` (the lint job, on the whole tree; its test also runs it in the sparse checkout of `workflows`), exit 1 when
+one fails:
   - every test of the map is a tooling test fork-ci-tests.cjs runs, and the map has no gap (every test has an inputs
     entry, every read names a file: a renamed file's new path is often another test's read, `.github/**` say, so it
     would not count as unknown and its own reader would be left out). A tooling test the map does not name is only a
@@ -40,7 +41,9 @@ fork-ci-result (the records check), so a mistake here turns the run red, never g
     test finds no file, folder or glob that the test's reads, always_all or FIXTURES (a path the test only names, for
     a temporary folder) do not cover. A test with marks (an input the trace cannot place) is traced as far as it goes
     and what it found is held to the map all the same. A traced path that no job running the test checks out is
-    not a read (in CI the test cannot see it). A test the trace cannot follow at all reads `**`, or UNTRACED
+    not a read (in CI the test cannot see it), and the trace does not go on into it, in any checkout. Of a test that
+    runs on the whole tree, only the lint job's check follows everything: a sparse checkout follows what it has. Any
+    other file that is not on disk stops the trace. A test the trace cannot follow at all reads `**`, or UNTRACED
     names it with the files that stand in for it (why, in words) and their trace is held to its reads instead. A test
     whose trace runs through files that name most of the tree is in TRACE_EXEMPT, with the reason. A FIXTURES,
     UNTRACED or TRACE_EXEMPT entry that no longer does anything fails too;
@@ -420,6 +423,24 @@ def job_checkouts(t, runs, outs):
     return None if any(not p for p in pats) else pats
 
 
+def left_out(root):
+    """The tracked files this checkout's own sparse list leaves out: git marks them (skip-worktree, `S`) and they are
+    not on disk. A file deleted from disk has no such mark; a whole checkout has none."""
+    out = load_ts(root).git('ls-files', '-t', '-z', cwd=root).split('\0')
+    return frozenset(x[2:] for x in out if x.startswith('S ') and not os.path.lexists(os.path.join(root, x[2:])))
+
+
+def traced(ts, graph, f, unseen):
+    """graph.inputs(f, unseen); AllTests too when a file it found is in the index but gone from disk and not unseen (the
+    graph takes a missing file without a script's ending for data, and would not say that it could not look into it)."""
+    got = graph.inputs(f, unseen)
+    gone = sorted(x for x in got[0] if x in graph.repo.tracked and x not in unseen
+                  and not os.path.lexists(os.path.join(graph.repo.root, x)))
+    if gone:
+        raise ts.AllTests(f'{gone[0]}, a test input, is in the git index but not on disk')
+    return got
+
+
 def trace_gaps(root):
     """The trace check (see the docstring): one line per traced read the map lacks, per test the trace cannot follow
     without a `**` read or an UNTRACED entry, per stale FIXTURES, UNTRACED or TRACE_EXEMPT entry, and per test of a
@@ -439,13 +460,24 @@ def trace_gaps(root):
         outs = checkouts(root)
     except (OSError, ValueError):
         outs = {}   # check() reports it; every traced read counts then
+    here, unseen_by = left_out(root), {}
     for t in every:
         reads = declared.get(t, ((), ''))[0]
         there = job_checkouts(t, runs, outs)
+        # What the trace does not follow: the files no job that runs the test checks out, the same in every checkout
+        # this runs in. A test of a whole-tree job: the files this checkout leaves out (none in the lint job's).
+        # A file that is missing for any other reason stops the trace (AllTests), which fails the check.
+        if there is None:
+            unseen = here
+        else:
+            key = tuple(id(c) for c in there)
+            if key not in unseen_by:
+                unseen_by[key] = frozenset(f for f in tracked if not any(checked_out(c, f) for c in there))
+            unseen = unseen_by[key]
         rxs = [ts.docs_scope.glob_re(g) for g in reads] + always_rx
         untraced = [k for k in UNTRACED if ts.docs_scope.glob_re(k).match(t)]
         try:
-            units = [(t, graph.inputs(t))]
+            units = [(t, traced(ts, graph, t, unseen))]
             hub = TRACE_EXEMPT.get(t)
             if hub is not None and hub not in units[0][1][0]:
                 lines.append(f'TRACE_EXEMPT {t}: its trace no longer reaches {hub} (drop the entry)')
@@ -465,7 +497,7 @@ def trace_gaps(root):
             units = []
             for f in files:
                 try:
-                    units.append((f, graph.inputs(f)))
+                    units.append((f, traced(ts, graph, f, unseen)))
                 except ts.AllTests as e2:
                     lines.append(f'{t}: UNTRACED stand-in {f} cannot be traced either ({e2})')
         for key, (files, dirs, globs, _) in units:
