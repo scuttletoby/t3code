@@ -30,7 +30,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
                        "readOnlyTools": ["Read", "Grep", "Glob", "LS", "NotebookRead"],
                        "readOnlyCommands": ["cat", "head", "tail", "sed", "grep", "ls", ...]},
     "ruleGuard":      {"off": [], "upstreamRepos": ["upstream-owner/repo"], "t3Names": ["t3"],
-                       "t3Binaries": ["/opt/t3/bin/t3"],
+                       "t3Binaries": ["/opt/t3/bin/t3"], "issueLabels": {"owner/name": ["type:", "size:"]},
                        "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...],
                        "testJobs": false, "testKind": "test", "testMb": 768,
                        "testCommands": [{"words": ["vitest"]}, {"words": ["python3", "-m", "pytest"]}, ...]}
@@ -124,6 +124,15 @@ def _exact_repos(value):
     return None
 
 
+def _issue_labels(value):
+    for repo, prefixes in value.items():
+        if _exact_repos([repo]):
+            return _exact_repos([repo])
+        if not isinstance(prefixes, list) or not all(isinstance(p, str) and p.strip() for p in prefixes):
+            return f'{repo!r} must have a list of label prefixes like ["type:", "size:"], not {prefixes!r}'
+    return None
+
+
 def _words(value):
     for v in value:
         if not isinstance(v, str) or not COMMAND_RE.match(v):
@@ -138,7 +147,8 @@ READ_ONLY_COMMANDS = ['cat', 'head', 'tail', 'sed', 'grep', 'egrep', 'fgrep', 'r
                       'git', 'facts', 'true']
 
 
-RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead')   # rule-guard's patterns (ruleGuard.off)
+RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
+         'issueLabels')   # rule-guard's patterns (ruleGuard.off)
 # rule-guard's heavyCommands: whole-repo runs that belong to CI, not to a shared machine (#1220). A row's "words" are
 # the command's first words (globs allowed), its "scopedBy" the flags that narrow it to a part; any other argument
 # that is no flag (a file, a filter) narrows it too
@@ -261,6 +271,7 @@ SPEC = {
         'upstreamRepos': (list, [], _repos),
         't3Names': (list, ['t3'], _commands),
         't3Binaries': (list, [], _paths),
+        'issueLabels': (dict, {}, _issue_labels),
         'heavyCommands': (list, HEAVY_COMMANDS, None),
         'testJobs': (bool, False, None),
         'testCommands': (list, TEST_COMMANDS, None),
