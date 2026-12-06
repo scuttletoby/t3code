@@ -6,6 +6,8 @@ import {
   ProviderThreadId,
   RunAttemptId,
   RunId,
+  type ScheduledTask,
+  ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
 
@@ -31,7 +33,7 @@ import {
   recordsAtRunEnd,
   runUnderWay,
 } from "./handoffFacts.ts";
-import { handoffMessageText } from "./handoffMessage.ts";
+import { HANDOFF_RULES, handoffMessageText, threadScheduledTasks } from "./handoffMessage.ts";
 
 const base = projection({ usedTokens: 160_000 });
 type Records = OrchestrationV2ThreadProjection;
@@ -328,8 +330,16 @@ describe("handoffMessageText", () => {
     childThreadId: "child-thread",
     ...patch,
   });
-  const text = (records: Partial<Records>, effort?: string) =>
+  type Input = Parameters<typeof handoffMessageText>[0];
+  const text = (
+    records: Partial<Records>,
+    effort?: string,
+    waits?: Input["waits"],
+    scheduledTasks?: Input["scheduledTasks"],
+  ) =>
     handoffMessageText({
+      waits,
+      scheduledTasks,
       records: { ...base, ...records },
       sourceRunId: runId,
       number: 2,
@@ -340,7 +350,7 @@ describe("handoffMessageText", () => {
           : { ...modelSelection, options: [{ id: "reasoningEffort", value: effort }] },
     });
 
-  it("lists open T3 children, watched PRs and the effort; says no source wrote a handoff", () => {
+  it("lists open T3 children, waits, watched PRs and the effort; says no source wrote one", () => {
     const message = text(
       {
         subagents: [
@@ -363,7 +373,9 @@ describe("handoffMessageText", () => {
         } as unknown as Records["thread"],
       },
       "xhigh",
+      [{ waitId: "wait-1", kind: "pr", target: "#7", state: "waiting" }],
     );
+    expect(message).toContain("Open waits (their wakes arrive here):\n- wait-1: pr #7 (waiting)");
     expect(message).toContain(`[T3 handoff 2] Thread ${threadId}, made from run ${runId}`);
     expect(message).toContain("effort xhigh");
     expect(message).toContain("- Build the thing (task task-1, thread child-thread, running)");
@@ -383,5 +395,57 @@ describe("handoffMessageText", () => {
     expect(message).toContain("Open child tasks: none.");
     expect(message).toContain("Watched PRs: none.");
     expect(message).toContain("no effort set (warning)");
+  });
+
+  // A wake the rules name but part 1 leaves out makes the new session set a second one.
+  it.each([
+    ["unread", undefined, undefined],
+    ["none", [], []],
+    ["off", "off" as const, []],
+  ] as const)("has a line for every wake kind the rules name (%s)", (_case, waits, scheduled) => {
+    const lines = {
+      "child task": "Open child tasks",
+      wait: "Open waits",
+      "watched PR": "Watched PRs",
+      "scheduled task": "Scheduled tasks",
+    };
+    const facts = text({}, undefined, waits, scheduled).split("\n\n")[0]!;
+    for (const [kind, line] of Object.entries(lines)) {
+      expect(HANDOFF_RULES).toContain(kind);
+      expect(facts).toMatch(new RegExp(`^${line}`, "mu"));
+    }
+  });
+
+  it("lists the thread's scheduled tasks, and says what to check when a list is unread", () => {
+    const task = (patch: Partial<ScheduledTask>) =>
+      ({
+        id: "task-a",
+        title: "Nightly check",
+        enabled: true,
+        threadId,
+        threadMode: "continue",
+        schedule: { type: "interval", everyMs: 1_800_000 },
+        nextRunAt: "2026-11-15T12:30:00.000Z",
+        ...patch,
+      }) as ScheduledTask;
+    const bound = threadScheduledTasks(
+      [
+        task({}),
+        task({ id: ScheduledTaskId.make("task-off"), enabled: false }),
+        task({ id: ScheduledTaskId.make("task-other"), threadId: "other-thread" as ThreadId }),
+        task({ id: ScheduledTaskId.make("task-new"), threadMode: "new_thread" }),
+      ],
+      threadId,
+    );
+    expect(bound.map((each) => each.id)).toEqual(["task-a"]);
+    expect(text({}, undefined, [], bound)).toContain(
+      "Scheduled tasks for this thread (their runs arrive here):\n- task-a Nightly check: every 30 min, next run 2026-11-15T12:30:00.000Z",
+    );
+    const unread = text({});
+    expect(unread).toContain("Open waits: unread; check wait_list before setting one.");
+    expect(unread).toContain(
+      "Scheduled tasks: unread; check list_scheduled_tasks before setting one.",
+    );
+    expect(text({}, undefined, "off")).toContain("Open waits: off");
   });
 });

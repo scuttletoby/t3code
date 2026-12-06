@@ -114,7 +114,8 @@ user.
 only its user can read (mode 600), one JSON call, and `notify(thread, request_id, text)`, which puts one message
 into a T3 thread and wakes its agent (`POST /api/fork/delegate/notify`; the same request id is one message, at most
 1500 characters). The [slot filler](../slot-filler/README.md) sends its "slots idle" alarm with it and starts its
-tasks through it; [unit-watch](../unit-watch/README.md) sends its failed-unit alerts with it. `alert.redact(text)`
+tasks through it; [unit-watch](../unit-watch/README.md) sends its failed-unit alerts with it, and the
+[turn-end-guard](../turn-end-guard/README.md) watchdog wakes a thread whose wait ended after its turn. `alert.redact(text)`
 masks what looks like a secret in text quoted from a log before it leaves the machine.
 
 ## free/v1
