@@ -104,7 +104,7 @@ class Private(unittest.TestCase):
         'an IPv4 address': ['on 192.168.1.20', '10.0.0.7:22'],
         'an IPv6 address': ['fe80::1ff:fe23:4567:890a', 'host 2001:db8::7'],
         'an email address': ['mail alice@example.com'],
-        'a GitHub token': ['ghp_' + 'a1B2' * 9, 'github_pat_' + 'x1' * 20],
+        'a GitHub token': ['ghp_' + 'a1B2' * 9, 'github_pat_' + 'x1' * 20, 'ghs_1234567_' + 'eyJhEadhEad.eyJb0-Dy.s1G'],
         'an API key': ['sk-ant-' + 'abc123' * 5],
         'an AWS key': ['AKIA' + 'ABCDEFGH12345678'],
         'a long hex secret': ['0123456789abcdef' * 2, 'f' * 64],

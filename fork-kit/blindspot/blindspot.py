@@ -59,7 +59,8 @@ _PATH_START = r'(?<![\w~-])(?:[A-Za-z]:)?[\\/]+(?:[^\s\\/]+[\\/]+)*?'
 PRIVATE = (
     ('a home path', re.compile(_PATH_START + r'(?:(?:home|Users)[\\/]+[^\\/\s]+|root(?![\w.-]))', re.I)),
     ('an email address', re.compile(r'(?<![\w.+-])[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+')),
-    ('a GitHub token', re.compile(r'(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})')),
+    ('a GitHub token', re.compile(r'(?<![A-Za-z0-9])(?:gh[pousr]_(?:[A-Za-z0-9]{20,}|[A-Za-z0-9]+_eyJ[A-Za-z0-9_-]{8,})'
+                                  r'|github_pat_[A-Za-z0-9_]{20,})')),      # the second form: ghs_APPID_JWT
     ('an API key', re.compile(r'(?<![A-Za-z0-9])sk-(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}')),
     ('an AWS key', re.compile(r'(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])')),
     ('a Slack token', re.compile(r'(?<![A-Za-z0-9])xox[abeoprs]-[A-Za-z0-9-]{10,}')),

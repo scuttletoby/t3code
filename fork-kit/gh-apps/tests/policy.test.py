@@ -3,7 +3,7 @@ flags (any path refused on the privileged side), and the guard. python3 -I -B fo
 import os, sys, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import kit_fixture  # noqa: E402,F401  (puts the kit's lib on sys.path)
+import kit_fixture as kf  # noqa: E402  (also puts the kit's lib on sys.path)
 from ghapps import common as c, policy  # noqa: E402
 from ghapps.common import Refused  # noqa: E402
 
@@ -213,10 +213,19 @@ class PlainForm(unittest.TestCase):
     def test_names_with_a_last_newline_are_refused(self):
         # re's '$' also matches before a last newline; every name check ends with \\Z instead
         for rx, good in ((c.NAME_RE, 'demo'), (c.USER_RE, 'agent'), (c.REPO_RE, 'octo/demo'), (c.SHA_RE, 'a' * 40),
-                         (c.TOKEN_RE, 'ghs_' + 'x' * 36)):
+                         (c.TOKEN_RE, 'ghs_' + 'x' * 36), (c.TOKEN_RE, kf.LONG_TOKEN)):
             with self.subTest(good=good):
                 self.assertTrue(rx.match(good))
                 self.assertFalse(rx.match(good + '\n'))
+
+    def test_redact_hides_a_whole_token_and_keeps_the_text_after_it(self):
+        short = 'ghs_' + 'x' * 36
+        for token in (short, kf.LONG_TOKEN, kf.LONG_TOKEN.replace('1234567_', '')):
+            for text in ('%s', 'used %s. Next line', 'https://x:%s@github.com/o/r.git', '"%s", b', 'see %s/path.txt'):
+                with self.subTest(size=len(token), text=text):
+                    self.assertEqual(c.redact(text % token), text % '[redacted]')
+        for n in range(len('ghs_1234567_eyJhE'), len(kf.LONG_TOKEN)):   # cut short anywhere: no part is left
+            self.assertIn(c.redact(kf.LONG_TOKEN[:n]), ('[redacted]', '[redacted].'))
 
     def test_endpoints_not_in_plain_form_are_refused(self):
         for ep in ('repos/octo/demo/%72ulesets', 'repos/octo/demo/branches/main/prot%65ction',
