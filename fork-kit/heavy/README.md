@@ -848,7 +848,7 @@ Two thin callers come with it:
   own now). A caller working in a reservation's folder (that reservation does not hold it back, so it reads more
   free memory) has its own question: a NOT OK read outside it does not hold it. **The line of waiters:** with many
   askers one of them read nearly every dip, so a question whose free memory hovered at its need stayed held for
-  good (VM106 11-28: `t3-capacity 3072` NOT OK for 10-20+ minutes with ~7 GB available), and the first to ask
+  good (the workspace host 11-28: `t3-capacity 3072` NOT OK for 10-20+ minutes with ~7 GB available), and the first to ask
   after 20 s without one got in, not the one waiting longest. Each caller that is held or told NOT OK now keeps a
   place in that question's line, named by its cgroup (one agent's commands all run in its `t3code-*.scope`, so an
   agent has one place however often it asks; a place is kept 30 minutes after its last ask). Callers that share

@@ -91,7 +91,7 @@ without printing it).
   is skipped for it, gh is asked again (once a run), and once it answers the queue file keeps `needs` only for a
   workflow change.
 - `account` (in an item or in `defaults`): one account, or a list in order of preference, e.g.
-  `["claudeAgent_claude_annemette", "claudeAgent"]`. On each machine the filler uses the first account that passes
+  `["claudeAgent_claude_second", "claudeAgent"]`. On each machine the filler uses the first account that passes
   the usage rules below; when none does, the item waits and the log line gives each account's reason. The account
   used is in the started record (`account`) and the log line ("started `<id>` on `<machine>` as `<account>`").
   On a machine with an `accounts` map (Config), each account is first replaced by the account it runs as there,

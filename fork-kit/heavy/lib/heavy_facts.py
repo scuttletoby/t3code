@@ -2113,7 +2113,7 @@ HOLD_LOCK = 't3-capacity-hold.lock'           # one hold at a time (its read, th
 HOLD_LOCK_SECONDS = 2
 HOLD_READ_LIMIT = 1 << 18                       # the file with its line of waiters (MAX_WAITING places at most)
 # The line of waiters (#861's queue): a hold re-armed by every asker's NOT OK let nobody in while the free memory
-# hovered at the need, as many askers read every dip (VM106 11-28: 10-20+ min NOT OK with ~7 GB available).
+# hovered at the need, as many askers read every dip (the workspace host 11-28: 10-20+ min NOT OK with ~7 GB available).
 TURN_SECONDS = HOLD_SECONDS                     # a held question lets one waiter in at most this often
 TURN_QUIET_SECONDS = CACHE_SECONDS              # and never on the reading of a NOT OK or the one next to it
 PLACE_SECONDS = 90                              # a waiter that asked this recently is there for its turn
@@ -2213,7 +2213,7 @@ def hold(question, verdict, now_ms=None, folder=None, who=None, read_ms=None, bo
     that read one cached NOT OK start it once, not each from its own now).
 
     The line of waiters (#861's queue): with many callers asking, one of them read nearly every dip, so a question
-    whose free memory hovered at its need stayed held for good (VM106 11-28) and the first to ask after a 20 s
+    whose free memory hovered at its need stayed held for good (the workspace host 11-28) and the first to ask after a 20 s
     without one won, not the one waiting longest. So each caller that is held or told NOT OK keeps a place in the
     question's line (who: caller_id(); kept KEEP_SECONDS after its last ask, so one that asks every few minutes
     keeps it). A held question still lets one waiter in, at most once per TURN_SECONDS: the first in line of those

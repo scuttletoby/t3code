@@ -2570,7 +2570,7 @@ class T3Capacity(Case):
             self.assertEqual(hf.hold('k:1', 'free', t)[0::2], ('free', 'no hold of a NOT OK (no temporary folder)'))
 
     def flapping(self, ids, askers=8, poll_ms=10_000, minutes=15):
-        """VM106 11-28: free memory hovering at the need dips below it for 1 s in every 8; `askers` callers ask the
+        """the workspace host 11-28: free memory hovering at the need dips below it for 1 s in every 8; `askers` callers ask the
         same question every poll_ms (one every 1.25 s in all), each until its first OK. {asker: seconds to its OK}"""
         folder = os.path.join(self.tmp, f'line-{ids}')
         os.makedirs(folder, mode=0o700)
@@ -2586,7 +2586,7 @@ class T3Capacity(Case):
         return ok
 
     def test_many_askers_at_a_flapping_check_each_get_a_turn_in_order(self):
-        # VM106 11-28: `t3-capacity 3072` NOT OK for 10-20+ min with ~7 GB available: every dip one of the many
+        # the workspace host 11-28: `t3-capacity 3072` NOT OK for 10-20+ min with ~7 GB available: every dip one of the many
         # askers read started the shared 20 s hold again, so it never ended (starvation)
         self.assertEqual(self.flapping(ids=False), {}, 'without a place in line: nobody in 15 minutes (as before)')
         ok = self.flapping(ids=True)

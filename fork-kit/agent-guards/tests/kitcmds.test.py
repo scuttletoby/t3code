@@ -50,7 +50,7 @@ class Base(unittest.TestCase):
 
     def only_these_tools(self):
         """PATH: the stand-ins and links to git, env, sh and python3 only, so no real vp, pnpm or corepack the
-        machine has is found (CI's and VM106's differ)."""
+        machine has is found (CI's and the workspace host's differ)."""
         sysbin = os.path.join(self.tmp, 'sysbin')
         os.makedirs(sysbin, exist_ok=True)
         for t in ('git', 'env', 'sh', 'python3'):
@@ -363,7 +363,7 @@ class Clone(Base):
         self.assertEqual(self.run_cmd('fork-clone', '../x', '--into', self.work).returncode, 2)
 
     def test_without_vp_it_installs_with_pnpm_else_with_corepack_s_pnpm(self):
-        """Which tool installs when vp is not on PATH (VM106 has only corepack, which Node.js brings)?"""
+        """Which tool installs when vp is not on PATH (the workspace host has only corepack, which Node.js brings)?"""
         self.only_these_tools()
         os.unlink(os.path.join(self.bin, 'vp'))
         self.fake('pnpm', INSTALL)
@@ -747,7 +747,7 @@ class Precheck(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_without_vp_on_path_the_checkout_s_own_vp_runs_else_it_says_how_to_get_it(self):
-        """Where does vp come from when it is not on PATH (VM106)? The checkout's node_modules/.bin/vp, which its
+        """Where does vp come from when it is not on PATH (the workspace host)? The checkout's node_modules/.bin/vp, which its
         install puts there; with none, fmt and lint fail with what to run, not a bare `vp: not found`."""
         self.only_these_tools()
         os.unlink(os.path.join(self.bin, 'vp'))
