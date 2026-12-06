@@ -24,13 +24,14 @@ import {
   calmRolesAtom,
   calmRowIsActive,
   type CalmHomeGroup,
+  type CalmHomeListItem,
   type CalmHomeListProps,
 } from "./calmHome.logic";
 import { useCalmHomeSwitch } from "./calmHomeDeviceStore";
 import { CALM_HOME_ENABLED_KEY, CALM_HOME_OTHER_EXPANDED_KEY } from "./calmHomeStore";
 import { forkThreadRolesAtom } from "./threadRolesAtom";
 
-type RowInfo = { readonly item: ThreadListV2ListItem };
+type RowInfo = { readonly item: CalmHomeListItem };
 
 export interface ForkCalmHome {
   readonly listProps: <Info extends RowInfo>(
