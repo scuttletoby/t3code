@@ -1,12 +1,13 @@
 /**
- * Fork: the handoff busy check (`dispatchHandoff`), against the real orchestrator. A handoff lands
- * only at a quiet thread still at its source run; a racing message wins and nothing is lost, also
- * when it lands between the check and the send. After a handoff, child results and PR wakes reach
- * the new session. `Orchestrator.ts` itself stays upstream's.
+ * Fork: the handoff busy check (`dispatchHandoff`), against the real orchestrator. A racing message
+ * wins and nothing is lost; a handoff queued only behind its source turn's capture is kept. After a
+ * handoff, child results and PR wakes reach the new session. `Orchestrator.ts` stays upstream's.
  */
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
+  CheckpointId,
+  CheckpointScopeId,
   CommandId,
   EventId,
   MessageId,
@@ -16,6 +17,7 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
@@ -23,12 +25,15 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { CodexProviderCapabilitiesV2 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectOutbox from "../../orchestration-v2/EffectOutbox.ts";
+import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import * as EventStore from "../../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
@@ -59,6 +64,7 @@ const layerTest = Layer.mergeAll(
   ),
 ).pipe(
   Layer.provideMerge(ServerSettings.layerTest()),
+  Layer.provideMerge(IdAllocator.layer),
   Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
 );
 
@@ -228,6 +234,148 @@ it.effect("a user message that lands between the check and the send wins and not
     const projection = yield* orchestrator.getThreadProjection(threadId);
     assert.isTrue(projection.messages.some((message) => message.text === "second"));
     assert.equal(projection.thread.activeProviderThreadId, first.providerThreadId);
+    // Never silent: the cancelled run carries a notice the thread and t3_thread_read show.
+    const notice = projection.turnItems.find(
+      (item) => item.type === "system_notice" && item.runId === handoff?.id,
+    );
+    assert.equal(notice?.title, "Handoff not sent");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+/** The source turn completed, its checkpoint capture not yet committed (upstream's capture hold). */
+const holdCapture = (first: OrchestrationV2Run) =>
+  EffectOutbox.EffectOutboxV2.use((outbox) =>
+    outbox.enqueue([
+      {
+        id: `effect:checkpoint.capture:${first.id}`,
+        commandId: CommandId.make(`capture:${first.id}`),
+        threadId: first.threadId,
+        request: {
+          type: "checkpoint.capture",
+          runId: first.id,
+          scopeId: CheckpointScopeId.make("scope:handoff-capture"),
+        },
+      },
+    ]),
+  );
+
+/** The capture commits: its row settles and the source run's update repeats with the checkpoint. */
+const commitCapture = (first: OrchestrationV2Run) =>
+  Effect.gen(function* () {
+    const effectId = `effect:checkpoint.capture:${first.id}`;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE orchestration_v2_effect_outbox SET status = 'running', lease_owner = 'test' WHERE effect_id = ${effectId}`;
+    assert.isTrue(
+      yield* EffectOutbox.EffectOutboxV2.use((outbox) =>
+        outbox.succeed({ effectId, workerId: "test" }),
+      ),
+    );
+    const current = (yield* runs(first.threadId)).find((run) => run.id === first.id)!;
+    const now = yield* DateTime.now;
+    const sink = yield* EventSink.EventSinkV2;
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`event:${first.id}:captured`),
+          type: "run.updated",
+          threadId: first.threadId,
+          runId: first.id,
+          occurredAt: now,
+          payload: { ...current, checkpointId: CheckpointId.make(`checkpoint:${first.id}`) },
+        },
+      ],
+    });
+  });
+
+/** Waits until the thread's runs meet `done`, reading them again at each event of the thread. */
+const until = (threadId: ThreadId, done: (all: ReadonlyArray<OrchestrationV2Run>) => boolean) =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const afterSequence = yield* sink.latestSequence({ threadId });
+    if (done(yield* runs(threadId))) return;
+    yield* sink.stream({ threadId, afterSequence }).pipe(
+      Stream.mapEffect(() => runs(threadId)),
+      Stream.filter(done),
+      Stream.runHead,
+    );
+  });
+
+it.effect(
+  "a handoff queued only behind its source turn's capture is kept, and starts after it",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:handoff-capture");
+      const first = yield* quietThread(threadId);
+      // Upstream queues the handoff behind the capture (`holdRunAwaitingCapture`).
+      yield* holdCapture(first);
+      const outcome = yield* sendHandoff(threadId, first.id);
+      assert.equal(outcome, "sent");
+      const [handoff] = handoffRuns(yield* runs(threadId));
+      assert.equal(handoff?.status, "queued");
+      // The capture commits: upstream starts the handoff; the watch leaves it.
+      yield* commitCapture(first);
+      yield* until(threadId, (all) => handoffRuns(all)[0]?.status !== "queued");
+      assert.notEqual(handoffRuns(yield* runs(threadId))[0]?.status, "cancelled");
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a person's message that queues behind a held handoff cancels it; the message runs", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("thread:handoff-capture-message");
+    const first = yield* quietThread(threadId);
+    yield* holdCapture(first);
+    assert.equal(yield* sendHandoff(threadId, first.id), "sent");
+    // After the check: the person's message lines up behind the held handoff. The new session
+    // must not act on its notes before it reads this.
+    yield* send(threadId, "second");
+    yield* until(threadId, (all) => handoffRuns(all)[0]?.status === "cancelled");
+    yield* commitCapture(first);
+    const second = `message:${threadId}:second`;
+    yield* until(
+      threadId,
+      (all) => all.find((run) => run.userMessageId === second)?.status !== "queued",
+    );
+    const after = yield* runs(threadId);
+    const [handoff] = handoffRuns(after);
+    assert.isNull(handoff?.startedAt);
+    const message = after.find((run) => run.userMessageId === second)!;
+    assert.notEqual(message.status, "cancelled");
+    assert.equal(message.providerThreadId, first.providerThreadId);
+    const projection = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+      orchestrator.getThreadProjection(threadId),
+    );
+    const notice = projection.turnItems.find(
+      (item) => item.type === "system_notice" && item.runId === handoff?.id,
+    );
+    assert.equal(notice?.title, "Handoff not sent");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a resend of a handoff cancelled before it started does not say sent", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("thread:handoff-cancelled-resend");
+    const first = yield* quietThread(threadId);
+    yield* holdCapture(first);
+    assert.equal(yield* sendHandoff(threadId, first.id), "sent");
+    yield* send(threadId, "second");
+    yield* until(threadId, (all) => handoffRuns(all)[0]?.status === "cancelled");
+    // The person takes their message back: the thread looks quiet at the source run again.
+    const second = (yield* runs(threadId)).find(
+      (run) => run.userMessageId === `message:${threadId}:second`,
+    )!;
+    yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+      orchestrator.dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make(`cancel:${second.id}`),
+        threadId,
+        runId: second.id,
+      }),
+    );
+    // The same ids again (a restart's carry-on): upstream keeps the first receipt, no new run.
+    assert.equal(yield* sendHandoff(threadId, first.id), "dropped");
+    const handoffs = handoffRuns(yield* runs(threadId));
+    assert.equal(handoffs.length, 1);
+    assert.equal(handoffs[0]?.status, "cancelled");
   }).pipe(Effect.provide(layerTest)),
 );
 

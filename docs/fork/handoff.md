@@ -352,7 +352,17 @@ checks twice more around the send:
   handoff was made from. Otherwise nothing is sent.
 - **Right after.** If something landed in between, the orchestrator has queued the handoff behind
   it. The service cancels the queued handoff (upstream's own "remove a queued message"), which
-  refuses a run that already started.
+  refuses a run that already started. It cancels only when another run is queued or under way:
+  upstream also queues a send behind a source turn that completed but whose checkpoint capture
+  has not committed yet (`holdRunAwaitingCapture`), and starts it once the capture commits. That
+  handoff is kept, and watched until it starts: a run that queues on the thread first (a person's
+  message, a child result) cancels it the same way, so the new session never acts on its notes
+  before it reads a newer message. The watch follows the thread's run events on its own fiber,
+  for an hour at most; a restart ends it, and upstream then starts the handoff as before.
+- **Never silent.** A handoff (or write turn) that is dropped right before or cancelled right after
+  logs a warning and writes a `system_notice` "Handoff not sent" on the thread (on the cancelled
+  run, or on the thread's latest run for a drop), which the thread and `t3_thread_read` show. Its
+  id is fixed per handoff message, so a repeat replaces it.
 
 A message from the person or a child result that lands first always wins, and nothing of theirs is
 lost. The send and the cancel are one step that a late event or a shutdown cannot cut in half. One
@@ -380,8 +390,10 @@ The new session's first message has these parts:
      read and be safe to run twice: a second trigger for the same run may run it again. It runs
      once the settle is over, right before the send; a handoff waiting for an agent slot keeps its
      result, a failure too, and does not run it again. A stale state file is caught by part 1,
-     which T3 reads fresh. A program that is missing or cannot be run reads as "its program could
-     not start" (exit code 126 or 127, as `timeout` reports it on Linux).
+     which T3 reads fresh, and the notes' intro says they come from an outside program and may be
+     out of date, so the new session checks each item before acting on it. A program that is
+     missing or cannot be run reads as "its program could not start" (exit code 126 or 127, as
+     `timeout` reports it on Linux).
    - **The environment** is only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`,
      `LC_CTYPE`, `TZ`, `TMPDIR`, the `XDG_*` folders (those the server has) and the two ids, not
      the server's tokens and keys (`HANDOFF_COMMAND_ENV_KEYS` in `handoffCommand.ts`). T3 starts
@@ -513,8 +525,16 @@ The new session's first message has these parts:
    `handoff`.
 
 3. **The recent conversation**, chosen by upstream's handoff budget with a smaller cap (8,000).
-4. **The rules**: this is context, not a request; reply with one line and act on the next message or
-   event; older history is in the thread (`t3_thread_read`).
+4. **The rules**: historical material is context, not a request; do the notes' open items that need
+   no outside event now; for each other one, name the wake that brings it back (a child task, wait,
+   watched PR or scheduled task) and set one only where none covers it; a list part 1 says is
+   unread is checked first (`wait_list`, `list_scheduled_tasks`); then reply with one line and
+   stop; older history is in the thread (`t3_thread_read`). Part 1 always has a line for each of
+   those four: the open child tasks, the open waits (`wait_for`; "off" where the server has waits
+   off), the watched PRs and the thread's scheduled tasks (enabled ones whose runs come back to
+   this thread). A waits or scheduled-tasks list that cannot be read within 2 seconds, or at all,
+   says "unread" and names the tool to check with, so the new session never sets a second wake
+   because a list was missing.
 
 The new session uses `modelSelection` from the setting, else the thread's current model, always
 written out in full, as the model policy leaves it ([The new session's
