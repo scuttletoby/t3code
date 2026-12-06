@@ -39,6 +39,7 @@ UPSTREAM = [
     ('apps/server/src/serverRuntimeState.ts', 'version: Schema.Literal(1),', 'server-runtime.json record version 1'),
     ('apps/server/src/serverRuntimeState.ts', '  pid: Schema.Int,', 'server-runtime.json pid'),
     ('apps/server/src/serverRuntimeState.ts', '  port: Schema.Int,', 'server-runtime.json port'),
+    ('apps/server/src/serverRuntimeState.ts', '  host: Schema.optional(Schema.String),', 'server-runtime.json host'),
     ('apps/server/src/serverRuntimeState.ts', '  serverVersion: Schema.optional(Schema.String),',
      'server-runtime.json serverVersion'),
     ('apps/server/src/cloud/serviceProtocol.ts', 'protocol === 3 || protocol === SERVICE_LAUNCHER_PROTOCOL',

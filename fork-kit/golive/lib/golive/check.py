@@ -135,6 +135,8 @@ def _checks(cfg, adapter, result, add, info, own_id, ssh_clients_ok=False):
         server = live.live_server(cfg.home, svc['mainPid'])
         result['live'] = server
         add('live server', True, f't3 {server["version"]}, pid {server["pid"]}, port {server["port"]}')
+        ok, said = live.http_answers(server)  # as the switch's verify asks: it could never pass where this fails
+        add('http', ok, said if ok else f'{said}; a switch could not verify T3 here and would go back')
     except live.NotLive as e:
         add('live server', False, str(e))
     clients_problem(cfg, server, ssh_clients_ok, add, info)

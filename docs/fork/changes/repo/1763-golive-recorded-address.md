@@ -1,0 +1,5 @@
+- Change: `t3-golive` asks the live server on the address it recorded (then 127.0.0.1) in `check`, `switch`, `status` and `settle`, and counts only an answer from that server's own process and version. `check` refuses a machine where the switch could not get that answer.
+- Why: the switch asked 127.0.0.1 only, so a T3 that listens on one other address (a VPN address, say) was always rolled back, about 12 minutes after a good start (#1763).
+- Setting: none.
+- Default: always.
+- PR: [#1763](https://github.com/scuttletoby/t3code/issues/1763)
