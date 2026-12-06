@@ -26,7 +26,7 @@ class Walls(Case):
         walls = [line.split()[1] for line in out.splitlines()]
         for wall in ('wsl2:interop', 'wsl2:resolv', 'wsl2:windows-path', 'wsl2:networking', 'wsl2:os', 'masks',
                      'record', 'linger', 'user-units', 'drop-ins', 'units', 'agent', 'sudoers', 'restart', 'kit-code',
-                     'runtime', 'gpu',
+                     'runtime', 'gpu', 'managed-settings',
                      'automount', 'firewall', 'gateway', 'file:policy.json', 'file:t3code-agents.service',
                      'file:firewall.nft', 'file:wsl.conf', 'file:pc-agents-walls.timer',
                      'file:pc-agents-update.service', 'file:pc-agents-update.timer'):
@@ -368,7 +368,7 @@ class Gpu(Case):
         edits = (('gpu unit without BindPaths', True, lambda t: t.replace('BindPaths=-/dev/dxg\n', '')),
                  ('default unit without the hidden line', False, lambda t: t.replace(k.HIDDEN + '\n', '')),
                  ('default unit with that line changed', False,
-                  lambda t: t.replace(k.HIDDEN, k.HIDDEN.replace('-/mnt ', ''))),
+                  lambda t: t.replace(k.HIDDEN, k.HIDDEN.replace('-/run/WSL ', ''))),
                  ('gpu unit with the hidden line added', True, lambda t: t.replace(k.GPU[0], k.HIDDEN + '\n' + k.GPU[0])))
         for (name, written, edit), setting in [(e, s) for e in edits for s in (True, False)]:
             with self.subTest(name, gpu=setting):
@@ -391,6 +391,62 @@ class Gpu(Case):
         code, out = self.check()
         self.assertEqual(code, 1, out)
         self.assertIn('FAIL  gpu', out)
+
+
+class ManagedSettings(Case):
+    """The `managed-settings` wall (#1771): Claude Code in T3's unit finds no Windows policy folder ("no such file", not
+    "permission denied") and can read /etc/claude-code; without either it runs with no guard hook."""
+    DROPIN = '/etc/claude-code/managed-settings.d/guards.json'
+
+    def setUp(self):
+        super().setUp()
+        self.walled()
+        pid = self.read('/log/units/t3code-agents.service.pid').strip()
+        self.inside = f'/proc/{pid}/root'   # the running T3's own view
+        self.write(self.inside + '/', '')
+
+    def line(self, code):
+        got, out = self.check()
+        self.assertEqual(got, code, out)
+        self.assertEqual([x.split()[1] for x in out.splitlines() if x.startswith('FAIL')],
+                         ['managed-settings'] if code else [], out)
+        return next(x for x in out.splitlines() if x.split()[1:2] == ['managed-settings'])
+
+    def locked(self, path, mode=0):
+        os.chmod(self.path(path), mode)
+        self.addCleanup(lambda: os.path.exists(self.path(path)) and os.chmod(self.path(path), 0o755))
+
+    def test_windows_policy_folder(self):
+        self.write(self.inside + '/mnt/', '')   # the empty tmpfs; no /etc/claude-code: nothing to load, no failure
+        self.assertNotIn('once T3 runs', self.line(0))
+        self.locked(self.inside + '/mnt')   # what InaccessiblePaths= leaves
+        self.assertIn('gives "Permission denied"', self.line(1))
+        os.chmod(self.path(self.inside + '/mnt'), 0o755)
+        self.write(self.inside + '/mnt/c/Program Files/ClaudeCode/', '')
+        self.assertIn('Windows\' files are not hidden', self.line(1))
+
+    def test_settings_must_be_readable(self):
+        """Seen from inside the running T3, and from outside when none runs (its start runs the check first)."""
+        for base in (self.inside, ''):
+            with self.subTest(base=base or 'no T3 runs'):
+                if not base:
+                    shutil.rmtree(self.path(self.inside))
+                main = base + '/etc/claude-code/managed-settings.json'
+                self.write(base + '/etc/claude-code/', '')   # an empty folder is fine
+                self.line(0)
+                self.write(main, '{}')
+                self.write(base + self.DROPIN, '{}')
+                self.write(base + '/etc/claude-code/managed-settings.d/guards.json.new', {'text': '', 'mode': '0'})
+                self.assertEqual('once T3 runs' in self.line(0), not base)
+                for path, mode in ((main, 0), (base + self.DROPIN, 0), (os.path.dirname(base + self.DROPIN), 0),
+                                   (base + '/etc/claude-code', 0), (base + '/etc/claude-code', 0o644)):
+                    was = os.stat(self.path(path)).st_mode & 0o777
+                    self.locked(path, mode)
+                    self.assertIn('agent cannot read /etc/claude-code', self.line(1))
+                    os.chmod(self.path(path), was)
+                os.unlink(self.path(base + self.DROPIN))
+                os.symlink('/nowhere/guards.json', self.path(base + self.DROPIN))   # or a folder the unit hides
+                self.assertIn(f'agent cannot read {self.DROPIN}', self.line(1))
 
 
 class Unit(Case):

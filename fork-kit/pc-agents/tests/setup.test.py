@@ -82,7 +82,8 @@ class Setup(Case):
         self.assertNotIn('default=agent', wsl)
         unit = self.read('/etc/systemd/system/t3code-agents.service')
         for line in ('User=agent', 'ExecStartPre=+/opt/pc-agents/current/sbin/pc-agents check', 'ProtectSystem=strict',
-                     'InaccessiblePaths=-/mnt -/run/WSL -/tmp/.X11-unix', 'MemoryMax=8G', 'CPUQuota=400%',
+                     'TemporaryFileSystem=/mnt:ro', 'InaccessiblePaths=-/run/WSL -/tmp/.X11-unix', 'MemoryMax=8G',
+                     'CPUQuota=400%',
                      '-/run/tailscale', 'IPAddressAllow=100.101.102.103/32',
                      'ExecStart=/opt/pc-agents/t3/runtime/versions/1.2.3/t3 serve', 'T3CODE_PORT=3800',
                      'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK', 'SystemCallFilter=~io_uring_setup'):
@@ -800,13 +801,16 @@ UNIT = '/etc/systemd/system/t3code-agents.service'
 # The unit fake_distro's CONFIG gives, as the kit wrote it before the `gpu` setting existed (#1024): with no setting
 # (or "gpu": false) the unit stays byte for byte this one. Change it only when the unit itself is meant to change.
 # #1047 changed it on purpose by EXIT_130 alone (exit 130: success, and restarted unless systemd stopped it): the unit without those lines is still the one before (OLD_UNIT_SHA).
-DEFAULT_UNIT_SHA = '560e819a371e749ba507f2b2f48d3e5fc57f684fe11ae1ff7bc967385ba64b32'
+# #1771 changed it on purpose by NO_DRIVES alone: /mnt is an empty tmpfs, no longer in InaccessiblePaths= (OLD_HIDDEN).
+DEFAULT_UNIT_SHA = '939a76f64472a4d4985c6ada223d047b2afdf1e5aa171fd340eb6b2fd3be1fd1'
 OLD_UNIT_SHA = '11263b1dddb775e704fec1371ee56b99965581a35cfee361c3e02f8e8e98142a'
 EXIT_130 = ("# 130: T3's own exit on SIGTERM (a stop), not a failure (#1047); restarted all the same when the SIGTERM "
             "was not\n# systemd's stop (an agent's kill or pkill in the unit): systemd never restarts after `systemctl "
             "stop`\nSuccessExitStatus=130\nRestartForceExitStatus=130\n")
-HIDDEN_WSL = 'InaccessiblePaths=-/mnt -/run/WSL -/tmp/.X11-unix -/usr/lib/wsl -/run/tailscale'
-GPU_LINES = ['InaccessiblePaths=-/mnt -/run/WSL -/tmp/.X11-unix -/run/tailscale', 'TemporaryFileSystem=/usr/lib/wsl:ro',
+NO_DRIVES = 'TemporaryFileSystem=/mnt:ro'
+HIDDEN_WSL = 'InaccessiblePaths=-/run/WSL -/tmp/.X11-unix -/usr/lib/wsl -/run/tailscale'
+OLD_HIDDEN = 'InaccessiblePaths=-/mnt -/run/WSL -/tmp/.X11-unix -/usr/lib/wsl -/run/tailscale'
+GPU_LINES = ['InaccessiblePaths=-/run/WSL -/tmp/.X11-unix -/run/tailscale', 'TemporaryFileSystem=/usr/lib/wsl:ro',
              'BindReadOnlyPaths=-/usr/lib/wsl/lib -/usr/lib/wsl/drivers', 'BindPaths=-/dev/dxg',
              'DeviceAllow=/dev/dxg rw']
 
@@ -821,7 +825,8 @@ class Gpu(Case):
         c = k.config()
         self.assertIs(c['gpu'], False)
         self.assertEqual(k.sha(k.render(c)[UNIT][0]), DEFAULT_UNIT_SHA)
-        self.assertEqual(k.sha(k.render(c)[UNIT][0].replace(EXIT_130, '', 1)), OLD_UNIT_SHA)
+        older = k.render(c)[UNIT][0].replace(f'{NO_DRIVES}\n{HIDDEN_WSL}\n', OLD_HIDDEN + '\n', 1)
+        self.assertEqual(k.sha(older.replace(EXIT_130, '', 1)), OLD_UNIT_SHA)
         self.assertIn(HIDDEN_WSL, k.sandbox(c))
         for line in GPU_LINES:
             self.assertNotIn(line, k.sandbox(c))
@@ -836,7 +841,7 @@ class Gpu(Case):
         code, out = self.setup_run()
         self.assertEqual(code, 0, out)
         lines = self.unit_lines()
-        for line in GPU_LINES:
+        for line in (NO_DRIVES, *GPU_LINES):
             self.assertIn(line, lines)
         self.assertNotIn(HIDDEN_WSL, lines)
         # only those lines changed: the rest of the unit (every other wall) is as it was
@@ -894,6 +899,52 @@ class Gpu(Case):
         self.assertNotIn('--property=' + HIDDEN_WSL, argv)
 
 
+class ManagedSettings(Case):
+    """An update from a kit whose unit hid /mnt with InaccessiblePaths= (#1771): the T3 that still runs under it fails
+    the new wall, and setup must restart it, not take it down."""
+    def old_kit(self):
+        self.ready()
+        self.write(UNIT, self.read(UNIT).replace(f'{NO_DRIVES}\n{HIDDEN_WSL}\n', OLD_HIDDEN + '\n'))
+        text = self.read(UNIT)
+        self.assertIn(OLD_HIDDEN, text)
+        self.write(k.RECORD, ''.join(f'{k.sha(text) if p == UNIT else h}\t{p}\n'
+                                     for p, hs in sorted(k.record().items()) for h in sorted(hs)))
+        pid = self.read('/log/units/t3code-agents.service.pid').strip()
+        mnt = f'/proc/{pid}/root/mnt'
+        self.write(mnt + '/', '')
+        os.chmod(self.path(mnt), 0)
+        self.addCleanup(os.chmod, self.path(mnt), 0o755)
+        os.unlink(self.path('/log/systemctl'))
+        return pid
+
+    def test_update_restarts_t3_and_never_takes_it_down(self):
+        pid = self.old_kit()
+        code, out = self.setup_run(SHA2)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('FAIL', out)
+        self.assertFalse([x for x in self.log() if x.startswith(('disable', 'stop'))])
+        self.assertEqual([x for x in self.log() if x.startswith('restart')], ['restart t3code-agents.service'])
+        self.assertNotEqual(self.read('/log/units/t3code-agents.service.pid').strip(), pid)
+        self.assertIn(NO_DRIVES, self.read(UNIT).splitlines())
+        self.assertEqual(self.check('--enforce')[0], 0)
+
+    def test_unreadable_settings_are_refused_before_anything_changes(self):
+        pid = self.old_kit()
+        folder = '/etc/claude-code/managed-settings.d'
+        seen = f'/proc/{pid}/root{folder}'   # as the running T3 sees it
+        self.write(seen + '/guards.json', '{}')
+        os.chmod(self.path(seen), 0)
+        self.addCleanup(os.chmod, self.path(seen), 0o755)
+        before = self.snapshot()
+        code, out = self.setup_run(SHA2)
+        self.assertEqual(code, 1, out)
+        self.assertIn('refused, nothing changed', out)
+        self.assertIn(f'agent cannot read {folder}', out)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse([x for x in self.log() if x.startswith(('disable', 'stop', 'restart'))])
+        self.assertEqual(self.read('/log/units/t3code-agents.service.pid').strip(), pid)   # T3 runs on
+
+
 class AsAgent(Case):
     def test_runs_as_the_agent_under_the_units_walls(self):
         self.ready()
@@ -905,7 +956,8 @@ class AsAgent(Case):
         self.assertTrue([a for a in argv if re.fullmatch(r'--unit=pc-agents-as-agent-\d+', a)], argv)
         for arg in ('--pty', '--uid=agent', '--gid=agent', '--setenv=HOME=/home/agent', '--setenv=SHELL=/bin/bash',
                     '--setenv=PATH=/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin',
-                    '--property=InaccessiblePaths=-/mnt -/run/WSL -/tmp/.X11-unix -/usr/lib/wsl -/run/tailscale'):
+                    '--property=TemporaryFileSystem=/mnt:ro',
+                    '--property=InaccessiblePaths=-/run/WSL -/tmp/.X11-unix -/usr/lib/wsl -/run/tailscale'):
             self.assertIn(arg, argv)
         for line in k.sandbox(k.config()):
             self.assertIn('--property=' + line, argv)
