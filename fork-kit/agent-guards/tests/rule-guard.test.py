@@ -207,6 +207,25 @@ REFUSED = [
     ('rmVar', 'echo "$WT/x" | xargs rm -rf'),
     ('rmVar', 'tmp=$(mktemp -d); rm -rf "$tmp/x"'),                  # `;`: an empty tmp still runs rm
     ('rmVar', 'tmp=$(mktemp -d) && tmp=$OTHER && rm -rf "$tmp"'),    # set again
+    # #1650 follow-up: other spellings of a merge, files that print a secret, the mktemp exception's order
+    ('prMerge', 'gh api -iXPUT repos/o/r/pulls/12/merge'),           # a short flag cluster
+    ('prMerge', "gh api graphql -if query='mutation { mergePullRequest(input: {}) { x } }'"),
+    ('prMerge', "gh api 'graphql?x=1' -f query='mutation { mergePullRequest(input: {}) { x } }'"),
+    ('prMerge', "echo 'pr merge' | gh alias set m - && gh m 12"),   # the alias's text on stdin
+    ('rmVar', 'rm -rf "$tmp/x"; tmp=$(mktemp -d)'),                  # set after the rm
+    ('secretRead', 'rg -L KEY .env'),                                # -L follows links in ripgrep
+    ('secretRead', 'exec 3<.env; cat <&3'),
+    ('secretRead', 'xargs -a .env echo'),
+    ('secretRead', 'comm .env other'),
+    ('secretRead', 'cat ~/.claude/.credentials.json'),               # an agent's own login
+    ('secretRead', 'cat ~/.codex/auth.json'),
+    ('secretRead', 'cat .env-production'),
+    ('secretRead', 'cat .env 2>/tmp/err'),                           # only stderr goes to the file
+    ('secretRead', 'cat ~/.s*/*'),                                   # a folder glob that matches .ssh
+    ('secretRead', 'cat .e{m..o}v'),                                 # a brace range
+    ('secretRead', "sed -i '1e cat .env >&2' .env"),                 # in place, but its script prints
+    ('secretRead', 'awk \'{print > "/dev/stderr"}\' .env > out'),     # to a file, but awk writes elsewhere too
+    ('secretRead', 'cat .env > "$OUT"'),                             # a file it cannot read may be /dev/stdout
     ('secretRead', 'cat .ENV'),                                      # a case-insensitive disk opens .env
     ('secretRead', 'cat .Env.local'),
     ('secretRead', 'cat ~/.SSH/ID_RSA'),
@@ -243,6 +262,43 @@ REFUSED = [
     ('secretRead', 'yq .env'),                                       # yq FILE alone reads it
     ('secretRead', "awk -F = '{print $2}' .env"),
     ('secretRead', 'sed -e p .env'),
+    # #1693 fix round 1: "prints nothing" is an allow-list (known programs, known flags, stdout to a real file),
+    # input fds are followed, the mktemp proof ends at `;`/`||` and in a new shell, a glob is judged by whether
+    # one name can match it and a secret's name
+    ('secretRead', 'cat 3<.env <&3'),                                # an input fd on the command itself
+    ('secretRead', 'cat 3<.env /dev/fd/3'),
+    ('secretRead', 'exec {fd}<.env; cat <&$fd'),                     # any exec that opens a secret
+    ('secretRead', 'exec 3<.env; cat /proc/$$/fd/3'),
+    ('secretRead', 'exec 3< ~/.ssh/id_rsa'),
+    ('secretRead', 'tee /dev/stderr < .env > /dev/null'),            # a second output: not on the allow-list
+    ('secretRead', 'sort .env -o /dev/stderr > out'),
+    ('secretRead', 'uniq .env /dev/stderr > out'),
+    ('secretRead', 'xxd .env /dev/stderr > out'),
+    ('secretRead', 'iconv -f utf-8 -t utf-8 -o /dev/stderr .env > out'),
+    ('secretRead', 'grep -v X .env > //dev/stderr'),                 # the target on a normalised path
+    ('secretRead', 'grep -v X .env > /./dev/stderr'),
+    ('secretRead', 'grep -v X .env > /tmp/a/../../dev/stderr'),
+    ('secretRead', 'grep -v X .env > >(cat)'),                       # a process substitution
+    ('secretRead', 'ln -s /dev/stderr o; grep -v X .env > o'),       # a target an earlier command makes
+    ('secretRead', 'diff --label -q .env /dev/null'),                # `-q` is a label there
+    ('secretRead', 'diff -L -q .env /dev/null'),
+    ('secretRead', "sed -i --debug 's/a/b/' .env"),
+    ('secretRead', "sed -ies/x/y/ 'w /dev/stdout' .env"),            # `-i`'s suffix is `es/x/y/`, not a script
+    ('secretRead', 'cat .env.prod*'),                                # globs no sample name matched
+    ('secretRead', 'cat .e*.prod'),
+    ('secretRead', 'cat .[^x]nv'),
+    ('secretRead', 'cat ~/.a*/c*'),
+    ('secretRead', 'cat ~/.s*/deploy'),
+    ('secretRead', 'cat ~/.ssh/deploy*'),
+    ('secretRead', 'cat .e[[:alpha:]]v'),                            # a POSIX class
+    ('secretRead', 'shopt -s dotglob; cat *'),                       # dotglob: `*` matches `.env`
+    ('secretRead', 'cat ~/.s*/./*'),                                 # `.` is no folder
+    ('secretRead', 'cat ~/.config/g?/h*'),
+    ('secretRead', 'cd ~/.ssh && cat *'),                            # judged in the folder it runs in
+    ('rmVar', 'tmp=$(mktemp -d) && true; rm -rf "$tmp/x"'),
+    ('rmVar', 'tmp=$(mktemp -d) && true || rm -rf "$tmp/x"'),
+    ('rmVar', 'tmp=$(mktemp -d) && bash -c \'rm -rf "$tmp/x"\''),    # not exported: empty in the new shell
+    ('prMerge', "echo '' | gh alias set m -"),                       # empty stdin: the alias text is unread
 ]
 
 # passes with the defaults: what only mentions a command, the read-only forms, narrowed runs, quoted heredocs
@@ -408,6 +464,15 @@ PASSED = [
     'dd if=.env of=/tmp/x',
     'cat ~/.ssh/*.pub',
     'cat *',                                              # nearly all glob: not judged
+    "sed -i 's/^PORT=.*/PORT=3001/' .env",                # an edit in place prints nothing
+    'grep -v OLD_KEY .env > .env.tmp',
+    'rg --color always process.env apps',
+    'diff -q .env .env.example',                          # says only whether they differ
+    'cat .env-example',
+    "echo 'pr view' | gh alias set v -",
+    'cat .claude/*.json',                                 # bash's `*` and `?` never match a leading `.`
+    'jq . ~/.claude/*.json',
+    'cat ?env',
 ]
 
 
@@ -469,6 +534,8 @@ class Rules(unittest.TestCase):
         self.assertIn('`$WT`', G.decide('rm -rf "$WT/build"'))
         self.assertIn('set -a', G.decide('cat .env'))
         self.assertIn('`.env`', G.decide('cat .env'))
+        self.assertIn("sed -i 's/^NAME=", G.decide('cat .env'))
+        self.assertIn('names `~/.ssh/*`, a glob', G.decide('cat ~/.ssh/*'))   # the glob, not "the secret file `*`"
 
 
 class Tools(unittest.TestCase):
@@ -498,6 +565,8 @@ class Tools(unittest.TestCase):
         self.assertIsNone(G.decide_tool('Grep', {'pattern': 'KEY', 'path': '/w/.env'}))   # names only (default)
         self.assertIsNone(G.decide_tool('Grep', {'pattern': 'KEY', 'path': '/w/.env', 'output_mode': 'count'}))
         self.assertIsNone(G.decide_tool('Grep', {'pattern': 'KEY', 'path': '/w/src', 'output_mode': 'content'}))
+        self.assertIsNone(G.decide_tool('Grep', {'pattern': 'KEY', 'path': '/w', 'glob': '!.env*',
+                                                 'output_mode': 'content'}))   # an exclusion reads nothing
 
     def test_globs_braces_and_any_case_are_judged_by_what_they_name(self):
         """#870 fix round 1: a glob, a brace or another case of a secret file's name is refused as the name is."""
@@ -505,6 +574,7 @@ class Tools(unittest.TestCase):
                 ('Grep', {'pattern': 'K', 'path': '/w', 'glob': '.e*', 'output_mode': 'content'}),
                 ('Grep', {'pattern': 'K', 'path': '/w', 'glob': '*.{env,ts}', 'output_mode': 'content'}),
                 ('Grep', {'pattern': 'K', 'path': '/w', 'glob': '{.env,x}', 'output_mode': 'content'}),
+                ('Grep', {'pattern': 'K', 'path': '/w', 'glob': '*.local', 'output_mode': 'content'}),
                 ('Read', {'file_path': '/repo/.ENV'}), ('Read', {'file_path': '/repo/.env~'}),
                 ('Read', {'file_path': '/w/tls/private.key.bak'})):
             with self.subTest(tool_input=tool_input):
@@ -516,20 +586,17 @@ class Tools(unittest.TestCase):
                 self.assertIsNone(G.decide_tool(tool, tool_input))
 
     def test_off_passes(self):
+        """State question: ruleGuard.off in an old machine file still turns each check off."""
         with mock.patch.object(G, 'OFF', {'secretRead'}):
             self.assertIsNone(G.decide_tool('Read', {'file_path': '/w/.env'}))
-            self.assertIsNone(G.decide('cat .env'))
-        with mock.patch.object(G, 'OFF', {'prMerge', 'rmVar'}):
-            self.assertIsNone(G.decide('gh pr merge 3 --squash'))
-            self.assertIsNone(G.decide('rm -rf "$WT"'))
+        with mock.patch.object(G, 'OFF', {'prMerge', 'rmVar', 'secretRead'}):
+            for cmd in ('gh pr merge 3 --squash', 'rm -rf "$WT"', 'cat .env', 'gh -R o/r pr merge 1',
+                        "gh api graphql -f query='mutation { mergePullRequest }'", "gh alias set m 'pr merge'",
+                        'rm --rec "$X"', "trap 'rm -rf $X' EXIT", 'cat .ENV', 'echo "$(<.env)"', 'cp .env /dev/stdout'):
+                with self.subTest(cmd=cmd):
+                    self.assertIsNone(G.decide(cmd, '/tmp'))
 
-    def test_the_same_command_twice_gives_the_same_answer(self):
-        """State question: the guard keeps nothing between calls; a half-read or empty command refuses nothing it
-        cannot see."""
-        for cmd in ('gh -R o/r pr merge 1', "gh api graphql -f query='query { viewer { login } }'", 'cat .e*',
-                    'grep -rn process.env src', 'tmp=$(mktemp -d) && rm -rf "$tmp"'):
-            with self.subTest(cmd=cmd):
-                self.assertEqual(G.decide(cmd, '/tmp'), G.decide(cmd, '/tmp'))
+    def test_a_half_read_or_empty_command_refuses_nothing_it_cannot_see(self):
         for cmd in ('', 'gh', 'gh -R', 'gh pr', 'gh pr -R', 'gh api', 'gh api graphql', 'gh alias set', 'rm -rf',
                     'cat', 'grep', "gh api graphql -f 'query=mutation { mergePull", 'cat "$(<'):
             with self.subTest(cmd=cmd):
@@ -547,9 +614,12 @@ class MergeFiles(unittest.TestCase):
             for name, text in (('m.graphql', 'mutation { mergePullRequest(input: {}) { x } }'),
                                ('q.graphql', 'query { viewer { login } }'),
                                ('m.json', '{"query": "mutation { updatePullRequestBranch(input: {}) { x } }"}'),
-                               ('q.json', '{"query": "query { viewer { login } }"}')):
+                               ('q.json', '{"query": "query { viewer { login } }"}'),
+                               ('esc.json', '{"query": "mutation { merge\\u0050ullRequest(input: {}) { x } }"}'),
+                               ('big.graphql', 'query { x }' + ' ' * G.MAX_FILE + 'mutation { mergePullRequest }')):
                 with open(os.path.join(d, name), 'w') as f:
                     f.write(text)
+            os.mkfifo(os.path.join(d, 'pipe'))   # opened, it would block the hook to its timeout, then let it run
             for cmd, refused in (('gh api graphql -F query=@m.graphql', True),
                                  ('gh api graphql -F query=@q.graphql', False),
                                  ('gh api graphql --field=query=@m.graphql', True),
@@ -559,7 +629,10 @@ class MergeFiles(unittest.TestCase):
                                  ('gh api graphql --input - < q.json', False),
                                  ('cat q.json | gh api graphql --input -', False),
                                  ('cat m.json | gh api graphql --input -', True),
-                                 ('gh api graphql -F query=@missing.graphql', True)):
+                                 ('gh api graphql -F query=@missing.graphql', True),
+                                 ('gh api graphql --input esc.json', True),       # a JSON escape hides no name
+                                 ('gh api graphql -F query=@big.graphql', True),  # text after MAX_FILE unread
+                                 ('gh api graphql -F query=@pipe', True)):        # not a regular file
                 with self.subTest(cmd=cmd):
                     self.assertEqual(G.decide(cmd, d) is not None, refused, G.decide(cmd, d))
             self.assertIsNotNone(G.decide('gh api graphql -F query=@q.graphql', None))   # no folder: unknown
@@ -588,15 +661,6 @@ class MergeFiles(unittest.TestCase):
 
 
 class OldSettings(unittest.TestCase):
-    def test_an_old_machine_file_turns_the_rules_off_as_before(self):
-        """State question: ruleGuard.off written before this round still turns each new check off."""
-        with mock.patch.object(G, 'OFF', {'prMerge', 'rmVar', 'secretRead'}):
-            for cmd in ('gh -R o/r pr merge 1', "gh api graphql -f query='mutation { mergePullRequest }'",
-                        "gh alias set m 'pr merge'", 'rm --rec "$X"', "trap 'rm -rf $X' EXIT", 'cat .ENV',
-                        'echo "$(<.env)"', 'cp .env /dev/stdout'):
-                with self.subTest(cmd=cmd):
-                    self.assertIsNone(G.decide(cmd, '/tmp'))
-
     def test_the_fallback_defaults_are_the_configs(self):
         """A copy without the kit's lib uses FALLBACK: the same values as config.SPEC's defaults."""
         self.assertEqual(G.FALLBACK, fx.config.defaults('ruleGuard'))
