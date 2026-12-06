@@ -1,0 +1,151 @@
+/**
+ * Fork: overseer threads. A thread holding a role now (`roleHeldBy`) never blocks on T3's waits; its
+ * Claude session is told the role it opened with. The roles are the server's: these hooks run in
+ * the server, not in the session.
+ */
+import type { HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
+import type { ServerSettingsError, ThreadId, ThreadRoles } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+
+import { firstPromptContextHooks } from "./claudeBackgroundAgents.ts";
+import type { ClaudeMcpProfilePlan, LineageThread } from "./claudeMcpProfile.ts";
+import { MAX_T3_TOOL_SETS } from "./mcpT3ToolSets.ts";
+import { roleHeldBy, type RoleQuestionRole } from "./roleQuestion.ts";
+
+/** T3's tools that can hold a turn, and what an overseer does instead of each. */
+const INSTEAD = {
+  t3_thread_wait:
+    "Read the thread once with `t3_thread_read`, or delegate the wait to a child (`delegate_task`) and end your turn: its completion wakes you.",
+  delegate_task:
+    'Call `delegate_task` again without `mode: "wait"` (the default is "async"): its completion wakes this thread.',
+  t3_background_wait:
+    "Do not hold this thread in Working: end your turn, the task's notification wakes you; to wait on it, delegate the wait to a child.",
+  watch_pull_request:
+    'Watch it without `until: "merged"` (the watch then ends with its checks), or delegate the merge watch to a child.',
+} as const;
+type WaitTool = keyof typeof INSTEAD;
+const isWaitTool = (tool: string): tool is WaitTool => Object.hasOwn(INSTEAD, tool);
+
+const ROLE_NAMES: Record<RoleQuestionRole, string> = {
+  assistant: "the assistant",
+  orchestrator: "this project's orchestrator",
+};
+
+/** The context a session that opens holding `role` gets with its first prompt. */
+export const overseerSessionNote = (role: RoleQuestionRole) =>
+  `T3 role for this session: this thread is ${ROLE_NAMES[role]}, an overseer (set by T3 from its thread roles when this session started). Read results, decide, delegate or queue work, and reply. Never run long work yourself (builds, test runs, installs, long waits, history digging, big edits): delegate it to a child or a sub-orchestrator. T3's blocking waits return at once here.`;
+
+/**
+ * The refusal of a T3 tool call (`tool`: its name without the server prefix) from a thread holding
+ * `role`, or `null` when the call does not hold the turn. Some providers send booleans as text.
+ */
+export function overseerWaitRefusal(
+  role: RoleQuestionRole,
+  tool: string,
+  input: unknown,
+): string | null {
+  if (!isWaitTool(tool)) return null;
+  const fields: Readonly<Record<string, unknown>> =
+    typeof input === "object" && input !== null ? (input as Record<string, unknown>) : {};
+  if (tool === "delegate_task" && fields.mode !== "wait") return null;
+  // A watch ends the turn; only one held until the merge keeps the thread Working for days.
+  if (tool === "watch_pull_request" && fields.until !== "merged") return null;
+  if (tool === "t3_background_wait" && (fields.waiting === false || fields.waiting === "false")) {
+    return null;
+  }
+  return `T3 refused this call: this thread is ${ROLE_NAMES[role]}, an overseer, and never blocks on a wait (delegate the wait). ${INSTEAD[tool]}`;
+}
+
+/**
+ * The role each thread was last read to hold, bounded like the T3 tool sets: what a process opens
+ * with when the roles cannot be read then, so a failed read never turns the guards off.
+ */
+const lastRoles = new Map<ThreadId, RoleQuestionRole | null>();
+
+const rememberRole = (threadId: ThreadId, role: RoleQuestionRole | null) => {
+  lastRoles.delete(threadId);
+  lastRoles.set(threadId, role);
+  for (const oldest of lastRoles.keys()) {
+    if (lastRoles.size <= MAX_T3_TOOL_SETS) break;
+    lastRoles.delete(oldest);
+  }
+};
+
+/** Refuses a blocking T3 call while the thread holds a role now; any other call goes on. */
+const waitGuard = (
+  thread: LineageThread,
+  t3ToolPrefixes: ReadonlyArray<string>,
+  roleNow: Effect.Effect<RoleQuestionRole | null>,
+): HookCallbackMatcher => ({
+  matcher: `^mcp__.+__(${Object.keys(INSTEAD).join("|")})$`,
+  hooks: [
+    async (input) => {
+      if (input.hook_event_name !== "PreToolUse") return {};
+      const prefix = t3ToolPrefixes.find((candidate) => input.tool_name.startsWith(candidate));
+      if (prefix === undefined) return {};
+      const role = await Effect.runPromise(roleNow);
+      const refusal =
+        role === null
+          ? null
+          : overseerWaitRefusal(role, input.tool_name.slice(prefix.length), input.tool_input);
+      if (refusal === null) return {};
+      return {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse" as const,
+          permissionDecision: "deny" as const,
+          permissionDecisionReason: refusal,
+        },
+      };
+    },
+  ],
+});
+
+/**
+ * The plan with the overseer hooks, for a session with T3's tools (`t3ToolPrefixes`: each T3
+ * server's `mcp__<name>__`); without them there is nothing to refuse and the plan is unchanged.
+ * `rolesNow` reads the server's `threadRoles` (`null`: none here).
+ */
+export const withOverseerThreads = Effect.fnUntraced(function* (
+  plan: ClaudeMcpProfilePlan,
+  thread: LineageThread,
+  t3ToolPrefixes: ReadonlyArray<string>,
+  rolesNow: Effect.Effect<ThreadRoles | null, ServerSettingsError>,
+) {
+  if (t3ToolPrefixes.length === 0) return plan;
+  const readRole = rolesNow.pipe(
+    Effect.map((roles) => roleHeldBy(roles, thread)),
+    Effect.tap((role) => Effect.sync(() => rememberRole(thread.id, role))),
+  );
+  // Read again once; then the role last read for the thread, so a failed read keeps its guards.
+  const opened = yield* readRole.pipe(
+    Effect.retry({ times: 1 }),
+    Effect.catchCause((cause) => {
+      const last = lastRoles.get(thread.id) ?? null;
+      return Effect.logError(
+        "Overseer threads: thread roles not read, so this session opens with the role last read for it",
+        { threadId: thread.id, role: last, cause: Cause.pretty(cause) },
+      ).pipe(Effect.as(last));
+    }),
+  );
+  // A failed read or a defect at a call keeps the role the process opened with.
+  const roleNow = readRole.pipe(Effect.catchCause(() => Effect.succeed(opened)));
+  const hooks = plan.options.hooks;
+  const note = opened === null ? undefined : firstPromptContextHooks(overseerSessionNote(opened));
+  return {
+    ...plan,
+    options: {
+      ...plan.options,
+      hooks: {
+        ...hooks,
+        PreToolUse: [...(hooks?.PreToolUse ?? []), waitGuard(thread, t3ToolPrefixes, roleNow)],
+        ...(note === undefined
+          ? {}
+          : {
+              UserPromptSubmit: [...(hooks?.UserPromptSubmit ?? []), note.onPrompt],
+              PreCompact: [...(hooks?.PreCompact ?? []), note.onCompact],
+            }),
+      },
+    },
+  } satisfies ClaudeMcpProfilePlan;
+});

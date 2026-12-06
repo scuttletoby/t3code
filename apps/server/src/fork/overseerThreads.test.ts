@@ -1,0 +1,295 @@
+import type { HookInput } from "@anthropic-ai/claude-agent-sdk";
+import { assert, describe, it } from "@effect/vitest";
+import { ProjectId, ServerSettingsError, ThreadId, type ThreadRoles } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+
+import type { ClaudeMcpProfilePlan, LineageThread } from "./claudeMcpProfile.ts";
+import {
+  overseerSessionNote,
+  overseerWaitRefusal,
+  withOverseerThreads,
+} from "./overseerThreads.ts";
+
+const PROJECT = ProjectId.make("project:a");
+const OTHER = ProjectId.make("project:b");
+type Kind = "none" | "assistant" | "orchestrator" | "otherProject" | "unreadable" | "throws";
+/** `threadRoles` for the thread `me`, or a read that fails or throws. */
+const rolesFor = (kind: Kind, me: ThreadId): Effect.Effect<ThreadRoles, ServerSettingsError> => {
+  switch (kind) {
+    case "none":
+      return Effect.succeed({ assistant: null, orchestrators: {} });
+    case "assistant":
+      return Effect.succeed({ assistant: me, orchestrators: {} });
+    case "orchestrator":
+      return Effect.succeed({ assistant: null, orchestrators: { [PROJECT]: me } });
+    case "otherProject":
+      return Effect.succeed({ assistant: null, orchestrators: { [OTHER]: me } });
+    case "unreadable":
+      return Effect.fail(
+        new ServerSettingsError({ settingsPath: "settings.json", operation: "read-file" }),
+      );
+    case "throws":
+      return Effect.die(new Error("settings service threw"));
+  }
+};
+const PARENT = ThreadId.make("thread:parent");
+const T3 = "mcp__t3-code__";
+const signal = { signal: new AbortController().signal };
+const base = { session_id: "session", transcript_path: "/dev/null", cwd: "/repo" };
+
+/** What the plan's UserPromptSubmit hooks add to the first prompt. */
+const firstPromptContext = async (options: ClaudeMcpProfilePlan["options"]) => {
+  const input = { ...base, hook_event_name: "UserPromptSubmit", prompt: "hi" } as HookInput;
+  const added: Array<unknown> = [];
+  for (const matcher of options.hooks?.UserPromptSubmit ?? []) {
+    for (const hook of matcher.hooks) {
+      const answer = (await hook(input, undefined, signal)) as {
+        hookSpecificOutput?: { additionalContext?: unknown };
+      };
+      added.push(answer.hookSpecificOutput?.additionalContext);
+    }
+  }
+  return added;
+};
+
+/** The PreToolUse decisions on one call, each matcher read as Claude Code reads it. */
+const decisions = async (
+  options: ClaudeMcpProfilePlan["options"],
+  tool: string,
+  toolInput: unknown,
+) => {
+  const input = {
+    ...base,
+    hook_event_name: "PreToolUse",
+    tool_name: tool,
+    tool_input: toolInput,
+    tool_use_id: "call",
+  } as HookInput;
+  const found: Array<string> = [];
+  for (const matcher of options.hooks?.PreToolUse ?? []) {
+    if (matcher.matcher !== undefined && !new RegExp(matcher.matcher).test(tool)) continue;
+    for (const hook of matcher.hooks) {
+      const answer = (await hook(input, "call", signal)) as {
+        hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string };
+      };
+      const output = answer.hookSpecificOutput;
+      if (output?.permissionDecision !== undefined) {
+        found.push(`${output.permissionDecision}: ${output.permissionDecisionReason}`);
+      }
+    }
+  }
+  return found;
+};
+
+interface Row {
+  readonly name: string;
+  readonly subagent?: true;
+  /** A plan made for the thread earlier (the role this server last read for it). */
+  readonly earlier?: Kind;
+  /** `threadRoles` as the process opens, then at the call. */
+  readonly opened: Kind;
+  readonly now?: Kind;
+  readonly tool: string;
+  readonly input?: unknown;
+  /** The role the session is told it opened with, if any. */
+  readonly note: "assistant" | "orchestrator" | null;
+  /** The refusal's role, or `null` when the call goes on. */
+  readonly refused: "assistant" | "orchestrator" | null;
+}
+
+const rows: ReadonlyArray<Row> = [
+  {
+    name: "assistant: thread wait",
+    opened: "assistant",
+    tool: `${T3}t3_thread_wait`,
+    input: { threadId: "t" },
+    note: "assistant",
+    refused: "assistant",
+  },
+  {
+    name: "orchestrator: delegate in wait mode",
+    opened: "orchestrator",
+    tool: `${T3}delegate_task`,
+    input: { task: "x", mode: "wait" },
+    note: "orchestrator",
+    refused: "orchestrator",
+  },
+  {
+    name: "orchestrator: async delegate",
+    opened: "orchestrator",
+    tool: `${T3}delegate_task`,
+    input: { task: "x" },
+    note: "orchestrator",
+    refused: null,
+  },
+  {
+    name: "orchestrator: background wait",
+    opened: "orchestrator",
+    tool: `${T3}t3_background_wait`,
+    input: { taskIds: ["b1"] },
+    note: "orchestrator",
+    refused: "orchestrator",
+  },
+  {
+    name: "orchestrator: background wait cleared (text)",
+    opened: "orchestrator",
+    tool: `${T3}t3_background_wait`,
+    input: { taskIds: ["b1"], waiting: "false" },
+    note: "orchestrator",
+    refused: null,
+  },
+  {
+    name: "orchestrator: other tools",
+    opened: "orchestrator",
+    tool: `${T3}t3_thread_read`,
+    input: {},
+    note: "orchestrator",
+    refused: null,
+  },
+  {
+    name: "another server's tool of the same name",
+    opened: "orchestrator",
+    tool: "mcp__other__t3_thread_wait",
+    input: {},
+    note: "orchestrator",
+    refused: null,
+  },
+  {
+    name: "orchestrator of another project only",
+    opened: "otherProject",
+    tool: `${T3}t3_thread_wait`,
+    input: {},
+    note: null,
+    refused: null,
+  },
+  {
+    name: "no role",
+    opened: "none",
+    tool: `${T3}t3_thread_wait`,
+    input: {},
+    note: null,
+    refused: null,
+  },
+  {
+    name: "a sub-agent never holds a role",
+    subagent: true,
+    opened: "orchestrator",
+    tool: `${T3}t3_thread_wait`,
+    input: {},
+    note: null,
+    refused: null,
+  },
+  {
+    name: "role set after the session opened: refused at once, no note",
+    opened: "none",
+    now: "orchestrator",
+    tool: `${T3}t3_thread_wait`,
+    input: {},
+    note: null,
+    refused: "orchestrator",
+  },
+  {
+    name: "role removed after the session opened: the wait runs",
+    opened: "orchestrator",
+    now: "none",
+    tool: `${T3}t3_thread_wait`,
+    input: {},
+    note: "orchestrator",
+    refused: null,
+  },
+  {
+    name: "orchestrator: a PR watch held until the merge",
+    opened: "orchestrator",
+    tool: `${T3}watch_pull_request`,
+    input: { number: 1, until: "merged" },
+    note: "orchestrator",
+    refused: "orchestrator",
+  },
+  {
+    name: "orchestrator: a PR watch until its checks",
+    opened: "orchestrator",
+    tool: `${T3}watch_pull_request`,
+    input: { number: 1 },
+    note: "orchestrator",
+    refused: null,
+  },
+  {
+    name: "a role read that throws at the call: the opened role stands",
+    opened: "assistant",
+    now: "throws",
+    tool: `${T3}t3_thread_wait`,
+    input: {},
+    note: "assistant",
+    refused: "assistant",
+  },
+  {
+    name: "roles unreadable at open: no role",
+    opened: "unreadable",
+    now: "unreadable",
+    tool: `${T3}t3_thread_wait`,
+    input: {},
+    note: null,
+    refused: null,
+  },
+  {
+    name: "roles unreadable at open: the role last read for the thread stands",
+    earlier: "orchestrator",
+    opened: "unreadable",
+    now: "unreadable",
+    tool: `${T3}t3_thread_wait`,
+    input: {},
+    note: "orchestrator",
+    refused: "orchestrator",
+  },
+];
+
+describe("withOverseerThreads", () => {
+  // Does the session's role follow threadRoles at open (or the role last read, when the roles cannot
+  // be read then), and are T3's blocking waits refused at once while the thread holds a role now?
+  it.effect.each(rows)("$name", (row) =>
+    Effect.gen(function* () {
+      const me = ThreadId.make(`thread:${row.name}`);
+      const top: LineageThread = {
+        id: me,
+        projectId: PROJECT,
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: me },
+      };
+      const thread: LineageThread =
+        row.subagent === true
+          ? {
+              ...top,
+              lineage: {
+                parentThreadId: PARENT,
+                relationshipToParent: "subagent",
+                rootThreadId: PARENT,
+              },
+            }
+          : top;
+      let kind: Kind = row.earlier ?? row.opened;
+      const rolesNow = Effect.suspend(() => rolesFor(kind, me));
+      const empty: ClaudeMcpProfilePlan = {
+        name: "all",
+        options: {},
+        servers: "all",
+        t3Tools: "all",
+      };
+      if (row.earlier !== undefined) yield* withOverseerThreads(empty, thread, [T3], rolesNow);
+      kind = row.opened;
+      const plan = yield* withOverseerThreads(empty, thread, [T3], rolesNow);
+      kind = row.now ?? row.opened;
+      const added = yield* Effect.promise(() => firstPromptContext(plan.options));
+      assert.deepStrictEqual(added, row.note === null ? [] : [overseerSessionNote(row.note)]);
+      const found = yield* Effect.promise(() => decisions(plan.options, row.tool, row.input));
+      const refusal =
+        row.refused === null
+          ? null
+          : overseerWaitRefusal(
+              row.refused,
+              row.tool.slice(row.tool.lastIndexOf("__") + 2),
+              row.input,
+            );
+      assert.deepStrictEqual(found, refusal === null ? [] : [`deny: ${refusal}`]);
+      if (row.refused !== null) assert.include(refusal ?? "", "delegate the wait");
+    }),
+  );
+});
