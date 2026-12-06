@@ -23,6 +23,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as Environment from "../environment/ServerEnvironment.ts";
+import * as McpSignIn from "../mcpApps/McpSignIn.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
@@ -84,6 +85,8 @@ const settingsGoneAfterFirstRead = () => {
 const layerWorld = (world: World) =>
   Layer.mergeAll(
     ThreadCommandExecutor.layer,
+    // Environment tools now name the MCP sign-in service; these tests never sign in.
+    Layer.mock(McpSignIn.McpSignIn)({}),
     Layer.succeed(McpInvocationContext.McpInvocationContext, {
       environmentId,
       requestNamespace: "provider:facts",

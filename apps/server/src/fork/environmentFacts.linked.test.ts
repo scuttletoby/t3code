@@ -18,6 +18,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { McpSchema, McpServer } from "effect/ai";
 
+import * as McpSignIn from "../mcpApps/McpSignIn.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
@@ -77,6 +78,8 @@ const layerMachine = (cpuCount: number, maxPerMachine: number, used: number) =>
     }),
     Layer.mock(ProjectService.ProjectService)({}),
     Layer.mock(SecretRequests.SecretRequests)({}),
+    // Environment tools now name the MCP sign-in service; these tests never sign in.
+    Layer.mock(McpSignIn.McpSignIn)({}),
   );
 
 const layerCallerThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
