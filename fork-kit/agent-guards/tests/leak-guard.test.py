@@ -5,7 +5,7 @@ bin/leak-scan (report old GitHub text that does) and lib/agent_guards/leak.py (t
 Every pattern here is made up (FAKE_NAME, FAKE_HOST); no test reads the machine's own pattern file. Each refusal
 and report is also checked for never holding the pattern or the text it matched. No root, no network: git runs on
 temporary repos with a bare remote, leak-scan on a stand-in gh."""
-import contextlib, io, json, os, shutil, subprocess, sys, tempfile, unittest
+import contextlib, io, json, os, shutil, subprocess, sys, tempfile, unittest, unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
@@ -534,6 +534,238 @@ class PushTest(Repo):
         self.commit('q.txt', 'x' * 100 + '\n', 'big')
         self.refused('git push', cwd=self.repo, says='push fewer at once')
 
+    def test_only_a_commit_a_public_repo_advertises_is_not_read_again(self):
+        """Is upstream text skipped only when a repo of leakGuard.publicRepos, asked with no credentials and no git
+        config, advertises a tip this clone has? Not for a remote's name or URL (an unlisted private remote, refs
+        another remote's fetch refspec wrote, a stale ref after set-url), not offline, and never a new leak on top?"""
+        self.g.PUBLIC_AFTER = 0
+        self.commit('up.txt', f'by {FAKE_NAME}\n', 'upstream work')
+        up = self.git('rev-parse', 'HEAD').strip()
+        self.git('reset', '-q', '--hard', 'HEAD^')
+        self.git('merge', '-q', '--no-ff', '-m', 'take upstream', up)
+        self.commit('up.txt', f'by {FAKE_NAME}\nand more\n', 'edit next to an old line')
+        self.refused('git push origin main', cwd=self.repo)   # nothing proves it public
+        self.git('remote', 'add', 'upstream', 'https://github.com/o/up.git')
+        self.git('update-ref', 'refs/remotes/upstream/main', up)
+        self.refused('git push origin main', cwd=self.repo)   # a remote's name and URL prove nothing
+        self.g.SETTINGS['knownRefs'] = ['refs/remotes/*']     # an old machine file's setting: not read
+        self.refused('git push origin main', cwd=self.repo)
+        gh = os.path.join(self.dir, 'gh')
+        self.git('init', '-q', '--bare', os.path.join(gh, 'o', 'up'), cwd=self.dir)
+        self.git('push', '-q', os.path.join(gh, 'o', 'up'), f'{up}:refs/heads/main')
+        self.g.PUBLIC_URL = os.path.join(gh, '{}')
+        self.g.SETTINGS['publicRepos'] = ['o/up']
+        run = subprocess.run
+        with unittest.mock.patch.object(self.g.subprocess, 'run', side_effect=run) as spy:
+            self.passes('git push origin main', cwd=self.repo)
+        # the tip ids go on stdin: a landing's thousand tips pass no command-line limit
+        self.assertEqual(sum(up in c.args[0] for c in spy.call_args_list), 0)
+        self.git('remote', 'remove', 'upstream')
+        self.passes('git push origin main', cwd=self.repo)    # the commit counts, wherever this clone keeps it
+        self.g.SETTINGS['publicRepos'] = ['o/other']
+        self.refused('git push origin main', cwd=self.repo)   # a repo that does not exist (or is offline)
+        self.g.SETTINGS['publicRepos'] = ['o/up']
+        self.commit('new.txt', f'host {FAKE_HOST}\n', 'new leak')
+        self.refused('git push origin main', cwd=self.repo)
+
+    def test_a_public_repo_is_asked_with_no_credentials_or_config(self):
+        """Is a publicRepos entry proven public only by what anyone can read: no URL rewrite, no credentials, no
+        config of the repo or the user (a private repo behind them proves nothing)?"""
+        self.g.PUBLIC_AFTER = 0
+        self.commit('s.txt', f'by {FAKE_NAME}\n', 'private work')
+        private = os.path.join(self.dir, 'secret.git')
+        self.git('init', '-q', '--bare', private, cwd=self.dir)
+        self.git('push', '-q', private, 'HEAD:refs/heads/main')
+        self.g.PUBLIC_URL = 'https://github.invalid/{}.git'
+        self.g.SETTINGS['publicRepos'] = ['o/up']
+        self.git('config', f'url.{private}.insteadOf', 'https://github.invalid/o/up.git')
+        glob = self.write('gitconfig', f'[url "{private}"]\n\tinsteadOf = https://github.invalid/o/up.git\n')
+        with unittest.mock.patch.dict(os.environ, {'GIT_CONFIG_GLOBAL': glob}):
+            self.assertIn('secret.git', self.git('ls-remote', '--get-url', 'https://github.invalid/o/up.git'))
+            self.refused('git push origin main', cwd=self.repo)
+
+    def test_a_diff_attribute_hides_no_added_line(self):
+        """Is a line added to a file that .gitattributes marks `-diff` or `binary` still read?"""
+        for attr in ('-diff', 'binary'):
+            with self.subTest(attr):
+                self.git('reset', '-q', '--hard', 'origin/main')
+                self.commit('.gitattributes', f'*.txt {attr}\n', 'attributes')
+                self.commit('leak.txt', f'by {FAKE_NAME}\n', 'data')
+                self.refused('git push origin main', cwd=self.repo)
+
+    def test_text_after_a_nul_or_control_byte_is_read(self):
+        """Is text in a file git calls binary (a NUL byte near the start) still read, and does a \\x01 byte (the
+        guard's own separator) hide nothing in a file, a commit message or a tag message?"""
+        with open(os.path.join(self.repo, 'data.bin'), 'wb') as f:
+            f.write(b'\x00\x01' + f'owner {FAKE_NAME}\n'.encode())
+        self.git('add', 'data.bin')
+        self.git('commit', '-qm', 'data')
+        self.refused('git push origin main', cwd=self.repo)
+        self.git('reset', '-q', '--hard', 'origin/main')
+        self.git('commit', '-q', '--allow-empty', '-m', f'x\x01{FAKE_NAME}')
+        self.refused('git push origin main', cwd=self.repo)
+        self.git('reset', '-q', '--hard', 'origin/main')
+        self.git('tag', '-m', f'x\x01{FAKE_NAME}', 'v1')
+        self.refused('git push origin v1', cwd=self.repo, says='tag')
+
+    def test_a_replace_ref_hides_nothing_the_push_sends(self):
+        """Is the commit the push sends read, not the one a `git replace` ref shows in its place (a push sends the
+        original)?"""
+        self.commit('g.txt', 'clean\n', 'clean')
+        clean = self.git('rev-parse', 'HEAD').strip()
+        self.git('reset', '-q', '--hard', 'origin/main')
+        self.commit('p.txt', f'by {FAKE_NAME}\n', f'thanks {FAKE_NAME}')
+        self.git('replace', 'HEAD', clean)
+        self.refused('git push origin main', cwd=self.repo)
+
+    def test_the_repo_config_changes_nothing_the_guard_reads(self):
+        """Is a path with a non-ASCII letter read as written (core.quotePath), and do i18n.logOutputEncoding and
+        diff.relative in the repo's config hide nothing?"""
+        self.write('private/leak-patterns', PATTERNS + 'zoë\n')   # made up
+        self.commit('zoë.txt', 'ok\n', 'ok')
+        self.refused('git push origin main', cwd=self.repo, says='file path')
+        self.git('reset', '-q', '--hard', 'origin/main')
+        self.git('config', 'i18n.logOutputEncoding', 'UTF-16')
+        self.commit('m.txt', 'ok\n', f'thanks {FAKE_NAME}')
+        self.refused('git push origin main', cwd=self.repo)
+        self.git('config', '--unset', 'i18n.logOutputEncoding')
+        self.git('reset', '-q', '--hard', 'origin/main')
+        os.makedirs(os.path.join(self.repo, 'sub'))
+        self.commit('sub/ok.txt', 'ok\n', 'ok')
+        self.commit(f'{FAKE_HOST}.txt', 'ok\n', 'ok')
+        self.git('config', 'diff.relative', 'true')
+        self.refused('cd repo/sub && git push origin main', says='file path')
+
+    def test_a_partial_clone_reads_what_it_has_and_refuses_what_it_lacks(self):
+        """In a blob:none clone, does a rebased push pass when the blobs it lacks are ones the remote has, and is a
+        push refused (never a fetch) when it sends a blob the clone lacks and the remote does not have?"""
+        self.commit('fork.txt', 'a' * 999 + '\n', 'fork one')
+        self.commit('fork.txt', 'b' * 999 + '\n', 'fork two')
+        self.git('push', '-q', 'origin', 'main')
+        self.git('push', '-q', 'origin', 'main~2:refs/heads/up')
+        self.git('config', 'uploadpack.allowFilter', 'true', cwd=self.remote)
+        part = os.path.join(self.dir, 'part')
+        self.git('clone', '-q', '--filter=blob:none', f'file://{self.remote}', part, cwd=self.dir)
+        self.git('checkout', '-q', 'up', cwd=part)
+        self.commit_in(part, 'up.txt', 'new upstream work\n', 'upstream')
+        self.git('checkout', '-q', 'main', cwd=part)
+        self.git('rebase', '-q', 'up', cwd=part)
+        self.g.SETTINGS['maxPushBytes'] = 1500
+        self.passes('git push -f origin main', cwd=part)
+        self.commit_in(self.repo, 'side.txt', f'by {FAKE_NAME}\n', 'side')
+        self.git('rm', '-q', 'side.txt')
+        self.git('commit', '-qm', 'side gone')   # the blob is in history only: no checkout fetches it
+        self.git('push', '-q', 'origin', 'HEAD:refs/heads/side')
+        self.git('fetch', '-q', 'origin', 'side', cwd=part)
+        self.git('update-ref', '-d', 'refs/remotes/origin/side', cwd=part)
+        self.git('merge', '-q', '--no-edit', 'FETCH_HEAD', cwd=part)
+        self.git('push', '-q', 'origin', ':side')
+        self.refused('git push -f origin main', cwd=part, says='does not have')
+
+    def commit_in(self, where, name, text, msg):
+        with open(os.path.join(where, name), 'w') as f:
+            f.write(text)
+        self.git('add', name, cwd=where)
+        self.git('commit', '-qm', msg, cwd=where)
+
+    def test_a_rebased_series_sends_only_what_is_new(self):
+        """Does a series rebased onto a newer base (fork-follow's nightly shape: a rebase, not a merge) pass in one
+        push when the remote has every file it sends, while a leaking file new in the rebase is still refused?"""
+        self.git('checkout', '-q', '-b', 'up', 'main')
+        self.git('checkout', '-q', 'main')
+        self.commit('fork.txt', 'a' * 999 + '\n', 'fork one')
+        self.commit('fork.txt', 'b' * 999 + '\n', 'fork two')
+        self.git('push', '-q', 'origin', 'main')
+        self.git('checkout', '-q', 'up')
+        self.commit('up.txt', 'new upstream work\n' * 12, 'upstream')
+        self.git('tag', 'v1')
+        self.git('checkout', '-q', 'main')
+        self.git('rebase', '-q', 'up')
+        self.g.SETTINGS['maxPushBytes'] = 1500
+        # a landing: more commits than PUBLIC_AFTER, and an upstream file too big to read unless proven public
+        self.g.MAX_BLOB, self.g.PUBLIC_AFTER = 200, 1
+        self.refused('git push -f origin main', cwd=self.repo, says='leakGuard.publicRepos')
+        self.assertIn('too big', self.decide('git push -f origin main', cwd=self.repo))
+        up = os.path.join(self.dir, 'gh', 'o', 'up')
+        self.git('init', '-q', '--bare', up, cwd=self.dir)
+        self.git('push', '-q', up, 'v1')
+        self.g.PUBLIC_URL = os.path.join(self.dir, 'gh', '{}')
+        self.g.SETTINGS['publicRepos'] = ['o/up']
+        self.passes('git push -f origin main', cwd=self.repo)
+        self.commit('leak.txt', f'by {FAKE_NAME}\n', 'new')
+        self.refused('git push -f origin main', cwd=self.repo)
+
+    def test_a_tracking_ref_proves_nothing_in_exact_mode(self):
+        """When the new files are big (the exact walk), is a file a tracking ref holds that the remote does not list
+        (a stale or hand-written ref) still read, and is it read whole when the remote cannot be asked?"""
+        self.commit('leak.txt', f'by {FAKE_NAME}\n', 'private')
+        self.git('update-ref', 'refs/remotes/origin/old', 'HEAD')   # never pushed
+        self.git('reset', '-q', '--hard', 'origin/main')
+        self.commit('filler.txt', 'x' * 200 + '\n', 'filler')
+        self.commit('leak.txt', f'by {FAKE_NAME}\n', 'same file again')
+        self.g.EXACT_AFTER = 100
+        self.refused('git push origin main', cwd=self.repo)
+        self.git('push', '-q', 'origin', 'refs/remotes/origin/old:refs/heads/old')   # now the remote lists it
+        self.passes('git push origin main', cwd=self.repo)
+        self.git('remote', 'set-url', 'origin', os.path.join(self.dir, 'gone.git'))   # no answer: nothing proven
+        self.git('remote', 'set-url', '--push', 'origin', os.path.join(self.dir, 'gone.git'))
+        self.refused('git push origin main', cwd=self.repo)
+
+    def test_many_versions_of_a_file_are_read_by_their_distinct_lines(self):
+        """Do many versions of one file (a rebased series edits the same big files again and again) count by their
+        distinct text against maxPushBytes, and is a line one middle version adds and the next takes out still
+        found, in any case and with a dotless i?"""
+        lines = [f'line {i:04} of a long file\n' for i in range(100)]
+        for i in range(5):
+            lines[i] = f'edit {i}\n'
+            self.commit('long.txt', ''.join(lines), f'edit {i}')
+        self.g.SETTINGS['maxPushBytes'] = 5000   # 5 versions hold ~13 KB, ~2.7 KB of it distinct
+        self.passes('git push origin main', cwd=self.repo)
+        self.commit('long.txt', ''.join(lines) + f'by {FAKE_NAME.upper()}\n', 'a middle version')
+        self.commit('long.txt', ''.join(lines), 'taken out again')
+        self.refused('git push origin main', cwd=self.repo)
+        # a regex across a line break still matches when one of its lines was seen before (made-up pattern)
+        self.git('reset', '-q', '--hard', 'origin/main')
+        self.write('private/leak-patterns', PATTERNS + 're:zed\\s+quux\n')
+        self.commit('note.txt', 'Zed\nfoo\nZed\nQuux\n', 'note')
+        self.refused('git push origin main', cwd=self.repo)
+        self.g.CHUNK = 1   # the text is matched in pieces: each piece starts with the last line of the one before
+        self.refused('git push origin main', cwd=self.repo)
+        # the fast check finds what the case-blind regex finds, also a dotless i (casefold() keeps it)
+        pats = leak.parse('Mia Bird\nre:z+\n')
+        for text in ('MIA BIRD', 'm\u0131a b\u0131rd', 'M\u0130A BIRD', 'mia bird'):
+            self.assertEqual(pats.first(f'by {text}.'), 1, text)
+        self.assertIsNone(pats.first('Miabird, mia birds'))
+
+    def test_many_versions_of_a_big_file_are_read_in_little_memory(self):
+        """Does reading the versions of a 2 MB file a push sends hold about their bytes in memory, not many times
+        them (the hook runs next to agent sessions)?"""
+        import tracemalloc
+        lines = [f'{i:06} ' + 'some words ' * 9 + '\n' for i in range(20_000)]
+        lines[1:3] = ['naïve line\n', 'a \x00 byte\n']   # a wide character and a NUL: the costly case
+        total = 0
+        for i in range(6):
+            lines[100 + i] = f'edit {i}\n'
+            self.commit('big.txt', ''.join(lines), f'edit {i}')
+            total += len(''.join(lines).encode())
+        self.g.SETTINGS['maxPushBytes'] = total
+        tracemalloc.start()
+        try:
+            why = self.decide('git push origin main', cwd=self.repo)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertIsNone(why)
+        self.assertLess(peak, 3 * total)   # one copy of the versions, the distinct pairs, one chunk folded
+
+    def test_a_push_too_big_or_slow_to_read_is_refused(self):
+        """Is a file too big to read, or a push the guard runs out of time on, refused (never let through)?"""
+        self.commit('big.txt', 'x' * 200 + '\n', 'big file')
+        self.g.MAX_BLOB = 100
+        self.refused('git push origin main', cwd=self.repo, says='too big')
+        self.g.MAX_BLOB, self.g.BUDGET = 5_000_000, -1
+        self.refused('git push origin main', cwd=self.repo, says='push in parts')
+
     def test_a_detached_head_or_sha_push_reads_what_it_sends(self):
         """Is a commit sent from a detached HEAD or by sha read, though no branch or tag holds it?"""
         self.git('checkout', '-q', '--detach')
@@ -786,6 +1018,10 @@ class PatternFileTest(Case):
         notes = []
         cli.leak_notes(self.pfile, notes, ['o/private'])
         self.assertIn('go unread only to o/private', ' '.join(notes))
+        self.assertIn('leakGuard.publicRepos is empty', ' '.join(notes))   # a landing needs it: the note says so
+        notes = []
+        cli.leak_notes(self.pfile, notes, ['o/private'], ['o/up'])
+        self.assertNotIn('publicRepos', ' '.join(notes))
         self.write('private/leak-patterns', PATTERNS)
         os.makedirs(os.path.join(self.dir, 'private', '.git'))
         got = cli.leak_notes(self.pfile, [])

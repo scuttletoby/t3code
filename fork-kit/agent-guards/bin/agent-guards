@@ -47,7 +47,7 @@ def root_ways(user):
     return out
 
 
-def leak_notes(path, notes, private=()):
+def leak_notes(path, notes, private=(), public=()):
     """leak-guard's pattern file: there or not, usable, out of every checkout, not writable by the agents. Its
     problems (the notes are added to `notes`); never a pattern."""
     from agent_guards import leak
@@ -73,6 +73,10 @@ def leak_notes(path, notes, private=()):
     notes.append('leak-guard: ' + (f'posts and pushes go unread only to {", ".join(private)} '
                                    '(leakGuard.privateRepos); every other repo is read' if private
                                    else 'every post and push is read (leakGuard.privateRepos is empty)'))
+    if not public:
+        notes.append('leak-guard: leakGuard.publicRepos is empty: a landing of a public upstream (a push of more '
+                     'than 50 commits) is read whole, and refused when it carries a file over 5 MB; a fork that lands '
+                     'one lists it there (LEAK.md)')
     return out
 
 
@@ -130,7 +134,8 @@ def self_check(bin_dir, drop_in, links_dir=None):
     for way in root_ways(user) if user != 'root' else ():
         notes.append(f'WARNING: {way}: an agent of that user can become root, and then write the managed settings, '
                      'the machine file and the approval file; the hooks do not hold against it')
-    problems += leak_notes(settings['leakGuard']['patternsFile'], notes, settings['leakGuard']['privateRepos'])
+    problems += leak_notes(settings['leakGuard']['patternsFile'], notes, settings['leakGuard']['privateRepos'],
+                           settings['leakGuard']['publicRepos'])
     if settings['leakGuard']['repos']:
         problems.append('leak-guard: leakGuard.repos (the old list of PUBLIC repos) is no longer read, so every post '
                         'is read as if no repo were private: list the PRIVATE repos private text may go to in '
