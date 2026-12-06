@@ -667,27 +667,11 @@ after another, up to the group's ceiling), the memory budget, the queue and note
 - **--kind K:** does the rule admit one piece of K (`agent-writer`, `job-build`, heavy's own `build`, or a dotted
   job sub-kind like `test.unit`, which maps to `job-test` and uses its own `peaks.json` entry). **--mb
   MB** alone: do MB fit the free budget at level "ok"; with --kind, the piece declares MB (a floor of its cost) and
-  the rule alone decides, its job floor too (one job may start above the free budget while no other job runs and
-  the level is not severe, as long as the machine stays above the severe line with every debt paid).
-- **Agents that wait in the queue (#1762):** an agent is marked as waiting when a `heavy --kind` of its scope waits in
-  this user's queue (a live waiting ticket whose process is in the scope). Such an agent often cannot end before a job
-  runs. So while no job runs and the level is ok, what marked agents still owe, but for the largest of those debts,
-  does not keep a job out: it starts when its whole cost fits above the margin, the reservations, that largest debt
-  and the other pieces' debts. Once it runs it owes its own cost, and the next job needs the real free budget
-  (`freeMb`, which always counts every debt, so it can be below 0 in a free answer).
-  - The mark proves that one process of the scope waits, not that the agent cannot grow. The largest debt stays for
-    one marked agent that does; two or more that grow go into the margin.
-  - A scope is not marked while other work visibly runs beside the `heavy`: a process that started no earlier than
-    it and is not its parent, its child or a reader of its output (`heavy ... | tail`). A process that cannot be read
-    also means no mark. Work the agent does in its own process, or a command it started before the `heavy`, does not
-    show.
-  - Only an agent's own scope counts (`t3code-<agent>-<kind>-<8 hex>.scope`): a terminal, a scope several threads
-    share, another user's agent, an agent waiting in a `heavy` without `--kind` (no ticket) and a ticket whose `heavy`
-    is gone change nothing. MB alone, an agent kind and an ask from inside a running heavy job get no such room.
-  - A reservation holds less by what an agent working in its folder still owes (that debt is counted once, as the
-    agent's). For a marked agent that part of the hold is open to the one job too.
-  - Limits: the queue is per user, and another user's job counts once its scope exists. So two users who each have
-    marked agents can both get a job in before the first one's scope is there.
+  the rule alone decides, its job floor too: while no other job runs, one job may start above the free budget when
+  the machine stays above the severe line with every debt paid, or, at level ok, when its whole cost fits above the
+  margin, the reservations and the two largest agent debts (#1762). The next job needs the real free budget
+  (`freeMb`, which always counts every debt, so it can be below 0 in a free answer). The queue is per user and another
+  user's job counts once its scope exists, so two users who ask at the same moment can both get their first job in.
 - **Asked from inside its own heavy job** (a command heavy runs asks `t3-capacity 3072` before it starts a test
   server, say): the caller's cgroup (`/proc/self/cgroup`; never `$HEAVY_SCOPE`, which a process that left the scope
   still has) is a scope heavy made in this user's heavy slice, the scope itself: the same test heavy uses for a

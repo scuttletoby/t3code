@@ -121,15 +121,13 @@ export const CAPACITY_RULE: CapacityRule = shipped.rule;
 /**
  * A live piece. `demandMb`: anon + shmem + swap now; `null` while not measured (owes its full cost).
  * `unlearned`: its kind's start cost, never a learned one (another user's agent: this user's runs
- * are no evidence about it). `waiting`: one process of this agent waits in the host kit's job queue
- * (the rest of the agent may still work); the job floor then counts only part of what such agents owe.
+ * are no evidence about it).
  */
 export interface CapacityPiece {
   readonly kind: string;
   readonly demandMb: number | null;
   readonly declaredMb?: number;
   readonly unlearned?: boolean;
-  readonly waiting?: boolean;
 }
 
 /** MB held for a folder or a name; `useMb` is what the holder uses now (`null`: unknown, holds all). */
@@ -172,7 +170,6 @@ interface Readings extends PressureReadings {
     readonly demandMb: number;
     readonly declaredMb: unknown;
     readonly unlearned: boolean;
-    readonly waiting: boolean;
   }>;
   readonly demandSumMb: number;
   readonly reservedMb: number;
@@ -204,7 +201,6 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
       demandMb: isFiniteNumber(demand) && demand >= 0 && demand <= totalMb ? floorMb(demand) : 0,
       declaredMb: record.declaredMb,
       unlearned: record.unlearned === true,
-      waiting: record.waiting === true,
     };
   });
   const reservations: unknown = facts.reservations ?? [];
@@ -417,10 +413,12 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
       group: rule.kinds[pieceKind]!.group,
       cost: pieceCost,
       demandMb: piece.demandMb,
-      waiting: piece.waiting,
     };
   });
-  const owedMb = live.reduce((sum, piece) => sum + Math.max(0, piece.cost.mb - piece.demandMb), 0);
+  const debts = live
+    .map((piece) => Math.max(0, piece.cost.mb - piece.demandMb))
+    .sort((a, b) => b - a);
+  const owedMb = debts.reduce((sum, mb) => sum + mb, 0);
   const freeMb = readings.availableMb - marginMb - owedMb - readings.reservedMb;
   const pressure = pressureOf(rule, readings, marginMb, input);
   const result = (admit: boolean, reason: CapacityReason): CapacityDecision => ({
@@ -477,16 +475,14 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
   const floorCostMb = Math.min(cost.mb, cost.unlearnedMb);
   const afterMb = readings.availableMb - owedMb - floorCostMb;
   const aboveSevere = afterMb * 100 >= marginMb * rule.pressure.severe.availableBelowMarginPercent;
-  // Agents with a process that waits in the job queue often cannot end before a job runs. At
-  // level ok what they owe does not refuse a job under the floor, but for the largest of those debts:
-  // the mark does not prove that the rest of the agent is idle, so one of them may still grow in full.
-  const waitingDebts = live
-    .filter((piece) => piece.waiting && piece.group === "agent")
-    .map((piece) => Math.max(0, piece.cost.mb - piece.demandMb));
-  const sparedMb = waitingDebts.reduce((sum, mb) => sum + mb, 0) - Math.max(0, ...waitingDebts);
-  const fitsWaiting =
-    spec.group === "job" && pressure.level === "ok" && sparedMb > 0 && cost.mb <= freeMb + sparedMb;
-  if (groupLive < rule.floors[spec.group] && (aboveSevere || fitsWaiting)) {
+  // Agents hardly ever all grow at once, so the only job leaves room for the two largest debts, not
+  // for all of them ("budget": the level is ok and its cores fit).
+  const firstJob =
+    fail === "budget" &&
+    spec.group === "job" &&
+    groupLive === 0 &&
+    cost.mb <= freeMb + debts.slice(2).reduce((sum, mb) => sum + mb, 0);
+  if (groupLive < rule.floors[spec.group] && (aboveSevere || firstJob)) {
     return result(true, "floor");
   }
   return result(false, fail);
