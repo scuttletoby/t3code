@@ -393,6 +393,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     decidedIn: "#881",
   },
   {
+    scope: "projectOverride",
+    key: "reviewRulesRepo",
+    default: undefined,
+    off: true,
+    reason:
+      "Not set: the lens tools use the workspace's GitHub remote, and refuse in a project without one, as before.",
+    decidedIn: "#1731",
+  },
+  {
     scope: "client",
     key: "calmSidebarEnabled",
     default: false,
