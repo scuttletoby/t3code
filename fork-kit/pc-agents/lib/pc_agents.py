@@ -325,15 +325,22 @@ def dropin_dirs(unit):
     return [unit + '.d', kind + '.d'] + ['-'.join(parts[:i]) + f'-.{kind}.d' for i in range(1, len(parts))]
 
 
-# What the unit hides of WSL's own paths: Windows' drives, WSL's sockets, X and its GPU driver folders (/usr/lib/wsl).
-HIDDEN = 'InaccessiblePaths=-/mnt -/run/WSL -/tmp/.X11-unix -/usr/lib/wsl -/run/tailscale'
+# Windows' drives and WSL's own mounts (/mnt/c, /mnt/wsl, /mnt/wslg; also one mounted while T3 runs) on WSL2: an empty
+# read-only tmpfs over /mnt, not InaccessiblePaths= (#1771). On WSL, Claude Code first looks for Windows' policy folder
+# (WINDOWS_POLICY): "permission denied" there makes it skip all its managed settings (MANAGED, the guard hooks), "no
+# such file" makes it go on to them.
+NO_DRIVES = 'TemporaryFileSystem=/mnt:ro'
+WINDOWS_POLICY = '/mnt/c/Program Files/ClaudeCode'
+MANAGED = '/etc/claude-code'
+# What else the unit hides of WSL's own paths: WSL's sockets, X and its GPU driver folders (/usr/lib/wsl).
+HIDDEN = 'InaccessiblePaths=-/run/WSL -/tmp/.X11-unix -/usr/lib/wsl -/run/tailscale'
 # `gpu` on (README "GPU access"): those lines instead, in this order, and nothing else changes. /usr/lib/wsl becomes an
 # empty read-only tmpfs with only WSL's GPU libraries (lib: libcuda.so.1, libdxcore.so, nvidia-smi, ...) and the
 # Windows GPU driver store (drivers: NVIDIA's container toolkit needs libcuda.so.1.1, nvcubins.bin and more from it)
 # bound in, read-only. /dev/dxg (WSL's GPU channel to Windows) needs two lines: PrivateDevices=yes leaves it out of
 # the unit's /dev (BindPaths puts the node back) and makes the device policy closed (DeviceAllow opens this one
 # device). A missing path or device is skipped ("-"), so T3 still starts on a PC whose WSL has no GPU.
-GPU = ('InaccessiblePaths=-/mnt -/run/WSL -/tmp/.X11-unix -/run/tailscale',
+GPU = ('InaccessiblePaths=-/run/WSL -/tmp/.X11-unix -/run/tailscale',
        'TemporaryFileSystem=/usr/lib/wsl:ro',
        'BindReadOnlyPaths=-/usr/lib/wsl/lib -/usr/lib/wsl/drivers',
        'BindPaths=-/dev/dxg',
@@ -385,7 +392,7 @@ def sandbox(c):
     the machine file's nameservers (the host's resolver is the owner's; the firewall drops the loopback stub)."""
     if c['platform'] == 'wsl2':
         home = ['ProtectHome=read-only', f'ReadWritePaths={HOME}']
-        hide = GPU if c['gpu'] else (HIDDEN,)
+        hide = (NO_DRIVES, *(GPU if c['gpu'] else (HIDDEN,)))
     else:
         # keepUserManager: its rootless Docker's socket alone, when there ("-"); never the runtime folder, which
         # holds the user manager's own sockets (bus, systemd/private: a way to start anything outside the unit)
