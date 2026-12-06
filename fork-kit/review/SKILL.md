@@ -34,8 +34,8 @@ path's tier. One exception, only when the review block has the optional `pin_onl
 line moves the fork CI pin (a job's or step's `uses: ...@<sha> # ci/vN`, a checkout's `ref:`, the pin file, the project
 index, an entry's `uses` in `.github/checkout-state.json` moved to the pin file's new sha, a review-kit link in a file
 the key's `links` globs name; sha and tag only, to a higher tag of the fork CI repository the base names) takes that
-key's lenses instead, plus those of any rule of the project's own that matches the files (not the catch-all), and the
-plan's `why:` starts with `pin-only`. Anything else in the
+key's lenses instead, plus those of any rule of the project's own that matches the files (not the catch-all, nor a rule
+the key's `replaces` names), and the plan's `why:` starts with `pin-only`. Anything else in the
 change, a base that changed those files since the branch point, or a plan from `--changes` (names only), and the path
 tiers apply. That lens alone reads the release: it confirms the new sha is the commit the new `ci/vN` tag names in the
 fork CI repository and that the move is an upgrade (REVIEW.md).
@@ -193,6 +193,8 @@ as one lens.
 **Covered:** a lens lists every file and function it read in full; anything not listed counts as not reviewed.
 Every changed file must be in some lens's `covered:` in its final state; a fix round lists the files it changes.
 
+**Issues:** is the text of every issue this pull request names still true after it? If not, that is a finding.
+
 ### Lens prompt
 
 A lens with no prompt file of its own (the fallback lens `review`) uses this text, filled in:
@@ -206,9 +208,8 @@ A lens with no prompt file of its own (the fallback lens `review`) uses this tex
 > one).
 
 **Lenses: build the packet with the base's copy of lens-packet, never the head's, and read it first; it does not
-replace reading every changed file in full.** The packet is only as honest as the code that builds it, and a pull
-request can change that code. So run the copy from a worktree of the base tip, with `--repo` naming the clone at the
-head:
+replace reading every changed file in full.** A pull request can change the code
+that builds it, so run the copy from a worktree of the base tip, with `--repo` naming the clone at the head:
 
 ```sh
 git -C <clone at the head> worktree add --detach <dir> <base sha>
