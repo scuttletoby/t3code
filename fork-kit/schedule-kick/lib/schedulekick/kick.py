@@ -52,7 +52,7 @@ REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z')
 INPUT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_-]{0,99}\Z')
 ENTRY_KEYS = {'repo', 'workflow', 'cron', 'ref', 'inputs', 'graceMinutes'}
 HEADS_KEYS = {'repo', 'workflow', 'graceMinutes', 'maxPerPass'}
-KEEP_ON_KEYS = {'repo', 'workflows', 'every', 'off', 'maxPerPass'}
+KEEP_ON_KEYS = {'repo', 'workflows', 'every', 'off', 'maxPerPass', 'maxBackoffSeconds'}
 MAX_HEADS = 10
 MAX_KEEP_ON = 10
 MAX_KEEP_ON_WORKFLOWS = 20
@@ -60,6 +60,8 @@ MAX_KEEP_ON_OFF = 100                       # an `every` entry's workflows meant
 MAX_OFF_REASON = 200
 KEEP_ON_PER_PASS = 3                        # an `every` entry turns on at most this many a pass (maxPerPass)
 MAX_KEEP_ON_PER_PASS = 20
+KEEP_ON_BACKOFF = 60                        # seconds: the longest wait of an unchanged list (maxBackoffSeconds)
+MAX_KEEP_ON_BACKOFF = 3600
 MAX_AUTH_BY_OWNER = 20
 
 USAGE = """usage: schedule-kick tick [--config FILE] [--state-dir DIR]
@@ -109,11 +111,12 @@ class HeadsEntry:
 
 class KeepOnEntry:
     """`workflows`: the named workflows kept on. `every`: every workflow of the repository is kept on except the
-    ones `off` names, each with the reason it is meant to be off."""
+    ones `off` names, each with the reason it is meant to be off. `max_backoff`: the longest wait (seconds) between
+    two list calls while the list stays unchanged (0: a call every pass)."""
 
-    def __init__(self, repo, workflows, every=False, off=None, per_pass=KEEP_ON_PER_PASS):
+    def __init__(self, repo, workflows, every=False, off=None, per_pass=KEEP_ON_PER_PASS, max_backoff=KEEP_ON_BACKOFF):
         self.repo, self.workflows, self.every, self.off = repo, workflows, every, dict(off or {})
-        self.per_pass = per_pass
+        self.per_pass, self.max_backoff = per_pass, max_backoff
 
 
 class Config:
@@ -344,6 +347,9 @@ def _keep_on_entry(raw, n):
     repo, workflows, every = _repo(raw, where), raw.get('workflows'), raw.get('every', False)
     if type(every) is not bool:
         raise ConfigError(f'{where}.every must be true or false')
+    backoff = raw.get('maxBackoffSeconds', KEEP_ON_BACKOFF)
+    if type(backoff) is not int or not 0 <= backoff <= MAX_KEEP_ON_BACKOFF:
+        raise ConfigError(f'{where}.maxBackoffSeconds must be a whole number of seconds, 0 to {MAX_KEEP_ON_BACKOFF}')
     if every:
         if 'workflows' in raw:
             raise ConfigError(f'{where}: give "workflows" or "every": true, not both')
@@ -360,7 +366,7 @@ def _keep_on_entry(raw, n):
         per_pass = raw.get('maxPerPass', KEEP_ON_PER_PASS)
         if type(per_pass) is not int or not 1 <= per_pass <= MAX_KEEP_ON_PER_PASS:
             raise ConfigError(f'{where}.maxPerPass must be a whole number, 1 to {MAX_KEEP_ON_PER_PASS}')
-        return KeepOnEntry(repo, [], True, off, per_pass)
+        return KeepOnEntry(repo, [], True, off, per_pass, backoff)
     for key in ('off', 'maxPerPass'):
         if key in raw:
             raise ConfigError(f'{where}.{key} goes with "every": true (a named entry keeps on only what it names)')
@@ -369,7 +375,7 @@ def _keep_on_entry(raw, n):
     names = [_workflow(w, f'{where}.workflows[{i}]') for i, w in enumerate(workflows)]
     if len(set(names)) != len(names):
         raise ConfigError(f'{where}.workflows names a workflow twice')
-    return KeepOnEntry(repo, names)
+    return KeepOnEntry(repo, names, max_backoff=backoff)
 
 
 def _list(raw, key, most, parse, ident):

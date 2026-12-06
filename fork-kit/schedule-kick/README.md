@@ -51,7 +51,7 @@ with placeholder names:
   ],
   "heads": [{ "repo": "OWNER/REPO", "workflow": "tests.yml", "graceMinutes": 10, "maxPerPass": 3 }],
   "keepOn": [
-    { "repo": "OWNER/REPO", "workflows": ["tests.yml", "follow.yml"] },
+    { "repo": "OWNER/REPO", "workflows": ["tests.yml", "follow.yml"], "maxBackoffSeconds": 60 },
     {
       "repo": "OWNER/OTHER",
       "every": true,
@@ -216,11 +216,26 @@ re-enable is one `ALERT` line in the journal (`journalctl --user -u schedule-kic
 (an API refusal) is an error line, exit 1, and a message through the machine's [alert
 channel](../common/README.md#the-alert-channel) (event `workflow-off`), at most once an hour for each workflow. It
 never switches a workflow off (the GitHub client has no call that could), and it never touches a workflow the entry
-does not name. The token needs Actions write. Budget: one call per entry every 15 seconds (240 an hour) plus one
-per re-enable. `schedule-kick status --keep-on` prints the last pass. Runs again: an `active` workflow needs no call;
+does not name. The token needs Actions write. Budget: at most one list call per entry every 15 seconds plus one per
+re-enable, and far fewer while nothing changes (below). `schedule-kick status --keep-on` prints the last pass. Runs again: an `active` workflow needs no call;
 two passes at once: the second does nothing (its own lock). Stopped after a re-enable, before the state is written:
 the next pass finds it on. A broken state file reads as empty. A rate limit pauses keep-on until GitHub's reset
 (or `retry-after`); a low budget seen later in the same pass never shortens that pause.
+
+**Cheap while nothing changes.** Each list call sends the ETag of the last answer (`If-None-Match`). GitHub answers
+`304 Not Modified` when the list is the same, and a 304 does not count against the rate limit; keep-on then reuses the
+rows of that last answer. When an entry's list came back unchanged (a 304, or with `ghAs`, whose `gh workflow list`
+cannot send an ETag, the same rows) and nothing was turned on and nothing failed, the entry waits longer before its next
+call: 30 seconds, then 60, doubling up to `maxBackoffSeconds` (an entry key, 0 to 3600, default 60; 0 is a call every
+pass). Meanwhile the status shows the last call's results for that entry. Any change in the list, a re-enable, an
+error, a config change of the entry or of the login its repository uses, or `--accept` goes back to a call every
+pass. The cost: a workflow switched off during a wait is seen up to about `maxBackoffSeconds` plus one timer period
+(15 s) later, and GitHub drops its events until then; keep it short for workflows whose events matter. The 304 relies
+on GitHub's ETag changing with any workflow's state (it is a hash of the answer, which has each `state`); in case it
+ever did not, a list call goes without the ETag when the last full answer is 10 minutes old, and the one after a
+re-enable does too, so a switch-off never stays hidden longer than that. The ETag, the rows and the wait are in
+`keep-on.json` (`lists`, one record per repository); state from before this, or a record that is broken, is no
+record: one full list call, as before.
 
 Each re-enable line also says what GitHub's state tells about who switched it off: `disabled_manually` is a person or
 a token (the repository's API does not say which; the owner's security log does, `action:workflows.disable_workflow`),

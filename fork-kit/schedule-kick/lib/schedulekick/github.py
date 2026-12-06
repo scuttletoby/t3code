@@ -7,9 +7,13 @@
 Neither reads GH_TOKEN, GITHUB_TOKEN or gh's own login: a person's login is never used.
 Each has runs_since(repo, workflow, ref, since) -> [{'created', 'event', 'branch'}, ...] (runs of that workflow
 created at or after `since`; the caller picks the ones that count), dispatch(repo, workflow, ref, inputs),
-graphql(repo, query, variables) -> the answer's data (heads.py: one call a pass), workflows(repo) ->
-[{'id', 'path', 'state'}, ...] and enable(repo, workflow_id) (keepon.py). There is no call that switches a workflow
-off: keep-on only ever turns the workflows it names back on.
+graphql(repo, query, variables) -> the answer's data (heads.py: one call a pass), workflows(repo, etag=None) ->
+(rows [{'id', 'path', 'state'}, ...] or None, etag) and enable(repo, workflow_id) (keepon.py). There is no call that
+switches a workflow off: keep-on only ever turns the workflows it names back on.
+
+workflows() is a conditional request when given the ETag of an earlier answer (TokenApi only: `gh workflow list`
+cannot send one): GitHub's `304 Not Modified` does not count against the rate limit and gives (None, etag), meaning
+"the rows of that answer still hold". A 304 is never an error.
 """
 import json, re, subprocess, urllib.error, urllib.parse, urllib.request
 
@@ -19,6 +23,7 @@ MAX_REPLY = 1024 * 1024     # bytes of one answer read at most
 MAX_RESET = 10 ** 11        # an x-ratelimit-reset past this (year 5138) is not a time
 MAX_RETRY_AFTER = 24 * 3600
 SECONDARY = 'secondary rate limit'
+MAX_ETAG = 200              # characters of an ETag kept and sent back at most
 
 
 class ApiError(Exception):
@@ -58,6 +63,13 @@ def _workflow_rows(rows, what):
             raise ApiError(f'{what}: a workflow without an id, path or state')
         out.append({'id': r['id'], 'path': r['path'], 'state': r['state']})
     return out
+
+
+def etag_text(value):
+    """An ETag fit to send back as If-None-Match (printable ASCII, no line break, not too long), or None."""
+    if isinstance(value, str) and 0 < len(value) <= MAX_ETAG and value.isascii() and value.isprintable():
+        return value
+    return None
 
 
 def iso(when):
@@ -101,17 +113,27 @@ class TokenApi:
         return data.decode('utf-8', 'replace')
 
     def _call(self, method, path, body=None, budget=REST_BUDGET):
+        return self._request(method, path, body, budget)[1]
+
+    def _request(self, method, path, body=None, budget=REST_BUDGET, etag=None):
+        """(HTTP status, the answer's JSON, its headers). With `etag` it asks with If-None-Match, and GitHub's 304
+        is (304, None, headers), not an error."""
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.base + path, data=data, method=method, headers={
             'Accept': 'application/vnd.github+json', 'Authorization': f'Bearer {self.token}',
             'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'fork-kit-schedule-kick',
-            **({'Content-Type': 'application/json'} if data is not None else {})})
+            **({'Content-Type': 'application/json'} if data is not None else {}),
+            **({'If-None-Match': etag} if etag is not None else {})})
         try:
             with self.opener.open(req, timeout=self.timeout) as r:
                 self._limits(r.headers, budget)
                 text = self._read(r)
-                return json.loads(text) if text.strip() else None
+                return r.status if isinstance(getattr(r, 'status', None), int) else 200, \
+                    json.loads(text) if text.strip() else None, r.headers or {}
         except urllib.error.HTTPError as e:
+            if e.code == 304 and etag is not None:      # urllib raises it; it is the answer asked for
+                self._limits(e.headers, budget)
+                return 304, None, e.headers or {}
             if e.code != 401:
                 # a 401 (a token GitHub does not take) carries the budget of no login at all (60 an hour): read as
                 # this token's, it would pause the entries of every other owner's login too (authByOwner)
@@ -164,11 +186,15 @@ class TokenApi:
         got = self._call('POST', '/graphql', {'query': query, 'variables': dict(variables)}, GRAPHQL_BUDGET)
         return graphql_data(got, f'GraphQL for {repo}')
 
-    def workflows(self, repo):
-        got = self._call('GET', f'/repos/{repo}/actions/workflows?per_page={LIST_LIMIT}')
+    def workflows(self, repo, etag=None):
+        etag = etag_text(etag)
+        status, got, headers = self._request('GET', f'/repos/{repo}/actions/workflows?per_page={LIST_LIMIT}',
+                                             etag=etag)
+        if status == 304:
+            return None, etag
         if not isinstance(got, dict):
             raise ApiError(f'workflows of {repo}: not an object')
-        return _workflow_rows(got.get('workflows'), f'workflows of {repo}')
+        return _workflow_rows(got.get('workflows'), f'workflows of {repo}'), etag_text(headers.get('etag'))
 
     def enable(self, repo, workflow_id):
         self._call('PUT', f'/repos/{repo}/actions/workflows/{int(workflow_id)}/enable')
@@ -225,13 +251,14 @@ class GhAsApi:
             raise ApiError(f'GraphQL for {repo}: gh api did not print JSON') from None
         return graphql_data(got, f'GraphQL for {repo}')
 
-    def workflows(self, repo):
+    def workflows(self, repo, etag=None):
+        """Always the full list (`gh workflow list` sends no If-None-Match), so never a 304 and no ETag."""
         out = self._gh(repo, ['workflow', 'list', '--all', '--limit', str(LIST_LIMIT), '--json', 'id,path,state'])
         try:
             got = json.loads(out)
         except ValueError:
             raise ApiError(f'workflows of {repo}: gh workflow list did not print JSON') from None
-        return _workflow_rows(got, f'workflows of {repo}')
+        return _workflow_rows(got, f'workflows of {repo}'), None
 
     def enable(self, repo, workflow_id):
         self._gh(repo, ['workflow', 'enable', str(int(workflow_id))])
