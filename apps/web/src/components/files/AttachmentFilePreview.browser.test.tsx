@@ -244,9 +244,6 @@ describe("bounded binary previews", () => {
         file={file}
       />,
     );
-    // Fork: a cold browser loads the lazy image view first, which can outlast waitFor's 1 s.
-    const failed = () => expect(screen.container.textContent).toContain("is unavailable");
-    await vi.waitFor(failed, 10_000);
     await vi.waitFor(() =>
       expect(screen.container.querySelector('[role="alert"]')?.textContent).toContain(
         "The attachment is unavailable.",
