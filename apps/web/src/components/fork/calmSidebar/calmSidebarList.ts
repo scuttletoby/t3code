@@ -1,11 +1,14 @@
 /**
  * Fork (calm sidebar): the role rows, drawn by the fork outside upstream's list, still go into
  * `useSidebarThreads`' order, lookup, sections and parked keys, which jump keys, ranges, the bulk
- * menu, swipes, Un-settle / Wake and settle-next read. `undefined` leaves upstream's data as it is.
+ * menu, swipes, Un-settle / Wake, settle-next and dragging read. `undefined` leaves upstream's data
+ * as it is.
  */
+import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import type { EnvironmentId } from "@t3tools/contracts";
 
-import type { SidebarSection } from "../../Sidebar.logic";
+import { resolveSidebarReorderableThreadKeys, type SidebarSection } from "../../Sidebar.logic";
 import { calmThreadKey, type CalmListRow } from "./calmSidebar.logic";
 
 /** The role rows in the order they are drawn (after the draft rows, above upstream's rows). */
@@ -47,4 +50,30 @@ export function parkedKeys(
       [...snoozedThreads, ...snoozed.map((row) => row.thread)].map(calmThreadKey),
     ),
   };
+}
+
+/**
+ * Upstream's draggable keys plus the role rows its own rule lets drag (connected, config loaded),
+ * spread after upstream's (`{}` when none is added). A role row only drags out to the composer,
+ * as a folder row does: it is not in upstream's sortable list (`useForkCalmSidebar`'s `dragsOut`).
+ */
+export function dragKeys(
+  partition: { readonly draggableThreadKeys: ReadonlySet<string> },
+  input: {
+    readonly forkTop?: Top;
+    readonly serverConfigs: ReadonlyMap<
+      EnvironmentId,
+      Pick<EnvironmentServerConfig, "environment">
+    >;
+    readonly connectedEnvironmentIds: readonly EnvironmentId[];
+  },
+): { readonly draggableThreadKeys?: Set<string> } {
+  if (input.forkTop === undefined || input.forkTop.length === 0) return {};
+  const { draggableThreadKeys: top } = resolveSidebarReorderableThreadKeys({
+    threads: topThreads(input.forkTop),
+    serverConfigs: input.serverConfigs,
+    connectedEnvironmentIds: input.connectedEnvironmentIds,
+  });
+  if (top.size === 0) return {};
+  return { draggableThreadKeys: new Set([...partition.draggableThreadKeys, ...top]) };
 }

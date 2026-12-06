@@ -1,7 +1,7 @@
 /**
  * Fork (calm sidebar): the calm view (calmSidebar.logic.ts), one seam line per part: `sidebarInput`
- * (the threads without the top rows, and those rows as `forkTop` for upstream's list data, `{}`
- * while off) and `topRows`. With calm off, a kept assistant's thread is still drawn on top.
+ * (list input without calm's rows, role rows as `forkTop`; `{}` while off), `topRows` and
+ * `dragsOut` (a role row drops only on the composer). Calm off still draws a kept assistant on top.
  */
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { filterVisibleThreadListThreads } from "@t3tools/client-runtime/state/thread-list";
@@ -41,6 +41,11 @@ export interface ForkCalmSidebar {
     readonly forkTop?: Top;
   };
   readonly topRows: (render: RenderCalmRow) => ReadonlyArray<ReactNode>;
+  /**
+   * Whether the dragged row is a role row: it drops nowhere in the list, only on the composer, and
+   * the drag is not cancelled as one whose row left the list (role rows are drawn above it).
+   */
+  readonly dragsOut: (activeKey: string | undefined) => boolean;
 }
 
 export function useForkCalmSidebar(input: {
@@ -95,5 +100,8 @@ export function useForkCalmSidebar(input: {
               render={render}
             />,
           ],
+    dragsOut: (activeKey) =>
+      activeKey !== undefined &&
+      calmListRows(view).some((row) => calmThreadKey(row.thread) === activeKey),
   };
 }
