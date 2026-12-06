@@ -453,6 +453,10 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     p.add_argument('--lose-work-since', metavar='TIME', help="W1 by hand: the copy's time, as `back` prints it")
     p.add_argument('--here', action='store_true',
                    help='what the detached unit runs: refused anywhere but inside its own t3-golive-switch unit')
+    sub.add_parser('quiet', help='read only: is the live T3 busy? (bin/t3-golive-quiet is the no-argument form)',
+                   description='Read only: asks the live server which threads are working (its activity probe, '
+                               'fork setting server.activityProbe); alwaysOnThreads do not hold the window with '
+                               'their turns. Exit 0 quiet, 1 busy, 2 cannot tell.')
     sub.add_parser('status', help='read only: is T3 up and right?', description='Read only: the light checks of '
                    'verify, the fork features that are on, and the copies on disk. Exit 0 only when all pass.')
     p = sub.add_parser('rehearse', help='try the target build on a clone of a copy, in its own home and port',
@@ -498,8 +502,8 @@ def main(argv, out=sys.stdout, err=sys.stderr):
         print(f't3-golive: {e}\nThe machine file needs a "golive" section like this (placeholder values):\n'
               f'{config_mod.TEMPLATE}', file=err)
         return 2
-    if args.command != 'status' and (why := journal.as_root_problem(cfg.home, cfg.state_dir)):
-        print(f't3-golive: {why}', file=err)   # status writes nothing: it may run as root
+    if args.command not in ('status', 'quiet') and (why := journal.as_root_problem(cfg.home, cfg.state_dir)):
+        print(f't3-golive: {why}', file=err)   # status and quiet write nothing: they may run as root
         return 2
     if args.command == 'settle':
         return _settle(cfg, args.reason, out, err)
@@ -511,6 +515,9 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     except osadapter.Unsupported as e:
         print(f't3-golive: {e}', file=err)
         return 2
+    if args.command == 'quiet':
+        from golive import quiet
+        return quiet.main(cfg, adapter, out)
     if args.command in ('back', 'status'):
         from golive import back  # it uses this module
         return back.main(args, cfg, adapter, out, err)

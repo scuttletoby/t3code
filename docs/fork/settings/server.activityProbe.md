@@ -37,4 +37,11 @@ other state exits 1, so a quiet check that runs it fails closed: a server still 
 nothing until it accepts commands), stopping, gone, too old to know the route, or with the probe off
 counts as busy. Only `quiet` and `busy` come from the server; `stopped` means no live process holds
 the home. A quiet check wraps it in a script with no arguments, for example
-`exec /path/to/t3 __fork-report --base-dir /path/to/home --activity`.
+`exec /path/to/t3 __fork-report --base-dir /path/to/home --activity`; the go-live kit's
+`t3-golive-quiet` is one ([fork-kit/golive](../../../fork-kit/golive/README.md#quiet-command)).
+
+The answer's `activity.busyThreads` lists the threads that hold work (thread id and its four
+counts; same probe version: the field was added, none changed). With `--always-on-threads <id,id>`
+the reader leaves those threads' running, queued and waiting turns and pending requests out, for an
+orchestrator that is always on and would otherwise keep T3 busy for ever; their background tasks
+and every terminal command still count. A server too old to list its threads stays busy then.

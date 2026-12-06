@@ -6,7 +6,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import golive_fixture as fx  # noqa: E402
-from golive import check, config, journal, live  # noqa: E402
+from golive import check, config, journal, live, quiet  # noqa: E402
 
 
 class CheckBase(unittest.TestCase):
@@ -967,6 +967,73 @@ class WithJournal(CheckBase):
         self.m.standard()
         with journal.lock(self.m.state, 'check', exclusive=False):
             self.assertEqual(self.check()[0], 0)
+
+
+# The live build's `__fork-report --activity` as the quiet command runs it: records its argv, prints a reading.
+ACTIVITY_STUB = '''#!{python} -I
+import json, sys
+with open({calls!r}, 'a') as f:
+    f.write(json.dumps(sys.argv[1:]) + '\\n')
+with open({reading!r}) as f:
+    text = f.read()
+sys.stdout.write(text)
+sys.exit(0 if '"quiet": true' in text else 1)
+'''
+
+
+class Quiet(CheckBase):
+    """t3-golive quiet: the live build's own activity reading decides (it counts turns, not processes, so T3's
+    launcher never holds the window); the always-on threads go to it; anything it cannot ask is not quiet."""
+
+    def run_quiet(self, reading, then=None, **golive):
+        self.m.standard()
+        self.m.config(**golive)
+        if then is not None:
+            then()
+        self.m.write('reading.txt', reading if isinstance(reading, str) else json.dumps(reading))
+        stub = self.m.write('bin/t3-activity-stub', ACTIVITY_STUB.format(
+            python=sys.executable, calls=self.m.path('activity-calls.jsonl'), reading=self.m.path('reading.txt')),
+            mode=0o755)
+        asked, real = [], quiet.ask
+        def ask(binary, home, always_on):
+            asked.append(binary)
+            return real(stub, home, always_on)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(quiet, 'ask', ask):
+            code = check.main(['quiet'], out=out, err=err)
+        return code, out.getvalue() + err.getvalue(), asked
+
+    def test_the_live_builds_reading_decides_and_anything_unread_is_not_quiet(self):
+        rows = [
+            # (row, reading, machine-file fields, exit code, first words)
+            ('quiet, the always-on threads passed on', {'quiet': True, 'reason': 'only always-on threads are working'},
+             {'alwaysOnThreads': ['overseer', 'orch']}, 0, 'quiet: only always-on'),
+            ('a child thread working', {'quiet': False, 'reason': '1 running turn', 'state': 'busy'}, {}, 1,
+             'busy (busy): 1 running turn'),
+            ('a live build that refuses the flag', 'error: unknown flag --always-on-threads\n',
+             {'alwaysOnThreads': ['overseer']}, 2, 'cannot tell: the live build gave no activity reading'),
+        ]
+        for row, reading, golive, code, said in rows:
+            with self.subTest(row):
+                self.setUp()
+                got, text, asked = self.run_quiet(reading, **golive)
+                self.assertEqual((got, text.splitlines()[0][:len(said)]), (code, said), text)
+                self.assertEqual(asked, [self.m.path(f'home/runtime/versions/{fx.LIVE}/t3')])
+                argv = self.m.calls('activity-calls.jsonl')[-1]
+                self.assertEqual(argv[:4], ['__fork-report', '--base-dir', self.m.home, '--activity'])
+                ids = golive.get('alwaysOnThreads')
+                self.assertEqual(argv[4:], ['--always-on-threads', ','.join(ids)] if ids else [])
+        with self.subTest('no live server: nothing is asked'):
+            self.setUp()
+            got, text, asked = self.run_quiet(
+                {'quiet': True}, then=lambda: os.remove(self.m.path('home/userdata/server-runtime.json')))
+            self.assertEqual((got, asked), (2, []), text)
+            self.assertTrue(text.startswith('cannot tell: '), text)
+        with self.subTest('an always-on entry that is no thread id is refused'):
+            self.setUp()
+            got, text, asked = self.run_quiet({'quiet': True}, alwaysOnThreads=['a,b'])
+            self.assertEqual((got, asked), (2, []), text)
+            self.assertIn('alwaysOnThreads', text)
 
 
 if __name__ == '__main__':

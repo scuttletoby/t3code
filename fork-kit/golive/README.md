@@ -158,9 +158,11 @@ terminal included; `--here` runs it in the calling process and is refused inside
    set unless the owner says go.
 2. **Quiet point** (no change yet): `quietCommand` (the fork setting `automaticUpdatesQuietCommand`'s contract:
    absolute path, no arguments, run in the home with both versions in its environment, exit 0 = quiet) must say
-   quiet twice, 60 s apart, within `quietWaitSeconds`; else it refuses. A wrapper around
-   `t3 __fork-report --base-dir <home> --activity` (with `server.activityProbe` on) answers from T3's own
-   turns, approvals and terminal commands; it says busy for anything it cannot read. It is advisory: an agent
+   quiet twice, 60 s apart, within `quietWaitSeconds`; else it refuses. The kit's own
+   `/usr/local/libexec/t3-golive/current/bin/t3-golive-quiet` (`t3-golive quiet` with no arguments; see
+   [Quiet command](#quiet-command)) runs the live build's `__fork-report --base-dir <home> --activity` (with
+   `server.activityProbe` on), which answers from T3's own turns, approvals and terminal commands; it says
+   busy for anything it cannot read. It is advisory: an agent
    that can rewrite the home's `server-runtime.json` can make it say quiet (see
    `docs/fork/settings/server.activityProbe.md`). `--owner-says-go` skips the wait. Then
    free space is checked again, and the live server is read again: if its pid, its version, the service
@@ -948,7 +950,8 @@ There is no flag or environment variable to point elsewhere. Placeholder values:
     "backupDir": "/path/to/the/backups",
     "stateDir": "/path/to/the/kit/state",
     "freeFloorMb": 2048,
-    "quietCommand": "/path/to/a/quiet/check",
+    "quietCommand": "/usr/local/libexec/t3-golive/current/bin/t3-golive-quiet",
+    "alwaysOnThreads": ["the-orchestrator-thread-id"],
     "preHooks": ["/path/to/pause/background/jobs"],
     "postHooks": ["/path/to/resume/background/jobs"]
   }
@@ -960,12 +963,28 @@ There is no flag or environment variable to point elsewhere. Placeholder values:
 the lock and the journal; it is required, and no environment variable moves it, so a detached `switch` and a
 `check` from a shell always find the same lock and journal. `stateDir`, `backupDir` and `stageDir` must be
 outside the T3 home (check writes nothing there). `freeFloorMb` is optional (default 2048). For `copy`:
-`quietCommand` (optional; without it `copy` needs `--owner-says-go`), `preHooks` and `postHooks` (optional
+`quietCommand` (optional; without it `copy` needs `--owner-says-go`), `alwaysOnThreads` (optional, for the
+kit's quiet command: thread ids, see [Quiet command](#quiet-command)), `preHooks` and `postHooks` (optional
 lists of absolute paths, run with no arguments; each must be safe to run twice), `quietWaitSeconds` (default
 7200, at least 60: two samples 60 s apart) and `stopLimitSeconds` (default 1800). For `switch`:
 `rehearsalMaxAgeHours` (default 72) and `keepCopies` (default 2, at least 1: the known-good copies a verified
 switch keeps; 0, a negative number, a fraction, text or `true` is refused by name, never clamped). An unknown key, a
 missing key, a wrong type or a newer `version` is refused by name (the shared loader, `fork-kit/common`).
+
+## Quiet command
+
+`t3-golive quiet` (read only; `bin/t3-golive-quiet` is the same with no arguments, as `quietCommand` and the
+fork setting `automaticUpdatesQuietCommand` run it) says whether the live T3 is busy. It finds the live server
+as `check` does (its own runtime file and process, never a `t3` from PATH) and runs that build's
+`__fork-report --base-dir <home> --activity` with an empty HOME. Busy is what the server counts: a thread with a
+running, queued or waiting turn, a pending approval or question, a background task, or a running terminal
+command. Processes are not counted, so T3's own launcher, its monitor and an idle agent session never hold the
+window. Threads named in `alwaysOnThreads` (an orchestrator that is always on and would otherwise keep T3 busy
+for ever) do not hold it with their turns; their background tasks (a build it started) and every terminal
+command still do. Exit 0 quiet, 1 busy (also: the probe off or unreachable, an answer it does not know, or a
+server too old to list its busy threads while `alwaysOnThreads` is set), 2 cannot tell (no live server, or a
+live build with no activity reading or too old for `--always-on-threads`): anything but 0 counts as not
+quiet. Its first line says which, and why.
 
 ## Lock and journal
 
