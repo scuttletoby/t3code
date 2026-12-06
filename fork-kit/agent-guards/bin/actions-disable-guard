@@ -432,7 +432,7 @@ REFUSE_SCRIPTS = tuple(SETTINGS['refuseScripts'])
 # file Python could import in place of a module (a planted json.py) and no __pycache__ (bytecode run instead).
 TRUSTED_CODE = {
     'adopt.py': {'sha256': ('6b5c57bd523232a2da7362e54628911cea0356059df05c7fc557f2886d081cd6',),
-                 'with': {'project.py': ('591191d1c700a6331a77b5eb0e855185d0ae97e7b66f27497044e43c089cf589',)},
+                 'with': {'project.py': ('05d3696e7f4ddb8a7ca5b3f5bee73c495616f1f04ae57acf19bf821a8481f54b',)},
                  # not `project audit` or `project apply` (it audits after it writes): they run
                  # ../toolfit/toolfit.py, which no hash here pins
                  'runs': tuple(('project', c) for c in ('init', 'check', 'plan', 'github-template', 'pin', 'apps'))
