@@ -8,12 +8,13 @@ through notify(): one message into a T3 thread, queued after that thread's run, 
                                      state "refused") is an answer, anything else raises ApiError
   Client.notify(thread, request_id, text)
                                      one message into that thread: {'state': 'sent'} or {'state': 'refused',
-                                     'code', 'message'}; the same request id is one message, however often sent
+                                     'code', 'message'}; the same request id is one message within T3's
+                                     30-minute wake window
   ApiError                           no answer: T3 down, a 5xx, a bad or unreadable token file
 
 The token needs the scopes orchestration:read and orchestration:operate (`t3 auth session issue --scopes
 orchestration:read,orchestration:operate --token-only`). Plain Python 3 standard library."""
-import json, os, urllib.error, urllib.request
+import ipaddress, json, os, urllib.error, urllib.parse, urllib.request
 
 DEFAULT_URL = 'http://127.0.0.1:3773'
 NOTIFY_PATH = '/api/fork/delegate/notify'
@@ -36,6 +37,10 @@ class Client:
         self.url = (url or DEFAULT_URL).rstrip('/')
         self.token_file = token_file
         self.timeout = float(timeout or 90)
+        # T3 on this machine is never reached through a proxy (http_proxy in the user manager's environment would
+        # get the bearer token): urllib's own opener honours it for 127.0.0.1 too
+        self.open = (urllib.request.build_opener(urllib.request.ProxyHandler({})).open if _loopback(self.url)
+                     else urllib.request.urlopen)
 
     def _token(self):
         try:
@@ -57,7 +62,7 @@ class Client:
                                      headers={'authorization': 'Bearer ' + self._token(),
                                               'content-type': 'application/json'})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with self.open(req, timeout=self.timeout) as r:
                 return r.status, json.loads(r.read() or b'{}')
         except urllib.error.HTTPError as e:
             try:
@@ -71,8 +76,19 @@ class Client:
             raise ApiError(f'{method} {path}: {e}')
 
     def notify(self, thread, request_id, text):
-        """One message into `thread` (queued after its run): {'state': 'sent'} or a refusal."""
+        """One message into `thread` (queued after its run): {'state': 'sent'} or a refusal. T3 sends one message
+        per request id within its 30-minute wake window: a retry inside it is the same message, a later one a new."""
         return self._call('POST', NOTIFY_PATH, {'parentThreadId': thread, 'requestId': request_id, 'text': text})[1]
+
+
+def _loopback(url):
+    host = urllib.parse.urlsplit(url).hostname or ''
+    if host == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 __all__ = ['DEFAULT_URL', 'NOTIFY_PATH', 'NOTIFY_MAX', 'ApiError', 'Client']
