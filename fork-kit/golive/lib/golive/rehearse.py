@@ -651,6 +651,19 @@ def _no_policy_acts():
                      'for the rehearsal; nothing ran on the clone')
 
 
+def _write_settings(path, settings):
+    """Replaces the clone's settings.json. The temporary file is a new one under a name of its own (mkstemp: O_EXCL,
+    O_NOFOLLOW), so a link is never written through and one a killed run left never blocks; the next run's clone is
+    without it."""
+    fd, tmp = tempfile.mkstemp(prefix='settings.json.golive-', dir=os.path.dirname(path))
+    with open(fd, 'w', encoding='utf-8') as f:
+        json.dump(settings, f, indent=2)
+        f.write('\n')
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 def _features_off(p, before):
     """R3 runs a server on the clone: with a fork feature on (waitFor, handoff, ...) it could act, deliver waits or
     send messages, and some of what it starts is not held at all (ALWAYS_OFF). So every feature on in the clone and
@@ -682,13 +695,7 @@ def _features_off(p, before):
                      'ran on it') from None
     facts['switchedOff'] = _off_in(settings, fork)
     facts['alwaysOff'] = _always_off(settings)
-    tmp = f'{path}.golive-features-off'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(settings, f, indent=2)
-        f.write('\n')
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    _write_settings(path, settings)
     after = _report(p)
     still = live.features_list(after.get('fork') if isinstance(after.get('fork'), dict) else {})
     if still != []:

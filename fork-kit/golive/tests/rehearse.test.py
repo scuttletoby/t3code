@@ -1966,6 +1966,25 @@ class FeaturesOff(Base):
                     self.m.write('policy.json', text)
                     self.failed('cannot be read')
 
+    def test_the_settings_are_never_written_through_a_link_nor_blocked_by_a_leftover(self):
+        # A link put at the temporary file's old name after R0, and (next run) a file of that name in the copy itself.
+        target, real = self.m.write('outside.json', 'not the clone'), rehearse._r0_clone
+
+        def r0_then_link(cfg, p):
+            real(cfg, p)
+            os.symlink(target, f'{self.clone_settings()}.golive-features-off')
+        with mock.patch.object(rehearse, '_r0_clone', r0_then_link):
+            self.rehearse()
+        with open(target) as f:
+            self.assertEqual(f.read(), 'not the clone')
+        self.m.write('home/userdata/settings.json.golive-features-off', 'left by a killed run')
+        self.with_settings(json.dumps(SETTINGS_ON))
+        _, served = self.served_with()
+        self.assertEqual(json.loads(served), SETTINGS_OFF)
+        left = os.path.join(self.root(), 'home', 'userdata', 'settings.json.golive-features-off')
+        with open(left) as f:
+            self.assertEqual(f.read(), 'left by a killed run')
+
     def test_a_feature_the_policy_locks_on_fails_before_any_server(self):
         self.with_settings(json.dumps(SETTINGS_ON))
         self.mode(fx.TARGET, policyOn=['waitFor'])
