@@ -1007,12 +1007,13 @@ NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/for
 # slots; labels: makes the issue labels and sets them from links and claims, the conveyor's two by name only;
 # claude-settings: merges one config's keys into each user's Claude Code settings.json; blindspot: checks the
 # blind-spot explorer's findings and files them as labelled issues; turn-end-guard: a Stop hook that keeps an
-# orchestrator from ending a turn with open work and nothing to wake it), and the merge gate reads none of them.
+# orchestrator from ending a turn with open work and nothing to wake it; unit-watch: tells a T3 thread of failed
+# systemd units), and the merge gate reads none of them.
 GATE_KITS = ('gh-apps', 'review')
 OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blindspot', 'ci-lane', 'claude-login',
               'claude-settings', 'cleaner', 'common', 'desk', 'gardener', 'golive', 'heartbeat', 'heavy', 'homelab',
               'labels', 'model-guard', 'pc-agents', 'placement-facts', 'schedule-kick', 'slot-filler', 'toolfit',
-              'turn-end-guard', 'update-policy')
+              'turn-end-guard', 'unit-watch', 'update-policy')
 # toolfit (#859): a report format, its checker and a skill for project tool fit; it neither decides what the gate checks
 # nor holds its keys, so it stays normal with the code lens.
 

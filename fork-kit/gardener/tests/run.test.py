@@ -990,9 +990,23 @@ class Config(gf.Temp):
             data = json.load(f)
         s = config.parse(data['gardener'], 'example')
         self.assertTrue(s['projects'])
+        self.assertEqual([c['name'] for p in s['projects'] for c in p['checks']].count('units'), 1)
         for p in s['projects']:
             for c in p['checks']:
                 self.assertFalse(c['path'].startswith('/home/'), 'placeholders only in the public example')
+
+    def test_the_units_check_runs_by_default_once_per_machine_in_the_first_project(self):
+        def names(section):
+            return [[c['id'] for c in p['checks']] for p in config.parse(section, 'test')['projects']]
+        a = {'name': 'a', 'checks': [{'name': 'disk'}]}
+        b = {'name': 'b', 'checks': []}
+        self.assertEqual(names({'projects': [a, b]}), [['disk', 'units'], []])
+        self.assertEqual(names({'projects': [a, b], 'unitsCheck': False}), [['disk'], []])
+        listed = {'name': 'b', 'checks': [{'name': 'units', 'options': {'scopes': ['system']}}]}
+        self.assertEqual(names({'projects': [a, listed]}), [['disk'], ['units']])   # listed by hand: not twice
+        taken = {'name': 'a', 'checks': [{'path': '/srv/x/units'}]}                 # a project check holds the id
+        self.assertEqual(names({'projects': [taken]}), [['units', 'systemd-units']])
+        self.assertEqual(names({'projects': []}), [])
 
 
 MUTATIONS = {

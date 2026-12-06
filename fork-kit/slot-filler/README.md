@@ -8,7 +8,8 @@ slots that stay idle with nothing ready for them make the filler tell the parent
 check failed gets one fix-red writer ([Red PRs](#red-prs)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
 Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or keep
-`common/t3_codex_usage.py` inside the kit next to `bin/` when copying it out.
+`common/t3_codex_usage.py` and `common/t3_api.py` (T3's route client, shared with
+[unit-watch](../unit-watch/README.md)) inside the kit next to `bin/` when copying it out.
 Run its tests with `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
 ## How it starts a task
