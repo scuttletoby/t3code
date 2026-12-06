@@ -1016,6 +1016,27 @@ class ReviewTiers(Check):
         self.assertIn('less review than critical asks: needs lens state; 2 lens(es), found 1', got['#1']['text'])
         self.assertEqual(got['#4']['text'], 'merged with no review: needs lens code; 1 lens(es), found 0 (normal)')
 
+    def test_a_merged_pull_request_is_never_pin_only_by_its_names(self):
+        # The gate's pin-only class judges the changed lines (only the pin's tokens move) at the head it merges. This
+        # check has only the names, and a name cannot show a line: a workflow-only PR that adds `run: curl ... | sh`,
+        # or a link file alone, has the same names as a pin PR. So every merged PR is judged by its paths, a real pin
+        # PR too (it is reported short of the protected paths' lenses until this check reads the gate's judgement).
+        self.repo(queue=dict(QUEUE, review=dict(REVIEW, pin_only={'lenses': ['merge-path'], 'links': ['l/*.md']})))
+        pin = ['.github/workflows/ci.yml', '.github/fork-ci.json', 'l/code.md']
+        gh = self.fake_gh([[
+            pr(1, pin, [lens_post('merge-path')]),
+            pr(2, pin + ['ci/run.sh'], [lens_post('merge-path')]),
+            pr(3, pin),
+            pr(4, ['.github/workflows/ci.yml', '.github/pr-queue.json'], [lens_post('merge-path')]),   # the config
+            pr(5, ['l/code.md'], [lens_post('merge-path')]),                   # a link file (a lens prompt) alone
+            pr(6, ['.github/workflows/ci.yml'], [lens_post('merge-path')]),    # a workflow-only PR (run: curl | sh)
+            pr(7, ['.github/workflows/new-deploy.yml'], [lens_post('merge-path')]),   # an added workflow
+        ]])
+        got = self.by_pr(self.check(gh, {}))
+        self.assertEqual(sorted(got), ['#1', '#2', '#3', '#4', '#5', '#6', '#7'])
+        for n in ('#1', '#2', '#4', '#5', '#6', '#7'):
+            self.assertIn('needs lens state', got[n]['text'])
+
     def lagging_root(self):
         """Gardener #1741: a root cloned when its rules made x.json critical; the remote has since made it normal."""
         origin, work = os.path.join(self.tmp, 'origin.git'), os.path.join(self.tmp, 'work')
