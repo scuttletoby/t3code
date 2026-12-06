@@ -28,13 +28,13 @@ Fixes #15
 A line counts only when it is one of these forms from start to end. A list mark, bold and a full stop are fine; a second
 issue or more words are not. `new:` stands directly below its issue's line or after a `;` in it.
 
-- **Unclear:** a line that starts like a form and goes on differently, a `new:` in another place, or two lines that
-  contradict each other. The check fails with the line and the form to write. Merged anyway, nothing is ticked, added or
-  closed for that issue; one comment there says why.
+- **Unclear:** a line that starts like a form and goes on differently, a `new:` in another place or in backticks, or two
+  lines that contradict each other. The check fails with the line and the form to write. Merged anyway, nothing is
+  ticked, added or closed for that issue; one comment there says why.
 - **`Fixes #N` inside other text** is not read, but GitHub itself may close #N for it. The check names it: reword it, or
   give it its own line.
-- Links in code, HTML comments and other repositories do not count ([root-cause](../root-cause/README.md) has the one
-  reader of links).
+- Links in code (a block indented by four spaces too), HTML comments and other repositories do not count
+  ([root-cause](../root-cause/README.md) has the one reader of links).
 
 **A revert** is a pull request like any other: `Part of #12: nothing finished` and `new: S1 again, #123 was reverted`.
 Numbers are never reused, so S1 keeps its tick as history and the issue, if it was closed as completed, opens again.
@@ -150,10 +150,12 @@ last 7 days and does what is not done yet.
   a step is unknown, gone or was ticked before.
 - **A block it cannot read, an unknown step, no step named:** never guessed. One comment on the issue says so.
 - **Steps that came or changed after the merge** are not ticked, because the pull request cannot have meant them (read
-  from the issue's edit history; a text GitHub no longer has counts as no step). One comment names them.
+  from the issue's edit history; a text GitHub no longer has counts as no step). One comment names them. A `new:` step of
+  an earlier pull request in the same run is such a step too.
+- **An issue created after the merge** is left alone: the pull request named a number that was no issue yet.
 - **Closed:** still ticked. It opens again only for a `new:` step, and not when it was closed as not planned or
   duplicate. **Reopened** after the merge: not closed again, and `Fixes` ticks nothing.
-- **Moved, deleted, or a pull request's number:** left alone and named in the log.
+- **Moved, deleted (also while it runs), or a pull request's number:** left alone and named in the log.
 
 A body can be edited after the merge. From an author without write access only the body as it was merged counts.
 An unreadable answer from GitHub is `could-not-read`, never a pass: `require` fails it.

@@ -33,6 +33,13 @@ HELP = ['## Issues', 'Fixes #N                     (the whole issue is finished)
         'No issue: why                (only when it touches none)']
 
 
+class Gone(rc.Unclear):
+    """The issue was deleted or moved while this ran: nothing is left to do for it."""
+
+    def __init__(self):
+        super().__init__('gone since it was read')
+
+
 class ConfigError(Exception):
     pass
 
@@ -192,6 +199,9 @@ def plan(issue, merged, owner_label):
         p.log.append(f'the state block cannot be read: {e}')
     clear = []
     for pr, c in merged:
+        if pr['mergedAt'] <= issue['createdAt']:   # it named a number that was no issue yet
+            p.log.append(f'#{pr["number"]} changes nothing: merged before this issue was created')
+            continue
         if block and pr['number'] in block.applied:
             continue
         if c.unclear:
@@ -221,8 +231,7 @@ def plan(issue, merged, owner_label):
             continue
         named, then = block.left() if c.fixes else c.done, steps_then(issue, pr)
         unknown = [s for s in named if s not in block.steps]
-        late = [s for s in named if s in block.steps and not block.ticked(s) and then is not None
-                and then.get(s) != block.text(s)]
+        late = [s for s in named if s in block.steps and not block.ticked(s) and s not in then]
         ticks = [s for s in named if s in block.steps and not block.ticked(s) and s not in late]
         if unknown or late:
             p.note(pr, 'steps', _said(c, pr)
@@ -257,11 +266,12 @@ def reopened(issue, pr):
 
 
 def steps_then(issue, pr):
-    """{step number: text} the issue had when the pull request merged, or None: its text is still the same. A step that
-    came later is work the pull request cannot have meant. An older text GitHub no longer has counts as no step."""
-    if (issue['lastEditedAt'] or '') <= pr['mergedAt']:
-        return None
-    return next((it.steps_of(body) for at, body in issue['edits'] if at <= pr['mergedAt']), {})
+    """The steps the issue had when the pull request merged and that still say the same. Any other step is work the pull
+    request cannot have meant, also one this run has just added. An older text GitHub no longer has counts as no step."""
+    now = then = it.steps_of(issue['body'])
+    if (issue['lastEditedAt'] or '') > pr['mergedAt']:
+        then = next((it.steps_of(body) for at, body in issue['edits'] if at <= pr['mergedAt']), {})
+    return {s for s in now if then.get(s) == now[s]}
 
 
 def edits_from(issue, merged):
@@ -323,7 +333,8 @@ def gh_run(*args, stdin=None):
     return subprocess.run(['gh', *args], text=True, errors='replace', capture_output=True, input=stdin)
 
 
-ISSUE = ('__typename ... on Issue { number title body state stateReason lastEditedAt repository { nameWithOwner } '
+ISSUE = ('__typename ... on Issue { number title body state stateReason createdAt lastEditedAt '
+         'repository { nameWithOwner } '
          'labels(first: 50) { nodes { name } } '
          'timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) { nodes { ... on ReopenedEvent { createdAt } } } }')
 PR = 'number title body author { __typename login } headRefName'
@@ -357,6 +368,8 @@ class GitHub:
             found = self.query(fields, after=after)
             for part in name.split('.'):
                 found = found[part]
+                if found is None:
+                    raise Gone
             yield found['nodes']
             if not found['pageInfo']['hasNextPage']:
                 return
@@ -372,7 +385,8 @@ class GitHub:
                 if x and x['__typename'] == 'Issue' and x['number'] == n \
                         and x['repository']['nameWithOwner'] == found['nameWithOwner']:
                     reopened = x['timelineItems']['nodes']
-                    out[n] = {**{k: x[k] for k in ('number', 'title', 'state', 'stateReason', 'lastEditedAt')}, 'body': x['body'] or '',
+                    out[n] = {**{k: x[k] for k in ('number', 'title', 'state', 'stateReason', 'createdAt', 'lastEditedAt')},
+                              'body': x['body'] or '',
                               'labels': [lab['name'] for lab in x['labels']['nodes']],
                               'reopenedAt': reopened[0]['createdAt'] if reopened else None}
         return out
@@ -488,6 +502,8 @@ def merge(github, config, now, dry, out):
             out(f'#{n}: {rc.escape(line)}')
         try:
             _do(github, n, p, merged[n], noted.get(n), config, dry, out)
+        except Gone as e:
+            out(f'::notice::issue-state: #{n}: {e}, skipped')
         except rc.Unclear as e:
             failed += 1
             out(f'::error::issue-state: #{n}: {rc.escape(e)}')
@@ -497,7 +513,7 @@ def merge(github, config, now, dry, out):
 
 def _do(github, n, p, merged, noted, config, dry, out):
     if p.notes and noted is None:
-        raise rc.Unclear('gone since it was read')
+        raise Gone
     # The comment goes first: after the write, the `applied` line says this pull request is done here.
     for pr in [pr for pr in p.notes if pr not in noted]:
         out(f'#{n}: {"would comment" if dry else "comments"} on #{pr}')
@@ -508,7 +524,7 @@ def _do(github, n, p, merged, noted, config, dry, out):
     # Read again right before the write: a body somebody edited since is planned afresh, never overwritten.
     issue = github.issues([n]).get(n)
     if issue is None:
-        raise rc.Unclear('gone since it was read')
+        raise Gone
     now = plan(github.with_edits(issue, merged), merged, config['ownerLabel'])
     if set(now.kinds.items()) - set(p.kinds.items()):
         raise rc.Unclear('its state block was changed while this ran; the next run works it in')

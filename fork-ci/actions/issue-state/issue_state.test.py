@@ -30,11 +30,12 @@ Background, with an example:
 '''
 
 
-def issue(number=5, body=BODY, state='OPEN', reason=None, labels=(), reopened=None, edits=()):
+def issue(number=5, body=BODY, state='OPEN', reason=None, labels=(), reopened=None, edits=(),
+          created='2026-11-01T10:00:00Z'):
     """`edits`: [(time, the body from then on)], newest first, as GitHub keeps them."""
     return {'number': number, 'title': f'Issue {number}', 'body': body, 'state': state, 'stateReason': reason,
             'labels': list(labels), 'reopenedAt': reopened, 'lastEditedAt': edits[0][0] if edits else None,
-            'edits': list(edits)}
+            'edits': list(edits), 'createdAt': created}
 
 
 def pull(number, body, merged='2026-12-09T10:00:00Z', **more):
@@ -66,6 +67,8 @@ class PullRequestText(unittest.TestCase):
             'Part of #5: done S1\nnew: one\n- new: two\n\n## Changes\n- New: a file': (False, [1], ['one', 'two'], False, False),
             'Part of #5: done S1; New: a\n**new**: b\n- **NEW:** c': (False, [1], ['a', 'b', 'c'], False, False),
             'Part of #5: the reader\n\nPart of #5: done S2': (False, [2], [], False, False),
+            'Fixes #5\n\nAnd #13 is another bug.': (True, [], [], False, False),
+            'Part of #5: done S2\n\n    Part of #5: done S3': (False, [2], [], False, False),
         }.items():
             self.assertEqual(said(body), want, body)
 
@@ -74,6 +77,7 @@ class PullRequestText(unittest.TestCase):
                      'Part of #5: done S1, S2 is next', 'Part of #5: done S1,\nS2', 'Part of #5: done S1 (`S2` stays open)',
                      'Part of #5: nothing finished but S2', 'Part of #5 (row 2)', 'Part of #6: done S1; Part of #5: done S2',
                      '- [x] Part of #5: done S1', 'Fixes #4, #5 is still open', 'Fixes #4 and #5', 'Fixes #5 on Linux',
+                     'Fixes #5\nand #13 is another bug', 'Part of #5: done S1\n    Part of #5: done S2',
                      'Fixes #5\nPart of #5: done S1', 'Part of #5: done S1\nPart of #5: nothing finished'):
             with self.subTest(body):
                 self.assertTrue(said(body)[4])
@@ -81,14 +85,15 @@ class PullRequestText(unittest.TestCase):
     def test_a_new_line_is_never_dropped(self):
         for body in ('Part of #5: done S1 new: x', 'Part of #5: the reader. New: x', 'Part of #5: done S1\nnew:',
                      'Part of #5: done S1\nnew: <one line>', 'Part of #5: done S1\n\nnew: x', 'new: x\nPart of #5: done S1',
-                     'Part of #5: done S1\n- [ ] new: x', 'Part of #5: done S1 (see `a new: b`)', 'Fixes #5\nnew: x'):
+                     'Part of #5: done S1\n- [ ] new: x', 'Part of #5: done S1 (see `a new: b`)', 'Fixes #5\nnew: x',
+                     'Part of #5: done S1\n- `new:` x', 'Part of #5: done S1\n\n**`new`:** x', 'Part of #5: done S1\n`new: x`'):
             with self.subTest(body):
                 self.assertTrue(said(body)[4])
 
     def test_examples_prose_and_other_repositories_are_no_claims(self):
         for body in ('Write `Part of #5: done S1`.', '```\nFixes #5\n```', '<!-- Fixes #5 -->', 'Fixes x/y#5', 'See #5',
                      'Not "Fixes": the script closes #5 later', 'Does not fix #5 yet', 'Reverts #99, which fixed #5',
-                     '> Fixes #5', '    Fixes #5', '| Fixes #5 | closes |', 'It was part of #5.', 'Fixes #' + '5' * 5000):
+                     '> Fixes #5', '    Fixes #5', 'Text\n\n    Part of #5: done S1', '| Fixes #5 | closes |', 'It was part of #5.', 'Fixes #' + '5' * 5000):
             with self.subTest(body[:60]):
                 self.assertEqual(it.claims(body, REPO)[:2], ({}, None))
 
@@ -220,6 +225,7 @@ class MergePlan(unittest.TestCase):
         for before, now, body, left in (
                 ('No block', BODY, 'Fixes #5', [2, 3]), ('No block', BODY, 'Part of #5: done S2', [2, 3]),
                 (BODY, more, 'Fixes #5', [4]), (BODY, BODY.replace('The job', 'Other work'), 'Fixes #5', [3]),
+                (BODY, BODY.replace('its own workflow', 'two workflows'), 'Fixes #5', [2]),
                 (BODY + BODY, BODY, 'Fixes #5', []), (BODY, BODY.replace('Background', 'Edited'), 'Fixes #5', [])):
             with self.subTest((before, now, body)):
                 p = planned(issue(body=now, edits=[(late, now), (early, before)]), pull(101, body))
@@ -227,6 +233,14 @@ class MergePlan(unittest.TestCase):
                 self.assertEqual(list(p.notes), [101] if left else [])
         p = planned(issue(edits=[(late, BODY)]), pull(101, 'Fixes #5'))   # the older text is gone: cannot tell
         self.assertEqual((it.read_block(p.body).left(), p.state, list(p.notes)), ([2, 3], None, [101]))
+
+    def test_a_pull_request_merged_before_the_issue_was_created_changes_nothing(self):
+        ticked = BODY.replace('[ ]', '[x]')
+        for body, state, line in ((BODY, 'OPEN', 'Fixes #5'), ('No block', 'OPEN', 'Fixes #5'), (BODY, 'OPEN', 'Part of #5: done S2'),
+                                  (ticked, 'CLOSED', 'Part of #5: nothing finished\nnew: x'), (BODY, 'OPEN', 'Fixes #4, #5')):
+            with self.subTest((body, line)):
+                p = planned(issue(body=body, state=state, created='2026-12-09T11:00:00Z'), pull(101, line))
+                self.assertEqual((p.body, p.state, p.notes), (None, None, {}))
 
     def test_without_a_block(self):
         plain = issue(body='No block')
@@ -292,6 +306,9 @@ class FakeGitHub:
             self.comments.setdefault(n, []).append(data['body'])
         else:
             assert method == 'PATCH' and set(data) <= {'body', 'state', 'state_reason'}, args
+            i, at = self.issues[n], NOW.strftime('%Y-%m-%dT%H:%M:%SZ')
+            if 'body' in data:
+                i.update(lastEditedAt=at, edits=[(at, data['body']), *(i['edits'] or [(i['createdAt'], i['body'])])])
             self.issues[n].update({k: v.upper() if k == 'state' else v for k, v in data.items() if k != 'state_reason'})
         return ok()
 
@@ -302,6 +319,8 @@ class FakeGitHub:
             return {'pullRequests': {'pageInfo': {'hasNextPage': False}, 'nodes': self.pulls}}, []
         if 'userContentEdits' in text:
             i = self.issues[int(re.search(r'issue\(number: (\d+)', text).group(1))]
+            if i['edits'] is None:   # gone since the read before
+                return {'issue': None}, [{'type': 'NOT_FOUND'}]
             return {'issue': {'userContentEdits': {'pageInfo': {'hasNextPage': False}, 'nodes': [
                 {'editedAt': at, 'diff': body} for at, body in i['edits']]}}}, []
         out, errors = {}, []
@@ -317,7 +336,7 @@ class FakeGitHub:
             i = self.issues.get(n)
             out[f'i{n}'] = i and {
                 '__typename': i.get('type', 'Issue'),
-                **{k: i[k] for k in ('number', 'title', 'body', 'state', 'stateReason', 'lastEditedAt')},
+                **{k: i[k] for k in ('number', 'title', 'body', 'state', 'stateReason', 'lastEditedAt', 'createdAt')},
                 'repository': {'nameWithOwner': i.get('moved', REPO)}, 'labels': {'nodes': [{'name': x} for x in i['labels']]},
                 'timelineItems': {'nodes': [{'createdAt': i['reopenedAt']}] if i['reopenedAt'] else []}}
             errors += [] if i else [{'type': 'NOT_FOUND'}]
@@ -376,6 +395,31 @@ class MergeRun(unittest.TestCase):
         self.assertEqual(self.run_merge(gh)[0], 0)
         self.assertIn('Edited', gh.issues[5]['body'])
         self.assertIn('[x] S2 The check (#101)', gh.issues[5]['body'])
+
+    def test_a_step_added_by_an_earlier_pull_request_stays_open_in_one_run_and_in_two(self):
+        first = pull(101, 'Part of #5: done S2\nnew: The docs')
+        for line in ('Fixes #5', 'Part of #5: done S3, S4'):
+            second, results = pull(102, line, merged='2026-12-09T10:01:00Z'), []
+            for runs in ([[first, second]], [[first], [first, second]]):
+                gh = FakeGitHub([issue(5)], [])
+                for gh.pulls in runs:
+                    self.assertEqual(self.run_merge(gh)[0], 0)
+                results.append((gh.issues[5]['body'], gh.issues[5]['state'], gh.comments))
+            with self.subTest(line):
+                self.assertEqual(results[0], results[1])
+                body, state, comments = results[0]
+                self.assertEqual((it.read_block(body).left(), state, len(comments[5])), ([4], 'OPEN', 1))
+                self.assertIn('S4 came or changed after the merge', comments[5][0])
+        closed = planned(issue(state='CLOSED', reason='COMPLETED'), first, pull(102, 'Fixes #5'))   # by GitHub, for #102
+        self.assertEqual((it.read_block(closed.body).left(), closed.state, list(closed.notes)), ([4], 'open', [102]))
+
+    def test_an_issue_that_vanishes_before_the_write_is_skipped(self):
+        edits = [('2026-12-09T12:00:00Z', BODY), ('2026-12-01T10:00:00Z', BODY)]
+        gh = FakeGitHub([issue(5, edits=edits), issue(6, edits=edits)], [pull(101, 'Part of #5: done S2\nPart of #6: done S2')])
+        gh.before_write = lambda: gh.issues[5].update(edits=None)
+        code, out = self.run_merge(gh)
+        self.assertEqual((code, gh.writes), (0, [('PATCH', 6)]))
+        self.assertIn('::notice::issue-state: #5: gone since it was read', out)
 
     def test_a_moved_or_missing_issue_is_left_alone(self):
         gh = FakeGitHub([{**issue(5), 'moved': 'o/other'}, {**issue(6), 'type': 'PullRequest'}],

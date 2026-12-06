@@ -50,6 +50,7 @@ MARKER = re.compile(r'<!--\s*/?\s*issue-state\s*-->', re.IGNORECASE)
 STEP = re.compile(r'(?P<head>\s{0,3}[-*+] \[)(?P<tick>[ xX])(?P<tail>\]\s+[*_`]{0,3}S(?P<n>[1-9][0-9]{0,3})\b(?P<text>.*))')
 BOX = re.compile(r'\s*[-*+] \[[ xX]\]')
 APPLIED = re.compile(r'\s*<!-- applied:(?P<prs>(?: #[0-9]+)+) -->\s*')
+INDENTED = re.compile(r' {4}| {0,3}\t')
 
 
 class Broken(Exception):
@@ -108,17 +109,18 @@ def claims(body, repo):
     """What a pull request body says: ({issue number: Claim}, the reason of a `No issue:` line or None, {issue number:
     line} of the `Fixes #N` inside other text: no claim, but GitHub itself may close the issue for it)."""
     raw = [line.rstrip() for line in rc.visible_lines(body)]
-    lines = [mask(line) for line in raw]
+    lines = [mask(line) or '\0' for line in raw]   # no link runs over a blank line
     text, at, links = '\n'.join(lines), 0, {}
     for m, numbers in rc.links(text, repo):
         links.setdefault(text.count('\n', 0, m.start()), []).append((m, numbers))
-    found, why, closing = [], None, {}
+    found, why, closing, code = [], None, {}, False
     above, last, early = None, None, None   # the claims of the line above, of this section, and a `new:` before them
     for i, line in enumerate(lines):
         here, below, above = links.get(i, []), above, None
+        code = bool(INDENTED.match(raw[i])) and (code or i == 0 or not raw[i - 1])   # else it goes on with the text above
         if rc.HEADING.match(line):
             last = early = None
-        elif LIKE_NEW.match(line):
+        elif LIKE_NEW.match(mask(raw[i].replace('`', ''))):   # in backticks too: unclear, as NEW_LINE does not match
             new = NEW_LINE.match(line)
             item = one_line(raw[i][new.end():].strip(' ;*')) if new else ''
             if below and says(item):
@@ -143,7 +145,7 @@ def claims(body, repo):
         for m, numbers in here:
             if not m.group(0).lower().startswith('part'):
                 closing.setdefault(numbers[0], raw[i])
-            elif LIKE_STEPS.match(line[m.end() - at:]):
+            elif not code and LIKE_STEPS.match(line[m.end() - at:]):
                 found += [Claim(n, unclear=_unreadable(raw[i], False, n)) for n in numbers]
         no = NO_ISSUE.match(line)
         if no and not why and says(raw[i][no.end():]):
@@ -204,11 +206,26 @@ def step_text(m):
     return one_line(m.group('text').strip(' *_`'))
 
 
+def whole_steps(lines):
+    """{step number: its text with the indented lines below it}."""
+    steps, n = {}, None
+    for line in lines:
+        m = STEP.fullmatch(line.rstrip())
+        if m:
+            n = int(m.group('n'))
+            steps[n] = step_text(m)
+        elif n and line[:1] in (' ', '\t') and line.strip() and not APPLIED.fullmatch(line):
+            steps[n] += '\n' + line.strip()
+        else:
+            n = None
+    return steps
+
+
 class Block:
     """An issue's state block. Only its own lines ever change; the rest of the body is kept byte for byte."""
 
     def __init__(self, lines, start, end):
-        self.lines, self.end = lines, end
+        self.lines, self.end, self.whole = lines, end, whole_steps(lines[start + 1:end])   # whole: as it was read
         self.eol = '\r' if lines[start].endswith('\r') else ''
         self.steps, self.applied, self.marker, self.last = {}, [], None, start
         for i in range(start + 1, end):
@@ -284,7 +301,7 @@ def _outside_code(lines):
                 fence = None
         elif f:
             fence = f.group(1)
-        elif not re.match(r' {4}| {0,3}\t', line):
+        elif not INDENTED.match(line):
             yield i, line
 
 
@@ -300,10 +317,9 @@ def read_block(body):
 
 
 def steps_of(body):
-    """{step number: its text} of a body as it once was. Of a block that cannot be read, every line that is a step."""
+    """{step number: its whole text} of a body as it is or once was. Of a block that cannot be read, every line that is a step."""
     try:
         block = read_block(body)
-        return {n: block.text(n) for n in block.steps} if block else {}
+        return block.whole if block else {}
     except Broken:
-        steps = (STEP.fullmatch(line.rstrip()) for _, line in _outside_code(body.split('\n')))
-        return {int(m.group('n')): step_text(m) for m in steps if m}
+        return whole_steps(line for _, line in _outside_code(body.split('\n')))
