@@ -38,7 +38,10 @@ A post is a `gh` command that can write (not `view`, `list`, `status`, `checks`,
 (`env -u GH_TOKEN gh`, `sudo -u USER`, `timeout -k 5 30`, `nice -n 5`, `xargs -I X`, `stdbuf`, `flock`, ...), after a
 shell keyword (`if`, `!`, `then`, `do`, `while`, `until`, `{`), on a line continued with a backslash, inside
 `bash -c '...'`, `sh -c` and `eval`, inside `$(...)` and backquotes (quoted or not), and as the command of
-`ssh HOST CMD`, `find ... -exec CMD ;` and `wsl -e CMD`. For a command that holds a post that is read (see below
+`ssh HOST CMD`, `find ... -exec CMD ;` and `wsl -e CMD`, and inside `$(...)` in a heredoc with an unquoted end
+word. A heredoc ends where bash ends it (the end word with its quotes and backslashes taken off: `<<"E"OF`,
+`<<EO\F` end at `EOF`); the lines after one that never ends are read as commands, and an end word with an escape
+in `$'...'` is refused. For a command that holds a post that is read (see below
 for the repos that go unread), it reads:
 
 - the command's words (quotes taken off, heredocs included, also with `%XX` URL-encoding decoded), leaving out only
@@ -106,9 +109,17 @@ Where a post goes, and when the guard is sure:
   `find -exec` (another machine's folder and config), another endpoint (`graphql`, `user/...`), `--hostname`,
   `gh gist`, `gh repo`;
 - `git push`: the remote's URLs as git rewrites them (all the same plain GitHub repo), or a URL given to it with no
-  url rewrite set, in a plain command (here a sticky `cd DIR &&` at the start is fine); `git -c`, `--git-dir`,
-  `GIT_CONFIG_*` or a remote change in the same command: not known. A remote that is no GitHub repo (a local path)
-  is read;
+  url rewrite set. A push is plainer than a gh post: a sticky `cd DIR &&`, `env NAME=value`, and steps that leave
+  git alone (`git add`, `git status`, a build or test command, a file named `config/x.yml`, a message with
+  "config" in it) are fine; not known: `git -c`, `--git-dir`, `GIT_CONFIG_*`, a remote or config change (`git
+  remote`, `git config`, a write to `.git/`, to a config file git reads or to a file the guard cannot name first),
+  `export`/`source`/`eval` and the like, and, for a push that names no remote, `git checkout`/`switch`/`rebase`/
+  `branch` before it. When only that keeps a private push from going unread and the push holds a match, the
+  refusal says to run the push in a call of its own (nothing about taking details out). A push after a step that
+  makes or moves commits, branches or tags (`git commit`, `merge`, `pull`, `rebase`, `reset`, `checkout`, a new
+  tag, `gh pr checkout`, `npm version`, a `fetch` when it sends a remote-tracking ref) is refused unless it goes
+  to a private repo for sure: the guard reads the commits before the command runs, so it would miss new ones. A
+  remote that is no GitHub repo (a local path) is read;
 - `git commit` and the like: the checkout's remotes (the push that sends the commit is read on its own); curl and
   the like: the github URL they name.
 

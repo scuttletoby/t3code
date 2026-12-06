@@ -230,6 +230,29 @@ class PostTest(Case):
         self.passes(f'gh pr comment 1 {body}', f'gh pr comment https://github.com/o/private/pull/1 {body}',
                     f"gh pr comment 1 --body 'see https://github.com/o/public/pull/1, {FAKE_NAME}'", cwd=priv)
 
+    def test_a_heredoc_ends_where_bash_ends_it(self):
+        """Major (code): bash ends `<<"E"OF`, `<<E'O'F`, `<<E"OF"` and `<<EO\\F` at a line EOF, but the guard read
+        on as heredoc text and missed a post after it. Is that post read; are the lines after a heredoc that never
+        ends read as commands; does `$(( (1) <<3 ))` start no heredoc; is a `$(...)` in an unquoted heredoc read as
+        the command bash runs; and is an end word the guard cannot read refused?"""
+        self.private('o/private')
+        post = f"gh issue comment 1 -R o/public -b 'see {FAKE_PLACE}'"
+        self.refused(*(f'cat {h} >/dev/null\nhello\nEOF\n{post}' for h in ('<<"E"OF', "<<E'O'F", '<<E"OF"',
+                                                                             '<<EO\\F')),
+                     f'cat <<EOF >/dev/null\nhello\n{post}', f'echo $(( (1) <<3 ))\n{post}\n3',
+                     f'cat <<EOF >/dev/null\n$({post})\nEOF')
+        self.refused(f"cat <<$'EO\\x46' >/dev/null\nEOF\n{post}", says='end word')
+        self.passes(f"cat <<'EOF' >/dev/null\n$({post})\nEOF", f'cat <<"E"OF >/dev/null\n{post}\nEOF')
+
+    def test_a_flag_value_names_no_repo_and_generate_makes_a_new_one(self):
+        """Minor (code): `--label -Ro/private` is a label, not the repo, and `gh api repos/O/N/generate` makes a new
+        repo: is each read?"""
+        self.private('o/private')
+        pub = self.checkout('pub', remotes=(('origin', 'https://github.com/o/public.git'),))
+        self.refused(f"gh issue create --label -Ro/private -t t -b '{FAKE_PLACE}'",
+                     f"gh api repos/o/private/generate -f name=copy -f description='{FAKE_PLACE}'", cwd=pub)
+        self.passes(f"gh issue create -t t -b '{FAKE_PLACE}' -Ro/private", cwd=pub)
+
     def test_a_post_is_judged_by_where_gh_sends_it(self):
         """Bug (code, state): a private repo's name posted to that private repo was refused, and agents routed around
         it with `gh api repos/{owner}/{repo}/...`. Does a post to a private repo pass and the same text into a
@@ -580,8 +603,9 @@ class PushTest(Repo):
         self.refused('git push origin main', cwd=self.repo)   # a local bare repo: no listed one, read
         self.git('remote', 'add', 'gpub', 'https://github.com/o/public.git')
         self.git('remote', 'add', 'gpriv', 'git@github.com:o/private.git')
+        self.refused('git remote set-url gpriv https://github.com/o/public.git && git push gpriv main',
+                     cwd=self.repo, says='call of its own')
         self.refused('git push gpub main', 'git push https://github.com/O/public main',
-                     'git remote set-url gpriv https://github.com/o/public.git && git push gpriv main',
                      'git -c remote.gpriv.url=https://github.com/o/public.git push gpriv main',
                      'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.gpriv.pushurl '
                      'GIT_CONFIG_VALUE_0=https://github.com/o/public git push gpriv main', cwd=self.repo)
@@ -592,6 +616,43 @@ class PushTest(Repo):
         self.git('config', '--unset', 'remote.gpriv.pushurl')
         self.git('config', 'url.https://github.com/o/public.git.pushInsteadOf', 'git@github.com:o/private.git')
         self.refused('git push gpriv main', 'git push git@github.com:o/private.git main', cwd=self.repo)
+
+
+    def test_a_push_next_to_harmless_steps_goes_unread_to_a_private_repo(self):
+        """Major (code, state): a push to a listed private repo was read when the command named `config` anywhere
+        (a path, a message) or ran git add or a build first. Do those pass, while a step that touches git's config or
+        switches the branch a push with no remote uses refuses with "run the push in a call of its own", and does the
+        hook then give no advice to take details out?"""
+        self.commit('h.txt', f'{FAKE_NAME}\n', 'notes')
+        self.private('o/private')
+        self.git('remote', 'add', 'gpriv', 'git@github.com:o/private.git')
+        self.git('remote', 'add', 'gpub', 'https://github.com/o/public.git')
+        self.git('config', 'branch.main.remote', 'gpriv')
+        self.git('branch', 'other')
+        self.git('config', 'branch.other.remote', 'gpub')
+        self.passes('git add config/app.yml && git push gpriv main', './gradlew build && git push gpriv main',
+                    "git commit --allow-empty -m 'server config' && git push gpriv main",
+                    'npm test > config.log; git push', 'git status && env GIT_TRACE=1 git push', cwd=self.repo)
+        self.refused('git switch other && git push', 'git config remote.gpriv.url x && git push gpriv main',
+                     'cp ../other.cfg .git/config && git push gpriv main', 'export GIT_DIR=x; git push gpriv main',
+                     cwd=self.repo, says='call of its own')
+        machine = fx.machine_file(self.dir, {'leakGuard': {'patternsFile': self.pfile, 'privateRepos': ['o/private']}})
+        r = fx.run_hook('leak-guard', {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'session_id': 't',
+                                       'tool_input': {'command': 'git config x.y z && git push gpriv main'},
+                                       'cwd': self.repo}, machine)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn('call of its own', r.stderr)
+        self.assertNotIn('Take the personal detail out', r.stderr)
+        self.assertQuiet(r.stderr)
+
+    def test_a_push_of_commits_the_same_command_makes_is_refused(self):
+        """Blocker (code): `git commit -am x && git push` was judged by the commits that exist before it runs, so
+        the new commit went out unread. Is a push after a step that makes or moves commits refused?"""
+        with open(os.path.join(self.repo, 'a.txt'), 'w') as f:
+            f.write(f'{FAKE_NAME}\n')
+        self.refused("git commit -qam x && git push origin main", "git -C . commit -am x; git push",
+                     'git pull && git push origin main', 'git tag v9 && git push origin v9',
+                     cwd=self.repo, says='call of its own')
 
 
 class PostToolTest(Case):

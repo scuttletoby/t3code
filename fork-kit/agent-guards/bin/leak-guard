@@ -115,6 +115,17 @@ UNSURE = (' A post goes unread only to a repo of leakGuard.privateRepos, and onl
           'goes: for such a repo, name it (`-R OWNER/NAME`, `gh api repos/OWNER/NAME/...`), or run a plain gh command '
           'in a checkout with one GitHub remote. `{owner}/{repo}` after a cd, in a subshell or with GH_REPO set '
           'elsewhere, and `:owner`/`:repo`, are read.')
+# a push the guard reads but cannot read whole, or would not read in a call of its own: no personal detail to take out
+ALONE = ('run the push in a call of its own (`git push ...`, `cd DIR && git push ...` or `git -C DIR push ...`, with '
+         'nothing else in the command)')
+MOVED = ('the same command also makes or moves commits, branches or tags (git commit, merge, rebase, pull, reset, '
+         'checkout, switch, a new tag, ...), so the push may send commits that do not exist yet when the guard reads '
+         'it: ' + ALONE + '.')
+NOT_SURE = ('this push may go to a repo of leakGuard.privateRepos, but the guard is sure where a push goes only in a '
+            'plain command, so it read this one and found text that the pattern file names: ' + ALONE + ', where it '
+            'goes unread.')
+ODD = ('a heredoc end word with an escape inside `$\'...\'` (the guard cannot tell where its text ends, so a post '
+       'after it could be missed): write the end word plainly (`<<\'EOF\'`).')
 OLD_KEY = (' agent-guards.leakGuard.repos (the old list of PUBLIC repos) is no longer read: the owner lists the '
            'PRIVATE repos in leakGuard.privateRepos instead.')
 FIX = (' Take the personal detail out (a name, an address, a machine name, a private path) and run it again. The '
@@ -138,9 +149,9 @@ SETTINGS, SETTINGS_PROBLEM = _settings()
 
 # ---- reading the command text ------------------------------------------------------------------------------------
 
-HEREDOC = re.compile(r'(?<![<\d])<<(?!<)-?[ \t]*([\'"]?)([\w.@+-]+)\1')
-# the same in the blanked copy of a line, where a quoted end word (`<<'EOF'`) is blanked to `' '`
-HEREDOC_MASKED = re.compile(r'(?<![<\d])<<(?!<)-?[ \t]*(?:\'[ ]+\'|"[ ]+"|[\w.@+-]+)')
+# a `<<` that starts a heredoc (not `<<<`, a here-string); its end word is read by heredoc_end(). A fd number before
+# it (`0<<EOF`, `1<<3`) still makes a heredoc in bash.
+HEREDOC_AT = re.compile(r'(?<!<)<<(?!<)')
 
 
 def scan(line):
@@ -174,21 +185,91 @@ def scan(line):
                 mask.append(' ')
             out.append(c)
         j += 1
-    m = re.sub(r'\(\([^()]*\)\)', lambda x: ' ' * len(x.group()), ''.join(mask))
-    return ''.join(out), m, q
+    return ''.join(out), blank_arith(''.join(mask)), q
+
+
+def blank_arith(mask):
+    """The blanked line with each arithmetic `((...))` / `$((...))` blanked too, also one with parentheses inside
+    (`$(( (1) <<3 ))`: a shift, no heredoc). As bash does, it is arithmetic only when the `((` is closed by a `))`
+    written together; `$((cmd) )` is a command substitution and is kept."""
+    out, i = list(mask), 0
+    while True:
+        p = mask.find('((', i)
+        if p < 0:
+            return ''.join(out)
+        depth, end = 0, None
+        for j in range(p, len(mask)):
+            depth += {'(': 1, ')': -1}.get(mask[j], 0)
+            if depth == 0:
+                end = j if mask[j - 1] == ')' and j - 1 > p + 1 else None
+                break
+        if end is None:
+            i = p + 1
+            continue
+        out[p:end + 1] = ' ' * (end + 1 - p)
+        i = end + 1
+
+
+def heredoc_end(line, at):
+    """(end word, dash, quoted, odd) of the heredoc whose `<<` is at `at`, taken as bash takes it: the whole word
+    after `<<`/`<<-` up to a blank or an operator, its quotes and backslashes removed (`<<"E"OF`, `<<E'O'F`,
+    `<<EO\\F` and `<<$'EOF'` all end at EOF; `$X` and backquotes stay as written). odd: an escape inside `$'...'`,
+    whose end line the guard cannot be sure of. None: no word (a syntax error in bash)."""
+    j = at + 2
+    dash = line[j:j + 1] == '-'
+    j += dash
+    while j < len(line) and line[j] in ' \t':
+        j += 1
+    word, quoted, odd = [], False, False
+    while j < len(line) and line[j] not in ' \t\n;&|()<>':
+        c = line[j]
+        if c == '\\' and j + 1 < len(line):
+            word.append(line[j + 1])
+            quoted, j = True, j + 2
+        elif c == '$' and line[j + 1:j + 2] in ("'", '"'):   # $'EOF', $"EOF": bash ends them at EOF
+            odd = odd or (line[j + 1] == "'" and '\\' in line[j + 2:line.find("'", j + 2)])
+            j += 1
+        elif c in '\'"':
+            k, quoted = j + 1, True
+            while k < len(line) and line[k] != c:
+                if c == '"' and line[k] == '\\' and line[k + 1:k + 2] in ('\\', '"', '$', '`'):
+                    k += 1
+                word.append(line[k])
+                k += 1
+            j = k + 1
+        else:
+            word.append(c)
+            j += 1
+    if not word and not quoted:
+        return None
+    return ''.join(word), dash, quoted, odd
 
 
 def lines_and_bodies(text):
-    """(command lines, heredoc bodies). A line ending in a backslash goes on in the next one; a quote open at a line's
-    end goes on too (its newline is text); the lines after `<<WORD` up to WORD are text, not commands. `<<<` (a
-    here-string) and `<<` inside quotes or arithmetic start nothing."""
-    cmds, bodies, ends, cur, q = [], [], [], [], None
-    for line in text.split('\n'):
+    """(command lines, heredoc bodies, odd). A line ending in a backslash goes on in the next one; a quote open at a
+    line's end goes on too (its newline is text); the lines after `<<WORD` up to the line WORD are text, not
+    commands. `<<<` (a here-string) and `<<` inside quotes or arithmetic start nothing. As in bash, the end line is
+    WORD exactly (`<<-`: after leading tabs), and a body line of an unquoted WORD that ends in a backslash goes on
+    in the next one. Fail closed: when an end line is never found, the lines after the start are read as commands
+    too. odd: an end word the guard cannot be sure of (see heredoc_end). live: the body lines of the heredocs with
+    an unquoted WORD, where bash runs `$(...)` and backquotes."""
+    lines = text.split('\n')
+    cmds, bodies, live, ends, cur, q, odd, start, joined = [], [], [], [], [], None, False, 0, ''
+    for n, line in enumerate(lines):
         if ends and q is None and not cur:
-            if line.strip() == ends[0] or line.lstrip('\t') == ends[0]:
+            word, dash, quoted = ends[0]
+            body = joined + (line.lstrip('\t') if dash else line)
+            bodies.append(line)
+            if not quoted:
+                live.append(line)
+            if not quoted and re.search(r'(?<!\\)(\\\\)*\\$', body):
+                joined = body[:-1]
+                continue
+            joined = ''
+            if body == word:
+                bodies.pop()
+                live = live[:-1] if not quoted else live
                 ends.pop(0)
-            else:
-                bodies.append(line)
             continue
         if q is not None:   # inside a quote that a line before opened: rescan with it open
             kept, mask, q = scan(q + line)
@@ -203,13 +284,18 @@ def lines_and_bodies(text):
         masked = '\n'.join(m for _, m in cur)
         cur = []
         cmds.append(logical)
-        for m in HEREDOC_MASKED.finditer(masked):
-            d = HEREDOC.match(logical, m.start())
+        for m in HEREDOC_AT.finditer(masked):
+            d = heredoc_end(logical, m.start())
             if d:
-                ends.append(d.group(2))
+                start = start if ends else n + 1
+                ends.append(d[:3])
+                odd = odd or d[3]
     if cur:
         cmds.append('\n'.join(k for k, _ in cur))
-    return cmds, bodies
+    if ends:   # an end line never found: bash may have ended it elsewhere, so the lines are read as commands too
+        more, body, o, lv = lines_and_bodies('\n'.join(lines[start:]))
+        cmds, bodies, odd, live = cmds + more, bodies + body, odd or o, live + lv
+    return cmds, bodies, odd, live
 
 
 def words(line):
@@ -247,7 +333,7 @@ class Seg:
 def segments(text, depth=0):
     """The simple commands of the text's command lines, with `bash -c '...'`, `eval ...` and `env -S '...'` read as
     the commands they run."""
-    cmds, _ = lines_and_bodies(text)
+    cmds, _, _, _ = lines_and_bodies(text)
     out, cur, piped, pipeline, parens, prev = [], [], False, 0, [], ';'
     toks = [w for line in cmds for w in words(line) + [';']]
 
@@ -583,6 +669,12 @@ API_REPO = re.compile(r'^(?:https://api\.github\.com)?/*repos/([^/?#]+)/([^/?#]+
 # options of gh whose value a `$X` may be without adding words gh reads as options
 GH_VALUE = GH_TEXT | GH_API_VALUE | {'--body-file', '--notes-file', '-l', '--label', '-a', '--assignee', '-B',
                                      '--base', '--head', '-r', '--reviewer', '-m', '--milestone'}
+# gh options that take no value (a word after one of them is no value of it)
+GH_BOOL = set('''-w --web -f --fill --fill-first --fill-verbose -d --draft --no-maintainer-edit --dry-run -y --yes
+    --admin --auto --disable-auto -s --squash --merge --rebase --delete-branch --edit-last --delete-last
+    --create-if-none -e --editor --force --verbose --paginate --silent -i --include --slurp --approve
+    --request-changes --comment -c --remove-milestone --prerelease --latest --generate-notes --verify-tag
+    --notes-from-tag --undo --confirm'''.split())
 # what runs a command elsewhere or with words the guard does not see: every target is not known
 ELSEWHERE = {'ssh', 'wsl', 'wsl.exe', 'find'}
 # wrappers that keep the folder, the environment and the words: `timeout 30 gh ...` is a plain gh command
@@ -599,7 +691,24 @@ GIT_QUIET = set('''status log diff show add commit fetch push pull rev-parse bra
     reset tag ls-files merge-base describe shortlog blame grep merge rebase cherry-pick revert'''.split())
 GH_QUIET = {'pr', 'issue', 'run', 'release', 'label', 'api', 'workflow', 'search', 'status', 'browse', 'cache',
             'gist', 'project', 'ruleset', 'attestation'}
-CONFIG_WORD = re.compile(r'(?:^|/)\.git(?:/|$)|config|\.gitmodules', re.I)
+# a word that names git's or gh's own config (git's config files: also each file git reads, see git_files())
+CONFIG_WORD = re.compile(r'(?:^|/)\.git(?:/|$)|gitconfig|\.gitmodules|(?:^|/)git/config$|'
+                         r'(?:^|/)gh/(?:config|hosts)\.ya?ml$|(?:^|/)\.config/gh(?:/|$)', re.I)
+# git commands that move the branch a push with no remote named uses (its branch.NAME.remote, pushRemote)
+BRANCH_SWITCH = {'checkout', 'switch', 'rebase', 'branch'}
+# shell builtins that change the environment git and gh run in (a name, a function, an alias)
+ENV_BUILTINS = {'export', 'source', '.', 'read', 'eval', 'declare', 'typeset', 'local', 'readonly', 'unset', 'set',
+                'alias', 'unalias', 'hash', 'enable', 'shopt', 'mapfile', 'readarray', 'trap'}
+# git commands that make or move commits, branches or tags: a push in the same command may send ones the guard
+# cannot read before the command runs (`git commit -am x && git push`). branch and tag: see moves().
+REF_MOVERS = {'commit', 'merge', 'cherry-pick', 'am', 'rebase', 'revert', 'pull', 'reset', 'checkout', 'switch',
+              'update-ref', 'commit-tree', 'notes', 'replace', 'filter-branch', 'filter-repo', 'fast-import',
+              'subtree', 'symbolic-ref'}
+REF_FLAGS = {'-f', '--force', '-m', '-M', '-c', '-C', '-u', '--set-upstream-to', '-t', '--track', '--unset-upstream',
+             '--copy', '--move', '-a', '--annotate', '-s', '--sign', '-F', '--file', '--create-reflog'}
+LISTING = {'-l', '--list', '-r', '--remotes', '--all', '-v', '-vv', '--verbose', '--contains', '--no-contains',
+           '--merged', '--no-merged', '--points-at', '--format', '--sort', '--show-current', '-d', '-D', '--delete',
+           '-n', '--column', '--verify'}
 ASSIGN = re.compile(r'^[A-Za-z_]\w*=')
 
 
@@ -613,13 +722,48 @@ def lead(seg, h):
     return out
 
 
-def quiet(s, push):
-    """Whether segment s leaves the repo's remotes, git's and gh's config and (but for a push) the folder alone."""
-    if s.via or s.shell or any(CONFIG_WORD.search(w) for w in s.words):
+def env_only(seg, h):
+    """Whether the words before the command word are only `env NAME=value ...` and shell keywords: no option, so the
+    folder stays and only those names are added (STEERS reads them)."""
+    return all(os.path.basename(w) == 'env' or ASSIGN.match(w) or w in KEYWORDS
+               for w in seg[:len(seg) if h is None else h])
+
+
+def written(seg, h, name):
+    """The words of command `seg` that name files it writes: redirect targets, the files of cp, mv, tee, sed -i,
+    curl -o, dd of=, ..."""
+    out = [seg[i + 1] for i, w in enumerate(seg) if w in REDIRECT_OUT and i + 1 < len(seg)
+           and not re.fullmatch(r'\d+|-', seg[i + 1])]
+    if name in COPIERS or (name in IN_PLACE and any(w.startswith(('-i', '--in-place')) for w in seg)):
+        out += [w for w in seg[h + 1:] if not w.startswith('-')]
+    for i, w in enumerate(seg):
+        if w in OUT_FLAGS.get(name, ()) and i + 1 < len(seg):
+            out.append(seg[i + 1])
+        elif name == 'dd' and w.startswith('of='):
+            out.append(w[3:])
+    return out
+
+
+def config_file(w, files, here):
+    """Whether word w names git's or gh's config: by its name, or as one of the files git reads (`files`)."""
+    if CONFIG_WORD.search(w):
+        return True
+    p = resolve(w, here) if files else None
+    return p is not None and os.path.realpath(p) in files
+
+
+def quiet(s, push, named=True, files=frozenset(), here=None):
+    """Whether segment s leaves where a post or push goes alone: the repo's remotes, git's and gh's config, the
+    environment and (but for a push) the folder. Next to a gh post only a short list of quiet commands may stand;
+    next to a push any program that changes none of these (a build, a test, git add), but not one that writes a file
+    the guard cannot name before it runs, and, when the push names no remote (`named`), not one that moves the
+    branch whose remote it uses (checkout, switch, rebase, branch)."""
+    if s.via or s.shell or any(config_file(w, files, here) for w in s.words):
         return False
     h, name = command_word(s.words)
     for w in s.words[:len(s.words) if h is None else h]:
-        if os.path.basename(w) in WRAPPERS and os.path.basename(w) not in SAFE_WRAPPERS:
+        if (os.path.basename(w) in WRAPPERS and os.path.basename(w) not in SAFE_WRAPPERS
+                and not (push and env_only(s.words, h))):
             return False
     if h is None:
         return True
@@ -627,21 +771,24 @@ def quiet(s, push):
     if name in ('cd', 'pushd', 'popd'):
         return push
     if name == 'git':
-        return bool(args) and args[0] in GIT_QUIET
+        sub = git_sub(args)[0]
+        return sub in GIT_QUIET and not (push and not named and sub in BRANCH_SWITCH)
     if name == 'gh':
         return bool(args) and args[0] in GH_QUIET and args[1:2] not in (['checkout'], ['co'])
+    if name == 'printf' and '-v' in args:
+        return False
+    if push:
+        return name not in ENV_BUILTINS and not any(re.search(r'[$`*?[]', w) for w in written(s.words, h, name))
     if name == 'sed':
         return not any(a.startswith(('-i', '--in-place')) for a in args)
-    if name == 'printf':
-        return '-v' not in args
     return name in QUIET
 
 
-def plain(segs, k, cmd, push=False):
+def plain(segs, k, cmd, push=False, named=True, files=frozenset(), here=None):
     """Whether the post of segment k runs where the guard looks and as it looks: not run from a string or a
-    subshell, after no wrapper that changes the folder or the environment, in a command that names nothing that
-    steers gh or git (GH_REPO, GH_HOST, GIT_DIR, GIT_CONFIG_*, ... but the gh command's own `GH_REPO=x` start)
-    and whose other parts all leave the repo's config (and, for gh, the folder) alone."""
+    subshell, after no wrapper that changes the folder or the environment (for a push: `env NAME=value` and `if`
+    are fine), in a command that names nothing that steers gh or git (GH_REPO, GH_HOST, GIT_DIR, GIT_CONFIG_*, ...
+    but the gh command's own `GH_REPO=x` start) and whose other parts all leave it alone (see quiet())."""
     s = segs[k]
     if s.via or s.shell:
         return False
@@ -649,10 +796,38 @@ def plain(segs, k, cmd, push=False):
     own = 0 if push else sum(w.startswith('GH_REPO=') for w in lead(s.words, h))
     if len(STEERS.findall(cmd)) > own or (not push and (os.environ.get('GH_REPO') or os.environ.get('GH_HOST'))):
         return False
-    if any(w in KEYWORDS or os.path.basename(w) in WRAPPERS and os.path.basename(w) not in SAFE_WRAPPERS
-           for w in s.words[:h]):
+    if not (push and env_only(s.words, h)) and any(
+            w in KEYWORDS or os.path.basename(w) in WRAPPERS and os.path.basename(w) not in SAFE_WRAPPERS
+            for w in s.words[:h]):
         return False
-    return all(quiet(o, push) for j, o in enumerate(segs) if j != k)
+    return all(quiet(o, push, named, files, here) for j, o in enumerate(segs) if j != k)
+
+
+def moves(segs):
+    """What the command's steps do to the commits a push sends: {'moved'} when one makes or moves commits, branches
+    or tags (REF_MOVERS; `git branch`/`git tag` that make or move one; gh pr checkout/merge, gh repo sync; npm, pnpm,
+    yarn or bun `version`), {'fetch'} when one fetches (it moves the remote-tracking refs)."""
+    out = set()
+    for s in segs:
+        h, name = command_word(s.words)
+        if h is None:
+            continue
+        args = s.words[h + 1:]
+        if name == 'git':
+            sub, si, _ = git_sub(args)
+            rest = args[si + 1:]
+            flags = {a.split('=', 1)[0] for a in rest if a.startswith('-')}
+            if sub in REF_MOVERS or (sub in ('branch', 'tag') and (
+                    flags & REF_FLAGS or (any(not a.startswith('-') for a in rest) and not flags & LISTING))):
+                out.add('moved')
+            elif sub == 'fetch':
+                out.add('fetch')
+        elif name == 'gh' and (args[:2] in (['pr', 'checkout'], ['pr', 'co'], ['pr', 'merge'], ['repo', 'sync'])
+                               or args[:1] == ['co']):
+            out.add('moved')
+        elif name in ('npm', 'pnpm', 'yarn', 'bun') and args[:1] == ['version']:
+            out.add('moved')
+    return out
 
 
 def api_endpoint(args):
@@ -703,8 +878,9 @@ def gh_targets(segs, k, h, here, cwd, cmd):
     if args[0] == 'api':
         if any(a == '--hostname' or a.startswith('--hostname=') for a in args):
             return [None]
-        m = API_REPO.match(api_endpoint(args[1:]) or '')
-        if not m:
+        ep = api_endpoint(args[1:]) or ''
+        m = API_REPO.match(ep)
+        if not m or re.match(r'/+generate(?:[/?#]|$)', ep[m.end():], re.I):   # generate: makes a new repo
             return [None]
         owner, name = m.group(1), m.group(2)
         if '{' not in owner + name:
@@ -731,8 +907,11 @@ def gh_targets(segs, k, h, here, cwd, cmd):
             urls.append(item_repo(a))
         else:
             continue
-        # after an option that may take it as its value (`-b URL`) or not (`-f`, --fill): which one is not known
-        unsure = unsure or (i > 0 and args[i - 1] in GH_TEXT | FILE_FLAGS['gh'])
+        # after an option that may take it as its value (`-b URL`, `--label -Ro/x`) or not (`-f`, --fill): which
+        # one is not known. Any option but a known flag with no value may take it.
+        prev = args[i - 1] if i else ''
+        unsure = unsure or prev in GH_VALUE | FILE_FLAGS['gh'] or (
+            prev.startswith('-') and '=' not in prev and prev not in GH_BOOL and not prev.startswith('-R'))
     if unsure:
         return [None]
     if named:
@@ -815,10 +994,11 @@ def file_words(seg, kind, h, api):
 
 
 def substitutions(text):
-    """The text inside every `$(...)`, `<(...)` and backquote pair of the command lines."""
-    cmds, _ = lines_and_bodies(text)
+    """The text inside every `$(...)`, `<(...)` and backquote pair of the command lines and of the heredoc bodies
+    bash expands (an unquoted end word)."""
+    cmds, _, _, live = lines_and_bodies(text)
     out = []
-    for line in cmds:
+    for line in cmds + live:
         for m in re.finditer(r'[$<]\(', line):
             depth, j = 1, m.end()
             while j < len(line) and depth:
@@ -846,11 +1026,8 @@ def git(where, *args):
     return r.stdout.decode('utf-8', 'replace')
 
 
-def push_plan(args, where, sure=True):
-    """What `git push ARGS` sends from `where`: (repo it goes to or None, [rev-list sources], [the --not side],
-    which tags' messages to read: a set of names or 'all'). None: it sends nothing (a delete, a dry run). The repo
-    is None (not known) unless `sure` (the push is a plain command, see plain()) and every URL the remote has, as
-    git rewrites them, is the same plain GitHub repo; a URL given to the push counts only with no url rewrite set."""
+def push_args(args):
+    """(positional words, option names) of `git push ARGS`; `--repo X` / `--repo=X` count as the remote word."""
     pos, opts, i = [], set(), 0
     while i < len(args):
         a = args[i]
@@ -858,6 +1035,8 @@ def push_plan(args, where, sure=True):
             pos += args[i + 1:]
             break
         if a in PUSH_VALUE:
+            if a == '--repo' and i + 1 < len(args):
+                pos[:0] = [args[i + 1]]
             i += 2
             continue
         if a.startswith('-'):
@@ -867,6 +1046,15 @@ def push_plan(args, where, sure=True):
         else:
             pos.append(a)
         i += 1
+    return pos, opts
+
+
+def push_plan(args, where, sure=True):
+    """What `git push ARGS` sends from `where`: (repo it goes to or None, [rev-list sources], [the --not side],
+    which tags' messages to read: a set of names or 'all'). None: it sends nothing (a delete, a dry run). The repo
+    is None (not known) unless `sure` (the push is a plain command, see plain()) and every URL the remote has, as
+    git rewrites them, is the same plain GitHub repo; a URL given to the push counts only with no url rewrite set."""
+    pos, opts = push_args(args)
     if opts & {'-d', '--delete', '-n', '--dry-run'}:
         return None
     cfg, branch = git_config(where)
@@ -1014,13 +1202,16 @@ def decide(cmd, cwd, pats):
             s.pipeline += g * 10_000_000
             s.sub = g
             segs.append(s)
-    if not any(posts(s.words) for s in segs):
+    odd = lines_and_bodies(cmd)[2] and re.search(r'(?<![\w.-])(?:gh|git|curl|wget|https?|xhs?)(?![\w.-])', cmd)
+    if not odd and not any(posts(s.words) for s in segs):
         return None
     if pats.problem:
         return (f'{pats.problem} ({pats.path}), so no post or push can be checked; it is refused until the owner '
                 'fixes the file.')
     if not pats.rows:
         return None
+    if odd:
+        return ODD
     here, top, group = cwd, cwd, 0
     places, checked, files, pushes, unread, written = {}, False, [], [], [], {}
 
@@ -1082,9 +1273,13 @@ def decide(cmd, cwd, pats):
         p = posts(seg)
         if p and sub == 'push':
             own = seg[h + 1:h + 1 + git_sub(seg[h + 1:])[1]]   # git's own options: -c, --git-dir, ... steer it
-            sure = plain(segs, k, cmd, push=True) and not any(o.startswith(('-c', '--config-env', '--git-dir',
-                                                                            '--work-tree')) for o in own)
-            pushes.append((base, no_redirects(seg[h + 1 + git_sub(seg[h + 1:])[1] + 1:]), sure))
+            pargs = no_redirects(seg[h + 1 + git_sub(seg[h + 1:])[1] + 1:])
+            files = git_files(base) if private_repos() and base else frozenset()
+            # steered by its own words (git -c, GIT_CONFIG_* before it): run alone it would still go elsewhere
+            steered = any(o.startswith(('-c', '--config-env', '--git-dir', '--work-tree')) for o in own) or bool(
+                STEERS.search(' '.join(seg[:h])))
+            sure = None if steered else plain(segs, k, cmd, True, bool(push_args(pargs)[0]), files, base)
+            pushes.append((base, pargs, sure))
         elif p:
             kind = p[0]
             targets = (gh_targets(segs, k, h, base, cwd, cmd) if kind == 'gh' else net_targets(seg, h)
@@ -1115,14 +1310,18 @@ def decide(cmd, cwd, pats):
                 if seg[i - 1] not in REDIRECT_OUT and (existing(w, here) or name == 'cat' and not w.startswith('-')):
                     take(k, i, w, here, name == 'cat')
         note_writes(written, segs, k, h, name, here)
-    if checked or any(guarded_push(b, a, sure) for b, a, sure in pushes):
-        _, bodies = lines_and_bodies(cmd)
+    states = [push_state(b, a, sure) for b, a, sure in pushes]
+    # the only reason to read: a push that would go unread in a call of its own; a match then says to run it alone
+    alone = not checked and all(st != 'read' for st, _ in states)
+    if checked or any(st != 'skip' for st, _ in states):
+        _, bodies, _, _ = lines_and_bodies(cmd)
         kept = [no_subs(w) for k, s in enumerate(segs) for i, w in enumerate(s.words) if (k, i) not in places]
         text = ' '.join(kept) + '\n' + '\n'.join(bodies)
         n = pats.first(text) or ('%' in text and pats.first(unquote(text)))
         if n:
-            return (f'the command text matches line {n} of the pattern file ({pats.path}). If the match is in a '
-                    'part that posts nothing, run that part in a call of its own.')
+            return NOT_SURE if alone else (
+                f'the command text matches line {n} of the pattern file ({pats.path}). If the match is in a part '
+                'that posts nothing, run that part in a call of its own.')
         for f in dict.fromkeys(files):
             n = pats.first(read(f))
             if n:
@@ -1131,14 +1330,19 @@ def decide(cmd, cwd, pats):
             return (f'the post reads the file {shown(unread[0], pats)}, which the guard cannot read before the command '
                     'runs (a name built from a variable, a folder changed by pushd or cd "$VAR", a file the same '
                     'command writes, or no such file).' + UNREAD)
-    for base, args, sure in pushes:
+    moved = moves(segs)
+    for (base, args, _), (st, plan) in zip(pushes, states):
+        if st == 'skip':
+            continue
         if base is None:
             return ('the folder of a push is not known before the command runs (cd "$VAR", pushd, popd, '
                     'git -C "$VAR", a cd in a subshell, a pipeline, after && or || or inside bash -c), so what it '
                     'sends cannot be read; push from a plain `cd DIR &&` at the start, or `git -C DIR`.')
-        why = push_reason(base, args, pats, sure)
+        if 'moved' in moved or ('fetch' in moved and tracking(base, plan)):
+            return MOVED
+        why = push_reason(base, args, pats, sure=False)
         if why:
-            return why + f' ({pats.path}).'
+            return NOT_SURE if st == 'alone' and 'matches line' in why else why + f' ({pats.path}).'
     return None
 
 
@@ -1270,14 +1474,48 @@ def decide_tool(tool, data, pats):
     return None
 
 
-def guarded_push(base, args, sure):
+def push_state(base, args, sure):
+    """(state, plan) of a push: 'skip' when it sends nothing, or goes to a repo of leakGuard.privateRepos and the
+    guard is sure of it; 'alone' when it would go to one but the command is not plain (in a call of its own it would
+    go unread); else 'read'. sure None: the push's own words steer it, so alone it would still be read."""
     if base is None:
-        return True
+        return 'read', None
     try:
-        plan = push_plan(args, base, sure)
+        plan = push_plan(args, base)
     except (OSError, RuntimeError, subprocess.SubprocessError):
+        return 'read', None
+    if plan is None:
+        return 'skip', None
+    if not guarded(plan[0]):
+        return ('skip' if sure else 'read' if sure is None else 'alone'), plan
+    return 'read', plan
+
+
+def tracking(where, plan):
+    """Whether a push sends a remote-tracking ref or FETCH_HEAD (what a fetch in the same command moves), or every
+    ref (--mirror); True when it cannot tell."""
+    if plan is None:
         return True
-    return plan is not None and guarded(plan[0])
+    for src in plan[1]:
+        if src in ('--all', 'FETCH_HEAD') or src.startswith(('refs/remotes/', 'remotes/', '--glob=refs/remotes/')):
+            return True
+        if src.startswith('-'):
+            continue
+        try:
+            if git(where, 'rev-parse', '--symbolic-full-name', src, '--').startswith('refs/remotes/'):
+                return True
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return True
+    return False
+
+
+def git_files(where):
+    """The real paths of the config files git reads in `where` (system, global, the repo's own, included ones)."""
+    try:
+        text = git(where, 'config', '--list', '--show-origin', '-z')
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return frozenset()
+    return frozenset(os.path.realpath(os.path.join(where, x[5:])) for x in text.split('\0') if x.startswith('file:'))
 
 
 def main(argv=None):
