@@ -592,7 +592,7 @@ new_fork v0.1.10
 fork_remove ci.yml
 tplan continue-quits
 check "plan: a --continue that fails and ends the rebase names the patch it went on from" \
-  eval 'has "stopped at: the patch after [0-9a-f]* fork: delete ci.yml: once its listed files were deleted, .git rebase --continue. failed" "$root/report.md" \
+  eval 'has "stopped at: the patch after [0-9a-f]* fork: delete ci.yml: once its conflicts were resolved (listed files deleted, others from the series. net change), .git rebase --continue. failed" "$root/report.md" \
     && hasnt "did not begin" "$root/report.md" && has "the test git ended the rebase" "$root/report.md"'
 
 # Partial clones (see partial_fork). Prefetch refused: the plan stops before the rebase, quoting git.
@@ -829,6 +829,48 @@ before="$(work_head)"
 plan
 check "plan: a conflict on a listed file and an unlisted one is refused, naming the unlisted one" \
   eval '[[ -z "$(out action)" ]] && has "u4.txt" "$root/report.md" && hasnt "^    \.github/workflows/ci.yml$" "$root/report.md" && has "^    u4.txt$" "$root/report.md" && [[ ! -d "$root/work/.git/rebase-merge" && "$(work_head)" == "$before" ]]'
+
+# Net merge (#1730): an old fork patch edits an upstream file next to where upstream edits it, and a
+# later patch gives the file back to upstream (its line moved to a fork file). The old patch's stop
+# is resolved from the series' net change: upstream's file, with the fork file kept.
+new_upstream
+new_fork v0.1.9
+fork_commit "fork: line in shared" 'printf "base\nfork line\n" > shared.txt'
+fork_commit "fork: the line moves to a fork file" 'echo base > shared.txt && echo "fork line" > fork-shared.txt'
+up_release v0.1.11 'echo "upstream edit" > shared.txt'
+plan
+check "plan: a stop on a file the series gives back to upstream is resolved from the net change, rebase" \
+  eval 'action_is rebase && [[ "$(out base_tag)" == v0.1.11 && ! -e "$root/report.md" ]] \
+    && [[ "$(git -C "$root/work" show "$(out candidate):shared.txt")" == "upstream edit" ]] \
+    && [[ "$(git -C "$root/work" show "$(out candidate):fork-shared.txt")" == "fork line" ]]'
+check "plan: the run log names the patch resolved from the net change" \
+  eval 'grep -q "^Took from the net merge at [0-9a-f]* fork: line in shared: shared.txt$" "$root/out"'
+
+# A seam line the series moved away from where upstream now adds its own: the old patch that added
+# it at the end stops, and the net change (the line at the top, upstream's at the end) is taken.
+new_upstream
+up_release v0.1.11 'printf "a\nb\nc\nd\n" > long.txt'
+new_fork v0.1.11
+fork_commit "fork: seam list" "printf '{\"files\":{\"long.txt\":{\"why\":\"test\",\"added\":[\"fork seam\"]}}}' > .github/fork-seams.json"
+fork_commit "fork: seam at the end" 'printf "a\nb\nc\nd\nfork seam\n" > long.txt'
+fork_commit "fork: seam to the top" 'printf "fork seam\na\nb\nc\nd\n" > long.txt'
+up_release v0.1.12 'printf "a\nb\nc\nd\nupstream end\n" > long.txt'
+plan
+check "plan: a stop on a seam the series moved away is resolved from the net change, rebase" \
+  eval 'action_is rebase && [[ "$(out base_tag)" == v0.1.12 && ! -e "$root/report.md" ]] \
+    && [[ "$(git -C "$root/work" show "$(out candidate):long.txt")" == "$(printf "fork seam\na\nb\nc\nd\nupstream end")" ]]'
+# The net change itself conflicts (the series still edits the line upstream edits): the plan stops.
+new_upstream
+up_release v0.1.11 'printf "a\nb\nc\nd\n" > long.txt'
+new_fork v0.1.11
+fork_commit "fork: seam list" "printf '{\"files\":{\"long.txt\":{\"why\":\"test\",\"added\":[\"fork seam\"]}}}' > .github/fork-seams.json"
+fork_commit "fork: seam at the end" 'printf "a\nb\nc\nd\nfork seam\n" > long.txt'
+up_release v0.1.12 'printf "a\nb\nc\nd\nupstream end\n" > long.txt'
+before="$(work_head)"
+plan
+check "plan: a conflict the net change has too still stops, naming the file" \
+  eval '[[ -z "$(out action)" && "$(work_head)" == "$before" && ! -d "$root/work/.git/rebase-merge" ]] \
+    && has "stopped at: [0-9a-f]* fork: seam at the end" "$root/report.md" && has "^    long.txt$" "$root/report.md"'
 
 # Upstream deleted the file itself (the fork's deleting patch has nothing left to do), then brings
 # it back: the plan deletes it again with one more commit.

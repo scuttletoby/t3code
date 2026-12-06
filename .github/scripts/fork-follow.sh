@@ -47,6 +47,12 @@
 # stops the plan: it never ships the files because it could not read which ones to delete.
 # A workflow file the new upstream release adds that someone outside the fork can start (see
 # outside_events) and that the list does not delete stops the plan too, naming it.
+#
+# Net merge (#1730): a patch that stops on a file whose net change over the whole series merges
+# cleanly onto the target takes that merge's file (the series' net change on the new base) and the
+# rebase goes on. An old patch that once edited an upstream file, whose fork lines have since moved
+# to fork files or behind a seam upstream did not touch, then no longer stops a follow. The rebased
+# head must hold exactly the merge's file for each one so resolved; otherwise the plan stops.
 set -Eeuo pipefail
 
 REPORT="${REPORT:-fork-follow-report.md}"
@@ -558,6 +564,33 @@ git_said() {
 }
 as_fork() { git -c user.name=t3code-fork -c user.email=noreply@users.noreply.github.com "$@"; }
 rebasing() { [[ -d "$(git rev-parse --git-path rebase-merge)" || -d "$(git rev-parse --git-path rebase-apply)" ]]; }
+# The series' net change merged onto the target in one merge, before the rebase moves HEAD: its
+# tree, and the files that merge leaves conflicted (never resolved from it). With no tree (git
+# failed), nothing is resolved from it.
+series_head="$(git rev-parse HEAD)"
+net_tree=""
+net_conflicts=()
+net_status=0
+git merge-tree --write-tree -z --name-only --no-messages --merge-base="$base" "$target" "$series_head" \
+  > "$logs/net-merge.out" 2> "$logs/net-merge.log" || net_status=$?
+if ((net_status <= 1)); then
+  mapfile -d '' -t net_out < "$logs/net-merge.out"
+  if [[ "${net_out[0]:-}" =~ ^[0-9a-f]{40,64}$ ]]; then
+    net_tree="${net_out[0]}"
+    net_conflicts=("${net_out[@]:1}")
+  fi
+fi
+net_conflicted() { local p; for p in ${net_conflicts[@]+"${net_conflicts[@]}"}; do [[ "$p" != "$1" ]] || return 0; done; return 1; }
+# net_mode PATH: the net merge's file mode at PATH ("none" when the merge deletes it), or nothing
+# when that is no plain file or link (a folder or a submodule is never resolved from it).
+net_mode() {
+  local entry
+  entry="$(git ls-tree -z "$net_tree" -- "$1" | tr -d '\0')"
+  [[ -n "$entry" ]] || { echo none; return; }
+  [[ "${entry%% *}" =~ ^(100644|100755|120000)$ && "${entry#*$'\t'}" == "$1" ]] && echo "${entry%% *}"
+}
+net_resolvable() { [[ -n "$net_tree" ]] && ! net_conflicted "$1" && [[ -n "$(net_mode "$1")" ]]; }
+net_resolved=()
 rebase_ok=0
 last_log="$logs/rebase.log"
 if as_fork rebase --empty=drop --onto "$target" "$base" > "$last_log" 2>&1; then
@@ -570,10 +603,27 @@ while ((!rebase_ok)) && rebasing && ((steps++ <= series_count)); do
   while IFS= read -r -d '' path; do unmerged+=("$path"); done \
     < <(git -c core.quotepath=off diff -z --name-only --diff-filter=U)
   ((${#unmerged[@]})) || break
-  for path in "${unmerged[@]}"; do is_removed "$path" || break 2; done
+  for path in "${unmerged[@]}"; do is_removed "$path" || net_resolvable "$path" || break 2; done
   last_log="$logs/rebase-step-$steps.log"
   resumed="$(git log -1 --format='%h %s' REBASE_HEAD 2> /dev/null || echo "a patch")"
-  git rm -q --ignore-unmatch -- "${unmerged[@]}" > "$last_log" 2>&1
+  : > "$last_log"
+  from_net=()
+  for path in "${unmerged[@]}"; do
+    if is_removed "$path"; then
+      git rm -q --ignore-unmatch -- "$path" >> "$last_log" 2>&1
+      continue
+    fi
+    if [[ "$(net_mode "$path")" == none ]]; then
+      git rm -q --ignore-unmatch -- "$path" >> "$last_log" 2>&1
+    else
+      git checkout "$net_tree" -- "$path" >> "$last_log" 2>&1
+    fi
+    from_net+=("$path")
+  done
+  if ((${#from_net[@]})); then
+    net_resolved+=("${from_net[@]}")
+    printf 'Took from the net merge at %s: %s\n' "$resumed" "${from_net[*]}" >&2
+  fi
   if git diff --cached --quiet HEAD; then
     resumed+=$'\n'--skip
     GIT_EDITOR=true as_fork rebase --skip >> "$last_log" 2>&1 && rebase_ok=1
@@ -589,7 +639,7 @@ if ((!rebase_ok)); then
   # list git stopped before its first pick, while it checked out the target.
   done_list="$(git rev-parse --git-path rebase-merge/done)"
   if ! rebasing && [[ -n "$resumed" ]]; then
-    stopped="the patch after ${resumed%$'\n'*}: once its listed files were deleted, \`git rebase ${resumed##*$'\n'}\` failed and left no rebase state that names the patch"
+    stopped="the patch after ${resumed%$'\n'*}: once its conflicts were resolved (listed files deleted, others from the series' net change), \`git rebase ${resumed##*$'\n'}\` failed and left no rebase state that names the patch"
   elif ! rebasing; then
     stopped="its start: git did not begin the rebase, so no patch was applied"
   elif git rev-parse -q --verify REBASE_HEAD > /dev/null; then
@@ -619,6 +669,24 @@ if ((!rebase_ok)); then
     "\`git rebase --onto $target_tag $base_tag <series branch>\`, resolve, run the tests, then push the branch with" \
     "\`--force-with-lease\`, and start the follow workflow once (\`gh workflow run fork-follow.yml --repo $REPOSITORY\`):" \
     "it releases the series and disables the upstream workflows that push started."
+fi
+# Each file resolved from the net merge must end as that merge has it: a later patch that applied
+# cleanly on top of it could have changed it again. The plan never ships such a file; it stops.
+if ((${#net_resolved[@]})); then
+  differs=""
+  while IFS= read -r path; do
+    if [[ "$(git rev-parse -q --verify "HEAD:$path" 2> /dev/null || echo none)" \
+      != "$(git rev-parse -q --verify "$net_tree:$path" 2> /dev/null || echo none)" ]]; then
+      differs+="$path"$'\n'
+    fi
+  done < <(printf '%s\n' "${net_resolved[@]}" | sort -u)
+  if [[ -n "$differs" ]]; then
+    fail "Rebasing the series from $base_tag onto $target_tag resolved conflicts from the series' net change, but the rebased series ends with these files different from that change:" \
+      "$(quoted "${differs%$'\n'}")" "" \
+      "The series was left as it is. To follow by hand: \`git fetch https://github.com/$UPSTREAM.git tag $target_tag\`," \
+      "\`git rebase --onto $target_tag $base_tag <series branch>\`, resolve, run the tests, then push the branch with" \
+      "\`--force-with-lease\`, and start the follow workflow once (\`gh workflow run fork-follow.yml --repo $REPOSITORY\`)."
+  fi
 fi
 # Upstream brought back a listed file where no fork patch deletes it any more (the deleting patch
 # became empty and was dropped once upstream had deleted the file itself): delete it again.
