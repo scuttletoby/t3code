@@ -7,7 +7,10 @@ import type {
   OrchestrationV2ThreadProjection,
   ThreadId,
 } from "@t3tools/contracts";
-import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  backgroundWorkHoldsCompletion,
+  derivePendingBackgroundWork,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
 import { isActiveRun } from "../../orchestration-v2/CommandPolicy.ts";
 import type { HandoffBlocker, HandoffFacts } from "./handoffDecision.ts";
@@ -183,6 +186,33 @@ export function recordsAtRunEnd<
   };
 }
 
+/**
+ * The session's own work only; a PR watch is a T3 wait on the thread, so it is not passed, and a T3
+ * child's row (`app_owned`, as upstream's `deriveBlockedOnThreadWait` skips it) is left out.
+ */
+const sessionBackgroundWork = (records: Omit<HandoffRecords, "providerTurns">) =>
+  derivePendingBackgroundWork({
+    latestRun: latestStartedRun(records.runs) ?? null,
+    runs: records.runs,
+    providerThreads: records.providerThreads,
+    turnItems: records.turnItems.filter(
+      (item) => !(item.type === "subagent" && item.origin === "app_owned"),
+    ),
+    activeProviderThreadId: records.thread.activeProviderThreadId,
+  });
+
+/** A command or monitor, as often a dev server as a wait: a size handoff past the line waits this long. */
+export const HANDOFF_COMMAND_WAIT_MS = 10 * 60_000;
+/** Work that ends by itself: an agent, or a command the agent said it waits for. */
+export const HANDOFF_AGENT_WAIT_MS = 30 * 60_000;
+
+/** The session's background work, each with how long a size handoff past the hard line waits for it. */
+export const backgroundWaits = (records: Omit<HandoffRecords, "providerTurns">) =>
+  sessionBackgroundWork(records).map((task) => ({
+    taskId: task.taskId,
+    waitMs: backgroundWorkHoldsCompletion([task]) ? HANDOFF_AGENT_WAIT_MS : HANDOFF_COMMAND_WAIT_MS,
+  }));
+
 /** What keeps the thread from being quiet (design 4.2). Running T3 children never block. */
 export function handoffBlockers(
   records: Omit<HandoffRecords, "providerTurns">,
@@ -209,17 +239,7 @@ export function handoffBlockers(
   if (records.contextTransfers.some((transfer) => transfer.status === "pending")) {
     blockers.push({ kind: "fork-or-merge" });
   }
-  // The session's own work only; a PR watch is a T3 wait on the thread, so it is not passed, and
-  // a T3 child's row (`app_owned`, as upstream's `deriveBlockedOnThreadWait` skips it) is left out.
-  const background = derivePendingBackgroundWork({
-    latestRun: latestStartedRun(runs) ?? null,
-    runs,
-    providerThreads: records.providerThreads,
-    turnItems: records.turnItems.filter(
-      (item) => !(item.type === "subagent" && item.origin === "app_owned"),
-    ),
-    activeProviderThreadId: thread.activeProviderThreadId,
-  });
+  const background = sessionBackgroundWork(records);
   if (background.length > 0) {
     blockers.push({
       kind: "background-work",

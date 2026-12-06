@@ -504,7 +504,7 @@ describe("handoffMessageText", () => {
       passed: [{ kind: "background-work", detail: "Monitor CI" }, { kind: "child-result-waiting" }],
     });
     expect(message).toContain(
-      "Not waited for: background work Monitor CI. It ended with the old session; start it again if it is still needed.",
+      "No longer waited for: background work Monitor CI. It belonged to the old session, which has ended, and will not report here: check what it got done, and start it again if it is still needed.",
     );
     expect(message).toContain(
       "Not waited for: a child result still landing; it arrives in this thread.",

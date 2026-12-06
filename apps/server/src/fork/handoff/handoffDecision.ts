@@ -88,6 +88,11 @@ export interface HandoffFacts {
   /** Empty when the thread is quiet. Running T3 children never block, so they are not listed. */
   readonly blockers: ReadonlyArray<HandoffBlocker>;
   /**
+   * Until when a size handoff past the hard line waits for the session's background work
+   * (`backgroundWaits`); absent: for as long as it runs.
+   */
+  readonly backgroundUntilMs?: number | undefined;
+  /**
    * The thread's account is spent and the account order has another with room for the new session
    * (`handoffAccountPlan`'s `due`): a turn end hands off now, below the size backstop too.
    */
@@ -123,8 +128,15 @@ export type HandoffReason = "size" | "idle" | "asked" | "account" | "limit";
 export type HandoffDecision =
   /** Nothing now; the next turn end decides again. */
   | { readonly kind: "skip"; readonly reason: HandoffSkipReason }
-  /** A handoff is due but the thread is not quiet: show what it waits on, try at the next turn end. */
-  | { readonly kind: "wait"; readonly blockers: ReadonlyArray<HandoffBlocker> }
+  /**
+   * A handoff is due but the thread is not quiet: show what it waits on, try at the next turn end.
+   * `untilMs`: only background work holds it, and from then on it goes out anyway.
+   */
+  | {
+      readonly kind: "wait";
+      readonly blockers: ReadonlyArray<HandoffBlocker>;
+      readonly untilMs?: number;
+    }
   /** Set the thread's one idle timer (it replaces an older one), then decide again. */
   | { readonly kind: "sleep"; readonly untilMs: number }
   /** Hand off now. Ids are per run, so every trigger for one run shares them: only one runs. */
@@ -183,11 +195,20 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
   if (asked) return handoff("asked");
   if (limitMove) return handoff("limit");
   if (facts.trigger === "turn-end" && size !== undefined && size >= dueAt(facts.sizeTokens)) {
-    const hardLine = handoffHardLine(facts.compactAtTokens, facts.refuseMarginTokens);
-    return handoff(
-      "size",
-      facts.blockers.filter((blocker) => sizeHandoffHolds(blocker, size, hardLine)),
-    );
+    const hold = {
+      usedTokens: size,
+      hardLine: handoffHardLine(facts.compactAtTokens, facts.refuseMarginTokens),
+      nowMs: facts.nowMs,
+      backgroundUntilMs: facts.backgroundUntilMs,
+    };
+    const holding = facts.blockers.filter((blocker) => sizeHandoffHolds(blocker, hold));
+    const decision = handoff("size", holding);
+    return decision.kind === "wait" &&
+      facts.backgroundUntilMs !== undefined &&
+      pastHardLine(hold) &&
+      holding.every((blocker) => blocker.kind === "background-work")
+      ? { ...decision, untilMs: facts.backgroundUntilMs }
+      : decision;
   }
   // Before the account runs out: the next turn would spend the reserve the order keeps.
   if (facts.trigger === "turn-end" && facts.accountDue === true) return handoff("account");
@@ -215,7 +236,7 @@ export function handoffAtTurnEnd(facts: Omit<HandoffFacts, "trigger">): HandoffD
 
 /**
  * Claude's auto-compact point less the margin: past it a turn's tool calls are refused and the
- * session's own background work no longer holds a size handoff. Absent when Claude reports no
+ * session's own background work holds a size handoff only for a time. Absent when Claude reports no
  * compact point or the margin is 0 (never refuse). A margin not set is the default one.
  */
 export function handoffHardLine(
@@ -227,19 +248,32 @@ export function handoffHardLine(
   return compactAtTokens - refuseMarginTokens;
 }
 
+/** What decides whether background work holds a size handoff. */
+export interface SizeHandoffHold {
+  readonly usedTokens: number;
+  readonly hardLine: number | undefined;
+  readonly nowMs: number;
+  /** {@link HandoffFacts.backgroundUntilMs} */
+  readonly backgroundUntilMs: number | undefined;
+}
+
+/** No line known counts as past it: nothing else would end a wait for work that never ends. */
+const pastHardLine = ({ usedTokens, hardLine }: SizeHandoffHold) =>
+  hardLine === undefined || usedTokens >= hardLine;
+
 /**
  * Whether `blocker` still holds a due size handoff (issue 877). A landing child result never does
- * (it arrives in the same thread); the session's own background work ends with it, so it holds only
- * below the hard line, where waiting does not grow the thread. Everything else always holds.
+ * (it arrives in the same thread). The session's own background work ends with the session, so it
+ * holds: below the hard line for as long as it runs, past it until `backgroundUntilMs`.
  */
-export function sizeHandoffHolds(
-  blocker: HandoffBlocker,
-  usedTokens: number,
-  hardLine: number | undefined,
-): boolean {
+export function sizeHandoffHolds(blocker: HandoffBlocker, hold: SizeHandoffHold): boolean {
   if (blocker.kind === "child-result-waiting") return false;
-  if (blocker.kind === "background-work") return hardLine !== undefined && usedTokens < hardLine;
-  return true;
+  if (blocker.kind !== "background-work") return true;
+  return (
+    !pastHardLine(hold) ||
+    hold.backgroundUntilMs === undefined ||
+    hold.nowMs < hold.backgroundUntilMs
+  );
 }
 
 /** What a tool call gets in a turn whose end hands off for size (`handoffSizeGuard`). */
@@ -257,7 +291,7 @@ const kilo = (tokens: number) => `${Math.round(tokens / 1000)}K`;
 /**
  * One tool call in a turn past the size backstop: a wrap-up note, and past the hard line a refusal
  * unless it writes the agent's own state. The caller asks only when the turn's end hands off for
- * size (`handoffAtTurnEnd`), so a thread whose handoff waits or cannot run is never refused. Pure:
+ * size, at once or after a limited wait for background work (`handoffAtTurnEnd`). Pure:
  * the hook running twice for one call gets the same answer.
  */
 export function handoffSizeGuard(input: {

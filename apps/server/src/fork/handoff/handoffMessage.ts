@@ -168,7 +168,7 @@ export function handoffMessageText(input: {
     ...(input.pauseNote === undefined ? [] : [`Clean pause: ${input.pauseNote}`]),
     ...(input.passed ?? []).map((blocker) =>
       blocker.kind === "background-work"
-        ? `Not waited for: background work ${blocker.detail}. It ended with the old session; start it again if it is still needed.`
+        ? `No longer waited for: background work ${blocker.detail}. It belonged to the old session, which has ended, and will not report here: check what it got done, and start it again if it is still needed.`
         : `Not waited for: ${blocker.kind === "child-result-waiting" ? "a child result still landing; it arrives in this thread" : blocker.kind}.`,
     ),
     ...(input.stoppedAtLimit === undefined

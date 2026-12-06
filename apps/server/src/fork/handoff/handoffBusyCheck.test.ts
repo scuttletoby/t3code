@@ -15,8 +15,10 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
   ThreadId,
 } from "@t3tools/contracts";
+import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -30,14 +32,17 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import { ClaudeProviderCapabilitiesV2 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectOutbox from "../../orchestration-v2/EffectOutbox.ts";
+import * as EffectWorker from "../../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import * as EventStore from "../../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "../../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import { dispatchHandoff, type HandoffDispatchCommand } from "./handoffDispatch.ts";
 import { HANDOFF_LOUD_SUFFIX, handoffWriteIds } from "./handoffFacts.ts";
@@ -621,4 +626,145 @@ it.effect.each(["message"] as const)(
       assert.equal(next.providerThreadId, first.providerThreadId);
       assert.deepEqual(handoffRuns(yield* runs(threadId)), []);
     }).pipe(Effect.provide(layerTest)),
+);
+
+/** A Claude session (one process per thread) that runs background work while `work.running`. */
+const claudeAdapter = (cwd: string, work: { running: boolean }) => {
+  const claude = ProviderInstanceId.make("claudeAgent");
+  const driver = ProviderDriverKind.make("claudeAgent");
+  return {
+    instanceId: claude,
+    driver,
+    getCapabilities: () => Effect.succeed(ClaudeProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+    openSession: ({ providerSessionId }) =>
+      DateTime.now.pipe(
+        Effect.map((now) => ({
+          instanceId: claude,
+          driver,
+          providerSessionId,
+          providerSession: {
+            id: providerSessionId,
+            driver,
+            providerInstanceId: claude,
+            status: "ready" as const,
+            cwd,
+            model: "claude-opus-5-5",
+            capabilities: ClaudeProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          events: Stream.never,
+          backgroundTasksEndWithProcess: true as const,
+          hasPendingBackgroundWork: Effect.sync(() => work.running),
+          ensureThread: ({ threadId }) =>
+            Effect.succeed({
+              id: ProviderThreadId.make(`provider-thread:${providerSessionId}`),
+              driver,
+              providerInstanceId: claude,
+              providerSessionId,
+              appThreadId: threadId,
+              ownerNodeId: null,
+              nativeThreadRef: { driver, nativeId: "native", strength: "strong" as const },
+              nativeConversationHeadRef: null,
+              status: "idle" as const,
+              firstRunOrdinal: null,
+              lastRunOrdinal: null,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+            }),
+          resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+          startTurn: () => Effect.void,
+          steerTurn: () => Effect.die("unused"),
+          interruptTurn: () => Effect.void,
+          respondToRuntimeRequest: () => Effect.die("unused"),
+          readThreadSnapshot: () => Effect.die("unused"),
+          rollbackThread: () => Effect.die("unused"),
+          forkThread: () => Effect.die("unused"),
+        })),
+      ),
+  } as ProviderAdapter.ProviderAdapterV2["Service"];
+};
+
+it.effect.each(["the work ends by itself", "its wait is over"] as const)(
+  "a handoff beside the old session's background work is refused, then lands once %s",
+  (then) =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("handoff-background-work");
+      const work = { running: true };
+      const claude = claudeAdapter(cwd, work);
+      const layerClaude = Layer.mergeAll(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provide(layerDatabase),
+        ),
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "handoff-background-work" },
+          ProviderAdapterRegistry.layerFromAdapters([claude]),
+          { databaseLayer: layerDatabase, runEffectWorker: false },
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const threadId = ThreadId.make("thread:handoff-background-work");
+        const selection = { instanceId: claude.instanceId, model: "claude-opus-5-5" };
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`create:${threadId}`),
+          threadId,
+          projectId: ProjectId.make("project:handoff"),
+          title: threadId,
+          modelSelection: selection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* send(threadId, "first");
+        yield* worker.drain();
+        const before = yield* orchestrator.getThreadProjection(threadId);
+        const first = before.runs[0]!;
+        const now = yield* DateTime.now;
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [
+            {
+              id: EventId.make("event:first:completed"),
+              type: "run.updated",
+              threadId,
+              runId: first.id,
+              occurredAt: now,
+              payload: { ...first, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        const old = before.providerSessions[0]!.id;
+        const handoff = { ...handoffCommand(threadId, first.id), modelSelection: selection };
+        const refused = yield* dispatchHandoff(handoff);
+        assert.deepInclude(refused, { type: "refused", endedWork: false });
+        assert.include(
+          typeof refused === "object" && refused.type === "refused" ? refused.detail : "",
+          "still running background agents or commands",
+        );
+        assert.isTrue(yield* sessions.isLive(old));
+        // Upstream answers a repeat of the refused command with its stored refusal: the same
+        // handoff must still land afterwards.
+        if (then === "the work ends by itself") work.running = false;
+        assert.equal(
+          yield* dispatchHandoff(handoff, undefined, then === "its wait is over"),
+          "sent",
+        );
+        assert.equal(yield* sessions.isLive(old), then === "the work ends by itself");
+        assert.equal(yield* dispatchHandoff(handoff), "dropped");
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(handoffRuns(after.runs).length, 1);
+        assert.notEqual(after.runs.at(-1)?.providerThreadId, first.providerThreadId);
+      }).pipe(Effect.provide(layerClaude));
+    }),
 );

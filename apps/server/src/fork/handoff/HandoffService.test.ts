@@ -18,6 +18,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
@@ -45,6 +46,8 @@ import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService
 import { Waits } from "../../waits/WaitWorker.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
+import { ClaudeProviderCapabilitiesV2 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { continuationStartRetryDelayMs } from "../../orchestration-v2/RestartBackgroundNote.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
@@ -89,7 +92,13 @@ import {
 } from "./handoffMessage.ts";
 import { HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
 import { RELAY_COMPLETION_HOLD_MS } from "./handoffShell.ts";
-import { HANDOFF_FALLBACK_SUFFIX, HANDOFF_LOUD_SUFFIX, handoffWriteIds } from "./handoffFacts.ts";
+import {
+  HANDOFF_AGENT_WAIT_MS,
+  HANDOFF_COMMAND_WAIT_MS,
+  HANDOFF_FALLBACK_SUFFIX,
+  HANDOFF_LOUD_SUFFIX,
+  handoffWriteIds,
+} from "./handoffFacts.ts";
 
 /** The token of part 2's fence in a handoff's `text` (random per message). */
 const fenceToken = (text: string | undefined) =>
@@ -166,6 +175,14 @@ const harness = (state: {
   project?: Partial<HandoffSettings> | undefined;
   /** Runs inside the mocked dispatch, after the command is recorded. */
   onDispatch?: (command: OrchestrationV2ServerCommand) => Effect.Effect<void>;
+  /**
+   * The old session's process. While `busy` (its own background work), a fresh start is refused as
+   * the real orchestrator does (`handoffBusyCheck.test.ts`), also every repeat of a refused command
+   * id; `ended` counts the sessions ended. `stuck`: refused whatever the session does.
+   */
+  session?: { busy: boolean; ended: number; stuck?: boolean };
+  /** The full read (the runs) fails; the size guard's cheap read does not. */
+  runsUnread?: boolean;
   /** The relay's view: read as the records show it (default), missing, or failing. */
   view?: "records" | "missing" | "fails";
   /** The server's provider instances (none: the built-in ones, on). */
@@ -290,6 +307,35 @@ const harness = (state: {
         ],
       };
     };
+    const refused = { count: 0 };
+    const countRefused = Effect.sync(() => (refused.count += 1));
+    const rejected = new Set<string>();
+    const refuseBesideWork = (command: OrchestrationV2ServerCommand) =>
+      Effect.suspend((): Effect.Effect<void, Orchestrator.OrchestratorV2Error> => {
+        const { session } = state;
+        if (session === undefined || command.type !== "message.dispatch") return Effect.void;
+        const { commandId, type: commandType } = command;
+        if (rejected.has(commandId)) {
+          return Effect.fail(
+            new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
+              commandId,
+              commandType,
+              detail: "still running background agents",
+            }),
+          );
+        }
+        if (command.freshContext !== true || !(session.busy || session.stuck === true)) {
+          return Effect.void;
+        }
+        rejected.add(commandId);
+        return Effect.fail(
+          new Orchestrator.OrchestratorDispatchError({
+            commandId,
+            commandType,
+            cause: "still running background agents",
+          }),
+        );
+      });
     const settled = new Map<string, Deferred.Deferred<void>>();
     /** Upstream's effect worker settles a row: its waiters wake, with no thread event. */
     const settleEffect = (effectId: string, status: EffectOutbox.OrchestrationEffectStatusV2) =>
@@ -343,6 +389,7 @@ const harness = (state: {
           ),
         dispatch: (command) =>
           Effect.gen(function* () {
+            yield* refuseBesideWork(command).pipe(Effect.tapError(() => countRefused));
             sent.push(command);
             const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
             if (
@@ -382,6 +429,8 @@ const harness = (state: {
         getThreadRecords: (_threadId, fields, options) =>
           Effect.sync(() => {
             reads.count++;
+            if (state.runsUnread === true && (fields as ReadonlyArray<string>).includes("runs"))
+              throw new Error("database is locked");
             if ((fields as ReadonlyArray<string>).includes("attempts")) reads.text++;
             const runIds = options?.turnItemRunIds as ReadonlyArray<string> | undefined;
             return runIds === undefined
@@ -423,6 +472,20 @@ const harness = (state: {
         })),
       }),
       adapterRegistry(() => state.missing ?? new Set()),
+      Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+        get: () =>
+          Effect.succeedSome({
+            hasPendingBackgroundWork: Effect.sync(() => state.session?.busy === true),
+          } as never),
+        releaseUnlessBusy: ({ keepIf }) =>
+          Effect.gen(function* () {
+            if (state.session === undefined || (yield* keepIf ?? Effect.succeed(false)))
+              return false;
+            state.session.busy = false;
+            state.session.ended += 1;
+            return true;
+          }),
+      }),
       state.gate ?? Layer.empty,
       Layer.mock(ProviderRegistry.ProviderRegistry)({
         getProviders: DateTime.now.pipe(
@@ -549,6 +612,7 @@ const harness = (state: {
       });
     return {
       sent,
+      refused,
       emit,
       reads,
       events,
@@ -567,6 +631,53 @@ const harness = (state: {
         service.sizeGuard(threadId, tool, readPath).pipe(Effect.withTracer(tracer)),
     };
   });
+
+/** At `usedTokens`; Claude compacts at 167K (a 200K window), so the hard line is 155K. */
+const sized = (usedTokens: number, compactAt: number | null = 167_000) => {
+  const data = projection({ usedTokens });
+  const [turn] = data.providerTurns;
+  return {
+    ...data,
+    providerTurns: [
+      {
+        ...turn!,
+        tokenUsage: {
+          ...turn!.tokenUsage!,
+          ...(compactAt === null ? {} : { autoCompactThreshold: compactAt }),
+        },
+      },
+    ],
+  };
+};
+
+const sessionId = ProviderSessionId.make("session-1");
+/** `data` with its one Claude session, which runs a background task of `kind` (null: none). */
+const working = (
+  data: OrchestrationV2ThreadProjection,
+  kind: "command" | "subagent" | null,
+): OrchestrationV2ThreadProjection => ({
+  ...data,
+  providerSessions: [
+    {
+      id: sessionId,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: modelSelection.instanceId,
+      status: "ready",
+      cwd: "/project",
+      model: modelSelection.model,
+      capabilities: ClaudeProviderCapabilitiesV2,
+      createdAt: at(),
+      updatedAt: at(),
+      lastError: null,
+    },
+  ],
+  providerThreads: data.providerThreads.map((one) => ({
+    ...one,
+    providerSessionId: sessionId,
+    pendingBackgroundTasks:
+      kind === null ? [] : [{ taskId: "task-1", kind, description: "the long task" }],
+  })),
+});
 
 /** For a test that hangs, not fails, when a check is gone: it ends in milliseconds when right. */
 const SHORT_TIMEOUT_MS = 5_000;
@@ -1082,23 +1193,6 @@ describe("HandoffService", () => {
     describe("the size guard (#877)", () => {
       const bash = { id: "toolu_1", name: "Bash" };
       const write = { id: "toolu_2", name: "Write" };
-      /** At `usedTokens`; Claude compacts at 167K (a 200K window), so the hard line is 155K. */
-      const sized = (usedTokens: number, compactAt: number | null = 167_000) => {
-        const data = projection({ usedTokens });
-        const [turn] = data.providerTurns;
-        return {
-          ...data,
-          providerTurns: [
-            {
-              ...turn!,
-              tokenUsage: {
-                ...turn!.tokenUsage!,
-                ...(compactAt === null ? {} : { autoCompactThreshold: compactAt }),
-              },
-            },
-          ],
-        };
-      };
 
       it.effect("under the size backstop: the call runs, after the cheap read only", () =>
         Effect.gen(function* () {
@@ -1126,6 +1220,44 @@ describe("HandoffService", () => {
             /^Refused: context 160K is past the handoff line \(155K\)/u,
           );
           expect((yield* sizeGuard(write)).kind).toBe("note");
+        }),
+      );
+
+      it.effect("past the hard line with background work: refused, though the handoff waits", () =>
+        Effect.gen(function* () {
+          const { sizeGuard } = yield* harness({
+            data: working(sized(160_000), "command"),
+            settings: on,
+          });
+          expect((yield* sizeGuard(bash)).kind).toBe("hold");
+        }),
+      );
+
+      it.effect("a failed read refuses only where the last one said the turn end hands off", () =>
+        Effect.gen(function* () {
+          const state: Parameters<typeof harness>[0] = {
+            data: sized(160_000),
+            settings: on,
+            runsUnread: true,
+          };
+          const { sizeGuard } = yield* harness(state);
+          // Never read: the thread may have a goal, and would then not hand off.
+          expect((yield* sizeGuard(bash)).kind).toBe("run");
+          state.runsUnread = false;
+          expect((yield* sizeGuard(bash)).kind).toBe("hold");
+          state.runsUnread = true;
+          expect((yield* sizeGuard(bash)).kind).toBe("hold");
+          state.runsUnread = false;
+          state.data = {
+            ...state.data,
+            providerThreads: state.data.providerThreads.map((one) => ({
+              ...one,
+              goal: { status: "active" } as never,
+            })),
+          };
+          expect((yield* sizeGuard(bash)).kind).toBe("run");
+          state.runsUnread = true;
+          expect((yield* sizeGuard(bash)).kind).toBe("run");
         }),
       );
 
@@ -1909,11 +2041,21 @@ describe("HandoffService", () => {
         userMessageId: handoffMessageId,
         status: "failed",
       });
-      // The failed first send is the latest run, so the busy check lets its retry through.
+      // The failed first send is the latest run, so the busy check lets its retry through. A child
+      // result still landing does not drop it, as it did not drop the first send.
       const state = {
         data: {
           ...data,
-          runs: [...data.runs, failed],
+          runs: [
+            run({
+              delegatedCompletion: {
+                disposition: "open",
+                nextGeneration: 2,
+                delivery: { generation: 1, messageId: MessageId.make("due"), taskIds: [] },
+              },
+            }),
+            failed,
+          ],
           messages: [{ ...data.messages[0]!, id: handoffMessageId, text }],
         },
         settings: on as Partial<HandoffSettings>,
@@ -4004,6 +4146,155 @@ describe("HandoffService, agent source", () => {
         }),
     );
   });
+});
+
+describe("HandoffService: background work past the hard line (#877)", () => {
+  const turns = Effect.gen(function* () {
+    for (let i = 0; i < 300; i++) yield* Effect.yieldNow;
+  });
+  /** Time passes in steps of at most a minute; the loop's own work runs after each. */
+  const pass = (ms: number) =>
+    Effect.gen(function* () {
+      for (let left = ms; left > 0; left -= MINUTE_MS) {
+        yield* TestClock.adjust(Math.min(left, MINUTE_MS));
+        yield* turns;
+      }
+    });
+  /** The thread's turn ended at 160K (or `usedTokens`) with `kind` still running. */
+  const endedTurn = (kind: "command" | "subagent" | null, usedTokens = 160_000) =>
+    Effect.gen(function* () {
+      const state = {
+        data: working(sized(usedTokens), kind),
+        settings: { ...on, source: "none" } as Partial<HandoffSettings>,
+        session: { busy: true, ended: 0 } as { busy: boolean; ended: number; stuck?: boolean },
+      };
+      const started = yield* harness(state);
+      yield* Queue.offer(started.events, runUpdated(run()));
+      yield* turns;
+      return { ...started, state };
+    });
+
+  it.effect.each([{ usedTokens: 154_000 }, { usedTokens: 160_000 }])(
+    "at $usedTokens the handoff waits for the work and goes once it ended by itself",
+    ({ usedTokens }) =>
+      Effect.gen(function* () {
+        const { state, events, sent, refused, threadState } = yield* endedTurn(
+          "command",
+          usedTokens,
+        );
+        yield* pass(5 * MINUTE_MS);
+        expect(sent).toEqual([]);
+        expect((yield* threadState()).waitingOn).toMatchObject([{ kind: "background-work" }]);
+        state.session.busy = false;
+        state.data = working(state.data, null);
+        yield* Queue.offer(events, threadChanged(state.data));
+        yield* turns;
+        yield* pass(HANDOFF_SETTLE_MS);
+        expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+        expect(messages(sent)[0]?.text).not.toContain("No longer waited for");
+        expect([state.session.ended, refused.count]).toEqual([0, 0]);
+      }),
+  );
+
+  it.effect.each([
+    { kind: "command", source: "none", waitMs: HANDOFF_COMMAND_WAIT_MS },
+    { kind: "subagent", source: "none", waitMs: HANDOFF_AGENT_WAIT_MS },
+    { kind: "command", source: "agent", waitMs: HANDOFF_COMMAND_WAIT_MS },
+  ] as const)(
+    "a $kind that does not end is ended with the old session after its limit (source $source)",
+    ({ kind, source, waitMs }) =>
+      Effect.gen(function* () {
+        const { state, sent, refused } = yield* endedTurn(kind);
+        state.settings = { ...on, source };
+        yield* pass(waitMs - MINUTE_MS);
+        expect([sent.length, state.session.ended]).toEqual([0, 0]);
+        yield* pass(MINUTE_MS);
+        yield* pass(HANDOFF_SETTLE_MS);
+        expect(writes(sent)).toHaveLength(source === "agent" ? 1 : 0);
+        expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+        expect(messages(sent)[0]?.text).toContain(
+          "No longer waited for: background work the long task.",
+        );
+        expect([state.session.ended, refused.count]).toEqual([1, 0]);
+      }),
+  );
+
+  it.effect("a later turn does not restart the wait; its end hands off once", () =>
+    Effect.gen(function* () {
+      const { state, events, sent } = yield* endedTurn("command");
+      yield* pass(6 * MINUTE_MS);
+      // Someone writes: their turn runs on the old session, and its end decides.
+      const second = run({ id: RunId.make("run-2"), ordinal: 2 });
+      const quiet = state.data;
+      state.data = { ...quiet, runs: [...quiet.runs, { ...second, status: "running" }] };
+      yield* Queue.offer(events, runUpdated({ ...second, status: "running" }));
+      yield* pass(5 * MINUTE_MS);
+      expect([sent.length, state.session.ended]).toEqual([0, 0]);
+      state.data = { ...quiet, runs: [...quiet.runs, second] };
+      yield* Queue.offer(events, runUpdated(second));
+      yield* turns;
+      yield* pass(HANDOFF_SETTLE_MS);
+      yield* pass(60 * MINUTE_MS);
+      expect(messages(sent).map((message) => message.messageId)).toEqual([
+        `handoff:${threadId}:run-2`,
+      ]);
+    }),
+  );
+
+  it.effect("a refused send is tried again each minute, and goes once the session allows it", () =>
+    Effect.gen(function* () {
+      // Work the session has but T3 has no row for: only the orchestrator's refusal tells.
+      const { state, events, sent, refused } = yield* endedTurn(null);
+      yield* pass(HANDOFF_SETTLE_MS);
+      expect([sent.length, refused.count]).toEqual([0, 1]);
+      // Events of the thread do not make it try faster.
+      for (let i = 0; i < 20; i++) yield* Queue.offer(events, threadChanged(state.data));
+      yield* turns;
+      expect(refused.count).toBe(1);
+      state.session.busy = false;
+      yield* pass(MINUTE_MS);
+      yield* pass(10 * MINUTE_MS);
+      expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+      expect(state.session.ended).toBe(0);
+    }),
+  );
+
+  it.effect("work only the refusal shows is ended after the longest wait, and named as such", () =>
+    Effect.gen(function* () {
+      const { state, sent } = yield* endedTurn(null);
+      yield* pass(HANDOFF_AGENT_WAIT_MS);
+      expect([sent.length, state.session.ended]).toEqual([0, 0]);
+      yield* pass(2 * MINUTE_MS);
+      expect(messages(sent)).toHaveLength(1);
+      expect(messages(sent)[0]?.text).toContain("background work T3 has no name for");
+      expect(state.session.ended).toBe(1);
+    }),
+  );
+
+  it.effect("a send refused for good stops after the longest wait, with a notice", () =>
+    Effect.gen(function* () {
+      const { state, sent, refused, ended } = yield* endedTurn(null);
+      state.session = { busy: false, ended: 0, stuck: true };
+      yield* pass(HANDOFF_AGENT_WAIT_MS + 2 * MINUTE_MS);
+      expect(ended.get("HandoffDispatch.noticeNotSent")).toBe(1);
+      const tries = refused.count;
+      yield* pass(60 * MINUTE_MS);
+      expect([sent.length, refused.count - tries, state.session.ended]).toEqual([0, 0, 0]);
+    }),
+  );
+
+  it.effect("a restart after the cut short turn hands off without a new turn end", () =>
+    Effect.gen(function* () {
+      const { sent } = yield* harness({
+        data: sized(160_000),
+        settings: { ...on, source: "none" },
+        restart: { touchedAgoMs: MINUTE_MS },
+      });
+      yield* turns;
+      yield* pass(HANDOFF_SETTLE_MS);
+      expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+    }),
+  );
 });
 
 describe("HandoffService: the idle timer after a restart (#877)", () => {

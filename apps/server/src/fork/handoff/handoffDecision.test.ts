@@ -150,28 +150,40 @@ describe("handoffDecision: what a size handoff goes past", () => {
     });
   });
 
-  it("waits on the session's background work below the hard line, goes past it from there", () => {
-    expect(
-      handoffDecision(facts({ ...line, usedTokens: 154_999, blockers: [background] })),
-    ).toEqual({ kind: "wait", blockers: [background] });
-    expect(
-      handoffDecision(facts({ ...line, usedTokens: 155_000, blockers: [background] })),
-    ).toEqual({ kind: "handoff", reason: "size", ...IDS, passed: [background] });
-    // No compact point known, or a 0 margin: no hard line, so nothing bounds the wait; it goes past.
-    expect(handoffDecision(facts({ blockers: [background] }))).toMatchObject({
+  it("waits on the session's background work: below the hard line without end, from there until its limit", () => {
+    const at = (over: Partial<HandoffFacts>) =>
+      handoffDecision(facts({ ...line, blockers: [background], ...over }));
+    const untilMs = NOW + MINUTE;
+    const over = { backgroundUntilMs: NOW };
+    expect(at({ usedTokens: 154_999, ...over })).toEqual({ kind: "wait", blockers: [background] });
+    expect(at({ usedTokens: 155_000, backgroundUntilMs: untilMs })).toEqual({
+      kind: "wait",
+      blockers: [background],
+      untilMs,
+    });
+    expect(at({ usedTokens: 155_000, ...over })).toEqual({
       kind: "handoff",
+      reason: "size",
+      ...IDS,
       passed: [background],
     });
-    expect(
-      handoffDecision(facts({ ...line, refuseMarginTokens: 0, blockers: [background] })),
-    ).toMatchObject({ kind: "handoff", passed: [background] });
+    // No compact point known, or a 0 margin: no hard line, so the limit alone bounds the wait.
+    for (const none of [{ compactAtTokens: undefined }, { refuseMarginTokens: 0 }]) {
+      expect(at({ ...none, backgroundUntilMs: untilMs })).toMatchObject({ kind: "wait", untilMs });
+      expect(at({ ...none, ...over })).toMatchObject({ kind: "handoff", passed: [background] });
+    }
   });
 
   it("still waits on a run, a request, a fork or merge and a goal, past the hard line too", () => {
     const run: HandoffBlocker = { kind: "run-active" };
     expect(
       handoffDecision(
-        facts({ ...line, usedTokens: 166_000, blockers: [run, landing, background] }),
+        facts({
+          ...line,
+          usedTokens: 166_000,
+          blockers: [run, landing, background],
+          backgroundUntilMs: NOW,
+        }),
       ),
     ).toEqual({ kind: "wait", blockers: [run] });
   });
