@@ -10248,6 +10248,8 @@ def owner_marker(why, cmd, cwd, env, use_id=None):
 
 
 def redact(s):
+    # GitHub's newer ghs_APPID_JWT, to the end of its third part
+    s = re.sub(r'(gh[pousr]_)(?:[A-Za-z0-9]+_)?eyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){0,2}', r'\1***', s)
     s = re.sub(r'(gh[pousr]_|github_pat_)[A-Za-z0-9_]+', r'\1***', s)
     s = re.sub(r'(?i)(bearer\s+|token[=:\s]+)\S+', r'\1***', s)
     return s[:300]

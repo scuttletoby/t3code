@@ -168,20 +168,20 @@ class Scrub(unittest.TestCase):
         return out.getvalue()
 
     def test_token_split_at_every_point(self):
-        text = b'x' * 700 + b'token=' + kf.TOKEN.encode() + b' end ' + b'y' * 900
-        for cut in range(0, len(text), 7):
-            got = self.scrub([text[:cut], text[cut:]])
-            self.assertNotIn(kf.TOKEN.encode(), got, cut)
-            self.assertNotIn(kf.TOKEN.encode()[4:20], got, cut)
-            self.assertEqual(got.count(b'[redacted]'), 1, cut)
-        got = self.scrub([bytes([b]) for b in text])
-        self.assertEqual(got, text.replace(kf.TOKEN.encode(), b'[redacted]'))
+        # more than HOLD_BACK after the token, so it goes out before the last chunk
+        for token in (kf.TOKEN, kf.LONG_TOKEN):
+            text = b'x' * 700 + b'token=' + token.encode() + b' end ' + b'y' * (run.HOLD_BACK + 400)
+            want = text.replace(token.encode(), b'[redacted]')
+            for cut in range(0, len(text), 7):
+                self.assertEqual(self.scrub([text[:cut], text[cut:]], token), want, cut)
+            self.assertEqual(self.scrub([bytes([b]) for b in text], token), want)
 
     def test_other_token_shapes(self):
         for secret in (b'ghp_' + b'a' * 36, b'github_pat_' + b'b' * 70, b'gho_' + b'c' * 30,
-                       b'-----BEGIN RSA PRIVATE KEY-----'):
-            got = self.scrub([b'q' * 600 + secret[:9], secret[9:] + b'\n'])
-            self.assertNotIn(secret, got)
+                       b'-----BEGIN RSA PRIVATE KEY-----', kf.LONG_TOKEN.encode()):
+            pad = b'q' * (run.HOLD_BACK + 88) + b' '
+            for cut in (9, len(secret) - 9):
+                self.assertNotIn(secret[-9:], self.scrub([pad + secret[:cut], secret[cut:] + b'\n']), cut)
 
 
 if __name__ == '__main__':

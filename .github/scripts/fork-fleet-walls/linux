@@ -106,7 +106,9 @@ SSH_COMMENT = 64   # characters at most
 PUBLIC_MAX = 1 << 20   # a file larger than this is not read as public
 # A shell script, by its #! (a_script): a shell's name, alone or after env.
 SHELLS = re.compile(r'(?:ba|da|z|k|mk|a)?sh')
-TOKEN_SHAPE = re.compile(r'(?<![A-Za-z0-9_])(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|'
+# gh?_ and 20 or more letters and digits, or GitHub's newer ghs_APPID_JWT
+TOKEN_SHAPE = re.compile(r'(?<![A-Za-z0-9_])(gh[pousr]_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]+_eyJ[A-Za-z0-9_-]{8,}|'
+                         r'github_pat_[A-Za-z0-9_]{20,}|'
                          r'glpat-[A-Za-z0-9_-]{20,}|xox[abeprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|'
                          r'AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{40,}|'
                          r'sk-(?:ant|proj)-[A-Za-z0-9_-]{20,})|-----BEGIN [A-Z ]*PRIVATE KEY-----')

@@ -622,7 +622,7 @@ personal = {
     "home folder": r"/home/|/Users/|~/",
     "IPv4 address": r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b",
     "VM id": r"\b(?:VM|vm|qm \w+) ?\d{2,}\b",
-    "token or key": r"gh[pousr]_[A-Za-z0-9]{10,}|github_pat_|BEGIN [A-Z ]*PRIVATE KEY",
+    "token or key": r"gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_|BEGIN [A-Z ]*PRIVATE KEY",
     "email address": r"[\w.+-]+@[\w-]+\.[\w.]+",
     "ruleset id": r"rulesets/\d+",
 }

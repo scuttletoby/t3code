@@ -8,6 +8,9 @@ sys.path.insert(0, os.path.join(KIT, 'lib'))
 from ghapps import common as c  # noqa: E402
 
 TOKEN = 'ghs_' + 'T0kEn' * 7 + 'x'          # what the fake gh-mint hands out
+# Made up, in the form of GitHub's newer installation tokens, ghs_APPID_JWT: 520 characters, two dots, "-" and "_".
+LONG_PARTS = ('eyJ' + 'hEad' * 8, 'eyJ' + 'b0-Dy' * 20, 's1_G-n' * 61 + 'zzzz')
+LONG_TOKEN = 'gh' + 's_1234567_' + '.'.join(LONG_PARTS)
 AGENT_IDS = (os.getuid() + 54321, os.getgid() + 54321)
 SAVED = {}
 

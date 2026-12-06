@@ -106,6 +106,44 @@ class Mint(unittest.TestCase):
         self.assertIn('ok: app demo', err)
         self.assertNotIn('nnnnnnnn', err)
 
+    def test_long_token_goes_through_mint_cache_and_run(self):
+        """Issue #1772: GitHub's newer tokens have about 520 characters and two dots; the old limit was 255."""
+        size = len(kf.LONG_TOKEN)
+        self.assertTrue(500 < size < 540 and kf.LONG_TOKEN.count('.') == 2, size)
+        FakeAPI.answer = lambda m, p: good(m, p, token=kf.LONG_TOKEN)
+        for _ in range(2):   # minted, then from the cache
+            code, out, err = self.main('--app', 'demo')
+            self.assertEqual((code, out), (0, kf.LONG_TOKEN + '\n'), err)
+        self.assertEqual(len(FakeAPI.calls), 1)
+        code, out, err = self.main('--app', 'demo', '--check')
+        self.assertEqual((code, out), (0, ''), err)
+        self.host.write_gh('import os, sys\nt = os.environ["GH_TOKEN"]\nprint(len(t), "<" + t + ">")\n'
+                           'print("push to https://x:" + t + "@github.com/o/r failed.", file=sys.stderr)\n')
+        proc = kf.drive(self.host, 'run', ['--app', 'demo', '--repo', 'octo/demo', '--', 'gh', 'pr', 'list'],
+                        token=kf.LONG_TOKEN)
+        self.assertEqual((proc.returncode, proc.stdout), (0, b'%d <[redacted]>\n' % size), proc.stderr)
+        self.assertIn(b'https://x:[redacted]@github.com/o/r failed.', proc.stderr)
+
+    def test_refusal_says_whether_the_token_or_the_expiry_was_wrong(self):
+        token = 'ghs_' + 'n' * 36
+        soon = iso(time.time() + 3600)
+        for body, said, unsaid in (
+                ({'expires_at': soon}, 'no token', 'expiry'),
+                ({'token': '', 'expires_at': soon}, 'no token', 'expiry'),
+                ({'token': 'n' * (c.TOKEN_MAX + 1), 'expires_at': soon}, f'a token of {c.TOKEN_MAX + 1} characters',
+                 'expiry'),
+                ({'token': token + ' n', 'expires_at': soon}, 'a token of 42 characters', 'expiry'),
+                ({'token': token}, 'no usable expiry time (its token has 40 characters)', 'a token of'),
+                ({}, 'no token and no usable expiry time', 'characters')):
+            with self.subTest(said=said):
+                FakeAPI.answer = lambda m, p: (201, dict(body, repositories=[{'full_name': 'octo/demo'}]), {})
+                code, out, err = self.main('--app', 'demo')
+                self.assertEqual((code, out), (1, ''), err)
+                self.assertIn(said, err)
+                self.assertNotIn(unsaid, err)
+                self.assertNotIn('nnnn', err)
+                self.assertFalse(os.path.exists(self.host.path(f'{c.CACHE}/demo.token')))
+
     def test_cache_that_is_old_corrupt_shared_or_for_another_app_is_not_used(self):
         cache = self.host.path(f'{c.CACHE}/demo.token')
         entries = [{'token': 'ghs_' + 'o' * 36, 'expires_at': time.time() + 600, 'app_id': 11,

@@ -16,7 +16,7 @@ from . import common as c, policy
 from .common import Refused
 
 STDIN_LIMIT = 25 * 1024 * 1024
-HOLD_BACK = 512          # bytes kept back between output chunks, longer than any token, so none is split
+HOLD_BACK = c.TOKEN_MAX  # bytes kept back between output chunks, as long as the longest token, so none is split
 SECRET_B = re.compile(c.SECRET_RE.pattern.encode())
 
 
@@ -38,7 +38,7 @@ def get_token(app):
     token = proc.stdout.decode('ascii', 'replace').strip()
     err = c.redact(proc.stderr.decode('utf-8', 'replace'), token).strip()
     if proc.returncode != 0 or not c.TOKEN_RE.match(token):
-        raise Refused(err or f'app {app["name"]}: gh-mint gave no token')
+        raise Refused(err or f'app {app["name"]}: gh-mint gave no usable token ({len(token)} characters)')
     return token
 
 
@@ -142,7 +142,7 @@ class Scrubber:
         if cut <= 0:
             return
         # never cut through the token or a token-like match; one that starts before the cut is whole in the buffer,
-        # because HOLD_BACK is longer than any token
+        # because no token is longer than HOLD_BACK
         spans = [(m.start(), m.end()) for m in SECRET_B.finditer(self.buf)]
         i = self.buf.find(self.token)
         while i >= 0:

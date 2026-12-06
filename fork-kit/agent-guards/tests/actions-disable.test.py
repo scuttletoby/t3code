@@ -1549,6 +1549,11 @@ class GuardTest(Case):
         self.pipe(self.event('ls'), {'HOME': home})   # what passes writes nothing
         with open(log) as f:
             self.assertEqual(len(f.read().splitlines()), 2)
+        for token in ('ghp_' + 'a1B2' * 9, 'ghs_1234567_' + 'eyJhEad' * 5 + '.eyJb0-Dy.s1_G-n'):   # made up
+            self.pipe(self.event(f'echo {token} && gh workflow disable 1'), {'HOME': home})
+            with open(log) as f:
+                cmd = json.loads(f.read().splitlines()[-1].split(' ', 1)[1])['cmd']
+            self.assertIn(f'echo {token[:4]}*** && gh workflow', cmd)
         blocked = os.path.join(self.dir, 'nolog')
         os.makedirs(blocked)
         with open(os.path.join(blocked, '.local'), 'w') as f:   # the log folder cannot be made

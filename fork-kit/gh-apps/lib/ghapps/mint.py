@@ -125,8 +125,17 @@ def mint(app):
         expires = dt.datetime.fromisoformat(str(out['expires_at']).replace('Z', '+00:00')).timestamp()
     except Exception:
         expires = None
-    if not isinstance(token, str) or not c.TOKEN_RE.match(token) or expires is None:
-        raise Refused(f'app {app["name"]}: GitHub answered without a usable token or expiry')
+    problems = []   # the token's length helps to see what is wrong; its text is never shown
+    if not isinstance(token, str) or not token:
+        problems.append('no token')
+    elif not c.TOKEN_RE.match(token):
+        problems.append(f'a token of {len(token)} characters that is not in the form this kit takes (20 to '
+                        f'{c.TOKEN_MAX} letters, digits, "_", "." and "-")')
+    if expires is None:
+        size = f' (its token has {len(token)} characters)' if not problems else ''
+        problems.append(f'no usable expiry time{size}')
+    if problems:
+        raise Refused(f'app {app["name"]}: GitHub answered with {" and ".join(problems)}')
     repos = out.get('repositories')
     if not (isinstance(repos, list) and len(repos) == 1 and isinstance(repos[0], dict)
             and str(repos[0].get('full_name', '')).lower() == app['repo'].lower()):
