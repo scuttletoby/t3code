@@ -2799,6 +2799,9 @@ class Autostep(Base):
         self.assertIn('conflicts with its base', b)
         self.assertIn('merge-tree --write-tree --merge-base=', b)   # the replay, never a plain merge
         self.assertIn('fork-follow/pre-', b)
+        self.assertIn('backup/main-pre-', b)   # a landing's backup tag is a fork point candidate too
+        self.assertIn('--force-with-lease=refs/heads/<branch>:', b)
+        self.assertIn('Do NOT merge', b)
 
     def test_a_clean_lens_on_a_green_mergeable_head_adds_the_ready_label_once(self):
         self.w.prs[7] = green()
