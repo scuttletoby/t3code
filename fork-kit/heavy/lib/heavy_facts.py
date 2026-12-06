@@ -68,11 +68,8 @@ the units the server's slot gate learns from; a terminal, the preview browser or
 that is surely gone becomes one finished run of its kind, and each agent kind then costs what the server's agent
 learning gives for its own runs (capacity_rule.learned_agent_mb, the same cases as agent-learning.json): the start
 cost until 10 runs, never above 4x it; a run read over less than 30 s only raises it. A live agent scope owes its
-unit's kind (none named: a writer). One with a heavy that waits in this user's queue (a live waiting ticket's pid is in
-its scope) and no visible work beside it (only_waits) is marked `waiting`: the rule's job floor then counts only part
-of what such agents owe (#1762). The mark proves that one process waits, not that the agent cannot grow. Other users'
-agents cost the start cost, never a learned one. A missing, broken, older or newer file is no runs (the start cost); a
-busy file lock skips learning once.
+unit's kind (none named: a writer). Other users' agents cost the start cost, never a learned one. A missing, broken,
+older or newer file is no runs (the start cost); a busy file lock skips learning once.
 """
 import datetime, errno, fcntl, fnmatch, hashlib, json, math, os, pwd, re, select, signal, stat, subprocess, sys, time
 
@@ -1001,48 +998,6 @@ def scope_pids(folder):
     return pids
 
 
-def only_waits(waiters, pids):
-    """#1762: whether a heavy that waits in the queue (waiters: their pids) is among a scope's processes (pids) and no
-    other work visibly started there since: every process that started no earlier than the first such heavy is one of
-    them, a parent or a child (at any depth) of one, or reads their output through a pipe (`heavy ... | tail`). A
-    process from before them (the agent, its helper servers, but also a command it left running) is no sign, so True
-    is no proof that the agent cannot grow. In doubt (a process that cannot be read or has just ended) False."""
-    heavys = waiters & pids
-    if not heavys:
-        return False
-    parent, start = {}, {}
-    try:
-        for p in pids:
-            words = _read(f'/proc/{p}/stat').rpartition(')')[2].split()     # the name before it may hold anything
-            parent[p], start[p] = words[1], int(words[19])
-    except (OSError, ValueError, IndexError):
-        return False
-
-    def links(p, *fds):
-        out = set()
-        for fd in fds:
-            try:
-                out.add(os.readlink(f'{ROOT}/proc/{p}/fd/{fd}'))
-            except OSError:
-                pass
-        return {x for x in out if x.startswith('pipe:')}
-    above = set()
-    for p in heavys:
-        while parent.get(p) in parent and parent[p] not in above:
-            p = parent[p]
-            above.add(p)
-    since = min(start[p] for p in heavys)
-    part, rest = set(heavys), {p for p in pids if start[p] >= since} - heavys - above
-    pipes = set().union(*(links(p, 1, 2) for p in heavys))
-    while rest:
-        more = {p for p in rest if parent[p] in part or links(p, 0) & pipes}
-        if not more:
-            return False
-        part, rest = part | more, rest - more
-        pipes = pipes.union(*(links(p, 1, 2) for p in more))
-    return True
-
-
 def _learned_mb(hq, runs, start_mb):
     """Learned MB from one kind's peak runs in peaks.json, matching heavy_queue.reservation() without a slice cap.
     Invalid or out-of-range samples are ignored so a corrupt peaks.json entry never crashes heavy facts."""
@@ -1495,14 +1450,11 @@ def read_machine(rule, where, carry, now):
     unknown_job_mb = None if rule['kinds'][unknown_job].get('plusDeclared') else \
         cr.cost_of(rule, unknown_job, kind_learned(rule, learned, unknown_job, unknown_job), None)['mb']
     pieces, running, waiting, owners, ticketed, empty = [], 0, 0, {}, set(), []
-    waiters = set()                                 # the pids (as text) of the heavys that wait in this user's queue
     for t in tickets(where['queueDir']):
         if isinstance(t.get('scope'), str):
             ticketed.add(t['scope'])
         if t['state'] == 'waiting':
             waiting += 1
-            if type(t.get('pid')) is int:
-                waiters.add(str(t['pid']))
             continue
         running += 1
         scope = t.get('scope')
@@ -1547,17 +1499,12 @@ def read_machine(rule, where, carry, now):
         for s in scopes:
             demand = scope_demand(host, s, empty)
             if demand is not False:
-                pids = scope_pids(s)
-                owners.update(dict.fromkeys(pids, len(pieces)))
+                owners.update(dict.fromkeys(scope_pids(s), len(pieces)))
                 # #882 D5: a unit that names its kind costs that kind's cost (a light agent its learned light cost);
                 # any other agent scope (untagged, shared, a terminal) a writer, the safe side
                 unit = agent_unit(os.path.basename(s))
                 kind = unit[1] if unit and unit[1] in rule['kinds'] else rule['unknownKinds']['other']
                 pieces.append({'kind': kind, 'demandMb': demand})
-                # #1762: the heavy that waits runs in its agent's scope. Only an agent's own scope (a unit that names
-                # its kind): a shared one or a terminal holds other work too, so it owes as before
-                if unit and unit[1] and only_waits(waiters, pids):
-                    pieces[-1]['waiting'] = True
                 agents += 1
                 # Learned only from units that name their kind (the gate's runs), from their real use (anon + shmem
                 # + swap, memory.stat). Never memory.peak: it counts page cache, so one agent that read files learns
@@ -1778,13 +1725,11 @@ def own_piece(readings, group, job):
 def facts_for(readings, group, cwds, job=None):
     """The rule's facts for a piece of the group, as its caller sees them (its own reservations left out, and its
     own heavy job for a job-group ask: own_piece)."""
-    res = [{'mb': r['mb'], 'useMb': r['useMb'] + r['owedMb']} for r in readings['reservations'] if not own(r, cwds)]
+    res = [{'mb': r['mb'], 'useMb': r['useMb'], 'owedMb': r['owedMb']}
+           for r in readings['reservations'] if not own(r, cwds)]
     facts = dict(readings['facts'], boxPsi=readings['boxPsi'][group], reservations=res)
-    if job is not None and group == 'job' and isinstance(facts.get('pieces'), list):
-        # #1762: its job runs already, so what waiting agents owe holds against more work from inside it, also on a
-        # cached reading from just before its admission, which has no piece for it yet
-        facts['pieces'] = [dict(p, waiting=False) if isinstance(p, dict) else p for p in facts['pieces']
-                           if not (isinstance(p, dict) and p.get('scope') == job)]
+    if own_piece(readings, group, job) is not None:
+        facts['pieces'] = [p for p in facts['pieces'] if not (isinstance(p, dict) and p.get('scope') == job)]
     return facts
 
 
@@ -2535,7 +2480,10 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
             # Without a cache folder nothing carries the pressure level from one call to the next: start every call
             # "elevated" (the rule's floors only) so the level never drops straight to ok past the hold-down.
             readings, carry = read_cache(folder, name, now_ms, where['key']) if folder else (None, no_carry())
-            if readings is None or opts.get('--fresh'):
+            # a reading from before the caller's own job was admitted counts that job nowhere: read again
+            job = own_job(slice_name)
+            before_job = readings is not None and job is not None and own_piece(readings, 'job', job) is None
+            if readings is None or before_job or opts.get('--fresh'):
                 readings = read_machine(rule, where, carry, now)
                 readings['pressure'] = {g: cr.level(rule, dict(readings['facts'], boxPsi=readings['boxPsi'][g]),
                                                     (carry or {}).get(g), now_ms)[1] for g in ('agent', 'job')}
@@ -2556,7 +2504,7 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
             readings = dict(readings, facts=dict(readings['facts']), notes=list(readings['notes']))
             readings['notes'] += apply_caps(readings['facts'], caps)
         code, out = answer(rule, readings, opts.get('--kind'), int(opts['--mb']) if '--mb' in opts else None,
-                           (os.getcwd(),), own_job(slice_name))
+                           (os.getcwd(),), job)
     except Exception as e:      # a reading this code did not expect: no answer, never "free"
         print(f'heavy: facts: {e.__class__.__name__}: {e}', file=sys.stderr)
         return EXIT_ERROR
