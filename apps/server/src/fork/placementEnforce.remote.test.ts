@@ -29,6 +29,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -218,6 +219,7 @@ const remoteThrough = (http: HttpClient.HttpClient) =>
             Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
             Layer.mock(ServerEnvironment.ServerEnvironment)({
               getEnvironmentId: Effect.succeed("environment-here" as EnvironmentId),
+              getDescriptor: Effect.succeed(descriptorOf("environment-here", "Here")),
             }),
             Layer.mock(ServerSettingsService.ServerSettingsService)({
               getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
