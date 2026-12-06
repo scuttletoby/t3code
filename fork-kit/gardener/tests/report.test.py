@@ -307,6 +307,8 @@ class Render(unittest.TestCase):
                            *((f'token {t} here', t[6:]) for t in ('ghp_' + 'Ab1' * 12, 'github_pat_' + 'x1' * 20,
                                                                   'sk-' + 'q' * 30, 'xoxb-' + '12-ab' * 4,
                                                                   'AKIA' + 'B7' * 8)),
+                           *(('token ghs_1234567_' + 'eyJhEad' * 5 + '.eyJb0-Dy.s1_G-n here', part)   # ghs_APPID_JWT
+                             for part in ('1234567', 'hEad', 'b0-Dy', 's1_G-n')),
                            ('-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----',
                             'b3BlbnNz')):
             with self.subTest(text=text):
