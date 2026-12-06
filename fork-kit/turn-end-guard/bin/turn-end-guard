@@ -6,8 +6,9 @@ something open has nothing that will wake it again (fork-kit/turn-end-guard/READ
   turn-end-guard status       what a stop of this thread ($T3CODE_THREAD_ID) would get now, without counting it
 
 Acts only for a thread its config (~/.config/turn-end-guard/config.json) registers; every other session stops as
-usual. Never traps a session: its own error lets the stop through with a visible warning, and the same reason blocks
-at most three stops in a row before it lets one through and logs an escalation.
+usual, and so does a Claude Code session started inside the thread's own one. Never traps a session: its own error
+lets the stop through with a visible warning, and the same open items block at most three stops in a row (any items
+five) before one goes through and an escalation is logged.
 """
 import json, os, sys
 
@@ -25,8 +26,7 @@ def main(argv):
     try:
         from turn_end_guard import guard
         if argv == ['status']:
-            out = guard.decide({}, environ, record=False)
-            print(json.dumps(out or {'decision': 'allow'}, indent=2))
+            print(json.dumps(guard.status(environ), indent=2))
             return 0
         event = json.load(sys.stdin)
         out = guard.decide(event if isinstance(event, dict) else {}, environ)

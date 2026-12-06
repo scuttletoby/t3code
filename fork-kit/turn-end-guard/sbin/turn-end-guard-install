@@ -32,10 +32,11 @@ BIN = '/usr/local/bin'
 HOOK = f'{BIN}/turn-end-guard'
 MANAGED_DIR = '/etc/claude-code'                  # Claude Code's managed settings folder on Linux
 DROP_IN = f'{MANAGED_DIR}/managed-settings.d/turn-end-guard.json'
-# Fails open: no thread id (not a T3 session) costs no Python start; a missing hook file is a hook error, not a block.
+# Fails open: no thread id (not a T3 session) costs no Python start; a missing hook file or any Python failure is a
+# hook error (exit 1), never exit 2 (a block).
 COMMAND = ('[ -n "$T3CODE_THREAD_ID" ] || exit 0; '
            f'g={HOOK}; [ -r "$g" ] || {{ echo "turn-end-guard: $g is missing: turn ends are NOT checked" >&2; '
-           'exit 1; }; exec /usr/bin/python3 -IB "$g"')
+           'exit 1; }; /usr/bin/python3 -IB "$g" || exit 1')
 
 
 def drop_in_text():

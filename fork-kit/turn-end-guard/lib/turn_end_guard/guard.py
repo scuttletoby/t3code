@@ -5,7 +5,9 @@ wake that can no longer fire, an open pull request of the project's author that 
 line covers, or a wait of the thread that ended without sending its message. Everything else stops as usual.
 
 Fails open, loudly: an error of the guard itself, or a source it cannot read (gh, the wait list), allows the stop
-and says so in a systemMessage, so no session is ever trapped by the guard.
+and says so in a systemMessage, and a session is never blocked more than STREAK_LIMIT times in a row, so no session
+is ever trapped by the guard. Only the thread's own top-level session is judged: a Claude Code session started from
+inside it (a `claude -p` in one of its shells) inherits the thread id but is let through untouched.
 """
 import datetime, fcntl, hashlib, json, os, re, subprocess, tempfile, time
 
@@ -14,9 +16,16 @@ CONFIG_VERSION = 1
 LIVE_WAIT_STATES = frozenset({'waiting', 'delivering'})
 QUIET_WAIT_STATES = frozenset({'delivered', 'cancelled'})   # a message went out, or the thread cancelled it
 WAKE_KINDS = ('owner', 'agent', 'wait', 'bg', 'thread')
-LOOP_LIMIT = 3              # blocks in a row with one reason, then the stop goes through (escalated)
-GH_TIMEOUT = 1.2            # seconds; the whole hook stays under 3 s
+LOOP_LIMIT = 3              # blocks in a row for the same open items, then the stop goes through (escalated)
+STREAK_LIMIT = 5            # blocks in a row whatever the reason, then the stop goes through (escalated)
+LOOP_STALE = 3600           # a block streak older than this (an interrupted turn) starts again at one
+GH_TIMEOUT = 1.2            # seconds; the whole hook stays well inside the settings entry's 5 s
 WAIT_LIST_TIMEOUT = 1.0
+LOCK_WAIT = 1.3             # longest wait for a state lock; then the stale cache (or no lock) and a warning
+PR_CACHE_MIN = 30           # prCacheSeconds floor: one gh call per 30 s at most, whatever the config says
+BG_SCAN_BUDGET = 0.8        # longest /proc scan for bg: refs; past it the unchecked refs count as live (warned)
+BG_CACHE_SECONDS = 10       # a bg: verdict is reused this long by the next stops
+CLIP = 160                  # longest outside text (ledger item, wait spec) quoted in a reason
 LEDGER_MAX = 256 << 10
 TRANSCRIPT_TAIL = 4 << 20
 CONFIG_MAX = 1 << 20
@@ -46,6 +55,15 @@ class Paths:
     def loop(self, thread):
         return os.path.join(self.state, safe(thread) + '.loop.json')
 
+    def lock(self):
+        return os.path.join(self.state, 'state.lock')
+
+    def registrations(self):
+        return os.path.join(self.state, 'registrations.json')
+
+    def bg_cache(self):
+        return os.path.join(self.state, 'bg-cache.json')
+
     def escalations(self):
         return os.path.join(self.state, 'escalations.log')
 
@@ -57,6 +75,38 @@ def safe(thread):
 
 def expand(path, home):
     return home + path[1:] if path == '~' or path.startswith('~/') else path
+
+
+def clip(text, n=CLIP):
+    """Outside text as one short line for a reason: control characters made spaces, at most n characters."""
+    text = ' '.join(re.sub(r'[\x00-\x1f\x7f]', ' ', str(text)).split())
+    return text if len(text) <= n else text[:n - 1] + '…'
+
+
+class Locked:
+    """flock on a state lock file, waiting at most LOCK_WAIT seconds; .held says whether it was got. A lock is
+    never left behind: flock ends with the process."""
+
+    def __init__(self, path, wait=LOCK_WAIT):
+        self.path, self.wait, self.fd, self.held = path, wait, None, False
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = time.monotonic() + self.wait
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.held = True
+                return self
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return self
+                time.sleep(0.02)
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
+        return False
 
 
 # -- config ----------------------------------------------------------------------------------------------------------
@@ -72,7 +122,7 @@ def load_config(paths, thread):
         return None, []
     except OSError as e:
         return None, [f'cannot read {paths.config} ({e}): whether this thread is registered is unknown']
-    named = thread.encode() in raw
+    named = json.dumps(thread).encode() in raw          # the id as a JSON string, not any substring of the file
     try:
         if len(raw) > CONFIG_MAX:
             raise ValueError('larger than 1 MiB')
@@ -127,7 +177,7 @@ def check_project(name, p, home):
         except re.error as e:
             warns.append(f'project {name!r}: "armPattern" is no regular expression ({e}): arm processes are NOT '
                          'counted')
-    for key, lo, hi in (('prCacheSeconds', 0, 3600), ('silentEndHours', 0, 24 * 30)):
+    for key, lo, hi in (('prCacheSeconds', PR_CACHE_MIN, 3600), ('silentEndHours', 0, 24 * 30)):
         v = p.get(key)
         if v is None:
             continue
@@ -141,20 +191,25 @@ def check_project(name, p, home):
 # -- the ledger ------------------------------------------------------------------------------------------------------
 
 def read_ledger(path):
-    """(text, [(line number, item, [wake])] of the open lines). No ledger yet is an empty one. Lines that are not
-    open checklist items are notes and never block."""
+    """(text, [(line number, item, [wake])] of the open lines, too big). No ledger yet is an empty one. Lines that
+    are not open checklist items are notes and never block. Only the first LEDGER_MAX bytes are read, up to the last
+    whole line, and `too big` says the rest was not checked."""
     try:
         with open(path, 'rb') as f:
-            text = f.read(LEDGER_MAX).decode('utf-8', errors='replace')
+            raw = f.read(LEDGER_MAX + 1)
     except FileNotFoundError:
-        return '', []
+        return '', [], False
+    too_big = len(raw) > LEDGER_MAX
+    if too_big:
+        raw = raw[:LEDGER_MAX].rsplit(b'\n', 1)[0]     # never a line cut in half
+    text = raw.decode('utf-8', errors='replace')
     items = []
     for n, line in enumerate(text.splitlines(), 1):
         m = OPEN_LINE.match(line)
         if m:
             body = m.group(1)
             items.append((n, body.split('|', 1)[0].strip() or '(no text)', WAKE.findall(body)))
-    return text, items
+    return text, items, too_big
 
 
 # -- outside sources -------------------------------------------------------------------------------------------------
@@ -193,22 +248,38 @@ def wait_records(project):
     return [w for w in waits if isinstance(w, dict) and isinstance(w.get('id'), str)], None
 
 
+def read_pr_cache(cache):
+    """(time, [pr number] or None, error) from the cache file, or None when it is missing or not the guard's shape
+    (a hand-edited or foreign file is refetched, never trusted)."""
+    try:
+        with open(cache, encoding='utf-8') as f:
+            c = json.load(f)
+        at, prs, err = c['at'], c['prs'], c.get('error')
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    ok_at = isinstance(at, (int, float)) and not isinstance(at, bool)
+    ok_prs = prs is None or isinstance(prs, list) and all(isinstance(n, int) and not isinstance(n, bool) for n in prs)
+    if not ok_at or not ok_prs or (prs is None and not isinstance(err, str)):
+        return None
+    return float(at), prs, err
+
+
 def open_prs(project, paths, now):
     """([pr number], None) or (None, why unknown). One `gh pr list` per repo and author per prCacheSeconds for every
-    thread of the user (a shared API budget); a failure is cached as long, so a rate limit is not hammered."""
+    thread of the user (a shared API budget); a failure is cached as long, so a rate limit is not hammered. The cache
+    lock is waited for at most LOCK_WAIT seconds; then the last answer is used, however old, with a warning."""
     key = hashlib.sha256(f'{project["repo"]}\0{project["author"]}'.encode()).hexdigest()[:16]
     cache = os.path.join(paths.state, f'pr-cache-{key}.json')
-    os.makedirs(paths.state, mode=0o700, exist_ok=True)
-    fd = os.open(cache + '.lock', os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            with open(cache, encoding='utf-8') as f:
-                c = json.load(f)
-            if 0 <= now - float(c['at']) < project['prCacheSeconds']:
-                return (c['prs'], None) if c.get('prs') is not None else (None, str(c.get('error')) + ' (cached)')
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+    with Locked(cache + '.lock') as lock:
+        now = max(now, time.time())     # after the wait: a cache written meanwhile must not look from the future
+        c = read_pr_cache(cache)
+        if not lock.held:
+            if c is None or c[1] is None:
+                return None, 'another stop holds the pull request cache lock and there is no earlier answer'
+            return c[1], (f'another stop holds the pull request cache lock: the answer from {int(now - c[0])} s ago '
+                          'is used')
+        if c is not None and 0 <= now - c[0] < project['prCacheSeconds']:
+            return (c[1], None) if c[1] is not None else (None, f'gh pr list failed ({c[2]}) (cached)')
         data, err = run_json(['gh', 'pr', 'list', '--repo', project['repo'], '--author', project['author'],
                               '--state', 'open', '--json', 'number', '--limit', '200'], GH_TIMEOUT)
         prs = None
@@ -219,8 +290,6 @@ def open_prs(project, paths, now):
                 err = 'gh printed no list of pull requests'
         write_json(cache, {'at': now, 'prs': prs, 'error': err})
         return prs, (f'gh pr list failed ({err})' if err else None)
-    finally:
-        os.close(fd)
 
 
 def proc_pids(paths):
@@ -246,26 +315,88 @@ def running(paths, pid):
         return False
 
 
-def bg_alive(paths, ref, others):
+class Procs:
+    """The other processes (not the hook's own chain), read at most once per run and only as far as needed: command
+    lines for `bg:` words and armPattern, open files for `bg:` output files. The scan stops after BG_SCAN_BUDGET
+    seconds; `cut` then says it is incomplete."""
+
+    def __init__(self, paths):
+        self.paths, self.deadline, self.cut = paths, None, False
+        self._pids, self._cmd, self._fds = None, {}, None
+
+    def _late(self):
+        if time.monotonic() > self.deadline:
+            self.cut = True
+        return self.cut
+
+    def pids(self):
+        if self._pids is None:
+            self.deadline = time.monotonic() + BG_SCAN_BUDGET
+            mine = my_chain(self.paths)
+            self._pids = [p for p in proc_pids(self.paths) if p not in mine]
+        return self._pids
+
+    def cmdlines(self):
+        for pid in self.pids():
+            if pid not in self._cmd:
+                if self._late():
+                    break
+                self._cmd[pid] = cmdline(self.paths, pid)
+        return [c for c in self._cmd.values() if c]
+
+    def fd_targets(self):
+        if self._fds is None:
+            self._fds = []
+            for pid in self.pids():
+                if self._late():
+                    break
+                try:
+                    fds = os.listdir(f'{self.paths.proc}/{pid}/fd')
+                except OSError:
+                    continue
+                for fd in fds:
+                    try:
+                        self._fds.append(os.readlink(f'{self.paths.proc}/{pid}/fd/{fd}'))
+                    except OSError:
+                        pass
+        return self._fds
+
+
+def bg_alive(paths, ref, procs):
     """A `bg:` ref still running: a PID, or a background task whose output file (…/<ref>.output) a process holds
-    open, or a process whose command line has the ref as a word (a unit or session name)."""
+    open, or a process whose command line has the ref as a word (a unit or session name). None: the scan ran out of
+    time before it found the ref, so it is unknown."""
     if ref.isdigit():
         return running(paths, int(ref))
     word = re.compile(r'(^|[\s/=:])' + re.escape(ref) + r'($|[\s.:])')
-    for pid in others:
-        if len(ref) >= 4 and word.search(cmdline(paths, pid)):
-            return True
-        try:
-            fds = os.listdir(f'{paths.proc}/{pid}/fd')
-        except OSError:
-            continue
-        for fd in fds:
-            try:
-                if os.readlink(f'{paths.proc}/{pid}/fd/{fd}').endswith(f'/{ref}.output'):
-                    return True
-            except OSError:
-                pass
-    return False
+    if len(ref) >= 4 and any(word.search(c) for c in procs.cmdlines()):
+        return True
+    if any(t.endswith(f'/{ref}.output') for t in procs.fd_targets()):
+        return True
+    return None if procs.cut else False
+
+
+def read_bg_cache(paths, now):
+    try:
+        with open(paths.bg_cache(), encoding='utf-8') as f:
+            c = json.load(f)
+        return {k: v[0] for k, v in c.items() if isinstance(v, list) and len(v) == 2 and isinstance(v[0], bool)
+                and isinstance(v[1], (int, float)) and 0 <= now - v[1] < BG_CACHE_SECONDS}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def write_bg_cache(paths, verdicts, now):
+    """Merges this run's verdicts into the short cache; a lost write (two stops at once) only costs a rescan."""
+    try:
+        with open(paths.bg_cache(), encoding='utf-8') as f:
+            c = json.load(f)
+        c = {k: v for k, v in c.items() if isinstance(v, list) and len(v) == 2 and isinstance(v[1], (int, float))
+             and 0 <= now - v[1] < BG_CACHE_SECONDS} if isinstance(c, dict) else {}
+    except (OSError, ValueError, TypeError):
+        c = {}
+    c.update({k: [v, now] for k, v in verdicts.items()})
+    write_json(paths.bg_cache(), c)
 
 
 def result_posted(transcript, ref):
@@ -294,6 +425,52 @@ def my_chain(paths):
     return out
 
 
+def parent(paths, pid):
+    try:
+        with open(f'{paths.proc}/{pid}/stat') as f:
+            return int(f.read().rsplit(')', 1)[1].split()[1])
+    except (OSError, IndexError, ValueError):
+        return 0
+
+
+def environ_of(paths, pid):
+    try:
+        with open(f'{paths.proc}/{pid}/environ', 'rb') as f:
+            return dict(kv.split(b'=', 1) for kv in f.read().split(b'\0') if b'=' in kv)
+    except OSError:
+        return None
+
+
+def is_claude(paths, pid):
+    """A Claude Code process: it names itself `claude` (the native build's comm, and the npm build's process title)."""
+    try:
+        with open(f'{paths.proc}/{pid}/comm') as f:
+            if f.read().strip() == 'claude':
+                return True
+    except OSError:
+        pass
+    return os.path.basename(cmdline(paths, pid).split(' ', 1)[0]) == 'claude'
+
+
+def nested_session(paths, thread):
+    """True when this stop belongs to a Claude Code session started inside the thread's own session (a script's
+    `claude -p` in one of its shells), not to the thread's top-level session. T3 starts the top-level `claude` with
+    T3CODE_THREAD_ID and without CLAUDECODE; Claude Code sets CLAUDECODE=1 for everything it starts. So walking up
+    from the hook through the processes that carry this thread id, the stop is nested when a second `claude` comes
+    up, or when the session's own `claude` has CLAUDECODE=1 (it was started from a Claude Code shell, even if its
+    parent has gone since). No `claude` found (an unusual launcher): judged as the top level."""
+    want, seen, claudes, pid = thread.encode(), set(), [], os.getpid()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        env = environ_of(paths, pid)
+        if env is None or env.get(b'T3CODE_THREAD_ID') != want:
+            break
+        if is_claude(paths, pid):
+            claudes.append(env)
+        pid = parent(paths, pid)
+    return len(claudes) > 1 or bool(claudes) and claudes[0].get(b'CLAUDECODE') == b'1'
+
+
 # -- the decision ----------------------------------------------------------------------------------------------------
 
 def parse_time(text):
@@ -306,15 +483,19 @@ def parse_time(text):
 def describe_wait(w):
     spec = w.get('spec') if isinstance(w.get('spec'), dict) else {}
     what = spec.get('number') and f'#{spec["number"]}' or spec.get('path') or spec.get('unit') or spec.get('name')
-    return ' '.join(str(x) for x in (w.get('kind'), what) if x) or 'wait'
+    return clip(' '.join(str(x) for x in (w.get('kind'), what) if x) or 'wait', 80)
 
 
 def judge(thread, project, paths, event, now):
-    """(blocking items, warnings): each item one line the agent can act on, in a stable order (the loop guard
-    compares reasons)."""
+    """(blocking items, warnings). Each item is (key, text): the text one line the agent can act on, the key what
+    the item is without line numbers or wording that changes while the agent works on it (the loop guard compares
+    the set of keys)."""
     items, warns = [], []
     ledger = paths.ledger(thread)
-    text, lines = read_ledger(ledger)
+    text, lines, too_big = read_ledger(ledger)
+    if too_big:
+        warns.append(f'{ledger} is larger than {LEDGER_MAX >> 10} KiB: lines after that are NOT checked; move done '
+                     'lines and notes out of it')
     waits, wait_err = (None, None)
     need_waits = any(w.lower().startswith('wait:') for _n, _i, ws in lines for w in ws) or 'repo' in project \
         or 'waitListCommand' in project
@@ -323,49 +504,63 @@ def judge(thread, project, paths, event, now):
         if wait_err:
             warns.append(f'waits not checked: {wait_err}')
     by_id = {w['id']: w for w in waits or []}
-    others = None
+    procs = Procs(paths)
+    bg_cached, bg_new, bg_unknown = read_bg_cache(paths, now), {}, []
 
-    def other_pids():
-        nonlocal others
-        if others is None:
-            mine = my_chain(paths)
-            others = [p for p in proc_pids(paths) if p not in mine]
-        return others
+    def bg_verdict(ref):
+        if ref.isdigit():
+            return running(paths, int(ref))
+        if ref in bg_cached:
+            return bg_cached[ref]
+        if ref not in bg_new:
+            bg_new[ref] = bg_alive(paths, ref, procs)
+        return bg_new[ref]
 
     covered_by_ledger = set()
     for n, item, wakes in lines:
+        key, shown = 'ledger\0' + item + '\0' + '\0'.join(sorted(w.lower() for w in wakes)), clip(item)
         if not wakes:
-            items.append(f'ledger line {n} "{item}": no wake')
+            items.append((key, f'ledger line {n} "{shown}": no wake'))
             continue
         dead = []
         for wake in wakes:
             kind, _, ref = wake.partition(':')
             kind = kind.lower()
             if kind not in WAKE_KINDS or (kind != 'owner' and not ref):
-                dead.append(f'"{wake}" is no wake (owner, agent:<name>, wait:<id>, bg:<task>, thread:<id>)')
+                dead.append(f'"{clip(wake, 60)}" is no wake (owner, agent:<name>, wait:<id>, bg:<task>, thread:<id>)')
             elif kind == 'wait':
                 if waits is None:
                     break                       # unknown: never blocks (warned above)
                 w = by_id.get(ref)
                 if w is None:
-                    dead.append(f'wait {ref} is not in the wait list')
+                    dead.append(f'wait {clip(ref, 60)} is not in the wait list')
                 elif w.get('state') not in LIVE_WAIT_STATES:
                     outcome = (w.get('result') or {}).get('outcome') if isinstance(w.get('result'), dict) else None
-                    dead.append(f'wait {ref} already ended ({w.get("state")}{": " + outcome if outcome else ""})')
+                    dead.append(f'wait {clip(ref, 60)} already ended '
+                                f'({clip(w.get("state"), 40)}{": " + clip(outcome, 40) if outcome else ""})')
                 else:
                     break
             elif kind == 'bg':
-                if bg_alive(paths, ref, other_pids()):
-                    break
-                dead.append(f'bg {ref} has ended and its result is in this conversation' if result_posted(
-                    event.get('transcript_path'), ref) else f'bg {ref} is gone and no result reached you')
+                alive = bg_verdict(ref)
+                if alive is None:
+                    bg_unknown.append(ref)
+                if alive is not False:
+                    break                       # running, or not known in time: never blocks (warned below)
+                dead.append(f'bg {clip(ref, 60)} has ended and its result is in this conversation' if result_posted(
+                    event.get('transcript_path'), ref) else f'bg {clip(ref, 60)} is gone and no result reached you')
             else:
-                break                           # owner, agent:, thread: wake the thread from outside
+                break                           # owner, agent:, thread: are taken on trust (README: known limits)
         else:
-            items.append(f'ledger line {n} "{item}": ' + '; '.join(dead))
+            items.append((key, f'ledger line {n} "{shown}": ' + '; '.join(dead)))
             continue
         covered_by_ledger.update(int(x) for x in PR_REF.findall(item))
         covered_by_ledger.update(int(x) for w in wakes for x in PR_REF.findall(w))
+    if bg_unknown:
+        warns.append(f'bg {", ".join(clip(r, 40) for r in bg_unknown[:5])} not checked: the process scan took over '
+                     f'{BG_SCAN_BUDGET} s')
+    verdicts = {k: v for k, v in bg_new.items() if v is not None}
+    if verdicts:
+        write_bg_cache(paths, verdicts, now)
 
     mine_waits = [w for w in waits or [] if w.get('threadId') == thread]
     horizon = now - project['silentEndHours'] * 3600
@@ -377,14 +572,15 @@ def judge(thread, project, paths, event, now):
                       if isinstance(w.get('result'), dict) else None)) if t is not None), None)
         if ended is not None and ended < horizon:
             continue
-        items.append(f'wait {w["id"]} ({describe_wait(w)}) ended without waking you ({state}): its condition was '
-                     f'never reported; check it, then name {w["id"]} in a closed ledger line')
+        wid = clip(w['id'], 60)
+        items.append(('wait\0' + w['id'], f'wait {wid} ({describe_wait(w)}) ended without waking you '
+                      f'({clip(state, 40)}): its condition was never reported; check it, then name {wid} in a closed '
+                      'ledger line'))
 
     if 'repo' in project:
         prs, err = open_prs(project, paths, now)
         if err:
-            warns.append(f'open pull requests not checked: {err}')
-            prs = []
+            warns.append(f'open pull requests: {err}' if prs is not None else f'open pull requests not checked: {err}')
         covered = set(covered_by_ledger)
         for w in mine_waits:
             if w.get('state') in LIVE_WAIT_STATES:
@@ -392,17 +588,21 @@ def judge(thread, project, paths, event, now):
                 if w.get('kind') == 'pr' and isinstance(spec.get('number'), int):
                     covered.add(spec['number'])
                 covered.update(int(x) for x in PR_REF.findall(str(w.get('note') or '')))
-        left = [n for n in prs if n not in covered]
+        left = [n for n in prs or [] if n not in covered]
         if left and project.get('armPattern'):
-            lines_now = [c for c in (cmdline(paths, p) for p in other_pids()) if c]
+            lines_now = procs.cmdlines()
             left = [n for n in left if not any(arm_match(project['armPattern'], n, c) for c in lines_now)]
+            if left and procs.cut:
+                warns.append(f'open pull request(s) {", ".join(f"#{n}" for n in left)} not checked: the process '
+                             f'scan took over {BG_SCAN_BUDGET} s')
+                left = []
         if left and waits is None:
             warns.append(f'open pull request(s) {", ".join(f"#{n}" for n in left)} not checked: the waits are '
                          'unknown')
             left = []
         for n in left:
-            items.append(f'open pull request #{n} of {project["author"]} in {project["repo"]}: no live wait, arm '
-                         'process or ledger line covers it')
+            items.append((f'pr\0{n}', f'open pull request #{n} of {project["author"]} in {project["repo"]}: no live '
+                          'wait, arm process or ledger line covers it'))
     return items, warns
 
 
@@ -437,28 +637,118 @@ def write_json(path, obj):
         raise
 
 
-def loop_step(paths, thread, reason, active):
-    """True when this block may go out; False when the same reason already blocked LOOP_LIMIT times in a row."""
-    path = paths.loop(thread)
-    digest = hashlib.sha256(reason.encode()).hexdigest()
+def read_loop(path):
     try:
         with open(path, encoding='utf-8') as f:
-            prev = json.load(f)
-        same, count = prev.get('digest') == digest, int(prev.get('count') or 0)
+            data = json.load(f)
+        sessions = data.get('sessions')
+        return {k: v for k, v in sessions.items() if isinstance(v, dict)} if isinstance(sessions, dict) else {}
     except (OSError, ValueError, AttributeError, TypeError):
-        same, count = False, 0
-    if active and same and count >= LOOP_LIMIT:
-        write_json(path, {'digest': digest, 'count': 0})
-        return False
-    write_json(path, {'digest': digest, 'count': count + 1 if active and same else 1})
-    return True
+        return {}
 
 
-def clear_loop(paths, thread):
+def save_loop(path, sessions, now):
+    sessions = {k: v for k, v in sessions.items() if isinstance(v.get('at'), (int, float))
+                and 0 <= now - v['at'] < LOOP_STALE}
+    if sessions:
+        write_json(path, {'sessions': sessions})
+    else:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
+def loop_step(paths, thread, session, keys, now):
+    """None when this block may go out; else why the stop goes through instead. Every block of the session counts,
+    with or without stop_hook_active: the same open items (`keys`, no line numbers) block at most LOOP_LIMIT stops
+    in a row, any items at most STREAK_LIMIT; only a let-through stop (or an hour without a block) starts again.
+    Kept per session in the thread's loop file, under the state lock (without it after LOCK_WAIT: a count is never
+    skipped)."""
+    path = paths.loop(thread)
+    fp = hashlib.sha256('\n'.join(sorted(set(keys))).encode()).hexdigest()
+    with Locked(paths.lock()):
+        sessions = read_loop(path)
+        prev = sessions.get(session) or {}
+        try:
+            fresh = 0 <= now - float(prev['at']) < LOOP_STALE
+            same, streak = int(prev['same']), int(prev['streak'])
+        except (KeyError, TypeError, ValueError):
+            fresh, same, streak = False, 0, 0
+        if not fresh:
+            same, streak = 0, 0
+        same = same + 1 if fresh and prev.get('fp') == fp else 1
+        streak += 1
+        if same > LOOP_LIMIT or streak > STREAK_LIMIT:
+            sessions.pop(session, None)
+            save_loop(path, sessions, now)
+            return (f'the same open items blocked this stop {LOOP_LIMIT} times in a row' if same > LOOP_LIMIT else
+                    f'{STREAK_LIMIT} stops in a row were blocked')
+        sessions[session] = {'fp': fp, 'same': same, 'streak': streak, 'at': now}
+        save_loop(path, sessions, now)
+        return None
+
+
+def clear_loop(paths, thread, session, now):
+    path = paths.loop(thread)
+    if not os.path.exists(path):
+        return
+    with Locked(paths.lock()):
+        sessions = read_loop(path)
+        sessions.pop(session, None)
+        save_loop(path, sessions, now)
+
+
+def registered_threads(paths):
+    """The set of thread ids the config registers, or None when it cannot be read (then nothing is compared)."""
     try:
-        os.unlink(paths.loop(thread))
+        with open(paths.config, 'rb') as f:
+            cfg = json.loads(f.read(CONFIG_MAX + 1).decode('utf-8'))
+        threads = cfg.get('threads') or {}
+        return set(threads) if isinstance(threads, dict) else None
     except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, UnicodeDecodeError, AttributeError):
+        return None
+
+
+def read_registrations(paths):
+    try:
+        with open(paths.registrations(), encoding='utf-8') as f:
+            data = json.load(f)
+        threads, changes = data['threads'], data.get('changes') or []
+        if isinstance(threads, list) and all(isinstance(t, str) for t in threads) and isinstance(changes, list):
+            return set(threads), changes
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
+    return None, []
+
+
+def track_registrations(paths, thread, now):
+    """Compares the registered threads with the set seen last time; a change (a thread removed, so its guard is off)
+    is logged in escalations.log and kept for `status`. A message when this very thread was removed. The first run
+    only records the set."""
+    current = registered_threads(paths)
+    if current is None:
+        return None
+    seen, _ = read_registrations(paths)
+    if seen == current:
+        return None
+    with Locked(paths.lock()):
+        seen, changes = read_registrations(paths)          # again under the lock: another stop may have logged it
+        if seen == current:
+            return None
+        stamp = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        added, removed = sorted(current - (seen or set())), sorted((seen or set()) - current)
+        if seen is not None:
+            changes = (changes + [{'at': stamp, 'added': added, 'removed': removed}])[-20:]
+            escalate(paths, thread, '-', f'registered threads changed: added {added or "none"}, removed '
+                                         f'{removed or "none"} (seen by a stop of this thread)')
+        write_json(paths.registrations(), {'threads': sorted(current), 'changes': changes})
+    if seen is not None and thread in removed:
+        return (f'this thread was removed from {paths.config} since the last check: its turn ends are no longer '
+                f'checked (logged in {paths.escalations()})')
+    return None
 
 
 def escalate(paths, thread, project, text):
@@ -479,26 +769,46 @@ def decide(event, environ, paths=None, now=None, record=True):
     if not thread:
         return None
     paths = paths or Paths(environ)
+    now = time.time() if now is None else now
+    removed = track_registrations(paths, thread, now)
     project, warns = load_config(paths, thread)
+    if removed:
+        warns = [removed] + warns
     if project is None:
         return {'systemMessage': f'{NAME}: ' + '; '.join(warns)} if warns else None
-    items, more = judge(thread, project, paths, event, time.time() if now is None else now)
+    if nested_session(paths, thread):
+        return None                             # a session inside the thread's own one: not the orchestrator
+    session = str(event.get('session_id') or '-')
+    found, more = judge(thread, project, paths, event, now)
     warns += more
     note = f'{NAME}: ' + '; '.join(warns) if warns else None
-    if not items:
+    if not found:
         if record:
-            clear_loop(paths, thread)
+            clear_loop(paths, thread, session, now)
         return {'systemMessage': note} if note else None
+    items = [text for _key, text in found]
     reason = reason_text(items, paths.ledger(thread))
-    if record and not loop_step(paths, thread, reason, bool(event.get('stop_hook_active'))):
+    why = loop_step(paths, thread, session, [key for key, _text in found], now) if record else None
+    if why:
         escalate(paths, thread, project['name'], reason)
-        return {'systemMessage': f'{NAME}: ESCALATED: the same open items blocked this stop {LOOP_LIMIT} times in a '
-                                 f'row, so the stop was let through. Nothing will wake this thread for: '
-                                 + '; '.join(items) + f' (logged in {paths.escalations()})'
+        return {'systemMessage': f'{NAME}: ESCALATED: {why}, so the stop was let through. Nothing will wake this '
+                                 'thread for: ' + '; '.join(items) + f' (logged in {paths.escalations()})'
                                  + (f'. Also: {note}' if note else '')}
     out = {'decision': 'block', 'reason': reason}
     if note:
         out['systemMessage'] = note
+    return out
+
+
+def status(environ, paths=None):
+    """What `turn-end-guard status` prints: the verdict a stop would get now (not counted), and the registered
+    threads with their last changes."""
+    paths = paths or Paths(environ)
+    out = decide({}, environ, paths=paths, record=False) or {'decision': 'allow'}
+    threads, changes = read_registrations(paths)
+    out['registeredThreads'] = sorted(registered_threads(paths) or [])
+    if changes:
+        out['registrationChanges'] = changes[-5:]
     return out
 
 

@@ -3,13 +3,17 @@ wait list a JSON file read by cat, real processes for arm and bg refs. No networ
 
   python3 -I -B fork-kit/turn-end-guard/tests/guard.test.py
 """
-import json, os, shutil, subprocess, sys, tempfile, time, unittest
+import fcntl, hashlib, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOOK = os.path.join(KIT, 'bin', 'turn-end-guard')
+sys.path.insert(0, os.path.join(KIT, 'lib'))
+from turn_end_guard import guard  # noqa: E402
+
 THREAD = 'thread-orch-1'
 FAKE_GH = """#!/bin/sh
 echo x >> "$FAKE_GH_CALLS"
+[ -z "$FAKE_GH_SLEEP" ] || sleep "$FAKE_GH_SLEEP"
 [ "${FAKE_GH_EXIT:-0}" = 0 ] || { echo 'API rate limit exceeded' >&2; exit "$FAKE_GH_EXIT"; }
 cat "$FAKE_GH_OUT"
 """
@@ -59,8 +63,10 @@ class Guard(unittest.TestCase):
         with open(os.path.join(self.state, THREAD + '.md'), 'w') as f:
             f.write(text)
 
-    def stop(self, active=False, env=None, transcript=None):
-        event = {'session_id': 's1', 'hook_event_name': 'Stop', 'stop_hook_active': active}
+    def stop(self, active=False, env=None, transcript=None, session='s1'):
+        event = {'session_id': session, 'hook_event_name': 'Stop'}
+        if active is not None:                                  # None: an event without the key
+            event['stop_hook_active'] = active
         if transcript:
             event['transcript_path'] = transcript
         start = time.monotonic()
@@ -81,7 +87,8 @@ class Guard(unittest.TestCase):
                      'createdAt': '2026-12-06T10:00:00Z'}, **extra)
 
     def spawn(self, *argv):
-        p = subprocess.Popen(['sh', '-c', 'sleep 30', *argv])
+        # python itself sleeps (no forked child left behind by kill) and shows argv in its command line
+        p = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(30)', *argv])
         self.addCleanup(lambda: (p.kill(), p.wait()))
         return p
 
@@ -162,6 +169,78 @@ class Guard(unittest.TestCase):
         self.ledger('- [ ] one\n- [ ] two\n')
         self.blocked(active=True)
 
+    def test_a_note_line_added_before_each_stop_cannot_keep_the_loop_guard_off(self):
+        self.ledger('- [ ] stuck item\n')
+        outs = []
+        for i in range(8):
+            outs.append(self.stop(active=i > 0))
+            with open(os.path.join(self.state, THREAD + '.md')) as f:
+                text = f.read()
+            self.ledger('note\n' + text)                       # the item's line number changes every time
+        self.assertEqual([(o or {}).get('decision') for o in outs[:4]], ['block'] * 3 + [None])
+        self.assertIn('ESCALATED', outs[3]['systemMessage'])
+
+    def test_alternating_open_items_are_let_through_after_five_blocks_in_a_row(self):
+        outs = []
+        for i in range(8):
+            self.ledger('- [ ] one\n' if i % 2 else '- [ ] two\n')
+            outs.append(self.stop(active=i > 0))
+        self.assertEqual([(o or {}).get('decision') for o in outs[:6]], ['block'] * 5 + [None])
+        self.assertIn('5 stops in a row were blocked', outs[5]['systemMessage'])
+        with open(os.path.join(self.state, 'escalations.log')) as f:
+            self.assertIn('one', f.read())
+
+    def test_stops_without_stop_hook_active_are_counted_too(self):
+        self.ledger('- [ ] stuck item\n')
+        outs = [self.stop(active=None) for _ in range(4)]
+        self.assertEqual([(o or {}).get('decision') for o in outs], ['block'] * 3 + [None])
+        self.assertIn('ESCALATED', outs[3]['systemMessage'])
+
+    def test_each_session_of_a_thread_has_its_own_loop_count(self):
+        self.ledger('- [ ] stuck item\n')
+        for _ in range(3):
+            self.blocked(active=True)
+        self.blocked(session='s2')                             # another session: its own count starts at one
+        self.assertIn('ESCALATED', self.stop(active=True)['systemMessage'])
+
+    def fake_proc(self, chain):
+        """A /proc of the hook's own process (this test's pid) and the given ancestors [(pid, comm, environ)]."""
+        proc = os.path.join(self.root, 'proc')
+        rows = [(os.getpid(), 'python3', {'T3CODE_THREAD_ID': THREAD, 'CLAUDECODE': '1'})] + chain
+        for i, (pid, comm, env) in enumerate(rows):
+            d = os.path.join(proc, str(pid))
+            os.makedirs(d)
+            ppid = rows[i + 1][0] if i + 1 < len(rows) else 1
+            with open(os.path.join(d, 'stat'), 'w') as f:
+                f.write(f'{pid} ({comm}) S {ppid} 0 0')
+            with open(os.path.join(d, 'comm'), 'w') as f:
+                f.write(comm + '\n')
+            with open(os.path.join(d, 'cmdline'), 'wb') as f:
+                f.write(comm.encode() + b'\0')
+            with open(os.path.join(d, 'environ'), 'wb') as f:
+                f.write(b''.join(f'{k}={v}'.encode() + b'\0' for k, v in env.items()))
+        return proc
+
+    def decide_in(self, proc):
+        self.config(repo=None, author=None)
+        env = {'HOME': self.home, 'T3CODE_THREAD_ID': THREAD}
+        return guard.decide({'session_id': 's1', 'stop_hook_active': False}, env, paths=guard.Paths(env, proc=proc))
+
+    def test_a_claude_session_started_inside_the_thread_is_not_judged(self):
+        self.ledger('- [ ] the orchestrator item\n')
+        top = {'T3CODE_THREAD_ID': THREAD}                    # T3 starts the top-level claude without CLAUDECODE
+        shell = dict(top, CLAUDECODE='1')
+        nested = self.fake_proc([(900, 'sh', shell), (901, 'claude', shell), (902, 'bash', shell),
+                                 (903, 'claude', top), (904, 'node-MainThread', {})])
+        self.assertIsNone(self.decide_in(nested))
+        self.assertFalse(os.path.exists(os.path.join(self.state, THREAD + '.loop.json')), 'no loop count touched')
+        shutil.rmtree(nested)
+        orphan = self.fake_proc([(900, 'sh', shell), (901, 'claude', shell), (905, 'systemd', {})])
+        self.assertIsNone(self.decide_in(orphan), 'a nested claude whose parent shell has gone')
+        shutil.rmtree(orphan)
+        real = self.fake_proc([(900, 'sh', shell), (903, 'claude', top), (904, 'node-MainThread', {})])
+        self.assertEqual(self.decide_in(real)['decision'], 'block', 'the top-level session is judged')
+
     def test_a_crash_fails_open_with_a_visible_warning(self):
         shutil.rmtree(os.path.join(self.home, '.local'), ignore_errors=True)
         os.makedirs(os.path.join(self.home, '.local'))
@@ -216,6 +295,105 @@ class Guard(unittest.TestCase):
         out = self.stop()
         self.assertIn('cannot be used', out['systemMessage'])
         self.assertIsNone(self.stop(env={'T3CODE_THREAD_ID': 'unnamed'}), 'a broken file nags only threads it names')
+
+    def pr_cache(self):
+        key = hashlib.sha256(b'owner/repo\0bot').hexdigest()[:16]
+        return os.path.join(self.state, f'pr-cache-{key}.json')
+
+    def test_stops_at_once_make_one_gh_call_even_with_a_zero_cache_time(self):
+        self.config(prCacheSeconds=0)
+        outs, errors = [], []
+
+        def run():
+            try:
+                outs.append(self.stop(env={'FAKE_GH_SLEEP': '1.1'}))
+            except Exception as e:  # noqa: BLE001 - reported below
+                errors.append(e)
+        runs = [threading.Thread(target=run) for _ in range(4)]
+        for t in runs:
+            t.start()
+        for t in runs:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertIn('"prCacheSeconds" must be a number from 30', outs[0]['systemMessage'])
+        with open(self.calls) as f:
+            self.assertEqual(len(f.readlines()), 1)
+
+    def test_a_held_cache_lock_uses_the_last_answer_with_a_warning(self):
+        self.prs([42])
+        self.blocked()                                         # caches [42]
+        with open(self.pr_cache()) as f:
+            c = json.load(f)
+        c['at'] -= 3600
+        with open(self.pr_cache(), 'w') as f:
+            json.dump(c, f)
+        fd = os.open(self.pr_cache() + '.lock', os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        out = self.stop()
+        self.assertEqual(out['decision'], 'block')
+        self.assertIn('#42', out['reason'])
+        self.assertIn('holds the pull request cache lock', out['systemMessage'])
+
+    def test_a_pr_cache_of_the_wrong_shape_is_fetched_again(self):
+        self.assertIsNone(self.stop())
+        with open(self.pr_cache(), 'w') as f:
+            json.dump({'at': time.time(), 'prs': 'ab', 'error': None}, f)
+        self.assertIsNone(self.stop())
+        with open(self.calls) as f:
+            self.assertEqual(len(f.readlines()), 2)
+
+    def test_a_ledger_over_the_size_cap_warns(self):
+        self.ledger('note\n' * 60000 + '- [ ] late item\n')
+        out = self.stop()
+        self.assertNotIn('decision', out)
+        self.assertIn('larger than 256 KiB', out['systemMessage'])
+
+    def test_removing_a_registered_thread_leaves_a_trace(self):
+        self.assertIsNone(self.stop())                         # the registered set is recorded
+        with open(os.path.join(self.home, '.config', 'turn-end-guard', 'config.json'), 'w') as f:
+            json.dump({'version': 1, 'threads': {}, 'projects': {}}, f)
+        self.ledger('- [ ] x\n')
+        out = self.stop()
+        self.assertIn('this thread was removed', out['systemMessage'])
+        with open(os.path.join(self.state, 'escalations.log')) as f:
+            self.assertIn('registered threads changed', f.read())
+        r = subprocess.run([sys.executable, '-I', '-B', HOOK, 'status'], capture_output=True, text=True,
+                           env=self.env, timeout=20)
+        self.assertEqual(json.loads(r.stdout)['registrationChanges'][-1]['removed'], [THREAD])
+
+    def test_a_broken_config_warns_only_the_exact_thread_id(self):
+        with open(os.path.join(self.home, '.config', 'turn-end-guard', 'config.json'), 'w') as f:
+            f.write('{"version": 1, "threads": {"' + THREAD + '": ')
+        self.assertIsNone(self.stop(env={'T3CODE_THREAD_ID': '1'}), '"1" is in the file, but not as a thread id')
+
+    def test_wait_text_in_a_reason_is_one_short_line(self):
+        self.waits([self.wait('w_cccccccccc', 'thread_stopped', kind='file', spec={'path': '/x\n' + 'y' * 5000})])
+        reason = self.blocked()
+        self.assertLess(len(reason), 1200)
+        self.assertNotIn('/x\n', reason)
+
+    def test_the_bg_scan_is_bounded_and_cached(self):
+        self.config(repo=None, author=None)
+        self.ledger('- [ ] read it | wake: bg:task-gone-1\n')
+        env = {'HOME': self.home, 'T3CODE_THREAD_ID': THREAD}
+        budget = guard.BG_SCAN_BUDGET
+        guard.BG_SCAN_BUDGET = 0
+        try:
+            out = guard.decide({'session_id': 's1'}, env)
+        finally:
+            guard.BG_SCAN_BUDGET = budget
+        self.assertNotIn('decision', out, 'an unfinished scan never blocks')
+        self.assertIn('not checked: the process scan took over', out['systemMessage'])
+        self.assertEqual(guard.decide({'session_id': 's1'}, env)['decision'], 'block')
+        scans = []
+        alive = guard.bg_alive
+        guard.bg_alive = lambda *a: scans.append(a) or alive(*a)
+        try:
+            self.assertEqual(guard.decide({'session_id': 's1'}, env)['decision'], 'block')
+        finally:
+            guard.bg_alive = alive
+        self.assertEqual(scans, [], 'the verdict of a moment ago is reused')
 
     def test_status_shows_the_verdict_without_counting_it(self):
         self.ledger('- [ ] x\n')

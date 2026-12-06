@@ -8,6 +8,13 @@ nothing woke it for hours: a written rule did not stop that; a hook does.
 Linux, Python 3 standard library, `gh` for the pull request check. Every other session (no `T3CODE_THREAD_ID`, or a
 thread the config does not name) stops as usual, without starting Python.
 
+Only the thread's own top-level session is judged. T3 puts `T3CODE_THREAD_ID` into every shell of the thread, so a
+Claude Code session started from one (a script's `claude -p`) inherits it. T3 starts the top-level `claude` with the
+thread id and without `CLAUDECODE`, and Claude Code sets `CLAUDECODE=1` for everything it starts. So the hook walks
+up its own process chain through the processes carrying this thread id: a second `claude` there, or `CLAUDECODE=1`
+in the session's own `claude` (also when its parent shell has gone since), means a nested session. A nested session's
+stop goes through untouched: no checks, no loop count, no ledger.
+
 ## What blocks a stop
 
 1. **A ledger line with no wake.** The thread's ledger is `~/.local/state/turn-end-guard/<thread>.md` (the thread
@@ -36,20 +43,26 @@ thread the config does not name) stops as usual, without starting Python.
    in the last `silentEndHours`. It blocks until a ledger line names the wait id, for example
    `- [x] re-armed after w_abcdefghij stopped`.
 
-The block reason lists every item, numbered, and ends with how to fix each one. It never names a time, so the loop
-guard can compare two of them.
+The block reason lists every item, numbered, and ends with how to fix each one. Text taken from outside (a ledger
+item, a wait's spec or state) is quoted as one line of at most 160 characters.
 
 ## Never trapped
 
-- **Loop guard.** When the same reason has blocked three stops in a row (`stop_hook_active` set), the fourth goes
-  through with a systemMessage starting `turn-end-guard: ESCALATED` and a line in
-  `~/.local/state/turn-end-guard/escalations.log`. A later turn is guarded again.
+- **Loop guard.** Every blocked stop of a session counts, with or without `stop_hook_active`. When the same open
+  items have blocked three stops in a row, or any items five stops in a row, the next stop goes through with a
+  systemMessage starting `turn-end-guard: ESCALATED` and a line in `~/.local/state/turn-end-guard/escalations.log`.
+  "The same open items" is the set of item keys (a ledger item's text and wakes, a pull request number, a wait id),
+  never line numbers or wording, so editing the ledger around an item does not restart the count. A stop that goes
+  through, or an hour without a block, starts the count again; a later turn is guarded again.
 - **Fails open, loudly.** An error of the hook itself lets the stop through with a systemMessage
   (`internal error ... WITHOUT the check. Tell the owner.`) and an escalation line. A source it cannot read (gh down
   or rate-limited, the wait list command missing or failing, a broken config naming this thread) turns off only the
-  check that needs it and says so in a systemMessage; the other checks still run. A missing hook file is a hook error
-  (exit 1), never a block.
-- **Under 3 s.** gh gets 1.2 s and the wait list 1 s; the settings entry's timeout is 5 s.
+  check that needs it and says so in a systemMessage; the other checks still run. A missing hook file, or Python
+  failing in any way, is a hook error (exit 1), never exit 2 (a block).
+- **Bounded time.** The wait list gets 1 s, gh 1.2 s, a state lock at most 1.3 s of waiting (then the last pull
+  request answer, however old, with a warning), the `/proc` scan for `bg:` refs and arm processes 0.8 s (then the
+  refs it did not reach count as live, with a warning). A `bg:` verdict is reused for 10 s. The settings entry's
+  timeout is 5 s.
 
 ## Config
 
@@ -78,13 +91,25 @@ the orchestrator writes when it registers a thread. [config.example.json](config
 | `repo`, `author`  | none    | both or neither: the open pull requests to cover (`gh pr list --author`); without them no pull request is checked                                        |
 | `waitListCommand` | none    | prints the waits as JSON: T3's wait store (`{"waits": [...]}`, in `<T3 home>/userdata/waits.json`) or a list of wait records; a leading `~/` is the home |
 | `armPattern`      | none    | a regular expression a running process's command line matches for one pull request; `{pr}` is its number (without `{pr}` the number must appear too)     |
-| `prCacheSeconds`  | 60      | one `gh pr list` per repo and author this often, for every thread of the user (a failure is cached as long)                                              |
+| `prCacheSeconds`  | 60      | one `gh pr list` per repo and author this often (30 to 3600), for every thread of the user (a failure is cached as long)                                 |
 | `silentEndHours`  | 24      | how far back a silently ended wait still blocks                                                                                                          |
 
 An unknown key or a bad value turns that one setting off with a warning; the rest still guard.
 
-`turn-end-guard status` prints what a stop of this thread would get now, without counting it for the loop guard:
-the orchestrator runs it after registering.
+`turn-end-guard status` prints what a stop of this thread would get now, without counting it for the loop guard,
+plus the registered threads and the last changes to that set: the orchestrator runs it after registering.
+
+**Removing a thread leaves a trace.** The config is the user's own file, so an agent can take its thread out. The
+next stop of any T3 session on the machine compares the registered threads with the set it saw last
+(`registrations.json` in the state folder), logs a change in `escalations.log`, and the removed thread's own stop
+says so in a systemMessage; `status` shows the last changes.
+
+## Known limits
+
+- `owner`, `agent:<name>` and `thread:<id>` wakes are taken on trust: nothing checks that the owner was asked, the
+  agent runs or the other thread will write. A dead one clears its item, also a pull request named as `#<n>`. The
+  no-model watchdog follow-up is where these get checked.
+- A guard at stop time cannot see a `wait:` that dies after the stop; the watchdog follow-up covers that too.
 
 ## General vs project
 
@@ -115,12 +140,17 @@ Then, as the user the orchestrator runs as: write the config (above), register t
 
 - **No config, no ledger yet:** the thread is not registered, or has nothing open; nothing blocks.
 - **A malformed ledger:** bytes that are not UTF-8 are read as replacement characters; lines that are not
-  `- [ ] ...` or `- [x] ...` are notes. Only the first 256 KiB is read.
-- **A malformed config:** a warning, only in the threads whose id appears in the file.
-- **State files** (`<thread>.loop.json`, `pr-cache-*.json`, `escalations.log`) are written whole through a temporary
-  file and a rename; a missing or broken one is read as empty (the loop count starts again at one). The pull request
-  cache is read and refreshed under a lock, so several hooks at once make one gh call.
-- **Run again:** the hook keeps no state but the loop count and the cache; every stop judges afresh.
+  `- [ ] ...` or `- [x] ...` are notes. Only the first 256 KiB is read, up to its last whole line, and a larger
+  ledger gets a visible warning that the rest is not checked.
+- **A malformed config:** a warning, only in the threads whose id appears in the file as a JSON string.
+- **State files** (`<thread>.loop.json`, `pr-cache-*.json`, `bg-cache.json`, `registrations.json`,
+  `escalations.log`) are written whole through a temporary file and a rename; a missing or broken one is read as
+  empty (the loop count starts again at one), and a pull request cache of the wrong shape is fetched again. The loop
+  file keeps one count per session and is changed under a lock, so two sessions of a thread never mix counts; the
+  pull request cache is refreshed under its own lock, so several hooks at once make one gh call. A lock is never
+  left behind (flock ends with the process), and no lock is waited for longer than 1.3 s.
+- **Run again:** the hook keeps no state but the loop counts, the caches and the registered set; every stop judges
+  afresh.
 - **The installer** is the shared one (fork-kit/common/kit_install.py): safe to run again and to stop at any step.
 
 ## Tests
