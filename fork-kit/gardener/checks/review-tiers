@@ -12,6 +12,9 @@ Options (the repository is always the project's own "repo": the report masks and
   branch        the base branch of the merged pull requests (default: the root's origin/HEAD branch, else main)
   days          how far back, in days (default 7, at most 90)
   base          the git ref the project files below are read from (default origin/HEAD, else origin/main, else main)
+  fetch         true (default): fetch the root's origin and resolve origin/HEAD before reading them; false: read them
+                as last fetched (a root kept up to date by something else)
+  fetchTimeoutSeconds  60 (1 to 600): then the fetch is stopped (fetch-failed); add it to the check's timeoutSeconds
   queueConfig   the gate's queue config, a path in the repository (default .github/pr-queue.json): its bot_logins,
                 lens_author_associations and override decide whose comments count; without the file: OWNER, MEMBER and
                 COLLABORATOR, no bots, no override
@@ -68,6 +71,16 @@ that fails (a GitHub error) writes nothing, so the next run repeats it. Old, bro
 read as empty, a broken resume point is dropped (the whole window is searched again); a newer cache is never
 overwritten. The cache is keyed by the gate's code too, so a kit upgrade that reads lenses otherwise starts afresh.
 A dry run reads the cache but writes nothing.
+
+The project files (the queue config, a tiers registry) are read at `base` after a fetch of the root's `origin`
+(`git fetch --prune origin`, no prompt, ssh in BatchMode, hooks off, `fetchTimeoutSeconds`) and `git remote set-head
+origin --auto` (origin/HEAD follows the remote's default branch), each run: nothing else fetches a root kept only for
+the gardener, so without it every run judged by the rules of the day it was cloned. A fetch that fails (network down,
+a login, a root that is not a git repository) is one `review-tiers.fetch-failed` error and nothing is judged or
+written: a verdict by stale rules is worse than none. A fetch stopped half-way leaves what git leaves (each ref moves
+or not), and the next run fetches again. A root without an `origin` remote is read as it is; a dry run does not fetch
+(it writes nothing). When there are verdicts, `review-tiers.rules` (info) names the commit they were judged at and
+whether it was fetched this run.
 """
 import datetime, hashlib, json, os, re, subprocess, sys
 
@@ -139,6 +152,52 @@ def base_ref(root, wanted):
     if wanted:
         fail(f'"base" {wanted!r} is not a commit in the project root')
     return None
+
+
+def git_env(root):
+    """No prompt; ssh in BatchMode, unless the caller or the root names its own ssh command."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_ASKPASS='', SSH_ASKPASS='', LC_ALL='C')
+    if env.get('GIT_SSH_COMMAND') or env.get('GIT_SSH') or git(root, 'config', '--get', 'core.sshCommand'):
+        return env
+    return dict(env, GIT_SSH_COMMAND='ssh -o BatchMode=yes')
+
+
+def git_said(err):
+    lines = [ln.strip() for ln in err.decode('utf-8', 'replace').splitlines() if ln.strip()]
+    return next((ln for ln in lines if ln.startswith(('fatal:', 'error:'))), lines[-1] if lines else '')[:200]
+
+
+def refresh(root, timeout):
+    """Fetch the root's origin and point origin/HEAD at the remote's default branch, so the project files are read
+    as they are now. (True, '') fetched; (False, '') no origin remote, nothing to fetch; (None, why) failed."""
+    if not os.path.isdir(root):
+        return None, 'the project root is not a folder'
+    if git(root, 'rev-parse', '--git-dir') is None:
+        return None, 'the project root is not a git repository'
+    if git(root, 'remote', 'get-url', 'origin') is None:
+        return False, ''
+    env = git_env(root)
+    for args in (('fetch', '--quiet', '--prune', '--no-recurse-submodules', 'origin'),
+                 ('remote', 'set-head', 'origin', '--auto')):
+        try:
+            p = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'gc.auto=0',
+                                '-c', 'maintenance.auto=false', '-C', root, *args], capture_output=True,
+                               timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+        except subprocess.TimeoutExpired:
+            return None, f'git {args[0]} did not finish within {timeout} s'
+        except OSError as e:
+            return None, f'git could not start ({e.strerror or e})'
+        if p.returncode != 0:
+            return None, f'git {" ".join(args[:2]) if args[0] == "remote" else args[0]}: ' \
+                         f'{git_said(p.stderr) or "exit %d" % p.returncode}'
+    return True, ''
+
+
+def commit_of(root, ref):
+    """'<sha10> (<commit day>)' of ref, or ''."""
+    out = git(root, 'log', '-1', '--format=%h %cs', '--abbrev=10', ref, '--') if ref else None
+    sha, _, day = (out or b'').decode('utf-8', 'replace').strip().partition(' ')
+    return f'{sha} ({day})' if sha else ''
 
 
 def default_branch(root):
@@ -547,7 +606,7 @@ def main():
     if 'repo' in opt:   # the report masks and links `#N` against the project's repo: another one would leak
         fail('there is no "repo" option: the check reads the project\'s own repository (its "repo")')
     _known(opt, ('branch', 'days', 'base', 'queueConfig', 'tiers', 'exemptLabels', 'exemptAuthors',
-                 'waivers', 'maxPages', 'minRemaining', 'lensNames'), 'options')
+                 'waivers', 'maxPages', 'minRemaining', 'lensNames', 'fetch', 'fetchTimeoutSeconds'), 'options')
     repo = ctx['project']['repo']
     if not repo:
         emit('review-tiers.no-repo', 'info', 'no repository to read: the project has no "repo"')
@@ -567,6 +626,24 @@ def main():
     topics = topics == 'topics'
     if not all(waivers):
         fail('waivers must not be blank')
+    if not isinstance(opt.get('fetch', True), bool):
+        fail('fetch must be true or false')
+    fetch_timeout = _int(opt.get('fetchTimeoutSeconds', 60), 1, 600, 'fetchTimeoutSeconds')
+    if not root:
+        fetched = 'no project root'
+    elif ctx.get('dryRun') is True:
+        fetched = 'not fetched: a dry run'
+    elif not opt.get('fetch', True):
+        fetched = 'not fetched: "fetch" is false'
+    else:
+        done, why = refresh(root, fetch_timeout)
+        if done is None:   # never judge by stale rules without saying so: judge nothing
+            emit('review-tiers.fetch-failed', 'error', f'the project root could not be fetched ({why}): nothing was '
+                 'judged, the review rules there may be out of date', '',
+                 'fetch the root by hand (`git fetch origin && git remote set-head origin --auto`) and fix why it '
+                 'fails (network, login, remote); the next run judges again')
+            return
+        fetched = 'fetched this run' if done else 'not fetched: the root has no origin remote'
     ref = base_ref(root, opt.get('base'))
     branch = opt.get('branch') or default_branch(root)
     if not re.fullmatch(r'[A-Za-z0-9._/-]+', branch):
@@ -661,6 +738,7 @@ def main():
             data['resume'] = resume
         write_cache(path, data)
 
+    judged = False
     for number in sorted(prs, key=int):
         f = prs[number]
         if exempt_labels & set(f.get('labels') or []) or (f.get('author') or '').lower() in exempt_authors:
@@ -679,6 +757,7 @@ def main():
         got = verdict(f['lenses'], f['reviews'])
         if not got:
             continue
+        judged = True
         level, missing, top = got
         if f['lensesAfter'] and not verdict(sorted(set(f['lenses']) | set(f['lensesAfter'])),
                                             sorted(set(f['reviews']) | set(f['reviewsAfter']))):
@@ -701,6 +780,11 @@ def main():
              f'merged with {"no review" if none else "less review than " + level + " asks"}: needs '
              f'{"; ".join(missing)}' + ('' if none else f' (lenses before the merge: {some(f["lenses"])})')
              + (f' ({level})' if none else '') + (f'; {"; ".join(extra)}' if extra else ''), f'#{number}', hint)
+
+    if judged:
+        at = ' '.join(x for x in (ref or '(no git ref)', commit_of(root, ref)) if x)
+        emit('review-tiers.rules', 'info', f'judged by the project files at {at} ({fetched})', '',
+             'nothing to do: which rules these verdicts used')
 
 
 if __name__ == '__main__':
