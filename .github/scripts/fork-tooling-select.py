@@ -106,6 +106,7 @@ FIXTURES = (
     ('fork-kit/agent-guards/tests/actions-disable.test.py', 'fork-ci/', 'a path in the pin URLs of the adopt kit'),
     ('fork-kit/agent-guards/tests/fast.test.py', 'fork-ci/', 'a path in the pin URLs of the adopt kit'),
     ('fork-kit/review/tests/merge.test.py', '.github/', 'a folder of its temporary repositories'),
+    ('fork-kit/review/tests/merge.test.py', 'glob:.github/**', 'a rule in the config of its temporary repositories'),
     ('fork-kit/adopt/tests/adopt.test.py', 'fork-ci/', 'a path in the pin URLs, branches and uses: lines it writes'),
     ('.github/scripts/fork-ci-cache-keys.test.cjs', 'pnpm-lock.yaml', 'a hashFiles() expression of its fixture'),
     ('.github/scripts/fork-ci-cache-keys.test.cjs', '.repos/', 'a sparse-checkout line of its fixture'),
