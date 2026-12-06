@@ -837,6 +837,7 @@ class GitFolders(GuardCase):
         one, two = self.orphan('agent-1'), self.orphan('agent-2')
         for n in range(3):
             self.mkdir('elsewhere', f'other-{n}')
+            self.settle('elsewhere', f'other-{n}')                  # a place changed just now is read each check
         self.settle('elsewhere')
         real, reads = self.c.facts._read_place, []
 
@@ -861,6 +862,22 @@ class GitFolders(GuardCase):
         facts = self.facts(cfg)
         self.assertDeletes(self.c.rules.plan(cfg, facts), tree, 'tmp')
         os.rename(self.path('aside'), clone + '-moved')
+        self.assertKept(self.c.rules.plan(cfg, facts), tree, 'unknown parent', 'was moved or renamed')
+
+    def test_a_git_folder_moved_into_a_listed_folder_keeps_its_worktree(self):
+        """#1736 round 2: a `.git` folder moved after the read into a folder beside the gone repository that was
+        already listed (so the list beside it did not change) is found before the delete."""
+        clone, tree = self.detached_work()
+        holder = self.mkdir('elsewhere', 'holder')
+        os.rename(clone, self.path('aside'))
+        self.age(tree, 30)
+        self.settle('elsewhere')
+        self.settle('elsewhere', 'holder')
+        cfg = self.tmp_cfg({'agent-*': 7})
+        facts = self.facts(cfg)
+        self.assertDeletes(self.c.rules.plan(cfg, facts), tree, 'tmp')
+        os.rename(self.path('aside', '.git'), os.path.join(holder, '.git'))
+        facts.forget()                                              # as the engine does before each delete
         self.assertKept(self.c.rules.plan(cfg, facts), tree, 'unknown parent', 'was moved or renamed')
 
     def test_fstab_is_read_with_its_escapes(self):
@@ -1093,6 +1110,10 @@ MUTATIONS = {
                                 GitFolders, 'test_the_folders_beside_are_read_once_a_run'),
     'orphan: a folder that changed is read again': ('facts', 'old[0] == stamp and old[1] - st.st_mtime_ns > SETTLED_NS', 'True',
                                                     GitFolders, 'test_a_repository_moved_in_after_the_read_keeps_its_worktree'),
+    'orphan: a place that changed is read again': ('facts', 'or old[0] != _place_stamp(place):', 'or False:',
+                                                   GitFolders, 'test_a_git_folder_moved_into_a_listed_folder_keeps_its_worktree'),
+    'orphan: each check sweeps the places again': ('facts', '        self._prs = {}\n        self.admins.stale()', '        self._prs = {}',
+                                                   GitFolders, 'test_a_git_folder_moved_into_a_listed_folder_keeps_its_worktree'),
     'orphan: a moved repository': ('facts', 'if entry is not None:', 'if False:', GitFolders,
                                    'test_a_worktree_whose_repository_was_moved_is_kept'),
     'orphan: the configured folders': ('facts', 'folders = [there, *sorted(set(roots) - {there})]', 'folders = [there]',

@@ -698,6 +698,25 @@ def _read_place(place):
     return found, listed
 
 
+_UNSURE = object()
+
+
+def _place_stamp(place):
+    """What a move into `place` changes (#1736 round 2): (dev, inode, mtime, ctime) of `place` and of `place/.git`,
+    each None when it is not there, by lstat only. _UNSURE when one cannot be read (it never matches)."""
+    parts = []
+    for path in (place, os.path.join(place, '.git')):
+        try:
+            st = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            parts.append(None)
+            continue
+        except OSError:
+            return _UNSURE
+        parts.append((st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns))
+    return tuple(parts)
+
+
 SETTLED_NS = 2 * 10**9          # a folder's mtime this close to when it was listed may hide a change made just after
 
 
@@ -707,21 +726,40 @@ class AdminIndex:
     worktrees, and again before each delete, took minutes). Every answer first checks what it read against what is
     there now and reads again what changed: a listed folder whose inode or mtime changed (or whose mtime was too
     recent to trust) is listed again, and each new or replaced entry in it is read; every place that has a worktree
-    list, is shut (_shut) or could not be read is read again. What is not seen: a `.git` folder moved into a folder
-    that was already there and had none, between the read and the delete; the next run reads it."""
+    list, is shut (_shut) or could not be read is read again, and, on the first answer after each `forget` (the engine
+    forgets right before each delete's last check), every other place whose inode, mtime or ctime changed, or those
+    of its `.git` (lstat only), is read again: a `.git` folder or a `worktrees` folder moved into
+    a place that was already listed after it was read is seen before the delete (#1736 round 2). A stamp taken too
+    soon after a change of mtime (SETTLED_NS) is never trusted, so that place is read again each time until it settles."""
 
     def __init__(self):
         self._lists = {}        # folder -> ((dev, ino, mtime_ns), listed at ns, {name: inode})
         self._places = {}       # place -> {gitdir path: admin entry} or the Unreadable it raised
         self._live = set()      # places read again for every answer
+        self._stamps = {}       # place -> (_place_stamp before the read, read at ns)
+        self._swept = False     # the places' stamps were checked since the last `stale`
+
+    def stale(self):
+        """The next answer checks every place's stamp again (Facts.forget: the last check before a delete). About
+        0.6 s for 61k entries in /tmp (#1736 round 2), so once per check, not once per answer."""
+        self._swept = False
 
     def _read(self, place):
+        stamp, at = _place_stamp(place), time.time_ns()
         try:
             found, live = _read_place(place)
         except Unreadable as ex:
             found, live = ex, True
         self._places[place] = found
+        self._stamps[place] = (stamp, at)
         (self._live.add if live else self._live.discard)(place)
+
+    def _settled(self, place):
+        """True when `place` and its `.git` are as they were when it was last read, and were already then."""
+        old = self._stamps.get(place)
+        if old is None or old[0] is _UNSURE or old[0] != _place_stamp(place):
+            return False
+        return all(old[1] - part[2] > SETTLED_NS for part in old[0] if part is not None)
 
     def _refresh(self, folder, fresh):
         """Reads `folder`'s list again when it may have changed, and the places in it that are new or replaced
@@ -757,9 +795,12 @@ class AdminIndex:
         fresh = set()
         for folder in folders:
             self._refresh(folder, fresh)
-        for place in sorted(self._live - fresh):
-            if os.path.dirname(place) in folders:
-                self._read(place)
+        for folder in folders:
+            for name in sorted(self._lists[folder][2]):
+                place = os.path.join(folder, name)
+                if place not in fresh and (place in self._live or not (self._swept or self._settled(place))):
+                    self._read(place)
+        self._swept = True
         found, _ = _read_place(there)
         for path in sorted(wanted & found.keys()):
             return found[path]
@@ -1291,6 +1332,7 @@ class Facts:
     def forget(self):
         self._processes = self._mounts = self._units = self._transcripts = self._workspaces = None
         self._prs = {}
+        self.admins.stale()
 
     @staticmethod
     def _answer(read):
