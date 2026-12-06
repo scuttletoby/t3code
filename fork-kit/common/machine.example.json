@@ -171,7 +171,8 @@
     "leakGuard": {
       "patternsFile": "/etc/fork-kit/leak-patterns",
       "maxPushBytes": 20000000,
-      "privateRepos": ["example/private-notes", "example-org/private-app"]
+      "privateRepos": ["example/private-notes", "example-org/private-app"],
+      "publicRepos": ["example-org/public-upstream"]
     },
     "facts": {
       "dirs": ["/etc/fork-kit/facts"],
