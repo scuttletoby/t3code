@@ -2,7 +2,7 @@
 
 RedCheck copies lib/ to a temporary folder, breaks one text in one module, and runs one named test of a test file
 against that copy (in a child Python, SCHEDULE_KICK_TEST_LIB naming the copy). The test must then fail."""
-import datetime, os, shutil, subprocess, sys, tempfile
+import datetime, json, os, shutil, subprocess, sys, tempfile, zlib
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB_ENV = 'SCHEDULE_KICK_TEST_LIB'
@@ -65,11 +65,14 @@ class FakeApi:
             raise self.fail['graphql']
         return self.answer(self) if callable(self.answer) else self.answer
 
-    def workflows(self, repo):
-        self.calls.append(('workflows', repo))
+    def workflows(self, repo, etag=None):
+        """GitHub's list with its ETag (a hash of the rows); the same ETag asked again is a 304: (None, etag)."""
+        self.calls.append(('workflows', repo, etag))
         if 'workflows' in self.fail:
             raise self.fail['workflows']
-        return [dict(r) for r in (self.workflow_rows or {}).get(repo, [])]
+        found = [dict(r) for r in (self.workflow_rows or {}).get(repo, [])]
+        now = 'W/"%08x"' % (zlib.crc32(json.dumps(found, sort_keys=True).encode()))
+        return (None, etag) if etag == now else (found, now)
 
     def enable(self, repo, workflow_id):
         self.calls.append(('enable', repo, workflow_id))
