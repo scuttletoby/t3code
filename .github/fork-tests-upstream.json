@@ -18,7 +18,7 @@
       "steps": [
         {
           "name": "Checkout",
-          "digest": "8652e29628b0a175"
+          "digest": "569d8a0f87f1f794"
         },
         {
           "name": "Detect affected jobs",
@@ -189,7 +189,7 @@
         },
         {
           "name": "Test release checks",
-          "digest": "68583c4b4f5ed44c"
+          "digest": "c5c63c3ee3f408d5"
         },
         {
           "name": "Finish installing browser secret helper build libraries",
