@@ -14,6 +14,28 @@ REHEARSAL, MARK = 't3-rehearsal', '.golive-rehearsal'
 # Left out of the clone, on top of what a copy never holds (coldcopy.SKIP): secrets, and the live machine's process
 # records (device hub/daemon and relay clients), which a rehearsal server could act on (a daemon stop, a reap).
 NOT_CLONED = frozenset({'secrets', 'device', 'relay-clients'})
+# The value that switches each fork feature off, as settings.json holds it, for the server and for a project override
+# alike: every feature the report can list (contract.test.py holds it to forkReport.ts). Written out, never left
+# away: a key that is not there reads as its default, which is on for some. A feature not in here is left as it is,
+# so the report after the write still says it is on and the rehearsal stops. The rule per feature is
+# forkFeaturesWhere in packages/contracts/src/forkFeatures.ts; forkReport.test.ts reads these values as a T3 load
+# does.
+FEATURE_OFF = {
+    'agentSlots': {'enabled': False},
+    'waitFor': {'enabled': False},
+    'usagePacingGate': 'off',
+    'accountOrder': [],
+    'automaticUpdates': False,
+    'reviewRules': {'preset': 'off'},
+    # No `threads`: every thread's entry goes. `roles` too: without it the assistant's thread still hands off.
+    'handoff': {'mode': 'off', 'roles': 'off'},
+    'playtest': {'enabled': False},
+    'modelPolicy': {'mode': 'off'},
+    'activityProbe': False,
+    'stopFinishedChildren': {'enabled': False},
+    'childPullRequestWatch': False,
+    'armedSweep': {'mode': 'off'},
+}
 NEVER_IN_CLONE = ('server-runtime.json', coldcopy.OWNER_LOCK, 'secrets', 'device', 'relay-clients')  # R0 checks
 LIVE_DEFAULT_PORT = 3773
 # A port the rehearsal picks itself lies just outside the kernel's ephemeral range (the ports it picks on its own),
@@ -521,27 +543,31 @@ def _r4(cfg, before, after):
 
 
 def _off_in(settings, fork):
-    """Removes from the settings file's object `settings` every value the report `fork` says switches a feature on
-    (a missing value reads as off): the server's own (a `thread:<id>` entry is in it) and a project override's.
-    A place the machine's policy locks (`policy`) is left: no edit of settings.json switches it off. Returns what
-    went, as `key` or `project:<id>/key`."""
+    """Writes the off value (FEATURE_OFF) into the settings file's object `settings` at every place the report `fork`
+    says a feature is on: the server's value (a `thread:<id>` entry is in it) or a project override's, replaced
+    whole, or added when the file has none (on by default). A place the machine's policy locks (`policy`), one this
+    kit does not know and a feature without an off value are left. Returns what is off now, as `key` or
+    `project:<id>/key`."""
     where = fork.get('featuresWhere') if isinstance(fork.get('featuresWhere'), dict) else {}
-    overrides = settings.get('projectSettingsOverrides')
-    removed = []
+    off = []
     for name in live.features_list(fork) or []:
+        if name not in FEATURE_OFF:
+            continue
         for place in where.get(name) if isinstance(where.get(name), list) else []:
             place = str(place)
             if place == 'server' or place.startswith('thread:'):
-                if name in settings:
-                    del settings[name]
-                    removed.append(name)
+                holder, said = settings, name
             elif place.startswith('project:'):
                 project = place[len('project:'):].split('/thread:')[0]
-                override = overrides.get(project) if isinstance(overrides, dict) else None
-                if isinstance(override, dict) and name in override:
-                    del override[name]
-                    removed.append(f'project:{project}/{name}')
-    return removed
+                overrides = settings.setdefault('projectSettingsOverrides', {})
+                holder = overrides.setdefault(project, {}) if isinstance(overrides, dict) else None
+                said = f'project:{project}/{name}'
+            else:
+                continue
+            if isinstance(holder, dict) and said not in off:
+                holder[name] = FEATURE_OFF[name]
+                off.append(said)
+    return off
 
 
 def _features_off(p, before):
@@ -553,7 +579,7 @@ def _features_off(p, before):
     if on is None:
         raise Failed('R3: the report on the clone has no fork.featuresOn list: the rehearsal cannot tell whether '
                      'its server would act; nothing ran on it')
-    facts = {'featuresOn': on, 'where': live.features_on(fork), 'removed': []}
+    facts = {'featuresOn': on, 'where': live.features_on(fork), 'switchedOff': []}
     if not on:
         return facts, before
     path = os.path.join(p['home'], 'userdata', 'settings.json')
@@ -564,13 +590,14 @@ def _features_off(p, before):
         with open(path, encoding='utf-8') as f:
             settings = json.load(f)
     except FileNotFoundError:
-        settings = None  # on by the machine's policy alone: the report below names it
+        settings = {}  # on by default (the file is made) or by the machine's policy alone (the report below says)
     except (OSError, ValueError) as e:
         raise Failed(f'R3: fork features are on in the clone ({facts["where"]}) and its settings.json does not read '
                      f'as plain JSON ({e}), so the kit cannot switch them off; switch them off by hand in the copy '
                      'or rehearse after they are off; nothing ran on it') from None
     if isinstance(settings, dict):
-        facts['removed'] = _off_in(settings, fork)
+        facts['switchedOff'] = _off_in(settings, fork)
+    if facts['switchedOff']:
         tmp = f'{path}.golive-features-off'
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(settings, f, indent=2)
@@ -581,9 +608,13 @@ def _features_off(p, before):
     after = _report(p)
     still = live.features_list(after.get('fork') if isinstance(after.get('fork'), dict) else {})
     if still != []:
-        raise Failed(f'R3: fork features stay on in the clone after the kit cleared its settings.json '
-                     f'({live.features_on(after.get("fork") or {}) or still}): a policy or a value the kit cannot '
-                     'clear switches them on, and the rehearsal server could act on them; nothing ran on it')
+        unknown = [name for name in still or [] if name not in FEATURE_OFF]
+        raise Failed(f'R3: fork features stay on in the clone after the kit switched off '
+                     f'{facts["switchedOff"] or "nothing"} in its settings.json '
+                     f'({live.features_on(after.get("fork") or {}) or still}): '
+                     + (f'this kit has no off value for {", ".join(unknown)} (a newer kit may); ' if unknown else '')
+                     + 'a policy or a value the kit cannot change switches them on, and the rehearsal server could '
+                     'act on them; nothing ran on it')
     return facts, after
 
 

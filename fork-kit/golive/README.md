@@ -683,12 +683,16 @@ and nothing else from the environment, and dies with the run (`PR_SET_PDEATHSIG`
 - **R1**: `__service-preflight` of the old build and of the fork build on the clone: both `ready`. The fork build's
   read-only report of the clone is the "before" report.
 - **Features off** (step `features-off`, fork #529): with a fork feature on (`waitFor`, `handoff`, ...) the R3
-  server could act on the clone: deliver waits or send messages. Each feature the before report says is on is
-  removed from the clone's `settings.json` (the server's value, a thread's entry in it, or a project override's;
-  a missing value reads as off), never from the home's or the copy's; the restore in R5 puts the copy's back. A
-  report again must say all off, and becomes the before report. The facts (and the result's `featuresOff`) name
-  the features, where they were on and what was removed. All off: the file is not touched. So a rehearsal never
-  runs the target with the features that go live (`waitFor` on against the migrated database, say): a passed
+  server could act on the clone: deliver waits or send messages. Each feature the before report says is on gets its
+  off value (`FEATURE_OFF` in `rehearse.py`) written into the clone's `settings.json`, where it is on: the server's
+  value (a thread's entry is in it) or a project override's. A missing key reads as its default, which is on for
+  some features (`agentSlots`, `waitFor`, `usagePacingGate`, `reviewRules`, `activityProbe`), so the value is
+  written out, added where the file has none, and the file is made when the copy has none. Never the home's or the
+  copy's; the restore in R5 puts the copy's back. A report again must say all off, and becomes the before report: a
+  feature the kit has no off value for stops the run there. The facts (and the result's `featuresOff`) name the
+  features (`featuresOn`), where they were on (`where`) and what got its off value (`switchedOff`: `key` or
+  `project:<id>/key`; an older kit deleted the keys and said `removed`). All off: the file is not touched. So a
+  rehearsal never runs the target with the features that go live (`waitFor` on against the migrated database, say): a passed
   rehearsal says nothing about them, and the switch's verify on the live home is the first run with them on.
 - **R2**: `<fork t3> auth session list --json --base-dir <clone>`, with no server: a read-only command whose
   database layer migrates under the ownership lock. Timed: seconds, database growth, the migrations (the before
@@ -729,9 +733,10 @@ reusing one half-migrated. A run that needs settling still blocks it.
 | `--copy` inside the rehearsal folder, or a link into it   | Refused before any step: the clone step would remove it                       |
 | R2 left migrations pending                                | The run fails before R3: the server would migrate unmeasured                  |
 | A fork feature on in the copy                             | Switched off in the clone's `settings.json` only, named in the facts          |
-| A feature still on after that (the machine's policy)      | The run fails before R2, naming where it is on: no server starts              |
-| Features on and the copy's `settings.json` not plain JSON | The run fails before R2: the kit cannot clear them; nothing ran on the clone  |
-| Killed while it clears them                               | Nothing to settle; the next run clones afresh and clears them again           |
+| A fork feature on by default, no key or no file           | Its off value is added to the clone's `settings.json` (made when missing)     |
+| A feature still on after that (policy, a newer feature)   | The run fails before R2, naming where it is on: no server starts              |
+| Features on and the copy's `settings.json` not plain JSON | The run fails before R2 (an empty file too); nothing ran on the clone         |
+| Killed while it switches them off                         | Nothing to settle; the next run clones afresh and switches them off again     |
 | A server still holds an old rehearsal home                | Refused before any step; stop it (its pid is in that home's runtime record)   |
 | `t3-rehearsal` without the mark, or a link                | Refused; never removed                                                        |
 | Live home by a link or bind path, or bound in a clone     | Refused (real path; file ids both ways and inside) before any removal         |

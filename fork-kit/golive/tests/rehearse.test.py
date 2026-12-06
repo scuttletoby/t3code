@@ -15,7 +15,10 @@ OLD_HEAD, NEW_HEAD = 81, 83
 # misbehave: "noHoldWork" (help without the flag), "neverReady", "dieInReport" (the report kills the server: dying
 # mid-R4), "touchSettings" (the server rewrites settings.json), "report" (keys laid over the report while a server
 # runs, that is in R4), "migrateNothing" (R2's command exits 0 and migrates nothing), "serveMigrates" (the server
-# migrates at start, as upstream's does when R2 left migrations pending).
+# migrates at start, as upstream's does when R2 left migrations pending). How it reads the fork features: "defaultOn"
+# (the features a missing key switches on: none here unless a test says so, DEFAULT_ON in a build such as nightly
+# 5812), "policyOn" (the machine's policy locks one on), "laterOn" (a feature of a build newer than the kit, on),
+# "lockedInstances" (provider instances the policy locks, whatever the file says).
 STUB = r'''#!{python} -I
 import json, os, signal, socket, sqlite3, sys, time
 VERSION, HEAD, ROOT = {version!r}, {head!r}, {root!r}
@@ -63,23 +66,45 @@ elif a[0] == '__fork-report':
     c = sqlite3.connect('file:%s?mode=ro' % db, uri=True)
     counts = {{k: c.execute('SELECT COUNT(*) FROM %s' % k).fetchone()[0] for k in ('projects', 'threads')}}
     c.close()
-    with open(os.path.join(ud, 'settings.json')) as f:  # lenient as the load: a `//` comment line is dropped
-        s = json.loads(''.join(l for l in f if not l.lstrip().startswith('//')))
-    feats, where = ('agentSlots', 'waitFor', 'reviewRules', 'handoff', 'playtest'), {{}}
-    for k in feats:  # a value that is there and truthy is on; a project's override too; "policyOn" locks one on
-        if s.get(k):
+    try:
+        with open(os.path.join(ud, 'settings.json')) as f:  # lenient as the load: a `//` comment line is dropped
+            s = json.loads(''.join(l for l in f if not l.lstrip().startswith('//')) or '{{}}')
+    except FileNotFoundError:  # as the load: every default
+        s = {{}}
+    # The rule per feature, as forkFeaturesWhere (packages/contracts/src/forkFeatures.ts) has it.
+    enabled, mode = (lambda v: v.get('enabled', False)), (lambda v: v.get('mode', 'off') != 'off')
+    feats = {{'agentSlots': enabled, 'waitFor': lambda v: v.get('enabled', True), 'usagePacingGate': lambda v: v != 'off',
+             'accountOrder': bool, 'automaticUpdates': bool,
+             'reviewRules': lambda v: v.get('preset', 'recommended') != 'off',
+             'handoff': lambda v: v.get('mode') == 'handoff', 'playtest': enabled, 'modelPolicy': mode,
+             'activityProbe': bool, 'stopFinishedChildren': enabled, 'childPullRequestWatch': bool, 'armedSweep': mode}}
+    where = {{}}
+    def look(k, v, at):
+        if feats[k](v):
+            where.setdefault(k, []).append(at)
+        for t, m in (v.get('threads', {{}}) if k == 'handoff' else {{}}).items():
+            if m == 'handoff':
+                where.setdefault(k, []).append(('' if at == 'server' else at + '/') + 'thread:' + t)
+    for k in feats:  # no key: the default, on or off
+        if k in s:
+            look(k, s[k], 'server')
+        elif k in M.get('defaultOn', []):
             where.setdefault(k, []).append('server')
     for pid, o in sorted((s.get('projectSettingsOverrides') or {{}}).items()):
-        for k in ('reviewRules', 'handoff', 'playtest'):
-            if isinstance(o, dict) and o.get(k):
-                where.setdefault(k, []).append('project:' + pid)
+        for k in ('reviewRules', 'handoff', 'playtest', 'accountOrder'):
+            if o.get(k) is not None:  # not set or null: the server's
+                look(k, o[k], 'project:' + pid)
+    for k in M.get('laterOn', []):
+        feats[k] = None
+        where.setdefault(k, []).append('server')
     for k in M.get('policyOn', []):
         where.setdefault(k, []).append('policy')
     r = {{'reportVersion': 1, 'version': VERSION,
          'database': {{'state': 'present', 'appliedMigrations': [{{'id': i, 'name': 'm%d' % i}} for i in got],
                       'pendingMigrations': list(range(max(got) + 1, HEAD + 1)), 'unknownMigrations': [],
                       'counts': dict(counts, projectsArchived=0, threadsArchived=0)}},
-         'settings': {{'state': 'present', 'parseWarning': None, 'providerInstances': s.get('providerInstances', [])}},
+         'settings': {{'state': 'present', 'parseWarning': None, 
+                      'providerInstances': M.get('lockedInstances', s.get('providerInstances', []))}},
          'fork': {{'featuresOn': [k for k in feats if k in where], 'featuresWhere': where, 'features': {{}}}},
          'problems': [], 'ok': True}}
     rt = os.path.join(ud, 'server-runtime.json')
@@ -1652,8 +1677,14 @@ SETTINGS_ON = {
                           {'id': 'claude', 'driver': 'claude', 'enabled': True}],
     'agentSlots': {'enabled': True}, 'waitFor': {'enabled': True}, 'waitChecks': {'ci': {}},
     'projectSettingsOverrides': {'p1': {'handoff': {'mode': 'handoff'}, 'textGenerators': {'x': 1}}, 'p2': {}}}
-SETTINGS_OFF = {k: v for k, v in SETTINGS_ON.items() if k not in ('agentSlots', 'waitFor')}
-SETTINGS_OFF['projectSettingsOverrides'] = {'p1': {'textGenerators': {'x': 1}}, 'p2': {}}
+HANDOFF_OFF = {'mode': 'off', 'roles': 'off'}
+SETTINGS_OFF = {**SETTINGS_ON, 'agentSlots': {'enabled': False}, 'waitFor': {'enabled': False},
+                'projectSettingsOverrides': {'p1': {'handoff': HANDOFF_OFF, 'textGenerators': {'x': 1}}, 'p2': {}}}
+# The features a missing key switches on in a build such as nightly 5812, and what the kit writes for them.
+DEFAULT_ON = ['agentSlots', 'waitFor', 'usagePacingGate', 'reviewRules', 'activityProbe']
+DEFAULTS_OFF = {'agentSlots': {'enabled': False}, 'waitFor': {'enabled': False}, 'usagePacingGate': 'off',
+                'reviewRules': {'preset': 'off'}, 'activityProbe': False}
+INSTANCES = SETTINGS_ON['providerInstances']
 
 
 class FeaturesOff(Base):
@@ -1690,10 +1721,10 @@ class FeaturesOff(Base):
                 self.assertEqual(result['featuresOff'], {
                     'featuresOn': ['agentSlots', 'waitFor', 'handoff'],
                     'where': 'agentSlots (server), waitFor (server), handoff (project:p1)',
-                    'removed': ['agentSlots', 'waitFor', 'project:p1/handoff']})
+                    'switchedOff': ['agentSlots', 'waitFor', 'project:p1/handoff']})
                 [step] = [s['data'] for s in self.runs()[-1]['steps'] if s['step'] == 'features-off'
                           and s['phase'] == 'done']
-                self.assertEqual(step['removed'], result['featuresOff']['removed'])
+                self.assertEqual(step['switchedOff'], result['featuresOff']['switchedOff'])
                 self.assertIn('are switched off in the clone only', ' '.join(self.said))
                 self.assertEqual(self.m.snapshot(), live, 'the live home is never touched')
                 self.assertEqual(self.m.snapshot(self.copy_dir), copy, 'the copy is never changed')
@@ -1701,12 +1732,100 @@ class FeaturesOff(Base):
                                                                                  'settings.json')),
                                  'the restore puts the copy\'s settings back in the clone')
 
+    def switched_off(self, settings, want, switched):
+        """Rehearses a copy with `settings` (None: no settings.json) on a build whose defaults are on: the R3 server
+        finds exactly `want`, the facts name `switched`, and the live home, the copy and the restored clone keep
+        theirs."""
+        self.mode(fx.TARGET, defaultOn=DEFAULT_ON)
+        if settings is None:
+            os.unlink(self.m.path('home/userdata/settings.json'))
+            self.copy_dir = self.make_copy(name=f't3-copy-20990102T000000Z-{fx.LIVE}')
+        else:
+            self.with_settings(json.dumps(settings))
+        live, copy = self.m.snapshot(), self.m.snapshot(self.copy_dir)
+        for run in (1, 2):  # runs again on the same copy: the same
+            with self.subTest(run=run):
+                result, served = self.served_with()
+                self.assertEqual(json.loads(served), want)
+                self.assertEqual(result['featuresOff']['switchedOff'], switched)
+                self.assertEqual(self.m.snapshot(), live)
+                self.assertEqual(self.m.snapshot(self.copy_dir), copy)
+                self.assertEqual(os.path.exists(self.clone_settings()), settings is not None,
+                                 'the restore puts the copy\'s settings back, or none')
+        return result
+
+    def test_features_on_by_default_with_a_key_are_switched_off(self):
+        on = {'agentSlots': {'enabled': True, 'maxPerMachine': 4}, 'waitFor': {'maxPerThread': 5},
+              'usagePacingGate': 'enforce', 'reviewRules': {'preset': 'recommended'}, 'activityProbe': True}
+        self.switched_off({'providerInstances': INSTANCES, **on}, {'providerInstances': INSTANCES, **DEFAULTS_OFF},
+                          DEFAULT_ON)
+
+    def test_features_on_by_default_without_a_key_are_switched_off(self):
+        # A home from an older build: its settings.json has never heard of them. One has an explicit off: kept.
+        self.switched_off({'providerInstances': INSTANCES, 'waitChecks': {'ci': {}}, 'activityProbe': False},
+                          {'providerInstances': INSTANCES, 'waitChecks': {'ci': {}}, **DEFAULTS_OFF}, DEFAULT_ON[:4])
+
+    def test_features_on_by_default_without_a_settings_file_are_switched_off(self):
+        self.mode(fx.TARGET, lockedInstances=INSTANCES)
+        self.switched_off(None, DEFAULTS_OFF, DEFAULT_ON)
+
+    def test_a_project_override_on_gets_its_own_off_value(self):
+        # p1's empty rules read as the default (on); p3 is off by itself and p4 clears its override: both stay.
+        others = {'p3': {'reviewRules': {'preset': 'off', 'minors': 'free'}}, 'p4': {'reviewRules': None}}
+        result = self.switched_off(
+            {'providerInstances': INSTANCES, **DEFAULTS_OFF, 'projectSettingsOverrides': {
+                'p1': {'reviewRules': {}, 'defaultAutoPull': True}, 'p2': {'accountOrder': ['codex']}, **others}},
+            {'providerInstances': INSTANCES, **DEFAULTS_OFF, 'projectSettingsOverrides': {
+                'p1': {'reviewRules': {'preset': 'off'}, 'defaultAutoPull': True}, 'p2': {'accountOrder': []},
+                **others}},
+            ['project:p2/accountOrder', 'project:p1/reviewRules'])
+        self.assertEqual(result['featuresOff']['where'], 'accountOrder (project:p2), reviewRules (project:p1)')
+
+    def test_a_thread_entry_on_is_switched_off_with_its_value(self):
+        # The server's and a project's: each value is replaced once, whole, however many of its threads are on.
+        threads = {'mode': 'off', 'threads': {'t1': 'handoff', 't2': 'compact', 't3': 'handoff'}}
+        result = self.switched_off(
+            {'providerInstances': INSTANCES, **DEFAULTS_OFF, 'handoff': threads,
+             'projectSettingsOverrides': {'p1': {'handoff': threads}}},
+            {'providerInstances': INSTANCES, **DEFAULTS_OFF, 'handoff': HANDOFF_OFF,
+             'projectSettingsOverrides': {'p1': {'handoff': HANDOFF_OFF}}}, ['handoff', 'project:p1/handoff'])
+        self.assertIn('project:p1/thread:t3', result['featuresOff']['where'])
+
+    def test_every_feature_the_report_lists_is_switched_off(self):
+        on = {'agentSlots': {'enabled': True}, 'waitFor': {}, 'usagePacingGate': 'advise', 'accountOrder': ['codex'],
+              'automaticUpdates': True, 'reviewRules': {}, 'handoff': {'mode': 'handoff'}, 'playtest': {'enabled': True},
+              'modelPolicy': {'mode': 'enforce'}, 'activityProbe': True, 'stopFinishedChildren': {'enabled': True},
+              'childPullRequestWatch': True, 'armedSweep': {'mode': 'dry'}}
+        self.assertEqual(set(on), set(rehearse.FEATURE_OFF))
+        self.switched_off({'providerInstances': INSTANCES, **on},
+                          {'providerInstances': INSTANCES, **rehearse.FEATURE_OFF}, list(on))
+
+    def test_a_feature_the_kit_has_no_off_value_for_fails_before_any_server(self):
+        # A newer build's feature: never a guess. The known ones are switched off, the report names the one left.
+        self.with_settings(json.dumps({**SETTINGS_ON, 'laterThing': {'enabled': True}}))
+        self.mode(fx.TARGET, laterOn=['laterThing'])
+        live = self.m.snapshot()
+        words = self.failed('stay on in the clone', copy_dir=self.copy_dir)
+        self.assertIn('no off value for laterThing', words)
+        self.assertEqual(read_json(self.clone_settings()), {**SETTINGS_OFF, 'laterThing': {'enabled': True}})
+        self.assertNotIn(('migrate', 'started'), self.steps())
+        self.assertNotIn(('serve', 'started'), self.steps())
+        self.assertEqual(self.m.snapshot(), live)
+
+    def test_an_empty_settings_file_fails_before_any_server(self):
+        # The load cannot read it either and uses the defaults: the kit does not write over what it cannot read.
+        self.mode(fx.TARGET, defaultOn=DEFAULT_ON)
+        self.with_settings('')
+        self.failed('does not read as plain JSON', copy_dir=self.copy_dir)
+        self.assertNotIn(('serve', 'started'), self.steps())
+        self.assertEqual(os.path.getsize(self.clone_settings()), 0)
+
     def test_all_off_leaves_the_clone_settings_as_they_are(self):
         # Empty state: nothing on, nothing written (the server reads the copy's settings byte for byte).
         result, served = self.served_with()
         with open(os.path.join(self.copy_dir, 'userdata', 'settings.json'), 'rb') as f:
             self.assertEqual(served, f.read())
-        self.assertEqual(result['featuresOff'], {'featuresOn': [], 'where': '', 'removed': []})
+        self.assertEqual(result['featuresOff'], {'featuresOn': [], 'where': '', 'switchedOff': []})
         self.assertNotIn('switched off', ' '.join(self.said))
 
     def test_a_feature_the_policy_locks_on_fails_before_any_server(self):

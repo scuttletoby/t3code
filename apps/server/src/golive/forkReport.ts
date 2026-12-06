@@ -88,7 +88,11 @@ export interface ForkReport {
     }>;
   };
   readonly fork: {
-    /** Each fork feature's switch as the server would read it; a missing key reads as off. */
+    /**
+     * Each fork feature's switch as the server would read it; a missing key reads as its default,
+     * which is on for some. A feature added here needs its off value in the go-live kit
+     * (FEATURE_OFF in fork-kit/golive/lib/golive/rehearse.py; its contract test fails without).
+     */
     readonly features: {
       readonly agentSlots: "on" | "off";
       readonly waitFor: "on" | "off";

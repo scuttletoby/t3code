@@ -1224,6 +1224,43 @@ describe("__fork-report settings", () => {
     expect(counted.filter((key) => !keys.has(key))).toEqual([]);
   });
 
+  // The go-live kit writes these into a rehearsal's clone (FEATURE_OFF in its rehearse.py; keep the
+  // two alike): a value that no longer reads as off stops every rehearsal where the feature is on.
+  it("reads the go-live kit's off value of every counted feature as off, also over each default", () => {
+    const kitOff = {
+      agentSlots: { enabled: false },
+      waitFor: { enabled: false },
+      usagePacingGate: "off",
+      accountOrder: [],
+      automaticUpdates: false,
+      reviewRules: { preset: "off" },
+      handoff: { mode: "off", roles: "off" },
+      playtest: { enabled: false },
+      modelPolicy: { mode: "off" },
+      activityProbe: false,
+      stopFinishedChildren: { enabled: false },
+      childPullRequestWatch: false,
+      armedSweep: { mode: "off" },
+    };
+    const inProject = Object.fromEntries(
+      FORK_REPORT_PROJECT_FEATURES.map((key) => [key, kitOff[key]]),
+    );
+    // A retired key is on until the current one is there.
+    const report = settingsReport(
+      {
+        ...kitOff,
+        autoUpdateServer: true,
+        projectSettingsOverrides: { "project-1": inProject },
+      },
+      { raw: true },
+    );
+
+    expect(Object.keys(kitOff).toSorted()).toEqual(Object.keys(report.fork.features).toSorted());
+    expect(report.settings.parseWarning).toBeNull();
+    expect(report.fork.featuresOn).toEqual([]);
+    expect(report.fork.featuresWhere).toEqual({});
+  });
+
   it("reads each project's override of every counted feature a project can set", () => {
     const counted = Object.keys(readForkReport(makeHome()).fork.features);
     const projectKeys = new Set<string>([
