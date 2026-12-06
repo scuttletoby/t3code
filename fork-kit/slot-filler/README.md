@@ -1049,12 +1049,19 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
 - **Checked before the push (content, not only counts):** the commit's tree is the computed result;
   `main..<commit>` is 1 (or the head's own commits + 1) with no old-series commit; in merge mode `<head> --not main`
   has as many commits as `<base>..<head>` (more means commits under its fork point that main lacks: an old series,
-  even with no tag); the diff from main changes only paths the PR's own commits change. A PR with no change of its
+  even with no tag); the diff from main changes only paths the PR's own commits change (its non-merge commits, and
+  its own merges where a file differs from every parent, e.g. a generated file regenerated while merging main;
+  main's renames since the base, or since its fork point on an old series, mapped with no rename limit). A PR with
+  no change of its
   own (the result is main's tree, or it has no own commit: main already has it, or all of it is on a tag) is never
   pushed. Any failed check: nothing is pushed, the branch is left, the record says `refused: <why>`, and the
-  parent thread is woken and a "## Rebase" comment says so (once per head and kind). Git runs without the host's
-  global and system config (only its credential helpers and name and email are passed on); a failed ancestor
-  check refuses.
+  parent thread is woken and a "## Rebase" comment says so (once per head and kind). A head with no tagged commit
+  whose commits over main are not its commits since its fork point is refused the same way before any replay
+  (never merged, never a "merge main" brief). Git runs without the host's global and system config (only its
+  credential helpers and name and email are passed on, includes followed, and `user.useConfigOnly`): with no
+  `user.email` (nor `GIT_COMMITTER_EMAIL`) nothing is committed, never a guessed login@host. A failed ancestor or
+  merge-base check is an error, not "none": the PR is tried again, and one that keeps failing for `pendingHours`
+  gets one note to the parent thread and one "## Rebase" comment.
 - **Push:** with `--force-with-lease=refs/heads/<branch>:<head>` (a compare-and-swap: a
   branch moved on or back since it was read is refused, never overwritten); a "## Rebase" comment (given up after
   5 failed tries). Not clean: `<queueDir>/rebase-<pr>-<head7>-<main7>.json`
@@ -1072,7 +1079,8 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
 - **One PR now:** `catch-up-rebase --pr <n>` (no catch-up needed; e.g. a PR the conveyor blocked for a conflict).
   On a MERGEABLE PR it acts only when the head carries an old series (a writer merged the rewritten main into the
   old branch): with the current main in it, one commit on main with the same tree; after an older main (main moved
-  since), its own changes replayed onto main. Both get the checks above.
+  since), its own changes replayed onto main. Both get the checks above; a conflicting replay queues a writer
+  marked `keepWhenMergeable`, which the timer does not cancel as "no longer conflicts".
   Exit 0: something done now (pushed, queued, or its head recorded); 3: nothing done (not open, left alone, not
   CONFLICTING, a writer on it, to try again, another run holds the lock, or already handled for this head and
   this main); 1: refused or stopped.

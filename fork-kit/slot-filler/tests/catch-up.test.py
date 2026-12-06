@@ -1011,9 +1011,10 @@ class CatchUp(Base):
         self.run_tool(only_pr=7)   # runs again on a new main: refused again, not reported again
         self.assertEqual((len(self.comments()), len(self.notes), r.branch('pr7')), (2, 2, main_a))
 
-    def test_merge_mode_refuses_commits_under_its_fork_point(self):
-        """The merge-mode check can fail with no tag involved: the head's commits over main must be its commits
-        since the fork point (here main merged part of the branch, a criss-cross: they differ)."""
+    def test_commits_under_its_fork_point_are_refused_not_merged(self):
+        """No tag involved, yet the head's commits over main are not its commits since the fork point (main merged
+        part of the branch, a criss-cross): refused with a note, never replayed as a merge nor queued with the
+        "merge main" brief, also when GitHub calls it MERGEABLE."""
         r = self.repo
         r.catch_up()
         self.run_tool()
@@ -1028,12 +1029,13 @@ class CatchUp(Base):
         head = r.commit({'p2.txt': 'p2\n'}, 'P2', parent=h1)
         r.g('push', '-q', '-f', 'origin', f'{m2}:refs/heads/main')
         r.push_pr(3, head)
-        self.mergeable = {3: 'CONFLICTING'}
+        self.mergeable = {3: 'MERGEABLE'}
         out = self.run_tool(only_pr=3)
         self.assertEqual(r.branch('pr3'), head, out)
         rec = self.read_state()['prs']['3']
-        self.assertEqual((rec['result'], rec['kind']), ('refused', 'content'), out)
+        self.assertEqual((rec['result'], rec['kind']), ('refused', 'history'), out)
         self.assertIn('since its fork point', rec['refused'])
+        self.assertEqual((self.ours(3), len(self.notes)), ([], 1))
 
     def stale_merge(self, after_author=None):
         """PR 5 after the landing: its writer merged the rewritten main (main_b), added a commit, and merged main
@@ -1159,6 +1161,118 @@ class CatchUp(Base):
         self.mergeable = {1: 'CONFLICTING'}
         out = self.run_tool()
         self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1], out)
+
+    def test_a_file_written_in_its_own_merge_counts_as_its_own(self):
+        """#1537/#1401: a generated file regenerated in the PR's own "Merge origin/main" (it differs from both
+        parents) is the PR's content, not stray: the replay is pushed with it."""
+        r = self.repo
+        self.mergeable = {5: 'CONFLICTING'}
+        main_a, main_b, _, _ = self.landing()
+        p = r.commit({'app.txt': lines('a1', 'a2 by R', *APP[2:])}, 'R', parent=r.new_main)
+        t = r.commit({'app.txt': lines('a1', 'a2 by R', *APP[2:]), 'gen.txt': 'generated\n'}, 'tree only',
+                     parent=main_a)
+        merged = r.g('commit-tree', f'{t}^{{tree}}', '-p', p, '-p', main_a, '-m', 'Merge origin/main into pr5')
+        r.push_pr(5, merged)
+        out = self.run_tool(only_pr=5)
+        head = r.branch('pr5')
+        self.assertEqual(r.og('rev-list', '--parents', '-n', '1', head).split()[1:], [main_b], out)
+        self.assertEqual((r.show(head, 'gen.txt'), r.show(head, 'app.txt').splitlines()[1]),
+                         ('generated', 'a2 by R'))
+
+    def test_a_rename_by_main_past_the_default_rename_limit_is_mapped(self):
+        """main renamed app.txt (inexactly) next to 1,200 other adds and deletes, past git's default renameLimit:
+        the PR's change, now in app_r.txt, is still its own path and the replay is pushed."""
+        r = self.repo
+        r.catch_up()
+        self.run_tool()
+        r.g('checkout', '-q', '--detach', r.new_main)
+        os.makedirs(os.path.join(r.work, 'd'))
+        for i in range(1200):
+            with open(os.path.join(r.work, 'd', f'{i}.txt'), 'w') as f:
+                f.write(f'old file {i}\n')
+        r.g('add', '-A')
+        r.g('commit', '-q', '-m', 'many files')
+        m0 = r.g('rev-parse', 'HEAD')
+        pr = r.commit({'app.txt': lines('a1', 'a2 by S', *APP[2:])}, 'S', parent=m0)
+        r.g('checkout', '-q', '--detach', m0)
+        r.g('rm', '-q', '-r', 'd')
+        os.makedirs(os.path.join(r.work, 'e'))
+        for i in range(1200):
+            with open(os.path.join(r.work, 'e', f'{i}.txt'), 'w') as f:
+                f.write(f'new {i * 7919} {i}\n')
+        r.g('mv', 'app.txt', 'app_r.txt')
+        with open(os.path.join(r.work, 'app_r.txt'), 'w') as f:
+            f.write(lines(*APP[:9], 'a10 main'))
+        r.g('add', '-A')
+        r.g('commit', '-q', '-m', 'main renames')
+        r.g('push', '-q', '-f', 'origin', 'HEAD:refs/heads/main')
+        r.push_pr(3, pr)
+        self.mergeable = {3: 'CONFLICTING'}
+        out = self.run_tool(only_pr=3)
+        head = r.branch('pr3')
+        self.assertNotEqual(head, pr, out)
+        self.assertEqual(r.show(head, 'app_r.txt'), lines('a1', 'a2 by S', *APP[2:9], 'a10 main').strip())
+
+    def test_committer_identity_from_an_included_file_and_never_guessed(self):
+        """user.email in a file the global config includes is used; with none anywhere nothing is committed (git
+        would guess login@host for a public repository)."""
+        r = self.repo
+        r.catch_up()
+        for k in ('GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'EMAIL'):
+            old = os.environ.pop(k, None)
+            self.addCleanup(lambda k=k, old=old: old is not None and os.environ.__setitem__(k, old))
+        self.mergeable = {1: 'CONFLICTING'}
+        out = self.run_tool()
+        self.assertEqual(r.branch('pr1'), r.pr_heads[1], out)
+        self.assertTrue(any('no committer email' in x for x in out), out)
+        with open(os.path.join(self.tmp, '.gitconfig'), 'w') as f:
+            f.write('[include]\n\tpath = id.inc\n')
+        with open(os.path.join(self.tmp, 'id.inc'), 'w') as f:
+            f.write('[user]\n\tname = Inc\n\temail = inc@example.invalid\n')
+        out = self.run_tool()
+        head = r.branch('pr1')
+        self.assertNotEqual(head, r.pr_heads[1], out)
+        self.assertEqual(r.og('log', '-1', '--format=%cn <%ce>', head), 'Inc <inc@example.invalid>')
+
+    def test_a_merge_base_error_is_retried_then_reported_once(self):
+        """A merge-base error is not "no merge base": nothing is pushed and the PR is tried again; once it has
+        failed for pendingHours, one note and one "## Rebase" comment say so, never a second."""
+        r = self.repo
+        r.catch_up()
+        self.mergeable = {1: 'CONFLICTING'}
+
+        class Broken(cu.Tool):
+            def git(self, *args, **kw):
+                if args[:1] == ('merge-base',) and '--is-ancestor' not in args:
+                    return subprocess.CompletedProcess(args, 128, '', 'fatal: bad object')
+                return super().git(*args, **kw)
+        t0 = datetime.datetime.now(UTC)
+        out = self.run_tool(now=t0, tool_cls=Broken)
+        self.assertEqual(r.branch('pr1'), r.pr_heads[1], out)
+        self.assertEqual((self.comments(), self.notes), ([], []))
+        self.assertEqual(self.read_state()['tags'][TAG]['state'], 'pending')
+        self.run_tool(now=t0 + datetime.timedelta(hours=7), tool_cls=Broken)
+        self.run_tool(now=t0 + datetime.timedelta(hours=8), only_pr=1, tool_cls=Broken)
+        self.assertEqual(r.branch('pr1'), r.pr_heads[1])
+        self.assertEqual(len([c for c in self.comments() if 'catch-up-rebase error' in c['body']]), 1)
+        self.assertEqual(len(self.notes), 1)
+        self.assertIn('bad object', self.notes[0][0])
+
+    def test_pr_mode_writer_for_a_mergeable_pr_is_not_cancelled_by_the_timer(self):
+        """`--pr` on a MERGEABLE PR that merged an older rewritten main and whose replay conflicts: the writer it
+        queues stays when the next timer run sees the PR MERGEABLE."""
+        r = self.repo
+        self.mergeable = {5: 'MERGEABLE'}
+        _, main_b, p5, _ = self.landing()
+        resolved = r.commit({'app.txt': r.show(p5, 'app.txt')}, 'tree only', parent=main_b)
+        merged = r.g('commit-tree', f'{resolved}^{{tree}}', '-p', p5, '-p', main_b, '-m', 'Merge main into pr5')
+        r.push_pr(5, merged)
+        main_c = r.commit({'app.txt': lines('a1', 'a2 main', *APP[2:])}, 'main changes a2', parent=main_b)
+        r.g('push', '-q', '-f', 'origin', f'{main_c}:refs/heads/main')
+        out = self.run_tool(only_pr=5)
+        self.assertEqual((self.code, len(self.ours(5))), (0, 1), out)
+        out = self.run_tool()
+        self.assertEqual(len(self.ours(5)), 1, out)
 
 class WithoutAttributes(Base):
     attrs = False

@@ -45,19 +45,29 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
       commits plus the merge) and carry no old-series commit, and its CONTENT is checked: the commit's tree is
       the computed one, in merge mode `<head> --not main` has exactly as many commits as `<base>..<head>` (more =
       commits under its fork point that main lacks: an old series, also with no tag), and `main..<commit>`
-      changes only paths its own commits change (main's renames of them mapped). A PR with no change of its own
+      changes only paths its own commits change (its non-merge commits, and its own merges where the file differs
+      from every parent: a file regenerated while merging main; main's renames of them since the base or since
+      its fork point on an old series mapped, with no rename limit). A PR with no change of its own
       (the result's tree is main's, or no own commit: main has it, or all its commits are on a tag) is never
       pushed. Any of these: nothing is pushed, the branch is left, the record says "refused: <why>", and the
       parent thread is woken and a "## Rebase" comment says so, once per head and kind. Otherwise a "## Rebase"
       comment says what was done. The one commit's message lists the own commits' subjects (from an earlier
       catch-up-rebase commit, its own list, so a second force-move keeps them), its author is the first own
-      commit's author and the others get Co-authored-by lines. CI runs again on the push. Its replay is never
+      commit's author and the others get Co-authored-by lines; the committer is user.email from the host's git
+      config (system and global, includes followed) or GIT_COMMITTER_EMAIL, never guessed: with neither, nothing
+      is committed (an error, below). CI runs again on the push. Its replay is never
       used (not pushed, and a writer item gets the "do not replay" brief, also when it does not merge cleanly):
       no tag covers the PR's fork point (the base from main is an old upstream point under some tag's series,
       or there is no tag at all; the base from a tag is on main too), or one of the PR's own commits (on its
       head, not on main or any tag) is in an old series (`<upstream point>..<tag>`) by patch-id or by author,
       date and subject: the replay would bring old-series content back (fork #43: 27 "own" commits, 26 of them
       an untagged old series);
+    - no tagged commit, yet its commits over main are not its commits since its fork point (an untagged old
+      series, a criss-cross merge): refused and reported as above, never replayed as a merge nor queued with the
+      "merge main" brief;
+    - an error (git, no committer email; a merge-base error is never read as "no merge base"): tried again next
+      run; one that lasts `pendingHours` for the same head gets one note to the parent thread and one "## Rebase"
+      comment (`errors.<n>` in the state);
     - not clean: a writer item `rebase-<pr>-<head7>-<main7>` goes into the slot filler's queue, with a brief
       naming the conflicting files, the base and the commands that give the writer the same replay with conflict
       markers. Our queued item whose PR is closed, merged or MERGEABLE is moved to `<cancelledDir>` (under the
@@ -67,7 +77,9 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
 `catch-up-rebase --pr N` does step 2 for one PR now, with no catch-up needed (for the conveyor or by hand). On a
 PR GitHub calls MERGEABLE it acts only when the head carries an old series (a writer merged the rewritten main
 into the old branch): with the current main in it, it becomes one commit on main with the same tree; after an
-older main (main moved since), its own changes are replayed onto main as above. Both get the content checks. It
+older main (main moved since), its own changes are replayed onto main as above. Both get the content checks; a
+replay that conflicts queues a writer marked `keepWhenMergeable`, which the timer does not cancel as "no longer
+conflicts". It
 exits 0 when something was done now (pushed, queued, or a record of its head written) and 3 when nothing was
 (not open, left alone, not CONFLICTING, a writer works on it, tried again later, another run holds the lock, or
 already handled for this head and this main: logged "nothing done").
@@ -217,15 +229,26 @@ class Tool:
             print(line, file=sys.stderr)
 
     def user_cfg(self):
-        """The only settings read from the user's global git config: credential helpers (a private repository's
-        fetch, and the push) and the committer's name and email. Everything else there is ignored (GIT_ENV)."""
+        """The only settings read from the host's git config (system, then global, includes followed): credential
+        helpers (a private repository's fetch, and the push) and the committer's name and email. Everything else
+        there is ignored (GIT_ENV). user.useConfigOnly: git never guesses an identity from the login and host name
+        (the commits go to a public repository)."""
         if self._user_cfg is None:
-            r = subprocess.run(NO_TOKEN + ['git', 'config', '--global', '--get-regexp',
-                                           r'^(credential\..*|user\.name|user\.email)$'],
-                               capture_output=True, text=True, timeout=60)
-            self._user_cfg = [f'{k}={v}' for k, _, v in (x.partition(' ') for x in r.stdout.splitlines())
-                              if k] if r.returncode == 0 else []
+            got = []
+            for scope in ('--system', '--global'):
+                r = subprocess.run(NO_TOKEN + ['git', 'config', scope, '--includes', '--get-regexp',
+                                               r'^(credential\..*|user\.name|user\.email)$'],
+                                   capture_output=True, text=True, timeout=60)
+                if r.returncode == 0:
+                    got += [f'{k}={v}' for k, _, v in (x.partition(' ') for x in r.stdout.splitlines()) if k]
+            self._user_cfg = got + ['user.useConfigOnly=true']
         return self._user_cfg
+
+    def committer_email(self):
+        """The committer email git will use: user.email from user_cfg() (the last one wins), else
+        GIT_COMMITTER_EMAIL; '' when neither is set."""
+        found = [c.split('=', 1)[1] for c in self.user_cfg() if c.lower().startswith('user.email=')]
+        return (found[-1] if found else os.environ.get('GIT_COMMITTER_EMAIL') or '').strip()
 
     def git_cmd(self, cfg=(), env=()):
         """`env` NAME=value words go before git (e.g. the replay commit's author)."""
@@ -309,7 +332,7 @@ class Tool:
         tips = [f'refs/tags/{t}' for t in sorted(tags)]
         cands = []
         for ref in [main] + tips:
-            mb = self.git('merge-base', head, ref, check=False).stdout.strip()
+            mb = self.merge_base(head, ref)
             if mb:
                 cands.append((self.count(f'{mb}..{head}', '--not', *tips), self.count(f'{mb}..{head}'),
                               0 if ref == main else 1, mb, ref))
@@ -317,11 +340,11 @@ class Tool:
             raise RuntimeError('no merge base with main or any old series tip')
         return min(cands)[3:]
 
-    def replay(self, head, tags):
+    def replay(self, head, tags, fp=None):
         """(base, the ref it is the merge base with, tree, conflicted files). tree is None when it does not merge
-        cleanly."""
+        cleanly. fp: fork_point(head, tags), when already worked out."""
         main = f'refs/heads/{self.branch}'
-        base, base_ref = self.fork_point(head, tags)
+        base, base_ref = fp or self.fork_point(head, tags)
         r = self.git('merge-tree', '--write-tree', '--name-only', '--no-messages', f'--merge-base={base}', main,
                      head, check=False, cfg=[f'attr.tree={main}'])
         lines = r.stdout.splitlines()
@@ -330,6 +353,16 @@ class Tool:
         if r.returncode == 1:
             return base, base_ref, None, sorted(set(lines[1:]))
         raise RuntimeError(f'merge-tree: {(r.stderr or r.stdout).strip()[:300]}')
+
+    def merge_base(self, a, b):
+        """Their merge base, or None when they have none (exit 1). Any other error (a missing object, a broken
+        clone) raises: the PR's handling stops (retry), it never reads as "no merge base"."""
+        r = self.git('merge-base', a, b, check=False)
+        if r.returncode == 1 and not r.stdout.strip():
+            return None
+        if r.returncode != 0 or not r.stdout.strip():
+            raise RuntimeError(f'merge-base {a[:24]} {b[:24]}: {(r.stderr or r.stdout).strip()[:300]}')
+        return r.stdout.strip()
 
     def is_ancestor(self, a, b):
         """An error (not 0 or 1: a missing object, a broken clone) stops the PR's handling (retry), never reads as
@@ -376,9 +409,25 @@ class Tool:
         return subjects, list(dict.fromkeys(authors))
 
     def own_paths(self, head, tags):
-        """The paths the PR's own non-merge commits touch."""
-        out = self.git('log', '--no-merges', '--no-renames', '--name-only', '--format=', *self.own_range(head, tags))
-        return {x for x in out.stdout.splitlines() if x}
+        """The paths the PR's own commits touch: its non-merge commits, and its own merges where the merge's file
+        differs from EVERY parent (`-c`: written in the merge, e.g. a generated file regenerated while merging
+        main; fork #1537, #1401). A merge that resolved a file back to one side does not count it, so content of an
+        old series that a merge brought back stays stray."""
+        rng = self.own_range(head, tags)
+        out = self.git('log', '--no-merges', '--no-renames', '--name-only', '--format=', *rng).stdout
+        out += '\n' + self.git('log', '--merges', '-c', '--no-renames', '--name-only', '--format=', *rng).stdout
+        return {x for x in out.splitlines() if x}
+
+    def rename_bases(self, head, base, tags):
+        """The points the PR's own paths were written against: its replay base, and its fork point on each old
+        series (the rewrite may have renamed files since; on the repair path the base is main itself)."""
+        main = self.main_sha()
+        out = [] if base == main else [base]
+        for t in sorted(tags):
+            mb = self.merge_base(head, f'refs/tags/{t}')
+            if mb and mb not in out and mb != main and not self.is_ancestor(mb, main):
+                out.append(mb)
+        return out
 
     def stray_paths(self, commit, head, base, tags):
         """The paths in which `commit` differs from main although none of the PR's own commits touch them: content
@@ -388,8 +437,11 @@ class Tool:
         changed = set(self.git('diff', '--name-only', '--no-renames', main, commit).stdout.split('\n')) - {''}
         own = self.own_paths(head, tags)
         stray = changed - own
-        if stray and base != self.main_sha():
-            ren = self.git('diff', '--name-status', '-M', '--diff-filter=R', base, main).stdout
+        # diff.renameLimit=0: after a catch-up the delta is the whole upstream move, past git's default limit
+        # (rename detection would be skipped and every renamed own file read as stray).
+        for b in self.rename_bases(head, base, tags) if stray else []:
+            ren = self.git('diff', '--name-status', '-M', '--diff-filter=R', b, main, cfg=['diff.renameLimit=0'],
+                           timeout=1800).stdout
             for line in ren.splitlines():
                 parts = line.split('\t')
                 if len(parts) == 3 and parts[1] in own:
@@ -445,7 +497,7 @@ class Tool:
         main = f'refs/heads/{self.branch}'
         uppers = {}   # tag -> the upstream point its old series sits on
         for t in sorted(tags):
-            u = self.git('merge-base', f'refs/tags/{t}', main, check=False).stdout.strip()
+            u = self.merge_base(f'refs/tags/{t}', main)
             if u:
                 uppers[t] = u
         if base_ref == main:
@@ -655,31 +707,39 @@ class Tool:
             return self.record(st, n, {'head': head, 'against': main, 'result': 'has main', 'at': iso(self.now)},
                                f'#{n}: head {head[:12]} already has main {main[:12]}: nothing to do (GitHub not '
                                f'caught up yet, or a person resolved it)')
+        fp = self.fork_point(head, tags)
+        if not carried:
+            # No tagged commit, yet its commits over main are not its commits since its fork point: commits under
+            # the fork point that main lacks (an old series no tag covers, a criss-cross merge). A merge-mode replay
+            # (or a writer told to merge main) would carry them onto main, and push() would refuse the same numbers:
+            # refused now, with a note.
+            over, since = self.count(head, '--not', main), self.count(f'{fp[0]}..{head}')
+            if over != since:
+                return self.locked(n, own_id, lambda: self.refuse(
+                    st, n, head, main, 'history',
+                    f'its head has {over} commits over {self.branch} but {since} since its fork point {fp[0][:12]}: '
+                    f'commits under its fork point that {self.branch} lacks (an old series no tag covers, or a '
+                    f'criss-cross merge); neither replayed nor merged'))
+            if not conflicting:
+                self.log(f'#{n}: GitHub calls it {pr.get("mergeable")}, not CONFLICTING, and its head carries no '
+                         f'old series: nothing to do')
+                return 'nothing'
         if not conflicting:
-            # MERGEABLE, yet it may carry an old series: a writer merged an OLDER rewritten main (main moved since),
-            # so its head does not have main. Found by the tags, and without them by its commits over main not
-            # being its own commits since its fork point. Then its own changes are replayed, as for a conflict.
-            if carried:
-                why_old = f'its head carries {carried} old-series commit(s)'
-            else:
-                fp = self.fork_point(head, tags)[0]
-                over, since = self.count(head, '--not', main), self.count(f'{fp}..{head}')
-                if over == since:
-                    self.log(f'#{n}: GitHub calls it {pr.get("mergeable")}, not CONFLICTING, and its head carries '
-                             f'no old series: nothing to do')
-                    return 'nothing'
-                why_old = f'{over} commits over {self.branch} but {since} since its fork point {fp[:12]}'
-            self.log(f'#{n}: GitHub calls it {pr.get("mergeable")}, but {why_old} (it merged an older rewritten '
-                     f'{self.branch}?): its own changes are replayed')
-        base, base_ref, tree, files = self.replay(head, tags)
+            # MERGEABLE, yet it carries an old series: a writer merged an OLDER rewritten main (main moved since), so
+            # its head does not have main. Its own changes go onto main as one commit, as for a conflict.
+            self.log(f'#{n}: GitHub calls it {pr.get("mergeable")}, but its head carries {carried} old-series '
+                     f'commit(s) (it merged an older rewritten {self.branch}?): its own changes go onto '
+                     f'{self.branch} as one commit if they replay cleanly, else a writer is queued')
+        base, base_ref, tree, files = self.replay(head, tags, fp)
         # Before splitting clean from not clean: a writer must not get the replay commands either.
         refused = self.old_series(head, base, base_ref, tags)
         if refused:
             self.log(f'#{n}: its replay is not used: {refused}')
         if tree is not None and refused is None:
             return self.locked_push(st, pr, main, base, tree, why, own_id, tags, one=carried > 0)
+        # keep: a --pr writer for a PR GitHub calls MERGEABLE; the timer must not cancel it as "no longer conflicts".
         return self.locked(n, own_id, lambda: self.queue(st, pr, main, base, files, why, own_id, refused=refused,
-                                                          one=carried > 0, tags=tags))
+                                                          one=carried > 0, tags=tags, keep=not conflicting))
 
     def locked(self, n, own_id, act):
         """The slow work is done. The last writer check, moving our older item aside and the push or the queue
@@ -731,6 +791,10 @@ class Tool:
         if self.dry:
             self.log(f'#{n}: would push {what} {self.branch} {main[:12]} (own changes from {base[:12]})')
             return None
+        if not self.committer_email():
+            raise RuntimeError('no committer email: user.email is in neither the system nor the global git config '
+                               '(includes followed) and GIT_COMMITTER_EMAIL is not set; nothing committed (git would '
+                               'guess one from the login and host name, and this goes to a public repository)')
         tail = (f'{why}. The branch\'s own changes ({base[:12]}..{head[:12]}) replayed onto {self.branch} by '
                 f'{CATCH_UP_MARK}')
         if one:
@@ -793,6 +857,9 @@ class Tool:
         rec = {'head': head, 'against': main, 'result': 'refused', 'kind': kind, 'refused': refused,
                'at': iso(self.now), 'commented': prev.get('commented', False) if again else False,
                'notified': prev.get('notified', False) if again else False}
+        for k in ('notifyTries', 'commentTries') if again else ():
+            if k in prev:
+                rec[k] = prev[k]
         self.record(st, n, rec, f'#{n}: not pushed ({refused}); the branch is left as it is, a person looks')
         self.report(st, n)
         return rec
@@ -829,6 +896,68 @@ class Tool:
             self.save(st)
         self.comment(st, n)
 
+    def post_once(self, n, marker, body):
+        """Posts body (ending in marker) on PR n unless a comment with that marker is there already (a run stopped
+        after posting). None when it is there now, else what failed."""
+        try:
+            seen = self.gh(['pr', 'view', str(n), '-R', self.repo, '--json', 'comments'])
+        except (RuntimeError, ValueError) as e:
+            return f'cannot read its comments ({e})'
+        if any(marker in str(c.get('body') or '') for c in (seen or {}).get('comments') or []):
+            self.log(f'#{n}: its "## Rebase" comment is already there (a run stopped after posting it)')
+            return None
+        try:
+            self.gh(['pr', 'comment', str(n), '-R', self.repo, '--body', body], parse=False)
+        except RuntimeError as e:
+            return f'comment failed ({e})'
+        return None
+
+    def error(self, st, pr, e):
+        """A per-PR error (git, the identity check): kept per head. One that lasts pendingHours is reported once
+        (report_error); otherwise the PR would stay stale with only log lines once its catch-up is done."""
+        n, head = str(pr['number']), pr['headRefOid']
+        errs = st.setdefault('errors', {})
+        rec = errs.get(n)
+        if not isinstance(rec, dict) or rec.get('head') != head:
+            rec = errs[n] = {'head': head, 'since': iso(self.now), 'reported': False}
+        rec['error'], rec['last'] = str(e)[:300], iso(self.now)
+        since = datetime.datetime.strptime(rec['since'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
+        if rec.get('reported') is False and (self.now - since).total_seconds() / 3600 > self.cu['pendingHours']:
+            self.report_error(st, int(n))
+        else:
+            self.save(st)
+
+    def report_error(self, st, n):
+        """One note to the parent thread and one "## Rebase" comment for a PR whose handling kept failing (each
+        tried up to COMMENT_TRIES runs; `due` makes the run-start loop try again)."""
+        rec = (st.get('errors') or {}).get(str(n))
+        if not isinstance(rec, dict) or rec.get('reported') is not False or self.dry:
+            return
+        rec['due'] = True
+        what = (f'every run since {rec["since"]} stopped with an error, so it was not brought onto {self.branch}: '
+                f'{rec.get("error")}. Nothing was pushed; the branch is left as it is (head {rec["head"][:12]})')
+        if rec.get('notified') is not True:
+            if self.notify(f'[catch-up-rebase] PR #{n}: {what}. A person looks (then `catch-up-rebase --pr {n}`).',
+                           f'catch-up-error:{n}:{rec["head"][:12]}'):
+                rec['notified'] = True
+            else:
+                rec['notifyTries'] = rec.get('notifyTries', 0) + 1
+        if rec.get('commented') is not True and self.cu.get('comment'):
+            marker = f'<!-- catch-up-rebase error {rec["head"]} -->'
+            failed = self.post_once(n, marker, f'## Rebase\n\ncatch-up-rebase: {what}. A person looks.\n\n{marker}')
+            if failed:
+                rec['commentTries'] = rec.get('commentTries', 0) + 1
+                self.log(f'#{n}: error note: {failed}')
+            else:
+                rec['commented'] = True
+        elif not self.cu.get('comment'):
+            rec['commented'] = True
+        if (rec.get('notified') is True or rec.get('notifyTries', 0) >= COMMENT_TRIES) and \
+                (rec.get('commented') is True or rec.get('commentTries', 0) >= COMMENT_TRIES):
+            rec['reported'] = True
+            self.log(f'#{n}: reported: it kept failing for {self.cu["pendingHours"]} h ({rec.get("error")})')
+        self.save(st)
+
     def comment(self, st, n):
         rec = st['prs'].get(str(n)) or {}
         if rec.get('result') not in ('pushed', 'refused') or rec.get('commented') is not False or self.dry:
@@ -836,16 +965,6 @@ class Tool:
         if self.cu.get('comment'):
             marker = (f'<!-- catch-up-rebase {rec["commit"]} -->' if rec['result'] == 'pushed' else
                       f'<!-- catch-up-rebase refused {rec["head"]} {rec.get("kind")} -->')
-            try:
-                seen = self.gh(['pr', 'view', str(n), '-R', self.repo, '--json', 'comments'])
-            except (RuntimeError, ValueError) as e:
-                self.comment_failed(st, n, f'cannot read its comments ({e})')
-                return
-            if any(marker in str(c.get('body') or '') for c in (seen or {}).get('comments') or []):
-                self.log(f'#{n}: its "## Rebase" comment is already there (a run stopped after posting it)')
-                rec['commented'] = True
-                self.save(st)
-                return
             if rec['result'] == 'refused':
                 done = None
             elif rec.get('one'):
@@ -866,10 +985,9 @@ class Tool:
             else:
                 body = (f'## Rebase\n\nThis branch conflicted with `{self.branch}`. catch-up-rebase {done} Nothing '
                         f'conflicted; CI runs again on the new head.\n\n{marker}')
-            try:
-                self.gh(['pr', 'comment', str(n), '-R', self.repo, '--body', body], parse=False)
-            except RuntimeError as e:
-                self.comment_failed(st, n, f'comment failed ({e})')
+            failed = self.post_once(n, marker, body)
+            if failed:
+                self.comment_failed(st, n, failed)
                 return
         rec['commented'] = True
         self.save(st)
@@ -884,7 +1002,7 @@ class Tool:
             self.log(f'#{n}: {msg}; next run tries again')
         self.save(st)
 
-    def queue(self, st, pr, main, base, files, why, item_id, refused=None, one=False, tags=()):
+    def queue(self, st, pr, main, base, files, why, item_id, refused=None, one=False, tags=(), keep=False):
         """Our writer item `rebase-<n>-<head7>-<main7>`: one id per head and main, so a later catch-up gets a new
         item even when a writer of an earlier one stopped (the filler refuses an id that is in started/)."""
         n, head = pr['number'], pr['headRefOid']
@@ -906,6 +1024,8 @@ class Tool:
             item = {'id': item_id, 'title': f'Rebase #{n} onto {self.branch}', 'kind': 'writer', 'pr': n,
                     'brief': brief,
                     'priority': w.get('priority', self.cu['priority'])}
+            if keep:
+                item['keepWhenMergeable'] = True
             # parentThreadId/parentEnvironmentId: the thread the writer reports to (else the filler's parentThreadId)
             for k in ('machines', 'account', 'model', 'effort', 'role', 'isolation', 'parentThreadId',
                       'parentEnvironmentId'):
@@ -1006,7 +1126,7 @@ class Tool:
             p = by_n.get(n)
             if p is None and len(prs) < LIST_LIMIT:
                 drop.append((path, n, 'the PR is closed or merged'))
-            elif p is not None and p.get('mergeable') == 'MERGEABLE':
+            elif p is not None and p.get('mergeable') == 'MERGEABLE' and not read_item(path).get('keepWhenMergeable'):
                 drop.append((path, n, 'the PR no longer conflicts'))
         if not drop:
             return
@@ -1066,6 +1186,9 @@ class Tool:
         for n, rec in sorted(st['prs'].items()):
             if rec.get('result') in ('pushed', 'refused') and False in (rec.get('commented'), rec.get('notified')):
                 self.report(st, int(n))
+        for n, rec in sorted((st.get('errors') or {}).items()):
+            if isinstance(rec, dict) and rec.get('due') and rec.get('reported') is False:
+                self.report_error(st, int(n))
         pending = sorted(n for n, t in st['tags'].items() if t.get('state') == 'pending')
         if only_pr is None and not pending and not self.own_queued():
             if changed:
@@ -1079,6 +1202,7 @@ class Tool:
             self.save(st)
             return 0
         unknown = []   # still to try: GitHub says UNKNOWN, a writer works on it, its head moved, a push refused
+        errored = set()   # of those: stopped by an error this run
         handled = False
         why = (f'{self.branch} was rewritten onto a new base (catch-up {", ".join(pending)})' if pending else
                f'{self.branch} moved')
@@ -1103,7 +1227,11 @@ class Tool:
                 got = self.handle(pr, st, tags, why, conflicting=m == 'CONFLICTING')
             except RuntimeError as e:
                 self.log(f'#{pr["number"]}: {e}; next run tries again')
+                self.error(st, pr, e)
+                errored.add(pr['number'])
                 got = 'retry'
+            if pr['number'] not in errored:
+                (st.get('errors') or {}).pop(str(pr['number']), None)
             if got == 'retry':
                 unknown.append(pr['number'])
             elif got == 'nothing':
@@ -1126,6 +1254,8 @@ class Tool:
                 continue
             t['state'] = 'done'
             t['doneAt'] = iso(self.now)
+            for u in sorted(errored) if late else []:   # it kept failing until the end: say so once
+                self.report_error(st, u)
             self.log(f'{name}: done' + (f' (still to try after {self.cu["pendingHours"]} h: '
                                         f'{" ".join(f"#{u}" for u in unknown)})' if unknown else ''))
         self.save(st)
