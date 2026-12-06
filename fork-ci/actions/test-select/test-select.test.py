@@ -324,6 +324,31 @@ class NamedPaths(Repo):
         self.assertEqual(graph.imported(pf, 0, 'pkg', 'P', 0), {'conf/b.ini'})
         self.assertEqual(graph.imported(pf, 0, 'json', 'X', 0), {TS.UNKNOWN})   # not a repository module
 
+    def test_a_partial_trace_keeps_what_it_found(self):   # Graph(partial=True): for a trace check, never a choice
+        self.base({'tools/mod.py': 'X = 1\n', 'conf/a.ini': '',
+                   'tests/test_partial.py': py("import mod\nopen(os.path.join(ROOT, 'conf', 'a.ini'))\n")})
+        files = set(self.git('ls-files').splitlines())
+        with self.assertRaises(TS.AllTests):
+            TS.Graph(TS.Repo(self.d, files), []).inputs('tests/test_partial.py')
+        got, _, _, marks = TS.Graph(TS.Repo(self.d, files), [], partial=True).inputs('tests/test_partial.py')
+        self.assertIn('conf/a.ini', got)
+        self.assertTrue(any('import mod: a module of that name is in the repository' in m for m in marks), marks)
+
+    def test_a_file_that_is_not_there_where_the_test_runs(self):   # inputs(unseen): for a trace check, never a choice
+        self.base({'tools/run.sh': 'cat conf/a.ini\n', 'conf/a.ini': '',
+                   'tests/test_unseen.py': py("open(os.path.join(ROOT, 'tools', 'run.sh'))\n")})
+        graph = TS.Graph(TS.Repo(self.d, set(self.git('ls-files').splitlines())), [])
+        self.assertIn('conf/a.ini', graph.inputs('tests/test_unseen.py')[0])
+        got = graph.inputs('tests/test_unseen.py', frozenset({'tools/run.sh'}))[0]
+        self.assertIn('tools/run.sh', got)
+        self.assertNotIn('conf/a.ini', got)
+        os.remove(os.path.join(self.d, 'tools/run.sh'))
+        graph = TS.Graph(TS.Repo(self.d, set(self.git('ls-files').splitlines())), [])
+        self.assertEqual(graph.inputs('tests/test_unseen.py', frozenset({'tools/run.sh'}))[0], got)
+        for unseen in (frozenset(), frozenset({'conf/a.ini'})):
+            with self.assertRaisesRegex(TS.AllTests, 'cannot read tools/run.sh'):
+                graph.inputs('tests/test_unseen.py', unseen)
+
     def test_a_listed_folder_takes_in_everything_under_it(self):
         self.one("CASES = os.path.join(HERE, 'cases')\nfor n in os.listdir(CASES): pass\n",
                  {'tests/cases/a.json': ''}, 'tests/cases/new.json')
@@ -1087,6 +1112,106 @@ class Config(Repo):
         everything, chosen, out = self.select()
         self.assertEqual((everything, chosen), (False, ['tests/test_ls.py']), out)
         self.assertIn('\\n::warning::x', out)
+
+
+DECLARED = {
+    'mode': 'declared',
+    'tests': CONFIG['tests'],
+    'always_all': CONFIG['always_all'],
+    'inputs': [{'test': 'tests/test_plain.py', 'reads': ['lib/**', 'shared/hosts.json'], 'why': 'loads lib, reads hosts'},
+               {'test': 'tools/sub/test_*.py', 'reads': ['tools/sub/**'], 'why': 'its tool'},
+               {'test': 'tests/test_sh.sh', 'reads': [], 'why': 'only itself'}],
+    'no_test_reads': [{'glob': 'README.md', 'why': 'docs'}, {'glob': 'tools/alone.py', 'why': 'no test loads it'}],
+}
+
+
+class DeclaredMode(Repo):
+    """"mode": "declared": nothing traced; each test's inputs are its file and its inputs entry's reads."""
+    config = DECLARED
+
+    def setUp(self):
+        super().setUp()
+        self.write({CONFIG_PATH: json.dumps(self.config), 'shared/hosts.json': '{}\n'})
+
+    def test_a_read_in_another_folder_picks_its_test(self):   # the catch a folder rule misses
+        chosen = self.picks({}, {'shared/hosts.json': '{"a": 1}\n'})
+        self.assertEqual(chosen, ['tests/test_plain.py'])
+        _, _, out = self.select()
+        self.assertIn('run tests/test_plain.py: takes in shared/hosts.json (declared in inputs)', out)
+
+    def test_a_folder_read_picks_its_tests(self):
+        self.assertEqual(self.picks({'tools/sub/tool.py': ''}, {'tools/sub/tool.py': '# y\n'}), ['tools/sub/test_sub.py'])
+
+    def test_a_test_file_picks_itself(self):
+        self.assertEqual(self.picks({}, {'tests/test_sh.sh': 'true # y\n'}), ['tests/test_sh.sh'])
+
+    def test_a_path_no_test_reads_picks_none(self):
+        self.base({})
+        self.pr({'README.md': 'y\n', 'tools/alone.py': 'X = 2\n'})
+        everything, chosen, out = self.select()
+        self.assertEqual((everything, chosen), (False, []), out)
+        self.assertTrue(out.startswith('no tool test touched: 0 of 3 test files take in the 2 changed paths'), out)
+
+    def test_nothing_is_traced(self):   # a test that lists the root would always run when traced; here only its reads
+        self.base({'tests/test_plain.py': py("os.listdir(ROOT)\nimport importlib\nimportlib.import_module(X)\n")})
+        self.pr({'README.md': 'y\n'})
+        everything, chosen, out = self.select()
+        self.assertEqual((everything, chosen), (False, []), out)
+
+    def test_an_unmapped_path_runs_every_test(self):   # fail closed: a new shared file nobody declared
+        self.runs_all({}, {'shared/new.json': '{}\n'},
+                      why='shared/new.json changed: no test declares it and no_test_reads does not name it '
+                          '(an unmapped path)')
+
+    def test_always_all_and_the_config_still_run_every_test(self):
+        self.runs_all({}, {'tests/run_tests.py': '# y\n'}, why='the test runner')
+        # A pull request that changes the map and a test at once: the map wins, every test runs.
+        self.setUp()
+        self.runs_all({}, {CONFIG_PATH: json.dumps(DECLARED) + '\n', 'tests/test_sh.sh': 'true # y\n'},
+                      why='the test-select config')
+
+    def test_a_test_without_an_entry_fails_the_step(self):   # a new test file cannot drop out of every pull request
+        self.base({'tests/test_new.py': 'import unittest\n'})
+        for event in ('pull_request', 'push'):
+            _, _, err = self.select(event=event, rc=1)
+            self.assertIn('tests/test_new.py: no "inputs" entry says what it reads', err)
+
+    def test_a_glob_that_names_no_file_fails_the_step(self):   # a renamed read must be renamed in the map
+        for key, edit in (('inputs', lambda c: c['inputs'][0]['reads'].append('shared/gone.json')),
+                          ('no_test_reads', lambda c: c['no_test_reads'].append({'glob': 'gone/**', 'why': 'x'}))):
+            with self.subTest(key):
+                self.setUp()
+                config = json.loads(json.dumps(DECLARED))
+                edit(config)
+                self.write({CONFIG_PATH: json.dumps(config)})
+                self.base({})
+                _, _, err = self.select(rc=1)
+                self.assertIn('names no file of the repository', err)
+
+    def test_keys_of_the_other_mode_fail_the_step(self):
+        for config in ({**DECLARED, 'import_roots': ['lib']},
+                       {**DECLARED, 'follow_calls': [{'glob': 'tools/alone.py', 'why': 'x'}]},
+                       {**DECLARED, 'mode': 'guessed'},
+                       {**CONFIG, 'no_test_reads': [{'glob': 'README.md', 'why': 'x'}]}):
+            with self.subTest(config):
+                self.setUp()
+                self.write({CONFIG_PATH: json.dumps(config)})
+                self.base({})
+                self.select(rc=1)
+
+    def test_check_config_names_every_gap(self):
+        config = json.loads(json.dumps(DECLARED))
+        del config['inputs'][2]
+        config['inputs'][0]['reads'].append('shared/gone.json')
+        self.write({CONFIG_PATH: json.dumps(config)})
+        self.base({})
+        r = subprocess.run([sys.executable, '-I', SCRIPT, '--check-config', '--runs', 'tests/test_*.py', '--runs',
+                            'tools/sub/test_*.py', '--runs', 'tests/test_*.sh'], cwd=self.d, capture_output=True,
+                           env={**os.environ, **ENV}, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('tests/test_sh.sh: no "inputs" entry', r.stdout)
+        self.assertIn("the read 'shared/gone.json' (inputs) names no file", r.stdout)
+        self.assertIn('0 missed, 0 not run, 2 other problems', r.stdout)
 
 
 class Action(CleanEnv):

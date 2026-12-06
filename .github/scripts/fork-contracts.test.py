@@ -1001,6 +1001,7 @@ for label, mutate in gate_mutants.items():
 # --- secret-scan -------------------------------------------------------------------------------
 SCAN_FILE = "fork-secret-scan.yml"
 SCAN_CALL = "./.github/workflows/" + SCAN_FILE
+SCAN_TEST = "${{ needs.changes.outputs.secret_tests != 'false' }}"
 SWEEP_FILE = "fork-secret-sweep.yml"
 # The default branch: from the event, or for a schedule (whose payload may have no repository, and which
 # runs on the default branch) the ref's name.
@@ -1818,11 +1819,15 @@ def secret_scan_problems(wfs):
     problems += (scan_job_problems(scan) + record_problems(scan) + lookup_problems(scan) + scan_if_problems(scan)
                  + tests_job_problems(scan))
     caller = ((wfs.get("fork-tests.yml") or {}).get("jobs") or {}).get("secrets") or {}
-    if caller.get("uses") != SCAN_CALL or (caller.get("with") or {}).get("test") is not True:
-        problems.append(f"fork-tests.yml: job secrets does not call {SCAN_CALL} with test: true")
-    if not set(caller) <= {"name", "if", "uses", "with"}:
-        problems.append(f"fork-tests.yml: job secrets has more than name, if, uses and with "
-                        f"({', '.join(sorted(set(caller) - {'name', 'if', 'uses', 'with'}))}): a failed scan could pass")
+    # The scan's own tests: every run, except a pull request none of whose affected tooling tests is one (#1390).
+    if caller.get("uses") != SCAN_CALL or (caller.get("with") or {}).get("test") != SCAN_TEST:
+        problems.append(f"fork-tests.yml: job secrets does not call {SCAN_CALL} with test: {SCAN_TEST}")
+    if caller.get("needs", "changes") != "changes":
+        problems.append("fork-tests.yml: job secrets needs more than changes")
+    if not set(caller) <= {"name", "if", "needs", "uses", "with"}:
+        problems.append(f"fork-tests.yml: job secrets has more than name, if, needs, uses and with "
+                        f"({', '.join(sorted(set(caller) - {'name', 'if', 'needs', 'uses', 'with'}))}): a failed "
+                        "scan could pass")
     problems += sweep_problems(wfs)
     problems += [f"{n}/{j}: runs the scan script outside {SCAN_FILE}" for n, wf in wfs.items() if n != SCAN_FILE
                  for j, step in steps(wf) if "fork-secret-scan.sh" in str(step.get("run", ""))]
@@ -1908,6 +1913,10 @@ for label, mutate in {
     "fork-tests.yml scanning in a step of its own": lambda w: w["fork-tests.yml"]["jobs"].__setitem__(
         "secrets", {"runs-on": "ubuntu-24.04", "steps": [{"run": "bash .github/scripts/fork-secret-scan.sh"}]}),
     "fork-tests.yml calling it without its tests": lambda w: w["fork-tests.yml"]["jobs"]["secrets"].pop("with"),
+    "fork-tests.yml calling it with its tests off": lambda w: w["fork-tests.yml"]["jobs"]["secrets"]["with"].__setitem__(
+        "test", False),
+    "fork-tests.yml's scan tests on another gate": lambda w: w["fork-tests.yml"]["jobs"]["secrets"]["with"].__setitem__(
+        "test", "${{ needs.changes.outputs.kit_tests != 'false' }}"),
     # s1: nothing from the checkout in the job that scans.
     "the tests back in the scan job, before the scan": lambda w: before_scan(w, w[SCAN_FILE]["jobs"]["tests"]["steps"][-1]),
     "the tests in the scan job, after the scan": lambda w: w[SCAN_FILE]["jobs"]["scan"]["steps"].append(
@@ -3788,7 +3797,11 @@ DECLARATION_PROBLEMS = [p for _, own in _OWN for p in own["problems"]]
 PY_FLAGS = {"-I", "-B", "-u"}
 STEP_KEYS = {"name", "id", "run", "env", "if", "shell", "timeout-minutes"}
 RECORDS_VAR, RECORDS_DIR = "FORK_CI_TEST_RECORDS", "${{ runner.temp }}/fork-test-records"
-STEP_ENV = {"FORK_CI_TEST_SHARD": "${{ matrix.shard }}/${{ strategy.job-total }}", RECORDS_VAR: RECORDS_DIR}
+# A runner step also always takes the Changes job's tooling selection (#1390; fork-ci-result checks each record against
+# it, so a step with another value turns the run red, never green).
+SELECT_VAR, SELECT_VALUE = "FORK_CI_TEST_SELECT", "${{ needs.changes.outputs.tooling }}"
+STEP_ENV = {"FORK_CI_TEST_SHARD": "${{ matrix.shard }}/${{ strategy.job-total }}", RECORDS_VAR: RECORDS_DIR,
+            SELECT_VAR: SELECT_VALUE}
 STEP_IFS = {"matrix.shard == 1"}
 JOB_KEYS = {"name", "if", "needs", "runs-on", "timeout-minutes", "strategy", "permissions", "steps"}
 # Each skips only on a push to main whose tree a green full suite already tested (`tested_by`, #1390): fork_ci_result
@@ -3796,6 +3809,11 @@ JOB_KEYS = {"name", "if", "needs", "runs-on", "timeout-minutes", "strategy", "pe
 JOB_IFS = {"${{ " + PR_GUARD + " && (!needs.changes.outputs.tested_by) }}",
            "${{ " + PR_GUARD + " && (!cancelled() && needs.changes.outputs.test != 'false' && "
            "!needs.changes.outputs.tested_by) }}"}
+# The jobs that run only tooling tests skip on a pull request none of whose affected tooling tests is theirs (#1390:
+# fork-tooling-select.py's gates, each named as its job), or on a push to main whose tree a green full suite already
+# tested (`tested_by`); each only by those gates.
+GATED_JOBS = ("action_tests", "kit_tests", "kit_root_tests")
+GATED_JOB_IFS = {j: "${{ " + PR_GUARD + f" && (needs.changes.outputs.{j} != 'false' && !needs.changes.outputs.tested_by) }}}}" for j in GATED_JOBS}
 TEST_FORMS = (
     "a fork test step's run is only lines of these forms, each optionally ending in 2>&1, with no trailing # comment: "
     f"`[VAR=value ...] node {RUNNER} [<path prefix> | '!<path prefix>' ...]` (a part of the fork's tests), "
@@ -3945,6 +3963,9 @@ def test_step_problems(step):
     if (calls or owns) and env.get(RECORDS_VAR) != RECORDS_DIR:
         problems.append(f"calls the runner without env {RECORDS_VAR}: {RECORDS_DIR} (no records: fork-ci-result "
                         "would see none of its tests run)")
+    if (calls or owns) and env.get(SELECT_VAR) != SELECT_VALUE:
+        problems.append(f"calls the runner without env {SELECT_VAR}: {SELECT_VALUE} (it would not run the tests the "
+                        "Changes job chose)")
     if "if" in step:
         own = [t for t in ran if t == RUNNER or FORK_OWN_TEST.fullmatch(t)]
         if own or not ran or str(step["if"]) not in STEP_IFS:
@@ -4017,9 +4038,9 @@ def quiet_problems(wf, tests=RUN_BY_HERE, own_runs=None):
         for key in sorted(set(job) - JOB_KEYS):
             problems.append(f"fork-tests.yml/{j}: {key}: is not allowed on a job with test steps (only "
                             f"{', '.join(sorted(JOB_KEYS))})")
-        if job.get("if") not in JOB_IFS:
+        if job.get("if") not in JOB_IFS and job.get("if") != GATED_JOB_IFS.get(j):
             problems.append(f"fork-tests.yml/{j}: if: {job.get('if')} (a job with test steps has one of "
-                            f"{' or '.join(sorted(JOB_IFS))})")
+                            f"{' or '.join(sorted(JOB_IFS))}, or a tooling-only job its own gate)")
         for i, step in enumerate(job_steps):
             where = f"fork-tests.yml/{j} step {i + 1} ({step.get('name', 'unnamed')})"
             if re.search(r"GITHUB_ENV|GITHUB_PATH|BASH_ENV", str(step.get("run", ""))):
@@ -4075,7 +4096,9 @@ RECORD_DOWNLOAD = {
 }
 RECORD_CHECK = "Require a record of every listed fork test"
 RECORD_CHECK_ENV = {"RECORDS": RECORDS_DIR, "RUN_ID": "${{ github.run_id }}",
-                    "RUN_ATTEMPT": "${{ github.run_attempt }}", "SHA": "${{ needs.changes.outputs.sha || github.sha }}"}
+                    "RUN_ATTEMPT": "${{ github.run_attempt }}", "SHA": "${{ needs.changes.outputs.sha || github.sha }}",
+                    # The tooling selection (#1390) and the jobs' results (a gated job skipped: no records wanted).
+                    "TOOLING": "${{ needs.changes.outputs.tooling }}", "RESULTS": "${{ toJSON(needs) }}"}
 CHECK_START, CHECK_END = "python3 -I - <<'CHECK'\n", "\nCHECK\n"
 
 
@@ -4347,6 +4370,10 @@ QUIET_REFUSED = {
     "job-level env: NODE_OPTIONS": job_set("kit_tests", "env", {"NODE_OPTIONS": "--require=/tmp/x.js"}),
     "a container for the job": job_set("kit_tests", "container", "ubuntu:24.04"),
     "a job-level if: that skips the job": job_set("kit_root_tests", "if", "${{ false }}"),
+    "a tooling-only job skipped by another job's gate": job_set(
+        "kit_root_tests", "if", GATED_JOB_IFS["kit_tests"]),
+    "a tooling-only job skipped by its gate without the pull request guard": job_set(
+        "kit_tests", "if", "${{ needs.changes.outputs.kit_tests != 'false' }}"),
     # lines around the test that stop it running or hide its status,
     "exit 0 before the test": heavy_run(lambda line: "exit 0\n" + line),
     "set -n before the test (reads the rest, runs none of it)": heavy_run(lambda line: "set -n\n" + line),
@@ -4417,6 +4444,11 @@ QUIET_REFUSED = {
         jobs, "kit_root_tests", ROOT_TEST).pop("env"),
     "the records folder elsewhere": lambda jobs: test_step(jobs, "kit_tests", RUNNER)["env"].__setitem__(
         RECORDS_VAR, "/tmp/r"),
+    # the Changes job's tooling selection not passed, or another one (#1390),
+    "the kit shards' runner step without the tooling selection": lambda jobs: test_step(jobs, "kit_tests", RUNNER)[
+        "env"].pop(SELECT_VAR),
+    "the root test's own run with a selection of its own": lambda jobs: test_step(
+        jobs, "kit_root_tests", ROOT_TEST)["env"].__setitem__(SELECT_VAR, "[]"),
     "the kit shards' records upload dropped": without_step_uses("kit_tests", "upload-artifact"),
     "the lint job's records upload dropped": without_step_uses("lint", "upload-artifact"),
     "a records upload that may find no files": upload_set("kit_tests", "if-no-files-found", "warn"),
@@ -4755,13 +4787,15 @@ WRITE_RECORDS = (
     "const [folder, artifacts] = [process.argv[2], JSON.parse(fs.readFileSync(0, 'utf8'))]; "
     "for (const [name, calls] of Object.entries(artifacts)) { fs.mkdirSync(path.join(folder, name), "
     "{ recursive: true }); for (const c of calls) r.writeRecords({ dir: path.join(folder, name), run_id: c.run_id, "
-    "run_attempt: c.attempt, job: c.job }, c.name, { sha: c.sha, call: c.call, all: c.all, owed: c.owed, "
+    "run_attempt: c.attempt, job: c.job }, c.name, { sha: c.sha, call: c.call, ...(c.every ? { every: c.every } "
+    ": {}), all: c.all, owed: c.owed, "
     "results: c.results.map(([key, file, run, result, allowed]) => r.record(key, file, run, result, allowed, "
     "file.endsWith('.py') ? 'unittest' : null)) }); }")
 
 
-def run_check(artifacts, attempt=1, tweak=None, sha=FIX_SHA):
-    """The check's exit status and output on these records (tweak: changes the written files)."""
+def run_check(artifacts, attempt=1, tweak=None, sha=FIX_SHA, tooling="all", results=None):
+    """The check's exit status and output on these records (tweak: changes the written files; tooling: the Changes
+    job's selection; results: the jobs' results, as fork_ci_result's needs)."""
     with tempfile.TemporaryDirectory() as tmp:
         folder = pathlib.Path(tmp) / "records"
         folder.mkdir()
@@ -4770,7 +4804,8 @@ def run_check(artifacts, attempt=1, tweak=None, sha=FIX_SHA):
         if tweak:
             tweak(folder)
         env = {"PATH": os.environ["PATH"], "RECORDS": str(folder), "RUN_ID": FIX_RUN, "RUN_ATTEMPT": str(attempt),
-               "SHA": sha, "RECORD_JOBS": CHECK_STEP["env"]["RECORD_JOBS"],
+               "SHA": sha, "RECORD_JOBS": CHECK_STEP["env"]["RECORD_JOBS"], "TOOLING": tooling,
+               "RESULTS": json.dumps(results or {}),
                "GITHUB_STEP_SUMMARY": str(pathlib.Path(tmp) / "summary")}
         done = subprocess.run(["python3", "-I", "-"], input=CHECK_SCRIPT, env=env, capture_output=True, text=True,
                               cwd=tmp)
@@ -5010,6 +5045,90 @@ RECORDS_REFUSED = {
 for label, (change, how, reason) in RECORDS_REFUSED.items():
     status, out = run_check(changed(change), **how)
     check(f"records: {label} fails, saying why", status == 1 and reason in out, out)
+
+
+# A pull request that ran only its affected tooling tests (#1390): each part records every test (`every`) and the
+# selected ones (`all`); a tooling-only job its gate skipped uploads nothing; an own run not selected records none.
+def selected_records(selection, skipped=(), gates_true=()):
+    """(records, results) of a run that ran only these test files, the jobs `skipped` skipped by their gates."""
+    records = good_records()
+    for name in [n for n in records if any(n.startswith(f"fork-test-records-{j}-") for j in skipped)]:
+        del records[name]
+    for calls in records.values():
+        for c in calls:
+            c["results"] = [r for r in c["results"] if r[1] in selection]
+            c["owed"] = sorted(r[0] for r in c["results"])
+            if c["all"] is not None:
+                c["every"] = c["all"]
+                c["all"] = [k for k in c["every"] if k.split(" ")[0] in selection]
+    outputs = {"tooling": json.dumps(selection), **{j: "false" for j in skipped}, **{j: "true" for j in gates_true}}
+    results = {"changes": {"result": "success", "outputs": outputs},
+               **{j: {"result": "skipped" if j in skipped else "success", "outputs": {}} for j in REAL_RECORD_JOBS}}
+    return records, results
+
+
+def run_selected(selection, skipped=(), gates_true=(), change=None, tooling=None):
+    records, results = selected_records(selection, skipped, gates_true)
+    if change:
+        change(records, results)
+    return run_check(records, tooling=json.dumps(selection) if tooling is None else tooling, results=results)
+
+
+TOOLING_ONLY = ("action_tests", "kit_tests", "kit_root_tests")
+status, out = run_selected(["fork-a.test.py", "fork-kit/k1.test.py"], skipped=("action_tests", "kit_root_tests"))
+check("records: a pull request's selection, the jobs without a selected test skipped, passes",
+      status == 0 and "2 runs of listed tests" in out, out)
+status, out = run_selected([], skipped=TOOLING_ONLY)
+check("records: a pull request that selected no tooling test (every tooling-only job skipped) passes",
+      status == 0 and "0 runs of listed tests" in out, out)
+status, out = run_selected(["fork-kit/r.test.py"], skipped=("action_tests", "kit_tests"))
+check("records: a selected own run (the root job, its other own run recording none) passes", status == 0, out)
+
+
+def part_all(change):
+    """Each part record's `all` changed (as a runner that ignored the selection, or an old runner, writes it)."""
+    def edit(records, results):
+        for calls in records.values():
+            for c in calls:
+                if c["all"] is not None:
+                    change(c)
+    return edit
+
+
+SELECTED_REFUSED = {
+    "a selected test in a job its gate skipped": (
+        ["fork-a.test.py", "fork-ci/b.test.cjs"], ("action_tests", "kit_tests", "kit_root_tests"), None, None,
+        "fork-ci/b.test.cjs: listed, but no job recorded it"),
+    "a skipped job whose gate did not say false": (
+        ["fork-a.test.py"], TOOLING_ONLY, lambda r, res: res["changes"]["outputs"].__setitem__("kit_tests", "true"),
+        None, "kit_tests (leg 1 of 3): uploaded no fork test records"),
+    "a skipped job the Changes job gave no gate": (
+        ["fork-a.test.py"], TOOLING_ONLY, lambda r, res: res["changes"]["outputs"].pop("action_tests"),
+        None, "action_tests (leg 1 of 1): uploaded no fork test records"),
+    "a part record that names every test as its tests to run": (
+        ["fork-a.test.py"], TOOLING_ONLY, part_all(lambda c: c.__setitem__("all", c["every"])), None,
+        "its tests to run are not the selected ones of every test"),
+    "a part record without every test (an older runner's)": (
+        ["fork-a.test.py"], TOOLING_ONLY, part_all(lambda c: c.pop("every")), None,
+        "its tests to run are not the selected ones of every test"),
+    "a selection that is not a list of test files": (
+        ["fork-a.test.py"], TOOLING_ONLY, None, "fork-a.test.py", "not all or a list of test files"),
+    "a selection that is a JSON object": (
+        ["fork-a.test.py"], TOOLING_ONLY, None, '{"fork-a.test.py": 1}', "not all or a list of test files"),
+    # A full run: no job may go without records, and no part may run fewer than every test.
+    "a full run with a tooling-only job skipped": (
+        ["fork-a.test.py"], ("action_tests",), lambda r, res: None, "all",
+        "action_tests (leg 1 of 1): uploaded no fork test records"),
+    "a full run whose part ran only some tests": (
+        ["fork-a.test.py"], (), None, "all", "ran only some tests in a run that runs every one"),
+}
+for label, (selection, skipped, change, tooling, reason) in SELECTED_REFUSED.items():
+    status, out = run_selected(selection, skipped, change=change, tooling=tooling)
+    check(f"records: {label} fails, saying why", status == 1 and reason in out, out)
+check("records: the check reads the Changes job's selection and the jobs' results",
+      CHECK_STEP["env"].get("TOOLING") == "${{ needs.changes.outputs.tooling }}"
+      and CHECK_STEP["env"].get("RESULTS") == "${{ toJSON(needs) }}", CHECK_STEP["env"])
+
 # Stopped half-way: a records file cut off, or a records folder that is not there.
 for label, tweak, reason in [
     ("a records file cut off half-way", edit_file("fork-test-records-lint-0-1", lambda text: text[:len(text) // 2]),
