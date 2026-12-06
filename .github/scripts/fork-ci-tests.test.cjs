@@ -5,6 +5,10 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 
+// On a pull request this file itself runs under a list of affected tests (FORK_CI_TEST_SELECT), which must not narrow
+// the made-up trees below. A test of the list sets its own.
+delete process.env.FORK_CI_TEST_SELECT;
+
 // The list under `root` from one-file-style lines (`<test> <the rest>`, `#` comments), as the runner reads it: a
 // `run by` line in .github/fork-ci-tests.txt, every other test its own entry file (docs/fork/ci-tests/<test>.txt).
 function writeList(root, text) {
