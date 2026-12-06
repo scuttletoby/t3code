@@ -52,7 +52,7 @@ class Load(unittest.TestCase):
         self.assertEqual(set(section), set(config.HOOKS) | {'harnessEnv'})   # the example shows every hook's keys
         self.assertEqual(config.harness_env(section), ({'BASH_MAX_OUTPUT_LENGTH': '12000', 'MAX_MCP_OUTPUT_TOKENS': '15000', 'API_TIMEOUT_MS': '300000'}, []))
         for hook in config.HOOKS:
-            self.assertEqual(set(section[hook]), set(config.SPEC[hook]), hook)
+            self.assertEqual(set(section[hook]), set(config.SPEC[hook]) - config.RETIRED.get(hook, set()), hook)
 
     def test_a_broken_file_or_section_gives_the_defaults_and_names_the_problem(self):
         cases = {
