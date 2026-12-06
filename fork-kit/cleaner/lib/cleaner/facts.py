@@ -36,11 +36,13 @@ class Proc:
     (seconds since the epoch; None when not known). `hidden`: a part of it could not be read although it is the
     user's own (a process that is not dumpable, such as gpg-agent: its open files and environment are root's to
     read). `name`: its short name (/proc/<pid>/comm). `parent`: the pid of its parent (from /proc/<pid>/stat, which
-    a hidden process shows too); None when not known."""
+    a hidden process shows too); None when not known. `forked_by_root`: a hidden process whose ids are all this
+    user's, with no capability, under a root process of the same name that started before it: code that root
+    daemon chose, handed to this user (the session process of sshd; see _forked_by_root)."""
 
-    def __init__(self, pid, name='', paths=(), words=(), start=None, hidden=False, parent=None):
+    def __init__(self, pid, name='', paths=(), words=(), start=None, hidden=False, parent=None, forked_by_root=False):
         self.pid, self.name, self.paths, self.words = pid, name, set(paths), set(words)
-        self.start, self.hidden, self.parent = start, hidden, parent
+        self.start, self.hidden, self.parent, self.forked_by_root = start, hidden, parent, forked_by_root
 
 
 class Processes:
@@ -133,6 +135,64 @@ def _stat(base, boot):
     return start, parent
 
 
+def _owner(base):
+    """The effective user id of a process: the second field of `Uid:` in /proc/<pid>/status (the kernel shows it
+    to every user), else the owner of /proc/<pid> (the same id on a real /proc: the kernel gives the pid folder the
+    effective id; the fallback is mostly for a fake /proc without a status file). Raises OSError when the process
+    has ended."""
+    try:
+        with open(os.path.join(base, 'status'), errors='replace') as f:
+            for line in f:
+                if line.startswith('Uid:'):
+                    return int(line.split()[2])
+    except (OSError, ValueError, IndexError):
+        pass
+    return os.lstat(base).st_uid
+
+
+def _status(base):
+    """The lines of /proc/<pid>/status as {name: [words]} (`Uid:` gives its four user ids: real, effective, saved,
+    file system); {} when it cannot be read."""
+    try:
+        with open(os.path.join(base, 'status'), errors='replace') as f:
+            return {name: rest.split() for name, _, rest in (line.partition(':') for line in f)}
+    except OSError:
+        return {}
+
+
+def _no_caps(status):
+    """True when a process holds no permitted capability (`CapPrm:` is all zero)."""
+    caps = status.get('CapPrm', [])
+    return len(caps) == 1 and caps[0].strip('0') == ''
+
+
+def _forked_by_root(proc, one, boot):
+    """True when the hidden process `one` is a root daemon's helper handed to this user in full: every user id and
+    every group id of it is this user's and it holds no capability, and its parent runs as root in full (every user
+    id 0), has the same short name and started no later than it (so the parent's pid was not reused since). With
+    its ids and capabilities the user's, the only thing that hides it is that it is not dumpable, which a process
+    that drops from root keeps until it runs a program. The short name is kept across a fork and set anew on each
+    program run. So `one` is a fork of the root daemon that has run no program since, or one with the same short
+    name: code the root daemon chose (sshd's session process, `sshd: <user>`, under `sshd: <user> [priv]`), not a
+    program the user or an agent picked. Which daemons are trusted that far is rules.ROOT_HELPERS. False when
+    anything is not known."""
+    if not one.hidden or not one.name or one.parent is None or one.parent <= 1 or one.start is None:
+        return False
+    mine = _status(os.path.join(proc, str(one.pid)))
+    if (mine.get('Uid') != [str(os.getuid())] * 4 or mine.get('Gid') != [str(os.getgid())] * 4
+            or not _no_caps(mine)):
+        return False
+    base = os.path.join(proc, str(one.parent))
+    try:
+        with open(os.path.join(base, 'comm'), errors='replace') as f:
+            name = f.read().strip()
+    except OSError:
+        return False
+    started, _ = _stat(base, boot)
+    return (name == one.name and started is not None and started <= one.start
+            and _status(base).get('Uid') == ['0'] * 4)
+
+
 def read_processes(proc='/proc', me=None):
     """Processes for everything now running. The cleaner sees its own user's processes in full and of other users
     what the kernel shows it (usually the command line). Raises Unreadable when the list, the lock list or the
@@ -151,7 +211,7 @@ def read_processes(proc='/proc', me=None):
     for pid in pids:
         base = os.path.join(proc, pid)
         try:
-            mine = os.lstat(base).st_uid == uid
+            mine = _owner(base) == uid
         except OSError:
             continue                    # it ended
         one = Proc(int(pid))
@@ -214,6 +274,8 @@ def read_processes(proc='/proc', me=None):
             pass
     if me not in seen:
         raise Unreadable(f'{proc} does not show this process ({me})')
+    for one in own:
+        one.forked_by_root = _forked_by_root(proc, one, boot)
     for line in socket_lines:
         fields = line.split(None, 7)
         if len(fields) == 8:
