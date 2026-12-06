@@ -116,9 +116,17 @@ function withoutMovedFromShelves(
   moved: ReadonlyMap<Section, number>,
 ): ThreadListV2ListItem[] {
   return rows.flatMap((item): ThreadListV2ListItem[] => {
+    // Only shelf headers carry a count (threads, pending rows and project folders do not).
+    if (
+      item.type !== "v2-working-shelf" &&
+      item.type !== "v2-snoozed-shelf" &&
+      item.type !== "v2-settled-shelf"
+    ) {
+      return [item];
+    }
     const section = shelfSection(item);
     const taken = section === null ? 0 : (moved.get(section) ?? 0);
-    if (taken === 0 || item.type === "v2-thread" || item.type === "v2-pending") return [item];
+    if (taken === 0) return [item];
     const count = item.count - taken;
     return count > 0 ? [{ ...item, count }] : [];
   });
