@@ -60,7 +60,14 @@
             "name": "units",
             "options": { "scopes": ["user", "system"], "ignore": ["xdg-desktop-portal*"] }
           },
-          { "name": "review-tiers", "options": { "days": 7, "waivers": ["no review needed:"] } },
+          {
+            "name": "review-tiers",
+            "options": {
+              "days": 7,
+              "tiersFile": "ops/review-tiers.json",
+              "waivers": ["no review needed:"]
+            }
+          },
           { "path": "/srv/example/bin/doc-check", "id": "docs", "timeoutSeconds": 120 }
         ]
       }
