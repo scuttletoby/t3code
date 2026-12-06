@@ -189,7 +189,7 @@
         },
         {
           "name": "Test release checks",
-          "digest": "c5c63c3ee3f408d5"
+          "digest": "4e0fc2b23f8778fd"
         },
         {
           "name": "Finish installing browser secret helper build libraries",
@@ -197,7 +197,19 @@
         },
         {
           "name": "Test",
-          "digest": "801fc4dfe59fb6cd"
+          "digest": "60dc2453ee119a37"
+        },
+        {
+          "name": "Detect client wire benchmark report",
+          "digest": "f887d59b59abfed6"
+        },
+        {
+          "name": "Publish client wire benchmark report",
+          "digest": "dcc2df5ea7f0817a"
+        },
+        {
+          "name": "Upload client wire benchmark result",
+          "digest": "2d05051832fa95a4"
         }
       ]
     },
@@ -271,7 +283,7 @@
         },
         {
           "name": "Test",
-          "digest": "decbf8244ff65ce6"
+          "digest": "b403dee094e0bdbc"
         },
         {
           "name": "Save Vitest module cache",
@@ -288,6 +300,18 @@
         {
           "name": "Upload thread transfer result",
           "digest": "5d3c9cb05591e5a4"
+        },
+        {
+          "name": "Detect wire transfer benchmark report",
+          "digest": "295741e254236435"
+        },
+        {
+          "name": "Publish wire transfer benchmark report",
+          "digest": "b50fdc1fa7de55f0"
+        },
+        {
+          "name": "Upload wire transfer benchmark result",
+          "digest": "e223e0fbff8ef264"
         }
       ]
     },
@@ -360,6 +384,14 @@
         {
           "name": "Require transfer measurements",
           "digest": "716bb52251949aaf"
+        },
+        {
+          "name": "Require wire benchmark measurements",
+          "digest": "ba1f731c3e807c64"
+        },
+        {
+          "name": "Require client wire measurements",
+          "digest": "077a6702b15b7351"
         }
       ]
     }
