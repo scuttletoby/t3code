@@ -45,6 +45,7 @@ has_state_line says what counts as a report's `state:` line (the answer to the s
 setting is parsed but not enforced yet; the review kit (fork-kit/review, `check`) imports this rule, so the gate and
 the kit read one rule when the gate starts enforcing it.
 """
+import bisect
 import html
 import json
 import re
@@ -789,6 +790,11 @@ RULE_LINE_RE = re.compile(r'\s*(?:[-*_]\s*){3,}')   # a thematic break: no conte
 HEADING_RE = re.compile(r' {0,3}#{1,6}(?:\s|$)')
 TABLE_RE = re.compile(r'\s*\|')
 TABLE_RULE_RE = re.compile(r'\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?')   # on a stripped line: linear time
+LIST_ITEM_RE = re.compile(r'\s*(?:[-*+]|\d{1,9}[.)])(?:\s|$)')   # a list item starts a paragraph (_wrapped_not_safe)
+SAFE_TO_MERGE_RE = re.compile(r'\bsafe\s+to\s+merge\b', re.I)   # lens.Review.read_problem, over a paragraph
+# A `<br>` line break (`<br/>`, `<br class="x">`): a space, as it renders, where any other tag is nothing. Each try runs to
+# the next `<` or `>`, so the scan takes linear time.
+BR_RE = re.compile(r'<br(?=[\s/>])[^<>]*>', re.I)
 ROUND_RE = re.compile(r'r(\d{1,9})')
 SHOW_FINDING = 120   # characters of a finding line named in the reason
 BLOCKING = ('blocker', 'major')
@@ -822,7 +828,12 @@ def _kind(kw):
 def _plain(line, narrow):
     """One line normalised (lens.norm_line), folded, with leading symbols (emoji, arrows, bullets) gone and each run of
     whitespace one space (the label patterns then take linear time on a long run of spaces)."""
-    return re.sub(r'\s+', ' ', re.sub(r'^[^\w\[(]+', '', lens.norm_line(fold(line), narrow))).strip()
+    return _tidy(lens.norm_line(fold(line), narrow))
+
+
+def _tidy(text):
+    """_plain's last step: leading symbols gone, each run of whitespace one space."""
+    return re.sub(r'\s+', ' ', re.sub(r'^[^\w\[(]+', '', text)).strip()
 
 
 def _says_nothing(text):
@@ -922,7 +933,7 @@ def read_findings(body, unmarked=False):
     lens header, or the title line under it) or a `verdict:` line that says NOT SAFE is a blocker whatever the labels
     say. unmarked: a comment without the lens marker (lens.Review.report_problem): its first two lines are read as a
     header and its title line are (a heading, then NOT SAFE under it), and `not safe to merge` on any line outside a
-    fenced code block is a blocker too."""
+    fenced code block, or over the lines of one paragraph (_wrapped_not_safe), is a blocker too."""
     found = {}
     seen = set()
     for narrow in (False, True):
@@ -938,11 +949,75 @@ def read_findings(body, unmarked=False):
         fence, fenced = lens.fence_step(fence, raw)
         if fenced or i in found:
             continue
-        line = _plain(raw, False)
-        if (i in first and NOT_SAFE_RE.search(line)) or VERDICT_NOT_SAFE_RE.match(line) \
-                or (unmarked and NOT_SAFE_TO_MERGE_RE.search(line)):
-            found[i] = ('blocker', f'the report says NOT SAFE: {line}'[:SHOW_FINDING])
+        for narrow in (False, True):   # either way, as _read: a tag one way hides `not safe` the other way shows
+            line = _plain(BR_RE.sub(' ', raw), narrow)
+            if (i in first and NOT_SAFE_RE.search(line)) or VERDICT_NOT_SAFE_RE.match(line) \
+                    or (unmarked and NOT_SAFE_TO_MERGE_RE.search(line)):
+                found[i] = ('blocker', f'the report says NOT SAFE: {line}'[:SHOW_FINDING])
+                break
+    if unmarked:
+        _wrapped_not_safe(lines, found)
     return [found[i] for i in sorted(found)], seen >= set(BLOCKING)
+
+
+def _wrapped_not_safe(lines, found):
+    """read_findings(unmarked): `not safe to merge` over the lines of one paragraph (_paragraphs: "not safe" / "to
+    merge") is a blocker too, at the line it starts on, its text those lines joined with one space (_rendered). Read
+    both ways (clean_inline narrow or not). One the line rule read already, or one that reaches a line already read as
+    a finding, adds nothing: the comment holds already."""
+    for para in _paragraphs(lines):
+        for narrow in (False, True):
+            segs = _rendered(lines, para, narrow)
+            text, starts = '', []
+            for seg in segs:
+                starts.append(len(text))
+                text += seg + ' '
+            for m in NOT_SAFE_TO_MERGE_RE.finditer(text):
+                a, b = bisect.bisect_right(starts, m.start()) - 1, bisect.bisect_right(starts, m.end() - 1) - 1
+                span = [para[min(k, len(para) - 1)] for k in range(a, b + 1)]
+                if not any(i in found for i in span):
+                    found[span[0]] = ('blocker', f'the report says NOT SAFE: {" ".join(segs[a:b + 1])}'[:SHOW_FINDING])
+
+
+def _paragraphs(lines):
+    """[[line index]] of each paragraph: a run of lines outside fenced code blocks that are not blank, a heading, a
+    table row or a thematic break. A list item starts a new one; its indented next line goes on with it."""
+    out, para, fence = [], [], None
+    for i, raw in enumerate(lines):
+        fence, fenced = lens.fence_step(fence, raw)
+        ends = fenced or not raw.strip() or HEADING_RE.match(raw) or TABLE_RE.match(raw) or RULE_LINE_RE.fullmatch(raw)
+        if para and (ends or LIST_ITEM_RE.match(raw)):
+            out.append(para)
+            para = []
+        if not ends:
+            para.append(i)
+    if para:
+        out.append(para)
+    return out
+
+
+def _rendered(lines, para, narrow):
+    """A paragraph's words as GitHub renders them, one text per line (_plain's reading): its lines are read as one text
+    joined at the line ends, so a tag or link over a line end (`not safe [to` / `merge](x)`) reads as it renders; a
+    hard break (a trailing backslash) and `<br>` read as a space. A tag over a line end joins the texts of the lines it
+    spans: the text after it counts to an earlier line, never to none."""
+    raw = '\n'.join(_hard_break(lines[i]) for i in para)
+    text = lens.clean_inline(lens.nfkc(fold(BR_RE.sub(' ', raw))), narrow)
+    return [_tidy(lens.LEADING_MARKERS_RE.sub('', seg, count=1).strip()) for seg in text.split('\n')]
+
+
+def _hard_break(line):
+    """The line without the backslash of a hard line break (CommonMark: an odd run of backslashes at its end)."""
+    n = len(line) - len(line.rstrip('\\'))
+    return line[:-1] if n % 2 else line
+
+
+def reads_safe_to_merge(body, narrow=False):
+    """lens.Review.read_problem: `safe to merge` over the lines of one paragraph (_paragraphs, _rendered) of the
+    comment's plain lines (lens.plain_lines: no fence, indented block or quote): a report hard-wrapped there looks like
+    one as it does on one line (issue #888)."""
+    lines = lens.plain_lines(body, blank=True)
+    return any(SAFE_TO_MERGE_RE.search(' '.join(_rendered(lines, para, narrow))) for para in _paragraphs(lines))
 
 
 STATE_RE = re.compile(r'state\s*:\s*\S', re.I)
@@ -1044,7 +1119,9 @@ def judge_rounds(review, history, reports, decided=False, change_of=None, prefix
                                 f'person\'s covers it, so its findings cannot be read (issue #99): that lens posts a '
                                 f'new report, or {way}')
                 continue
-            said, section = read_findings(body)
+            # a loose comment without the lens marker reads as report_problem read it to hold the head (HELD): its
+            # title line and its `not safe to merge` prose are findings too, so an agent's override clears none of them
+            said, section = read_findings(body, how == LOOSE and not lens.has_marker(body))
             for kind, line in said:
                 found.append((key, kind, line))
             if how == REPORT and not said and not section:

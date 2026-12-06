@@ -721,16 +721,25 @@ class Findings(unittest.TestCase):
     def test_every_shared_findings_vector(self):
         for v in FINDINGS:
             with self.subTest(v['name']):
-                said, section = rj.read_findings(v['body'])
+                said, section = rj.read_findings(v['body'], v.get('unmarked', False))
                 self.assertEqual([list(f) for f in said], v['findings'])
                 self.assertEqual(section, v['section'])
 
     def test_each_rule_keeps_its_vectors(self):   # a vector dropped from the file is a rule no longer shown
         sizes = {g: len(group(g)) for g in ('finding', 'clean', 'section', 'one-kind', 'one-label', 'mention', 'named',
-                                            'python-text')}
+                                            'python-text', 'wrapped')}
         self.assertEqual(sizes, {'finding': 58, 'clean': 37, 'section': 9, 'one-kind': 9, 'one-label': 4,
-                                 'mention': 8, 'named': 8, 'python-text': 13})
+                                 'mention': 8, 'named': 8, 'python-text': 13, 'wrapped': 19})
         self.assertEqual(sum(sizes.values()), len(FINDINGS))
+
+    def test_a_wrapped_not_safe_to_merge_holds_only_an_unmarked_comment(self):
+        # Does `not safe to merge` hard-wrapped over two lines ("not safe" / "to merge") hold the head like a one-line
+        # one (#888, from #983)? Only unmarked comments read that prose; a lens report reads its labels and verdict.
+        for v in group('wrapped'):
+            with self.subTest(v['name']):
+                self.assertTrue(v['unmarked'])
+                said = rj.read_findings(v['body'])[0]
+                self.assertEqual([f for f in said if f[1].startswith('the report says NOT SAFE')], [])
 
     def test_each_real_finding_format_counts(self):
         for v in group('finding'):
@@ -876,7 +885,7 @@ FIELDS = {'review_configs': {'name', 'review', 'refused'},
           'unicode': {'name', 'body', 'findings', 'section', 'unassigned', 'refused'},
           'reads': {'name', 'posts', 'head', 'same', 'override_authors', 'required', 'expect', 'override_prefix'},
           'cases': {'name', 'config', 'changes', 'weight', 'lenses', 'hits', 'protected'},
-          'findings': {'name', 'group', 'body', 'findings', 'section'},
+          'findings': {'name', 'group', 'body', 'unmarked', 'findings', 'section'},
           'scans': {'name', 'posts', 'history', 'entries', 'not_lens'},
           'rounds': {'name', 'config', 'history', 'reports', 'decided', 'changes', 'override_authors', 'findings',
                      'expect'},
@@ -980,8 +989,8 @@ class SharedVectors(unittest.TestCase):
             with self.subTest(v['name']):
                 body = ''.join(text * times for text, times in v['parts'])
                 start = time.monotonic()
-                if v['fn'] == 'read_findings':
-                    said, section = rj.read_findings(body)
+                if v['fn'] in ('read_findings', 'read_findings_unmarked'):
+                    said, section = rj.read_findings(body, v['fn'] == 'read_findings_unmarked')
                     got = [[list(f) for f in said], section]
                 else:
                     self.assertEqual(v['fn'], 'lens_problem')

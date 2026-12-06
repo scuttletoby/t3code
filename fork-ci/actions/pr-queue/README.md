@@ -695,7 +695,7 @@ On a lens report the rules fail closed: one that is not exactly one valid read
 counts as a lens that read nothing, so the queue never takes a reviewed pull
 request for an unreviewed one. A comment without the marker is no lens report,
 however much it looks like one (a `## ... lens` heading near the top,
-`safe to merge`, `lens:` in mid-line, or two `covered:`/`checks:` lines): it
+`safe to merge`, also hard-wrapped over one paragraph, `lens:` in mid-line, or two `covered:`/`checks:` lines): it
 never reads. If it holds no open finding it does not block either: the run log
 names it, and the head check's summary lists it as `not a lens report` (a
 `WARN` row) with the reason (issue 865: such a heading, posted from the owner's
@@ -704,10 +704,13 @@ marker has therefore posted nothing: a required lens still has no read, and the
 head check fails on that. If it holds an open finding (a `blocker:` or `major:`
 line that is not `none`, or NOT SAFE, as the findings rules below read them,
 with its first two lines read as a heading and its title line, and
-`not safe to merge` on any line outside a fenced code block read as NOT SAFE) it
+`not safe to merge` on any line outside a fenced code block read as NOT SAFE,
+also when hard-wrapped over the lines of one paragraph, each line and paragraph
+read both ways of reading tags and links) it
 is most likely a real report with a broken header, so it blocks like a broken
 lens report, keyed by that comment, whatever an older or newer read of that lens
-says: an older clean read never wins over it. Its reason says to post a NEW
+says: an older clean read never wins over it, and an override that is no
+person's clears none of its findings (it is read the same way there). Its reason says to post a NEW
 comment whose first line is `lens: <name> · reviewer: <who> · read at: <sha>`
 (editing the marker into the old comment does not count: an edited comment
 reads nothing) and to delete the old one or edit it to start with `not a lens`

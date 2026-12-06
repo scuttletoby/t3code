@@ -13,6 +13,18 @@ nothing.
 
 ## After ci/v14
 
+### lens comments: a hard-wrapped `not safe to merge` holds the head (#888)
+
+A comment without the lens marker that looks like a report already held the head when `not safe to merge` stood on one
+line outside a fenced code block. It now holds it too when the words are hard-wrapped over the lines of one paragraph
+("not safe" / "to merge"). A blank line, a heading, a table row, a thematic break, a fenced code block or a new list
+item ends a paragraph. The paragraph reads as GitHub renders it: a trailing backslash (a hard line break), a `<br>`, or
+a link or tag over a line end reads as the words it shows, and each line and paragraph is read both ways of reading
+tags and links (a tag one way hides `not safe`, the other way shows it). A wrapped `safe to merge` makes a comment look
+like a report too, so one whose only cue was wrapped is now read at all. An override that is no person's no longer
+clears such a comment's findings: `judge_rounds` reads a loose comment without the marker as the scan read it to hold
+the head. It can only hold a head that passed before, never pass one that was held.
+
 ### pr-queue and head-check: `pin_only.links`, the review-kit links a pin PR moves (#1746)
 
 A project whose tests hold its links to the review kit to the pin (lens prompts, its review skill, a comment naming
