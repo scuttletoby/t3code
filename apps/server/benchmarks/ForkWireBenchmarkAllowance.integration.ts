@@ -12,7 +12,7 @@ type Allowance = Partial<Record<WireScenarioId, Partial<WireMetricCeiling>>>;
 
 // Measured on the fork at upstream 5812: remote config-late-discovery wire 15,521 B; settings-single-field-edit
 // decoded 10,788 B (remote) and 10,792 B (uncompressed), uncompressed wire 10,814 B.
-export const FORK_WIRE_ALLOWANCE: Readonly<Record<WireTransportMode, Allowance>> = {
+const FORK_WIRE_ALLOWANCE: Readonly<Record<WireTransportMode, Allowance>> = {
   remote: {
     "config-late-discovery": { totalWireBytes: 2_700 },
     "settings-single-field-edit": { totalDecodedBytes: 3_800 },
