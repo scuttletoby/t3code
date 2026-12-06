@@ -1,0 +1,5 @@
+- Change: `t3-golive check` no longer refuses a switch over a fork feature that only one of the two builds knows and that is off there; it names the feature instead. New and on still refuses.
+- Why: an old build never reports a new feature's name, so no setting could clear the refusal and the machine could not be updated (#1757).
+- Setting: none.
+- Default: always.
+- PR: [#1757](https://github.com/scuttletoby/t3code/issues/1757)
