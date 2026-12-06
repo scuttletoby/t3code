@@ -107,25 +107,19 @@ class Machine:
         for box in (MANAGER + '/app.slice/app-t3code.slice', AGENTS):   # every v2 cgroup has one (PSI on)
             self.write(box + '/memory.pressure', CALM)
 
-    def job(self, kind, mb, demand_mb=None, state='admitted', hold=True, raw=None, seq=None, scope=None,
-            pid=None):
+    def job(self, kind, mb, demand_mb=None, state='admitted', hold=True, raw=None, seq=None, scope=None):
         seq = seq or len(os.listdir(os.path.join(self.queue, 'heavy.slice'))) + 1
         scope = scope or f'run-j{seq}.scope'
         path = os.path.join(self.queue, 'heavy.slice', f't-{seq}-{os.getpid()}.json')
         with open(path, 'w') as f:
             f.write(raw if raw is not None else json.dumps(
-                {'v': 1, 'kind': kind, 'mb': mb, 'pid': pid or os.getpid(), 'seq': seq, 'state': state,
-                 'scope': scope}))
+                {'v': 1, 'kind': kind, 'mb': mb, 'pid': os.getpid(), 'seq': seq, 'state': state, 'scope': scope}))
         if demand_mb is not None:
             self.write(f'{MANAGER}/heavy.slice/{scope}/memory.stat', f'anon {demand_mb * MB}\nshmem 0\n')
         if hold:                                    # a live heavy holds its ticket
             fd = os.open(path, os.O_RDONLY)
             fcntl.flock(fd, fcntl.LOCK_EX)
             self.held.append(fd)
-
-    def stat(self, pid, parent, start):
-        """/proc/PID/stat with the parent and the start time (clock ticks since boot)."""
-        self.write(f'/proc/{pid}/stat', f'{pid} (a b) c) S {parent} {"0 " * 17}{start} 0 0\n')
 
     def process(self, pid, cwd, rss_mb):
         os.makedirs(cwd, exist_ok=True)
@@ -2354,150 +2348,117 @@ class AgentCosts(Case):
                 self.assertEqual(got, (case['name'], case['kind'] if tagged else None))
 
 
-class WaitingAgents(Case):
-    """#1762: 7 agents of 1664 MB, 4 of them with a heavy that waits in the queue, no job running, on a 12 GB machine.
-    What the 4 still owe, but for the largest of those debts, never keeps the only job out."""
-
-    ASK = ('--kind', 'test', '--mb', '1536', '--fresh')
-    EXACT = 7414                                    # MB available: the job fits only without 3 of the 4 debts
-
-    def setUp(self):
-        super().setUp()
-        self.available(self.EXACT)
-        self.learned(1440)                          # x 1.15: 1664 MB
-        for i in range(7):
-            self.agent(i)
-
-    def learned(self, peak_mb):
+class FirstJob(Case):
+    def test_the_first_queued_job_starts_past_what_many_agents_owe_and_the_next_waits_for_its_end(self):
+        """#1762's second reading, through the queue's own gate and the capacity rule: no job runs, 7 agents owe 6220 MB
+        of 7703 MB available, three jobs wait."""
+        self.m.write('/proc/meminfo', self.m.meminfo(11900, 7703, swap_free=2610))
         state = os.path.join(self.m.home, '.local', 'state', 'heavy')
-        os.makedirs(state, exist_ok=True)
+        os.makedirs(state)
         with open(os.path.join(state, RUNS_FILE), 'w') as f:
-            json.dump({'v': 2, 'runs': {WRITER: [peak_mb]}, 'live': {}}, f)
-
-    def available(self, mb):
-        self.m.write('/proc/meminfo', self.m.meminfo(11900, mb))
-
-    def agent(self, i, unit=None, mb=None, more=()):
-        """Agent i: its own process (100 + i), its child heavy (200 + i) and the pids of `more`."""
-        self.m.agent(None, mb or (480 if i < 4 else 496), pids=(100 + i, 200 + i, *more),
-                     unit=unit or f't3code-claude-writer-{i:08x}.scope')
-        self.m.stat(100 + i, 1, 50)
-        self.m.stat(200 + i, 100 + i, 1000)
-
-    def wait(self, *agents, **more):
-        for i in agents:
-            self.m.job('test', 1536, state='waiting', pid=200 + i, **more)
-
-    def test_one_job_starts_and_the_next_needs_real_memory(self):
-        self.available(7586)
-        self.wait(0, 1, 2)
-        self.m.job('test', 1536, state='waiting', pid=203, seq=9)
-        code, d = self.facts(*self.ASK)
-        self.assertEqual((code, d['memory']['freeMb'], d['memory']['reservedMb'], d['fits']['job-test']),
-                         (hf.EXIT_FREE, -1844, 8240, 1), d)
-        self.assertEqual(self.facts('--mb', '1536')[0], hf.EXIT_BUSY, 'MB alone asks for the free budget')
-        self.m.job('test', 1536, pid=203, seq=9, scope='heavy-sh-0a1b2c3d.scope', hold=False)   # the same ticket (held
-        #                                                                             above) admitted, no scope there yet
-        code, d = self.facts(*self.ASK)
-        self.assertEqual((code, d['memory']['reservedMb']), (hf.EXIT_BUSY, 8240 + 1536), d)
-        self.m.write('/proc/self/cgroup', f'0::{OwnJob.BOX}/heavy-sh-0a1b2c3d.scope\n')
-        d = self.facts('--kind', 'test', '--mb', '1537')[1]
-        self.assertEqual((d['free'], 'ownJob' in d), (False, True), 'more work from inside that job is a second one')
-
-    def test_an_ask_inside_the_job_gets_no_room_from_the_reading_before_its_admission(self):
-        self.wait(0, 1, 2, 3)
-        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_FREE)        # heavy's own check: it starts the job now
-        self.m.write('/proc/self/cgroup', f'0::{OwnJob.BOX}/heavy-sh-0a1b2c3d.scope\n')
-        self.assertEqual(self.facts(*self.ASK[:-1])[0], hf.EXIT_BUSY, 'the cached reading has no such job yet')
-
-    def test_an_agent_that_works_on_beside_its_queued_heavy_keeps_its_room(self):
-        """The case of the code review: one writer of 3072 MB whose scope holds a third process that grows."""
+            json.dump({'v': 2, 'runs': {WRITER: [1200]}, 'live': {}}, f)        # x 1.15: 1408 MB
         for i in range(7):
-            shutil.rmtree(f'{self.m.root}{AGENTS}/t3code-claude-writer-{i:08x}.scope')
-        self.learned(2640)                          # x 1.15: 3072 MB
-        self.wait(0)
-        for use, available, started in ((400, 4000, 2000), (1000, 3400, 2000), (1600, 2800, 2000), (400, 4000, 60)):
-            with self.subTest(use=use, started=started):        # 60: before the heavy, so the scope is marked
-                self.available(available)
-                self.agent(0, mb=use, more=(300,))
-                self.m.stat(300, 100, started)
-                code, d = self.facts(*self.ASK)
-                self.assertEqual((code, d['level'], d['memory']['owedMb']), (hf.EXIT_BUSY, 'ok', 3072 - use), d)
+            tag, use = ('writer', 268) if i < 5 else ('light', 124)
+            self.m.agent(None, use, unit=f't3code-claude-{tag}-{i:08x}.scope')
+        for folder in (self.m.queue, os.path.join(self.m.queue, 'heavy.slice')):
+            os.chmod(folder, 0o700)
+        cg = '/sys/fs/cgroup'
+        box = hq.Box('heavy.slice', MANAGER[len(cg):] + '/heavy.slice', 6144 * MB, cg_root=self.m.root + cg,
+                     meminfo=self.m.root + '/proc/meminfo', queue_root=self.m.queue, state_dir=state)
+        answers = []
 
-    def test_a_scope_with_other_work_started_after_its_heavy_is_not_marked(self):
-        self.wait(0, 1, 2, 3)
+        def capacity(kind, mb):
+            code, d = self.facts('--kind', kind, '--mb', str(mb), '--fresh')
+            answers.append((d['memory']['marginMb'], d['memory']['owedMb'], d['memory']['freeMb']))
+            return code == hf.EXIT_FREE, d.get('reason', 'free')
+        q = hq.Queue(box, hq.machine_file.fields({}, hq.SETTINGS, 'test'), out=lambda m: None, capacity=capacity)
+        with q:
+            first, second, third = (q.create('test', mb, f'heavy-test-{i}.scope', 'x')
+                                    for i, mb in enumerate((2304, 2048, 2304)))
+            for t in (second, third):
+                self.addCleanup(hq.close, t)
+            self.assertEqual(q.look(first)[:2], (True, 'fits'))
+            self.assertEqual(answers, [(1190, 6220, 293)])
+            first.data['state'] = 'admitted'                    # as Queue.enter does
+            q.write(first)
+            for t in (second, third):
+                ok, why, _ = q.look(t)
+                self.assertFalse(ok)
+                self.assertIn('job-test: budget', why)
+            hq.release(q, first)
+            self.assertEqual(q.look(second)[:2], (True, 'fits'))
 
-        def third(parent, start, stdin=None, heavy_parent=103):
-            """Agent 3 with one more process: is a job let in?"""
-            self.agent(3, more=(300,))
-            self.m.stat(203, heavy_parent, 1000)
-            shutil.rmtree(f'{self.m.root}/proc/300', ignore_errors=True)
-            if start is not None:
-                self.m.stat(300, parent, start)
-            if stdin:
-                os.makedirs(f'{self.m.root}/proc/300/fd')
-                os.symlink(stdin, f'{self.m.root}/proc/300/fd/0')
-            return self.facts(*self.ASK)[0] == hf.EXIT_FREE
-        os.makedirs(f'{self.m.root}/proc/203/fd')
-        os.symlink('pipe:[7]', f'{self.m.root}/proc/203/fd/1')
-        for name, want, *process in (
-                ('a helper server from before', True, 103, 999),
-                ('the shell that ran the heavy, in the same clock tick', True, 103, 1000, None, 300),
-                ('a child of the heavy (its own check)', True, 203, 1500),
-                ('the reader of its output (heavy ... | tail)', True, 103, 1000, 'pipe:[7]'),
-                ('a later command', False, 103, 1500),
-                ('one started with it', False, 103, 1000),
-                ('a later one that reads another pipe', False, 103, 1500, 'pipe:[8]'),
-                ('one whose /proc entry cannot be read', False, 103, None),
-                ('one whose /proc entry is garbled', False, 103, 'x')):
-            with self.subTest(name):
-                self.assertEqual(third(*process), want)
+    def test_the_first_job_leaves_a_reservation_whole_that_agents_work_in(self):
+        """The start debts of agents in a reserved folder (3 x 500 MB) come off its hold, but the first job does not
+        pay them, so it leaves what is reserved and not used: 7703 - 1190 - (2500 - 804) - 2 x 1208 = 2401 MB."""
+        self.m.write('/proc/meminfo', self.m.meminfo(11900, 7703, swap_free=2610))
+        state = os.path.join(self.m.home, '.local', 'state', 'heavy')
+        os.makedirs(state)
+        with open(os.path.join(state, RUNS_FILE), 'w') as f:
+            json.dump({'v': 2, 'runs': {WRITER: [1200]}, 'live': {}}, f)        # x 1.15: 1408 MB
+        app = os.path.join(self.tmp, 'app')
+        with open(os.path.join(self.m.reserve, 'app.conf'), 'w') as f:
+            f.write(f'2500 {app}/\n')
+        for i in range(5):
+            folder, use = (app, 268) if i < 3 else (os.path.join(self.tmp, 'elsewhere'), 200)
+            self.m.process(4001 + i, f'{folder}/{i}', use)
+            self.m.agent(None, use, pids=(4001 + i,), unit=f't3code-claude-writer-{i:08x}.scope')
+        code, d = self.facts('--kind', 'test', '--mb', '2401', '--fresh')
+        self.assertEqual((code, d['memory']['marginMb'], d['memory']['owedMb'], d['memory']['holdMb']),
+                         (hf.EXIT_FREE, 1190, 3 * 1140 + 2 * 1208, 196))
+        self.assertEqual(self.facts('--kind', 'test', '--mb', '2402', '--fresh')[0], hf.EXIT_BUSY)
 
-    def test_low_memory_and_pressure_still_refuse(self):
-        self.wait(0, 1, 2, 3)
-        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_FREE)
-        self.available(self.EXACT - 1)
-        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_BUSY)
-        self.available(self.EXACT)
-        for text, level in (('garbled', 'elevated'), (psi(20, 10), 'severe')):
-            self.m.write('/proc/pressure/memory', text)
-            code, d = self.facts(*self.ASK)
-            self.assertEqual((code, d['level']), (hf.EXIT_BUSY, level))
+    def test_once_no_job_runs_the_head_of_the_queue_goes_before_a_later_job(self):
+        """With the 20 s hold of a NOT OK (hf.hold), as heavy asks: the head was told NOT OK while the first job ran,
+        a later job was not asked at all, so nothing held that one."""
+        self.m.write('/proc/meminfo', self.m.meminfo(11900, 7703, swap_free=2610))
+        for i in range(7):
+            self.m.agent(None, 124, unit=f't3code-claude-writer-{i:08x}.scope')
+        for folder in (self.m.queue, os.path.join(self.m.queue, 'heavy.slice')):
+            os.chmod(folder, 0o700)
+        cg, clock = '/sys/fs/cgroup', [NOW.timestamp()]
+        box = hq.Box('heavy.slice', MANAGER[len(cg):] + '/heavy.slice', 6144 * MB, cg_root=self.m.root + cg,
+                     meminfo=self.m.root + '/proc/meminfo', queue_root=self.m.queue,
+                     state_dir=os.path.join(self.tmp, 'state'))
 
-    def test_only_a_live_ticket_of_a_live_agent_of_its_own_scope_counts(self):
-        self.wait(0, 1, 2)
-        self.wait(0)                                                    # a second ticket of one agent: once
-        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_BUSY)
-        self.wait(3, hold=False)                                        # its heavy died
-        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_BUSY)
-        self.m.write(OTHER + '/app.slice/app-t3code.slice/t3code-claude-writer-0000000f.scope/memory.stat',
-                     f'anon {2000 * MB}\nshmem 0\n')                    # another user's agent (it owes nothing)
-        self.m.write(OTHER + '/app.slice/app-t3code.slice/t3code-claude-writer-0000000f.scope/cgroup.procs', '300\n')
-        self.wait(100)
-        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_BUSY)
-        with open(self.m.cache) as f:
-            marks = [p.get('waiting') for p in json.load(f)['facts']['pieces']]
-        self.assertEqual(marks, [True] * 3 + [None] * 5)
-        own = f'{self.m.root}{AGENTS}/t3code-claude-writer-00000003.scope'
-        shutil.rmtree(own)                                              # a shared or untagged scope: others grow in it
-        self.agent(3, unit='t3code-codex-00000003.scope')
-        self.wait(3)
-        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_BUSY)
-        shutil.rmtree(f'{self.m.root}{AGENTS}/t3code-codex-00000003.scope')
-        self.agent(3)
-        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_FREE, 'its own scope and a live ticket')
+        ends = []
+        self.addCleanup(lambda: [hq.close(t) for t in ends])
 
-    def test_an_older_kit_s_cache_still_answers(self):
-        self.wait(0, 1, 2, 3)
-        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_FREE)
-        with open(self.m.cache) as f:
-            old = json.load(f)
-        for p in old['facts']['pieces']:
-            p.pop('waiting', None)
-        with open(self.m.cache, 'w') as f:
-            json.dump(old, f)
-        code, d = self.facts(*self.ASK[:-1])
-        self.assertEqual((code, d['memory']['reservedMb']), (hf.EXIT_BUSY, 8240), 'every debt counts, as before')
+        def capacity(kind, mb):
+            code, d = self.facts('--kind', kind, '--mb', str(mb), '--fresh')
+            verdict, held, _ = hf.hold(f'{kind}:{mb}', 'free' if code == hf.EXIT_FREE else 'busy',
+                                       now_ms=int(clock[0] * 1000), folder=holds, who=f'{kind}-{mb}')
+            return verdict == 'free', held or d.get('reason', 'free')
+
+        for name, head_mb, head_looks, head_goes in (('fits', 3072, True, True), ('never fits', 5400, True, False),
+                                                     ('stopped', 3072, False, False)):
+            for t in ends:                                      # closed: the next look deletes it
+                hq.close(t)
+            q = hq.Queue(box, hq.machine_file.fields({}, hq.SETTINGS, 'test'), out=lambda m: None, capacity=capacity,
+                         now=lambda: clock[0], monotonic=lambda: clock[0])
+            with self.subTest(head=name), q:
+                holds = tempfile.mkdtemp(dir=self.tmp)
+                first, head, later = (q.create(kind, mb, f'heavy-{kind}-{mb}.scope', 'x')
+                                      for kind, mb in (('test', 2304), ('build', head_mb), ('test', 2048)))
+                ends.extend((first, head, later))
+                self.assertTrue(q.look(first)[0])
+                first.data['state'] = 'admitted'
+                q.write(first)
+                for seconds in (2, 700, 2, 2):                  # past the head's pass limit
+                    clock[0] += seconds
+                    self.assertFalse(q.look(head)[0])
+                self.assertFalse(q.look(later)[0])
+                hq.release(q, first)
+                began, went = clock[0], None
+                while went is None and clock[0] < began + 60:
+                    if q.look(later)[0]:                        # the later job always looks first
+                        went = later
+                    elif head_looks and q.look(head)[0]:
+                        went = head
+                    else:
+                        clock[0] += 2
+                self.assertIs(went, head if head_goes else later)
+                self.assertLessEqual(clock[0] - began, 2 if name == 'never fits' else 30)
 
 
 def fake_heavy(tmp, body):
@@ -4087,7 +4048,7 @@ class RedCheck(Case):
         for line, instead, cls, name in (
                 ("                r['owedMb'] += debts[i] * (kb / total if total else 1 / len(pids))\n",
                  "                pass\n", Reservations, 'test_an_agent_or_job_working_in_the_folder_is_counted_once'),
-                ("    res = [{'mb': r['mb'], 'useMb': r['useMb'] + r['owedMb']}",
+                ("    res = [{'mb': r['mb'], 'useMb': r['useMb'], 'owedMb': r['owedMb']}",
                  "    res = [{'mb': r['mb'], 'useMb': r['useMb']}", Reservations,
                  'test_an_agent_or_job_working_in_the_folder_is_counted_once'),
                 ("    return 'machine' if os.path.isdir(ROOT + USERS) else 'basic'\n",
@@ -4364,20 +4325,13 @@ class OwnJob(Case):
         os.unlink(self.m.root + '/proc/self/cgroup')
         self.assertNotIn('ownJob', self.facts('--mb', '0')[1])
 
-    def test_readings_of_an_older_kit_without_scopes_give_no_credit(self):
-        self.job(2048, 500)
+    def test_a_cached_reading_from_before_its_job_is_read_again(self):
         self.outside()
-        d0 = self.facts('--mb', '0', '--fresh')[1]
-        with open(self.m.cache) as f:
-            cache = json.load(f)
-        for p in cache['facts']['pieces']:
-            p.pop('scope', None)
-        with open(self.m.cache, 'w') as f:
-            json.dump(cache, f)
+        self.facts('--mb', '0', '--fresh')
+        self.job(2048, 500)                          # admitted within the cache's 5 s
+        self.assertEqual(self.facts('--mb', '0')[1]['memory']['owedMb'], 0, 'outside: the cached reading')
         self.inside(self.J)
-        d = self.facts('--mb', '0')[1]
-        self.assertNotIn('ownJob', d)
-        self.assertEqual(d['memory']['owedMb'], d0['memory']['owedMb'])
+        self.assertEqual(self.facts('--kind', 'job-build')[1]['ownJob']['scope'], self.J)
 
     PLAIN = 'heavy-bash-0a1b2c3d.scope'             # `heavy --wait S bash -c ...`: no --kind, no ticket
 

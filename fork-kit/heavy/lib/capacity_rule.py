@@ -247,16 +247,18 @@ def _read_facts(rule, facts):
         rec = piece if isinstance(piece, dict) else {}
         pieces.append({'kind': rec['kind'] if isinstance(rec.get('kind'), str) else '',
                        'demandMb': reading(rec.get('demandMb')), 'declaredMb': rec.get('declaredMb'),
-                       'unlearned': rec.get('unlearned') is True, 'waiting': rec.get('waiting') is True})
+                       'unlearned': rec.get('unlearned') is True})
     reservations = facts.get('reservations')
     reservations = [] if reservations is None else reservations
     if not isinstance(reservations, list):
         return None
-    reserved = 0
+    reserved = unused = 0
     for res in reservations:
         rec = res if isinstance(res, dict) else {}
         mb = min(math.ceil(rec['mb']), b['maxTotalMb']) if is_num(rec.get('mb')) and rec['mb'] > 0 else 0
-        reserved += max(0, mb - reading(rec.get('useMb')))
+        left = max(0, mb - reading(rec.get('useMb')))
+        unused += left
+        reserved += max(0, left - reading(rec.get('owedMb')))
     swap = facts.get('swap')
     if swap is not None:
         st, sf = (swap.get('totalMb'), swap.get('freeMb')) if isinstance(swap, dict) else (None, None)
@@ -269,8 +271,8 @@ def _read_facts(rule, facts):
         os_level = 'unreadable'
     return {'totalMb': total, 'availableMb': math.floor(avail), 'centiCores': math.floor(cores * 100),
             'pieces': pieces, 'demandSumMb': sum(p['demandMb'] for p in pieces), 'reservedMb': reserved,
-            'swap': swap, 'psi': read_psi(facts.get('psi')), 'boxPsi': read_psi(facts.get('boxPsi')),
-            'osLevel': os_level}
+            'unusedReservedMb': unused, 'swap': swap, 'psi': read_psi(facts.get('psi')),
+            'boxPsi': read_psi(facts.get('boxPsi')), 'osLevel': os_level}
 
 
 def capacity_kind(rule, kind):
@@ -344,8 +346,9 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
         pk = capacity_kind(rule, p['kind'])
         live.append({'kind': pk, 'group': rule['kinds'][pk]['group'],
                      'cost': cost_of(rule, pk, None if p['unlearned'] else learned, p['declaredMb']),
-                     'demandMb': p['demandMb'], 'waiting': p['waiting']})
-    owed = sum(max(0, p['cost']['mb'] - p['demandMb']) for p in live)
+                     'demandMb': p['demandMb']})
+    debts = sorted((max(0, p['cost']['mb'] - p['demandMb']) for p in live), reverse=True)
+    owed = sum(debts)
     free = r['availableMb'] - margin - owed - r['reservedMb']
     pressure = _pressure_of(rule, r, margin, previous, now_ms)
 
@@ -384,13 +387,11 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
     # The floor never takes the machine below the severe line (capacityRule.ts).
     after = r['availableMb'] - owed - min(cost['mb'], cost['unlearnedMb'])
     above_severe = after * 100 >= margin * rule['pressure']['severe']['availableBelowMarginPercent']
-    # #1762: agents with a process that waits in the job queue often cannot end before a job runs. At level ok what
-    # they owe, but for the largest of those debts, does not refuse a job under the floor (capacityRule.ts).
-    debts = [max(0, p['cost']['mb'] - p['demandMb']) for p in live if p['waiting'] and p['group'] == 'agent']
-    spared = sum(debts) - max(debts, default=0)
-    fits_waiting = (spec['group'] == 'job' and pressure['level'] == 'ok' and spared > 0
-                    and cost['mb'] <= free + spared)
-    if group_live < rule['floors'][spec['group']] and (above_severe or fits_waiting):
+    # #1762: agents hardly ever all grow at once, so the only job leaves room for the two largest debts, not for all.
+    # Debts it does not pay come off no reservation either: it leaves all that is reserved and not used.
+    first_job = (why == 'budget' and spec['group'] == 'job' and group_live == 0
+                 and cost['mb'] <= r['availableMb'] - margin - r['unusedReservedMb'] - sum(debts[:2]))
+    if group_live < rule['floors'][spec['group']] and (above_severe or first_job):
         return result(True, 'floor')
     return result(False, why)
 
