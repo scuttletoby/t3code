@@ -119,7 +119,7 @@ class Install(fx.FakeHost):
         for unit, mask in masks.items():
             text = self.read(mask)                     # the same name as the top-level drop-in: it replaces it
             self.assertTrue(text.startswith('# unit-watch kit: written by unit-watch-install.'))
-            self.assertNotIn('OnFailure', text.replace('OnFailureJobMode=isolate', ''))   # its own OnFailure= stays
+            self.assertEqual([x for x in text.splitlines() if not x.startswith('#')], [])  # its own OnFailure= stays
             self.assertRegex(out, rf'{re.escape(unit)}.*OnFailureJobMode=isolate')
         self.assertFalse(os.path.lexists(self.path('/etc/systemd/user/plain.service.d')))
         self.assertEqual(self.run_main('self-check')[0], 0)
