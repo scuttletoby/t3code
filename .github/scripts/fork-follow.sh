@@ -31,6 +31,10 @@
 #   dropped        subjects of patches that became empty on the new base (';'-separated)
 #   own_workflows  workflow files the series itself adds (','-separated); every other one is
 #                  upstream's and gets disabled
+#   upstream_tag, upstream_commit  the newer upstream tag (and its commit) the plan rebases onto,
+#                  written before the rebase, so a plan that stops after it still names them: the
+#                  workflow then keeps that commit as refs/fork-follow/upstream/<tag> for a hand
+#                  rebase (fork-follow-push.sh upstream)
 #   new_workflows  upstream workflow files added or changed between the series' old base and the
 #                  new one (','-separated; empty without a new base). The branch move refuses while
 #                  one of them is not listed by GitHub yet, so it cannot be disabled before main has
@@ -539,6 +543,12 @@ prefetch_rebase_blobs() { # prefetch_rebase_blobs BASE TARGET
       "$(quoted "$(tail -n 20 "$logs/prefetch.log")")" "" "Nothing was rebased; the series was left as it is."
 }
 prefetch_rebase_blobs "$base" "$target"
+# From here a stop leaves the series to a person, whose push of the hand-rebased series would also
+# send every upstream commit since the old base; the workflow puts them on the fork first.
+{
+  echo "upstream_tag=$target_tag"
+  echo "upstream_commit=$target"
+} >> "$OUTPUT"
 
 # Git's own words for a stop: the last rebase command's output without progress lines, its last
 # 20 lines. The output of earlier steps (a resolved listed file) stays in their own logs.
@@ -604,7 +614,8 @@ if ((!rebase_ok)); then
   fi
   fail "Rebasing the series from $base_tag onto $target_tag stopped at: $stopped" "" \
     "${why[@]}" "" "What git said:" "$(quoted "${said:-(git printed nothing)}")" "" ${aborted[@]+"${aborted[@]}"} \
-    "The series was left as it is. To follow by hand: \`git fetch https://github.com/$UPSTREAM.git tag $target_tag\`," \
+    "The series was left as it is. To follow by hand: \`git fetch https://github.com/$UPSTREAM.git tag $target_tag\`" \
+    "and, if the report below says this run kept $target_tag's commit on the fork, the fetch it names (your push then sends only the series' own commits)," \
     "\`git rebase --onto $target_tag $base_tag <series branch>\`, resolve, run the tests, then push the branch with" \
     "\`--force-with-lease\`, and start the follow workflow once (\`gh workflow run fork-follow.yml --repo $REPOSITORY\`):" \
     "it releases the series and disables the upstream workflows that push started."

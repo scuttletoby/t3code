@@ -9,7 +9,9 @@
 #
 # Environment (from the run): REPOSITORY, SERIES_BRANCH, RUN_URL, ACTION, GUARD_RESULT,
 # GUARD_ATTEMPT (the run attempt the guard passed in), RUN_ATTEMPT, PLAN_RESULT, RELEASE_RESULT,
-# ADVANCE_RESULT, BASE_TAG, PREVIOUS_TAG, PREVIOUS_HEAD, CANDIDATE, RELEASED_TAG, DROPPED, DISABLED,
+# ADVANCE_RESULT, BASE_TAG, PREVIOUS_TAG, PREVIOUS_HEAD, CANDIDATE, RELEASED_TAG, UPSTREAM_TAG (the
+# newer upstream tag the plan step stopped on; empty when it did not stop) and UPSTREAM_COMMIT (its
+# commit), DROPPED, DISABLED,
 # CANCELLED, FINISHED, UNREGISTERED, UNREGISTERED_OLD (from the workflow sweeps), SWEEP_RESULT,
 # REPORTS (directory of the jobs' reason files), ORIGIN (git URL of this fork, default GitHub).
 # Summary to $GITHUB_STEP_SUMMARY, else stdout.
@@ -60,7 +62,8 @@ state=()
 row() { state+=("| $1 | $2 |"); }
 
 # --- what the repository holds now -----------------------------------------------------------
-if refs="$(git ls-remote "$ORIGIN" "refs/heads/$SERIES_BRANCH" refs/heads/fork-follow/candidate 'refs/tags/*' 2>&1)"; then
+if refs="$(git ls-remote "$ORIGIN" "refs/heads/$SERIES_BRANCH" refs/heads/fork-follow/candidate 'refs/tags/*' \
+  'refs/fork-follow/upstream/*' 2>&1)"; then
   at() { awk -v ref="$1" '$2 == ref { print $1 }' <<< "$refs"; }
   series_now="$(at "refs/heads/$SERIES_BRANCH")"
   candidate_now="$(at refs/heads/fork-follow/candidate)"
@@ -74,6 +77,27 @@ if refs="$(git ls-remote "$ORIGIN" "refs/heads/$SERIES_BRANCH" refs/heads/fork-f
     row "Series branch \`$SERIES_BRANCH\`" "**not moved**: at $(short "$series_now")"
   fi
   row "Candidate branch \`fork-follow/candidate\`" "$([[ -n "$candidate_now" ]] && echo "at $(short "$candidate_now")" || echo "absent")"
+  # Upstream commits kept for a rebase by hand (fork-follow-push.sh upstream). After a plan that
+  # stopped on a newer tag, say whether that tag's commit is kept, or only older ones are.
+  kept="$(awk '$2 ~ "^refs/fork-follow/upstream/" { print $2 " at `" substr($1, 1, 12) "`" }' <<< "$refs" | sort -V \
+    | sed 's/^[^ ]*/`&`/' | paste -sd, - | sed 's/,/, /g')"
+  upstream_ref="refs/fork-follow/upstream/${UPSTREAM_TAG:-}"
+  upstream_now="$(at "$upstream_ref")"
+  # Only a plan that stopped (no action written) leaves a rebase by hand; a later failed step does not.
+  if [[ -n "${UPSTREAM_TAG:-}" && "${PLAN_RESULT:-}" != success && -z "$ACTION" ]]; then
+    if [[ -n "$upstream_now" && ( -z "${UPSTREAM_COMMIT:-}" || "$upstream_now" == "${UPSTREAM_COMMIT:-}" ) ]]; then
+      row "Upstream commit of $UPSTREAM_TAG, kept for a rebase by hand" \
+        "\`$upstream_ref\` at $(short "$upstream_now"): fetch it before pushing the rebased series"
+    elif [[ -n "$upstream_now" ]]; then
+      row "**Upstream commit of $UPSTREAM_TAG not kept**" "\`$upstream_ref\` holds $(short "$upstream_now"), not $(short "$UPSTREAM_COMMIT") (upstream moved the tag?), and is never moved; fetching it does not keep the push small"
+    elif [[ -n "$kept" ]]; then
+      row "**Upstream commit of $UPSTREAM_TAG not kept**" "only other ones: $kept; a push of the series rebased onto $UPSTREAM_TAG sends the upstream commits after them too"
+    else
+      row "**Upstream commit of $UPSTREAM_TAG not kept**" "none is: a push of the series rebased onto it sends upstream's commits too"
+    fi
+  elif [[ -n "$kept" ]]; then
+    row "Upstream commits kept for rebases by hand" "$kept"
+  fi
   backups="$(awk '$2 ~ "^refs/tags/fork-follow/pre-" && $2 !~ /\^\{\}$/ { sub("refs/tags/", "", $2); print $2 }' <<< "$refs" | paste -sd, -)"
   [[ -z "$backups" ]] || row "Backups of earlier series (tags)" "${backups//,/, }"
   # Fork release tags that point at the candidate (lightweight, or annotated and peeled).
