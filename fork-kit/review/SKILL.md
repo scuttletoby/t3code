@@ -193,6 +193,8 @@ as one lens.
 **Covered:** a lens lists every file and function it read in full; anything not listed counts as not reviewed.
 Every changed file must be in some lens's `covered:` in its final state; a fix round lists the files it changes.
 
+**Issues:** is the text of every issue this pull request names still true after it? If not, that is a finding.
+
 ### Lens prompt
 
 A lens with no prompt file of its own (the fallback lens `review`) uses this text, filled in:
@@ -206,9 +208,8 @@ A lens with no prompt file of its own (the fallback lens `review`) uses this tex
 > one).
 
 **Lenses: build the packet with the base's copy of lens-packet, never the head's, and read it first; it does not
-replace reading every changed file in full.** The packet is only as honest as the code that builds it, and a pull
-request can change that code. So run the copy from a worktree of the base tip, with `--repo` naming the clone at the
-head:
+replace reading every changed file in full.** A pull request can change the code
+that builds it, so run the copy from a worktree of the base tip, with `--repo` naming the clone at the head:
 
 ```sh
 git -C <clone at the head> worktree add --detach <dir> <base sha>
