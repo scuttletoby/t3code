@@ -221,6 +221,8 @@ check "plan: the conflict advice says to start the follow workflow once after th
   has "gh workflow run fork-follow.yml" "$root/report.md"
 check "plan: a conflict report quotes git's own words" \
   eval 'has "What git said:" "$root/report.md" && has "CONFLICT (" "$root/report.md"'
+check "plan: a conflict still names the upstream tag and commit, and leaves saying it is kept to the push" \
+  eval '[[ "$(out upstream_tag)" == v0.1.10 && "$(out upstream_commit)" =~ ^[0-9a-f]{40}$ ]] && has "says this run kept v0.1.10" "$root/report.md" && hasnt "refs/fork-follow/upstream" "$root/report.md"'
 
 # #475: a pick that stops on a git error, not a conflict, leaves no unmerged file. The report names
 # the patch from the rebase's own state and quotes git, never "stopped at: unknown".
@@ -1150,8 +1152,69 @@ rm -f "$root/report.md"
 push advance "$next" "$prev"
 check "push: advance refuses when the branch moved since the plan, and leaves it" \
   eval '[[ "$(series)" == "$moved" ]] && has "moved since the plan" "$root/report.md"'
+# A stopped plan's upstream commit is kept per tag as refs/fork-follow/upstream/<tag>: no branch.
+ref_at() { git -C "$root/gh/me/t3code.git" rev-parse -q --verify "refs/fork-follow/upstream/$1" 2> /dev/null; }
+rm -f "$root/report.md"
+check "push: a tag that is not a plain name or a commit that is not 40 hex digits is refused, nothing pushed" \
+  eval '! push upstream "v1 x" "$prev" && has "nothing was pushed" "$root/report.md" && ! push upstream v0.1.10 HEAD \
+    && ! push candidate main && [[ -z "$(git -C "$root/gh/me/t3code.git" for-each-ref refs/fork-follow)" && "$(series fork-follow/candidate)" == "$next" ]]'
+rm -f "$root/report.md"
+push upstream v0.1.10 "$prev"
+check "push: upstream keeps the tag's commit as refs/fork-follow/upstream/<tag>, not a branch, and says to fetch it" \
+  eval '[[ "$(ref_at v0.1.10)" == "$prev" ]] && ! series fork-follow/upstream > /dev/null && has "the push succeeded" "$root/report.md" \
+    && has "git fetch origin refs/fork-follow/upstream/v0.1.10" "$root/report.md"'
+check "push: upstream again on the same tag and commit (a re-run) succeeds" \
+  eval 'push upstream v0.1.10 "$prev" && [[ "$(ref_at v0.1.10)" == "$prev" ]]'
+rm -f "$root/report.md"
+check "push: upstream never moves a kept ref to another commit (a hand rebase may use it) and says so" \
+  eval '! push upstream v0.1.10 "$next" && [[ "$(ref_at v0.1.10)" == "$prev" ]] && has "is never moved" "$root/report.md"'
+outside="$(git -C "$root/work" commit-tree "HEAD^{tree}" -m "upstream commit the series does not contain")"
+push upstream v0.1.11 "$next"
+push upstream v0.1.12 "$outside"
+push upstream v0.1.13 "$next"
+check "push: at most 3 upstream commits are kept: the oldest tag's goes" \
+  eval '[[ -z "$(ref_at v0.1.10)" && "$(ref_at v0.1.11)" == "$next" && "$(ref_at v0.1.12)" == "$outside" && "$(ref_at v0.1.13)" == "$next" ]]'
+printf '#!/bin/sh\nwhile read -r old new ref; do case "$ref" in */v0.1.14) echo "refused for this test" >&2; exit 1;; esac; done\n' > "$hook" && chmod +x "$hook"
+rm -f "$root/report.md"
+check "push: a refused upstream push says the commit was not kept and names the other kept ones" \
+  eval '! push upstream v0.1.14 "$next" && has "Could not keep the commit of v0.1.14" "$root/report.md" && has "refused for this test" "$root/report.md" \
+    && has "Only other upstream commits are kept" "$root/report.md" && has "refs/fork-follow/upstream/v0.1.13" "$root/report.md" && hasnt "the push succeeded" "$root/report.md"'
+rm -f "$hook"
+# ls-remote matches by suffix: a branch or tag only named like a kept ref is not one.
+git -C "$root/gh/me/t3code.git" update-ref refs/heads/keep/refs/fork-follow/upstream/v0.1.11 "$next"
+git -C "$root/gh/me/t3code.git" update-ref refs/tags/keep/refs/fork-follow/upstream/v0.1.15 "$next"
 push cleanup
-check "push: cleanup deletes the candidate branch" eval '! series fork-follow/candidate > /dev/null'
+check "push: cleanup deletes the candidate branch and the kept upstream commits the series contains, not the others" \
+  eval '! series fork-follow/candidate > /dev/null && [[ -z "$(ref_at v0.1.11)" && -z "$(ref_at v0.1.13)" && "$(ref_at v0.1.12)" == "$outside" ]]'
+check "push: cleanup leaves a branch and a tag only named like a kept upstream ref" \
+  eval 'git -C "$root/gh/me/t3code.git" rev-parse -q --verify refs/heads/keep/refs/fork-follow/upstream/v0.1.11 > /dev/null \
+    && git -C "$root/gh/me/t3code.git" rev-parse -q --verify refs/tags/keep/refs/fork-follow/upstream/v0.1.15 > /dev/null'
+rm -f "$root/report.md"
+check "push: upstream does not take a lookalike branch or tag for the kept ref (no \"kept\" without it)" \
+  eval 'push upstream v0.1.15 "$next" && [[ "$(ref_at v0.1.15)" == "$next" ]] && has "the push succeeded" "$root/report.md"'
+git -C "$root/gh/me/t3code.git" update-ref -d refs/fork-follow/upstream/v0.1.15
+git -C "$root/gh/me/t3code.git" update-ref -d refs/heads/keep/refs/fork-follow/upstream/v0.1.11
+git -C "$root/gh/me/t3code.git" update-ref -d refs/tags/keep/refs/fork-follow/upstream/v0.1.15
+
+# #1739 (state lens): a stopped follow's upstream commit holds all of upstream's workflow files,
+# also the ones the fork deletes, before any plan check of them. A pull request into or from a
+# branch holding one starts it (pull_request_target: with the fork's secrets), so no branch or tag
+# may ever hold that commit's tree.
+new_upstream
+reset_api
+new_fork v0.1.9
+fork_remove ci.yml
+fork_commit "fork: edit u3" 'echo fork > u3.txt'
+plan
+push upstream "$(out upstream_tag)" "$(out upstream_commit)"
+deleted_on_refs() { # the fork's branches and tags whose tree holds upstream's ci.yml, which the fork deletes
+  local r
+  for r in $(git -C "$root/gh/me/t3code.git" for-each-ref --format='%(refname)' refs/heads refs/tags); do
+    if git -C "$root/gh/me/t3code.git" cat-file -e "$r:.github/workflows/ci.yml" 2> /dev/null; then echo "$r"; fi
+  done
+}
+check "push: a stopped follow keeps upstream's commit on no branch or tag, so no workflow file the fork deletes is on one" \
+  eval '[[ -n "$(out upstream_commit)" && "$(ref_at "$(out upstream_tag)")" == "$(out upstream_commit)" && -z "$(deleted_on_refs)" ]]'
 unset FORK_PUSH_TOKEN
 
 # --- guard: fork-follow-guard.sh -----------------------------------------------------------------
@@ -1299,6 +1362,25 @@ check "report: Issues disabled -> the reason is in the summary, no issue call, t
   eval 'failed_run && has "stopped at" "$root/summary.md" && has "Issues are disabled" "$root/summary.md" && hasnt "issue" "$root/api/writes"'
 check "report: Issues enabled -> one issue is opened on failure" \
   eval 'reset_api true; report ACTION= PLAN_RESULT=failure; failed_run && has "issue create" "$root/api/writes"'
+reset_api false
+report ACTION= PLAN_RESULT=failure UPSTREAM_TAG=v0.1.10
+check "report: a stopped plan whose upstream commit is not kept says so" has "Upstream commit of v0.1.10 not kept\*\*" "$root/summary.md"
+work git push -q origin "HEAD:refs/fork-follow/upstream/v0.1.9"
+report ACTION= PLAN_RESULT=failure UPSTREAM_TAG=v0.1.10
+check "report: ... and names the older kept ones when only those are there" \
+  eval 'has "only other ones: .refs/fork-follow/upstream/v0.1.9" "$root/summary.md"'
+work git push -q origin "HEAD:refs/fork-follow/upstream/v0.1.10"
+report ACTION= PLAN_RESULT=failure UPSTREAM_TAG=v0.1.10
+check "report: a kept upstream commit of the stopped plan's tag is named, to fetch" \
+  eval 'has "Upstream commit of v0.1.10, kept for a rebase by hand" "$root/summary.md" && has "fetch it before pushing" "$root/summary.md"'
+report ACTION= PLAN_RESULT=failure UPSTREAM_TAG=v0.1.10 UPSTREAM_COMMIT="$(git -C "$root/work" rev-parse HEAD)"
+check "report: ... also when it is the stopped plan's commit" has "Upstream commit of v0.1.10, kept for a rebase by hand" "$root/summary.md"
+report ACTION= PLAN_RESULT=failure UPSTREAM_TAG=v0.1.10 UPSTREAM_COMMIT=0123456789abcdef0123456789abcdef01234567
+check "report: a kept ref at another commit (upstream re-made the tag) says not kept, not fetch it" \
+  eval 'has "Upstream commit of v0.1.10 not kept\*\*" "$root/summary.md" && has "upstream moved the tag" "$root/summary.md" && hasnt "fetch it before pushing" "$root/summary.md"'
+work git push -q origin :refs/fork-follow/upstream/v0.1.9 :refs/fork-follow/upstream/v0.1.10
+report ACTION=rebase PLAN_RESULT=failure UPSTREAM_TAG=v0.1.10
+check "report: a plan whose later step failed (the plan step did not stop) has no not-kept row" hasnt "not kept" "$root/summary.md"
 
 # Major: release published, then the series branch did not move.
 rm -rf "$root/reports" && mkdir -p "$root/reports"
