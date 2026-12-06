@@ -390,7 +390,14 @@ change, or a fork line beyond the seams, it stops and opens one issue. Then:
    list (or, once pushed, with a list-only pull request to main).
 4. Run the pin tests before pushing:
    `vp test run packages/contracts/src/forkDefaults.test.ts packages/contracts/src/forkSettings.test.ts packages/shared/src/forkSettingsPatch.test.ts apps/server/src/serverSettings.forkDefaults.test.ts apps/server/src/serverSettings.forkSettings.test.ts apps/server/src/serverSettings.forkIntervals.test.ts apps/server/src/cloud/autoUpdateSettings.test.ts apps/server/src/cloud/autoUpdate.test.ts apps/web/src/forkRouteTree.test.ts`.
-5. Push with `--force-with-lease` and start fork-follow once, as its report says.
+5. Push with `--force-with-lease` and start fork-follow once, as its report says. When the report
+   says the stopped run kept the new tag's commit as `refs/fork-follow/upstream/<tag>`, run
+   `git fetch origin refs/fork-follow/upstream/<tag>` first: the push then sends only the series'
+   own commits, not every upstream commit since the old base (one nightly can be too big for a
+   guarded push). It is not a branch, so no workflow or pull request can use it; a clean follow
+   deletes the ones the series contains, and at most 3 are kept.
+   If that ref is gone (only the newest 3 are kept), fetch the newest kept
+   `refs/fork-follow/upstream/*` instead: a newer nightly contains yours, so the push stays small.
 
 ### The follow config: `.github/fork-follow.json`
 

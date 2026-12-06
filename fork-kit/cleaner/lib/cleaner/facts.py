@@ -716,34 +716,178 @@ def orphaned_worktree(folder):
 REMOVABLE = ('/mnt', '/media', '/run/media')
 
 
-def _admin_entry(places, target):
-    """The first worktree admin entry (`<git folder>/worktrees/<name>`) of a repository in `places` (folders that
-    may be a clone, or a bare repository) whose `gitdir` file names `target`, the worktree's own `.git` file. None
-    when there is none. Raises Unreadable when a folder that is there cannot be read."""
-    wanted = {os.path.normpath(target), os.path.realpath(target)}
-    for place in places:
-        for git_dir in (os.path.join(place, '.git'), place):
-            admin = os.path.join(git_dir, 'worktrees')
+def _shut(folder):
+    """True when `folder` (followed, if a link) is root's and this user may not enter it (no search permission), as
+    `/tmp/snap-private-tmp` or `/tmp/systemd-private-*` (#1724). Nothing in it can be reached by this user: no git
+    this user runs can use a repository there, and this user cannot have moved one into it (a move needs to enter
+    it) nor open it up again. False for any other user's folder, even one shut to this user: a user who shares a
+    repository with this one may have renamed it and shut it, and a group this user joined since this process
+    started may let this user's other logins in (#1736 review). False when the runner is root."""
+    if os.geteuid() == 0:
+        return False
+    try:
+        st = os.stat(folder)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not os.access(folder, os.X_OK, effective_ids=True)
+
+
+def _read_place(place):
+    """({the normalized path each worktree admin entry's `gitdir` file names: that entry}, whether a worktree list
+    was there or the place is shut) of a folder that may be a clone or a bare repository. Raises Unreadable when
+    something there cannot be read, except a place shut to this user (_shut), which holds nothing."""
+    if _shut(place):
+        return {}, True
+    found, listed = {}, False
+    for git_dir in (os.path.join(place, '.git'), place):
+        admin = os.path.join(git_dir, 'worktrees')
+        try:
+            names = sorted(os.listdir(admin))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as ex:
+            raise Unreadable(f'{ex.filename or admin}: {ex.strerror}') from None
+        listed = True
+        for name in names:
             try:
-                names = sorted(os.listdir(admin))
+                with open(os.path.join(admin, name, 'gitdir'), errors='surrogateescape') as f:
+                    named = f.read().strip()
             except (FileNotFoundError, NotADirectoryError):
                 continue
             except OSError as ex:
-                raise Unreadable(f'{ex.filename or admin}: {ex.strerror}') from None
-            for name in names:
-                try:
-                    with open(os.path.join(admin, name, 'gitdir'), errors='surrogateescape') as f:
-                        named = f.read().strip()
-                except (FileNotFoundError, NotADirectoryError):
-                    continue
-                except OSError as ex:
-                    raise Unreadable(f'{ex.filename}: {ex.strerror}') from None
-                if os.path.normpath(os.path.join(admin, name, named)) in wanted:
-                    return os.path.join(admin, name)
-    return None
+                raise Unreadable(f'{ex.filename}: {ex.strerror}') from None
+            found.setdefault(os.path.normpath(os.path.join(admin, name, named)), os.path.join(admin, name))
+    return found, listed
 
 
-def orphan_doubt(folder, gone, mounts, roots=()):
+_UNSURE = object()
+
+
+def _place_stamp(place):
+    """What a move into `place` changes (#1736 round 2): (dev, inode, mtime, ctime) of `place` and of `place/.git`,
+    each None when it is not there, by lstat; for one that is a symbolic link, also of what it points to (round 3: a
+    `worktrees` folder moved into the target of a linked bare repository). _UNSURE when one cannot be read (it never
+    matches)."""
+    parts = []
+    for path in (place, os.path.join(place, '.git')):
+        for look in (os.lstat, os.stat):
+            try:
+                st = look(path)
+            except (FileNotFoundError, NotADirectoryError):
+                parts.append(None)
+                break
+            except OSError:
+                return _UNSURE
+            parts.append((st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns))
+            if not stat.S_ISLNK(st.st_mode):
+                break
+    return tuple(parts)
+
+
+# A folder whose mtime or ctime is this close to when it was listed may hide a change made just after. This host's
+# clock is compared with the file times, which on a network filesystem come from the server's clock: one more than
+# 2 s behind with times in whole seconds may let a change in the same second pass. A local /tmp has no such gap.
+SETTLED_NS = 2 * 10**9
+
+
+class AdminIndex:
+    """The worktree admin entries of the repositories right in some folders, read once per run and kept across
+    `Facts.forget` (#1736 review: with ~60k entries in /tmp, reading them all again for each of hundreds of orphaned
+    worktrees, and again before each delete, took minutes). Every answer first checks what it read against what is
+    there now and reads again what changed: a listed folder whose inode, mtime or ctime changed (or one of them was
+    too recent to trust) is listed again, and each new or replaced entry in it is read; every place that has a
+    worktree list, is shut (_shut) or could not be read is read again, and, the first time an answer looks at it after
+    each `forget` (the engine forgets right before each delete's last check), every other place whose inode, mtime or
+    ctime changed, or those of its `.git` (lstat, and the target of a link), is read again: a `.git`
+    folder or a `worktrees` folder moved into a place that was already listed after it was read is seen before the
+    delete (#1736 rounds 2 and 3). A stamp taken too soon after a change of mtime or ctime (SETTLED_NS) is never
+    trusted, so that place is read again each time until it settles."""
+
+    def __init__(self):
+        self._lists = {}        # folder -> ((dev, ino, mtime_ns, ctime_ns), listed at ns, {name: inode})
+        self._places = {}       # place -> {gitdir path: admin entry} or the Unreadable it raised
+        self._live = set()      # places read again for every answer
+        self._stamps = {}       # place -> (_place_stamp before the read, read at ns)
+        self._swept = set()     # places whose stamps were checked since the last `stale` (#1736 round 3: per place, so
+                                # every answer of one check checks its own folders, not only the first answer's)
+
+    def stale(self):
+        """Each place's stamp is checked again the next time an answer looks at it (Facts.forget: the last check
+        before a delete), whichever answer of that check it is (#1736 round 3). About 0.6 s for 61k entries in /tmp
+        (#1736 round 2), so once per place per check, not once per answer."""
+        self._swept = set()
+
+    def _read(self, place):
+        stamp, at = _place_stamp(place), time.time_ns()
+        try:
+            found, live = _read_place(place)
+        except Unreadable as ex:
+            found, live = ex, True
+        self._places[place] = found
+        self._stamps[place] = (stamp, at)
+        (self._live.add if live else self._live.discard)(place)
+
+    def _settled(self, place):
+        """True when `place` and its `.git` are as they were when it was last read, and were already then."""
+        old = self._stamps.get(place)
+        if old is None or old[0] is _UNSURE or old[0] != _place_stamp(place):
+            return False
+        return all(old[1] - max(part[2], part[3]) > SETTLED_NS for part in old[0] if part is not None)
+
+    def _refresh(self, folder, fresh):
+        """Reads `folder`'s list again when it may have changed, and the places in it that are new or replaced
+        (into `fresh`). Raises Unreadable when it cannot be listed."""
+        old = self._lists.get(folder)
+        try:
+            st = os.stat(folder)
+            stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)    # ctime: an mtime set back (cp -a)
+            if old is not None and old[0] == stamp and old[1] - max(st.st_mtime_ns, st.st_ctime_ns) > SETTLED_NS:
+                return
+            at = time.time_ns()
+            with os.scandir(folder) as it:
+                now = {entry.name: entry.inode() for entry in it}
+        except (FileNotFoundError, NotADirectoryError):
+            stamp, at, now = None, 0, {}
+        except OSError as ex:
+            raise Unreadable(f'{ex.filename or folder}: {ex.strerror}') from None
+        before = old[2] if old is not None else {}
+        for name in before.keys() - now.keys():
+            self._places.pop(os.path.join(folder, name), None)
+            self._live.discard(os.path.join(folder, name))
+        for name, inode in now.items():
+            if before.get(name) != inode or os.path.join(folder, name) not in self._places:
+                self._read(os.path.join(folder, name))
+                fresh.add(os.path.join(folder, name))
+        self._lists[folder] = (stamp, at, now)
+
+    def entry(self, there, folders, target):
+        """The first admin entry, in `there` itself (read now) or in the places right in `folders` (in order, each
+        sorted by name), whose `gitdir` names `target`. None when there is none. Raises Unreadable when a folder
+        or place that is there cannot be read, before an entry is found."""
+        wanted = {os.path.normpath(target), os.path.realpath(target)}
+        fresh = set()
+        for folder in folders:
+            self._refresh(folder, fresh)
+        for folder in folders:
+            for name in sorted(self._lists[folder][2]):
+                place = os.path.join(folder, name)
+                if place not in fresh and (place in self._live or not (place in self._swept or self._settled(place))):
+                    self._read(place)
+                self._swept.add(place)
+        found, _ = _read_place(there)
+        for path in sorted(wanted & found.keys()):
+            return found[path]
+        for folder in folders:
+            for name in sorted(self._lists[folder][2]):
+                found = self._places[os.path.join(folder, name)]
+                if isinstance(found, Unreadable):
+                    raise found
+                for path in sorted(wanted & found.keys()):
+                    return found[path]
+        return None
+
+
+def orphan_doubt(folder, gone, mounts, roots=(), index=None):
     """Why the worktree `folder`, whose git folder `gone` is not there (orphaned_worktree), may still have one
     somewhere: its HEAD, index and reflog, maybe a commit only that folder names. None only when it is provably
     orphaned (#519):
@@ -752,7 +896,8 @@ def orphan_doubt(folder, gone, mounts, roots=()):
       worktree's own filesystem, and is no mount point, so the path is not on a drive that is not mounted now (one
       /etc/fstab names, or one under REMOVABLE with nothing mounted there);
     - no repository in that folder, in the folders right in it or right in `roots` (the configured repository
-      folders) has a worktree entry that names this worktree: the repository was not renamed or moved there.
+      folders) has a worktree entry that names this worktree: the repository was not renamed or moved there
+      (`index`, the run's AdminIndex, reads those folders once per run).
     Raises Unreadable when something it must read cannot be read."""
     named = _gitdir_line(folder)
     if named is None:
@@ -793,15 +938,8 @@ def orphan_doubt(folder, gone, mounts, roots=()):
     for top in REMOVABLE:
         if inside(gone, top) and not (holder != top and inside(holder, top)):
             return f'{gone} is under {top}, where drives are mounted, and no drive is mounted there now'
-    places = [there]
-    for parent in [there, *sorted(set(roots))]:
-        try:
-            places += [os.path.join(parent, name) for name in sorted(os.listdir(parent))]
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        except OSError as ex:
-            raise Unreadable(f'{ex.filename or parent}: {ex.strerror}') from None
-    entry = _admin_entry(places, os.path.join(folder, '.git'))
+    folders = [there, *sorted(set(roots) - {there})]
+    entry = (index or AdminIndex()).entry(there, folders, os.path.join(folder, '.git'))
     if entry is not None:
         return f'{entry} still names it: the repository was moved or renamed (git worktree repair there)'
     return None
@@ -1261,11 +1399,13 @@ class Facts:
         self._read_prs = prs or github_prs
         self._read_workspaces = workspaces or (lambda: read_workspaces(cfg.clone_workspaces))
         self.dangling = dangling or docker_dangling
+        self.admins = AdminIndex()      # checks itself before each answer, so `forget` keeps it
         self.forget()
 
     def forget(self):
         self._processes = self._mounts = self._units = self._transcripts = self._workspaces = None
         self._prs = {}
+        self.admins.stale()
 
     @staticmethod
     def _answer(read):
