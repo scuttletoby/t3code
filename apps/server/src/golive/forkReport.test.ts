@@ -50,6 +50,8 @@ import {
   readForkReport,
 } from "./forkReport.ts";
 
+const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
+
 /** Runs once, right after the report's last WAL check reads the path it names (the -shm). */
 const afterCheck = vi.hoisted(() => ({ path: "", run: () => {} }));
 /** A stat of this path finds nothing and a look at the path itself (lstat) fails with EACCES. */
@@ -1305,7 +1307,7 @@ describe("__fork-report settings", () => {
     };
     expect(settingsReport(file, { raw: true }).settings.parseWarning).toBeNull();
 
-    const settings = Schema.decodeUnknownSync(ServerSettings)(file);
+    const settings = decodeServerSettings(file);
     expect(settings.assistant.enabled).toBe(false);
     for (const id of ["project-1", "project-2", "project-3"].map((id) => ProjectId.make(id))) {
       expect(settleProjectScript(resolveProjectScripts(settings, { id, scripts: [script] }))).toBe(

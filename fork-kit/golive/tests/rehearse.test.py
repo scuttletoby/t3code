@@ -749,7 +749,7 @@ class Rehearse(Base):
                 def after_r2(p):
                     got = real(p)
                     calls.append(got)
-                    if len(calls) == 2:  # R1's report, then R2's
+                    if len(calls) == 3:  # R1's report, the one after the features-off write, then R2's
                         self.assertEqual(got['database']['pendingMigrations'], [], 'the stub migrated')
                         change(got['database'])
                     return got
