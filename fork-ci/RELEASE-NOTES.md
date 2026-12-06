@@ -81,6 +81,14 @@ every push run with "cannot be told". The config check now says so.
 repository has no anonymous sync check to make). Otherwise the route step and the dispatcher stop on the config error,
 and the run's jobs take the caller's fallback label ([fleet-route README](actions/fleet-route/README.md), step 3).
 
+### pressure-note: a new action for a job's memory pressure numbers (#880)
+
+`pressure-note` runs the release's `.github/scripts/fork-ci-pressure.py` (now in every release commit): `phase: start`
+after the checkout, `phase: end` as the job's last step with `if: always()` and `job-status`. A job that did not
+succeed leaves the numbers as the notice the one automatic re-run reads. It never fails the job: each failure is a
+warning that starts `fork-ci-pressure:`, so the re-run then reads no note of that job. `time-limit` (default 40) must
+be the re-run config's `probe_limit_seconds`. Nothing changes for a project that does not use it.
+
 ### root-cause: a new action for bug-fix pull request bodies (#864)
 
 [root-cause](actions/root-cause/README.md) reads a pull request that carries a bug label or links a bug or flaky-test
