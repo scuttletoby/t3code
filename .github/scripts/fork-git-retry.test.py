@@ -26,6 +26,7 @@ OWN_HANDLING = {
     ("fork-follow.sh", "\\`git fetch origin fork-follow/candidate main\\`"): "words of a message, not a command",
     ("fork-follow.sh", "To follow by hand: \\`git fetch https://github.com/$UPSTREAM.git tag $target_tag\\`"):
         "words of a message, not a command",
+    ("fork-follow-push.sh", "fetch_hint() { printf '`git fetch origin %s`'"): "words of a message, not a command",
     ("fork-secret-scan.sh", 'if err="$(timeout 300 git fetch --no-tags --quiet --filter=blob:none origin "$1" 2>&1)" '
                             '&& have "$1"; then'):
         "fetch_earlier: its own 4 tries, telling a tip origin no longer has from any other failure",
