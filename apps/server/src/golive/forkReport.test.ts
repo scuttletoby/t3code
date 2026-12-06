@@ -1188,6 +1188,8 @@ describe("__fork-report settings", () => {
     usagePacingLowerEffort: "how usagePacingGate (counted) holds a task",
     usagePacingExempt: "which starts usagePacingGate (counted) lets through while ahead of pace",
     waitChecks: "named commands; only waitFor (counted) runs them",
+    reviewRulesRepo:
+      "names the repo the lens tools of reviewRules (counted) act on; switches nothing",
     headlessUsageRefreshInterval: "on by default in every fork build; reads usage, changes no work",
     antigravityUsageLimits: "on by default in every fork build; reads usage, changes no work",
     mcpProfiles: "MCP profiles: nothing applies a profile yet",

@@ -11,3 +11,7 @@ unreadable text, or text for a project whose stored value reads well (a client t
 since the value was fixed elsewhere), is refused. A project save that leaves this key out (an older
 client) keeps the stored value; only `null` clears it, as for `playtest`. A lens named like a
 built-in object key (`constructor`) is not valid.
+
+The GitHub repository the lens tools act on is not part of this value: it is the project's own
+[`reviewRulesRepo`](projectOverride.reviewRulesRepo.md), so naming it never replaces the server's
+review rules. A `repo` field here is an unknown key: refused on save, and a hand-edited one reads as off.
