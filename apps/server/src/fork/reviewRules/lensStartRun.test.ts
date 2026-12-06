@@ -338,7 +338,7 @@ describe("lens_start: refusals", () => {
       assert.strictEqual(result.state, "refused");
       assert.include(
         result.refused.join(" | "),
-        "projectSettingsOverrides.<project id>.reviewRules.repo",
+        "projectSettingsOverrides.<project id>.reviewRulesRepo",
       );
     }),
   );

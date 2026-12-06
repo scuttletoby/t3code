@@ -50,7 +50,7 @@ import {
   READING_PAUSE,
 } from "./lensArmRerun.ts";
 import { planLensReport } from "./lensReport.ts";
-import { lensRepoOf, noLensRepoMessage } from "./lensRepo.ts";
+import { lensRepoOf, lensRepoValue, type NoLensRepo, noLensRepoMessage } from "./lensRepo.ts";
 import { makeRoundRunner, type RoundPullWorld } from "./roundRun.ts";
 import * as RoundSends from "./roundSends.ts";
 import type { LensStartChild } from "./lensStart.ts";
@@ -416,16 +416,24 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
         ? `${identity.owner}/${identity.name}`
         : null;
     // One lookup for lens_start, lens_report and lens_arm (lensRepo.ts).
-    const found = lensRepoOf(remote, resolved?.overrides.reviewRules);
-    if (found.ignoredSetting !== null) {
+    const found = lensRepoOf(remote, resolved?.overrides.reviewRulesRepo);
+    const repo = lensRepoValue(found);
+    const noRepo: NoLensRepo | undefined =
+      found.kind === "remote" || found.kind === "setting"
+        ? undefined
+        : { found, projectId: args.projectId };
+    if (found.kind === "bad" || found.kind === "disagree") {
       yield* Effect.logWarning(
-        `review rules: project ${args.projectId} names repo ${found.ignoredSetting}, but its workspace remote is ${remote}: the remote is used`,
+        `review rules: project ${args.projectId}'s projectSettingsOverrides.${args.projectId}.reviewRulesRepo ` +
+          (found.kind === "bad"
+            ? `${JSON.stringify(found.setting)} is not owner/name`
+            : `names ${found.setting}, but its workspace remote is ${found.remote}`) +
+          ": the lens tools refuse for this project; its review rules are unchanged",
       );
     }
-    const repo = found.repo;
     const cwd = root ?? ".";
     // A repo named by the setting is not the workspace's: the workspace is no checkout of it.
-    const checkoutDir = found.source === "setting" ? null : (shell?.worktreePath ?? root);
+    const checkoutDir = found.kind === "setting" ? null : (shell?.worktreePath ?? root);
 
     const readPull = Effect.fn("LensStartServer.readPull")(function* (number: number) {
       if (repo === null) return null;
@@ -589,6 +597,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
     const world = {
       rules,
       repo,
+      ...(noRepo === undefined ? {} : { noRepo }),
       readPull,
       readFile,
       readChanges,
@@ -735,7 +744,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       reason,
     });
     if (world.repo === null) {
-      return refused(null, noLensRepoMessage("lens_report", "post to"));
+      return refused(null, noLensRepoMessage("lens_report", "post to", world.noRepo));
     }
     const repo = world.repo;
     /** The stored children as the report read them: the reporter's parent, and the lens children to leave out. */
@@ -888,6 +897,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
     return {
       rules: world.rules,
       repo,
+      ...(world.noRepo === undefined ? {} : { noRepo: world.noRepo }),
       readPull: world.readPull,
       readFile: world.readFile,
       readChanges: world.readChanges,

@@ -1,44 +1,75 @@
 /**
- * Fork: the repo lens_start, lens_report and lens_arm act on (one lookup): the workspace's GitHub
- * remote, else the project's own review rules `repo`, else none. Never the server-wide value, a tool
- * argument or a tracked folder's remote (an agent can add one), so no thread can aim lenses elsewhere.
+ * Fork: the repo the lens tools act on (also the armed sweep's and pacing labels'): the remote, or the
+ * project's `reviewRulesRepo` without one. Both naming different repos: none, so a remote an agent adds
+ * later never turns the lenses away from the person's choice. Never a tool argument or tracked folder.
  */
-import type { ReviewRules } from "@t3tools/contracts";
+import { isReviewRulesRepo } from "@t3tools/contracts";
 
-/** Where the repo came from: the workspace remote, the project's setting, or nowhere. */
-export type LensRepoSource = "remote" | "setting" | "none";
+export type LensRepo =
+  | { readonly kind: "remote" | "setting"; readonly repo: string }
+  | { readonly kind: "none" }
+  /** The project names `setting`, but its workspace remote is another repo. */
+  | { readonly kind: "disagree"; readonly setting: string; readonly remote: string }
+  /** The project's `reviewRulesRepo` is not `owner/name` (a hand edit; a save refuses it). */
+  | { readonly kind: "bad"; readonly setting: string };
 
-export interface LensRepo {
-  readonly repo: string | null;
-  readonly source: LensRepoSource;
-  /** The project's setting names another repo than its remote (the remote is used). */
-  readonly ignoredSetting: string | null;
+/** A lookup that found no repo, with the project it is for (the refusal names its setting). */
+export interface NoLensRepo {
+  readonly found: Exclude<LensRepo, { readonly kind: "remote" | "setting" }>;
+  readonly projectId: string;
 }
 
 /**
- * `remote`: `owner/name` of the workspace's GitHub remote, or null. `projectRules`: the project's
- * own review rules (null: the project has none and uses the server's). The value is checked on
- * save and on read (reviewRules.ts), so an invalid one never reaches here: it reads as off.
+ * `remote`: `owner/name` of the workspace's GitHub remote, or null. `setting`: the project's own
+ * `reviewRulesRepo` as the settings file holds it (kept as written, so it is checked here).
  */
-export function lensRepoOf(
-  remote: string | null,
-  projectRules: ReviewRules | null | undefined,
-): LensRepo {
-  const setting =
-    projectRules != null && !("unreadable" in projectRules) ? (projectRules.repo ?? null) : null;
-  if (remote !== null) {
-    // A remote wins: existing projects act as before, and a setting cannot turn a project's lenses
-    // away from its own repo. A disagreeing setting is stale; it is logged, not used.
-    const ignoredSetting =
-      setting !== null && setting.toLowerCase() !== remote.toLowerCase() ? setting : null;
-    return { repo: remote, source: "remote", ignoredSetting };
-  }
-  if (setting !== null) return { repo: setting, source: "setting", ignoredSetting: null };
-  return { repo: null, source: "none", ignoredSetting: null };
+export function lensRepoOf(remote: string | null, setting: string | null | undefined): LensRepo {
+  if (setting == null) return remote === null ? { kind: "none" } : { kind: "remote", repo: remote };
+  if (!isReviewRulesRepo(setting)) return { kind: "bad", setting };
+  if (remote === null) return { kind: "setting", repo: setting };
+  // GitHub names are not case-sensitive; the remote is a checkout of it, so it reads as before.
+  return setting.toLowerCase() === remote.toLowerCase()
+    ? { kind: "remote", repo: remote }
+    : { kind: "disagree", setting, remote };
 }
 
-/** Why a lens tool has no repo, and how the person names one. */
-export const noLensRepoMessage = (tool: "lens_start" | "lens_report" | "lens_arm", verb: string) =>
-  `this thread's project has no GitHub repository ${tool} can ${verb}: its workspace has no GitHub remote, ` +
-  `and the project's own review rules name no "repo". The person can set one in the settings file: ` +
-  `projectSettingsOverrides.<project id>.reviewRules.repo = "owner/name" (a server-wide value is not used)`;
+export const lensRepoValue = (found: LensRepo): string | null =>
+  found.kind === "remote" || found.kind === "setting" ? found.repo : null;
+
+/**
+ * The repo the armed sweep files a project's armed pull requests under (for its fallback thread): its
+ * remote's, as before, even when the repo it names differs (the sweep only reads and wakes; the lens
+ * tools refuse to arm more there); with no remote, the repo it names, so a pull request armed through
+ * the setting still finds its project once no thread links it.
+ */
+export const sweptRepoOf = (remote: string | null, setting: string | null | undefined) =>
+  remote ?? lensRepoValue(lensRepoOf(null, setting));
+
+/** Why a lens tool has no repo, and what the person changes. Without `noRepo`: none is named. */
+export const noLensRepoMessage = (
+  tool: "lens_start" | "lens_report" | "lens_arm",
+  verb: string,
+  noRepo?: NoLensRepo,
+): string => {
+  const key = `projectSettingsOverrides.${noRepo?.projectId ?? "<project id>"}.reviewRulesRepo`;
+  const found = noRepo?.found ?? { kind: "none" };
+  switch (found.kind) {
+    case "disagree":
+      return (
+        `${tool} refuses: this thread's project names ${found.setting} (${key}), but its workspace's ` +
+        `GitHub remote is ${found.remote}, and the lens tools pick neither. The person fixes it: remove ` +
+        `the workspace's remote, or change ${key} to ${found.remote} or remove it`
+      );
+    case "bad":
+      return (
+        `this thread's project has no GitHub repository ${tool} can ${verb}: its ${key} is ` +
+        `${JSON.stringify(found.setting)}, which is not a GitHub repository as owner/name. The person ` +
+        `fixes it in the settings file`
+      );
+    case "none":
+      return (
+        `this thread's project has no GitHub repository ${tool} can ${verb}: its workspace has no GitHub ` +
+        `remote, and the project names none. The person can set one in the settings file: ${key} = "owner/name"`
+      );
+  }
+};

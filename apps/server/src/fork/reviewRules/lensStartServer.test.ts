@@ -15,6 +15,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import { TestClock } from "effect/testing";
@@ -28,7 +29,7 @@ import * as ProjectService from "../../project/ProjectService.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import type { WaitMessage } from "../../waits/WaitService.ts";
 import type { LensStartChild } from "./lensStart.ts";
-import { lensStartNamespace, type StartAnswer } from "./lensStartRun.ts";
+import { lensStartNamespace, runLensStart, type StartAnswer } from "./lensStartRun.ts";
 import {
   installLensStartServer,
   makeLensStartServer,
@@ -60,6 +61,8 @@ const output = (answer: Answer) =>
 interface SceneSetup {
   readonly project?: Record<string, unknown>;
   readonly settings?: Record<string, unknown>;
+  /** What the workspace's git remote reads as when the project record has none (default: none). */
+  readonly identity?: Record<string, unknown>;
 }
 
 /** The server's dependencies, with `gh`/`git` answered by `script` and thread shells by `shells`. */
@@ -97,8 +100,8 @@ const scene = (script: { current: Script }, shells: Map<string, unknown>, setup:
         ),
     }),
     Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
-      // A workspace with no remote: no identity.
-      readRepositoryIdentity: () => Effect.succeed(null),
+      // Default: a workspace with no remote, no identity.
+      readRepositoryIdentity: () => Effect.succeed((setup.identity ?? null) as never),
     }),
     ServerSettingsService.layerTest(
       (setup.settings ?? { reviewRules: { preset: "recommended" } }) as never,
@@ -193,54 +196,151 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
 
   describe("the repo the lens tools act on", () => {
     const NO_REMOTE = { workspaceRoot: "/nowhere/notes" };
-    const projectRules = (reviewRules: unknown) => ({
-      reviewRules: { preset: "recommended" },
-      projectSettingsOverrides: { [PROJECT]: { reviewRules } },
+    const KEY = `projectSettingsOverrides.${PROJECT}.reviewRulesRepo`;
+    const RUNNER = { driver: "codex", model: "gpt-review", effort: "medium" };
+    const projectRepo = (
+      reviewRulesRepo: string,
+      reviewRules: unknown = { preset: "recommended" },
+    ) => ({
+      reviewRules,
+      projectSettingsOverrides: { [PROJECT]: { reviewRulesRepo } },
     });
-    const repoOf = (setup: SceneSetup) =>
+    /** The world for `setup`, whether its checkout read git, what lens_start answered, and the log. */
+    const lookup = (setup: SceneSetup) =>
       Effect.gen(function* () {
         const asked: Array<ReadonlyArray<string>> = [];
-        const world = yield* worldOf(
-          yield* make(
-            (command, args) => {
-              asked.push([command, ...args]);
-              return { stdout: "" };
-            },
-            undefined,
-            undefined,
-            setup,
-          ).server,
+        const logged: Array<unknown> = [];
+        const built = yield* make(
+          (command, args) => {
+            asked.push([command, ...args]);
+            return { stdout: "" };
+          },
+          undefined,
+          undefined,
+          setup,
+        ).server;
+        const world = yield* worldOf(built).pipe(
+          Effect.provide(
+            Logger.layer([Logger.make(({ message }) => logged.push(message))], {
+              mergeWithExisting: false,
+            }),
+          ),
         );
         yield* world.checkout(HEAD);
-        return { repo: world.repo, gitAsked: asked.some((call) => call[0] === "git") };
+        const gitAsked = asked.some((call) => call[0] === "git");
+        const started: Array<unknown> = [];
+        const lensStart = yield* runLensStart(
+          {
+            ...world,
+            start: (child) => {
+              started.push(child);
+              return Effect.succeed({ type: "refused", code: "x", message: "unused" });
+            },
+          },
+          { pr: 7 },
+        );
+        return { world, gitAsked, lensStart, started, log: JSON.stringify(logged), built };
       });
 
-    it.effect("the workspace remote, even when the project's setting names another repo", () =>
+    it.effect(
+      "a remote naming another repo than the project's: none, and the tools refuse naming both",
+      () =>
+        Effect.gen(function* () {
+          const found = yield* lookup({ settings: projectRepo("other/x") });
+          assert.strictEqual(found.world.repo, null);
+          assert.strictEqual(found.lensStart.state, "refused");
+          assert.strictEqual(found.started.length, 0);
+          const refused = found.lensStart.refused.join(" | ");
+          for (const part of ["other/x", "owner/repo", KEY, "remove the workspace's remote"]) {
+            assert.include(refused, part);
+          }
+          assert.include(found.log, KEY);
+        }),
+    );
+
+    it.effect("a remote that shows up later in a project that names its repo: none, refused", () =>
       Effect.gen(function* () {
-        const found = yield* repoOf({
-          settings: projectRules({ preset: "recommended", repo: "other/x" }),
+        const found = yield* lookup({
+          project: NO_REMOTE,
+          identity: { provider: "github", owner: "other", name: "x" },
+          settings: projectRepo("code-owner/code"),
         });
-        assert.deepStrictEqual(found, { repo: "owner/repo", gitAsked: true });
+        assert.strictEqual(found.world.repo, null);
+        assert.strictEqual(found.started.length, 0);
+        assert.include(found.lensStart.refused.join(" | "), "code-owner/code");
+        assert.include(found.lensStart.refused.join(" | "), "other/x");
+      }),
+    );
+
+    it.effect("a remote naming the same repo in another case: the remote, read as a checkout", () =>
+      Effect.gen(function* () {
+        const found = yield* lookup({ settings: projectRepo("OWNER/Repo") });
+        assert.deepStrictEqual([found.world.repo, found.gitAsked], ["owner/repo", true]);
       }),
     );
 
     it.effect("no remote: the project's own repo, and the workspace is no checkout of it", () =>
       Effect.gen(function* () {
-        const found = yield* repoOf({
+        const found = yield* lookup({
           project: NO_REMOTE,
-          settings: projectRules({ preset: "recommended", repo: "code-owner/code" }),
+          settings: projectRepo("code-owner/code"),
         });
-        assert.deepStrictEqual(found, { repo: "code-owner/code", gitAsked: false });
+        assert.deepStrictEqual([found.world.repo, found.gitAsked], ["code-owner/code", false]);
       }),
     );
 
-    it.effect("no remote and no project repo: none (a server-wide repo is not used)", () =>
+    it.effect("naming the repo keeps the environment's review rules for the project", () =>
       Effect.gen(function* () {
-        const found = yield* repoOf({
+        const found = yield* lookup({
           project: NO_REMOTE,
-          settings: { reviewRules: { preset: "recommended", repo: "server/wide" } },
+          settings: projectRepo("code-owner/code", {
+            preset: "recommended",
+            secondReviewers: { critical: RUNNER },
+          }),
         });
-        assert.strictEqual(found.repo, null);
+        assert.strictEqual(found.world.repo, "code-owner/code");
+        assert.deepStrictEqual(
+          found.world.rules.preset === "recommended"
+            ? found.world.rules.secondReviewers.critical
+            : null,
+          RUNNER,
+        );
+      }),
+    );
+
+    it.effect(
+      "a bad hand-edited value: none, the log names the project and the key, rules stay on",
+      () =>
+        Effect.gen(function* () {
+          const found = yield* lookup({ settings: projectRepo("owner/repo.git") });
+          assert.strictEqual(found.world.repo, null);
+          assert.strictEqual(found.world.rules.preset, "recommended");
+          assert.include(found.log, KEY);
+          assert.include(found.lensStart.refused.join(" | "), `${KEY} is "owner/repo.git"`);
+        }),
+    );
+
+    it.effect("no remote and no project repo: none, and the refusal names this project's key", () =>
+      Effect.gen(function* () {
+        const found = yield* lookup({ project: NO_REMOTE });
+        assert.strictEqual(found.world.repo, null);
+        assert.include(found.lensStart.refused.join(" | "), `${KEY} = "owner/name"`);
+      }),
+    );
+
+    it.effect("lens_report refuses a disagreement too, naming both, and posts nothing", () =>
+      Effect.gen(function* () {
+        const found = yield* lookup({ settings: projectRepo("other/x") });
+        const answer = yield* found.built.report({
+          threadId: ThreadId.make(CHILD_THREAD),
+          projectId: PROJECT,
+          reviewer: "model-x",
+          pr: 7,
+          body: "state: fine\nblocker: none\nmajor: none",
+        });
+        assert.strictEqual(answer.type, "refused");
+        assert.include(answer.type === "refused" ? answer.reason : "", "other/x");
+        assert.include(answer.type === "refused" ? answer.reason : "", "owner/repo");
       }),
     );
   });
@@ -856,6 +956,31 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
         // And the ruleset that requires the checks, for whether T3's login may bypass it.
         assert.isTrue(gh.asked.some((args) => args[1] === "repos/owner/repo/rulesets/41"));
       }),
+    );
+
+    it.effect(
+      "the project names another repo than its remote: refused naming both, nothing armed",
+      () =>
+        Effect.gen(function* () {
+          const gh = github(HEAD);
+          const built = yield* make(gh.script, orchestrator(), undefined, {
+            settings: {
+              reviewRules: { preset: "recommended" },
+              projectSettingsOverrides: { [PROJECT]: { reviewRulesRepo: "code-owner/code" } },
+            },
+          }).server;
+          const result = yield* built.arm({
+            threadId: THREAD,
+            projectId: PROJECT,
+            pr: 7,
+            why: "x",
+          });
+          assert.strictEqual(result.state, "refused");
+          assert.include(result.next, "code-owner/code");
+          assert.include(result.next, "owner/repo");
+          assert.include(result.next, `projectSettingsOverrides.${PROJECT}.reviewRulesRepo`);
+          assert.deepStrictEqual([gh.merges, gh.posts], [[], []]);
+        }),
     );
 
     it.effect("with a why: the override posted once as an issue comment, then armed", () =>
