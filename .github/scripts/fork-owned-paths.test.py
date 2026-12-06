@@ -503,7 +503,21 @@ named = {f for n in named for f in ([t for t in tracked if t.startswith(n.lstrip
 check("workflow: a folder an app job names counts as the files in it",
       ".github/scripts/fork-ci-git-template/config" in named, ", ".join(sorted(named)))
 # A runbook an error message points to (.md) is not read by the job.
-named = {n for n in named if not n.endswith(".md")}
+named = {n.lstrip("/") for n in named if not n.endswith(".md")}
+# The files the `tooling` step of `changes` reads (#1390, .github/scripts/fork-tooling-select.py) are fork-owned: no
+# app job reads them, and a change to one runs every tooling test (each is in the map's always_all).
+TOOLING_STEP_FILES = {".github/fork-ci-tests.txt", ".github/fork-test-select.json",
+                      ".github/scripts/fork-tooling-select.py", "fork-ci/actions/test-select/test_select.py",
+                      "fork-ci/actions/docs-scope/docs_scope.py"}
+always_all = [a["glob"] for a in json.loads((root / ".github/fork-test-select.json").read_text())["always_all"]]
+sparse = (next(st for st in jobs["changes"]["steps"] if st.get("name") == "Checkout")["with"]["sparse-checkout"])
+check("workflow: the fork-owned files `changes` reads are the tooling step's, each running every tooling test",
+      all(f in always_all and f"/{f}" in sparse.split() for f in TOOLING_STEP_FILES)
+      and any(st.get("id") == "tooling" for st in jobs["changes"]["steps"]), sorted(TOOLING_STEP_FILES))
+# The step also reads this workflow (the tooling-only jobs' sparse checkouts); a change to it runs every test too.
+check("workflow: `changes` checks out this workflow for the tooling step, and the map's always_all holds it",
+      "/.github/workflows/fork-tests.yml" in sparse.split() and ".github/workflows/**" in always_all, sparse)
+named -= TOOLING_STEP_FILES | {".github/workflows/fork-tests.yml"}
 bad = sorted(p for p, v in owned(sorted(named)).items() if v)
 check("workflow: no file an app job or `changes` names is fork-owned", not bad and len(named) > 5,
       f"owned: {', '.join(bad)}; named: {', '.join(sorted(named))}")
