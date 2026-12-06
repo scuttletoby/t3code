@@ -1,0 +1,54 @@
+name: Fork issue state
+
+# Fork only. Works merged pull requests into the issues they name: ticks the finished steps of an issue's state block,
+# adds new ones and closes a finished issue (fork-ci/actions/issue-state/README.md). A merge is a push to main, so this
+# always runs main's own code: no pull request event starts it, and no pull request text is in its event. Each run looks
+# at every pull request merged in the last 7 days and does what is not done yet, so a failed or missed run is made up
+# for by the next one; the schedule is for a quiet day after a missed run.
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only print what it would write
+        type: boolean
+        default: true
+
+permissions: {}
+
+# One at a time and never cut off. GitHub keeps one waiting run and drops older waiting ones; the one it keeps does
+# their work too.
+concurrency:
+  group: fork-issue-state
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    name: Update the issues
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: |
+            /.github/fork-issue-state.json
+            /fork-ci/actions/issue-state/
+            /fork-ci/actions/root-cause/
+          sparse-checkout-cone-mode: false
+
+      - name: Work the merged pull requests into their issues
+        uses: ./fork-ci/actions/issue-state
+        with:
+          command: merge
+          config: .github/fork-issue-state.json
+          dry-run: ${{ inputs.dry_run || false }}

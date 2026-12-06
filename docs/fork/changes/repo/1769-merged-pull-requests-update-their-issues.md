@@ -1,0 +1,5 @@
+- Change: fork-ci action **issue-state**: a pull request body says what it does to issues (`Fixes #N`, `Part of #N: done S1, S3` or `No issue: why`), and merging it ticks those steps in the issue's state block, adds new ones and closes a finished issue; a rerun changes nothing, and each run makes up for missed ones of the last 7 days.
+- Why: issues went stale, because a merge changed nothing in an issue it only mentioned and nobody remembered to edit it.
+- Setting: none
+- Default: when a project adds a `state` section to its `.t3code/issues.json`
+- PR: [#1773](https://github.com/scuttletoby/t3code/pull/1773)
