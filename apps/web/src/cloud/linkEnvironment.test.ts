@@ -27,6 +27,7 @@ import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
 import { __resetDesktopPrimaryAuthForTests } from "../environments/primary/desktopAuth";
 
 import { readCloudLinkState } from "./linkEnvironment";
+import { unlinkEnvironmentFromCloud } from "./linkEnvironment";
 
 const TARGET = {
   environmentId: "environment-1",
@@ -241,8 +242,7 @@ describe("web cloud link environment client", () => {
     }),
   );
 
-  // Fork: a server held with `serve --hold-work` refuses unlink; the relay delete must not follow,
-  // because a held copy shares the live server's environment id.
+  // Fork: a held server (`serve --hold-work`) refuses unlink, so no relay delete may follow.
   it.effect("sends no relay delete when the server refuses to unlink", () =>
     Effect.gen(function* () {
       const fetchMock = vi.fn((_input: RequestInfo | URL) =>
