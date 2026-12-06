@@ -134,7 +134,7 @@ export const make = Effect.fn("HeadlessUsageRefresher.make")(function* (deps: Re
     intervalMs: number,
     nowMs: number,
   ) {
-    const exit = yield* refreshUsage.pipe(
+    const exit = yield* refreshUsage().pipe(
       Effect.timeoutOption(Duration.millis(REFRESH_TIMEOUT_MS)),
       Effect.exit,
     );
