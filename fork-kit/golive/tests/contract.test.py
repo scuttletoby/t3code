@@ -10,7 +10,7 @@ import os, re, sys, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import golive_fixture  # noqa: E402,F401  (puts the kit on sys.path)
-from golive import coldcopy, handoff, live, osadapter  # noqa: E402
+from golive import coldcopy, handoff, live, osadapter, rehearse  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(golive_fixture.KIT))
 
@@ -241,6 +241,15 @@ class Report(unittest.TestCase):
         cli = source(REPORT_CLI)
         self.assertIn('Command.make("__fork-report"', cli)
         self.assertIn('Flag.String("base-dir")', cli)  # live.fork_report passes --base-dir <home>
+
+    def test_the_kit_has_an_off_value_for_every_feature_the_report_lists(self):
+        # Without one a rehearsal stops wherever that feature is on (rehearse._off_in), which may be by default.
+        listed = {p.split('.')[-1] for p in interface_paths(source(REPORT_FILE), 'ForkReport')
+                  if p.startswith('fork.features.')}
+        self.assertIn('agentSlots', listed)
+        self.assertEqual(set(rehearse.FEATURE_OFF), listed,
+                         f'{REPORT_FILE} lists other fork features than rehearse.FEATURE_OFF: give each its off value '
+                         '(the rule is in packages/contracts/src/forkFeatures.ts), also in forkReport.test.ts')
 
     def test_the_interface_reader_sees_nesting(self):
         paths = interface_paths('export interface X {\n  readonly a: {\n    readonly b: number;\n  };\n'
