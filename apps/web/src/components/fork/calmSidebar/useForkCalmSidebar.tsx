@@ -4,6 +4,7 @@
  * while off) and `topRows`. With calm off, a kept assistant's thread is still drawn on top.
  */
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import { filterVisibleThreadListThreads } from "@t3tools/client-runtime/state/thread-list";
 import { useAtomValue } from "@effect/atom-react";
 import * as Schema from "effect/Schema";
 import type { ReactNode } from "react";
@@ -11,7 +12,6 @@ import type { ReactNode } from "react";
 import { useLocalStorage } from "../../../hooks/useLocalStorage";
 import { useClientSettings } from "../../../hooks/useSettings";
 import { useDelegatedUnderParent } from "../../../state/entities";
-import { filterSidebarV2VisibleThreads } from "../../Sidebar.logic";
 import { CalmSidebarTop, type CalmRowSection } from "./CalmSidebarTop";
 import {
   calmHiddenKeys,
@@ -56,11 +56,10 @@ export function useForkCalmSidebar(input: {
   const view = calmSidebarView({
     visible: enabled
       ? includeKeptAssistants(
-          filterSidebarV2VisibleThreads(
-            input.listedThreads,
-            input.scopedProjectKeys,
+          filterVisibleThreadListThreads(input.listedThreads, {
+            scopedProjectKeys: input.scopedProjectKeys,
             delegatedUnderParent,
-          ),
+          }),
           input.listedThreads,
           roles,
           assistantOn,

@@ -14,9 +14,8 @@ import {
   type ResolvedThreadRoles,
   threadRole,
 } from "@t3tools/client-runtime/state/thread-roles";
+import { resolveThreadListSection } from "@t3tools/client-runtime/state/thread-list";
 import type { EnvironmentId } from "@t3tools/contracts";
-
-import { resolveSidebarThreadSection } from "../../Sidebar.logic";
 
 export const calmThreadKey = (thread: Pick<EnvironmentThreadShell, "environmentId" | "id">) =>
   scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
@@ -156,9 +155,9 @@ export interface CalmListRow {
   readonly section: CalmRowSection;
 }
 
-/** Upstream's own rule (`resolveSidebarThreadSection`): snoozed first, then settled, then pinned. */
+/** Upstream's own rule (`resolveThreadListSection`): snoozed first, then settled, then pinned. */
 function calmRowSection(thread: EnvironmentThreadShell, now: string): CalmRowSection {
-  const section = resolveSidebarThreadSection({
+  const section = resolveThreadListSection({
     snoozed: effectiveSnoozed(thread, { now }),
     settled: thread.settledOverride === "settled",
     pinned: thread.pinnedAt != null,
