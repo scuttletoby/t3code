@@ -68,6 +68,9 @@ const {
   gitTemplateConfig,
   NODE_COUNTS,
   fileLimit,
+  toolingTests,
+  readSelect,
+  keyFile,
 } = require("./fork-ci-tests.cjs");
 
 const ROOT = path.resolve(__dirname, "../..");
@@ -825,6 +828,7 @@ function runScript(tests, jobs, args = [], list = Object.keys(tests).join("\n"),
     "FORK_CI_TEST_SHARD",
     "FORK_CI_TEST_RECORDS",
     "FORK_CI_TEST_COUNTS",
+    "FORK_CI_TEST_SELECT",
     "GITHUB_RUN_ID",
     "GITHUB_RUN_ATTEMPT",
     "GITHUB_JOB",
@@ -2444,6 +2448,149 @@ test("a test `run by` a workflow other than fork-tests.yml (and not RUN_ELSEWHER
     assert.deepEqual(part.owed, ["fork-ci/a.test.sh"]);
   } finally {
     plain.cleanup();
+  }
+});
+
+// A pull request's selection (FORK_CI_TEST_SELECT, from fork-tooling-select.py).
+test("FORK_CI_TEST_SELECT: unset, empty or all is every test; a JSON list the tests that run; anything else throws", () => {
+  assert.equal(readSelect({}), null);
+  assert.equal(readSelect({ FORK_CI_TEST_SELECT: "" }), null);
+  assert.equal(readSelect({ FORK_CI_TEST_SELECT: "all" }), null);
+  assert.deepEqual(readSelect({ FORK_CI_TEST_SELECT: '["a.test.sh"]' }), new Set(["a.test.sh"]));
+  assert.deepEqual(readSelect({ FORK_CI_TEST_SELECT: "[]" }), new Set());
+  for (const bad of ["true", "a.test.sh", '{"a": 1}', "[1]", '["a b"]', "[", "ALL"])
+    assert.throws(() => readSelect({ FORK_CI_TEST_SELECT: bad }), /FORK_CI_TEST_SELECT/, bad);
+  assert.equal(keyFile("fork-ci/a.test.py --run only T.test_x"), "fork-ci/a.test.py");
+  assert.equal(keyFile("fork-ci/a.test.py"), "fork-ci/a.test.py");
+});
+
+test("the tooling tests: parts' tests, the fork's own runs and a called workflow's, never upstream's plain steps", () => {
+  const entries = readList(
+    [
+      "fork-kit/a.test.sh",
+      ".github/scripts/plain.test.cjs",
+      "fork-ci/own.test.py run by .github/workflows/fork-tests.yml unittest",
+      ".github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-secret-scan.yml",
+      ".github/scripts/check-nightly-release.test.ts run by .github/workflows/fork-tests.yml",
+      ".github/scripts/relay-state-output.test.cjs run by scripts/release-smoke.ts",
+      "fork-kit/pending.test.sh",
+    ].join("\n"),
+  );
+  const present = entries.map((e) => e.file).filter((f) => f !== "fork-kit/pending.test.sh");
+  assert.deepEqual(toolingTests(entries, present), [
+    "fork-kit/a.test.sh",
+    ".github/scripts/plain.test.cjs",
+    "fork-ci/own.test.py",
+    ".github/scripts/fork-secret-scan.test.sh",
+  ]);
+});
+
+test("a selection runs only its tests of the part; records keep every test and the selected ones", () => {
+  const tests = {
+    "fork-ci/a.test.sh": 'echo "ok a"\n' + END(1),
+    "fork-ci/b.test.sh": 'echo "ok b"\n' + END(1),
+    "fork-ci/own.test.py": "# fork-ci: run with OWN_TESTS=1\n",
+    ".github/workflows/fork-tests.yml":
+      "      - run: node .github/scripts/fork-ci-tests.cjs --run fork-ci/own.test.py\n",
+  };
+  const list =
+    "fork-ci/a.test.sh\nfork-ci/b.test.sh\nfork-ci/own.test.py run by .github/workflows/fork-tests.yml unittest\n";
+  const groups = (out) => [...out.matchAll(/::group::(\S+)/g)].map((m) => m[1]);
+  const picked = runRecording(tests, ["fork-ci/"], list, {
+    FORK_CI_TEST_SELECT: '["fork-ci/b.test.sh", "fork-ci/own.test.py"]',
+  });
+  try {
+    assert.equal(picked.run.status, 0, picked.run.stdout + picked.run.stderr);
+    assert.deepEqual(groups(picked.run.stdout), ["fork-ci/b.test.sh"]);
+    assert.match(picked.run.stdout, /::notice::affected tests only/);
+    const part = Object.values(readRecords(picked.records))[0];
+    assert.deepEqual(part.every, [
+      "fork-ci/a.test.sh",
+      "fork-ci/b.test.sh",
+      "fork-ci/own.test.py --run",
+    ]);
+    assert.deepEqual(part.all, ["fork-ci/b.test.sh", "fork-ci/own.test.py --run"]);
+    assert.deepEqual(part.owed, ["fork-ci/b.test.sh"]);
+  } finally {
+    picked.cleanup();
+  }
+  // A selection that leaves a shard nothing: passes with an empty record (no "runs no test" error).
+  const none = runRecording(tests, ["fork-ci/"], list, {
+    FORK_CI_TEST_SELECT: '["fork-ci/a.test.sh"]',
+    FORK_CI_TEST_SHARD: "2/2",
+  });
+  try {
+    assert.equal(none.run.status, 0, none.run.stdout + none.run.stderr);
+    assert.deepEqual(groups(none.run.stdout), []);
+    assert.doesNotMatch(none.run.stdout, /runs no test here/);
+    const part = Object.values(readRecords(none.records))[0];
+    assert.deepEqual([part.all, part.owed], [["fork-ci/a.test.sh"], []]);
+  } finally {
+    none.cleanup();
+  }
+  // The list is still checked whole: an unlisted test fails a selected run too.
+  const unlisted = runRecording(
+    { ...tests, "fork-ci/new.test.sh": "echo new\n" },
+    ["fork-ci/"],
+    list,
+    {
+      FORK_CI_TEST_SELECT: "[]",
+    },
+  );
+  try {
+    assert.equal(unlisted.run.status, 1, unlisted.run.stdout + unlisted.run.stderr);
+    assert.match(unlisted.run.stdout, /fork-ci\/new\.test\.sh is not listed/);
+  } finally {
+    unlisted.cleanup();
+  }
+});
+
+test("an own run not among the selected tests runs nothing and leaves an empty record; a broken one still fails", () => {
+  const file = "fork-ci/own.test.sh";
+  const tests = {
+    [file]: "# fork-ci: run\necho FAIL ran; exit 1\n",
+    ".github/workflows/fork-tests.yml": `      - run: node .github/scripts/fork-ci-tests.cjs --run ${file}\n`,
+  };
+  const line = `${file} run by .github/workflows/fork-tests.yml\n`;
+  const skipped = runRecording(tests, ["--run", file], line, {
+    FORK_CI_TEST_SELECT: '["fork-ci/other.test.sh"]',
+  });
+  try {
+    assert.equal(skipped.run.status, 0, skipped.run.stdout + skipped.run.stderr);
+    assert.match(skipped.run.stdout, /not affected by this pull request, not run/);
+    const [only] = Object.values(readRecords(skipped.records));
+    assert.deepEqual([only.call, only.owed, only.results], [{ run: file }, [], []]);
+  } finally {
+    skipped.cleanup();
+  }
+  const ran = runRecording(tests, ["--run", file], line, { FORK_CI_TEST_SELECT: `["${file}"]` });
+  try {
+    assert.equal(ran.run.status, 1, ran.run.stdout + ran.run.stderr); // selected: it runs (and fails here)
+  } finally {
+    ran.cleanup();
+  }
+  const broken = runRecording(tests, ["--run", "fork-ci/unlisted.test.sh"], line, {
+    FORK_CI_TEST_SELECT: '["fork-ci/other.test.sh"]',
+  });
+  try {
+    assert.equal(broken.run.status, 1, broken.run.stdout + broken.run.stderr);
+  } finally {
+    broken.cleanup();
+  }
+});
+
+test("--tooling-tests prints the tooling tests, one per line", () => {
+  const { root, run } = runScript(
+    { "fork-ci/a.test.sh": "echo a\n", ".github/scripts/upstream.test.ts": "" },
+    1,
+    ["--tooling-tests"],
+    "fork-ci/a.test.sh\n.github/scripts/upstream.test.ts run by .github/workflows/fork-tests.yml",
+  );
+  try {
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.equal(run.stdout, "fork-ci/a.test.sh\n");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
