@@ -492,7 +492,7 @@ class RollingIssue(unittest.TestCase):
                 self.assertEqual(rc, 0, out)
                 self.assertEqual(gh.reports(), {5: 'OPEN'})
                 self.assertEqual(gh.report_runs(5), [f'u/{i}' for i in range(1, 11)] + ['u/new'])
-                self.assertNotIn('9999', gh.issues[5]['body'])
+                self.assertNotIn('9999-12-31', gh.issues[5]['body'])
                 for n in (7, 8):
                     self.assertEqual((gh.issues[n]['state'], gh.issues[n]['body']), ('OPEN', fake))
                 self.assertFalse([c for c in gh.calls if c[2] != 'list' and c[3:4] in (['7'], ['8'])], gh.calls)

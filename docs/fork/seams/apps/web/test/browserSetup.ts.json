@@ -1,8 +1,4 @@
 {
   "why": "`vi.waitFor` gives up after 1 second by default, and Vitest has no setting for that. On a loaded runner one step of upstream's browser tests can take longer (a garbage collection in ChatView.browser.test.tsx did, three times on 2026-12-06), so a test goes red with \"Timed out in waitFor!\" before anything was checked. The fork line loads a setup file of the fork's own that raises the default to 5 seconds. A wait with its own time keeps it, and a check that stays false still fails. Drop this seam when upstream's setup or Vitest sets a longer default.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-06",
-    "added": ["import \"./forkWaitForDefault\";"]
-  }
+  "added": ["import \"./forkWaitForDefault\";"]
 }
