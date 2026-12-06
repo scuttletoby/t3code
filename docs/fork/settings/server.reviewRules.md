@@ -51,7 +51,8 @@ second reviewer. An unknown weight or a bad entry is refused on save and reads a
 never as `runner`; `stateQuestion` is 20 to 600 characters; `minors` is `same-round` (the review
 kit's default and rule, written once in `MINORS` in `fork-kit/review/lib/review_kit.py`), `issue` or
 `free`; `configPath` is relative to the repository, without `..`; `reportMaxChars` is a whole number
-from 1000 to 65000.
+from 1000 to 65000. The repository the lens tools act on is not a review rule: a project without a
+GitHub remote names it in its own `projectOverride.reviewRulesRepo`, and there is no server-wide one.
 
 Only the person can change it; agents cannot. A save must name `preset` (it replaces the stored
 value whole) and is refused for a bad field or an unknown key. A hand-edited value that is not

@@ -510,6 +510,66 @@ describe("fork settings save check (a project's kept reviewRules text)", () => {
   });
 });
 
+describe("fork settings save check (a project's reviewRulesRepo)", () => {
+  const project = ProjectId.make("project-1");
+  const stored = decodeServerSettings({
+    projectSettingsOverrides: {
+      [project]: { reviewRulesRepo: "owner/name.git", reviewRules: { preset: "off" } },
+    },
+  });
+  const save = (settings: ServerSettings, patch: ServerSettingsPatch) => {
+    const next = keepLeftOutForkProjectKeys(
+      settings,
+      patch,
+      applyServerSettingsPatch(settings, patch),
+    );
+    return { next, problem: forkSettingsWriteProblem(settings, next) };
+  };
+  const entry = (value: Record<string, unknown>) =>
+    decodePatch(overWire({ projectSettingsOverrides: { [project]: value } }));
+
+  it.each([
+    ["a URL", "https://github.com/owner/name"],
+    ["a name ending .git", "other/name.git"],
+    ["an owner starting with -", "-owner/name"],
+    ["empty text", ""],
+  ])("refuses a new value that is %s, naming the project and the key", (_name, value) => {
+    const problem = save(DEFAULT_SERVER_SETTINGS, entry({ reviewRulesRepo: value })).problem;
+    expect(problem).toContain(`Project ${project}'s reviewRulesRepo`);
+    expect(problem).toContain("owner/name");
+  });
+
+  it("takes a good value, and leaves the project's review rules as they were", () => {
+    const { next, problem } = save(stored, entry({ reviewRulesRepo: "Code-Owner/code" }));
+    expect(problem).toBeUndefined();
+    expect(next.projectSettingsOverrides[project]).toEqual({
+      reviewRulesRepo: "Code-Owner/code",
+      reviewRules: { preset: "off" },
+    });
+  });
+
+  it("takes a hand-edited bad value back unchanged, so it blocks no other save", () => {
+    const held = decodeServerSettings(overWire(encodeServerSettings(stored)));
+    const { next, problem } = save(
+      stored,
+      entry({ ...held.projectSettingsOverrides[project], defaultAutoPull: true }),
+    );
+    expect(problem).toBeUndefined();
+    expect(next.projectSettingsOverrides[project]?.reviewRulesRepo).toBe("owner/name.git");
+  });
+
+  it("keeps it when an older client leaves it out, and clears it on null", () => {
+    const kept = save(stored, entry({ defaultAutoPull: true }));
+    expect(kept.problem).toBeUndefined();
+    expect(kept.next.projectSettingsOverrides[project]?.reviewRulesRepo).toBe("owner/name.git");
+    const cleared = save(stored, entry({ reviewRulesRepo: null, reviewRules: { preset: "off" } }));
+    expect(cleared.problem).toBeUndefined();
+    expect(cleared.next.projectSettingsOverrides[project]).toEqual({
+      reviewRules: { preset: "off" },
+    });
+  });
+});
+
 describe("a project's null for playtest, handoff and reviewRules resolves to the server's value", () => {
   const project = ProjectId.make("project-1");
   // The server's values, each away from its default, so "the server's" differs from "off".
