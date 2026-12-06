@@ -33,7 +33,7 @@
 #                  upstream's and gets disabled
 #   upstream_tag, upstream_commit  the newer upstream tag (and its commit) the plan rebases onto,
 #                  written before the rebase, so a plan that stops after it still names them: the
-#                  workflow then keeps that commit on the branch fork-follow/upstream for a hand
+#                  workflow then keeps that commit as refs/fork-follow/upstream/<tag> for a hand
 #                  rebase (fork-follow-push.sh upstream)
 #   new_workflows  upstream workflow files added or changed between the series' old base and the
 #                  new one (','-separated; empty without a new base). The branch move refuses while
@@ -615,7 +615,7 @@ if ((!rebase_ok)); then
   fail "Rebasing the series from $base_tag onto $target_tag stopped at: $stopped" "" \
     "${why[@]}" "" "What git said:" "$(quoted "${said:-(git printed nothing)}")" "" ${aborted[@]+"${aborted[@]}"} \
     "The series was left as it is. To follow by hand: \`git fetch https://github.com/$UPSTREAM.git tag $target_tag\`" \
-    "and \`git fetch origin fork-follow/upstream\` (this run keeps $target_tag's commit there, so your push sends only the series' own commits)," \
+    "and, if the report below says this run kept $target_tag's commit on the fork, the fetch it names (your push then sends only the series' own commits)," \
     "\`git rebase --onto $target_tag $base_tag <series branch>\`, resolve, run the tests, then push the branch with" \
     "\`--force-with-lease\`, and start the follow workflow once (\`gh workflow run fork-follow.yml --repo $REPOSITORY\`):" \
     "it releases the series and disables the upstream workflows that push started."

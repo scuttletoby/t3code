@@ -59,8 +59,9 @@ name: Fork follow upstream
 # A conflict is resolved by hand: rebase the series branch onto the new upstream tag, resolve, test,
 # push it with --force-with-lease, then start this workflow once: it releases the series and disables
 # the upstream workflows that push started (the plan's report has the commands). The stopped run
-# keeps the upstream tag's commit on the branch fork-follow/upstream: fetch it first, so the push
-# sends only the series' own commits.
+# keeps the upstream tag's commit as refs/fork-follow/upstream/<tag> (not a branch: no workflow or
+# pull request can use it) when its report says so: fetch it first, so the push sends only the
+# series' own commits.
 on:
   schedule:
     - cron: "23 6 * * *"
@@ -206,6 +207,7 @@ jobs:
       dropped: ${{ steps.plan.outputs.dropped }}
       own_workflows: ${{ steps.plan.outputs.own_workflows }}
       new_workflows: ${{ steps.plan.outputs.new_workflows }}
+      upstream_tag: ${{ steps.plan.outputs.upstream_tag }}
       disabled: ${{ steps.sweep_plan.outputs.disabled }},${{ steps.sweep_push.outputs.disabled }}
       cancelled: ${{ steps.sweep_push.outputs.cancelled }}
     steps:
@@ -303,8 +305,11 @@ jobs:
       # A plan that stopped after it chose a newer upstream tag (a conflict, a seam or schema check)
       # leaves the follow to a person. Their push of the hand-rebased series would carry every
       # upstream commit since the old base too, and a guarded machine may not send one that big:
-      # keep the tag's commit on the branch fork-follow/upstream, so that push sends only the
-      # series' own commits. The cleanup below deletes it once the series is on that tag.
+      # keep the tag's commit as refs/fork-follow/upstream/<tag>, so that push sends only the
+      # series' own commits. Not a branch or tag: GitHub starts no workflow for it and no pull
+      # request can use it, so upstream's workflow files in it (also the ones the fork deletes,
+      # before any plan check of them) never run here. The cleanup below deletes it once the series
+      # contains it.
       - id: push_upstream
         name: Keep the upstream tag on the fork for a rebase by hand
         if: failure() && steps.plan.outcome == 'failure' && steps.plan.outputs.upstream_commit != ''
@@ -346,8 +351,8 @@ jobs:
         run: bash .github/scripts/fork-workflows.sh
 
       # Nothing waits for a candidate when the series head is released, or is released from main
-      # now (a staged candidate that main was moved to); nor for fork-follow/upstream, which main
-      # then contains.
+      # now (a staged candidate that main was moved to); nor for a kept upstream commit the series
+      # contains.
       - name: Delete a leftover candidate branch
         if: steps.plan.outputs.action == 'none' || steps.plan.outputs.action == 'release'
         env:
@@ -669,6 +674,7 @@ jobs:
           PREVIOUS_HEAD: ${{ needs.plan.outputs.previous_head }}
           CANDIDATE: ${{ needs.plan.outputs.candidate }}
           RELEASED_TAG: ${{ needs.plan.outputs.released_tag }}
+          UPSTREAM_TAG: ${{ needs.plan.outputs.upstream_tag }}
           DROPPED: ${{ needs.plan.outputs.dropped }}
           DISABLED: ${{ needs.plan.outputs.disabled }},${{ needs.advance.outputs.disabled }},${{ steps.sweep.outputs.disabled }}
           CANCELLED: ${{ needs.plan.outputs.cancelled }},${{ needs.advance.outputs.cancelled }},${{ steps.sweep.outputs.cancelled }}
