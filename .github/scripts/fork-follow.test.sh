@@ -30,6 +30,7 @@ if [[ "$1" == issue ]]; then
   case "$2" in
     list) cat "$api/issues" 2> /dev/null || true ;;
     create) echo "https://github.com/me/t3code/issues/9" ;;
+    edit) [[ ! -e "$api/fail_label" ]] || exit 1 ;;
   esac
   exit 0
 fi
@@ -1575,6 +1576,10 @@ check "report: Issues disabled -> the reason is in the summary, no issue call, t
   eval 'failed_run && has "stopped at" "$root/summary.md" && has "Issues are disabled" "$root/summary.md" && hasnt "issue" "$root/api/writes"'
 check "report: Issues enabled -> one issue is opened on failure" \
   eval 'reset_api true; report ACTION= PLAN_RESULT=failure; failed_run && has "issue create" "$root/api/writes"'
+check "report: the new issue gets its labels" \
+  has "gh issue edit https://github.com/me/t3code/issues/9 --repo me/t3code --add-label type:ops,size:medium,area:release" "$root/api/calls"
+check "report: a repository without the labels still gets its issue" \
+  eval 'reset_api true; touch "$root/api/fail_label"; report ACTION= PLAN_RESULT=failure; failed_run && has "Opened https://github.com/me/t3code/issues/9. Could not label it." "$root/summary.md"'
 reset_api false
 report ACTION= PLAN_RESULT=failure UPSTREAM_TAG=v0.1.10
 check "report: a stopped plan whose upstream commit is not kept says so" has "Upstream commit of v0.1.10 not kept\*\*" "$root/summary.md"

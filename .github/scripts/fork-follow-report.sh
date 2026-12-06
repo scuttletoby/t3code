@@ -221,6 +221,8 @@ elif [[ "$failed" == true && -n "$issue" ]]; then
 elif [[ "$failed" == true ]]; then
   if url="$(gh issue create --repo "$REPOSITORY" --title "$title" --body-file "$body")"; then
     note="Opened $url."
+    # After the create, not in it: a repository without these labels still gets its issue (#1255).
+    gh issue edit "$url" --repo "$REPOSITORY" --add-label "type:ops,size:medium,area:release" > /dev/null || note+=" Could not label it."
   else
     note="Could not open an issue."
   fi
