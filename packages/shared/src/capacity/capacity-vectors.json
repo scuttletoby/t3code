@@ -2,6 +2,24 @@
   "format": "capacity-vectors/1",
   "//": "Cases every capacity evaluator must answer the same way. Expected values are worked by hand from the rule (each why says how), never copied from an evaluator. Format: README.md beside this file.",
   "factSets": {
+    "waiting-agents-12gb": {
+      "//": "#1762: 7 writers that learned 1664 MB (passed as learned), 4 of them with a process that waits in the job queue, no job running.",
+      "totalMb": 11900,
+      "availableMb": 7586,
+      "cpuCores": 12,
+      "pieceCaps": true,
+      "swap": { "totalMb": 4096, "freeMb": 4096 },
+      "psi": { "someAvg10Pct": 0, "fullAvg10Pct": 0 },
+      "pieces": [
+        { "kind": "agent-writer", "demandMb": 480, "waiting": true },
+        { "kind": "agent-writer", "demandMb": 480, "waiting": true },
+        { "kind": "agent-writer", "demandMb": 480, "waiting": true },
+        { "kind": "agent-writer", "demandMb": 480, "waiting": true },
+        { "kind": "agent-writer", "demandMb": 496 },
+        { "kind": "agent-writer", "demandMb": 496 },
+        { "kind": "agent-writer", "demandMb": 496 }
+      ]
+    },
     "measured-host-now": {
       "totalMb": 12083,
       "availableMb": 7977,
@@ -2745,6 +2763,160 @@
       "nowMs": 1000000,
       "ask": { "kind": "agent-light" },
       "expect": { "level": "elevated" }
+    },
+    {
+      "name": "#1762: agents that wait in the job queue do not keep the only job out",
+      "why": "Margin 1190. Owed 4 x (1664 - 480) + 3 x (1664 - 496) = 4736 + 3504 = 8240, free 7586 - 1190 - 8240 = -1844. The floor alone refuses (7586 - 8240 is below 0), but no job runs, the level is ok and 1536 <= -1844 + 4736 - 1184 (the largest waiting debt stays) = 1708.",
+      "facts": "waiting-agents-12gb",
+      "learned": { "agent-writer": { "mb": 1664 } },
+      "ask": { "kind": "job-test", "declaredMb": 1536 },
+      "expect": {
+        "admit": true,
+        "reason": "floor",
+        "level": "ok",
+        "marginMb": 1190,
+        "owedMb": 8240,
+        "freeMb": -1844,
+        "costMb": 1536
+      }
+    },
+    {
+      "name": "#1762: one job at a time comes in past waiting agents",
+      "why": "The first job starts as above; it then owes its own 1536 and a job runs, so the second needs the real budget (-1844 - 1536): budget.",
+      "facts": "waiting-agents-12gb",
+      "learned": { "agent-writer": { "mb": 1664 } },
+      "fill": [{ "kind": "job-test", "count": 2, "declaredMb": 1536 }],
+      "expect": { "admitted": [1], "stoppedBy": ["budget"] }
+    },
+    {
+      "name": "#1762: a second job starts when the memory is really there",
+      "why": "Total 16000: margin 1600. Free 12912 - 1600 - 8240 = 3072: two jobs of 1536 fit with every debt counted, the third does not.",
+      "facts": "waiting-agents-12gb",
+      "patch": { "totalMb": 16000, "availableMb": 12912 },
+      "learned": { "agent-writer": { "mb": 1664 } },
+      "fill": [{ "kind": "job-test", "count": 3, "declaredMb": 1536 }],
+      "expect": { "admitted": [2], "stoppedBy": ["budget"] }
+    },
+    {
+      "name": "#1762: the largest job that starts on that reading",
+      "why": "-1844 + 4736 - 1184 = 1708.",
+      "facts": "waiting-agents-12gb",
+      "learned": { "agent-writer": { "mb": 1664 } },
+      "ask": { "kind": "job-test", "declaredMb": 1708 },
+      "expect": { "admit": true, "reason": "floor", "costMb": 1708 }
+    },
+    {
+      "name": "#1762: a job one MB larger is refused",
+      "why": "1709 > 1708: one waiting agent may still grow in full and the margin stays.",
+      "facts": "waiting-agents-12gb",
+      "learned": { "agent-writer": { "mb": 1664 } },
+      "ask": { "kind": "job-test", "declaredMb": 1709 },
+      "expect": { "admit": false, "reason": "budget", "level": "ok", "freeMb": -1844 }
+    },
+    {
+      "name": "#1762: the debt that stays is the largest of the waiting agents only",
+      "why": "Margin 1190. Waiting debts 664, 1564 and 64, another agent's 1664: owed 3956, free 5186 - 1190 - 3956 = 40. Without 664 + 64 (1564 stays) it is 768, the job's cost. The floor alone refuses: 5186 - 3956 - 768 = 462, under the severe line 595.",
+      "facts": "waiting-agents-12gb",
+      "patch": {
+        "availableMb": 5186,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 1000, "waiting": true },
+          { "kind": "agent-writer", "demandMb": 100, "waiting": true },
+          { "kind": "agent-writer", "demandMb": 1600, "waiting": true },
+          { "kind": "agent-writer", "demandMb": 0 }
+        ]
+      },
+      "learned": { "agent-writer": { "mb": 1664 } },
+      "ask": { "kind": "job-test" },
+      "expect": { "admit": true, "reason": "floor", "owedMb": 3956, "freeMb": 40 }
+    },
+    {
+      "name": "#1762: the debt that stays is never a smaller one",
+      "why": "One MB less than above: 767, under 768. With the first or the smallest debt kept it would be 1667 or 2267.",
+      "facts": "waiting-agents-12gb",
+      "patch": {
+        "availableMb": 5185,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 1000, "waiting": true },
+          { "kind": "agent-writer", "demandMb": 100, "waiting": true },
+          { "kind": "agent-writer", "demandMb": 1600, "waiting": true },
+          { "kind": "agent-writer", "demandMb": 0 }
+        ]
+      },
+      "learned": { "agent-writer": { "mb": 1664 } },
+      "ask": { "kind": "job-test" },
+      "expect": { "admit": false, "reason": "budget", "freeMb": 39 }
+    },
+    {
+      "name": "#1762: one waiting agent alone keeps its whole debt",
+      "why": "Margin 1190, it owes 3072 - 400 = 2672: free 4000 - 1190 - 2672 = 138. Its debt is the largest, so nothing is left out, and 4000 - 2672 - 1536 is below 0: budget.",
+      "facts": "waiting-agents-12gb",
+      "patch": {
+        "availableMb": 4000,
+        "pieces": [{ "kind": "agent-writer", "demandMb": 400, "waiting": true }]
+      },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "ask": { "kind": "job-test", "declaredMb": 1536 },
+      "expect": { "admit": false, "reason": "budget", "freeMb": 138 }
+    },
+    {
+      "name": "#1762: a reservation still holds",
+      "why": "173 MB reserved: free -1844 - 173 = -2017, and -2017 + 4736 - 1184 = 1535, under 1536: budget.",
+      "facts": "waiting-agents-12gb",
+      "patch": { "reservations": [{ "mb": 173, "useMb": 0 }] },
+      "learned": { "agent-writer": { "mb": 1664 } },
+      "ask": { "kind": "job-test", "declaredMb": 1536 },
+      "expect": { "admit": false, "reason": "budget", "freeMb": -2017, "reservedMb": 173 }
+    },
+    {
+      "name": "#1762: elevated refuses: memory stalls speak against idle agents",
+      "why": "Some avg10 60, full avg10 9 is elevated, not severe. Every debt counts again: the floor alone refuses (7586 - 8240 is below 0).",
+      "facts": "waiting-agents-12gb",
+      "patch": { "psi": { "someAvg10Pct": 60, "fullAvg10Pct": 9 } },
+      "learned": { "agent-writer": { "mb": 1664 } },
+      "ask": { "kind": "job-test", "declaredMb": 1536 },
+      "expect": { "admit": false, "reason": "elevated", "level": "elevated" }
+    },
+    {
+      "name": "#1762: an unreadable pressure refuses",
+      "why": "Unreadable PSI is elevated, so every debt counts, as above.",
+      "facts": "waiting-agents-12gb",
+      "patch": { "psi": "unreadable" },
+      "learned": { "agent-writer": { "mb": 1664 } },
+      "ask": { "kind": "job-test", "declaredMb": 1536 },
+      "expect": { "admit": false, "reason": "elevated", "level": "elevated" }
+    },
+    {
+      "name": "#1762: severe still refuses",
+      "why": "Full avg10 10 is severe, whatever the agents wait for.",
+      "facts": "waiting-agents-12gb",
+      "patch": { "psi": { "someAvg10Pct": 20, "fullAvg10Pct": 10 } },
+      "learned": { "agent-writer": { "mb": 1664 } },
+      "ask": { "kind": "job-test", "declaredMb": 1536 },
+      "expect": { "admit": false, "reason": "severe", "level": "severe" }
+    },
+    {
+      "name": "#1762: waiting agents hold their room against another agent",
+      "why": "The relief is for jobs only: the light agent needs the real free budget, -1844.",
+      "facts": "waiting-agents-12gb",
+      "learned": { "agent-writer": { "mb": 1664 } },
+      "ask": { "kind": "agent-light" },
+      "expect": { "admit": false, "reason": "budget", "freeMb": -1844 }
+    },
+    {
+      "name": "agreement: waiting is only true, never 1",
+      "why": "Margin 1190, the writers owe 2 x 1664: free 4000 - 1190 - 3328 = -518. Read as waiting they would leave 1146 for the 768 job.",
+      "facts": "waiting-agents-12gb",
+      "patch": {
+        "availableMb": 4000,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 0, "waiting": 1 },
+          { "kind": "agent-writer", "demandMb": 0, "waiting": 1 }
+        ]
+      },
+      "learned": { "agent-writer": { "mb": 1664 } },
+      "ask": { "kind": "job-test" },
+      "expect": { "admit": false, "reason": "budget", "freeMb": -518 }
     }
   ]
 }
