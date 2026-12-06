@@ -56,6 +56,10 @@
           { "name": "worktrees", "options": { "staleDays": 14 } },
           { "name": "workflows-off", "options": { "ignore": ["old-deploy.yml"] } },
           { "name": "install-drift" },
+          {
+            "name": "units",
+            "options": { "scopes": ["user", "system"], "ignore": ["xdg-desktop-portal*"] }
+          },
           { "name": "review-tiers", "options": { "days": 7, "waivers": ["no review needed:"] } },
           { "path": "/srv/example/bin/doc-check", "id": "docs", "timeoutSeconds": 120 }
         ]
@@ -83,6 +87,16 @@
     "timeoutSeconds": 10,
     "heartbeatFile": "/srv/example/t3-home/userdata/supervisor-heartbeat.json",
     "stateDir": "~/.local/state/t3-heartbeat"
+  },
+  "unit-watch": {
+    "threadId": "example-orchestrator-thread-id",
+    "serverUrl": "http://127.0.0.1:3773",
+    "tokenFile": "file:~/.config/slot-filler/token",
+    "scopes": ["user", "system"],
+    "allow": ["xdg-desktop-portal*.service", "system:example-vendor-*.service"],
+    "remindHours": 6,
+    "journalLines": 5,
+    "stateDir": "~/.local/state/unit-watch"
   },
   "pc-agents": {
     "organization": "Example home lab",
