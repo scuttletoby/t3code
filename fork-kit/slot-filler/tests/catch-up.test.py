@@ -200,6 +200,7 @@ class Base(unittest.TestCase):
         self.mergeable = {1: 'CONFLICTING', 2: 'CONFLICTING'}
         self.extra = []
         self.live = {}   # parentThreadId -> live taskIds (None: T3 cannot be asked)
+        self.notes = []  # (text, requestId) of each note to the writers' parent thread
 
     def list_prs(self, heads=None):
         if heads is None:   # GitHub moves refs/pull/<n>/head with the branch
@@ -221,9 +222,21 @@ class Base(unittest.TestCase):
         class Live(tool_cls or cu.Tool):
             def live_children(self, parent):
                 return test.live.get(parent)
+
+            def notify(self, text, request_id):
+                test.notes.append((text, request_id))
+                return True
         tool = Live(cfg, c, now=now, out=out)
         self.code = tool.run(only_pr=only_pr)
         return out
+
+    def set_cu(self, **kw):
+        """Changes the config's catchUp block."""
+        with open(self.cfg_path) as f:
+            cfg = json.load(f)
+        cfg['catchUp'].update(kw)
+        with open(self.cfg_path, 'w') as f:
+            json.dump(cfg, f)
 
     def put(self, name, item, started=False):
         with open(os.path.join(self.queue, 'started' if started else '', f'{name}.json'), 'w') as f:
@@ -271,8 +284,10 @@ class CatchUp(Base):
         out = self.run_tool()
         new = self.repo.branch('pr1')
         self.assertNotEqual(new, self.repo.pr_heads[1], out)
+        # ONE commit on main, not a merge: main was rewritten, so a merge would list the old series in the PR.
         parents = self.repo.og('rev-list', '--parents', '-n', '1', new).split()[1:]
-        self.assertEqual(parents, [self.repo.pr_heads[1], self.repo.new_main])
+        self.assertEqual(parents, [self.repo.new_main])
+        self.assertEqual(self.repo.og('log', '-1', '--format=%s', new), 'A')
         self.assertEqual(self.repo.show(new, 'u.txt'), self.repo.show(self.repo.new_main, 'u.txt'))
         self.assertEqual(self.repo.show(new, 'app.txt').splitlines()[1], 'a2 by A')
         self.assertEqual(self.repo.show(new, '.github/fork-ci-tests.txt').splitlines(), ['t1', 't2', 'tM', 'tA', 't3'])
@@ -297,6 +312,12 @@ class CatchUp(Base):
         self.assertIn('- u.txt\n', brief)
         self.assertIn(f'--merge-base={self.repo.old_main}', brief)
         self.assertNotIn('fork-ci-tests', brief)
+        # main was rewritten: ONE commit on main with a count check and a lease, never a merge of main.
+        self.assertIn('Do NOT merge main into the branch', brief)
+        self.assertIn('test "$(git rev-list --count origin/main..HEAD)" = 1', brief)
+        self.assertIn(f'--force-with-lease=refs/heads/pr2:{self.repo.pr_heads[2]}', brief)
+        self.assertNotIn('merge --no-ff', brief)
+        self.assertIn('- B\n', brief)   # its own commit, for the message
 
     def test_runs_again_does_nothing_and_asks_github_nothing(self):
         self.repo.catch_up()
@@ -383,8 +404,7 @@ class CatchUp(Base):
         self.run_tool()
         self.assertEqual(self.read_state()['tags'][TAG]['state'], 'done')
         new = self.repo.branch('pr1')
-        self.assertEqual(self.repo.og('rev-list', '--parents', '-n', '1', new).split()[1:],
-                         [moved, self.repo.new_main])
+        self.assertEqual(self.repo.og('rev-list', '--parents', '-n', '1', new).split()[1:], [self.repo.new_main])
 
     def test_unknown_keeps_the_catch_up_pending_until_pending_hours(self):
         self.repo.catch_up()
@@ -416,7 +436,9 @@ class CatchUp(Base):
                       {**base, 'number': 4, 'headRefName': 'pr2', 'isCrossRepository': True},
                       {k: v for k, v in {**base, 'number': 6, 'headRefName': 'pr2'}.items()
                        if k != 'isCrossRepository'},                  # field missing: not known to be ours
-                      {**base, 'number': 7, 'headRefName': 'main'}]   # head is the base branch
+                      {**base, 'number': 7, 'headRefName': 'main'},   # head is the base branch
+                      {**base, 'number': 8, 'headRefName': 'release'}]   # a long-lived branch (config)
+        self.set_cu(protectedBranches=['main', 'release'])
         self.run_tool()
         self.assertEqual((self.repo.branch('pr1'), self.repo.branch('pr2')), (self.repo.pr_heads[1], h))
         self.assertEqual(self.items(), [])
@@ -671,7 +693,7 @@ class CatchUp(Base):
         out = self.run_tool()
         new = r.branch('pr1')
         self.assertNotEqual(new, merged, out)
-        self.assertEqual(r.og('rev-list', '--parents', '-n', '1', new).split()[1:], [merged, main3])
+        self.assertEqual(r.og('rev-list', '--parents', '-n', '1', new).split()[1:], [main3])
         self.assertEqual(r.show(new, 'app.txt').splitlines()[1], 'a2 by A')
 
     def test_no_second_comment_after_a_kill_between_post_and_save(self):
@@ -690,9 +712,11 @@ class CatchUp(Base):
         self.assertIs(self.read_state()['prs']['1']['commented'], True)
 
     def test_pr_mode_exit_codes(self):
-        self.repo.catch_up()
-        self.mergeable = {1: 'MERGEABLE', 2: 'CONFLICTING'}
-        self.run_tool(only_pr=1)
+        r = self.repo
+        r.catch_up()
+        r.push_pr(3, r.commit({'app.txt': lines('a1', 'a2 by C', *APP[2:])}, 'C', parent=r.new_main))
+        self.mergeable = {2: 'CONFLICTING', 3: 'MERGEABLE'}
+        self.run_tool(only_pr=3)   # MERGEABLE, on today's main: nothing to do
         self.assertEqual(self.code, cu.SKIPPED)
         self.run_tool(only_pr=9)
         self.assertEqual(self.code, cu.SKIPPED)
@@ -813,7 +837,7 @@ class CatchUp(Base):
         r.catch_up_again()
         out = self.run_tool()
         self.assertTrue(r.branch('pr1') != c or self.ours(1), out)
-        self.assertEqual(r.og('rev-list', '--parents', '-n', '1', r.branch('pr1')).split()[1:], [c, r.main2])
+        self.assertEqual(r.og('rev-list', '--parents', '-n', '1', r.branch('pr1')).split()[1:], [r.main2])
 
     def test_queued_writer_that_stopped_meets_a_second_catch_up(self):
         """A writer of the first catch-up stopped without pushing: the second catch-up queues a new item (a new id,
@@ -853,6 +877,8 @@ class CatchUp(Base):
             brief = f.read()
         self.assertIn('did not push its replay', brief)
         self.assertNotIn('read-tree', brief)
+        self.assertIn('Do NOT merge main into the branch', brief)
+        self.assertIn('git rev-list --count origin/main..HEAD', brief)
 
     def test_queued_item_dropped_once_the_pr_stops_conflicting_or_closes(self):
         for gone in ('MERGEABLE', 'closed'):
@@ -898,6 +924,241 @@ class CatchUp(Base):
         self.assertEqual(len(posts), cu.COMMENT_TRIES)
         self.assertEqual(self.read_state()['prs']['1']['commented'], 'gave up')
 
+    def landing(self):
+        """The 12-06 shape: after a catch-up, F2 lands on main (main_a) and PR 5 forks from it; a landing then
+        force-moves main onto upstream U2 with the whole series rebased (main_b), leaves the old tip as
+        `backup/main-pre-*` and no fork-follow tag. PR 6 forked from the older catch-up's old tip."""
+        r = self.repo
+        r.catch_up()
+        env = {'GIT_AUTHOR_DATE': '2026-06-01T00:00:00Z'}
+        main_a = r.commit({'f2.txt': 'fork F2\n'}, 'fork F2', parent=r.new_main, env=env)
+        p5 = r.commit({'app.txt': lines('a1', 'a2 by P', *APP[2:])}, 'P', parent=main_a)
+        p6 = r.commit({'app.txt': lines(*APP[:8], 'a9 by Q', 'a10')}, 'Q', parent=r.old_main)
+        u2 = r.commit({'up2.txt': 'upstream 2\n'}, 'upstream U2', parent=r.og('rev-parse', f'{r.new_main}^'))
+        f1 = r.commit({p: r.show(r.new_main, p) for p in ('u.txt', '.github/fork-ci-tests.txt',
+                                                          '.github/.gitattributes')}, 'fork series F1 (landed)',
+                      parent=u2)
+        main_b = r.commit({'f2.txt': 'fork F2\n'}, 'fork F2', parent=f1, env=env)
+        r.push_pr(5, p5)
+        r.push_pr(6, p6)
+        r.g('tag', 'backup/main-pre-test', main_a)   # a plain tag, as the landing leaves it
+        r.g('push', '-q', '-f', 'origin', f'{main_b}:refs/heads/main', 'refs/tags/backup/main-pre-test')
+        return main_a, main_b, p5, p6
+
+    def test_landing_replays_own_commits_as_one_commit_on_main(self):
+        """A landing's backup tag gives each PR's real fork point, so only its own commit is replayed, and the
+        result is one commit on main: main..head is 1, never the old series (12-06: ~1,060)."""
+        r = self.repo
+        self.run_tool()   # the earlier catch-up, handled
+        self.mergeable = {5: 'CONFLICTING', 6: 'CONFLICTING'}
+        main_a, main_b, p5, p6 = self.landing()
+        out = self.run_tool()
+        st = self.read_state()
+        self.assertEqual(st['tags']['backup/main-pre-test']['state'], 'done', out)
+        for n, subject, line in ((5, 'P', 'a2 by P'), (6, 'Q', 'a9 by Q')):
+            head = r.branch(f'pr{n}')
+            self.assertEqual(r.og('rev-list', '--parents', '-n', '1', head).split()[1:], [main_b], out)
+            self.assertEqual(r.og('rev-list', '--count', f'{main_b}..{head}'), '1')
+            self.assertEqual(r.og('log', '-1', '--format=%s', head), subject)
+            self.assertIn(line, r.show(head, 'app.txt'))
+            self.assertEqual(r.show(head, 'up2.txt'), 'upstream 2')
+            self.assertEqual(st['prs'][str(n)]['result'], 'pushed')
+        self.assertEqual(st['prs']['5']['base'], main_a)   # the fork point on the old main, not upstream U1
+        self.assertEqual(st['prs']['6']['base'], r.old_main)   # an older old-series tip still gives the fork point
+        self.assertTrue(all('ONE commit' in c['body'] for c in self.comments() if c['pr'] in ('5', '6')))
+
+    def test_pr_that_merged_the_rewritten_main_is_put_right_by_pr_mode(self):
+        """The writers' 12-06 result: the rewritten main merged into the old branch (MERGEABLE, but the old series
+        in its list). `--pr` makes its tree one commit on main; the timer leaves MERGEABLE PRs alone."""
+        r = self.repo
+        self.mergeable = {5: 'MERGEABLE'}
+        _, main_b, p5, _ = self.landing()
+        resolved = r.commit({'app.txt': r.show(p5, 'app.txt')}, 'tree only', parent=main_b)
+        merged = r.g('commit-tree', f'{resolved}^{{tree}}', '-p', p5, '-p', main_b, '-m', 'Merge main into pr5')
+        r.push_pr(5, merged)
+        self.assertGreater(int(r.og('rev-list', '--count', f'{main_b}..{merged}')), 2)
+        self.run_tool()
+        self.assertEqual(r.branch('pr5'), merged)
+        self.run_tool(only_pr=5)
+        self.assertEqual(self.code, 0)
+        head = r.branch('pr5')
+        self.assertEqual(r.og('rev-list', '--parents', '-n', '1', head).split()[1:], [main_b])
+        self.assertEqual(r.og('rev-parse', f'{head}^{{tree}}'), r.og('rev-parse', f'{merged}^{{tree}}'))
+        self.assertEqual(r.og('log', '-1', '--format=%s', head), 'P')
+        self.run_tool(only_pr=5)   # runs again: its head is ours now, nothing carried
+        self.assertEqual((r.branch('pr5'), self.code), (head, cu.SKIPPED))
+
+    def test_no_own_change_is_refused_reported_once_and_left(self):
+        """A PR whose commits are all on an old series tip, or whose change main already has: never an empty commit
+        over its branch, never "replayed"; refused, reported once (a note and a comment), the branch left."""
+        r = self.repo
+        main_a, main_b, _, _ = self.landing()
+        r.push_pr(7, main_a)   # its head is the landing's backup tip itself
+        p8 = r.commit({'up2.txt': 'upstream 2\n'}, 'take U2 early', parent=main_a)   # main has it now
+        r.push_pr(8, p8)
+        self.mergeable = {7: 'CONFLICTING', 8: 'CONFLICTING'}
+        out = self.run_tool()
+        st = self.read_state()
+        for n, head in ((7, main_a), (8, p8)):
+            self.assertEqual(r.branch(f'pr{n}'), head, out)
+            self.assertEqual((st['prs'][str(n)]['result'], st['prs'][str(n)]['kind']), ('refused', 'no own change'))
+        self.assertEqual(sorted(c['pr'] for c in self.comments()), ['7', '8'])
+        self.assertTrue(all('did NOT replay' in c['body'] and 'replayed onto' not in c['body']
+                            for c in self.comments()))
+        self.assertEqual(len(self.notes), 2)
+        moved = r.commit({'m.txt': 'm\n'}, 'main moves', parent=main_b)
+        r.g('push', '-q', '-f', 'origin', f'{moved}:refs/heads/main')
+        self.run_tool(only_pr=7)   # runs again on a new main: refused again, not reported again
+        self.assertEqual((len(self.comments()), len(self.notes), r.branch('pr7')), (2, 2, main_a))
+
+    def test_merge_mode_refuses_commits_under_its_fork_point(self):
+        """The merge-mode check can fail with no tag involved: the head's commits over main must be its commits
+        since the fork point (here main merged part of the branch, a criss-cross: they differ)."""
+        r = self.repo
+        r.catch_up()
+        self.run_tool()
+        p1 = r.commit({'p1.txt': 'p1\n'}, 'P1', parent=r.new_main)
+        m1 = r.commit({'m1.txt': 'm1\n'}, 'M1', parent=r.new_main)
+        r.g('checkout', '-q', '--detach', p1)
+        r.g('merge', '-q', '--no-ff', '-m', 'merge main', m1)
+        h1 = r.g('rev-parse', 'HEAD')
+        r.g('checkout', '-q', '--detach', m1)
+        r.g('merge', '-q', '--no-ff', '-m', 'main takes P1', p1)
+        m2 = r.g('rev-parse', 'HEAD')
+        head = r.commit({'p2.txt': 'p2\n'}, 'P2', parent=h1)
+        r.g('push', '-q', '-f', 'origin', f'{m2}:refs/heads/main')
+        r.push_pr(3, head)
+        self.mergeable = {3: 'CONFLICTING'}
+        out = self.run_tool(only_pr=3)
+        self.assertEqual(r.branch('pr3'), head, out)
+        rec = self.read_state()['prs']['3']
+        self.assertEqual((rec['result'], rec['kind']), ('refused', 'content'), out)
+        self.assertIn('since its fork point', rec['refused'])
+
+    def stale_merge(self, after_author=None):
+        """PR 5 after the landing: its writer merged the rewritten main (main_b), added a commit, and merged main
+        again after main moved on (main_c)."""
+        r = self.repo
+        _, main_b, p5, _ = self.landing()
+        resolved = r.commit({'app.txt': r.show(p5, 'app.txt')}, 'tree only', parent=main_b)
+        m1 = r.g('commit-tree', f'{resolved}^{{tree}}', '-p', p5, '-p', main_b, '-m', 'Merge main into pr5')
+        env = {'GIT_AUTHOR_NAME': 'Second', 'GIT_AUTHOR_EMAIL': 'second@example.invalid'} if after_author else None
+        after = r.commit({'app2.txt': 'after\n'}, 'P after', parent=m1, env=env)
+        main_c = r.commit({'m3.txt': 'm3\n'}, 'main moves', parent=main_b)
+        r.g('push', '-q', '-f', 'origin', f'{main_c}:refs/heads/main')
+        r.g('checkout', '-q', '--detach', after)
+        r.g('merge', '-q', '--no-ff', '-m', 'Merge main again', main_c)
+        head = r.g('rev-parse', 'HEAD')
+        r.push_pr(5, head)
+        return main_c, head
+
+    def test_repair_keeps_commits_after_the_merge_and_a_second_main_merge(self):
+        r = self.repo
+        self.mergeable = {5: 'MERGEABLE'}
+        main_c, merged = self.stale_merge(after_author=True)
+        self.run_tool(only_pr=5)
+        self.assertEqual(self.code, 0)
+        head = r.branch('pr5')
+        self.assertEqual(r.og('rev-list', '--parents', '-n', '1', head).split()[1:], [main_c])
+        self.assertEqual(r.og('rev-parse', f'{head}^{{tree}}'), r.og('rev-parse', f'{merged}^{{tree}}'))
+        body = r.og('log', '-1', '--format=%an%n%B', head)
+        self.assertTrue(body.startswith('test\npr5: own changes on main'), body)
+        self.assertIn('Own commits:\n- P\n- P after\n', body)
+        self.assertIn('Co-authored-by: Second <second@example.invalid>', body)
+
+    def test_one_commit_keeps_subjects_and_authors_after_a_second_force_move(self):
+        r = self.repo
+        self.mergeable = {5: 'MERGEABLE'}
+        main_c, _ = self.stale_merge(after_author=True)
+        self.run_tool(only_pr=5)
+        ours = r.branch('pr5')
+        u3 = r.commit({'up3.txt': 'upstream 3\n'}, 'upstream U3', parent=r.og('rev-parse', f'{main_c}~3'))
+        t = r.commit({'up3.txt': 'upstream 3\n'}, 'tree only', parent=main_c)
+        main_d = r.g('commit-tree', f'{t}^{{tree}}', '-p', u3, '-m', 'series landed again')
+        r.g('tag', 'backup/main-pre-test2', main_c)
+        r.g('push', '-q', '-f', 'origin', f'{main_d}:refs/heads/main', 'refs/tags/backup/main-pre-test2')
+        self.mergeable = {5: 'CONFLICTING'}
+        out = self.run_tool()
+        head = r.branch('pr5')
+        self.assertNotEqual(head, ours, out)
+        self.assertEqual(r.og('rev-list', '--parents', '-n', '1', head).split()[1:], [main_d])
+        body = r.og('log', '-1', '--format=%an%n%B', head)
+        self.assertIn('Own commits:\n- P\n- P after\n', body)
+        self.assertIn('Co-authored-by: Second <second@example.invalid>', body)
+
+    def test_pr_mode_replays_a_mergeable_pr_that_merged_an_older_rewritten_main(self):
+        """MERGEABLE, but it merged the rewritten main BEFORE main moved on: its head does not have main, yet it
+        carries the old series. `--pr` replays its own change as one commit on today's main."""
+        r = self.repo
+        self.mergeable = {5: 'MERGEABLE'}
+        _, main_b, p5, _ = self.landing()
+        resolved = r.commit({'app.txt': r.show(p5, 'app.txt')}, 'tree only', parent=main_b)
+        merged = r.g('commit-tree', f'{resolved}^{{tree}}', '-p', p5, '-p', main_b, '-m', 'Merge main into pr5')
+        r.push_pr(5, merged)
+        main_c = r.commit({'m3.txt': 'm3\n'}, 'main moves', parent=main_b)
+        r.g('push', '-q', '-f', 'origin', f'{main_c}:refs/heads/main')
+        out = self.run_tool(only_pr=5)
+        self.assertEqual(self.code, 0, out)
+        head = r.branch('pr5')
+        self.assertEqual(r.og('rev-list', '--parents', '-n', '1', head).split()[1:], [main_c])
+        self.assertEqual(r.og('log', '-1', '--format=%s', head), 'P')
+        self.assertEqual((r.show(head, 'app.txt').splitlines()[1], r.show(head, 'm3.txt')), ('a2 by P', 'm3'))
+
+    def test_repair_that_resolved_main_content_away_is_refused(self):
+        """The repair path's content check: a writer's merge that put old content back in a file the PR's own
+        commits never touch (up2.txt dropped, as on the old main) is not pushed."""
+        r = self.repo
+        self.mergeable = {5: 'MERGEABLE'}
+        _, main_b, p5, _ = self.landing()
+        resolved = r.commit({'app.txt': r.show(p5, 'app.txt'), 'up2.txt': None}, 'tree only', parent=main_b)
+        merged = r.g('commit-tree', f'{resolved}^{{tree}}', '-p', p5, '-p', main_b, '-m', 'Merge main into pr5')
+        r.push_pr(5, merged)
+        out = self.run_tool(only_pr=5)
+        self.assertEqual(r.branch('pr5'), merged, out)
+        rec = self.read_state()['prs']['5']
+        self.assertEqual(rec['kind'], 'content')
+        self.assertIn('up2.txt', rec['refused'])
+
+    def test_empty_landing_prefix_turns_the_backup_tags_off(self):
+        self.set_cu(landingTagPrefix='')
+        self.landing()
+        self.run_tool()
+        st = self.read_state()
+        self.assertEqual((sorted(st['tags']), st['prefixes']), ([TAG], ['fork-follow/pre-']))
+
+    def test_state_from_before_the_landing_prefix_acts_only_on_new_backup_tags(self):
+        """A state file written before `landingTagPrefix` (no `prefixes`, an old-shape PR record): a backup tag older
+        than maxAgeHours is only noted, a new one is pending; the old record stays."""
+        r = self.repo
+        r.catch_up()
+        with open(os.path.join(self.state, 'catch-up.json'), 'w') as f:
+            json.dump({'tags': {TAG: {'tip': r.old_main, 'seenAt': '2026-01-01T00:00:00Z', 'state': 'done'}},
+                       'prs': {'1': {'head': r.pr_heads[1], 'result': 'pushed', 'commit': r.pr_heads[1],
+                                     'commented': True}}}, f)
+        r.g('tag', '-a', '-m', 'old', 'backup/main-pre-old', r.old_main,
+            env={'GIT_COMMITTER_DATE': '2026-01-01T00:00:00Z'})
+        r.g('tag', '-a', '-m', 'new', 'backup/main-pre-new', r.new_main)
+        r.g('push', '-q', 'origin', 'refs/tags/backup/main-pre-old', 'refs/tags/backup/main-pre-new')
+        self.mergeable = {}
+        self.run_tool()
+        st = self.read_state()
+        self.assertEqual({t: v['state'] for t, v in st['tags'].items()},
+                         {TAG: 'done', 'backup/main-pre-old': 'old', 'backup/main-pre-new': 'done'})
+        self.assertEqual(st['prs']['1']['result'], 'pushed')
+
+    def test_host_git_config_does_not_apply(self):
+        """A global pre-push hook (core.hooksPath) that refuses every push: the tool's git ignores it."""
+        self.repo.catch_up()   # the test's own pushes first: the hook would refuse them too
+        hooks = os.path.join(self.tmp, 'hooks')
+        os.makedirs(hooks)
+        with open(os.path.join(hooks, 'pre-push'), 'w') as f:
+            f.write('#!/bin/sh\nexit 1\n')
+        os.chmod(os.path.join(hooks, 'pre-push'), 0o755)
+        with open(os.path.join(self.tmp, '.gitconfig'), 'w') as f:
+            f.write(f'[core]\n\thooksPath = {hooks}\n[log]\n\tshowSignature = true\n')
+        self.mergeable = {1: 'CONFLICTING'}
+        out = self.run_tool()
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1], out)
 
 class WithoutAttributes(Base):
     attrs = False
