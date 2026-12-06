@@ -23,6 +23,7 @@ import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as SlotGate from "../../slots/SlotGate.ts";
 import { admitSend, leaveLine, reasonHere } from "../agentSlotRoutes.ts";
+import type { HandoffBlocker } from "./handoffDecision.ts";
 import {
   type HandoffRecords,
   handoffBlockers,
@@ -179,10 +180,9 @@ export const handoffPlace = (commandId: string): SlotGate.SlotPlace => ({
 });
 
 /**
- * Sends a handoff message only to a quiet thread at its source run (see the file comment), with an
- * agent slot when the server has a gate. One uninterruptible step: a replaced timer or a shutdown
- * cannot stop it between the send and the cancel. A text given as an effect is built only once
- * the gate gave a slot, so a refused handoff reads nothing more.
+ * Sends a handoff message only to a quiet thread at its source run, with an agent slot when the
+ * server has a gate; uninterruptible between the send and the cancel. A text given as an effect is
+ * built only once the gate gave a slot. `holds`: the blockers that drop it (`handoffDispatchDropped`).
  */
 export const dispatchHandoff = Effect.fn("HandoffDispatch.dispatch")(function* <
   E = never,
@@ -191,12 +191,13 @@ export const dispatchHandoff = Effect.fn("HandoffDispatch.dispatch")(function* <
   command: Omit<HandoffDispatchCommand, "text"> & {
     readonly text: string | Effect.Effect<string, E, R>;
   },
+  holds?: (blocker: HandoffBlocker) => boolean,
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
   const place = handoffPlace(command.commandId);
   const records = yield* readHandoffRecords(command.threadId);
-  if (handoffDispatchDropped(command, records)) {
+  if (handoffDispatchDropped(command, records, holds)) {
     yield* leaveLine(gate, [place.key]);
     // A repeat of a send that already made its run (a restart's carry-on): nothing new to tell.
     if (records.runs.some((run) => run.userMessageId === command.messageId)) {

@@ -20,6 +20,7 @@ import {
   visibleDeltaRunOrdinals,
 } from "../../orchestration-v2/ContextHandoffService.ts";
 import type { HandoffCommandResult } from "./handoffCommand.ts";
+import type { HandoffBlocker } from "./handoffDecision.ts";
 
 /** Half of upstream's 16K cap: the new session needs the latest exchanges, not the whole story. */
 const HANDOFF_TRANSCRIPT_BUDGET = 8_000;
@@ -131,6 +132,8 @@ export function handoffMessageText(input: {
   readonly modelNote?: string | undefined;
   /** The clean pause's "Paused before tool X" line, when this handoff ends a held turn. */
   readonly pauseNote?: string | undefined;
+  /** Blockers this size handoff went past (`sizeHandoffHolds`): the new session is told of each. */
+  readonly passed?: ReadonlyArray<HandoffBlocker> | undefined;
   /**
    * The source run failed at its account's usage limit before it finished. `autoResume` is the
    * person's `autoResumeLimitedThreads`: on, the new session carries the request on; off, it waits.
@@ -163,6 +166,11 @@ export function handoffMessageText(input: {
     ...(input.accountNote === undefined ? [] : [`Account order: ${input.accountNote}`]),
     ...(input.modelNote === undefined ? [] : [`Model policy: ${input.modelNote}`]),
     ...(input.pauseNote === undefined ? [] : [`Clean pause: ${input.pauseNote}`]),
+    ...(input.passed ?? []).map((blocker) =>
+      blocker.kind === "background-work"
+        ? `Not waited for: background work ${blocker.detail}. It ended with the old session; start it again if it is still needed.`
+        : `Not waited for: ${blocker.kind === "child-result-waiting" ? "a child result still landing; it arrives in this thread" : blocker.kind}.`,
+    ),
     ...(input.stoppedAtLimit === undefined
       ? []
       : [

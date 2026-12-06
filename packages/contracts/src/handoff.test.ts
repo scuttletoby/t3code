@@ -24,7 +24,7 @@ const decodeRepoFile = Schema.decodeUnknownSync(T3ProjectFile);
 const ON = { mode: "handoff" } as const;
 
 describe("handoff settings", () => {
-  it("defaults to off for ordinary threads, handoff for role threads, agent writer, 150K backstop and 75K idle", () => {
+  it("defaults to off for ordinary threads, handoff for role threads, agent writer, 150K backstop, 75K idle and a 12K refusal margin", () => {
     expect(DEFAULT_HANDOFF_SETTINGS).toEqual({
       mode: "off",
       roles: "handoff",
@@ -33,6 +33,7 @@ describe("handoff settings", () => {
       instructions: "",
       sizeTokens: 150_000,
       idleTokens: 75_000,
+      refuseMarginTokens: 12_000,
     });
   });
 
@@ -95,6 +96,7 @@ describe("handoff settings", () => {
     ["a relative size", { ...ON, sizeTokens: "150K" }],
     ["a size under the handoff floor", { ...ON, sizeTokens: 5_000 }],
     ["an idle size under the floor", { ...ON, idleTokens: 5 }],
+    ["a negative refusal margin", { ...ON, refuseMarginTokens: -1 }],
     ["a list, not an object", [ON]],
     ["too many thread modes", { ...ON, threads: threadModes(HANDOFF_THREADS_MAX + 1) }],
   ])("reads %s as off, never as handoff, and a save refuses it", (_name, value) => {

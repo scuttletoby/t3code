@@ -562,6 +562,9 @@ const harness = (state: {
       /** The clean pause's answer for a Claude call of the thread, as its hook asks. */
       cleanPause: (tool: { readonly id: string; readonly name: string }) =>
         service.cleanPause(threadId, tool).pipe(Effect.withTracer(tracer)),
+      /** The size guard's answer for a Claude call of the thread (issue 877). */
+      sizeGuard: (tool: { readonly id: string; readonly name: string }, readPath?: string) =>
+        service.sizeGuard(threadId, tool, readPath).pipe(Effect.withTracer(tracer)),
     };
   });
 
@@ -1072,6 +1075,82 @@ describe("HandoffService", () => {
             },
           });
           expect(yield* cleanPause(bash)).toEqual({ kind: "run" });
+        }),
+      );
+    });
+
+    describe("the size guard (#877)", () => {
+      const bash = { id: "toolu_1", name: "Bash" };
+      const write = { id: "toolu_2", name: "Write" };
+      /** At `usedTokens`; Claude compacts at 167K (a 200K window), so the hard line is 155K. */
+      const sized = (usedTokens: number, compactAt: number | null = 167_000) => {
+        const data = projection({ usedTokens });
+        const [turn] = data.providerTurns;
+        return {
+          ...data,
+          providerTurns: [
+            {
+              ...turn!,
+              tokenUsage: {
+                ...turn!.tokenUsage!,
+                ...(compactAt === null ? {} : { autoCompactThreshold: compactAt }),
+              },
+            },
+          ],
+        };
+      };
+
+      it.effect("under the size backstop: the call runs, after the cheap read only", () =>
+        Effect.gen(function* () {
+          const { sizeGuard, reads } = yield* harness({ data: sized(140_000), settings: on });
+          expect(yield* sizeGuard(bash)).toEqual({ kind: "run" });
+          expect(reads.count).toBe(1);
+        }),
+      );
+
+      it.effect("past the backstop, under the hard line: a wrap-up note, the call runs", () =>
+        Effect.gen(function* () {
+          const { sizeGuard } = yield* harness({ data: sized(151_000), settings: on });
+          expect(yield* sizeGuard(bash)).toEqual({
+            kind: "note",
+            note: "Context 151K: finish this step, write your state and end the turn; the handoff runs at the turn end. From 155K tool calls are refused except Write and Edit of your own notes.",
+          });
+        }),
+      );
+
+      it.effect("past the hard line: Bash is refused, Write of the notes runs with the note", () =>
+        Effect.gen(function* () {
+          const { sizeGuard } = yield* harness({ data: sized(160_000), settings: on });
+          const refused = yield* sizeGuard(bash);
+          expect(refused.kind === "hold" ? refused.refusal : refused.kind).toMatch(
+            /^Refused: context 160K is past the handoff line \(155K\)/u,
+          );
+          expect((yield* sizeGuard(write)).kind).toBe("note");
+        }),
+      );
+
+      it.effect.each([
+        { name: "handoff is off for the thread", patch: { settings: {} } },
+        {
+          name: "the size is not known",
+          patch: {
+            data: {
+              ...sized(160_000),
+              providerTurns: sized(160_000).providerTurns.map(
+                ({ tokenUsage: _tokenUsage, ...turn }) => turn,
+              ),
+            },
+          },
+        },
+        { name: "no compact point is known (no refusal, only the note)", compactAt: null },
+      ])("$name: nothing is refused", ({ patch, compactAt }) =>
+        Effect.gen(function* () {
+          const { sizeGuard } = yield* harness({
+            data: sized(160_000, compactAt),
+            settings: on,
+            ...patch,
+          });
+          expect((yield* sizeGuard(bash)).kind).not.toBe("hold");
         }),
       );
     });

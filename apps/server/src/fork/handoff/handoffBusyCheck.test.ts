@@ -170,11 +170,11 @@ it.effect(
         );
       const service = yield* read("./HandoffService.ts");
       const sends = service.match(/type: "message\.dispatch"/g)?.length ?? 0;
-      // The first send, its one retry and the `agent` source's write turn, each inside
-      // `dispatchHandoff`.
+      // The first send, its one retry and the `agent` source's write turn, each the first
+      // argument of `dispatchHandoff` (a size handoff passes its `holds` after it).
       assert.equal(sends, 3);
       assert.equal(
-        service.match(/dispatchHandoff\(\{\s*type: "message\.dispatch"/g)?.length,
+        service.match(/dispatchHandoff\(\s*\{\s*type: "message\.dispatch"/g)?.length,
         sends,
       );
       const orchestrator = yield* read("../../orchestration-v2/Orchestrator.ts");

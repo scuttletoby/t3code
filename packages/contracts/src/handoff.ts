@@ -65,6 +65,14 @@ const HandoffSettingsStruct = Schema.Struct({
   idleTokens: Schema.Union([Schema.Literal(0), tokens(HANDOFF_MIN_TOKENS, 75_000)]).pipe(
     Schema.withDecodingDefault(Effect.succeed(75_000)),
   ),
+  /**
+   * How far under Claude's auto-compact point a turn past `sizeTokens` has its tool calls refused
+   * (only the agent's own notes still run), so it ends and hands off before Claude compacts it.
+   * 0 never refuses (the wrap-up note still shows).
+   */
+  refuseMarginTokens: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100_000 })).pipe(
+    Schema.withDecodingDefault(Effect.succeed(12_000)),
+  ),
   /** The new session's model and effort; not set uses the thread's current one, written out. */
   modelSelection: Schema.optionalKey(ModelSelection),
   /**
