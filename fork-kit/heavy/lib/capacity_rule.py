@@ -384,10 +384,12 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
     # The floor never takes the machine below the severe line (capacityRule.ts).
     after = r['availableMb'] - owed - min(cost['mb'], cost['unlearnedMb'])
     above_severe = after * 100 >= margin * rule['pressure']['severe']['availableBelowMarginPercent']
-    # #1762: an agent whose own job waits does not grow, and it cannot end before a job runs: what such agents owe
-    # never refuses a job under the floor that fits without it (capacityRule.ts).
-    waiting = sum(max(0, p['cost']['mb'] - p['demandMb']) for p in live if p['waiting'] and p['group'] == 'agent')
-    fits_waiting = spec['group'] == 'job' and waiting > 0 and cost['mb'] <= free + waiting
+    # #1762: agents with a process that waits in the job queue often cannot end before a job runs. At level ok what
+    # they owe, but for the largest of those debts, does not refuse a job under the floor (capacityRule.ts).
+    debts = [max(0, p['cost']['mb'] - p['demandMb']) for p in live if p['waiting'] and p['group'] == 'agent']
+    spared = sum(debts) - max(debts, default=0)
+    fits_waiting = (spec['group'] == 'job' and pressure['level'] == 'ok' and spared > 0
+                    and cost['mb'] <= free + spared)
     if group_live < rule['floors'][spec['group']] and (above_severe or fits_waiting):
         return result(True, 'floor')
     return result(False, why)

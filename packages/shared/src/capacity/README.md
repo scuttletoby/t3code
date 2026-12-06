@@ -37,11 +37,14 @@ A piece is admitted, in this order:
    `available - owed - min(cost, start cost) >= severe line` (`margin x severe.availableBelowMarginPercent`).
    The floor passes the budget, the elevated brake, reservations and a bad learned cost; never a ceiling,
    `severe` or the severe line, so on a machine smaller than the floor physical memory wins.
-   A job under the floor also starts (`floor`) when `cost <= free + what waiting agents owe` (#1762). A waiting
-   agent (`waiting: true`: its own job waits in the host kit's queue) does not grow, and it cannot end before a job
-   runs, so several of them could owe more than the machine has free and no job ever started. The job's whole
-   cost, the margin, reservations and every other piece's debt still count, and once the job runs the next one
-   needs the real budget.
+   A job under the floor also starts (`floor`) at level `ok` when
+   `cost <= free + what waiting agents owe - the largest of those debts` (#1762). `waiting: true` proves only that
+   one process of the agent waits in the host kit's job queue, not that the rest of the agent is idle. Such an agent
+   often cannot end before a job runs, so several of them could owe more than the machine has free and no job ever
+   started. The largest debt stays because one of them may still grow in full; if two or more do, they grow into
+   the margin. The job's whole cost, the margin, reservations and every other piece's debt still count, and once the
+   job runs the next one needs the real budget. A reservation holds `mb - use`, and the host kit counts what an agent
+   working in its folder owes as use, so for a waiting agent there that part of the hold is open to the job too.
 4. **Else refused** with the first failed check: `elevated`, `writers`, `cores`, `budget`.
 
 Writers cap: `max(writers.min, writers.perBuildThatFits x builds that fit the idle machine)`, where the idle

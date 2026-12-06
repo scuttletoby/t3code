@@ -121,8 +121,8 @@ export const CAPACITY_RULE: CapacityRule = shipped.rule;
 /**
  * A live piece. `demandMb`: anon + shmem + swap now; `null` while not measured (owes its full cost).
  * `unlearned`: its kind's start cost, never a learned one (another user's agent: this user's runs
- * are no evidence about it). `waiting`: an agent whose own job waits in the host kit's queue; under
- * the job floor what it still owes does not hold a job back.
+ * are no evidence about it). `waiting`: one process of this agent waits in the host kit's job queue
+ * (the rest of the agent may still work); the job floor then counts only part of what such agents owe.
  */
 export interface CapacityPiece {
   readonly kind: string;
@@ -477,16 +477,15 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
   const floorCostMb = Math.min(cost.mb, cost.unlearnedMb);
   const afterMb = readings.availableMb - owedMb - floorCostMb;
   const aboveSevere = afterMb * 100 >= marginMb * rule.pressure.severe.availableBelowMarginPercent;
-  // An agent whose own job waits does not grow, and cannot end before a job runs: what such agents
-  // owe never refuses a job under the floor that fits the budget without it.
-  const waitingMb = live.reduce(
-    (sum, piece) =>
-      piece.waiting && piece.group === "agent"
-        ? sum + Math.max(0, piece.cost.mb - piece.demandMb)
-        : sum,
-    0,
-  );
-  const fitsWaiting = spec.group === "job" && waitingMb > 0 && cost.mb <= freeMb + waitingMb;
+  // Agents with a process that waits in the job queue often cannot end before a job runs. At
+  // level ok what they owe does not refuse a job under the floor, but for the largest of those debts:
+  // the mark does not prove that the rest of the agent is idle, so one of them may still grow in full.
+  const waitingDebts = live
+    .filter((piece) => piece.waiting && piece.group === "agent")
+    .map((piece) => Math.max(0, piece.cost.mb - piece.demandMb));
+  const sparedMb = waitingDebts.reduce((sum, mb) => sum + mb, 0) - Math.max(0, ...waitingDebts);
+  const fitsWaiting =
+    spec.group === "job" && pressure.level === "ok" && sparedMb > 0 && cost.mb <= freeMb + sparedMb;
   if (groupLive < rule.floors[spec.group] && (aboveSevere || fitsWaiting)) {
     return result(true, "floor");
   }

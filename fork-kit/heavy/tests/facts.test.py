@@ -123,6 +123,10 @@ class Machine:
             fcntl.flock(fd, fcntl.LOCK_EX)
             self.held.append(fd)
 
+    def stat(self, pid, parent, start):
+        """/proc/PID/stat with the parent and the start time (clock ticks since boot)."""
+        self.write(f'/proc/{pid}/stat', f'{pid} (a b) c) S {parent} {"0 " * 17}{start} 0 0\n')
+
     def process(self, pid, cwd, rss_mb):
         os.makedirs(cwd, exist_ok=True)
         os.makedirs(f'{self.root}/proc/{pid}')
@@ -2351,28 +2355,34 @@ class AgentCosts(Case):
 
 
 class WaitingAgents(Case):
-    """#1762: 7 agents of 1664 MB, 4 of them waiting for their own queued job, no job running, on a 12 GB machine. What
-    the 4 still owe never keeps the only job out."""
+    """#1762: 7 agents of 1664 MB, 4 of them with a heavy that waits in the queue, no job running, on a 12 GB machine.
+    What the 4 still owe, but for the largest of those debts, never keeps the only job out."""
 
     ASK = ('--kind', 'test', '--mb', '1536', '--fresh')
-    EXACT = 6230                                    # MB available: the job fits only without all 4 debts
+    EXACT = 7414                                    # MB available: the job fits only without 3 of the 4 debts
 
     def setUp(self):
         super().setUp()
         self.available(self.EXACT)
-        state = os.path.join(self.m.home, '.local', 'state', 'heavy')
-        os.makedirs(state)
-        with open(os.path.join(state, RUNS_FILE), 'w') as f:
-            json.dump({'v': 2, 'runs': {WRITER: [1440]}, 'live': {}}, f)
+        self.learned(1440)                          # x 1.15: 1664 MB
         for i in range(7):
             self.agent(i)
+
+    def learned(self, peak_mb):
+        state = os.path.join(self.m.home, '.local', 'state', 'heavy')
+        os.makedirs(state, exist_ok=True)
+        with open(os.path.join(state, RUNS_FILE), 'w') as f:
+            json.dump({'v': 2, 'runs': {WRITER: [peak_mb]}, 'live': {}}, f)
 
     def available(self, mb):
         self.m.write('/proc/meminfo', self.m.meminfo(11900, mb))
 
-    def agent(self, i, unit=None):
-        self.m.agent(None, 480 if i < 4 else 496, pids=(100 + i, 200 + i),
+    def agent(self, i, unit=None, mb=None, more=()):
+        """Agent i: its own process (100 + i), its child heavy (200 + i) and the pids of `more`."""
+        self.m.agent(None, mb or (480 if i < 4 else 496), pids=(100 + i, 200 + i, *more),
                      unit=unit or f't3code-claude-writer-{i:08x}.scope')
+        self.m.stat(100 + i, 1, 50)
+        self.m.stat(200 + i, 100 + i, 1000)
 
     def wait(self, *agents, **more):
         for i in agents:
@@ -2394,15 +2404,63 @@ class WaitingAgents(Case):
         d = self.facts('--kind', 'test', '--mb', '1537')[1]
         self.assertEqual((d['free'], 'ownJob' in d), (False, True), 'more work from inside that job is a second one')
 
-    def test_low_memory_and_severe_still_refuse(self):
+    def test_an_ask_inside_the_job_gets_no_room_from_the_reading_before_its_admission(self):
+        self.wait(0, 1, 2, 3)
+        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_FREE)        # heavy's own check: it starts the job now
+        self.m.write('/proc/self/cgroup', f'0::{OwnJob.BOX}/heavy-sh-0a1b2c3d.scope\n')
+        self.assertEqual(self.facts(*self.ASK[:-1])[0], hf.EXIT_BUSY, 'the cached reading has no such job yet')
+
+    def test_an_agent_that_works_on_beside_its_queued_heavy_keeps_its_room(self):
+        """The case of the code review: one writer of 3072 MB whose scope holds a third process that grows."""
+        for i in range(7):
+            shutil.rmtree(f'{self.m.root}{AGENTS}/t3code-claude-writer-{i:08x}.scope')
+        self.learned(2640)                          # x 1.15: 3072 MB
+        self.wait(0)
+        for use, available, started in ((400, 4000, 2000), (1000, 3400, 2000), (1600, 2800, 2000), (400, 4000, 60)):
+            with self.subTest(use=use, started=started):        # 60: before the heavy, so the scope is marked
+                self.available(available)
+                self.agent(0, mb=use, more=(300,))
+                self.m.stat(300, 100, started)
+                code, d = self.facts(*self.ASK)
+                self.assertEqual((code, d['level'], d['memory']['owedMb']), (hf.EXIT_BUSY, 'ok', 3072 - use), d)
+
+    def test_a_scope_with_other_work_started_after_its_heavy_is_not_marked(self):
+        self.wait(0, 1, 2, 3)
+
+        def third(parent, start, stdin=None):
+            """Agent 3 with one more process: is a job let in?"""
+            self.agent(3, more=(300,))
+            shutil.rmtree(f'{self.m.root}/proc/300', ignore_errors=True)
+            if start is not None:
+                self.m.stat(300, parent, start)
+            if stdin:
+                os.makedirs(f'{self.m.root}/proc/300/fd')
+                os.symlink(stdin, f'{self.m.root}/proc/300/fd/0')
+            return self.facts(*self.ASK)[0] == hf.EXIT_FREE
+        os.makedirs(f'{self.m.root}/proc/203/fd')
+        os.symlink('pipe:[7]', f'{self.m.root}/proc/203/fd/1')
+        for name, want, *process in (
+                ('a helper server from before', True, 103, 999),
+                ('a child of the heavy (its own check)', True, 203, 1500),
+                ('the reader of its output (heavy ... | tail)', True, 103, 1000, 'pipe:[7]'),
+                ('a later command', False, 103, 1500),
+                ('one started with it', False, 103, 1000),
+                ('a later one that reads another pipe', False, 103, 1500, 'pipe:[8]'),
+                ('one whose /proc entry cannot be read', False, 103, None),
+                ('one whose /proc entry is garbled', False, 103, 'x')):
+            with self.subTest(name):
+                self.assertEqual(third(*process), want)
+
+    def test_low_memory_and_pressure_still_refuse(self):
         self.wait(0, 1, 2, 3)
         self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_FREE)
         self.available(self.EXACT - 1)
         self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_BUSY)
         self.available(self.EXACT)
-        self.m.write('/proc/pressure/memory', psi(20, 10))
-        code, d = self.facts(*self.ASK)
-        self.assertEqual((code, d['level']), (hf.EXIT_BUSY, 'severe'))
+        for text, level in (('garbled', 'elevated'), (psi(20, 10), 'severe')):
+            self.m.write('/proc/pressure/memory', text)
+            code, d = self.facts(*self.ASK)
+            self.assertEqual((code, d['level']), (hf.EXIT_BUSY, level))
 
     def test_only_a_live_ticket_of_a_live_agent_of_its_own_scope_counts(self):
         self.wait(0, 1, 2)
