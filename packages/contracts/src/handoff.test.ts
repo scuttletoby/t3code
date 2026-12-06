@@ -95,6 +95,7 @@ describe("handoff settings", () => {
     ["a relative size", { ...ON, sizeTokens: "150K" }],
     ["a size under the handoff floor", { ...ON, sizeTokens: 5_000 }],
     ["an idle size under the floor", { ...ON, idleTokens: 5 }],
+    ["a negative refusal margin", { ...ON, refuseMarginTokens: -1 }],
     ["a list, not an object", [ON]],
     ["too many thread modes", { ...ON, threads: threadModes(HANDOFF_THREADS_MAX + 1) }],
   ])("reads %s as off, never as handoff, and a save refuses it", (_name, value) => {
