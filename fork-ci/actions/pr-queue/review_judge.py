@@ -86,7 +86,7 @@ class Judgement:
     # is pin-only (`lenses` are the key's). Else why a change of pin files only is not pin-only.
     pin_only: str | None = None
     by_path: tuple = ()   # pin-only: the lenses the path rules alone would have required
-    pin_move: str = ''    # pin-only: `ci/vA to ci/vB`
+    pin_move: str = ''    # pin-only: `ci/vA to ci/vB`, and how many review-kit link files moved with it
     kept: tuple = ()      # pin-only: the rules whose own lenses stay required (own_rules)
 
     def text(self):
@@ -198,6 +198,11 @@ def catch_all(review):
 # Also the checkout-state lint's config (`.github/checkout-state.json`, issue #1719): the `uses` value of a reviewed
 # `reusable` or `actions` entry, `<owner>/<repo>/(fork-ci|.github/workflows)/<path>@<40-hex>` (no tag in that file),
 # its sha moved to the new sha of the pin file in the same change (state_pins).
+# And the consumer's review-kit links (`pin_only.links`: its lens prompts, its review skill, a comment naming the tag),
+# which its pin PR moves with the pin because its own tests hold them to the pin: in such a file each changed line only
+# swaps the pin's old tag and sha (or a prefix of it) for the new ones (link_line), and the pin itself moves in the same
+# change. The pin files are judged as pin files even when a links glob matches them, and no file CI runs (any file
+# under .github/workflows/, any action manifest: review_config.runs_in_ci) is ever a link file.
 PIN_WORKFLOW_RE = re.compile(r'\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml')
 PIN_FILE, PIN_INDEX = '.github/fork-ci.json', '.t3code/project.json'
 CHECKOUT_STATE = '.github/checkout-state.json'
@@ -234,15 +239,41 @@ class PinSides:
     why: str = ''
 
 
-def pin_files(changes):
+def is_pin_path(path):
+    return bool(PIN_WORKFLOW_RE.fullmatch(path)) or path in (PIN_FILE, PIN_INDEX, CHECKOUT_STATE)
+
+
+def is_link_path(path, links):
+    """A review-kit link file (pin_only.links): matched by a links glob, no pin file (those keep their own rules) and
+    no file CI runs (review_config.runs_in_ci: any file under .github/workflows/, any action manifest), where a moved
+    `ci/vN` may be another repository's tag. The queue config is never freed either (judge keeps it in `exact`)."""
+    return (bool(links) and not is_pin_path(path) and not review_config.runs_in_ci(path)
+            and review_glob.matches_any(links, path))
+
+
+def pin_files(changes, links=()):
     """The changed paths, each once, when the names alone allow a pin-only change: at least one, every one an edit
-    ('M') of a file that can hold the pin. None for anything else (an add, delete, rename, copy or type change, another
-    file, an empty diff): then no side is read."""
-    if not changes or any(s != 'M' or not (PIN_WORKFLOW_RE.fullmatch(ps[0])
-                                           or ps[0] in (PIN_FILE, PIN_INDEX, CHECKOUT_STATE))
-                          for s, ps in changes):
+    ('M') of a file that can hold the pin or of a review-kit link file (`links`: the pin_only.links globs). None for
+    anything else (an add, delete, rename, copy or type change, another file, an empty diff): then no side is read."""
+    if not changes or any(s != 'M' or not (is_pin_path(ps[0]) or is_link_path(ps[0], links)) for s, ps in changes):
         return None
     return list(dict.fromkeys(ps[0] for _, ps in changes))
+
+
+# A tag and a sha (or a prefix of one, at least 7 hex digits) where a link line may name them: a whole token each.
+LINK_TAG_RE = re.compile(rb'(?<![A-Za-z0-9])ci/v[1-9][0-9]{0,8}(?![0-9A-Za-z])')
+LINK_SHA_RE = re.compile(rb'(?<![A-Za-z0-9])[0-9a-f]{7,40}(?![A-Za-z0-9])')
+
+
+def link_line(old, new, move):
+    """True when line `new` is line `old` (bytes) with every token of the pin's old tag moved to the new tag and every
+    token of the old sha, or of a prefix of it, moved to the new sha cut to the same length, and nothing else changed.
+    A token that is another tag, a sha of another length or any other word change makes it False. move: (old sha, new
+    sha, old tag, new tag)."""
+    old_sha, new_sha, old_tag, new_tag = (x.encode() for x in move)
+    moved = LINK_TAG_RE.sub(lambda m: new_tag if m[0] == old_tag else m[0], old)
+    moved = LINK_SHA_RE.sub(lambda m: new_sha[:len(m[0])] if old_sha.startswith(m[0]) else m[0], moved)
+    return moved == new
 
 
 def _swap(rx, old, new):
@@ -366,9 +397,10 @@ def base_fork_repo(base_pins):
 # A line counts as a pin only where GitHub reads it as one: the value of a job's or a step's `uses:` key, or the `ref:`
 # input of an actions/checkout step whose own `repository:` input names the repository. workflow_keys reads a workflow's
 # YAML structure far enough for that and refuses (None) whatever it does not read exactly: a tab or an anchor, alias,
-# tag, complex key, directive or document marker; quoted or flow text over more than one line; a plain scalar that runs
-# on to the next line; a duplicate key; a YAML line break other than \n (\r, U+0085, U+2028, U+2029). The text of a
-# block scalar (`run: |`, `X: >-`) is text, never a key, whatever it looks like.
+# tag, complex key, directive or document marker; quoted or flow text over more than one line (a flow collection on
+# one line may hold quoted scalars: `env: { X: "${{ a }}" }`); a plain scalar that runs on to the next line; a
+# duplicate key; a YAML line break other than \n (\r, U+0085, U+2028, U+2029). The text of a block scalar (`run: |`,
+# `X: >-`) is text, never a key, whatever it looks like.
 _YKEY = re.compile(r'(?P<k>[A-Za-z0-9_][A-Za-z0-9_.-]*|"[A-Za-z0-9_.-]+"|\'[A-Za-z0-9_.-]+\'):(?= |$)')
 _YBLOCK = re.compile(r'[|>](?:[1-9][+-]?|[+-][1-9]?)?(?: +#.*)?')
 _YQUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\']|\'\')*\'')
@@ -393,14 +425,29 @@ def _value(value):
             raise _Unread
         return 'one'
     if value[0] in '[{':
-        depth = 0
-        for at, c in enumerate(value):
-            if c in '"\'#&*!|>':
+        # A flow collection on this one line; a quoted scalar in it is skipped whole (`{ X: "${{ a }}" }`), so a
+        # bracket, comma or # inside the quotes is text. A quote opens a quoted scalar only right after `[`, `{` or
+        # `,` (blanks between allowed) or after a `:` and a blank: YAML reads `a:"x` as plain text, and a quote further
+        # on would then open a scalar that runs over the next lines. After the closing quote only blanks, then `,`,
+        # `]`, `}` or a key's `:`. Anything else, or a quote that does not close on the line, is refused.
+        depth, at = 0, 0
+        while at < len(value):
+            c = value[at]
+            if c in '"\'':
+                m, before = _YQUOTED.match(value, at), value[:at]
+                last = before.rstrip(' ')[-1:]
+                opens = last in ('[', '{', ',') or last == ':' and before.endswith(' ')
+                if not m or not opens or value[m.end():].lstrip(' ')[:1] not in (',', ']', '}', ':'):
+                    raise _Unread
+                at = m.end()
+                continue
+            if c in '#&*!|>':
                 raise _Unread
             depth += (c in '[{') - (c in ']}')
+            at += 1
             if depth == 0:
                 break
-        if depth or not _YTAIL.fullmatch(value, at + 1):
+        if depth or not _YTAIL.fullmatch(value, at):
             raise _Unread
         return 'one'
     if value[0] in '&*!%@`|>,]}?:' or value == '-' or value.startswith('- '):
@@ -511,12 +558,13 @@ def _pin_line(p, i, old, new, keys, at):
     return {**swap, 'repo': m['repo'].decode()}, None
 
 
-def pin_only_problem(changes, sides, exact=frozenset()):
+def pin_only_problem(changes, sides, exact=frozenset(), links=()):
     """(None, 'ci/vA to ci/vB') when every changed line of `changes` moves the fork CI pin, else (why not, '').
 
     sides: the PinSides head_check.pin_sides read (None: unread, so not pin-only). Every changed path is an edit of a
-    file that holds the pin (pin_files), none of them the queue config or a lens prompt (`exact`), with its mode
-    unchanged (100644 or 100755). Both sides have the same number of lines (a pin swap adds and removes none), and each
+    file that holds the pin or of a review-kit link file (pin_files, `links`), none of them a file that must not change
+    (`exact`: the queue config, and each lens prompt that is no link file), with its mode unchanged (100644 or
+    100755). Both sides have the same number of lines (a pin swap adds and removes none), and each
     line that differs is, on both sides:
       - in a workflow (UTF-8 text with no NUL, whose YAML workflow_keys reads), a
         `uses: <owner>/<repo>/(fork-ci|.github/workflows)/<path>@<40-hex> # ci/vN` line that is a job's or a step's
@@ -527,12 +575,14 @@ def pin_only_problem(changes, sides, exact=frozenset()):
       - in the checkout-state config, a `"uses": "<owner>/<repo>/(fork-ci|.github/workflows)/<path>@<40-hex>"` line,
         and the two parsed JSON sides differ in nothing but the sha of `reusable` and `actions` entries' `uses`
         (state_pins), each moved to the new sha of the pin file, which the change also moves;
+      - in a review-kit link file (`links`, never a pin file), a line that only moves the pin's tag and sha
+        (link_line), checked once the other files gave the move: a change of link files alone is no pin move;
     the new line being the old one with only the sha and the tag changed. All of them name the fork CI repository the
     base names (base_fork_repo) and make one move: one old sha and tag to one new sha and a higher tag. Bytes are
     compared as they are: a changed line ending is a changed line, and no shape above allows one. Not checked here
     (no network): that the new sha is the tag's commit on the fork's release branch, nor the pin file's blob ids; the
     pin_only lens checks those (README.md, "How the gate judges")."""
-    paths = pin_files(changes)
+    paths = pin_files(changes, links)
     if paths is None:
         return 'a change other than edits of the files that hold the fork CI pin', ''
     if sides is None:
@@ -545,7 +595,7 @@ def pin_only_problem(changes, sides, exact=frozenset()):
     by = {s.path: s for s in sides.files}
     if sorted(by) != sorted(paths) or len(sides.files) != len(paths):
         return 'the sides read are not those of the changed files', ''
-    repos, moves, state_shas = set(), set(), set()
+    repos, moves, state_shas, linked = set(), set(), set(), []
     for p in paths:
         s = by[p]
         if p in exact:
@@ -558,6 +608,9 @@ def pin_only_problem(changes, sides, exact=frozenset()):
         changed = [i for i, (x, y) in enumerate(zip(old, new)) if x != y]
         if not changed:
             return f'{p} changes no line', ''
+        if is_link_path(p, links):
+            linked.append((p, old, new, changed))
+            continue
         if p == CHECKOUT_STATE:
             i = next((i for i in changed if _swap(STATE_LINE_RE, old[i], new[i]) is None), None)
             if i is not None:
@@ -595,6 +648,8 @@ def pin_only_problem(changes, sides, exact=frozenset()):
                 return why, ''
             repos.add(swap['repo'])
             moves.add((*swap['sha'], *swap['tag']))
+    if not repos:
+        return 'only review-kit link files change: no pin moves', ''
     if len(repos) != 1:
         return f'the pins name more than one repository ({", ".join(sorted(repos))})', ''
     if repos != {fork}:
@@ -610,7 +665,13 @@ def pin_only_problem(changes, sides, exact=frozenset()):
         return f'the pins move down, from {old_tag} to {new_tag}: only an upgrade is pin-only', ''
     if state_shas - {new_sha}:
         return f'{CHECKOUT_STATE} moves a uses to a sha other than the new pin sha of {PIN_FILE}', ''
-    return None, f'{old_tag} to {new_tag}'
+    for p, old, new, changed in linked:
+        i = next((i for i in changed if not link_line(old[i], new[i], (old_sha, new_sha, old_tag, new_tag))), None)
+        if i is not None:
+            return (f'line {i + 1} of {shown(p)} is no review-kit link move (only {old_tag} and the old pin sha may '
+                    f'change, to {new_tag} and the new one)'), ''
+    also = f' (and the review-kit links in {len(linked)} file{"s" if len(linked) != 1 else ""})' if linked else ''
+    return None, f'{old_tag} to {new_tag}{also}'
 
 
 def own_rules(review, changes):
@@ -629,9 +690,13 @@ def judge(review, changes, config_path, sides=None):
     file is `config_path` (repo-relative). sides: the PinSides head_check.pin_sides read, for the pin-only class;
     None: not read, so not pin-only. JudgeError when it cannot say."""
     j = _by_path(review, changes, config_path)
-    if review.pin_only is None or pin_files(changes) is None:   # no class, or the names already rule it out
+    links = review.pin_links
+    if review.pin_only is None or pin_files(changes, links) is None:   # no class, or the names already rule it out
         return j
-    why, move = pin_only_problem(changes, sides, protected_paths(review, config_path))
+    # A lens prompt may change in a pin-only change only as a link file; the queue config never.
+    config = protected_paths(dataclasses.replace(review, lenses=()), config_path)
+    fixed = {p for p in protected_paths(review, config_path) if p in config or not is_link_path(p, links)}
+    why, move = pin_only_problem(changes, sides, fixed, links)
     if why:
         return dataclasses.replace(j, pin_only=why)
     kept = own_rules(review, changes)

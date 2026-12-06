@@ -816,6 +816,36 @@ class PathRules(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn('required lens without a read: data-1, data-2', out)
 
+    def test_a_pin_bump_that_moves_the_review_kit_links_takes_the_pin_only_lenses(self):   # #1746
+        def tree(sha, tag, links, **more):
+            cfg = review_cfg(pin_only={'lenses': ['code'], 'links': links})
+            kit = f'https://github.com/owner/ci/blob/{tag}/fork-kit/review'
+            pins = {'.github/workflows/a.yml': 'on: push\njobs:\n  a:\n    steps:\n'
+                                               f'      - uses: owner/ci/fork-ci/actions/docs-scope@{sha} # {tag}\n'
+                                               '        env: { T: "${{ github.token }}" }\n',
+                    '.github/fork-ci.json': json.dumps({'repo': 'owner/ci', 'sha': sha, 'tag': tag}, indent=2) + '\n',
+                    '.github/lenses/code.md': f'code\nformat: {kit}/COMMENTS.md\n',
+                    'skills/r/SKILL.md': f'kit at **{tag}** ({sha[:8]}): [rules]({kit}/SKILL.md)\n'}
+            return base_files(cfg_raw=cfg, **{**PROMPTS, **self.STORE, **pins, **more})
+        links = ['.github/lenses/*.md', 'skills/*/SKILL.md']
+        base = self.w.commit(tree(A, 'ci/v40', links), [self.m0])
+        head = self.w.commit(tree(B, 'ci/v49', links), [base])
+        code, out = self.check(base, head, ['code'])
+        self.assertEqual(code, 0, out)
+        self.assertIn('pin-only, lenses code (every changed line moves the fork CI pin from ci/v40 to ci/v49 (and the '
+                      'review-kit links in 2 files)', out)
+        word = self.w.commit(tree(B, 'ci/v49', links, **{'skills/r/SKILL.md': f'kit at **ci/v49** ({B[:8]}): new\n'}),
+                             [base])   # one more changed word in a link file: judged by path
+        code, out = self.check(base, word, ['code'])
+        self.assertEqual(code, 1, out)
+        self.assertIn('not pin-only: line 1 of skills/r/SKILL.md is no review-kit link move', out)
+        self.assertIn('required lens without a read: data-1, data-2', out)
+        old_base = self.w.commit(tree(A, 'ci/v40', []), [self.m0])   # the base names no link file: by path
+        old_head = self.w.commit(tree(B, 'ci/v49', []), [old_base])
+        code, out = self.check(old_base, old_head, ['code'])
+        self.assertEqual(code, 1, out)
+        self.assertIn('required lens without a read: data-1, data-2', out)
+
     def pin_tree(self, workflow, **more):
         cfg = review_cfg(pin_only={'lenses': ['code']})
         pin = json.dumps({'repo': 'owner/ci', 'sha': A, 'tag': 'ci/v40'}) + '\n'
