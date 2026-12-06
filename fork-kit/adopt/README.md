@@ -34,6 +34,33 @@ at `.t3code/tool-fit.json` (or the `toolFitReport` path in your index), the comm
 remains and exits 2. Run `project audit` again once an agent has collected evidence and written the report. An audit
 needs evidence from the project and its tools, so an empty project file never passes as a completed audit.
 
+## Secret scan
+
+`project plan` offers `.github/workflows/fork-secret-scan.yml`, which runs the fork's
+[secret-scan action](../../fork-ci/actions/secret-scan/README.md) pinned to the index's release: gitleaks (pinned by
+version and checksum) over the commits of each pull request and of each push to any branch or tag, and weekly or by
+hand over the whole history. Run it once by hand after `project apply` to scan the history. A `.gitleaks.toml` on the
+default branch is optional, and not checked: review it like code. `github-template` makes its `Secret scan` check
+required, so a pull request with a finding cannot merge. When another workflow of the project runs gitleaks itself (a
+gitleaks action or image in a `uses:`, or a gitleaks command in a `run:`; a mention, a comment or a step's name is
+not one), `plan` and `apply` print `replace local copy: <file>` and `plan` exits 2 until that job is removed.
+
+The scan needs a pin whose release has the secret-scan action: `apply` refuses an older one, and so do `plan` and
+`apply` whenever the index names `secretScan` at all. Such a release's `project.py` does not know the key, and the
+scheduled pin update runs that `project.py`, so with the key in the index it would stop every week at "unknown key"
+and never move the pin. Update the pin first (`project pin --write`), then set the key. From this release on, a pin
+update keeps index keys it does not know, so a newer key cannot stop it again. With a pin that has the action,
+`"secretScan": false` leaves the scan out (a project keeping a scan of its own).
+
+Opting out after adoption: `plan` never deletes a file it generated, so with `"secretScan": false` the existing
+workflow keeps running and `plan` no longer mentions it. In this order: set `"secretScan": false` in the index, then
+regenerate the GitHub template and `github apply` it, which drops the required `Secret scan` check; then remove
+`.github/workflows/fork-secret-scan.yml` and the index change in one pull request. Done the other way round, that pull
+request (which no longer has the workflow) waits on a required check nothing reports.
+
+What the scan does not cover (a pull request can change its own run's workflow, a failed weekly run alerts no one):
+the action's README, "Not covered".
+
 ## Set up or bring GitHub up to date
 
 After the project CI workflow exists on the default branch and reports the expected check, generate the GitHub
@@ -46,6 +73,17 @@ python3 -I "$ADOPT" project github-template > github-template.json
 python3 -I "$ADOPT" github plan --repo "$PROJECT" --template github-template.json
 python3 -I "$ADOPT" github apply --repo "$PROJECT" --template github-template.json
 ```
+
+The template requires `Secret scan` unless the index has `"secretScan": false`, whatever the pin. On a pin older than
+the secret-scan action nothing reports that check until `project pin --write` and `project apply` have put the scan on
+the default branch: do those first, or every pull request (the scheduled pin update's included) waits on it.
+
+With `"labels": true` (the generated template has it) `plan` and `apply` also bring the fork kit's general label
+set, [`fork-kit/labels/general.json`](../labels/general.json) (the labels fork CI, the merge conveyor and the
+owner-question rule read), to the repository: each missing label is a change to create. A label the repository has is
+kept: one whose colour, description or name's case differs is listed as left alone, and changes only with
+`--update-labels`. Labels the set does not know are counted, never touched. A label someone creates between the read
+and the write is kept, never made twice. The project's own labels stay with the [labels kit](../labels/README.md).
 
 `github apply` prints its plan, applies the named ruleset and Actions differences, then reads them again. GitHub App
 creation and secret values are owner steps. Put required App slugs in the index's `apps` list and run `project apps` for
@@ -101,6 +139,7 @@ is read-only by default and cannot approve pull requests.
 | `rulesets` | the repository's own rulesets, in GitHub's shape: `name`, `target` (`branch`, `tag`), `enforcement` (`active` by default, `evaluate`, `disabled`), `conditions.ref_name.include` and `exclude`, `rules` (`type` and optional `parameters`), `bypass_actors` (`[]`, nobody, by default) |
 | `actions`  | `enabled`, `allowed_actions` (`all`, `local_only`, `selected`), `default_workflow_permissions` (`read`, `write`), `can_approve_pull_request_reviews`; only the ones named are compared                                                                                                 |
 | `secrets`  | Actions secrets the repository needs: `name` and `why`; their values are never read or written (`plan` says which ones to add by hand)                                                                                                                                                 |
+| `labels`   | `true`: the fork kit's general label set (above); left out or `false`: labels are not read or compared                                                                                                                                                                                 |
 
 Every key may be left out. A template is refused with a plain message when it has an unknown key at any level
 (except inside a rule's `parameters`, which are GitHub's own), a wrong type, an empty rule list, a ruleset or rule
