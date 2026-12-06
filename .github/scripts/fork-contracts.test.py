@@ -4191,7 +4191,7 @@ check("quiet: the check sees the fork's test steps (script tests, actions, kit s
 check("quiet: the list's run-by-fork-tests.yml entries are read (the kit-as-root ones, the owned-reads one, "
       "upstream's release checks)",
       {"fork-kit/gh-apps/tests/root.test.py", "fork-kit/heavy/tests/heavy.test.py",
-       ".github/scripts/fork-owned-reads.test.py", ".github/scripts/test-delta.test.cjs"} <= set(RUN_BY_HERE))
+       ".github/scripts/fork-owned-reads.test.py", ".github/scripts/check-nightly-release.test.cjs"} <= set(RUN_BY_HERE))
 
 def quiet_mutant(mutate, whole=None, own_runs=None):
     wf = copy.deepcopy(fork_tests)
@@ -4368,12 +4368,12 @@ QUIET_REFUSED = {
     "<heavy test's own run> --help": heavy_run(lambda line: line + " --help"),
     "<heavy test's own run> with one test class picked": heavy_run(lambda line: line + " -v SomeClass"),
     "--run with two tests": heavy_run(lambda line: line + f" {ROOT_TEST}"),
-    "--run of an upstream test": heavy_run(lambda line: line.replace(HEAVY, ".github/scripts/test-delta.test.cjs")),
+    "--run of an upstream test": heavy_run(lambda line: line.replace(HEAVY, ".github/scripts/check-nightly-release.test.cjs")),
     "node --check <runner> fork-kit/": kit_run(f"node --check {RUNNER} fork-kit/"),
     "node -e 0 <runner> fork-kit/": kit_run(f"node -e 0 {RUNNER} fork-kit/"),
     "the runner with --help": kit_run(f"{KIT} --help"),
-    "node --test <upstream test> --test-only": lambda jobs: test_step(jobs, "test", "test-delta.test.cjs")
-        .__setitem__("run", "node --test .github/scripts/test-delta.test.cjs --test-only"),
+    "node --test <upstream test> --test-only": lambda jobs: test_step(jobs, "test", "check-nightly-release.test.cjs")
+        .__setitem__("run", "node --test .github/scripts/check-nightly-release.test.cjs --test-only"),
     # what the command runs changed through its environment,
     "NODE_OPTIONS=--require=... before the kit tests": kit_run(f"NODE_OPTIONS=--require=/tmp/x.js {KIT}"),
     "PATH=/tmp/f:$PATH before the heavy test": heavy_run(lambda line: "PATH=/tmp/f:$PATH " + line),
@@ -4390,7 +4390,7 @@ QUIET_REFUSED = {
     "sudo env before the kit runner": kit_run(f"sudo env {KIT}"),
     "sudo env before a listed .sh test run by bash": kit_run(f"{KIT}\nsudo env bash .github/scripts/fork-follow.test.sh"),
     "sudo env before node --test <upstream tests>": lambda jobs: (lambda st: st.__setitem__(
-        "run", "sudo env " + st["run"]))(test_step(jobs, "test", "test-delta.test.cjs")),
+        "run", "sudo env " + st["run"]))(test_step(jobs, "test", "check-nightly-release.test.cjs")),
     "sudo before the root test's own run": lambda jobs: test_step(jobs, "kit_root_tests", ROOT_TEST).__setitem__(
         "run", f"sudo -E {ROOT_LINE}"),
     # a fork test run by hand, so nothing records what it ran (the pre-#664 lines),
