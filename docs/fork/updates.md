@@ -525,8 +525,19 @@ Still runs:
   and continuations are written (they stay pending);
 - provider status checks, which start the provider CLIs (`claude`, `codex app-server`) without a
   turn. Run the copy with an empty `HOME` and a bare `PATH` if they must not start;
-- the UI, WebSocket and HTTP API, and timers that only change thread state (pull request watch and
-  sync, auto-settle);
+- the UI, WebSocket and HTTP API, and the pull request watch and sync timers, which only change
+  thread state;
+- auto-settle, which does more than change thread state: it runs a project's "run on settle" script
+  in the thread's worktree. At start it also runs the scripts the last stop left queued, and it
+  settles finished delegated threads whatever the auto-settle settings say. The copy's database
+  names the real worktrees, so the script runs there;
+- storage cleanup, on the real paths too: the worktree cleanup rules that are on, checkpoint refs of
+  deleted threads, and git metadata an earlier cleanup could not delete;
+- the assistant's keeper (`assistant.enabled`, on by default), which makes its project and thread in
+  the copy, and a role thread's handoff, whose `command` source runs in the project folder.
+  The go-live kit's rehearsal switches settle scripts, the worktree cleanup rules, the keeper and
+  handoff off in its clone first (`fork-kit/golive/README.md`, "Features off"). Do the same in a
+  copy you start by hand;
 - anything a user asks for directly, such as a commit message or a pull request guide;
 - reading the copy's Connect status;
 - the periodic Connect reachability check: read-only requests to the stored public address and the

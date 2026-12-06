@@ -12,9 +12,59 @@ from golive import coldcopy, journal, live, osadapter
 
 REHEARSAL, MARK = 't3-rehearsal', '.golive-rehearsal'
 # Left out of the clone, on top of what a copy never holds (coldcopy.SKIP): secrets, and the live machine's process
-# records (device hub/daemon and relay clients), which a rehearsal server could act on (a daemon stop, a reap).
-NOT_CLONED = frozenset({'secrets', 'device', 'relay-clients'})
-NEVER_IN_CLONE = ('server-runtime.json', coldcopy.OWNER_LOCK, 'secrets', 'device', 'relay-clients')  # R0 checks
+# records (device hub/daemon and relay clients), which a rehearsal server could act on (a daemon stop, a reap), and
+# T3's list of git worktree metadata still to remove (storageCleanup.ts): its server retries those removals at start,
+# in the real repositories, where a newer worktree may have the name by now. T3 reads a missing list as empty.
+NOT_CLONED = frozenset({'secrets', 'device', 'relay-clients', 'storage-cleanup-leftovers.json'})
+# The value that switches each fork feature off, as settings.json holds it, for the server and for a project override
+# alike: every feature the report can list (contract.test.py holds it to forkReport.ts). Written out, never left
+# away: a key that is not there reads as its default, which is on for some. A feature not in here is left as it is,
+# so the report after the write still says it is on and the rehearsal stops. The rule per feature is
+# forkFeaturesWhere in packages/contracts/src/forkFeatures.ts; forkReport.test.ts reads these values as a T3 load
+# does.
+FEATURE_OFF = {
+    'agentSlots': {'enabled': False},
+    'waitFor': {'enabled': False},
+    'usagePacingGate': 'off',
+    'accountOrder': [],
+    'automaticUpdates': False,
+    'reviewRules': {'preset': 'off'},
+    # No `threads`: every thread's entry goes. `roles` too: without it the assistant's thread still hands off.
+    'handoff': {'mode': 'off', 'roles': 'off'},
+    'playtest': {'enabled': False},
+    'modelPolicy': {'mode': 'off'},
+    'activityProbe': False,
+    'stopFinishedChildren': {'enabled': False},
+    'childPullRequestWatch': False,
+    'armedSweep': {'mode': 'off'},
+}
+# Written into every clone's settings.json, whatever the report says: what `serve --hold-work` does not hold and the
+# report does not count. The clone's database holds the live worktree paths, so the rest of this acts on real work.
+# The server's value, and a project override's where it has the key (_always_off). forkReport.test.ts reads these
+# values with the server's own rules.
+WORKTREE_RULES = ('worktreeAfterDays', 'worktreeSettledAfterDays', 'worktreeOnMerge', 'worktreeOnDelete',
+                  'worktreeUnchanged')
+ALWAYS_OFF = {
+    # The keeper makes the assistant's project and thread in the clone (on by default): R4 and R5 would refuse.
+    'assistant': {'enabled': False},
+    # The report counts `mode` and `threads`, not `roles`: a role thread's `command` source runs in the project folder.
+    'handoff': FEATURE_OFF['handoff'],
+    # No project has a script, so none runs on settle: queued at the last stop, idle, merged, or a delegated child,
+    # which settles whatever the two settings below say. Folded: a project's scripts in the database do not count.
+    'defaultProjectScripts': [],
+    'projectSettingsFolded': True,
+    'sidebarAutoSettleAfterDays': None,
+    'sidebarAutoSettleOnMerge': False,
+    # The sweep at start removes worktrees, live ones too when the home has its own `worktreesDirectory`.
+    'worktreeCleanup': {'mode': 'off'},
+    'storageCleanup': {'worktreeAfterDays': None, 'worktreeSettledAfterDays': None, 'worktreeOnMerge': False,
+                       'worktreeOnDelete': False, 'worktreeUnchanged': False, 'browserArtifactsAfterDays': None,
+                       'logsAfterDays': None},
+}
+# The administrator's policy (managedPolicyPath in packages/shared/src/managedPolicyFile.ts): a value it locks wins
+# over settings.json, in every project too.
+POLICY_FILE = '/etc/t3code/policy.json'
+NEVER_IN_CLONE = ('server-runtime.json', coldcopy.OWNER_LOCK, *sorted(NOT_CLONED))  # R0 checks
 LIVE_DEFAULT_PORT = 3773
 # A port the rehearsal picks itself lies just outside the kernel's ephemeral range (the ports it picks on its own),
 # so between its release and the server's bind no other socket gets it by chance (fork #555).
@@ -521,69 +571,157 @@ def _r4(cfg, before, after):
 
 
 def _off_in(settings, fork):
-    """Removes from the settings file's object `settings` every value the report `fork` says switches a feature on
-    (a missing value reads as off): the server's own (a `thread:<id>` entry is in it) and a project override's.
-    A place the machine's policy locks (`policy`) is left: no edit of settings.json switches it off. Returns what
-    went, as `key` or `project:<id>/key`."""
+    """Writes the off value (FEATURE_OFF) into the settings file's object `settings` at every place the report `fork`
+    says a feature is on: the server's value (a `thread:<id>` entry is in it) or a project override's, replaced
+    whole, or added when the file has none (on by default). A place the machine's policy locks (`policy`), one this
+    kit does not know and a feature without an off value are left. Returns what is off now, as `key` or
+    `project:<id>/key`."""
     where = fork.get('featuresWhere') if isinstance(fork.get('featuresWhere'), dict) else {}
-    overrides = settings.get('projectSettingsOverrides')
-    removed = []
+    off = []
     for name in live.features_list(fork) or []:
+        if name not in FEATURE_OFF:
+            continue
         for place in where.get(name) if isinstance(where.get(name), list) else []:
             place = str(place)
             if place == 'server' or place.startswith('thread:'):
-                if name in settings:
-                    del settings[name]
-                    removed.append(name)
+                holder, said = settings, name
             elif place.startswith('project:'):
                 project = place[len('project:'):].split('/thread:')[0]
-                override = overrides.get(project) if isinstance(overrides, dict) else None
-                if isinstance(override, dict) and name in override:
-                    del override[name]
-                    removed.append(f'project:{project}/{name}')
-    return removed
+                overrides = settings.setdefault('projectSettingsOverrides', {})
+                holder = overrides.setdefault(project, {}) if isinstance(overrides, dict) else None
+                said = f'project:{project}/{name}'
+            else:
+                continue
+            if isinstance(holder, dict) and said not in off:
+                holder[name] = FEATURE_OFF[name]
+                off.append(said)
+    return off
+
+
+def _always_off(settings):
+    """Writes ALWAYS_OFF into the settings file's object `settings`: the server's values, and each one a project
+    override has (it would win). A key is never added to an override: T3 drops what it does not expect in a deleted
+    project's, and that save would change settings.json (R5). Returns what it changed, as `key` or
+    `project:<id>/key`."""
+    overrides = settings.get('projectSettingsOverrides')
+    places = [('', settings, ALWAYS_OFF)] + [
+        (f'project:{project}/', own, [name for name in ALWAYS_OFF if name in own])
+        for project, own in (overrides.items() if isinstance(overrides, dict) else ()) if isinstance(own, dict)]
+    off = []
+    for said, holder, names in places:
+        for name in names:
+            if name not in holder or holder[name] != ALWAYS_OFF[name]:
+                off.append(said + name)
+            holder[name] = ALWAYS_OFF[name]
+    return off
+
+
+def _policy_acts(path, value):
+    """Whether a value the policy locks at `path` lets the server act outside the clone (ALWAYS_OFF cannot win)."""
+    key, _, field = path.partition('.')
+    if key == 'defaultProjectScripts':
+        return not isinstance(value, list) or any(
+            not isinstance(one, dict) or one.get('runOnSettle', False) is not False for one in value)
+    if key == 'handoff':  # on by `mode` or a thread: the report says so
+        return isinstance(value, dict) and value.get('source') == 'command' and value.get('roles') != 'off'
+    if key == 'projectSettingsFolded':  # not folded: the settle scripts in the database count again
+        return value is not True
+    if key == 'worktreeCleanup':  # null: storageCleanup's rules
+        return value not in (None, {'mode': 'off'})
+    if key == 'storageCleanup':
+        rules = {field: value} if field else value
+        return not isinstance(rules, dict) or any(rules.get(rule) is not None and rules.get(rule) is not False
+                                                  for rule in WORKTREE_RULES)  # 0 days is on
+    return False
+
+
+def _no_policy_acts():
+    """Failed when this machine's policy locks on what the kit must switch off in the clone, or cannot be read."""
+    try:
+        with open(POLICY_FILE, encoding='utf-8') as f:
+            policy = json.load(f)
+        locked = {path: entry['value'] for path, entry in policy.get('settings', {}).items() if entry['locked']}
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+        raise Failed(f'R3: the policy {POLICY_FILE} cannot be read ({e!r}): the kit cannot tell whether it locks on '
+                     'something the rehearsal server would do in the real worktrees; nothing ran on the '
+                     'clone') from None
+    acts = [path for path, value in locked.items() if _policy_acts(path, value)]
+    if acts:
+        raise Failed(f'R3: the policy {POLICY_FILE} locks {", ".join(acts)}, which the kit cannot switch off in the '
+                     'clone: the rehearsal server would run a project\'s settle script or handoff command, or remove '
+                     'worktrees, in the real project folders the clone names. Have the administrator lift that lock '
+                     'for the rehearsal; nothing ran on the clone')
+
+
+def _settings_read(p, report):
+    """Failed when the target cannot read the clone's settings.json: its server would use the defaults instead, with
+    features and scripts on again; and a value the kit writes over the bad one would hide it from R4."""
+    settings = report.get('settings') if isinstance(report.get('settings'), dict) else {}
+    if settings.get('parseWarning') is not None:
+        raise Failed(f'R3: the target cannot read the settings.json of the clone and would use its defaults '
+                     f'({settings["parseWarning"]}): correct it in the live home and take a new copy; nothing ran on '
+                     f'{p["home"]}')
+
+
+def _write_settings(path, settings):
+    """Replaces the clone's settings.json. The temporary file is a new one under a name of its own (mkstemp: O_EXCL,
+    O_NOFOLLOW), so a link is never written through and one a killed run left never blocks; the next run's clone is
+    without it."""
+    fd, tmp = tempfile.mkstemp(prefix='settings.json.golive-', dir=os.path.dirname(path))
+    with open(fd, 'w', encoding='utf-8') as f:
+        json.dump(settings, f, indent=2)
+        f.write('\n')
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def _features_off(p, before):
     """R3 runs a server on the clone: with a fork feature on (waitFor, handoff, ...) it could act, deliver waits or
-    send messages. So every feature on in the clone is switched off in the clone's settings.json (never the home's;
-    the restore puts the copy's back), and a report must then read them all off. Returns (facts, the report)."""
+    send messages, and some of what it starts is not held at all (ALWAYS_OFF). So every feature on in the clone and
+    all of ALWAYS_OFF are switched off in the clone's settings.json (never the home's; the restore puts the copy's
+    back), and a report must then read the file and every feature off. Returns (facts, the report)."""
     fork = before.get('fork') if isinstance(before.get('fork'), dict) else {}
     on = live.features_list(fork)
     if on is None:
         raise Failed('R3: the report on the clone has no fork.featuresOn list: the rehearsal cannot tell whether '
                      'its server would act; nothing ran on it')
-    facts = {'featuresOn': on, 'where': live.features_on(fork), 'removed': []}
-    if not on:
-        return facts, before
+    _settings_read(p, before)
+    _no_policy_acts()
+    facts = {'featuresOn': on, 'where': live.features_on(fork), 'switchedOff': [], 'alwaysOff': []}
     path = os.path.join(p['home'], 'userdata', 'settings.json')
     if os.path.islink(path):
-        raise Failed(f'R3: fork features are on in the clone ({facts["where"]}) and {path} is a link: the kit '
-                     'writes no settings through a link; nothing ran on it')
+        raise Failed(f'R3: {path} is a link: the kit writes no settings through a link, so it cannot switch off what '
+                     'the rehearsal server would do; nothing ran on it')
     try:
         with open(path, encoding='utf-8') as f:
             settings = json.load(f)
+        if not isinstance(settings, dict):
+            raise ValueError('not an object')
     except FileNotFoundError:
-        settings = None  # on by the machine's policy alone: the report below names it
+        settings = {}  # the defaults: the file is made
     except (OSError, ValueError) as e:
-        raise Failed(f'R3: fork features are on in the clone ({facts["where"]}) and its settings.json does not read '
-                     f'as plain JSON ({e}), so the kit cannot switch them off; switch them off by hand in the copy '
-                     'or rehearse after they are off; nothing ran on it') from None
-    if isinstance(settings, dict):
-        facts['removed'] = _off_in(settings, fork)
-        tmp = f'{path}.golive-features-off'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(settings, f, indent=2)
-            f.write('\n')
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
+        raise Failed(f'R3: the settings.json of the clone does not read as plain JSON ({e}), so the kit cannot switch '
+                     'off what the rehearsal server would do'
+                     + (f' (fork features on: {facts["where"]})' if on else '')
+                     + '; make it plain JSON in the live home (no comments, not empty) and take a new copy; nothing '
+                     'ran on it') from None
+    facts['switchedOff'] = _off_in(settings, fork)
+    facts['alwaysOff'] = _always_off(settings)
+    _write_settings(path, settings)
     after = _report(p)
+    _settings_read(p, after)
     still = live.features_list(after.get('fork') if isinstance(after.get('fork'), dict) else {})
     if still != []:
-        raise Failed(f'R3: fork features stay on in the clone after the kit cleared its settings.json '
-                     f'({live.features_on(after.get("fork") or {}) or still}): a policy or a value the kit cannot '
-                     'clear switches them on, and the rehearsal server could act on them; nothing ran on it')
+        unknown = [name for name in still or [] if name not in FEATURE_OFF]
+        raise Failed(f'R3: fork features stay on in the clone after the kit switched off '
+                     f'{facts["switchedOff"] or "nothing"} in its settings.json '
+                     f'({live.features_on(after.get("fork") or {}) or still}): '
+                     + (f'this kit has no off value for {", ".join(unknown)} (a newer kit may); ' if unknown else '')
+                     + 'a policy or a value the kit cannot change switches them on, and the rehearsal server could '
+                     'act on them; nothing ran on it')
     return facts, after
 
 
