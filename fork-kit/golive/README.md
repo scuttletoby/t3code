@@ -643,7 +643,9 @@ and nothing else from the environment, and dies with the run (`PR_SET_PDEATHSIG`
   any step: rehearse cannot run on that system at all (it cannot tell a bind mount), and removing an old rehearsal
   folder by hand does not change that. Where reading it failed this time (too many open files, say), the refusal
   names the error: run again. **R0 on the clone**: the clone leaves out
-  `secrets/` and the live machine's process records (`device/`, `relay-clients/`), with what a copy never holds
+  `secrets/`, the live machine's process records (`device/`, `relay-clients/`) and T3's list of git worktree metadata
+  still to remove (`storage-cleanup-leftovers.json`: the server would retry those removals in the real repositories,
+  where a newer worktree may have the name by now), with what a copy never holds
   (`server-runtime.json`, the ownership lock); it reads back against the manifest and is checked to hold none of
   those: a runtime record would point the CLI at the LIVE server; it holds no link (any depth) that leads out of it
   (the message says when one leads into the live home); and it is apart from the live data as above (if not, the
@@ -683,13 +685,41 @@ and nothing else from the environment, and dies with the run (`PR_SET_PDEATHSIG`
 - **R1**: `__service-preflight` of the old build and of the fork build on the clone: both `ready`. The fork build's
   read-only report of the clone is the "before" report.
 - **Features off** (step `features-off`, fork #529): with a fork feature on (`waitFor`, `handoff`, ...) the R3
-  server could act on the clone: deliver waits or send messages. Each feature the before report says is on is
-  removed from the clone's `settings.json` (the server's value, a thread's entry in it, or a project override's;
-  a missing value reads as off), never from the home's or the copy's; the restore in R5 puts the copy's back. A
-  report again must say all off, and becomes the before report. The facts (and the result's `featuresOff`) name
-  the features, where they were on and what was removed. All off: the file is not touched. So a rehearsal never
-  runs the target with the features that go live (`waitFor` on against the migrated database, say): a passed
-  rehearsal says nothing about them, and the switch's verify on the live home is the first run with them on.
+  server could act on the clone: deliver waits or send messages. Each feature the before report says is on gets its
+  off value (`FEATURE_OFF` in `rehearse.py`) written into the clone's `settings.json`, where it is on: the server's
+  value (a thread's entry is in it) or a project override's. A missing key reads as its default, which is on for
+  some features (`agentSlots`, `waitFor`, `usagePacingGate`, `reviewRules`, `activityProbe`), so the value is
+  written out, added where the file has none, and the file is made when the copy has none. Never the home's or the
+  copy's; the restore in R5 puts the copy's back. A report again must say all off, and becomes the before report: a
+  feature the kit has no off value for stops the run there. The facts (and the result's `featuresOff`) name the
+  features (`featuresOn`), where they were on (`where`) and what got its off value (`switchedOff`: `key` or
+  `project:<id>/key`; an older kit deleted the keys and said `removed`). So a rehearsal never runs the target with the
+  features that go live (`waitFor` on against the migrated database, say): a passed rehearsal says nothing about them,
+  and the switch's verify on the live home is the first run with them on.
+
+  **Always off** (`ALWAYS_OFF`, the fact `alwaysOff`): `--hold-work` does not hold everything, and the clone's database
+  names the live worktrees. So every clone's `settings.json` also gets these values, with no feature on too, for the
+  server and in each project override that has the key:
+
+  - `assistant`: its keeper would make a project and a thread in the clone, and R4 would refuse.
+  - `handoff`, `roles` included: the report counts only `mode` and `threads`, and a role thread's `command` source runs
+    in the real project folder.
+  - `defaultProjectScripts: []` with `projectSettingsFolded: true`: no project has a script, wherever it was set (the
+    database, the default, an override, the older override), so no "run on settle" script runs. Switching automatic
+    settling off (`sidebarAutoSettleAfterDays`, `sidebarAutoSettleOnMerge`, written too) is not enough: T3 still runs
+    the scripts queued at the last stop, and still settles finished delegated threads. No database is read for this.
+  - `worktreeCleanup` and `storageCleanup`: the sweep at start would remove worktrees, live ones too when the home has
+    its own `worktreesDirectory`.
+
+  A value the machine's policy locks (`/etc/t3code/policy.json`) wins over `settings.json`. The run stops here when it
+  locks a script with `runOnSettle`, `projectSettingsFolded` to anything but `true` (the settle scripts in the
+  database would count again), a worktree cleanup rule, or a handoff with a `command` that `roles` leaves on, and
+  when it cannot be read. The run also stops when the target cannot read the clone's `settings.json`, before the write
+  (an off value could hide the bad one) and after it (the server would use its defaults).
+
+  **Not switched off**, as no setting does it: at start T3 deletes the checkpoint refs (`refs/t3/...`) of threads the
+  copy has as deleted, in the real repositories. The live T3 does the same at its own start and every hour.
+
 - **R2**: `<fork t3> auth session list --json --base-dir <clone>`, with no server: a read-only command whose
   database layer migrates under the ownership lock. Timed: seconds, database growth, the migrations (the before
   report's `pendingMigrations`). A report after it must show exactly those applied and none pending (or it says no
@@ -703,8 +733,8 @@ and nothing else from the environment, and dies with the run (`PR_SET_PDEATHSIG`
   preflight on the migrated clone says `blocked` (`ready` when there were no migrations; its reason is journalled);
   `coldcopy.restore` puts the copy back into the clone and the old build's preflight says `ready`.
 
-Apart from its fork features, the clone keeps `settings.json` as it is (R5 checks it is unchanged from then on),
-so the R3 server reads the live provider settings: the provider program paths and homes (`binaryPath`, `homePath`)
+Apart from its fork features and what is always off, the clone keeps `settings.json` as it is (R5 checks it is
+unchanged from then on), so the R3 server reads the live provider settings: the provider program paths and homes (`binaryPath`, `homePath`)
 and any trace address. Its provider status checks may start those provider programs against the live provider
 homes (a login refresh, for example) and send traces to the same collector. No T3 data of the live home is reached.
 
@@ -728,10 +758,15 @@ reusing one half-migrated. A run that needs settling still blocks it.
 | Python older than 3.11                                    | Refused before any step; an old rehearsal folder is kept                      |
 | `--copy` inside the rehearsal folder, or a link into it   | Refused before any step: the clone step would remove it                       |
 | R2 left migrations pending                                | The run fails before R3: the server would migrate unmeasured                  |
+| No fork feature on, or no `settings.json`                 | What is always off is still written, in a file made for it when there is none |
+| A policy locks on a settle script, cleanup or command     | The run fails before R2, naming the setting: no server starts                 |
+| The target cannot read the copy's `settings.json`         | The run fails before R2, naming the value; the clone's file is left as it was |
+| An older home, its scripts still in the database          | `projectSettingsFolded` is written, so the clone reads none of them           |
 | A fork feature on in the copy                             | Switched off in the clone's `settings.json` only, named in the facts          |
-| A feature still on after that (the machine's policy)      | The run fails before R2, naming where it is on: no server starts              |
-| Features on and the copy's `settings.json` not plain JSON | The run fails before R2: the kit cannot clear them; nothing ran on the clone  |
-| Killed while it clears them                               | Nothing to settle; the next run clones afresh and clears them again           |
+| A fork feature on by default, no key or no file           | Its off value is added to the clone's `settings.json` (made when missing)     |
+| A feature still on after that (policy, a newer feature)   | The run fails before R2, naming where it is on: no server starts              |
+| The copy's `settings.json` not plain JSON, all off or not | The run fails before R2 (comments, an empty file too); nothing ran on it      |
+| Killed while it switches them off                         | Nothing to settle; the next run clones afresh and switches them off again     |
 | A server still holds an old rehearsal home                | Refused before any step; stop it (its pid is in that home's runtime record)   |
 | `t3-rehearsal` without the mark, or a link                | Refused; never removed                                                        |
 | Live home by a link or bind path, or bound in a clone     | Refused (real path; file ids both ways and inside) before any removal         |
