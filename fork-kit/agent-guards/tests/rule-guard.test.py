@@ -3,7 +3,7 @@
 when broken once, #1220): a CI-skip marker in a commit message, `git stash` in a shared worktree, a T3 CLI that is not
 the running server's, a write to the upstream repo, a whole-repo knip or test run, an unquoted heredoc with backticks,
 a PR merged or its branch updated with gh, a recursive rm of a path with an unguarded variable, reading a secrets or
-key file (Bash, and the Read and Grep tools; #870).
+key file (Bash, and the Read and Grep tools; #870), a new issue without its labels (#1255).
 The guard is loaded with no machine file (the defaults: no upstream repo, no T3 binary) and, in Configured, with one.
 The real git runs in temporary repositories (no network). Its settings entry is tested in wiring.test.py; the fast
 path in fast.test.py.
@@ -1141,6 +1141,94 @@ class TestJobs(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(g.decide(cmd, self.tmp), cmd)
         fx.use_machine(fx.NO_MACHINE)
+
+
+class IssueLabels(unittest.TestCase):
+    """#1255: `gh issue create` for a repo of ruleGuard.issueLabels needs a label of each prefix. gh is a stand-in on
+    PATH that lists the labels in labels.json (no file: it fails) and writes down its calls."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='rule-guard-labels-')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(fx.use_machine, fx.NO_MACHINE)
+        gh = os.path.join(self.tmp, 'gh')
+        with open(gh, 'w') as f:
+            f.write(f'#!/bin/sh\necho "$*" >> {self.tmp}/calls\nexec cat {self.tmp}/labels.json\n')
+        os.chmod(gh, 0o755)
+        env = mock.patch.dict(os.environ, {'PATH': f'{self.tmp}:{os.environ["PATH"]}'})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('GH_REPO', None)
+        self.labels('type:bug', 'type:ops', 'size:small', 'size:big', 'area:ci', 'question')
+        self.g = self.load({'issueLabels': {FORK: ['type:', 'size:', 'area:']}})
+
+    def load(self, part):
+        return fx.load_hook('rule-guard', fx.machine_file(self.tmp, {'ruleGuard': part}))
+
+    def labels(self, *names):
+        with open(os.path.join(self.tmp, 'labels.json'), 'w') as f:
+            json.dump([{'name': n} for n in names], f)
+
+    def calls(self):
+        try:
+            with open(os.path.join(self.tmp, 'calls')) as f:
+                return f.read().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def test_a_missing_group_is_refused_with_the_labels_to_pick_from(self):
+        why = self.g.decide(f'gh issue create -R {FORK} -t x -b y --label type:bug')
+        self.assertIn('has no `size:` and no `area:` label', why)
+        self.assertIn('one of: size:big, size:small\n', why)
+        self.assertIn('one of: area:ci\n', why)
+        self.assertNotIn('type:ops', why)   # that group is there
+        self.assertIn('checklist item', why)
+        for cmd in (f'gh issue new --repo={FORK.upper()} -t x', f'gh -R {FORK} issue create -t x',
+                    f'GH_REPO={FORK} gh issue create -t x', f'gh issue create -R https://github.com/{FORK} -t x',
+                    f'gh issue create -R {FORK} -t --label -b type:bug,size:small,area:ci',   # a title and a body
+                    f'gh issue create -R {FORK} -t "$T" -b "$(cat body.md)" -l question'):
+            with self.subTest(cmd=cmd):
+                self.assertIn('issueLabels', self.g.decide(cmd) or '')
+
+    def test_one_of_each_group_passes_in_every_spelling_without_asking_gh(self):
+        for labels in ('--label type:bug,size:small,area:ci', '-l type:bug -l size:small --label=area:ci',
+                       '-ltype:bug -l=Size:Small --label "area:ci, question"'):
+            with self.subTest(labels=labels):
+                self.assertIsNone(self.g.decide(f'gh issue create -R {FORK} -t x {labels}'))
+        self.assertEqual(self.calls(), [])
+
+    def test_what_it_cannot_tell_passes_without_asking_gh(self):
+        for cmd in ('gh issue create -t x', f'gh issue create -R {UP} -t x', 'gh issue create -R "$REPO" -t x',
+                    f'gh issue create -R {FORK} -t x --label "$LABELS"', f'gh issue create -R {FORK} "${{args[@]}}"',
+                    f'echo type:bug | xargs gh issue create -R {FORK} -t x -l', f'gh issue create -R {FORK} --web',
+                    f'gh issue create -wR {FORK}', f'gh issue create -R {FORK} -T bug.md -t x',
+                    f'gh issue create -R {FORK} --recover f', f'gh issue create -R {FORK} --help',
+                    f'gh issue comment 5 -R {FORK} -b x', f'gh pr create -R {FORK} -t x',
+                    f'echo "gh issue create -R {FORK} -t x"'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd))
+        self.assertEqual(self.calls(), [])
+
+    def test_a_repo_without_such_labels_or_whose_labels_cannot_be_read_passes(self):
+        cmd = f'gh issue create -R {FORK} -t x'
+        self.labels('type:bug', 'question')   # only one of the groups exists yet: only that one is asked for
+        self.assertIn('has no `type:` label', self.g.decide(cmd))
+        self.labels('question')
+        self.assertIsNone(self.g.decide(cmd))
+        os.remove(os.path.join(self.tmp, 'labels.json'))   # gh fails (no network, no access)
+        self.assertIsNone(self.g.decide(cmd))
+        self.assertEqual(self.calls(), [f'label list --repo={FORK} --limit 1000 --json name'] * 3)
+
+    def test_no_config_an_old_one_a_wrong_type_and_off_change_nothing(self):
+        for part, problem in (({}, False), ({'upstreamRepos': [UP]}, False), ({'issueLabels': [FORK]}, True),
+                              ({'issueLabels': {FORK: 'type:'}}, True), ({'issueLabels': {'x': ['type:']}}, True),
+                              ({'issueLabels': {FORK: ['type:']}, 'off': ['issueLabels']}, False)):
+            with self.subTest(part=part):
+                g = self.load(part)
+                self.assertEqual(bool(g.SETTINGS_PROBLEM), problem)
+                self.assertIsNone(g.decide(f'gh issue create -R {FORK} -t x'))
+                self.assertIsNotNone(g.decide('git stash'))   # the other rules stay
+        self.assertEqual(self.calls(), [])
 
 
 class Hook(unittest.TestCase):
