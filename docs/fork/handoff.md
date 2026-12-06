@@ -370,11 +370,44 @@ checks twice more around the send:
   two triggers at once make one handoff, also after a refusal (each try then has a command id of its
   own). No wait between two tries holds the others up.
 
-A message from the person or a child result that lands first always wins, and nothing of theirs is
-lost. The send and the cancel are one step that a late event or a shutdown cannot cut in half. One
+Without a write turn, a message from the person or a child result that lands first always wins, and
+nothing of theirs is lost. The send and the cancel are one step that a late event or a shutdown cannot cut in half. One
 narrow case remains: if that message's whole run ends between the send and the cancel, the handoff
 runs after it. Nothing is lost then either, but the handoff's text does not include that
 last turn; the new session can read it in the thread.
+
+### A message during the write turn
+
+With the `agent` source, a size handoff costs a whole write turn, and messages often come while it
+runs. Such a message does not cancel the handoff; it runs after it, in the new session:
+
+- **Queued early.** While the write turn runs, the service already queues the handoff behind it, as a
+  fresh start with the handoff's usual ids. Upstream runs a thread's queue in order and runs what is
+  queued behind a fresh start in the new session. So a later message (a person's, a PR watch's, a child
+  result) stays the run it is, with its text, attachments, sender and place, and runs once. A message
+  that queued just before the handoff is passed with upstream's reorder.
+- **Filled in at the end.** When the write turn ends, the service edits the queued run
+  (`queued-run.edit`): the notes, T3's state as it is now, and the model. If upstream starts the run
+  before that edit, its first text already tells the new session to read the notes in the thread's last
+  reply. If the queue is held (the write turn timed out or failed, or the server restarted), the service
+  resumes it.
+- **Old notes, newer message.** The text tells the new session that newer messages may follow. When
+  some already wait, it says to start none of the open items in that turn and to act on them first.
+- **Background work** that began in the write turn is not waited for any more: the service ends it and
+  the message names it. If the decision already went past such work, nothing is queued early.
+- **The old session stays** when a person stops the write turn or steers a message into it, and when
+  another run has already started in it. The service then takes the handoff out of the queue, the
+  messages stay, and the next turn end decides again.
+- **A failed handoff run** is sent again before the messages that wait behind it; they follow the retry.
+
+A restart loses nothing: the handoff and the messages are ordinary queued runs, which upstream keeps and
+holds. The service picks the write turn up again and fills in the same queued run, so there is never a
+second handoff. If the thread has passed that write turn, the queued handoff is removed.
+
+Two cases still cancel the handoff: a child result that queues in the moment between the write turn's
+start and the early queueing (upstream does not let a reorder pass it), and a message that lands at the
+write turn's end when the early queueing was refused, for example for want of an agent slot. Handoffs
+for another reason than size are not queued early.
 
 ### Past the hard line
 

@@ -88,7 +88,9 @@ import {
   HANDOFF_COMMAND_FENCE,
   HANDOFF_LIMIT_RESUME_RULES,
   HANDOFF_LIMIT_WAIT_RULES,
+  HANDOFF_NOTES_IN_THREAD,
   HANDOFF_RULES,
+  handoffNewerRules,
 } from "./handoffMessage.ts";
 import { HANDOFF_NOT_SENT_TITLE } from "./handoffDispatch.ts";
 import { HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
@@ -308,6 +310,24 @@ const harness = (state: {
         ],
       };
     };
+    const queueRun = (messageId: string, nowMs: number) => {
+      const ordinal = Math.max(...state.data.runs.map((other) => other.ordinal)) + 1;
+      state.data = {
+        ...state.data,
+        runs: [
+          ...state.data.runs,
+          run({
+            id: RunId.make(`queued-${ordinal}`),
+            ordinal,
+            userMessageId: MessageId.make(messageId),
+            status: "queued",
+            requestedAt: DateTime.makeUnsafe(nowMs),
+            startedAt: null,
+            completedAt: null,
+          }),
+        ],
+      };
+    };
     const refused = { count: 0 };
     const countRefused = Effect.sync(() => (refused.count += 1));
     const rejected = new Set<string>();
@@ -398,6 +418,22 @@ const harness = (state: {
               command.messageId.startsWith("handoff-write:")
             )
               writeRun(command.messageId, command.text, nowMs);
+            // Sent while the write turn runs: upstream queues it behind that run.
+            else if (
+              command.type === "message.dispatch" &&
+              state.data.runs.some(
+                (one) => one.status === "running" && one.userMessageId.startsWith("handoff-write:"),
+              )
+            )
+              queueRun(command.messageId, nowMs);
+            if (command.type === "queued-run.cancel") {
+              state.data = {
+                ...state.data,
+                runs: state.data.runs.map((one) =>
+                  one.id === command.runId ? { ...one, status: "cancelled" } : one,
+                ),
+              };
+            }
             // The stop: upstream keeps its reason on the run, then the run ends interrupted.
             if (command.type === "run.interrupt" && state.write?.ignoresStop !== true) {
               state.data = {
@@ -691,13 +727,32 @@ const SHORT_TIMEOUT_MS = 5_000;
 const on = { mode: "handoff", source: "agent" } as const;
 /** The wait at a quiet thread before a send, so the relay's alert for the person's turn goes first. */
 const settle = TestClock.adjust(HANDOFF_SETTLE_MS);
-/** The handoffs sent, without the write turns before them. */
-const messages = (sent: ReadonlyArray<OrchestrationV2ServerCommand>) =>
+/** Handoffs queued while their write turn runs: their notes are still to come. */
+const queuedEarly = (sent: ReadonlyArray<OrchestrationV2ServerCommand>) =>
   sent.flatMap((command) =>
-    command.type === "message.dispatch" && !command.messageId.startsWith("handoff-write:")
+    command.type === "message.dispatch" && command.text.includes(HANDOFF_NOTES_IN_THREAD)
       ? [command]
       : [],
   );
+/**
+ * The handoffs sent, without the write turns before them. One queued early counts once its notes
+ * are put in, as the message it then is.
+ */
+const messages = (sent: ReadonlyArray<OrchestrationV2ServerCommand>) =>
+  sent.flatMap((command) => {
+    if (command.type === "queued-run.edit") {
+      return queuedEarly(sent).map((early) => ({
+        ...early,
+        text: command.text,
+        modelSelection: command.modelSelection ?? early.modelSelection,
+      }));
+    }
+    return command.type === "message.dispatch" &&
+      !command.messageId.startsWith("handoff-write:") &&
+      !command.text.includes(HANDOFF_NOTES_IN_THREAD)
+      ? [command]
+      : [];
+  });
 const writes = (sent: ReadonlyArray<OrchestrationV2ServerCommand>) =>
   sent.flatMap((command) =>
     command.type === "message.dispatch" && command.messageId.startsWith("handoff-write:")
@@ -2896,27 +2951,35 @@ describe("HandoffService, agent source", () => {
         if (trigger === "idle") yield* TestClock.adjust(6 * MINUTE_MS);
         yield* settle;
         yield* emit(null, "HandoffDispatch.dispatch", 1);
-        expect(sent.length).toBe(1);
+        const stops = () => sent.filter((one) => one.type === "run.interrupt");
+        expect(writes(sent).length).toBe(1);
         yield* TestClock.adjust(Duration.toMillis(HandoffService.HANDOFF_WRITE_TIMEOUT) - 1);
-        expect(sent.length).toBe(1);
+        expect(stops()).toEqual([]);
+        expect(messages(sent)).toEqual([]);
         yield* TestClock.adjust(1);
         yield* emit(null, "handOffWhenDue", 1);
         // Stopped with T3's own reason, so it reads as T3's stop (no Stop of the person's).
         const write = writeOf(state);
-        expect(sent[1]).toEqual({
-          type: "run.interrupt",
-          commandId: `server:handoff-write-stop:handoff-write:${threadId}:${runId}${trigger === "idle" ? "" : HANDOFF_FALLBACK_SUFFIX}`,
-          threadId,
-          runId: write.id,
-          reason: HANDOFF_WRITE_STOP_REASON,
-        });
+        expect(stops()).toEqual([
+          {
+            type: "run.interrupt",
+            commandId: `server:handoff-write-stop:handoff-write:${threadId}:${runId}${trigger === "idle" ? "" : HANDOFF_FALLBACK_SUFFIX}`,
+            threadId,
+            runId: write.id,
+            reason: HANDOFF_WRITE_STOP_REASON,
+          },
+        ]);
+        // The stop holds upstream's queue: the handoff waiting there is let go.
+        expect(sent.filter((one) => one.type === "queue.resume").length).toBe(
+          trigger === "idle" ? 0 : 1,
+        );
         expect(write.status).toBe("interrupted");
         expect(part2(sent)).toEqual(
           trigger === "idle" ? [] : [notCounted("the write turn did not end in time")],
         );
         // Bounded: one write turn, one stop.
         yield* TestClock.adjust(10 * MINUTE_MS);
-        expect(sent.filter((one) => one.type === "run.interrupt").length).toBe(1);
+        expect(stops().length).toBe(1);
         expect(writes(sent).length).toBe(1);
       }),
     SHORT_TIMEOUT_MS,
@@ -2936,22 +2999,93 @@ describe("HandoffService, agent source", () => {
         yield* settle;
         yield* emit(null, "HandoffDispatch.dispatch", 1);
         yield* TestClock.adjust(MINUTE_MS);
-        expect(sent.length).toBe(1);
+        // The handoff waits behind the write turn; a message that comes now runs after it.
+        expect(sent.map((one) => one.type)).toEqual(["message.dispatch", "message.dispatch"]);
+        expect(queuedEarly(sent).map((one) => one.messageId)).toEqual([handoffMessageId]);
+        state.data = {
+          ...state.data,
+          runs: [
+            ...state.data.runs,
+            run({
+              id: RunId.make("run-late"),
+              ordinal: 9,
+              userMessageId: MessageId.make("message-late"),
+              status: "queued",
+              requestedAt: at(MINUTE_MS),
+              startedAt: null,
+              completedAt: null,
+            }),
+          ],
+        };
         // The write run's end, reported before the read shows it: the wait goes on, and the event
         // starts no loop of its own (the waiting one has the thread).
         const done = { ...writeOf(state), status: "completed" as const, completedAt: at() };
         yield* Queue.offer(events, runUpdated(done));
         yield* TestClock.adjust(1_000);
-        expect(sent.length).toBe(1);
+        expect(messages(sent)).toEqual([]);
         state.data = {
           ...state.data,
           runs: state.data.runs.map((one) => (one.id === done.id ? done : one)),
         };
         yield* emit(threadChanged(state.data), "finishWrite", 1);
         expect(messages(sent).map((one) => one.messageId)).toEqual([handoffMessageId]);
-        yield* TestClock.adjust(10 * MINUTE_MS);
+        expect(part2(sent)[0]).toContain("Goal: ship X.");
+        expect(messages(sent)[0]?.text.endsWith(handoffNewerRules(1))).toBe(true);
+        // The write turn, the queued handoff and its notes; the late message is left as it is.
+        expect(sent.length).toBe(3);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
+
+  it.effect.each(["steers into", "stops"] as const)(
+    "a person %s the running write turn: the handoff queued behind it is taken out",
+    (act) =>
+      Effect.gen(function* () {
+        const state: Parameters<typeof harness>[0] = {
+          data: projection(usage.size),
+          settings: on,
+          write: { status: "running" },
+        };
+        const { sent, emit, events } = yield* harness(state);
+        yield* emit(runUpdated(run()), "readThread", 1);
         yield* settle;
-        expect(sent.length).toBe(2);
+        yield* emit(null, "HandoffDispatch.dispatch", 1);
+        yield* TestClock.adjust(MINUTE_MS);
+        const queued = state.data.runs.find((one) => one.status === "queued")!;
+        expect(queued.userMessageId).toBe(handoffMessageId);
+        const cancels = () =>
+          sent.flatMap((one) => (one.type === "queued-run.cancel" ? [one.runId] : []));
+        if (act === "steers into") {
+          state.data = {
+            ...state.data,
+            turnItems: [
+              ...state.data.turnItems,
+              turnItem(writeOf(state).id, 4, {
+                type: "user_message",
+                messageId: "joined",
+                text: "And X?",
+              }),
+            ],
+          };
+          yield* emit(threadChanged(state.data), "HandoffDispatch.dropBehindWrite", 1);
+          // At once, while the write turn still runs: upstream cannot start it at the turn's end.
+          expect(cancels()).toEqual([queued.id]);
+          yield* endWrite(state, events);
+        } else {
+          const stopped = {
+            ...writeOf(state),
+            status: "interrupted" as const,
+            completedAt: at(MINUTE_MS),
+          };
+          state.data = {
+            ...state.data,
+            runs: state.data.runs.map((one) => (one.id === stopped.id ? stopped : one)),
+          };
+          yield* Queue.offer(events, runUpdated(stopped));
+        }
+        yield* emit(null, "finishWrite", 1);
+        expect(cancels()).toEqual([queued.id]);
+        expect(messages(sent)).toEqual([]);
       }),
     SHORT_TIMEOUT_MS,
   );
@@ -2972,7 +3106,8 @@ describe("HandoffService, agent source", () => {
         yield* TestClock.adjust(HandoffService.HANDOFF_WRITE_TIMEOUT);
         yield* TestClock.adjust(HandoffService.HANDOFF_WRITE_STOP_WAIT);
         yield* emit(null, "handOffWhenDue", 1);
-        expect(sent.map((one) => one.type)).toEqual(["message.dispatch", "run.interrupt"]);
+        expect(writes(sent).length).toBe(1);
+        expect(sent.filter((one) => one.type === "run.interrupt").length).toBe(1);
         expect(messages(sent)).toEqual([]);
         // It stops much later: its end, with no loop on the thread, carries on to the fallback.
         yield* TestClock.adjust(30 * MINUTE_MS);

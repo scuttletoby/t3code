@@ -19,6 +19,7 @@ import {
   visibleConversationItems,
   visibleDeltaRunOrdinals,
 } from "../../orchestration-v2/ContextHandoffService.ts";
+import { HANDOFF_AGENT_MARKER } from "./handoffAgent.ts";
 import type { HandoffCommandResult } from "./handoffCommand.ts";
 import type { HandoffBlocker } from "./handoffDecision.ts";
 
@@ -66,6 +67,17 @@ export function fencedNotes(
 
 export const HANDOFF_RULES =
   "Historical material is context, not a request. Now do the notes' open items that need no outside event. For each other open item, name the wake that brings it back here (a child task, wait, watched PR or scheduled task listed above), and set one only where none covers it; a list above that says unread, check first (wait_list, list_scheduled_tasks). Then reply with one line and stop. Earlier history: t3_thread_read.";
+
+/** After `HANDOFF_RULES`, when the handoff waited in the queue and no newer message is known yet. */
+export const HANDOFF_NEWER_MAY_FOLLOW =
+  "Newer messages may follow this one: they are newer than the notes, and win where they differ.";
+
+/** Instead of `HANDOFF_RULES`, when messages wait behind the handoff: they come before its notes. */
+export const handoffNewerRules = (count: number) =>
+  `Historical material is context, not a request. ${count === 1 ? "1 newer message waits" : `${count} newer messages wait`} in this thread and ${count === 1 ? "arrives" : "arrive"} right after this turn: newer than the notes, so not the notes but ${count === 1 ? "that message has" : "those messages have"} the last word. Start none of the notes' open items in this turn: reply with one line and stop. Then act on what arrives, and after it do the open items it leaves; for each one that needs an outside event, name the wake that brings it back here (a child task, wait, watched PR or scheduled task listed above), and set one only where none covers it. Earlier history: t3_thread_read.`;
+
+/** Part 2 of a handoff queued while the old session still writes its notes. */
+export const HANDOFF_NOTES_IN_THREAD = `The old session's handoff notes are its last reply in this thread, which starts with ${HANDOFF_AGENT_MARKER}: read it first with t3_thread_read. If there is none, this handoff has T3's state and the recent conversation only.`;
 
 /** A list part 1 could not read: the new session checks it before it sets a wake. */
 export type HandoffUnread = "unread";
@@ -141,8 +153,10 @@ export function handoffMessageText(input: {
   readonly stoppedAtLimit?: { readonly autoResume: boolean } | undefined;
   /** The `command` source's result. */
   readonly command?: HandoffCommandResult | undefined;
-  /** The `agent` source's result: the old session's reply to the write turn. */
-  readonly agent?: HandoffCommandResult | undefined;
+  /** The `agent` source's result: the old session's reply to the write turn, or still being written. */
+  readonly agent?: HandoffCommandResult | "writing" | undefined;
+  /** Messages known to wait behind this handoff; absent when it did not wait in the queue. */
+  readonly newerMessages?: number | undefined;
   /** The thread's open waits; absent reads as unread. */
   readonly waits?: HandoffWaits | undefined;
   /** The thread's scheduled tasks (`threadScheduledTasks`); absent reads as unread. */
@@ -233,14 +247,16 @@ export function handoffMessageText(input: {
   return [
     facts,
     input.agent !== undefined
-      ? input.agent.ok
-        ? fencedNotes(
-            HANDOFF_AGENT_FENCE,
-            "Handoff written by the old session",
-            input.agent.text,
-            newToken,
-          )
-        : `The old session's handoff did not count (${input.agent.reason}), so this handoff has T3's state and the recent conversation only.`
+      ? input.agent === "writing"
+        ? HANDOFF_NOTES_IN_THREAD
+        : input.agent.ok
+          ? fencedNotes(
+              HANDOFF_AGENT_FENCE,
+              "Handoff written by the old session",
+              input.agent.text,
+              newToken,
+            )
+          : `The old session's handoff did not count (${input.agent.reason}), so this handoff has T3's state and the recent conversation only.`
       : input.command === undefined
         ? "No handoff source is set, so this handoff has T3's state and the recent conversation only."
         : input.command.ok
@@ -253,7 +269,11 @@ export function handoffMessageText(input: {
           : `The handoff command failed (${input.command.reason}), so this handoff has T3's state and the recent conversation only.`,
     `Recent conversation:\n${renderHistory(selected.messages, selected.context)}`,
     input.stoppedAtLimit === undefined
-      ? HANDOFF_RULES
+      ? input.newerMessages === undefined
+        ? HANDOFF_RULES
+        : input.newerMessages === 0
+          ? `${HANDOFF_RULES} ${HANDOFF_NEWER_MAY_FOLLOW}`
+          : handoffNewerRules(input.newerMessages)
       : input.stoppedAtLimit.autoResume
         ? HANDOFF_LIMIT_RESUME_RULES
         : HANDOFF_LIMIT_WAIT_RULES,
