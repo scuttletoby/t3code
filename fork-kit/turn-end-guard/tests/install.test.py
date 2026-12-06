@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common', 'tests'))
 import install_fixture as fx  # noqa: E402
 
 DROP_IN = '/etc/claude-code/managed-settings.d/turn-end-guard.json'
+UNITS = ('/etc/systemd/user/turn-end-guard-watchdog.service', '/etc/systemd/user/turn-end-guard-watchdog.timer')
 
 
 class Install(fx.FakeHost):
@@ -71,6 +72,25 @@ class Install(fx.FakeHost):
         self.assertIn('was not written by this kit', err)
         with open(self.path(DROP_IN)) as f:
             self.assertIn('"env"', f.read())
+
+    def test_settings_write_the_watchdog_units_and_no_settings_removes_them(self):
+        code, out, err = self.install('--settings')
+        self.assertEqual(code, 0, err)
+        self.assertIn('systemctl --user enable --now turn-end-guard-watchdog.timer', out)
+        with open(self.path(UNITS[0])) as f:
+            self.assertIn('ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/turn-end-guard/current/bin/'
+                          'turn-end-guard watchdog', f.read())
+        self.assertTrue(os.path.isfile(self.path(UNITS[1])))
+        self.assertEqual(self.run_main('self-check')[0], 0)
+        self.assertEqual(self.install('--no-settings')[0], 0)
+        for unit in UNITS:
+            self.assertFalse(os.path.lexists(self.path(unit)), unit)
+        with open(self.path(UNITS[1]), 'w') as f:                  # someone else's timer of that name
+            f.write('[Timer]\n')
+        code, _, err = self.install('--settings')
+        self.assertEqual(code, 1)
+        self.assertIn(f'{UNITS[1]} exists and was not written by this kit', err)
+        self.assertIsNone(self.drop_in(), 'the hook is not wired without its watchdog')
 
     def test_every_stop_half_way_then_run_again(self):
         for step in self.m.STEPS:
