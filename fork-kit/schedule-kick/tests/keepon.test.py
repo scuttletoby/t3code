@@ -5,13 +5,15 @@ No root, no systemd, no network.
   python3 -I -B fork-kit/schedule-kick/tests/keepon.test.py
 
 The rules: only the named workflows, only from the off states it knows, never a switch-off (the client has no such
-call); one list call per entry a pass. The state question: runs again (on: no call; two passes at once: the second
-does nothing), stops half-way (turned on, state not written: the next pass finds it on), old, broken or empty state
-(read as empty), a target that is gone or in a state it does not know (error, alert at most once an hour), and API
-errors (error and alert; a rate limit pauses). `every` entries (class Every): each workflow but the ones `off`
-names (without case; a stale name is a warning), a first pass that only reports, `--accept`, at most maxPerPass a
-pass, the owner told of a first re-enable (a failed send or a stop half-way tells next pass; broken state is a
-first pass again), a full page refused, and the config's reasons.
+call); one list call per entry a pass, with the last answer's ETag (a 304 reuses its rows), fewer while the list stays
+unchanged (30 s, 60 s, ... maxBackoffSeconds) and every pass again after any change, enable, error, config change or
+`--accept`. The state question: runs again (on: no call; two passes at once: the second does nothing), stops half-way
+(turned on, state not written: the next pass finds it on), old, broken or empty state (read as empty; a broken or
+missing `lists` record is a full call without an ETag), a target that is gone or in a state it does not know (error,
+alert at most once an hour), and API errors (error and alert; a rate limit pauses). `every` entries (class Every):
+each workflow but the ones `off` names (without case; a stale name is a warning), a first pass that only reports,
+`--accept`, at most maxPerPass a pass, the owner told of a first re-enable (a failed send or a stop half-way tells
+next pass; broken state is a first pass again), a full page refused, and the config's reasons.
 RedCheck breaks each rule in a copy of lib/schedulekick/ and shows
 its test then fails.
 """
@@ -100,13 +102,59 @@ class KeepOn(unittest.TestCase):
         for name in ('github.py', 'keepon.py', 'heads.py', 'kick.py'):
             with open(os.path.join(LIB, 'schedulekick', name)) as f:
                 code = f.read()
-            self.assertIsNone(re.search(r"/disable\b|'disable'|workflow disable", code), name)
+            self.assertIsNone(re.search(r"/disable\b|'disable'|workflow\s+disable", code), name)
 
     def test_one_list_call_per_entry_a_pass_and_nothing_when_all_are_on(self):
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
-        for _ in range(3):
-            self.assertEqual(self.keep_on()[0], 0)
-        self.assertEqual([c[0] for c in self.api.calls], ['workflows'] * 3)
+        for n in range(2):
+            self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15 * n))[0], 0)
+        self.assertEqual([c[0] for c in self.api.calls], ['workflows'] * 2)
+        self.assertEqual([c[2] is None for c in self.api.calls], [True, False])    # the second asks with the ETag
+        self.assertEqual(self.status()['targets'][f'{REPO} fork-tests.yml']['result'], 'on')    # the 304's rows
+
+    def test_an_unchanged_list_waits_longer_and_any_change_calls_every_pass_again(self):
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
+
+        def passes(start, end):
+            """A pass every 15 s; the seconds (from NOW) of the ones that made a list call."""
+            called = []
+            for t in range(start, end, 15):
+                before = len(self.api.calls)
+                code, out = self.keep_on(NOW + datetime.timedelta(seconds=t))
+                self.assertEqual(code, 0, out)
+                self.assertEqual(self.status()['targets'][f'{REPO} fork-follow.yml']['result'], 'on')
+                if any(c[0] == 'workflows' for c in self.api.calls[before:]):
+                    called.append(t)
+            return called
+        # first call, then 304s: waits of 30 s, then 60 s (maxBackoffSeconds' default) at most
+        self.assertEqual(passes(0, 180), [0, 15, 45, 105, 165])
+        self.api.workflow_rows[REPO][0]['state'] = 'disabled_manually'
+        # seen at the next due call (225), turned on; the changed list (240) and the first 304 (255) call each pass
+        self.assertEqual(passes(180, 300), [225, 240, 255, 285])
+        self.assertEqual(self.enables(), [1])
+        self.api.fail['workflows'] = github.ApiError('HTTP 502')     # an error: a call every pass until it is gone
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=345))[0], 1)
+        del self.api.fail['workflows']
+        self.assertEqual(passes(360, 420), [360, 390])
+        self.cfg.keep_on[0].workflows = ['fork-follow.yml']          # a config change: called at once, waits anew
+        self.assertEqual(passes(420, 435), [420])
+        self.cfg.auth = ('tokenFile', '/y')                          # another login: called at once too
+        self.assertEqual(passes(435, 450), [435])
+        self.cfg.keep_on[0].max_backoff = 0                          # 0: a call every pass
+        self.assertEqual(passes(450, 495), [450, 465, 480])
+
+    def test_a_call_without_the_etag_at_least_every_ten_minutes(self):
+        # should GitHub's ETag ever not change with a workflow's state, a 304 must not hide a switch-off for good
+        self.api.etag_ignores_state = True
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
+        self.assertEqual(self.keep_on()[0], 0)
+        self.api.workflow_rows[REPO][0]['state'] = 'disabled_manually'
+        for t in range(15, 675, 15):     # 304s (the same ETag) until the last full answer is 10 minutes old
+            self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=t))[0], 0)
+            if t < 600:
+                self.assertEqual(self.enables(), [], t)
+        self.assertEqual(self.enables(), [1])       # once: the call after an enable is a full one too
+        self.assertEqual(len([c for c in self.api.calls if c[0] == 'workflows' and c[2] is None]), 3)
 
     def test_runs_again_after_a_stop_half_way_finds_it_on(self):
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually', 'fork-follow': 'active'})}
@@ -138,6 +186,23 @@ class KeepOn(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn('starting from empty state', out)
         self.assertEqual(self.enables(), [1])
+        # a broken or older `lists` record (or none, as before ETags) is no record: a full call without an ETag
+        for record in ({'etag': 'W/"1"\r\nX-Injected: 1', 'rows': [], 'shape': '', 'wait': 60, 'next': None,
+                        'status': {}, 'warnings': []}, {'etag': 'W/"1"', 'rows': [{'id': 1}]}, 'old'):
+            with open(os.path.join(self.folder, 'keep-on.json'), 'w') as f:
+                json.dump({'version': 1, 'targets': {}, 'lists': {REPO: record}}, f)
+            self.assertEqual(self.keep_on()[0], 0)
+            self.assertEqual(self.api.calls[-1], ('workflows', REPO, None))
+        # a record whose cached status names another repository's target is no record: no stray status row
+        stray = {'other-owner/x fork-tests.yml': {'result': 'on', 'message': 'on'}}
+        record = {'etag': 'W/"1"', 'rows': [], 'wait': 60, 'next': github.iso(NOW + datetime.timedelta(seconds=30)),
+                  'fullAt': github.iso(NOW), 'status': stray, 'warnings': [],
+                  'shape': keepon._shape(self.cfg.keep_on[0], self.cfg.auth_for(REPO)[:2])}
+        with open(os.path.join(self.folder, 'keep-on.json'), 'w') as f:
+            json.dump({'version': 1, 'targets': {}, 'lists': {REPO: record}}, f)
+        self.assertEqual(self.keep_on()[0], 0)
+        self.assertEqual(self.api.calls[-1], ('workflows', REPO, None))
+        self.assertNotIn('other-owner/x fork-tests.yml', self.status()['targets'])
 
     def test_a_missing_target_is_an_error_with_one_alert_an_hour(self):
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active'})}
@@ -321,7 +386,7 @@ class Every(unittest.TestCase):
         # later passes: still held, no second message; one that goes off since the first pass is turned on
         self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15))[0], 0)
         self.api.workflow_rows[REPO][-1]['state'] = 'disabled_manually'
-        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=30))[0], 0)
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=45))[0], 0)  # held is quiet: 30 s wait
         self.assertEqual(self.enables(), [31])
         self.assertEqual(self.status()[f'{REPO} up07.yml']['result'], 'held')
         self.assertEqual(len(self.alerts), 2)                   # the held list once, the new re-enable once
@@ -536,7 +601,9 @@ class Every(unittest.TestCase):
                 json.dump({'version': 1, 'auth': {'tokenFile': token}, 'keepOn': [entry]}, f)
             return kick.load_config(path)
         got = load({'repo': REPO, 'every': True, 'off': {'ci.yml': 'upstream CI'}}).keep_on[0]
-        self.assertEqual((got.every, got.off, got.workflows, got.per_pass), (True, {'ci.yml': 'upstream CI'}, [], 3))
+        self.assertEqual((got.every, got.off, got.workflows, got.per_pass, got.max_backoff),
+                         (True, {'ci.yml': 'upstream CI'}, [], 3, 60))
+        self.assertEqual(load({'repo': REPO, 'workflows': ['a.yml'], 'maxBackoffSeconds': 0}).keep_on[0].max_backoff, 0)
         self.assertEqual(load({'repo': REPO, 'every': True, 'off': {}, 'maxPerPass': 8}).keep_on[0].per_pass, 8)
         self.assertFalse(load({'repo': REPO, 'workflows': ['a.yml']}).keep_on[0].every)
         for bad, why in (({'repo': REPO, 'every': True}, '.off must be an object'),
@@ -548,6 +615,7 @@ class Every(unittest.TestCase):
                          ({'repo': REPO, 'workflows': ['a.yml'], 'maxPerPass': 2}, 'maxPerPass goes with "every"'),
                          ({'repo': REPO, 'every': True, 'off': {}, 'maxPerPass': 0}, 'maxPerPass must be'),
                          ({'repo': REPO, 'every': True, 'off': {}, 'maxPerPass': True}, 'maxPerPass must be'),
+                         ({'repo': REPO, 'workflows': ['a.yml'], 'maxBackoffSeconds': 3601}, 'maxBackoffSeconds must'),
                          ({'repo': REPO, 'every': 'yes', 'off': {}}, 'every must be true or false')):
             with self.assertRaises(kick.ConfigError, msg=bad) as e:
                 load(bad)
@@ -582,7 +650,7 @@ class Clients(unittest.TestCase):
             body = self.body
 
             class R:
-                headers = {}
+                headers = {'etag': 'W/"e1"'}
 
                 def read(self, n):
                     return json.dumps(body).encode()
@@ -598,7 +666,19 @@ class Clients(unittest.TestCase):
         api = github.TokenApi('t')
         api.opener = self.Opener({'workflows': [{'id': 5, 'path': '.github/workflows/a.yml', 'state': 'active',
                                                  'name': 'A'}]})
-        self.assertEqual(api.workflows(REPO), [{'id': 5, 'path': '.github/workflows/a.yml', 'state': 'active'}])
+        self.assertEqual(api.workflows(REPO), ([{'id': 5, 'path': '.github/workflows/a.yml', 'state': 'active'}],
+                                               'W/"e1"'))
+
+        class NotModified:      # GitHub's 304 to If-None-Match: urllib raises it, the client answers (None, etag)
+            def open(self, req, timeout):
+                self.sent = req.get_header('If-none-match')
+                raise urllib.error.HTTPError(req.full_url, 304, 'Not Modified',
+                                             {'x-ratelimit-remaining': '4999'}, io.BytesIO(b''))
+        api.opener = NotModified()
+        self.assertEqual(api.workflows(REPO, etag='W/"e1"'), (None, 'W/"e1"'))
+        self.assertEqual((api.opener.sent, api.remaining), ('W/"e1"', 4999))
+        with self.assertRaises(github.ApiError):        # a 304 not asked for is an error
+            api.workflows(REPO)
         api.opener = self.Opener(None)
         api.enable(REPO, 5)
         self.assertEqual(api.opener.requests[0][:2], ('PUT', f'https://api.github.com/repos/{REPO}/actions/workflows/5/enable'))
@@ -709,6 +789,37 @@ class RedCheck(unittest.TestCase):
                                              'Every.test_a_list_error_names_the_whole_entry_and_alerts_once_an_hour'),
             'every: reasons': ('kick', 'if not isinstance(why, str) or not why.strip() or', 'if',
                                'Every.test_the_config_needs_the_off_list_and_a_reason_for_each'),
+            'a 304 is the answer asked for': ('github', 'if e.code == 304 and etag is not None:', 'if False:',
+                                              'Clients.test_token_api_lists_enables_and_asks_graphql'),
+            'the ETag is sent': ('keepon', "    return r['etag']", '    return None',
+                                 'KeepOn.test_one_list_call_per_entry_a_pass_and_nothing_when_all_are_on'),
+            'unchanged waits longer': ('keepon', 'if not _due(old, shape, entry, now):', 'if False:',
+                                       'KeepOn.test_an_unchanged_list_waits_longer_and_any_change_calls_every_'
+                                       'pass_again'),
+            'a change calls every pass': ('keepon', "wait * 2 if wait else 2 * STEP) if quiet else 0",
+                                          "wait * 2 if wait else 2 * STEP)",
+                                          'KeepOn.test_an_unchanged_list_waits_longer_and_any_change_calls_every_'
+                                          'pass_again'),
+            'an error calls every pass': ('keepon', "                old['wait'] = 0\n", '                pass\n',
+                                          'KeepOn.test_an_unchanged_list_waits_longer_and_any_change_calls_every_'
+                                          'pass_again'),
+            'a config change calls at once': ('keepon', "r['shape'] != shape or r['wait'] == 0",
+                                              "r['wait'] == 0",
+                                              'KeepOn.test_an_unchanged_list_waits_longer_and_any_change_calls_every_'
+                                              'pass_again'),
+            'accept calls at once': ('keepon', "state['lists'].pop(entry.repo.lower(), None)", 'None',
+                                     'Every.test_a_held_workflow_goes_by_off_or_by_the_owners_accept'),
+            'a bad record is no record': ('keepon', 'if _record(k, v) is not None}', '}',
+                                          'KeepOn.test_a_broken_state_file_reads_as_empty'),
+            'a cached status is its own': ('keepon', "or not all(k.startswith(f'{repo} ') for k in r['status'])", '',
+                                           'KeepOn.test_a_broken_state_file_reads_as_empty'),
+            'a login change calls at once': ('keepon', 'entry.per_pass, list(login)]', 'entry.per_pass]',
+                                             'KeepOn.test_an_unchanged_list_waits_longer_and_any_change_calls_every_'
+                                             'pass_again'),
+            'a full call after an enable': ('keepon', "        etag = None     # the rows predate", '        pass  #',
+                                            'KeepOn.test_a_call_without_the_etag_at_least_every_ten_minutes'),
+            'a full call every 10 minutes': ('keepon', "if r is None or r['fullAt'] is None or not", 'if False and not',
+                                             'KeepOn.test_a_call_without_the_etag_at_least_every_ten_minutes'),
             'status code kept': ('github', 'retry_after, e.code) from None', 'retry_after) from None',
                                  'Clients.test_token_api_keeps_the_status_of_a_refusal'),
         })
