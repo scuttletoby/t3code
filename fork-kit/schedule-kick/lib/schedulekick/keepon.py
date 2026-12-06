@@ -317,7 +317,7 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
     write_json(path, state)
     write_json(os.path.join(folder, 'keep-on-status.json'),
                {'version': VERSION, 'at': iso(now), 'ok': not failed, 'config': cfg.path, 'targets': status,
-                'warnings': warnings})
+                'warnings': warnings, 'auth': {e.repo: cfg.auth_for(e.repo)[2] for e in cfg.keep_on}})
     for t, field, label, text, done in outbox:     # the enables are on disk: now the messages
         last = t.get(field)
         if isinstance(last, str) and iso(now - ALERT_EVERY) < last <= iso(now):
