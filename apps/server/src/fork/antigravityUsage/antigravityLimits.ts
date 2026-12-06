@@ -244,7 +244,7 @@ export const makeAntigravityLimits = Effect.fn("ForkAntigravityLimits.make")(fun
     ),
     // After a usage-limit turn or a user's own refresh (`fresh`, which only upstream's read acts
     // on): upstream's own refresh, then a run unless one ran a minute ago.
-    refreshUsage: (options) =>
+    refreshUsage: (options?) =>
       (base.refreshUsage?.(options) ?? Effect.void).pipe(
         Effect.andThen(policy.enabled),
         Effect.flatMap((enabled) =>
