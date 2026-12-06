@@ -177,10 +177,14 @@ MANAGER_CONFS = ('/etc/systemd/system.conf.d/*.conf', '/run/systemd/system.conf.
                  '/usr/local/lib/systemd/system.conf.d/*.conf', '/usr/lib/systemd/system.conf.d/*.conf',
                  '/lib/systemd/system.conf.d/*.conf')
 JOB_STOP_TIMEOUTS = {'DefaultTimeoutStopSec': 'TimeoutStopSec', 'DefaultTimeoutAbortSec': 'TimeoutAbortSec'}
+# And its default OOM score (issue #1665 item 4): a job unit sets none of its own (the job raises its score itself,
+# OOM_RAISE in the launcher), so it starts at DefaultOOMScoreAdjust=. A negative one, set by root, is also the lowest
+# the job may set (the kernel's oom_score_adj_min), so a job could put itself below the host's own processes.
+OOM_DEFAULT = 'DefaultOOMScoreAdjust'
 # The sha256 of the launcher (fork-fleet-launch.sh) these walls ship with, whose start() gives every job unit its own
 # stop timeouts (launcher_shipped). The kit's one pin: fork-fleet-walls/wsl2 reads it from here (issue #365 item 2).
 # A changed launcher must change it (fork-fleet-walls.test.py checks it against the launcher in the repo).
-LAUNCHER_SHA256 = '3ec650a5f3f0f26e1a9c6504ff517646c294d21fc106767670380348c9a6cf39'
+LAUNCHER_SHA256 = '5e3714a59def40aaea83ac152d091f8a6c17b54330735b5432bcb5c38f420bdc'
 # Where systemd ends a line of a unit file, and what it strips as blank (its WHITESPACE; issue #226).
 UNIT_LINE_END = re.compile(r'\r\n|[\n\r\0]')
 UNIT_BLANKS = ' \t\n\r'
@@ -583,6 +587,12 @@ def endless(lines, keys):
     return [f'{k}={v}' for _, k, v in lines if k in keys and v and seconds(v) > STOP_MAX]
 
 
+def below_zero(lines):
+    """The OOM_DEFAULT these lines set below 0, or as no whole number (cannot tell): ['Key=value']. Every one counts,
+    not only the last (reading more can only report more). An empty one resets the default (0)."""
+    return [f'{k}={v}' for _, k, v in lines if k == OOM_DEFAULT and v and not re.fullmatch(r'\+?[0-9]+', v)]
+
+
 def file_lines(path, section=None):
     """unit_lines of a file under ROOT; one that cannot be read raises (cannot tell)."""
     with open(ROOT + path, encoding='utf-8', errors='replace') as f:
@@ -659,7 +669,8 @@ def job_units_wall():
     SystemCallFilter=, ...), an endless stop timeout, or a reset of IPAddressDeny= (reset_left), turns a wall off
     where the launcher cannot see it; so does a slice above them (SLICE_UNITS, SLICE_FOLDERS) that allows more than
     localhost, or sets another firewall of its own (SLICE_OPENS), and systemd's default stop timeout (MANAGER_MAIN,
-    MANAGER_CONFS) when endless and a loaded job unit sets none of its own (stop_defaults_used); an endless one of a
+    MANAGER_CONFS) when endless and a loaded job unit sets none of its own (stop_defaults_used), or its default OOM
+    score when below 0 (below_zero: a job unit sets none of its own); an endless one of a
     loaded unit's own too. The installed launcher must be the one these walls ship with (launcher_shipped), whose
     start() sets both of its own; any other launcher: cannot tell. A list counts only
     in the section systemd reads it in ([Service], [Slice]). A SYSTEMD_RUN or SYSTEMCTL (the launcher's `tools`, as
@@ -694,7 +705,8 @@ def job_units_wall():
             raise ValueError(f'{p} is there but is no file: systemd reads no config from it (remove it)')
     for path in [p for p in main if os.path.isfile(ROOT + p)] + sorted(
             {p[len(ROOT):] for t in MANAGER_CONFS for p in glob.glob(glob.escape(ROOT) + t) if os.path.isfile(p)}):
-        keys = endless(file_lines(path), used)
+        lines = file_lines(path)
+        keys = endless(lines, used) + below_zero(lines)
         if keys:
             bad.append(f'{path} sets {", ".join(keys[:2])} for every unit, the job units among them')
     tools = [line.split(' ', 1) for line in ask('tools', 'to say what it starts job units with')]

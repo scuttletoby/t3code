@@ -379,7 +379,8 @@ def made_by_the_sync(cfg, sha, run=subprocess.run):
     author, files, a branch or pull request upstream) makes or removes one. And a tag only ever sends a run to
     GitHub-hosted runners, so the worst a stray tag does is that. Read anonymously (the job hook has no token), from
     / so git never reads a checkout's .git/config (actions/checkout keeps the job's token there); any doubt (no full
-    sha, git failing, a timeout) refuses."""
+    sha, git failing, a timeout) refuses. Such a refusal is final where it is made: `route` sends the whole run
+    GitHub-hosted and the gate kills the job; only the dispatcher asks again, on its next pass."""
     if 'upstream_sync' not in cfg:
         return None   # this repository has no upstream sync
     if not (isinstance(sha, str) and SHA.fullmatch(sha)):
@@ -400,19 +401,24 @@ def made_by_the_sync(cfg, sha, run=subprocess.run):
     if got.returncode == 0:
         return (f'commit {sha[:12]} was pushed by the upstream sync (tag {ref}): upstream code runs on '
                 'GitHub-hosted runners only')
-    said = first_line(got.stderr)
+    said = first_line(got.stderr, prefer=('fatal:', 'error:'))
     return (f'whether the upstream sync made {sha[:12]} cannot be told (git ls-remote exit {got.returncode}'
             f'{": " + said if said else ""})')
 
 
-def first_line(text, limit=200):
+def first_line(text, limit=200, prefer=()):
     """The first non-empty line of a tool's output, printable characters only and at most `limit` long, for a log
-    line: never more than one line, so it cannot add a line (a workflow command) of its own."""
-    for line in (text or '').splitlines():
-        line = ''.join(c for c in line if c.isprintable()).strip()
-        if line:
-            return line[:limit]
-    return ''
+    line: never more than one line, so it cannot add a line (a workflow command) of its own. With `prefer`, the first
+    line that starts with one of those words comes first (git's `fatal:` after a `warning:` line), else the first."""
+    lines = [x for x in (''.join(c for c in line if c.isprintable()).strip() for line in (text or '').splitlines())
+             if x]
+    return next((x for x in lines if x.startswith(prefer)), lines[0] if lines else '')[:limit]
+
+
+def command_text(text):
+    """text for the message of a workflow command (::error::, ::notice::): the runner reads %25, %0D and %0A in it as
+    %, a carriage return and a line break, so a % written as it is (one from git's stderr, say) is escaped first."""
+    return text.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
 
 
 def facts_of_run(run):
@@ -489,7 +495,7 @@ def worker_above(pid=None, proc='/proc'):
 
 def stop_job(why, kill=os.kill, find=worker_above, pause=time.sleep):
     """Refuse the job for good: an exit code alone would let the job's `if: always()` steps run."""
-    say(f'::error::fork-fleet: this job may not run on a fleet runner: {why} (.github/fork-fleet.md)')
+    say(f'::error::fork-fleet: this job may not run on a fleet runner: {command_text(why)} (.github/fork-fleet.md)')
     pid = find()
     if pid is None:
         say(f'::error::fork-fleet: no {WORKER} above this hook, so the job cannot be stopped: failing the hook')
@@ -683,7 +689,7 @@ def route_all(cfg, env, event, mode_value, gates, now=time.time, nonce=None, att
         return mode, out, spare
     why = refused(cfg, env, event)
     if why:
-        say(f'::notice::fork-fleet: {there} for every job: {why} (only trusted runs may use the fleet; '
+        say(f'::notice::fork-fleet: {there} for every job: {command_text(why)} (only trusted runs may use the fleet; '
             + (f'never a self-hosted runner for them, in any mode: {hosted})' if hosted else
                'a run of this repository, and the config has no GitHub-hosted runner)'))
         return mode, out, spare

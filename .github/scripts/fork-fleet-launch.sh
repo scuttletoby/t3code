@@ -1524,7 +1524,8 @@ template_ok() {
 # ever set (the kernel's oom_score_adj_min), so a job could not run a test of code that sets a lower score of its own
 # (an agent's 300, issue #1635). A score a process raises itself leaves that minimum alone. The job may lower it again:
 # only this repository's own code runs here, and earlyoom stays. A write that fails (the score already held higher by
-# root, say) leaves the score as it is: the job runs anyway, with one line said.
+# root, say) leaves the score as it is: the job runs anyway, with one line said on its stderr, which goes to the unit's
+# journal (journalctl -u fork-fleet-<name>), not to the job's log on GitHub: the runner has not started yet.
 # shellcheck disable=SC2016 # expands in the job's own bash, not here
 OOM_RAISE='{ echo "$1" >/proc/self/oom_score_adj; } 2>/dev/null || echo "fork-fleet: could not set the job oom_score_adj to $1: it runs with $(cat /proc/self/oom_score_adj)" >&2; shift; exec "$@"'
 
@@ -1533,7 +1534,9 @@ OOM_RAISE='{ echo "$1" >/proc/self/oom_score_adj; } 2>/dev/null || echo "fork-fl
 # ended (as --collect); a lane job's stays, failed, until lane-result has read how it ended.
 start() {
   local wait code bad left why
-  # Type=exec: systemd-run returns once run.sh started, so the environment file has been read and can go.
+  # Type=exec: systemd-run returns once the unit's /bin/bash (OOM_RAISE) started, so the environment file has been
+  # read and can go. That bash then execs the job's command: one that cannot be run (run.sh gone or not executable)
+  # ends the started unit with exit 126 or 127, not a refused start here.
   # ProtectSystem=strict: the job writes its copy and its own memory file systems, nothing else.
   # Stop timeouts of its own (at most the walls' STOP_MAX): systemd's defaults never decide how long a job that ignores
   # SIGTERM at RuntimeMaxSec runs on.
