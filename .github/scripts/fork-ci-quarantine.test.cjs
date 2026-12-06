@@ -377,6 +377,7 @@ async function mainWith({ ledger = {}, runs, oldEnough = () => true, changes = (
     GITHUB_JOB: "action_tests",
   });
   delete process.env.FORK_CI_TEST_SHARD;
+  delete process.env.FORK_CI_TEST_SELECT; // a pull request's own list must not narrow the made-up tree
   delete process.env.GITHUB_STEP_SUMMARY;
   console.log = (...args) => out.push(args.join(" "));
   try {
