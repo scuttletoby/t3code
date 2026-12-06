@@ -16,6 +16,7 @@ import {
   type ThreadId,
   TurnId,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -32,9 +33,11 @@ import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2Thread
 
 import { isActiveRun } from "../../orchestration-v2/CommandPolicy.ts";
 import * as EffectOutbox from "../../orchestration-v2/EffectOutbox.ts";
+import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as RuntimeLayer from "../../orchestration-v2/runtimeLayer.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import { continuationStartRetryDelayMs } from "../../orchestration-v2/RestartBackgroundNote.ts";
 import { forkParked } from "../../serverActivation.ts";
@@ -43,6 +46,8 @@ import * as SlotGate from "../../slots/SlotGate.ts";
 import * as AccountOrder from "../../usage/accountOrder.ts";
 import * as UsagePacer from "../../usage/UsagePacer.ts";
 import * as UsageReadingsHistory from "../../usage/UsageReadingsHistory.ts";
+import { Waits } from "../../waits/WaitWorker.ts";
+import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import {
   type AccountMove,
   accountMoveOf,
@@ -100,7 +105,7 @@ import {
   parseHandoffMessageId,
   parseHandoffWriteMessageId,
 } from "./handoffFacts.ts";
-import { handoffMessageText } from "./handoffMessage.ts";
+import { handoffMessageText, threadScheduledTasks } from "./handoffMessage.ts";
 import { HANDOFF_SETTLE_CHECK_MS, HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
 import { relayShowsFinish } from "./handoffRelayView.ts";
 import { handoffInstanceBlocked, threadHandoff, threadHandoffSettings } from "./handoffOwner.ts";
@@ -132,6 +137,9 @@ const noAccounts = (selection: ModelSelection): CleanPauseAccounts => ({
  * lasts from its request, and no provider's lasts longer (Claude's longest is one hour).
  */
 const HANDOFF_REARM_LOOKBACK = Duration.hours(1);
+
+/** The open-waits and scheduled-tasks reads for the handoff message; a slower read says unread. */
+export const HANDOFF_LISTS_READ_LIMIT = Duration.seconds(2);
 
 /** A handoff refused a slot asks again after this (or at the thread's next event). */
 export const HANDOFF_SLOT_RETRY = Duration.seconds(5);
@@ -259,6 +267,12 @@ export const make = Effect.gen(function* () {
   // Each thread's last move off an account (handoffAccountMoves.ts); the layer gives it, a test
   // without one keeps no moves.
   const accountMoves = yield* Effect.serviceOption(HandoffAccountMoves.HandoffAccountMoves);
+  // A handoff that does not go writes a notice on the thread (handoffDispatch.ts); a server without
+  // the sink logs only. The thread's open waits go into the handoff message, where waits run.
+  const eventSink = yield* Effect.serviceOption(EventSink.EventSinkV2);
+  const idAllocator = yield* Effect.serviceOption(IdAllocator.IdAllocatorV2);
+  const waits = yield* Effect.serviceOption(Waits);
+  const scheduled = yield* Effect.serviceOption(ScheduledTaskService.ScheduledTaskService);
   // One per waiting thread; any event of that thread completes it, so the wait reads again.
   const wakes = new Map<ThreadId, Deferred.Deferred<void>>();
   // Completed by a request or run change of any thread (a child's request shows on its parent), so
@@ -271,6 +285,14 @@ export const make = Effect.gen(function* () {
       (provided) =>
         Option.isSome(gate)
           ? Effect.provideService(provided, SlotGate.SlotGate, gate.value)
+          : provided,
+      (provided) =>
+        Option.isSome(eventSink)
+          ? Effect.provideService(provided, EventSink.EventSinkV2, eventSink.value)
+          : provided,
+      (provided) =>
+        Option.isSome(idAllocator)
+          ? Effect.provideService(provided, IdAllocator.IdAllocatorV2, idAllocator.value)
           : provided,
     );
   // Keyed by thread: a newer finished run (or a person's "Hand off now") replaces the waiting one.
@@ -718,6 +740,38 @@ export const make = Effect.gen(function* () {
             ["attempts", "subagents", "turnItems"],
             { turnItemRunIds: recent.map((recentRun) => recentRun.id), omitSettledSubagents: true },
           );
+          // The thread's open waits and scheduled tasks, so the new session sets no second wake.
+          // Unread (no service, a store problem, or slower than the limit) says so in part 1; the
+          // reads may stop, as the send around them may not.
+          const unread = () => Effect.succeed("unread" as const);
+          const boundedRead = <A, E>(read: Effect.Effect<A, E>) =>
+            read.pipe(
+              Effect.interruptible,
+              Effect.timeoutOrElse({ duration: HANDOFF_LISTS_READ_LIMIT, orElse: unread }),
+              Effect.orElseSucceed(() => "unread" as const),
+            );
+          const openWaits = Option.isNone(waits)
+            ? ("unread" as const)
+            : yield* boundedRead(
+                waits.value
+                  .list({ threadId, projectId: read.records.thread.projectId, scope: "thread" })
+                  .pipe(
+                    Effect.map((result) =>
+                      !result.enabled
+                        ? ("off" as const)
+                        : result.storeError === undefined
+                          ? result.waits
+                          : ("unread" as const),
+                    ),
+                  ),
+              );
+          const scheduledTasks = Option.isNone(scheduled)
+            ? ("unread" as const)
+            : yield* boundedRead(
+                scheduled.value
+                  .list()
+                  .pipe(Effect.map((result) => threadScheduledTasks(result.tasks, threadId))),
+              );
           return handoffMessageText({
             records: {
               ...read.records,
@@ -736,6 +790,8 @@ export const make = Effect.gen(function* () {
               : {}),
             command,
             agent,
+            waits: openWaits,
+            scheduledTasks,
           });
         }),
         attachments: [],
@@ -1850,4 +1906,6 @@ export const layer = Layer.effect(
   Layer.provide(SlotGate.layer),
   // The account order's paces: the same pacer and history as /mcp's (forkLayers.ts), by reference.
   Layer.provide(UsagePacer.layer.pipe(Layer.provide(UsageReadingsHistory.layer))),
+  // The notice a handoff that does not go leaves, as orchestratorEffortNotice.ts writes its own.
+  Layer.provide(Layer.merge(RuntimeLayer.layerEventSink, IdAllocator.layer)),
 );
