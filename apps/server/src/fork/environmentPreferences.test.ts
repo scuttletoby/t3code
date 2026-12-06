@@ -10,6 +10,7 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
 import * as Environment from "../environment/ServerEnvironment.ts";
+import * as McpSignIn from "../mcpApps/McpSignIn.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
@@ -62,6 +63,8 @@ it.effect("a preferences update never writes waitFor, waitChecks or agentSlots",
       }),
       // Every environment tool now names the host sampler; a preferences update never reads it.
       Layer.mock(HostResources.HostResources)({}),
+      // Environment tools now name the MCP sign-in service; these tests never sign in.
+      Layer.mock(McpSignIn.McpSignIn)({}),
     );
     yield* Effect.gen(function* () {
       const toolkit = yield* EnvironmentToolkit;

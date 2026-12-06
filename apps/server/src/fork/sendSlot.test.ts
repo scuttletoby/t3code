@@ -21,6 +21,7 @@ import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
 import * as AssetSigner from "../assets/AssetSigner.ts";
+import * as PendingUploadOwners from "../assets/PendingUploadOwners.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -141,6 +142,7 @@ const harness = (options: Options = {}) => {
     Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
     Layer.mock(RemoteDelegation.RemoteDelegation)({}),
     AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer)),
+    PendingUploadOwners.layer,
     DocumentText.layer,
   ).pipe(
     Layer.provideMerge(
