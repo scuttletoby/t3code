@@ -3,7 +3,6 @@
   "//pending": "Upstream files whose fork lines predate counting every upstream file, each with its ceiling: the most fork lines it may hold against upstream (counted from upstream, as fork-follow runs the check). To move into fork files or pin as seams; lower a ceiling when lines move out and take a file off when none are left. A pull request may change them but not grow them.",
   "pending": {
     "README.md": 10,
-    "apps/desktop/src/electron/ElectronShell.test.ts": 18,
     "apps/desktop/src/electron/ElectronShell.ts": 3,
     "apps/desktop/vite.config.ts": 2,
     "apps/server/src/background/BackgroundPolicy.ts": 1,
@@ -35,7 +34,7 @@
     "apps/server/src/terminal/Manager.ts": 2,
     "apps/server/vite.config.ts": 2,
     "apps/web/src/cloud/linkEnvironment.test.ts": 34,
-    "apps/web/src/components/ChatMarkdown.permissions.browser.test.tsx": 233,
+    "apps/web/src/components/ChatMarkdown.permissions.browser.test.tsx": 4,
     "apps/web/src/components/ChatMarkdown.tsx": 17,
     "apps/web/src/components/chat/MarkdownFileLink.tsx": 23,
     "apps/web/src/components/media/mediaContent.ts": 8,
@@ -197,8 +196,8 @@
       "gone": 1
     },
     "apps/web/src/components/ChatMarkdown.permissions.browser.test.tsx": {
-      "lines": 8,
-      "gone": 8
+      "lines": 2,
+      "gone": 2
     },
     "apps/web/src/components/chat/MarkdownFileLink.tsx": {
       "lines": 1,
