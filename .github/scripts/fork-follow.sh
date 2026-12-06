@@ -55,6 +55,11 @@
 # head must hold exactly the merge's file for each one so resolved; otherwise the plan stops.
 set -Eeuo pipefail
 
+# Every path given to git is a name, never a pattern: upstream has names with [ ] in them, and as a
+# glob one would also match (and delete or reset) its neighbours. Nothing here or in the checks it
+# starts needs a glob.
+export GIT_LITERAL_PATHSPECS=1
+
 REPORT="${REPORT:-fork-follow-report.md}"
 OUTPUT="${GITHUB_OUTPUT:-/dev/stdout}"
 ORIGIN="${ORIGIN:-origin}"

@@ -872,6 +872,39 @@ check "plan: a conflict the net change has too still stops, naming the file" \
   eval '[[ -z "$(out action)" && "$(work_head)" == "$before" && ! -d "$root/work/.git/rebase-merge" ]] \
     && has "stopped at: [0-9a-f]* fork: seam at the end" "$root/report.md" && has "^    long.txt$" "$root/report.md"'
 
+# A name with [ ] is that file, never a pattern that also matches a neighbour. The stop on r/[1].txt
+# is resolved alone: r/1.txt does not take its final content in that patch, and keeps its own patch.
+# (git rm stops matching at the exact name, so the neighbour has to sort before it: 1 does.)
+new_upstream
+up_release v0.1.11 'mkdir r && echo base > "r/[1].txt"'
+new_fork v0.1.11
+fork_commit "fork: neighbour one" 'echo one > r/1.txt'
+fork_commit "fork: line in [1]" 'printf "base\nfork line\n" > "r/[1].txt"'
+fork_commit "fork: neighbour two" 'echo two > r/1.txt'
+fork_commit "fork: [1] back to upstream" 'echo base > "r/[1].txt"'
+up_release v0.1.12 'echo "upstream edit" > "r/[1].txt"'
+plan
+check "plan: a stop on r/[1].txt is resolved without touching r/1.txt" \
+  eval 'action_is rebase && [[ "$(git -C "$root/work" show "$(out candidate):r/[1].txt")" == "upstream edit" ]] \
+    && [[ "$(git -C "$root/work" log --format=%s "$(out base_commit)..$(out candidate)" -- r/1.txt | paste -sd ";")" == "fork: neighbour two;fork: neighbour one" ]]'
+# Resolved by deleting: a listed workflow named [1]ci.yml that upstream edits, then one it brings back.
+new_upstream
+up_release v0.1.11 'echo "on: push" | tee ".github/workflows/[1]ci.yml" .github/workflows/1ci.yml'
+new_fork v0.1.11
+fork_remove "[1]ci.yml"
+up_release v0.1.12 'echo "on: [push] # edited" > ".github/workflows/[1]ci.yml"'
+plan
+check "plan: a stop on a listed [1]ci.yml deletes that file and keeps 1ci.yml" \
+  eval 'action_is rebase && ! in_candidate "[1]ci.yml" && in_candidate 1ci.yml'
+new_upstream
+up_release v0.1.11 'echo "on: push" > .github/workflows/1ci.yml'
+new_fork v0.1.11
+fork_commit "fork: list [1]ci.yml" 'echo ".github/workflows/[1]ci.yml" >> .github/fork-removed-workflows.txt'
+up_release v0.1.12 'echo "on: push" > ".github/workflows/[1]ci.yml"'
+plan
+check "plan: a listed [1]ci.yml upstream brings back is deleted again and 1ci.yml kept" \
+  eval 'action_is rebase && ! in_candidate "[1]ci.yml" && in_candidate 1ci.yml'
+
 # Upstream deleted the file itself (the fork's deleting patch has nothing left to do), then brings
 # it back: the plan deletes it again with one more commit.
 new_upstream
