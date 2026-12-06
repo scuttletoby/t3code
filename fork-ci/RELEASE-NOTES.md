@@ -13,6 +13,14 @@ nothing.
 
 ## After ci/v14
 
+### issue-state: a new action that keeps issues true (#1769)
+
+[issue-state](actions/issue-state/README.md) has two commands. `check` reads a pull request body and names what is
+missing: each issue it touches as `Fixes #N` or `Part of #N: done S1, S3`, or `No issue: why`. `merge` works merged
+pull requests into those issues: it ticks the steps of an issue's state block, adds new ones and closes a finished
+issue. Off without a `state` section in the project's `.t3code/issues.json`, so nothing changes for a project that does
+not add it. root-cause reads issue links as before; issue-state uses its reader.
+
 ### pr-queue and head-check: `pin_only.links`, the review-kit links a pin PR moves (#1746)
 
 A project whose tests hold its links to the review kit to the pin (lens prompts, its review skill, a comment naming

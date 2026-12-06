@@ -1,0 +1,57 @@
+name: issue-state
+description: >-
+  Keeps issues true. `check`: a pull request body says what it does to issues (Fixes, Part of with the finished steps,
+  or No issue), and the step fails or warns when it does not. `merge`: ticks the finished steps in the issues' state
+  blocks, adds new ones and closes a finished issue, for every pull request merged in the last 7 days that is not worked
+  in yet. Off unless the config has a `state` section. Reads GitHub only, never the pull request's files. Usage:
+  README.md next to this file.
+inputs:
+  command:
+    description: check (reads only) or merge (writes issues; run it one at a time and never on a pull request event).
+    required: true
+  config:
+    description: The project's issues config (its `state` section), a path in the checkout.
+    required: false
+    default: .t3code/issues.json
+  pr:
+    description: check only, the pull request number.
+    required: false
+    default: ${{ github.event.pull_request.number }}
+  dry-run:
+    description: merge only, true prints what it would write and writes nothing.
+    required: false
+    default: "false"
+  repo:
+    description: The repository, owner/name.
+    required: false
+    default: ${{ github.repository }}
+  token:
+    description: A token that can read pull requests and issues; for merge also write issues.
+    required: false
+    default: ${{ github.token }}
+outputs:
+  status:
+    description: check only, ok, lacking, could-not-read or not-checked; empty when the action is off.
+    value: ${{ steps.run.outputs.status }}
+runs:
+  using: composite
+  steps:
+    # Only code from the caller's pinned commit runs (this folder and root-cause's link reader beside it); the checkout
+    # gives only the config's data, and no text from GitHub reaches the shell.
+    - id: run
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        COMMAND: ${{ inputs.command }}
+        CONFIG: ${{ inputs.config }}
+        PR: ${{ inputs.pr }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        REPO: ${{ inputs.repo }}
+      run: |
+        case "$COMMAND" in
+          check) args=(check --pr "$PR") ;;
+          merge) args=(merge) ;;
+          *) echo "::error::issue-state: command ${COMMAND@Q} is not check or merge"; exit 1 ;;
+        esac
+        [[ "$COMMAND" == merge && "$DRY_RUN" != false ]] && args+=(--dry-run)
+        exec python3 -I -B "$GITHUB_ACTION_PATH/issue_state.py" "${args[@]}" --repo "$REPO" --config "$CONFIG"
