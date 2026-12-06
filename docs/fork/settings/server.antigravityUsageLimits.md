@@ -3,7 +3,8 @@
 Default: `true`, which differs from upstream's. Decided in [#1149](https://github.com/scuttletoby/t3code/issues/1149).
 
 Shows a Google account Antigravity instance's plan limits, read from the CLI's own `/usage` report
-(CLI 1.5.18 or later; it normally spends no model turn, and T3 calls no Google API). On by default. Each run
+(CLI 1.5.18 or later; it normally spends no model turn, and T3 calls no Google API). On by default, and
+runs only for an instance whose usage access is allowed (asked in the app, or in its provider settings). Each run
 reads that instance's own sign-in through a copy in a throwaway home folder, so it never reads or
 writes the real `~/.gemini` or the instance's own sign-in file; a sign-in to another account hides
 the old reading at once. A business account whose sign-in lives in the system keyring (no file of
