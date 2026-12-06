@@ -47,7 +47,20 @@
 # stops the plan: it never ships the files because it could not read which ones to delete.
 # A workflow file the new upstream release adds that someone outside the fork can start (see
 # outside_events) and that the list does not delete stops the plan too, naming it.
+#
+# Net merge (#1730): a patch that stops on a plain content conflict in a file whose net change over
+# the whole series merges cleanly onto the target takes that merge's file (the series' net change on
+# the new base) and the rebase goes on. Any other kind of conflict (net_resolvable) stops the plan.
+# An old patch that once edited an upstream file, whose fork lines have since moved to fork files or
+# behind a seam upstream did not touch, then no longer stops a follow. Resolving a stop must change
+# no other path, and the rebased head must hold exactly the merge's file (mode and content) for each
+# one so resolved; otherwise the plan stops.
 set -Eeuo pipefail
+
+# Every path given to git is a name, never a pattern: upstream has names with [ ] in them, and as a
+# glob one would also match (and delete or reset) its neighbours. Nothing here or in the checks it
+# starts needs a glob.
+export GIT_LITERAL_PATHSPECS=1
 
 REPORT="${REPORT:-fork-follow-report.md}"
 OUTPUT="${GITHUB_OUTPUT:-/dev/stdout}"
@@ -558,6 +571,66 @@ git_said() {
 }
 as_fork() { git -c user.name=t3code-fork -c user.email=noreply@users.noreply.github.com "$@"; }
 rebasing() { [[ -d "$(git rev-parse --git-path rebase-merge)" || -d "$(git rev-parse --git-path rebase-apply)" ]]; }
+# The series' net change merged onto the target in one merge, before the rebase moves HEAD: its
+# tree, and the files that merge leaves conflicted (never resolved from it). With no tree (git
+# failed), nothing is resolved from it.
+series_head="$(git rev-parse HEAD)"
+net_tree=""
+net_conflicts=()
+net_status=0
+git merge-tree --write-tree -z --name-only --no-messages --merge-base="$base" "$target" "$series_head" \
+  > "$logs/net-merge.out" 2> "$logs/net-merge.log" || net_status=$?
+if ((net_status <= 1)); then
+  mapfile -d '' -t net_out < "$logs/net-merge.out"
+  if [[ "${net_out[0]:-}" =~ ^[0-9a-f]{40,64}$ ]]; then
+    net_tree="${net_out[0]}"
+    net_conflicts=("${net_out[@]:1}")
+  fi
+fi
+# regular_at TREE PATH: whether TREE has a regular file at exactly PATH; sets entry to its
+# "<mode> <blob>". A folder, a link, a submodule, no such name or a git error is a no.
+regular_at() {
+  entry=""
+  IFS= read -r -d '' entry < <(git ls-tree -z "$1" -- "$2" 2> /dev/null) || return 1
+  [[ "${entry#*$'\t'}" == "$2" && "$entry" =~ ^(100644|100755)" blob "([0-9a-f]+)$'\t' ]] || return 1
+  entry="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+}
+# net_resolvable PATH STAGES: whether the stop on PATH (STAGES: its unmerged index entries) is a
+# plain content conflict that the net merge has clean; sets entry to the net merge's file. Both
+# merges must be a three-way merge of regular files that all have this very name: the index holds
+# exactly the patch's parent, HEAD and the patch at PATH, and the base, the target, the series head
+# and the net merge have PATH too. Any other conflict (file/directory, a rename, a delete, both
+# added, a link, a submodule) has a name missing there or another type. Git can move such a file
+# to a name of its own, another one in each merge, so the net merge says nothing about it.
+# Nor may any patch of the series delete or rename PATH: the replay of a later rename would carry
+# the net merge's content into another file, over the fork's lines there, and nothing compares it.
+net_resolvable() {
+  local p tree deleted want="" stage=0
+  [[ -n "$net_tree" ]] || return 1
+  for p in ${net_conflicts[@]+"${net_conflicts[@]}"}; do [[ "$p" != "$1" ]] || return 1; done
+  deleted="$(git log --no-renames --diff-filter=D --format=%h "$base..$series_head" -- "$1")" || return 1
+  [[ -z "$deleted" ]] || return 1
+  for tree in REBASE_HEAD^ HEAD REBASE_HEAD; do
+    regular_at "$tree" "$1" || return 1
+    stage=$((stage + 1))
+    want+="$entry $stage;"
+  done
+  [[ "$2" == "$want" ]] || return 1
+  for tree in "$base" "$target" "$series_head" "$net_tree"; do regular_at "$tree" "$1" || return 1; done
+}
+# step_state: the checkout's whole state, sorted NUL-ended records "<what><tab><path>": every index
+# entry ("<mode> <blob> <stage>"), every file that differs from the index, every untracked file.
+step_state() {
+  {
+    git ls-files -s -z
+    git diff -z --name-only --no-renames | LC_ALL=C sed -z 's/^/changed\t/'
+    git ls-files -o -z | LC_ALL=C sed -z 's/^/untracked\t/'
+  } | LC_ALL=C sort -zu
+}
+# The files taken from the net merge and what it has for each ("<mode> <blob>").
+net_resolved=()
+net_entries=()
+step_differs="" # files a resolved stop left otherwise than it should
 rebase_ok=0
 last_log="$logs/rebase.log"
 if as_fork rebase --empty=drop --onto "$target" "$base" > "$last_log" 2>&1; then
@@ -566,14 +639,57 @@ fi
 steps=0
 resumed="" # the patch whose listed files were deleted last, and the command that went on from it
 while ((!rebase_ok)) && rebasing && ((steps++ <= series_count)); do
+  # The unmerged index entries ("<mode> <blob> <stage>", sorted by path), gathered by path.
   unmerged=()
-  while IFS= read -r -d '' path; do unmerged+=("$path"); done \
-    < <(git -c core.quotepath=off diff -z --name-only --diff-filter=U)
+  stages=()
+  while IFS= read -r -d '' record; do
+    path="${record#*$'\t'}"
+    if ((${#unmerged[@]} == 0)) || [[ "${unmerged[-1]}" != "$path" ]]; then
+      unmerged+=("$path")
+      stages+=("")
+    fi
+    stages[-1]+="${record%%$'\t'*};"
+  done < <(git ls-files -u -z)
   ((${#unmerged[@]})) || break
-  for path in "${unmerged[@]}"; do is_removed "$path" || break 2; done
+  from_net=()
+  from_net_entries=()
+  for i in "${!unmerged[@]}"; do
+    is_removed "${unmerged[i]}" && continue
+    net_resolvable "${unmerged[i]}" "${stages[i]}" || break 2
+    from_net+=("${unmerged[i]}")
+    from_net_entries+=("$entry")
+  done
   last_log="$logs/rebase-step-$steps.log"
   resumed="$(git log -1 --format='%h %s' REBASE_HEAD 2> /dev/null || echo "a patch")"
-  git rm -q --ignore-unmatch -- "${unmerged[@]}" > "$last_log" 2>&1
+  : > "$last_log"
+  step_state > "$logs/step-before"
+  { git ls-files -u -z && printf 'changed\t%s\0' "${unmerged[@]}"; } | LC_ALL=C sort -z > "$logs/step-conflicts"
+  # A command that fails here leaves another state than the one checked for below.
+  for path in "${unmerged[@]}"; do
+    if is_removed "$path"; then
+      git rm -q --ignore-unmatch -- "$path" >> "$last_log" 2>&1 || true
+    else
+      git checkout "$net_tree" -- "$path" >> "$last_log" 2>&1 || true
+    fi
+  done
+  # The checkout must now be as before, with the conflicts gone and the net merge's files in their
+  # place: no other path may differ, in the index or on disk.
+  {
+    LC_ALL=C comm -z -23 "$logs/step-before" "$logs/step-conflicts"
+    for i in "${!from_net[@]}"; do printf '%s 0\t%s\0' "${from_net_entries[i]}" "${from_net[i]}"; done
+  } | LC_ALL=C sort -z > "$logs/step-expected"
+  step_state > "$logs/step-after"
+  if ! cmp -s "$logs/step-expected" "$logs/step-after"; then
+    # comm puts a tab before each record only the second file has.
+    step_differs="$(LC_ALL=C comm -z -3 "$logs/step-expected" "$logs/step-after" \
+      | LC_ALL=C sed -z 's/^\t\{0,1\}[^\t]*\t//' | LC_ALL=C sort -zu | tr '\0' '\n')"
+    break
+  fi
+  if ((${#from_net[@]})); then
+    net_resolved+=("${from_net[@]}")
+    net_entries+=("${from_net_entries[@]}")
+    printf 'Took from the net merge at %s: %s\n' "$resumed" "${from_net[*]//$'\n'/ }" >&2
+  fi
   if git diff --cached --quiet HEAD; then
     resumed+=$'\n'--skip
     GIT_EDITOR=true as_fork rebase --skip >> "$last_log" 2>&1 && rebase_ok=1
@@ -589,7 +705,7 @@ if ((!rebase_ok)); then
   # list git stopped before its first pick, while it checked out the target.
   done_list="$(git rev-parse --git-path rebase-merge/done)"
   if ! rebasing && [[ -n "$resumed" ]]; then
-    stopped="the patch after ${resumed%$'\n'*}: once its listed files were deleted, \`git rebase ${resumed##*$'\n'}\` failed and left no rebase state that names the patch"
+    stopped="the patch after ${resumed%$'\n'*}: once its conflicts were resolved (listed files deleted, others from the series' net change), \`git rebase ${resumed##*$'\n'}\` failed and left no rebase state that names the patch"
   elif ! rebasing; then
     stopped="its start: git did not begin the rebase, so no patch was applied"
   elif git rev-parse -q --verify REBASE_HEAD > /dev/null; then
@@ -607,7 +723,10 @@ if ((!rebase_ok)); then
   git rebase --abort > "$logs/rebase-abort.log" 2>&1 \
     || aborted=("\`git rebase --abort\` failed as well, so this checkout is still rebasing. It said:" \
       "$(quoted "$(tail -n 20 "$logs/rebase-abort.log")")" "")
-  if [[ -n "$conflicts" ]]; then
+  if [[ -n "$step_differs" ]]; then
+    why=("Resolving its conflicts left these files otherwise than as they were (or, for a conflicting file, as the series' net change has it), so the plan did not go on:" \
+      "$(quoted "$step_differs")")
+  elif [[ -n "$conflicts" ]]; then
     why=("Conflicting files:" "$(quoted "$conflicts")")
   else
     why=("Git stopped with an error, not a conflict: no file is left unmerged.")
@@ -619,6 +738,20 @@ if ((!rebase_ok)); then
     "\`git rebase --onto $target_tag $base_tag <series branch>\`, resolve, run the tests, then push the branch with" \
     "\`--force-with-lease\`, and start the follow workflow once (\`gh workflow run fork-follow.yml --repo $REPOSITORY\`):" \
     "it releases the series and disables the upstream workflows that push started."
+fi
+# Each file resolved from the net merge must end as that merge has it, mode and content: a later
+# patch that applied cleanly on top of it could have changed it again. The plan never ships such a
+# file; it stops.
+differs=()
+for i in "${!net_resolved[@]}"; do
+  regular_at HEAD "${net_resolved[i]}" && [[ "$entry" == "${net_entries[i]}" ]] || differs+=("${net_resolved[i]}")
+done
+if ((${#differs[@]})); then
+  fail "Rebasing the series from $base_tag onto $target_tag resolved conflicts from the series' net change, but the rebased series ends with these files different from that change:" \
+    "$(quoted "$(printf '%s\0' "${differs[@]}" | LC_ALL=C sort -zu | tr '\0' '\n')")" "" \
+    "The series was left as it is. To follow by hand: \`git fetch https://github.com/$UPSTREAM.git tag $target_tag\`," \
+    "\`git rebase --onto $target_tag $base_tag <series branch>\`, resolve, run the tests, then push the branch with" \
+    "\`--force-with-lease\`, and start the follow workflow once (\`gh workflow run fork-follow.yml --repo $REPOSITORY\`)."
 fi
 # Upstream brought back a listed file where no fork patch deletes it any more (the deleting patch
 # became empty and was dropped once upstream had deleted the file itself): delete it again.
