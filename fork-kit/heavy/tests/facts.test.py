@@ -107,13 +107,15 @@ class Machine:
         for box in (MANAGER + '/app.slice/app-t3code.slice', AGENTS):   # every v2 cgroup has one (PSI on)
             self.write(box + '/memory.pressure', CALM)
 
-    def job(self, kind, mb, demand_mb=None, state='admitted', hold=True, raw=None, seq=None, scope=None):
+    def job(self, kind, mb, demand_mb=None, state='admitted', hold=True, raw=None, seq=None, scope=None,
+            pid=None):
         seq = seq or len(os.listdir(os.path.join(self.queue, 'heavy.slice'))) + 1
         scope = scope or f'run-j{seq}.scope'
         path = os.path.join(self.queue, 'heavy.slice', f't-{seq}-{os.getpid()}.json')
         with open(path, 'w') as f:
             f.write(raw if raw is not None else json.dumps(
-                {'v': 1, 'kind': kind, 'mb': mb, 'pid': os.getpid(), 'seq': seq, 'state': state, 'scope': scope}))
+                {'v': 1, 'kind': kind, 'mb': mb, 'pid': pid or os.getpid(), 'seq': seq, 'state': state,
+                 'scope': scope}))
         if demand_mb is not None:
             self.write(f'{MANAGER}/heavy.slice/{scope}/memory.stat', f'anon {demand_mb * MB}\nshmem 0\n')
         if hold:                                    # a live heavy holds its ticket
@@ -2346,6 +2348,96 @@ class AgentCosts(Case):
                 got = hf.agent_unit(f't3code-{case["expect"]}-0a1b2c3d.scope')
                 tagged = case['expect'] != case['name']
                 self.assertEqual(got, (case['name'], case['kind'] if tagged else None))
+
+
+class WaitingAgents(Case):
+    """#1762: 7 agents of 1664 MB, 4 of them waiting for their own queued job, no job running, on a 12 GB machine. What
+    the 4 still owe never keeps the only job out."""
+
+    ASK = ('--kind', 'test', '--mb', '1536', '--fresh')
+    EXACT = 6230                                    # MB available: the job fits only without all 4 debts
+
+    def setUp(self):
+        super().setUp()
+        self.available(self.EXACT)
+        state = os.path.join(self.m.home, '.local', 'state', 'heavy')
+        os.makedirs(state)
+        with open(os.path.join(state, RUNS_FILE), 'w') as f:
+            json.dump({'v': 2, 'runs': {WRITER: [1440]}, 'live': {}}, f)
+        for i in range(7):
+            self.agent(i)
+
+    def available(self, mb):
+        self.m.write('/proc/meminfo', self.m.meminfo(11900, mb))
+
+    def agent(self, i, unit=None):
+        self.m.agent(None, 480 if i < 4 else 496, pids=(100 + i, 200 + i),
+                     unit=unit or f't3code-claude-writer-{i:08x}.scope')
+
+    def wait(self, *agents, **more):
+        for i in agents:
+            self.m.job('test', 1536, state='waiting', pid=200 + i, **more)
+
+    def test_one_job_starts_and_the_next_needs_real_memory(self):
+        self.available(7586)
+        self.wait(0, 1, 2)
+        self.m.job('test', 1536, state='waiting', pid=203, seq=9)
+        code, d = self.facts(*self.ASK)
+        self.assertEqual((code, d['memory']['freeMb'], d['memory']['reservedMb'], d['fits']['job-test']),
+                         (hf.EXIT_FREE, -1844, 8240, 1), d)
+        self.assertEqual(self.facts('--mb', '1536')[0], hf.EXIT_BUSY, 'MB alone asks for the free budget')
+        self.m.job('test', 1536, pid=203, seq=9, scope='heavy-sh-0a1b2c3d.scope', hold=False)   # the same ticket (held
+        #                                                                             above) admitted, no scope there yet
+        code, d = self.facts(*self.ASK)
+        self.assertEqual((code, d['memory']['reservedMb']), (hf.EXIT_BUSY, 8240 + 1536), d)
+        self.m.write('/proc/self/cgroup', f'0::{OwnJob.BOX}/heavy-sh-0a1b2c3d.scope\n')
+        d = self.facts('--kind', 'test', '--mb', '1537')[1]
+        self.assertEqual((d['free'], 'ownJob' in d), (False, True), 'more work from inside that job is a second one')
+
+    def test_low_memory_and_severe_still_refuse(self):
+        self.wait(0, 1, 2, 3)
+        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_FREE)
+        self.available(self.EXACT - 1)
+        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_BUSY)
+        self.available(self.EXACT)
+        self.m.write('/proc/pressure/memory', psi(20, 10))
+        code, d = self.facts(*self.ASK)
+        self.assertEqual((code, d['level']), (hf.EXIT_BUSY, 'severe'))
+
+    def test_only_a_live_ticket_of_a_live_agent_of_its_own_scope_counts(self):
+        self.wait(0, 1, 2)
+        self.wait(0)                                                    # a second ticket of one agent: once
+        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_BUSY)
+        self.wait(3, hold=False)                                        # its heavy died
+        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_BUSY)
+        self.m.write(OTHER + '/app.slice/app-t3code.slice/t3code-claude-writer-0000000f.scope/memory.stat',
+                     f'anon {2000 * MB}\nshmem 0\n')                    # another user's agent (it owes nothing)
+        self.m.write(OTHER + '/app.slice/app-t3code.slice/t3code-claude-writer-0000000f.scope/cgroup.procs', '300\n')
+        self.wait(100)
+        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_BUSY)
+        with open(self.m.cache) as f:
+            marks = [p.get('waiting') for p in json.load(f)['facts']['pieces']]
+        self.assertEqual(marks, [True] * 3 + [None] * 5)
+        own = f'{self.m.root}{AGENTS}/t3code-claude-writer-00000003.scope'
+        shutil.rmtree(own)                                              # a shared or untagged scope: others grow in it
+        self.agent(3, unit='t3code-codex-00000003.scope')
+        self.wait(3)
+        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_BUSY)
+        shutil.rmtree(f'{self.m.root}{AGENTS}/t3code-codex-00000003.scope')
+        self.agent(3)
+        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_FREE, 'its own scope and a live ticket')
+
+    def test_an_older_kit_s_cache_still_answers(self):
+        self.wait(0, 1, 2, 3)
+        self.assertEqual(self.facts(*self.ASK)[0], hf.EXIT_FREE)
+        with open(self.m.cache) as f:
+            old = json.load(f)
+        for p in old['facts']['pieces']:
+            p.pop('waiting', None)
+        with open(self.m.cache, 'w') as f:
+            json.dump(old, f)
+        code, d = self.facts(*self.ASK[:-1])
+        self.assertEqual((code, d['memory']['reservedMb']), (hf.EXIT_BUSY, 8240), 'every debt counts, as before')
 
 
 def fake_heavy(tmp, body):

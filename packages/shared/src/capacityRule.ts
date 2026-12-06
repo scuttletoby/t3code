@@ -121,13 +121,15 @@ export const CAPACITY_RULE: CapacityRule = shipped.rule;
 /**
  * A live piece. `demandMb`: anon + shmem + swap now; `null` while not measured (owes its full cost).
  * `unlearned`: its kind's start cost, never a learned one (another user's agent: this user's runs
- * are no evidence about it).
+ * are no evidence about it). `waiting`: an agent whose own job waits in the host kit's queue; under
+ * the job floor what it still owes does not hold a job back.
  */
 export interface CapacityPiece {
   readonly kind: string;
   readonly demandMb: number | null;
   readonly declaredMb?: number;
   readonly unlearned?: boolean;
+  readonly waiting?: boolean;
 }
 
 /** MB held for a folder or a name; `useMb` is what the holder uses now (`null`: unknown, holds all). */
@@ -170,6 +172,7 @@ interface Readings extends PressureReadings {
     readonly demandMb: number;
     readonly declaredMb: unknown;
     readonly unlearned: boolean;
+    readonly waiting: boolean;
   }>;
   readonly demandSumMb: number;
   readonly reservedMb: number;
@@ -201,6 +204,7 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
       demandMb: isFiniteNumber(demand) && demand >= 0 && demand <= totalMb ? floorMb(demand) : 0,
       declaredMb: record.declaredMb,
       unlearned: record.unlearned === true,
+      waiting: record.waiting === true,
     };
   });
   const reservations: unknown = facts.reservations ?? [];
@@ -380,10 +384,8 @@ export interface CapacityDecision {
 }
 
 /**
- * Admit one piece of `ask.kind` or not, and why. Absolute refusals first (unreadable, ceiling,
- * severe, the kind's own limit); then the rule (level ok, writers, job cores, budget). A refused
- * piece still starts under its group's floor when that keeps the machine above the severe line;
- * the floor never passes a ceiling, "severe" or an unreadable reading.
+ * Admit one piece of `ask.kind` or not, and why. The checks and their order: "The rule" in
+ * capacity/README.md. The floor never passes a ceiling, "severe" or an unreadable reading.
  */
 export function capacityDecision(rule: CapacityRule, input: CapacityInput): CapacityDecision {
   const kind = capacityKind(rule, input.ask.kind);
@@ -415,6 +417,7 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
       group: rule.kinds[pieceKind]!.group,
       cost: pieceCost,
       demandMb: piece.demandMb,
+      waiting: piece.waiting,
     };
   });
   const owedMb = live.reduce((sum, piece) => sum + Math.max(0, piece.cost.mb - piece.demandMb), 0);
@@ -473,10 +476,18 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
   // takes it below the severe line either (on a small machine physical memory wins).
   const floorCostMb = Math.min(cost.mb, cost.unlearnedMb);
   const afterMb = readings.availableMb - owedMb - floorCostMb;
-  if (
-    groupLive < rule.floors[spec.group] &&
-    afterMb * 100 >= marginMb * rule.pressure.severe.availableBelowMarginPercent
-  ) {
+  const aboveSevere = afterMb * 100 >= marginMb * rule.pressure.severe.availableBelowMarginPercent;
+  // An agent whose own job waits does not grow, and cannot end before a job runs: what such agents
+  // owe never refuses a job under the floor that fits the budget without it.
+  const waitingMb = live.reduce(
+    (sum, piece) =>
+      piece.waiting && piece.group === "agent"
+        ? sum + Math.max(0, piece.cost.mb - piece.demandMb)
+        : sum,
+    0,
+  );
+  const fitsWaiting = spec.group === "job" && waitingMb > 0 && cost.mb <= freeMb + waitingMb;
+  if (groupLive < rule.floors[spec.group] && (aboveSevere || fitsWaiting)) {
     return result(true, "floor");
   }
   return result(false, fail);

@@ -68,8 +68,9 @@ the units the server's slot gate learns from; a terminal, the preview browser or
 that is surely gone becomes one finished run of its kind, and each agent kind then costs what the server's agent
 learning gives for its own runs (capacity_rule.learned_agent_mb, the same cases as agent-learning.json): the start
 cost until 10 runs, never above 4x it; a run read over less than 30 s only raises it. A live agent scope owes its
-unit's kind (none named: a writer). Other users' agents cost the start cost, never a learned one. A missing, broken,
-older or newer file is no runs (the start cost); a busy file lock skips learning once.
+unit's kind (none named: a writer). One whose own job waits in this user's queue (a live waiting ticket's pid is in
+its scope) is marked `waiting`: what it owes does not keep the only job out (the rule's job floor, #1762). Other
+users' agents cost the start cost, never a learned one. A missing, broken, older or newer file is no runs (the start cost); a busy file lock skips learning once.
 """
 import datetime, errno, fcntl, fnmatch, hashlib, json, math, os, pwd, re, select, signal, stat, subprocess, sys, time
 
@@ -1450,11 +1451,14 @@ def read_machine(rule, where, carry, now):
     unknown_job_mb = None if rule['kinds'][unknown_job].get('plusDeclared') else \
         cr.cost_of(rule, unknown_job, kind_learned(rule, learned, unknown_job, unknown_job), None)['mb']
     pieces, running, waiting, owners, ticketed, empty = [], 0, 0, {}, set(), []
+    waiters = set()                                 # the pids (as text) of the heavys that wait in this user's queue
     for t in tickets(where['queueDir']):
         if isinstance(t.get('scope'), str):
             ticketed.add(t['scope'])
         if t['state'] == 'waiting':
             waiting += 1
+            if type(t.get('pid')) is int:
+                waiters.add(str(t['pid']))
             continue
         running += 1
         scope = t.get('scope')
@@ -1499,12 +1503,17 @@ def read_machine(rule, where, carry, now):
         for s in scopes:
             demand = scope_demand(host, s, empty)
             if demand is not False:
-                owners.update(dict.fromkeys(scope_pids(s), len(pieces)))
+                pids = scope_pids(s)
+                owners.update(dict.fromkeys(pids, len(pieces)))
                 # #882 D5: a unit that names its kind costs that kind's cost (a light agent its learned light cost);
                 # any other agent scope (untagged, shared, a terminal) a writer, the safe side
                 unit = agent_unit(os.path.basename(s))
                 kind = unit[1] if unit and unit[1] in rule['kinds'] else rule['unknownKinds']['other']
                 pieces.append({'kind': kind, 'demandMb': demand})
+                # #1762: the heavy that waits runs in its agent's scope. Only an agent's own scope (a unit that names
+                # its kind): in a shared one or a terminal other work can still grow, so it owes as before
+                if unit and unit[1] and not waiters.isdisjoint(pids):
+                    pieces[-1]['waiting'] = True
                 agents += 1
                 # Learned only from units that name their kind (the gate's runs), from their real use (anon + shmem
                 # + swap, memory.stat). Never memory.peak: it counts page cache, so one agent that read files learns
@@ -1728,7 +1737,9 @@ def facts_for(readings, group, cwds, job=None):
     res = [{'mb': r['mb'], 'useMb': r['useMb'] + r['owedMb']} for r in readings['reservations'] if not own(r, cwds)]
     facts = dict(readings['facts'], boxPsi=readings['boxPsi'][group], reservations=res)
     if own_piece(readings, group, job) is not None:
-        facts['pieces'] = [p for p in facts['pieces'] if not (isinstance(p, dict) and p.get('scope') == job)]
+        # #1762: its job runs already, so what waiting agents owe holds against more work from inside it
+        facts['pieces'] = [dict(p, waiting=False) if isinstance(p, dict) else p for p in facts['pieces']
+                           if not (isinstance(p, dict) and p.get('scope') == job)]
     return facts
 
 

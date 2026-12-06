@@ -667,8 +667,17 @@ after another, up to the group's ceiling), the memory budget, the queue and note
 - **--kind K:** does the rule admit one piece of K (`agent-writer`, `job-build`, heavy's own `build`, or a dotted
   job sub-kind like `test.unit`, which maps to `job-test` and uses its own `peaks.json` entry). **--mb
   MB** alone: do MB fit the free budget at level "ok"; with --kind, the piece declares MB (a floor of its cost) and
-  the rule alone decides, its job floor too (one job may start above the free budget while nothing else runs and
-  the level is not severe).
+  the rule alone decides, its job floor too (one job may start above the free budget while no other job runs and
+  the level is not severe, as long as the machine stays above the severe line with every debt paid).
+- **Agents that wait for their own job (#1762):** an agent whose `heavy --kind` job waits in this user's queue (a
+  live waiting ticket whose process is in the agent's scope) does not grow, and it cannot end before a job runs. So
+  while no job runs, what such agents still owe does not keep a job out: it starts when its whole cost fits above the
+  margin, the reservations and the other pieces' debts. Once it runs it owes its own cost, and the next job needs the
+  real free budget (`freeMb`, which always counts every debt, so it can be below 0 in a free answer). Level severe
+  refuses as always. Only an agent's own scope counts (`t3code-<agent>-<kind>-<8 hex>.scope`): a terminal, a scope
+  several threads share, another user's agent, an agent waiting in a `heavy` without `--kind` (no ticket) and a ticket
+  whose `heavy` is gone change nothing. MB alone, an agent kind and an ask from inside a running heavy job get no
+  such room.
 - **Asked from inside its own heavy job** (a command heavy runs asks `t3-capacity 3072` before it starts a test
   server, say): the caller's cgroup (`/proc/self/cgroup`; never `$HEAVY_SCOPE`, which a process that left the scope
   still has) is a scope heavy made in this user's heavy slice, the scope itself: the same test heavy uses for a
