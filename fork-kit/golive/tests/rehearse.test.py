@@ -309,7 +309,8 @@ class Base(unittest.TestCase):
         m.write('home/userdata/secrets/token', 'not for a rehearsal', mode=0o600)
         m.write('home/userdata/server-owner.sqlite', b'')
         self.copy_dir = self.make_copy()
-        patcher = mock.patch.multiple(rehearse, POLL=0.02, READY_WAIT=5, STOP_WAIT=5)
+        patcher = mock.patch.multiple(rehearse, POLL=0.02, READY_WAIT=5, STOP_WAIT=5,
+                                      POLICY_FILE=m.path('no-policy.json'))  # never this machine's own
         patcher.start()
         self.addCleanup(patcher.stop)
         self.mountinfo = m.write('mountinfo', MOUNTS)
@@ -1242,14 +1243,15 @@ class Guards(Base):
         self.refused('inside the rehearsal folder', copy_dir=linked)
         self.assertTrue(os.path.isfile(os.path.join(inside, coldcopy.MANIFEST)))
 
-    def test_device_and_relay_records_are_never_cloned(self):
+    def test_what_a_server_acts_on_outside_the_clone_is_never_cloned(self):
         self.m.write('home/userdata/device/agent-device/daemon.json', '{"pid": 1}')
         self.m.write('home/userdata/device/agent-device/hub.json', '{"pid": 1}')
         self.m.write('home/userdata/relay-clients/1.json', '{"pid": 1}')
+        self.m.write('home/userdata/storage-cleanup-leftovers.json', '[]')
         self.make_copy(name=f't3-copy-20990107T000000Z-{fx.LIVE}')
         self.rehearse()
         names = os.listdir(os.path.join(self.root(), 'home', 'userdata'))
-        self.assertFalse({'device', 'relay-clients'} & set(names))
+        self.assertFalse({'device', 'relay-clients', 'storage-cleanup-leftovers.json'} & set(names))
 
     def test_a_folder_without_the_kit_mark_is_never_removed(self):
         self.m.write(f'backups/{rehearse.REHEARSAL}/someone-else.txt', 'x')
@@ -1279,6 +1281,7 @@ class Guards(Base):
         self.m.write('home/userdata/server-runtime.json', '{"version": 1, "pid": 1, "port": 3773}')
         self.m.write('home/userdata/device/agent-device/daemon.json', '{"pid": 1}')
         self.m.write('home/userdata/relay-clients/1.json', '{"pid": 1}')
+        self.m.write('home/userdata/storage-cleanup-leftovers.json', '[]')
         copy = self.make_copy(name=f't3-copy-20990103T000000Z-{fx.LIVE}', extra=[
             {'path': 'server-runtime.json', 'kind': 'file', 'bytes': 39, 'mode': 0o644},
             {'path': coldcopy.OWNER_LOCK, 'kind': 'file', 'bytes': 0, 'mode': 0o644}])
@@ -1943,6 +1946,7 @@ class FeaturesOff(Base):
         settle, setup = {'runOnSettle': True, 'command': 'x'}, {'runOnWorktreeCreate': True, 'command': 'x'}
         command = {'source': 'command', 'command': ['/x']}
         cases = [({'defaultProjectScripts': [setup, settle]}, True), ({'defaultProjectScripts': [setup]}, False),
+                 ({'projectSettingsFolded': False}, True), ({'projectSettingsFolded': True}, False),
                  ({'handoff': command}, True), ({'handoff': {**command, 'roles': 'off'}}, False),
                  ({'worktreeCleanup': {'mode': 'custom', 'rules': {}}}, True), ({'worktreeCleanup': None}, False),
                  ({'storageCleanup.worktreeSettledAfterDays': 0}, True), ({'storageCleanup.logsAfterDays': 7}, False),

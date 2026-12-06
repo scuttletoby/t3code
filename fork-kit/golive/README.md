@@ -643,7 +643,9 @@ and nothing else from the environment, and dies with the run (`PR_SET_PDEATHSIG`
   any step: rehearse cannot run on that system at all (it cannot tell a bind mount), and removing an old rehearsal
   folder by hand does not change that. Where reading it failed this time (too many open files, say), the refusal
   names the error: run again. **R0 on the clone**: the clone leaves out
-  `secrets/` and the live machine's process records (`device/`, `relay-clients/`), with what a copy never holds
+  `secrets/`, the live machine's process records (`device/`, `relay-clients/`) and T3's list of git worktree metadata
+  still to remove (`storage-cleanup-leftovers.json`: the server would retry those removals in the real repositories,
+  where a newer worktree may have the name by now), with what a copy never holds
   (`server-runtime.json`, the ownership lock); it reads back against the manifest and is checked to hold none of
   those: a runtime record would point the CLI at the LIVE server; it holds no link (any depth) that leads out of it
   (the message says when one leads into the live home); and it is apart from the live data as above (if not, the
@@ -710,13 +712,13 @@ and nothing else from the environment, and dies with the run (`PR_SET_PDEATHSIG`
     its own `worktreesDirectory`.
 
   A value the machine's policy locks (`/etc/t3code/policy.json`) wins over `settings.json`. The run stops here when it
-  locks a script with `runOnSettle`, a worktree cleanup rule, or a handoff with a `command` that `roles` leaves on, and
+  locks a script with `runOnSettle`, `projectSettingsFolded` to anything but `true` (the settle scripts in the
+  database would count again), a worktree cleanup rule, or a handoff with a `command` that `roles` leaves on, and
   when it cannot be read. The run also stops when the target cannot read the clone's `settings.json`, before the write
   (an off value could hide the bad one) and after it (the server would use its defaults).
 
   **Not switched off**, as no setting does it: at start T3 deletes the checkpoint refs (`refs/t3/...`) of threads the
-  copy has as deleted, in the real repositories, and git metadata of removed worktrees that an earlier cleanup noted
-  (`storage-cleanup-leftovers.json`). The live T3 does the same at its own start and every hour.
+  copy has as deleted, in the real repositories. The live T3 does the same at its own start and every hour.
 
 - **R2**: `<fork t3> auth session list --json --base-dir <clone>`, with no server: a read-only command whose
   database layer migrates under the ownership lock. Timed: seconds, database growth, the migrations (the before

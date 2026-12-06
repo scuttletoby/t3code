@@ -12,8 +12,10 @@ from golive import coldcopy, journal, live, osadapter
 
 REHEARSAL, MARK = 't3-rehearsal', '.golive-rehearsal'
 # Left out of the clone, on top of what a copy never holds (coldcopy.SKIP): secrets, and the live machine's process
-# records (device hub/daemon and relay clients), which a rehearsal server could act on (a daemon stop, a reap).
-NOT_CLONED = frozenset({'secrets', 'device', 'relay-clients'})
+# records (device hub/daemon and relay clients), which a rehearsal server could act on (a daemon stop, a reap), and
+# T3's list of git worktree metadata still to remove (storageCleanup.ts): its server retries those removals at start,
+# in the real repositories, where a newer worktree may have the name by now. T3 reads a missing list as empty.
+NOT_CLONED = frozenset({'secrets', 'device', 'relay-clients', 'storage-cleanup-leftovers.json'})
 # The value that switches each fork feature off, as settings.json holds it, for the server and for a project override
 # alike: every feature the report can list (contract.test.py holds it to forkReport.ts). Written out, never left
 # away: a key that is not there reads as its default, which is on for some. A feature not in here is left as it is,
@@ -62,7 +64,7 @@ ALWAYS_OFF = {
 # The administrator's policy (managedPolicyPath in packages/shared/src/managedPolicyFile.ts): a value it locks wins
 # over settings.json, in every project too.
 POLICY_FILE = '/etc/t3code/policy.json'
-NEVER_IN_CLONE = ('server-runtime.json', coldcopy.OWNER_LOCK, 'secrets', 'device', 'relay-clients')  # R0 checks
+NEVER_IN_CLONE = ('server-runtime.json', coldcopy.OWNER_LOCK, *sorted(NOT_CLONED))  # R0 checks
 LIVE_DEFAULT_PORT = 3773
 # A port the rehearsal picks itself lies just outside the kernel's ephemeral range (the ports it picks on its own),
 # so between its release and the server's bind no other socket gets it by chance (fork #555).
@@ -622,6 +624,8 @@ def _policy_acts(path, value):
             not isinstance(one, dict) or one.get('runOnSettle', False) is not False for one in value)
     if key == 'handoff':  # on by `mode` or a thread: the report says so
         return isinstance(value, dict) and value.get('source') == 'command' and value.get('roles') != 'off'
+    if key == 'projectSettingsFolded':  # not folded: the settle scripts in the database count again
+        return value is not True
     if key == 'worktreeCleanup':  # null: storageCleanup's rules
         return value not in (None, {'mode': 'off'})
     if key == 'storageCleanup':
