@@ -39,7 +39,7 @@
     "apps/web/src/components/ChatMarkdown.tsx": 17,
     "apps/web/src/components/chat/MarkdownFileLink.tsx": 23,
     "apps/web/src/components/media/mediaContent.ts": 8,
-    "apps/web/src/components/settings/scopedSettings.test.ts": 153,
+    "apps/web/src/components/settings/scopedSettings.test.ts": 151,
     "apps/web/src/components/settings/scopedSettings.ts": 9,
     "apps/web/src/components/settings/useScopedSettings.ts": 20,
     "apps/web/src/index.css": 2,
