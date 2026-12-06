@@ -7,7 +7,8 @@ Real git repositories in a temp folder; GitHub is a fake `gh` (a PR list file an
 
   python3 -I -B fork-kit/slot-filler/tests/catch-up.test.py
 """
-import datetime, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, unittest
+import datetime, fcntl, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, unittest
+from unittest import mock
 
 THIS = os.path.abspath(__file__)
 KIT = os.path.dirname(os.path.dirname(THIS))
@@ -198,6 +199,7 @@ class Base(unittest.TestCase):
                                               'parentThreadId': 'thread-reviews'}}},
                       f)
         self.mergeable = {1: 'CONFLICTING', 2: 'CONFLICTING'}
+        self.drafts = set()
         self.extra = []
         self.live = {}   # parentThreadId -> live taskIds (None: T3 cannot be asked)
         self.notes = []  # (text, requestId) of each note to the writers' parent thread
@@ -207,8 +209,8 @@ class Base(unittest.TestCase):
             heads = {n: self.repo.branch(f'pr{n}') for n in self.mergeable}
             for n, h in heads.items():
                 self.repo.og('update-ref', f'refs/pull/{n}/head', h)
-        rows = [{'number': n, 'headRefName': f'pr{n}', 'headRefOid': heads[n], 'mergeable': m, 'isDraft': False,
-                 'labels': [], 'isCrossRepository': False, 'url': f'https://example.invalid/pull/{n}'}
+        rows = [{'number': n, 'headRefName': f'pr{n}', 'headRefOid': heads[n], 'mergeable': m,
+                 'isDraft': n in self.drafts, 'labels': [], 'isCrossRepository': False, 'url': f'https://example.invalid/pull/{n}'}
                 for n, m in self.mergeable.items()] + self.extra
         with open(os.path.join(self.gh_dir, 'prs.json'), 'w') as f:
             json.dump(rows, f)
@@ -1035,6 +1037,8 @@ class CatchUp(Base):
         rec = self.read_state()['prs']['3']
         self.assertEqual((rec['result'], rec['kind']), ('refused', 'history'), out)
         self.assertIn('since its fork point', rec['refused'])
+        self.assertIn('criss-cross', rec['refused'])   # what it catches: commits main already has
+        self.assertNotIn('lacks', rec['refused'])
         self.assertEqual((self.ours(3), len(self.notes)), ([], 1))
 
     def stale_merge(self, after_author=None):
@@ -1183,11 +1187,48 @@ class CatchUp(Base):
         """main renamed app.txt (inexactly) next to 1,200 other adds and deletes, past git's default renameLimit:
         the PR's change, now in app_r.txt, is still its own path and the replay is pushed."""
         r = self.repo
+        pr = self.renamed_by_main(1200)
+        out = self.run_tool(only_pr=3)
+        head = r.branch('pr3')
+        self.assertNotEqual(head, pr, out)
+        self.assertEqual(r.show(head, 'app_r.txt'), lines('a1', 'a2 by S', *APP[2:9], 'a10 main').strip())
+
+    def test_the_rename_map_is_worked_out_outside_the_filler_lock(self):
+        """The rename diff (blobs fetched in a blob-less clone) runs before the slot filler's lock is taken, and
+        only on the paths that matter (the PR's own paths main deleted, the stray paths main added)."""
+        r = self.repo
+        pr = self.renamed_by_main(30)
+        lock = os.path.join(self.state, 'filler.lock')
+        seen = []
+
+        class Watch(cu.Tool):
+            def git(self, *args, **kw):
+                if '-M' in args:
+                    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        held = False
+                    except BlockingIOError:
+                        held = True
+                    finally:
+                        os.close(fd)
+                    seen.append((held, sorted(args[args.index('--') + 1:]) if '--' in args else None))
+                return super().git(*args, **kw)
+        out = self.run_tool(only_pr=3, tool_cls=Watch)
+        self.assertNotEqual(r.branch('pr3'), pr, out)
+        self.assertTrue(seen, out)
+        self.assertEqual({x[0] for x in seen}, {False}, seen)
+        self.assertTrue(all(x[1] == ['app.txt', 'app_r.txt'] for x in seen), seen)
+
+    def renamed_by_main(self, count):
+        """PR 3 changes app.txt; main then renames it to app_r.txt (inexactly) next to `count` other adds and
+        deletes."""
+        r = self.repo
         r.catch_up()
         self.run_tool()
         r.g('checkout', '-q', '--detach', r.new_main)
         os.makedirs(os.path.join(r.work, 'd'))
-        for i in range(1200):
+        for i in range(count):
             with open(os.path.join(r.work, 'd', f'{i}.txt'), 'w') as f:
                 f.write(f'old file {i}\n')
         r.g('add', '-A')
@@ -1197,7 +1238,7 @@ class CatchUp(Base):
         r.g('checkout', '-q', '--detach', m0)
         r.g('rm', '-q', '-r', 'd')
         os.makedirs(os.path.join(r.work, 'e'))
-        for i in range(1200):
+        for i in range(count):
             with open(os.path.join(r.work, 'e', f'{i}.txt'), 'w') as f:
                 f.write(f'new {i * 7919} {i}\n')
         r.g('mv', 'app.txt', 'app_r.txt')
@@ -1208,10 +1249,7 @@ class CatchUp(Base):
         r.g('push', '-q', '-f', 'origin', 'HEAD:refs/heads/main')
         r.push_pr(3, pr)
         self.mergeable = {3: 'CONFLICTING'}
-        out = self.run_tool(only_pr=3)
-        head = r.branch('pr3')
-        self.assertNotEqual(head, pr, out)
-        self.assertEqual(r.show(head, 'app_r.txt'), lines('a1', 'a2 by S', *APP[2:9], 'a10 main').strip())
+        return pr
 
     def test_committer_identity_from_an_included_file_and_never_guessed(self):
         """user.email in a file the global config includes is used; with none anywhere nothing is committed (git
@@ -1254,9 +1292,12 @@ class CatchUp(Base):
         self.run_tool(now=t0 + datetime.timedelta(hours=7), tool_cls=Broken)
         self.run_tool(now=t0 + datetime.timedelta(hours=8), only_pr=1, tool_cls=Broken)
         self.assertEqual(r.branch('pr1'), r.pr_heads[1])
-        self.assertEqual(len([c for c in self.comments() if 'catch-up-rebase error' in c['body']]), 1)
+        posted = [c['body'] for c in self.comments() if 'catch-up-rebase error' in c['body']]
+        self.assertEqual(len(posted), 1)
         self.assertEqual(len(self.notes), 1)
-        self.assertIn('bad object', self.notes[0][0])
+        self.assertIn('bad object', self.notes[0][0])   # the detail: the parent thread's note and the log only
+        self.assertNotIn('bad object', posted[0])   # the public comment: fixed wording (stderr can hold local paths)
+        self.assertIn('a git or GitHub error', posted[0])
 
     def test_pr_mode_writer_for_a_mergeable_pr_is_not_cancelled_by_the_timer(self):
         """`--pr` on a MERGEABLE PR that merged an older rewritten main and whose replay conflicts: the writer it
@@ -1273,6 +1314,135 @@ class CatchUp(Base):
         self.assertEqual((self.code, len(self.ours(5))), (0, 1), out)
         out = self.run_tool()
         self.assertEqual(len(self.ours(5)), 1, out)
+
+    def test_a_merge_that_mixes_old_series_lines_is_refused(self):
+        """A writer's merge of the rewritten main into the old branch that resolved u.txt as a mix (main's with an
+        old line put back) differs from both parents, yet its parents carry the old series: not the PR's content.
+        Refused on the repair path (main in the head) and on the replay path (main moved on since)."""
+        r = self.repo
+        self.mergeable = {5: 'MERGEABLE'}
+        _, main_b, p5, _ = self.landing()
+        mixed = r.show(main_b, 'u.txt').replace('u4 up', 'u4') + '\n'
+        t = r.commit({'app.txt': r.show(p5, 'app.txt') + '\n', 'u.txt': mixed}, 'tree only', parent=main_b)
+        merged = r.g('commit-tree', f'{t}^{{tree}}', '-p', p5, '-p', main_b, '-m', 'Merge main into pr5')
+        r.push_pr(5, merged)
+        out = self.run_tool(only_pr=5)
+        rec = self.read_state()['prs']['5']
+        self.assertEqual((r.branch('pr5'), rec['result'], rec.get('kind')), (merged, 'refused', 'content'), out)
+        self.assertIn('u.txt', rec['refused'])
+        main_c = r.commit({'m3.txt': 'm3\n'}, 'main moves', parent=main_b)
+        r.g('push', '-q', '-f', 'origin', f'{main_c}:refs/heads/main')
+        out = self.run_tool(only_pr=5)
+        rec = self.read_state()['prs']['5']
+        self.assertEqual((r.branch('pr5'), rec['against'], rec['kind']), (merged, main_c, 'content'), out)
+        self.assertIn('u.txt', rec['refused'])
+
+    def test_committer_identity_ignores_include_if_of_the_callers_directory(self):
+        """`--pr` run from inside a checkout whose includeIf gives another identity: the committer is still the
+        host's plain global one (the identity is read outside any repository)."""
+        r = self.repo
+        r.catch_up()
+        for k in ('GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'EMAIL'):
+            old = os.environ.pop(k, None)
+            self.addCleanup(lambda k=k, old=old: old is not None and os.environ.__setitem__(k, old))
+        with open(os.path.join(self.tmp, '.gitconfig'), 'w') as f:
+            f.write(f'[user]\n\tname = Pub\n\temail = pub@example.invalid\n'
+                    f'[includeIf "gitdir:{r.work}/"]\n\tpath = work.inc\n')
+        with open(os.path.join(self.tmp, 'work.inc'), 'w') as f:
+            f.write('[user]\n\tname = Work\n\temail = work@example.invalid\n')
+        self.mergeable = {1: 'CONFLICTING'}
+        here = os.getcwd()
+        os.chdir(r.work)
+        try:
+            out = self.run_tool(only_pr=1)
+        finally:
+            os.chdir(here)
+        head = r.branch('pr1')
+        self.assertNotEqual(head, r.pr_heads[1], out)
+        self.assertEqual(r.og('log', '-1', '--format=%cn <%ce>', head), 'Pub <pub@example.invalid>')
+
+    def test_inherited_git_config_and_identity_env_do_not_apply(self):
+        """GIT_CONFIG_COUNT/KEY/VALUE (here a url.insteadOf that sends fetch and push elsewhere) and
+        GIT_COMMITTER_* in the caller's environment reach none of the tool's git calls: the committer is the checked
+        user.email."""
+        r = self.repo
+        r.catch_up()
+        with open(os.path.join(self.tmp, '.gitconfig'), 'w') as f:
+            f.write('[user]\n\tname = Cfg\n\temail = cfg@example.invalid\n')
+        self.mergeable = {1: 'CONFLICTING'}
+        env = {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': f'url.{self.tmp}/nowhere.git.insteadOf',
+               'GIT_CONFIG_VALUE_0': r.origin, 'GIT_CONFIG_PARAMETERS': "'remote.origin.url'='/nowhere'",
+               'GIT_COMMITTER_NAME': 'Env', 'GIT_COMMITTER_EMAIL': 'env@example.invalid'}
+        with mock.patch.dict(os.environ, env):
+            out = self.run_tool()
+        head = r.branch('pr1')
+        self.assertNotEqual(head, r.pr_heads[1], out)
+        self.assertEqual(r.og('log', '-1', '--format=%cn <%ce>', head), 'Cfg <cfg@example.invalid>')
+
+    def test_a_git_timeout_is_an_error_of_that_pr_only(self):
+        """A git call that times out stops that PR only (recorded as its error, tried again next run); the run goes
+        on to the next PR and ends normally."""
+        r = self.repo
+        r.catch_up()
+        real = subprocess.run
+        slow = r.pr_heads[1]
+
+        def run(cmd, *a, **kw):
+            if isinstance(cmd, list) and 'merge-tree' in cmd and slow in cmd:
+                raise subprocess.TimeoutExpired(cmd, kw.get('timeout'))
+            return real(cmd, *a, **kw)
+        with mock.patch.object(cu.subprocess, 'run', run):
+            out = self.run_tool()
+        self.assertEqual(self.code, 0, out)
+        self.assertEqual(r.branch('pr1'), slow, out)
+        st = self.read_state()
+        self.assertIn('timed out', st['errors']['1']['error'])
+        self.assertEqual(st['prs']['2']['result'], 'queued', out)   # the next PR was still handled
+        self.assertEqual(st['tags'][TAG]['state'], 'pending')
+
+    def test_a_kept_writer_whose_head_moved_is_dropped(self):
+        """A `keepWhenMergeable` writer whose PR got a new head (still MERGEABLE) is dropped, not started on the
+        old head."""
+        r = self.repo
+        self.mergeable = {5: 'MERGEABLE'}
+        _, main_b, p5, _ = self.landing()
+        resolved = r.commit({'app.txt': r.show(p5, 'app.txt')}, 'tree only', parent=main_b)
+        merged = r.g('commit-tree', f'{resolved}^{{tree}}', '-p', p5, '-p', main_b, '-m', 'Merge main into pr5')
+        r.push_pr(5, merged)
+        main_c = r.commit({'app.txt': lines('a1', 'a2 main', *APP[2:])}, 'main changes a2', parent=main_b)
+        r.g('push', '-q', '-f', 'origin', f'{main_c}:refs/heads/main')
+        out = self.run_tool(only_pr=5)
+        self.assertEqual(len(self.ours(5)), 1, out)
+        r.push_pr(5, r.commit({'more.txt': 'more\n'}, 'P more', parent=merged))
+        out = self.run_tool()
+        self.assertEqual(self.ours(5), [], out)
+        self.assertNotIn('5', self.read_state()['prs'])
+
+    def test_errors_of_closed_or_skipped_prs_are_dropped_and_never_posted(self):
+        """An error report still due (its comment failed) is not posted once the PR is closed or skipped (a draft),
+        and its `errors` entry goes."""
+        r = self.repo
+        r.catch_up()
+
+        class Broken(cu.Tool):
+            def git(self, *args, **kw):
+                if args[:1] == ('merge-base',) and '--is-ancestor' not in args:
+                    return subprocess.CompletedProcess(args, 128, '', 'fatal: bad object')
+                return super().git(*args, **kw)
+        t0 = datetime.datetime.now(UTC)
+        self.run_tool(now=t0, tool_cls=Broken)
+        with open(os.path.join(self.gh_dir, 'comment-fails'), 'w') as f:
+            f.write('99')
+        self.run_tool(now=t0 + datetime.timedelta(hours=7), tool_cls=Broken)
+        errs = self.read_state()['errors']
+        self.assertEqual(sorted(n for n, e in errs.items() if e.get('due') and e['reported'] is False), ['1', '2'])
+        os.remove(os.path.join(self.gh_dir, 'comment-fails'))
+        self.mergeable = {2: 'CONFLICTING'}   # 1 closed
+        self.drafts = {2}
+        out = self.run_tool(now=t0 + datetime.timedelta(hours=8))
+        self.assertEqual(self.comments(), [], out)
+        self.assertEqual(self.read_state().get('errors'), {}, out)
+
 
 class WithoutAttributes(Base):
     attrs = False

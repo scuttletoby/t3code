@@ -43,31 +43,38 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
       commit into the PR's list and a squash merge's message: ~1,060 on 12-06); otherwise a merge with parents
       <head> and main (a fast-forward). Before the push `main..<commit>` must be exactly 1 (or the head's own
       commits plus the merge) and carry no old-series commit, and its CONTENT is checked: the commit's tree is
-      the computed one, in merge mode `<head> --not main` has exactly as many commits as `<base>..<head>` (more =
-      commits under its fork point that main lacks: an old series, also with no tag), and `main..<commit>`
-      changes only paths its own commits change (its non-merge commits, and its own merges where the file differs
-      from every parent: a file regenerated while merging main; main's renames of them since the base or since
-      its fork point on an old series mapped, with no rename limit). A PR with no change of its own
+      the computed one, in merge mode `<head> --not main` has exactly as many commits as `<base>..<head>` (a
+      difference = a criss-cross, or an old series under it), and `main..<commit>` changes only paths its own
+      commits change (its non-merge commits, and its own merges where the file differs from every parent: a file
+      regenerated while merging main; such a merge counts only when its parents carry no old-series commit that
+      is not under the replay base, so a merge of the rewritten main into the old branch that MIXED old and new
+      lines stays stray; main's renames of them since the base or since its fork point on an old series mapped,
+      only between those paths: a bounded diff, worked out before the slot filler's lock). A PR with no change of
+      its own
       (the result's tree is main's, or no own commit: main has it, or all its commits are on a tag) is never
       pushed. Any of these: nothing is pushed, the branch is left, the record says "refused: <why>", and the
       parent thread is woken and a "## Rebase" comment says so, once per head and kind. Otherwise a "## Rebase"
       comment says what was done. The one commit's message lists the own commits' subjects (from an earlier
       catch-up-rebase commit, its own list, so a second force-move keeps them), its author is the first own
-      commit's author and the others get Co-authored-by lines; the committer is user.email from the host's git
-      config (system and global, includes followed) or GIT_COMMITTER_EMAIL, never guessed: with neither, nothing
-      is committed (an error, below). CI runs again on the push. Its replay is never
+      commit's author and the others get Co-authored-by lines; the committer is user.name/user.email from the
+      host's git config (system and global, includes followed, read outside any repository so an includeIf never
+      depends on where the tool was started) or GIT_COMMITTER_NAME/EMAIL, passed to git explicitly, never
+      guessed: with no email, nothing is committed (an error, below). The caller's other git variables (config by
+      env, identity, GIT_DIR and the like) never reach git. CI runs again on the push. Its replay is never
       used (not pushed, and a writer item gets the "do not replay" brief, also when it does not merge cleanly):
       no tag covers the PR's fork point (the base from main is an old upstream point under some tag's series,
       or there is no tag at all; the base from a tag is on main too), or one of the PR's own commits (on its
       head, not on main or any tag) is in an old series (`<upstream point>..<tag>`) by patch-id or by author,
       date and subject: the replay would bring old-series content back (fork #43: 27 "own" commits, 26 of them
       an untagged old series);
-    - no tagged commit, yet its commits over main are not its commits since its fork point (an untagged old
-      series, a criss-cross merge): refused and reported as above, never replayed as a merge nor queued with the
-      "merge main" brief;
-    - an error (git, no committer email; a merge-base error is never read as "no merge base"): tried again next
-      run; one that lasts `pendingHours` for the same head gets one note to the parent thread and one "## Rebase"
-      comment (`errors.<n>` in the state);
+    - no tagged commit, yet its commits over main are not its commits since its fork point: main already has
+      some of them through another merge (a criss-cross; an untagged old series is the old-series check above):
+      refused and reported as above, never replayed as a merge nor queued with the "merge main" brief;
+    - an error (git or gh, a timeout, no committer email; a merge-base error is never read as "no merge base"):
+      that PR is tried again next run, the other PRs still run; one that lasts `pendingHours` for the same head
+      gets one note to the parent thread (with the error text) and one "## Rebase" comment in fixed words (git
+      text can hold local paths), never on a PR closed, merged, left alone or on another head since
+      (`errors.<n>` in the state: such an entry is dropped);
     - not clean: a writer item `rebase-<pr>-<head7>-<main7>` goes into the slot filler's queue, with a brief
       naming the conflicting files, the base and the commands that give the writer the same replay with conflict
       markers. Our queued item whose PR is closed, merged or MERGEABLE is moved to `<cancelledDir>` (under the
@@ -79,7 +86,7 @@ PR GitHub calls MERGEABLE it acts only when the head carries an old series (a wr
 into the old branch): with the current main in it, it becomes one commit on main with the same tree; after an
 older main (main moved since), its own changes are replayed onto main as above. Both get the content checks; a
 replay that conflicts queues a writer marked `keepWhenMergeable`, which the timer does not cancel as "no longer
-conflicts". It
+conflicts" (it does once the PR's head moved: nothing else would replace it). It
 exits 0 when something was done now (pushed, queued, or a record of its head written) and 3 when nothing was
 (not open, left alone, not CONFLICTING, a writer works on it, tried again later, another run holds the lock, or
 already handled for this head and this main: logged "nothing done").
@@ -119,13 +126,21 @@ state):
 Config: the `catchUp` block of the slot filler's config (README.md). Tests: tests/catch-up.test.py.
 """
 import argparse, contextlib, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shutil, subprocess
-import sys
+import sys, tempfile
 
 NO_TOKEN = ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN']
 # Git ignores the host's global and system config (hooks, url rewrites, signing, log.showSignature) and replace refs;
 # Tool.user_cfg() hands it the only global settings it uses (credential helpers, the committer's name and email).
-GIT_ENV = NO_TOKEN + ['GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1', 'GIT_NO_REPLACE_OBJECTS=1',
-                      'GIT_TERMINAL_PROMPT=0']
+GIT_ENV = ['GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1', 'GIT_NO_REPLACE_OBJECTS=1', 'GIT_TERMINAL_PROMPT=0']
+# The caller's environment that would reach every git call: config given by env (GIT_CONFIG_COUNT/KEY_n/VALUE_n,
+# GIT_CONFIG_PARAMETERS: e.g. a url.insteadOf that sends the fetch and the push elsewhere), the identity (the checked
+# committer is passed explicitly: Tool.ident_env) and another repository, index or object store than the clone.
+# Unset for every git call.
+INHERITED = re.compile(r'GIT_(CONFIG(_[A-Z0-9_]+)?|CONFIG_PARAMETERS|COMMITTER_[A-Z]+|AUTHOR_[A-Z]+|DIR|WORK_TREE|'
+                       r'COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|'
+                       r'CEILING_DIRECTORIES|LITERAL_PATHSPECS|GLOB_PATHSPECS|NOGLOB_PATHSPECS|ICASE_PATHSPECS)$')
+# Which config files are the global and system ones: kept for the identity read (Tool.user_cfg) only.
+CONFIG_FILES = ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM')
 CATCH_UP_MARK = 'catch-up-rebase (fork-kit/slot-filler)'
 SKIPPED = 3   # --pr: nothing done for the PR (left alone, not conflicting, busy, retry, lock held, already handled)
 COMMENT_TRIES = 5   # a "## Rebase" comment that fails this many times is given up (logged)
@@ -143,6 +158,25 @@ def waits_for_merge(item, n):
 
 class Refused(Exception):
     """A state or config the tool will not act on."""
+
+
+class NoCommitter(RuntimeError):
+    """No committer email to commit with (never guessed)."""
+
+
+class TimedOut(RuntimeError):
+    """A git or gh call ran past its time limit."""
+
+
+# The only words a per-PR error puts in a public "## Rebase" comment: git and gh messages can hold absolute local
+# paths (with the login name), remote and credential-helper text. The detail goes to the log and the parent thread.
+PUBLIC_ERROR = {'NoCommitter': 'no committer email set up on the host', 'TimedOut': 'a git command that took too long'}
+PUBLIC_ERROR_DEFAULT = 'a git or GitHub error'
+
+
+def unset_inherited(keep=()):
+    """`env -u` words for the caller's git variables (INHERITED), but `keep`."""
+    return [w for k in sorted(os.environ) if INHERITED.match(k) and k not in keep for w in ('-u', k)]
 
 
 def utc_now():
@@ -198,6 +232,18 @@ def read_item(path):
         return {}
 
 
+def run_limited(cmd, timeout, what=None, **kw):
+    """subprocess.run (text, captured) with a time limit; a timeout or a command that cannot start is a
+    RuntimeError (TimedOut), so it stops one PR (recorded, tried again next run), never the whole run."""
+    what = what or ' '.join(cmd[:3])
+    try:
+        return subprocess.run(cmd, capture_output=True, text=kw.pop('text', True), timeout=timeout, **kw)
+    except subprocess.TimeoutExpired:
+        raise TimedOut(f'{what}: timed out after {timeout} s') from None
+    except OSError as e:
+        raise RuntimeError(f'{what}: cannot run ({e.strerror or e})') from None
+
+
 class Tool:
     def __init__(self, cfg, cu, now=None, dry=False, out=None):
         self.cfg, self.cu, self.dry = cfg, cu, dry
@@ -231,39 +277,57 @@ class Tool:
     def user_cfg(self):
         """The only settings read from the host's git config (system, then global, includes followed): credential
         helpers (a private repository's fetch, and the push) and the committer's name and email. Everything else
-        there is ignored (GIT_ENV). user.useConfigOnly: git never guesses an identity from the login and host name
-        (the commits go to a public repository)."""
+        there is ignored (GIT_ENV). Read in an empty folder outside any repository, with the caller's repository
+        variables unset, so an `includeIf` (gitdir, onbranch, hasconfig) never depends on where the tool was started
+        (a `--pr` run from inside a checkout). user.useConfigOnly: git never guesses an identity from the login and
+        host name (the commits go to a public repository)."""
         if self._user_cfg is None:
             got = []
-            for scope in ('--system', '--global'):
-                r = subprocess.run(NO_TOKEN + ['git', 'config', scope, '--includes', '--get-regexp',
-                                               r'^(credential\..*|user\.name|user\.email)$'],
-                                   capture_output=True, text=True, timeout=60)
-                if r.returncode == 0:
-                    got += [f'{k}={v}' for k, _, v in (x.partition(' ') for x in r.stdout.splitlines()) if k]
+            with tempfile.TemporaryDirectory(prefix='catch-up-ident-') as nowhere:
+                env = ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN'] + unset_inherited(keep=CONFIG_FILES) + \
+                    [f'GIT_CEILING_DIRECTORIES={os.path.dirname(nowhere)}']
+                for scope in ('--system', '--global'):
+                    r = run_limited(env + ['git', 'config', scope, '--includes', '--get-regexp',
+                                           r'^(credential\..*|user\.name|user\.email)$'], 60, cwd=nowhere)
+                    if r.returncode == 0:
+                        got += [f'{k}={v}' for k, _, v in (x.partition(' ') for x in r.stdout.splitlines()) if k]
             self._user_cfg = got + ['user.useConfigOnly=true']
         return self._user_cfg
 
+    def committer(self):
+        """(name, email) the tool commits as: user.name/user.email from user_cfg() (the last one wins), else the
+        caller's GIT_COMMITTER_NAME/GIT_COMMITTER_EMAIL; '' when not set. Passed to git explicitly (ident_env), so
+        the identity checked is the one used."""
+        def last(key, var):
+            found = [c.split('=', 1)[1] for c in self.user_cfg() if c.lower().startswith(f'{key}=')]
+            return (found[-1] if found else os.environ.get(var) or '').strip()
+        return last('user.name', 'GIT_COMMITTER_NAME'), last('user.email', 'GIT_COMMITTER_EMAIL')
+
     def committer_email(self):
-        """The committer email git will use: user.email from user_cfg() (the last one wins), else
-        GIT_COMMITTER_EMAIL; '' when neither is set."""
-        found = [c.split('=', 1)[1] for c in self.user_cfg() if c.lower().startswith('user.email=')]
-        return (found[-1] if found else os.environ.get('GIT_COMMITTER_EMAIL') or '').strip()
+        return self.committer()[1]
+
+    def ident_env(self):
+        """The committer (and default author: a merge commit's) as NAME=value words; a missing one is left out, and
+        git (user.useConfigOnly) then refuses to commit rather than guess."""
+        name, email = self.committer()
+        return ([f'GIT_COMMITTER_NAME={name}', f'GIT_AUTHOR_NAME={name}'] if name else []) + \
+            ([f'GIT_COMMITTER_EMAIL={email}', f'GIT_AUTHOR_EMAIL={email}'] if email else [])
 
     def git_cmd(self, cfg=(), env=()):
-        """`env` NAME=value words go before git (e.g. the replay commit's author)."""
-        return GIT_ENV + list(env) + ['git'] + [a for c in list(self.user_cfg()) + list(cfg) for a in ('-c', c)]
+        """`env` NAME=value words go before git (e.g. the replay commit's author; they come last, so they win)."""
+        return NO_TOKEN + unset_inherited() + GIT_ENV + self.ident_env() + list(env) + ['git'] + \
+            [a for c in list(self.user_cfg()) + list(cfg) for a in ('-c', c)]
 
     def git(self, *args, check=True, cfg=(), timeout=600, env=()):
         cmd = self.git_cmd(cfg, env) + ['--git-dir', self.git_dir] + list(args)
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = run_limited(cmd, timeout, what=f'git {" ".join(args[:3])}')
         if check and r.returncode != 0:
             raise RuntimeError(f'git {" ".join(args[:3])}: {(r.stderr or r.stdout).strip()[:300]}')
         return r
 
     def gh(self, args, parse=True):
         cmd = list(self.cfg.get('gh') or NO_TOKEN + ['gh']) + args
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        r = run_limited(cmd, 120, what=f'gh {" ".join(args[:2])}')
         if r.returncode != 0:
             raise RuntimeError(f'gh {" ".join(args[:2])}: {(r.stderr or r.stdout).strip()[:300]}')
         return json.loads(r.stdout or 'null') if parse else r.stdout
@@ -293,8 +357,8 @@ class Tool:
             os.replace(self.git_dir, aside)
             self.log(f'clone unreadable, moved to {aside}')
         if not os.path.isdir(self.git_dir):
-            r = subprocess.run(self.git_cmd() + ['clone', '-q', '--bare', '--filter=blob:none', self.origin,
-                                                 self.git_dir], capture_output=True, text=True, timeout=1200)
+            r = run_limited(self.git_cmd() + ['clone', '-q', '--bare', '--filter=blob:none', self.origin,
+                                              self.git_dir], 1200, what='git clone')
             if r.returncode != 0:
                 shutil.rmtree(self.git_dir, ignore_errors=True)
                 raise RuntimeError(f'clone failed: {r.stderr.strip()[:300]}')
@@ -408,14 +472,26 @@ class Tool:
                 subjects.append(subj)
         return subjects, list(dict.fromkeys(authors))
 
-    def own_paths(self, head, tags):
+    def own_paths(self, head, tags, base):
         """The paths the PR's own commits touch: its non-merge commits, and its own merges where the merge's file
         differs from EVERY parent (`-c`: written in the merge, e.g. a generated file regenerated while merging
-        main; fork #1537, #1401). A merge that resolved a file back to one side does not count it, so content of an
-        old series that a merge brought back stays stray."""
+        main; fork #1537, #1401), but only a merge whose parents carry no old-series commit that is not under
+        `base`. A merge that resolved a file back to one side does not count it; and a merge of a rewritten main into
+        the old branch (its parents carry the old series) that resolved a file as a MIX of old-series and main lines
+        does not either, so that content stays stray (on the repair path the base is main; after an older rewritten
+        main, that main). In #1537's shape the old main it merged is the base itself."""
         rng = self.own_range(head, tags)
-        out = self.git('log', '--no-merges', '--no-renames', '--name-only', '--format=', *rng).stdout
-        out += '\n' + self.git('log', '--merges', '-c', '--no-renames', '--name-only', '--format=', *rng).stdout
+        out = self.git('log', '--no-merges', '--no-renames', '--name-only', '--format=', *rng,
+                       cfg=['core.quotePath=false']).stdout
+        main = f'refs/heads/{self.branch}'
+        tips = [f'refs/tags/{t}' for t in sorted(tags)]
+        for line in self.git('rev-list', '--merges', '--parents', *rng).stdout.splitlines():
+            merge, *parents = line.split()
+            if tips and self.count(*parents, '--not', main, base) != \
+                    self.count(*parents, '--not', main, base, *tips):
+                continue
+            out += '\n' + self.git('log', '-1', '-c', '--no-renames', '--name-only', '--format=', merge,
+                                   cfg=['core.quotePath=false']).stdout
         return {x for x in out.splitlines() if x}
 
     def rename_bases(self, head, base, tags):
@@ -429,24 +505,36 @@ class Tool:
                 out.append(mb)
         return out
 
-    def stray_paths(self, commit, head, base, tags):
-        """The paths in which `commit` differs from main although none of the PR's own commits touch them: content
-        that is not the PR's (an old series a merge resolved back, a wrong base). A file main renamed since the fork
-        point counts under its new name."""
+    def stray_paths(self, tree, head, base, tags):
+        """The paths in which `tree` (the replay) differs from main although none of the PR's own commits touch
+        them: content that is not the PR's (an old series a merge resolved back, a wrong base). A file main renamed
+        since the fork point counts under its new name. Worked out before the slot filler's lock is taken."""
         main = f'refs/heads/{self.branch}'
-        changed = set(self.git('diff', '--name-only', '--no-renames', main, commit).stdout.split('\n')) - {''}
-        own = self.own_paths(head, tags)
+        changed = set(self.git('diff', '--name-only', '--no-renames', main, tree,
+                               cfg=['core.quotePath=false']).stdout.split('\n')) - {''}
+        own = self.own_paths(head, tags, base)
         stray = changed - own
-        # diff.renameLimit=0: after a catch-up the delta is the whole upstream move, past git's default limit
-        # (rename detection would be skipped and every renamed own file read as stray).
         for b in self.rename_bases(head, base, tags) if stray else []:
-            ren = self.git('diff', '--name-status', '-M', '--diff-filter=R', b, main, cfg=['diff.renameLimit=0'],
-                           timeout=1800).stdout
-            for line in ren.splitlines():
-                parts = line.split('\t')
-                if len(parts) == 3 and parts[1] in own:
-                    stray.discard(parts[2])
+            stray -= self.renamed_onto(b, own, stray)
         return sorted(stray)
+
+    def renamed_onto(self, b, own, stray):
+        """Of `stray`, the paths main made since b by renaming one of the PR's own paths. Only the own paths main
+        deleted since b and the stray paths it added since b go into the rename diff (literal pathspecs): after a
+        catch-up the delta is the whole upstream move (past git's rename limit, and each candidate's blob is fetched
+        in the blob-less clone), this is a handful of files. A path git still cannot pair stays stray (refused)."""
+        main = f'refs/heads/{self.branch}'
+        q = ['core.quotePath=false']
+        st = self.git('--literal-pathspecs', 'diff', '--name-status', '--no-renames', b, main, '--',
+                      *sorted(own | stray), cfg=q).stdout
+        rows = [x.split('\t') for x in st.splitlines()]
+        gone = sorted(r[1] for r in rows if len(r) == 2 and r[0] == 'D' and r[1] in own)
+        new = sorted(r[1] for r in rows if len(r) == 2 and r[0] == 'A' and r[1] in stray)
+        if not gone or not new:
+            return set()
+        ren = self.git('--literal-pathspecs', 'diff', '--name-status', '-M', '--diff-filter=R', b, main, '--',
+                       *gone, *new, cfg=q).stdout
+        return {p[2] for p in (x.split('\t') for x in ren.splitlines()) if len(p) == 3 and p[1] in own}
 
     def idents(self, *rev_args):
         """{(author email, author date, subject): commit} of the non-merge commits in the range."""
@@ -460,11 +548,11 @@ class Tool:
     def patch_ids(self, *rev_args):
         """{patch-id: commit} of the non-merge commits in the range (a blob-less clone fetches the blobs)."""
         cmd = self.git_cmd() + ['--git-dir', self.git_dir]
-        log = subprocess.run(cmd + ['log', '-p', '--no-merges', '--no-color', '--no-ext-diff', '--format=commit %H',
-                                    *rev_args], capture_output=True, timeout=3600)
+        log = run_limited(cmd + ['log', '-p', '--no-merges', '--no-color', '--no-ext-diff', '--format=commit %H',
+                                 *rev_args], 3600, what='git log -p', text=False)
         if log.returncode != 0:
             raise RuntimeError(f'git log -p: {log.stderr.decode(errors="replace").strip()[:300]}')
-        r = subprocess.run(cmd + ['patch-id', '--stable'], input=log.stdout, capture_output=True, timeout=600)
+        r = run_limited(cmd + ['patch-id', '--stable'], 600, what='git patch-id', text=False, input=log.stdout)
         if r.returncode != 0:
             raise RuntimeError(f'git patch-id: {r.stderr.decode(errors="replace").strip()[:300]}')
         ids = {}
@@ -709,17 +797,18 @@ class Tool:
                                f'caught up yet, or a person resolved it)')
         fp = self.fork_point(head, tags)
         if not carried:
-            # No tagged commit, yet its commits over main are not its commits since its fork point: commits under
-            # the fork point that main lacks (an old series no tag covers, a criss-cross merge). A merge-mode replay
-            # (or a writer told to merge main) would carry them onto main, and push() would refuse the same numbers:
-            # refused now, with a note.
+            # No tagged commit, yet its commits over main are not its commits since its fork point. With no tagged
+            # commit the fork point is on main, so the difference is commits since the fork point that main ALREADY
+            # has through another merge (a criss-cross); an untagged old series gives equal counts and is caught by
+            # old_series(). push() would refuse the same numbers: refused now, with a note (fails closed: a person
+            # looks).
             over, since = self.count(head, '--not', main), self.count(f'{fp[0]}..{head}')
             if over != since:
                 return self.locked(n, own_id, lambda: self.refuse(
                     st, n, head, main, 'history',
                     f'its head has {over} commits over {self.branch} but {since} since its fork point {fp[0][:12]}: '
-                    f'commits under its fork point that {self.branch} lacks (an old series no tag covers, or a '
-                    f'criss-cross merge); neither replayed nor merged'))
+                    f'{self.branch} already has {since - over} of them through another merge (a criss-cross), so '
+                    f'neither its replay nor a merge of {self.branch} is pushed; neither replayed nor merged'))
             if not conflicting:
                 self.log(f'#{n}: GitHub calls it {pr.get("mergeable")}, not CONFLICTING, and its head carries no '
                          f'old series: nothing to do')
@@ -759,7 +848,9 @@ class Tool:
 
     def locked_push(self, st, pr, main, base, tree, why, own_id, tags, one):
         n = pr['number']
-        got = self.locked(n, own_id, lambda: self.push(st, pr, main, base, tree, why, tags, one))
+        # The content check's paths (its rename diff fetches blobs) before the lock: the filler waits for nothing.
+        stray = self.stray_paths(tree, pr['headRefOid'], base, tags)
+        got = self.locked(n, own_id, lambda: self.push(st, pr, main, base, tree, why, tags, one, stray))
         if isinstance(got, dict):
             self.comment(st, n)   # a GitHub call: outside the lock
         return got
@@ -771,7 +862,7 @@ class Tool:
             self.save(st)
         return rec
 
-    def push(self, st, pr, main, base, tree, why, tags, one):
+    def push(self, st, pr, main, base, tree, why, tags, one, stray):
         """one=False: a merge commit (parents <head>, main), a fast-forward of the branch. one=True: ONE commit on
         main (its only parent) with the PR's own commit subjects, authored by its first author with the others as
         Co-authored-by, for a head that carries an old series: a merge would put every old-series commit into the
@@ -780,7 +871,7 @@ class Tool:
         main's); the commit has exactly that tree; `main..<commit>` is 1, or the head's own commits plus the merge,
         and in merge mode the head's commits over main are its commits since the fork point (a difference is an
         old series under it, tag or not); no old-series commit; and it differs from main only in paths the PR's
-        own commits touch."""
+        own commits touch (`stray`: stray_paths() of the tree, worked out before the lock)."""
         n, head, branch = pr['number'], pr['headRefOid'], pr['headRefName']
         what = 'one commit on' if one else 'a merge of'
         subjects, authors = self.own_commits(head, tags)
@@ -792,7 +883,7 @@ class Tool:
             self.log(f'#{n}: would push {what} {self.branch} {main[:12]} (own changes from {base[:12]})')
             return None
         if not self.committer_email():
-            raise RuntimeError('no committer email: user.email is in neither the system nor the global git config '
+            raise NoCommitter('no committer email: user.email is in neither the system nor the global git config '
                                '(includes followed) and GIT_COMMITTER_EMAIL is not set; nothing committed (git would '
                                'guess one from the login and host name, and this goes to a public repository)')
         tail = (f'{why}. The branch\'s own changes ({base[:12]}..{head[:12]}) replayed onto {self.branch} by '
@@ -822,10 +913,9 @@ class Tool:
             over, since = self.count(head, '--not', main), self.count(f'{base}..{head}')
             if over != since:
                 bad.append(f'the head has {over} commits over {self.branch} but {since} since its fork point '
-                           f'{base[:12]}: an old series under it')
+                           f'{base[:12]} (a criss-cross, or an old series under it)')
         if self.carried(commit, tags):
             bad.append('it would carry old-series commits')
-        stray = self.stray_paths(commit, head, base, tags)
         if stray:
             bad.append(f'it changes {len(stray)} path(s) no own commit touches ({", ".join(stray[:5])})')
         if bad:
@@ -921,6 +1011,7 @@ class Tool:
         if not isinstance(rec, dict) or rec.get('head') != head:
             rec = errs[n] = {'head': head, 'since': iso(self.now), 'reported': False}
         rec['error'], rec['last'] = str(e)[:300], iso(self.now)
+        rec['public'] = PUBLIC_ERROR.get(type(e).__name__, PUBLIC_ERROR_DEFAULT)
         since = datetime.datetime.strptime(rec['since'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
         if rec.get('reported') is False and (self.now - since).total_seconds() / 3600 > self.cu['pendingHours']:
             self.report_error(st, int(n))
@@ -934,17 +1025,22 @@ class Tool:
         if not isinstance(rec, dict) or rec.get('reported') is not False or self.dry:
             return
         rec['due'] = True
-        what = (f'every run since {rec["since"]} stopped with an error, so it was not brought onto {self.branch}: '
-                f'{rec.get("error")}. Nothing was pushed; the branch is left as it is (head {rec["head"][:12]})')
+        left = f'Nothing was pushed; the branch is left as it is (head {rec["head"][:12]})'
         if rec.get('notified') is not True:
-            if self.notify(f'[catch-up-rebase] PR #{n}: {what}. A person looks (then `catch-up-rebase --pr {n}`).',
-                           f'catch-up-error:{n}:{rec["head"][:12]}'):
+            # The detail (git or gh text, which can hold local paths) goes to the parent thread and the log only.
+            if self.notify(f'[catch-up-rebase] PR #{n}: every run since {rec["since"]} stopped with an error, so it '
+                           f'was not brought onto {self.branch}: {rec.get("error")}. {left}. A person looks (then '
+                           f'`catch-up-rebase --pr {n}`).', f'catch-up-error:{n}:{rec["head"][:12]}'):
                 rec['notified'] = True
             else:
                 rec['notifyTries'] = rec.get('notifyTries', 0) + 1
         if rec.get('commented') is not True and self.cu.get('comment'):
             marker = f'<!-- catch-up-rebase error {rec["head"]} -->'
-            failed = self.post_once(n, marker, f'## Rebase\n\ncatch-up-rebase: {what}. A person looks.\n\n{marker}')
+            # Public: fixed wording only (an entry without `public`, from before: the general one).
+            public = rec.get('public') if rec.get('public') in PUBLIC_ERROR.values() else PUBLIC_ERROR_DEFAULT
+            failed = self.post_once(n, marker, f'## Rebase\n\ncatch-up-rebase: every run since {rec["since"]} '
+                                               f'stopped with {public}, so it was not brought onto `{self.branch}`. '
+                                               f'{left}. The detail is in the tool\'s log. A person looks.\n\n{marker}')
             if failed:
                 rec['commentTries'] = rec.get('commentTries', 0) + 1
                 self.log(f'#{n}: error note: {failed}')
@@ -1116,16 +1212,23 @@ class Tool:
         return out
 
     def drop_stale_items(self, st, prs, only_pr):
-        """Our queued items whose PR is closed, merged or MERGEABLE now go to cancelledDir (a writer would start on
-        an old head); its record goes too, so a later conflict queues again. UNKNOWN keeps them."""
+        """Our queued items whose PR is closed or merged, or that is MERGEABLE now (a keepWhenMergeable item: once
+        the PR's head moved) go to cancelledDir (a writer would start on an old head); its record goes too, so a
+        later conflict queues again. UNKNOWN keeps them."""
         by_n = {p['number']: p for p in prs}
         drop = []
         for path, n in sorted(self.own_queued().items()):
             if only_pr is not None and n != only_pr:
                 continue
             p = by_n.get(n)
+            head7 = re.match(r'rebase-[0-9]+-([0-9a-f]{7})', os.path.basename(path)).group(1)
             if p is None and len(prs) < LIST_LIMIT:
                 drop.append((path, n, 'the PR is closed or merged'))
+            elif p is not None and read_item(path).get('keepWhenMergeable') and \
+                    not str(p.get('headRefOid') or '').startswith(head7):
+                # A kept item (`--pr` on a MERGEABLE PR) of an older head: the timer never handles a MERGEABLE PR, so
+                # nothing else replaces it (other older-head items are replaced in handle(): writers() `stale`).
+                drop.append((path, n, f'its head moved ({head7} -> {str(p.get("headRefOid"))[:7]})'))
             elif p is not None and p.get('mergeable') == 'MERGEABLE' and not read_item(path).get('keepWhenMergeable'):
                 drop.append((path, n, 'the PR no longer conflicts'))
         if not drop:
@@ -1138,6 +1241,27 @@ class Tool:
                     if (st['prs'].get(str(n)) or {}).get('item') == os.path.basename(path)[:-5]:
                         del st['prs'][str(n)]
                     self.save(st)
+
+    def drop_stale_errors(self, st, prs):
+        """`errors.<n>` of a PR closed or merged (a full PR list), left alone (skip_reason) or on another head now
+        goes: its report (even one still `due`) is never posted."""
+        errs = st.get('errors') or {}
+        by_n = {str(p['number']): p for p in prs}
+        dropped = False
+        for n, rec in sorted(errs.items()):
+            p = by_n.get(n)
+            if p is None:
+                why = 'the PR is closed or merged' if len(prs) < LIST_LIMIT else None
+            else:
+                skip = self.skip_reason(p)
+                why = (f'left alone: {skip}' if skip else None) or \
+                    (None if isinstance(rec, dict) and rec.get('head') == p.get('headRefOid') else 'its head moved')
+            if why:
+                del errs[n]
+                dropped = True
+                self.log(f'#{n}: its error record dropped ({why})')
+        if dropped:
+            self.save(st)
 
     def list_prs(self):
         rows = self.gh(['pr', 'list', '-R', self.repo, '--state', 'open', '--base', self.branch, '--limit',
@@ -1186,11 +1310,11 @@ class Tool:
         for n, rec in sorted(st['prs'].items()):
             if rec.get('result') in ('pushed', 'refused') and False in (rec.get('commented'), rec.get('notified')):
                 self.report(st, int(n))
-        for n, rec in sorted((st.get('errors') or {}).items()):
-            if isinstance(rec, dict) and rec.get('due') and rec.get('reported') is False:
-                self.report_error(st, int(n))
+        # Error reports still due are retried after the PR list (never on a closed or skipped PR).
+        due = [n for n, rec in sorted((st.get('errors') or {}).items())
+               if isinstance(rec, dict) and rec.get('due') and rec.get('reported') is False]
         pending = sorted(n for n, t in st['tags'].items() if t.get('state') == 'pending')
-        if only_pr is None and not pending and not self.own_queued():
+        if only_pr is None and not pending and not self.own_queued() and not due:
             if changed:
                 self.save(st)
             return 0
@@ -1198,6 +1322,10 @@ class Tool:
             self.save(st)
         prs = self.list_prs()
         self.drop_stale_items(st, prs, only_pr)
+        self.drop_stale_errors(st, prs)
+        for n in due:
+            if n in (st.get('errors') or {}):
+                self.report_error(st, int(n))
         if only_pr is None and not pending:
             self.save(st)
             return 0
@@ -1225,7 +1353,7 @@ class Tool:
             try:
                 # --pr on a MERGEABLE PR: only a head that has main but carries an old series is put right.
                 got = self.handle(pr, st, tags, why, conflicting=m == 'CONFLICTING')
-            except RuntimeError as e:
+            except (RuntimeError, subprocess.SubprocessError, OSError) as e:   # one PR's error: the next PRs still run
                 self.log(f'#{pr["number"]}: {e}; next run tries again')
                 self.error(st, pr, e)
                 errored.add(pr['number'])
@@ -1293,7 +1421,7 @@ def main(argv=None):
         except Refused as e:
             tool.log(f'refused: {e}')
             return 1
-        except RuntimeError as e:
+        except (RuntimeError, subprocess.SubprocessError, OSError) as e:
             tool.log(f'stopped: {e}')
             return 1
 
