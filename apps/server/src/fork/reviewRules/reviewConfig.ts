@@ -403,9 +403,46 @@ function overrideAuthorsOk(raw: unknown, problems: string[]): void {
   }
 }
 
-/** review_config._pin_only: at least one lens, each declared, each lens once as the gate reads names. */
+/** review_config.MAX_PIN_LINKS: globs in pin_only.links. */
+const MAX_PIN_LINKS = 20;
+
+/** review_config.runs_in_ci, as _pin_links calls it on a glob: the glob can only match files CI runs
+ * (under .github/workflows/, or an action manifest), its segments written out, compared without case. */
+function onlyRunsInCi(g: string): boolean {
+  const segs = g.toLowerCase().split("/");
+  return (
+    (segs.length > 2 && segs[0] === ".github" && segs[1] === "workflows") ||
+    segs[segs.length - 1] === "action.yml" ||
+    segs[segs.length - 1] === "action.yaml"
+  );
+}
+
+/** review_config._pin_links: a list of globs, each once, none that matches every path, at most MAX_PIN_LINKS. */
+function pinLinksOk(raw: unknown, problems: string[]): void {
+  if (!Array.isArray(raw)) {
+    problems.push(`pin_only.links is ${show(raw)}: must be a list of globs ([] = no link file)`);
+    return;
+  }
+  if (raw.length > MAX_PIN_LINKS)
+    problems.push(`pin_only.links has ${raw.length} globs: at most ${MAX_PIN_LINKS}`);
+  for (const g of raw) {
+    const why = globProblem(g);
+    if (why !== null) problems.push(`pin_only.links: ${show(g)} ${why}`);
+    else if (matchesEveryPath(g as string))
+      problems.push(`pin_only.links: ${show(g)} matches every path`);
+    else if (onlyRunsInCi(g as string))
+      problems.push(
+        `pin_only.links: ${show(g)} names only files CI runs, which are never link files`,
+      );
+  }
+  if (new Set(raw.map((g) => JSON.stringify(g))).size !== raw.length)
+    problems.push("pin_only.links has a glob written twice");
+}
+
+/** review_config._pin_only: at least one lens, each declared, each lens once as the gate reads names; links optional. */
 function pinOnlyOk(raw: unknown, declared: ReadonlySet<string>, problems: string[]): void {
-  if (!keysOk(raw, ["lenses"], "pin_only", problems)) return;
+  if (!keysOk(raw, ["lenses", "links"], "pin_only", problems, ["links"])) return;
+  if (has(raw, "links")) pinLinksOk(raw.links, problems);
   const names = raw.lenses;
   if (has(raw, "lenses") && (!Array.isArray(names) || names.length === 0)) {
     problems.push(`pin_only.lenses is ${show(names)}: must be a non-empty list of lens names`);
