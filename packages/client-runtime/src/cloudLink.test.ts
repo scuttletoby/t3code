@@ -201,8 +201,7 @@ describe("readCloudLinkState", () => {
     }),
   );
 
-  // Fork: a server held with `serve --hold-work` refuses unlink; the relay delete must not follow,
-  // because a held copy shares the live server's environment id.
+  // Fork: a held server (`serve --hold-work`) refuses unlink, so no relay delete may follow.
   it.effect("sends no relay delete when the server refuses to unlink", () =>
     Effect.gen(function* () {
       const fetchMock = vi.fn((_input: RequestInfo | URL) =>
