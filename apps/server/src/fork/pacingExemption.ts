@@ -14,6 +14,8 @@ import * as Schema from "effect/Schema";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import { lensRepoOf, lensRepoValue } from "./reviewRules/lensRepo.ts";
 
 /** What one start is for, as the server code that starts it says. */
 export type PacingTie =
@@ -89,6 +91,7 @@ export const makeLabelReader = Effect.fn("PacingExemption.makeLabelReader")(func
   const runner = yield* Effect.serviceOption(ProcessRunner.ProcessRunner);
   const projects = yield* Effect.serviceOption(ProjectService.ProjectService);
   const enrichment = yield* Effect.serviceOption(ProjectEnrichmentService.ProjectEnrichmentService);
+  const settings = yield* Effect.serviceOption(ServerSettingsService);
 
   const read = Effect.fn("PacingExemption.readLabels")(function* (key: string) {
     const [projectId = "", numberText = ""] = key.split("\u0000");
@@ -103,22 +106,26 @@ export const makeLabelReader = Effect.fn("PacingExemption.makeLabelReader")(func
       (Option.isSome(enrichment) && root !== null
         ? yield* enrichment.value.readRepositoryIdentity(root)
         : null);
-    if (
-      identity?.provider !== "github" ||
-      identity.owner === undefined ||
-      identity.name === undefined
-    ) {
-      return yield* Effect.fail("not a GitHub repository");
-    }
+    const remote =
+      identity?.provider === "github" && identity.owner !== undefined && identity.name !== undefined
+        ? `${identity.owner}/${identity.name}`
+        : null;
+    // The lens tools' lookup (lensRepo.ts): a project without a remote reads the repo it names.
+    const named = Option.isSome(settings)
+      ? yield* settings.value.getSettings.pipe(
+          Effect.map(
+            (value) =>
+              value.projectSettingsOverrides[projectId as ProjectId]?.reviewRulesRepo ?? null,
+          ),
+          Effect.orElseSucceed(() => null),
+        )
+      : null;
+    const repo = lensRepoValue(lensRepoOf(remote, named));
+    if (repo === null) return yield* Effect.fail("no GitHub repository");
     const out = yield* runner.value
       .run({
         command: "gh",
-        args: [
-          "api",
-          `repos/${identity.owner}/${identity.name}/issues/${numberText}`,
-          "--jq",
-          "[.labels[].name]",
-        ],
+        args: ["api", `repos/${repo}/issues/${numberText}`, "--jq", "[.labels[].name]"],
         ...(root === null ? {} : { cwd: root }),
         timeout: GH_TIMEOUT,
         timeoutBehavior: "timedOutResult",
