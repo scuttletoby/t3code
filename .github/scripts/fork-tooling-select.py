@@ -20,6 +20,10 @@ reads, cross-folder reads included). Every other run runs every tooling test, an
     run where it is not there.
 Fail closed: any error here also runs every test.
 
+A tooling test the full run runs but the map does not name runs on every pull request, next to the chosen ones, until
+the map names it (tooling_tests(); a list that cannot be read: every test). So a test that lands on the default branch
+without a map entry costs its own run time, and never a red check or a missed test.
+
 Outputs (GITHUB_OUTPUT): `tooling` (`all`, or a JSON list of the chosen test files: FORK_CI_TEST_SELECT of
 fork-ci-tests.cjs) and one gate per job that runs only tooling tests, `true` when it has a chosen test:
 action_tests, kit_tests, kit_root_tests, secret_tests. The jobs that also do other work (workflows, lint) always run
@@ -27,8 +31,11 @@ and run only their chosen tests. A gate that wrongly says `false` leaves a chose
 fork-ci-result (the records check), so a mistake here turns the run red, never green.
 
 `--check` (the lint job: the trace follows reads into app files, so it needs the whole tree), exit 1 when one fails:
-  - the map's tests are exactly the tooling tests fork-ci-tests.cjs runs, and the map has no gap (every test has an
-    inputs entry, every read names a file);
+  - every test of the map is a tooling test fork-ci-tests.cjs runs, and the map has no gap (every test has an inputs
+    entry, every read names a file: a renamed file's new path is often another test's read, `.github/**` say, so it
+    would not count as unknown and its own reader would be left out). A tooling test the map does not name is only a
+    notice (it runs on every pull request);
+  - tooling_tests() is the runner's own list;
   - the trace check: the selector's own trace (test_select.Graph, as its traced mode reads a test's code) of every
     test finds no file, folder or glob that the test's reads, always_all or FIXTURES (a path the test only names, for
     a temporary folder) do not cover. A test with marks (an input the trace cannot place) is traced as far as it goes
@@ -47,6 +54,7 @@ Test: fork-tooling-select.test.py.
 """
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -56,6 +64,7 @@ CONFIG = '.github/fork-test-select.json'
 SELECTOR = 'fork-ci/actions/test-select/test_select.py'
 RUNNER = '.github/scripts/fork-ci-tests.cjs'
 LIST = '.github/fork-ci-tests.txt'
+ENTRIES = 'docs/fork/ci-tests/'   # one `<test>.txt` per test that is not in LIST
 READY_LABEL = 'fork:merge-ready'
 SWITCH_OFF = 'off'
 # The parts of fork-tests.yml's jobs that run only tooling tests, as the runner matches them (a path prefix; `run by`
@@ -65,6 +74,9 @@ KIT_PART = ('fork-kit/',)
 OWN_RUNNER = '.github/workflows/fork-tests.yml'
 SECRET_RUNNER = '.github/workflows/fork-secret-scan.yml'
 TEST_LIKE = re.compile(r'^(?:\.github/scripts/fork-[^/]*|fork-ci/.*|fork-kit/.*)\.test\.\w+$')
+# What the runner takes for a test file, and for the fork's own one (fork-ci-tests.cjs TEST_DIRS, TEST_FILE, FORK_OWN).
+TEST_FILE = re.compile(r'(?:\.github/scripts|fork-ci|fork-kit)/(?:.*/)?[^/]*\.test\.[^./]+')
+FORK_OWN = re.compile(r'(?:fork-kit/|fork-ci/|\.github/scripts/fork-)\S*\.test\.\w+')
 GATES = ('action_tests', 'kit_tests', 'kit_root_tests', 'secret_tests')
 # The jobs of fork-tests.yml that run only tooling tests from a sparse checkout (their union bounds what such a test
 # can read in CI).
@@ -88,6 +100,8 @@ WHOLE_TREE = {
 FIXTURES = (
     ('fork-kit/agent-guards/tests/actions-disable.test.py', 'scripts/', 'a path in the shell commands it judges'),
     ('fork-kit/agent-guards/tests/fast.test.py', 'scripts/', 'a path in the shell commands it judges'),
+    ('fork-kit/agent-guards/tests/actions-disable.test.py', 'fork-ci/', 'a path in the pin URLs of the adopt kit'),
+    ('fork-kit/agent-guards/tests/fast.test.py', 'fork-ci/', 'a path in the pin URLs of the adopt kit'),
     ('fork-kit/review/tests/merge.test.py', '.github/', 'a folder of its temporary repositories'),
     ('fork-kit/adopt/tests/adopt.test.py', 'fork-ci/', 'a path in the pin URLs, branches and uses: lines it writes'),
     ('.github/scripts/fork-ci-cache-keys.test.cjs', 'pnpm-lock.yaml', 'a hashFiles() expression of its fixture'),
@@ -168,14 +182,33 @@ class All(Exception):
 
 
 def run_by(root):
-    """{test: the file that runs it} for the list's `<test> run by <file>` lines."""
+    """{test: the file that runs it}: the list's `<test> run by <file>` lines. ValueError: another line, or none."""
     out = {}
     with open(os.path.join(root, LIST), encoding='utf-8') as f:
         for line in f:
-            m = re.match(r'^(\S+)\s+run by\s+(\S+)', line)
-            if m and not line.startswith('#'):
-                out[m.group(1)] = m.group(2)
+            line = line.split('#')[0].strip()
+            m = re.fullmatch(r'(\S+)\s+run by\s+(\S+)(?:\s+(?:unittest|ok lines))?', line)
+            if m:
+                out[m.group(1)] = posixpath.normpath(m.group(2))
+            elif line:
+                raise ValueError(f'{LIST}: cannot read {line!r}')
+    if not out:
+        raise ValueError(f'{LIST} names no test')
     return out
+
+
+def tooling_tests(root):
+    """The tooling tests the full run runs: what `fork-ci-tests.cjs --tooling-tests` prints, from the git index (the
+    Changes job checks out neither the tests nor their entry files, so the runner would find none there). OSError or
+    ValueError when the list cannot be read. --check holds it to the runner's own list."""
+    tracked = load_ts(root).tracked_files(root)
+    entries = sorted(f for f in tracked if f.startswith(ENTRIES) and f != ENTRIES + 'README.md')
+    odd = [f for f in entries if not f.endswith('.txt')]
+    if odd or not entries:
+        raise ValueError(f'{odd[0]} is not an entry' if odd else f'{ENTRIES} has no entry')
+    listed = [t for t, by in run_by(root).items() if by == SECRET_RUNNER or by == OWN_RUNNER and FORK_OWN.fullmatch(t)]
+    listed += [f[len(ENTRIES):-len('.txt')] for f in entries]
+    return [t for t in listed if t in tracked and TEST_FILE.fullmatch(t)]
 
 
 def gates(chosen, runs):
@@ -363,7 +396,13 @@ def choose(root, event, base_ref, default_branch, switch, event_path, changed_pa
         if unknown:
             raise All(f'{unknown[0]} is named by no read of the map but `**`, and a job that runs only tooling tests '
                       f'checks it out: unknown')
-        return chosen, reason
+        try:
+            unmapped = [t for t in tooling_tests(root) if t not in known]
+        except (OSError, ValueError) as e:
+            raise All(f'cannot read the list of tooling tests ({e})')
+        if unmapped:
+            reason += f'; and {len(unmapped)} the map does not name (they run on every pull request)'
+        return chosen + unmapped, reason
     except All as e:
         return None, str(e)
     except (Exception, SystemExit) as e:   # anything nobody foresaw (the selector's own load exits): every test
@@ -462,17 +501,33 @@ def trace_gaps(root):
 
 
 def check(root):
-    """(ok, lines): the map's tests are exactly the runner's tooling tests, the map has no gap, the trace check finds
-    nothing, and the narrow jobs' checkouts can be read."""
+    """(ok, lines): the runner runs every test of the map, the map has no gap, tooling_tests() is the runner's list, the
+    trace check finds nothing, and the narrow jobs' checkouts can be read. A test the map does not name: a notice."""
     p = subprocess.run(['node', os.path.join(root, RUNNER), '--tooling-tests'], capture_output=True, text=True,
                        cwd=root)
     if p.returncode != 0:
         return False, [f'{RUNNER} --tooling-tests failed: {(p.stdout + p.stderr).strip()[-400:]}']
     runs = [x for x in p.stdout.split('\n') if x]
-    rc, text = selector(root, ['--check-config'] + [a for t in runs for a in ('--runs', t)])
+    try:
+        known = set(universe(root))
+    except SystemExit as e:
+        return False, [str(e)]
+    unmapped = [t for t in runs if t not in known]
+    # The selector's own check is strict (a test its config misses is an error): it gets the tests the map names.
+    rc, text = selector(root, ['--check-config'] + [a for t in runs if t in known for a in ('--runs', t)])
     lines = text.splitlines()
+    if unmapped:
+        lines.append(f'::notice title=tooling test map::{len(unmapped)} tooling tests run on every pull request until '
+                     f'the map names them ({CONFIG}: tests and inputs): {", ".join(unmapped)}')
     if rc != 0:
         return False, lines
+    try:
+        differ = sorted(set(tooling_tests(root)) ^ set(runs))
+    except (OSError, ValueError) as e:
+        return False, lines + [f'cannot read the list of tooling tests: {e}']
+    if differ:
+        return False, lines + [f'{t}: only one of tooling_tests() in fork-tooling-select.py and {RUNNER} '
+                               f'--tooling-tests lists it' for t in differ]
     try:
         whole = [j for j, pats in checkouts(root).items() if not pats]
     except (OSError, ValueError) as e:

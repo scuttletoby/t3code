@@ -25,14 +25,11 @@ TESTS = {
     '.github/scripts/fork-secret-scan.test.sh': ['.github/scripts/fork-secret-scan.sh'],
     '.github/scripts/fork-other.test.py': ['.github/scripts/fork-other.py'],
 }
+# The tests a file runs by name; every other test has its entry file (entry()).
 LIST = """# fixture
-fork-kit/alpha/tests/a.test.py
-fork-kit/beta/tests/b.test.py
 fork-kit/beta/tests/root.test.py run by .github/workflows/fork-tests.yml unittest
-fork-ci/actions/gamma/g.test.py
-.github/scripts/fork-fleet-walls.test.py
-.github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-secret-scan.yml
-.github/scripts/fork-other.test.py
+.github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-secret-scan.yml  # a comment
+.github/scripts/upstream.test.cjs run by .github/workflows/fork-tests.yml
 """
 # The jobs of fork-tests.yml that run only tooling tests, each with its sparse checkout (lint: the whole tree).
 WORKFLOW = """on:
@@ -93,6 +90,10 @@ def git(cwd, *args):
                           capture_output=True, text=True).stdout.strip()
 
 
+def entry(test):
+    return f'docs/fork/ci-tests/{test}.txt'
+
+
 def config(tests=TESTS, **extra):
     return {'mode': 'declared', 'tests': sorted(tests),
             'always_all': [{'glob': '.github/fork-ci-tests.txt', 'why': 'the list'},
@@ -116,7 +117,9 @@ class Fixture(unittest.TestCase):
                                'fork-ci/actions/gamma/g.py',
                                '.github/scripts/fork-fleet-walls/linux', '.github/scripts/fork-secret-scan.sh',
                                '.github/scripts/fork-other.py', 'fork-kit/common/x.py', 'apps/web/main.ts',
-                               '.github/fork-new.json', 'docs/other.md']
+                               '.github/fork-new.json', 'docs/other.md', 'docs/fork/ci-tests/README.md',
+                               '.github/scripts/upstream.test.cjs']
+        files += [entry(t) for t in TESTS if t not in LIST]
         for rel in files:
             self.write(rel, '# fixture\n')
         self.write('.github/fork-ci-tests.txt', LIST)
@@ -240,6 +243,29 @@ class EveryTestRuns(Fixture):
         self.track()
         self.runs_all('failed', changed=['fork-kit/alpha/lib/a.py'])
 
+    def test_a_test_list_it_cannot_read(self):
+        # Without the list it cannot tell which tests the map does not name (a missing, empty or unknown list).
+        change = {'changed': ['fork-kit/alpha/lib/a.py']}
+        for text in ('', '# nothing\n', LIST + 'fork-kit/alpha/tests/a.test.py\n'):
+            self.write('.github/fork-ci-tests.txt', text)
+            self.runs_all('cannot read the list of tooling tests', **change)
+        os.remove(os.path.join(self.root, '.github/fork-ci-tests.txt'))
+        self.runs_all('cannot read the list of tooling tests', **change)
+        self.write('.github/fork-ci-tests.txt', LIST)
+        self.write('docs/fork/ci-tests/odd.json', '')
+        self.track()
+        self.runs_all('cannot read the list of tooling tests', **change)
+        git(self.root, 'rm', '-rq', 'docs/fork/ci-tests')
+        self.runs_all('cannot read the list of tooling tests', **change)
+
+    def test_a_renamed_read_the_map_still_names_by_its_old_path(self):
+        # The new path is another test's read, so it is no unknown path: only the dead read tells. Every test runs, on
+        # the pull request that renames it and on a later one that changes the new path alone.
+        git(self.root, 'mv', 'fork-kit/beta/root.py', 'fork-kit/alpha/root.py')
+        self.track()
+        for changed in (['fork-kit/beta/root.py', 'fork-kit/alpha/root.py'], ['fork-kit/alpha/root.py']):
+            self.runs_all('names no file of the repository', changed=changed)
+
 
 class Selection(Fixture):
     """What a pull request picks, and the gates of the jobs that run only tooling tests."""
@@ -272,6 +298,24 @@ class Selection(Fixture):
         got = self.picks(['.github/scripts/fork-other.py'], ['.github/scripts/fork-other.test.py'])
         self.assertEqual({g: got[g] for g in GATES}, {g: 'false' for g in GATES})
 
+    def test_a_test_the_map_does_not_name_always_runs(self):
+        kit, root, gone = ('fork-kit/alpha/tests/new.test.py', 'fork-kit/beta/tests/new-root.test.py',
+                           'fork-kit/alpha/tests/gone.test.py')
+        for rel in (kit, entry(kit), entry(gone)):
+            self.write(rel, '')
+        self.track()
+        got = self.picks(['apps/web/main.ts'], [kit])   # the mapped ones are still left out
+        self.assertEqual([got[g] for g in GATES], ['false', 'true', 'false', 'false'])
+        self.picks(['.github/scripts/fork-other.py'], ['.github/scripts/fork-other.test.py', kit])
+        self.write(root, '')
+        self.write('.github/fork-ci-tests.txt', LIST + f'{root} run by .github/workflows/fork-tests.yml unittest\n')
+        self.track()
+        # As the Changes job has it: its sparse checkout holds neither the tests nor their entry files.
+        for folder in ('docs', 'fork-kit'):
+            shutil.rmtree(os.path.join(self.root, folder))
+        got = self.picks(['apps/web/main.ts'], [kit, root])
+        self.assertEqual([got[g] for g in GATES], ['false', 'true', 'true', 'false'])
+
     def star(self, extra=None):
         """The map plus a test that reads the whole tree (`**`)."""
         tests = {**TESTS, '.github/scripts/fork-whole.test.py': ['**'], **(extra or {})}
@@ -279,7 +323,8 @@ class Selection(Fixture):
             if not os.path.exists(os.path.join(self.root, t)):
                 self.write(t, '# fixture\n')
         self.write('.github/fork-test-select.json', json.dumps(config(tests)))
-        self.write('.github/fork-ci-tests.txt', LIST + ''.join(t + '\n' for t in sorted(set(tests) - set(TESTS))))
+        for t in set(tests) - set(TESTS):
+            self.write(entry(t), '')
         self.track()
 
     def test_a_checked_out_path_only_the_whole_tree_tests_read_is_unknown(self):
@@ -400,12 +445,38 @@ class MapCheck(Fixture):
         self.assertIn('config ok', text)
 
     def test_a_tooling_test_missing_from_the_map(self):
+        # A notice, not an error: a pull request always runs it (Selection).
+        new = 'fork-kit/alpha/tests/new.test.py'
+        self.write(new, '# new\n')
+        self.write(entry(new), '')
+        self.runner(sorted(TESTS) + [new])
+        rc, text = self.check()
+        self.assertEqual(rc, 0, text)
+        self.assertRegex(text, f'::notice title=tooling test map::.*until the map names.*{new}')
+        self.assertNotIn('::error', text)
+        # What could leave out an affected test is still an error next to it: a mapped test's trace gap.
+        self.write('fork-kit/alpha/tests/a.test.py', "COUNT = 'fork-kit/beta/lib/b.py'\n")
+        self.track()
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn('the trace reads fork-kit/beta/lib/b.py', text)
+        self.assertIn('::error title=tooling test map::', text)
+
+    def test_a_list_that_is_not_the_runners(self):
+        # The Changes job reads the list without the runner: a test only the runner knows would never run there.
         self.write('fork-kit/alpha/tests/new.test.py', '# new\n')
         self.runner(sorted(TESTS) + ['fork-kit/alpha/tests/new.test.py'])
         rc, text = self.check()
         self.assertEqual(rc, 1, text)
-        self.assertIn('fork-kit/alpha/tests/new.test.py: the full run runs it', text)
-        self.assertIn('::error title=tooling test map::', text)
+        self.assertIn('fork-kit/alpha/tests/new.test.py: only one of', text)
+
+    def test_a_read_that_names_no_file(self):
+        # An error: a renamed file's new path is often another test's read, so it would not count as unknown.
+        git(self.root, 'mv', 'fork-kit/beta/root.py', 'fork-kit/alpha/root.py')
+        self.runner(sorted(TESTS))
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("the read 'fork-kit/beta/root.py' (inputs) names no file", text)
 
     def test_a_map_test_the_runner_does_not_run(self):
         self.runner(sorted(TESTS)[1:])

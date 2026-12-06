@@ -239,8 +239,8 @@ jobs:
       # file, the map, a ledger or shared code, or a path only the whole-tree (`**`) tests read that a tooling-only
       # job checks out (its sparse checkout below: why this job checks out this workflow), has fork:merge-ready when
       # the run starts (adding the label starts no run: the merge conveyor starts its own full head run), or when the
-      # repository variable FORK_CI_TOOLING_SELECT is `off`. Never fails: any error means every test. Release runs
-      # skip it (every test).
+      # repository variable FORK_CI_TOOLING_SELECT is `off`. A tooling test the map does not name runs on every pull
+      # request. Never fails: any error means every test. Release runs skip it (every test).
       - name: Tooling tests to run
         id: tooling
         if: inputs.ref == ''
@@ -1067,10 +1067,11 @@ jobs:
             exit 1
           fi
 
-      # The map of what each tooling test reads (.github/fork-test-select.json, #1390) names exactly the tooling tests
-      # the runner runs, and every one has its reads: a new test that is not in it fails here, and so does a read the
-      # selector's own trace of a test finds that the map lacks (the trace check). Here, not in `workflows`: the trace
-      # follows what a test names into app files that job's sparse checkout leaves out.
+      # The map of what each tooling test reads (.github/fork-test-select.json, #1390) fails here when it could leave out
+      # an affected test: a read the selector's own trace of a test finds that the map lacks (the trace check), a read
+      # that names no file, a test the runner does not run. A new test the map does not name is a notice: it runs on
+      # every pull request until the map names it. Here, not in `workflows`: the trace follows what a test names into
+      # app files that job's sparse checkout leaves out.
       - name: Tooling test map
         run: python3 -I .github/scripts/fork-tooling-select.py --check
 
