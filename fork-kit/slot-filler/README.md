@@ -300,7 +300,7 @@ Anything unknown, missing or unreadable means "do nothing and say so", never the
 | `label`         | every required report is clean (minors only) on this green, mergeable head                | reads the pull request again right before: open, not a draft, same head, from this repository, no hands-off or blocked label, `ciCheck` green; then adds `fork:merge-ready`        |
 | `unlabel`       | labelled ready, but the head has no clean round on its own change                         | takes `fork:merge-ready` off                                                                                                                                                       |
 | `unblock`       | labelled `fork:merge-blocked`, and a newer head merges                                    | takes `fork:merge-blocked` off (the pull request goes on to CI and lenses)                                                                                                         |
-| `rebase`        | conflicting, or labelled `fork:merge-blocked`                                             | one writer `rebase-<pr>-<head7>` (catch-up-rebase's id, #1268) that replays the pull request's own changes onto its base and records a merge (never force, never a plain merge)    |
+| `rebase`        | conflicting, or labelled `fork:merge-blocked`                                             | one writer `rebase-<pr>-<head7>` (catch-up-rebase's id, #1268): replays its own changes onto its base as one commit with a count check and a lease (never a merge of the base)     |
 | `skip` / `wait` | closed, draft, `do-not-touch`, another repository, past the round cap, CI running, ...    | nothing (logged once)                                                                                                                                                              |
 
 Item ids are `auto-<pr>-<head7>-<step>[-r<round>][-<lens>-<reviewer>]` (and `rebase-<pr>-<head7>`), with
@@ -1016,14 +1016,18 @@ to start reads, counts and writes nothing new; it takes well under a second (its
 fork-follow rebases the fork's series onto a new upstream tag, so main's history is new and an open PR still holds
 the old series. GitHub then merges it against the old upstream point and calls it CONFLICTING in dozens of fork
 files that are not the PR's (the 11-29 catch-up: 31 of 36 open PRs). `bin/catch-up-rebase` (fork #862) brings them
-back by code: it replays each such PR's own changes onto main and pushes that as a merge of main into the branch
-(a plain fast-forward, never a force), and queues one rebase writer only for a PR whose own changes really
-conflict. On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
+back by code: it replays each such PR's own changes onto main and pushes that (as ONE commit on main when the
+branch holds the old series, else as a merge of main into the branch; always with a lease on the head it read), and
+queues one rebase writer only for a PR whose own changes really conflict. A landing that force-moves main (old tip
+kept as a `backup/main-pre-*` tag) is a catch-up too.
+On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
 
-- **When:** a timer every 5 minutes. A run fetches main and the `fork-follow/pre-*` tags (one per catch-up, on the
-  old series' tip) into a bare clone; only a tag it has not seen makes it read the PR list (one `gh pr list`).
+- **When:** a timer every 5 minutes. A run fetches main, the `fork-follow/pre-*` tags (one per catch-up, on the
+  old series' tip) and the landing backup tags (`landingTagPrefix`, default `backup/main-pre-`) into a bare
+  clone; only a tag it has not seen makes it read the PR list (one `gh pr list`).
 - **Which PRs:** open, on main, not draft, known to be from this repository (`isCrossRepository: false`), a head
-  branch that is not main, without a `skipLabels` label, and CONFLICTING on GitHub. One try per PR head and main. A PR
+  branch that is not main or in `protectedBranches` (default `["main"]`), without a `skipLabels` label, and
+  CONFLICTING on GitHub. One try per PR head and main. A PR
   still UNKNOWN, or one tried again later (below), keeps the catch-up pending (next run) for `pendingHours`.
 - **Other writers first:** a PR with other writer work is left alone and tried again next run: a queue item that
   is not a lens and names the PR (a `pr` field, an id like `w-fix-<n>`, `#<n>` in its title, or `#<n>`, `PR <n>`
@@ -1035,14 +1039,29 @@ conflict. On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 3
   between (filler running: next run). **Not seen:** a writer that is not in the queue or `started/` (a delegate
   an orchestrator started directly, a person working on the branch); the push lease (below) still refuses to
   overwrite a branch that moved.
-- **The replay:** base = the PR's merge base with main or with an old series tip, whichever leaves it the fewest
-  own commits; `git merge-tree --merge-base=<base> main <head>`, with attributes from main (so
-  a `merge=union` in main's `.github/.gitattributes` applies). Clean: commit with parents `<head>`, main; push
-  with `--force-with-lease=refs/heads/<branch>:<head>` (a compare-and-swap: a branch moved on or back since it
-  was read is refused, never overwritten; the commit's first parent is `<head>`, so it only fast-forwards); a
-  "## Rebase" comment (given up after 5 failed tries). Not clean: `<queueDir>/rebase-<pr>-<head7>-<main7>.json`
+- **The replay:** base = the PR's merge base with main or with an old series tip (either tag kind), whichever
+  leaves it the fewest own commits; `git merge-tree --merge-base=<base> main <head>`, with attributes from main (so
+  a `merge=union` in main's `.github/.gitattributes` applies). Clean: when the head holds old-series commits (on a
+  tag, not on main), ONE commit with parent main and the PR's own commit subjects (a merge would list the whole
+  old series in the PR and in a squash merge's message: 12-06, ~1,060 commits per PR); else a merge with parents
+  `<head>`, main. The one commit's message lists the own subjects (kept from an earlier catch-up-rebase commit
+  after a second force-move); its author is the first own commit's, the others get `Co-authored-by` lines.
+- **Checked before the push (content, not only counts):** the commit's tree is the computed result;
+  `main..<commit>` is 1 (or the head's own commits + 1) with no old-series commit; in merge mode `<head> --not main`
+  has as many commits as `<base>..<head>` (more means commits under its fork point that main lacks: an old series,
+  even with no tag); the diff from main changes only paths the PR's own commits change. A PR with no change of its
+  own (the result is main's tree, or it has no own commit: main already has it, or all of it is on a tag) is never
+  pushed. Any failed check: nothing is pushed, the branch is left, the record says `refused: <why>`, and the
+  parent thread is woken and a "## Rebase" comment says so (once per head and kind). Git runs without the host's
+  global and system config (only its credential helpers and name and email are passed on); a failed ancestor
+  check refuses.
+- **Push:** with `--force-with-lease=refs/heads/<branch>:<head>` (a compare-and-swap: a
+  branch moved on or back since it was read is refused, never overwritten); a "## Rebase" comment (given up after
+  5 failed tries). Not clean: `<queueDir>/rebase-<pr>-<head7>-<main7>.json`
   (kind `writer`) and its brief in `<queueDir>/briefs/`, naming the files that still conflict and the commands
-  that give the writer the same replay with markers. Our queued item whose PR is closed, merged or MERGEABLE is
+  that give the writer the same replay with markers (one commit on main with a count check and a lease when main
+  was rewritten; the brief forbids merging main then, as does the "do not replay" brief).
+  Our queued item whose PR is closed, merged or MERGEABLE is
   moved to `cancelledDir` and its record dropped (while one waits, each run reads the PR list).
 - **Never old-series content:** the replay is not used, clean or not (not pushed; a writer item gets the reason
   and no replay commands in its brief, and the state keeps the reason) when no tag covers the PR's fork point (its base from main is an old upstream point under a tag's
@@ -1051,6 +1070,9 @@ conflict. On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 3
   PR from a series older than every tag). A series' patch-ids are kept in `<stateDir>/catch-up-series/<tip>.json`
   (the first time fetches its blobs: a minute or two per tag).
 - **One PR now:** `catch-up-rebase --pr <n>` (no catch-up needed; e.g. a PR the conveyor blocked for a conflict).
+  On a MERGEABLE PR it acts only when the head carries an old series (a writer merged the rewritten main into the
+  old branch): with the current main in it, one commit on main with the same tree; after an older main (main moved
+  since), its own changes replayed onto main. Both get the checks above.
   Exit 0: something done now (pushed, queued, or its head recorded); 3: nothing done (not open, left alone, not
   CONFLICTING, a writer on it, to try again, another run holds the lock, or already handled for this head and
   this main); 1: refused or stopped.
@@ -1061,7 +1083,9 @@ conflict. On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 3
 "catchUp": {
   "clone": "~/.local/state/slot-filler/catch-up.git",
   "tagPrefix": "fork-follow/pre-",
+  "landingTagPrefix": "backup/main-pre-",
   "branch": "main",
+  "protectedBranches": ["main"],
   "maxAgeHours": 24,
   "pendingHours": 6,
   "skipLabels": ["do-not-touch"],
@@ -1075,7 +1099,8 @@ conflict. On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 3
 each writer brief (the machine's writer rules). The state question is answered in the script's docstring: once
 per head and main (a later catch-up looks at the same head again), the state written after each PR, a run killed after its push finds its own merge and posts the comment
 while GitHub still calls it CONFLICTING (the comment's marker stops a second one),
-a queue item already in the queue or `started/` is not written again, an old tag on a first run is only noted, a
+a queue item already in the queue or `started/` is not written again, an old tag on a first run or of a newly watched
+prefix is only noted, a
 broken state file is refused and kept. Pushing needs the user's git credentials for the repository (as a
 writer's push). Units: a user service `/usr/bin/python3 -I -B <path>/bin/catch-up-rebase --config <config>`
 (`Type=oneshot`) and a timer with `OnUnitActiveSec=5min`. Tests: `tests/catch-up.test.py`.

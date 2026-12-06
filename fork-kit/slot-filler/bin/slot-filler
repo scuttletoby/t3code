@@ -2570,23 +2570,36 @@ class Filler:
             if len(found) > FINDINGS_MAX:
                 task += f'- and {len(found) - FINDINGS_MAX} more: read every lens report on the pull request\n'
         else:
+            # The same rule as catch-up-rebase's own briefs: never a merge of the base. After the base was
+            # rewritten (a fork-follow catch-up, or a landing that force-moved it) a merge carries every old-series
+            # commit into the PR's list and a squash merge's message (12-06: ~1,060 commits per PR).
+            c = self.cfg.get('catchUp') if isinstance(self.cfg.get('catchUp'), dict) else {}
+            tags = ' or '.join(f'`{p}*`' for p in (c.get('tagPrefix', 'fork-follow/pre-'),
+                                                   c.get('landingTagPrefix', 'backup/main-pre-'))
+                               if isinstance(p, str) and p) or 'of an old tip'
             task = (f'TASK: {pr} cannot merge as it is: {step.get("why")}. Bring it onto its base branch by replaying '
-                    'its own changes (as catch-up-rebase does), never by force, a rebase of published history or a '
-                    'plain merge (after a fork-follow catch-up a plain merge shows the old series\' files as '
-                    'conflicts too). Find its branch and base with `gh pr view '
-                    f'{n} --json headRefName,baseRefName`, then:\n\n'
-                    f'    git fetch origin && git switch <branch> && git reset --hard {head}\n'
-                    '    B=$(git merge-base origin/<base> HEAD)   # its fork point (see below)\n'
+                    'ONLY its own changes onto origin/<base> as ONE new commit (as catch-up-rebase does). Do NOT '
+                    'merge origin/<base> into the branch in any form, and do not rebase its old history (this task '
+                    'overrides any "bring the base in by a merge" or "never force-push" rule above): if the base was '
+                    'rewritten, a merge carries every old-series commit into this PR\'s commit list and a squash '
+                    'merge\'s message, and a plain merge shows the old series\' files as conflicts. Find its branch '
+                    f'and base with `gh pr view {n} --json headRefName,baseRefName`, then:\n\n'
+                    '    git fetch origin --tags && git switch -C <branch> origin/<base>\n'
+                    '    B=<its fork point, below>\n'
                     '    T=$(git -c attr.tree=origin/<base> merge-tree --write-tree --merge-base="$B" origin/<base> '
-                    'HEAD | head -1)\n'
-                    '    git merge --no-ff --no-commit -s ours origin/<base> && git read-tree -u --reset "$T"\n'
-                    '    # resolve the conflict markers, git add the files, then git commit (a merge of origin/<base>:\n'
-                    '    # parents the head and origin/<base>, the tree origin/<base> plus only its own changes)\n\n'
-                    'If the base was rewritten (a fork-follow catch-up), its fork point is the candidate that leaves '
-                    'the fewest commits of its own (`git rev-list --count <candidate>..HEAD`): its merge base with '
-                    'origin/<base>, or with a `fork-follow/pre-*` tag. Keep both sides\' intent in each conflict, run '
-                    'the affected tests, push (a plain fast-forward), post "## Rebase" on the pull request saying '
-                    'what conflicted and how you resolved it, then stop.\n')
+                    f'{head} | head -1)\n'
+                    '    git read-tree -u --reset "$T"\n'
+                    '    # resolve the conflict markers, git add the files, git commit (message: its own commits\' '
+                    'subjects)\n'
+                    '    test "$(git rev-list --count origin/<base>..HEAD)" = 1   # else stop and report\n'
+                    f'    git push --force-with-lease=refs/heads/<branch>:{head} origin HEAD:refs/heads/<branch>\n\n'
+                    'Its fork point B is the candidate that leaves the fewest commits of its own (`git rev-list '
+                    f'--count <candidate>..{head}`): its merge base with origin/<base>, or with a tag {tags} (the '
+                    'old tip a base rewrite left). If `git diff origin/<base> HEAD` is empty (no change of its own) '
+                    'or changes files its own commits do not touch, push nothing: say so on the pull request and '
+                    'stop. Keep both sides\' intent in each conflict, run the affected tests, push with the lease '
+                    'above, post "## Rebase" on the pull request saying what conflicted and how you resolved it, then '
+                    'stop.\n')
         tail = '\nQueued once for this head by the slot filler (autostep, from the pull request\'s state).\n'
         room = MAX_INLINE - len(rules) - len(tail) - 200
         if room < 2000:
