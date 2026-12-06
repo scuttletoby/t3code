@@ -4,11 +4,14 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import {
+  type ProjectId,
   type ReviewMinors,
   type ReviewRules,
   type ReviewRunner,
   type ReviewWeight,
+  type ServerSettings,
   effectiveReviewRules,
+  isReviewRulesRepo,
 } from "@t3tools/contracts";
 import * as Equal from "effect/Equal";
 import { defaultIs } from "./fork/forkDefaultText.logic";
@@ -256,4 +259,29 @@ export function reviewRulesSaveError(
     return "Not saved. The review rules stay as they were.";
   }
   return `Not saved on ${failure.failed.join(", ")}. Saved on ${failure.saved.join(", ")}.`;
+}
+
+/** The project's own `reviewRulesRepo` (a project-only key): null outside a project or when unset. */
+export function reviewRulesRepoRow(
+  target:
+    | {
+        readonly projectId: ProjectId | null;
+        readonly settings: Pick<ServerSettings, "projectSettingsOverrides">;
+      }
+    | undefined,
+): ReviewRulesValueRow | null {
+  if (target?.projectId == null) return null;
+  const overrides = target.settings.projectSettingsOverrides;
+  const repo = Object.hasOwn(overrides, target.projectId)
+    ? overrides[target.projectId]?.reviewRulesRepo
+    : undefined;
+  if (repo == null) return null;
+  return {
+    key: "reviewRulesRepo",
+    label: "GitHub repository (when the workspace has no GitHub remote)",
+    value: isReviewRulesRepo(repo)
+      ? repo
+      : `${JSON.stringify(repo)} is not owner/name: the lens tools refuse until it is fixed in the settings file`,
+    fromPreset: false,
+  };
 }
