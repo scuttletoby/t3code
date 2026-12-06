@@ -579,6 +579,24 @@ the first unlink (the copy can take a while). A session folder is kept when any 
    `(sd-pam)`, `gpg-agent`, `ssh-agent`, `scdaemon`, `keyboxd`, `gnome-keyring-d`, by `/proc/<pid>/comm`) need no
    ancestor. Their name excuses only what cannot be read: what can be read of such a process (its command line,
    such as a `--homedir` in a session; a socket in `/proc/net/unix`) still counts under 1 and 2.
+   Nor does a root daemon's helper handed to the user, such as sshd's session process (`sshd: <user>` under
+   `sshd: <user> [priv]`), which hides its open files from the user it serves: a hidden process named `sshd` or
+   `sshd-session` (OpenSSH 9.8 and later; the list is `ROOT_HELPERS` in `rules.py`) whose user ids and group ids
+   (all four of each on the `Uid:` and `Gid:` lines of `/proc/<pid>/status`) are all the user's, that holds no
+   capability (`CapPrm:` all zero), and whose parent runs as root in full (every id on its `Uid:` line is 0), has
+   the same short name and started no later than it (so the parent's pid was not reused). Why that is safe: with
+   every id the user's and no capability, the only thing that can hide such a process from its own user is that
+   it is not dumpable, which a process that drops from root keeps only until it runs a program; and the kernel
+   keeps the short name across a fork and sets it anew when a program runs. So the helper runs code the root
+   daemon chose (its own, or a program with the same short name), not anything the user or an agent started, and
+   the cleaner already cannot see what root's processes have open. Only sshd is trusted that far: another root
+   service's session child (vsftpd, smbd, a root script's worker) acts on the user's files and keeps every
+   session ("could not read"), as does a helper whose or whose parent's `status` cannot be read. A session folder
+   is under a root only this user may write, so no folder permission can tell the user's processes apart; the
+   parent can. What can be read of the helper still counts under 1 and 2, and what it forks again (an
+   `internal-sftp` worker, whose parent is the user's helper, not root) is judged as above: with no readable
+   ancestor it keeps every session ("could not read"). One sshd login no longer makes every session
+   folder unknown.
 4. `session alive`: after `/clear` (or a resume under a new id) the same process works on under another id. So a
    process of the user that works in or holds open another session folder of the _same project_ without naming
    that session's id, and that started before this session last changed (its folder or its transcript; a start
