@@ -221,6 +221,8 @@ check "plan: the conflict advice says to start the follow workflow once after th
   has "gh workflow run fork-follow.yml" "$root/report.md"
 check "plan: a conflict report quotes git's own words" \
   eval 'has "What git said:" "$root/report.md" && has "CONFLICT (" "$root/report.md"'
+check "plan: a conflict still names the upstream tag and commit, for fork-follow/upstream" \
+  eval '[[ "$(out upstream_tag)" == v0.1.10 && "$(out upstream_commit)" =~ ^[0-9a-f]{40}$ ]] && has "git fetch origin fork-follow/upstream" "$root/report.md"'
 
 # #475: a pick that stops on a git error, not a conflict, leaves no unmerged file. The report names
 # the patch from the rebase's own state and quotes git, never "stopped at: unknown".
@@ -1150,8 +1152,13 @@ rm -f "$root/report.md"
 push advance "$next" "$prev"
 check "push: advance refuses when the branch moved since the plan, and leaves it" \
   eval '[[ "$(series)" == "$moved" ]] && has "moved since the plan" "$root/report.md"'
+rm -f "$root/report.md"
+push upstream v0.1.10 "$prev"
+check "push: upstream keeps the tag's commit on fork-follow/upstream and says to fetch it" \
+  eval '[[ "$(series fork-follow/upstream)" == "$prev" ]] && has "git fetch origin fork-follow/upstream" "$root/report.md"'
 push cleanup
-check "push: cleanup deletes the candidate branch" eval '! series fork-follow/candidate > /dev/null'
+check "push: cleanup deletes the candidate and upstream branches" \
+  eval '! series fork-follow/candidate > /dev/null && ! series fork-follow/upstream > /dev/null'
 unset FORK_PUSH_TOKEN
 
 # --- guard: fork-follow-guard.sh -----------------------------------------------------------------

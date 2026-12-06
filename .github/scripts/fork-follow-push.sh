@@ -11,7 +11,13 @@
 #                    uses the fleet (upstream code runs GitHub-hosted only; tag_prefix in
 #                    .github/fork-fleet.json, which must say the same). Already at SHA (a re-run) tags
 #                    it and is success; moved elsewhere is a refusal.
-#   cleanup          Deletes the branch fork-follow/candidate; a failure is only a warning.
+#   upstream TAG SHA Force-pushes SHA, the upstream commit of TAG that a stopped plan was rebasing
+#                    onto, as the branch fork-follow/upstream. A series rebased by hand then pushes only
+#                    its own commits on top (one upstream nightly can be too big for a guarded push).
+#                    Holds upstream's files only: no fork workflow runs on it, and upstream's own run
+#                    on pushes to main or v*.*.* tags.
+#   cleanup          Deletes the branches fork-follow/candidate and fork-follow/upstream; a failure is
+#                    only a warning.
 #
 # Environment: FORK_PUSH_TOKEN, FORK_PUSH_ENVIRONMENT (the GitHub Environment that should hold the
 # token; named when it is missing), REPOSITORY (owner/name; GITHUB_REPOSITORY in a run), PUSH_URL
@@ -28,6 +34,7 @@ SERIES_BRANCH="${SERIES_BRANCH:-main}"
 REPORT="${REPORT:-fork-follow-report.md}"
 OUTPUT="${GITHUB_OUTPUT:-/dev/stdout}"
 CANDIDATE_BRANCH=fork-follow/candidate
+UPSTREAM_BRANCH=fork-follow/upstream
 SYNCED_TAG_PREFIX=fork-follow/synced/
 err="$(mktemp)"
 trap 'rm -f "$err"' EXIT
@@ -87,6 +94,16 @@ cmd_candidate() {
   echo "Pushed ${sha:0:12} to $CANDIDATE_BRANCH."
 }
 
+cmd_upstream() {
+  local tag="${1:?TAG}" sha="${2:?SHA}"
+  with_token
+  git push --force "$PUSH_URL" "$sha:refs/heads/$UPSTREAM_BRANCH" > /dev/null 2> "$err" \
+    || die "Could not keep the commit of $tag (${sha:0:12}) on the branch $UPSTREAM_BRANCH." \
+      "A series rebased by hand then pushes upstream's commits too. git said:" "$(git_said)"
+  printf '%s\n' "The commit of $tag (${sha:0:12}) is on the branch \`$UPSTREAM_BRANCH\` of this fork: \`git fetch origin $UPSTREAM_BRANCH\` before pushing a series rebased by hand onto it, so the push sends only the series' own commits." > "$REPORT"
+  echo "Pushed ${sha:0:12} ($tag) to $UPSTREAM_BRANCH."
+}
+
 tag_synced() { # tag_synced SHA OUTCOME: the tag keeping the push run of SHA off the fleet, made before main is SHA
   git push "$PUSH_URL" "$1:refs/tags/$SYNCED_TAG_PREFIX$1" > /dev/null 2> "$err" \
     || die "Could not tag ${1:0:12} as $SYNCED_TAG_PREFIX$1, $2." \
@@ -122,12 +139,14 @@ cmd_advance() {
 
 cmd_cleanup() {
   with_token
-  local now
-  if ! now="$(remote_ref "refs/heads/$CANDIDATE_BRANCH")"; then
-    echo "::warning::Could not read $CANDIDATE_BRANCH; it may be left over (the next run force-pushes over it)."
-  elif [[ -n "$now" ]] && ! git push "$PUSH_URL" --delete "refs/heads/$CANDIDATE_BRANCH" > /dev/null 2> "$err"; then
-    echo "::warning::Could not delete $CANDIDATE_BRANCH (the next run force-pushes over it): $(tail -n 3 "$err" | tr '\n' ' ')"
-  fi
+  local now branch
+  for branch in "$CANDIDATE_BRANCH" "$UPSTREAM_BRANCH"; do
+    if ! now="$(remote_ref "refs/heads/$branch")"; then
+      echo "::warning::Could not read $branch; it may be left over (the next run that needs it force-pushes over it)."
+    elif [[ -n "$now" ]] && ! git push "$PUSH_URL" --delete "refs/heads/$branch" > /dev/null 2> "$err"; then
+      echo "::warning::Could not delete $branch (the next run that needs it force-pushes over it): $(tail -n 3 "$err" | tr '\n' ' ')"
+    fi
+  done
   return 0
 }
 
@@ -135,6 +154,7 @@ case "${1:-}" in
   check) cmd_check ;;
   candidate) cmd_candidate "${@:2}" ;;
   advance) cmd_advance "${@:2}" ;;
+  upstream) cmd_upstream "${@:2}" ;;
   cleanup) cmd_cleanup ;;
-  *) echo "usage: $0 check | candidate SHA | advance PREV SHA | cleanup" >&2; exit 2 ;;
+  *) echo "usage: $0 check | candidate SHA | upstream TAG SHA | advance PREV SHA | cleanup" >&2; exit 2 ;;
 esac
