@@ -954,6 +954,14 @@ fork_commit "fork: first" 'rm long.txt && git init -q long.txt && git -C long.tx
 fork_commit "fork: second" 'rm -rf long.txt && git checkout -q v0.1.11 -- long.txt'
 up_release v0.1.12 'echo up >> long.txt'
 other_kind_stops "submodule"
+# A plain content conflict, but a later patch renames the file and another adds it back with upstream's
+# change: the rename would carry the net merge's long.txt into mine.txt, without the fork's line.
+other_kind
+fork_commit "fork: first" 'echo fork >> long.txt'
+fork_commit "fork: second" 'git mv long.txt mine.txt'
+fork_commit "fork: third" 'seq 1 20 > long.txt && echo up >> long.txt'
+up_release v0.1.12 'echo up >> long.txt'
+other_kind_stops "content in a file the series renames later"
 
 # What a resolved stop leaves is checked, not trusted. The test git makes the named drift right after the
 # plan took a file from the net merge (after-take), or into the finished series' last commit (at-end).

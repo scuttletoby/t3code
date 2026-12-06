@@ -602,10 +602,14 @@ regular_at() {
 # and the net merge have PATH too. Any other conflict (file/directory, a rename, a delete, both
 # added, a link, a submodule) has a name missing there or another type. Git can move such a file
 # to a name of its own, another one in each merge, so the net merge says nothing about it.
+# Nor may any patch of the series delete or rename PATH: the replay of a later rename would carry
+# the net merge's content into another file, over the fork's lines there, and nothing compares it.
 net_resolvable() {
-  local p tree want="" stage=0
+  local p tree deleted want="" stage=0
   [[ -n "$net_tree" ]] || return 1
   for p in ${net_conflicts[@]+"${net_conflicts[@]}"}; do [[ "$p" != "$1" ]] || return 1; done
+  deleted="$(git log --no-renames --diff-filter=D --format=%h "$base..$series_head" -- "$1")" || return 1
+  [[ -z "$deleted" ]] || return 1
   for tree in REBASE_HEAD^ HEAD REBASE_HEAD; do
     regular_at "$tree" "$1" || return 1
     stage=$((stage + 1))
