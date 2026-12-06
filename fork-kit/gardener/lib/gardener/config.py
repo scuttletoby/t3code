@@ -3,6 +3,7 @@
   "gardener": {
     "stateDir": "~/.local/state/gardener",
     "gh": "gh",
+    "unitsCheck": true,
     "projects": [{
       "name": "example", "repo": "OWNER/REPO", "reportRepo": "OWNER/REPO", "root": "/srv/example/repo", "pull": true,
       "schedule": "04:00", "quietHours": "02:00-07:00", "timeZone": "Europe/London",
@@ -182,8 +183,16 @@ def parse(section, where):
         'stateDir': (str, '~/.local/state/gardener', _path),
         'gh': (str, 'gh', _command),
         'projects': (list, REQ, None),
+        'unitsCheck': (bool, True, None),
     }, where)
     s['projects'] = [project(p, f'{where}.projects[{i}]') for i, p in enumerate(s['projects'])]
+    if s['unitsCheck'] and s['projects'] and not any(c['name'] == 'units' for p in s['projects']
+                                                      for c in p['checks']):
+        # the daily backstop for failed systemd units is on by default: once per machine, in the first project
+        first = s['projects'][0]
+        ids = {c['id'] for c in first['checks']}
+        first['checks'].append(check({'name': 'units', 'id': 'units' if 'units' not in ids else 'systemd-units'},
+                                     f'{where}.unitsCheck'))
     names = [p['name'] for p in s['projects']]
     twice = sorted({n for n in names if names.count(n) > 1})
     if twice:

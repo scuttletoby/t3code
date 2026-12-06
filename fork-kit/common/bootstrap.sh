@@ -13,6 +13,7 @@
 #   golive    fork-kit/golive/sbin/t3-golive-install       (none)
 #   heartbeat  fork-kit/heartbeat/sbin/t3-heartbeat-install  [--timer | --no-timer]
 #   schedule-kick  fork-kit/schedule-kick/sbin/schedule-kick-install  [--timer | --no-timer]
+#   unit-watch  fork-kit/unit-watch/sbin/unit-watch-install  [--timer | --no-timer]
 #   update-policy  fork-kit/update-policy/sbin/update-policy-install  [--timer | --no-timer] [--force]
 #
 # It refuses a sha that is not a commit on the fork's protected release branch (ci-release), downloads exactly
@@ -49,12 +50,13 @@ case "$kit" in
   golive) installer='sbin/t3-golive-install'; [ -z "$opt" ] || die "$opt is not an option of --kit golive" ;;
   heartbeat) installer='sbin/t3-heartbeat-install' ;;
   schedule-kick) installer='sbin/schedule-kick-install' ;;
+  unit-watch) installer='sbin/unit-watch-install' ;;
   update-policy) installer='sbin/update-policy-install' ;;
-  *) die "--kit must be one of: agent-guards ci-lane claude-login cleaner gardener golive heartbeat schedule-kick update-policy" ;;
+  *) die "--kit must be one of: agent-guards ci-lane claude-login cleaner gardener golive heartbeat schedule-kick unit-watch update-policy" ;;
 esac
 [ -z "$force" ] || [ "$kit" = update-policy ] || die "--force is not an option of --kit $kit"
 case "$kit:$opt" in
-  agent-guards:--timer|agent-guards:--no-timer|ci-lane:--*settings|claude-login:--*settings|cleaner:--*settings|gardener:--*settings|heartbeat:--*settings|schedule-kick:--*settings|update-policy:--*settings)
+  agent-guards:--timer|agent-guards:--no-timer|ci-lane:--*settings|claude-login:--*settings|cleaner:--*settings|gardener:--*settings|heartbeat:--*settings|schedule-kick:--*settings|unit-watch:--*settings|update-policy:--*settings)
     die "$opt is not an option of --kit $kit" ;;
 esac
 printf '%s\n' "$repo" | grep -Eqx '[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}' || die "--repo must be OWNER/NAME"
