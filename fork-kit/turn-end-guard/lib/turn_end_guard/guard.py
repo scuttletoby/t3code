@@ -18,11 +18,15 @@ QUIET_WAIT_STATES = frozenset({'delivered', 'cancelled'})   # a message went out
 WAKE_KINDS = ('owner', 'agent', 'wait', 'bg', 'thread')
 LOOP_LIMIT = 3              # blocks in a row for the same open items, then the stop goes through (escalated)
 STREAK_LIMIT = 5            # blocks in a row whatever the reason, then the stop goes through (escalated)
-LOOP_STALE = 3600           # a block streak older than this (an interrupted turn) starts again at one
-GH_TIMEOUT = 1.2            # seconds; the whole hook stays well inside the settings entry's 5 s
+LOOP_STALE = 3600           # a block streak older than this starts again at one (a new turn also does)
+HOOK_BUDGET = 4.0           # seconds for every wait of one run together (the settings entry's timeout is 5 s);
+                            # each limit below is also cut to what is left of it, so they never add up past it
+GH_TIMEOUT = 1.2
 WAIT_LIST_TIMEOUT = 1.0
 LOCK_WAIT = 1.3             # longest wait for a state lock; then the stale cache (or no lock) and a warning
 PR_CACHE_MIN = 30           # prCacheSeconds floor: one gh call per 30 s at most, whatever the config says
+PR_CACHE_FALLBACK = 600     # a held cache lock: an earlier answer older than this is not used (PRs "not checked")
+CONFIG_GONE_WAIT = 0.2      # a config missing for a moment (an editor's save) is read again before it counts as gone
 BG_SCAN_BUDGET = 0.8        # longest /proc scan for bg: refs; past it the unchecked refs count as live (warned)
 BG_CACHE_SECONDS = 10       # a bg: verdict is reused this long by the next stops
 CLIP = 160                  # longest outside text (ledger item, wait spec) quoted in a reason
@@ -83,9 +87,19 @@ def clip(text, n=CLIP):
     return text if len(text) <= n else text[:n - 1] + '…'
 
 
+_deadline = None             # set by decide(): the end of this run's HOOK_BUDGET (time.monotonic())
+
+
+def budget(limit):
+    """A wait of at most `limit` seconds, cut to what is left of the run's HOOK_BUDGET (never below 0)."""
+    if _deadline is None:
+        return limit
+    return max(0.0, min(limit, _deadline - time.monotonic()))
+
+
 class Locked:
-    """flock on a state lock file, waiting at most LOCK_WAIT seconds; .held says whether it was got. A lock is
-    never left behind: flock ends with the process."""
+    """flock on a state lock file, waiting at most LOCK_WAIT seconds (and the run's budget); .held says whether it
+    was got. A lock is never left behind: flock ends with the process."""
 
     def __init__(self, path, wait=LOCK_WAIT):
         self.path, self.wait, self.fd, self.held = path, wait, None, False
@@ -93,7 +107,7 @@ class Locked:
     def __enter__(self):
         os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
         self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-        deadline = time.monotonic() + self.wait
+        deadline = time.monotonic() + budget(self.wait)
         while True:
             try:
                 fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -216,12 +230,15 @@ def read_ledger(path):
 
 def run_json(argv, timeout):
     """(parsed JSON, None) or (None, why not)."""
+    timeout = budget(timeout)
+    if timeout <= 0:
+        return None, f'no time left in the hook\'s {HOOK_BUDGET} s to run {os.path.basename(argv[0])}'
     try:
         r = subprocess.run(argv, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except FileNotFoundError:
         return None, f'{argv[0]} not found'
     except subprocess.TimeoutExpired:
-        return None, f'{argv[0]} took over {timeout} s'
+        return None, f'{argv[0]} took over {timeout:.1f} s'
     except OSError as e:
         return None, f'{argv[0]}: {e}'
     if r.returncode != 0:
@@ -267,15 +284,17 @@ def read_pr_cache(cache):
 def open_prs(project, paths, now):
     """([pr number], None) or (None, why unknown). One `gh pr list` per repo and author per prCacheSeconds for every
     thread of the user (a shared API budget); a failure is cached as long, so a rate limit is not hammered. The cache
-    lock is waited for at most LOCK_WAIT seconds; then the last answer is used, however old, with a warning."""
+    lock is waited for at most LOCK_WAIT seconds; then the last answer is used with a warning if it is younger than
+    PR_CACHE_FALLBACK, and otherwise the pull requests are not checked (a merged PR must not block)."""
     key = hashlib.sha256(f'{project["repo"]}\0{project["author"]}'.encode()).hexdigest()[:16]
     cache = os.path.join(paths.state, f'pr-cache-{key}.json')
     with Locked(cache + '.lock') as lock:
         now = max(now, time.time())     # after the wait: a cache written meanwhile must not look from the future
         c = read_pr_cache(cache)
         if not lock.held:
-            if c is None or c[1] is None:
-                return None, 'another stop holds the pull request cache lock and there is no earlier answer'
+            if c is None or c[1] is None or not 0 <= now - c[0] < PR_CACHE_FALLBACK:
+                return None, ('another stop holds the pull request cache lock and there is no answer from the last '
+                              f'{PR_CACHE_FALLBACK // 60} min')
             return c[1], (f'another stop holds the pull request cache lock: the answer from {int(now - c[0])} s ago '
                           'is used')
         if c is not None and 0 <= now - c[0] < project['prCacheSeconds']:
@@ -331,7 +350,7 @@ class Procs:
 
     def pids(self):
         if self._pids is None:
-            self.deadline = time.monotonic() + BG_SCAN_BUDGET
+            self.deadline = time.monotonic() + budget(BG_SCAN_BUDGET)
             mine = my_chain(self.paths)
             self._pids = [p for p in proc_pids(self.paths) if p not in mine]
         return self._pids
@@ -453,12 +472,16 @@ def is_claude(paths, pid):
 
 
 def nested_session(paths, thread):
-    """True when this stop belongs to a Claude Code session started inside the thread's own session (a script's
-    `claude -p` in one of its shells), not to the thread's top-level session. T3 starts the top-level `claude` with
-    T3CODE_THREAD_ID and without CLAUDECODE; Claude Code sets CLAUDECODE=1 for everything it starts. So walking up
-    from the hook through the processes that carry this thread id, the stop is nested when a second `claude` comes
-    up, or when the session's own `claude` has CLAUDECODE=1 (it was started from a Claude Code shell, even if its
-    parent has gone since). No `claude` found (an unusual launcher): judged as the top level."""
+    """(nested, note). Nested: this stop belongs to a Claude Code session started inside the thread's own session (a
+    script's `claude -p` in one of its shells), not to the thread's top-level session. T3 starts the top-level
+    `claude` with T3CODE_THREAD_ID; Claude Code sets CLAUDECODE=1 for everything it starts. Walking up from the hook
+    through the processes that carry this thread id:
+    - a second `claude` comes up: nested;
+    - one `claude` with CLAUDECODE=1: nested (started from a Claude Code shell whose session has gone since), unless
+      the process that started it carries no (or another) thread id and has CLAUDECODE=1 itself: the T3 server,
+      started from a Claude Code shell, which handed the variable on (T3 builds that clear it do not). That session
+      is the top level and is judged, with a note naming the cause;
+    - no `claude` found (an unusual launcher): the top level."""
     want, seen, claudes, pid = thread.encode(), set(), [], os.getpid()
     while pid > 1 and pid not in seen:
         seen.add(pid)
@@ -466,9 +489,18 @@ def nested_session(paths, thread):
         if env is None or env.get(b'T3CODE_THREAD_ID') != want:
             break
         if is_claude(paths, pid):
-            claudes.append(env)
+            claudes.append((pid, env))
         pid = parent(paths, pid)
-    return len(claudes) > 1 or bool(claudes) and claudes[0].get(b'CLAUDECODE') == b'1'
+    if len(claudes) > 1:
+        return True, None
+    if not claudes or claudes[0][1].get(b'CLAUDECODE') != b'1':
+        return False, None
+    starter = parent(paths, claudes[0][0])
+    env = environ_of(paths, starter) if starter > 1 else None
+    if env is not None and env.get(b'T3CODE_THREAD_ID') != want and env.get(b'CLAUDECODE') == b'1':
+        return False, (f'this session has CLAUDECODE=1 from the process that started it (pid {starter}, started from '
+                       'a Claude Code shell): judged as the thread\'s top-level session; start T3 outside Claude Code')
+    return True, None
 
 
 # -- the decision ----------------------------------------------------------------------------------------------------
@@ -659,21 +691,23 @@ def save_loop(path, sessions, now):
             pass
 
 
-def loop_step(paths, thread, session, keys, now):
+def loop_step(paths, thread, session, keys, now, new_turn=False):
     """None when this block may go out; else why the stop goes through instead. Every block of the session counts,
     with or without stop_hook_active: the same open items (`keys`, no line numbers) block at most LOOP_LIMIT stops
-    in a row, any items at most STREAK_LIMIT; only a let-through stop (or an hour without a block) starts again.
-    Kept per session in the thread's loop file, under the state lock (without it after LOCK_WAIT: a count is never
-    skipped)."""
+    in a row, any items at most STREAK_LIMIT. The count starts again after a let-through stop, an hour without a
+    block, or a new turn (`new_turn`: the event says stop_hook_active false; Claude Code keeps it true for the rest
+    of a turn once a Stop hook blocked, so a turn ended by Esc, a usage limit or an API error does not carry its
+    count on). Kept per session in the thread's loop file, under the state lock (without it after LOCK_WAIT: a count
+    is never skipped). An entry that cannot be read as numbers is dropped (a fresh count)."""
     path = paths.loop(thread)
     fp = hashlib.sha256('\n'.join(sorted(set(keys))).encode()).hexdigest()
     with Locked(paths.lock()):
         sessions = read_loop(path)
         prev = sessions.get(session) or {}
         try:
-            fresh = 0 <= now - float(prev['at']) < LOOP_STALE
+            fresh = not new_turn and 0 <= now - float(prev['at']) < LOOP_STALE
             same, streak = int(prev['same']), int(prev['streak'])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             fresh, same, streak = False, 0, 0
         if not fresh:
             same, streak = 0, 0
@@ -699,17 +733,23 @@ def clear_loop(paths, thread, session, now):
         save_loop(path, sessions, now)
 
 
-def registered_threads(paths):
-    """The set of thread ids the config registers, or None when it cannot be read (then nothing is compared)."""
-    try:
-        with open(paths.config, 'rb') as f:
-            cfg = json.loads(f.read(CONFIG_MAX + 1).decode('utf-8'))
-        threads = cfg.get('threads') or {}
-        return set(threads) if isinstance(threads, dict) else None
-    except FileNotFoundError:
-        return set()
-    except (OSError, ValueError, UnicodeDecodeError, AttributeError):
-        return None
+def registered_threads(paths, wait_if_gone=False):
+    """The set of thread ids the config registers, or None when it cannot be read (then nothing is compared). With
+    `wait_if_gone`, a missing config is looked for again for up to CONFIG_GONE_WAIT seconds first: an editor that
+    saves by removing and rewriting the file must not log every thread removed and then added again."""
+    deadline = time.monotonic() + (budget(CONFIG_GONE_WAIT) if wait_if_gone else 0)
+    while True:
+        try:
+            with open(paths.config, 'rb') as f:
+                cfg = json.loads(f.read(CONFIG_MAX + 1).decode('utf-8'))
+            threads = cfg.get('threads') or {}
+            return set(threads) if isinstance(threads, dict) else None
+        except FileNotFoundError:
+            if time.monotonic() >= deadline:
+                return set()
+            time.sleep(0.02)
+        except (OSError, ValueError, UnicodeDecodeError, AttributeError):
+            return None
 
 
 def read_registrations(paths):
@@ -725,30 +765,33 @@ def read_registrations(paths):
 
 
 def track_registrations(paths, thread, now):
-    """Compares the registered threads with the set seen last time; a change (a thread removed, so its guard is off)
-    is logged in escalations.log and kept for `status`. A message when this very thread was removed. The first run
-    only records the set."""
-    current = registered_threads(paths)
-    if current is None:
-        return None
+    """(message or None, warning or None). Compares the registered threads with the set seen last time; a change (a
+    thread removed, so its guard is off) is logged in escalations.log and kept for `status`. A message when this very
+    thread was removed. The first run only records the set. Only a thread that is registered, or was at the last
+    check, does any of this: every other session (no config, or a thread the config does not name) only reads, and
+    never writes. A write that fails is a warning for that registered thread, never an error."""
     seen, _ = read_registrations(paths)
-    if seen == current:
-        return None
-    with Locked(paths.lock()):
-        seen, changes = read_registrations(paths)          # again under the lock: another stop may have logged it
-        if seen == current:
-            return None
-        stamp = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-        added, removed = sorted(current - (seen or set())), sorted((seen or set()) - current)
-        if seen is not None:
-            changes = (changes + [{'at': stamp, 'added': added, 'removed': removed}])[-20:]
-            escalate(paths, thread, '-', f'registered threads changed: added {added or "none"}, removed '
-                                         f'{removed or "none"} (seen by a stop of this thread)')
-        write_json(paths.registrations(), {'threads': sorted(current), 'changes': changes})
+    current = registered_threads(paths, wait_if_gone=seen is not None and thread in seen)
+    if current is None or seen == current or (thread not in current and thread not in (seen or ())):
+        return None, None
+    try:
+        with Locked(paths.lock()):
+            seen, changes = read_registrations(paths)      # again under the lock: another stop may have logged it
+            if seen == current:
+                return None, None
+            stamp = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            added, removed = sorted(current - (seen or set())), sorted((seen or set()) - current)
+            if seen is not None:
+                changes = (changes + [{'at': stamp, 'added': added, 'removed': removed}])[-20:]
+                escalate(paths, thread, '-', f'registered threads changed: added {added or "none"}, removed '
+                                             f'{removed or "none"} (seen by a stop of this thread)')
+            write_json(paths.registrations(), {'threads': sorted(current), 'changes': changes})
+    except OSError as e:
+        return None, f'registration changes not recorded ({e})'
     if seen is not None and thread in removed:
         return (f'this thread was removed from {paths.config} since the last check: its turn ends are no longer '
-                f'checked (logged in {paths.escalations()})')
-    return None
+                f'checked (logged in {paths.escalations()})'), None
+    return None, None
 
 
 def escalate(paths, thread, project, text):
@@ -764,20 +807,33 @@ def escalate(paths, thread, project, text):
 # -- the hook --------------------------------------------------------------------------------------------------------
 
 def decide(event, environ, paths=None, now=None, record=True):
-    """The hook's JSON answer, or None to let the stop through silently."""
+    """The hook's JSON answer, or None to let the stop through silently. A thread the config does not register (and
+    did not at the last check) only reads the config and registrations.json: no write, no message. Every wait of the
+    run together stays inside HOOK_BUDGET."""
+    global _deadline
+    _deadline = time.monotonic() + HOOK_BUDGET
+    try:
+        return _decide(event, environ, paths, now, record)
+    finally:
+        _deadline = None
+
+
+def _decide(event, environ, paths, now, record):
     thread = environ.get('T3CODE_THREAD_ID') or ''
     if not thread:
         return None
     paths = paths or Paths(environ)
     now = time.time() if now is None else now
-    removed = track_registrations(paths, thread, now)
+    removed, track_warn = track_registrations(paths, thread, now)   # first: it waits out a config being saved
     project, warns = load_config(paths, thread)
-    if removed:
-        warns = [removed] + warns
+    warns = [w for w in (removed, track_warn) if w] + warns
     if project is None:
         return {'systemMessage': f'{NAME}: ' + '; '.join(warns)} if warns else None
-    if nested_session(paths, thread):
+    nested, nest_note = nested_session(paths, thread)
+    if nested:
         return None                             # a session inside the thread's own one: not the orchestrator
+    if nest_note:
+        warns.append(nest_note)
     session = str(event.get('session_id') or '-')
     found, more = judge(thread, project, paths, event, now)
     warns += more
@@ -788,7 +844,8 @@ def decide(event, environ, paths=None, now=None, record=True):
         return {'systemMessage': note} if note else None
     items = [text for _key, text in found]
     reason = reason_text(items, paths.ledger(thread))
-    why = loop_step(paths, thread, session, [key for key, _text in found], now) if record else None
+    new_turn = event.get('stop_hook_active', True) is False     # explicitly false; a missing key keeps counting
+    why = loop_step(paths, thread, session, [key for key, _text in found], now, new_turn) if record else None
     if why:
         escalate(paths, thread, project['name'], reason)
         return {'systemMessage': f'{NAME}: ESCALATED: {why}, so the stop was let through. Nothing will wake this '

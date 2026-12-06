@@ -13,7 +13,10 @@ Claude Code session started from one (a script's `claude -p`) inherits it. T3 st
 thread id and without `CLAUDECODE`, and Claude Code sets `CLAUDECODE=1` for everything it starts. So the hook walks
 up its own process chain through the processes carrying this thread id: a second `claude` there, or `CLAUDECODE=1`
 in the session's own `claude` (also when its parent shell has gone since), means a nested session. A nested session's
-stop goes through untouched: no checks, no loop count, no ledger.
+stop goes through untouched: no checks, no loop count, no ledger. One exception: when the process that started that
+`claude` carries no (or another) thread id and has `CLAUDECODE=1` itself, it is the T3 server, started from a Claude
+Code shell, handing the variable on (T3 builds that clear it before starting Claude do not). That session is the top
+level: it is judged, and a systemMessage names the cause.
 
 ## What blocks a stop
 
@@ -53,16 +56,20 @@ item, a wait's spec or state) is quoted as one line of at most 160 characters.
   systemMessage starting `turn-end-guard: ESCALATED` and a line in `~/.local/state/turn-end-guard/escalations.log`.
   "The same open items" is the set of item keys (a ledger item's text and wakes, a pull request number, a wait id),
   never line numbers or wording, so editing the ledger around an item does not restart the count. A stop that goes
-  through, or an hour without a block, starts the count again; a later turn is guarded again.
+  through, an hour without a block, or a new turn starts the count again. A new turn is a stop whose event says
+  `stop_hook_active: false`: Claude Code (checked in 2.1.325) starts every turn with it false and keeps it true for
+  the rest of the turn once a Stop hook blocked, so a turn ended by Esc, a usage limit or an API error does not
+  carry its count into the next turn. An event without the key keeps counting.
 - **Fails open, loudly.** An error of the hook itself lets the stop through with a systemMessage
   (`internal error ... WITHOUT the check. Tell the owner.`) and an escalation line. A source it cannot read (gh down
   or rate-limited, the wait list command missing or failing, a broken config naming this thread) turns off only the
   check that needs it and says so in a systemMessage; the other checks still run. A missing hook file, or Python
   failing in any way, is a hook error (exit 1), never exit 2 (a block).
-- **Bounded time.** The wait list gets 1 s, gh 1.2 s, a state lock at most 1.3 s of waiting (then the last pull
-  request answer, however old, with a warning), the `/proc` scan for `bg:` refs and arm processes 0.8 s (then the
-  refs it did not reach count as live, with a warning). A `bg:` verdict is reused for 10 s. The settings entry's
-  timeout is 5 s.
+- **Bounded time.** All waits of one stop together get 4 s; the settings entry's timeout is 5 s. Inside that, the
+  wait list gets at most 1 s, gh 1.2 s, a state lock 1.3 s of waiting (then the last pull request answer if it is
+  under 10 minutes old, with a warning; otherwise the pull requests are not checked), the `/proc` scan for `bg:`
+  refs and arm processes 0.8 s (then the refs it did not reach count as live, with a warning), each cut to what is
+  left of the 4 s; a check that gets no time is skipped with a warning. A `bg:` verdict is reused for 10 s.
 
 ## Config
 
@@ -100,9 +107,11 @@ An unknown key or a bad value turns that one setting off with a warning; the res
 plus the registered threads and the last changes to that set: the orchestrator runs it after registering.
 
 **Removing a thread leaves a trace.** The config is the user's own file, so an agent can take its thread out. The
-next stop of any T3 session on the machine compares the registered threads with the set it saw last
-(`registrations.json` in the state folder), logs a change in `escalations.log`, and the removed thread's own stop
-says so in a systemMessage; `status` shows the last changes.
+next stop of a registered thread, or of the removed thread itself, compares the registered threads with the set
+seen last (`registrations.json` in the state folder), logs a change in `escalations.log`, and the removed thread's own
+stop says so in a systemMessage; `status` shows the last changes. A config missing for a moment (an editor's save)
+is read again for up to 0.2 s first, so it logs nothing. Any other session only reads: no file is written for a
+thread the config never named, and a state folder that cannot be written costs it nothing.
 
 ## Known limits
 
@@ -138,7 +147,8 @@ Then, as the user the orchestrator runs as: write the config (above), register t
 
 ## State: run again, stopped half-way, old or empty
 
-- **No config, no ledger yet:** the thread is not registered, or has nothing open; nothing blocks.
+- **No config, no ledger yet:** the thread is not registered, or has nothing open; nothing blocks, and an
+  unregistered thread writes nothing (a read-only or full state folder never shows it an error).
 - **A malformed ledger:** bytes that are not UTF-8 are read as replacement characters; lines that are not
   `- [ ] ...` or `- [x] ...` are notes. Only the first 256 KiB is read, up to its last whole line, and a larger
   ledger gets a visible warning that the rest is not checked.
@@ -148,7 +158,8 @@ Then, as the user the orchestrator runs as: write the config (above), register t
   empty (the loop count starts again at one), and a pull request cache of the wrong shape is fetched again. The loop
   file keeps one count per session and is changed under a lock, so two sessions of a thread never mix counts; the
   pull request cache is refreshed under its own lock, so several hooks at once make one gh call. A lock is never
-  left behind (flock ends with the process), and no lock is waited for longer than 1.3 s.
+  left behind (flock ends with the process), and no lock is waited for longer than 1.3 s. A loop entry whose numbers
+  cannot be read (a hand-edited `1e309`) is dropped and counted again from one.
 - **Run again:** the hook keeps no state but the loop counts, the caches and the registered set; every stop judges
   afresh.
 - **The installer** is the shared one (fork-kit/common/kit_install.py): safe to run again and to stop at any step.

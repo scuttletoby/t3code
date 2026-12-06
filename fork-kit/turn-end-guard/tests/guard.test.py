@@ -324,7 +324,7 @@ class Guard(unittest.TestCase):
         self.blocked()                                         # caches [42]
         with open(self.pr_cache()) as f:
             c = json.load(f)
-        c['at'] -= 3600
+        c['at'] -= 300                                         # past prCacheSeconds, inside the fallback bound
         with open(self.pr_cache(), 'w') as f:
             json.dump(c, f)
         fd = os.open(self.pr_cache() + '.lock', os.O_RDWR)
@@ -334,6 +334,12 @@ class Guard(unittest.TestCase):
         self.assertEqual(out['decision'], 'block')
         self.assertIn('#42', out['reason'])
         self.assertIn('holds the pull request cache lock', out['systemMessage'])
+        c['at'] -= 2 * 86400                                   # two days old: #42 may be merged long since
+        with open(self.pr_cache(), 'w') as f:
+            json.dump(c, f)
+        out = self.stop()
+        self.assertNotIn('decision', out)
+        self.assertIn('open pull requests not checked: another stop holds', out['systemMessage'])
 
     def test_a_pr_cache_of_the_wrong_shape_is_fetched_again(self):
         self.assertIsNone(self.stop())
@@ -394,6 +400,87 @@ class Guard(unittest.TestCase):
         finally:
             guard.bg_alive = alive
         self.assertEqual(scans, [], 'the verdict of a moment ago is reused')
+
+    # -- round 2 ------------------------------------------------------------------------------------------------------
+
+    def test_an_unregistered_thread_writes_nothing_and_never_errors(self):
+        readonly = os.path.join(self.root, 'readonly')
+        os.makedirs(readonly, mode=0o500)
+        self.addCleanup(os.chmod, readonly, 0o700)
+        env = {'T3CODE_THREAD_ID': 'not-registered', 'XDG_STATE_HOME': os.path.join(readonly, 'state')}
+        self.assertIsNone(self.stop(env=env), 'a config that names other threads, a state folder it cannot write')
+        self.assertIsNone(self.stop(env={'T3CODE_THREAD_ID': 'not-registered'}))
+        self.assertFalse(os.path.exists(self.state), 'no state written for a thread the guard does not guard')
+        os.unlink(os.path.join(self.home, '.config', 'turn-end-guard', 'config.json'))
+        self.assertIsNone(self.stop(env=env), 'no config at all')
+        self.assertEqual(os.listdir(readonly), [])
+        self.assertFalse(os.path.exists(self.state))
+
+    def test_claudecode_handed_on_by_the_t3_server_still_judges_the_top_level_session(self):
+        self.ledger('- [ ] the orchestrator item\n')
+        leaked = {'T3CODE_THREAD_ID': THREAD, 'CLAUDECODE': '1'}
+        for server in ({'CLAUDECODE': '1'}, {'CLAUDECODE': '1', 'T3CODE_THREAD_ID': 'the-thread-that-restarted-t3'}):
+            proc = self.fake_proc([(900, 'sh', leaked), (903, 'claude', leaked), (904, 'node-MainThread', server)])
+            out = self.decide_in(proc)
+            shutil.rmtree(proc)
+            self.assertEqual(out['decision'], 'block', server)
+            self.assertIn('CLAUDECODE=1 from the process that started it (pid 904', out['systemMessage'])
+
+    def test_an_interrupted_turn_does_not_carry_its_block_count_on(self):
+        self.ledger('- [ ] stuck item\n')
+        self.blocked()
+        self.blocked(active=True)
+        self.blocked(active=True)                              # then Esc, a usage limit or an API error
+        self.blocked()                                         # the next turn: stop_hook_active false again
+        self.blocked(active=True)
+
+    def test_every_wait_of_a_run_fits_in_the_hook_budget(self):
+        self.config(waitListCommand=[sys.executable, '-I', '-c', 'import time; time.sleep(5)'])
+        self.ledger('- [ ] stuck item\n')
+        held = []
+        for lock in (os.path.join(self.state, 'state.lock'), self.pr_cache() + '.lock'):
+            fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+            self.addCleanup(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            held.append(fd)
+        env = dict(self.env)
+        budget, guard.HOOK_BUDGET = guard.HOOK_BUDGET, 0.5
+        try:
+            start = time.monotonic()
+            out = guard.decide({'session_id': 's1', 'stop_hook_active': False}, env)
+            took = time.monotonic() - start
+        finally:
+            guard.HOOK_BUDGET = budget
+        self.assertLess(took, 1.2, 'a slow wait list and two held locks wait one budget in all')
+        self.assertEqual(out['decision'], 'block')
+        self.assertIn('waits not checked', out['systemMessage'])
+        self.assertIn('open pull requests not checked', out['systemMessage'])
+        self.assertLessEqual(budget, 4.5, 'the budget stays under the settings entry\'s 5 s timeout')
+
+    def test_a_loop_entry_that_is_no_number_is_dropped(self):
+        self.ledger('- [ ] stuck item\n')
+        self.blocked()
+        loop = os.path.join(self.state, THREAD + '.loop.json')
+        with open(loop, 'w') as f:
+            f.write('{"sessions": {"s1": {"fp": "x", "same": 1e309, "streak": 1e309, "at": %f}}}' % time.time())
+        self.blocked(active=True)
+        with open(loop) as f:
+            self.assertEqual(json.load(f)['sessions']['s1']['streak'], 1)
+
+    def test_a_config_missing_for_a_moment_logs_no_change(self):
+        self.config(repo=None, author=None)
+        env = {'HOME': self.home, 'T3CODE_THREAD_ID': THREAD}
+        self.assertIsNone(guard.decide({'session_id': 's1'}, env))       # the registered set is recorded
+        cfg = os.path.join(self.home, '.config', 'turn-end-guard', 'config.json')
+        os.rename(cfg, cfg + '.save')
+        back = threading.Timer(0.05, os.rename, (cfg + '.save', cfg))
+        back.start()
+        self.addCleanup(back.join)                             # before the temp folder goes
+        self.assertIsNone(guard.decide({'session_id': 's1'}, env))
+        back.join()
+        self.assertFalse(os.path.exists(os.path.join(self.state, 'escalations.log')), 'nothing removed or added')
+        os.unlink(cfg)                                         # gone for good: logged, and this thread is told
+        self.assertIn('this thread was removed', guard.decide({'session_id': 's1'}, env)['systemMessage'])
 
     def test_status_shows_the_verdict_without_counting_it(self):
         self.ledger('- [ ] x\n')
