@@ -137,9 +137,24 @@ class KeepOn(unittest.TestCase):
         del self.api.fail['workflows']
         self.assertEqual(passes(360, 420), [360, 390])
         self.cfg.keep_on[0].workflows = ['fork-follow.yml']          # a config change: called at once, waits anew
-        self.assertEqual(passes(420, 450), [420])
+        self.assertEqual(passes(420, 435), [420])
+        self.cfg.auth = ('tokenFile', '/y')                          # another login: called at once too
+        self.assertEqual(passes(435, 450), [435])
         self.cfg.keep_on[0].max_backoff = 0                          # 0: a call every pass
         self.assertEqual(passes(450, 495), [450, 465, 480])
+
+    def test_a_call_without_the_etag_at_least_every_ten_minutes(self):
+        # should GitHub's ETag ever not change with a workflow's state, a 304 must not hide a switch-off for good
+        self.api.etag_ignores_state = True
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
+        self.assertEqual(self.keep_on()[0], 0)
+        self.api.workflow_rows[REPO][0]['state'] = 'disabled_manually'
+        for t in range(15, 675, 15):     # 304s (the same ETag) until the last full answer is 10 minutes old
+            self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=t))[0], 0)
+            if t < 600:
+                self.assertEqual(self.enables(), [], t)
+        self.assertEqual(self.enables(), [1])       # once: the call after an enable is a full one too
+        self.assertEqual(len([c for c in self.api.calls if c[0] == 'workflows' and c[2] is None]), 3)
 
     def test_runs_again_after_a_stop_half_way_finds_it_on(self):
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually', 'fork-follow': 'active'})}
@@ -178,6 +193,16 @@ class KeepOn(unittest.TestCase):
                 json.dump({'version': 1, 'targets': {}, 'lists': {REPO: record}}, f)
             self.assertEqual(self.keep_on()[0], 0)
             self.assertEqual(self.api.calls[-1], ('workflows', REPO, None))
+        # a record whose cached status names another repository's target is no record: no stray status row
+        stray = {'other-owner/x fork-tests.yml': {'result': 'on', 'message': 'on'}}
+        record = {'etag': 'W/"1"', 'rows': [], 'wait': 60, 'next': github.iso(NOW + datetime.timedelta(seconds=30)),
+                  'fullAt': github.iso(NOW), 'status': stray, 'warnings': [],
+                  'shape': keepon._shape(self.cfg.keep_on[0], self.cfg.auth_for(REPO)[:2])}
+        with open(os.path.join(self.folder, 'keep-on.json'), 'w') as f:
+            json.dump({'version': 1, 'targets': {}, 'lists': {REPO: record}}, f)
+        self.assertEqual(self.keep_on()[0], 0)
+        self.assertEqual(self.api.calls[-1], ('workflows', REPO, None))
+        self.assertNotIn('other-owner/x fork-tests.yml', self.status()['targets'])
 
     def test_a_missing_target_is_an_error_with_one_alert_an_hour(self):
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active'})}
@@ -766,9 +791,9 @@ class RedCheck(unittest.TestCase):
                                'Every.test_the_config_needs_the_off_list_and_a_reason_for_each'),
             'a 304 is the answer asked for': ('github', 'if e.code == 304 and etag is not None:', 'if False:',
                                               'Clients.test_token_api_lists_enables_and_asks_graphql'),
-            'the ETag is sent': ('keepon', "etag=old['etag'] if old is not None else None", 'etag=None',
+            'the ETag is sent': ('keepon', "    return r['etag']", '    return None',
                                  'KeepOn.test_one_list_call_per_entry_a_pass_and_nothing_when_all_are_on'),
-            'unchanged waits longer': ('keepon', 'if not _due(old, entry, now):', 'if False:',
+            'unchanged waits longer': ('keepon', 'if not _due(old, shape, entry, now):', 'if False:',
                                        'KeepOn.test_an_unchanged_list_waits_longer_and_any_change_calls_every_'
                                        'pass_again'),
             'a change calls every pass': ('keepon', "wait * 2 if wait else 2 * STEP) if quiet else 0",
@@ -778,14 +803,23 @@ class RedCheck(unittest.TestCase):
             'an error calls every pass': ('keepon', "                old['wait'] = 0\n", '                pass\n',
                                           'KeepOn.test_an_unchanged_list_waits_longer_and_any_change_calls_every_'
                                           'pass_again'),
-            'a config change calls at once': ('keepon', "r['shape'] != _shape(entry) or r['wait'] == 0",
+            'a config change calls at once': ('keepon', "r['shape'] != shape or r['wait'] == 0",
                                               "r['wait'] == 0",
                                               'KeepOn.test_an_unchanged_list_waits_longer_and_any_change_calls_every_'
                                               'pass_again'),
             'accept calls at once': ('keepon', "state['lists'].pop(entry.repo.lower(), None)", 'None',
                                      'Every.test_a_held_workflow_goes_by_off_or_by_the_owners_accept'),
-            'a bad record is no record': ('keepon', 'if _record(v) is not None}', '}',
+            'a bad record is no record': ('keepon', 'if _record(k, v) is not None}', '}',
                                           'KeepOn.test_a_broken_state_file_reads_as_empty'),
+            'a cached status is its own': ('keepon', "or not all(k.startswith(f'{repo} ') for k in r['status'])", '',
+                                           'KeepOn.test_a_broken_state_file_reads_as_empty'),
+            'a login change calls at once': ('keepon', 'entry.per_pass, list(login)]', 'entry.per_pass]',
+                                             'KeepOn.test_an_unchanged_list_waits_longer_and_any_change_calls_every_'
+                                             'pass_again'),
+            'a full call after an enable': ('keepon', "        etag = None     # the rows predate", '        pass  #',
+                                            'KeepOn.test_a_call_without_the_etag_at_least_every_ten_minutes'),
+            'a full call every 10 minutes': ('keepon', "if r is None or r['fullAt'] is None or not", 'if False and not',
+                                             'KeepOn.test_a_call_without_the_etag_at_least_every_ten_minutes'),
             'status code kept': ('github', 'retry_after, e.code) from None', 'retry_after) from None',
                                  'Clients.test_token_api_keeps_the_status_of_a_refusal'),
         })

@@ -58,6 +58,7 @@ class FakeApi:
     # heads.py: one GraphQL answer a pass (set `answer`, or a function of the call), and keepon.py's two calls
     answer = None
     workflow_rows = None            # repo -> [{'id', 'path', 'state'}]
+    etag_ignores_state = False      # an ETag that does not change with a workflow's state (GitHub's does)
 
     def graphql(self, repo, query, variables):
         self.calls.append(('graphql', repo, dict(variables)))
@@ -71,7 +72,8 @@ class FakeApi:
         if 'workflows' in self.fail:
             raise self.fail['workflows']
         found = [dict(r) for r in (self.workflow_rows or {}).get(repo, [])]
-        now = 'W/"%08x"' % (zlib.crc32(json.dumps(found, sort_keys=True).encode()))
+        hashed = [{k: v for k, v in r.items() if k != 'state'} for r in found] if self.etag_ignores_state else found
+        now = 'W/"%08x"' % (zlib.crc32(json.dumps(hashed, sort_keys=True).encode()))
         return (None, etag) if etag == now else (found, now)
 
     def enable(self, repo, workflow_id):

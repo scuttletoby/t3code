@@ -228,10 +228,14 @@ rows of that last answer. When an entry's list came back unchanged (a 304, or wi
 cannot send an ETag, the same rows) and nothing was turned on and nothing failed, the entry waits longer before its next
 call: 30 seconds, then 60, doubling up to `maxBackoffSeconds` (an entry key, 0 to 3600, default 60; 0 is a call every
 pass). Meanwhile the status shows the last call's results for that entry. Any change in the list, a re-enable, an
-error, a config change of the entry or `--accept` goes back to a call every pass. The cost: a workflow switched off
-during a wait is seen up to `maxBackoffSeconds` later, and GitHub drops its events until then; keep it short for
-workflows whose events matter. The ETag, the rows and the wait are in `keep-on.json` (`lists`, one record per
-repository); state from before this, or a record that is broken, is no record: one full list call, as before.
+error, a config change of the entry or of the login its repository uses, or `--accept` goes back to a call every
+pass. The cost: a workflow switched off during a wait is seen up to about `maxBackoffSeconds` plus one timer period
+(15 s) later, and GitHub drops its events until then; keep it short for workflows whose events matter. The 304 relies
+on GitHub's ETag changing with any workflow's state (it is a hash of the answer, which has each `state`); in case it
+ever did not, a list call goes without the ETag when the last full answer is 10 minutes old, and the one after a
+re-enable does too, so a switch-off never stays hidden longer than that. The ETag, the rows and the wait are in
+`keep-on.json` (`lists`, one record per repository); state from before this, or a record that is broken, is no
+record: one full list call, as before.
 
 Each re-enable line also says what GitHub's state tells about who switched it off: `disabled_manually` is a person or
 a token (the repository's API does not say which; the owner's security log does, `action:workflows.disable_workflow`),
