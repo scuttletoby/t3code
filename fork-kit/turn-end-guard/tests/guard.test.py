@@ -63,8 +63,10 @@ class Guard(unittest.TestCase):
         with open(os.path.join(self.state, THREAD + '.md'), 'w') as f:
             f.write(text)
 
-    def stop(self, active=False, env=None, transcript=None, session='s1'):
+    def stop(self, active=False, env=None, transcript=None, session='s1', reply=None):
         event = {'session_id': session, 'hook_event_name': 'Stop'}
+        if reply is not None:
+            event['last_assistant_message'] = reply
         if active is not None:                                  # None: an event without the key
             event['stop_hook_active'] = active
         if transcript:
@@ -128,6 +130,38 @@ class Guard(unittest.TestCase):
         self.ledger('- [ ] merge #43 once green\n')            # no wake: the line no longer covers #43
         self.assertIn('#43', self.blocked())
 
+    def test_a_t3_pull_request_watch_is_a_wake_for_that_pull_request(self):
+        self.prs([42, 43])
+        self.ledger('- [ ] land it once green | wake: watch:#42\n- [ ] land #43 | wake: watch:43\n')
+        self.assertIsNone(self.stop())
+        self.assertIsNone(self.stop(reply=self.OWED), 'a watch is live: owed work with it does not block')
+        self.ledger('- [ ] land it | wake: watch:soon\n')
+        reason = self.blocked()
+        self.assertIn('"watch:soon" is no wake', reason)
+        self.assertIn('open pull request #42', reason)
+
+    def test_a_watch_of_a_pull_request_no_longer_open_is_dead(self):
+        self.prs([42])
+        self.ledger('- [ ] land #43 | wake: watch:#43\n- [ ] land #9 | wake: watch:other/repo#9\n'
+                    '- [ ] land #42 | wake: watch:#42\n')
+        reason = self.blocked()
+        self.assertIn('#43 is no longer open in owner/repo, so its watch has ended', reason)
+        self.assertNotIn('#9', reason.replace('land #9', ''), 'another repo is taken on trust')
+        self.assertNotIn('open pull request #42', reason)
+        self.ledger('- [x] land #43 | wake: watch:#43\n- [ ] land #42 | wake: watch:#42\n')
+        self.assertIsNone(self.stop(active=False))
+        # a list read before the line was written is read again, once: the pull request may be newer than it
+        with open(os.path.join(self.root, 'prs.json'), 'w') as f:
+            json.dump([{'number': 42}, {'number': 44}], f)
+        open(self.calls, 'w').close()
+        self.ledger('- [ ] land #44 | wake: watch:#44\n- [ ] land #42 | wake: watch:#42\n')
+        self.assertIsNone(self.stop(active=False))
+        self.assertIsNone(self.stop(active=False))
+        with open(self.calls) as f:
+            self.assertEqual(len(f.readlines()), 1, 'fetched again once, then the cache is used')
+        self.prs([])
+        self.assertIn('#44 is no longer open', self.blocked(active=False), 'merged: a new answer kills the watch')
+
     def test_a_wait_that_ended_without_its_message_blocks_until_the_ledger_names_it(self):
         self.waits([self.wait('w_cccccccccc', 'thread_stopped', endedAt=time.strftime('%Y-%m-%dT%H:%M:%SZ',
                                                                                        time.gmtime())),
@@ -138,6 +172,28 @@ class Guard(unittest.TestCase):
         self.assertNotIn('w_eeeeeeeeee', reason)
         self.ledger('- [x] re-armed after w_cccccccccc stopped\n')
         self.assertIsNone(self.stop())
+
+    def test_several_wait_sources_are_merged_and_the_status_thread_shape_is_read(self):
+        other = os.path.join(self.root, 'skyrpg-waits.json')
+        with open(other, 'w') as f:              # the shape of `skyrpg wait list --json`
+            json.dump({'running': True, 'waits': [
+                {'id': 'aaaaaaaaaaaa', 'status': 'waiting', 'thread': THREAD, 'event': ['ci', 'pr', '9']},
+                {'id': 'bbbbbbbbbbbb', 'status': 'firing', 'thread': THREAD, 'event': ['pr-merged', '9']},
+                {'id': 'cccccccccccc', 'status': 'done', 'thread': THREAD, 'event': ['lease-free'],
+                 'result': 'delivered', 'done_at': time.time()}], 'done': []}, f)
+        self.config(waitListCommand=[['cat', self.waits_file], ['cat', other]])
+        self.waits([self.wait('w_aaaaaaaaaa', 'waiting')])
+        self.ledger('- [ ] merge #9 | wake: wait:aaaaaaaaaaaa\n- [ ] deploy | wake: wait:bbbbbbbbbbbb\n'
+                    '- [ ] review #7 | wake: wait:w_aaaaaaaaaa\n')
+        self.assertIsNone(self.stop(), 'a waiting or firing record of either source is a live wake')
+        self.ledger('- [ ] x | wake: wait:cccccccccccc\n')
+        reason = self.blocked()
+        self.assertIn('wait cccccccccccc already ended (done', reason)
+        self.assertNotIn('ended without waking you', reason, 'a done record without endedAt never counts as that')
+        self.config(waitListCommand=[['cat', self.waits_file], ['false']])
+        out = self.stop(active=False)
+        self.assertIn('waits not checked', out['systemMessage'], 'one source failing: the waits are unknown')
+        self.assertNotEqual(out.get('decision'), 'block')
 
     def test_a_wait_wake_must_still_be_waiting(self):
         self.waits([self.wait('w_ffffffffff', 'delivered', result={'outcome': 'passed', 'detail': '', 'at': 'x'}),
@@ -341,6 +397,20 @@ class Guard(unittest.TestCase):
         self.assertNotIn('decision', out)
         self.assertIn('open pull requests not checked: another stop holds', out['systemMessage'])
 
+    def test_a_pr_cache_dated_a_few_seconds_ahead_is_used_after_a_clock_step_back(self):
+        self.prs([])
+        key = hashlib.sha256(b'owner/repo\0bot').hexdigest()[:16]
+        cache = os.path.join(self.state, f'pr-cache-{key}.json')
+        os.makedirs(self.state, exist_ok=True)
+        for ahead, calls in ((3, 0), (3600, 1)):        # the clock stepped back 3 s; a cache from far ahead is not used
+            with open(cache, 'w') as f:
+                json.dump({'at': time.time() + ahead, 'prs': [], 'error': None}, f)
+            open(self.calls, 'w').close()
+            with self.subTest(ahead=ahead):
+                self.assertIsNone(self.stop())
+                with open(self.calls) as f:
+                    self.assertEqual(len(f.readlines()), calls)
+
     def test_a_pr_cache_of_the_wrong_shape_is_fetched_again(self):
         self.assertIsNone(self.stop())
         with open(self.pr_cache(), 'w') as f:
@@ -488,6 +558,134 @@ class Guard(unittest.TestCase):
                            env=self.env, timeout=20)
         self.assertEqual(json.loads(r.stdout)['decision'], 'block')
         self.assertFalse(os.path.exists(os.path.join(self.state, THREAD + '.loop.json')))
+
+    def test_status_warns_when_the_watchdog_timer_is_off_or_lingering_is_off(self):
+        env = dict(self.env, USER='orch')
+        paths = guard.Paths(env)
+        paths.system_unit_dir = os.path.join(self.root, 'etc-systemd-user')
+        paths.linger_dir = os.path.join(self.root, 'linger')
+        os.makedirs(paths.linger_dir)
+        warns = guard.status(env, paths=paths)['watchdog']['warnings']
+        self.assertEqual(len(warns), 2, warns)
+        self.assertIn('turn-end-guard-watchdog.timer is not enabled', warns[0])
+        self.assertIn('lingering is off for orch', warns[1])
+        wants = os.path.join(self.home, '.config', 'systemd', 'user', 'timers.target.wants')
+        os.makedirs(wants)
+        os.symlink('/etc/systemd/user/turn-end-guard-watchdog.timer',
+                   os.path.join(wants, 'turn-end-guard-watchdog.timer'))
+        open(os.path.join(paths.linger_dir, 'orch'), 'w').close()
+        self.assertIn('has not run in the last 10 minutes', guard.status(env, paths=paths)['watchdog']['warnings'][0])
+        os.makedirs(self.state, exist_ok=True)
+        open(paths.watchdog_lock(), 'w').close()                # a run just now
+        self.assertEqual(guard.status(env, paths=paths)['watchdog']['warnings'], [])
+
+    # -- work still owed, named only in the final reply ----------------------------------------------------------
+
+    OWED = 'Merged #40.\n\nI still need to send this to the reviewer, and the release notes are still to do.'
+
+    def test_a_reply_naming_owed_work_with_nothing_live_blocks_once(self):
+        reason = self.blocked(reply=self.OWED)
+        self.assertIn('your final reply says work is still owed ("I still need to send this to the reviewer', reason)
+        self.assertIsNone(self.stop(active=True, reply=self.OWED), 'asked once: the next stop goes through')
+        self.assertIn('still owed', self.blocked(active=False, reply=self.OWED), 'a new turn asks again')
+        self.ledger('- [ ] a thing with no wake\n')                  # blocked by the ledger, owed was asked
+        reason = self.blocked(active=True, reply=self.OWED)
+        self.assertNotIn('still owed', reason)
+
+    def test_owed_work_with_a_live_wake_stops(self):
+        self.ledger('- [ ] send to the reviewer | wake: agent:writer-1\n')
+        self.assertIsNone(self.stop(reply=self.OWED))
+        self.ledger('')
+        self.waits([self.wait('w_aaaaaaaaaa', 'waiting')])
+        self.assertIsNone(self.stop(reply=self.OWED))
+        self.waits([])
+        self.spawn('arm-pr-test', '--pr', '40')
+        self.assertIsNone(self.stop(reply=self.OWED))
+
+    def test_owed_phrases_outside_the_reply_proper_never_block(self):
+        for reply in ('All done.\nStill waiting on you:\n- I still need your token\n- TODO: pick a name\n\nThanks.',
+                      '> I still need to send this\n\nSent it.',
+                      'Fixed the `TODO` marker.\n```\n# TODO later\n```',
+                      'Nothing is still to do. Owed: none.',
+                      "I'll check next week if the owner asks."):
+            with self.subTest(reply=reply):
+                self.assertIsNone(self.stop(reply=reply))
+        self.assertIn('still owed', self.blocked(reply="Opened #41. I'll merge it next."))
+
+    def test_an_owner_list_runs_to_the_next_heading_and_questions_are_never_owed(self):
+        for reply in ("Still waiting on you:\n\n- whether I'll merge #13 next\n\n- do I still need to rebase #14?",
+                      'Merged #12.\n\n**Waiting on you:**\n- the token\n\n  I still need it before I can push.\n',
+                      'Open questions for you:\n1. the name\n\n2. TODO: pick one\n',
+                      '## Still waiting on you\n\n- the go-ahead: then I still need to merge #13\n',
+                      'Done. Do I still need to rebase #14?'):
+            with self.subTest(reply=reply):
+                self.assertIsNone(self.stop(reply=reply))
+        reply = 'Waiting on you:\n- the token\n\n## Next\n\nI still need to push #15.'
+        self.assertIn('("I still need to push #15.")', self.blocked(reply=reply), 'a heading ends the owner list')
+        self.config(ownerHeadings=['Your call'])
+        self.assertIsNone(self.stop(active=False, reply='**Your call:**\n- a\n\n- I still need to ask for the token'))
+        reply = 'Waiting on you:\n- I still need to ask for the token'
+        self.assertIn('still owed', self.blocked(active=False, reply=reply), 'the list replaces the default one')
+
+    def test_an_owner_block_ends_at_the_first_plain_paragraph_and_starts_only_at_a_line_start(self):
+        for reply, line in (('Merged #12.\n\nStill waiting on you:\n- approve #13?\n\nI still need to send the notes',
+                             'I still need to send the notes'),
+                            ("Still waiting on you:\n- approve #13\n\nNext I'll post the release notes.",
+                             "Next I'll post the release notes."),
+                            ('Merged #12. Waiting on you: nothing.\n\nI still need to post the release notes.',
+                             'I still need to post the release notes.'),
+                            ('**Waiting on you:** none\nI still need to push #15.', 'I still need to push #15.'),
+                            ('Merged #12. Still waiting on you:\n- the token\n- TODO: pick a name',
+                             '- TODO: pick a name')):
+            with self.subTest(reply=reply):
+                self.assertIn(f'("{line}', self.blocked(reply=reply))
+
+    def test_reports_quotes_and_indented_code_are_not_owed_and_a_negation_must_govern_the_promise(self):
+        for reply in ('Ledger: owed items closed, all done.', 'The reviewer owed me a reply; it came in.',
+                      'Removed the TODO from guard.py.', "Yesterday I said I'll merge it next; it is merged now.",
+                      'He wrote "I still need to push it" before he pushed it.',
+                      'The log:\n\n    TODO: fix\n    I still need to send it\n\nAll done.',
+                      'There is nothing I still need to do.', "I don't think I still need to rebase #14."):
+            with self.subTest(reply=reply):
+                self.assertIsNone(self.stop(reply=reply))
+        for reply, line in (('No CI yet, so I still need to push the fix.', 'No CI yet, so I still need to push'),
+                            ('I still need to merge #12, not #13.', 'I still need to merge #12, not #13.'),
+                            ('Done:\n- TODO: send the notes', '- TODO: send the notes'),
+                            ('The release notes are still owed.', 'The release notes are still owed.'),
+                            ('Owed: the notes for #12.', 'Owed: the notes for #12.'),
+                            ('- a list item\n\n    I still need to send it', 'I still need to send it')):
+            with self.subTest(reply=reply):
+                self.assertIn(f'("{line}', self.blocked(reply=reply))
+
+    def test_a_negation_or_question_of_another_clause_and_as_planned_do_not_hide_a_promise(self):
+        for reply in ('Once CI is no longer red I still need to merge #12.',
+                      "Since #13 can't land before #12 I still need to merge #12 first.",
+                      "As planned I'll merge #12 next.", 'I still need to merge #12 after CI - ok?',
+                      "Next: I'll merge #12.", "Next: I'll merge #12?", "I'll merge #12 next?"):
+            with self.subTest(reply=reply):
+                self.assertIn(f'("{reply}', self.blocked(reply=reply))
+        for reply in ('Do I still need to rebase #14? Probably not.', 'What is still to do?',
+                      "I'm not sure I still need to rebase.", "If I still need to rebase, I'll say so.",
+                      'The reviewer wrote that I still need to push it.', 'Question: do I still need to rebase #14?'):
+            with self.subTest(reply=reply):
+                self.assertIsNone(self.stop(reply=reply))
+
+    def test_the_reply_is_read_from_the_transcript_when_the_event_lacks_it(self):
+        transcript = os.path.join(self.root, 't.jsonl')
+        entries = [{'type': 'user', 'message': {'role': 'user', 'content': 'go'}},
+                   {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Done with #40.'}]}},
+                   {'type': 'system', 'content': 'note'},
+                   {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Next I\'ll post it.'}]}}]
+        with open(transcript, 'w') as f:
+            f.write('\n'.join(json.dumps(e) for e in entries) + '\n')
+        self.assertIn('("Next I\'ll post it.")', self.blocked(transcript=transcript))
+
+    def test_a_let_through_stop_records_when_the_turn_ended(self):
+        self.assertIsNone(self.stop(transcript='/t.jsonl'))
+        with open(os.path.join(self.state, THREAD + '.stop.json')) as f:
+            rec = json.load(f)
+        self.assertEqual((rec['session'], rec['transcript']), ('s1', '/t.jsonl'))
+        self.assertLess(abs(rec['at'] - time.time()), 30)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,11 @@
+# turn-end-guard kit: written by turn-end-guard-install. Do not edit: run the installer again.
+[Unit]
+Description=turn-end-guard watchdog every 2 minutes: wake a registered thread whose wait ended after its turn (fork-kit/turn-end-guard)
+
+[Timer]
+OnStartupSec=1min
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
