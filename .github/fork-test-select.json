@@ -209,6 +209,10 @@
       "why": "the list of fork tests and where they run (a ledger)"
     },
     {
+      "glob": "docs/fork/ci-tests/**",
+      "why": "the same list, one file per test: its format and weight show only when that test runs"
+    },
+    {
       "glob": ".github/fork-test-select.json",
       "why": "this map: what each tooling test reads"
     },

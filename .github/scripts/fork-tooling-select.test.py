@@ -801,6 +801,12 @@ class RealMap(unittest.TestCase):
                                    always='.github/fork-pr-queue.json'), changed)
         self.assertFalse(any(t.startswith(review) for t in both), 'the mutation must lose the catch')
 
+    def test_an_entry_file_runs_every_test(self):
+        # Other tests read docs/fork/**, so without its always_all line a changed entry file left its own test out.
+        entry = 'docs/fork/ci-tests/fork-kit/blindspot/tests/blindspot.test.py.txt'
+        self.assertIn(entry, self.tracked)
+        self.assertIsNone(self.pick(self.cfg, [entry]))
+
     def test_an_app_change_skips_the_kit_tests(self):
         chosen = self.pick(self.cfg, ['apps/web/src/main.tsx'])
         self.assertIsNotNone(chosen)
