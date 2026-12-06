@@ -65,6 +65,8 @@ const holdConnect = (
     updateLiveActivityPreference: refuse,
     answerHealthRequest: refuse,
     mintCredential: refuse,
+    // An approved host request would link the environment id a copy shares.
+    linkFromHostRequest: refuse,
     reconcileDesiredLinkIfStillDesired: Effect.fn("HoldWorkConnect.reconcileDesiredLink")(() =>
       Effect.succeed(null),
     ),
