@@ -247,7 +247,7 @@ def _read_facts(rule, facts):
         rec = piece if isinstance(piece, dict) else {}
         pieces.append({'kind': rec['kind'] if isinstance(rec.get('kind'), str) else '',
                        'demandMb': reading(rec.get('demandMb')), 'declaredMb': rec.get('declaredMb'),
-                       'unlearned': rec.get('unlearned') is True})
+                       'unlearned': rec.get('unlearned') is True, 'waiting': rec.get('waiting') is True})
     reservations = facts.get('reservations')
     reservations = [] if reservations is None else reservations
     if not isinstance(reservations, list):
@@ -344,7 +344,7 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
         pk = capacity_kind(rule, p['kind'])
         live.append({'kind': pk, 'group': rule['kinds'][pk]['group'],
                      'cost': cost_of(rule, pk, None if p['unlearned'] else learned, p['declaredMb']),
-                     'demandMb': p['demandMb']})
+                     'demandMb': p['demandMb'], 'waiting': p['waiting']})
     owed = sum(max(0, p['cost']['mb'] - p['demandMb']) for p in live)
     free = r['availableMb'] - margin - owed - r['reservedMb']
     pressure = _pressure_of(rule, r, margin, previous, now_ms)
@@ -383,8 +383,14 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
         return result(True, 'fits')
     # The floor never takes the machine below the severe line (capacityRule.ts).
     after = r['availableMb'] - owed - min(cost['mb'], cost['unlearnedMb'])
-    if (group_live < rule['floors'][spec['group']]
-            and after * 100 >= margin * rule['pressure']['severe']['availableBelowMarginPercent']):
+    above_severe = after * 100 >= margin * rule['pressure']['severe']['availableBelowMarginPercent']
+    # #1762: agents with a process that waits in the job queue often cannot end before a job runs. At level ok what
+    # they owe, but for the largest of those debts, does not refuse a job under the floor (capacityRule.ts).
+    debts = [max(0, p['cost']['mb'] - p['demandMb']) for p in live if p['waiting'] and p['group'] == 'agent']
+    spared = sum(debts) - max(debts, default=0)
+    fits_waiting = (spec['group'] == 'job' and pressure['level'] == 'ok' and spared > 0
+                    and cost['mb'] <= free + spared)
+    if group_live < rule['floors'][spec['group']] and (above_severe or fits_waiting):
         return result(True, 'floor')
     return result(False, why)
 
