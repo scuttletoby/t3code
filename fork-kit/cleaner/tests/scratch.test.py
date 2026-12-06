@@ -347,6 +347,8 @@ class Refusals(Case):
         shell = {'comm': 'bash', 'cmdline': ['/bin/bash'], 'start': self.now - 20 * DAY}
         # The user's service manager, even one that can be read: what it starts is no agent's.
         manager = {'comm': 'systemd', 'cmdline': ['/lib/systemd/systemd', '--user'], 'parent': 1}
+        priv = {'comm': 'sshd', 'cmdline': ['sshd: me [priv]'], 'uid': 0, 'start': self.now - 3 * DAY, 'parent': 1}
+        sshd = {'comm': 'sshd', 'cmdline': ['sshd: me'], 'hidden': True, 'start': self.now - 2 * DAY, 'parent': 150}
         cases = (
             # a Codex started by another session's tool: that session's, not this one's
             ('other session', {300: {**shell, 'environ': {'CLAUDE_CODE_SESSION_ID': OTHER}}, 200: {**codex, 'parent': 300}}, None),
@@ -363,6 +365,13 @@ class Refusals(Case):
             ('under a hidden service manager', {250: {**manager, 'hidden': True}, 200: {**codex, 'parent': 250}}, 'could not read'),
             ('its parent ended', {200: {**codex, 'parent': 4321}}, 'could not read'),
             ('a parent that is its own child', {200: {**codex, 'parent': 201}, 201: {**codex, 'parent': 200}}, 'could not read'),
+            # a root daemon's helper handed to the user (sshd's session process): the daemon's, no agent's
+            ('sshd\'s session process', {150: priv, 200: sshd}, None),
+            ('the parent is root only in part', {150: {**priv, 'uid': (os.getuid(), 0, 0, 0)}, 200: sshd}, 'could not read'),
+            ('the parent has another name', {150: {**priv, 'comm': 'sudo'}, 200: sshd}, 'could not read'),
+            ('the parent started after it', {150: {**priv, 'start': self.now - 1 * DAY}, 200: sshd}, 'could not read'),
+            # what the helper forks again (an internal-sftp worker) is the user's helper's, not root's
+            ('under the helper', {150: priv, 200: {**sshd, 'parent': 201}, 201: sshd}, 'could not read'),
         )
         for name, processes, code in cases:
             with self.subTest(case=name):
@@ -864,6 +873,18 @@ MUTATIONS = {
                                           'fds = []', Refusals, 'test_a_process_of_the_user_that_cannot_be_read_keeps_it'),
     'could not read: a hidden process is its readable ancestor\'s': ('rules', 'and _judged_by(p, processes.own) is None]', ']',
                                                                     Refusals, 'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'),
+    'could not read: a root daemon\'s helper': ('rules', 'p.name not in HIDDEN_OK and not p.forked_by_root', 'p.name not in HIDDEN_OK',
+                                                 Refusals, 'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'),
+    'could not read: a root daemon\'s helper, by its parent\'s name': ('facts', 'return name == one.name and started',
+                                                                   'return started', Refusals,
+                                                                   'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'),
+    'could not read: a root daemon\'s helper, started after its parent': ('facts', 'started is not None and started <= one.start and _root',
+                                                                       '_root', Refusals,
+                                                                       'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'),
+    'could not read: a root daemon\'s helper, a parent root in full': ('facts', "all(i == '0' for i in ids)", "ids[1] == '0'",
+                                                                    Refusals, 'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'),
+    'could not read: a root daemon\'s helper, a root parent': ('facts', 'started <= one.start and _root_ids(base)', 'started <= one.start',
+                                                            Refusals, 'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'),
     'could not read: the parent from stat': ('facts', 'one.start, one.parent = _stat(base, boot)',
                                              'one.start, one.parent = _stat(base, boot)[0], None',
                                              Refusals, 'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'),

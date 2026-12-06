@@ -444,7 +444,8 @@ class Case(unittest.TestCase):
         """A fake /proc: {pid: {'cwd': path, 'exe': path, 'fd': [paths], 'cmdline': [args], 'maps': [paths],
         'environ': {name: value}, 'comm': short name, 'start': when it started (seconds since the epoch),
         'hidden': True (its open files cannot be read, as a process that is not dumpable), 'parent': its parent's
-        pid (1 when not given)}}."""
+        pid (1 when not given), 'uid': its user id, or its four (real, effective, saved, file system) in
+        /proc/<pid>/status (no status when not given: the owner of /proc/<pid>, the test's user, counts)}}."""
         if os.path.isdir(self.path('proc')):
             for d in os.listdir(self.path('proc')):
                 if os.path.isdir(self.path('proc', d, 'fd')) and not os.path.islink(self.path('proc', d, 'fd')):
@@ -478,6 +479,9 @@ class Case(unittest.TestCase):
                 ticks = round((p.get('start', boot) - boot) * os.sysconf('SC_CLK_TCK'))
                 self.file(os.path.join(d, 'stat'), f'{pid} ({p.get("comm", "x")}) S {p.get("parent", 1)} {pid} {pid} 0 -1 4194560 '
                           + ' '.join(['0'] * 12) + f' {ticks} 1000 200\n')
+            if 'uid' in p:
+                ids = p['uid'] if isinstance(p['uid'], tuple) else (p['uid'],) * 4
+                self.file(os.path.join(d, 'status'), f'Name:\t{p.get("comm", "x")}\nUid:\t' + '\t'.join(map(str, ids)) + '\n')
             if p.get('hidden'):
                 os.chmod(os.path.join(d, 'fd'), 0)
         return root

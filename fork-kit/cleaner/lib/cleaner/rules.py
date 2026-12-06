@@ -613,7 +613,9 @@ def _remove_own(partial):
 # read them) and hold no agent session: a login session's helpers and the key agents. The name excuses only what
 # cannot be read: what can be read of such a process (its command line, its sockets) still keeps a session. Any
 # other hidden process of the user is judged by its nearest readable ancestor (_judged_by); one with none keeps
-# every session ("could not read"). Compared with /proc/<pid>/comm.
+# every session ("could not read"). Compared with /proc/<pid>/comm. A hidden process that a root daemon forked and
+# handed to the user (Proc.forked_by_root: sshd's session process) is that daemon's, like the root processes whose
+# open files the cleaner never sees: it is no agent's either.
 HIDDEN_OK = ('systemd', '(sd-pam)', 'gpg-agent', 'ssh-agent', 'scdaemon', 'keyboxd', 'gnome-keyring-d')
 # The user's service manager (systemd --user): where an ancestor walk stops, as at pid 1. A hidden process started
 # by it, or by pid 1, has no agent above it to be judged by.
@@ -664,7 +666,8 @@ def session_alive(cfg, facts, path, look):
         return Refusal('session alive', 'a process names its id (command line or environment)')
     # A hidden process with a readable ancestor is that ancestor's: the ancestor's command line, environment, working
     # folder and open files were asked above and are asked below, like every other process.
-    unread = [p for p in processes.own if p.hidden and p.name not in HIDDEN_OK and _judged_by(p, processes.own) is None]
+    unread = [p for p in processes.own if p.hidden and p.name not in HIDDEN_OK and not p.forked_by_root
+              and _judged_by(p, processes.own) is None]
     if unread:
         return Refusal('could not read', f'process {unread[0].pid} ({unread[0].name or "?"}) of this user does not '
                                          'show its open files or environment')
