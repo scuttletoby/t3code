@@ -788,15 +788,37 @@ class GitFolders(GuardCase):
         self.assertDeletes(self.plan(self.tmp_cfg({'agent-*': 7})), tree, 'tmp')
 
     def test_a_folder_it_cannot_search_means_keep(self):
+        """Its own folder shut to it may hold the moved repository: keep. Another user's folder it may not enter
+        (root's /tmp/snap-private-tmp beside the repository that is gone, #1724) cannot: no git of this user can
+        reach a repository there, so it does not hide the orphan, run after run. Another user's folder it may enter
+        is still read."""
         clone, tree = self.detached_work()
-        shutil.rmtree(clone)
+        os.rename(clone, self.path('elsewhere', 'theirs'))
+        self.age(tree, 30)
+        cfg = self.tmp_cfg({'agent-*': 7})
+        real = os.stat
+
+        def theirs(*names):
+            def stat(path, *args, **kw):
+                st = real(path, *args, **kw)
+                if path not in [self.path('elsewhere', name) for name in names]:
+                    return st
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid + 1, st.st_gid,
+                                       st.st_size, int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+            return mock.patch.object(self.c.facts.os, 'stat', stat)
+        with theirs('theirs'):                                      # another user's that it may enter: read
+            self.assertKept(self.plan(cfg), tree, 'unknown parent', 'was moved or renamed')
+        shutil.rmtree(self.path('elsewhere', 'theirs'))
         locked = self.mkdir('elsewhere', 'locked', '.git')
         os.chmod(os.path.dirname(locked), 0)
         self.addCleanup(os.chmod, os.path.dirname(locked), 0o700)
         self.age(tree, 30)
         if os.access(locked, os.R_OK):
             self.skipTest('runs as root: a folder of mode 0 can still be read')
-        self.assertKept(self.plan(self.tmp_cfg({'agent-*': 7})), tree, 'could not read', 'whether its git folder')
+        self.assertKept(self.plan(cfg), tree, 'could not read', 'whether its git folder')
+        with theirs('locked'):
+            for _ in range(2):                                      # the same answer when run again
+                self.assertDeletes(self.plan(cfg), tree, 'tmp')
 
     def test_fstab_is_read_with_its_escapes(self):
         tab = self.file(self.path('fstab'), '# comment\nUUID=1 / ext4 defaults 0 1\n/dev/sdb1 /mnt/my\\040drive auto noauto 0 0\n'
@@ -1017,6 +1039,13 @@ MUTATIONS = {
                                                        GitFolders, 'test_every_other_refusal_still_keeps_an_orphaned_worktree'),
     'orphan: only when provable': ('guard', 'if doubt is not None:', 'if False:', GitFolders,
                                    'test_a_worktree_whose_repository_was_moved_is_kept'),
+    'orphan: another user\'s shut folder holds no repository': ('facts', '        if _shut(place):\n            continue',
+                                                                 '        if False:\n            continue', GitFolders,
+                                                                 'test_a_folder_it_cannot_search_means_keep'),
+    'orphan: its own shut folder may': ('facts', 'st.st_uid != os.geteuid() and not os.access', 'not os.access', GitFolders,
+                                        'test_a_folder_it_cannot_search_means_keep'),
+    'orphan: another user\'s open folder is read': ('facts', ' and not os.access(folder, os.X_OK, effective_ids=True)', '',
+                                                   GitFolders, 'test_a_folder_it_cannot_search_means_keep'),
     'orphan: a moved repository': ('facts', 'if entry is not None:', 'if False:', GitFolders,
                                    'test_a_worktree_whose_repository_was_moved_is_kept'),
     'orphan: the configured folders': ('facts', 'for parent in [there, *sorted(set(roots))]:', 'for parent in [there]:',

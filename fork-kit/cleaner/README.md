@@ -442,7 +442,11 @@ sight, so it counts as orphaned only when all of this is proven:
 Anything else keeps the entry as `unknown parent` (no error, exit 0): the plan says why, for example `.../.git
 still names it: the repository was moved or renamed (git worktree repair there)`. After `git worktree repair` in
 the moved repository the worktree is judged as any worktree, with its commits. A folder that cannot be searched
-for those lists means `could not read`. A repository moved anywhere else (another filesystem, a folder deeper
+for those lists means `could not read`, except another user's folder this user may not enter (no search
+permission, as root's `/tmp/snap-private-tmp` or `/tmp/systemd-private-*` next to a repository that was in `/tmp`):
+no git this user runs can reach a repository in it, this user cannot have moved one into it, and only its owner
+can open it up again, so it is passed over (#1724). A folder of this user's own that is shut to it still means
+`could not read`: its owner may have moved the repository in before shutting it. A repository moved anywhere else (another filesystem, a folder deeper
 down or far away) cannot be seen: its worktree then counts as orphaned, and the files git never committed go
 like those of any folder the pattern takes; its commits stay in the moved repository. Every other git folder in the entry (a clone inside it, say) is judged as
 always, and every other refusal holds (`KEEP`, credential names, in use). What git cannot tell any more is which of

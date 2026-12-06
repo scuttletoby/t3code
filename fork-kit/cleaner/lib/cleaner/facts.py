@@ -654,12 +654,28 @@ def orphaned_worktree(folder):
 REMOVABLE = ('/mnt', '/media', '/run/media')
 
 
+def _shut(folder):
+    """True when `folder` (followed, if a link) is another user's and this user may not enter it (no search
+    permission), as root's `/tmp/snap-private-tmp` or `/tmp/systemd-private-*` (#1724). Nothing in it can be
+    reached by this user: no git this user runs can use a repository there, and this user cannot have moved one
+    into it (a move needs to enter it) nor open it up again (only its owner may change its mode). False for a folder
+    of this user's own, even one shut to it: its owner may have moved a repository in before shutting it."""
+    try:
+        st = os.stat(folder)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid != os.geteuid() and not os.access(folder, os.X_OK, effective_ids=True)
+
+
 def _admin_entry(places, target):
     """The first worktree admin entry (`<git folder>/worktrees/<name>`) of a repository in `places` (folders that
     may be a clone, or a bare repository) whose `gitdir` file names `target`, the worktree's own `.git` file. None
-    when there is none. Raises Unreadable when a folder that is there cannot be read."""
+    when there is none. Raises Unreadable when a folder that is there cannot be read, except one shut to this user
+    (_shut)."""
     wanted = {os.path.normpath(target), os.path.realpath(target)}
     for place in places:
+        if _shut(place):
+            continue
         for git_dir in (os.path.join(place, '.git'), place):
             admin = os.path.join(git_dir, 'worktrees')
             try:
