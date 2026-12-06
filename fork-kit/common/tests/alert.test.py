@@ -132,8 +132,25 @@ class Alert(unittest.TestCase):
         self.write({'alert': example['alert']})
         self.assertTrue(os.path.isabs(self.read()['command'][0]))
 
+    def test_redact_masks_secrets_quoted_from_a_log_and_keeps_plain_words(self):
+        a = self.alert
+        self.assertEqual(a.redact(f'push {FAKE_TOKEN} refused'), 'push *** refused')
+        self.assertEqual(a.redact('GH_TOKEN=abc123 make'), 'GH_TOKEN=*** make')
+        self.assertEqual(a.redact('Authorization: Bearer abc.def'), 'Authorization: Bearer ***')
+        self.assertEqual(a.redact('{"apiKey": "q1w2"}'), '{"apiKey": "***"}')
+        self.assertEqual(a.redact('curl --api-key xyz -s'), 'curl --api-key *** -s')
+        self.assertEqual(a.redact('clone https://me:pw@example.test/x'), 'clone https://me:***@example.test/x')
+        for plain in ('Main process exited, code=exited, status=1/FAILURE', 'git@example.test: auth failed', ''):
+            self.assertEqual(a.redact(plain), plain)
+
 
 MUTATIONS = {
+    'a secret-looking name hides its value': (
+        "    text = SECRET_VALUE_RE.sub(lambda m: m.group(1) + '***', text or '')", "    text = text or ''",
+        'test_redact_masks_secrets_quoted_from_a_log_and_keeps_plain_words'),
+    'token shapes are masked': (
+        "        text = r.sub('***', text)", "        pass",
+        'test_redact_masks_secrets_quoted_from_a_log_and_keeps_plain_words'),
     'no section is no channel': (
         "    return None if section is None else machine_file", "    return machine_file",
         'test_no_machine_file_or_no_section_is_no_channel'),

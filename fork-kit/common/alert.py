@@ -10,6 +10,8 @@ and the kit and event in its environment. A kit may still have its own alert com
   command_problem(argv)          why a command cannot be an alert command, or None
   user_problems(section)         why the user this process runs as cannot run the command or read its readsFiles
   root_only_problems(section)    the command or readsFiles only root can use (an installer of a user-run kit)
+  redact(text)                   text with what looks like a secret masked (a token's shape, the value after a
+                                 secret-looking name), for alert text quoted from a log
 
 Plain Python 3 standard library; the alert itself is run by each kit (its own runner, timeout and log)."""
 import os, re, socket
@@ -31,6 +33,13 @@ TOKEN_RES = (re.compile(r'(gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}'), re.compile
              re.compile(r'(?<![/A-Za-z0-9+_=-])(?=[A-Za-z0-9+_=-]*[0-9])(?=[A-Za-z0-9+_=-]*[a-z])'
                         r'(?=[A-Za-z0-9+_=-]*[A-Z])[A-Za-z0-9+_=-]{32,}(?![/A-Za-z0-9+_=-])'))
 EVENT_RE = re.compile(r'^[a-z][a-z0-9-]{0,63}\Z')
+# the value after a secret-looking name (token=X, "password": "X", Authorization: Bearer X), after such a command
+# line option (--api-key X), and after Bearer: plain words after the name ("auth failed") stay
+_SECRET_NAME = (r'(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|auth(?:orization)?|credential|cookie'
+                r'|private[_-]?key)[A-Za-z0-9_-]*')
+SECRET_VALUE_RE = re.compile(r'(?i)((?:' + _SECRET_NAME + r'["\']?\s*[:=]\s*(?:bearer\s+|basic\s+)?["\']?'
+                             r'|--' + _SECRET_NAME + r'\s+["\']?|\bbearer\s+))([^\s"\',;]+)')
+URL_PASSWORD_RE = re.compile(r'(://[^/@:\s]*:)[^/@\s]+@')
 
 
 def command_problem(value):
@@ -116,5 +125,15 @@ def root_only_problems(section, root_uid=0, where=lambda path: path):
     return problems
 
 
+def redact(text):
+    """`text` with what looks like a secret replaced by ***: the value after a secret-looking name, a password in a
+    URL, and every TOKEN_RES match. Alert text quoted from a log goes through it before it leaves the machine."""
+    text = SECRET_VALUE_RE.sub(lambda m: m.group(1) + '***', text or '')
+    text = URL_PASSWORD_RE.sub(r'\1***@', text)
+    for r in TOKEN_RES:
+        text = r.sub('***', text)
+    return text
+
+
 __all__ = ['SECTION', 'TIMEOUT', 'MIN_TIMEOUT', 'MAX_TIMEOUT', 'TOKEN_RES', 'command_problem', 'read', 'from_file',
-           'environment', 'user_problems', 'root_only_problems']
+           'environment', 'redact', 'user_problems', 'root_only_problems']
