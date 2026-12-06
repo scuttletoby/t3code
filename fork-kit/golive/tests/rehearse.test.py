@@ -18,7 +18,9 @@ OLD_HEAD, NEW_HEAD = 81, 83
 # migrates at start, as upstream's does when R2 left migrations pending). How it reads the fork features: "defaultOn"
 # (the features a missing key switches on: none here unless a test says so, DEFAULT_ON in a build such as nightly
 # 5812), "policyOn" (the machine's policy locks one on), "laterOn" (a feature of a build newer than the kit, on),
-# "lockedInstances" (provider instances the policy locks, whatever the file says).
+# "lockedInstances" (provider instances the policy locks, whatever the file says). What its server does at start that
+# --hold-work does not hold, as T3 decides it from settings.json: "keeper" (the assistant keeper, on by default) and
+# "acts", a list of {do, project, folder, scripts} (ACTS below), each leaving its mark in a folder of the live home.
 STUB = r'''#!{python} -I
 import json, os, signal, socket, sqlite3, sys, time
 VERSION, HEAD, ROOT = {version!r}, {head!r}, {root!r}
@@ -73,6 +75,10 @@ elif a[0] == '__fork-report':
         s = {{}}
     # The rule per feature, as forkFeaturesWhere (packages/contracts/src/forkFeatures.ts) has it.
     enabled, mode = (lambda v: v.get('enabled', False)), (lambda v: v.get('mode', 'off') != 'off')
+    # As the load: one value it cannot decode, and it uses the defaults for the whole file.
+    bad = 'waitFor.maxPerThread is not above 0' if (s.get('waitFor') or {{}}).get('maxPerThread') == 0 else None
+    if bad:
+        s = {{}}
     feats = {{'agentSlots': enabled, 'waitFor': lambda v: v.get('enabled', True), 'usagePacingGate': lambda v: v != 'off',
              'accountOrder': bool, 'automaticUpdates': bool,
              'reviewRules': lambda v: v.get('preset', 'recommended') != 'off',
@@ -103,7 +109,7 @@ elif a[0] == '__fork-report':
          'database': {{'state': 'present', 'appliedMigrations': [{{'id': i, 'name': 'm%d' % i}} for i in got],
                       'pendingMigrations': list(range(max(got) + 1, HEAD + 1)), 'unknownMigrations': [],
                       'counts': dict(counts, projectsArchived=0, threadsArchived=0)}},
-         'settings': {{'state': 'present', 'parseWarning': None, 
+         'settings': {{'state': 'present', 'parseWarning': bad,
                       'providerInstances': M.get('lockedInstances', s.get('providerInstances', []))}},
          'fork': {{'featuresOn': [k for k in feats if k in where], 'featuresWhere': where, 'features': {{}}}},
          'problems': [], 'ok': True}}
@@ -151,6 +157,33 @@ elif a[0] == 'serve':
         os.unlink(rt)
         sys.exit(0)
     signal.signal(signal.SIGTERM, stop)
+    try:
+        with open(os.path.join(ud, 'settings.json')) as f:
+            st = json.load(f)
+    except FileNotFoundError:
+        st = {{}}
+    if M.get('keeper') and st.get('assistant', {{}}).get('enabled', True):
+        c = sqlite3.connect(os.path.join(ud, 'statev2.sqlite'))
+        c.execute('INSERT INTO projects VALUES (900)')
+        c.execute('INSERT INTO threads VALUES (900)')
+        c.commit()
+        c.close()
+    for act in M.get('acts', []):
+        own = st.get('projectSettingsOverrides', {{}}).get(act['project'], {{}})
+        if act['do'] == 'settle':  # resolveProjectScripts (packages/shared/src/projectScripts.ts)
+            legacy = st.get('projectScriptOverrides', {{}}).get(act['project'], act['scripts'] or None)
+            scripts = own['defaultProjectScripts'] if 'defaultProjectScripts' in own else (
+                (None if st.get('projectSettingsFolded') else legacy) or st.get('defaultProjectScripts', []))
+            on = any(one.get('runOnSettle') for one in scripts)
+        elif act['do'] == 'cleanup':  # resolveWorktreeCleanup (packages/shared/src/projectSettings.ts)
+            policy = own.get('worktreeCleanup', st.get('worktreeCleanup'))
+            rules = {{}} if policy == {{'mode': 'off'}} else policy['rules'] if policy else st.get('storageCleanup', {{}})
+            on = any(rules.get(k) not in (None, False) for k in ('worktreeAfterDays', 'worktreeOnMerge'))
+        else:  # a role thread's handoff, its notes from the person's command
+            value = own.get('handoff', st.get('handoff', {{}}))
+            on = value.get('roles', 'handoff') != 'off' and value.get('source') == 'command'
+        if on:
+            open(os.path.join(act['folder'], act['do']), 'w').close()
     with open(rt, 'w') as f:
         json.dump({{'version': 1, 'pid': os.getpid(), 'port': int(arg('--port')), 'serverVersion': VERSION,
                    'workHeld': ('--hold-work' in a and not M.get('workNotHeld')) or None}}, f)
@@ -1678,7 +1711,14 @@ SETTINGS_ON = {
     'agentSlots': {'enabled': True}, 'waitFor': {'enabled': True}, 'waitChecks': {'ci': {}},
     'projectSettingsOverrides': {'p1': {'handoff': {'mode': 'handoff'}, 'textGenerators': {'x': 1}}, 'p2': {}}}
 HANDOFF_OFF = {'mode': 'off', 'roles': 'off'}
-SETTINGS_OFF = {**SETTINGS_ON, 'agentSlots': {'enabled': False}, 'waitFor': {'enabled': False},
+# What every clone gets, whatever was on: the held server does these, and the report does not count them.
+ALWAYS_OFF = {
+    'assistant': {'enabled': False}, 'handoff': HANDOFF_OFF, 'defaultProjectScripts': [], 'projectSettingsFolded': True,
+    'sidebarAutoSettleAfterDays': None, 'sidebarAutoSettleOnMerge': False, 'worktreeCleanup': {'mode': 'off'},
+    'storageCleanup': {'worktreeAfterDays': None, 'worktreeSettledAfterDays': None, 'worktreeOnMerge': False,
+                       'worktreeOnDelete': False, 'worktreeUnchanged': False, 'browserArtifactsAfterDays': None,
+                       'logsAfterDays': None}}
+SETTINGS_OFF = {**SETTINGS_ON, **ALWAYS_OFF, 'agentSlots': {'enabled': False}, 'waitFor': {'enabled': False},
                 'projectSettingsOverrides': {'p1': {'handoff': HANDOFF_OFF, 'textGenerators': {'x': 1}}, 'p2': {}}}
 # The features a missing key switches on in a build such as nightly 5812, and what the kit writes for them.
 DEFAULT_ON = ['agentSlots', 'waitFor', 'usagePacingGate', 'reviewRules', 'activityProbe']
@@ -1721,7 +1761,8 @@ class FeaturesOff(Base):
                 self.assertEqual(result['featuresOff'], {
                     'featuresOn': ['agentSlots', 'waitFor', 'handoff'],
                     'where': 'agentSlots (server), waitFor (server), handoff (project:p1)',
-                    'switchedOff': ['agentSlots', 'waitFor', 'project:p1/handoff']})
+                    'switchedOff': ['agentSlots', 'waitFor', 'project:p1/handoff'],
+                    'alwaysOff': list(ALWAYS_OFF)})
                 [step] = [s['data'] for s in self.runs()[-1]['steps'] if s['step'] == 'features-off'
                           and s['phase'] == 'done']
                 self.assertEqual(step['switchedOff'], result['featuresOff']['switchedOff'])
@@ -1734,7 +1775,7 @@ class FeaturesOff(Base):
 
     def switched_off(self, settings, want, switched):
         """Rehearses a copy with `settings` (None: no settings.json) on a build whose defaults are on: the R3 server
-        finds exactly `want`, the facts name `switched`, and the live home, the copy and the restored clone keep
+        finds exactly `want` and ALWAYS_OFF, the facts name `switched`, and the live home, the copy and the restored clone keep
         theirs."""
         self.mode(fx.TARGET, defaultOn=DEFAULT_ON)
         if settings is None:
@@ -1746,7 +1787,7 @@ class FeaturesOff(Base):
         for run in (1, 2):  # runs again on the same copy: the same
             with self.subTest(run=run):
                 result, served = self.served_with()
-                self.assertEqual(json.loads(served), want)
+                self.assertEqual(json.loads(served), {**want, **ALWAYS_OFF})
                 self.assertEqual(result['featuresOff']['switchedOff'], switched)
                 self.assertEqual(self.m.snapshot(), live)
                 self.assertEqual(self.m.snapshot(self.copy_dir), copy)
@@ -1820,13 +1861,110 @@ class FeaturesOff(Base):
         self.assertNotIn(('serve', 'started'), self.steps())
         self.assertEqual(os.path.getsize(self.clone_settings()), 0)
 
-    def test_all_off_leaves_the_clone_settings_as_they_are(self):
-        # Empty state: nothing on, nothing written (the server reads the copy's settings byte for byte).
+    def test_with_no_feature_on_the_clone_still_gets_what_is_always_off(self):
+        # With settings (no feature on, one always-off value there already) and with none: the file is made in the
+        # clone, R5 finds it unchanged, and the restore takes it away again.
+        self.mode(fx.TARGET, lockedInstances=INSTANCES)
+        for at, settings in enumerate(({'providerInstances': INSTANCES, 'assistant': {'enabled': False}}, None)):
+            with self.subTest(settings=settings):
+                if settings is None:
+                    os.unlink(self.m.path('home/userdata/settings.json'))
+                else:
+                    self.m.write('home/userdata/settings.json', json.dumps(settings))
+                self.copy_dir = self.make_copy(name=f't3-copy-2099010{at + 2}T000000Z-{fx.LIVE}')
+                home, copy = self.m.snapshot(), self.m.snapshot(self.copy_dir)
+                result, served = self.served_with()
+                self.assertEqual(json.loads(served), {**(settings or {}), **ALWAYS_OFF})
+                self.assertEqual(result['featuresOff'], {
+                    'featuresOn': [], 'where': '', 'switchedOff': [],
+                    'alwaysOff': [name for name in ALWAYS_OFF if name not in (settings or {})]})
+                self.assertNotIn('switched off', ' '.join(self.said))
+                self.assertEqual(self.m.snapshot(), home)
+                self.assertEqual(self.m.snapshot(self.copy_dir), copy)
+                self.assertEqual(os.path.exists(self.clone_settings()), settings is not None)
+
+    def test_the_assistant_keeper_makes_nothing_in_the_clone(self):
+        # On by default and not in the report's list: its project and thread would be R4's "0 before, 1 after".
+        self.mode(fx.TARGET, keeper=True)
+        self.rehearse()
+
+    def acts(self, do, cases):
+        """Rehearses each (name, settings, the project's scripts in the database): the held server, which decides from
+        the clone's settings.json as T3 does, must leave nothing in the live folder the clone names."""
+        for at, (name, settings, scripts) in enumerate(cases):
+            with self.subTest(name):
+                folder = self.m.path(f'live-worktree-{at}')
+                os.makedirs(folder)
+                self.mode(fx.TARGET, acts=[{'do': do, 'project': 'p1', 'folder': folder, 'scripts': scripts}])
+                self.m.write('home/userdata/settings.json', json.dumps({'providerInstances': INSTANCES, **settings}))
+                self.copy_dir = self.make_copy(name=f't3-copy-2099010{at + 2}T000000Z-{fx.LIVE}')
+                self.served_with()
+                self.assertEqual(os.listdir(folder), [], f'{do} ran in a live folder')
+
+    def test_no_settle_script_runs_wherever_it_is_set(self):
+        script = [{'id': 's', 'name': 'Tear down', 'command': 'x', 'runOnSettle': True}]
+        self.acts('settle', [
+            ('in the database, an older home', {}, script),
+            ('for every project', {'defaultProjectScripts': script, 'projectSettingsFolded': True}, []),
+            ('in a project override', {'projectSettingsFolded': True,
+                                       'projectSettingsOverrides': {'p1': {'defaultProjectScripts': script}}}, []),
+            ('in the older override', {'projectScriptOverrides': {'p1': script}}, [])])
+
+    def test_no_worktree_cleanup_runs_wherever_it_is_set(self):
+        rules = {'worktreeAfterDays': 7, 'worktreeOnMerge': True}
+        custom = {'mode': 'custom', 'rules': rules}
+        self.acts('cleanup', [
+            ('storageCleanup', {'storageCleanup': rules}, []),
+            ('worktreeCleanup', {'worktreeCleanup': custom}, []),
+            ('a project override', {'projectSettingsOverrides': {'p1': {'worktreeCleanup': custom}}}, [])])
+
+    def test_no_handoff_command_runs_for_a_role_thread(self):
+        # `mode` is off, so the report does not list handoff; `roles` is on by default.
+        command = {'mode': 'off', 'source': 'command', 'command': ['/x']}
+        self.acts('handoff', [('the server', {'handoff': command}, []),
+                              ('a project override', {'projectSettingsOverrides': {'p1': {'handoff': command}}}, [])])
+
+    def test_a_project_override_gets_no_key_it_does_not_have(self):
+        # T3 keeps only these two keys of a deleted project at start: one more and it would save settings.json (R5).
+        kept = {'worktreeCleanup': {'mode': 'custom', 'rules': {'worktreeAfterDays': 7}}, 'providerInstances': {}}
+        self.with_settings(json.dumps({'providerInstances': INSTANCES, 'projectSettingsOverrides': {
+            'gone': kept, 'p1': {'sidebarAutoSettleAfterDays': 3, 'sidebarAutoSettleOnMerge': True}, 'p2': {}}}))
         result, served = self.served_with()
-        with open(os.path.join(self.copy_dir, 'userdata', 'settings.json'), 'rb') as f:
-            self.assertEqual(served, f.read())
-        self.assertEqual(result['featuresOff'], {'featuresOn': [], 'where': '', 'switchedOff': []})
-        self.assertNotIn('switched off', ' '.join(self.said))
+        self.assertEqual(json.loads(served)['projectSettingsOverrides'], {
+            'gone': {'worktreeCleanup': {'mode': 'off'}, 'providerInstances': {}},
+            'p1': {'sidebarAutoSettleAfterDays': None, 'sidebarAutoSettleOnMerge': False}, 'p2': {}})
+        self.assertEqual(result['featuresOff']['alwaysOff'][len(ALWAYS_OFF):], [
+            'project:gone/worktreeCleanup', 'project:p1/sidebarAutoSettleAfterDays',
+            'project:p1/sidebarAutoSettleOnMerge'])
+
+    def test_a_policy_that_locks_on_what_acts_outside_the_clone_fails_before_any_server(self):
+        # A locked value wins over settings.json, so only these stop; a value that does nothing there does not.
+        path = self.m.path('policy.json')
+        settle, setup = {'runOnSettle': True, 'command': 'x'}, {'runOnWorktreeCreate': True, 'command': 'x'}
+        command = {'source': 'command', 'command': ['/x']}
+        cases = [({'defaultProjectScripts': [setup, settle]}, True), ({'defaultProjectScripts': [setup]}, False),
+                 ({'handoff': command}, True), ({'handoff': {**command, 'roles': 'off'}}, False),
+                 ({'worktreeCleanup': {'mode': 'custom', 'rules': {}}}, True), ({'worktreeCleanup': None}, False),
+                 ({'storageCleanup.worktreeSettledAfterDays': 0}, True), ({'storageCleanup.logsAfterDays': 7}, False),
+                 ({'storageCleanup': {'worktreeOnDelete': True}}, True), ({'assistant': {'enabled': True}}, False)]
+        with mock.patch.object(rehearse, 'POLICY_FILE', path):
+            for locked, stops in cases:
+                with self.subTest(locked):
+                    self.m.write('policy.json', json.dumps({'organization': 'x', 'settings': {
+                        k: {'value': v, 'locked': True} for k, v in locked.items()}}))
+                    if stops:
+                        self.assertIn(f'locks {next(iter(locked))}, which', self.failed('lift that lock'))
+                        self.assertNotIn(('migrate', 'started'), self.steps())
+                        self.assertNotIn(('serve', 'started'), self.steps())
+                    else:
+                        rehearse._no_policy_acts()
+            self.m.write('policy.json', json.dumps({'settings': {  # only a default: the clone's own value wins
+                'defaultProjectScripts': {'value': [settle], 'locked': False}}}))
+            self.rehearse()
+            for text in ('{', '[]', '{"settings": {"handoff": 1}}'):
+                with self.subTest(text):
+                    self.m.write('policy.json', text)
+                    self.failed('cannot be read')
 
     def test_a_feature_the_policy_locks_on_fails_before_any_server(self):
         self.with_settings(json.dumps(SETTINGS_ON))
@@ -1851,15 +1989,16 @@ class FeaturesOff(Base):
         self.assertNotIn(('serve', 'started'), self.steps())
 
     def test_missing_settings_with_a_policy_feature_on_fails(self):
-        # Missing state: no settings.json in the clone, a feature on by the policy alone: nothing to clear, so it
-        # fails, named.
+        # Missing state: no settings.json in the clone, a feature on by the policy alone: no value of the kit's
+        # switches it off, so it fails, named.
         p = {'home': self.m.path('nohome')}
+        os.makedirs(os.path.join(p['home'], 'userdata'))
         report = {'fork': {'featuresOn': ['waitFor'], 'featuresWhere': {'waitFor': ['policy']}}}
         with mock.patch.object(rehearse, '_report', lambda p: report):
             with self.assertRaises(rehearse.Failed) as cm:
                 rehearse._features_off(p, report)
         self.assertIn('waitFor (policy)', str(cm.exception))
-        self.assertFalse(os.path.exists(p['home']))
+        self.assertEqual(read_json(os.path.join(p['home'], 'userdata', 'settings.json')), ALWAYS_OFF)
 
     def test_killed_while_switching_them_off_runs_again(self):
         self.with_settings(json.dumps(SETTINGS_ON))
