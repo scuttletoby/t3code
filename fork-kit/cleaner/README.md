@@ -447,9 +447,10 @@ for those lists means `could not read`, except root's folder this user may not e
 runs can reach a repository in it, this user cannot have moved one into it nor open it up again, so it is passed
 over (#1724). Any other user's folder that is shut to this one still means `could not read`: a user who shares a
 repository may have renamed it there and shut it, and a group joined in a newer login may let this user in. The
-lists are read once a run and checked again before each answer; a folder whose list changed is read again, and so
-is each folder in it whose inode, mtime or ctime changed, or those of its `.git` (lstat only), so a `.git` folder
-moved into a folder that was already listed is seen before the delete (#1736).
+lists are read once a run and checked again before each answer; a folder whose inode, mtime or ctime changed is
+listed again, and before each delete so is each folder in it whose inode, mtime or ctime changed, or those of its
+`.git` (lstat, and the target of a link), so a `.git` folder moved into a folder that was already listed is seen
+before the delete, for every worktree in the entry (#1736).
 A repository moved anywhere else (another filesystem, a folder deeper down or far away) cannot be seen: its
 worktree then counts as orphaned, and the files git never committed go like those of any folder the pattern
 takes; its commits stay in the moved repository. Nor can a git folder that only another mount namespace sees (a

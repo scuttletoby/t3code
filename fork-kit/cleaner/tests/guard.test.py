@@ -826,10 +826,12 @@ class GitFolders(GuardCase):
             for _ in range(2):                                      # the same answer when run again
                 self.assertDeletes(self.plan(cfg), tree, 'tmp')
 
-    def settle(self, *parts):
-        """The folder's mtime, a day back: a list read after it is trusted (facts.SETTLED_NS)."""
-        then = self.now - fx.DAY
-        os.utime(self.path(*parts), (then, then))
+    def settle(self):
+        """Every folder and place the run reads is trusted at once, not only 2 s after its last change
+        (facts.SETTLED_NS): a folder's ctime cannot be set back, so a test cannot age one."""
+        patch = mock.patch.object(self.c.facts, 'SETTLED_NS', -fx.DAY * 10**9)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def test_the_folders_beside_are_read_once_a_run(self):
         """#1736 review: about 60k entries in /tmp, read again for each of about 730 orphaned worktrees and again
@@ -837,8 +839,7 @@ class GitFolders(GuardCase):
         one, two = self.orphan('agent-1'), self.orphan('agent-2')
         for n in range(3):
             self.mkdir('elsewhere', f'other-{n}')
-            self.settle('elsewhere', f'other-{n}')                  # a place changed just now is read each check
-        self.settle('elsewhere')
+        self.settle()                                               # a place changed just now is read each check
         real, reads = self.c.facts._read_place, []
 
         def read(place):
@@ -857,7 +858,7 @@ class GitFolders(GuardCase):
         clone, tree = self.detached_work()
         os.rename(clone, self.path('aside'))
         self.age(tree, 30)
-        self.settle('elsewhere')
+        self.settle()
         cfg = self.tmp_cfg({'agent-*': 7})
         facts = self.facts(cfg)
         self.assertDeletes(self.c.rules.plan(cfg, facts), tree, 'tmp')
@@ -871,13 +872,56 @@ class GitFolders(GuardCase):
         holder = self.mkdir('elsewhere', 'holder')
         os.rename(clone, self.path('aside'))
         self.age(tree, 30)
-        self.settle('elsewhere')
-        self.settle('elsewhere', 'holder')
+        self.settle()
         cfg = self.tmp_cfg({'agent-*': 7})
         facts = self.facts(cfg)
         self.assertDeletes(self.c.rules.plan(cfg, facts), tree, 'tmp')
         os.rename(self.path('aside', '.git'), os.path.join(holder, '.git'))
         facts.forget()                                              # as the engine does before each delete
+        self.assertKept(self.c.rules.plan(cfg, facts), tree, 'unknown parent', 'was moved or renamed')
+
+    def test_a_second_orphan_of_another_folder_is_swept_too(self):
+        """#1736 round 3: each orphan in one entry has its own folders beside its gone repository; the last check
+        before a delete checks the places of every one of them, whichever git folder is judged first (the walk
+        judges the entry's own one before the one inside it)."""
+        for outer in ('gone', 'moved'):         # the worktree of the gone repository judged first, then last
+            with self.subTest(outer=outer):
+                a = self.clone('main-a', into=self.mkdir(outer, 'elsewhere'))     # really gone
+                b = self.clone('main-b', into=self.mkdir(outer, 'other'))         # moved during the run
+                box = self.worktree(a if outer == 'gone' else b, f'agent-box-{outer}', into=self.tmp)
+                if outer == 'moved':
+                    self.git(box, 'checkout', '-q', '--detach')
+                self.commit(box, 'only-here.txt')
+                inner = self.worktree(b if outer == 'gone' else a, 'inner', into=box)
+                if outer == 'gone':
+                    self.git(inner, 'checkout', '-q', '--detach')
+                self.commit(inner, 'only-here.txt')
+                shutil.rmtree(a)
+                self.mkdir(outer, 'elsewhere', 'unrelated')         # a place beside the gone repository too
+                holder = self.mkdir(outer, 'other', 'holder')
+                os.rename(b, self.path(outer, 'aside-b'))
+                self.age(box, 30)
+                self.settle()
+                cfg = self.tmp_cfg({f'agent-box-{outer}': 7}); facts = self.facts(cfg)     # this box only
+                self.assertDeletes(self.c.rules.plan(cfg, facts), box, 'tmp')
+                os.rename(self.path(outer, 'aside-b', '.git'), os.path.join(holder, '.git'))
+                facts.forget()                                      # as the engine does before each delete
+                self.assertKept(self.c.rules.plan(cfg, facts), box, 'unknown parent', 'was moved or renamed')
+
+    def test_a_folder_whose_mtime_was_set_back_is_listed_again(self):
+        """#1736 round 3: a tool that sets a folder's mtime back after a repository was renamed into it (cp -a,
+        rsync -a, touch -r) cannot set its ctime back, so the folder is listed again and the repository found."""
+        clone, tree = self.detached_work()
+        os.rename(clone, self.path('aside'))
+        self.age(tree, 30)
+        self.settle()
+        cfg = self.tmp_cfg({'agent-*': 7})
+        facts = self.facts(cfg)
+        self.assertDeletes(self.c.rules.plan(cfg, facts), tree, 'tmp')
+        there = os.stat(os.path.dirname(clone))
+        os.rename(self.path('aside'), clone + '-moved')
+        os.utime(os.path.dirname(clone), ns=(there.st_atime_ns, there.st_mtime_ns))
+        facts.forget()
         self.assertKept(self.c.rules.plan(cfg, facts), tree, 'unknown parent', 'was moved or renamed')
 
     def test_fstab_is_read_with_its_escapes(self):
@@ -1108,12 +1152,21 @@ MUTATIONS = {
                                             GitFolders, 'test_a_folder_it_cannot_search_means_keep'),
     'orphan: read once a run': ('guard', 'for repo in cfg.repos], facts.admins)', 'for repo in cfg.repos], None)',
                                 GitFolders, 'test_the_folders_beside_are_read_once_a_run'),
-    'orphan: a folder that changed is read again': ('facts', 'old[0] == stamp and old[1] - st.st_mtime_ns > SETTLED_NS', 'True',
+    'orphan: a folder that changed is read again': ('facts',
+                                                    'old[0] == stamp and old[1] - max(st.st_mtime_ns, st.st_ctime_ns) > SETTLED_NS',
+                                                    'True',
                                                     GitFolders, 'test_a_repository_moved_in_after_the_read_keeps_its_worktree'),
     'orphan: a place that changed is read again': ('facts', 'or old[0] != _place_stamp(place):', 'or False:',
                                                    GitFolders, 'test_a_git_folder_moved_into_a_listed_folder_keeps_its_worktree'),
     'orphan: each check sweeps the places again': ('facts', '        self._prs = {}\n        self.admins.stale()', '        self._prs = {}',
                                                    GitFolders, 'test_a_git_folder_moved_into_a_listed_folder_keeps_its_worktree'),
+    'orphan: each answer sweeps its own places': ('facts', 'not (place in self._swept or self._settled(place))',
+                                                  'not (self._swept or self._settled(place))',
+                                                  GitFolders, 'test_a_second_orphan_of_another_folder_is_swept_too'),
+    'orphan: a folder list stamp has its ctime': ('facts',
+                                                  'stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)',
+                                                  'stamp = (st.st_dev, st.st_ino, st.st_mtime_ns)',
+                                                  GitFolders, 'test_a_folder_whose_mtime_was_set_back_is_listed_again'),
     'orphan: a moved repository': ('facts', 'if entry is not None:', 'if False:', GitFolders,
                                    'test_a_worktree_whose_repository_was_moved_is_kept'),
     'orphan: the configured folders': ('facts', 'folders = [there, *sorted(set(roots) - {there})]', 'folders = [there]',

@@ -703,46 +703,57 @@ _UNSURE = object()
 
 def _place_stamp(place):
     """What a move into `place` changes (#1736 round 2): (dev, inode, mtime, ctime) of `place` and of `place/.git`,
-    each None when it is not there, by lstat only. _UNSURE when one cannot be read (it never matches)."""
+    each None when it is not there, by lstat; for one that is a symbolic link, also of what it points to (round 3: a
+    `worktrees` folder moved into the target of a linked bare repository). _UNSURE when one cannot be read (it never
+    matches)."""
     parts = []
     for path in (place, os.path.join(place, '.git')):
-        try:
-            st = os.lstat(path)
-        except (FileNotFoundError, NotADirectoryError):
-            parts.append(None)
-            continue
-        except OSError:
-            return _UNSURE
-        parts.append((st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns))
+        for look in (os.lstat, os.stat):
+            try:
+                st = look(path)
+            except (FileNotFoundError, NotADirectoryError):
+                parts.append(None)
+                break
+            except OSError:
+                return _UNSURE
+            parts.append((st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns))
+            if not stat.S_ISLNK(st.st_mode):
+                break
     return tuple(parts)
 
 
-SETTLED_NS = 2 * 10**9          # a folder's mtime this close to when it was listed may hide a change made just after
+# A folder whose mtime or ctime is this close to when it was listed may hide a change made just after. This host's
+# clock is compared with the file times, which on a network filesystem come from the server's clock: one more than
+# 2 s behind with times in whole seconds may let a change in the same second pass. A local /tmp has no such gap.
+SETTLED_NS = 2 * 10**9
 
 
 class AdminIndex:
     """The worktree admin entries of the repositories right in some folders, read once per run and kept across
     `Facts.forget` (#1736 review: with ~60k entries in /tmp, reading them all again for each of hundreds of orphaned
     worktrees, and again before each delete, took minutes). Every answer first checks what it read against what is
-    there now and reads again what changed: a listed folder whose inode or mtime changed (or whose mtime was too
-    recent to trust) is listed again, and each new or replaced entry in it is read; every place that has a worktree
-    list, is shut (_shut) or could not be read is read again, and, on the first answer after each `forget` (the engine
-    forgets right before each delete's last check), every other place whose inode, mtime or ctime changed, or those
-    of its `.git` (lstat only), is read again: a `.git` folder or a `worktrees` folder moved into
-    a place that was already listed after it was read is seen before the delete (#1736 round 2). A stamp taken too
-    soon after a change of mtime (SETTLED_NS) is never trusted, so that place is read again each time until it settles."""
+    there now and reads again what changed: a listed folder whose inode, mtime or ctime changed (or one of them was
+    too recent to trust) is listed again, and each new or replaced entry in it is read; every place that has a
+    worktree list, is shut (_shut) or could not be read is read again, and, the first time an answer looks at it after
+    each `forget` (the engine forgets right before each delete's last check), every other place whose inode, mtime or
+    ctime changed, or those of its `.git` (lstat, and the target of a link), is read again: a `.git`
+    folder or a `worktrees` folder moved into a place that was already listed after it was read is seen before the
+    delete (#1736 rounds 2 and 3). A stamp taken too soon after a change of mtime or ctime (SETTLED_NS) is never
+    trusted, so that place is read again each time until it settles."""
 
     def __init__(self):
-        self._lists = {}        # folder -> ((dev, ino, mtime_ns), listed at ns, {name: inode})
+        self._lists = {}        # folder -> ((dev, ino, mtime_ns, ctime_ns), listed at ns, {name: inode})
         self._places = {}       # place -> {gitdir path: admin entry} or the Unreadable it raised
         self._live = set()      # places read again for every answer
         self._stamps = {}       # place -> (_place_stamp before the read, read at ns)
-        self._swept = False     # the places' stamps were checked since the last `stale`
+        self._swept = set()     # places whose stamps were checked since the last `stale` (#1736 round 3: per place, so
+                                # every answer of one check checks its own folders, not only the first answer's)
 
     def stale(self):
-        """The next answer checks every place's stamp again (Facts.forget: the last check before a delete). About
-        0.6 s for 61k entries in /tmp (#1736 round 2), so once per check, not once per answer."""
-        self._swept = False
+        """Each place's stamp is checked again the next time an answer looks at it (Facts.forget: the last check
+        before a delete), whichever answer of that check it is (#1736 round 3). About 0.6 s for 61k entries in /tmp
+        (#1736 round 2), so once per place per check, not once per answer."""
+        self._swept = set()
 
     def _read(self, place):
         stamp, at = _place_stamp(place), time.time_ns()
@@ -759,7 +770,7 @@ class AdminIndex:
         old = self._stamps.get(place)
         if old is None or old[0] is _UNSURE or old[0] != _place_stamp(place):
             return False
-        return all(old[1] - part[2] > SETTLED_NS for part in old[0] if part is not None)
+        return all(old[1] - max(part[2], part[3]) > SETTLED_NS for part in old[0] if part is not None)
 
     def _refresh(self, folder, fresh):
         """Reads `folder`'s list again when it may have changed, and the places in it that are new or replaced
@@ -767,8 +778,8 @@ class AdminIndex:
         old = self._lists.get(folder)
         try:
             st = os.stat(folder)
-            stamp = (st.st_dev, st.st_ino, st.st_mtime_ns)
-            if old is not None and old[0] == stamp and old[1] - st.st_mtime_ns > SETTLED_NS:
+            stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)    # ctime: an mtime set back (cp -a)
+            if old is not None and old[0] == stamp and old[1] - max(st.st_mtime_ns, st.st_ctime_ns) > SETTLED_NS:
                 return
             at = time.time_ns()
             with os.scandir(folder) as it:
@@ -798,9 +809,9 @@ class AdminIndex:
         for folder in folders:
             for name in sorted(self._lists[folder][2]):
                 place = os.path.join(folder, name)
-                if place not in fresh and (place in self._live or not (self._swept or self._settled(place))):
+                if place not in fresh and (place in self._live or not (place in self._swept or self._settled(place))):
                     self._read(place)
-        self._swept = True
+                self._swept.add(place)
         found, _ = _read_place(there)
         for path in sorted(wanted & found.keys()):
             return found[path]
