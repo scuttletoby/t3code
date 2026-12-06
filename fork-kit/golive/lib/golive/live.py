@@ -388,6 +388,14 @@ def features_differ(was, now, was_said='before', now_said='now'):
     return '; '.join(said)
 
 
+def features_off_in_one(was, now):
+    """The features only one of two features_state()s reports, and reports as plainly off (value `off`, not in its
+    `featuresOn`, on in no place): a build that does not know the feature runs without it, so nothing changes."""
+    return [name for name in sorted(set(was['values']) ^ set(now['values']))
+            if (was['values'] if name in was['values'] else now['values'])[name] == 'off'
+            and not any(name in s['on'] or name in s['where'] for s in (was, now))]
+
+
 def features_on(fork):
     """The report's fork features that are on, each with where (`handoff (project:p1, thread:t1)`), so an operator
     knows which project override or thread entry to clear. A report without `featuresWhere` names the features only."""
