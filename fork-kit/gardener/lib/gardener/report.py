@@ -36,6 +36,8 @@ _REPO_WHERE = re.compile(r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+): (.+)')
 _NUMBER = re.compile(r'#[1-9][0-9]{0,8}')
 _MASKS = (
     (re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)', re.S), '<key>'),
+    (re.compile(r'\bgh[pousr]_(?:[A-Za-z0-9]+_)?eyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){0,2}'),      # ghs_APPID_JWT
+     '<token>'),
     (re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|xox[abposr]-[\w-]{10,}'
                 r'|sk-[\w-]{20,}|AKIA[0-9A-Z]{16})\b'), '<token>'),      # well-known token shapes
     (re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://\S+'), '<url>'),

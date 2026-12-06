@@ -1691,6 +1691,7 @@ class EveryWallsFile(WallsRunner):
                    'usr/local/lib/systemd/system/b.service': '[Service]\nEnvironment="A=1" DB_PASSWORD=hunter2\n',
                    'usr/lib/systemd/user/b.service': '[Service]\nEnvironment=NPM_TOKEN=npm_' + 'a' * 36 + '\n',
                    'usr/local/lib/environment.d/50-x.conf': 'DEPLOY_TOKEN=not-a-real-token\n',
+                   'usr/local/etc/notes.conf': 'gh' + 's_1234567_' + 'eyJhEadhEad.eyJb0-Dy.s1_G-n\n',
                    'usr/local/share/fish/vendor_conf.d/x.fish': 'set -gx GH_TOKEN abc123secretvalue\n',
                    'usr/local/lib/credstore/db': 'hunter2\n'}
         for path, text in in_view.items():

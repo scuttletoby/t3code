@@ -12,6 +12,8 @@ import machine_file  # noqa: E402
 
 # a made-up GitHub-style token, built at run time so the source holds no token-shaped string
 FAKE_TOKEN = 'gh' + 'p_' + 'Example0Not0A0Real0Token0Value00'
+# made up, in the form of GitHub's newer installation tokens: ghs_APPID_JWT, about 520 characters with two dots
+LONG_TOKEN = 'gh' + 's_1234567_' + '.'.join(('eyJ' + 'hEad' * 8, 'eyJ' + 'b0-Dy' * 20, 's1_G-n' * 61 + 'zzzz'))
 
 
 def load(source=None):
@@ -135,6 +137,7 @@ class Alert(unittest.TestCase):
     def test_redact_masks_secrets_quoted_from_a_log_and_keeps_plain_words(self):
         a = self.alert
         self.assertEqual(a.redact(f'push {FAKE_TOKEN} refused'), 'push *** refused')
+        self.assertEqual(a.redact(f'used {LONG_TOKEN}. See {LONG_TOKEN}/x.txt'), 'used ***. See ***/x.txt')
         self.assertEqual(a.redact('GH_TOKEN=abc123 make'), 'GH_TOKEN=*** make')
         self.assertEqual(a.redact('Authorization: Bearer abc.def'), 'Authorization: Bearer ***')
         self.assertEqual(a.redact('{"apiKey": "q1w2"}'), '{"apiKey": "***"}')

@@ -28,7 +28,9 @@ MIN_TIMEOUT, MAX_TIMEOUT = 5, 120
 # the alert command's argv is readable by every user in /proc while it runs: keep it in a file the command reads,
 # named in readsFiles (owned by root, mode 600, for root-run kits; owned by the kit's user, mode 600, for user-run
 # kits: root reads it too).
-TOKEN_RES = (re.compile(r'(gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}'), re.compile(r'\bsk-[A-Za-z0-9_-]{16,}'),
+# GitHub's newer installation tokens are ghs_APPID_JWT, with two dots: that form first, to its last part.
+TOKEN_RES = (re.compile(r'gh[pousr]_(?:[A-Za-z0-9]+_)?eyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){0,2}'
+                        r'|(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}'), re.compile(r'\bsk-[A-Za-z0-9_-]{16,}'),
              re.compile(r'\bxox[abposr]-[A-Za-z0-9-]{8,}'), re.compile(r'\b[0-9a-fA-F]{32,}\b'),
              re.compile(r'\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'),
              re.compile(r'(?<![/A-Za-z0-9+_=-])(?=[A-Za-z0-9+_=-]*[0-9])(?=[A-Za-z0-9+_=-]*[a-z])'
