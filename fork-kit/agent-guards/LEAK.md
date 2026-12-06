@@ -58,16 +58,37 @@ for the repos that go unread), it reads:
   over a clean file is not read in its old form). A file written by `echo`, `printf` or a heredoc (`cat > f <<EOF`)
   passes: its text is in the command and read there. The answer says to write the file in a call of its own;
 - for `git push`: exactly what that push sends, the commits of its refspecs (`HEAD`, a branch, `HEAD:refs/heads/x`,
-  a sha, `--all`, `--tags`) that are not on the remote it pushes to yet (`git log <sources> --not
-  --remotes=<remote>`): their message, author and committer, added lines and file paths, and the message and tagger
+  a sha, `--all`, `--tags`) that the remote does not have yet (`git log <sources> --not --remotes=<remote>`, plus
+  the public tips below): their message, author and committer, file paths, the files (blobs) they add that the
+  remote does not have (each read once; when the new files pass 1 MB, all that the remote's own tips reach is
+  subtracted, not only the edge commits, so a rebased series sends only what is really new: the tips the remote
+  lists to anyone, one `git ls-remote` asked as below, never a tracking ref by its name; no answer: nothing is
+  subtracted and the push is read whole; a binary one is read too, as text;
+  each distinct pair of adjacent lines is read once, as the many versions of a file a rebase sends share most
+  lines, so an `re:` pattern is found across one line break, not two; a blob that
+  matches is then checked line by line, so only a line a commit adds refuses), and the message and tagger
   of an annotated tag it pushes (named, `--tags`, or with `--follow-tags` the annotated tags on the commits it
   pushes). File paths are read in a pass of their own, so a binary file, an empty file and a renamed one count, and
   what a merge commit adds itself (a conflict fix) is read with `--cc`. The push's own config is read too:
   `push.followTags`, `remote.<name>.mirror` and `push.default=matching` widen a plain `git push` the way git does.
   Other local branches and tags are not read. A push from a folder the guard cannot know (`cd "$Q" && git push`) is
   refused. Git runs with no pager, external diff, textconv or fsmonitor, so the repo's own config runs nothing. More
-  than `maxPushBytes` of changes (default 20 MB), or a push it cannot read in 8 s, is refused: push fewer commits at
-  once.
+  than `maxPushBytes` of distinct new text (default 20 MB) or four times that in new file versions, one file over
+  5 MB ("not scanned: too big"; one edit to such a file too, as the file is read whole), or a push it cannot
+  read in 50 s (its settings entry gives 60 s), is refused, never let through: push in parts, oldest first, or
+  `git fetch` the refs the remote already has (a clone without them, shallow or never fetched, is read whole).
+
+**Public tips: proof by commit, never by name.** A push of more than 50 commits (an upstream landing) also skips
+what a repo of `leakGuard.publicRepos` (`owner/name`, exact; empty by default) already has: the guard asks each
+one `git ls-remote --heads --tags https://github.com/<owner>/<name>.git` as anyone would (no git config, no URL
+rewrite, no credentials, no prompt), and a branch or tag tip it lists that this clone has counts as public, with
+everything it reaches. A ref's name or a remote's URL proves nothing: refs another remote's fetch refspec, a
+`set-url` or `update-ref` wrote are read unless their commit is such a tip. No network, a failure, a private repo
+listed by mistake or no answer within 10 s: that repo proves nothing and the push is read whole (and refused when
+too big). **A fork that lands a public upstream lists it here**: without it, a landing that carries an upstream file
+over 5 MB is refused however it is split, and the refusal of a push of more than 50 commits for its size or time
+says so (as does `agent-guards self-check`). The push's own remote counts through its tracking refs for which
+commits are read, as before, and through the tips it lists to anyone for which files are.
 
 **Which repos go unread: fail closed.** `leakGuard.privateRepos` lists the **private** repos private text may go
 to (`owner/name`, exact, no globs; for example `["example/private-notes", "example-org/private-app"]`). A post or
