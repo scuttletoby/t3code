@@ -2,20 +2,26 @@
 
 A stop is blocked while something open has no way to wake the thread again: a ledger line with no wake or with a
 wake that can no longer fire, an open pull request of the project's author that no live wait, arm process or ledger
-line covers, or a wait of the thread that ended without sending its message. Everything else stops as usual.
+line covers, a wait of the thread that ended without sending its message, or work the final reply says is still
+owed while nothing at all is live (once per block streak). Everything else stops as usual.
 
 Fails open, loudly: an error of the guard itself, or a source it cannot read (gh, the wait list), allows the stop
 and says so in a systemMessage, and a session is never blocked more than STREAK_LIMIT times in a row, so no session
 is ever trapped by the guard. Only the thread's own top-level session is judged: a Claude Code session started from
 inside it (a `claude -p` in one of its shells) inherits the thread id but is let through untouched.
 """
-import datetime, fcntl, hashlib, json, os, re, subprocess, tempfile, time
+import datetime, fcntl, hashlib, json, os, pwd, re, subprocess, tempfile, time
+
+from . import owed
 
 NAME = 'turn-end-guard'
 CONFIG_VERSION = 1
-LIVE_WAIT_STATES = frozenset({'waiting', 'delivering'})
+LIVE_WAIT_STATES = frozenset({'waiting', 'delivering', 'firing'})    # firing: an adapter's delivering
 QUIET_WAIT_STATES = frozenset({'delivered', 'cancelled'})   # a message went out, or the thread cancelled it
-WAKE_KINDS = ('owner', 'agent', 'wait', 'bg', 'thread')
+WAKE_KINDS = ('owner', 'agent', 'wait', 'bg', 'thread', 'watch')
+# watch:#<n>: T3 watches that pull request of the project's repo (watch_pull_request), checked against its open list;
+# watch:<owner>/<repo>#<n>: one outside that list (another repo or author), taken on trust
+WATCH_REF = re.compile(r'^(?:([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100})#|#?)(\d+)$')
 LOOP_LIMIT = 3              # blocks in a row for the same open items, then the stop goes through (escalated)
 STREAK_LIMIT = 5            # blocks in a row whatever the reason, then the stop goes through (escalated)
 LOOP_STALE = 3600           # a block streak older than this starts again at one (a new turn also does)
@@ -26,6 +32,7 @@ WAIT_LIST_TIMEOUT = 1.0
 LOCK_WAIT = 1.3             # longest wait for a state lock; then the stale cache (or no lock) and a warning
 PR_CACHE_MIN = 30           # prCacheSeconds floor: one gh call per 30 s at most, whatever the config says
 PR_CACHE_FALLBACK = 600     # a held cache lock: an earlier answer older than this is not used (PRs "not checked")
+CLOCK_STEP = 5              # a cache answer dated this far in the future is used: the clock stepped back (NTP, a VM)
 CONFIG_GONE_WAIT = 0.2      # a config missing for a moment (an editor's save) is read again before it counts as gone
 BG_SCAN_BUDGET = 0.8        # longest /proc scan for bg: refs; past it the unchecked refs count as live (warned)
 BG_CACHE_SECONDS = 10       # a bg: verdict is reused this long by the next stops
@@ -33,7 +40,8 @@ CLIP = 160                  # longest outside text (ledger item, wait spec) quot
 LEDGER_MAX = 256 << 10
 TRANSCRIPT_TAIL = 4 << 20
 CONFIG_MAX = 1 << 20
-PROJECT_KEYS = {'repo', 'author', 'waitListCommand', 'armPattern', 'prCacheSeconds', 'silentEndHours'}
+PROJECT_KEYS = {'repo', 'author', 'waitListCommand', 'armPattern', 'prCacheSeconds', 'silentEndHours',
+                'ownerHeadings'}
 
 OPEN_LINE = re.compile(r'^\s*[-*+]\s+\[ \]\s*(.*)$')
 WAKE = re.compile(r'\|\s*wake:\s*([^|\s]*)', re.I)
@@ -52,12 +60,24 @@ class Paths:
         self.config = os.path.join(config_home, NAME, 'config.json')
         self.state = os.path.join(state_home, NAME)
         self.proc = proc
+        self.user_unit_dir = os.path.join(config_home, 'systemd', 'user')     # where `systemctl --user enable` links
+        self.system_unit_dir = '/etc/systemd/user'                             # the installer's units, `--global`
+        self.linger_dir = '/var/lib/systemd/linger'
 
     def ledger(self, thread):
         return os.path.join(self.state, safe(thread) + '.md')
 
     def loop(self, thread):
         return os.path.join(self.state, safe(thread) + '.loop.json')
+
+    def stop_record(self, thread):
+        return os.path.join(self.state, safe(thread) + '.stop.json')
+
+    def watchdog(self):
+        return os.path.join(self.state, 'watchdog.json')
+
+    def watchdog_lock(self):
+        return os.path.join(self.state, 'watchdog.lock')
 
     def lock(self):
         return os.path.join(self.state, 'state.lock')
@@ -177,10 +197,13 @@ def check_project(name, p, home):
                          'are NOT checked')
     cmd = p.get('waitListCommand')
     if cmd is not None:
-        if isinstance(cmd, list) and cmd and all(isinstance(a, str) and a for a in cmd):
-            out['waitListCommand'] = [expand(a, home) for a in cmd]
+        cmds = [cmd] if isinstance(cmd, list) and cmd and all(isinstance(a, str) for a in cmd) else cmd
+        if isinstance(cmds, list) and cmds and all(isinstance(c, list) and c and all(isinstance(a, str) and a
+                                                                                   for a in c) for c in cmds):
+            out['waitListCommand'] = [[expand(a, home) for a in c] for c in cmds]
         else:
-            warns.append(f'project {name!r}: "waitListCommand" must be a list of words: waits are NOT checked')
+            warns.append(f'project {name!r}: "waitListCommand" must be a list of words, or a list of such '
+                         'lists (one per wait source): waits are NOT checked')
     pat = p.get('armPattern')
     if pat is not None:
         try:
@@ -191,6 +214,13 @@ def check_project(name, p, home):
         except re.error as e:
             warns.append(f'project {name!r}: "armPattern" is no regular expression ({e}): arm processes are NOT '
                          'counted')
+    heads = p.get('ownerHeadings')
+    if heads is not None:
+        if isinstance(heads, list) and all(isinstance(h, str) and h.strip() and len(h) <= 80 for h in heads):
+            out['ownerHeadings'] = heads
+        else:
+            warns.append(f'project {name!r}: "ownerHeadings" must be a list of short texts: the default '
+                         f'({", ".join(owed.OWNER_HEADINGS)}) used')
     for key, lo, hi in (('prCacheSeconds', PR_CACHE_MIN, 3600), ('silentEndHours', 0, 24 * 30)):
         v = p.get(key)
         if v is None:
@@ -250,19 +280,56 @@ def run_json(argv, timeout):
         return None, f'{os.path.basename(argv[0])} printed no JSON ({e})'
 
 
-def wait_records(project):
-    """([wait record], None) or (None, why the waits are unknown). Takes T3's wait store shape ({"waits": [...]})
-    or a plain list."""
-    cmd = project.get('waitListCommand')
-    if not cmd:
+def missing_store(cmd):
+    """The first file the command names (an absolute path) that does not exist, or None: a wait list command that
+    fails on a store not made yet (a fresh T3 without waits.json) lists no waits."""
+    return next((a for a in cmd[1:] if a.startswith('/') and not os.path.lexists(a)), None)
+
+
+def wait_records(project, timeout=WAIT_LIST_TIMEOUT, notes=None):
+    """([wait record], None) or (None, why the waits are unknown): every wait source of the project merged
+    (wait_sources). One source that cannot be read makes the waits unknown (a wait of it would look gone)."""
+    if not project.get('waitListCommand'):
         return None, 'no waitListCommand in the project adapter'
-    data, err = run_json(cmd, WAIT_LIST_TIMEOUT)
-    if err:
-        return None, f'the wait list command failed ({err})'
-    waits = data.get('waits') if isinstance(data, dict) else data
-    if not isinstance(waits, list):
-        return None, 'the wait list command printed no list of waits'
-    return [w for w in waits if isinstance(w, dict) and isinstance(w.get('id'), str)], None
+    out, errs = wait_sources(project, timeout, notes, first_error=True)
+    return (None, errs[0]) if errs else (out, None)
+
+
+def wait_sources(project, timeout=WAIT_LIST_TIMEOUT, notes=None, first_error=False):
+    """([wait record], [why a source could not be read]): the records of every source that answered (each command
+    of `waitListCommand`), merged, the first record of an id kept; `first_error`: no source run after a failing one.
+    Takes T3's wait store shape ({"waits": [...]}) or a plain list, each record made the guard's shape (normal_wait).
+    A command that fails while a file it names does not exist lists no waits (said in `notes`)."""
+    cmds = project.get('waitListCommand') or []
+    out, seen, errs = [], set(), []
+    for cmd in cmds:
+        data, err = run_json(cmd, timeout)
+        which = f'the wait list command {os.path.basename(cmd[0])}' if len(cmds) > 1 else 'the wait list command'
+        waits = data.get('waits') if isinstance(data, dict) else data
+        if err and missing_store(cmd):
+            if notes is not None:
+                notes.append(f'no wait store yet ({missing_store(cmd)}): no waits')
+        elif err or not isinstance(waits, list):
+            errs.append(f'{which} failed ({err})' if err else f'{which} printed no list of waits')
+            if first_error:
+                break
+        else:
+            for w in waits:
+                if isinstance(w, dict) and isinstance(w.get('id'), str) and w['id'] not in seen:
+                    seen.add(w['id'])
+                    out.append(normal_wait(w))
+    return out, errs
+
+
+def normal_wait(w):
+    """The record in the guard's names: `status` is read as `state`, and `thread` as `threadId` (an adapter's own
+    wait list, such as `skyrpg wait list --json`), when the record lacks the T3 name."""
+    w = dict(w)
+    if not isinstance(w.get('state'), str) and isinstance(w.get('status'), str):
+        w['state'] = w['status']
+    if not isinstance(w.get('threadId'), str) and isinstance(w.get('thread'), str):
+        w['threadId'] = w['thread']
+    return w
 
 
 def read_pr_cache(cache):
@@ -281,24 +348,27 @@ def read_pr_cache(cache):
     return float(at), prs, err
 
 
-def open_prs(project, paths, now):
-    """([pr number], None) or (None, why unknown). One `gh pr list` per repo and author per prCacheSeconds for every
-    thread of the user (a shared API budget); a failure is cached as long, so a rate limit is not hammered. The cache
-    lock is waited for at most LOCK_WAIT seconds; then the last answer is used with a warning if it is younger than
-    PR_CACHE_FALLBACK, and otherwise the pull requests are not checked (a merged PR must not block)."""
+def open_prs(project, paths, now, refresh=None):
+    """([pr number], None, at) or (None, why unknown, at): `at` the time of the answer. One `gh pr list` per repo and
+    author per prCacheSeconds for every thread of the user (a shared API budget); a failure is cached as long, so a
+    rate limit is not hammered. The cache lock is waited for at most LOCK_WAIT seconds; then the last answer is used
+    with a warning if it is younger than PR_CACHE_FALLBACK, and otherwise the pull requests are not checked (a merged
+    PR must not block). `refresh(at, prs)`: True when a cached answer is too old for the caller (a `watch:#<n>` written
+    after it and missing from it), so it is fetched again: at most once per ledger change."""
     key = hashlib.sha256(f'{project["repo"]}\0{project["author"]}'.encode()).hexdigest()[:16]
     cache = os.path.join(paths.state, f'pr-cache-{key}.json')
     with Locked(cache + '.lock') as lock:
         now = max(now, time.time())     # after the wait: a cache written meanwhile must not look from the future
         c = read_pr_cache(cache)
         if not lock.held:
-            if c is None or c[1] is None or not 0 <= now - c[0] < PR_CACHE_FALLBACK:
+            if c is None or c[1] is None or not -CLOCK_STEP <= now - c[0] < PR_CACHE_FALLBACK:
                 return None, ('another stop holds the pull request cache lock and there is no answer from the last '
-                              f'{PR_CACHE_FALLBACK // 60} min')
-            return c[1], (f'another stop holds the pull request cache lock: the answer from {int(now - c[0])} s ago '
-                          'is used')
-        if c is not None and 0 <= now - c[0] < project['prCacheSeconds']:
-            return (c[1], None) if c[1] is not None else (None, f'gh pr list failed ({c[2]}) (cached)')
+                              f'{PR_CACHE_FALLBACK // 60} min'), None
+            age = max(0, int(now - c[0]))
+            return c[1], f'another stop holds the pull request cache lock: the answer from {age} s ago is used', c[0]
+        if c is not None and -CLOCK_STEP <= now - c[0] < project['prCacheSeconds'] and not (
+                c[1] is not None and refresh is not None and refresh(c[0], c[1])):
+            return (c[1], None, c[0]) if c[1] is not None else (None, f'gh pr list failed ({c[2]}) (cached)', c[0])
         data, err = run_json(['gh', 'pr', 'list', '--repo', project['repo'], '--author', project['author'],
                               '--state', 'open', '--json', 'number', '--limit', '200'], GH_TIMEOUT)
         prs = None
@@ -308,7 +378,7 @@ def open_prs(project, paths, now):
             else:
                 err = 'gh printed no list of pull requests'
         write_json(cache, {'at': now, 'prs': prs, 'error': err})
-        return prs, (f'gh pr list failed ({err})' if err else None)
+        return prs, (f'gh pr list failed ({err})' if err else None), now
 
 
 def proc_pids(paths):
@@ -512,22 +582,43 @@ def parse_time(text):
         return None
 
 
+def silent_end(w):
+    """A wait that ended without sending its message: any state but the live and the quiet ones (an adapter's own
+    state, such as `stalled`, counts). A `done` record (an adapter's ended wait, its result told elsewhere) counts
+    only with an end time: without one it says nothing about a missed wake."""
+    state = w.get('state')
+    if state == 'done' and w.get('endedAt') is None:
+        return False
+    return state not in LIVE_WAIT_STATES and state not in QUIET_WAIT_STATES
+
+
+def ended_at(w):
+    """When the wait ended (its endedAt, else its result's time), or None when the record does not say."""
+    result = w.get('result') if isinstance(w.get('result'), dict) else {}
+    return next((t for t in (parse_time(w.get('endedAt')), parse_time(result.get('at'))) if t is not None), None)
+
+
 def describe_wait(w):
     spec = w.get('spec') if isinstance(w.get('spec'), dict) else {}
     what = spec.get('number') and f'#{spec["number"]}' or spec.get('path') or spec.get('unit') or spec.get('name')
+    event = w.get('event')
+    if not w.get('kind') and not what and isinstance(event, list):
+        what = ' '.join(str(x) for x in event)          # an adapter's record: its event words
     return clip(' '.join(str(x) for x in (w.get('kind'), what) if x) or 'wait', 80)
 
 
-def judge(thread, project, paths, event, now):
+def judge(thread, project, paths, event, now, check_owed=True):
     """(blocking items, warnings). Each item is (key, text): the text one line the agent can act on, the key what
     the item is without line numbers or wording that changes while the agent works on it (the loop guard compares
-    the set of keys)."""
+    the set of keys). `check_owed`: also read the final reply for work still owed (off after it blocked once)."""
     items, warns = [], []
     ledger = paths.ledger(thread)
     text, lines, too_big = read_ledger(ledger)
     if too_big:
         warns.append(f'{ledger} is larger than {LEDGER_MAX >> 10} KiB: lines after that are NOT checked; move done '
                      'lines and notes out of it')
+    reply = owed.final_reply(event) if check_owed else ''
+    owed_line = owed.owed_phrase(reply, project.get('ownerHeadings'))
     waits, wait_err = (None, None)
     need_waits = any(w.lower().startswith('wait:') for _n, _i, ws in lines for w in ws) or 'repo' in project \
         or 'waitListCommand' in project
@@ -536,6 +627,16 @@ def judge(thread, project, paths, event, now):
         if wait_err:
             warns.append(f'waits not checked: {wait_err}')
     by_id = {w['id']: w for w in waits or []}
+    prs, pr_err, prs_at = None, None, None
+    if 'repo' in project:
+        try:
+            ledger_changed = os.stat(ledger).st_mtime
+        except OSError:
+            ledger_changed = None
+        watched = {int(m.group(2)) for _n, _i, ws in lines for w in ws if w.lower().startswith('watch:')
+                   for m in [WATCH_REF.match(w.partition(':')[2])] if m and not m.group(1)}
+        prs, pr_err, prs_at = open_prs(project, paths, now, refresh=lambda at, known: (
+            ledger_changed is not None and at < ledger_changed and not watched <= set(known)))
     procs = Procs(paths)
     bg_cached, bg_new, bg_unknown = read_bg_cache(paths, now), {}, []
 
@@ -548,7 +649,7 @@ def judge(thread, project, paths, event, now):
             bg_new[ref] = bg_alive(paths, ref, procs)
         return bg_new[ref]
 
-    covered_by_ledger = set()
+    covered_by_ledger, live_lines = set(), 0
     for n, item, wakes in lines:
         key, shown = 'ledger\0' + item + '\0' + '\0'.join(sorted(w.lower() for w in wakes)), clip(item)
         if not wakes:
@@ -558,8 +659,16 @@ def judge(thread, project, paths, event, now):
         for wake in wakes:
             kind, _, ref = wake.partition(':')
             kind = kind.lower()
-            if kind not in WAKE_KINDS or (kind != 'owner' and not ref):
-                dead.append(f'"{clip(wake, 60)}" is no wake (owner, agent:<name>, wait:<id>, bg:<task>, thread:<id>)')
+            watch = WATCH_REF.match(ref) if kind == 'watch' else None
+            if kind not in WAKE_KINDS or (kind != 'owner' and not ref) or (kind == 'watch' and not watch):
+                dead.append(f'"{clip(wake, 60)}" is no wake (owner, agent:<name>, wait:<id>, bg:<task>, thread:<id>, '
+                            'watch:#<pr>)')
+            elif watch and not watch.group(1) and prs is not None and int(watch.group(2)) not in prs \
+                    and (ledger_changed is None or prs_at >= ledger_changed):
+                # the open list was read after the line was written: the pull request was closed or merged since
+                n = int(watch.group(2))
+                dead.append(f'#{n} is no longer open in {project["repo"]}, so its watch has ended (a pull request of '
+                            f'another author: write watch:{project["repo"]}#{n})')
             elif kind == 'wait':
                 if waits is None:
                     break                       # unknown: never blocks (warned above)
@@ -581,12 +690,17 @@ def judge(thread, project, paths, event, now):
                 dead.append(f'bg {clip(ref, 60)} has ended and its result is in this conversation' if result_posted(
                     event.get('transcript_path'), ref) else f'bg {clip(ref, 60)} is gone and no result reached you')
             else:
-                break                           # owner, agent:, thread: are taken on trust (README: known limits)
+                break                           # owner, agent:, thread:, an open watch: are taken on trust (README)
         else:
             items.append((key, f'ledger line {n} "{shown}": ' + '; '.join(dead)))
             continue
+        live_lines += 1
         covered_by_ledger.update(int(x) for x in PR_REF.findall(item))
-        covered_by_ledger.update(int(x) for w in wakes for x in PR_REF.findall(w))
+        covered_by_ledger.update(int(x) for w in wakes if not w.lower().startswith('watch:')
+                                 for x in PR_REF.findall(w))
+        covered_by_ledger.update(int(m.group(2)) for w in wakes if w.lower().startswith('watch:')
+                                 for m in [WATCH_REF.match(w.partition(':')[2])] if m and (
+                                     not m.group(1) or m.group(1).lower() == project.get('repo', '').lower()))
     if bg_unknown:
         warns.append(f'bg {", ".join(clip(r, 40) for r in bg_unknown[:5])} not checked: the process scan took over '
                      f'{BG_SCAN_BUDGET} s')
@@ -598,10 +712,9 @@ def judge(thread, project, paths, event, now):
     horizon = now - project['silentEndHours'] * 3600
     for w in sorted(mine_waits, key=lambda w: w['id']):
         state = w.get('state')
-        if state in LIVE_WAIT_STATES or state in QUIET_WAIT_STATES or w['id'] in text:
+        if not silent_end(w) or w['id'] in text:
             continue
-        ended = next((t for t in (parse_time(w.get('endedAt')), parse_time((w.get('result') or {}).get('at')
-                      if isinstance(w.get('result'), dict) else None)) if t is not None), None)
+        ended = ended_at(w)
         if ended is not None and ended < horizon:
             continue
         wid = clip(w['id'], 60)
@@ -610,7 +723,7 @@ def judge(thread, project, paths, event, now):
                       'ledger line'))
 
     if 'repo' in project:
-        prs, err = open_prs(project, paths, now)
+        err = pr_err
         if err:
             warns.append(f'open pull requests: {err}' if prs is not None else f'open pull requests not checked: {err}')
         covered = set(covered_by_ledger)
@@ -635,7 +748,41 @@ def judge(thread, project, paths, event, now):
         for n in left:
             items.append((f'pr\0{n}', f'open pull request #{n} of {project["author"]} in {project["repo"]}: no live '
                           'wait, arm process or ledger line covers it'))
+
+    if owed_line:
+        item = owed_item(project, reply, owed_line, live_lines, mine_waits, waits, wait_err, procs)
+        if isinstance(item, str):
+            warns.append(item)
+        elif item:
+            items.append(item)
     return items, warns
+
+
+def owed_item(project, reply, line, live_lines, mine_waits, waits, wait_err, procs):
+    """The block item for work the final reply says is still owed, None when something live could wake the thread
+    for it, or a warning when that cannot be known (it never blocks then). Live: an open ledger line with a live
+    wake (an `agent:` line for a running child), a live wait of this thread (a watched pull request too), or a
+    process matching the project's armPattern."""
+    if live_lines:
+        return None
+    if 'waitListCommand' in project:
+        if waits is None:
+            return f'the work your reply says is still owed was not checked: {wait_err}'
+        if any(w.get('state') in LIVE_WAIT_STATES for w in mine_waits):
+            return None
+    pat = project.get('armPattern')
+    if pat:
+        any_pr = re.compile(pat.replace('{pr}', r'\d+') if '{pr}' in pat else pat)
+        if any(any_pr.search(c) for c in procs.cmdlines()):
+            return None
+        if procs.cut:
+            return (f'the work your reply says is still owed was not checked: the process scan took over '
+                    f'{BG_SCAN_BUDGET} s')
+    digest = hashlib.sha256(reply.encode('utf-8', errors='replace')).hexdigest()[:16]
+    return ('owed\0' + digest, f'your final reply says work is still owed ("{clip(line, 100)}") and nothing is live '
+            'to bring you back for it (no ledger line with a live wake, no live wait, no arm process): do it now, '
+            'or arm the wait or add the ledger line that will wake you for it (asked once: the next stop goes '
+            'through for this)')
 
 
 def arm_match(pattern, n, line):
@@ -648,7 +795,7 @@ def reason_text(items, ledger):
     return ('turn-end-guard: you are ending your turn, but nothing will wake you for these:\n'
             + '\n'.join(f'{i}. {t}' for i, t in enumerate(items, 1))
             + f'\nFor each one: do it now, or add the wake that will bring you back, as a line in {ledger}: '
-              '`- [ ] <item> | wake: <owner | agent:<name> | wait:<id> | bg:<task> | thread:<id>>` '
+              '`- [ ] <item> | wake: <owner | agent:<name> | wait:<id> | bg:<task> | thread:<id> | watch:#<pr>>` '
               '(a pull request line names it as #<number>; close a done line as `- [x]`). Then stop again.')
 
 
@@ -691,6 +838,18 @@ def save_loop(path, sessions, now):
             pass
 
 
+def owed_asked(paths, thread, session, now, new_turn):
+    """Whether the work-still-owed item already blocked a stop of this block streak (this session, this turn): it is
+    asked once, so a reply that keeps naming owed work never blocks twice in a row for it."""
+    if new_turn:
+        return False
+    prev = read_loop(paths.loop(thread)).get(session) or {}
+    try:
+        return bool(prev.get('owed')) and 0 <= now - float(prev['at']) < LOOP_STALE
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def loop_step(paths, thread, session, keys, now, new_turn=False):
     """None when this block may go out; else why the stop goes through instead. Every block of the session counts,
     with or without stop_hook_active: the same open items (`keys`, no line numbers) block at most LOOP_LIMIT stops
@@ -718,7 +877,8 @@ def loop_step(paths, thread, session, keys, now, new_turn=False):
             save_loop(path, sessions, now)
             return (f'the same open items blocked this stop {LOOP_LIMIT} times in a row' if same > LOOP_LIMIT else
                     f'{STREAK_LIMIT} stops in a row were blocked')
-        sessions[session] = {'fp': fp, 'same': same, 'streak': streak, 'at': now}
+        asked = any(k.startswith('owed\0') for k in keys) or (fresh and bool(prev.get('owed')))
+        sessions[session] = {'fp': fp, 'same': same, 'streak': streak, 'at': now, 'owed': asked}
         save_loop(path, sessions, now)
         return None
 
@@ -731,6 +891,18 @@ def clear_loop(paths, thread, session, now):
         sessions = read_loop(path)
         sessions.pop(session, None)
         save_loop(path, sessions, now)
+
+
+def write_stop_record(paths, thread, session, event, now):
+    """The time this thread's top-level session last ended a turn, and its transcript: the watchdog reads it to tell
+    an idle thread (a transcript not written since) from one in a new turn. Best effort: a failed write only makes
+    the watchdog take the thread as idle, and its message then waits behind the run."""
+    transcript = event.get('transcript_path')
+    try:
+        write_json(paths.stop_record(thread), {'at': now, 'session': session,
+                                               'transcript': transcript if isinstance(transcript, str) else None})
+    except OSError:
+        pass
 
 
 def registered_threads(paths, wait_if_gone=False):
@@ -835,19 +1007,22 @@ def _decide(event, environ, paths, now, record):
     if nest_note:
         warns.append(nest_note)
     session = str(event.get('session_id') or '-')
-    found, more = judge(thread, project, paths, event, now)
+    new_turn = event.get('stop_hook_active', True) is False     # explicitly false; a missing key keeps counting
+    found, more = judge(thread, project, paths, event, now,
+                        check_owed=not (record and owed_asked(paths, thread, session, now, new_turn)))
     warns += more
     note = f'{NAME}: ' + '; '.join(warns) if warns else None
     if not found:
         if record:
             clear_loop(paths, thread, session, now)
+            write_stop_record(paths, thread, session, event, now)
         return {'systemMessage': note} if note else None
     items = [text for _key, text in found]
     reason = reason_text(items, paths.ledger(thread))
-    new_turn = event.get('stop_hook_active', True) is False     # explicitly false; a missing key keeps counting
     why = loop_step(paths, thread, session, [key for key, _text in found], now, new_turn) if record else None
     if why:
         escalate(paths, thread, project['name'], reason)
+        write_stop_record(paths, thread, session, event, now)
         return {'systemMessage': f'{NAME}: ESCALATED: {why}, so the stop was let through. Nothing will wake this '
                                  'thread for: ' + '; '.join(items) + f' (logged in {paths.escalations()})'
                                  + (f'. Also: {note}' if note else '')}
@@ -858,15 +1033,62 @@ def _decide(event, environ, paths, now, record):
 
 
 def status(environ, paths=None):
-    """What `turn-end-guard status` prints: the verdict a stop would get now (not counted), and the registered
-    threads with their last changes."""
+    """What `turn-end-guard status` prints: the verdict a stop would get now (not counted), the registered threads
+    with their last changes, and whether the watchdog runs for this user."""
     paths = paths or Paths(environ)
     out = decide({}, environ, paths=paths, record=False) or {'decision': 'allow'}
     threads, changes = read_registrations(paths)
     out['registeredThreads'] = sorted(registered_threads(paths) or [])
     if changes:
         out['registrationChanges'] = changes[-5:]
+    out['watchdog'] = watchdog_status(paths, environ, time.time())
     return out
+
+
+WATCHDOG_TIMER = 'turn-end-guard-watchdog.timer'
+WATCHDOG_LATE = 600         # a watchdog run older than this, with the timer enabled, is warned about
+SENDING_ALARM = 45 * 60     # a watchdog wake kept as `sending` this long (no slot, a dispatch error, T3 down) alarms
+
+
+def watchdog_status(paths, environ, now):
+    """{"lastRun", "warnings"}: the timer not enabled for this user, lingering off (the user manager, and so the
+    timer, stops when the user's last session ends), no run for WATCHDOG_LATE seconds, or a wake not delivered for
+    SENDING_ALARM seconds. Read from files only (no user bus needed)."""
+    warns = []
+    enabled = any(os.path.lexists(os.path.join(d, 'timers.target.wants', WATCHDOG_TIMER))
+                  for d in (paths.user_unit_dir, paths.system_unit_dir))
+    if not enabled:
+        warns.append(f'{WATCHDOG_TIMER} is not enabled: no wait that ends after a turn wakes its thread; run '
+                     f'`systemctl --user daemon-reload && systemctl --user enable --now {WATCHDOG_TIMER}`')
+    user = environ.get('USER') or environ.get('LOGNAME')
+    if not user:
+        try:
+            user = pwd.getpwuid(os.getuid()).pw_name
+        except KeyError:
+            user = None
+    if user and os.path.isdir(paths.linger_dir) and not os.path.exists(os.path.join(paths.linger_dir, user)):
+        warns.append(f'lingering is off for {user}: the watchdog stops with the last session; run '
+                     f'`loginctl enable-linger {user}`')
+    try:
+        last = os.stat(paths.watchdog_lock()).st_mtime
+    except OSError:
+        last = None
+    if enabled and (last is None or now - last > WATCHDOG_LATE):
+        warns.append('the watchdog has not run in the last 10 minutes: see `journalctl --user -u '
+                     'turn-end-guard-watchdog`')
+    try:
+        with open(paths.watchdog(), encoding='utf-8') as f:
+            woken = json.load(f).get('woken')
+        late = sorted({k.split('\t')[0] for k, v in woken.items() if v.get('result') == 'sending'
+                       and now - v['at'] > SENDING_ALARM})
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        late = []                       # no state yet, or one the watchdog itself sets aside
+    if late:
+        warns.append(f'a watchdog wake for {", ".join(clip(t, 60) for t in late[:3])} has not been delivered for '
+                     f'over {SENDING_ALARM // 60} min (no agent slot free, or T3 refuses or is down): see '
+                     f'{paths.escalations()} and `journalctl --user -u turn-end-guard-watchdog`')
+    return {'lastRun': datetime.datetime.fromtimestamp(last, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            if last is not None else None, 'warnings': warns}
 
 
 def crashed(error, environ):

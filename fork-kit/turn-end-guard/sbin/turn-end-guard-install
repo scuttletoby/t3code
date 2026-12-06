@@ -6,13 +6,15 @@
   turn-end-guard-install uninstall
   turn-end-guard-install self-check
 
-install copies bin/turn-end-guard, sbin/turn-end-guard-install, lib/turn_end_guard/, README.md, the example config
-and fork-kit/common/kit_install.py of one release into
+install copies bin/turn-end-guard, sbin/turn-end-guard-install, lib/turn_end_guard/, systemd/, README.md, the
+example config and fork-kit/common/{kit_install,t3_api}.py of one release into
 /usr/local/libexec/turn-end-guard/versions/<sha>/ (with MANIFEST.sha256), checks the copy, switches the link
 `current` to it and links /usr/local/bin/turn-end-guard and /usr/local/sbin/turn-end-guard-install to it. With
 --settings it also writes the hook's Claude Code managed settings drop-in
 (/etc/claude-code/managed-settings.d/turn-end-guard.json), which every session of every account and user on the
-machine reads and only root can change; --no-settings removes it. The choice is kept in
+machine reads and only root can change, and the watchdog's user units in /etc/systemd/user/
+(turn-end-guard-watchdog.service and .timer, every 2 minutes; the user the orchestrator runs as enables the timer);
+--no-settings removes them. The choice is kept in
 /etc/turn-end-guard/config.json, so a run without either option keeps it (the first install: no drop-in). The
 drop-in is written only after the links, so the hook it names is always there. A session still wired to a hook file
 that uninstall removed only sees a hook error and stops as usual (the hook fails open). Safe to run again, and to stop
@@ -32,6 +34,11 @@ BIN = '/usr/local/bin'
 HOOK = f'{BIN}/turn-end-guard'
 MANAGED_DIR = '/etc/claude-code'                  # Claude Code's managed settings folder on Linux
 DROP_IN = f'{MANAGED_DIR}/managed-settings.d/turn-end-guard.json'
+UNIT_DIR = '/etc/systemd/user'
+UNITS = ('turn-end-guard-watchdog.service', 'turn-end-guard-watchdog.timer')    # the service before its timer
+UNIT_HEADER = '# turn-end-guard kit: written by turn-end-guard-install.'
+ENABLE = 'systemctl --user daemon-reload && systemctl --user enable --now turn-end-guard-watchdog.timer'
+DISABLE = 'systemctl --user disable --now turn-end-guard-watchdog.timer'
 # Fails open: no thread id (not a T3 session) costs no Python start; a missing hook file or any Python failure is a
 # hook error (exit 1), never exit 2 (a block).
 COMMAND = ('[ -n "$T3CODE_THREAD_ID" ] || exit 0; '
@@ -61,10 +68,10 @@ class TurnEndGuardInstaller(kit_install.Installer):
     LIBEXEC = '/usr/local/libexec/turn-end-guard'
     LINKS = {HOOK: 'bin/turn-end-guard', '/usr/local/sbin/turn-end-guard-install': 'sbin/turn-end-guard-install'}
     SOURCE_FILES = ('bin/turn-end-guard', 'sbin/turn-end-guard-install', 'README.md', 'config.example.json',
-                    'common/kit_install.py')
+                    'common/kit_install.py', 'common/t3_api.py') + tuple(f'systemd/{u}' for u in UNITS)
     EXECUTABLE = frozenset({'bin/turn-end-guard', 'sbin/turn-end-guard-install'})
     PACKAGE = 'turn_end_guard'
-    MODULES = ('__init__', 'guard')
+    MODULES = ('__init__', 'guard', 'owed', 'watchdog')
     HELP = ('bin/turn-end-guard', 'Stop hook')
     HAS_CONFIG = True
     KIT_STEPS = ('settings',)
@@ -86,6 +93,29 @@ class TurnEndGuardInstaller(kit_install.Installer):
         except (OSError, ValueError):
             return False
 
+    def unit_paths(self):
+        return [f'{UNIT_DIR}/{name}' for name in UNITS]
+
+    def ours_unit(self, path):
+        """A unit file this kit wrote (its first line says so), and no link."""
+        real = self.p(path)
+        if os.path.islink(real):
+            return False
+        try:
+            with open(real, encoding='utf-8') as f:
+                return f.readline().startswith(UNIT_HEADER)
+        except (OSError, UnicodeDecodeError):
+            return False
+
+    def remove_units(self):
+        """The timer goes before the service it starts; the user who enabled it disables it first (said once)."""
+        ours = [path for path in reversed(self.unit_paths()) if self.ours_unit(path)]
+        if ours:
+            self.say(f'the watchdog units go: the user who enabled the timer runs `{DISABLE}` first')
+        for path in ours:
+            os.unlink(self.p(path))
+            self.say(f'removed {path}')
+
     def check_managed(self):
         for path in (MANAGED_DIR, os.path.dirname(DROP_IN)):
             real = self.p(path)
@@ -97,10 +127,14 @@ class TurnEndGuardInstaller(kit_install.Installer):
         if self.drop_in_ours() is False:
             raise self.Refused(f'{DROP_IN} exists and was not written by this kit: remove it and run again, or run '
                                'with --no-settings to leave it alone')
+        for path in self.unit_paths():
+            if os.path.lexists(self.p(path)) and not self.ours_unit(path):
+                raise self.Refused(f'{path} exists and was not written by this kit: remove it and run again, or run '
+                                   'with --no-settings to leave it alone')
 
     def plan(self, a):
         settings = a.settings if a.settings is not None else bool(self.read_config().get('settings'))
-        if settings or self.drop_in_ours():
+        if settings or self.drop_in_ours() or any(self.ours_unit(u) for u in self.unit_paths()):
             self.check_managed()
         return {'settings': settings}
 
@@ -113,23 +147,35 @@ class TurnEndGuardInstaller(kit_install.Installer):
             for path in (MANAGED_DIR, os.path.dirname(DROP_IN)):
                 if not os.path.lexists(self.p(path)):
                     self.ensure_dir(path)
+            # the units first: the drop-in is the last thing written, so a stop half-way never wires the hook
+            # without its watchdog
+            if not os.path.lexists(self.p(UNIT_DIR)):
+                self.ensure_dir(UNIT_DIR)
+            for name, path in zip(UNITS, self.unit_paths()):
+                with open(os.path.join(dest, 'systemd', name), encoding='utf-8') as f:
+                    if self.write_file(path, f.read()):
+                        self.say(f'wrote {path}')
             if self.write_file(DROP_IN, drop_in_text()):
                 self.say(f'wrote {DROP_IN}: every new Claude Code session runs the hook (sessions already running '
                          'keep the hooks they started with)')
-        elif self.drop_in_ours():
-            os.unlink(self.p(DROP_IN))
-            self.say(f'removed {DROP_IN}')
+            self.say(f'the user the orchestrator runs as runs `{ENABLE}` (the watchdog)')
+        else:
+            self.kit_uninstall()
 
     def kit_rows(self, plan):
-        return [(DROP_IN, 'file', kit_install.sha256_file(self.p(DROP_IN)))] if plan['settings'] else []
+        if not plan['settings']:
+            return []
+        return [(path, 'file', kit_install.sha256_file(self.p(path))) for path in self.unit_paths() + [DROP_IN]]
 
     def kit_uninstall(self):
         if self.drop_in_ours():
             os.unlink(self.p(DROP_IN))
             self.say(f'removed {DROP_IN}')
+        self.remove_units()
 
     def installed_summary(self, plan):
-        return ', the Stop hook wired for every session' if plan['settings'] else ', the hook not wired (no drop-in)'
+        return (', the Stop hook wired for every session and the watchdog units written' if plan['settings'] else
+                ', the hook not wired (no drop-in, no watchdog units)')
 
 
 INSTALLER = TurnEndGuardInstaller()
