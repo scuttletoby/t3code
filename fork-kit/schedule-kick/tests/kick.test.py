@@ -7,7 +7,8 @@ systemd, no network.
 The state question, answered here: runs again (same slot: no call, no dispatch; two ticks at once), stopped
 half-way (dispatch sent, state not written; a stop between entries; a tick that breaks), old, broken or missing
 state (also with the host clock ahead of GitHub's), host off past slots (one catch-up only), clock jumps (back and
-forward), errors (wait, never a tight loop), the API budget, and which runs count as the slot's run.
+forward), errors (wait, never a tight loop), the API budget, and which runs count as the slot's run; with
+authByOwner (AuthByOwner): runs again, one owner's login failing, an old config or an empty map, a bad token file.
 RedCheck breaks each rule in a copy of lib/schedulekick/ and shows its test then fails.
 """
 import contextlib, datetime, http.server, io, json, os, re, shutil, stat, subprocess, sys, tempfile, threading
@@ -15,7 +16,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from kick_fixture import KIT, LIB, FakeApi, at, github, kick, red_check  # noqa: E402
+from kick_fixture import KIT, LIB, FakeApi, at, github, keepon, kick, red_check  # noqa: E402
 
 THIS = os.path.abspath(__file__)
 BIN = os.path.join(KIT, 'bin', 'schedule-kick')
@@ -929,6 +930,197 @@ class Command(Temp):
         self.assertEqual(self.run_bin('kick').returncode, 2)
         self.assertEqual(self.run_bin('status').returncode, 1)         # no tick yet
 
+OTHER = 'example-org'
+R3 = f'{OTHER}/site'
+
+
+class AuthByOwner(Temp):
+    """authByOwner: one login per repository owner (a fine-grained token belongs to one owner). Runs again: each
+    tick reads the config and the token files again and rewrites the status, with each entry's login. Stops half-way:
+    one owner's login failing is that owner's entries' error (they wait, as for any error); the others still run and
+    the state is written after each entry. Old or empty: a config without authByOwner, or with {}, is one login as
+    before; a token file missing or open to others refuses the whole config."""
+
+    server = Transports.server
+
+    def token(self, name, mode=0o600, text='ghp_example\n'):
+        path = os.path.join(self.tmp, name)
+        with open(path, 'w') as f:
+            f.write(text)
+        os.chmod(path, mode)
+        return path
+
+    def two_owners(self, by_owner=None, **extra):
+        """by_owner as a str is spliced in as JSON text (a key twice, which a dict cannot hold)."""
+        self.org_token = self.token('org-token')
+        raw = {'version': 1, 'auth': {'ghAs': self.gh_as},
+               'authByOwner': by_owner if by_owner is not None else {OTHER: {'tokenFile': self.org_token}},
+               'entries': [{'repo': R1, 'workflow': 'a.yml', 'cron': '*/10 * * * *', 'ref': 'main'},
+                           {'repo': R3, 'workflow': 'b.yml', 'cron': '*/10 * * * *', 'ref': 'main'}], **extra}
+        if isinstance(by_owner, str):
+            raw = json.dumps(dict(raw, authByOwner='@BY_OWNER@')).replace('"@BY_OWNER@"', by_owner)
+        return self.write_config(raw=raw)
+
+    def logins(self, cfg):
+        """ByOwner with a FakeApi for each login, keyed by kind."""
+        fakes, self.made = {}, []
+
+        def login(kind, path):
+            fakes[kind] = FakeApi(NOW)
+            self.made.append(kind)
+            return fakes[kind]
+        return kick.ByOwner(cfg, login), fakes
+
+    def test_an_old_config_or_an_empty_map_is_one_login_as_before(self):
+        for extra in ({}, {'authByOwner': {}}):
+            with self.subTest(extra=extra):
+                cfg = kick.load_config(self.write_config(raw={
+                    'version': 1, 'auth': {'ghAs': self.gh_as}, **extra,
+                    'entries': [{'repo': R3, 'workflow': 'b.yml', 'cron': '*/10 * * * *', 'ref': 'main'}]}))
+                self.assertEqual(cfg.auth_by_owner, {})
+                self.assertIsInstance(kick.make_api(cfg), github.GhAsApi)
+                self.assertEqual(cfg.auth_for(R3)[:2], ('ghAs', self.gh_as))
+
+    def test_each_owner_uses_its_own_login_for_every_call(self):
+        cfg = kick.load_config(self.two_owners())
+        api, fakes = self.logins(cfg)
+        self.assertEqual(self.tick(cfg, api), 0)
+        self.assertEqual([c[1] for c in fakes['ghAs'].dispatches()], [R1])
+        self.assertEqual([c[1] for c in fakes['tokenFile'].dispatches()], [R3])
+        api.workflows(R3.upper())                   # owner names do not tell case apart
+        api.enable(R1, 7)
+        api.graphql(R3, 'q', {})
+        self.assertEqual([c[0] for c in fakes['tokenFile'].calls[-2:]], ['workflows', 'graphql'])
+        self.assertEqual(fakes['ghAs'].calls[-1], ('enable', R1, 7))
+        self.assertEqual({k: v['auth'] for k, v in self.status()['entries'].items()},
+                         {f'{R1} a.yml': 'ghAs (auth)', f'{R3} b.yml': f'tokenFile (authByOwner {OTHER})'})
+        self.assertNotIn('ghp_example', json.dumps(self.status()))
+
+    def test_two_owners_with_one_token_file_share_one_login_and_its_budget(self):
+        cfg = kick.load_config(self.two_owners({OTHER: {'ghAs': self.gh_as}}))
+        api, fakes = self.logins(cfg)
+        self.assertEqual(self.made, ['ghAs'])        # one client for the one login
+        fakes['ghAs'].remaining = 42
+        api.runs_since(R3, 'b.yml', 'main', NOW)
+        self.assertEqual(api.remaining, 42)
+        api.graphql_remaining = 7                   # heads.py writes the GraphQL budget of the login it used
+        self.assertEqual(fakes['ghAs'].graphql_remaining, 7)
+
+    def test_keep_on_uses_each_owners_login_and_its_status_names_it(self):
+        cfg = kick.load_config(self.two_owners(keepOn=[{'repo': R1, 'workflows': ['a.yml']},
+                                                        {'repo': R3, 'workflows': ['b.yml']}]))
+        api, fakes = self.logins(cfg)
+        for kind, repo, name in (('ghAs', R1, 'a.yml'), ('tokenFile', R3, 'b.yml')):
+            fakes[kind].workflow_rows = {repo: [{'id': 1, 'path': f'.github/workflows/{name}',
+                                                 'state': 'disabled_manually'}]}
+        folder = kick.state_folder(self.state_dir)
+        code = keepon.run(cfg, folder, api, NOW, io.StringIO(), io.StringIO(), kick.write_json,
+                               kick.waiting_until, kick.pause, kick.epoch, kick.MIN_REMAINING,
+                               send=lambda text: (True, ''))
+        self.assertEqual(code, 0)
+        self.assertEqual([c[:2] for c in fakes['ghAs'].calls], [('workflows', R1), ('enable', R1)])
+        self.assertEqual([c[:2] for c in fakes['tokenFile'].calls], [('workflows', R3), ('enable', R3)])
+        with open(os.path.join(folder, 'keep-on-status.json')) as f:
+            self.assertEqual(json.load(f)['auth'], {R1: 'ghAs (auth)', R3: f'tokenFile (authByOwner {OTHER})'})
+
+    def test_one_owners_login_failing_never_stops_the_other(self):
+        cfg = kick.load_config(self.two_owners())
+        api, fakes = self.logins(cfg)
+        fakes['tokenFile'].fail['list'] = github.ApiError('HTTP 404 Not Found', status=404)
+        self.assertEqual(self.tick(cfg, api), 1)
+        self.assertEqual([c[1] for c in fakes['ghAs'].dispatches()], [R1])
+        self.assertEqual(self.status()['entries'][f'{R3} b.yml']['result'], 'error')
+        self.assertNotIn('pauseUntil', self.state())
+        # runs again: the failing owner waits, the other's slot is done; the status is written again
+        self.assertEqual(self.tick(cfg, api, now=NOW + datetime.timedelta(minutes=1)), 0)
+        entries = self.status()['entries']
+        self.assertEqual((entries[f'{R1} a.yml']['result'], entries[f'{R3} b.yml']['result']), ('done', 'waiting'))
+        self.assertEqual(entries[f'{R3} b.yml']['auth'], f'tokenFile (authByOwner {OTHER})')
+
+    def test_a_token_github_does_not_take_never_pauses_the_other_owners(self):
+        # a 401 carries the budget of no login (60 an hour); read as this token's it would pause every entry
+        base = self.server()
+        runs = f'/repos/{R3}/actions/workflows/b.yml/runs'
+        TokenServer.answers = {('GET', runs): (401, {'x-ratelimit-remaining': '59', 'x-ratelimit-reset': '1790000000'},
+                                               {'message': 'Bad credentials'})}
+        api = github.TokenApi('revoked', base=base)
+        with self.assertRaises(github.ApiError) as e:
+            api.runs_since(R3, 'b.yml', 'main', NOW)
+        self.assertFalse(e.exception.rate_limited)
+        self.assertEqual((api.remaining, api.reset), (None, None))
+
+    def test_a_refused_token_in_an_old_single_auth_config_is_each_entrys_error_not_a_pause(self):
+        # a change for every config, one login too: a 401 used to pause the tick after its first call (the 401's
+        # no-login budget read as the token's); now each entry calls, errors and backs off on its own
+        base = self.server()
+        flows = ('a.yml', 'b.yml', 'c.yml', 'd.yml')
+        TokenServer.answers = {('GET', f'/repos/{R1}/actions/workflows/{w}/runs'): (
+            401, {'x-ratelimit-remaining': '59', 'x-ratelimit-reset': '1790000000'}, {'message': 'Bad credentials'})
+            for w in flows}
+        cfg = kick.load_config(self.write_config(auth={'tokenFile': self.token('token')}, entries=[
+            {'repo': R1, 'workflow': w, 'cron': '*/10 * * * *', 'ref': 'main'} for w in flows]))
+        self.assertEqual(cfg.auth_by_owner, {})
+        self.tick(cfg, github.TokenApi('revoked', base=base))
+        self.assertEqual(len(TokenServer.seen), 4)
+        self.assertEqual([self.status()['entries'][f'{R1} {w}']['result'] for w in flows], ['error'] * 4)
+        self.assertNotIn('pauseUntil', self.state())
+
+    def test_no_call_routes_to_a_logins_runner(self):
+        # nothing calls `run` through ByOwner (late.py makes its own TokenApi); routed to a gh-as login it would reach
+        # GhAsApi.run, the injected subprocess runner, with the repository name as the program
+        api = kick.ByOwner(kick.load_config(self.two_owners()))
+        self.assertIsInstance(api.logins[('ghAs', self.gh_as)], github.GhAsApi)
+        self.assertFalse(hasattr(api, 'run'))
+
+    def test_a_bad_owner_login_refuses_the_whole_config(self):
+        cases = {
+            'authByOwner.example-org must be exactly one of': {OTHER: {'gh': '/usr/bin/gh'}},
+            'authByOwner.example-org.tokenFile must be an absolute path': {OTHER: {'tokenFile': 'token'}},
+            'cannot open it': {OTHER: {'tokenFile': os.path.join(self.tmp, 'missing')}},
+            'group or others can use it': {OTHER: {'tokenFile': self.token('open', 0o644)}},
+            'authByOwner.example-org.ghAs': {OTHER: {'ghAs': os.path.join(self.tmp, 'none', 'gh-as')}},
+            'is not a GitHub owner name': {'not/an-owner': {'ghAs': self.gh_as}},
+            'is listed twice': {OTHER: {'ghAs': self.gh_as}, OTHER.upper(): {'ghAs': self.gh_as}},
+            f'{OTHER} is listed twice': '{%s: %s, %s: %s}' % ((json.dumps(OTHER), json.dumps({'ghAs': self.gh_as})) * 2),
+            'authByOwner must be an object': [OTHER],
+        }
+        for needle, by_owner in cases.items():
+            with self.subTest(needle=needle):
+                path = self.two_owners(by_owner)
+                err = io.StringIO()
+                code = kick.main(['tick', '--config', path, '--state-dir', self.state_dir],
+                                 api_factory=lambda cfg: self.fail('no login for a refused config'),
+                                 out=io.StringIO(), err=err)
+                self.assertEqual(code, 2)
+                self.assertIn(needle, err.getvalue())
+                self.assertIn(needle, self.status()['error'])
+                self.assertFalse(self.status()['ok'])
+
+    def test_check_names_each_entrys_login_and_an_unused_owner(self):
+        path = self.two_owners({OTHER: {'tokenFile': self.token('t')}, 'example-gone': {'ghAs': self.gh_as}},
+                               keepOn=[{'repo': R3, 'workflows': ['b.yml']}])
+        out = io.StringIO()
+        self.assertEqual(kick.main(['check', '--config', path, '--state-dir', self.state_dir], out=out,
+                                   err=io.StringIO()), 0)
+        lines = out.getvalue().splitlines()
+        self.assertTrue(any(l.startswith(f'{R1} a.yml') and l.endswith('; auth ghAs (auth)') for l in lines))
+        self.assertTrue(any(l.startswith(f'{R3} b.yml') and l.endswith(f'; auth tokenFile (authByOwner {OTHER})')
+                            for l in lines))
+        self.assertIn(f'{R3}: keep-on turns back on b.yml; auth tokenFile (authByOwner {OTHER})', lines)
+        self.assertIn('warning: authByOwner example-gone: no entry, heads or keepOn repository of this owner uses it',
+                      lines)
+        self.assertNotIn(self.tmp, out.getvalue().split('config fine')[0])     # no token path, no token
+
+    def test_the_readme_auth_by_owner_example_loads(self):
+        with open(os.path.join(KIT, 'README.md')) as f:
+            text = f.read()
+        example, = [block.split('```')[0] for block in text.split('```json\n')[1:] if '"authByOwner"' in block]
+        raw = json.loads(example.replace('/usr/local/bin/gh-as', self.gh_as)
+                         .replace('/home/USER/.config/schedule-kick/org-token', self.token('readme-token')))
+        cfg = kick.load_config(self.write_config(raw=raw))
+        self.assertEqual(cfg.auth_for('OWNER/REPO')[2], 'ghAs (auth)')
+        self.assertEqual(cfg.auth_for('ORG/SITE')[2], 'tokenFile (authByOwner ORG)')
+
 
 MUTATIONS = {
     'a config error after loading writes the status': (
@@ -1068,6 +1260,36 @@ MUTATIONS = {
     "gh-as: none of the caller's login": ('github', '                         timeout=self.timeout, env=self.env,',
                                           '                         timeout=self.timeout, env=None,',
                                           'Transports.test_gh_as_gets_the_exact_commands_and_no_login_of_the_caller'),
+    'authByOwner routes by owner': ('kick', "        own = self.auth_by_owner.get(repo.split('/')[0].lower())",
+                                    '        own = None',
+                                    'AuthByOwner.test_each_owner_uses_its_own_login_for_every_call'),
+    'authByOwner: the owner case does not matter': (
+        'kick', "        own = self.auth_by_owner.get(repo.split('/')[0].lower())",
+        "        own = self.auth_by_owner.get(repo.split('/')[0])",
+        'AuthByOwner.test_each_owner_uses_its_own_login_for_every_call'),
+    'authByOwner logins checked as auth': (
+        'kick', "        out[owner.lower()] = (owner, *_auth(auth, f'authByOwner.{owner}'))",
+        "        out[owner.lower()] = (owner, *next(iter(dict(auth).items())))",
+        'AuthByOwner.test_a_bad_owner_login_refuses_the_whole_config'),
+    'authByOwner owners once': ('kick', '        if owner.lower() in out:', '        if False:',
+                                'AuthByOwner.test_a_bad_owner_login_refuses_the_whole_config'),
+    'the status names each login': ('kick', "        status[key]['auth'] = cfg.auth_for(item.repo)[2]",
+                                    '        pass', 'AuthByOwner.test_each_owner_uses_its_own_login_for_every_call'),
+    'one login per token': ('kick', '            if (kind, path) not in self.logins:', '            if True:',
+                            'AuthByOwner.test_two_owners_with_one_token_file_share_one_login_and_its_budget'),
+    'budget writes reach the login': (
+        'kick', 'lambda self, value: setattr(self.last, name, value))', 'lambda self, value: None)',
+        'AuthByOwner.test_two_owners_with_one_token_file_share_one_login_and_its_budget'),
+    'the keep-on status names each login': (
+        'keepon', "'warnings': warnings, 'auth': {e.repo: cfg.auth_for(e.repo)[2] for e in cfg.keep_on}})",
+        "'warnings': warnings})", 'AuthByOwner.test_keep_on_uses_each_owners_login_and_its_status_names_it'),
+    'a 401 budget is no login\'s': ('github', '            if e.code != 401:', '            if True:',
+                                   'AuthByOwner.test_a_token_github_does_not_take_never_pauses_the_other_owners'),
+    'no routed runner': ('kick', "    runs_since, dispatch = _routed('runs_since'), _routed('dispatch')",
+                         "    runs_since, dispatch, run = _routed('runs_since'), _routed('dispatch'), _routed('run')",
+                         'AuthByOwner.test_no_call_routes_to_a_logins_runner'),
+    'an owner key twice': ('kick', "getattr(raw, 'pairs', raw.items())", 'raw.items()',
+                           'AuthByOwner.test_a_bad_owner_login_refuses_the_whole_config'),
 }
 
 
