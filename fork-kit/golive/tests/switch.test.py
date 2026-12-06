@@ -451,6 +451,21 @@ class Switch(SwitchBase):
         self.assertIn('rolled back', str(cm.exception))
         self.assert_rolled_back()
 
+    def test_a_t3_on_one_other_address_is_verified_there(self):
+        # #1763: verify asked 127.0.0.1 only, so this good build was rolled back.
+        self.m.listen('127.0.0.2')
+        self.m.spawn_server(fx.LIVE)
+        self.rehearsed()
+        self.switch()
+        self.assertEqual(self.m.server.args[0], self.m.path(f'home/runtime/versions/{fx.TARGET}/t3'))
+
+    def test_a_t3_that_stops_answering_before_the_stop_is_not_stopped(self):
+        self.rehearsed()  # check gets its answer; the last ask before the stop (after a long wait, say) gets none
+        with mock.patch.object(live, 'http_answers', side_effect=[(True, 'answers'), (False, 'the VPN is down')]), \
+                self.assertRaisesRegex(journal.Refused, 'no HTTP answer.*the VPN is down; T3 was not stopped'):
+            self.switch()
+        self.assertNotIn(['stop'], self.m.calls('fake-adapter-calls.jsonl'))
+
     def test_verify_names_every_problem(self):
         self.rehearsed()
         self.switch()
@@ -467,8 +482,8 @@ class Switch(SwitchBase):
         with mock.patch.object(self.adapter, 'service', return_value={**svc, 'active': False}):
             self.assertEqual(look(), f'{switch.osadapter.UNIT} is not active')  # at once, not via server_changed
         self.assertIn('the server runs t3', look(fx.LIVE))
-        with mock.patch.object(switch, 'answers', return_value=False):
-            self.assertIn('nothing answers HTTP', look())
+        with mock.patch.object(live, 'http_answers', return_value=(False, 'nobody there')):
+            self.assertIn('no HTTP answer: nobody there', look())
         os.makedirs(self.m.path(f'home/runtime/versions/{fx.LIVE}'))
         self.relink(fx.LIVE)
         self.assertIn('the t3 link', look())
@@ -1679,13 +1694,6 @@ class Pieces(unittest.TestCase):
         self.assertIn(f'HOME={root}', out)
         self.assertNotIn('T3CODE_RELEASE_BASE_URL', out)
         self.assertNotIn('SOME_TOKEN', out)
-
-    def test_answers_sees_any_http_reply_and_no_listener(self):
-        m = bx.Machine()
-        self.addCleanup(m.close)
-        self.assertTrue(switch.answers(m.port))
-        self.assertFalse(switch.answers(bx.closed_port()))
-        self.assertFalse(switch.answers(None))
 
     def test_the_cli_runs_switch_detached_and_refuses_here_inside_the_service(self):
         m = fx.Machine()
