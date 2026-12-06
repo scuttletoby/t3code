@@ -59,7 +59,8 @@ const encodeStoppedMarker = Schema.encodeSync(Schema.fromJsonString(StoppedMarke
 
 /** What the timer and the on-demand runs may do now; read before each run. */
 export interface LimitsPolicy {
-  /** `antigravityUsageLimits`: off means no runs and the base snapshot as it is. */
+  /** `antigravityUsageLimits` and the user's usage access for the instance: without both, no runs
+   * and the base snapshot as it is (it asks for the access). */
   readonly enabled: Effect.Effect<boolean>;
   /** The headless usage interval, or null while background usage reads may not run. */
   readonly backgroundIntervalMs: Effect.Effect<number | null>;
@@ -483,10 +484,14 @@ export const overlay = Effect.fn("ForkAntigravityLimits.overlay")(function* <E>(
   const background = yield* Effect.serviceOption(BackgroundPolicy.BackgroundPolicy);
   const serverSettings = host.settings.get.pipe(Effect.option);
   const policy: LimitsPolicy = {
-    // Settings that cannot be read run nothing.
-    enabled: serverSettings.pipe(
-      Effect.map((read) => Option.isSome(read) && read.value.antigravityUsageLimits),
-    ),
+    // Settings that cannot be read run nothing. A run reads the instance's sign-in, so it needs the
+    // access upstream's own read needs: "allowed", not just unanswered.
+    enabled: Effect.gen(function* () {
+      const read = yield* serverSettings;
+      if (Option.isNone(read) || !read.value.antigravityUsageLimits) return false;
+      const { instanceId } = yield* snapshot.getSnapshot;
+      return read.value.providerInstances[instanceId]?.usageAccess === "allowed";
+    }),
     backgroundIntervalMs: Effect.gen(function* () {
       const read = yield* serverSettings;
       if (Option.isNone(read) || Option.isNone(background)) return null;
