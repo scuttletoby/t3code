@@ -2406,8 +2406,14 @@ prune() {
 # it removes a copy, or an env file or unit root (job_fs) in root's 0700 RUN_DIR, only once no unit of that name is
 # loaded. The unit's processes went with its cgroup, a runner user has no other way to run anything (no login,
 # lingering, cron or at), and no other unit, of that user too, has the copy in its file system (job_fs).
+# Issue #929 item 1: rm walks a tree of any depth (no call and no open folder per level; a path past PATH_MAX too), so
+# a deep tree a job made in its copy is no reason to stop. An entry rm cannot remove (another file system in a copy,
+# which --one-file-system never enters: a mount, which no job can make, or a btrfs subvolume, which a job can make on a
+# btrfs WORK_ROOT) does not keep the others: every other entry is removed first, then prune fails naming each one left,
+# on every pass until a person removes it (the pool is closed meanwhile: .github/fork-fleet.md, Failure table).
 prune_now() {
   local live entry name
+  local -a left=()
   live=$(active)
   for entry in "$WORK_ROOT"/* "$RUN_DIR"/*.env "$RUN_DIR"/*.root; do
     [[ -e $entry && ! -L $entry ]] || continue
@@ -2416,11 +2422,13 @@ prune_now() {
     name=${name%.root}
     [[ $name =~ $NAME ]] || continue
     if grep -qxF -- "$name" <<<"$live"; then continue; fi
-    rm -rf --one-file-system -- "$entry"
+    rm -rf --one-file-system -- "$entry" || left+=("$entry")
   done
   # lane-result's kept answers, a day after it gave them (its unit and copy are long gone by then), and any half one
   # a lane-result stopped half-way left behind (the next one for that NAME replaces it anyway).
   find "$RUN_DIR" -maxdepth 1 -type f \( -name 'lane-*.result' -o -name 'lane-*.result.new' \) -mmin +1440 -delete
+  ((${#left[@]} == 0)) || die "prune: could not remove ${left[*]} (its unit is gone; another file system in it, a" \
+    "mount or a btrfs subvolume?): remove it by hand (.github/fork-fleet.md, Failure table)"
 }
 
 case "${1-}:$#" in

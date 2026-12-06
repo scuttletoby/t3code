@@ -3106,6 +3106,56 @@ class Launcher(unittest.TestCase):
         self.assertEqual(os.listdir(run), ['launch.lock'])
         self.assertTrue(os.path.isdir(self.path('elsewhere')))
 
+    def test_prune_removes_a_deep_tree_and_names_a_copy_it_cannot(self):
+        """Issue #929 item 1: a job's copy that holds a tree 1500 folders deep (a path past PATH_MAX, 4096 bytes) is
+        removed like any other (rm walks it with no call and no open folder per level). A copy rm cannot remove (here
+        a folder this user may not write; for root, a mount or another file system in it) keeps none of the others:
+        they go, and prune fails naming it, on every pass until it is gone; then prune passes again."""
+        root = self.path('var/runners')
+        os.makedirs(root)
+        for name in ('fleet-vm-t3code-11', 'fleet-vm-t3code-12', 'fleet-vm-t3code-13'):
+            os.makedirs(f'{root}/{name}/home')
+        deep_tree(f'{root}/fleet-vm-t3code-11/home')
+        self.write('rec/units', '', 0o644)
+        self.assertEqual(self.launch('prune').returncode, 0)
+        self.assertEqual(os.listdir(root), [])
+        for name in ('fleet-vm-t3code-11', 'fleet-vm-t3code-12', 'fleet-vm-t3code-13'):
+            os.makedirs(f'{root}/{name}/home')
+        stuck = f'{root}/fleet-vm-t3code-12/home'
+        open(f'{stuck}/f', 'w').close()
+        os.chmod(stuck, 0o555)
+        self.addCleanup(lambda: os.path.isdir(stuck) and os.chmod(stuck, 0o755))   # rmtree can then remove it
+        for _ in range(2):   # the next pass the same
+            got = self.launch('prune')
+            self.assertNotEqual(got.returncode, 0)
+            self.assertIn(f'prune: could not remove {root}/fleet-vm-t3code-12 ', got.stderr)
+            self.assertEqual(os.listdir(root), ['fleet-vm-t3code-12'])
+        os.chmod(stuck, 0o755)   # removed by hand
+        got = self.launch('prune')
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual(os.listdir(root), [])
+
+    def test_no_network_helper_runs_beside_a_job(self):
+        """Issue #929 item 3 (a user-space network helper, such as pasta, keeps netlink and more in the host's
+        namespace): the fleet starts none. Root makes each runner user's namespace (`ip netns add`, a veth pair) before
+        the unit starts, and the unit joins it (NetworkNamespacePath): every process that runs for the job runs in the
+        unit. /run in the unit is its own memory file system, so /run/netns (the other runners' namespaces) is not
+        there, and no user namespace and NoNewPrivileges leave a job no capability to enter one or load a module."""
+        self.start(self.NAME)
+        args = self.rec_text('systemd-run').splitlines()
+        props = [args[i + 1] for i, a in enumerate(args) if a == '-p']
+        user = args[args.index('--uid') + 1]
+        self.assertEqual([p for p in props if p.startswith('NetworkNamespacePath=')],
+                         [f'NetworkNamespacePath=/run/netns/fork-fleet-{user}'])
+        self.assertIn(f'fork-fleet-{user}', self.rec_text('netns').splitlines())
+        self.assertTrue(any(p.startswith('TemporaryFileSystem=/run ') for p in props), props)
+        for p in ('RestrictNamespaces=~user', 'NoNewPrivileges=yes', 'PrivateDevices=yes'):
+            self.assertIn(p, props)
+        with open(LAUNCH) as f:
+            text = f.read()
+        for helper in ('pasta', 'passt', 'slirp4netns', 'vpnkit'):
+            self.assertNotRegex(text, rf'\b{helper}\b')
+
     # Issue #1157 phase 2b: the own CI lane's verbs (fork-kit/ci-lane/README.md, The launcher's side).
     LANE_SHA = 'ab' * 20
     LANE_NAME = f'lane-{"ab" * 6}-kit-2-1'
@@ -5230,6 +5280,9 @@ class LauncherAsRoot(unittest.TestCase):
         plant = (f'mkdir -p {a}/home/.vite-plus && echo x > {a}/home/.vite-plus/planted && '
                  f'ln -s /etc/passwd {a}/home/link && echo x > {a}/tmp/planted')
         self.assertEqual(self.as_user(user, 'sh', '-c', plant).returncode, 0)
+        # Issue #929 item 1: and a tree 1500 folders deep, a path past PATH_MAX, made by the job's own user.
+        got = self.as_user(user, '/usr/bin/python3', '-I', '-c', DEEP_TREE, f'{a}/home')
+        self.assertEqual(got.returncode, 0, got.stderr)
         pw = pwd.getpwnam(user)
         left = subprocess.Popen(['setpriv', f'--reuid={pw.pw_uid}', f'--regid={pw.pw_gid}', '--clear-groups', '--',
                                  'sh', '-c', 'sleep 300 & exec sleep 300'], start_new_session=True,
@@ -5480,8 +5533,20 @@ class LauncherAsRoot(unittest.TestCase):
                           timeout=60).returncode != 0:
             self.skipTest('no system systemd to run a unit with')
         Launcher.write(self, 'bin/systemd-run', REAL_SYSTEMD_RUN.replace('$REC', self.rec), 0o755)
-        self.conf(SYSTEMCTL=shutil.which('systemctl', path='/usr/bin:/bin'))
-        Launcher.write(self, 'template/run.sh', JOB_WRITES, 0o755)
+        # Issue #929 item 2: a root file outside its copy that anyone may write, or the job user's group (an ACL the
+        # same), in a folder the job sees: the job sees it read-only, as every mount but its copy and its own memory
+        # file systems, so it can leave nothing there for the next job, whatever the file's mode or ACL.
+        shared = tempfile.mkdtemp(prefix='fork-fleet-allowed-', dir='/var/lib')
+        self.addCleanup(shutil.rmtree, shared, True)
+        os.chmod(shared, 0o755)
+        open_to = {f'{shared}/anyone': (-1, 0o666), f'{shared}/group': (grp.getgrnam(self.USERS[0]).gr_gid, 0o664)}
+        for f, (gid, mode) in open_to.items():
+            open(f, 'w').close()
+            os.chown(f, 0, gid)
+            os.chmod(f, mode)
+        self.conf(SYSTEMCTL=shutil.which('systemctl', path='/usr/bin:/bin'), ALLOW_PATHS=shared)
+        job_writes = JOB_WRITES.replace(' /var/lib/written; do', f' /var/lib/written {" ".join(open_to)}; do')
+        Launcher.write(self, 'template/run.sh', job_writes, 0o755)
 
         def run(name, drop=''):
             Launcher.write(self, 'rec/drop', drop, 0o644)
@@ -5498,7 +5563,10 @@ class LauncherAsRoot(unittest.TestCase):
         self.assertEqual([x for x in said if x.startswith('wrote ')], [f'wrote {p}' for p in own], said)
         self.assertEqual([x for x in said if x.startswith('refused ')],
                          [f'refused {p}' for p in (dest + '/run.sh', os.path.dirname(dest) + '/written', '/written',
-                                                   '/etc/written', '/usr/written', '/var/lib/written')], said)
+                                                   '/etc/written', '/usr/written', '/var/lib/written', *open_to)],
+                         said)
+        for f in open_to:
+            self.assertEqual(os.path.getsize(f), 0, f)
         rw = rw_mounts(said)
         self.assertIn(dest, rw)
         own_fs = {dest, '/tmp', '/var/tmp', '/run'}   # its copy and its own memory file systems; and the kernel's
@@ -5514,7 +5582,7 @@ class LauncherAsRoot(unittest.TestCase):
         with open(f'{dest}/written') as f:
             self.assertEqual(f.read(), 'x\n')
         with open(f'{self.template}/run.sh') as f:
-            self.assertEqual(f.read(), JOB_WRITES)
+            self.assertEqual(f.read(), job_writes)
         unit = f'fork-fleet-{name}.service'
         shown = subprocess.run(['systemctl', 'show', '-p', 'TimeoutStopUSec', '-p', 'TimeoutAbortUSec', unit],
                                capture_output=True, text=True, timeout=60).stdout.splitlines()
@@ -5591,6 +5659,24 @@ class LauncherAsRoot(unittest.TestCase):
             self.assertIn('killed and refused', got.stderr)
             self.assertNotEqual(subprocess.run(['systemctl', 'is-active', '--quiet', unit], timeout=60).returncode, 0)
             self.assertEqual(subprocess.run(['pgrep', '-u', ','.join(self.USERS)], timeout=60).returncode, 1, name)
+
+
+# A tree 1500 folders deep at argv[1], each named dd (a path of 4500 bytes, past PATH_MAX), made one folder open at a
+# time, with a file at the bottom (issue #929 item 1). Run with python3 -I -c, as any user.
+DEEP_TREE = """import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+for _ in range(1500):
+    os.mkdir('dd', dir_fd=fd)
+    down = os.open('dd', os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+    os.close(fd)
+    fd = down
+os.close(os.open('f', os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd))
+os.close(fd)
+"""
+
+
+def deep_tree(top):
+    subprocess.run([sys.executable, '-I', '-c', DEEP_TREE, top], check=True, timeout=120)
 
 
 def rw_mounts(said):
