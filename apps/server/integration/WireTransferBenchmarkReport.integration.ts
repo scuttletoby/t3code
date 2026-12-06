@@ -2,6 +2,7 @@ import type {
   BidirectionalWebSocketTransferTotals,
   HttpTransferMeasurement,
 } from "./NetworkTransferMeasurement.integration.ts";
+import * as ForkWireBenchmarkAllowance from "./ForkWireBenchmarkAllowance.integration.ts"; // Fork: wire allowance
 
 export type WireTransportMode = "remote" | "uncompressed";
 
@@ -195,6 +196,7 @@ const SCENARIO_CEILINGS: Readonly<
     "telemetry-history-poll": { totalWireBytes: 43_800, totalDecodedBytes: 43_800 },
   },
 };
+ForkWireBenchmarkAllowance.raise(SCENARIO_CEILINGS); // Fork: room for fork settings and config fields
 
 const COMPOSITE_CEILINGS: Readonly<Record<WireTransportMode, WireMetricCeiling>> = {
   remote: { totalWireBytes: 488_500, totalDecodedBytes: 8_330_000 },
