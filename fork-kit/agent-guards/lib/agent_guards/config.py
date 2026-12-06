@@ -16,7 +16,8 @@ problem in its answer (systemMessage, and additionalContext where the event take
     "bgGuard":        {"skipSessionsFiles": [], "maxBlocks": 3, "stateDir": "~/.local/state/bg-guard"},
     "agentSlots":     {"sessionsFile": "", "queue": "", "t3ServerState": "", "readyHeading": "## Ready", "maxAlive": 10,
                        "processName": "claude", "note": ""},
-    "leakGuard":      {"patternsFile": "/etc/fork-kit/leak-patterns", "maxPushBytes": 20000000, "repos": []},
+    "leakGuard":      {"patternsFile": "/etc/fork-kit/leak-patterns", "maxPushBytes": 20000000,
+                       "privateRepos": ["owner/private-repo"]},
     "facts":          {"dirs": [], "staleDays": 30, "maxRows": 60, "indexLines": 40, "indexChars": 4000,
                        "projects": [{"match": "github.com/owner/repo", "dirs": ["/srv/repo-facts"], "text": "",
                                      "name": "repo"}],
@@ -113,6 +114,13 @@ def _repos(value):
     for v in value:
         if not isinstance(v, str) or not re.match(r'^[\w.*?-]+/[\w.*?-]+$', v):
             return f'every entry must be a GitHub repo as owner/name (globs * ? allowed), not {v!r}'
+    return None
+
+
+def _exact_repos(value):
+    for v in value:
+        if not isinstance(v, str) or not re.match(r'^[\w.-]+/[\w.-]+$', v):
+            return f'every entry must be a GitHub repo as owner/name (no globs), not {v!r}'
     return None
 
 
@@ -226,7 +234,8 @@ SPEC = {
     'leakGuard': {
         'patternsFile': (str, '/etc/fork-kit/leak-patterns', _path),
         'maxPushBytes': (int, 20_000_000, _positive),
-        'repos': (list, [], _repos),
+        'privateRepos': (list, [], _exact_repos),
+        'repos': (list, [], _repos),   # retired: see RETIRED
     },
     'facts': {
         'dirs': (list, [], _paths),
@@ -266,6 +275,9 @@ SPEC = {
     },
 }
 HOOKS = tuple(SPEC)
+# keys a hook no longer reads, still known so an old machine file loads without a problem on every call; self-check
+# names them (leakGuard.repos listed the PUBLIC repos; leakGuard.privateRepos lists the private ones, #1738)
+RETIRED = {'leakGuard': {'repos'}}
 
 # "harnessEnv": the Claude Code environment variables `agent-guards-install --settings` writes in the "env" of the
 # managed settings drop-in, for every session on the machine (speed: smaller tool outputs, fewer compactions, a
