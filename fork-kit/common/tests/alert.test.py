@@ -144,6 +144,29 @@ class Alert(unittest.TestCase):
             self.assertEqual(a.redact(plain), plain)
 
 
+    def test_redact_masks_every_part_of_more_secret_shapes(self):
+        a = self.alert
+        b64 = 'dXNlcjpwYXNzd29yZA=='
+        aws = 'AKIA' + 'IOSFODNN7EXAMPLE'
+        cases = {
+            'https://user:p@ss@host.test/x': ('p@ss', 'ss@host', 'https://user:***@host.test/x'),
+            f'Authorization header Basic {b64}': (b64, None, f'Authorization header Basic ***'),
+            'clone https://abcdef0123456789xyz@git.example/x.git': ('abcdef0123456789xyz', None,
+                                                                    'clone https://***@git.example/x.git'),
+            'mysql -u root -pHunter2secret db': ('Hunter2secret', None, 'mysql -u root -p*** db'),
+            'x-api-key hunter2hunter2': ('hunter2hunter2', None, 'x-api-key ***'),
+            f'aws key {aws} denied': (aws, None, 'aws key *** denied'),
+        }
+        for line, (secret, part, want) in cases.items():
+            with self.subTest(line=line):
+                got = a.redact(line)
+                self.assertNotIn(secret, got)
+                if part:
+                    self.assertNotIn(part, got)
+                self.assertEqual(got, want)
+        for plain in ('basic auth failed for user bob', 'gcc -pthread -pipe x.c', 'api key missing'):
+            self.assertEqual(a.redact(plain), plain)
+
 MUTATIONS = {
     'a secret-looking name hides its value': (
         "    text = SECRET_VALUE_RE.sub(lambda m: m.group(1) + '***', text or '')", "    text = text or ''",

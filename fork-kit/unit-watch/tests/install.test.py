@@ -5,7 +5,7 @@ every kit in fork-kit/common/tests/kit_install.test.py. No root, no systemd, no 
 
   python3 -I -B fork-kit/unit-watch/tests/install.test.py
 """
-import json, os, shutil, sys, unittest
+import json, os, re, shutil, sys, unittest
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common', 'tests'))
@@ -104,6 +104,32 @@ class Install(fx.FakeHost):
         self.assertEqual(self.install('--no-timer')[0], 0)
         self.assertTrue(os.path.isfile(other))                  # a folder with someone else's drop-in stays
 
+
+    def test_a_unit_with_on_failure_job_mode_isolate_keeps_loading_and_is_named(self):
+        def put(path, text):
+            os.makedirs(os.path.dirname(self.path(path)), exist_ok=True)
+            with open(self.path(path), 'w') as f:
+                f.write(text)
+        put('/usr/lib/systemd/user/legacy.service', '[Unit]\nOnFailure=rescue.target\nOnFailureJobMode=isolate\n')
+        put('/etc/systemd/user/other@.service.d/10-mode.conf', '[Unit]\nOnFailureJobMode = isolate\n')
+        put('/usr/local/lib/systemd/user/plain.service', '[Unit]\nOnFailureJobMode=replace\n')
+        code, out, err = self.install('--timer')
+        self.assertEqual(code, 0, err)
+        masks = {u: f'/etc/systemd/user/{u}.d/90-fork-unit-watch.conf' for u in ('legacy.service', 'other@.service')}
+        for unit, mask in masks.items():
+            text = self.read(mask)                     # the same name as the top-level drop-in: it replaces it
+            self.assertTrue(text.startswith('# unit-watch kit: written by unit-watch-install.'))
+            self.assertNotIn('OnFailure', text.replace('OnFailureJobMode=isolate', ''))   # its own OnFailure= stays
+            self.assertRegex(out, rf'{re.escape(unit)}.*OnFailureJobMode=isolate')
+        self.assertFalse(os.path.lexists(self.path('/etc/systemd/user/plain.service.d')))
+        self.assertEqual(self.run_main('self-check')[0], 0)
+        os.unlink(self.path('/usr/lib/systemd/user/legacy.service'))
+        self.assertEqual(self.install('--timer')[0], 0)
+        self.assertFalse(os.path.lexists(self.path(masks['legacy.service'])))
+        self.assertTrue(os.path.isfile(self.path(masks['other@.service'])))
+        self.assertEqual(self.run_main('uninstall')[0], 0)
+        self.assertFalse(os.path.lexists(self.path(masks['other@.service'])))
+        self.assertTrue(os.path.isfile(self.path('/etc/systemd/user/other@.service.d/10-mode.conf')))
 
 if __name__ == '__main__':
     unittest.main()

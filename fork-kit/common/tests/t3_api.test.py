@@ -4,6 +4,7 @@ HTTP server in a thread answers as T3. RedCheck breaks each rule in a copy of t3
   python3 -I -B fork-kit/common/tests/t3_api.test.py
 """
 import http.server, json, os, shutil, sys, tempfile, threading, types, unittest
+from unittest import mock
 
 COMMON = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.path.join(COMMON, 't3_api.py')
@@ -77,6 +78,23 @@ class Client(unittest.TestCase):
         with self.assertRaises(self.t3_api.ApiError):
             self.client.notify('thread-1', 'req-1', 'hello')
 
+
+    def test_a_proxy_in_the_environment_never_sees_a_call_to_loopback(self):
+        proxy_seen = []
+
+        class Proxy(FakeT3):
+            def do_POST(self):
+                proxy_seen.append(self.path)
+                super().do_POST()
+        proxy = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Proxy)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        url = f'http://127.0.0.1:{proxy.server_address[1]}'
+        with mock.patch.dict(os.environ, {'http_proxy': url, 'HTTP_PROXY': url, 'no_proxy': '', 'NO_PROXY': ''}):
+            self.assertEqual(self.client.notify('thread-1', 'req-1', 'hello'), {'state': 'sent'})
+        self.assertEqual(proxy_seen, [])
+        self.assertEqual(len(FakeT3.seen), 1)
 
 MUTATIONS = {
     'token file mode': (

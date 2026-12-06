@@ -27,6 +27,7 @@ TRANSIENT = re.compile(r'run-u[0-9]+\.[a-z]+')    # systemd-run's run-u<N> names
 PROPS = ('Id', 'Names', 'LoadState', 'ActiveState', 'Result', 'ExecMainStatus', 'StateChangeTimestamp')
 LINE_MAX = 200          # characters of one journal line in a message
 SYSTEMD_TIMEOUT = 30    # seconds for one systemctl or journalctl call
+UNIT_SUCCESS = '7ad2d189f7e94e70a38c781354912448'   # sd-messages.h SD_MESSAGE_UNIT_SUCCESS: a run that ended well
 
 
 def _path(value):
@@ -135,6 +136,21 @@ class World:
                 return lines
         return []
 
+    def ran_ok_since(self, scope, unit, since):
+        """Whether the journal has a run of the unit that ended well (systemd's "Deactivated successfully",
+        systemd 248 and later) at or after `since` (epoch seconds). False when this user can read none."""
+        tries = ([['--user', '-u', unit], [f'--user-unit={unit}']] if scope == 'user' else [['-u', unit]])
+        for match in tries:
+            try:
+                r = subprocess.run([self.cfg['journalctl'], *match, f'MESSAGE_ID={UNIT_SUCCESS}',
+                                    f'--since=@{int(since)}', '-n', '1', '--no-pager', '-q', '-o', 'cat'],
+                                   capture_output=True, text=True, timeout=SYSTEMD_TIMEOUT, stdin=subprocess.DEVNULL)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if r.stdout.strip():
+                return True
+        return False
+
 
 def journal_lines(raw):
     """Short, redacted lines from journalctl -o json: "HH:MM:SS ident: message", each at most LINE_MAX."""
@@ -208,9 +224,10 @@ def add_journal(cfg, world, facts, k):
 
 # --- the state file -------------------------------------------------------------------------------------------
 
-def load(path, say):
-    """The kept state; a new one when there is none, or it is empty or broken (kept beside as state.json.broken,
-    said in the journal). A newer version than this kit knows raises Broken and is left as it is."""
+def load(path, say, read_only=False):
+    """The kept state; a new one when there is none, or it is empty, broken or holds an entry of the wrong shape
+    (kept beside as state.json.broken, said in the journal; `read_only`: left where it is). A newer version than
+    this kit knows raises Broken and is left as it is."""
     try:
         with open(path, encoding='utf-8') as f:
             state = json.load(f)
@@ -218,17 +235,53 @@ def load(path, say):
         return judge.new_state()
     except (OSError, ValueError) as ex:
         say(f'unit-watch: state file {path} unusable ({ex}): starting again; units failed now are alerted again')
-        _aside(path)
+        if not read_only:
+            _aside(path)
         return judge.new_state()
     version = state.get('version') if isinstance(state, dict) else None
     if type(version) is int and version > judge.STATE_VERSION:
         raise Broken(f'{path}: version {version} is newer than this kit knows; update the kit')
-    if version != judge.STATE_VERSION or not isinstance(state.get('units'), dict) \
-            or not isinstance(state.get('outbox'), list) or type(state.get('seq')) is not int:
-        say(f'unit-watch: state file {path} is not one this kit knows: starting again')
-        _aside(path)
+    why = 'not one this kit knows' if version != judge.STATE_VERSION else _shape_problem(state)
+    if why:
+        say(f'unit-watch: state file {path} is {why}: starting again; units failed now are alerted again')
+        if not read_only:
+            _aside(path)
         return judge.new_state()
     return state
+
+
+def _num(x):
+    return type(x) in (int, float)
+
+
+def _key(k):
+    return isinstance(k, str) and k.split(':', 1)[0] in SCOPES and len(k.split(':', 1)) == 2
+
+
+def _shape_problem(state):
+    """Why the state's entries cannot be used (a scan would crash on them), or None."""
+    if not isinstance(state.get('units'), dict) or not isinstance(state.get('outbox'), list) \
+            or type(state.get('seq')) is not int:
+        return 'not one this kit knows'
+    for k, u in state['units'].items():
+        if not (_key(k) and isinstance(u, dict) and _num(u.get('since')) and _num(u.get('alertedAt'))
+                and type(u.get('alerts')) is int and isinstance(u.get('failedAt'), str)
+                and _num(u.get('seenAt', 0))):
+            return f'holding a unit entry of the wrong shape ({str(k)[:80]})'
+    for m in state['outbox']:
+        if not (isinstance(m, dict) and isinstance(m.get('id'), str) and isinstance(m.get('text'), str)
+                and _num(m.get('queuedAt')) and type(m.get('tries')) is int and isinstance(m.get('error'), str)
+                and type(m.get('batch', 0)) is int and type(m.get('count', 1)) is int
+                and isinstance(m.get('events', []), list)
+                and all(_event(e) for e in m.get('events', []))):
+            return 'holding a queued message of the wrong shape'
+    return None
+
+
+def _event(e):
+    return (isinstance(e, list) and len(e) == 4 and e[0] in judge.KINDS and _key(e[1]) and isinstance(e[2], dict)
+            and isinstance(e[3], dict) and _num(e[3].get('since', 0))
+            and all(isinstance(x, str) for x in e[2].get('journal') or []))
 
 
 def _aside(path):
@@ -256,16 +309,52 @@ def save(path, state):
         raise
 
 
-def enqueue(state, text, now, say):
-    """Add one message to the outbox (printed whole, so the journal has it whatever happens to it)."""
-    seq = state['seq'] + 1
-    msg = {'id': f'unit-watch:{seq}:{int(now)}', 'text': text, 'queuedAt': now, 'tries': 0, 'error': ''}
-    say(f'unit-watch: queued {msg["id"]}:\n{text}')
-    outbox = state['outbox'] + [msg]
-    for old in outbox[:-judge.OUTBOX_MAX]:
-        say(f'unit-watch: dropped queued {old["id"]} (more than {judge.OUTBOX_MAX} waiting); its text is in this '
-            f'journal from {judge.when(old["queuedAt"])}')
-    return dict(state, seq=seq, outbox=outbox[-judge.OUTBOX_MAX:])
+def enqueue(state, texts, now, say, events=(), fold=None):
+    """Add one scan's messages (one batch) to the outbox, each printed whole, so the journal has it whatever happens
+    to it. The batch's first message keeps the scan's `events`; `fold(events, waited)` renders a digest's texts.
+
+    While T3 cannot take them, batches are folded: every waiting batch with events, except the oldest message (the
+    only one that may have reached T3 already, so it keeps its request id), becomes one digest of all their events,
+    each unit named once per kind. An outage ends with a few messages, not one per scan, and no unit goes unnamed."""
+    outbox = list(state['outbox'])
+    seq, outbox = _add(outbox, state['seq'], texts, now, say,
+                       [[kind, k, facts, {'since': kept.get('since')}] for kind, k, facts, kept in events], 1)
+    folded = [m for m in outbox[1:] if _batch_has_events(outbox[1:], m.get('batch'))]
+    if fold and len({m.get('batch') for m in folded}) > 1:
+        events = _merge([e for m in folded for e in m.get('events') or []])
+        n = sum(m.get('count', 1) for m in folded if m.get('events'))
+        first = min(m['queuedAt'] for m in folded)
+        kept = [m for m in outbox[1:] if m not in folded]
+        seq, new = _add([], seq, fold([tuple(e) for e in events], (n, first)), now, say, events, n, first)
+        say(f'unit-watch: folded the waiting {", ".join(m["id"] for m in folded)} into '
+            f'{", ".join(m["id"] for m in new)} (the texts above)')
+        outbox = outbox[:1] + kept + new
+    return dict(state, seq=seq, outbox=outbox)
+
+
+def _add(outbox, seq, texts, now, say, events, count, queued_at=None):
+    """(seq, outbox) with one batch of messages added: the first holds the events and how many batches it stands for."""
+    batch = seq + 1
+    for i, text in enumerate(texts):
+        seq += 1
+        msg = {'id': f'unit-watch:{seq}:{int(now)}', 'text': text, 'queuedAt': now if queued_at is None else queued_at,
+               'tries': 0, 'error': '', 'batch': batch, 'events': events if i == 0 else [],
+               'count': count if i == 0 else 0}
+        say(f'unit-watch: queued {msg["id"]}:\n{text}')
+        outbox = outbox + [msg]
+    return seq, outbox
+
+
+def _batch_has_events(outbox, batch):
+    return batch is not None and any(m.get('batch') == batch and m.get('events') for m in outbox)
+
+
+def _merge(events):
+    """One event per unit and kind, the latest; a reminder is left out where the same unit's failure is there."""
+    last = {}
+    for e in events:
+        last[(e[0], e[1])] = e
+    return [list(e) for (kind, k), e in last.items() if not (kind == 'reminder' and ('failed', k) in last)]
 
 
 def flush(cfg, world, state, path, say):
@@ -302,18 +391,43 @@ def flush(cfg, world, state, path, say):
 
 # --- the commands ----------------------------------------------------------------------------------------------
 
-def locked(cfg, fn):
+def _lock(cfg):
     os.makedirs(cfg['stateDir'], mode=0o700, exist_ok=True)
-    lock = os.open(os.path.join(cfg['stateDir'], 'lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX)      # one scan at a time; a second (another unit failed) waits its turn
-        return fn(os.path.join(cfg['stateDir'], 'state.json'))
-    finally:
-        os.close(lock)
+    return os.open(os.path.join(cfg['stateDir'], 'lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+
+
+def _state_path(cfg):
+    return os.path.join(cfg['stateDir'], 'state.json')
+
+
+def _rescan_path(cfg):
+    return os.path.join(cfg['stateDir'], 'rescan')
 
 
 def scan(cfg, world, say=print, woken_by=None):
-    return locked(cfg, lambda path: _scan(cfg, world, say, woken_by, path))
+    """One scan, or none when another is running: then this wake is left as the `rescan` mark, and the running scan
+    scans once more before it lets the lock go. N failures at once (a logout, a shared dependency) start N scan
+    units, but only one waits on T3; the others end at once."""
+    marker, code = _rescan_path(cfg), 0
+    os.makedirs(cfg['stateDir'], mode=0o700, exist_ok=True)
+    with open(marker, 'w'):          # marked before the lock is tried: the holder sees it when it lets go
+        pass
+    while os.path.exists(marker):
+        lock = _lock(cfg)
+        try:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                say(f'unit-watch: a scan is running; it scans again for this wake'
+                    + (f' ({woken_by})' if woken_by and woken_by != 'timer' else ''))
+                return code
+            while os.path.exists(marker):
+                os.unlink(marker)
+                code = _scan(cfg, world, say, woken_by, _state_path(cfg))
+                woken_by = None
+        finally:
+            os.close(lock)
+    return code
 
 
 def _scan(cfg, world, say, woken_by, path):
@@ -324,13 +438,15 @@ def _scan(cfg, world, say, woken_by, path):
     for why in problems:
         say(f'unit-watch: {why}: that scope is not judged this time')
     now = world.now()
-    kept = set(state['units'])
-    failed = {k: (f if k in kept and not _due(state['units'][k], now, cfg) else add_journal(cfg, world, f, k))
-              for k, f in failed.items()}
+    failed = {k: _again(world, state['units'].get(k), f, k) for k, f in failed.items()}
+    failed = {k: (f if k in state['units'] and not f.get('again') and not _due(state['units'][k], now, cfg)
+                  else add_journal(cfg, world, f, k)) for k, f in failed.items()}
     state, events = judge.step(state, failed, judged, now, cfg['remindHours'] * 3600, lambda k: allowed(cfg, k))
     if events:
-        text = judge.message(events, cfg['machineName'], now, cfg['remindHours'], t3_api.NOTIFY_MAX)
-        state = enqueue(state, alert.redact(text), now, say)
+        def render(evs, waited=None):
+            return judge.message(evs, cfg['machineName'], now, cfg['remindHours'], t3_api.NOTIFY_MAX, waited)
+        # journal lines are redacted where they are read (journal_lines); unit names and systemd's facts are not
+        state = enqueue(state, render(events), now, say, events, render)
     save(path, state)          # the verdict and its message together: a stop after this sends it on the next scan
     state, code = flush(cfg, world, state, path, say)
     if code == 0 and own:
@@ -343,24 +459,41 @@ def _scan(cfg, world, say, woken_by, path):
     return 2 if problems else code
 
 
+def _again(world, kept, facts, k):
+    """`facts`, with again=True when the kept unit failed again after a run that ended well since a scan last saw
+    it failed (it flapped between two scans): a new failure, not the same streak."""
+    if not kept or not facts.get('failedAt') or facts['failedAt'] == kept.get('failedAt'):
+        return facts
+    scope, unit = k.split(':', 1)
+    seen = kept.get('seenAt', kept.get('alertedAt'))
+    return dict(facts, again=True) if world.ran_ok_since(scope, unit, seen) else facts
+
+
 def _due(kept, now, cfg):
     at = kept.get('alertedAt')
     return not (isinstance(at, (int, float)) and 0 <= now - at < cfg['remindHours'] * 3600)
 
 
 def test(cfg, world, say=print):
-    def run(path):
+    lock = _lock(cfg)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = _state_path(cfg)
         state = load(path, say)
-        state = enqueue(state, f'[unit-watch] {cfg["machineName"]}: test message. Failed systemd units of this '
-                               'machine are reported to this thread.', world.now(), say)
+        state = enqueue(state, [f'[unit-watch] {cfg["machineName"]}: test message. Failed systemd units of this '
+                                'machine are reported to this thread.'], world.now(), say)
         save(path, state)
-        return flush(cfg, world, state, path, say)[1]
-    return locked(cfg, run)
+        code = flush(cfg, world, state, path, say)[1]
+    finally:
+        os.close(lock)
+    if os.path.exists(_rescan_path(cfg)):          # a scan woken meanwhile left it to the lock holder
+        scan(cfg, world, say)
+    return code
 
 
 def status(cfg, world, say=print):
-    path = os.path.join(cfg['stateDir'], 'state.json')
-    state = load(path, lambda line: say(line.replace('starting again', 'a scan would start again')))
+    path = _state_path(cfg)
+    state = load(path, lambda line: say(line.replace('starting again', 'a scan would start again')), read_only=True)
     say(f'thread {cfg["threadId"] or "(none: journal only)"}; scopes {", ".join(cfg["scopes"])}; reminder every '
         f'{cfg["remindHours"]} h; allow {cfg["allow"] or "nothing"}')
     for k, u in sorted(state['units'].items()):
