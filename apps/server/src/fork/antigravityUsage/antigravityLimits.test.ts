@@ -477,6 +477,11 @@ describe("Antigravity limits overlay", () => {
     expect(wrapped.snapshot).toBeDefined();
     return started;
   });
+  const withAccess = (usageAccess: "allowed" | "denied", input: Record<string, unknown> = {}) =>
+    settingsWith({
+      ...input,
+      providerInstances: { antigravity: { driver: "antigravity", usageAccess } },
+    });
   const hostWith = (settings: ServerSettings) =>
     TestProviderHost.layer({ settings }).pipe(Layer.provide(NodeServices.layer));
 
@@ -496,16 +501,12 @@ describe("Antigravity limits overlay", () => {
     ),
   );
 
-  it.effect("checks on its timer under the default settings", () =>
+  it.effect("checks on its timer under the default settings once usage access is allowed", () =>
     startedRuns().pipe(
       Effect.map((started) => expect(started).toBe(1)),
       Effect.scoped,
       Effect.provide(
-        Layer.mergeAll(
-          NodeServices.layer,
-          hostWith(DEFAULT_SERVER_SETTINGS),
-          backgroundPolicy(true),
-        ),
+        Layer.mergeAll(NodeServices.layer, hostWith(withAccess("allowed")), backgroundPolicy(true)),
       ),
     ),
   );
@@ -513,18 +514,28 @@ describe("Antigravity limits overlay", () => {
   it.effect.each([
     {
       name: "antigravityUsageLimits is false",
-      settings: settingsWith({ antigravityUsageLimits: false }),
+      settings: withAccess("allowed", { antigravityUsageLimits: false }),
       hostMayWork: true,
     },
     {
       name: "headlessUsageRefreshInterval is 0",
-      settings: settingsWith({ headlessUsageRefreshInterval: 0 }),
+      settings: withAccess("allowed", { headlessUsageRefreshInterval: 0 }),
       hostMayWork: true,
     },
     {
       name: "the host is locked, on battery or in low power",
-      settings: DEFAULT_SERVER_SETTINGS,
+      settings: withAccess("allowed"),
       hostMayWork: false,
+    },
+    {
+      name: "the user has not been asked for usage access",
+      settings: DEFAULT_SERVER_SETTINGS,
+      hostMayWork: true,
+    },
+    {
+      name: "the user denied usage access",
+      settings: withAccess("denied"),
+      hostMayWork: true,
     },
   ])("runs no scheduled check while $name", ({ settings, hostMayWork }) =>
     startedRuns().pipe(
@@ -540,7 +551,7 @@ describe("Antigravity limits overlay", () => {
     startedRuns().pipe(
       Effect.map((started) => expect(started).toBe(0)),
       Effect.scoped,
-      Effect.provide(Layer.mergeAll(NodeServices.layer, hostWith(DEFAULT_SERVER_SETTINGS))),
+      Effect.provide(Layer.mergeAll(NodeServices.layer, hostWith(withAccess("allowed")))),
     ),
   );
 });
