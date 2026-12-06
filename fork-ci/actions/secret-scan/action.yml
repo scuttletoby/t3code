@@ -1,0 +1,123 @@
+name: secret-scan
+description: >-
+  The fork's secret scan for any repository: gitleaks, pinned by version and checksum, over the commits a pull request
+  or a push adds, or (schedule, workflow_dispatch, or mode history) every ref's whole history, findings redacted. The
+  scan is the fork's own (.github/scripts/fork-secret-scan.sh from this release); a pull request can change only the
+  calling workflow (its README, "Not covered").
+  Settings: an optional .gitleaks.toml on the default branch. Needs a full-history checkout (fetch-depth 0). Usage:
+  README.md next to this file.
+inputs:
+  mode:
+    description: event (default) scans what the event adds (pull_request, push), and a schedule or workflow_dispatch run the whole history; history always scans the whole history.
+    required: false
+    default: event
+  upstream:
+    description: owner/name of a repository this one follows (a GitHub fork's parent); its commits are left out of every range. Empty (default) for none.
+    required: false
+    default: ""
+  token:
+    description: A token that can read the repository, to list a pull request branch's earlier heads (GitHub's activity record), so a head a force push replaced is scanned too, and for the scan's fetches from this repository (and only from it).
+    required: false
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    # Pinned release, verified by checksum before it is unpacked: a failed download or a mismatch fails the step
+    # (fail closed, never a pass). The same pin and download flags as the fork's own scan
+    # (.github/workflows/fork-secret-scan.yml; fork-release-downloads.test.py checks both).
+    - name: Install gitleaks
+      shell: bash
+      env:
+        VERSION: 8.30.1
+        SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+      run: |
+        archive="gitleaks_${VERSION}_linux_x64.tar.gz"
+        curl -fsSL --retry 5 --retry-all-errors --retry-max-time 120 --connect-timeout 20 --max-time 120 \
+          -o "$RUNNER_TEMP/$archive" \
+          "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/${archive}"
+        echo "$SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+        tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" gitleaks
+
+    # As the fork's own scan (#317): a checkout that kept its token (persist-credentials, the checkout's default) has
+    # it in this repository's git config, and every fetch would send it, the upstream fetch included. Out of it before
+    # anything fetches: checkout v6's include of a file under RUNNER_TEMP holding the header (includeIf.<gitdir>.path),
+    # older versions' header itself, and that file. Then the step fails unless no extraheader is left in any config
+    # git reads (includes followed). Nothing to remove (persist-credentials false, a re-run) passes. The scan's own
+    # fetches from this repository get the token again in the environment of that step only (Scan, below).
+    - name: Drop the checkout's token from the git config
+      shell: bash
+      run: |
+        set -euo pipefail
+        { git config --local --name-only --get-regexp '^(includeif\..*\.path|http\..*\.extraheader)$' || true; } |
+          sort -u | while IFS= read -r key; do git config --local --unset-all "$key"; done
+        rm -f -- "${RUNNER_TEMP:?}"/git-credentials-*.config
+        rc=0
+        git config --get-regexp '\.extraheader$' > /dev/null || rc=$?
+        if [[ "$rc" != 1 ]]; then
+          echo "::error::secret-scan: the checkout's token is still in the git config (or the config cannot be read), so the scan's fetches would send it" >&2
+          exit 2
+        fi
+
+    # Only this release's code runs here; the checkout gives only the commits and the default branch's settings.
+    - name: Scan
+      shell: bash
+      env:
+        GITLEAKS: ${{ runner.temp }}/gitleaks
+        MODE: ${{ inputs.mode }}
+        EVENT: ${{ github.event_name }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+        HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
+        HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || '' }}
+        PR_BEFORE: ${{ github.event.action == 'synchronize' && github.event.before || '' }}
+        PUSH_BEFORE: ${{ github.event_name == 'push' && github.event.before || '' }}
+        AFTER: ${{ github.sha }}
+        PUSH_REF: ${{ github.event_name == 'push' && github.ref || '' }}
+        CONFIG_BRANCH: ${{ github.event.repository.default_branch || (github.event_name == 'schedule' && github.ref_name) || '' }}
+        UPSTREAM_INPUT: ${{ inputs.upstream }}
+        LOOKUP_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        case "$MODE:$EVENT" in
+          history:* | event:schedule | event:workflow_dispatch) EVENT_NAME=workflow_dispatch ;;
+          event:pull_request | event:pull_request_target) EVENT_NAME=pull_request ;;
+          event:push) EVENT_NAME=push ;;
+          *)
+            echo "::error::secret-scan: mode ${MODE@Q} on a ${EVENT@Q} event: use mode event on pull_request, push, schedule or workflow_dispatch, or mode history" >&2
+            exit 2
+            ;;
+        esac
+        BEFORE="$PUSH_BEFORE"
+        OLD_HEADS=""
+        if [[ "$EVENT_NAME" == pull_request ]]; then
+          BEFORE="$PR_BEFORE"
+          if [[ -n "$HEAD_REPO" && "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]]; then
+            # This repository's activity record holds its own branches only: under the other repository's branch name
+            # it would list a branch of this one (all of main's pushes, for a pull request from a fork's main).
+            echo "::notice::secret-scan: a pull request from $HEAD_REPO: its head and every commit it adds are scanned; the heads a force push replaced there are not listed here"
+          elif ! OLD_HEADS="$(GH_TOKEN="$LOOKUP_TOKEN" gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/activity" \
+              -f "ref=refs/heads/$HEAD_REF" -f per_page=100 --jq '.[] | .before, .after')"; then
+            echo "::error::secret-scan: cannot list the earlier heads of $HEAD_REF (GitHub's activity record), so a head a force push replaced could go unscanned. Re-run the job." >&2
+            exit 2
+          fi
+        fi
+        # Through a file, each id once (#637): past about 128 KiB a list in the environment stops every program the
+        # script starts.
+        tr -s '[:space:]' '\n' <<< "$OLD_HEADS" | sed '/^$/d' | sort -u > "${RUNNER_TEMP:?}/secret-scan-old-heads"
+        export OLD_HEADS_FILE="$RUNNER_TEMP/secret-scan-old-heads"
+        unset OLD_HEADS
+        if [[ -n "$UPSTREAM_INPUT" ]]; then
+          export UPSTREAM="$UPSTREAM_INPUT"
+        else
+          export NO_UPSTREAM=1
+        fi
+        # The token for this repository's URL only (a private repository's fetches need it), in this process's
+        # environment, never in a config file; the upstream fetch goes out without it.
+        if [[ -n "$LOOKUP_TOKEN" ]]; then
+          n="${GIT_CONFIG_COUNT:-0}"
+          export "GIT_CONFIG_KEY_$n=http.$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.extraheader"
+          export "GIT_CONFIG_VALUE_$n=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$LOOKUP_TOKEN" | base64 | tr -d '\n')"
+          export GIT_CONFIG_COUNT=$((n + 1))
+        fi
+        unset LOOKUP_TOKEN
+        export EVENT_NAME BEFORE
+        exec bash "$GITHUB_ACTION_PATH/../../../.github/scripts/fork-secret-scan.sh"

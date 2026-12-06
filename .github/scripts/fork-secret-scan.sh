@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Fork only: the scan job of fork-secret-scan.yml. Picks the commits a pull request or a push adds
+# The scan job of fork-secret-scan.yml, and of the fork-ci secret-scan action
+# (fork-ci/actions/secret-scan) in the repositories that adopt the fork kit. Picks the commits a pull request or a push adds
 # (or, in the daily sweep, every ref of origin holds but pull request heads) and runs gitleaks over
 # their changes and their commit objects (message, author, committer). Tests:
 # fork-secret-scan.test.sh.
@@ -32,6 +33,8 @@
 #                default branch
 #   UPSTREAM     owner/name of the repository this fork follows (the workflow reads this fork's
 #                parent, as fork-follow.yml does); empty when it could not be read
+#   NO_UPSTREAM  1: this repository follows no upstream (the secret-scan action for a repository that
+#                names none), so no range leaves anything out and none warns that it could not
 #   UPSTREAM_URL git URL of upstream (default https://github.com/$UPSTREAM.git, as in
 #                fork-follow.sh)
 #   FETCH_RETRY_DELAY  seconds between tries of an earlier head's fetch, times the try (default 5)
@@ -72,10 +75,11 @@
 #   push           (the default branch) BEFORE..AFTER. After a force push that is every commit the
 #                  new tip has and the old one had not; commits both share were scanned when they
 #                  were first pushed.
-#   push, no BEFORE  (the default branch) an old tip that can no longer be fetched, or a new
-#                  branch: only AFTER itself, with a warning. Everything before it is history this
-#                  fork already had (upstream's, or scanned by earlier runs), and there is no older
-#                  tip to tell new commits from old ones.
+#   push, no BEFORE  (the default branch) an old tip that can no longer be fetched, or none (a new
+#                  repository's first push, or a new default branch): AFTER's whole history (minus
+#                  upstream's commits, as below), with a warning. There is no older tip to tell new
+#                  commits from old ones, and a first push can bring many commits no run has read.
+#                  Settings: gitleaks' built-in ones (see "Settings").
 #   push, upstream  every push range leaves out the commits upstream's default branch or one of its
 #                  v* tags holds. A fork-follow rebase force-pushes the series onto a newer upstream
 #                  tag, so BEFORE..AFTER would otherwise hold hundreds of upstream's commits (and
@@ -137,12 +141,13 @@
 # Settings: gitleaks reads .gitleaks.toml and .gitleaksignore, which can allow any finding. They
 # never come from the checkout (the pull request's head). For a pull request and a push to any
 # other ref: the default branch's tip (CONFIG_BRANCH, fetched each run), which the range leaves out.
-# For a push to the default branch: the tip before the push (BEFORE). A push with no fetchable BEFORE (a new branch, or an old tip that is gone) reads
-# AFTER's first parent, a commit of the same push that no scan reads, so there the push can set
-# its own settings: gitleaks' built-in defaults instead would bring back the broad path skip list
-# .gitleaks.toml removes, and a push run takes this script and the workflow from the pushed commit
-# anyway. A root commit uses gitleaks' defaults. In this repository that case is the default
-# branch only (other refs read the default branch's settings), which is never new. gitleaks runs in a temporary folder holding only those two
+# For a push to the default branch: the tip before the push (BEFORE). A push with no fetchable
+# BEFORE (a new repository, or an old tip that is gone) scans AFTER's whole history with gitleaks'
+# built-in settings: every commit with settings is part of what the push brings, so any of them
+# would let the push allow its own finding. The built-in settings skip some whole paths (lock
+# files, .svg, node_modules; a warning says so), and they do not know a reviewed fake key a
+# .gitleaks.toml allows by value: such a finding fails that run, and the next push to the branch
+# has a baseline again. gitleaks runs in a temporary folder holding only those two
 # files, so it finds no other; `[extend] path` therefore cannot load, and settings gitleaks cannot
 # load fail the job (exit 2) with that reason.
 # A range that changes the settings gets a notice saying when the change applies. The reviewed path
@@ -185,7 +190,9 @@
 # job's token there (persist-credentials, on); the workflow's step right after the checkout takes it
 # out and fails if any extraheader is left (#317), so origin fetches here carry none. That works for a
 # public repository; a private one would need its own token for these fetches (they fail without
-# one, and so does the scan). gitleaks reads a view without that config (below).
+# one, and so does the scan). The secret-scan action takes it out the same way, then hands this script
+# the token again for origin's URL only, in the environment (GIT_CONFIG_*), so a private repository's
+# fetches work and the upstream fetch carries none. gitleaks reads a view without that config (below).
 #
 # Contents: git log runs with --text, so a file git takes for binary (a NUL byte in it) still shows
 # its lines. A path whose contents in the range start with a UTF-16 byte-order mark goes through a
@@ -389,6 +396,7 @@ tip_refs() {
 # unknown or cannot be fetched, nothing is left out, with a warning.
 without_upstream() {
   local full="$range" reason
+  if [[ "${NO_UPSTREAM:-}" == 1 ]]; then return 0; fi
   if fetch_upstream; then
     upstream_used=1
     range="$range --not --glob=refs/scan-upstream"
@@ -552,21 +560,19 @@ case "$EVENT_NAME" in
         what="force push: the $(git rev-list --count "$range") commit(s) ${AFTER:0:12} has that the replaced tip ${BEFORE:0:12} had not"
       fi
     else
-      if settings="$(git rev-parse --quiet --verify "$AFTER^1")"; then
-        settings_what="the pushed commit's first parent (${settings:0:12})"
-        changes=("$settings" "$AFTER")
-      else
-        settings=""
-        settings_what="none (a root commit): gitleaks' defaults"
-        changes=()
-      fi
-      range="--max-count=1 $AFTER"
+      # No baseline (see "push, no BEFORE"): the pushed tip's whole history, with gitleaks' built-in
+      # settings, which nothing in the push can change.
+      settings=""
+      settings_what="none: no tip before the push to read them from, so gitleaks' built-in settings (a push cannot set its own)"
+      changes=()
+      range="$AFTER"
       if zero "$BEFORE"; then
-        warning="a new branch has no earlier tip, so only its newest commit ${AFTER:0:12} is scanned"
+        warning="no earlier tip (a new repository's first push, or a new default branch)"
       else
-        warning="the earlier tip ${BEFORE:0:12} cannot be fetched (force push?), so only the newest commit ${AFTER:0:12} is scanned"
+        warning="the earlier tip ${BEFORE:0:12} cannot be fetched (force push?)"
       fi
-      what="the pushed commit ${AFTER:0:12}"
+      warning="$warning, so the whole history of ${AFTER:0:12} is scanned, with gitleaks' built-in settings (a push cannot set its own; a finding a reviewed .gitleaks.toml allows fails this run only: the next push has a baseline again)"
+      what="the whole history of ${AFTER:0:12} ($(git rev-list --count "$AFTER") commit(s))"
     fi
     # Leave out upstream's commits (see the header).
     without_upstream
@@ -747,6 +753,8 @@ echo "gitleaks settings (.gitleaks.toml, .gitleaksignore) from $settings_what"
 config_args=()
 if [[ -f "$config/.gitleaks.toml" ]]; then
   config_args=(--config "$config/.gitleaks.toml")
+elif [[ -z "$settings" ]]; then
+  echo "::warning title=Secret scan::gitleaks' built-in settings apply (settings: $settings_what): they skip whole paths (lock files, .svg, node_modules and more), where a key goes unseen."
 else
   echo "::warning title=Secret scan::No .gitleaks.toml on $settings_what, so gitleaks' built-in settings apply: they skip whole paths (lock files, .svg, node_modules and more), where a key goes unseen. Add a .gitleaks.toml (this repository's shows how) to scan them."
 fi
@@ -886,13 +894,36 @@ if url="$(git config --get remote.origin.url)"; then git --git-dir="$view" confi
 # .gitleaksignore it can find are the ones copied there; GIT_DIR points its git at the view.
 gitleaks="$GITLEAKS"
 if [[ "$gitleaks" == */* ]]; then gitleaks="$(realpath "$gitleaks")"; fi
+# Log (public on GitHub): gitleaks' own output stays in $work, removed on exit. Its --verbose
+# finding text is never asked for (with --redact, 8.30.1 still prints the commit's author, email
+# and message, and other matched data, as they are), and of its log only the level lines (INF,
+# WRN, ERR, FTL) are shown. A finding is listed from the JSON report by rule, file, line and short
+# commit id only (show_findings), never with its value or any other field.
+show_log() { # show_log LOG: gitleaks' level lines, colours and NUL bytes dropped
+  tr -d '\000' < "$1" | sed -E 's/\x1b\[[0-9;]*m//g' | grep -aE '^([^[:space:]]+[[:space:]]+)?(INF|WRN|ERR|FTL)[[:space:]]' || true
+}
+show_findings() { # show_findings REPORT: an ::error line per finding, its value and metadata left out
+  # shellcheck disable=SC2016
+  if ! perl -MJSON::PP -e '
+      local $/; my $text = <STDIN>;
+      my $list = JSON::PP->new->decode(length $text ? $text : "[]");
+      die "not a list\n" unless ref $list eq "ARRAY";
+      sub field { my $v = $_[0] // ""; $v =~ s/%/%25/g; $v =~ s/\r/%0D/g; $v =~ s/\n/%0A/g; $v =~ s/[\x00-\x1f\x7f]/?/g; $v }
+      for my $f (@$list) {
+        printf "::error title=Secret scan::A possible secret (rule %s) in %s:%s, commit %s (value withheld). Rotate any real secret: it is already public.\n",
+          field($f->{RuleID}), field($f->{File}), field($f->{StartLine}), substr(field($f->{Commit}), 0, 12);
+      }' < "$1" 2> /dev/null; then
+    echo "::error title=Secret scan::gitleaks found possible secrets, but its report cannot be read, so they are not listed here (their values are never logged)."
+  fi
+}
 set +e
 (cd "$config" && env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML GIT_DIR="$view" GIT_NO_LAZY_FETCH=1 \
-  "$gitleaks" git --no-banner --no-color --redact --verbose "${config_args[@]}" \
-  --gitleaks-ignore-path "$config" --log-opts="$opts" "$config") > "$log" 2>&1
+  "$gitleaks" git --no-banner --no-color --redact "${config_args[@]}" \
+  --gitleaks-ignore-path "$config" --report-format json --report-path "$work/findings.json" \
+  --log-opts="$opts" "$config") > "$log" 2>&1
 status=$?
 set -e
-cat "$log"
+show_log "$log"
 # The log without colours, read below.
 plain="$(tr -d '\000' < "$log" | sed -E 's/\x1b\[[0-9;]*m//g')"
 scanned="$(sed -nE 's/.* ([0-9]+) commits scanned.*/\1/p' <<< "$plain" | tail -n 1)"
@@ -930,6 +961,7 @@ if [[ $status -ne 0 ]] && ! grep -aqE 'leaks found: [1-9][0-9]*' <<< "$plain"; t
   fi
   exit 2
 fi
+if [[ $status -ne 0 ]]; then show_findings "$work/findings.json"; fi
 
 # Commit objects (see the header): each of the range's commits and tag objects as stored (message,
 # author, committer, tagger), each under a line naming it, through gitleaks stdin with the same
@@ -955,11 +987,11 @@ message_count="$(grep -c '^--- fork-secret-scan: ' "$messages" || true)"
 echo "Scanning the commit objects of the range (message, author, committer) and ${tags_read:-0} tag object(s): $message_count in all"
 set +e
 (cd "$config" && env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML \
-  "$gitleaks" stdin --no-banner --no-color --redact --verbose "${config_args[@]}" \
+  "$gitleaks" stdin --no-banner --no-color --redact "${config_args[@]}" \
   --gitleaks-ignore-path "$config" --report-format json --report-path "$work/messages.json" < "$messages") > "$work/messages.log" 2>&1
 mstatus=$?
 set -e
-cat "$work/messages.log"
+show_log "$work/messages.log"
 mplain="$(tr -d '\000' < "$work/messages.log" | sed -E 's/\x1b\[[0-9;]*m//g')"
 merrors="$(grep -aE '^([^[:space:]]+[[:space:]]+)?(ERR|FTL)[[:space:]]' <<< "$mplain" || true)"
 mleaks=""
