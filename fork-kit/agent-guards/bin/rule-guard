@@ -89,6 +89,13 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             `hosts.yml`; a glob or a brace by what it matches), also in text that runs on another machine (its
             output lands in this transcript). The Read tool of such a file and the Grep tool printing its lines
             (output_mode content, by its path or glob) too: decide_tool.
+  issueLabels (#1255) only for the repos in ruleGuard.issueLabels ({"owner/name": ["type:", "size:"]}; none by
+            default): `gh issue create|new` naming such a repo (`-R`, `--repo`, GH_REPO) whose `--label`/`-l` values
+            hold no label with one of its prefixes. Before it refuses, it asks gh for the repo's labels (`gh label
+            list`, at most 4 s), so the reason lists the ones to pick from. It is about tidiness, so everything it
+            cannot tell passes: no repo named, a label or an argument in a variable, arguments from xargs, `--web`,
+            `--template` and `--recover` (they bring labels of their own), help, a label list it cannot read, and a
+            prefix the repo has no label for.
 
 How it reads a command (the shell reader of capacity-pipe-guard, collecting instead of stopping): quotes,
 backslashes, comments, `&& || ; & |` and newlines; wrappers (sudo, env, timeout, nice, ...) and NAME=value before
@@ -128,7 +135,8 @@ nothing. Tests: fork-kit/agent-guards/tests/rule-guard.test.py (and fast.test.py
 import fnmatch, json, os, re, shlex, shutil, subprocess, sys
 
 NAME = 'rule-guard'
-RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead')
+RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
+         'issueLabels')
 
 
 # the built-in defaults, for a copy without the kit's lib (config.SPEC['ruleGuard'] is the same: rule-guard.test.py)
@@ -145,7 +153,7 @@ FALLBACK = {'off': [], 'upstreamRepos': [], 't3Names': ['t3'], 't3Binaries': [],
     {'words': ['vp', 'run', '-r', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
     {'words': ['vp', 'run', '--recursive', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
     {'words': ['vp', 'check'], 'scopedBy': [], 'why': 'a whole-repo check'}],
-    'testJobs': False, 'testKind': 'test', 'testMb': 768,
+    'issueLabels': {}, 'testJobs': False, 'testKind': 'test', 'testMb': 768,
     'testCommands': [{'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', 'py.test')] + [
         {'words': ['vp', 'test']}, {'words': ['bun', 'test']}, {'words': ['deno', 'test']},
         {'words': ['node', '--test']}] + [
@@ -314,6 +322,8 @@ GH_SHORT_VALUES.update({'pr.new': GH_SHORT_VALUES['pr.create'], 'issue.new': GH_
                         'release.new': GH_SHORT_VALUES['release.create'], 'secret.remove': GH_SHORT_VALUES[
                             'secret.delete'], 'variable.remove': GH_SHORT_VALUES['variable.delete']})   # gh's aliases
 GH_SHORT_ANY = 'ABFHLRTXabcdefghjlmnopqrstv'
+# issueLabels (#1255): `gh issue create` flags that open no issue here or may bring labels of their own
+ISSUE_PASS = {'--help', '-h', '--web', '-w', '--template', '-T', '--recover'}
 CURL_WRITES = ('--data', '--json', '--form', '--upload-file')   # long options (also --data-raw, --form-string, ...)
 CURL_SHORT_VALUES = 'AbcCdDeEFHKmoPQrTtuUwxXyYz'   # curl's one-letter flags that take a value (glued or the next word)
 # package scripts: `vp run NAME`, `pnpm [run] NAME`, `npm run|test`, `bun run NAME`, `yarn [run] NAME`
@@ -1389,7 +1399,7 @@ def git_config(where):
     return cfg
 
 
-_CONFIG = {}   # git_config's answers in one decide()
+_CONFIG = {}   # git_config's (and repo_labels') answers in one decide()
 
 
 def git_alias(sub, aliases, where):
@@ -1790,6 +1800,72 @@ def gh_given(args, row, flags):
             return True
         prev = '' if gh_takes_value(prev, row, shorts) else a
     return False
+
+
+def gh_flags(args, row):
+    """[(flag, its value or None)] of the gh command `row` (args: its words after the verb), as gh reads them: `--label
+    x`, `--label=x`, `-l x`, `-lx`, `-wl x`. A word that is no flag and no value is (None, word)."""
+    shorts, out, words = GH_SHORT_VALUES.get(row, GH_SHORT_ANY), [], iter(args)
+    for w in words:
+        if w == '--':
+            return out + [(None, a) for a in words]
+        if w.startswith('--'):
+            flag, eq, value = w.partition('=')
+            out.append((flag, value if eq else next(words, None) if gh_takes_value(flag, row, shorts) else None))
+        elif w.startswith('-') and len(w) > 1:
+            for n, ch in enumerate(w[1:], 2):   # one-letter flags, grouped; one with a value takes the rest
+                if ch in shorts:
+                    out.append((f'-{ch}', w[n:].removeprefix('=') or next(words, None)))
+                    break
+                out.append((f'-{ch}', None))
+        else:
+            out.append((None, w))
+    return out
+
+
+def repo_labels(repo):
+    """The names of the labels `repo` has, as gh lists them, or None when it cannot."""
+    key = ' labels ' + repo
+    if key not in _CONFIG:
+        _CONFIG[key] = None
+        try:
+            p = subprocess.run(['gh', 'label', 'list', f'--repo={repo}', '--limit', '1000', '--json', 'name'],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=4,
+                               env=dict(os.environ, GH_PROMPT_DISABLED='1', GH_NO_UPDATE_NOTIFIER='1'))
+            _CONFIG[key] = [x['name'] for x in json.loads(p.stdout)] if p.returncode == 0 else None
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            pass
+    return _CONFIG[key]
+
+
+def issue_labels_reason(args, env_repo):
+    """`gh ARGS` (in the order gh reads them): a refusal when it opens an issue in a repo of ruleGuard.issueLabels
+    without a label of each prefix that repo needs (#1255). Whatever it cannot tell passes."""
+    if args[:1] != ['issue'] or args[1:2] not in (['create'], ['new']):
+        return None
+    flags = gh_flags(args[2:], f'issue.{args[1]}')
+    if any(f in ISSUE_PASS or HID in (f or v or '') for f, v in flags):
+        return None
+    named = [v for f, v in flags if f in ('-R', '--repo')]
+    repo = named[-1] if named else env_repo
+    repo = repo_of(repo) if isinstance(repo, str) else None
+    need = next((p for r, p in SETTINGS['issueLabels'].items() if repo and r.lower() == repo.lower()), ())
+    given = ','.join(v or '' for f, v in flags if f in ('-l', '--label'))
+    if not need or HID in given:
+        return None
+    given = [name.strip(' "').lower() for name in given.split(',')]
+    missing = [p for p in need if not any(name.startswith(p.lower()) for name in given)]
+    have = (repo_labels(repo) or []) if missing else []
+    pick = {p: [name for name in have if name.lower().startswith(p.lower())] for p in missing}
+    pick = {p: names for p, names in pick.items() if names}   # no such label there: nothing to ask for
+    if not pick:
+        return None
+    return (f'Refused by {NAME}: every new issue in {repo} gets its labels when it is made '
+            f'(ruleGuard.issueLabels), and this one has no {" and no ".join(f"`{p}`" for p in pick)} label. Run the '
+            'same command again with one of each:\n'
+            + ''.join(f'  --label, one of: {", ".join(sorted(names))}\n' for names in pick.values())
+            + 'A small leftover of a review is no issue of its own: add it as a comment or a checklist item to an open '
+              'issue of the same kit.')
 
 
 def known_stdin(cmd, ctx):
@@ -2240,6 +2316,10 @@ def reasons(cmd, ctx, depth=0):
             hit = ctx.run(gh_upstream, ws, k, gh_env_repo(ws, k, cmd.env), cmd.cwd, cmd.unknown)
             if hit:
                 return fix_upstream(hit)
+        if 'issueLabels' not in OFF and SETTINGS['issueLabels'] and not any(base(w) == 'xargs' for w in ws[:k]):
+            why = ctx.run(issue_labels_reason, ws[k + 1:], gh_env_repo(ws, k, cmd.env))
+            if why:
+                return why
         return ctx.run(pr_merge_reason, ws[k + 1:], cmd, ctx) if 'prMerge' not in OFF else None
     if name in ('curl', 'wget'):
         if 'upstream' not in OFF and SETTINGS['upstreamRepos']:

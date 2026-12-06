@@ -243,6 +243,8 @@ case "$cmd" in
     elif [[ "$failed" == true ]]; then
       if url="$(gh issue create --repo "$repo" --title "$TITLE" --body-file "$body")"; then
         note="Opened $url."
+        # After the create, not in it: a repository without these labels still gets its issue (#1255).
+        gh issue edit "$url" --repo "$repo" --add-label "type:ops,size:small,area:ci" > /dev/null || note+=" Could not label it."
       else
         note="Could not open an issue."
       fi
