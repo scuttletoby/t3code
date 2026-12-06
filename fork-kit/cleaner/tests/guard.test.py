@@ -788,37 +788,80 @@ class GitFolders(GuardCase):
         self.assertDeletes(self.plan(self.tmp_cfg({'agent-*': 7})), tree, 'tmp')
 
     def test_a_folder_it_cannot_search_means_keep(self):
-        """Its own folder shut to it may hold the moved repository: keep. Another user's folder it may not enter
-        (root's /tmp/snap-private-tmp beside the repository that is gone, #1724) cannot: no git of this user can
-        reach a repository there, so it does not hide the orphan, run after run. Another user's folder it may enter
-        is still read."""
+        """Only root's folder it may not enter (/tmp/snap-private-tmp beside the repository that is gone, #1724) is
+        passed over: no git of this user can reach a repository there, so it does not hide the orphan, run after run.
+        Root's folder it may enter is read. Any other user's shut folder may hold the repository, renamed by a user
+        who shared it and shut it, or open to this user's other logins by a newer group (#1736 review): keep."""
         clone, tree = self.detached_work()
         os.rename(clone, self.path('elsewhere', 'theirs'))
         self.age(tree, 30)
         cfg = self.tmp_cfg({'agent-*': 7})
         real = os.stat
 
-        def theirs(*names):
+        def owned(uid, *names):
             def stat(path, *args, **kw):
                 st = real(path, *args, **kw)
                 if path not in [self.path('elsewhere', name) for name in names]:
                     return st
-                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid + 1, st.st_gid,
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, uid, st.st_gid,
                                        st.st_size, int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
             return mock.patch.object(self.c.facts.os, 'stat', stat)
-        with theirs('theirs'):                                      # another user's that it may enter: read
+        with owned(0, 'theirs'):                                    # root's, that it may enter: read
             self.assertKept(self.plan(cfg), tree, 'unknown parent', 'was moved or renamed')
+        os.chmod(self.path('elsewhere', 'theirs'), 0)
+        try:
+            if os.access(self.path('elsewhere', 'theirs'), os.X_OK):
+                self.skipTest('runs as root: a folder of mode 0 can still be entered')
+            with owned(os.geteuid() + 1, 'theirs'):                 # another user's, shut: it may be there
+                self.assertKept(self.plan(cfg), tree, 'could not read', 'whether its git folder')
+        finally:
+            os.chmod(self.path('elsewhere', 'theirs'), 0o700)
         shutil.rmtree(self.path('elsewhere', 'theirs'))
         locked = self.mkdir('elsewhere', 'locked', '.git')
         os.chmod(os.path.dirname(locked), 0)
         self.addCleanup(os.chmod, os.path.dirname(locked), 0o700)
         self.age(tree, 30)
-        if os.access(locked, os.R_OK):
-            self.skipTest('runs as root: a folder of mode 0 can still be read')
-        self.assertKept(self.plan(cfg), tree, 'could not read', 'whether its git folder')
-        with theirs('locked'):
+        self.assertKept(self.plan(cfg), tree, 'could not read', 'whether its git folder')     # its own, shut
+        with owned(0, 'locked'):
             for _ in range(2):                                      # the same answer when run again
                 self.assertDeletes(self.plan(cfg), tree, 'tmp')
+
+    def settle(self, *parts):
+        """The folder's mtime, a day back: a list read after it is trusted (facts.SETTLED_NS)."""
+        then = self.now - fx.DAY
+        os.utime(self.path(*parts), (then, then))
+
+    def test_the_folders_beside_are_read_once_a_run(self):
+        """#1736 review: about 60k entries in /tmp, read again for each of about 730 orphaned worktrees and again
+        before each delete, took minutes. Each entry beside the gone repository is read once a run."""
+        one, two = self.orphan('agent-1'), self.orphan('agent-2')
+        for n in range(3):
+            self.mkdir('elsewhere', f'other-{n}')
+        self.settle('elsewhere')
+        real, reads = self.c.facts._read_place, []
+
+        def read(place):
+            reads.append(place)
+            return real(place)
+        with mock.patch.object(self.c.facts, '_read_place', read):
+            code, lines = self.run_cleaner(self.tmp_cfg({'agent-*': 7}))
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.lexists(one) or os.path.lexists(two), lines)
+        beside = sorted(place for place in reads if os.path.dirname(place) == self.path('elsewhere'))
+        self.assertEqual(beside, [self.path('elsewhere', f'other-{n}') for n in range(3)])
+
+    def test_a_repository_moved_in_after_the_read_keeps_its_worktree(self):
+        """What the run read once is checked again before each answer: a repository renamed in beside the gone one
+        after that read (between the plan and the delete) is found."""
+        clone, tree = self.detached_work()
+        os.rename(clone, self.path('aside'))
+        self.age(tree, 30)
+        self.settle('elsewhere')
+        cfg = self.tmp_cfg({'agent-*': 7})
+        facts = self.facts(cfg)
+        self.assertDeletes(self.c.rules.plan(cfg, facts), tree, 'tmp')
+        os.rename(self.path('aside'), clone + '-moved')
+        self.assertKept(self.c.rules.plan(cfg, facts), tree, 'unknown parent', 'was moved or renamed')
 
     def test_fstab_is_read_with_its_escapes(self):
         tab = self.file(self.path('fstab'), '# comment\nUUID=1 / ext4 defaults 0 1\n/dev/sdb1 /mnt/my\\040drive auto noauto 0 0\n'
@@ -1039,16 +1082,20 @@ MUTATIONS = {
                                                        GitFolders, 'test_every_other_refusal_still_keeps_an_orphaned_worktree'),
     'orphan: only when provable': ('guard', 'if doubt is not None:', 'if False:', GitFolders,
                                    'test_a_worktree_whose_repository_was_moved_is_kept'),
-    'orphan: another user\'s shut folder holds no repository': ('facts', '        if _shut(place):\n            continue',
-                                                                 '        if False:\n            continue', GitFolders,
-                                                                 'test_a_folder_it_cannot_search_means_keep'),
-    'orphan: its own shut folder may': ('facts', 'st.st_uid != os.geteuid() and not os.access', 'not os.access', GitFolders,
-                                        'test_a_folder_it_cannot_search_means_keep'),
-    'orphan: another user\'s open folder is read': ('facts', ' and not os.access(folder, os.X_OK, effective_ids=True)', '',
-                                                   GitFolders, 'test_a_folder_it_cannot_search_means_keep'),
+    'orphan: root\'s shut folder holds no repository': ('facts', '    if _shut(place):\n        return {}, True',
+                                                          '    if False:\n        return {}, True', GitFolders,
+                                                          'test_a_folder_it_cannot_search_means_keep'),
+    'orphan: another user\'s shut folder may': ('facts', 'st.st_uid == 0 and not os.access', 'not os.access', GitFolders,
+                                               'test_a_folder_it_cannot_search_means_keep'),
+    'orphan: root\'s open folder is read': ('facts', ' and not os.access(folder, os.X_OK, effective_ids=True)', '',
+                                            GitFolders, 'test_a_folder_it_cannot_search_means_keep'),
+    'orphan: read once a run': ('guard', 'for repo in cfg.repos], facts.admins)', 'for repo in cfg.repos], None)',
+                                GitFolders, 'test_the_folders_beside_are_read_once_a_run'),
+    'orphan: a folder that changed is read again': ('facts', 'old[0] == stamp and old[1] - st.st_mtime_ns > SETTLED_NS', 'True',
+                                                    GitFolders, 'test_a_repository_moved_in_after_the_read_keeps_its_worktree'),
     'orphan: a moved repository': ('facts', 'if entry is not None:', 'if False:', GitFolders,
                                    'test_a_worktree_whose_repository_was_moved_is_kept'),
-    'orphan: the configured folders': ('facts', 'for parent in [there, *sorted(set(roots))]:', 'for parent in [there]:',
+    'orphan: the configured folders': ('facts', 'folders = [there, *sorted(set(roots) - {there})]', 'folders = [there]',
                                        GitFolders, 'test_a_repository_moved_into_a_configured_folder_keeps_its_worktree'),
     'orphan: a drive in fstab': ('facts', 'if point not in mounts.points and inside(gone, point):', 'if False:', GitFolders,
                                  'test_a_drive_that_is_not_mounted_now_keeps_the_worktree'),
