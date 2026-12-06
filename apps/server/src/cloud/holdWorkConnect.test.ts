@@ -82,6 +82,7 @@ describe("holdWorkConnect", () => {
         Effect.flip(cloudLink.updateLiveActivityPreference(true)),
         Effect.flip(cloudLink.answerHealthRequest(undefined as never)),
         Effect.flip(cloudLink.mintCredential(undefined as never)),
+        Effect.flip(cloudLink.linkFromHostRequest(ORIGIN, undefined as never)),
       ]);
       for (const error of refused) {
         expect(error).toEqual(HoldWorkConnect.heldConnectRefusal());
