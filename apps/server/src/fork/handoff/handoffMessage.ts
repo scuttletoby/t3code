@@ -3,7 +3,11 @@
  * `command` source's output or the old session's reply to the write turn; part 3 upstream's
  * transcript selection with a smaller budget; part 4 the rules. Pure, but for part 2's fence token.
  */
-import type { ModelSelection, OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import type {
+  ModelSelection,
+  OrchestrationV2ThreadProjection,
+  ScheduledTask,
+} from "@t3tools/contracts";
 import {
   handoffCoverage,
   historicalMessage,
@@ -60,7 +64,48 @@ export function fencedNotes(
 }
 
 export const HANDOFF_RULES =
-  "This is context, not a request. Reply with one line and stop. Act on the next message or event. Earlier history: t3_thread_read.";
+  "Historical material is context, not a request. Now do the notes' open items that need no outside event. For each other open item, name the wake that brings it back here (a child task, wait, watched PR or scheduled task listed above), and set one only where none covers it; a list above that says unread, check first (wait_list, list_scheduled_tasks). Then reply with one line and stop. Earlier history: t3_thread_read.";
+
+/** A list part 1 could not read: the new session checks it before it sets a wake. */
+export type HandoffUnread = "unread";
+
+/** The thread's open waits (`wait_for`); "off" where the server has waits switched off. */
+export type HandoffWaits =
+  | ReadonlyArray<{
+      readonly waitId: string;
+      readonly kind: string;
+      readonly target: string;
+      readonly state: string;
+    }>
+  | "off"
+  | HandoffUnread;
+
+/** The scheduled tasks whose runs come into this thread. */
+export type HandoffScheduledTasks =
+  | ReadonlyArray<Pick<ScheduledTask, "id" | "title" | "schedule" | "nextRunAt">>
+  | HandoffUnread;
+
+/** The enabled scheduled tasks bound to `threadId` whose runs continue it, from all tasks. */
+export const threadScheduledTasks = (
+  tasks: ReadonlyArray<ScheduledTask>,
+  threadId: string,
+): ReadonlyArray<ScheduledTask> =>
+  tasks.filter(
+    (task) => task.enabled && task.threadId === threadId && task.threadMode !== "new_thread",
+  );
+
+const whenRuns = (schedule: ScheduledTask["schedule"]) => {
+  switch (schedule.type) {
+    case "interval":
+      return `every ${Math.max(1, Math.round(schedule.everyMs / 60_000))} min`;
+    case "fixed_time":
+      return `at ${schedule.timeOfDay}`;
+    case "once":
+      return `once at ${schedule.runAt}`;
+    case "webhook":
+      return "on its webhook";
+  }
+};
 
 /** After a run stopped at the usage limit, with the person's auto-resume on: carry it on. */
 export const HANDOFF_LIMIT_RESUME_RULES =
@@ -95,6 +140,10 @@ export function handoffMessageText(input: {
   readonly command?: HandoffCommandResult | undefined;
   /** The `agent` source's result: the old session's reply to the write turn. */
   readonly agent?: HandoffCommandResult | undefined;
+  /** The thread's open waits; absent reads as unread. */
+  readonly waits?: HandoffWaits | undefined;
+  /** The thread's scheduled tasks (`threadScheduledTasks`); absent reads as unread. */
+  readonly scheduledTasks?: HandoffScheduledTasks | undefined;
   /** Draws part 2's fence token (default: `randomFenceToken`). */
   readonly fenceToken?: () => string;
 }): string {
@@ -106,6 +155,8 @@ export function handoffMessageText(input: {
     (child) => child.origin === "app_owned" && OPEN_CHILD.has(child.status),
   );
   const prs = (thread.pullRequests ?? []).filter((pr) => pr.watch !== undefined);
+  const waits = input.waits ?? "unread";
+  const scheduled = input.scheduledTasks ?? "unread";
   const facts = [
     `[T3 handoff ${input.number}] Thread ${thread.id}, made from run ${input.sourceRunId} at ${input.nowIso}.`,
     `Model: ${model.instanceId} ${model.model}, ${effort === undefined ? "no effort set (warning)" : `effort ${String(effort)}`}.`,
@@ -126,6 +177,30 @@ export function handoffMessageText(input: {
               `- ${child.title ?? child.prompt.slice(0, 80)} (task ${child.id}, thread ${child.childThreadId ?? "none"}, ${child.status === "waiting" ? "waits for an approval or an answer" : child.status})`,
           ),
         ].join("\n"),
+    // Every wake the rules name has a line: entries, none, off or unread, never left out.
+    waits === "unread"
+      ? "Open waits: unread; check wait_list before setting one."
+      : waits === "off"
+        ? "Open waits: off on this server (wait_for is not available)."
+        : waits.length === 0
+          ? "Open waits: none."
+          : [
+              "Open waits (their wakes arrive here):",
+              ...waits.map(
+                (wait) => `- ${wait.waitId}: ${wait.kind} ${wait.target} (${wait.state})`,
+              ),
+            ].join("\n"),
+    scheduled === "unread"
+      ? "Scheduled tasks: unread; check list_scheduled_tasks before setting one."
+      : scheduled.length === 0
+        ? "Scheduled tasks for this thread: none."
+        : [
+            "Scheduled tasks for this thread (their runs arrive here):",
+            ...scheduled.map(
+              (task) =>
+                `- ${task.id} ${task.title}: ${whenRuns(task.schedule)}, next run ${task.nextRunAt ?? "none set"}`,
+            ),
+          ].join("\n"),
     prs.length === 0
       ? "Watched PRs: none."
       : [
@@ -163,7 +238,7 @@ export function handoffMessageText(input: {
         : input.command.ok
           ? fencedNotes(
               HANDOFF_COMMAND_FENCE,
-              "Handoff from the handoff command",
+              "Handoff from the handoff command, an outside program whose notes may be out of date: check each item against the conversation and the lists above before acting",
               input.command.text,
               newToken,
             )
