@@ -90,6 +90,7 @@ import {
   HANDOFF_LIMIT_WAIT_RULES,
   HANDOFF_RULES,
 } from "./handoffMessage.ts";
+import { HANDOFF_NOT_SENT_TITLE } from "./handoffDispatch.ts";
 import { HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
 import { RELAY_COMPLETION_HOLD_MS } from "./handoffShell.ts";
 import {
@@ -247,7 +248,7 @@ const harness = (state: {
    * The server just started: its active threads list the test thread, last touched this long
    * before the start. None: the list is empty.
    */
-  restart?: { readonly touchedAgoMs: number };
+  restart?: { readonly touchedAgoMs: number; readonly settled?: boolean };
 }) =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW_MS);
@@ -381,7 +382,7 @@ const harness = (state: {
                     title: state.data.thread.title,
                     lineage: state.data.thread.lineage,
                     settledOverride: null,
-                    settledAt: null,
+                    settledAt: state.restart.settled === true ? at() : null,
                     snoozedUntil: null,
                     updatedAt: at(-state.restart.touchedAgoMs),
                   } satisfies ProjectionStore.ActiveThreadListEntry,
@@ -427,20 +428,26 @@ const harness = (state: {
             return state.data.thread;
           }),
         getThreadRecords: (_threadId, fields, options) =>
-          Effect.sync(() => {
+          Effect.suspend(() => {
             reads.count++;
-            if (state.runsUnread === true && (fields as ReadonlyArray<string>).includes("runs"))
-              throw new Error("database is locked");
+            if (state.runsUnread === true && (fields as ReadonlyArray<string>).includes("runs")) {
+              return new ProjectionStore.ProjectionStoreReadError({
+                threadId,
+                cause: "database is locked",
+              });
+            }
             if ((fields as ReadonlyArray<string>).includes("attempts")) reads.text++;
             const runIds = options?.turnItemRunIds as ReadonlyArray<string> | undefined;
-            return runIds === undefined
-              ? state.data
-              : {
-                  ...state.data,
-                  turnItems: state.data.turnItems.filter(
-                    (item) => item.runId !== null && runIds.includes(item.runId),
-                  ),
-                };
+            return Effect.succeed(
+              runIds === undefined
+                ? state.data
+                : {
+                    ...state.data,
+                    turnItems: state.data.turnItems.filter(
+                      (item) => item.runId !== null && runIds.includes(item.runId),
+                    ),
+                  },
+            );
           }),
       }),
       Layer.mock(ServerSettings.ServerSettingsService)({
@@ -4167,6 +4174,7 @@ describe("HandoffService: background work past the hard line (#877)", () => {
         data: working(sized(usedTokens), kind),
         settings: { ...on, source: "none" } as Partial<HandoffSettings>,
         session: { busy: true, ended: 0 } as { busy: boolean; ended: number; stuck?: boolean },
+        runsUnread: false,
       };
       const started = yield* harness(state);
       yield* Queue.offer(started.events, runUpdated(run()));
@@ -4296,6 +4304,107 @@ describe("HandoffService: background work past the hard line (#877)", () => {
     }),
   );
 
+  it.effect("an agent's handoff_now ends work only the refusal shows, as a size handoff does", () =>
+    Effect.gen(function* () {
+      const { state, sent, request } = yield* endedTurn(null, 100_000);
+      state.data = working(sized(160_000), null);
+      expect(yield* request()).toEqual({ kind: "started" });
+      yield* turns;
+      yield* pass(HANDOFF_AGENT_WAIT_MS + 2 * MINUTE_MS);
+      expect(messages(sent)).toHaveLength(1);
+      expect(messages(sent)[0]?.text).toContain("background work T3 has no name for");
+      expect(state.session.ended).toBe(1);
+    }),
+  );
+
+  it.effect.each(["gives up", "is superseded"] as const)(
+    "work ended for a handoff that %s is not named by the next turn's handoff",
+    (then) =>
+      Effect.gen(function* () {
+        const { state, events, sent } = yield* endedTurn("command");
+        state.session.stuck = true;
+        yield* pass(HANDOFF_COMMAND_WAIT_MS + 2 * MINUTE_MS);
+        expect([sent.length, state.session.ended]).toEqual([0, 1]);
+        state.data = working(state.data, null);
+        if (then === "gives up") yield* pass(HANDOFF_AGENT_WAIT_MS + MINUTE_MS);
+        state.session.stuck = false;
+        const second = run({ id: RunId.make("run-2"), ordinal: 2 });
+        state.data = { ...state.data, runs: [...state.data.runs, second] };
+        yield* Queue.offer(events, runUpdated(second));
+        yield* turns;
+        yield* pass(HANDOFF_SETTLE_MS);
+        expect(messages(sent).map((message) => message.messageId)).toEqual([
+          `handoff:${threadId}:run-2`,
+        ]);
+        expect(messages(sent)[0]?.text).not.toContain("No longer waited for");
+      }),
+  );
+
+  it.effect.each(["archivedAt", "deletedAt"] as const)(
+    "a refused send after the notes turn is not tried again once the thread has %s, with no notice",
+    (gone) =>
+      Effect.gen(function* () {
+        const { state, sent, refused, ended } = yield* endedTurn(null);
+        state.settings = on;
+        yield* pass(HANDOFF_SETTLE_MS + 2 * MINUTE_MS);
+        expect([writes(sent).length, messages(sent).length]).toEqual([1, 0]);
+        const tries = refused.count;
+        expect(tries).toBeGreaterThan(0);
+        state.data = { ...state.data, thread: { ...state.data.thread, [gone]: at() } };
+        yield* pass(HANDOFF_AGENT_WAIT_MS + 2 * MINUTE_MS);
+        expect(refused.count).toBe(tries);
+        expect(ended.get("HandoffService.finishWrite")).toBe(1);
+        expect(ended.get("HandoffDispatch.noticeNotSent")).toBeUndefined();
+      }),
+  );
+
+  it.effect("a failed read does not end the handoff: it is read again a minute later", () =>
+    Effect.gen(function* () {
+      const { state, sent } = yield* endedTurn(null);
+      state.session.busy = false;
+      state.runsUnread = true;
+      yield* pass(3 * MINUTE_MS);
+      expect(sent).toEqual([]);
+      state.runsUnread = false;
+      yield* pass(MINUTE_MS + HANDOFF_SETTLE_MS);
+      expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+    }),
+  );
+
+  it.effect("a failed handoff run reported twice is tried again by one follow-up", () =>
+    Effect.gen(function* () {
+      const failed = run({
+        id: RunId.make("run-2"),
+        ordinal: 2,
+        userMessageId: handoffMessageId,
+        status: "failed",
+      });
+      const data = sized(160_000);
+      const state = {
+        data: {
+          ...data,
+          runs: [run(), failed],
+          messages: [{ ...data.messages[0]!, id: handoffMessageId, text: "[T3 handoff 1]" }],
+        },
+        settings: on,
+        session: { busy: true, ended: 0 },
+      };
+      const { sent, ended, events } = yield* harness(state);
+      const tries = () => ended.get("HandoffDispatch.dispatch") ?? 0;
+      yield* Queue.offer(events, runUpdated(failed));
+      yield* Queue.offer(events, runUpdated(failed));
+      yield* turns;
+      const before = tries();
+      yield* pass(MINUTE_MS);
+      expect(tries() - before).toBe(1);
+      state.session.busy = false;
+      yield* pass(MINUTE_MS);
+      expect(messages(sent).map((message) => message.messageId)).toEqual([
+        `${handoffMessageId}:retry1`,
+      ]);
+    }),
+  );
+
   it.effect("a restart after the cut short turn hands off without a new turn end", () =>
     Effect.gen(function* () {
       const { sent } = yield* harness({
@@ -4344,6 +4453,130 @@ describe("HandoffService: the idle timer after a restart (#877)", () => {
         yield* TestClock.adjust(MINUTE_MS);
         yield* settle;
         expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
+
+  /** `data` whose last run is the notes turn of run-1, ended `status` `endedAgoMs` ago. */
+  const withNotes = (
+    data: OrchestrationV2ThreadProjection,
+    endedAgoMs: number,
+    status: OrchestrationV2Run["status"] = "completed",
+  ): OrchestrationV2ThreadProjection => {
+    const notes = run({
+      id: RunId.make("write-2"),
+      ordinal: 2,
+      userMessageId: MessageId.make(handoffWriteIds(threadId, runId, { fallback: true }).messageId),
+      status,
+      requestedAt: at(-endedAgoMs - MINUTE_MS),
+      startedAt: at(-endedAgoMs - MINUTE_MS),
+      completedAt: at(-endedAgoMs),
+    });
+    return {
+      ...data,
+      runs: [...data.runs, notes],
+      turnItems: [
+        turnItem(notes.id, 1, {
+          type: "user_message",
+          messageId: notes.userMessageId,
+          text: "Write it.",
+        }),
+        turnItem(notes.id, 2, { type: "assistant_message", text: WRITTEN }),
+      ],
+    };
+  };
+  const HOUR_MS = 60 * MINUTE_MS;
+
+  it.effect.each([
+    { name: "a second", endedAgoMs: 1000, status: "completed" },
+    { name: "40 minutes (a wait for work)", endedAgoMs: 40 * MINUTE_MS, status: "completed" },
+    { name: "20 hours (a server that was down)", endedAgoMs: 20 * HOUR_MS, status: "completed" },
+    { name: "a minute, failed,", endedAgoMs: MINUTE_MS, status: "failed" },
+  ] as const)(
+    "a restart $name after the notes turn sends its handoff, once",
+    ({ endedAgoMs, status }) =>
+      Effect.gen(function* () {
+        const state = {
+          data: withNotes(projection({ usedTokens: 160_000 }), endedAgoMs, status),
+          settings: on,
+          restart: { touchedAgoMs: endedAgoMs },
+        };
+        const { sent, emit } = yield* restarted(state);
+        yield* emit(null, "finishWrite", 1);
+        expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+        if (status === "completed") expect(messages(sent)[0]?.text).toContain("Goal: ship X.");
+        expect(writes(sent)).toEqual([]);
+        yield* TestClock.adjust(HOUR_MS);
+        expect(messages(sent)).toHaveLength(1);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
+
+  it.effect.each([
+    {
+      name: "the handoff went out before it",
+      after: run({ id: RunId.make("run-3"), ordinal: 3, userMessageId: handoffMessageId }),
+    },
+    {
+      name: "the queued handoff was cancelled for a message since taken back",
+      after: run({
+        id: RunId.make("run-3"),
+        ordinal: 3,
+        userMessageId: handoffMessageId,
+        status: "cancelled",
+        startedAt: null,
+      }),
+    },
+    { name: "the thread moved on", after: run({ id: RunId.make("run-3"), ordinal: 3 }) },
+    { name: "the notes turn ended over a day ago", endedAgoMs: 25 * HOUR_MS, notices: 1 },
+    {
+      name: "the notes turn ended over a day ago and its notice is there",
+      endedAgoMs: 25 * HOUR_MS,
+      noticed: true,
+    },
+    { name: "the notes turn ended over a week ago", endedAgoMs: 8 * 24 * HOUR_MS },
+    { name: "a person stopped the notes turn", status: "interrupted" },
+    { name: "the thread was settled hours ago", endedAgoMs: 3 * HOUR_MS, settled: true },
+  ] as ReadonlyArray<{
+    readonly name: string;
+    readonly after?: OrchestrationV2Run;
+    readonly endedAgoMs?: number;
+    readonly status?: OrchestrationV2Run["status"];
+    readonly settled?: boolean;
+    readonly noticed?: boolean;
+    /** "Handoff not sent" notices written (none: 0). */
+    readonly notices?: number;
+  }>)(
+    "a restart after the notes turn sends nothing when $name",
+    ({ after, endedAgoMs = 10 * MINUTE_MS, status, settled = false, noticed, notices }) =>
+      Effect.gen(function* () {
+        const data = withNotes(projection({ usedTokens: 160_000 }), endedAgoMs, status);
+        const { sent, ended } = yield* restarted({
+          data: {
+            ...data,
+            runs: [...data.runs, ...(after === undefined ? [] : [after])],
+            turnItems: [
+              ...data.turnItems,
+              ...(noticed === true
+                ? [
+                    {
+                      ...turnItem(runId, 9, { type: "assistant_message", text: "unused" }),
+                      type: "system_notice",
+                      title: HANDOFF_NOT_SENT_TITLE,
+                      level: "warning",
+                      message: "Handoff not sent: T3 refused it.",
+                    } as unknown as OrchestrationV2ThreadProjection["turnItems"][number],
+                  ]
+                : []),
+            ],
+          },
+          settings: on,
+          restart: { touchedAgoMs: Math.min(endedAgoMs, 26 * HOUR_MS), settled },
+        });
+        yield* TestClock.adjust(HOUR_MS);
+        yield* settle;
+        expect(sent).toEqual([]);
+        expect(ended.get("HandoffDispatch.noticeNotSent")).toBe(notices);
       }),
     SHORT_TIMEOUT_MS,
   );
@@ -4437,11 +4670,13 @@ describe("HandoffService: the idle timer after a restart (#877)", () => {
   );
 
   it.effect.each([
-    { name: "last touched over an hour before the start", settings: on, touchedAgoMs: 61 },
-    { name: "with handoff off (the default)", settings: {}, touchedAgoMs: 1 },
+    // Its runs only, for notes a restart left unsent.
+    { name: "last touched over an hour before", settings: on, touchedAgoMs: 61, reads: 1 },
+    { name: "last touched over a week before", settings: on, touchedAgoMs: 10_081, reads: 0 },
+    { name: "with handoff off (the default)", settings: {}, touchedAgoMs: 1, reads: 0 },
   ])(
-    "a thread $name is not read",
-    ({ settings, touchedAgoMs }) =>
+    "a thread $name the start is read $reads times",
+    ({ settings, touchedAgoMs, reads: expected }) =>
       Effect.gen(function* () {
         const state = {
           data: projection({ usedTokens: 100_000, cacheExpiresInMs: 10 * MINUTE_MS }),
@@ -4450,7 +4685,7 @@ describe("HandoffService: the idle timer after a restart (#877)", () => {
         };
         const { sent, reads } = yield* restarted(state);
         yield* TestClock.adjust(30 * MINUTE_MS);
-        expect(reads).toMatchObject({ count: 0, thread: 0 });
+        expect(reads).toMatchObject({ count: expected, thread: 0 });
         expect(sent).toEqual([]);
       }),
     SHORT_TIMEOUT_MS,

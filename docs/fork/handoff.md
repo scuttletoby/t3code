@@ -364,7 +364,11 @@ checks twice more around the send:
 - **Never silent.** A handoff (or write turn) that is dropped right before or cancelled right after
   logs a warning and writes a `system_notice` "Handoff not sent" on the thread (on the cancelled
   run, or on the thread's latest run for a drop), which the thread and `t3_thread_read` show. Its
-  id is fixed per handoff message, so a repeat replaces it.
+  id is fixed per handoff message, so a repeat replaces it. A repeat of a handoff that already went
+  out, and one whose thread was archived or deleted meanwhile, is only logged.
+- **One at a time.** A thread's sends run one after the other, each from its check to its dispatch, so
+  two triggers at once make one handoff, also after a refusal (each try then has a command id of its
+  own). No wait between two tries holds the others up.
 
 A message from the person or a child result that lands first always wins, and nothing of theirs is
 lost. The send and the cancel are one step that a late event or a shutdown cannot cut in half. One
@@ -395,7 +399,9 @@ moves the thread on:
 
 When the orchestrator refuses a send (the session can have work T3 has no row for, such as a wakeup
 it set itself), the service tries again each minute. After 30 minutes a size handoff ends that work
-too; one that is still refused leaves a "Handoff not sent" notice on the thread.
+too; one that is still refused leaves a "Handoff not sent" notice on the thread. An agent's
+`handoff_now` on a thread at the size backstop is a size handoff here too. A read of the thread that
+fails is tried again each minute as well, for 30 tries.
 
 ## The message
 
@@ -501,6 +507,12 @@ The new session's first message has these parts:
        latest run: a late update of the source run (a child settling, say), or a restart while
        it runs, starts a new loop, and that loop carries the write turn on to its handoff, with the
        same ids. A write turn that did not stop even after T3's stop sends its handoff when it ends.
+       A restart after the write turn ended but before its handoff went out (it waited for a slot or
+       for background work, or was refused) is found at the start: a thread whose last run is still
+       that write turn goes on to its handoff if the write turn ended within 24 hours. An older one, up
+       to a week, gets one "Handoff not sent" notice instead. A thread that is archived, moved on to a
+       newer run, or is settled and was last touched over an hour before the start is left alone. The
+       handoff then does not name background work T3 ended just before the restart.
        A restart that cuts the write turn short ends it `cancelled`, and upstream continues it in a
        new run (`restartContinuationOfRunId`, with upstream's own "continue" prompt; a
        continuation that fails before it starts is continued again, up to 3 in a row). T3 takes
