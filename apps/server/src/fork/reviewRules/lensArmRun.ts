@@ -29,6 +29,7 @@ import {
   type HeadCheckWorld,
   type HeadChecksDone,
 } from "./lensArmRerun.ts";
+import { type NoLensRepo, noLensRepoMessage } from "./lensRepo.ts";
 import { sameLogin } from "./lensStart.ts";
 import { planRoundStep, roundCiOf } from "./roundStep.ts";
 import {
@@ -57,6 +58,8 @@ export interface LensArmWorld extends HeadCheckWorld {
   readonly rules: EffectiveReviewRules;
   /** owner/name of the calling thread's project; null: it has none. */
   readonly repo: string | null;
+  /** With `repo` null: why (the lookup's answer, for the refusal). */
+  readonly noRepo?: NoLensRepo;
   readonly readPull: (number: number) => Effect.Effect<PullRead | null, LensReadError>;
   /** A file's text at a ref; null: there is no such file. */
   readonly readFile: (ref: string, path: string) => Effect.Effect<string | null, LensReadError>;
@@ -514,7 +517,7 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
   if (world.repo === null) {
     return result("refused", {
       code: "repo",
-      next: "Nothing armed: this thread's project has no GitHub repository lens_arm can read.",
+      next: `Nothing armed: ${noLensRepoMessage("lens_arm", "read", world.noRepo)}.`,
     });
   }
   if (yield* world.callerDelegated) {
