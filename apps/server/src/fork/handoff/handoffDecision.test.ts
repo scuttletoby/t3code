@@ -196,6 +196,8 @@ describe("handoffSizeGuard: a tool call in a turn past the size backstop", () =>
     expect(hardLine).toBe(155_000);
     expect(handoffHardLine(undefined, 12_000)).toBeUndefined();
     expect(handoffHardLine(167_000, 0)).toBeUndefined();
+    // Settings and policies from before the field hold no margin: the default applies.
+    expect(handoffHardLine(167_000, undefined)).toBe(155_000);
     expect(handoffHardLine(Number.NaN, 12_000)).toBeUndefined();
   });
 

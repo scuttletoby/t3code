@@ -3,7 +3,12 @@
  * handoff service, a later PR) reads the facts; the same facts always give the same answer, so a
  * second call for the same run is harmless. Nothing here sends or changes anything.
  */
-import { HANDOFF_MIN_TOKENS, type HandoffMode, type HandoffSource } from "@t3tools/contracts";
+import {
+  HANDOFF_MIN_TOKENS,
+  HANDOFF_REFUSE_MARGIN_TOKENS,
+  type HandoffMode,
+  type HandoffSource,
+} from "@t3tools/contracts";
 
 /**
  * The agent writes its handoff in the warm cache, so it starts earlier than a command. `none` keeps
@@ -69,7 +74,7 @@ export interface HandoffFacts {
   readonly usedTokens?: number | undefined;
   /** Claude's auto-compact point (the provider turn's `autoCompactThreshold`); absent when unknown. */
   readonly compactAtTokens?: number | undefined;
-  /** The settings' `refuseMarginTokens`; with `compactAtTokens` it sets {@link handoffHardLine}. */
+  /** The settings' `refuseMarginTokens` (absent: the default); with `compactAtTokens` it sets {@link handoffHardLine}. */
   readonly refuseMarginTokens?: number | undefined;
   /**
    * The current session's size at its start (its handoff run's first reading); absent for a
@@ -211,14 +216,14 @@ export function handoffAtTurnEnd(facts: Omit<HandoffFacts, "trigger">): HandoffD
 /**
  * Claude's auto-compact point less the margin: past it a turn's tool calls are refused and the
  * session's own background work no longer holds a size handoff. Absent when Claude reports no
- * compact point or the margin is 0 (never refuse).
+ * compact point or the margin is 0 (never refuse). A margin not set is the default one.
  */
 export function handoffHardLine(
   compactAtTokens: number | undefined,
-  refuseMarginTokens: number | undefined,
+  refuseMarginTokens: number = HANDOFF_REFUSE_MARGIN_TOKENS,
 ): number | undefined {
   if (compactAtTokens === undefined || !Number.isFinite(compactAtTokens)) return undefined;
-  if (refuseMarginTokens === undefined || !(refuseMarginTokens > 0)) return undefined;
+  if (!(refuseMarginTokens > 0)) return undefined;
   return compactAtTokens - refuseMarginTokens;
 }
 

@@ -570,7 +570,7 @@ export const make = Effect.gen(function* () {
    * ones it goes past. The write turn's and the send's own checks use it, so what the decision went
    * past does not drop them.
    */
-  const sizeHolds = (records: HandoffRecords, refuseMarginTokens: number) => {
+  const sizeHolds = (records: HandoffRecords, refuseMarginTokens: number | undefined) => {
     const facts = handoffThreadFacts(records);
     const hardLine = handoffHardLine(facts.compactAtTokens, refuseMarginTokens);
     const used = facts.usedTokens ?? 0;
