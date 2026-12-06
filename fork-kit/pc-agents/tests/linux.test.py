@@ -15,7 +15,8 @@ from fake_distro import CONFIG, LINUX_CONFIG, SHA1, Case, cli, k  # noqa: E402
 
 UNITS = 'enable --now t3code-agents.service pc-agents-walls.timer pc-agents-update.timer'
 # The sandbox lines that differ between the two kinds; every other line is the same on both
-PER_PLATFORM = ('ProtectHome=', 'ReadWritePaths=', 'BindPaths=', 'BindReadOnlyPaths=', 'InaccessiblePaths=')
+PER_PLATFORM = ('ProtectHome=', 'ReadWritePaths=', 'BindPaths=', 'BindReadOnlyPaths=', 'InaccessiblePaths=',
+                'TemporaryFileSystem=')
 HELPER = '/usr/local/sbin/agent-helper'
 
 
