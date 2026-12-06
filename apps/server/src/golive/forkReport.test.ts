@@ -17,12 +17,18 @@ import {
   forkFeaturesWhere,
   ForkProjectOverrideFields,
   type ManagedPolicyDocument,
+  ProjectId,
+  ServerSettings,
 } from "@t3tools/contracts";
+import { managedPolicyPath } from "@t3tools/shared/managedPolicyFile";
 import * as NetService from "@t3tools/shared/Net";
+import { resolveProjectScripts, settleProjectScript } from "@t3tools/shared/projectScripts";
+import { resolveProjectSettings, resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
 import { vi } from "vite-plus/test";
@@ -1259,6 +1265,66 @@ describe("__fork-report settings", () => {
     expect(report.settings.parseWarning).toBeNull();
     expect(report.fork.featuresOn).toEqual([]);
     expect(report.fork.featuresWhere).toEqual({});
+  });
+
+  // What the same kit writes into every clone (ALWAYS_OFF in its rehearse.py; keep the two alike): a
+  // rehearsal's held server still settles threads and cleans up, on the live worktree paths. If this
+  // fails, a rehearsal can run a settle script or remove a worktree there: change the kit too.
+  it("leaves no settle script, worktree cleanup, role handoff or assistant with the go-live kit's values", () => {
+    const script = {
+      id: "down",
+      name: "Tear down",
+      command: "x",
+      icon: "play" as const,
+      runOnWorktreeCreate: false,
+      runOnSettle: true,
+    };
+    const inProject = {
+      handoff: { mode: "off", roles: "off" },
+      defaultProjectScripts: [],
+      sidebarAutoSettleAfterDays: null,
+      sidebarAutoSettleOnMerge: false,
+      worktreeCleanup: { mode: "off" },
+    };
+    const file = {
+      ...inProject,
+      assistant: { enabled: false },
+      projectSettingsFolded: true,
+      storageCleanup: {
+        worktreeAfterDays: null,
+        worktreeSettledAfterDays: null,
+        worktreeOnMerge: false,
+        worktreeOnDelete: false,
+        worktreeUnchanged: false,
+        browserArtifactsAfterDays: null,
+        logsAfterDays: null,
+      },
+      // Not the kit's: a script saved by an older build, which a folded file no longer reads.
+      projectScriptOverrides: { "project-1": [script] },
+      projectSettingsOverrides: { "project-2": inProject },
+    };
+    expect(settingsReport(file, { raw: true }).settings.parseWarning).toBeNull();
+
+    const settings = Schema.decodeUnknownSync(ServerSettings)(file);
+    expect(settings.assistant.enabled).toBe(false);
+    for (const id of ["project-1", "project-2", "project-3"].map((id) => ProjectId.make(id))) {
+      expect(settleProjectScript(resolveProjectScripts(settings, { id, scripts: [script] }))).toBe(
+        null,
+      );
+      expect(resolveWorktreeCleanup(settings, id)).toMatchObject({
+        worktreeAfterDays: null,
+        worktreeSettledAfterDays: null,
+        worktreeOnMerge: false,
+        worktreeOnDelete: false,
+        worktreeUnchanged: false,
+      });
+      const project = resolveProjectSettings(settings, id).settings;
+      expect(project.handoff).toMatchObject({ mode: "off", roles: "off" });
+      expect(project.sidebarAutoSettleAfterDays).toBeNull();
+      expect(project.sidebarAutoSettleOnMerge).toBe(false);
+    }
+    // Where the kit looks for locks, which win over these values (POLICY_FILE).
+    expect(managedPolicyPath("linux")).toBe("/etc/t3code/policy.json");
   });
 
   it("reads each project's override of every counted feature a project can set", () => {
