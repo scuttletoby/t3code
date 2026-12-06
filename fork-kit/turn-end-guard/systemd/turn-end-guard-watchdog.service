@@ -1,0 +1,13 @@
+# turn-end-guard kit: written by turn-end-guard-install. Do not edit: run the installer again.
+[Unit]
+Description=turn-end-guard watchdog: wake a registered thread whose wait ended after its turn (fork-kit/turn-end-guard)
+# runs the release in use; without one (an uninstall half-way) it does nothing
+ConditionPathExists=/usr/local/libexec/turn-end-guard/current/bin/turn-end-guard
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/turn-end-guard/current/bin/turn-end-guard watchdog
+# the wait list command of each project (10 s at most) and one T3 call per thread to wake (120 s at most)
+TimeoutStartSec=5min
+# files it makes are this user's only
+UMask=0077
