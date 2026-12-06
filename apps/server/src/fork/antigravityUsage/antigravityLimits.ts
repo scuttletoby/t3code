@@ -241,13 +241,15 @@ export const makeAntigravityLimits = Effect.fn("ForkAntigravityLimits.make")(fun
       Effect.tap(() => onDemand.pipe(Effect.forkIn(scope))),
       Effect.flatMap(overlay),
     ),
-    // After a usage-limit turn: upstream's own refresh, then a run unless one ran a minute ago.
-    refreshUsage: (base.refreshUsage ?? Effect.void).pipe(
-      Effect.andThen(policy.enabled),
-      Effect.flatMap((enabled) =>
-        enabled ? permit.withPermits(1)(runIfDue(ON_DEMAND_GAP_MS)) : Effect.void,
+    // After a usage-limit turn or a user's own refresh (`fresh`, which only upstream's read acts
+    // on): upstream's own refresh, then a run unless one ran a minute ago.
+    refreshUsage: (options) =>
+      (base.refreshUsage?.(options) ?? Effect.void).pipe(
+        Effect.andThen(policy.enabled),
+        Effect.flatMap((enabled) =>
+          enabled ? permit.withPermits(1)(runIfDue(ON_DEMAND_GAP_MS)) : Effect.void,
+        ),
       ),
-    ),
     streamChanges: Stream.merge(
       base.streamChanges,
       Stream.fromPubSub(changes).pipe(Stream.mapEffect(() => base.getSnapshot)),
