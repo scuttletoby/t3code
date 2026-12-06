@@ -439,10 +439,50 @@ function pinLinksOk(raw: unknown, problems: string[]): void {
     problems.push("pin_only.links has a glob written twice");
 }
 
-/** review_config._pin_only: at least one lens, each declared, each lens once as the gate reads names; links optional. */
-function pinOnlyOk(raw: unknown, declared: ReadonlySet<string>, problems: string[]): void {
-  if (!keysOk(raw, ["lenses", "links"], "pin_only", problems, ["links"])) return;
+/** review_config._pin_replaces: a list of rule names, each once, each in `rules`, none the catch-all rule. */
+function pinReplacesOk(
+  raw: unknown,
+  rawRules: unknown,
+  rules: ReadonlyArray<Rule>,
+  problems: string[],
+): void {
+  if (!Array.isArray(raw)) {
+    problems.push(`pin_only.replaces is ${show(raw)}: must be a list of rule names ([] = no rule)`);
+    return;
+  }
+  const written = new Set<unknown>(
+    (Array.isArray(rawRules) ? rawRules : []).map((r: unknown) => (isRecord(r) ? r.name : null)),
+  );
+  const every = new Set(rules.filter((r) => r.paths.every(matchesEveryPath)).map((r) => r.name));
+  const seen = new Set<string>();
+  for (const n of raw) {
+    if (!isText(n)) problems.push(`pin_only.replaces: ${show(n)} must be a rule name`);
+    else if (!written.has(n))
+      problems.push(`pin_only.replaces: ${JSON.stringify(n)} is no rule in rules`);
+    else if (every.has(n))
+      problems.push(
+        `pin_only.replaces: ${JSON.stringify(n)} is the catch-all rule, which already gives way`,
+      );
+    else if (seen.has(n)) problems.push(`pin_only.replaces: ${JSON.stringify(n)} is written twice`);
+    else seen.add(n);
+  }
+}
+
+/**
+ * review_config._pin_only: at least one lens, each declared, each lens once as the gate reads names; links and replaces
+ * optional.
+ */
+function pinOnlyOk(
+  raw: unknown,
+  declared: ReadonlySet<string>,
+  rawRules: unknown,
+  rules: ReadonlyArray<Rule>,
+  problems: string[],
+): void {
+  const optional = ["links", "replaces"];
+  if (!keysOk(raw, ["lenses", ...optional], "pin_only", problems, optional)) return;
   if (has(raw, "links")) pinLinksOk(raw.links, problems);
+  if (has(raw, "replaces")) pinReplacesOk(raw.replaces, rawRules, rules, problems);
   const names = raw.lenses;
   if (has(raw, "lenses") && (!Array.isArray(names) || names.length === 0)) {
     problems.push(`pin_only.lenses is ${show(names)}: must be a non-empty list of lens names`);
@@ -511,7 +551,7 @@ export function reviewBlockProblems(obj: unknown): string[] {
   const rules = has(obj, "rules") ? rulesOf(obj.rules, declared, mins, problems) : [];
   if (has(obj, "rounds")) roundsOk(obj.rounds, declared, problems);
   overrideAuthorsOk(has(obj, "override_authors") ? obj.override_authors : [], problems);
-  if (has(obj, "pin_only")) pinOnlyOk(obj.pin_only, declared, problems);
+  if (has(obj, "pin_only")) pinOnlyOk(obj.pin_only, declared, obj.rules, rules, problems);
   if (obj.mode !== "shadow") problems.push(...shadowed(rules));
   return problems;
 }
