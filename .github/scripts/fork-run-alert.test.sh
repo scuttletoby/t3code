@@ -71,6 +71,7 @@ case "$1 ${2:-}" in
     prev=""
     for a in "$@"; do [[ "$prev" == --body-file ]] && cat "$a" >> "$s/bodies"; prev="$a"; done
     ;;
+  "issue edit") [[ ! -e "$s/edit.fail" ]] || { echo "could not add label: 'type:bug' not found" >&2; exit 1; } ;;
   "issue close")
     [[ -e "$s/close.fail" ]] && exit 1
     jq --argjson n "$3" 'map(select(.number != $n))' "$s/issues.json" > "$s/issues.tmp" && mv "$s/issues.tmp" "$s/issues.json"
@@ -119,6 +120,8 @@ issues() { jq length "$root/state/issues.json" 2> /dev/null || echo 0; }
 reset; run failure --message "The daily secret sweep failed"
 expect "a failed job opens an issue and stays red" \
   'rc_is 1 && called "gh issue create --repo owner/repo --title Secret sweep failed" && says "Opened https://github.example.invalid/o/r/issues/7"'
+expect "the new issue gets its labels" \
+  'called "gh issue edit https://github.example.invalid/o/r/issues/7 --repo owner/repo --add-label type:bug,size:small,area:ci" && ! says "Could not label it"'
 expect "the issue says what failed, the result and the run" \
   'grep -qF "The daily secret sweep failed" "$root/state/bodies" && grep -qF "failure" "$root/state/bodies" && grep -qF "$RUN_URL" "$root/state/bodies"'
 expect "it lists the bot's issues, every page, never through search" \
@@ -146,6 +149,9 @@ run success
 expect "a success closes the issue" 'rc_is 0 && called "gh issue close 7" && [[ "$(issues)" -eq 0 ]]'
 run success
 expect "a success with no issue does nothing more" 'rc_is 0 && [[ "$(calls | grep -c "issue close")" -eq 1 ]]'
+reset; touch "$root/state/edit.fail"; run failure
+expect "a repository without the labels still gets its one issue" \
+  'rc_is 1 && [[ "$(issues)" -eq 1 ]] && says "Opened https://github.example.invalid/o/r/issues/7. Could not label it."'
 for result in cancelled skipped ""; do
   reset; run "$result"
   expect "a job result '${result:-(empty)}' is a failure: an issue" 'rc_is 1 && called "issue create"'
