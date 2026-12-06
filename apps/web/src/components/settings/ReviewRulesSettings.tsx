@@ -24,6 +24,7 @@ import {
   planReviewRulesOverrideClear,
   planReviewRulesWrite,
   reviewRulesDescription,
+  reviewRulesRepoRow,
   reviewRulesSaveError,
   reviewRulesState,
   reviewRulesSummary,
@@ -138,7 +139,12 @@ export function ReviewRulesRow({
 
   const state = reviewRulesState(shown);
   const unreadableText = mixed ? null : unreadableReviewRulesText(shown);
-  const rows = mixed ? [] : effectiveReviewRulesRows(shown);
+  // The project's own repo only (there is no environment-wide one), and only for one target.
+  const repoRow = isProjectScope && targets.length === 1 ? reviewRulesRepoRow(targets[0]) : null;
+  const rows = [
+    ...(mixed ? [] : effectiveReviewRulesRows(shown)),
+    ...(repoRow === null ? [] : [repoRow]),
+  ];
 
   return (
     <>
