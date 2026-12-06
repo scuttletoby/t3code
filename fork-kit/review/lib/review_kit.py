@@ -272,7 +272,7 @@ def changes_from(root, base=None, changes=None, review=None):
         if found is None:
             raise Problem(why)
         pinned = review is not None and review.pin_only is not None
-        return found, head_check.pin_sides(checkout, base, head, found) if pinned else None
+        return found, head_check.pin_sides(checkout, base, head, found, review.pin_links) if pinned else None
     try:
         if changes == '-':
             text = sys.stdin.buffer.read().decode('utf-8', 'surrogateescape')

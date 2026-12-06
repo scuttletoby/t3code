@@ -18,9 +18,9 @@ it would refuse every head after it.
 `--required-lenses` (the project's, per pull request if it likes) adds lenses that must be among the reads.
 The config's optional `review` block (../pr-queue/README.md, "Review rules") names lenses by changed path: the paths
 are `git diff --name-status -M` from the merge base to the head (changed_paths), judged by review_judge.judge (with the
-optional `pin_only` key, also the two sides of a change of pin files only: pin_sides, issue #1714). In
-`enforce` its lenses are required too; in `shadow` the summary only says what they would have been. A change it cannot
-judge (no merge base, a failed diff) is refused, never passed. The same block judges the review itself
+optional `pin_only` key, also the two sides of a change of pin and review-kit link files only: pin_sides, issue
+#1714). In `enforce` its lenses are required too; in `shadow` the summary only says what they would have been. A
+change it cannot judge (no merge base, a failed diff) is refused, never passed. The same block judges the review itself
 (review_judge.judge_rounds, review_rounds): in `enforce` a lens's newest report with a blocker or major finding that
 no later round or person cleared fails the head (`findings: true`), and so does a report with no findings section;
 the approach lens is required from round `rounds.approach_at`; a round past `rounds.max` fails the head until a
@@ -336,14 +336,14 @@ def path_judgement(checkout, rules, config_path):
     changes, why = changed_paths(checkout, *parents)
     if changes is None:
         return None, why
-    sides = pin_sides(checkout, *parents, changes) if rules.pin_only is not None else None
+    sides = pin_sides(checkout, *parents, changes, rules.pin_links) if rules.pin_only is not None else None
     try:
         return review_judge.judge(rules, changes, config_path, sides), None
     except review_judge.JudgeError as e:
         return None, str(e)
 
 
-def pin_sides(checkout, base, head, changes):
+def pin_sides(checkout, base, head, changes, links=()):
     """review_judge.PinSides of a change of pin files only, for the pin-only class (review_judge.pin_only_problem): each
     changed file as the merge base of `base` and `head` and the head hold it, and the base tip's pin file and index
     (they name the fork CI repository). The sides judged must be what the merge changes, so the base tip must hold each
@@ -351,8 +351,9 @@ def pin_sides(checkout, base, head, changes):
     base's new text, which the sides never show) gives a PinSides that says so, and so does a file over
     review_judge.MAX_PIN_FILE_BYTES or reads over MAX_PIN_READ_BYTES in all (nothing is read then). None when the names
     alone rule the class out (review_judge.pin_files) or git cannot say: more than one merge base, a path that is no
-    blob on a side, a failed or short read. Neither is ever pin-only: the path rules judge, as without the class."""
-    paths = review_judge.pin_files(changes)
+    blob on a side, a failed or short read. Neither is ever pin-only: the path rules judge, as without the class.
+    links: the pin_only.links globs (review-kit link files are read as the pin files are)."""
+    paths = review_judge.pin_files(changes, links)
     if not paths:
         return None
     r = checkout.git('merge-base', '--all', base, head)

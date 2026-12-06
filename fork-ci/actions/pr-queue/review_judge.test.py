@@ -256,6 +256,11 @@ def both(path, old, new):
                 edited(path, old.format(sha=NEW, tag='ci/v49'), new.format(sha=NEW, tag='ci/v49')))
 
 
+def pin_judged(review, old, new):
+    changes, sides = bump(old, new)
+    return rj.judge(review, changes, CONFIG_PATH, sides)
+
+
 def without(tree, *paths):
     return {p: t for p, t in tree.items() if p not in paths}
 
@@ -271,6 +276,11 @@ class PinOnly(unittest.TestCase):
                                             'ci/v40 to ci/v49; by path: critical, lenses data-1, data-2, code'),
                         j.text())
         changes, sides = bump(without(PIN_BASE, PINFILE, STATE), without(PIN_HEAD, PINFILE, STATE))   # the index alone
+        self.assertEqual(rj.judge(PIN_ONLY, changes, CONFIG_PATH, sides).pin_only, '')
+        # #1746: a step input or env written as a one-line flow mapping with quoted values is read
+        flow = '      - run: echo done\n        env: { GH_TOKEN: "${{ github.token }}" }\n'
+        changes, sides = bump(edited(CI, '      - run: echo done\n', flow, PIN_BASE),
+                              edited(CI, '      - run: echo done\n', flow))
         self.assertEqual(rj.judge(PIN_ONLY, changes, CONFIG_PATH, sides).pin_only, '')
 
     def test_without_the_key_a_pin_bump_stays_critical(self):   # old config: no behaviour change
@@ -486,11 +496,175 @@ class PinOnly(unittest.TestCase):
             ('jobs',), ('jobs', 'a'), ('jobs', 'a', 'steps'), ('jobs', 'a', 'steps', 0, 'uses'),
             ('jobs', 'a', 'steps', 0, 'with'), ('jobs', 'a', 'steps', 0, 'with', 'ref'),
             ('jobs', 'a', 'steps', 1, 'run'), ('jobs', 'b'), ('jobs', 'b', 'uses')]))
+        flow = 'jobs:\n  a:\n    steps:\n      - uses: x\n        with: { fetch-depth: 0, ref: "${{ env.SHA }}" }\n' \
+               '        env: { X: "${{ a }}", Y: \'}, #\' } # c\n      - run: y\n'
+        self.assertEqual(rj.workflow_keys(flow), {
+            0: ('jobs',), 1: ('jobs', 'a'), 2: ('jobs', 'a', 'steps'), 3: ('jobs', 'a', 'steps', 0, 'uses'),
+            4: ('jobs', 'a', 'steps', 0, 'with'), 5: ('jobs', 'a', 'steps', 0, 'env'),
+            6: ('jobs', 'a', 'steps', 1, 'run')})
+        for bad in ('a: { b: x"}" }\n', "a: { b: it's }\n", 'a: { b: "x" # c\n', 'a: { b: "x\n  y" }\n',
+                    'a: { b: "x" } y\n', 'a: ["a" "b"]\n', 'a: { b: "x }\n',
+                    # A quote opens a quoted scalar only after `: ` or after [ { , (round 1, lens A major 2): YAML reads
+                    # `a:"x` as plain text, and a quote further on then opens a scalar that runs over the next lines.
+                    'a: {b:"x, y"}\n', 'a: { a:"b, c" }\n', 'a: { b :"x" }\n', 'a: [x"y", z]\n',
+                    # After a quoted scalar only blanks, then , } ] or a key's : (lens B nit).
+                    'a: { X: "a"b }\n', 'a: ["a"x]\n',
+                    'jobs:\n  trap:\n    env: {a:"x, E: [f, "}\n'
+                    f'    uses: {FORK}/.github/workflows/fork-project-ci.yml@{OLD} # ci/v40\n'
+                    '    steps:\n      - run: echo "]}\n'):
+            with self.subTest(bad):
+                self.assertIsNone(rj.workflow_keys(bad))
+        for good in ('a: {"b": "x", c: [ "y" , \'z\' ]}\n', 'a: ["x","y"]\n', 'a: { "k" : 1 }\n'):
+            with self.subTest(good):
+                self.assertEqual(rj.workflow_keys(good), {0: ('a',)})
         for bad in ('a: 1\na: 2\n', 'a:\n\tb: 1\n', 'a: x\n  y\n', 'a: "x\n  y"\n', 'a: [x,\n  y]\n', 'a: &x 1\n',
                     'a: *x\n', 'a: !!str 1\n', '? a\n: 1\n', '---\na: 1\n', 'a: 1\rb: 2\n', 'a: 1\u2028b: 2\n',
                     'a:\n  b: 1\n c: 2\n', '<<: x\n', 'a: b: c\n'):
             with self.subTest(bad):
                 self.assertIsNone(rj.workflow_keys(bad))
+
+    def test_review_kit_links_move_with_the_pin(self):   # #1746: a project's pin PR moves its kit links too
+        # As a project that uses the fork moves them in its pin PR: a lens prompt's link to the kit's comment
+        # format, the review skill's links (two on one line), a comment naming the tag, and a full and a short sha.
+        def links(sha, tag):
+            kit = f'https://github.com/{FORK}/blob/{tag}/fork-kit/review'
+            return {
+                '.github/lenses/code.md': f'# code\n- Post one comment in the kit\'s shape\n  ({kit}/COMMENTS.md):\n',
+                'skills/review/SKILL.md': (
+                    f'# Review\nThe rules are the fork\'s review kit at **{tag}**, the tag the pin file pins.\n'
+                    f'- Rules: [SKILL.md]({kit}/SKILL.md), format: [COMMENTS.md]({kit}/COMMENTS.md).\n'
+                    f'- Release commit {sha} (`{sha[:8]}`), tests pin it.\nUnchanged: ci/v12 was the first kit.\n'),
+                'scripts/lens_check.py': f'"""Rules.\n\nThe glob cap (fork-ci head_check, {tag}).\n"""\nRULES = []\n',
+            }
+        LINKS = ['.github/lenses/*.md', 'skills/*/SKILL.md', 'scripts/lens_check.py']
+        review = rc.parse_review({**VECTORS['configs']['basic'], 'pin_only': {'lenses': ['code'], 'links': LINKS}})
+        base, head = {**PIN_BASE, **links(OLD, 'ci/v40')}, {**PIN_HEAD, **links(NEW, 'ci/v49')}
+
+        def judged(new=head, old=base, cfg=review):
+            return pin_judged(cfg, old, new)
+
+        j = judged()   # the light docs rule matches the skill: a rule of the project's own, it keeps its (no) lenses
+        self.assertEqual((j.lenses, j.paths, j.pin_only, j.kept), (('code',), 9, '', ('docs',)), j.text())
+        self.assertIn('moves the fork CI pin from ci/v40 to ci/v49 (and the review-kit links in 3 files); rule docs '
+                      'keeps its lenses; by path: critical', j.text())
+        # Without the key the same diff is judged by path, as before: a lens prompt and a skill are no pin files.
+        self.assertEqual(judged(cfg=PIN_ONLY), rj.judge(CONFIGS['basic'], bump(base, head)[0], CONFIG_PATH))
+        # The pin PR of the older pin tool (no link moved) and one that moves a single link file stay pin-only.
+        self.assertEqual(judged({**head, **links(OLD, 'ci/v40')}).pin_only, '')
+        self.assertEqual(judged({**PIN_HEAD, **links(OLD, 'ci/v40'), 'scripts/lens_check.py':
+                                 links(NEW, 'ci/v49')['scripts/lens_check.py']}).pin_only, '')
+
+        skill = 'skills/review/SKILL.md'
+        line3 = f'line 3 of {skill} is no review-kit link move (only ci/v40 and the old pin sha may change'
+        short, full = f'(`{NEW[:8]}`)', f'(`{NEW}`)'
+        cases = {
+            'one extra changed word': (edited(skill, 'Rules:', 'Rule:', head), line3),
+            'a word changed beside the tag': (edited(skill, 'review kit at', 'kit at', head),
+                                              f'line 2 of {skill} is no review-kit link move'),
+            'a tag moved to a branch': (edited(skill, f'blob/ci/v49/fork-kit/review/SKILL.md',
+                                               'blob/main/fork-kit/review/SKILL.md', head), line3),
+            'a tag moved to a tag the pin does not move to': (edited(skill, '**ci/v49**', '**ci/v48**', head),
+                                                              f'line 2 of {skill} is no review-kit link move'),
+            'one of two tags on a line left behind': (edited(skill, 'blob/ci/v49/fork-kit/review/COMMENTS',
+                                                             'blob/ci/v40/fork-kit/review/COMMENTS', head), line3),
+            'an unrelated tag moved too': (edited(skill, 'ci/v12 was', 'ci/v49 was', head),
+                                           f'line 5 of {skill} is no review-kit link move'),
+            'a short sha moved to a full one': (edited(skill, short, full, head),
+                                                f'line 4 of {skill} is no review-kit link move'),
+            'a full sha moved to a short one': (edited(skill, f'commit {NEW} ', f'commit {NEW[:8]} ', head),
+                                                f'line 4 of {skill} is no review-kit link move'),
+            'a sha moved to another release': (edited(skill, short, f'(`{THIRD[:8]}`)', head),
+                                               f'line 4 of {skill} is no review-kit link move'),
+            'a line added to a link file': (edited(skill, 'Unchanged', 'More.\nUnchanged', head),
+                                            f'{skill} adds or removes lines'),
+            'link files alone, no pin moved': (
+                {**PIN_BASE, **links(NEW, 'ci/v49')}, 'only review-kit link files change: no pin moves'),
+            'a file no links glob names': (
+                ({**head, 'docs/kit.md': 'blob/ci/v49\n'}, {**base, 'docs/kit.md': 'blob/ci/v40\n'}), None),
+        }
+        for name, (new, why) in cases.items():
+            with self.subTest(name):
+                new, old = new if isinstance(new, tuple) else (new, base)
+                j = judged(new, old)
+                if why is None:   # the names rule it out: judged by path, nothing read
+                    self.assertEqual(j, rj.judge(review, bump(old, new)[0], CONFIG_PATH))
+                    self.assertIsNone(j.pin_only)
+                    continue
+                self.assertEqual(j.lenses, rj.judge(CONFIGS['basic'], bump(old, new)[0], CONFIG_PATH).lenses, j.text())
+                self.assertIn(why, j.pin_only)
+
+    def test_a_links_glob_never_frees_a_pin_file_or_the_queue_config(self):
+        review = rc.parse_review({**VECTORS['configs']['basic'],
+                                  'pin_only': {'lenses': ['code'], 'links': ['.github/**', 'docs/*.md']}})
+        # A workflow line a links glob matches is still judged as a pin line: another repository's tag is no pin.
+        other = '      - uses: other/action/x@ci/v40\n'
+        old, new = edited(CI, '      - run: echo done\n', other, PIN_BASE), edited(CI, '      - run: echo done\n',
+                                                                               other.replace('v40', 'v49'))
+        j = pin_judged(review, old, new)
+        self.assertIn('line 10 of .github/workflows/ci.yml is no fork CI pin swap', j.pin_only)
+        # The queue config never changes in a pin-only change, even when a links glob matches it.
+        cfg_old, cfg_new = '{"note": "ci/v40"}\n', '{"note": "ci/v49"}\n'
+        j = pin_judged(review, {**PIN_BASE, CONFIG_PATH: cfg_old}, {**PIN_HEAD, CONFIG_PATH: cfg_new})
+        self.assertEqual(j.pin_only, f'{CONFIG_PATH} is the queue config or a lens prompt')
+        # The shared vector both parsers take (round 1, lens A minor): its glob matches the config, which stays fixed.
+        shared = next(v['review'] for v in VECTORS['review_configs'] if v['name'].startswith(
+            'pin_only.links that matches the queue config parses'))
+        self.assertTrue(rj.review_glob.matches_any(rc.parse_review(shared).pin_links, CONFIG_PATH))
+        j = pin_judged(rc.parse_review(shared), {**PIN_BASE, CONFIG_PATH: cfg_old}, {**PIN_HEAD, CONFIG_PATH: cfg_new})
+        self.assertEqual(j.pin_only, f'{CONFIG_PATH} is the queue config or a lens prompt')
+        # A link file under a glob of the key moves; an empty diff is judged by path as before (the catch-all).
+        j = pin_judged(review, {**PIN_BASE, 'docs/k.md': 'ci/v40\n'}, {**PIN_HEAD, 'docs/k.md': 'ci/v49\n'})
+        self.assertEqual(j.pin_only, '', j.text())
+        self.assertEqual(rj.judge(review, [], CONFIG_PATH), rj.judge(CONFIGS['basic'], [], CONFIG_PATH))
+        # No file CI runs is a link file, whatever the links say (round 1, lens A major 1): a workflow of any name,
+        # case or extension and an action manifest anywhere, where another repository's `ci/vN` tag may move.
+        step = 'runs:\n  using: composite\n  steps:\n    - uses: other/action/x@ci/v40\n'
+        wide = rc.parse_review({**VECTORS['configs']['basic'],
+                                'pin_only': {'lenses': ['code'], 'links': ['.github/**', 'tools/**', '.GitHub/**']}})
+        for path in ('.github/actions/setup/action.yml', '.github/workflows/deploy (prod).yml',
+                     '.github/workflows/x.YML', '.github/workflows/sub/x.json', 'tools/ci/Action.YAML',
+                     '.GitHub/Workflows/x.yml'):
+            with self.subTest(path):
+                old, new = {**PIN_BASE, path: step}, {**PIN_HEAD, path: step.replace('v40', 'v49')}
+                self.assertFalse(rj.is_link_path(path, wide.pin_links))
+                j = pin_judged(wide, old, new)
+                self.assertIsNone(j.pin_only, j.text())   # the names rule it out: judged by path
+                self.assertEqual(j.lenses, rj.judge(CONFIGS['basic'], bump(old, new)[0], CONFIG_PATH).lenses)
+
+    def test_link_line(self):
+        move = (OLD, NEW, 'ci/v40', 'ci/v49')
+        ok = [(b'a ci/v40 b', b'a ci/v49 b'), (b'blob/ci/v40/x', b'blob/ci/v49/x'),
+              (f'{OLD} {OLD[:7]} ci/v40'.encode(), f'{NEW} {NEW[:7]} ci/v49'.encode()),
+              (f'@{OLD[:12]}'.encode(), f'@{NEW[:12]}'.encode()), (b'(ci/v40)\r', b'(ci/v49)\r')]
+        bad = [(b'ci/v40', b'ci/v41'), (b'ci/v400', b'ci/v490'), (b'xci/v40', b'xci/v49'), (b'ci/v40', b'main'),
+               (OLD[:6].encode(), NEW[:6].encode()), (OLD.encode(), NEW[:8].encode()), (b'ci/v40 a', b'ci/v49 b'),
+               (b'ci/v40', b'ci/v40'), (b'ci/v40\r', b'ci/v49'), (OLD.upper().encode(), NEW.upper().encode()),
+               (b'ci/v40x', b'ci/v49x')]   # no tag token: a letter follows (lens B nit)
+        for old, new in ok:
+            with self.subTest(old):
+                self.assertTrue(rj.link_line(old, new, move))
+        for old, new in bad:
+            with self.subTest(old):
+                self.assertFalse(rj.link_line(old, new, move))
+
+    def test_the_pin_only_links_are_checked(self):
+        block = VECTORS['configs']['basic']
+        self.assertEqual(rc.parse_review(block).pin_links, ())
+        self.assertEqual(rc.parse_review({**block, 'pin_only': {'lenses': ['code']}}).pin_links, ())
+        good = rc.parse_review({**block, 'pin_only': {'lenses': ['code'], 'links': ['.github/lenses/*.md', 'S/x.md']}})
+        self.assertEqual((good.pin_only, good.pin_links), (('code',), ('.github/lenses/*.md', 'S/x.md')))
+        self.assertEqual(rc.parse_review({**block, 'pin_only': {'lenses': ['code'], 'links': []}}).pin_links, ())
+        # A glob that can only match files CI runs is refused (round 1, lens A major 1); one that also matches
+        # others parses, and the judge never makes those files link files (is_link_path).
+        wide = ['.github/**', '**/action.y*ml', '.github/*/x.yml']
+        self.assertEqual(rc.parse_review({**block, 'pin_only': {'lenses': ['code'], 'links': wide}}).pin_links,
+                         tuple(wide))
+        for bad in ('x.md', None, ['**'], ['**/*'], ['a', 'a'], ['/a'], ['a/../b'], ['{a,b}'], [1], [''],
+                    [f'f{i}' for i in range(rc.MAX_PIN_LINKS + 1)], ['.github/workflows/*.yml'],
+                    ['.GitHub/Workflows/**'], ['.github/workflows/sub/x.json'], ['**/action.yml'], ['a/ACTION.yaml']):
+            with self.subTest(bad), self.assertRaises(config.ConfigError) as e:
+                rc.parse_review({**block, 'pin_only': {'lenses': ['code'], 'links': bad}})
+            self.assertIn('pin_only.links', str(e.exception))
 
     def test_the_pin_only_lenses_are_checked_like_a_rules(self):
         block = VECTORS['configs']['basic']
@@ -1154,6 +1328,37 @@ class ForkConfig(unittest.TestCase):
                                            ('M', (gate,))], FORK_CONFIG)
                 self.assertEqual((j.weight, j.lenses), ('critical', ('merge-path', 'state', 'code')))
         self.assertEqual(self.judge('.github/workflows/ci.yml').lenses, ('merge-path', 'state'))   # a gate change alone
+
+
+class PublicText(unittest.TestCase):
+    """The fork is public, and a project that uses it may be private: the gate's docs, release notes, vectors and
+    tests cite only this repository's issues and pull requests (`#N`, or a link into this repository), never another
+    repository's (`name#N`, `owner/name#N`, or a link into its issues or pull requests)."""
+
+    FILES = ('fork-ci/RELEASE-NOTES.md', 'fork-ci/actions/pr-queue/README.md', 'fork-ci/actions/head-check/README.md',
+             'fork-ci/actions/pr-queue/review.vectors.json', 'fork-ci/actions/pr-queue/review_judge.py',
+             'fork-ci/actions/pr-queue/review_judge.test.py', 'fork-ci/actions/pr-queue/review_config.py',
+             'fork-ci/actions/pr-queue/review_config.test.py', 'fork-ci/actions/head-check/head_check.py',
+             'fork-ci/actions/head-check/head_check.test.py')
+    OTHER = re.compile(r'github\.com/(?!scuttletoby/t3code/)[\w.-]+/[\w.-]+/(?:issues|pull)/\d|'
+                       r'(?<![\w/.-])[A-Za-z][\w.-]*(?:/[\w.-]+)?#\d')
+
+    def test_the_gate_files_cite_only_this_repository(self):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+        for rel in self.FILES:
+            with open(os.path.join(root, rel), encoding='utf-8') as f:
+                for n, line in enumerate(f, 1):
+                    with self.subTest(f'{rel}:{n}'):
+                        self.assertIsNone(self.OTHER.search(line), line)
+
+    def test_the_pattern(self):
+        n = '#1'   # split, so that this file passes the test above
+        for bad in (f'see proj{n}2', f'(a/b{n})', 'https://github.com/someone/proj/issues/' + '5',
+                    'github.com/o/r/pull/' + '7'):
+            self.assertIsNotNone(self.OTHER.search(bad), bad)
+        for good in ('issue #1714', 'https://github.com/scuttletoby/t3code/issues/1714', '(#1746)', "f'{a}#{b}'",
+                     'x = "#12"'):
+            self.assertIsNone(self.OTHER.search(good), good)
 
 
 if __name__ == '__main__':

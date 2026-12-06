@@ -24,9 +24,12 @@ then only reports what it would ask for. Start from the gate's
   rule for what counts as a `state:` line (`review_judge.has_state_line`).
 - `pin_only` (optional): `{"lenses": [...]}`, the lenses of a pull request that only moves the fork CI pin (every
   changed line a pin swap; the gate README, "Review rules"). Left out, a pin bump is critical like any workflow
-  change. Writing it is the project's decision to review pin bumps with fewer lenses than critical. A rule of the
-  project's own for a workflow (a deploy rule) keeps its lenses in a pin-only change. The gate checks where each pin
-  line sits, that it names the fork CI repository the base names and that the tag goes up; it cannot check the
+  change. When the project's own tests make its pin pull request also move its links to this kit (lens prompts at
+  `blob/ci/vN/...`, its review skill, a comment naming the tag), list those files as globs in `"links": [...]`: a
+  line there may only move the pin's tag and sha, and the pin must move in the same change. Writing it is the project's
+  decision to review pin bumps with fewer lenses than critical. A rule of the project's own for a workflow (a deploy
+  rule) keeps its lenses in a pin-only change. The gate checks where each pin line sits, that it names the fork CI
+  repository the base names and that the tag goes up; it cannot check the
   release itself, so the `pin_only` lens's prompt must ask it to confirm that the new sha is the commit the new
   `ci/vN` tag names in that repository (on `ci-release`, not an untagged commit or one of a fork), that the move is
   an upgrade, and that the pin file's new blob ids are the release's files (fork-kit's `project pin` checks these
