@@ -1,0 +1,19 @@
+# unit-watch kit: written by unit-watch-install. Do not edit: run the installer again.
+[Unit]
+Description=unit-watch scan, woken by %i: tells the T3 thread of failed units (fork-kit/unit-watch)
+# runs the release in use; without one (an uninstall half-way) it does nothing
+ConditionPathExists=/usr/local/libexec/unit-watch/current/bin/unit-watch
+# the drop-in in service.d/ starts this for every user's failed service: only a user who enabled the timer (the
+# one T3 runs as) runs the scan; for anyone else the start is skipped, never failed
+ConditionPathExists=%E/systemd/user/timers.target.wants/unit-watch.timer
+# no OnFailure= here: unit-watch@.service.d/ holds a drop-in of the same name as the one in service.d/, which
+# replaces it, so a failed scan never starts another (it stays failed: `systemctl --user --failed` and the
+# gardener's units check show it, and the next good scan resets it)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/unit-watch/current/bin/unit-watch scan --woken-by %i
+# systemctl and journalctl calls (30 s each at most) and one T3 call per queued message (at most 120 s)
+TimeoutStartSec=5min
+# files it makes are this user's only
+UMask=0077

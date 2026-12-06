@@ -57,12 +57,12 @@ new writes nothing. A broken, empty or incomplete queue file is refused (logged)
 The state question (what happens when it runs again, stops half-way, or meets old, empty or missing state) is
 answered in README.md. Config: README.md. Tests: tests/filler.test.py.
 """
-import argparse, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import argparse, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
 sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'))
-import t3_codex_usage  # noqa: E402
+import t3_api, t3_codex_usage  # noqa: E402
 
 KINDS = ('writer', 'lens', 'other')
 ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
@@ -88,7 +88,7 @@ def note_key(line):
     return PCT_RE.sub('%', AGE_RE.sub('is old', line))
 IDLE_PASSES = 3
 IDLE_EVERY_S = 15 * 60
-NOTIFY_MAX = 1500
+NOTIFY_MAX = t3_api.NOTIFY_MAX
 TMP_RE = re.compile(r'\.json\.tmp-\d+$')   # the name write_json gives a JSON file it has not renamed yet
 TMP_STALE_S = 300       # a half-written <file>.tmp-<pid> older than this is from a stopped write: removed
 BACKOFF_FIRST_S = 60
@@ -898,56 +898,15 @@ class BriefTooLong(Exception):
     """The brief cannot go to that machine (too long, or it names files only this machine has)."""
 
 
-class ApiError(Exception):
-    """No answer from T3 (down, 5xx, unreadable): nothing is known, so nothing more starts this run. `code` is the
-    refusal code when T3 answered one (`parent_missing`: that thread is gone or archived); `children` what T3 still
-    lists under that gone thread (an archived thread keeps its children's records), or None."""
-
-    def __init__(self, message, code=None, children=None):
-        super().__init__(message)
-        self.code = code
-        self.children = children
+# T3's route client (token file, one JSON call, notify) is shared with unit-watch: fork-kit/common/t3_api.py.
+ApiError = t3_api.ApiError
 
 
-class Api:
+class Api(t3_api.Client):
     def __init__(self, cfg):
         s = cfg.get('server') or {}
-        self.url = (s.get('url') or 'http://127.0.0.1:3773').rstrip('/')
-        self.token_file = expand(s.get('tokenFile') or '~/.config/slot-filler/token')
-        self.timeout = float(s.get('timeoutSeconds') or 90)
-
-    def _token(self):
-        try:
-            with open(self.token_file) as f:
-                mode = os.fstat(f.fileno()).st_mode & 0o777
-                if mode & 0o077:
-                    raise ApiError(f'token file {self.token_file} can be read by group or others (mode '
-                                   f'{mode:o}); run chmod 600 on it')
-                t = f.read().strip()
-        except OSError as e:
-            raise ApiError(f'token file {self.token_file} unreadable ({e.strerror})')
-        if not t:
-            raise ApiError(f'token file {self.token_file} is empty')
-        return t
-
-    def _call(self, method, path, body=None):
-        req = urllib.request.Request(self.url + path, method=method,
-                                     data=None if body is None else json.dumps(body).encode(),
-                                     headers={'authorization': 'Bearer ' + self._token(),
-                                              'content-type': 'application/json'})
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                return r.status, json.loads(r.read() or b'{}')
-        except urllib.error.HTTPError as e:
-            try:
-                data = json.loads(e.read() or b'{}')
-            except ValueError:
-                data = {}
-            if e.code in (400, 404, 409) and isinstance(data, dict) and data.get('state') == 'refused':
-                return e.code, data
-            raise ApiError(f'{method} {path}: HTTP {e.code}')
-        except (OSError, ValueError) as e:
-            raise ApiError(f'{method} {path}: {e}')
+        super().__init__(s.get('url'), expand(s.get('tokenFile') or '~/.config/slot-filler/token'),
+                         s.get('timeoutSeconds') or 90)
 
     def children(self, parent):
         """The answer: {'children': [...], 'parentSettled': bool}."""
@@ -985,11 +944,6 @@ class Api:
             raise ApiError(f'GET /api/fork/delegate/memory: {data.get("code", status)}')
         return {m['environmentId']: m for m in data['machines']
                 if isinstance(m, dict) and isinstance(m.get('environmentId'), str)}
-
-    def notify(self, parent, request_id, text):
-        """One message to the parent thread (queued after its turn): {'state': 'sent'} or a refusal."""
-        return self._call('POST', '/api/fork/delegate/notify',
-                          {'parentThreadId': parent, 'requestId': request_id, 'text': text})[1]
 
 
 def gh_json(cfg, args):
