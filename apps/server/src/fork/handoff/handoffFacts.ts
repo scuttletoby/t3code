@@ -7,7 +7,10 @@ import type {
   OrchestrationV2ThreadProjection,
   ThreadId,
 } from "@t3tools/contracts";
-import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  backgroundWorkHoldsCompletion,
+  derivePendingBackgroundWork,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
 import { isActiveRun } from "../../orchestration-v2/CommandPolicy.ts";
 import type { HandoffBlocker, HandoffFacts } from "./handoffDecision.ts";
@@ -98,6 +101,17 @@ export function parseHandoffWrite(
 export const parseHandoffWriteMessageId = (threadId: ThreadId, messageId: string): string | null =>
   parseHandoffWrite(threadId, messageId)?.runId ?? null;
 
+/** Whether two message ids are one handoff, or one write turn, of a source run; `:loud` and the other marks aside. */
+export function sameHandoffMessage(threadId: ThreadId, left: string, right: string): boolean {
+  const handoff = parseHandoffMessageId(threadId, left);
+  if (handoff !== null) {
+    const other = parseHandoffMessageId(threadId, right);
+    return other?.runId === handoff.runId && other.retry === handoff.retry;
+  }
+  const write = parseHandoffWriteMessageId(threadId, left);
+  return write !== null && write === parseHandoffWriteMessageId(threadId, right);
+}
+
 /** More than upstream's chain of restart continuations (3, `RestartContinuation.ts`) ever makes. */
 const MAX_CONTINUATIONS = 8;
 
@@ -183,6 +197,33 @@ export function recordsAtRunEnd<
   };
 }
 
+/**
+ * The session's own work only; a PR watch is a T3 wait on the thread, so it is not passed, and a T3
+ * child's row (`app_owned`, as upstream's `deriveBlockedOnThreadWait` skips it) is left out.
+ */
+const sessionBackgroundWork = (records: Omit<HandoffRecords, "providerTurns">) =>
+  derivePendingBackgroundWork({
+    latestRun: latestStartedRun(records.runs) ?? null,
+    runs: records.runs,
+    providerThreads: records.providerThreads,
+    turnItems: records.turnItems.filter(
+      (item) => !(item.type === "subagent" && item.origin === "app_owned"),
+    ),
+    activeProviderThreadId: records.thread.activeProviderThreadId,
+  });
+
+/** A command or monitor, as often a dev server as a wait: a size handoff past the line waits this long. */
+export const HANDOFF_COMMAND_WAIT_MS = 10 * 60_000;
+/** Work that ends by itself: an agent, or a command the agent said it waits for. */
+export const HANDOFF_AGENT_WAIT_MS = 30 * 60_000;
+
+/** The session's background work, each with how long a size handoff past the hard line waits for it. */
+export const backgroundWaits = (records: Omit<HandoffRecords, "providerTurns">) =>
+  sessionBackgroundWork(records).map((task) => ({
+    taskId: task.taskId,
+    waitMs: backgroundWorkHoldsCompletion([task]) ? HANDOFF_AGENT_WAIT_MS : HANDOFF_COMMAND_WAIT_MS,
+  }));
+
 /** What keeps the thread from being quiet (design 4.2). Running T3 children never block. */
 export function handoffBlockers(
   records: Omit<HandoffRecords, "providerTurns">,
@@ -209,17 +250,7 @@ export function handoffBlockers(
   if (records.contextTransfers.some((transfer) => transfer.status === "pending")) {
     blockers.push({ kind: "fork-or-merge" });
   }
-  // The session's own work only; a PR watch is a T3 wait on the thread, so it is not passed, and
-  // a T3 child's row (`app_owned`, as upstream's `deriveBlockedOnThreadWait` skips it) is left out.
-  const background = derivePendingBackgroundWork({
-    latestRun: latestStartedRun(runs) ?? null,
-    runs,
-    providerThreads: records.providerThreads,
-    turnItems: records.turnItems.filter(
-      (item) => !(item.type === "subagent" && item.origin === "app_owned"),
-    ),
-    activeProviderThreadId: thread.activeProviderThreadId,
-  });
+  const background = sessionBackgroundWork(records);
   if (background.length > 0) {
     blockers.push({
       kind: "background-work",
@@ -231,12 +262,50 @@ export function handoffBlockers(
   return blockers;
 }
 
+/** The active session's newest size reading; undefined when it has none yet. */
+export function newestTokenUsage(
+  providerTurns: HandoffRecords["providerTurns"],
+  activeProviderThreadId: string | null,
+) {
+  return providerTurns
+    .flatMap((turn) =>
+      turn.providerThreadId !== activeProviderThreadId || turn.tokenUsage === undefined
+        ? []
+        : [turn.tokenUsage],
+    )
+    .toSorted((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))[0];
+}
+
+/** Claude compacts this far under its window (upstream's `CLAUDE_AUTO_COMPACT_RESERVE_TOKENS`). */
+const COMPACT_RESERVE_TOKENS = 33_000;
+
+/**
+ * Where Claude compacts the session: the reported threshold (a set `autoCompactWindow`), else the
+ * reserve under the model's window; undefined when neither is known.
+ */
+export function compactAtTokens(usage: ReturnType<typeof newestTokenUsage>): number | undefined {
+  if (usage?.autoCompactThreshold !== undefined) return usage.autoCompactThreshold;
+  const window = usage?.maxTokens;
+  return typeof window === "number" && window > COMPACT_RESERVE_TOKENS
+    ? window - COMPACT_RESERVE_TOKENS
+    : undefined;
+}
+
+export const threadAvailable = (thread: HandoffRecords["thread"]) =>
+  thread.deletedAt === null && thread.archivedAt === null;
+
 /** The decision's facts, less the settings and the trigger, which the service adds. */
 export function handoffThreadFacts(
   records: HandoffRecords,
 ): Pick<
   HandoffFacts,
-  "threadAvailable" | "lastRun" | "usedTokens" | "startTokens" | "cacheExpiresAtMs" | "blockers"
+  | "threadAvailable"
+  | "lastRun"
+  | "usedTokens"
+  | "compactAtTokens"
+  | "startTokens"
+  | "cacheExpiresAtMs"
+  | "blockers"
 > {
   const { thread } = records;
   const run = latestStartedRun(records.runs);
@@ -244,9 +313,7 @@ export function handoffThreadFacts(
   const active = records.providerTurns.filter(
     (turn) => turn.providerThreadId === thread.activeProviderThreadId,
   );
-  const usage = active
-    .flatMap((turn) => (turn.tokenUsage === undefined ? [] : [turn.tokenUsage]))
-    .toSorted((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))[0];
+  const usage = newestTokenUsage(records.providerTurns, thread.activeProviderThreadId);
   // The fresh session's start size: its handoff run's first measured turn in the active session.
   const startAttempt = sessionStartRun(records.runs)?.activeAttemptId ?? null;
   const start =
@@ -256,7 +323,7 @@ export function handoffThreadFacts(
           .filter((turn) => turn.runAttemptId === startAttempt && turn.tokenUsage !== undefined)
           .toSorted((left, right) => left.ordinal - right.ordinal)[0]?.tokenUsage;
   return {
-    threadAvailable: thread.deletedAt === null && thread.archivedAt === null,
+    threadAvailable: threadAvailable(thread),
     lastRun:
       run === undefined
         ? undefined
@@ -273,6 +340,7 @@ export function handoffThreadFacts(
               run.status === "completed" || run.status === "failed" ? run.status : "interrupted",
           },
     usedTokens: usage?.usedTokens,
+    compactAtTokens: compactAtTokens(usage),
     startTokens: start?.usedTokens,
     cacheExpiresAtMs:
       usage?.promptCacheExpiresAt === undefined
@@ -283,19 +351,20 @@ export function handoffThreadFacts(
 }
 
 /**
- * The busy check: true drops a handoff message for a thread no longer quiet, or no longer at the
- * run it was made from (a newer turn ran first). `dispatchHandoff` asks it right before the send;
- * a message that lands after that is caught by its cancel of a queued handoff. Any other message
- * passes untouched.
+ * The busy check: true drops a handoff message for a thread archived, deleted, no longer quiet, or
+ * no longer at the run it was made from. `dispatchHandoff` asks it right before the send; other messages pass.
+ * `holds`: which blockers count (a size handoff goes past some, `sizeHandoffHolds`); default all.
  */
 export function handoffDispatchDropped(
   command: { readonly threadId: ThreadId; readonly messageId: string },
   projection: Omit<HandoffRecords, "providerTurns">,
+  holds: (blocker: HandoffBlocker) => boolean = () => true,
 ): boolean {
   const handoff = parseHandoffMessageId(command.threadId, command.messageId);
   const write = parseHandoffWriteMessageId(command.threadId, command.messageId);
   if (handoff === null && write === null) return false;
-  if (handoffBlockers(projection).length > 0) return true;
+  if (!threadAvailable(projection.thread)) return true;
+  if (handoffBlockers(projection).some(holds)) return true;
   const latest = latestStartedRun(projection.runs);
   // A write turn starts only at its source run.
   if (handoff === null) return latest?.id !== write;

@@ -15,32 +15,41 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
   ThreadId,
 } from "@t3tools/contracts";
+import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import { ClaudeProviderCapabilitiesV2 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectOutbox from "../../orchestration-v2/EffectOutbox.ts";
+import * as EffectWorker from "../../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import * as EventStore from "../../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "../../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import { dispatchHandoff, type HandoffDispatchCommand } from "./handoffDispatch.ts";
 import { HANDOFF_LOUD_SUFFIX, handoffWriteIds } from "./handoffFacts.ts";
+import { makeEndBackgroundWork } from "./handoffEndWork.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "gpt-5.1-codex" };
@@ -170,11 +179,11 @@ it.effect(
         );
       const service = yield* read("./HandoffService.ts");
       const sends = service.match(/type: "message\.dispatch"/g)?.length ?? 0;
-      // The first send, its one retry and the `agent` source's write turn, each inside
-      // `dispatchHandoff`.
+      // The first send, its one retry and the `agent` source's write turn, each the first
+      // argument of `dispatchHandoff` (a size handoff passes its `holds` after it).
       assert.equal(sends, 3);
       assert.equal(
-        service.match(/dispatchHandoff\(\{\s*type: "message\.dispatch"/g)?.length,
+        service.match(/dispatchHandoff\(\s*\{\s*type: "message\.dispatch"/g)?.length,
         sends,
       );
       const orchestrator = yield* read("../../orchestration-v2/Orchestrator.ts");
@@ -621,4 +630,230 @@ it.effect.each(["message"] as const)(
       assert.equal(next.providerThreadId, first.providerThreadId);
       assert.deepEqual(handoffRuns(yield* runs(threadId)), []);
     }).pipe(Effect.provide(layerTest)),
+);
+
+/** A Claude session (one process per thread) that runs background work while `work.running`. */
+const claudeAdapter = (cwd: string, work: { running: boolean }) => {
+  const claude = ProviderInstanceId.make("claudeAgent");
+  const driver = ProviderDriverKind.make("claudeAgent");
+  return {
+    instanceId: claude,
+    driver,
+    getCapabilities: () => Effect.succeed(ClaudeProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+    openSession: ({ providerSessionId }) =>
+      DateTime.now.pipe(
+        Effect.map((now) => ({
+          instanceId: claude,
+          driver,
+          providerSessionId,
+          providerSession: {
+            id: providerSessionId,
+            driver,
+            providerInstanceId: claude,
+            status: "ready" as const,
+            cwd,
+            model: "claude-opus-5-5",
+            capabilities: ClaudeProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          events: Stream.never,
+          backgroundTasksEndWithProcess: true as const,
+          hasPendingBackgroundWork: Effect.sync(() => work.running),
+          ensureThread: ({ threadId }) =>
+            Effect.succeed({
+              id: ProviderThreadId.make(`provider-thread:${providerSessionId}`),
+              driver,
+              providerInstanceId: claude,
+              providerSessionId,
+              appThreadId: threadId,
+              ownerNodeId: null,
+              nativeThreadRef: { driver, nativeId: "native", strength: "strong" as const },
+              nativeConversationHeadRef: null,
+              status: "idle" as const,
+              firstRunOrdinal: null,
+              lastRunOrdinal: null,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+            }),
+          resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+          startTurn: () => Effect.void,
+          steerTurn: () => Effect.die("unused"),
+          interruptTurn: () => Effect.void,
+          respondToRuntimeRequest: () => Effect.die("unused"),
+          readThreadSnapshot: () => Effect.die("unused"),
+          rollbackThread: () => Effect.die("unused"),
+          forkThread: () => Effect.die("unused"),
+        })),
+      ),
+  } as ProviderAdapter.ProviderAdapterV2["Service"];
+};
+
+/**
+ * A Claude thread whose first run completed beside the old session's background work, and its
+ * handoff, which the orchestrator already refused once for that work.
+ */
+const refusedBesideWork = Effect.gen(function* () {
+  const { work, selection, cwd } = yield* ClaudeThread;
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+  const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const threadId = ThreadId.make("thread:handoff-background-work");
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make(`create:${threadId}`),
+    threadId,
+    projectId: ProjectId.make("project:handoff"),
+    title: threadId,
+    modelSelection: selection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: cwd,
+    createdBy: "user",
+    creationSource: "web",
+  });
+  yield* send(threadId, "first");
+  yield* worker.drain();
+  const before = yield* orchestrator.getThreadProjection(threadId);
+  const first = before.runs[0]!;
+  const now = yield* DateTime.now;
+  yield* (yield* EventSink.EventSinkV2).write({
+    events: [
+      {
+        id: EventId.make("event:first:completed"),
+        type: "run.updated",
+        threadId,
+        runId: first.id,
+        occurredAt: now,
+        payload: { ...first, status: "completed", completedAt: now },
+      },
+    ],
+  });
+  const old = before.providerSessions[0]!.id;
+  const handoff = { ...handoffCommand(threadId, first.id), modelSelection: selection };
+  const refused = yield* dispatchHandoff(handoff);
+  assert.deepInclude(refused, { type: "refused", endedWork: false });
+  assert.include(
+    typeof refused === "object" && refused.type === "refused" ? refused.detail : "",
+    "still running background agents or commands",
+  );
+  assert.isTrue(yield* sessions.isLive(old));
+  return { orchestrator, worker, sessions, threadId, first, old, handoff, work };
+});
+
+/** The Claude provider under {@link refusedBesideWork}, with its work still running. */
+class ClaudeThread extends Context.Service<
+  ClaudeThread,
+  {
+    readonly cwd: string;
+    readonly work: { running: boolean };
+    readonly selection: { readonly instanceId: ProviderInstanceId; readonly model: string };
+  }
+>()("t3/fork/handoff/handoffBusyCheck.test/ClaudeThread") {}
+
+const layerClaudeThread = Layer.unwrap(
+  Effect.gen(function* () {
+    const cwd = yield* checkpointWorkspace("handoff-background-work");
+    const work = { running: true };
+    const claude = claudeAdapter(cwd, work);
+    return Layer.mergeAll(
+      Layer.succeed(ClaudeThread, {
+        cwd,
+        work,
+        selection: { instanceId: claude.instanceId, model: "claude-opus-5-5" },
+      }),
+      ProjectionStore.layer.pipe(
+        Layer.provide(NodeCrypto.layerDigest),
+        Layer.provide(layerDatabase),
+      ),
+      ProviderReplayHarness.layerWithRegistry(
+        { name: "handoff-background-work" },
+        ProviderAdapterRegistry.layerFromAdapters([claude]),
+        { databaseLayer: layerDatabase, runEffectWorker: false },
+      ),
+      IdAllocator.layer,
+    );
+  }),
+);
+
+it.effect.each(["the work ends by itself", "its wait is over"] as const)(
+  "a handoff beside the old session's background work is refused, then lands once %s",
+  (then) =>
+    Effect.gen(function* () {
+      const { orchestrator, sessions, threadId, first, old, handoff, work } =
+        yield* refusedBesideWork;
+      const endWork = yield* makeEndBackgroundWork;
+      // Upstream answers a repeat of the refused command with its stored refusal: the same
+      // handoff must still land afterwards.
+      if (then === "the work ends by itself") work.running = false;
+      assert.equal(
+        yield* dispatchHandoff(
+          handoff,
+          undefined,
+          then === "its wait is over" ? endWork : undefined,
+        ),
+        "sent",
+      );
+      assert.equal(yield* sessions.isLive(old), then === "the work ends by itself");
+      assert.equal(yield* dispatchHandoff(handoff), "dropped");
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(handoffRuns(after.runs).length, 1);
+      assert.notEqual(after.runs.at(-1)?.providerThreadId, first.providerThreadId);
+    }).pipe(Effect.provide(layerClaudeThread)),
+);
+
+it.effect("a turn that starts while the handoff's text is built keeps its session", () =>
+  Effect.gen(function* () {
+    const { worker, sessions, threadId, old, handoff, work } = yield* refusedBesideWork;
+    const outcome = yield* dispatchHandoff(
+      {
+        ...handoff,
+        // A person's message starts its turn on the old session before the old work is ended.
+        text: send(threadId, "second").pipe(
+          Effect.andThen(worker.drain()),
+          Effect.orDie,
+          Effect.as(handoff.text),
+        ),
+      },
+      undefined,
+      yield* makeEndBackgroundWork,
+    );
+    assert.deepInclude(outcome, { type: "refused", endedWork: false });
+    // The old work ends; the new turn stays silent (a long tool call) past the idle time.
+    work.running = false;
+    yield* TestClock.adjust("10 minutes");
+    assert.isTrue(yield* sessions.isLive(old));
+  }).pipe(Effect.provide(layerClaudeThread)),
+);
+
+it.effect("two sends at once after a refusal make one handoff, with no false notice", () =>
+  Effect.gen(function* () {
+    const { orchestrator, threadId, handoff, work } = yield* refusedBesideWork;
+    work.running = false;
+    // Each builds its text for a while, and the second trigger's relay view made it one that alerts.
+    const text = Effect.sleep("1 second").pipe(Effect.as(handoff.text));
+    const both = yield* Effect.forkChild(
+      Effect.all(
+        [
+          dispatchHandoff({ ...handoff, text }),
+          dispatchHandoff({
+            ...handoff,
+            messageId: MessageId.make(`${handoff.messageId}${HANDOFF_LOUD_SUFFIX}`),
+            text,
+          }),
+        ],
+        { concurrency: "unbounded" },
+      ),
+    );
+    for (let second = 0; second < 3; second++) yield* TestClock.adjust("1 second");
+    assert.deepEqual(yield* Fiber.join(both), ["sent", "dropped"]);
+    const after = yield* orchestrator.getThreadProjection(threadId);
+    assert.equal(handoffRuns(after.runs).length, 1);
+    assert.isFalse(after.turnItems.some((item) => item.type === "system_notice"));
+  }).pipe(Effect.provide(layerClaudeThread)),
 );

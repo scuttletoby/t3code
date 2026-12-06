@@ -648,7 +648,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork handoff set
 
         // Unrelated save must preserve all of those values across reload.
         yield* service.updateSettings(decodePatch({ enableAgentBrowserAccess: false }));
-        const reloadedExit = reload(yield* fs.readFileString(config.settingsPath));
+        const saved = yield* fs.readFileString(config.settingsPath);
+        // A build from before this field reads a `handoff` that holds it as off.
+        assert.notInclude(saved, "refuseMarginTokens");
+        const reloadedExit = reload(saved);
         assert.isTrue(Exit.isSuccess(reloadedExit));
         if (Exit.isSuccess(reloadedExit)) {
           assert.strictEqual(reloadedExit.value.handoff.mode, "off");
