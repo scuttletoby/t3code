@@ -1,0 +1,12 @@
+# unit-watch kit: written by unit-watch-install. Do not edit: run the installer again.
+[Unit]
+Description=unit-watch scan every 2 minutes: system units, reminders, recoveries, queued messages (fork-kit/unit-watch)
+
+[Timer]
+Unit=unit-watch@timer.service
+OnStartupSec=1min
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

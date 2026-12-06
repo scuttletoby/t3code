@@ -1,0 +1,225 @@
+#!/usr/bin/python3 -IB
+"""unit-watch-install: install, uninstall or check the unit-watch kit, as root (fork-kit/unit-watch/README.md).
+
+  unit-watch-install install --source KIT_FOLDER --sha RELEASE_SHA [--timer | --no-timer]
+  unit-watch-install uninstall
+  unit-watch-install self-check
+
+install copies bin/unit-watch, sbin/unit-watch-install, lib/unit_watch/, systemd/, README.md and
+fork-kit/common/{kit_install,machine_file,alert,t3_api}.py of one release into
+/usr/local/libexec/unit-watch/versions/<sha>/ (with MANIFEST.sha256), checks the copy, switches the link `current` to
+it and links /usr/local/bin/unit-watch and /usr/local/sbin/unit-watch-install to it. With --timer it also writes
+the kit's user units in /etc/systemd/user/: unit-watch@.service (one scan), unit-watch.timer (a scan every 2
+minutes), service.d/90-fork-unit-watch.conf (every failed user service starts a scan at once: OnFailure=) and
+unit-watch@.service.d/90-fork-unit-watch.conf (the same name, so a failed scan never starts another). Only a user
+who enables the timer (the one T3 runs as) scans; --no-timer removes them. The choice is kept in
+/etc/unit-watch/config.json, so a run without either option keeps it. Safe to run again, and to stop at any step;
+one installer at a time. The steps every kit shares are in fork-kit/common/kit_install.py.
+"""
+import os, re, sys
+_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_common = os.path.join(_kit, 'common')
+sys.path[:0] = [_common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common')]
+try:
+    import kit_install  # noqa: E402
+except ImportError as e:     # a copy without common/kit_install.py (changed or partly removed by hand)
+    sys.exit(f'unit-watch-install: cannot load its installer code ({e}): install again with the bootstrap, as '
+             'root (fork-kit/unit-watch/README.md, Install)')
+
+UNIT_DIR = '/etc/systemd/user'
+DROP_IN = '90-fork-unit-watch.conf'
+# (file in the kit's systemd/ folder, the same path under UNIT_DIR); the mask goes before the drop-in it masks, so
+# a stop between the two never leaves the drop-in without its mask (a failed scan starting another)
+UNITS = ('unit-watch@.service', 'unit-watch.timer', f'unit-watch@.service.d/{DROP_IN}', f'service.d/{DROP_IN}')
+UNIT_HEADER = '# unit-watch kit: written by unit-watch-install.'
+# systemd refuses to load a unit with OnFailureJobMode=isolate and two OnFailure= dependencies (its own and the
+# drop-in's): such a unit gets a file of the drop-in's name in its own .d folder, which replaces the drop-in for it
+# alone (its own OnFailure= stays). Looked for where packages and root put user units.
+UNIT_SEARCH = ('/etc/systemd/user', '/usr/lib/systemd/user', '/usr/local/lib/systemd/user')
+ISOLATE_RE = re.compile(r'^\s*OnFailureJobMode\s*=\s*isolate\s*$', re.M)
+SKIP_TEXT = (f'{UNIT_HEADER} Do not edit: run the installer again.\n'
+             '# This unit sets OnFailureJobMode=isolate: a second OnFailure= (the drop-in in service.d/ of the same\n'
+             '# name) would make systemd refuse to load it. This file replaces that drop-in for this unit only; its\n'
+             '# own OnFailure= stays, and its failures are found by the unit-watch timer (every 2 minutes).\n')
+ENABLE = 'systemctl --user daemon-reload && systemctl --user enable --now unit-watch.timer'
+DISABLE = 'systemctl --user disable --now unit-watch.timer'
+
+
+class UnitWatchInstaller(kit_install.Installer):
+    PROG = 'unit-watch-install'
+    PROGRAM = __file__
+    KIT = 'unit-watch'
+    ETC = '/etc/unit-watch'
+    LIBEXEC = '/usr/local/libexec/unit-watch'
+    LINKS = {'/usr/local/bin/unit-watch': 'bin/unit-watch',
+             '/usr/local/sbin/unit-watch-install': 'sbin/unit-watch-install'}
+    SOURCE_FILES = ('bin/unit-watch', 'sbin/unit-watch-install', 'README.md', 'common/kit_install.py',
+                    'common/machine_file.py', 'common/alert.py', 'common/t3_api.py') + tuple(f'systemd/{u}' for u in UNITS)
+    EXECUTABLE = frozenset({'bin/unit-watch', 'sbin/unit-watch-install'})
+    PACKAGE = 'unit_watch'
+    MODULES = ('__init__', 'cli', 'judge')
+    HELP = ('bin/unit-watch', 'unit-watch scan')
+    HAS_CONFIG = True
+    KIT_STEPS = ('timer-units',)
+
+    def add_install_options(self, parser):
+        parser.add_argument('--timer', dest='timer', action='store_true', default=None)
+        parser.add_argument('--no-timer', dest='timer', action='store_false')
+
+    def unit_paths(self):
+        return [f'{UNIT_DIR}/{name}' for name in UNITS]
+
+    def ours_unit(self, path):
+        """A unit file this kit wrote (its first line says so), and no link."""
+        real = self.p(path)
+        if os.path.islink(real):
+            return False
+        try:
+            with open(real, encoding='utf-8') as f:
+                return f.readline().startswith(UNIT_HEADER)
+        except (OSError, UnicodeDecodeError):
+            return False
+
+    def foreign_units(self):
+        return [u for u in self.unit_paths() if os.path.lexists(self.p(u)) and not self.ours_unit(u)]
+
+    def plan(self, a):
+        timer = a.timer if a.timer is not None else bool(self.read_config().get('timer'))
+        if timer and self.foreign_units():
+            raise self.Refused(f'{self.foreign_units()[0]} exists and was not written by this kit: remove it and run '
+                               'again, or run with --no-timer to leave it alone')
+        return {'timer': timer, 'isolate': self.isolate_units() if timer else []}
+
+    def isolate_units(self):
+        """The service units (templates too) whose file or a drop-in of theirs sets OnFailureJobMode=isolate."""
+        found = set()
+        for top in UNIT_SEARCH:
+            try:
+                names = sorted(os.listdir(self.p(top)))
+            except OSError:
+                continue
+            for name in names:
+                path = os.path.join(self.p(top), name)
+                if name.endswith('.service') and os.path.isfile(path):
+                    files = [path]
+                elif name.endswith('.service.d') and os.path.isdir(path) and not os.path.islink(path):
+                    files = [os.path.join(path, f) for f in sorted(os.listdir(path)) if f.endswith('.conf')]
+                    name = name[:-2]
+                else:
+                    continue
+                for f in files:
+                    try:
+                        with open(f, encoding='utf-8', errors='replace') as fh:
+                            if ISOLATE_RE.search(fh.read(1 << 20)):
+                                found.add(name)
+                    except OSError:
+                        pass
+        return sorted(found)
+
+    def skip_path(self, unit):
+        return f'{UNIT_DIR}/{unit}.d/{DROP_IN}'
+
+    def skip_files(self):
+        """The skip files this kit wrote earlier: {unit: path}."""
+        out = {}
+        try:
+            names = os.listdir(self.p(UNIT_DIR))
+        except OSError:
+            return out
+        for name in names:
+            if name.endswith('.service.d') and name not in ('unit-watch@.service.d',):
+                path = self.skip_path(name[:-2])
+                if os.path.isfile(self.p(path)) and self.ours_unit(path):
+                    out[name[:-2]] = path
+        return out
+
+    def write_skips(self, wanted):
+        """A skip file for each unit in `wanted`, before the drop-in they skip is written; old ones go."""
+        written = []
+        for unit in wanted:
+            path = self.skip_path(unit)
+            if os.path.lexists(self.p(path)) and not self.ours_unit(path):
+                self.say(f'{unit} sets OnFailureJobMode=isolate and {path} is someone else\'s: left as it is (it '
+                         'replaces the drop-in for that unit)')
+                continue
+            self.ensure_dir(os.path.dirname(path))
+            if self.write_file(path, SKIP_TEXT):
+                self.say(f'wrote {path}')
+            self.say(f'skipped {unit}: it sets OnFailureJobMode=isolate, so the OnFailure= drop-in is not added to '
+                     'it (systemd would refuse to load it); the timer finds its failures')
+            written.append(unit)
+        for unit, path in self.skip_files().items():
+            if unit not in written:
+                self.remove_ours(path)
+        return written
+
+    def config(self, a, plan):
+        return {'version': 1, 'timer': plan['timer']}
+
+    def kit_step(self, step, a, plan, dest):
+        # after the links: the units are only written once the release they run is the one in use
+        if not plan['timer']:
+            self.remove_units()
+            return
+        plan['isolate'] = self.write_skips(plan['isolate'])
+        for name, path in zip(UNITS, self.unit_paths()):
+            if os.path.lexists(self.p(path)) and not self.ours_unit(path):
+                raise self.Refused(f'{path} exists and was not written by this kit: remove it and run again, or '
+                                   'run with --no-timer to leave it alone')
+            self.ensure_dir(os.path.dirname(path))
+            with open(os.path.join(dest, 'systemd', name), encoding='utf-8') as f:
+                if self.write_file(path, f.read()):
+                    self.say(f'wrote {path}')
+        self.say(f'the user T3 runs as runs `{ENABLE}` (and sets threadId in the machine file\'s "unit-watch" '
+                 'section, then `unit-watch test`)')
+
+    def kit_rows(self, plan):
+        if not plan['timer']:
+            return []
+        paths = self.unit_paths() + [self.skip_path(u) for u in plan['isolate']]
+        return [(path, 'file', kit_install.sha256_file(self.p(path))) for path in paths]
+
+    def remove_ours(self, path):
+        """Remove a file this kit wrote, then its folder if that is empty now."""
+        os.unlink(self.p(path))
+        self.say(f'removed {path}')
+        try:
+            os.rmdir(os.path.dirname(self.p(path)))
+        except OSError:
+            pass                      # holds someone else's drop-ins: left as it is
+
+    def remove_units(self):
+        """Remove our units, the drop-in that starts scans before its mask, then the folders it made if empty.
+        The user who enabled the timer disables it first: said before anything goes."""
+        ours = [path for path in reversed(self.unit_paths()) if self.ours_unit(path)]
+        if ours:
+            self.say(f'the units go: the user who enabled the timer runs `{DISABLE}` first')
+        for path in ours:
+            os.unlink(self.p(path))
+            self.say(f'removed {path}')
+        for path in self.skip_files().values():      # after the drop-in they skip
+            self.remove_ours(path)
+        for name in UNITS:
+            if '/' in name:
+                try:
+                    os.rmdir(self.p(f'{UNIT_DIR}/{os.path.dirname(name)}'))
+                except OSError:
+                    pass                      # not there, or holds someone else's drop-ins: left as it is
+
+    def kit_uninstall(self):
+        self.remove_units()
+
+    def installed_summary(self, plan):
+        return (', units written (a scan at each failed user service and every 2 minutes; the T3 user enables the '
+                'timer)' if plan['timer'] else ', no units')
+
+
+INSTALLER = UnitWatchInstaller()
+
+
+def main(argv, stop_after=None):
+    return INSTALLER.main(argv, stop_after, doc=__doc__)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

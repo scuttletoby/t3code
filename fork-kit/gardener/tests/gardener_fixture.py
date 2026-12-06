@@ -122,7 +122,9 @@ class Temp(unittest.TestCase):
         return p
 
     def write_machine(self, *projects, **section):
-        data = {'version': 1, 'gardener': dict({'stateDir': self.state_dir, 'projects': list(projects)}, **section)}
+        # unitsCheck off unless a test turns it on: the default units check would ask this machine's systemd
+        data = {'version': 1, 'gardener': dict({'stateDir': self.state_dir, 'projects': list(projects),
+                                                'unitsCheck': False}, **section)}
         with open(self.machine, 'w') as f:
             json.dump(data, f)
         os.chmod(self.machine, 0o644)
