@@ -111,10 +111,10 @@ UNREAD = (' A post must name files the guard can read before it runs: write the 
 NO_LIST = (' This machine lists no private repos (agent-guards.leakGuard.privateRepos in the machine file), so every '
            'post is read, one to a private repo too: tell the owner, who lists there the private repos private text '
            'may go to.')
-UNSURE = (' A post goes unread only to a repo of leakGuard.privateRepos, and only when the guard is sure where it goes: '
-          'name it (`-R OWNER/NAME`, `gh api repos/OWNER/NAME/...`), or run a plain gh command in a checkout with one '
-          'GitHub remote. `{owner}/{repo}` after a cd, in a subshell or with GH_REPO set elsewhere, and `:owner`/'
-          '`:repo`, are read.')
+UNSURE = (' A post goes unread only to a repo of leakGuard.privateRepos, and only when the guard is sure where it '
+          'goes: for such a repo, name it (`-R OWNER/NAME`, `gh api repos/OWNER/NAME/...`), or run a plain gh command '
+          'in a checkout with one GitHub remote. `{owner}/{repo}` after a cd, in a subshell or with GH_REPO set '
+          'elsewhere, and `:owner`/`:repo`, are read.')
 OLD_KEY = (' agent-guards.leakGuard.repos (the old list of PUBLIC repos) is no longer read: the owner lists the '
            'PRIVATE repos in leakGuard.privateRepos instead.')
 FIX = (' Take the personal detail out (a name, an address, a machine name, a private path) and run it again. The '
@@ -139,6 +139,8 @@ SETTINGS, SETTINGS_PROBLEM = _settings()
 # ---- reading the command text ------------------------------------------------------------------------------------
 
 HEREDOC = re.compile(r'(?<![<\d])<<(?!<)-?[ \t]*([\'"]?)([\w.@+-]+)\1')
+# the same in the blanked copy of a line, where a quoted end word (`<<'EOF'`) is blanked to `' '`
+HEREDOC_MASKED = re.compile(r'(?<![<\d])<<(?!<)-?[ \t]*(?:\'[ ]+\'|"[ ]+"|[\w.@+-]+)')
 
 
 def scan(line):
@@ -201,7 +203,7 @@ def lines_and_bodies(text):
         masked = '\n'.join(m for _, m in cur)
         cur = []
         cmds.append(logical)
-        for m in HEREDOC.finditer(masked):
+        for m in HEREDOC_MASKED.finditer(masked):
             d = HEREDOC.match(logical, m.start())
             if d:
                 ends.append(d.group(2))
@@ -884,7 +886,8 @@ def push_plan(args, where, sure=True):
             opts.add('--mirror')
     else:   # a URL or a path: the configured remote with that URL, if there is one
         same = [r for r in names if remote in remote_urls(cfg, r)]
-        repo, known = None if rewrites(cfg) else remote_repo(remote), [f'--remotes={same[0]}'] if same else ['--remotes']
+        repo = None if rewrites(cfg) else remote_repo(remote)
+        known = [f'--remotes={same[0]}'] if same else ['--remotes']
     repo = repo if sure else None
     if on(cfg, 'push.followtags') and '--no-follow-tags' not in opts:
         opts.add('--follow-tags')

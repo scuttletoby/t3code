@@ -38,7 +38,8 @@ A post is a `gh` command that can write (not `view`, `list`, `status`, `checks`,
 (`env -u GH_TOKEN gh`, `sudo -u USER`, `timeout -k 5 30`, `nice -n 5`, `xargs -I X`, `stdbuf`, `flock`, ...), after a
 shell keyword (`if`, `!`, `then`, `do`, `while`, `until`, `{`), on a line continued with a backslash, inside
 `bash -c '...'`, `sh -c` and `eval`, inside `$(...)` and backquotes (quoted or not), and as the command of
-`ssh HOST CMD`, `find ... -exec CMD ;` and `wsl -e CMD`. For a command that holds a post to a guarded repo, it reads:
+`ssh HOST CMD`, `find ... -exec CMD ;` and `wsl -e CMD`. For a command that holds a post that is read (see below
+for the repos that go unread), it reads:
 
 - the command's words (quotes taken off, heredocs included, also with `%XX` URL-encoding decoded), leaving out only
   words that are no text: the folder of `cd DIR`, `pushd DIR`, `git -C DIR`, `--git-dir`/`--work-tree`, the target
@@ -65,42 +66,71 @@ shell keyword (`if`, `!`, `then`, `do`, `while`, `until`, `{`), on a line contin
   than `maxPushBytes` of changes (default 20 MB), or a push it cannot read in 8 s, is refused: push fewer commits at
   once.
 
-**Which repos are guarded.** `leakGuard.repos` lists the **public** repos, the ones whose posts and pushes are read
-(`owner/name`, globs allowed, for example `["example/public-fork", "example-org/public-*"]`). A repo that is not on
-the list counts as private: a post or push to it is not read, so a project may name itself and its private details
-in its own private repo. A post whose repo is not known is read. **Empty (the default), every repo counts as
-public**: every post and push is read, a private repo's too, and a refusal says to list the public repos. List
-every public repo the machine's agents post to, and add a repo the day it is made public: the guard does not look
-visibility up.
+**Which repos go unread: fail closed.** `leakGuard.privateRepos` lists the **private** repos private text may go
+to (`owner/name`, exact, no globs; for example `["example/private-notes", "example-org/private-app"]`). A post or
+push goes unread only when **every** repo it may go to is on that list **and the guard is sure of it**. Every other
+repo, a repo the guard cannot parse, and a target it cannot tell for certain are read. **Empty or missing (the
+default): every post and push is read**, a private repo's too, and a refusal says to list the private repos. A
+wrong guess therefore costs a refused post (visible, fixed with one line in the machine file), never a leak.
 
-Where a post goes, decided the way the program decides it:
+Keep the list to repos that are private and stay private. A repo that is made public must come off the list the
+same day (the guard does not look visibility up). A renamed or transferred repo: list its new name, and its old
+names too only while they are still private (GitHub redirects the old name, and old checkouts and `-R` still use
+it).
 
-- `gh` with `-R`/`--repo` (`OWNER/NAME`, `HOST/OWNER/NAME` or a URL), or naming its PR or issue by URL
-  (`gh pr comment https://github.com/OWNER/NAME/pull/1`): those repos; a URL inside the posted text names none;
-- `gh` without them: `GH_REPO`, else the folder's GitHub remotes. `GH_REPO=x` right before `gh` is the one gh takes;
-  a `GH_REPO` set elsewhere in the command (`export GH_REPO=x;`) or in the agent's environment counts next to the
-  folder's remotes;
-- `gh api ENDPOINT`: the repo of a `repos/OWNER/NAME/...` endpoint (the endpoint wins over `GH_REPO`, as in gh).
-  `{owner}` and `{repo}` placeholders are filled as gh fills them, from `GH_REPO`, else from the folder's remotes,
-  so `gh api repos/{owner}/{repo}/issues/1/comments` is judged like `-R`. Another endpoint (`graphql`, `user/...`)
-  is not known;
-- `git commit` and the like: the checkout's remotes; `git push`: the remote it pushes to; curl and the like: the
-  github URL they name.
+`leakGuard.repos` was the old list of **public** repos. It is no longer read, and it is never read as a private
+list: a machine file that still has it reads every post (as if no repo were private), `agent-guards self-check`
+names it as a problem, and a refusal says to move to `privateRepos`.
 
-When a post names several repos (several remotes, `-R` and an item URL), it is read if any of them is guarded. Not
-known (a gh post outside a checkout with no `-R`, `gh gist`, a folder from a variable): read.
+Where a post goes, and when the guard is sure:
+
+- `gh` with `-R`/`--repo` (`OWNER/NAME`, `github.com/OWNER/NAME` or a GitHub URL; also `-ROWNER/NAME`,
+  `-R=OWNER/NAME`; `.git` at the end is taken off), or naming its PR or issue by URL
+  (`gh pr comment https://github.com/OWNER/NAME/pull/1`): those repos, every one of them counting. A URL inside the
+  posted text names none. Another host (`-R ghe.example.com/o/x`), an `-R` inside a group of short options
+  (`-wR o/x`), or one right after an option that may take it as its value: not known;
+- `gh api repos/OWNER/NAME/...` (or `https://api.github.com/repos/...`): that repo; it wins over `GH_REPO`, as in gh;
+- the base repo, for a gh post with neither, and for `{owner}`/`{repo}` in a `gh api` endpoint: `GH_REPO=x` right
+  before `gh` with no wrapper between (`env -i`, `env -u GH_REPO` and `sudo` drop it: not known); else the folder's
+  remote, **only in the plain case**: the command has no `cd`/`pushd`, no subshell `( )`, no `bash -c`/`eval`, does
+  not change git's remotes or config (`git remote`, `git config`, `gh repo set-default`, a write to `.git/` or a
+  config file, `source`, `export`, `read`, `printf -v`), and does not name `GH_REPO` (but that prefix), `GH_HOST`,
+  `GIT_DIR`, `GIT_WORK_TREE`, `GIT_CONFIG_*` or `XDG_CONFIG_HOME` anywhere; the guard's own environment has no
+  `GH_REPO`/`GH_HOST`; and the checkout has exactly one remote, with one url, whose fetch URL, push URL and the URLs
+  git makes of them (`insteadOf`, `pushInsteadOf`) are all the same plain GitHub repo, with no `gh-resolved` naming
+  another one. An ssh host alias (`git@gh-work:o/x`) is no plain GitHub URL. Anything else: not known. So the
+  placeholders are not judged like `-R`: they pass only in that plain case. `:owner`/`:repo` (gh fills these too)
+  are always read;
+- not known at all: `GH_HOST` set anywhere, an alias or extension (`gh pc 1 -b ...`), a word gh may read from a
+  variable (`$R`, `"$@"`) other than an option's value, `xargs`, a post run by `ssh HOST`, `wsl -e` or
+  `find -exec` (another machine's folder and config), another endpoint (`graphql`, `user/...`), `--hostname`,
+  `gh gist`, `gh repo`;
+- `git push`: the remote's URLs as git rewrites them (all the same plain GitHub repo), or a URL given to it with no
+  url rewrite set, in a plain command (here a sticky `cd DIR &&` at the start is fine); `git -c`, `--git-dir`,
+  `GIT_CONFIG_*` or a remote change in the same command: not known. A remote that is no GitHub repo (a local path)
+  is read;
+- `git commit` and the like: the checkout's remotes (the push that sends the commit is read on its own); curl and
+  the like: the github URL they name.
+
+A `cd` the guard cannot be sure sticks (in a subshell, a pipeline, after `&&` or `||`, inside `bash -c`, under
+`if`/`do`) leaves the folder not known for what follows: a body file there cannot be read and a push from there is
+refused. Operators written together (`(true); gh ...`, `true;(gh ...)`, `)&&`, `)|`) are split like any others.
 
 **The fork's own GitHub tools.** T3 Code gives agents MCP tools that post to GitHub. A second settings entry runs
 the hook for `mcp__<server>__create_issue`, `comment_on_issue` and `pull_request_create`, `_update`, `_respond`,
 `_review` and `_merge`: every text of the call's input (values and keys, at any depth, also `%XX`-decoded) is read,
-for the repo of its `repository` (`OWNER/NAME`) or `url`, else checked as not known. Other tools run unread.
+for the repos of each of its `repository` and `scope` (`OWNER/NAME`), `url` (a GitHub item or repo URL) and `key`
+(`OWNER/NAME#N`) it is given: one that does not parse, a `projectId` (the tool picks the tracker) or none of them is
+not known, so read. Other tools run unread.
 
 On a match it refuses (exit 2) with the pattern file's **line number** only: the refusal never holds the pattern or
 the matched text, so it can be pasted anywhere. It writes nothing (no log). Commands that post nothing (echo, grep,
 read-only gh, a file written locally) always run, and the fast path passes a command that names no posting program
 (gh, git, curl, wget, http, xh) without starting the hook.
 
-Like the other guards it stops mistakes, not a hostile agent. Not read: text built at run time (a split string such
+Like the other guards it stops mistakes, not a hostile agent. Not seen: a `GH_REPO` or git setting exported by the
+shell profile of the agent's Bash tool but not in the hook's own environment, and a shell alias or function named
+`gh`. Not read: text built at run time (a split string such
 as `'Alex Ex''ample'` is read as one word, but `"Alex Ex$x"` is not), other encodings than `%XX` (base64, `\u`
 escapes), a program it does not know (`python3 -c` that posts), a commit made by a script, a command run on another
 machine by other means than `ssh HOST CMD`, and the MCP tools of other names or servers that post (only the names

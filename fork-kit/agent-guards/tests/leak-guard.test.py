@@ -245,6 +245,7 @@ class PostTest(Case):
                         f'gh api repos/{{owner}}/{{repo}}/issues/1/comments {api}',
                         f'gh api -X POST repos/{{owner}}/private/issues {api}',
                         f'timeout 30 gh issue comment 1 {body}', f'git add x && gh pr create -t t {body}',
+                        f"gh issue comment 1 -F - <<'E'\n{FAKE_PLACE}\nE",   # a quoted end word: a heredoc body
                         f'GH_REPO=o/private gh api repos/{{owner}}/{{repo}}/issues {api}', cwd=priv)
             self.passes(f'GH_REPO=o/private gh api repos/{{owner}}/{{repo}}/issues {api}',
                         f'gh issue comment 1 --repo github.com/o/private {body}', cwd=pub)
@@ -253,6 +254,7 @@ class PostTest(Case):
                          f'GH_REPO=o/private gh api repos/o/public/issues {api}',   # the endpoint wins, as in gh
                          f'gh pr comment https://github.com/o/public/pull/1 -R o/private {body}',
                          f'gh api repos/:owner/:repo/issues {api}',   # gh fills these too: always read
+                         f"gh issue comment 1 -R o/public -F - <<'E'\n{FAKE_PLACE}\nE",
                          f"gh api graphql -f query='x {FAKE_PLACE}'", f'gh pc 1 {body}',   # an alias: not known
                          cwd=priv)
             self.refused(f'gh api repos/{{owner}}/{{repo}}/issues/1/comments {api}', f'gh issue comment 1 {body}',
@@ -334,7 +336,8 @@ class PostTest(Case):
         body = f"-b '{FAKE_PLACE}'"
         self.refused(f'gh issue comment 1 -Ro/public {body}', f'gh issue comment 1 -R=o/public {body}',
                      f'gh issue comment 1 -R o/public.git {body}', f'gh issue comment 1 --repo=o/public.git {body}',
-                     f'gh issue create -wRo/public -t t {body}', f'gh issue comment 1 -R ghe.example.com/o/private {body}',
+                     f'gh issue create -wRo/public -t t {body}',
+                     f'gh issue comment 1 -R ghe.example.com/o/private {body}',
                      f'gh issue comment 1 -R https://github.com/o/public.git {body}',
                      f'gh pr merge -m https://github.com/o/public/pull/1 {body}',   # -m: the merge flag or a message
                      f'gh api repos/o/public.git/issues -f body={FAKE_PLACE}', cwd=priv)
