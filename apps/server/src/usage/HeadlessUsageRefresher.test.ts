@@ -97,7 +97,7 @@ const fakeTarget = (
   let interrupts = 0;
   let outcome: Outcome = "ok";
   let gate: Deferred.Deferred<void> | undefined;
-  const refreshUsage = Effect.gen(function* () {
+  const refreshUsage = Effect.fn(function* () {
     calls += 1;
     if (gate !== undefined) yield* Deferred.await(gate);
     if (outcome === "hang") {
@@ -928,9 +928,8 @@ const withServerLayer = <A, E>(
       ...target,
       snapshot: {
         ...target.snapshot,
-        refreshUsage: target.snapshot.refreshUsage!.pipe(
-          Effect.andThen(Queue.offer(refreshed, undefined)),
-        ),
+        refreshUsage: () =>
+          target.snapshot.refreshUsage!().pipe(Effect.andThen(Queue.offer(refreshed, undefined))),
       },
     } as unknown as ProviderInstance;
     const registry = Layer.succeed(
