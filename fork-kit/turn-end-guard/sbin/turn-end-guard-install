@@ -1,0 +1,143 @@
+#!/usr/bin/python3 -IB
+"""turn-end-guard-install: install, uninstall or check the turn-end-guard kit, as root
+(fork-kit/turn-end-guard/README.md).
+
+  turn-end-guard-install install --source KIT_FOLDER --sha RELEASE_SHA [--settings | --no-settings]
+  turn-end-guard-install uninstall
+  turn-end-guard-install self-check
+
+install copies bin/turn-end-guard, sbin/turn-end-guard-install, lib/turn_end_guard/, README.md, the example config
+and fork-kit/common/kit_install.py of one release into
+/usr/local/libexec/turn-end-guard/versions/<sha>/ (with MANIFEST.sha256), checks the copy, switches the link
+`current` to it and links /usr/local/bin/turn-end-guard and /usr/local/sbin/turn-end-guard-install to it. With
+--settings it also writes the hook's Claude Code managed settings drop-in
+(/etc/claude-code/managed-settings.d/turn-end-guard.json), which every session of every account and user on the
+machine reads and only root can change; --no-settings removes it. The choice is kept in
+/etc/turn-end-guard/config.json, so a run without either option keeps it (the first install: no drop-in). The
+drop-in is written only after the links, so the hook it names is always there. A session still wired to a hook file
+that uninstall removed only sees a hook error and stops as usual (the hook fails open). Safe to run again, and to stop
+at any step; one installer at a time. The steps every kit shares are in fork-kit/common/kit_install.py.
+"""
+import json, os, sys
+_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_common = os.path.join(_kit, 'common')
+sys.path[:0] = [_common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common')]
+try:
+    import kit_install  # noqa: E402
+except ImportError as e:     # a copy with a part missing: the bootstrap makes it whole again
+    sys.exit(f'turn-end-guard-install: cannot load its installer code ({e}): install again with the bootstrap, as '
+             'root (fork-kit/turn-end-guard/README.md, Install)')
+
+BIN = '/usr/local/bin'
+HOOK = f'{BIN}/turn-end-guard'
+MANAGED_DIR = '/etc/claude-code'                  # Claude Code's managed settings folder on Linux
+DROP_IN = f'{MANAGED_DIR}/managed-settings.d/turn-end-guard.json'
+# Fails open: no thread id (not a T3 session) costs no Python start; a missing hook file or any Python failure is a
+# hook error (exit 1), never exit 2 (a block).
+COMMAND = ('[ -n "$T3CODE_THREAD_ID" ] || exit 0; '
+           f'g={HOOK}; [ -r "$g" ] || {{ echo "turn-end-guard: $g is missing: turn ends are NOT checked" >&2; '
+           'exit 1; }; /usr/bin/python3 -IB "$g" || exit 1')
+
+
+def drop_in_text():
+    return json.dumps({'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': COMMAND, 'timeout': 5}]}]}},
+                      indent=2) + '\n'
+
+
+def ours(settings):
+    """A settings object this kit wrote: one Stop entry, every command the kit's hook."""
+    try:
+        return set(settings) == {'hooks'} and set(settings['hooks']) == {'Stop'} and all(
+            h.get('command', '').find(f'g={HOOK};') >= 0 for e in settings['hooks']['Stop'] for h in e['hooks'])
+    except (TypeError, AttributeError, KeyError):
+        return False
+
+
+class TurnEndGuardInstaller(kit_install.Installer):
+    PROG = 'turn-end-guard-install'
+    PROGRAM = __file__
+    KIT = 'turn-end-guard'
+    ETC = '/etc/turn-end-guard'
+    LIBEXEC = '/usr/local/libexec/turn-end-guard'
+    LINKS = {HOOK: 'bin/turn-end-guard', '/usr/local/sbin/turn-end-guard-install': 'sbin/turn-end-guard-install'}
+    SOURCE_FILES = ('bin/turn-end-guard', 'sbin/turn-end-guard-install', 'README.md', 'config.example.json',
+                    'common/kit_install.py')
+    EXECUTABLE = frozenset({'bin/turn-end-guard', 'sbin/turn-end-guard-install'})
+    PACKAGE = 'turn_end_guard'
+    MODULES = ('__init__', 'guard')
+    HELP = ('bin/turn-end-guard', 'Stop hook')
+    HAS_CONFIG = True
+    KIT_STEPS = ('settings',)
+
+    def add_install_options(self, parser):
+        parser.add_argument('--settings', dest='settings', action='store_true', default=None)
+        parser.add_argument('--no-settings', dest='settings', action='store_false')
+
+    def drop_in_ours(self):
+        """True: a plain file this kit wrote; None: not there; False: something else."""
+        real = self.p(DROP_IN)
+        if not os.path.lexists(real):
+            return None
+        if os.path.islink(real) or not os.path.isfile(real):
+            return False
+        try:
+            with open(real, encoding='utf-8') as f:
+                return ours(json.load(f))
+        except (OSError, ValueError):
+            return False
+
+    def check_managed(self):
+        for path in (MANAGED_DIR, os.path.dirname(DROP_IN)):
+            real = self.p(path)
+            if os.path.lexists(real) and (os.path.islink(real) or not os.path.isdir(real)
+                                          or os.lstat(real).st_uid != self.ROOT_UID
+                                          or os.lstat(real).st_mode & 0o022):
+                raise self.Refused(f'{path} exists and is not a root-owned folder that only root can write: fix it '
+                                   'by hand and run again')
+        if self.drop_in_ours() is False:
+            raise self.Refused(f'{DROP_IN} exists and was not written by this kit: remove it and run again, or run '
+                               'with --no-settings to leave it alone')
+
+    def plan(self, a):
+        settings = a.settings if a.settings is not None else bool(self.read_config().get('settings'))
+        if settings or self.drop_in_ours():
+            self.check_managed()
+        return {'settings': settings}
+
+    def config(self, a, plan):
+        return {'version': 1, 'settings': plan['settings']}
+
+    def kit_step(self, step, a, plan, dest):
+        if plan['settings']:
+            self.check_managed()
+            for path in (MANAGED_DIR, os.path.dirname(DROP_IN)):
+                if not os.path.lexists(self.p(path)):
+                    self.ensure_dir(path)
+            if self.write_file(DROP_IN, drop_in_text()):
+                self.say(f'wrote {DROP_IN}: every new Claude Code session runs the hook (sessions already running '
+                         'keep the hooks they started with)')
+        elif self.drop_in_ours():
+            os.unlink(self.p(DROP_IN))
+            self.say(f'removed {DROP_IN}')
+
+    def kit_rows(self, plan):
+        return [(DROP_IN, 'file', kit_install.sha256_file(self.p(DROP_IN)))] if plan['settings'] else []
+
+    def kit_uninstall(self):
+        if self.drop_in_ours():
+            os.unlink(self.p(DROP_IN))
+            self.say(f'removed {DROP_IN}')
+
+    def installed_summary(self, plan):
+        return ', the Stop hook wired for every session' if plan['settings'] else ', the hook not wired (no drop-in)'
+
+
+INSTALLER = TurnEndGuardInstaller()
+
+
+def main(argv, stop_after=None):
+    return INSTALLER.main(argv, stop_after, doc=__doc__)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
