@@ -2923,9 +2923,8 @@ it.layer(
             registry,
             enrichedProvider.checkedAt,
           );
-          // Taken before the refresh but run only after it: subscribeChanges subscribes when it
-          // runs, not when its stream does, so it still holds what the refresh published. The
-          // usage history reads providers between the two and relies on this (#60).
+          // Taken before the refresh, run after: subscribeChanges subscribes when it runs, not when
+          // its stream does, so it holds the refresh's result; usage history relies on this (#60).
           const subscribed = yield* registry.subscribeChanges;
           const refreshed = yield* registry.refreshInstance(instanceId).pipe(Effect.forkChild);
           yield* Fiber.join(enrichedObserved);
