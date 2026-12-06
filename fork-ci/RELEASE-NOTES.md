@@ -13,6 +13,20 @@ nothing.
 
 ## After ci/v14
 
+### pr-queue and head-check: `pin_only.replaces`, the project's own rules a pin bump does not keep (#1776)
+
+A rule of the project's own that matches a changed file keeps its lenses in a pin-only change, so a project with a rule
+over `.github/**` still needed all of that rule's lenses for a pure pin bump. The optional `pin_only.replaces` (names
+from `rules`) lists the rules that give way: a change proven pin-only then needs the `pin_only` lenses and those of the
+matching rules that are not named. One lens can be enough, whatever `min_lenses.critical` says: that counts the lenses a
+rule lists. Every other change, the weight and what counts as pin-only stay as they are. A name that is not in `rules`,
+a name written twice and the catch-all rule (it gives way already) are config errors.
+
+**Upgrade**: nothing. To use it, add `replaces` only once every reader of the queue config has it, or that reader
+refuses the unknown key: the gate's pin (an older gate refuses every head), the T3 app (its lens tools) and the
+installed fork-kit copy on each machine that runs the gardener. Add it in a pull request of its own, after the pin
+move: the gate reads the key from the base only. Before a release without the key is pinned again, take the key out.
+
 ### pr-queue and head-check: `pin_only.links`, the review-kit links a pin PR moves (#1746)
 
 A project whose tests hold its links to the review kit to the pin (lens prompts, its review skill, a comment naming

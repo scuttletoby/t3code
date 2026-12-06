@@ -17,10 +17,11 @@ every time, and the TypeScript side can be tested on the same vectors (review.ve
     be, never as "no lens needed".
   - The pin-only class (issue #1714), only with the optional `pin_only` key: a change whose every changed line moves
     the fork CI pin (pin_only_problem) takes that key's lenses instead of those the catch-all rule and the protected
-    paths would add (a rule of the consumer's own for these files keeps its lenses: own_rules; the weight stays the
-    path rules'). Deciding it needs the two sides of every changed file and the base's pin files (PinSides, read by
-    head_check.pin_sides), not only the names; any doubt (a line it cannot prove is a pin swap where GitHub reads one,
-    a side it could not read, a base that changed the file since the merge base) leaves the path judgement.
+    paths would add (a rule of the consumer's own for these files keeps its lenses unless `pin_only.replaces` names it:
+    own_rules; the weight stays the path rules'). Deciding it needs the two sides of every changed file and the base's
+    pin files (PinSides, read by head_check.pin_sides), not only the names; any doubt (a line it cannot prove is a pin
+    swap where GitHub reads one, a side it could not read, a base that changed the file since the merge base) leaves
+    the path judgement.
 Unknown never judges: a path no rule matches, a protected path with no critical rule (the parser refuses both, so
 only a hand-built rule set gets here) or a diff line this module cannot read raises JudgeError, which the gate turns
 into a failure.
@@ -88,6 +89,7 @@ class Judgement:
     by_path: tuple = ()   # pin-only: the lenses the path rules alone would have required
     pin_move: str = ''    # pin-only: `ci/vA to ci/vB`, and how many review-kit link files moved with it
     kept: tuple = ()      # pin-only: the rules whose own lenses stay required (own_rules)
+    replaced: tuple = ()  # pin-only: the rules that would keep theirs, but pin_only.replaces names them
 
     def text(self):
         """One line for the check summary: weight, lenses, then why. Pin-only: the class first, then what the path
@@ -99,8 +101,9 @@ class Judgement:
                f'{protected})'
         if self.pin_only == '':
             kept = f'; rule {", ".join(self.kept)} keeps its lenses' if self.kept else ''
+            gone = f'; rule {", ".join(self.replaced)} gives way (pin_only.replaces)' if self.replaced else ''
             return (f'pin-only, lenses {", ".join(self.lenses)} (every changed line moves the fork CI pin from '
-                    f'{self.pin_move}{kept}; by path: {text})')
+                    f'{self.pin_move}{gone}{kept}; by path: {text})')
         return text if self.pin_only is None else f'{text}; not pin-only: {self.pin_only}'
 
 
@@ -674,13 +677,15 @@ def pin_only_problem(changes, sides, exact=frozenset(), links=()):
     return None, f'{old_tag} to {new_tag}{also}'
 
 
-def own_rules(review, changes):
+def own_rules(review, changes, replaces=()):
     """The rules whose lenses a pin-only change keeps: each the first rule whose own globs match a changed path, unless
     it is the catch-all as a whole (every glob of it matches every path). The class replaces only what the catch-all
     and the protected paths would require; a rule the consumer wrote for these files (a deploy workflow's) keeps its
-    lenses, also when it lists `**` beside them (`[".github/workflows/deploy.yml", "**"]`)."""
-    first = {next((r.name for r in review.rules if review_glob.matches_any(r.paths, p)), None)
-             for _, ps in changes for p in ps}
+    lenses, also when it lists `**` beside them (`[".github/workflows/deploy.yml", "**"]`).
+    replaces: rule names left out of the search (pin_only.replaces). Each path then counts for the next rule that
+    matches it, so a rule not named keeps its lenses also where a named rule stands above it."""
+    first = {next((r.name for r in review.rules if r.name not in replaces and review_glob.matches_any(r.paths, p)),
+                  None) for _, ps in changes for p in ps}
     return tuple(r for r in review.rules
                  if r.name in first and not all(review_config.matches_every_path(g) for g in r.paths))
 
@@ -699,10 +704,12 @@ def judge(review, changes, config_path, sides=None):
     why, move = pin_only_problem(changes, sides, fixed, links)
     if why:
         return dataclasses.replace(j, pin_only=why)
-    kept = own_rules(review, changes)
+    # Only here, where the change is proven pin-only, does pin_only.replaces count.
+    kept = own_rules(review, changes, review.pin_replaces)
+    replaced = tuple(r.name for r in own_rules(review, changes) if r.name in review.pin_replaces)
     lenses = tuple(dict.fromkeys((*review.pin_only, *(n for r in kept for n in r.lenses))))
     return dataclasses.replace(j, lenses=lenses, pin_only='', by_path=j.lenses, pin_move=move,
-                               kept=tuple(r.name for r in kept))
+                               kept=tuple(r.name for r in kept), replaced=replaced)
 
 
 def _by_path(review, changes, config_path):
