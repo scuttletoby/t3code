@@ -280,11 +280,14 @@ class RuleContractTest(unittest.TestCase):
 
     def test_globs_braces_and_other_cases_go_to_the_hook(self):
         """#870 fix round 1: a secret file named by a glob, a brace or in another case holds no literal hint; the
-        fast path sends a glob or brace with a program that reads files, and any glob in a Read or Grep, to the hook."""
+        fast path sends such a glob or brace with a program that reads files, or in a Read or Grep, to the hook.
+        #1650 follow-up: a glob that can match no secret file, and a Grep that prints no lines, stay fast."""
         fx.use_machine(fx.NO_MACHINE)
         g = fx.load_hook('rule-guard')
         for cmd in ('cat .e*', 'cat .en?', 'cat .[e]nv', 'cat *.pe?', 'head ~/.aws/cred*', 'cat .e{nv,x}', 'cat .ENV',
-                    'tee < .e*', 'echo "$(< .e*)"', 'cp .e* /dev/stdout', 'cat ~/.ssh/*'):
+                    'tee < .e*', 'echo "$(< .e*)"', 'cp .e* /dev/stdout', 'cat ~/.ssh/*', 'cat ~/.s*/*',
+                    'cat .e{m..o}v', 'xargs -a .e* echo', 'cat .env.prod*', 'cat .[^x]nv', 'cat ~/.a*/c*',
+                    'cat ~/.s*/deploy', 'shopt -s dotglob; cat *'):   # fix round 1 (#1693): judged by meeting
             with self.subTest(cmd=cmd):
                 self.assertIsNotNone(g.decide(cmd, '/tmp'), cmd)
                 self.assertFalse(fast.rule(event(cmd), {}), cmd)
@@ -295,9 +298,15 @@ class RuleContractTest(unittest.TestCase):
                 ev = json.dumps({'tool_name': 'file_path' in tool_input and 'Read' or 'Grep',
                                  'tool_input': tool_input}).encode()
                 self.assertFalse(fast.rule(ev, {}))
-        for cmd in ('ls *.ts', 'echo "${X}"', 'vite build'):   # no program that reads files: still fast
+        for cmd in ('ls *.ts', 'echo "${X}"', 'vite build', "awk '{print $1}' f", '[ -f x ] && cat y',
+                    'cat .github/*.md', 'cat .claude/*.json', 'cat ?env'):
+            # no program that reads files, or a glob that matches no secret file
             with self.subTest(cmd=cmd):
                 self.assertTrue(fast.rule(event(cmd), {}), cmd)
+        for tool, tool_input in (('Read', {'file_path': '/w/app/[id]/page.tsx'}),
+                                 ('Grep', {'pattern': 'K', 'path': '/w', 'glob': '.e*'})):   # names only
+            with self.subTest(tool_input=tool_input):
+                self.assertTrue(fast.rule(json.dumps({'tool_name': tool, 'tool_input': tool_input}).encode(), {}))
 
     def test_the_fast_read_words_hold_every_program_the_guard_reads_with(self):
         fx.use_machine(fx.NO_MACHINE)
@@ -305,6 +314,12 @@ class RuleContractTest(unittest.TestCase):
         for word in sorted(g.READERS | g.STDIN_READERS | {'cp', 'dd'}):
             with self.subTest(word=word):
                 self.assertTrue(fast.READ_WORDS.search(f'{word} x*'), word)
+        for name in ('SECRET_GLOBS', 'ENV_NAMES', 'SECRET_IN', 'ANY'):   # secret names as globs
+            self.assertEqual(getattr(fast, name), getattr(g, name), name)
+        self.assertEqual(fast.SSH_PUBLIC.pattern, g.SSH_PUBLIC.pattern)
+        for name in ('glob_tokens', '_meet', 'globs_meet', 'secret_glob', 'secret_folder'):
+            self.assertEqual(inspect.getsource(getattr(fast, name)), inspect.getsource(getattr(g, name)), name)
+        self.assertEqual(fast.BACKUP.pattern, g.BACKUP.pattern)
 
     def test_the_machines_names_are_words_too(self):
         with tempfile.TemporaryDirectory() as d:
