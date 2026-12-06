@@ -1,6 +1,7 @@
 // Fork: the slot filler's route. The start's steps with a fake world (wake once, ask again, never two
 // children), and both routes mounted in the real router with a fake session check, thread store and MCP server.
 import { describe, expect, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -16,10 +17,13 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -38,14 +42,18 @@ import { isActiveRun } from "../orchestration-v2/CommandPolicy.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderRuntimeRecovery from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
+import { ServerActivation } from "../serverActivation.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
+import * as WorkAdmission from "../workAdmission.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
 
 const parentId = ThreadId.make("thread:filler-parent");
@@ -165,6 +173,16 @@ describe("a slot filler start", () => {
       const hidden = world([idle], { ...queued, existing: [{ type: "none" }, started] });
       expect(yield* FillerDelegate.runFillerStart(hidden.value, input)).toEqual(started);
       expect(hidden.wakes).toHaveLength(1);
+      // Also one that got in during the pause.
+      const during = world([idle], queued);
+      let paused = false;
+      const value: FillerDelegate.FillerWorld = {
+        ...during.value,
+        pause: Effect.sync(() => void (paused = true)),
+        existing: () => Effect.sync(() => (paused ? started : { type: "none" as const })),
+      };
+      expect(yield* FillerDelegate.runFillerStart(value, input)).toEqual(started);
+      expect(during.wakes).toHaveLength(1);
     }),
   );
 
@@ -330,6 +348,14 @@ interface Store {
   calls: Array<Record<string, unknown>>;
   /** The runs the wakes made; a released one takes a very short turn and is over at once. */
   runs?: Array<{ id: string; status: string; startedAt: string | null; userMessageId: string }>;
+  /** The parent's runs before any wake; one finished turn by default. */
+  earlier?: ReadonlyArray<Record<string, unknown>>;
+  /** T3 refuses to release a held run (the parent's account was switched off). */
+  releaseRefused?: boolean;
+  /** The next wake is stored, then its dispatch fails. */
+  wakeFailsLate?: boolean;
+  /** Runs inside each delegate_task call, before its answer. */
+  during?: Effect.Effect<void>;
   /** delegate_task refuses with this code even under a run. */
   refuse?: string;
   /** Tasks delegate_task started, by request id (their ids derived as the server derives them). */
@@ -388,7 +414,7 @@ const layerStore = (store: Store) =>
       getThreadRecords: () =>
         Effect.succeed({
           thread: { worktreePath: null },
-          runs: [earlierRun, ...(store.runs ?? [])],
+          runs: [...(store.earlier ?? [earlierRun]), ...(store.runs ?? [])],
           subagents: [
             liveChild,
             ...[...(store.tasks ?? new Map<string, string>()).values()].map((id) => ({
@@ -413,17 +439,21 @@ const layerStore = (store: Store) =>
           ],
         } as never),
       dispatch: (command) =>
-        Effect.sync(() => {
+        Effect.suspend(() => {
           store.dispatched.push(command);
           const runs = (store.runs ??= []);
-          if (command.type === "prepared-run.release") {
+          if (command.type === "prepared-run.release" || command.type === "prepared-run.fail") {
+            const release = command.type === "prepared-run.release";
+            if (release && store.releaseRefused === true) return Effect.fail("disabled" as never);
             store.runs = runs.map((run) =>
-              run.id === command.runId ? { ...run, status: "completed" } : run,
+              run.id === command.runId ? { ...run, status: release ? "completed" : "failed" } : run,
             );
             store.shell = { activeRunId: null };
-            return { storedEvents: [] } as never;
+            return Effect.succeed({ storedEvents: [] } as never);
           }
-          if (command.type !== "message.dispatch") return { storedEvents: [] } as never;
+          if (command.type !== "message.dispatch") {
+            return Effect.succeed({ storedEvents: [] } as never);
+          }
           const run = {
             id: `run:woken-${runs.length + 1}`,
             status: command.dispatchMode.type === "defer_start" ? "preparing" : "starting",
@@ -432,7 +462,10 @@ const layerStore = (store: Store) =>
           };
           runs.push(run);
           store.shell = { activeRunId: run.id };
-          return { storedEvents: [{ event: { type: "run.created", payload: run } }] } as never;
+          if (store.wakeFailsLate === true) return Effect.fail("lost" as never);
+          return Effect.succeed({
+            storedEvents: [{ event: { type: "run.created", payload: run } }],
+          } as never);
         }),
     }),
     Layer.mock(PeerLinks.PeerLinks)({
@@ -447,6 +480,9 @@ const layerStore = (store: Store) =>
               })) as never,
             ),
       ),
+    }),
+    Layer.mock(ProjectionStore.ProjectionStoreV2)({
+      getRecoveryThreadIds: () => Effect.succeed([parentId]),
     }),
     Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({
       getByCommandId: (commandId: string) =>
@@ -465,54 +501,52 @@ const layerStore = (store: Store) =>
  * replay, even for a request that already started), else one task per request id.
  */
 const fakeMcp = (store: Store): FillerDelegate.FillerMcp => ({
-  callTool: (request) =>
-    Effect.sync(() => {
-      if (request.name === "t3_environment_read") {
-        const environment = String(request.arguments.environmentId);
-        (store.memoryAsked ??= []).push(environment);
-        const answer = store.memory?.[environment];
-        return answer === undefined
-          ? ({ isError: true, content: [{ type: "text", text: "unreachable" }] } as never)
-          : ({ content: [], structuredContent: answer } as never);
-      }
-      store.calls.push(request.arguments);
-      const code = store.shell?.activeRunId == null ? "parent_not_active" : store.refuse;
-      if (code !== undefined) {
-        // The MCP server's shape for a "return"-mode failure: no structuredContent, the encoded failure as text.
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                _tag: "OrchestratorMcpFailure",
-                code,
-                message: "no run",
-              }),
-            },
-          ],
-        } as never;
-      }
-      const requestId = String(request.arguments.clientRequestId);
-      const taskId = FillerDelegate.fillerCommands(parentId, requestId)[0]!.taskId;
-      (store.tasks ??= new Map()).set(requestId, taskId);
+  callTool: Effect.fnUntraced(function* (request) {
+    if (request.name !== "t3_environment_read") yield* store.during ?? Effect.void;
+    if (request.name === "t3_environment_read") {
+      const environment = String(request.arguments.environmentId);
+      (store.memoryAsked ??= []).push(environment);
+      const answer = store.memory?.[environment];
+      return answer === undefined
+        ? ({ isError: true, content: [{ type: "text", text: "unreachable" }] } as never)
+        : ({ content: [], structuredContent: answer } as never);
+    }
+    store.calls.push(request.arguments);
+    const code = store.shell?.activeRunId == null ? "parent_not_active" : store.refuse;
+    if (code !== undefined) {
+      // The MCP server's shape for a "return"-mode failure: no structuredContent, the encoded failure as text.
       return {
-        content: [],
-        structuredContent: {
-          taskId,
-          childThreadId: null,
-          ...(store.resolved === undefined
-            ? {}
-            : {
-                providerInstanceId: store.resolved.providerInstanceId,
-                model: store.resolved.model,
-                ...(store.resolved.options === undefined
-                  ? {}
-                  : { options: store.resolved.options }),
-              }),
-        },
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              _tag: "OrchestratorMcpFailure",
+              code,
+              message: "no run",
+            }),
+          },
+        ],
       } as never;
-    }),
+    }
+    const requestId = String(request.arguments.clientRequestId);
+    const taskId = FillerDelegate.fillerCommands(parentId, requestId)[0]!.taskId;
+    (store.tasks ??= new Map()).set(requestId, taskId);
+    return {
+      content: [],
+      structuredContent: {
+        taskId,
+        childThreadId: null,
+        ...(store.resolved === undefined
+          ? {}
+          : {
+              providerInstanceId: store.resolved.providerInstanceId,
+              model: store.resolved.model,
+              ...(store.resolved.options === undefined ? {} : { options: store.resolved.options }),
+            }),
+      },
+    } as never;
+  }),
 });
 
 const serve = (store: Store) => serveWith(layerStore(store), fakeMcp(store));
@@ -826,6 +860,103 @@ describe("the slot filler routes in the server's router", () => {
     ),
   );
 
+  it.effect("only the call that made the held run lets it go", () =>
+    provided(
+      Effect.gen(function* () {
+        const store: Store = { shell: { activeRunId: null }, dispatched: [], calls: [] };
+        const server = yield* serve(store);
+        const inside = yield* Deferred.make<void>();
+        const finish = yield* Deferred.make<void>();
+        // The first call waits inside delegate_task, under its held run.
+        store.during = Effect.suspend(() =>
+          store.shell?.activeRunId == null
+            ? Effect.void
+            : Deferred.succeed(inside, undefined).pipe(Effect.andThen(Deferred.await(finish))),
+        );
+        const first = yield* Effect.forkChild(server.post(operate, input));
+        yield* Deferred.await(inside);
+        // The same request again meanwhile: told the parent is idle once, so it looks for a wake, then refused.
+        const asked = store.calls.length;
+        const run = store.shell;
+        store.shell = { activeRunId: null };
+        store.during = Effect.sync(() => {
+          if (store.calls.length > asked) {
+            store.shell = run;
+            store.refuse = "slots_full";
+          }
+        });
+        expect(JSON.parse((yield* server.post(operate, input)).text).code).toBe("slots_full");
+        expect(store.runs).toMatchObject([{ status: "preparing" }]);
+        expect(store.dispatched).toHaveLength(1);
+        delete store.refuse;
+        yield* Deferred.succeed(finish, undefined);
+        expect((yield* Fiber.join(first)).status).toBe(200);
+        expect(store.dispatched.map((command) => command.type)).toEqual([
+          "message.dispatch",
+          "prepared-run.release",
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("a held run T3 will not release is ended; a wake whose dispatch fails late too", () =>
+    provided(
+      Effect.gen(function* () {
+        const refused: Store = {
+          shell: { activeRunId: null },
+          dispatched: [],
+          calls: [],
+          releaseRefused: true,
+        };
+        expect((yield* (yield* serve(refused)).post(operate, input)).status).toBe(200);
+        expect(refused.dispatched.slice(1)).toMatchObject([
+          { type: "prepared-run.release", runId: "run:woken-1" },
+          { type: "prepared-run.fail", runId: "run:woken-1" },
+        ]);
+        expect(refused.runs).toMatchObject([{ status: "failed" }]);
+        // The run was stored but the call never saw it: still let go.
+        const late: Store = {
+          shell: { activeRunId: null },
+          dispatched: [],
+          calls: [],
+          wakeFailsLate: true,
+        };
+        const answer = yield* (yield* serve(late)).post(operate, input);
+        expect(JSON.parse(answer.text).code).toBe("slots_full");
+        expect(late.runs).toMatchObject([{ status: "completed" }]);
+      }),
+    ),
+  );
+
+  it.effect(
+    "a parent that never ran, or still waits for its worktree, is woken without a hold",
+    () =>
+      provided(
+        Effect.gen(function* () {
+          const preparing = {
+            ...earlierRun,
+            id: "run:worktree",
+            status: "failed",
+            startedAt: null,
+            workspacePreparation: { type: "worktree" },
+          };
+          for (const earlier of [[], [earlierRun, preparing]]) {
+            const store: Store = {
+              shell: { activeRunId: null },
+              dispatched: [],
+              calls: [],
+              earlier,
+            };
+            const server = yield* serve(store);
+            expect((yield* server.post(operate, input)).status).toBe(200);
+            expect(store.dispatched).toMatchObject([
+              { type: "message.dispatch", dispatchMode: { type: "queue_after_active" } },
+            ]);
+          }
+        }),
+      ),
+  );
+
   // A start left under an old parent after a handover is only looked up, never started there.
   it.effect("a look-up only: 409 not_found before a start, the task after it, never a start", () =>
     provided(
@@ -1088,6 +1219,9 @@ describe("a slot filler start on the real orchestrator", () => {
   } as ProviderAdapter.ProviderAdapterV2["Service"];
   const layerReal = Layer.mergeAll(
     CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+    ProjectionStore.layer.pipe(
+      Layer.provide(Layer.merge(SqlitePersistence.layerMemory, NodeCrypto.layer)),
+    ),
     ProviderReplayHarness.layerWithRegistry(
       { name: "filler-held-wake" },
       ProviderAdapterRegistry.layerFromAdapters([adapter]),
@@ -1095,55 +1229,90 @@ describe("a slot filler start on the real orchestrator", () => {
     ),
   );
 
+  const creation = { createdBy: "user", creationSource: "web" } as const;
+  const runsOf = (threadId: ThreadId) =>
+    Orchestrator.OrchestratorV2.pipe(
+      Effect.flatMap((orchestrator) => orchestrator.getThreadRecords(threadId, ["runs"])),
+      Effect.map((records) => records.runs),
+    );
+  /** A thread whose first turn is over. */
+  const idleThread = Effect.fn("test.idleThread")(function* (threadId: ThreadId) {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      ...creation,
+      commandId: CommandId.make(`command:create:${threadId}`),
+      threadId,
+      projectId: ProjectId.make("project:filler"),
+      title: "Parent",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      ...creation,
+      commandId: CommandId.make(`command:first:${threadId}`),
+      threadId,
+      messageId: MessageId.make(`message:first:${threadId}`),
+      text: "hello",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+    });
+    const now = yield* DateTime.now;
+    const first = (yield* runsOf(threadId))[0]!;
+    yield* sink.write({
+      commandId: CommandId.make(`command:first-ends:${threadId}`),
+      events: [
+        {
+          id: EventId.make(`event:first-ends:${threadId}`),
+          type: "run.updated",
+          threadId,
+          runId: first.id,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: { ...first, status: "completed", startedAt: now, completedAt: now },
+        },
+      ],
+    });
+  });
+  /** The filler's routes on the real orchestrator; `sent`: the commands they dispatch. */
+  const serveReal = Effect.fn("test.serveReal")(function* (
+    sent: Array<OrchestrationV2ServerCommand>,
+    mcp: FillerDelegate.FillerMcp,
+  ) {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    return yield* serveWith(
+      Layer.mergeAll(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: orchestrator.getThreadShell,
+          getThreadRecords: orchestrator.getThreadRecords,
+          dispatch: (command) => {
+            sent.push(command);
+            return orchestrator.dispatch(command);
+          },
+        }),
+        Layer.mock(PeerLinks.PeerLinks)({}),
+        Layer.succeed(ProjectionStore.ProjectionStoreV2, yield* ProjectionStore.ProjectionStoreV2),
+        Layer.succeed(
+          CommandReceiptStore.CommandReceiptStoreV2,
+          yield* CommandReceiptStore.CommandReceiptStoreV2,
+        ),
+      ),
+      mcp,
+    );
+  });
+
   it.effect("the child goes under the woken run before its turn starts, then the turn starts", () =>
     provided(
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const outbox = yield* EffectOutbox.EffectOutboxV2;
-        const sink = yield* EventSink.EventSinkV2;
-        const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
-        const creation = { createdBy: "user", creationSource: "web" } as const;
-        yield* orchestrator.dispatch({
-          type: "thread.create",
-          ...creation,
-          commandId: CommandId.make("command:create"),
-          threadId: parentId,
-          projectId: ProjectId.make("project:filler"),
-          title: "Parent",
-          modelSelection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-        });
-        const runs = Effect.map(orchestrator.getThreadRecords(parentId, ["runs"]), (r) => r.runs);
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          ...creation,
-          commandId: CommandId.make("command:first"),
-          threadId: parentId,
-          messageId: MessageId.make("message:first"),
-          text: "hello",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
-        });
-        // The parent's first turn is over: it is idle.
-        const now = yield* DateTime.now;
-        const first = (yield* runs)[0]!;
-        yield* sink.write({
-          commandId: CommandId.make("command:first-ends"),
-          events: [
-            {
-              id: EventId.make("event:first-ends"),
-              type: "run.updated",
-              threadId: parentId,
-              runId: first.id,
-              providerInstanceId: instanceId,
-              occurredAt: now,
-              payload: { ...first, status: "completed", startedAt: now, completedAt: now },
-            },
-          ],
-        });
+        yield* idleThread(parentId);
+        const runs = runsOf(parentId);
         const sent: Array<OrchestrationV2ServerCommand> = [];
         const turnStarts = (runId: RunId) =>
           outbox
@@ -1157,7 +1326,8 @@ describe("a slot filler start on the real orchestrator", () => {
         const mcp: FillerDelegate.FillerMcp = {
           callTool: () =>
             Effect.gen(function* () {
-              const active = (yield* runs).findLast(isActiveRun);
+              const { runs: now } = yield* orchestrator.getThreadRecords(parentId, ["runs"]);
+              const active = now.findLast(isActiveRun);
               seen.push(active?.status ?? "idle");
               if (active === undefined) {
                 return {
@@ -1184,21 +1354,7 @@ describe("a slot filler start on the real orchestrator", () => {
               return { content: [], structuredContent: { taskId } } as never;
             }).pipe(Effect.orDie),
         };
-        const server = yield* serveWith(
-          Layer.mergeAll(
-            Layer.mock(ThreadManagement.ThreadManagementService)({
-              getThreadShell: orchestrator.getThreadShell,
-              getThreadRecords: orchestrator.getThreadRecords,
-              dispatch: (command) => {
-                sent.push(command);
-                return orchestrator.dispatch(command);
-              },
-            }),
-            Layer.mock(PeerLinks.PeerLinks)({}),
-            Layer.succeed(CommandReceiptStore.CommandReceiptStoreV2, receipts),
-          ),
-          mcp,
-        );
+        const server = yield* serveReal(sent, mcp);
         expect((yield* server.post(operate, input)).status).toBe(200);
         expect(seen).toEqual(["idle", "preparing"]);
         expect(sent.map((command) => command.type)).toEqual([
@@ -1212,5 +1368,95 @@ describe("a slot filler start on the real orchestrator", () => {
         expect(subagents.map((child) => child.runId)).toEqual([woken.id]);
       }).pipe(Effect.provide(layerReal)),
     ),
+  );
+
+  // An automatic update keeps every `preparing` run over its restart, and only prepares worktrees again.
+  it.effect(
+    "a wake still held at an update's restart is let go once the next server is active",
+    () =>
+      provided(
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worktreeThread = ThreadId.make("thread:worktree");
+          yield* idleThread(parentId);
+          yield* idleThread(worktreeThread);
+          // As the filler sent it when the old server stopped: its ids are the stored format.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "server",
+            commandId: CommandId.make(`slot-filler:wake:${parentId}:item-1:1:7`),
+            threadId: parentId,
+            messageId: MessageId.make(`message:slot-filler:${parentId}:item-1:1:7`),
+            text: "About to start",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+          });
+          // T3's own held run, waiting for its worktree.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            ...creation,
+            commandId: CommandId.make("command:worktree"),
+            threadId: worktreeThread,
+            messageId: MessageId.make("message:worktree"),
+            text: "in a worktree",
+            attachments: [],
+            dispatchMode: {
+              type: "defer_start",
+              workspaceStrategy: { type: "worktree", baseRef: "main", startFromOrigin: false },
+            },
+          });
+          const last = (threadId: ThreadId) => Effect.map(runsOf(threadId), (runs) => runs.at(-1)!);
+          const woken = yield* last(parentId);
+          const worktree = yield* last(worktreeThread);
+
+          // The next server: T3's real recovery and held work, with the update's marker.
+          const marker = yield* WorkAdmission.memoryUpdateHoldStore;
+          yield* marker.write({
+            heldAt: DateTime.formatIso(yield* DateTime.now),
+            targetVersion: "next",
+          });
+          const gate = yield* WorkAdmission.makeWorkAdmissionGate({ marker });
+          const resumed: Array<RunId> = [];
+          // ThreadLaunchService.prepareRun returns at once for a run without a workspacePreparation.
+          yield* gate.setPreparationResumer(({ runId }) =>
+            Effect.sync(() => void resumed.push(runId)),
+          );
+          const recovery = yield* ProviderRuntimeRecovery.make.pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                ServerSettingsService.ServerSettingsService.layerTest(),
+                IdAllocator.layer,
+              ),
+            ),
+            Effect.provideService(WorkAdmission.WorkAdmission, gate),
+          );
+          const active = yield* Deferred.make<void>();
+          const sent: Array<OrchestrationV2ServerCommand> = [];
+          const start = serveReal(sent, { callTool: () => Effect.die("nothing is asked") }).pipe(
+            Effect.provideService(WorkAdmission.WorkAdmission, gate),
+            Effect.provideService(ServerActivation, Deferred.await(active)),
+          );
+          yield* start;
+          yield* recovery.reconcile("startup");
+          yield* gate.startHeldWork;
+          expect(new Set(resumed)).toEqual(new Set([woken.id, worktree.id]));
+          expect((yield* last(parentId)).status).toBe("preparing");
+          expect(sent).toEqual([]);
+
+          yield* Deferred.succeed(active, undefined);
+          const settled = Effect.forEach(Array.from({ length: 200 }), () => Effect.yieldNow, {
+            discard: true,
+          });
+          yield* settled;
+          expect((yield* last(parentId)).status).toBe("starting");
+          expect(sent).toMatchObject([{ type: "prepared-run.release", runId: woken.id }]);
+          expect((yield* last(worktreeThread)).status).toBe("preparing");
+          // Started again with nothing held: nothing is sent.
+          yield* start;
+          yield* settled;
+          expect(sent).toHaveLength(1);
+        }).pipe(Effect.provide(layerReal)),
+      ),
   );
 });

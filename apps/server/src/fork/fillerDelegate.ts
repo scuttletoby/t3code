@@ -1,8 +1,8 @@
 /**
  * Fork: POST/GET /api/fork/delegate start and list a parent thread's children for a program (the slot filler)
- * through this server's own delegate_task. A session token only, no browser. A requestId is looked up before any
- * refusal, so a retry returns its task; an idle parent is woken, at most START_WAKES_MAX times per request and
- * WAKE_WINDOW, and its run is held until the child is in (docs/fork/README.md).
+ * through this server's own delegate_task (docs/fork/README.md). A session token only, no browser. A requestId is
+ * looked up before any refusal, so a retry returns its task. An idle parent is woken, at most START_WAKES_MAX times per
+ * request and WAKE_WINDOW; its run is held until the child is in, and one left held is let go at the next start.
  */
 import {
   AuthOrchestrationOperateScope,
@@ -31,9 +31,12 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import { forkParked } from "../serverActivation.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
+import { WorkAdmission } from "../workAdmission.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
 import * as PacingExemption from "./pacingExemption.ts";
 
@@ -195,8 +198,9 @@ export type Existing =
   | { readonly type: "none" };
 
 /**
- * A start's wake. "awake": its run is there or will be; `heldRunId` is that run while it is held before its turn (the
- * caller must release it), null when it runs or queues by itself. "limit": this window's wakes are used up.
+ * A start's wake. "awake": its run is there or will be; `heldRunId` is that run when this call made it and it is held
+ * before its turn (the caller must release it), null when it runs or queues by itself or is another call's to release.
+ * "limit": this window's wakes are used up.
  */
 export type StartWake =
   | { readonly type: "awake"; readonly heldRunId: RunId | null }
@@ -299,10 +303,10 @@ export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
   for (let attempt = 0; attempt < PARENT_RUN_TRIES; attempt += 1) {
     if (answer.type === "started" || answer.code !== "parent_not_active") break;
     if (attempt > 0) {
+      yield* world.pause;
       // A start that got in after all is never woken for again.
       const found = yield* settle(answer);
       if (found.type === "started") return found;
-      yield* world.pause;
     }
     const idle = answer;
     const next = yield* Effect.acquireUseRelease(
@@ -781,12 +785,14 @@ const ENDED_RUNS: ReadonlySet<string> = new Set([
 const heldRunId = (run: { readonly id: RunId; readonly status: string } | undefined) =>
   run?.status === "preparing" ? run.id : null;
 
+const wakeMessagePrefix = (threadId: ThreadId) => `message:slot-filler:${threadId}:`;
+
 /** A wake's ids: one per request and window, with a suffix for a start's later wakes. */
 const wakeIds = (parent: FillerParent, requestId: string, window: number, nth: number) => {
-  const key = `${parent.threadId}:${requestId}:${window}${nth === 0 ? "" : `:again-${nth}`}`;
+  const key = `${requestId}:${window}${nth === 0 ? "" : `:again-${nth}`}`;
   return {
-    commandId: CommandId.make(`slot-filler:wake:${key}`),
-    messageId: MessageId.make(`message:slot-filler:${key}`),
+    commandId: CommandId.make(`slot-filler:wake:${parent.threadId}:${key}`),
+    messageId: MessageId.make(`${wakeMessagePrefix(parent.threadId)}${key}`),
   };
 };
 
@@ -818,14 +824,97 @@ const sendWake = Effect.fn("FillerDelegate.sendWake")(function* (
   });
 });
 
+type Threads = Pick<
+  ThreadManagement.ThreadManagementService["Service"],
+  "getThreadShell" | "getThreadRecords" | "dispatch"
+>;
+
+/** The held wakes a start of this process still needs: the message id while it is sent, then its run's id. */
+type InUse = Set<MessageId | RunId>;
+
+/** Runs `effect`; when it fails (the store is down), keeps trying it beside the caller. */
+const keepTrying = <E>(effect: Effect.Effect<void, E>, threadId: ThreadId) =>
+  effect.pipe(
+    Effect.catchCause((cause) =>
+      Effect.logWarning("slot filler: a woken run may still be held", { threadId, cause }).pipe(
+        Effect.andThen(
+          effect.pipe(
+            Effect.sandbox,
+            Effect.retry(Schedule.spaced("10 seconds")),
+            Effect.interruptible,
+            Effect.forkDetach,
+          ),
+        ),
+        Effect.asVoid,
+      ),
+    ),
+  );
+
+/** Lets a held run take its turn. One T3 refuses to release (the parent's account was switched off) is ended instead,
+ * so it never stays held. */
+const letGo = (threads: Threads, inUse: InUse, threadId: ThreadId, runId: RunId) =>
+  threads
+    .dispatch({
+      type: "prepared-run.release",
+      commandId: CommandId.make(`slot-filler:release:${runId}`),
+      threadId,
+      runId,
+    })
+    .pipe(
+      Effect.catchCause((cause) =>
+        Effect.gen(function* () {
+          const { runs } = yield* threads.getThreadRecords(threadId, ["runs"], {
+            runIds: [runId],
+          });
+          if (heldRunId(runs.find((run) => run.id === runId)) === null) return;
+          yield* threads.dispatch({
+            type: "prepared-run.fail",
+            commandId: CommandId.make(`slot-filler:release-failed:${runId}`),
+            threadId,
+            runId,
+            failure: makeProviderFailure({
+              cause,
+              message: "The slot filler's wake could not start its turn.",
+              class: "validation_error",
+              retryable: false,
+            }),
+          });
+        }),
+      ),
+      Effect.andThen(Effect.sync(() => void inUse.delete(runId))),
+      (effect) => keepTrying(effect, threadId),
+    );
+
+/**
+ * Lets go of this thread's held wakes that no start of this process uses: one a restart left (an automatic update keeps
+ * every `preparing` run, then only prepares worktrees again), or one whose dispatch failed after it was stored. T3's
+ * own held runs have a workspacePreparation and are left alone.
+ */
+const letGoLeftHeld = (threads: Threads, inUse: InUse, threadId: ThreadId) =>
+  threads.getThreadRecords(threadId, ["runs"]).pipe(
+    Effect.flatMap(({ runs }) =>
+      Effect.forEach(
+        runs.filter(
+          (run) =>
+            heldRunId(run) !== null &&
+            run.workspacePreparation === undefined &&
+            run.userMessageId.startsWith(wakeMessagePrefix(threadId)) &&
+            !inUse.has(run.userMessageId) &&
+            !inUse.has(run.id),
+        ),
+        (run) => letGo(threads, inUse, threadId, run.id),
+        { discard: true },
+      ),
+    ),
+    (effect) => keepTrying(effect, threadId),
+  );
+
 /** The route's world: this server's delegate_task, its thread store, the slot gate for the wake. */
 const makeWorld = (
-  threads: Pick<
-    ThreadManagement.ThreadManagementService["Service"],
-    "getThreadShell" | "getThreadRecords" | "dispatch"
-  >,
+  threads: Threads,
   receipts: Pick<CommandReceiptStore.CommandReceiptStoreV2["Service"], "getByCommandId">,
   gate: Option.Option<SlotGate.SlotGate["Service"]>,
+  inUse: InUse,
 ): FillerWorld => ({
   // A failed read is "none": the start then goes through delegate_task, whose own replay still holds.
   existing: Effect.fn("FillerDelegate.existing")(
@@ -929,7 +1018,7 @@ const makeWorld = (
         const { messageId } = wakeIds(parent, requestId, window - 1, nth);
         const run = runs.find((candidate) => candidate.userMessageId === messageId);
         if (run !== undefined && !ENDED_RUNS.has(run.status)) {
-          return { type: "awake", heldRunId: heldRunId(run) } as const;
+          return { type: "awake", heldRunId: null } as const;
         }
       }
       for (let nth = 0; nth < START_WAKES_MAX; nth += 1) {
@@ -940,8 +1029,10 @@ const makeWorld = (
           if (sent.value.status === "rejected") continue;
           const run = runs.find((candidate) => candidate.userMessageId === ids.messageId);
           if (run !== undefined && ENDED_RUNS.has(run.status)) continue;
-          return { type: "awake", heldRunId: heldRunId(run) } as const;
+          return { type: "awake", heldRunId: null } as const;
         }
+        // The same request, asked twice at once: the other call is sending this wake, and lets its run go.
+        if (inUse.has(ids.messageId)) return { type: "awake", heldRunId: null } as const;
         // A held start skips T3's wait for a worktree that is still being made or failed to be, so a parent that
         // never ran, or has such a run, is woken the plain way.
         const holds =
@@ -952,6 +1043,7 @@ const makeWorld = (
               (run) => run.startedAt === null && run.workspacePreparation?.type === "worktree",
             )
           );
+        inUse.add(ids.messageId);
         const given = yield* sendWake(
           threads,
           gate,
@@ -959,74 +1051,36 @@ const makeWorld = (
           ids,
           text,
           holds ? "defer_start" : "queue_after_active",
+        ).pipe(
+          // It can fail after the run was stored; the caller then has no run to release.
+          Effect.onError(() => {
+            inUse.delete(ids.messageId);
+            return letGoLeftHeld(threads, inUse, parent.threadId);
+          }),
         );
+        // Read from the dispatch's own events: no second read that could fail and leave the run held. A replayed
+        // dispatch was sent by another call, which lets its run go.
+        const run =
+          given === null || given.replayed === true
+            ? undefined
+            : given.storedEvents
+                .flatMap(({ event }) =>
+                  event.type === "run.created" || event.type === "run.updated"
+                    ? [event.payload]
+                    : [],
+                )
+                .findLast((candidate) => candidate.userMessageId === ids.messageId);
+        const mine = heldRunId(run);
+        if (mine !== null) inUse.add(mine);
+        inUse.delete(ids.messageId);
         if (given === null) return { type: "no_slot" } as const;
-        // Read from the dispatch's own events: no second read that could fail and leave the run held.
-        const run = given.storedEvents
-          .flatMap(({ event }) =>
-            event.type === "run.created" || event.type === "run.updated" ? [event.payload] : [],
-          )
-          .findLast((candidate) => candidate.userMessageId === ids.messageId);
-        return { type: "awake", heldRunId: heldRunId(run) } as const;
+        return { type: "awake", heldRunId: mine } as const;
       }
       return { type: "limit" } as const;
     },
     Effect.orElseSucceed((): StartWake => ({ type: "no_slot" })),
   ),
-  release: Effect.fn("FillerDelegate.release")(function* (parent: FillerParent, runId: RunId) {
-    const threadId = parent.threadId;
-    // A release T3 refuses (the parent's account was switched off) ends the run instead, so it never stays held.
-    const letGo = threads
-      .dispatch({
-        type: "prepared-run.release",
-        commandId: CommandId.make(`slot-filler:release:${runId}`),
-        threadId,
-        runId,
-      })
-      .pipe(
-        Effect.catchCause((cause) =>
-          Effect.gen(function* () {
-            const { runs } = yield* threads.getThreadRecords(threadId, ["runs"], {
-              runIds: [runId],
-            });
-            if (heldRunId(runs.find((run) => run.id === runId)) === null) return;
-            yield* threads.dispatch({
-              type: "prepared-run.fail",
-              commandId: CommandId.make(`slot-filler:release-failed:${runId}`),
-              threadId,
-              runId,
-              failure: makeProviderFailure({
-                cause,
-                message: "The slot filler's wake could not start its turn.",
-                class: "validation_error",
-                retryable: false,
-              }),
-            });
-          }),
-        ),
-        Effect.asVoid,
-      );
-    yield* letGo.pipe(
-      Effect.catchCause((cause) =>
-        // The store is down: keep trying beside the answer. A restart ends a held run by itself.
-        Effect.logWarning("slot filler: a woken run is still held", {
-          threadId,
-          runId,
-          cause,
-        }).pipe(
-          Effect.andThen(
-            letGo.pipe(
-              Effect.sandbox,
-              Effect.retry(Schedule.spaced("10 seconds")),
-              Effect.interruptible,
-              Effect.forkDetach,
-            ),
-          ),
-          Effect.asVoid,
-        ),
-      ),
-    );
-  }),
+  release: (parent, runId) => letGo(threads, inUse, parent.threadId, runId),
   pause: Effect.sleep(Duration.seconds(2)),
 });
 
@@ -1069,7 +1123,26 @@ export const layerRoutes = Layer.unwrap(
     const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
     const links = yield* PeerLinks.PeerLinks;
-    const world = makeWorld(threads, receipts, gate);
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const inUse: InUse = new Set();
+    const world = makeWorld(threads, receipts, gate, inUse);
+    // Once the server is active: after T3's recovery and its start of the work an update held, and never in an update's
+    // trial that can still roll back. `serve --hold-work` starts nothing.
+    if (!(yield* WorkAdmission).heldFromBoot) {
+      yield* forkParked(
+        projections.getRecoveryThreadIds("runtime").pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("slot filler: could not look for held wakes", { cause }),
+          ),
+          Effect.retry(Schedule.spaced("10 seconds")),
+          Effect.flatMap((threadIds) =>
+            Effect.forEach(threadIds, (threadId) => letGoLeftHeld(threads, inUse, threadId), {
+              discard: true,
+            }),
+          ),
+        ),
+      );
+    }
     return Layer.mergeAll(
       HttpRouter.add("POST", FILLER_DELEGATE_PATH, handleStart(auth, world)),
       HttpRouter.add("GET", FILLER_DELEGATE_PATH, handleList(auth, threads)),
@@ -1084,6 +1157,10 @@ export const layerRoutes = Layer.unwrap(
 export const layer = layerRoutes.pipe(
   Layer.provide(
     // The server's one gate and receipt store: layers memoize by reference.
-    Layer.mergeAll(SlotGate.layer, CommandReceiptStore.layerFromApplicationReceipts),
+    Layer.mergeAll(
+      SlotGate.layer,
+      CommandReceiptStore.layerFromApplicationReceipts,
+      ProjectionStore.layer,
+    ),
   ),
 );

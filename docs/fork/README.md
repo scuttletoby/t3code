@@ -63,8 +63,9 @@ browser request (one with `Origin`) gets a plain `404`.
   active run then gets one short message (`wake`) so it has one. That run is held before its turn while the task is
   started under it, then let go whatever the answer, so even a very short turn cannot end first (#1775). When the
   message has to queue behind another run, the start asks again for up to 40 s. A request wakes its parent at most
-  twice per half hour, the second time only when the first wake's run ended (a server restart ends a held one) and
-  nothing started; after that it answers `parent_not_active`. It answers `200` `{state: "started", taskId,
+  twice per half hour, the second time only when the first wake's run ended and nothing started; after that it
+  answers `parent_not_active`. A server restart ends a held run, except one for an automatic update, which keeps it:
+  the next server lets it go once it is active (not under `--hold-work`). It answers `200` `{state: "started", taskId,
   childThreadId}`, or `{state: "refused", code, message}` with `404` (`parent_missing`), `409` (any
   other refusal, such as `slots_full`) or `400` (a bad body).
 - `GET /api/fork/delegate?parentThreadId=...` (`orchestration:read`) answers `{children,
