@@ -4234,10 +4234,23 @@ describe("HandoffService: background work past the hard line (#877)", () => {
       yield* Queue.offer(events, runUpdated(second));
       yield* turns;
       yield* pass(HANDOFF_SETTLE_MS);
+      const once = [`handoff:${threadId}:run-2`];
+      expect(messages(sent).map((message) => message.messageId)).toEqual(once);
       yield* pass(60 * MINUTE_MS);
-      expect(messages(sent).map((message) => message.messageId)).toEqual([
-        `handoff:${threadId}:run-2`,
-      ]);
+      expect(messages(sent).map((message) => message.messageId)).toEqual(once);
+    }),
+  );
+
+  it.effect("an agent's handoff_now does not make the wait endless", () =>
+    Effect.gen(function* () {
+      const { state, sent, request } = yield* endedTurn("command");
+      expect(yield* request()).toEqual({ kind: "started" });
+      yield* turns;
+      yield* pass(HANDOFF_COMMAND_WAIT_MS - MINUTE_MS);
+      expect(sent).toEqual([]);
+      yield* pass(MINUTE_MS + HANDOFF_SETTLE_MS);
+      expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+      expect(state.session.ended).toBe(1);
     }),
   );
 

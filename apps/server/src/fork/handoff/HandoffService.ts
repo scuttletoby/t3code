@@ -605,14 +605,6 @@ export const make = Effect.gen(function* () {
           : Math.max(...tasks.map(({ taskId, waitMs }) => (since.get(taskId) ?? nowMs) + waitMs)),
     };
   };
-  const keepBackgroundWait = (
-    threadId: ThreadId,
-    wait: ReturnType<typeof backgroundWait>,
-    bounded: boolean,
-  ) => {
-    if (wait.since.size === 0) waitedSince.delete(threadId);
-    else if (bounded) waitedSince.set(threadId, wait.since);
-  };
 
   /**
    * Which blockers still hold a size handoff as `records` read now (`sizeHandoffHolds`), and the
@@ -987,7 +979,7 @@ export const make = Effect.gen(function* () {
         : undefined;
     // Work that began after the decision (in the write turn) gets its wait too.
     if (sized?.byWork === true) {
-      keepBackgroundWait(threadId, sized.wait, true);
+      waitedSince.set(threadId, sized.wait.since);
       return { type: "work" } as const;
     }
     // An `account` handoff whose send-time plan no longer moves the session (the target went
@@ -1646,9 +1638,8 @@ export const make = Effect.gen(function* () {
         }
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
         const work = backgroundWait(read.records, nowMs);
-        const decision = handoffDecision({
+        const facts = {
           ...handoffThreadFacts(read.records),
-          trigger,
           runId,
           threadId,
           mode: read.mode,
@@ -1660,9 +1651,20 @@ export const make = Effect.gen(function* () {
           lastRunLimitHit: read.limitHitRunId === runId,
           backgroundUntilMs: work.untilMs,
           nowMs,
-        });
+        };
+        let decision = handoffDecision({ ...facts, trigger });
+        if (decision.kind === "wait" && trigger === "asked" && waitsWhenBusy()) {
+          // An agent's request waits for a quiet thread; due for its size too, no longer than that.
+          const atEnd = handoffAtTurnEnd(facts);
+          if (
+            (atEnd.kind === "handoff" && atEnd.reason === "size") ||
+            (atEnd.kind === "wait" && atEnd.untilMs !== undefined)
+          ) {
+            decision = atEnd;
+          }
+        }
         const workUntilMs = decision.kind === "wait" ? decision.untilMs : undefined;
-        keepBackgroundWait(threadId, work, workUntilMs !== undefined);
+        if (workUntilMs !== undefined) waitedSince.set(threadId, work.since);
         if (decision.kind !== "handoff") yield* endSettle;
         // Not due now: it needs no slot, so it holds no place from the waiters behind it.
         if (decision.kind !== "handoff") yield* leavePlace(waiting);
