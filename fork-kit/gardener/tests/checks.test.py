@@ -934,7 +934,7 @@ class ReviewTiers(Check):
         found = self.check(gh, {'tiers': TIERS, 'waivers': ['Retro waiver']})
         self.assertEqual([(f['id'], f['where'], f['severity']) for f in found],
                          [('review-tiers.late', '#1', 'info'), ('review-tiers.skipped', '#2', 'warn'),
-                          ('review-tiers.late', '#3', 'info')])
+                          ('review-tiers.late', '#3', 'info'), ('review-tiers.rules', '', 'info')])
         self.assertIn('lens after the merge: design', found[1]['text'])
         self.assertEqual(found[1]['fix'], 'review it now: lens comments on the pull request settle this, even after '
                                           'the merge; if it needed no (more) review, a comment starting "Retro '
@@ -947,7 +947,7 @@ class ReviewTiers(Check):
             pr(3, ['mods/shop/S.java']),
             pr(4, ['mods/chat/C.java'], reviews=[approval()]),
         ]])
-        got = {f['where']: (f['id'], f['severity']) for f in self.check(gh)}
+        got = {f['where']: (f['id'], f['severity']) for f in self.check(gh) if f['id'] != 'review-tiers.rules'}
         self.assertEqual(got, {'#1': ('review-tiers.skipped', 'warn'), '#2': ('review-tiers.short', 'info'),
                                '#3': ('review-tiers.skipped', 'warn'), '#4': ('review-tiers.skipped', 'warn')})
         os.remove(self.log)
@@ -998,6 +998,50 @@ class ReviewTiers(Check):
         self.assertEqual(sorted(got), ['#1', '#4'])
         self.assertIn('less review than critical asks: needs lens state; 2 lens(es), found 1', got['#1']['text'])
         self.assertEqual(got['#4']['text'], 'merged with no review: needs lens code; 1 lens(es), found 0 (normal)')
+
+    def lagging_root(self):
+        """Gardener #1741: a root cloned when its rules made x.json critical; the remote has since made it normal."""
+        origin, work = os.path.join(self.tmp, 'origin.git'), os.path.join(self.tmp, 'work')
+        subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', origin], check=True, env=GIT_ENV)
+        subprocess.run(['git', 'init', '-q', '-b', 'main', work], check=True, env=GIT_ENV)
+        crit = dict(REVIEW, rules=[dict(REVIEW['rules'][0], paths=['ci/**', 'x.json'])] + REVIEW['rules'][1:])
+        for rules in (crit, REVIEW):
+            os.makedirs(os.path.join(work, '.github'), exist_ok=True)
+            with open(os.path.join(work, '.github', 'pr-queue.json'), 'w') as f:
+                json.dump(dict(QUEUE, review=rules), f)
+            self.git(work, 'add', '-A')
+            self.git(work, 'commit', '-q', '-m', 'rules')
+            self.git(work, 'push', '-q', origin, 'main')
+            if rules is crit:
+                shutil.rmtree(self.root)
+                subprocess.run(['git', 'clone', '-q', origin, self.root], check=True, capture_output=True, env=GIT_ENV)
+        return self.git(work, 'rev-parse', '--short=10', 'HEAD')
+
+    def test_the_rules_are_fetched_before_they_are_read(self):
+        new = self.lagging_root()
+        gh = self.fake_gh([[pr(1, ['x.json'], [lens_post('code')]), pr(2, ['src/a.ts'])]])
+        found = self.check(gh, {})
+        self.assertEqual(sorted(self.by_pr(found)), ['#2'])         # #1: one lens, normal by the remote's rules
+        rules = [f for f in found if f['id'] == 'review-tiers.rules']
+        self.assertEqual(len(rules), 1)
+        self.assertIn(f'origin/HEAD {new} (', rules[0]['text'])
+        self.assertIn('fetched this run', rules[0]['text'])
+        self.assertEqual(sorted(self.by_pr(self.check(self.fake_gh([[]]), {}))), ['#2'])     # runs again: the same
+
+    def test_a_failed_fetch_judges_nothing(self):
+        self.lagging_root()
+        self.git(self.root, 'remote', 'set-url', 'origin', os.path.join(self.tmp, 'gone.git'))
+        gh = self.fake_gh([[pr(1, ['x.json'], [lens_post('code')]), pr(2, ['src/a.ts'])]])
+        found = self.check(gh, {})
+        self.assertEqual([(f['id'], f['severity']) for f in found], [('review-tiers.fetch-failed', 'error')])
+        self.assertIn('git fetch:', found[0]['text'])
+        self.assertEqual(self.calls(), [])                            # nothing asked of GitHub, nothing judged
+        found = self.check(gh, {'fetch': False})                      # judged on the last fetch, and it says so
+        self.assertEqual(sorted(self.by_pr(found)), ['#1', '#2'])
+        self.assertIn('not fetched: "fetch" is false', [f['text'] for f in found if f['id'] == 'review-tiers.rules'][0])
+        shutil.rmtree(self.root)                                      # an empty root is the same visible error
+        os.makedirs(self.root)
+        self.assertEqual(self.ids(self.check(gh, {})), ['review-tiers.fetch-failed'])
 
     def test_lens_names_are_topics_when_lens_names_is_topics(self):
         """Gardener #1265: a project whose lens names are topics (its rule counts reviewers, not names) sets lensNames
@@ -1070,7 +1114,7 @@ class ReviewTiers(Check):
         self.check(self.fake_gh([[pr(1, ['mods/chat/C.java'])]]))
         os.remove(self.log)
         found = self.check(self.fake_gh([[]], remaining=500))
-        self.assertEqual(self.ids(found), ['review-tiers.budget', 'review-tiers.skipped'])
+        self.assertEqual(self.ids(found), ['review-tiers.budget', 'review-tiers.rules', 'review-tiers.skipped'])
         self.assertEqual(self.queries(), [])
 
     def test_a_cut_off_search_goes_on_where_it_stopped_until_every_pull_request_is_judged(self):
@@ -1957,6 +2001,12 @@ MUTATIONS = {
     'review-tiers: a waiver counts only from a counted author': (
         'checks/review-tiers', "    return review.counts(post) and not review.is_bot(post)",
         "    return not review.is_bot(post)", 'ReviewTiers.test_override_waiver_and_exemptions_settle_a_pull_request'),
+    'review-tiers: the root is fetched before the rules are read': (
+        'checks/review-tiers', "        done, why = refresh(root, fetch_timeout)", "        done, why = False, ''",
+        'ReviewTiers.test_the_rules_are_fetched_before_they_are_read'),
+    'review-tiers: a failed fetch judges nothing': (
+        'checks/review-tiers', "        if done is None:   #", "        if False:   #",
+        'ReviewTiers.test_a_failed_fetch_judges_nothing'),
     'review-tiers: too many files is the top tier': (
         'checks/review-tiers', "        tier = max(tier, tiers['top'])\n", "        pass\n",
         'ReviewTiers.test_too_many_files_is_judged_at_the_top_tier'),
