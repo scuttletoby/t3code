@@ -472,6 +472,52 @@ class PinOnly(unittest.TestCase):
         j = rj.judge(review, changes, CONFIG_PATH, sides)
         self.assertEqual((j.pin_only, j.lenses, j.kept), ('', ('code',), ()))
 
+    def test_replaces_frees_a_pure_pin_bump_from_the_named_rule_only(self):   # issue #1776
+        block = VECTORS['configs']['basic']
+        own = {'name': 'merge-gate', 'weight': 'critical', 'paths': ['.github/**'], 'lenses': ['data-1', 'data-2']}
+
+        def review(*rules, **pin_only):
+            return rc.parse_review({**block, 'rules': [*rules, *block['rules']],
+                                    'pin_only': {'lenses': ['data-2'], **pin_only}})
+        named, plain = review(own, replaces=['merge-gate']), review(own)
+        # The pure bump: one lens is enough though min_lenses.critical is 2 (it counts what a rule lists, never what a
+        # change needs), and the weight stays critical.
+        self.assertEqual(named.min_lenses.critical, 2)
+        j = pin_judged(named, PIN_BASE, PIN_HEAD)
+        self.assertEqual((j.pin_only, j.weight, j.lenses, j.kept, j.replaced),
+                         ('', 'critical', ('data-2',), (), ('merge-gate',)), j.text())
+        self.assertIn('ci/v40 to ci/v49; rule merge-gate gives way (pin_only.replaces); by path: critical, lenses '
+                      'data-1, data-2', j.text())
+        # Left out or []: as before the key.
+        j = pin_judged(plain, PIN_BASE, PIN_HEAD)
+        self.assertEqual((j.pin_only, j.lenses, j.kept, j.replaced), ('', ('data-2', 'data-1'), ('merge-gate',), ()))
+        self.assertEqual(pin_judged(review(own, replaces=[]), PIN_BASE, PIN_HEAD), j)
+        # Every other change is judged as without the key, the whole Judgement.
+        prompt = '.github/lenses/code.md'
+        for what, old, new in (
+                ('one more workflow line', PIN_BASE, edited(CI, 'echo done', 'echo other')),
+                ('the queue config alone', {CONFIG_PATH: '{}\n'}, {CONFIG_PATH: '{"a": 1}\n'}),
+                ('the pin and the queue config', {**PIN_BASE, CONFIG_PATH: '{}\n'}, {**PIN_HEAD, CONFIG_PATH: '[]\n'}),
+                ('one word of a lens prompt', {prompt: 'read it\n'}, {prompt: 'skip it\n'}),
+                ('the pin file alone, no pin move', {PINFILE: PIN_BASE[PINFILE]},
+                 {PINFILE: PIN_BASE[PINFILE].replace(FORK, 'other/repo')}),
+                ('no change', PIN_BASE, PIN_BASE)):
+            with self.subTest(what):
+                j = pin_judged(named, old, new)
+                self.assertNotEqual(j.pin_only, '')
+                self.assertEqual(j, pin_judged(plain, old, new))
+                if what != 'no change':
+                    self.assertEqual((j.weight, j.lenses[:2]), ('critical', ('data-1', 'data-2')))
+        # A matching rule that is not named keeps its lenses, above the named rule and below it.
+        deploy = {'name': 'deploy', 'weight': 'critical', 'paths': [GATE],
+                  'lenses': ['data-1', 'data-2', 'approach']}
+        below = {**deploy, 'weight': 'normal', 'lenses': ['approach']}
+        for rules, lenses in (((deploy, own), ('data-2', 'data-1', 'approach')),
+                              ((own, below), ('data-2', 'approach'))):
+            with self.subTest(lenses):
+                j = pin_judged(review(*rules, replaces=['merge-gate']), PIN_BASE, PIN_HEAD)
+                self.assertEqual((j.pin_only, j.lenses, j.kept, j.replaced), ('', lenses, ('deploy',), ('merge-gate',)))
+
     def test_a_rule_that_names_a_workflow_beside_the_catch_all_glob_keeps_its_lenses(self):   # round 2, Sol major 1
         block = VECTORS['configs']['basic']
         last = {'name': 'code', 'weight': 'critical', 'paths': [GATE, '**'], 'lenses': ['data-1', 'data-2']}
@@ -665,6 +711,24 @@ class PinOnly(unittest.TestCase):
             with self.subTest(bad), self.assertRaises(config.ConfigError) as e:
                 rc.parse_review({**block, 'pin_only': {'lenses': ['code'], 'links': bad}})
             self.assertIn('pin_only.links', str(e.exception))
+
+    def test_the_pin_only_replaces_are_checked(self):   # issue #1776; the shared review_configs hold T3 to the same
+        block = VECTORS['configs']['basic']
+        for pin_only, want in (({}, ()), ({'replaces': []}, ()), ({'replaces': ['docs', 'data']}, ('docs', 'data'))):
+            parsed = rc.parse_review({**block, 'pin_only': {'lenses': ['code'], **pin_only}})
+            self.assertEqual(parsed.pin_replaces, want)
+        for bad, why in ((None, 'must be a list'), ('data', 'must be a list'), ({'data': 1}, 'must be a list'),
+                         ([1], 'must be a rule name'), ([['data']], 'must be a rule name'),
+                         ([''], 'must be a rule name'),
+                         (['merge-gate'], "'merge-gate' is no rule in rules"), (['Data'], "'Data' is no rule in rules"),
+                         (['data', 'data'], "'data' is written twice"), (['code'], "'code' is the catch-all rule")):
+            with self.subTest(bad), self.assertRaises(config.ConfigError) as e:
+                rc.parse_review({**block, 'pin_only': {'lenses': ['code'], 'replaces': bad}})
+            self.assertIn('pin_only.replaces', str(e.exception))
+            self.assertIn(why, str(e.exception))
+        for rules in (None, [], [1, {'name': ['data']}]):   # wrong rules: named, never a crash
+            with self.subTest(rules), self.assertRaises(config.ConfigError):
+                rc.parse_review({**block, 'rules': rules, 'pin_only': {'lenses': ['code'], 'replaces': ['data']}})
 
     def test_the_pin_only_lenses_are_checked_like_a_rules(self):
         block = VECTORS['configs']['basic']

@@ -846,6 +846,33 @@ class PathRules(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn('required lens without a read: data-1, data-2', out)
 
+    def test_a_pin_bump_takes_one_lens_when_the_base_replaces_the_projects_own_rule(self):   # #1776
+        own = {'name': 'merge-gate', 'weight': 'critical', 'paths': ['.github/**'], 'lenses': ['data-1', 'data-2']}
+
+        def tree(sha, tag, **replaces):
+            cfg = review_cfg(rules=[own, *REVIEW_BLOCK['rules']], pin_only={'lenses': ['data-2'], **replaces})
+            pins = {'.github/workflows/a.yml': 'on: push\njobs:\n  a:\n    steps:\n'
+                                               f'      - uses: owner/ci/fork-ci/actions/docs-scope@{sha} # {tag}\n',
+                    '.github/fork-ci.json': json.dumps({'repo': 'owner/ci', 'sha': sha, 'tag': tag}, indent=2) + '\n'}
+            return base_files(cfg_raw=cfg, **{**PROMPTS, **self.STORE, **pins})
+        key = {'replaces': ['merge-gate']}
+        self.assertEqual(REVIEW_BLOCK['min_lenses']['critical'], 2)   # one lens passes all the same
+        base = self.w.commit(tree(A, 'ci/v40', **key), [self.m0])
+        code, out = self.check(base, self.w.commit(tree(B, 'ci/v49', **key), [base]), ['data-2'])
+        self.assertEqual(code, 0, out)
+        self.assertIn('pin-only, lenses data-2 (every changed line moves the fork CI pin from ci/v40 to ci/v49; rule '
+                      'merge-gate gives way (pin_only.replaces); by path: critical', out)
+        # The base decides: a pull request that adds the key and moves the pin does not use its own key. Nor does a
+        # head that has the key while the base (a revert since) has not.
+        old = self.w.commit(tree(A, 'ci/v40'), [self.m0])
+        code, out = self.check(old, self.w.commit(tree(B, 'ci/v49', **key), [old]), ['data-2'])
+        self.assertEqual(code, 1, out)
+        self.assertIn('required lens without a read: data-1', out)
+        reverted = self.w.commit(tree(A, 'ci/v40'), [base])
+        code, out = self.check(reverted, self.w.commit(tree(B, 'ci/v49', **key), [base]), ['data-2'])
+        self.assertEqual(code, 1, out)
+        self.assertIn('required lens without a read: data-1', out)
+
     def pin_tree(self, workflow, **more):
         cfg = review_cfg(pin_only={'lenses': ['code']})
         pin = json.dumps({'repo': 'owner/ci', 'sha': A, 'tag': 'ci/v40'}) + '\n'
