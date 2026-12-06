@@ -18,7 +18,16 @@ Options (the repository is always the project's own "repo": the report masks and
   queueConfig   the gate's queue config, a path in the repository (default .github/pr-queue.json): its bot_logins,
                 lens_author_associations and override decide whose comments count; without the file: OWNER, MEMBER and
                 COLLABORATOR, no bots, no override
-  tiers         the project's tiers (below); without it, the queue config's "review" block (the gate's own rules)
+  tiersFile     where the project keeps its tiers: a path in its repository, read from GitHub at its default branch
+                each run (one REST call), so the tiers that judge are the ones the project merged, never a copy. The
+                file is a tiers object (below), or a gardener project entry (a projects[] entry of the machine file,
+                kept in the repository) whose one review-tiers check holds options.tiers. A file that cannot be read
+                (missing, renamed, no access, offline, not JSON, no tiers in it, tiers refused) is one finding,
+                `review-tiers.tiers-file-unreadable` (error), and nothing is judged this run: no guess, no copy
+  tiers         the tiers written in the machine file itself: the old way, kept only so an old machine file still
+                judges. With tiersFile they are ignored (one `gardener.config-drift` warning: the project file wins);
+                without it they judge, and the same warning says the copy may be stale. Without either, the queue
+                config's "review" block (the gate's own rules)
   exemptLabels  [label]: pull requests with one of these labels are not judged
   exemptAuthors [login]: pull requests of these authors are not judged
   waivers       [text]: a comment whose first line starts with one of these (any case), by an author the queue config
@@ -82,7 +91,7 @@ or not), and the next run fetches again. A root without an `origin` remote is re
 (it writes nothing). When there are verdicts, `review-tiers.rules` (info) names the commit they were judged at and
 whether it was fetched this run.
 """
-import datetime, hashlib, json, os, re, subprocess, sys
+import datetime, hashlib, json, os, re, subprocess, sys, urllib.parse
 
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(KIT, 'lib'))
@@ -126,8 +135,12 @@ QUERY = '''query($q: String!, $first: Int!, $after: String) {
 }''' % (MAX_FILES, MAX_COMMENTS, MAX_REVIEWS)
 
 
+class Refused(Exception):
+    """The check cannot run as configured: it exits 1 with this message (the runner's check-failed finding)."""
+
+
 def fail(msg):
-    sys.exit(f'review-tiers: {msg}')
+    raise Refused(msg)
 
 
 def note(msg):
@@ -438,6 +451,56 @@ def graphql_left(gh):
     return n
 
 
+TIERS_FILE = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*')
+TIERS_CHECK = 'review-tiers'
+
+
+def tiers_in(obj):
+    """The raw tiers object of a project file: the file itself (it has "requires"), or the options.tiers of the one
+    review-tiers check of a gardener project entry (it has "checks"). Raises ValueError saying why there is none."""
+    if isinstance(obj, dict) and 'requires' in obj:
+        return obj
+    if isinstance(obj, dict) and isinstance(obj.get('checks'), list):
+        found = [c['options']['tiers'] for c in obj['checks'] if isinstance(c, dict) and c.get('name') == TIERS_CHECK
+                 and isinstance(c.get('options'), dict) and 'tiers' in c['options']]
+        if len(found) == 1:
+            return found[0]
+        if found:
+            raise ValueError(f'{len(found)} review-tiers checks with tiers in it: which one judges is not clear')
+    raise ValueError('no tiers in it: neither a tiers object (with "requires") nor a project entry whose review-tiers '
+                     'check has options.tiers')
+
+
+def project_tiers(gh, repo, path):
+    """(raw tiers, parsed tiers, None), or (None, None, why) when the project's tiers file cannot be used. Read from
+    GitHub at the repository's default branch: what the project merged, not a local checkout's last fetch."""
+    url = f'repos/{repo}/contents/{urllib.parse.quote(path)}'
+    try:
+        p = subprocess.run([gh, 'api', '-H', 'Accept: application/vnd.github.raw+json', url], capture_output=True,
+                           timeout=120, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, None, f'GitHub could not be asked ({type(e).__name__})'
+    if p.returncode != 0:
+        err = (p.stderr or p.stdout).decode('utf-8', 'replace').strip()
+        note(f'gh api {url}: {err[-200:]}')
+        status = re.search(r'HTTP ([0-9]{3})', err)
+        if status and status.group(1) == '404':
+            return None, None, ('not on the default branch: missing, renamed, or this login cannot read the '
+                                'repository (GitHub answers 404 for both)')
+        return None, None, (f'GitHub answered HTTP {status.group(1)}' if status
+                            else 'GitHub could not be asked (offline, no login, or gh failed)')
+    try:
+        raw = tiers_in(json.loads(p.stdout))
+    except ValueError as e:    # json.JSONDecodeError and UnicodeDecodeError are ValueErrors too
+        why = str(e) if not isinstance(e, (json.JSONDecodeError, UnicodeDecodeError)) else \
+            f'not JSON ({type(e).__name__})'
+        return None, None, why
+    try:
+        return raw, parse_tiers(raw), None
+    except Refused as e:
+        return None, None, f'its tiers are refused: {e}'
+
+
 def waived(post, review, waivers):
     first = ((post.get('body') or '').lstrip().splitlines() or [''])[0].strip().lower()
     return review.counts(post) and not review.is_bot(post) and not review.hidden(post) \
@@ -605,7 +668,7 @@ def main():
     opt = ctx['options']
     if 'repo' in opt:   # the report masks and links `#N` against the project's repo: another one would leak
         fail('there is no "repo" option: the check reads the project\'s own repository (its "repo")')
-    _known(opt, ('branch', 'days', 'base', 'queueConfig', 'tiers', 'exemptLabels', 'exemptAuthors',
+    _known(opt, ('branch', 'days', 'base', 'queueConfig', 'tiersFile', 'tiers', 'exemptLabels', 'exemptAuthors',
                  'waivers', 'maxPages', 'minRemaining', 'lensNames', 'fetch', 'fetchTimeoutSeconds'), 'options')
     repo = ctx['project']['repo']
     if not repo:
@@ -626,6 +689,10 @@ def main():
     topics = topics == 'topics'
     if not all(waivers):
         fail('waivers must not be blank')
+    tiers_file = opt.get('tiersFile')
+    if tiers_file is not None and (not isinstance(tiers_file, str) or not TIERS_FILE.fullmatch(tiers_file)
+                                   or '..' in tiers_file.split('/')):
+        fail('tiersFile must be a path in the repository (relative, no "..")')
     if not isinstance(opt.get('fetch', True), bool):
         fail('fetch must be true or false')
     fetch_timeout = _int(opt.get('fetchTimeoutSeconds', 60), 1, 600, 'fetchTimeoutSeconds')
@@ -658,10 +725,31 @@ def main():
             cfg = gate_config.parse(qtext, qpath)
         except gate_config.ConfigError as e:
             fail(f'the gate refuses the queue config: {e}'[:500])
-    tiers = parse_tiers(opt['tiers']) if 'tiers' in opt else None
+    tiers = None
+    if tiers_file is not None:   # the project's own file is the one source; an inline copy never judges beside it
+        raw, tiers, why = project_tiers(ctx['gh'], repo, tiers_file)
+        if why:
+            emit('review-tiers.tiers-file-unreadable', 'error', f'the project\'s tiers file cannot be used: {why}; '
+                 'no pull request is judged this run (the machine file\'s own copy of the tiers, if any, is not used '
+                 'in its place)', tiers_file,
+                 'fix the file on the default branch, or point "tiersFile" in the machine file at where it now is')
+            return
+        if 'tiers' in opt:
+            same = json.dumps(opt['tiers'], sort_keys=True) == json.dumps(raw, sort_keys=True)
+            emit('gardener.config-drift', 'warn', 'inline tiers ignored, project file wins: the machine file still '
+                 'holds a copy of the review tiers in this check\'s options' + ('' if same else
+                                                                                  ', and it differs from the file'),
+                 tiers_file, 'take "tiers" out of the review-tiers options in the machine file: only "tiersFile" '
+                 'stays there')
+    elif 'tiers' in opt:
+        tiers = parse_tiers(opt['tiers'])
+        emit('gardener.config-drift', 'warn', 'inline tiers used: no project file is named ("tiersFile"), so the '
+             'machine file\'s own copy of the review tiers judges, and it may be older than the project\'s rules', '',
+             'keep the tiers in a file in the project\'s repository and name it with "tiersFile" in the machine file')
     if tiers is None and (cfg is None or cfg.review is None):
-        emit('review-tiers.no-rules', 'info', 'no review tiers to judge by: give the check a "tiers" option, or the '
-             'queue config a "review" block', '', 'see the review-tiers check in the gardener README')
+        emit('review-tiers.no-rules', 'info', 'no review tiers to judge by: name the project\'s tiers file '
+             '("tiersFile"), or give the queue config a "review" block', '',
+             'see the review-tiers check in the gardener README')
         return
     registry = load_registry(root, ref, tiers['registry']) if tiers and tiers['registry'] else []
     review = lens.Review(cfg.bot_logins if cfg else (), (cfg.override_prefix if cfg else '') or NEVER,
@@ -788,4 +876,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except Refused as e:
+        sys.exit(f'review-tiers: {e}')

@@ -779,6 +779,7 @@ TIERS = {'rules': [{'paths': ['**/*.md'], 'tier': 0}],
                                                         'count': 2}]}}}
 MODULES = {'modules': [{'id': 'shop', 'paths': ['mods/shop'], 'tier': 3}, {'id': 'chat', 'paths': ['mods/chat']},
                        {'id': 'web', 'paths': 'mods/web', 'tier': 1}]}
+TIERS_PATH = 'review/tiers.json'      # the project's tiers file, served by the fake gh from its default branch
 MERGED = '2026-11-20T12:00:00Z'
 
 
@@ -829,18 +830,34 @@ class ReviewTiers(Check):
         self.git(self.root, 'add', '-A')
         self.git(self.root, 'commit', '-q', '--allow-empty', '-m', 'files')
 
-    def fake_gh(self, pages, remaining=4000, fail_page=None, fail_first=()):
+    def fake_gh(self, pages, remaining=4000, fail_page=None, fail_first=(), contents=None):
         """pages: lists of pull request nodes, one per search page. fail_page: that page fails (1 = the first).
         fail_first: pages of these sizes get a GraphQL error. A query with an "updated" range (a resumed search) gets
-        only the nodes in it, paged again at the same size (the search is newest first, like GitHub's)."""
+        only the nodes in it, paged again at the same size (the search is newest first, like GitHub's).
+        contents: the repository's files on its default branch, {path: text, or an HTTP status it fails with, or
+        "offline"}; a path not in it is a 404. Default: TIERS_PATH holds TIERS."""
         data = os.path.join(self.tmp, 'gh-pages.json')
         with open(data, 'w') as f:
             json.dump(pages, f)
+        files = os.path.join(self.tmp, 'gh-contents.json')
+        with open(files, 'w') as f:
+            json.dump({TIERS_PATH: json.dumps(TIERS)} if contents is None else contents, f)
         return self.script('gh', f"""
-            import json, re, sys
+            import json, re, sys, urllib.parse
             a = sys.argv[1:]
             with open({self.log!r}, 'a') as log:
                 log.write(json.dumps(a) + '\\n')
+            if a[:3] == ['api', '-H', 'Accept: application/vnd.github.raw+json']:
+                m = re.fullmatch(r'repos/example-owner/app/contents/(.+)', a[3])
+                got = json.load(open({files!r})).get(urllib.parse.unquote(m.group(1))) if m else None
+                if got is None or isinstance(got, int):
+                    sys.stderr.write('gh: Not Found (HTTP %d)\\n' % (got or 404))
+                    sys.exit(1)
+                if got == 'offline':
+                    sys.stderr.write('error connecting to the API: no route to host\\n')
+                    sys.exit(1)
+                sys.stdout.write(got)
+                sys.exit(0)
             if a == ['api', 'rate_limit']:
                 print(json.dumps({{'resources': {{'graphql': {{'remaining': {remaining}}}}}}}))
                 sys.exit(0)
@@ -877,7 +894,7 @@ class ReviewTiers(Check):
                 for c in self.calls() if c[:2] == ['api', 'graphql']]
 
     def check(self, gh, options=None, code=0, **more):
-        opts = {'tiers': TIERS} if options is None else options
+        opts = {'tiersFile': TIERS_PATH} if options is None else options
         more.setdefault('cacheDir', self.cache)
         return self.run_check('review-tiers', opts, gh=gh, code=code, **more)
 
@@ -931,7 +948,7 @@ class ReviewTiers(Check):
             pr(3, ['mods/shop/S.java'], [lens_post(n, **late) for n in ('correctness', 'data integrity 1',
                                                                         'data-integrity-2')]),
         ]])
-        found = self.check(gh, {'tiers': TIERS, 'waivers': ['Retro waiver']})
+        found = self.check(gh, {'tiersFile': TIERS_PATH, 'waivers': ['Retro waiver']})
         self.assertEqual([(f['id'], f['where'], f['severity']) for f in found],
                          [('review-tiers.late', '#1', 'info'), ('review-tiers.skipped', '#2', 'warn'),
                           ('review-tiers.late', '#3', 'info'), ('review-tiers.rules', '', 'info')])
@@ -982,7 +999,7 @@ class ReviewTiers(Check):
             pr(8, ['mods/chat/C.java'], author='Release-Bot'),
             pr(9, ['mods/chat/C.java'], [post(f'override for head {SHA}: late', when='2026-11-21T09:00:00Z')]),
         ]])
-        got = self.by_pr(self.check(gh, {'tiers': TIERS, 'waivers': ['retro waiver'], 'exemptLabels': ['no-review'],
+        got = self.by_pr(self.check(gh, {'tiersFile': TIERS_PATH, 'waivers': ['retro waiver'], 'exemptLabels': ['no-review'],
                                          'exemptAuthors': ['release-bot']}))
         self.assertEqual(sorted(got), ['#2', '#3', '#5', '#6', '#9'])
 
@@ -1084,16 +1101,82 @@ class ReviewTiers(Check):
         self.assertEqual(self.calls(), [])                           # neither asked GitHub anything
         for opts, why in (({'tiers': dict(TIERS, colour=1)}, "unknown key 'colour'"),
                           ({'tiers': dict(TIERS, requires={})}, 'must name at least one tier'),
-                          ({'tiers': TIERS, 'days': 0}, 'days must be'),
-                          ({'tiers': TIERS, 'repo': 'other-owner/secret'}, 'there is no "repo" option'),
-                          ({'tiers': TIERS, 'repo': 'example-owner/app'}, 'there is no "repo" option'),
-                          ({'tiers': TIERS, 'queueConfig': 'gone.json'}, 'not in the project root'),
-                          ({'tiers': TIERS, 'lensNames': 'names'}, 'lensNames must be'),
+                          ({'tiersFile': TIERS_PATH, 'days': 0}, 'days must be'),
+                          ({'tiersFile': TIERS_PATH, 'repo': 'other-owner/secret'}, 'there is no "repo" option'),
+                          ({'tiersFile': TIERS_PATH, 'repo': 'example-owner/app'}, 'there is no "repo" option'),
+                          ({'tiersFile': TIERS_PATH, 'queueConfig': 'gone.json'}, 'not in the project root'),
+                          ({'tiersFile': TIERS_PATH, 'lensNames': 'names'}, 'lensNames must be'),
                           ({'tiers': dict(TIERS, registry=dict(TIERS['registry'], file='gone.json'))},
                            'not in the project root')):
             with self.subTest(why=why):
                 self.check(gh, opts, code=1)
                 self.assertIn(why, self.last_stderr)
+
+    # --- where the tiers come from: the project's own file, never a stale machine copy --------------------------------
+
+    def drift(self, found):
+        return [(f['severity'], f['where'], f['text']) for f in found if f['id'] == 'gardener.config-drift']
+
+    def test_the_project_file_wins_over_an_inline_copy(self):
+        """The project changed its tiers in its repository (tier 2: one correctness lens); the machine file still holds
+        the old copy (tier 2: three lenses). The file judges, the copy is ignored and said to be, never used."""
+        fresh = dict(TIERS, requires=dict(TIERS['requires'], **{'2': {'minLenses': 1, 'lenses': [
+            {'name': 'correctness', 'match': 'correct'}]}}))
+        stale = dict(TIERS, requires=dict(TIERS['requires'], **{'2': {'minLenses': 3}}))
+        entry = {'name': 'example', 'checks': [{'name': 'worktrees'},       # a gardener project entry in the repository
+                                               {'name': 'review-tiers', 'options': {'days': 7, 'tiers': fresh}}]}
+        nodes = [[pr(2, ['mods/chat/Chat.java'], [lens_post('correctness')])]]
+        found = self.check(self.fake_gh(nodes, contents={'ops/gardener.json': json.dumps(entry)}),
+                           {'tiersFile': 'ops/gardener.json', 'tiers': stale})
+        self.assertEqual(self.by_pr(found), {})                              # judged by the file: one lens is enough
+        self.assertEqual(self.drift(found), [('warn', 'ops/gardener.json', 'inline tiers ignored, project file wins: '
+                                              'the machine file still holds a copy of the review tiers in this '
+                                              "check's options, and it differs from the file")])
+        self.assertEqual(self.calls()[0], ['api', '-H', 'Accept: application/vnd.github.raw+json',
+                                           'repos/example-owner/app/contents/ops/gardener.json'])   # default branch
+        # a plain tiers object as the file; the same copy inline is still ignored and said to be
+        os.remove(self.log)
+        found = self.check(self.fake_gh(nodes, contents={TIERS_PATH: json.dumps(fresh)}),
+                           {'tiersFile': TIERS_PATH, 'tiers': fresh}, cacheDir='')
+        self.assertEqual(self.by_pr(found), {})
+        self.assertEqual([d[:2] for d in self.drift(found)], [('warn', TIERS_PATH)])
+        self.assertNotIn('differs', self.drift(found)[0][2])
+        # an old machine file with no project file named: its copy judges, and the report says so
+        found = self.check(self.fake_gh(nodes), {'tiers': stale}, cacheDir='')
+        self.assertEqual(sorted(self.by_pr(found)), ['#2'])
+        self.assertEqual([d[:2] for d in self.drift(found)], [('warn', '')])
+        self.assertIn('inline tiers used: no project file is named ("tiersFile")', self.drift(found)[0][2])
+
+    def test_a_project_file_that_cannot_be_read_is_one_finding_and_judges_nothing(self):
+        """Missing, renamed, no access, offline, not JSON, no tiers in it, tiers the check refuses: one error finding
+        and no pull request is judged, with or without an inline copy (no guess, no fallback); GitHub is asked for
+        nothing else and the cache is not written."""
+        entry = {'checks': [{'name': 'review-tiers', 'options': {'tiers': TIERS}}] * 2}
+        for contents, why in (({}, 'not on the default branch: missing, renamed, or this login cannot read'),
+                              ({'review/old.json': json.dumps(TIERS)}, 'not on the default branch'),   # renamed
+                              ({TIERS_PATH: 403}, 'GitHub answered HTTP 403'),
+                              ({TIERS_PATH: 'offline'}, 'GitHub could not be asked (offline'),
+                              ({TIERS_PATH: '{"requires": '}, 'not JSON (JSONDecodeError)'),
+                              ({TIERS_PATH: '{"name": "example", "checks": []}'}, 'no tiers in it'),
+                              ({TIERS_PATH: json.dumps(entry)}, '2 review-tiers checks with tiers in it'),
+                              ({TIERS_PATH: json.dumps(dict(TIERS, requires={}))},
+                               'its tiers are refused: tiers.requires must name at least one tier')):
+            for inline in ({}, {'tiers': TIERS}):
+                with self.subTest(why=why, inline=bool(inline)):
+                    if os.path.exists(self.log):
+                        os.remove(self.log)
+                    gh = self.fake_gh([[pr(1, ['mods/chat/C.java'])]], contents=contents)
+                    found = self.check(gh, dict(inline, tiersFile=TIERS_PATH))
+                    self.assertEqual([(f['id'], f['severity'], f['where']) for f in found],
+                                     [('review-tiers.tiers-file-unreadable', 'error', TIERS_PATH)])
+                    self.assertIn(why, found[0]['text'])
+                    self.assertIn('no pull request is judged this run', found[0]['text'])
+                    self.assertEqual([c[:2] for c in self.calls()], [['api', '-H']])
+                    self.assertFalse(os.path.exists(os.path.join(self.cache, 'cache.json')))
+        for bad in ('../secret.json', '/etc/x.json', 'a//b.json', 'a b.json', 5, ''):
+            with self.subTest(bad=bad):
+                self.check(self.fake_gh([[]]), {'tiersFile': bad}, code=1)
+                self.assertIn('tiersFile must be a path in the repository', self.last_stderr)
 
     def test_a_comment_the_lens_rules_cannot_read_is_a_warning(self):
         bad = post('x')
@@ -1106,7 +1189,8 @@ class ReviewTiers(Check):
 
     def test_one_search_and_the_query(self):
         self.check(self.fake_gh([[pr(1, ['docs/a.md'])], [pr(2, ['docs/b.md'])]]))
-        self.assertEqual([c[:2] for c in self.calls()], [['api', 'rate_limit'], ['api', 'graphql'], ['api', 'graphql']])
+        self.assertEqual([c[:2] for c in self.calls()], [['api', '-H'], ['api', 'rate_limit'], ['api', 'graphql'],
+                                                         ['api', 'graphql']])
         self.assertEqual(self.queries()[0],
                          'repo:example-owner/app is:pr is:merged base:main merged:>=2026-11-17 sort:updated-desc')
 
@@ -1122,7 +1206,7 @@ class ReviewTiers(Check):
         next day searches only what changed."""
         nodes = [pr(i, ['mods/chat/C.java'], updated=f'2026-11-22T{20 - i}:00:00Z') for i in range(1, 8)]
         pages = [nodes[:3], nodes[3:6], nodes[6:]]
-        opts = {'tiers': TIERS, 'maxPages': 1}
+        opts = {'tiersFile': TIERS_PATH, 'maxPages': 1}
         seen = []
         for run in range(3):
             if os.path.exists(self.log):
@@ -1146,12 +1230,12 @@ class ReviewTiers(Check):
         self.check(self.fake_gh([[pr(1, ['docs/a.md'])]]), today='2026-11-20')       # search day 11-20
         os.remove(self.log)
         pages = [[pr(i, ['docs/a.md'], updated=f'2026-11-2{3 - i}T10:00:00Z')] for i in range(1, 3)]
-        self.check(self.fake_gh(pages), {'tiers': TIERS, 'maxPages': 1})
+        self.check(self.fake_gh(pages), {'tiersFile': TIERS_PATH, 'maxPages': 1})
         with open(self.cache_file()) as f:
             self.assertEqual(json.load(f)['resume'], {'day': '2026-11-23', 'since': '2026-11-19',
                                                       'before': '2026-11-22T10:00:00Z'})
         os.remove(self.log)
-        self.check(self.fake_gh(pages), {'tiers': TIERS, 'maxPages': 3})
+        self.check(self.fake_gh(pages), {'tiersFile': TIERS_PATH, 'maxPages': 3})
         self.assertEqual([q.split('sort:updated-desc ')[1] for q in self.queries()],
                          ['updated:2026-11-19T00:00:00+00:00..2026-11-22T10:00:00+00:00'] * 2
                          + ['updated:>=2026-11-22'])
@@ -1161,10 +1245,10 @@ class ReviewTiers(Check):
         pages = [[pr(1, ['docs/a.md'], updated=same), pr(2, ['docs/a.md'], updated=same)],
                  [pr(3, ['docs/a.md'], updated='2026-11-21T10:00:00Z')]]
         for run in range(2):
-            self.check(self.fake_gh(pages), {'tiers': TIERS, 'maxPages': 1})
+            self.check(self.fake_gh(pages), {'tiersFile': TIERS_PATH, 'maxPages': 1})
         with open(self.cache_file()) as f:
             self.assertEqual(json.load(f)['resume']['before'], '2026-11-22T09:59:59Z')
-        self.check(self.fake_gh(pages), {'tiers': TIERS, 'maxPages': 1})
+        self.check(self.fake_gh(pages), {'tiersFile': TIERS_PATH, 'maxPages': 1})
         with open(self.cache_file()) as f:
             self.assertEqual(sorted(json.load(f)['prs']), ['1', '2', '3'])
 
@@ -1220,7 +1304,7 @@ class ReviewTiers(Check):
     def test_a_wider_window_searches_all_of_it(self):
         self.check(self.fake_gh([[]]))
         os.remove(self.log)
-        self.check(self.fake_gh([[]]), {'tiers': TIERS, 'days': 30})
+        self.check(self.fake_gh([[]]), {'tiersFile': TIERS_PATH, 'days': 30})
         self.assertEqual(self.queries()[0], 'repo:example-owner/app is:pr is:merged base:main merged:>=2026-10-25 '
                                             'sort:updated-desc')
 
@@ -2060,6 +2144,19 @@ MUTATIONS = {
     'review-tiers: a cache entry of another shape is not used': (
         'checks/review-tiers', "and good_fact(f) for k, f in data['prs'].items()", "for k, f in data['prs'].items()",
         'ReviewTiers.test_old_broken_empty_or_other_caches_are_read_as_empty'),
+    'review-tiers: the project file wins over an inline copy': (
+        'checks/review-tiers', '    if tiers_file is not None:   # the project', '    if False:   # the project',
+        'ReviewTiers.test_the_project_file_wins_over_an_inline_copy'),
+    'review-tiers: inline tiers used are said': (
+        'checks/review-tiers', "        emit('gardener.config-drift', 'warn', 'inline tiers used",
+        "        (lambda *a: None)('gardener.config-drift', 'warn', 'inline tiers used",
+        'ReviewTiers.test_the_project_file_wins_over_an_inline_copy'),
+    'review-tiers: an unreadable project file judges nothing': (
+        'checks/review-tiers', "                 'fix the file on the default branch, or point \"tiersFile\" in the machine "
+        "file at where it now is')\n            return\n",
+        "                 'fix the file on the default branch, or point \"tiersFile\" in the machine "
+        "file at where it now is')\n",
+        'ReviewTiers.test_a_project_file_that_cannot_be_read_is_one_finding_and_judges_nothing'),
     'review-tiers: a low budget does not search': (
         'checks/review-tiers', '    if left < min_left:\n        emit(', '    if False:\n        emit(',
         'ReviewTiers.test_a_low_budget_searches_nothing_and_judges_the_cache'),
