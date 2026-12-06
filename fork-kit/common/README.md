@@ -108,6 +108,15 @@ section: never taken for "no channel". After writing it, send a test alert throu
 (`update-policy test-alert`, as root) and check it arrived; for a user-run kit, also run `fork-cleaner plan` as that
 user.
 
+## T3's message route
+
+[t3_api.py](t3_api.py) is the one client of T3's fork routes that host kits call: the session token from a file
+only its user can read (mode 600), one JSON call, and `notify(thread, request_id, text)`, which puts one message
+into a T3 thread and wakes its agent (`POST /api/fork/delegate/notify`; the same request id is one message, at most
+1500 characters). The [slot filler](../slot-filler/README.md) sends its "slots idle" alarm with it and starts its
+tasks through it; [unit-watch](../unit-watch/README.md) sends its failed-unit alerts with it. `alert.redact(text)`
+masks what looks like a secret in text quoted from a log before it leaves the machine.
+
 ## free/v1
 
 The "is this machine free?" contract, its one reader and example scripts: [FREE.md](FREE.md).
@@ -137,7 +146,7 @@ standard library.
 
 ## The installer
 
-`kit_install.py` is the installer of the agent-guards, cleaner, gardener, golive, heartbeat, schedule-kick and update-policy kits; each kit's `sbin/<kit>-install` is a small
+`kit_install.py` is the installer of the agent-guards, cleaner, gardener, golive, heartbeat, schedule-kick, unit-watch and update-policy kits; each kit's `sbin/<kit>-install` is a small
 subclass that names its paths, links, files and modules, and adds its own steps. `install --source FOLDER --sha
 SHA`, as root:
 
@@ -173,7 +182,7 @@ root's `uninstall` can then wait there forever, with both locks held (as it can 
 process whose memory is FUSE-backed). It fails safe: nothing is removed yet, and Ctrl-C ends it and frees the
 locks. Updates go through the bootstrap.
 
-`bootstrap.sh --kit agent-guards|cleaner|gardener|golive|heartbeat|schedule-kick|update-policy --repo OWNER/REPO --sha SHA [kit options]` checks the commit is on the protected
+`bootstrap.sh --kit agent-guards|cleaner|gardener|golive|heartbeat|schedule-kick|unit-watch|update-policy --repo OWNER/REPO --sha SHA [kit options]` checks the commit is on the protected
 release branch, downloads exactly that commit and runs the kit's installer; it passes on only the kit's own options.
 
 ## Tests

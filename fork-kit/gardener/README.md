@@ -68,30 +68,35 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
 }
 ```
 
-| Key                       | Default                    | Meaning                                                                                             |
-| ------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------- |
-| `stateDir`                | `~/.local/state/gardener`  | state folder of the user that runs it; one subfolder per project                                    |
-| `gh`                      | `gh`                       | the `gh` command (a name on PATH or an absolute path), with that user's login                       |
-| `projects[].name`         | required                   | lower case letters, digits, `.`, `_`, `-`; names the state folder and the marker                    |
-| `repo`                    | none                       | `OWNER/REPO` the checks look at (workflows-off's default)                                           |
-| `reportRepo`              | none                       | `OWNER/REPO` of the report issue; none: `report.md` in the state folder only                        |
-| `reportLabels`            | `[]`                       | the report issue's labels: set when it is opened, a missing one added back on each update           |
-| `root`                    | none                       | the project's folder: each check runs in it; relative check options are inside it                   |
-| `pull`                    | `false`                    | `git pull --ff-only` in `root` before the checks (below)                                            |
-| `schedule`                | none                       | `HH:MM`: the timer runs the project after this local time; none: any time                           |
-| `quietHours`              | none                       | `HH:MM-HH:MM` (may wrap past midnight): the timer runs it only inside them                          |
-| `timeZone`                | the machine's              | for the day and the window                                                                          |
-| `thread`                  | none                       | the project's gardener thread id in T3: its fleet activity view shows this project's last run there |
-| `model`                   | none                       | `{endpoint, model, timeoutSeconds 120, maxFiles 5, maxFileBytes 20000}`                             |
-| `checks[].name`           |                            | a general check of this kit (below)                                                                 |
-| `checks[].path`           |                            | a project's own check: an absolute path or `~/...` (exactly one of the two)                         |
-| `checks[].id`             | the name, or the file name | names the check in the report; unique per project                                                   |
-| `checks[].options`        | `{}`                       | given to the check as it is                                                                         |
-| `checks[].fix`            | `false`                    | the check may make its documented fix                                                               |
-| `checks[].publicText`     | `false`                    | a project's own check: its text and fix (masked) go to the issue; see [Report issue](#report-issue) |
-| `checks[].timeoutSeconds` | `300`                      | 1 to 3600; then the check and everything it started is stopped                                      |
+| Key                       | Default                    | Meaning                                                                                                                                                                                                   |
+| ------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stateDir`                | `~/.local/state/gardener`  | state folder of the user that runs it; one subfolder per project                                                                                                                                          |
+| `gh`                      | `gh`                       | the `gh` command (a name on PATH or an absolute path), with that user's login                                                                                                                             |
+| `unitsCheck`              | `true`                     | the `units` check runs in the first project when no project lists it: the daily backstop of failed systemd units ([unit-watch](../unit-watch/README.md) tells within minutes); `false`: only where listed |
+| `projects[].name`         | required                   | lower case letters, digits, `.`, `_`, `-`; names the state folder and the marker                                                                                                                          |
+| `repo`                    | none                       | `OWNER/REPO` the checks look at (workflows-off's default)                                                                                                                                                 |
+| `reportRepo`              | none                       | `OWNER/REPO` of the report issue; none: `report.md` in the state folder only                                                                                                                              |
+| `reportLabels`            | `[]`                       | the report issue's labels: set when it is opened, a missing one added back on each update                                                                                                                 |
+| `root`                    | none                       | the project's folder: each check runs in it; relative check options are inside it                                                                                                                         |
+| `pull`                    | `false`                    | `git pull --ff-only` in `root` before the checks (below)                                                                                                                                                  |
+| `schedule`                | none                       | `HH:MM`: the timer runs the project after this local time; none: any time                                                                                                                                 |
+| `quietHours`              | none                       | `HH:MM-HH:MM` (may wrap past midnight): the timer runs it only inside them                                                                                                                                |
+| `timeZone`                | the machine's              | for the day and the window                                                                                                                                                                                |
+| `thread`                  | none                       | the project's gardener thread id in T3: its fleet activity view shows this project's last run there                                                                                                       |
+| `model`                   | none                       | `{endpoint, model, timeoutSeconds 120, maxFiles 5, maxFileBytes 20000}`                                                                                                                                   |
+| `checks[].name`           |                            | a general check of this kit (below)                                                                                                                                                                       |
+| `checks[].path`           |                            | a project's own check: an absolute path or `~/...` (exactly one of the two)                                                                                                                               |
+| `checks[].id`             | the name, or the file name | names the check in the report; unique per project                                                                                                                                                         |
+| `checks[].options`        | `{}`                       | given to the check as it is                                                                                                                                                                               |
+| `checks[].fix`            | `false`                    | the check may make its documented fix                                                                                                                                                                     |
+| `checks[].publicText`     | `false`                    | a project's own check: its text and fix (masked) go to the issue; see [Report issue](#report-issue)                                                                                                       |
+| `checks[].timeoutSeconds` | `300`                      | 1 to 3600; then the check and everything it started is stopped                                                                                                                                            |
 
 Paths starting with `~/` are in the home of the user that runs the gardener.
+
+`unitsCheck` is new in the release of [#1733](https://github.com/scuttletoby/t3code/pull/1733), and the gardener
+refuses a key it does not know (the whole section). Upgrade the gardener before the machine file sets it, and take
+the key out before rolling the gardener back to an older release. Leaving the key out gives the same default.
 
 `pull`: for a root that is a clone kept only for the gardener (nothing else brings it up to date), so the checks
 read the repository as it is now. A root with uncommitted changes to tracked files (`git status --porcelain
