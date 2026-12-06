@@ -4,6 +4,11 @@ something open has nothing that will wake it again (fork-kit/turn-end-guard/READ
 
   turn-end-guard              the Stop hook: Stop JSON on stdin, the hook's answer on stdout
   turn-end-guard status       what a stop of this thread ($T3CODE_THREAD_ID) would get now, without counting it
+  turn-end-guard watchdog [--dry-run]
+                              what the user timer runs: wake each registered thread whose wait ended after its
+                              turn without waking it, once per wait end, through T3 (--dry-run: print, send
+                              nothing); exit 0 done (or only no slot free / no wait store yet: logged), 1 a
+                              wake not sent yet (tried again), 2 config or state unusable
 
 Acts only for a thread its config (~/.config/turn-end-guard/config.json) registers; every other session stops as
 usual, and so does a Claude Code session started inside the thread's own one. Never traps a session: its own error
@@ -12,15 +17,21 @@ five) before one goes through and an escalation is logged.
 """
 import json, os, sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+common = os.path.join(kit, 'common')         # the installed copy's, or fork-kit/common in a checkout (T3's client)
+sys.path[:0] = [os.path.join(kit, 'lib'), common if os.path.isdir(common) else os.path.join(os.path.dirname(kit),
+                                                                                             'common')]
 
 
 def main(argv):
     if argv[:1] in (['--help'], ['-h']):
         print(__doc__.strip())
         return 0
+    if argv[:1] == ['watchdog']:
+        from turn_end_guard import watchdog
+        return watchdog.main(argv[1:], dict(os.environ))
     if argv not in ([], ['status']):
-        sys.stderr.write('usage: turn-end-guard [status]\n')
+        sys.stderr.write('usage: turn-end-guard [status | watchdog [--dry-run]]\n')
         return 2
     environ = dict(os.environ)
     try:
