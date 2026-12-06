@@ -535,8 +535,9 @@ fork_remove() { # fork_remove FILE...: a fork patch that lists and deletes upstr
 }
 # --- plan: every stop of the rebase is named, and the report quotes git safely (#475) ---------
 # A git that does what FORK_TEST_GIT names and is git otherwise: skip the prefetch (no-prefetch),
-# fail `rebase --abort` (abort-fails), or end the rebase in a --continue/--skip and fail that
-# (continue-quits).
+# fail `rebase --abort` (abort-fails), end the rebase in a --continue/--skip and fail that
+# (continue-quits), or run FORK_TEST_DO after a file is taken from a tree (after-take) or into the
+# last commit once a --continue/--skip finishes the rebase (at-end).
 real_git="$(command -v git)"
 mkdir -p "$root/testgit"
 cat > "$root/testgit/git" << G
@@ -548,6 +549,15 @@ case "\${FORK_TEST_GIT:-}" in
   continue-quits)
     if [[ "\$args" == *" rebase --continue "* || "\$args" == *" rebase --skip "* ]]; then
       "$real_git" rebase --quit; echo "error: the test git ended the rebase" >&2; exit 1
+    fi ;;
+  after-take)
+    if [[ "\$args" == *" checkout "*" -- "* ]]; then
+      "$real_git" "\$@" && eval "\$FORK_TEST_DO"; exit
+    fi ;;
+  at-end)
+    if [[ "\$args" == *" rebase --continue "* || "\$args" == *" rebase --skip "* ]]; then
+      "$real_git" "\$@" || exit
+      eval "\$FORK_TEST_DO"; "$real_git" add -A && "$real_git" commit -q --amend --no-edit; exit
     fi ;;
 esac
 exec "$real_git" "\$@"
@@ -898,6 +908,52 @@ for case in "file/directory|mkdir x && echo up > x/a|echo mine > x|echo other > 
       && has "stopped at: [0-9a-f]* fork: first$" "$root/report.md" && has "^Conflicting files:" "$root/report.md" \
       && hasnt "^Took from the net merge" "$root/out"'
 done
+
+# What a resolved stop leaves is checked, not trusted. The test git runs FORK_TEST_DO right after the
+# plan took a file from the net merge (after-take), or into the finished series' last commit (at-end).
+net_fork() { # the series of the first net merge case above, on upstream's $net_file
+  new_upstream
+  up_release v0.1.11 'echo base > "$net_file"'
+  new_fork v0.1.11
+  fork_commit "fork: line in the file" 'printf "base\nfork line\n" > "$net_file"'
+  fork_commit "fork: the line moves to a fork file" 'echo base > "$net_file" && echo "fork line" > fork-shared.txt'
+  up_release v0.1.12 'echo "upstream edit" > "$net_file"'
+  before="$(work_head)"
+}
+export net_file=net.txt
+# Each case: what changed | how | the file the report names.
+for case in 'another file|echo drift > feature.txt; git add feature.txt|feature.txt' \
+  'the mode of another file in the index only|git update-index --chmod=+x feature.txt|feature.txt' \
+  'another file on disk only|echo drift > feature.txt|feature.txt' \
+  'a new untracked file|echo drift > drift.txt|drift.txt' \
+  'the resolved file|echo drift > net.txt; git add net.txt|net.txt'; do
+  IFS='|' read -r what drift named <<< "$case"
+  net_fork
+  FORK_TEST_DO="$drift" tplan after-take
+  check "plan: a resolved stop that leaves $what changed stops the plan, naming it" \
+    eval '[[ -z "$(out action)" && "$(work_head)" == "$before" && ! -d "$root/work/.git/rebase-merge" ]] \
+      && has "stopped at: [0-9a-f]* fork: line in the file$" "$root/report.md" \
+      && has "^Resolving its conflicts left these files" "$root/report.md" && has "^    $named$" "$root/report.md"'
+done
+# Each case: how the resolved file ends | what does it | the file.
+for case in 'other content|echo drift > "$net_file"|net.txt' \
+  'another mode only|chmod +x "$net_file"|net.txt' \
+  'deleted|rm "$net_file"|net.txt' \
+  'other content, a name with a newline|echo drift > "$net_file"|net\nfile.txt'; do
+  IFS='|' read -r what drift net_file <<< "$case"
+  net_file="$(printf "$net_file")"
+  net_fork
+  FORK_TEST_DO="$drift" tplan at-end
+  check "plan: a resolved file that ends different from the net change stops the plan ($what)" \
+    eval '[[ -z "$(out action)" ]] && has "ends with these files different from that change" "$root/report.md" \
+      && has "^    ${net_file##*[[:space:]]}$" "$root/report.md"'
+done
+# Without that drift the file with a newline in its name is resolved, and the log keeps to one line.
+work git reset -q --hard "$before"
+plan
+check "plan: a stop on a file with a newline in its name is resolved from the net change" \
+  eval 'action_is rebase && [[ "$(git -C "$root/work" show "$(out candidate):$net_file")" == "upstream edit" ]] \
+    && has "^Took from the net merge at [0-9a-f]* fork: line in the file: net file.txt$" "$root/out"'
 
 # A name with [ ] is that file, never a pattern that also matches a neighbour. The stop on r/[1].txt
 # is resolved alone: r/1.txt does not take its final content in that patch, and keeps its own patch.
