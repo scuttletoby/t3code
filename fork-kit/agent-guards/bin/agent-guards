@@ -47,7 +47,7 @@ def root_ways(user):
     return out
 
 
-def leak_notes(path, notes, repos=()):
+def leak_notes(path, notes, private=()):
     """leak-guard's pattern file: there or not, usable, out of every checkout, not writable by the agents. Its
     problems (the notes are added to `notes`); never a pattern."""
     from agent_guards import leak
@@ -70,8 +70,9 @@ def leak_notes(path, notes, repos=()):
                      'posts and pushes are NOT checked')
     else:
         notes.append(f'leak-guard: {len(pats.rows)} pattern(s) in {path}')
-    notes.append('leak-guard: ' + (f'posts and pushes to {", ".join(repos)} are checked (leakGuard.repos)' if repos
-                                   else 'posts and pushes to every repo are checked (leakGuard.repos is empty)'))
+    notes.append('leak-guard: ' + (f'posts and pushes go unread only to {", ".join(private)} '
+                                   '(leakGuard.privateRepos); every other repo is read' if private
+                                   else 'every post and push is read (leakGuard.privateRepos is empty)'))
     return out
 
 
@@ -129,7 +130,11 @@ def self_check(bin_dir, drop_in, links_dir=None):
     for way in root_ways(user) if user != 'root' else ():
         notes.append(f'WARNING: {way}: an agent of that user can become root, and then write the managed settings, '
                      'the machine file and the approval file; the hooks do not hold against it')
-    problems += leak_notes(settings['leakGuard']['patternsFile'], notes, settings['leakGuard']['repos'])
+    problems += leak_notes(settings['leakGuard']['patternsFile'], notes, settings['leakGuard']['privateRepos'])
+    if settings['leakGuard']['repos']:
+        problems.append('leak-guard: leakGuard.repos (the old list of PUBLIC repos) is no longer read, so every post '
+                        'is read as if no repo were private: list the PRIVATE repos private text may go to in '
+                        'leakGuard.privateRepos and remove leakGuard.repos')
     for hook, s in settings.items():
         notes.append(f'{hook}: {json.dumps(s, sort_keys=True)}')
     for n in notes:
