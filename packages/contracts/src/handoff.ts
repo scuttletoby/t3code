@@ -31,6 +31,9 @@ export const HANDOFF_MIN_TOKENS = 20_000;
 /** No handoff size above this; a save of a larger one is refused. */
 export const HANDOFF_MAX_TOKENS = 10_000_000;
 
+/** The refusal margin when the settings hold no `refuseMarginTokens`. */
+export const HANDOFF_REFUSE_MARGIN_TOKENS = 12_000;
+
 const tokens = (minimum: number, value: number) =>
   Schema.Int.check(Schema.isBetween({ minimum, maximum: HANDOFF_MAX_TOKENS })).pipe(
     Schema.withDecodingDefault(Effect.succeed(value)),
@@ -64,6 +67,14 @@ const HandoffSettingsStruct = Schema.Struct({
   /** The smallest idle thread handed off before its prompt cache expires; 0 never. */
   idleTokens: Schema.Union([Schema.Literal(0), tokens(HANDOFF_MIN_TOKENS, 75_000)]).pipe(
     Schema.withDecodingDefault(Effect.succeed(75_000)),
+  ),
+  /**
+   * How far under Claude's auto-compact point a turn past `sizeTokens` has its tool calls refused;
+   * 0 never. Not set: {@link HANDOFF_REFUSE_MARGIN_TOKENS}, filled in where it is read. No decoding
+   * default: it would refuse older managed policies and save a field older builds read as off.
+   */
+  refuseMarginTokens: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100_000 })),
   ),
   /** The new session's model and effort; not set uses the thread's current one, written out. */
   modelSelection: Schema.optionalKey(ModelSelection),
