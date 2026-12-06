@@ -30,6 +30,7 @@ if [[ "$1" == issue ]]; then
   case "$2" in
     list) cat "$api/issues" 2> /dev/null || true ;;
     create) echo "https://github.com/me/t3code/issues/9" ;;
+    edit) [[ ! -e "$api/fail_label" ]] || exit 1 ;;
   esac
   exit 0
 fi
@@ -535,13 +536,28 @@ fork_remove() { # fork_remove FILE...: a fork patch that lists and deletes upstr
 }
 # --- plan: every stop of the rebase is named, and the report quotes git safely (#475) ---------
 # A git that does what FORK_TEST_GIT names and is git otherwise: skip the prefetch (no-prefetch),
-# fail `rebase --abort` (abort-fails), or end the rebase in a --continue/--skip and fail that
-# (continue-quits).
+# fail `rebase --abort` (abort-fails), end the rebase in a --continue/--skip and fail that
+# (continue-quits), or make the change FORK_TEST_DRIFT names after a file is taken from a tree
+# (after-take) or into the last commit once a --continue/--skip finishes the rebase (at-end). The
+# changes are written out here, not handed in as text to run: the actions-disable guard reads them.
 real_git="$(command -v git)"
 mkdir -p "$root/testgit"
 cat > "$root/testgit/git" << G
 #!/usr/bin/env bash
 args=" \$* "
+drift() {
+  case "\$FORK_TEST_DRIFT" in
+    "another file") echo drift > feature.txt; "$real_git" add feature.txt ;;
+    "the mode of another file in the index only") "$real_git" update-index --chmod=+x feature.txt ;;
+    "another file on disk only") echo drift > feature.txt ;;
+    "a new untracked file") echo drift > drift.txt ;;
+    "the resolved file") echo drift > net.txt; "$real_git" add net.txt ;;
+    "other content" | "other content, a name with a newline") echo drift > "\$net_file" ;;
+    "another mode only") chmod +x "\$net_file" ;;
+    deleted) rm "\$net_file" ;;
+    *) echo "error: the test git knows no drift '\$FORK_TEST_DRIFT'" >&2; exit 1 ;;
+  esac
+}
 case "\${FORK_TEST_GIT:-}" in
   no-prefetch) [[ "\$args" != *" fetch "*" --stdin "* ]] || exit 0 ;;
   abort-fails) [[ "\$args" != *" rebase --abort "* ]] || { echo "error: the test git refused the abort" >&2; exit 1; } ;;
@@ -549,11 +565,20 @@ case "\${FORK_TEST_GIT:-}" in
     if [[ "\$args" == *" rebase --continue "* || "\$args" == *" rebase --skip "* ]]; then
       "$real_git" rebase --quit; echo "error: the test git ended the rebase" >&2; exit 1
     fi ;;
+  after-take)
+    if [[ "\$args" == *" checkout "*" -- "* ]]; then
+      "$real_git" "\$@" && drift; exit
+    fi ;;
+  at-end)
+    if [[ "\$args" == *" rebase --continue "* || "\$args" == *" rebase --skip "* ]]; then
+      "$real_git" "\$@" || exit
+      drift; "$real_git" add -A && "$real_git" commit -q --amend --no-edit; exit
+    fi ;;
 esac
 exec "$real_git" "\$@"
 G
 chmod +x "$root/testgit/git"
-tplan() { PATH="$root/testgit:$PATH" FORK_TEST_GIT="$1" plan; }
+tplan() { PATH="$root/testgit:$PATH" FORK_TEST_GIT="$1" FORK_TEST_DRIFT="${2:-}" plan; } # tplan GIT [DRIFT]
 zwsp=$'\xe2\x80\x8b'
 
 # Git prints upstream's file names raw. A name with a newline and ``` stays inside the quote of
@@ -592,7 +617,7 @@ new_fork v0.1.10
 fork_remove ci.yml
 tplan continue-quits
 check "plan: a --continue that fails and ends the rebase names the patch it went on from" \
-  eval 'has "stopped at: the patch after [0-9a-f]* fork: delete ci.yml: once its listed files were deleted, .git rebase --continue. failed" "$root/report.md" \
+  eval 'has "stopped at: the patch after [0-9a-f]* fork: delete ci.yml: once its conflicts were resolved (listed files deleted, others from the series. net change), .git rebase --continue. failed" "$root/report.md" \
     && hasnt "did not begin" "$root/report.md" && has "the test git ended the rebase" "$root/report.md"'
 
 # Partial clones (see partial_fork). Prefetch refused: the plan stops before the rebase, quoting git.
@@ -829,6 +854,195 @@ before="$(work_head)"
 plan
 check "plan: a conflict on a listed file and an unlisted one is refused, naming the unlisted one" \
   eval '[[ -z "$(out action)" ]] && has "u4.txt" "$root/report.md" && hasnt "^    \.github/workflows/ci.yml$" "$root/report.md" && has "^    u4.txt$" "$root/report.md" && [[ ! -d "$root/work/.git/rebase-merge" && "$(work_head)" == "$before" ]]'
+
+# Net merge (#1730): an old fork patch edits an upstream file next to where upstream edits it, and a
+# later patch gives the file back to upstream (its line moved to a fork file). The old patch's stop
+# is resolved from the series' net change: upstream's file, with the fork file kept.
+new_upstream
+new_fork v0.1.9
+fork_commit "fork: line in shared" 'printf "base\nfork line\n" > shared.txt'
+fork_commit "fork: the line moves to a fork file" 'echo base > shared.txt && echo "fork line" > fork-shared.txt'
+up_release v0.1.11 'echo "upstream edit" > shared.txt'
+plan
+check "plan: a stop on a file the series gives back to upstream is resolved from the net change, rebase" \
+  eval 'action_is rebase && [[ "$(out base_tag)" == v0.1.11 && ! -e "$root/report.md" ]] \
+    && [[ "$(git -C "$root/work" show "$(out candidate):shared.txt")" == "upstream edit" ]] \
+    && [[ "$(git -C "$root/work" show "$(out candidate):fork-shared.txt")" == "fork line" ]]'
+check "plan: the run log names the patch resolved from the net change" \
+  eval 'grep -q "^Took from the net merge at [0-9a-f]* fork: line in shared: shared.txt$" "$root/out"'
+
+# A seam line the series moved away from where upstream now adds its own: the old patch that added
+# it at the end stops, and the net change (the line at the top, upstream's at the end) is taken.
+new_upstream
+up_release v0.1.11 'printf "a\nb\nc\nd\n" > long.txt'
+new_fork v0.1.11
+fork_commit "fork: seam list" "printf '{\"files\":{\"long.txt\":{\"why\":\"test\",\"added\":[\"fork seam\"]}}}' > .github/fork-seams.json"
+fork_commit "fork: seam at the end" 'printf "a\nb\nc\nd\nfork seam\n" > long.txt'
+fork_commit "fork: seam to the top" 'printf "fork seam\na\nb\nc\nd\n" > long.txt'
+up_release v0.1.12 'printf "a\nb\nc\nd\nupstream end\n" > long.txt'
+plan
+check "plan: a stop on a seam the series moved away is resolved from the net change, rebase" \
+  eval 'action_is rebase && [[ "$(out base_tag)" == v0.1.12 && ! -e "$root/report.md" ]] \
+    && [[ "$(git -C "$root/work" show "$(out candidate):long.txt")" == "$(printf "fork seam\na\nb\nc\nd\nupstream end")" ]]'
+# The net change itself conflicts (the series still edits the line upstream edits): the plan stops.
+new_upstream
+up_release v0.1.11 'printf "a\nb\nc\nd\n" > long.txt'
+new_fork v0.1.11
+fork_commit "fork: seam list" "printf '{\"files\":{\"long.txt\":{\"why\":\"test\",\"added\":[\"fork seam\"]}}}' > .github/fork-seams.json"
+fork_commit "fork: seam at the end" 'printf "a\nb\nc\nd\nfork seam\n" > long.txt'
+up_release v0.1.12 'printf "a\nb\nc\nd\nupstream end\n" > long.txt'
+before="$(work_head)"
+plan
+check "plan: a conflict the net change has too still stops, naming the file" \
+  eval '[[ -z "$(out action)" && "$(work_head)" == "$before" && ! -d "$root/work/.git/rebase-merge" ]] \
+    && has "stopped at: [0-9a-f]* fork: seam at the end" "$root/report.md" && has "^    long.txt$" "$root/report.md"'
+
+# Only a plain content conflict is resolved so. Any other kind still stops at the patch, although the
+# series takes its change back later and the net merge is clean: git can move such a file aside to
+# another name in the pick than in the net merge, and the plan once deleted it there.
+# Every command is written out in its call (no table of commands): the actions-disable guard reads
+# this script and refuses a command it cannot see.
+other_kind() { # a fork on v0.1.11, where long.txt is upstream's
+  new_upstream
+  up_release v0.1.11 'seq 1 20 > long.txt'
+  new_fork v0.1.11
+}
+other_kind_stops() { # other_kind_stops KIND: the plan stops at the fork's first patch
+  before="$(work_head)"
+  plan
+  check "plan: a conflict of another kind ($1) still stops at its patch, nothing is taken from the net change" \
+    eval '[[ -z "$(out action)" && "$(work_head)" == "$before" && ! -d "$root/work/.git/rebase-merge" ]] \
+      && has "stopped at: [0-9a-f]* fork: first$" "$root/report.md" && has "^Conflicting files:" "$root/report.md" \
+      && hasnt "^Took from the net merge" "$root/out"'
+}
+other_kind
+fork_commit "fork: first" 'echo mine > x'
+fork_commit "fork: second" 'echo other > other.txt'
+up_release v0.1.12 'mkdir x && echo up > x/a'
+other_kind_stops "file/directory"
+other_kind
+fork_commit "fork: first" 'echo fork >> long.txt'
+fork_commit "fork: second" 'git checkout -q v0.1.11 -- long.txt'
+up_release v0.1.12 'git rm -q long.txt'
+other_kind_stops "modify/delete"
+other_kind
+fork_commit "fork: first" 'git mv long.txt mine.txt'
+fork_commit "fork: second" 'git mv mine.txt long.txt'
+up_release v0.1.12 'git rm -q long.txt'
+other_kind_stops "rename/delete"
+other_kind
+fork_commit "fork: first" 'git mv long.txt mine.txt'
+fork_commit "fork: second" 'git mv mine.txt long.txt'
+up_release v0.1.12 'git mv long.txt up.txt'
+other_kind_stops "rename/rename"
+other_kind
+fork_commit "fork: first" 'echo fork >> long.txt'
+fork_commit "fork: second" 'git checkout -q v0.1.11 -- long.txt'
+up_release v0.1.12 'git mv long.txt up.txt && echo up >> up.txt'
+other_kind_stops "content in a file upstream renamed"
+other_kind
+fork_commit "fork: first" 'echo mine > new.txt'
+fork_commit "fork: second" 'git mv new.txt mine.txt'
+up_release v0.1.12 'echo up > new.txt'
+other_kind_stops "add/add"
+other_kind
+fork_commit "fork: first" 'ln -sf shared.txt long.txt'
+fork_commit "fork: second" 'rm long.txt && git checkout -q v0.1.11 -- long.txt'
+up_release v0.1.12 'echo up >> long.txt'
+other_kind_stops "symlink"
+other_kind
+fork_commit "fork: first" 'rm long.txt && git init -q long.txt && git -C long.txt commit -q --allow-empty -m sub'
+fork_commit "fork: second" 'rm -rf long.txt && git checkout -q v0.1.11 -- long.txt'
+up_release v0.1.12 'echo up >> long.txt'
+other_kind_stops "submodule"
+# A plain content conflict, but a later patch renames the file and another adds it back with upstream's
+# change: the rename would carry the net merge's long.txt into mine.txt, without the fork's line.
+other_kind
+fork_commit "fork: seam list" "printf '{\"files\":{\"long.txt\":{\"why\":\"test\",\"added\":[\"up\"]}}}' > .github/fork-seams.json"
+fork_commit "fork: first" 'echo fork >> long.txt'
+fork_commit "fork: second" 'git mv long.txt mine.txt'
+fork_commit "fork: third" 'seq 1 20 > long.txt && echo up >> long.txt'
+up_release v0.1.12 'echo up >> long.txt'
+other_kind_stops "content in a file the series renames later"
+
+# What a resolved stop leaves is checked, not trusted. The test git makes the named drift right after the
+# plan took a file from the net merge (after-take), or into the finished series' last commit (at-end).
+net_fork() { # the series of the first net merge case above, on upstream's $net_file
+  new_upstream
+  up_release v0.1.11 'echo base > "$net_file"'
+  new_fork v0.1.11
+  fork_commit "fork: line in the file" 'printf "base\nfork line\n" > "$net_file"'
+  fork_commit "fork: the line moves to a fork file" 'echo base > "$net_file" && echo "fork line" > fork-shared.txt'
+  up_release v0.1.12 'echo "upstream edit" > "$net_file"'
+  before="$(work_head)"
+}
+export net_file=net.txt
+# Each case: what changed (a drift of the test git) | the file the report names.
+for case in 'another file|feature.txt' \
+  'the mode of another file in the index only|feature.txt' \
+  'another file on disk only|feature.txt' \
+  'a new untracked file|drift.txt' \
+  'the resolved file|net.txt'; do
+  IFS='|' read -r what named <<< "$case"
+  net_fork
+  tplan after-take "$what"
+  check "plan: a resolved stop that leaves $what changed stops the plan, naming it" \
+    eval '[[ -z "$(out action)" && "$(work_head)" == "$before" && ! -d "$root/work/.git/rebase-merge" ]] \
+      && has "stopped at: [0-9a-f]* fork: line in the file$" "$root/report.md" \
+      && has "^Resolving its conflicts left these files" "$root/report.md" && has "^    $named$" "$root/report.md"'
+done
+# Each case: how the resolved file ends (a drift of the test git) | the file.
+for case in 'other content|net.txt' \
+  'another mode only|net.txt' \
+  'deleted|net.txt' \
+  'other content, a name with a newline|net\nfile.txt'; do
+  IFS='|' read -r what net_file <<< "$case"
+  net_file="$(printf "$net_file")"
+  net_fork
+  tplan at-end "$what"
+  check "plan: a resolved file that ends different from the net change stops the plan ($what)" \
+    eval '[[ -z "$(out action)" ]] && has "ends with these files different from that change" "$root/report.md" \
+      && has "^    ${net_file##*[[:space:]]}$" "$root/report.md"'
+done
+# Without that drift the file with a newline in its name is resolved, and the log keeps to one line.
+work git reset -q --hard "$before"
+plan
+check "plan: a stop on a file with a newline in its name is resolved from the net change" \
+  eval 'action_is rebase && [[ "$(git -C "$root/work" show "$(out candidate):$net_file")" == "upstream edit" ]] \
+    && has "^Took from the net merge at [0-9a-f]* fork: line in the file: net file.txt$" "$root/out"'
+
+# A name with [ ] is that file, never a pattern that also matches a neighbour. The stop on r/[1].txt
+# is resolved alone: r/1.txt does not take its final content in that patch, and keeps its own patch.
+# (git rm stops matching at the exact name, so the neighbour has to sort before it: 1 does.)
+new_upstream
+up_release v0.1.11 'mkdir r && echo base > "r/[1].txt"'
+new_fork v0.1.11
+fork_commit "fork: neighbour one" 'echo one > r/1.txt'
+fork_commit "fork: line in [1]" 'printf "base\nfork line\n" > "r/[1].txt"'
+fork_commit "fork: neighbour two" 'echo two > r/1.txt'
+fork_commit "fork: [1] back to upstream" 'echo base > "r/[1].txt"'
+up_release v0.1.12 'echo "upstream edit" > "r/[1].txt"'
+plan
+check "plan: a stop on r/[1].txt is resolved without touching r/1.txt" \
+  eval 'action_is rebase && [[ "$(git -C "$root/work" show "$(out candidate):r/[1].txt")" == "upstream edit" ]] \
+    && [[ "$(git -C "$root/work" log --format=%s "$(out base_commit)..$(out candidate)" -- r/1.txt | paste -sd ";")" == "fork: neighbour two;fork: neighbour one" ]]'
+# Resolved by deleting: a listed workflow named [1]ci.yml that upstream edits, then one it brings back.
+new_upstream
+up_release v0.1.11 'echo "on: push" | tee ".github/workflows/[1]ci.yml" .github/workflows/1ci.yml'
+new_fork v0.1.11
+fork_remove "[1]ci.yml"
+up_release v0.1.12 'echo "on: [push] # edited" > ".github/workflows/[1]ci.yml"'
+plan
+check "plan: a stop on a listed [1]ci.yml deletes that file and keeps 1ci.yml" \
+  eval 'action_is rebase && ! in_candidate "[1]ci.yml" && in_candidate 1ci.yml'
+new_upstream
+up_release v0.1.11 'echo "on: push" > .github/workflows/1ci.yml'
+new_fork v0.1.11
+fork_commit "fork: list [1]ci.yml" 'echo ".github/workflows/[1]ci.yml" >> .github/fork-removed-workflows.txt'
+up_release v0.1.12 'echo "on: push" > ".github/workflows/[1]ci.yml"'
+plan
+check "plan: a listed [1]ci.yml upstream brings back is deleted again and 1ci.yml kept" \
+  eval 'action_is rebase && ! in_candidate "[1]ci.yml" && in_candidate 1ci.yml'
 
 # Upstream deleted the file itself (the fork's deleting patch has nothing left to do), then brings
 # it back: the plan deletes it again with one more commit.
@@ -1362,6 +1576,10 @@ check "report: Issues disabled -> the reason is in the summary, no issue call, t
   eval 'failed_run && has "stopped at" "$root/summary.md" && has "Issues are disabled" "$root/summary.md" && hasnt "issue" "$root/api/writes"'
 check "report: Issues enabled -> one issue is opened on failure" \
   eval 'reset_api true; report ACTION= PLAN_RESULT=failure; failed_run && has "issue create" "$root/api/writes"'
+check "report: the new issue gets its labels" \
+  has "gh issue edit https://github.com/me/t3code/issues/9 --repo me/t3code --add-label type:ops,size:medium,area:release" "$root/api/calls"
+check "report: a repository without the labels still gets its issue" \
+  eval 'reset_api true; touch "$root/api/fail_label"; report ACTION= PLAN_RESULT=failure; failed_run && has "Opened https://github.com/me/t3code/issues/9. Could not label it." "$root/summary.md"'
 reset_api false
 report ACTION= PLAN_RESULT=failure UPSTREAM_TAG=v0.1.10
 check "report: a stopped plan whose upstream commit is not kept says so" has "Upstream commit of v0.1.10 not kept\*\*" "$root/summary.md"

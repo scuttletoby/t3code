@@ -431,8 +431,8 @@ REFUSE_SCRIPTS = tuple(SETTINGS['refuseScripts'])
 # 'with': the modules beside it that it imports, matched the same way and no links; its real folder holds no other
 # file Python could import in place of a module (a planted json.py) and no __pycache__ (bytecode run instead).
 TRUSTED_CODE = {
-    'adopt.py': {'sha256': ('608835363726ed45a75cd43fdc8fb0bf8a69159656c004f29acbe182c7ec6362',),
-                 'with': {'project.py': ('591191d1c700a6331a77b5eb0e855185d0ae97e7b66f27497044e43c089cf589',)},
+    'adopt.py': {'sha256': ('6b5c57bd523232a2da7362e54628911cea0356059df05c7fc557f2886d081cd6',),
+                 'with': {'project.py': ('05d3696e7f4ddb8a7ca5b3f5bee73c495616f1f04ae57acf19bf821a8481f54b',)},
                  # not `project audit` or `project apply` (it audits after it writes): they run
                  # ../toolfit/toolfit.py, which no hash here pins
                  'runs': tuple(('project', c) for c in ('init', 'check', 'plan', 'github-template', 'pin', 'apps'))
@@ -633,6 +633,17 @@ def out_of_time(*_):
     raise Slow()
 
 
+class TooDeep(Exception):
+    """More $(..) inside each other than Lex.sub_end reads (each one is a few Python frames)."""
+
+
+class Unsure(TooDeep):
+    """A $(..) whose end the reader cannot be sure of (Lex.sub_end): refused as unread text is."""
+
+
+MAX_SUB_NEST, SUB_NEST = 100, 0
+
+
 SLOW_HINT = ('If it does not switch anything off, run it as smaller Bash calls (the part that calls gh or an HTTP '
              'client on its own); tell the owner if this repeats.')
 SLOW = reason(f'the guard could not finish reading this command and the scripts it runs within {BUDGET:g} s of '
@@ -725,6 +736,7 @@ class Lex:
         self.t, self.n, self.me = text, len(text), me   # me: the folders of $0 and ${BASH_SOURCE[0]} (self_dir)
         self.cmds, self.subs, self.taint, self.spans, self.notes = [], [], set(), [], []
         self.cur, self.word, self.redir, self.pending, self.depth = self.new(), None, None, [], 0
+        self.word_at, self.ends = 0, {}   # where the current word starts; paren_end's answers by index (one walk)
         self.at, self.test, self.arrays = 0, False, {}   # test: inside [[ .. ]]; arrays: subs that are NAME=( .. )
         self.groups = []   # the ( .. ) and { ..; } groups around the current command, by id
         self.shells = []   # the ( .. ) groups alone: a subshell, where a `cd` ends with the group (#1208)
@@ -773,7 +785,7 @@ class Lex:
 
     def lit(self, s, quoted=False):
         if self.word is None:
-            self.word = []
+            self.word, self.word_at = [], self.at
             self.cur.setdefault('at', self.at)
         if self.word and self.word[-1][0] == 'L' and self.word[-1][2] == quoted:
             self.word[-1] = ('L', self.word[-1][1] + s, quoted)
@@ -782,7 +794,7 @@ class Lex:
 
     def piece(self, kind, text, quoted):
         if self.word is None:
-            self.word = []
+            self.word, self.word_at = [], self.at
             self.cur.setdefault('at', self.at)
         self.word.append((kind, text, quoted))
 
@@ -805,7 +817,8 @@ class Lex:
                 self.test = False
             self.cur['words'].append(w)
         elif op in ('<<', '<<-'):   # the word is the heredoc's end marker; quoted = its body is not expanded
-            mark = ''.join(p[1] if p[0] == 'L' or p[1].startswith('$') else '$' + p[1] for p in w)
+            # as bash takes it: the word as written, quotes removed and nothing expanded (`<<"$(x)"` ends at $(x))
+            mark = doc_mark(self.t[self.word_at:self.at])
             self.pending.append((mark, self.cur, any(p[0] == 'L' and p[2] for p in w)))
         else:
             self.cur['redirs'].append((op, w))
@@ -910,7 +923,7 @@ class Lex:
                     i += 1
             elif c in '<>':
                 if nxt == '(':   # <(..) >(..)
-                    j = self.close(i + 1, '(', ')')
+                    j = self.sub_end(i + 1)
                     self.sub_piece(t[i + 2:j], c + '(', False)   # its text: a file the shell makes from the output
                     self.cur.setdefault('psubs', []).append((c, t[i + 2:j]))   # bash <(cat), > >(bash) (#1477 r2)
                     i = j + 1
@@ -1029,7 +1042,7 @@ class Lex:
                     j += 2 if t[j] == '\\' else 1
                 j += 1
             elif c == '$' and t[j + 1:j + 2] in ('(', '{'):
-                j = self.close(j + 1, t[j + 1], ')' if t[j + 1] == '(' else '}') + 1
+                j = (self.paren_end(j + 1) if t[j + 1] == '(' else self.close(j + 1, '{', '}')) + 1
             elif c == '$' and t[j + 1:j + 2] == "'":   # $'..': a backslash escapes its quote
                 j += 2
                 while j < n and t[j] != "'":
@@ -1082,7 +1095,7 @@ class Lex:
         t = self.t
         c = t[i + 1:i + 2]
         if c == '(':   # $(..) and $((..))
-            j = self.close(i + 1, '(', ')')
+            j = self.paren_end(i + 1)
             if t[i + 2:i + 3] == '(' and self.close(i + 2, '(', ')') + 1 == j:
                 self.subs += Lex(t[i + 3:j - 1]).subs   # $(( .. )): arithmetic; only its $(..) run
             elif self.self_dir(t[i + 2:j]):   # $(dirname "$0") in a script the guard reads: its folder
@@ -1118,6 +1131,8 @@ class Lex:
                 if m and re.match(r':?=', body[k:]):
                     self.taint.add(m.group())
                     self.cur.setdefault('sets', []).append(m.group())   # not an array of fixed pairs (option_pairs)
+                elif re.match(r'![A-Za-z_]\w*(?:\[[^]]*\])?:?=', body):
+                    self.taint.add('!')   # ${!n:=x}: sets the name n holds, which no reader can know (#1518)
                 self.subs += Lex(body).subs
                 self.piece('H', '', q)
             return j + 1
@@ -1185,7 +1200,8 @@ class Lex:
         return d if d and PLAIN_DIR.fullmatch(d) else None
 
     def close(self, i, opener, closer):
-        """Index of the bracket that closes the one at i (quotes and backslashes respected); the end if none does."""
+        """Index of the bracket that closes the one at i (quotes, backslashes, `..` and $(..) respected, the last as
+        bash ends it: sub_end); the end if none does."""
         t, n, depth = self.t, self.n, 0
         while i < n:
             c = t[i]
@@ -1197,10 +1213,13 @@ class Lex:
                 i = n if j < 0 else j + 1
                 continue
             if c == '"':
-                i += 1
-                while i < n and t[i] != '"':
-                    i += 2 if t[i] == '\\' else 1
-                i += 1
+                i = self.dq_end(i + 1)
+                continue
+            if c == '`':
+                i = self.bq_end(i)
+                continue
+            if c == '$' and t[i + 1:i + 2] == '(':
+                i = self.paren_end(i + 1) + 1
                 continue
             if c == opener:
                 depth += 1
@@ -1211,18 +1230,259 @@ class Lex:
             i += 1
         return n
 
+    def paren_end(self, i):
+        """Index of the `)` that ends the $(..) or $((..)) whose first `(` is at i. Each answer is kept (self.ends):
+        close() reads a $(( twice and each read asks again for every $( inside, which made nested $(( cost 2^depth."""
+        got = self.ends.get(i)
+        if got is None:
+            got = self.ends[i] = self.paren_end_now(i)
+        return got
+
+    def paren_end_now(self, i):
+        if self.t[i + 1:i + 2] == '(':
+            j = self.close(i, '(', ')')
+            if self.close(i + 1, '(', ')') + 1 == j:
+                return j
+        return self.sub_end(i)
+
+    def dq_end(self, i):
+        """The index after the "..." whose text starts at i."""
+        t, n = self.t, self.n
+        while i < n:
+            c = t[i]
+            if c == '"':
+                return i + 1
+            if c == '\\':
+                i += 2
+            elif c == '`':
+                i = self.bq_end(i)
+            elif c == '$' and t[i + 1:i + 2] in ('(', '{'):
+                i = self.paren_end(i + 1) + 1 if t[i + 1] == '(' else self.close(i + 1, '{', '}') + 1
+            else:
+                i += 1
+        return n
+
+    def bq_end(self, i):
+        """The index after the `..` that starts at i."""
+        t, j = self.t, i + 1
+        while j < self.n and t[j] != '`':
+            j += 2 if t[j] == '\\' else 1
+        return min(j + 1, self.n)
+
+    def word_end(self, i):
+        """The index after the shell word that starts at i (a $(..), "..", `..`, ${..} or extglob ?(..) in it are
+        part of it)."""
+        t, n, start = self.t, self.n, i
+        while i < n:
+            c = t[i]
+            if c in ' \t\n;&|<>()':
+                if c == '(' and i > start and t[i - 1] in '?*+@!':
+                    i = self.close(i, '(', ')') + 1
+                    continue
+                return i
+            if c == '\\':
+                i += 2
+            elif c == "'":
+                j = t.find("'", i + 1)
+                i = n if j < 0 else j + 1
+            elif c == '"':
+                i = self.dq_end(i + 1)
+            elif c == '`':
+                i = self.bq_end(i)
+            elif c == '$' and t[i + 1:i + 2] == '(':
+                i = self.paren_end(i + 1) + 1
+            elif c == '$' and t[i + 1:i + 2] == '{':
+                i = self.close(i + 1, '{', '}') + 1
+            elif c == '$' and t[i + 1:i + 2] == "'":
+                j = i + 2
+                while j < n and t[j] != "'":
+                    j += 2 if t[j] == '\\' else 1
+                i = j + 1
+            else:
+                i += 1
+        return n
+
+    def sub_end(self, i):
+        """Index of the `)` that ends the $(..), <(..) or >(..) whose `(` is at i, as bash's parser finds it (#1520):
+        not by counting brackets, as a `case` pattern's `)` (`$(case $1 in a) x;; esac; y)`), a `)` in a comment
+        or one on a heredoc's lines does not end it. A heredoc's body inside ends at its marker line, or at a line
+        that starts with the marker and has a `)` later on it (bash reads the rest of that line as code). The end
+        of the text if nothing ends it. More than MAX_SUB_NEST of them inside each other raise TooDeep, and a shape
+        the reader cannot be sure of raises Unsure: decide_text refuses both (never a shorter reading)."""
+        global SUB_NEST
+        if SUB_NEST >= MAX_SUB_NEST:
+            raise TooDeep()
+        SUB_NEST += 1
+        try:
+            return self.sub_end_now(i)
+        finally:
+            SUB_NEST -= 1
+
+    def sub_end_now(self, i):
+        t, n = self.t, self.n
+        i += 1
+        depth, cases, cmd, docs = 0, [], True, []   # cases: [paren depth, 'word'|'in'|'pat'|'body', pattern begun]
+        # opens: where each open ( is (an empty `( )` is a function's: its body, maybe a case, follows); after: the
+        # word before may let a compound command follow (`function f case`, `coproc [NAME] case`, `time -p case`);
+        # stray: a word `case` read as no reserved word (`echo case`)
+        opens, after, stray = [], None, False
+        while i < n:
+            c = t[i]
+            top = cases[-1] if cases and cases[-1][0] == depth else None
+            pat = top is not None and top[1] == 'pat'
+            if c in ' \t':
+                i += 1
+                continue
+            if c not in ' \t\n#;&|<>()':
+                j = self.word_end(i)
+                w = t[i:j].replace('\\\n', '')   # bash joins a backslash-newline before it reads words
+                if not w:
+                    i = j
+                    continue
+                was, after = after, None
+                if top is not None and top[1] == 'word':
+                    top[1] = 'in'
+                elif top is not None and top[1] == 'in':
+                    top[1], top[2] = 'pat', False
+                elif pat:
+                    if w == 'esac' and not top[2]:
+                        cases.pop()
+                        cmd = False
+                    else:
+                        top[2] = True
+                elif cmd and w == 'case':
+                    cases.append([depth, 'word', False])
+                elif cmd and w == 'esac' and top is not None:
+                    cases.pop()
+                    cmd = False
+                elif cmd and w == 'function':
+                    after, cmd = 'name', False
+                elif was == 'name':   # function NAME: its body (a case too) may follow at once
+                    cmd = True
+                elif cmd and w == 'coproc' or was == 'coproc' and w not in RESERVED:
+                    after = 'coproc' if w == 'coproc' else None   # coproc NAME case ..: NAME, then the body
+                elif cmd and w == 'time' or was == 'time' and w in ('-p', '--'):
+                    after = 'time'   # time -p -- case ..
+                else:   # a word after an assignment or a redirection is no reserved word (`x=1 case`)
+                    stray = stray or w == 'case' and self.case_header(j)
+                    cmd = cmd and w in RESERVED and w != 'for'
+                    if t[j:j + 1] == '(' and re.fullmatch(r'[A-Za-z_]\w*(?:\[.*\])?\+?=', w, re.S):
+                        j = self.close(j, '(', ')') + 1   # NAME=( .. )
+                i = j
+                continue
+            after = None
+            if c == '\n':
+                i, cmd = i + 1, True
+                if docs:
+                    i, docs = self.sub_docs(i, docs), []
+            elif c == '#':   # a comment: a word can not start with # here
+                j = t.find('\n', i)
+                i = n if j < 0 else j
+            elif c == ';':
+                if top is not None and top[1] == 'body' and t[i + 1:i + 2] in (';', '&'):
+                    top[1], top[2] = 'pat', False   # ;; ;& ;;& : the next pattern
+                    i += 3 if t.startswith(';;&', i) else 2
+                else:
+                    i += 1
+                cmd = True
+            elif c in '&|':
+                if pat:   # a|b): one more pattern
+                    i += 1
+                elif t.startswith('&>', i):
+                    i, cmd = i + (3 if t.startswith('&>>', i) else 2), False
+                else:
+                    i, cmd = i + (2 if t[i + 1:i + 2] in ('&', '|') else 1), True
+            elif c in '<>':
+                if t[i + 1:i + 2] == '(':
+                    i, cmd = self.sub_end(i + 1) + 1, False
+                elif t.startswith('<<', i) and not t.startswith('<<<', i):
+                    dash = t.startswith('<<-', i)
+                    i += 3 if dash else 2
+                    while i < n and t[i] in ' \t':
+                        i += 1
+                    j = self.word_end(i)
+                    docs.append((doc_mark(t[i:j]), dash, any(q in t[i:j] for q in '\'"\\')))
+                    i, cmd = j, False
+                else:   # a redirection: the word after it is its target, a command word comes later
+                    i += 1
+                    while i < n and t[i] in '<>&|':
+                        i += 1
+                    cmd = False
+            elif c == '(':
+                if pat and not top[2]:   # case x in (a) ..: the optional ( before a pattern
+                    top[2] = True
+                    i += 1
+                elif cmd and t[i + 1:i + 2] == '(' and self.close(i + 1, '(', ')') + 1 == self.close(i, '(', ')'):
+                    i, cmd = self.close(i, '(', ')') + 1, False   # (( .. )): arithmetic
+                else:
+                    opens.append(i)
+                    depth, cmd, i = depth + 1, True, i + 1
+            elif c == ')':
+                if pat:   # the end of a case pattern, not of the substitution
+                    top[1], cmd, i = 'body', True, i + 1
+                elif depth == 0:
+                    # `echo case` and an esac after it: bash may read a case here the reader does not (an alias,
+                    # a shape it does not know), and then this `)` would be a pattern's
+                    if stray and re.search(r'(?<![\w.-])esac(?![\w.-])', t[i:]):
+                        raise Unsure()
+                    return i
+                else:
+                    at = opens.pop() if opens else i
+                    depth, cmd, i = depth - 1, not t[at + 1:i].strip(), i + 1   # f ( ) case ..: a function body
+                    while cases and cases[-1][0] > depth:
+                        cases.pop()
+        return n
+
+    def case_header(self, j):
+        """Whether the words after a `case` at j are `WORD in`, the only way bash reads a case on (#1602 round 2):
+        `grep case f`, `echo case` can be no case, so an `esac` later in the command does not make them doubtful."""
+        t, n = self.t, self.n
+        words = []
+        while j < n and len(words) < 2:
+            if t[j] in ' \t' or t.startswith('\\\n', j) or (words and t[j] == '\n'):   # newlines may come before in
+                j += 2 if t[j] == '\\' else 1
+                continue
+            if words and t[j] == '#':   # case x # note, then in on the next line: bash reads it so
+                j = t.find('\n', j) if '\n' in t[j:] else n
+                continue
+            if t[j] in '\n#;&|<>()':
+                return False
+            k = self.word_end(j)
+            words.append(t[j:k].replace('\\\n', ''))
+            j = k
+        return len(words) == 2 and words[1] == 'in'
+
+    def sub_docs(self, i, docs):
+        """Skip the heredoc bodies [(marker, <<-, quoted)] inside a $(..) that start at line start i; the index after
+        them, or where bash reads on as code: after the marker on a line that starts with it and has a `)` later.
+        An unquoted body's lines are joined at a backslash-newline first, as bash does (doc_line)."""
+        t, n = self.t, self.n
+        for mark, dash, quoted in docs:
+            while i < n:
+                line, j = doc_line(t, i, not quoted)
+                body = line.lstrip('\t') if dash else line
+                if body == mark:
+                    i = j + 1
+                    break
+                if mark and body.startswith(mark) and ')' in body[len(mark):]:
+                    if len(line) != j - i:   # the marker on joined lines: where bash reads on is not one index
+                        raise Unsure()
+                    return i + len(line) - len(body) + len(mark)
+                i = j + 1
+        return min(i, n)
+
     def docs(self, i):
         """Read the heredoc bodies that start at line start i; the index after the last one."""
         t, n = self.t, self.n
         for mark, cmd, quoted in self.pending:
             start, body = i, []
             while i < n:
-                j = t.find('\n', i)
-                j = n if j < 0 else j
-                line, i = t[i:j], j + 1
+                line, j = doc_line(t, i, not quoted)   # E\<newline><newline> ends an unquoted body as E does
                 if line.strip() == mark.strip():
+                    i = j + 1
                     break
-                body.append(line)
+                body.append(t[i:j])
+                i = j + 1
             text = '\n'.join(body)
             self.spans.append((start, min(i, n)))
             if not quoted:   # an unquoted marker: the shell runs $(..) and `..` in the body
@@ -1233,6 +1493,34 @@ class Lex:
             cmd.setdefault('live', []).append(text if quoted else doc_unescape(text))
         self.pending = []
         return i
+
+
+def doc_line(t, i, join):
+    """(the heredoc body line that starts at i, the index of the line break that ends it). join (an unquoted
+    marker): bash joins a line that ends in an odd number of backslashes to the next one before it looks for the
+    marker, so `E\\<newline><newline>` and `\\<newline>E` end the body as `E` does."""
+    n = len(t)
+    j = t.find('\n', i)
+    j = n if j < 0 else j
+    if not join:
+        return t[i:j], j
+    parts = []
+    while True:
+        line = t[i:j]
+        tail = len(line) - len(line.rstrip('\\'))
+        if tail % 2 == 0 or j >= n:
+            parts.append(line)
+            return ''.join(parts), j
+        parts.append(line[:-1])
+        i = j + 1
+        j = t.find('\n', i)
+        j = n if j < 0 else j
+
+
+def doc_mark(word):
+    """A heredoc's end marker as bash takes it from the word as written: quotes and backslashes removed, nothing
+    expanded (`<<"$(x)"` ends at a line `$(x)`)."""
+    return re.sub(r'\\(.)|[\'"]', lambda m: m.group(1) or '', word.replace('\\\n', ''), flags=re.S)
 
 
 def doc_unescape(text, subs_only=False):
@@ -1277,11 +1565,11 @@ PLAIN_DIR = re.compile(r'/[\w./@+:,%=-]*')
 def parse(text, me=None):
     """(every simple command of the text, also those inside $(..) `..` <(..); the text without heredoc bodies;
     names that get a value no reader can know; the pieces left unread at the 400-piece limit, which decide_text
-    refuses or marks unknown: never a shorter command list without saying so)."""
+    refuses: never a shorter command list without saying so). Raises TooDeep (or Unsure) where Lex does."""
     cmds, taint, queue, plain, done = [], set(), [(text, None)], None, 0
     while queue and done < 400:
         sub, array = queue.pop(0)
-        lx = Lex(sub, me=me)
+        lx = Lex(sub, me=me)   # TooDeep, Unsure: to the caller (decide_text refuses)
         done += 1
         plain = lx.plain() if plain is None else plain
         for c in lx.cmds:
@@ -1294,7 +1582,7 @@ def parse(text, me=None):
         cmds += lx.cmds
         taint |= lx.taint
         queue += [(x, lx.arrays.get(k)) for k, x in enumerate(lx.subs)]
-    return cmds, plain, taint, [x for x, _ in queue]
+    return cmds, text if plain is None else plain, taint, [x for x, _ in queue]
 
 
 def word_text(w):
@@ -1343,18 +1631,30 @@ def runs_unseen_code(texts):
     return any(os.path.basename(x) in ('eval', 'source', '.', 'trap') for x in (lit if h is None else lit[:h + 1]))
 
 
-def variables(cmds, taint):
+def variables(cmds, taint, text=None):
     """What the text says about its variables. vals: name -> every value it gets anywhere in the text, as (from a
     `for`, pieces). Not by order: a name set twice has two values and both are tried, so a harmless first value
     hides nothing. Any word that looks like NAME=value counts (also after `then`, `do`, `env`). Names set from
     data (read, +=, arrays, an element a[k]=v, unset) are left out, so they read as hidden. open: other code may
-    set any name (eval, source, trap, declare -n), so every name is also tried as hidden. standalone: names set for
-    the commands that follow (`X=y`, `export X=y`), not only for one command (`X=y cmd`)."""
-    vals, given, open_world, standalone = {}, taint, False, set()
+    set any name (eval, source, trap, declare -n, an alias, a setter given a made name: made_name), so every name is
+    also tried as hidden. standalone: names set for the commands that follow (`X=y`, `export X=y`), not only for one
+    command (`X=y cmd`). made: the commands whose command word is made at run time (decide_text opens every name
+    when one may be a setter). loose (with the text): names the text may read before it surely sets them (loose_names),
+    also tried as hidden: their value there is the caller's (#1518)."""
+    vals, given, open_world, standalone, made = {}, taint, '!' in taint, set(), []
     taint = set()   # the names this loop finds set from data (given: the parser's)
     for c in cmds:
         ws = c['words']
         texts = [word_text(w) for w in ws]
+        if not open_world and not c.get('pat') and not c.get('array'):
+            open_world = made_name(ws, texts)
+            k = next((k for k, (w, x) in enumerate(zip(ws, texts)) if not split_assign(w) and not (
+                x in RESERVED and not w[0][2])), None)
+            while k is not None and k + 1 < len(ws) and texts[k] in ('builtin', 'command', '-p', '--'):
+                k += 1   # builtin $s C, command -p $s C: the made word is the command's (#1602 round 1)
+            core = [p for p in ws[k] if p[:2] != ('L', '')] if k is not None else []
+            if any(p[0] != 'L' for p in core) and not all(p[0] in 'HM' and p[1].startswith('$') for p in core):
+                made.append(c)   # $cmd x, "${a[@]}": what runs is known only once read ("$@" is the caller's)
         setter = any(x in SETTERS for x in texts)
         found = [a for a in (split_assign(w, setter) for w in ws) if a]
         taint.update(x for x in (indexed_name(w, setter) for w in ws) if x)   # a[0]=v, m[x]=v, a[$k]+=v
@@ -1380,9 +1680,110 @@ def variables(cmds, taint):
                 (setter and any(x and re.fullmatch(r'-[A-Za-z]*n[A-Za-z]*', x) for x in texts)):
             open_world = True
     other, taint = set(vals) | taint, taint | set(given)
-    return {'vals': {n: v for n, v in vals.items() if n not in taint}, 'open': open_world,
-            'set': set(vals) | taint, 'standalone': standalone,
+    vals = {n: v for n, v in vals.items() if n not in taint}
+    return {'vals': vals, 'open': open_world, 'set': set(vals) | taint, 'standalone': standalone, 'made': made,
+            'loose': loose_names(cmds, vals, text) if text is not None and not open_world else set(),
             'arrays': {} if open_world else no_alias(cmds, option_pairs(cmds, other))}
+
+
+# The builtins that set a name given as a word, and how they read their words (made_name): the flags that take the
+# next word as a value, and the flags whose next word is a name.
+NAME_WORDS = {'read': ('dinNptu', 'a'), 'mapfile': ('dnOsuCc', ''), 'readarray': ('dnOsuCc', '')}
+
+
+def made_name(ws, texts):
+    """Whether a command may set a name the text does not write out (#1518): `alias` or BASH_ALIASES (an alias body
+    sets what it likes where it is called), or a setter whose name is made at run time: `read "$n"`, `printf -v
+    "$n"`, `mapfile "$n"`, `declare "$n=.."` (export, local, typeset, readonly the same), `getopts o "$n"`."""
+    if any('BASH_ALIASES' in p[1] for w in ws for p in w):
+        return True
+    k = next((k for k, (w, x) in enumerate(zip(ws, texts)) if not split_assign(w) and not (
+        x in RESERVED and not w[0][2])), None)
+    while k is not None and texts[k] in ('builtin', 'command', '-p', '--') and k + 1 < len(ws):
+        k += 1
+    if k is None:
+        return False
+    x, args, xs = texts[k], ws[k + 1:], texts[k + 1:]
+    if x == 'alias':
+        return True
+    if x in SETTERS:   # every word's name part, up to the first =, written out
+        return any(next((p[0] != 'L' for p in w if p[0] != 'L' or '=' in p[1]), False) for w in args)
+    if x == 'getopts':
+        return len(xs) > 1 and xs[1] is None
+    if x == 'printf':   # printf -v NAME: only as its first words
+        return bool(xs[:1] == ['-v'] and len(xs) > 1 and xs[1] is None or
+                    xs[:1] == [None] and args[0][0][0] == 'L' and args[0][0][1].startswith('-v'))
+    if x in NAME_WORDS:
+        value, named = NAME_WORDS[x]
+        j = 0
+        while j < len(xs):
+            t = xs[j]
+            if t is None:
+                return True   # a made name, or a made flag
+            if t == '--' or not t.startswith('-') or t == '-':
+                return any(y is None for y in xs[j + (t == '--'):])
+            if t[-1] in named and j + 1 < len(xs) and xs[j + 1] is None:
+                return True
+            j += 2 if t[-1] in value + named else 1
+    return False
+
+
+OPENERS = {'if', 'while', 'until', 'for', 'select', 'case'}
+BACKGROUND = re.compile(r'(?<![&>|])&[\s\\]*$')   # a command put in the background (not && >& |&)
+CLOSERS = {'fi', 'done', 'esac'}
+
+
+def loose_names(cmds, vals, text):
+    """The names the text may read while their value is still the caller's (#1518): read ($X, ${X..}) before the
+    end of the first command that surely sets them (`bash -c "$C"; C='echo hi'` runs the caller's $C), or set only
+    where it may not run: inside if/while/for/case, a ( .. ) or { ..; } (a function's body too), $(..), a pipe, or
+    after && or ||. Such a name reads as its values and as hidden. A `for NAME` loop's body reads NAME as the loop
+    set it, wherever the loop is (`x && for r in a b; do gh api .../$r; done`)."""
+    sure, level, bodies = {}, 0, {}
+    tops = [c for c in cmds if not c.get('sub') and not c.get('array') and 'at' in c]
+    leads = [[word_text(w) for w in c['words']] for c in tops]
+    for k, c in enumerate(tops):
+        texts = leads[k]
+        lead = texts[0] if texts else None
+        end = tops[k + 1]['at'] if k + 1 < len(tops) else len(text)
+        apart = False   # a loop whose `done` is piped or put in the background runs in a subshell
+        if lead in ('for', 'select') and len(texts) > 1 and texts[1]:
+            inner = 0
+            for k2 in range(k + 1, len(tops)):
+                c2, t2 = tops[k2], leads[k2]
+                words = list(itertools.takewhile(lambda x: x in RESERVED or x in CLOSERS or x == 'select', t2))
+                if 'done' in words and inner == 0:
+                    bodies.setdefault(texts[1], []).append((end, c2['at']))
+                    nxt = tops[k2 + 1]['at'] if k2 + 1 < len(tops) else len(text)
+                    apart = bool(c2.get('pipe') or BACKGROUND.search(text[c2['at']:nxt]))
+                    break
+                inner += sum(x in ('while', 'until', 'for', 'select') for x in words) - ('done' in words)
+        if level == 0 and not c.get('groups') and not c.get('shells') and not c.get('pipe') and \
+                not (k and tops[k - 1].get('pipe')) and not c.get('pat') and \
+                not re.search(r'(?:&&|\|\|)[\s\\]*$', text[max(0, c['at'] - 40):c['at']]) and \
+                not BACKGROUND.search(text[c['at']:end]):
+            if lead in ('for', 'select') and len(texts) > 1 and texts[1]:
+                if not apart:   # `for C in ..; do :; done | cat`: the caller's C is still C after it
+                    sure.setdefault(texts[1], end)
+            elif lead not in RESERVED and lead not in CLOSERS:
+                setter = any(x in SETTERS for x in texts)
+                found = [a for a in (split_assign(w, setter) for w in c['words']) if a]
+                if setter or len(found) == len(c['words']):
+                    for name, _, _ in found:
+                        sure.setdefault(name, end)
+        for x in texts:
+            level += x in OPENERS
+            level -= x in CLOSERS and level > 0
+    loose = set()
+    for name in vals:
+        if name in ('PWD', 'OLDPWD'):   # set in the text, and by every cd: the guard does not follow both at once
+            loose.add(name)
+            continue
+        reads = [m.start() for m in re.finditer(r'\$\{?[#!]?' + name + r'(?!\w)', text)
+                 if not any(a <= m.start() < b for a, b in bodies.get(name, ()))]
+        if name not in sure and (reads or name not in bodies) or reads and reads[0] < sure.get(name, len(text)):
+            loose.add(name)
+    return loose
 
 
 def no_alias(cmds, pairs):
@@ -1481,7 +1882,7 @@ def var_texts(name, env, stack=()):
             if len(texts) > 32:
                 return [HID]
         out += [x for x in texts if x not in out]
-    if env['open'] and HID not in out:
+    if (env['open'] or name in env.get('loose', ())) and HID not in out:
         out.append(HID)
     return out if len(out) <= 32 else [HID]
 
@@ -3132,6 +3533,7 @@ def file_reason(path, ctx, force_shell=False, source_at_limit=False):
            bool(ctx.get('cfg_hidden')), repr(ctx.get('gh_set', ())), bool(ctx.get('built_args')),
            ctx.get('fn_texts', ()), bool(ctx.get('cwd_lost')), bool(ctx.get('sourcing')),
            ctx.get('me') if ctx.get('sourcing') else None, source_at_limit, ctx.get('runner'),
+           bool(ctx.get('fn_open')),
            ctx.get('chain') if ctx['depth'] == MAX_DEPTH - 1 else None)   # its sourced globs: who wrote around it
     if key not in memo:
         memo[key] = None   # a script that runs itself: the run that is being read already answers for it
@@ -9214,7 +9616,8 @@ def built_reason(runs, env, text, ctx, hows, feeds_at, loose, tgts):
                  for (c, v0), v in zip(runs, reads)] if None not in {text_at(text, c) for c in sets} else \
             [v for _, v in runs]
     builds = text_builds(runs, env, text)
-    cue = builds or (GH_CUE.search(re.sub(r'["\'\\]', '', text)) and 'gh or the GitHub API')
+    cue = builds or (GH_CUE.search(re.sub(r'["\'\\]', '', text)) and 'gh or the GitHub API') or (
+        ctx.get('fn_cue'))
     inherited = ctx.get('made_cue')
     cue = cue or (inherited[1] if inherited and inherited[0] == depth else None)
     texts = tuple(ctx.get('fn_texts', ())) + (text,) + tuple(
@@ -9285,7 +9688,10 @@ def may_reach_github(ctx):
     comment. The Gradle wrapper's `eval "set -- $(..)"` and a pnpm shim's `"$@"` show none of these and run;
     `eval "$(printf 'gh workflow dis%sable')"` in a script still refuses (gh). Not covered, as for code files: a
     script that spells gh itself from pieces, names no file that holds a token and has no `gh` in it. One answer
-    per script (ctx memo)."""
+    per script (ctx memo). A shell started with the caller's functions or a BASH_ENV file, or with $(..) output the
+    guard did not read (fn_cue, #1602), may reach GitHub through what the script does not show."""
+    if ctx.get('fn_cue'):
+        return True
     sourced = tuple(ctx.get('sourced', ()))
     me = ctx.get('me') or (None,)
     memo = ctx.setdefault('memo', {})
@@ -9321,22 +9727,202 @@ def pwd_base(ctx, plain, nest):
     return {'PWD': folders(ctx)[0]}
 
 
+INERT_PIECE = re.compile(r'(?:[:]|true|false|echo|printf|date|pwd)(?:[ \t]+[\w.,:/%+=@-]*)*')   # runs nothing
+QUIET_PIECE = re.compile(r'(?:[:]|true|false)(?:[ \t]+[\w.,:/%+=@-]*)*')   # runs nothing and prints nothing
+CD_CODE = re.compile(r'[;&|`$()<>\n\'"\\]')   # in a cd target's written text: code where $PWD is run
+NAME_SETTING = SETTERS | TAINTERS | {'alias', 'eval', 'source', '.', 'trap', 'builtin', 'command'}
+NAME_ARG = re.compile(r'([A-Za-z_]\w*)(?:\[|\+?=|$)')
+CODE_CHARS = re.compile(r'[\s;&|$`()<>=]')
+FN_EXPORT = re.compile(r'(?<![\w.-])(?:export\s+(?:[-+]\w+\s+)*-\w*f|set\s+(?:[-+]\w+\s+)*(?:-\w*a|-o\s+allexport))'
+                       r'|(?<![\w$])(?:BASH_ENV|ENV)\+?=|BASH_FUNC_|--rcfile|--init-file')
+
+
+def fn_exports(text):
+    """Whether the text hands the shells it starts code they run before their own text: an exported function
+    (`export -f g`, `declare -fx g`, a function made under `set -a`, BASH_FUNC_g%%), or a file they source first
+    (BASH_ENV, ENV, --rcfile). A script it runs may call g, or a program g shadows (cat), and any name may be set
+    there (#1518). Read on the text as written and with its quotes and backslashes gone (`"export" -f`,
+    `ex''port -f`, `export -\\f`, `BASH\\_ENV=`); the words as the shell makes them: hands_on."""
+    return any(bool(FN_EXPORT.search(t)) or any(
+        'f' in m.group(1) and 'x' in m.group(1)
+        for m in re.finditer(r'(?<![\w.-])(?:declare|typeset)((?:\s+[-+]\w+)+)', t))
+        for t in (text, re.sub(r'[\'"]', '', re.sub(r'\\(.)', r'\1', text.replace('\\\n', ''), flags=re.S))))
+
+
+EXPORTERS = {'export', 'declare', 'typeset', 'local', 'readonly'}
+# what a shell it starts runs or defines first (SHELLOPTS=keyword: a BASH_ENV=f word after its command word counts)
+START_NAME = re.compile(r'(?:BASH_ENV|ENV|BASH_FUNC_.*|SHELLOPTS)', re.S)
+# a word that may set BASH_ENV: NAME=, a for/select loop, ${NAME:=}, arithmetic (x op= y), NAME[k]=, ${!n:=} (round 2)
+BASH_ENV_SET = re.compile(r'(?<![\w$])(?:for|select)\s+BASH_ENV(?!\w)|\$\{![^}]*?:?=|(?<![\w$])BASH_ENV'
+                          r'(?:\s*\[[^]]*\])?\s*:?\s*(?:[-+*/%^|&]|<<|>>)?=(?!=)')
+
+
+def hands_on(runs, text, exported=False):
+    """(whether a command exports a function or sets what the shells it starts run first, the BASH_ENV values it
+    sets: None for one the guard cannot know), read from the words as the shell makes them, so every spelling
+    counts (#1602 round 1): `"export" -f`, `s=export; $s -f`, `builtin $s -f`, `set "$o"`, `set -o "allexport"`,
+    `export "$n=f"` with n=BASH_ENV or made, `export BASH_ENV+=f`, `printf -v BASH_ENV`, `env B""ASH_ENV=f`.
+    exported: BASH_ENV may be exported already, by the caller's environment or the text that started this shell
+    (fn_open). Then, as after `export BASH_ENV` or `set -a`, a value set other than by a NAME=value word read here,
+    such as `for BASH_ENV in f` or `${BASH_ENV:=f}`, is one the guard cannot know (round 2). So is a BASH_ENV=f word
+    after a command word under `set -k` (keyword: it is in that command's environment), which is never read here."""
+    fn, envs, seen, tally, v = False, [], 0, {}, 0   # seen: the BASH_ENV=value words read as assignments
+
+    def may_start(name):   # a name with made parts that may spell BASH_ENV, ENV or BASH_FUNC_x (not GIT_X_$i)
+        pat = ''.join('.*' if ch in (HID, WILD) else re.escape(ch) for ch in name)
+        return any(re.fullmatch(pat, x, re.S) for x in ('BASH_ENV', 'ENV', 'BASH_FUNC_f%%'))
+
+    def assigned(t, made_ok):   # NAME=value (a prefix, an env word, an export word): note BASH_ENV and the rest
+        nonlocal fn
+        name, eq, value = t.partition('=')
+        name = name[:-1] if name.endswith('+') else name
+        if hidden(name):
+            if made_ok and may_start(name):   # export "$n=x": BASH_ENV too
+                fn = True
+                envs.append(None)
+        elif START_NAME.fullmatch(name):
+            fn = True
+            if name == 'BASH_ENV' and eq:
+                tally[v] = tally.get(v, 0) + 1
+                envs.append(None if t[len(name)] == '+' or hidden(value) else value)
+    for c, variants in runs:
+        if c.get('pat') or c.get('array'):
+            continue
+        tally = {}
+        for v, toks in enumerate(t for t in variants if t):
+            i, mine = 0, len(envs)
+            while i < len(toks):   # NAME=v prefixes and the wrappers that run the word after them
+                t = toks[i]
+                if ASSIGN.match(t):
+                    assigned(t, False)
+                elif t == 'env':
+                    while i + 1 < len(toks) and (toks[i + 1].startswith('-') or ASSIGN.match(toks[i + 1])):
+                        i += 1
+                        if ASSIGN.match(toks[i]):
+                            assigned(toks[i], False)
+                        elif 'BASH_ENV' in toks[i]:   # env -S 'BASH_ENV=f bash': kept past the cut below
+                            fn = True
+                            envs.insert(mine, None)
+                            mine += 1
+                elif t not in ('builtin', 'command', 'nohup', 'exec', 'time', '-p', '--'):
+                    break
+                i += 1
+            if i >= len(toks):
+                continue   # BASH_ENV=f on its own: it holds for the commands after it
+            # BASH_ENV=f bash x.sh: for that one command, which shell_start_reason reads (a file the text writes too)
+            del envs[mine:]
+            word, args = os.path.basename(toks[i]), toks[i + 1:]
+            if hidden(word):   # a command word made at run time: its words say what it may be
+                exported = True   # $s -k: may be set -k
+                if any('BASH_ENV' in a or 'BASH_FUNC_' in a or 'allexport' in a for a in args):
+                    fn = True
+                    envs += [None] if any('BASH_ENV' in a for a in args) else []
+            elif word in EXPORTERS:
+                flags = ''
+                for a in args:
+                    if a.startswith(('-', '+')) and '=' not in a and not hidden(a):
+                        flags += a[1:] if a[0] == '-' else ''
+                    elif word == 'export' and 'n' in flags:   # export -n X: takes the export away
+                        continue
+                    elif hidden(a.partition('=')[0]):   # a made flag or name
+                        fn = fn or a.startswith(('-', '+'))   # export "-$x" cat: may be -f
+                        if may_start(a.partition('=')[0]):
+                            fn = True
+                            envs += [None] if word == 'export' or 'x' in flags else []
+                    else:
+                        assigned(a, True)
+                        envs += [None] if 'n' in flags and 'BASH_ENV' in a else []   # declare -n r=BASH_ENV
+                        exported = exported or a.partition('=')[0].rstrip('+') == 'BASH_ENV' and (
+                            word == 'export' or 'x' in flags)
+                fn = fn or 'f' in flags and (word == 'export' or 'x' in flags)
+            elif word == 'set':
+                k = 0
+                while k < len(args):
+                    a = args[k]
+                    if hidden(a):
+                        fn = exported = True   # set $o: may be -a
+                        break
+                    if a in ('-', '--') or not a.startswith(('-', '+')):
+                        break
+                    if a[0] == '-' and ('a' in a[1:] or 'k' in a[1:]):   # set -k: keyword (round 2)
+                        fn = exported = True
+                    if 'o' in a[1:]:
+                        k += 1
+                        if k < len(args) and (args[k] in ('allexport', 'keyword') or hidden(args[k])):
+                            fn = exported = True
+                    k += 1
+            elif word in TAINTERS - {'unset'} and any(re.fullmatch(r'(?:-v)?BASH_ENV(?:\[.*)?', a, re.S)
+                                                     for a in args):   # unset BASH_ENV: none runs (round 2)
+                fn = True   # printf -v BASH_ENV f, read BASH_ENV: a value the guard does not know
+                envs.append(None)
+        seen += max(tally.values(), default=0)
+    if exported:   # set and exported: each word that may set it is one read above, or its value is not known
+        for t in (text, re.sub(r'[\'"]', '', re.sub(r'\\(.)', r'\1', text.replace('\\\n', ''), flags=re.S))):
+            words = [m.group() for m in BASH_ENV_SET.finditer(t)]
+            if len(words) > seen or any(w not in ('BASH_ENV=', 'BASH_ENV+=') for w in words):
+                envs.append(None)
+                break
+    return fn, envs
+
+
+def bash_env_reason(value, ctx):
+    """A BASH_ENV the text sets: every bash it starts (a script, `bash -c`) sources that file first, so the file is
+    read as a sourced script, or the command refused when the guard cannot know or read it (#1602 round 1)."""
+    hint = 'Leave BASH_ENV unset, or set it to a file written out that exists before the command runs.'
+    if value is None or hidden(value):
+        return reason('BASH_ENV set to a value the guard cannot know: every bash the command starts runs that file '
+                      'first', hint)
+    home = ctx['env'].get('HOME') or ''
+    if home and re.match(r'~(?:/|$)', value):   # export BASH_ENV=~/rc.sh: bash puts $HOME there (round 2)
+        value = home + value[1:]
+    if value in ('', '/dev/null'):
+        return None
+    if not value.startswith('/'):   # round 2: each bash looks for it in the folder it starts in, after any cd
+        return reason(f'BASH_ENV set to {redact(value)}, a path relative to the folder each bash the command starts '
+                      'runs in (after a cd in the text or in a script it runs): the guard does not know which file '
+                      'that is', 'Set BASH_ENV to a full path.')
+    files = cmd_files(value, ctx, True)
+    if not files:
+        return reason(f'BASH_ENV set to {redact(value)}, a file the guard cannot read: every bash the command '
+                      'starts runs it first', hint)
+    for p, d in files:
+        r = file_reason(p, dict(ctx, cwd=d, sourcing=True), force_shell=True)
+        if r:
+            return r
+    return None
+
+
 def decide_text(text, ctx, scan_raw=True):
     nest, flow = ctx.get('nest', 0), ctx.setdefault('flow', {})
     if ctx.get('stop_at') is not None and time.monotonic() > ctx['stop_at']:
         raise Slow()
     if nest > MAX_NEST:
         return stopped(text, 'shell text nested too deep to read', flow)
-    cmds, plain, taint, rest = parse(text, ctx.get('me'))
+    try:
+        cmds, plain, taint, rest = parse(text, ctx.get('me'))
+    except Unsure:
+        return reason('a $(..) whose end the guard cannot be sure of (a word `case` it does not read as one, then an '
+                      '`esac`, or a heredoc marker on joined lines), so it cannot tell which text runs',
+                      'Write the case or heredoc on lines of their own, outside $(..).')
+    except TooDeep:   # fail closed: the text around the deep part is not read either (#1602 round 1)
+        return reason(f'more than {MAX_SUB_NEST} $(..) inside each other: more than the guard reads',
+                      'Run it as smaller commands.')
     typed, elements = typed_names(text)   # before any `x+=` of this text is read (plus_plain)
     TYPED_NAMES.update(typed)
     ELEMENT_NAMES.update(elements)
-    if rest:   # more than 400 $(..) `..` <(..): what was not read is no harmless text
-        r = stopped('\n'.join(rest) + '\n' + text, 'more than 400 $(..), `..` or <(..) in one text, more than the '
-                    'guard reads', flow, 'Run it as smaller commands.')
-        if r:
-            return r
-    env = variables(cmds, taint)
+    # more than 400 $(..) `..` <(..): what was not read may run anything (#1602 round 1: fail closed), unless each
+    # piece left is one inert builtin with plain words (`$(:)` a thousand times stays lockout care)
+    if any(not INERT_PIECE.fullmatch(x.strip()) for x in rest):
+        return reason('more than 400 $(..), `..` or <(..) in one text: more than the guard reads',
+                      'Run it as smaller commands.')
+    env = variables(cmds, taint, text)
+    # functions the caller exports or a file it has bash source: any may set any name, and text this shell runs that
+    # the guard cannot read may be theirs (built_reason: fn_cue), so it is refused as with a gh call (#1602 round 1)
+    ctx['fn_cue'] = ctx.get('fn_open') and 'a shell started with functions or a BASH_ENV file of the calling text'
+    if not ctx['fn_cue'] and any(not QUIET_PIECE.fullmatch(x.strip()) for x in rest):   # round 2 (lens b)
+        ctx['fn_cue'] = 'the output of $(..) past the first 400, which the guard did not read'   # $(echo bash g.sh)
+    if ctx.get('fn_open'):
+        env.update(open=True, arrays={}, loose=set())
     env['base'] = base_env(ctx['env'].get('HOME') or '', ctx['env'].get('SHELL'))
     env['base'].update(pwd_base(ctx, plain, nest))
     for code in arith_code(env):   # a='x[$(..)]'; $(( a )): the $(..) runs too
@@ -9344,6 +9930,33 @@ def decide_text(text, ctx, scan_raw=True):
         if r:
             return r
     runs = [(c, file_sub(c, env) or readings(c, env)) for c in cmds]
+    # $cmd C, $cmd "$n": a command word made at run time may be `read`, `declare` or `alias` (#1518). The names its
+    # words can be are set from data; a hidden word ("$@" aside: the caller's words) may be any name.
+    argnames, opened = set(), False
+    for c, v in runs:
+        if not env['open'] and any(c is m for m in env['made']):
+            for toks in (t for t in v if t):
+                h = head(toks)[0] or 0
+                word = os.path.basename(toks[h])
+                if hidden(toks[h]) or word in NAME_SETTING:
+                    code = hidden(toks[h]) or word not in SETTERS | TAINTERS   # alias f=.., eval 'x=1; C=..'
+                    opened = opened or any(hidden(t) and t != WILD or code and CODE_CHARS.search(t)
+                                           for t in toks[h + 1:])
+                    argnames.update(m.group(1) for t in toks[h + 1:] for m in [NAME_ARG.match(t)] if m)
+    if opened or argnames & set(env['vals']):
+        if opened:
+            env.update(open=True, arrays={}, loose=set())
+        for name in argnames:
+            env['vals'].pop(name, None)
+            env['set'].add(name)
+        runs = [(c, file_sub(c, env) or readings(c, env)) for c in cmds]
+    exports, bash_envs = hands_on(runs, text, 'BASH_ENV' in ctx['env'] or bool(ctx.get('fn_open')))
+    if exports or fn_exports(plain):
+        ctx['fn_open'] = True   # for the shells it starts (#1518)
+    for value in bash_envs:   # BASH_ENV=f: f runs first in every bash it starts (#1602 round 1)
+        r = bash_env_reason(value, ctx)
+        if r:
+            return r
     r = run_time_feed_reason(runs)
     if r:
         return r
@@ -9390,6 +10003,11 @@ def decide_text(text, ctx, scan_raw=True):
         in_push[id(cmd)] = any(pushed)
         if h is not None and toks[h] in ('cd', 'pushd', 'popd'):
             to = [a for a in toks[h + 1:] if not a.startswith('-')][:1]
+            if to and CD_CODE.search(to[0]):   # fail closed (#1602 round 1): $PWD, $OLDPWD, ~+ and pwd then hold code
+                return reason('a `cd` to a folder whose name holds shell code characters (; & | ` $ ( ) < > quotes, '
+                              'a backslash or a line break): $PWD, $OLDPWD and `pwd` then hold that code, and the '
+                              'guard does not follow it',
+                              'Use a folder whose name is letters, digits and . _ - / only.')
             if to and hidden(to[0]):   # cd s*: each folder the glob can be; cd "$X": not known
                 found, _ = name_files(to[0], dict(ctx, cwds=cwds, cmd=cmd), dirs=True)
                 if found is None or len(cwds) + len(found) > 16:
