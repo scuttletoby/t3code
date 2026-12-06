@@ -45,8 +45,15 @@ KEYS = ('version', 'mode', 'rules', 'lenses', 'min_lenses', 'rounds', 'findings'
 # not apply: taking fewer lenses than critical for a pin move is the consumer's own decision, made by writing the key.
 # They replace only what the catch-all rule and the protected paths add: a rule of the consumer's own that matches the
 # files keeps its lenses (review_judge.own_rules).
+# pin_only.links (optional, issue #1714 follow-up): globs of the consumer's files that link to the review kit at the
+# pinned tag (its lens prompts, its review skill, a comment that names the tag), which its own pin PR moves with the
+# pin. A changed file one of them matches may stay in the class when every changed line of it only swaps the pin's old
+# tag and sha (or a prefix of the sha) for the new ones (review_judge.link_line); any other change in it leaves the path
+# judgement. The pin files themselves are always judged as pin files, never as links, and the queue config never
+# changes in a pin-only change. Left out: no link file (a pin PR that moves the links is judged by its paths).
 OPTIONAL = ('override_authors', 'pin_only')
-PIN_ONLY_KEYS = ('lenses',)
+PIN_ONLY_KEYS = ('lenses', 'links')
+MAX_PIN_LINKS = 20   # globs in pin_only.links
 LOGIN_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}')
 MAX_OVERRIDE_AUTHORS = 20
 RULE_KEYS = ('name', 'weight', 'paths', 'lenses')
@@ -108,6 +115,7 @@ class ReviewRules:
     order: tuple = ()
     override_authors: tuple = ()   # GitHub logins as written, each once (case-insensitive); empty: no person's override
     pin_only: 'tuple | None' = None   # the pin-only class's lens names; None: no such class (the key is left out)
+    pin_links: tuple = ()   # pin_only.links: globs of the files whose review-kit links move with the pin
 
     def lens(self, name):
         return next((x for x in self.lenses if x.name == name), None)
@@ -490,7 +498,7 @@ def parse_review(obj, where='review'):
     rules = _rules(obj['rules'], declared, mins, problems) if 'rules' in obj else ()
     rounds = _rounds(obj['rounds'], declared, problems) if 'rounds' in obj else None
     authors = _override_authors(obj.get('override_authors', []), problems)
-    pin_only = _pin_only(obj['pin_only'], declared, problems) if 'pin_only' in obj else None
+    pin_only, pin_links = _pin_only(obj['pin_only'], declared, problems) if 'pin_only' in obj else (None, ())
     # Rule order: refused in enforce (the rules decide), a warning in shadow (they only say what they would have said).
     order = _shadowed(rules)
     warnings = tuple(f'{w}; {SWITCH}' for w in order) if obj.get('mode') == 'shadow' else ()
@@ -499,24 +507,62 @@ def parse_review(obj, where='review'):
     if problems:
         raise ConfigError(f'{where}: ' + '; '.join(problems))
     return ReviewRules(obj['version'], obj['mode'], rules, tuple(Lens(n, p) for n, p in lenses.items()), mins,
-                       rounds, obj['findings'], obj['state_line'], warnings, tuple(order), authors, pin_only)
+                       rounds, obj['findings'], obj['state_line'], warnings, tuple(order), authors, pin_only,
+                       pin_links)
 
 
 def _pin_only(raw, declared, problems):
-    """The pin_only block's lens names: at least one, each declared in `lenses`, each lens once as the gate reads
-    names (lens.lens_key)."""
-    if not _keys(raw, PIN_ONLY_KEYS, 'pin_only', problems):
-        return None
+    """(lens names, link globs) of the pin_only block. Lenses: at least one, each declared in `lenses`, each lens once
+    as the gate reads names (lens.lens_key). Links (optional): globs of the dialect, each once, at most MAX_PIN_LINKS,
+    none that matches every path (every file of the repository would then be a link file)."""
+    if not _keys(raw, PIN_ONLY_KEYS, 'pin_only', problems, optional=('links',)):
+        return None, ()
     names = raw.get('lenses')
+    links = _pin_links(raw.get('links', []), problems)
     if 'lenses' in raw and (not isinstance(names, list) or names == []):
         problems.append(f'pin_only.lenses is {_show(names)}: must be a non-empty list of lens names')
-        return None
+        return None, ()
     good = [n for n in names or () if _lens_name(n, 'pin_only.lenses:', problems)]
     problems.extend(f'pin_only.lenses: {n!r} has no entry in lenses' for n in good if n not in declared)
     if len({lens.lens_key(n) for n in good}) != len(good):
         problems.append('pin_only.lenses names one lens twice (names that differ only in case, blanks or a round '
                         'marker such as r2 are one lens)')
-    return tuple(names) if names else None
+    return (tuple(names) if names else None), links
+
+
+# Files CI runs, which no pin_only.links glob makes a link file (review_judge.is_link_path): every path under
+# .github/workflows/ (any name, case or extension, wider than the gate's WORKFLOWS glob) and every action manifest.
+CI_DIR, CI_MANIFESTS = ('.github', 'workflows'), ('action.yml', 'action.yaml')
+
+
+def runs_in_ci(path):
+    """`path` is a file CI may run: under .github/workflows/ or an action manifest, compared without case."""
+    segs = path.lower().split('/')
+    return tuple(segs[:2]) == CI_DIR and len(segs) > 2 or segs[-1] in CI_MANIFESTS
+
+
+def _pin_links(raw, problems):
+    if not isinstance(raw, list):
+        problems.append(f'pin_only.links is {_show(raw)}: must be a list of globs ([] = no link file)')
+        return ()
+    if len(raw) > MAX_PIN_LINKS:
+        problems.append(f'pin_only.links has {len(raw)} globs: at most {MAX_PIN_LINKS}')
+    good = []
+    for g in raw:
+        why = glob_problem(g)
+        if why:
+            problems.append(f'pin_only.links: {_show(g)} {why}')
+        elif matches_every_path(g):
+            problems.append(f'pin_only.links: {_show(g)} matches every path: name the files that link to the review '
+                            'kit')
+        elif runs_in_ci(g):   # its written-out segments say so: it can only match files CI runs
+            problems.append(f'pin_only.links: {_show(g)} names only files CI runs (under .github/workflows/, or an '
+                            'action.yml or action.yaml), which are never link files')
+        else:
+            good.append(g)
+    if len(set(map(json.dumps, raw))) != len(raw):
+        problems.append('pin_only.links has a glob written twice')
+    return tuple(good)
 
 
 def _override_authors(raw, problems):

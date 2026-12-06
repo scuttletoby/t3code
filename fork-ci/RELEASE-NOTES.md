@@ -13,6 +13,27 @@ nothing.
 
 ## After ci/v14
 
+### pr-queue and head-check: `pin_only.links`, the review-kit links a pin PR moves (#1746)
+
+A project whose tests hold its links to the review kit to the pin (lens prompts, its review skill, a comment naming
+the tag) moves them in its pin pull request, and such a change was never pin-only. The optional `pin_only.links`
+(globs) names those files: a changed line there may only move the pin's old tag and sha (or a prefix of the sha, same
+length) to the new ones, and the pin itself must move in the same change; anything else is judged by path as before.
+The pin files stay pin files whatever `links` matches, no file CI runs (any file under `.github/workflows/`, any
+`action.yml` or `action.yaml`) is ever a link file, and the queue config never changes in a pin-only change. The
+gate also reads a one-line flow mapping with quoted values in a workflow (`env: { X: "${{ a }}" }`), which it refused
+before, so such a workflow's pin bump was never pin-only either. A rule of the project's own that matches a changed
+file (such as a `.github/**` rule) still keeps its lenses. fork-kit's gardener check `review-tiers` still judges a
+merged pull request by its paths alone: it has only the names, never the lines, so it cannot tell a pin PR from a
+workflow change with the same names, and a merged pin-only PR is reported short of the protected paths' lenses. A
+follow-up has it read the gate's own judgement instead; until then, settle such a report with a waiver comment (the
+check's `waivers` option).
+
+**Upgrade**: nothing. To use it, add `links` only once every reader of the queue config has it, or that reader
+refuses the unknown key: the gate's pin (an older gate refuses every head), the T3 app (its lens tools) and the
+installed fork-kit copy on each machine that runs the gardener (its `review-tiers` check parses the queue config with
+the kit's own gate copy and fails for that project). Upgrade the installed kit before a project adds `links`.
+
 ### pr-queue and head-check: `pin_only`, a review class for a change that only moves the fork CI pin (#1714)
 
 With the optional `review.pin_only` key (`{"lenses": [...]}`), a pull request whose every changed line moves the fork
