@@ -278,7 +278,12 @@ check("workflow: `changes` checks out the list and the script",
       {"/.github/fork-owned-paths.txt", "/.github/scripts/fork-owned-paths.cjs", "/.github/scripts/ci-changes.cjs"} <= set(sparse))
 # The script reads the workspace (pnpm-workspace.yaml and each package's package.json) to narrow a partly fork-owned
 # change, here and in this test, which runs in the `workflows` job: both checkouts must hold those files.
-WORKSPACE = {"/pnpm-workspace.yaml", "/*/package.json", "/*/*/package.json"}
+# Upstream's ci.yml `changes` checkout lists the same files for the same detector: its list is the one to follow
+# (a workspace glob upstream adds, such as apps/mobile-nitro/Modules/*, needs its package.json files here too).
+upstream_changes = yaml.safe_load((root / ".github/workflows/ci.yml").read_text())["jobs"]["changes"]
+upstream_sparse = upstream_changes["steps"][0]["with"]["sparse-checkout"].split()
+WORKSPACE = {"/pnpm-workspace.yaml", "/*/package.json", "/*/*/package.json"} | {
+    p for p in upstream_sparse if p.endswith("/package.json") or p == "/pnpm-workspace.yaml"}
 check("workflow: `changes` checks out the workspace the script narrows with", WORKSPACE <= set(sparse), str(sparse))
 tests_sparse = jobs["workflows"]["steps"][0]["with"]["sparse-checkout"].split()
 check("workflow: `workflows`, which runs this test, checks out that workspace too", WORKSPACE <= set(tests_sparse),
