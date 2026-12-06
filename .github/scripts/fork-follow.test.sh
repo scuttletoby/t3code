@@ -536,13 +536,27 @@ fork_remove() { # fork_remove FILE...: a fork patch that lists and deletes upstr
 # --- plan: every stop of the rebase is named, and the report quotes git safely (#475) ---------
 # A git that does what FORK_TEST_GIT names and is git otherwise: skip the prefetch (no-prefetch),
 # fail `rebase --abort` (abort-fails), end the rebase in a --continue/--skip and fail that
-# (continue-quits), or run FORK_TEST_DO after a file is taken from a tree (after-take) or into the
-# last commit once a --continue/--skip finishes the rebase (at-end).
+# (continue-quits), or make the change FORK_TEST_DRIFT names after a file is taken from a tree
+# (after-take) or into the last commit once a --continue/--skip finishes the rebase (at-end). The
+# changes are written out here, not handed in as text to run: the actions-disable guard reads them.
 real_git="$(command -v git)"
 mkdir -p "$root/testgit"
 cat > "$root/testgit/git" << G
 #!/usr/bin/env bash
 args=" \$* "
+drift() {
+  case "\$FORK_TEST_DRIFT" in
+    "another file") echo drift > feature.txt; "$real_git" add feature.txt ;;
+    "the mode of another file in the index only") "$real_git" update-index --chmod=+x feature.txt ;;
+    "another file on disk only") echo drift > feature.txt ;;
+    "a new untracked file") echo drift > drift.txt ;;
+    "the resolved file") echo drift > net.txt; "$real_git" add net.txt ;;
+    "other content" | "other content, a name with a newline") echo drift > "\$net_file" ;;
+    "another mode only") chmod +x "\$net_file" ;;
+    deleted) rm "\$net_file" ;;
+    *) echo "error: the test git knows no drift '\$FORK_TEST_DRIFT'" >&2; exit 1 ;;
+  esac
+}
 case "\${FORK_TEST_GIT:-}" in
   no-prefetch) [[ "\$args" != *" fetch "*" --stdin "* ]] || exit 0 ;;
   abort-fails) [[ "\$args" != *" rebase --abort "* ]] || { echo "error: the test git refused the abort" >&2; exit 1; } ;;
@@ -552,18 +566,18 @@ case "\${FORK_TEST_GIT:-}" in
     fi ;;
   after-take)
     if [[ "\$args" == *" checkout "*" -- "* ]]; then
-      "$real_git" "\$@" && eval "\$FORK_TEST_DO"; exit
+      "$real_git" "\$@" && drift; exit
     fi ;;
   at-end)
     if [[ "\$args" == *" rebase --continue "* || "\$args" == *" rebase --skip "* ]]; then
       "$real_git" "\$@" || exit
-      eval "\$FORK_TEST_DO"; "$real_git" add -A && "$real_git" commit -q --amend --no-edit; exit
+      drift; "$real_git" add -A && "$real_git" commit -q --amend --no-edit; exit
     fi ;;
 esac
 exec "$real_git" "\$@"
 G
 chmod +x "$root/testgit/git"
-tplan() { PATH="$root/testgit:$PATH" FORK_TEST_GIT="$1" plan; }
+tplan() { PATH="$root/testgit:$PATH" FORK_TEST_GIT="$1" FORK_TEST_DRIFT="${2:-}" plan; } # tplan GIT [DRIFT]
 zwsp=$'\xe2\x80\x8b'
 
 # Git prints upstream's file names raw. A name with a newline and ``` stays inside the quote of
@@ -885,31 +899,63 @@ check "plan: a conflict the net change has too still stops, naming the file" \
 # Only a plain content conflict is resolved so. Any other kind still stops at the patch, although the
 # series takes its change back later and the net merge is clean: git can move such a file aside to
 # another name in the pick than in the net merge, and the plan once deleted it there.
-# Each case: the kind | what upstream's new release does | the fork's first patch | its second one.
-for case in "file/directory|mkdir x && echo up > x/a|echo mine > x|echo other > other.txt" \
-  "modify/delete|git rm -q long.txt|echo fork >> long.txt|git checkout -q v0.1.11 -- long.txt" \
-  "rename/delete|git rm -q long.txt|git mv long.txt mine.txt|git mv mine.txt long.txt" \
-  "rename/rename|git mv long.txt up.txt|git mv long.txt mine.txt|git mv mine.txt long.txt" \
-  "content in a file upstream renamed|git mv long.txt up.txt && echo up >> up.txt|echo fork >> long.txt|git checkout -q v0.1.11 -- long.txt" \
-  "add/add|echo up > new.txt|echo mine > new.txt|git mv new.txt mine.txt" \
-  "symlink|echo up >> long.txt|ln -sf shared.txt long.txt|rm long.txt && git checkout -q v0.1.11 -- long.txt" \
-  "submodule|echo up >> long.txt|rm long.txt && git init -q long.txt && git -C long.txt commit -q --allow-empty -m sub|rm -rf long.txt && git checkout -q v0.1.11 -- long.txt"; do
-  IFS='|' read -r kind up_does fork_does fork_undoes <<< "$case"
+# Every command is written out in its call (no table of commands): the actions-disable guard reads
+# this script and refuses a command it cannot see.
+other_kind() { # a fork on v0.1.11, where long.txt is upstream's
   new_upstream
   up_release v0.1.11 'seq 1 20 > long.txt'
   new_fork v0.1.11
-  fork_commit "fork: first" "$fork_does"
-  fork_commit "fork: second" "$fork_undoes"
-  up_release v0.1.12 "$up_does"
+}
+other_kind_stops() { # other_kind_stops KIND: the plan stops at the fork's first patch
   before="$(work_head)"
   plan
-  check "plan: a conflict of another kind ($kind) still stops at its patch, nothing is taken from the net change" \
+  check "plan: a conflict of another kind ($1) still stops at its patch, nothing is taken from the net change" \
     eval '[[ -z "$(out action)" && "$(work_head)" == "$before" && ! -d "$root/work/.git/rebase-merge" ]] \
       && has "stopped at: [0-9a-f]* fork: first$" "$root/report.md" && has "^Conflicting files:" "$root/report.md" \
       && hasnt "^Took from the net merge" "$root/out"'
-done
+}
+other_kind
+fork_commit "fork: first" 'echo mine > x'
+fork_commit "fork: second" 'echo other > other.txt'
+up_release v0.1.12 'mkdir x && echo up > x/a'
+other_kind_stops "file/directory"
+other_kind
+fork_commit "fork: first" 'echo fork >> long.txt'
+fork_commit "fork: second" 'git checkout -q v0.1.11 -- long.txt'
+up_release v0.1.12 'git rm -q long.txt'
+other_kind_stops "modify/delete"
+other_kind
+fork_commit "fork: first" 'git mv long.txt mine.txt'
+fork_commit "fork: second" 'git mv mine.txt long.txt'
+up_release v0.1.12 'git rm -q long.txt'
+other_kind_stops "rename/delete"
+other_kind
+fork_commit "fork: first" 'git mv long.txt mine.txt'
+fork_commit "fork: second" 'git mv mine.txt long.txt'
+up_release v0.1.12 'git mv long.txt up.txt'
+other_kind_stops "rename/rename"
+other_kind
+fork_commit "fork: first" 'echo fork >> long.txt'
+fork_commit "fork: second" 'git checkout -q v0.1.11 -- long.txt'
+up_release v0.1.12 'git mv long.txt up.txt && echo up >> up.txt'
+other_kind_stops "content in a file upstream renamed"
+other_kind
+fork_commit "fork: first" 'echo mine > new.txt'
+fork_commit "fork: second" 'git mv new.txt mine.txt'
+up_release v0.1.12 'echo up > new.txt'
+other_kind_stops "add/add"
+other_kind
+fork_commit "fork: first" 'ln -sf shared.txt long.txt'
+fork_commit "fork: second" 'rm long.txt && git checkout -q v0.1.11 -- long.txt'
+up_release v0.1.12 'echo up >> long.txt'
+other_kind_stops "symlink"
+other_kind
+fork_commit "fork: first" 'rm long.txt && git init -q long.txt && git -C long.txt commit -q --allow-empty -m sub'
+fork_commit "fork: second" 'rm -rf long.txt && git checkout -q v0.1.11 -- long.txt'
+up_release v0.1.12 'echo up >> long.txt'
+other_kind_stops "submodule"
 
-# What a resolved stop leaves is checked, not trusted. The test git runs FORK_TEST_DO right after the
+# What a resolved stop leaves is checked, not trusted. The test git makes the named drift right after the
 # plan took a file from the net merge (after-take), or into the finished series' last commit (at-end).
 net_fork() { # the series of the first net merge case above, on upstream's $net_file
   new_upstream
@@ -921,29 +967,29 @@ net_fork() { # the series of the first net merge case above, on upstream's $net_
   before="$(work_head)"
 }
 export net_file=net.txt
-# Each case: what changed | how | the file the report names.
-for case in 'another file|echo drift > feature.txt; git add feature.txt|feature.txt' \
-  'the mode of another file in the index only|git update-index --chmod=+x feature.txt|feature.txt' \
-  'another file on disk only|echo drift > feature.txt|feature.txt' \
-  'a new untracked file|echo drift > drift.txt|drift.txt' \
-  'the resolved file|echo drift > net.txt; git add net.txt|net.txt'; do
-  IFS='|' read -r what drift named <<< "$case"
+# Each case: what changed (a drift of the test git) | the file the report names.
+for case in 'another file|feature.txt' \
+  'the mode of another file in the index only|feature.txt' \
+  'another file on disk only|feature.txt' \
+  'a new untracked file|drift.txt' \
+  'the resolved file|net.txt'; do
+  IFS='|' read -r what named <<< "$case"
   net_fork
-  FORK_TEST_DO="$drift" tplan after-take
+  tplan after-take "$what"
   check "plan: a resolved stop that leaves $what changed stops the plan, naming it" \
     eval '[[ -z "$(out action)" && "$(work_head)" == "$before" && ! -d "$root/work/.git/rebase-merge" ]] \
       && has "stopped at: [0-9a-f]* fork: line in the file$" "$root/report.md" \
       && has "^Resolving its conflicts left these files" "$root/report.md" && has "^    $named$" "$root/report.md"'
 done
-# Each case: how the resolved file ends | what does it | the file.
-for case in 'other content|echo drift > "$net_file"|net.txt' \
-  'another mode only|chmod +x "$net_file"|net.txt' \
-  'deleted|rm "$net_file"|net.txt' \
-  'other content, a name with a newline|echo drift > "$net_file"|net\nfile.txt'; do
-  IFS='|' read -r what drift net_file <<< "$case"
+# Each case: how the resolved file ends (a drift of the test git) | the file.
+for case in 'other content|net.txt' \
+  'another mode only|net.txt' \
+  'deleted|net.txt' \
+  'other content, a name with a newline|net\nfile.txt'; do
+  IFS='|' read -r what net_file <<< "$case"
   net_file="$(printf "$net_file")"
   net_fork
-  FORK_TEST_DO="$drift" tplan at-end
+  tplan at-end "$what"
   check "plan: a resolved file that ends different from the net change stops the plan ($what)" \
     eval '[[ -z "$(out action)" ]] && has "ends with these files different from that change" "$root/report.md" \
       && has "^    ${net_file##*[[:space:]]}$" "$root/report.md"'
