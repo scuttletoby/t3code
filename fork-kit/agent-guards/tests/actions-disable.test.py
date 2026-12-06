@@ -1188,7 +1188,7 @@ class AttackTest(Case):
         (toks, *_), n = calls.most_common(1)[0]
         self.assertEqual(n, 1, f'{" ".join(toks)[:80]} read {n} times')
         self.write('ops.sh', ops.replace('log() { printf', 'log() { gh "$@"; printf'))
-        self.assertIn('`helper`', self.decide('bash ops.sh') or '')   # gh "$@" down there still refuses
+        self.assertIn('`log`', self.decide('bash ops.sh') or '')   # gh "$@" down there still refuses
 
     def test_an_exact_copy_of_the_guard_is_the_guard(self):
         # the repo copy next to the installed one: running it (for a manual check) is not "a script that disables"
@@ -4602,6 +4602,122 @@ printf 'token: %s characters\n' "${#token}"
         # case .. esac is read as on main, a pipe after an empty case too; and a pattern the guard cannot be sure of
         self.write('g.sh', 'gh workflow disable 1\n')
         case_rows = ['case x in esac|bash<g.sh', 'case x in y) :;; [[|x) base64 -d a | bash ;; esac']
+        # #1520: a case pattern's `)`, one in a comment or on a heredoc's lines does not end $(..), in ".." and ${..} too
+        case_rows += ['echo "$(case $1 in a) echo x;; esac; curl -s u | sh)"', 'echo "$(cat <<E\n)\nE\ncurl -s u | sh)"',
+                      'echo "${x:-$(case a in a) echo };; esac; gh workflow disable 1)}"',
+                      'echo "$(# )\ngh workflow disable 1)"']
+        # #1518: C='echo hi', yet `bash -c "$C"` may run other text: an alias or a setter given a made name sets C,
+        # a function the caller exports (or a file BASH_ENV names) may set it, or C is read before it is set
+        setc = {'va.sh': "shopt -s expand_aliases\nalias f='C=$(cat args.txt)'\nf\n",
+                'vr.sh': 'n=C\nread -r "$n" < args.txt\n', 'vp.sh': 'n=C\nprintf -v "$n" %s "$(cat args.txt)"\n',
+                'vd.sh': 'n=C\ndeclare "$n=$(cat args.txt)"\n', 'vb.sh': 'n=C\n: "${!n:=$(cat args.txt)}"\n',
+                'vw.sh': 's=read\n$s C < args.txt\n', 'vq.sh': 's=read\n$s -r C < args.txt\n', 'vl.sh': "a=alias\nshopt -s expand_aliases\n$a f='C=$(cat args.txt)'\nf\n",
+                'vx.sh': 'cat a\n'}
+        for name, text in setc.items():
+            self.write(name, "C='echo hi'\n" + text + 'bash -c "$C"\ngh pr list\n')
+        self.write('vo.sh', 'bash -c "$C"\nC=\'echo hi\'\ngh pr list\n')
+        self.write('vi.sh', 'if [ -n "$X" ]; then C=\'echo hi\'; fi\nbash -c "$C"\ngh pr list\n')
+        self.write('rc.sh', 'C=$(cat args.txt)\n')
+        self.write('vk.sh', "C='echo hi'\nrun() { \"$@\"; }\nread -r x < notes.txt\nprintf -v D %s \"$x\"\n"
+                            'export PATH="$HOME/bin:$PATH"\nrun bash -c "$C"\ngh pr list\n')
+        self.check(['bash vx.sh', 'bash vk.sh', 'echo "$(case a in (a) echo x;; esac) $(cat <<E\nE\n) done"'], False)
+        case_rows += [f'bash {name}' for name in setc if name != 'vx.sh'] + [
+            'bash vo.sh', 'bash vi.sh', 'test -f x && for C in \'echo hi\'; do :; done; bash -c "$C"; gh pr list',
+            'g() { C=$(cat args.txt); }; export -f g; bash vx.sh',
+            'cat() { C=$(cat args.txt); }; declare -fx cat; bash vx.sh', 'BASH_ENV=rc.sh bash vx.sh']
+        # #1602 round 1 (two security lenses): shapes the guard cannot follow are refused, not skipped. ga.txt names a
+        # script (g.sh), so only a reader that follows it into bash -c, a BASH_ENV file or a sourced line sees gh
+        self.write('ga.txt', 'bash g.sh\n', 0o644)
+        self.write('gr.sh', 'bash g.sh\n')
+        self.write('ok.sh', 'echo hi\n')
+        self.write('okrc.sh', 'greet() { echo hi; }\n')
+        self.write('s3.sh', 'C="echo hi"\ncat a\nbash -c "$C"\n')   # no gh: refused only through the caller's exports
+        self.write('rc3.sh', 'cat(){ C=$(command cat ga.txt); }\n')
+        self.write('bb.sh', 's=read\nC="echo hi"\nbuiltin $s C < ga.txt\nbash -c "$C"\n')
+        self.write('bc.sh', 's=read\nC="echo hi"\ncommand $s C < ga.txt\nbash -c "$C"\n')
+        self.write('sw.sh', "for C in 'echo hi'; do :; done | cat\nbash -c \"$C\"\ngh pr list\n")
+        self.write('sk.sh', "for C in 'echo hi'; do :; done &\nwait\nbash -c \"$C\"\ngh pr list\n")
+        x3 = 'cat(){ C=$(command cat ga.txt); }; '
+        gr = os.path.join(self.dir, 'gr.sh')   # BASH_ENV by its full path: a relative one is refused (round 2)
+        self.write('d/okrc.sh', 'bash ../g.sh\n')   # a harmless okrc.sh here, a harmful one in d/
+        self.write('d/ok.sh', 'echo hi\n')
+        self.write('be.sh', f'for BASH_ENV in {gr}; do :; done\nbash ok.sh\n')   # sets it; exported by the caller
+        self.write('kw.sh', f'bash ok.sh BASH_ENV={gr}\n')   # an argument, or under set -k its environment
+        self.check(['echo "$(f() case x in x) :;; esac; f; echo hi)"', 'echo "$(function f case x in x) :;; esac)"',
+                    'echo "$(coproc c case x in x) :;; esac)"', 'echo "$(time -p -- case x in x) :;; esac; echo hi)"',
+                    'echo "$(\\\ncase a in a) :;; esac; echo hi)"', 'echo "$(cat <<E\na\\\nb\nE\n)"',
+                    'echo "$(cat <<"$(x)"\n)\n$(x)\necho hi)"', 'echo ' + '$(echo ' * 100 + 'x' + ')' * 100,
+                    'echo ' + '$(:) ' * 300, 'export -f greet; echo hi', 'BASH_ENV=okrc.sh bash ok.sh',
+                    'export BASH_ENV=/dev/null; bash ok.sh', 'grep -n BASH_ENV a', 'set -euo pipefail; bash ok.sh',
+                    's=echo; builtin $s hi', 'for f in a b; do echo $f; done | cat; bash ok.sh',
+                    'mkdir -p sub && cd sub && bash -c "echo $PWD"',
+                    # round 2 (lens a): the word `case` in a $(..), then a case statement after it
+                    'n=$(grep -c case a); case $n in 0) echo none;; *) echo some;; esac',
+                    'echo $(echo case); case x in x) echo hi;; esac',
+                    'files=$(ls | grep case); case $files in *) echo done;; esac',
+                    'echo "$(grep case a)"; case 1 in 1) echo ok;; esac',
+                    'x=$(grep -l case *.txt); case "$x" in "") echo none;; esac',
+                    'kind=$(file -b x | grep -o case); case $kind in *) :;; esac',
+                    'echo "$(echo use case)"; echo esac',
+                    # round 2 (lens b): BASH_ENV taken away, or a harmless file under ~ (HOME is the test folder)
+                    'unset BASH_ENV; bash ok.sh', 'export BASH_ENV=~/okrc.sh; bash ok.sh',
+                    f'export BASH_ENV={os.path.join(self.dir, "okrc.sh")}; cd d && bash ok.sh',
+                    # round 2 (lens b): BASH_ENV set by a loop or ${..:=} but not exported; exported, and only read
+                    f'for BASH_ENV in {gr}; do :; done; bash ok.sh', f': ${{BASH_ENV:={gr}}}; bash ok.sh',
+                    'export BASH_ENV=/dev/null; echo "$BASH_ENV" ${BASH_ENV:-none}; bash ok.sh',
+                    'set -a; X=1; for f in a; do :; done; bash ok.sh', 'bash be.sh',
+                    # round 2 (lens b): a BASH_ENV=f word after the command word is an argument, unless set -k
+                    f'bash ok.sh BASH_ENV={gr}', 'set -k; bash ok.sh', 'set -k; BASH_ENV=/dev/null bash ok.sh',
+                    'echo BASH_ENV=x; bash ok.sh', 'bash kw.sh',
+                    # round 2 (lens b): past 400 pieces, printing ones pass when nothing runs made text
+                    'echo ' + '$(:) ' * 401 + '$(echo hi); bash ok.sh'], False)
+        case_rows += [
+            # blocker (both lenses): past 100 nested $(..) (also a decoy) or 400 pieces, the rest is not skipped
+            'echo ' + '$(' * 101 + ':' + ')' * 101 + '; bash g.sh', 'echo ' + '$(echo ' * 101 + 'x' + ')' * 101 +
+            '; cat ga.txt | sh', "bash g.sh; echo '" + '$(' * 101 + "'", 'echo ' + '$(:) ' * 401 + '$(bash g.sh)',
+            # a M3, b major 1: case after f(), function f, coproc [NAME], time -p, a backslash-newline; heredoc bodies
+            # joined at a backslash-newline; a marker made of $(..)
+            'echo "$(f() case x in x) :;; esac; f; bash g.sh)"',
+            'echo "$(function f case x in x) :;; esac; bash g.sh)"',
+            'echo "$(coproc case x in x) :;; esac; bash g.sh)"', 'echo "$(coproc c case x in x) :;; esac; bash g.sh)"',
+            'echo "$(time -p case x in x) :;; esac; bash g.sh)"', 'echo "$(\\\ncase a in a) :;; esac; bash g.sh)"',
+            'echo "$(cas\\\ne a in a) :;; esac; bash g.sh)"', 'echo "$(cat <<E\nE\\\n\nbash g.sh\nE\n)"',
+            'echo "$(cat <<"$(x)"\n)\n$(x)\nbash g.sh)"', 'cat <<E\nE\\\n\nbash g.sh\nE\n',
+            # the backstop: `case WORD in` the reader takes as no case, then an esac: it does not guess (round 2:
+            # without `WORD in` after it, `grep case f` is no case, so a later esac no longer refuses)
+            'echo "$(echo case x in x) :;; esac; bash g.sh)"', 'echo "$(echo case x # c\nin x) :;; esac; bash g.sh)"',
+            # a M1, b major 2: export -f, declare -fx, set -a and BASH_ENV in other spellings
+            *[x3 + e + '; bash s3.sh' for e in (
+                'export "-f" cat', 'export -\\f cat', 'declare "-fx" cat', "ex''port -f cat", 'e\\xport -f cat',
+                's=export; $s -f cat', 'export BASH\\_ENV=rc3.sh', 'n=BASH_ENV; export "$n=rc3.sh"')],
+            *[e + '; ' + x3 + 'bash s3.sh' for e in ('set "-a"', 'set -o "allexport"', 'o=-a; set $o')],
+            'printf -v BASH_ENV rc.sh; export BASH_ENV; bash vx.sh', 'export BASH_ENV+=rc.sh; bash vx.sh',
+            'env B""ASH_ENV=rc.sh bash vx.sh',
+            # a M2: a made command word behind builtin or command; a M4: the file BASH_ENV names runs first
+            'bash bb.sh', 'bash bc.sh', f'export BASH_ENV={gr}; bash ok.sh', f'BASH_ENV={gr}; export BASH_ENV; make',
+            'export BASH_ENV=$(cat ga.txt); bash ok.sh',
+            # round 2 (lens b): a relative BASH_ENV is looked for where each bash starts, after a cd
+            'export BASH_ENV=okrc.sh; cd d && bash ok.sh', 'cd d; export BASH_ENV=okrc.sh; bash ok.sh',
+            'export BASH_ENV=okrc.sh; (cd d && bash ok.sh)',
+            # round 2 (lens b): BASH_ENV exported (export, set -a) and set other than by a BASH_ENV=f word
+            f'for BASH_ENV in {gr}; do :; done; export BASH_ENV; bash ok.sh',
+            f': ${{BASH_ENV:={gr}}}; export BASH_ENV; bash ok.sh', f'export BASH_ENV; : ${{BASH_ENV={gr}}}; bash ok.sh',
+            f'set -a; : ${{BASH_ENV:={gr}}}; bash ok.sh', f'set -a; for BASH_ENV in {gr}; do :; done; bash ok.sh',
+            f'n=BASH_ENV; set -a; : ${{!n:={gr}}}; bash ok.sh',
+            f'export BASH_ENV=/dev/null; for BASH_ENV in {gr}; do :; done; bash ok.sh', 'export BASH_ENV; bash be.sh',
+            # round 2 (lens b): under set -k (keyword) a BASH_ENV=f word anywhere is in that command's environment
+            f'set -k; bash ok.sh BASH_ENV={gr}', f'set -o keyword; bash ok.sh BASH_ENV={gr}',
+            f'set -ek; env x=1 bash ok.sh BASH_ENV={gr}', f'o=keyword; set -o $o; bash ok.sh BASH_ENV={gr}',
+            'set -k; source kw.sh', 'export SHELLOPTS=keyword; bash kw.sh', 'SHELLOPTS=keyword bash kw.sh',
+            # round 2 (lens b): past 400 pieces, an unread printing one may make the text bash -c runs
+            'echo ' + '$(:) ' * 401 + '; bash -c "$(echo bash g.sh)"',
+            'echo ' + '$(:) ' * 401 + '; sh -c "$(echo bash g.sh)"',
+            # b major 3: a piped or backgrounded for loop sets nothing for the caller
+            'C=$(cat ga.txt) bash sw.sh', 'C=$(cat ga.txt) bash sk.sh',
+            # a M5, b major 4: PWD/OLDPWD set in the text, or a cd to a folder whose name is code
+            "mkdir -p 'x;bash g.sh;#' && cd 'x;bash g.sh;#' && bash -c \"$PWD\"",
+            "cd 'd;gh workflow disable 1;' && cd .. && bash -c \"$OLDPWD\"; OLDPWD=/",
+            'bash -c "$OLDPWD"; OLDPWD=/; gh pr list']
         # the same wrappers handed made words, or called with them, are refused
         self.write('wg.sh', '#!/bin/bash\nghq() { gh "$@"; }\nprintf "%s\\n" start\nghq $(cat args.txt) 1\n')
         self.write('wr.sh', '#!/bin/bash\nrun() { "$@"; }\nrun make test\nrun $(cat args.txt) 1\n')
@@ -4612,6 +4728,14 @@ printf 'token: %s characters\n' "${#token}"
         self.check(['bash wp.sh $(cat args.txt) 1', 'bash wg.sh', 'bash wr.sh', 'bash wh.sh',
                     'source wl.sh && ghq $(cat args.txt) 1', 'bash wa.sh', 'bash we.sh'] +
                    [f'bash {name}' for name in harmless] + case_rows, True)
+
+    def test_nested_arithmetic_is_read_once(self):
+        # #1602 round 1 (minor, both lenses): each $(( was read twice, and each read again for every $( inside it,
+        # so 20 nested took about 5 s (the whole budget). Each end is now found once.
+        text = 'echo $((' + ' $((' * 20 + ' 1' + ' ))' * 20 + ' ))'
+        start = time.process_time()
+        self.assertIsNone(self.decide(text))
+        self.assertLess(time.process_time() - start, 1.0)
 
     def test_the_fork_scripts_pass_when_run_directly(self):
         scripts = os.path.join(self.REPO, '.github', 'scripts')
