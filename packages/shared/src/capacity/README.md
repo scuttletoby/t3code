@@ -38,7 +38,8 @@ A piece is admitted, in this order:
    The floor passes the budget, the elevated brake, reservations and a bad learned cost; never a ceiling,
    `severe` or the severe line, so on a machine smaller than the floor physical memory wins.
    While no job runs, a job refused only by `budget` also starts (`floor`) when
-   `cost <= available - margin - reserved - the two largest debts` (#1762). `owed` is every agent at its kind's peak
+   `cost <= available - margin - unused reservations - the two largest debts` (#1762). Unused is
+   `mb - useMb`, without `owedMb` taken off: this job does not pay most debts, so they free no reservation. `owed` is every agent at its kind's peak
    at the same moment; several agents could owe more than the machine has free, and then no job ever started. If
    three or more do grow in full while that job runs, they grow into the margin and then into swap. Once the job
    runs it owes its own cost and the next one needs `free`.
@@ -99,16 +100,16 @@ numbers. A rule without it has no brake.
 
 ## Facts (the evaluator's input)
 
-| Key                                  | Value                                                                                    | Missing or broken                              |
-| ------------------------------------ | ---------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `totalMb`, `availableMb`, `cpuCores` | numbers                                                                                  | unreadable: nothing admitted                   |
-| `pieceCaps`                          | each piece runs under its own memory cap                                                 | `false`: wider margin                          |
-| `pieces`                             | `[{kind, demandMb, declaredMb?, unlearned?}]`, `demandMb` `null` while not measured      | unreadable                                     |
-| `reservations`                       | `[{mb, useMb}]`                                                                          | absent or `null`: none; not a list: unreadable |
-| `swap`                               | `{totalMb, freeMb}`; `null` or `totalMb` 0: no swap                                      | `"unreadable"`: elevated + wider margin        |
-| `psi`                                | the machine's memory PSI `{someAvg10Pct, fullAvg10Pct}` (0-100); `null`: the OS has none | `"unreadable"`: elevated                       |
-| `boxPsi`                             | the same for the box (cgroup, slice) the asked piece goes into; absent or `null`: no box | `"unreadable"`: elevated                       |
-| `osLevel`                            | `ok`, `elevated`, `severe`; `null`: none                                                 | anything else: elevated                        |
+| Key                                  | Value                                                                                        | Missing or broken                              |
+| ------------------------------------ | -------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `totalMb`, `availableMb`, `cpuCores` | numbers                                                                                      | unreadable: nothing admitted                   |
+| `pieceCaps`                          | each piece runs under its own memory cap                                                     | `false`: wider margin                          |
+| `pieces`                             | `[{kind, demandMb, declaredMb?, unlearned?}]`, `demandMb` `null` while not measured          | unreadable                                     |
+| `reservations`                       | `[{mb, useMb, owedMb?}]`, `owedMb`: what live pieces working in it still owe, not held twice | absent or `null`: none; not a list: unreadable |
+| `swap`                               | `{totalMb, freeMb}`; `null` or `totalMb` 0: no swap                                          | `"unreadable"`: elevated + wider margin        |
+| `psi`                                | the machine's memory PSI `{someAvg10Pct, fullAvg10Pct}` (0-100); `null`: the OS has none     | `"unreadable"`: elevated                       |
+| `boxPsi`                             | the same for the box (cgroup, slice) the asked piece goes into; absent or `null`: no box     | `"unreadable"`: elevated                       |
+| `osLevel`                            | `ok`, `elevated`, `severe`; `null`: none                                                     | anything else: elevated                        |
 
 ## Readings (where the facts come from)
 

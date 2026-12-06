@@ -130,10 +130,14 @@ export interface CapacityPiece {
   readonly unlearned?: boolean;
 }
 
-/** MB held for a folder or a name; `useMb` is what the holder uses now (`null`: unknown, holds all). */
+/**
+ * MB held for a folder or a name; `useMb` is what the holder uses now (`null`: unknown, holds all),
+ * `owedMb` what live pieces working in it still owe (counted in their debts, so not held twice).
+ */
 export interface CapacityReservation {
   readonly mb: number;
   readonly useMb: number | null;
+  readonly owedMb?: number;
 }
 
 /**
@@ -173,6 +177,8 @@ interface Readings extends PressureReadings {
   }>;
   readonly demandSumMb: number;
   readonly reservedMb: number;
+  /** Reserved and not used, whatever live pieces owe there. */
+  readonly unusedReservedMb: number;
 }
 
 /** Whole MB, rounded down (a reading never claims more than it saw). */
@@ -206,6 +212,7 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
   const reservations: unknown = facts.reservations ?? [];
   if (!Array.isArray(reservations)) return null;
   let reservedMb = 0;
+  let unusedReservedMb = 0;
   for (const reservation of reservations as Array<unknown>) {
     const record = isPlainObject(reservation) ? reservation : {};
     // A size above the largest machine is a unit slip: it holds that much (keeps sums exact).
@@ -215,7 +222,11 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
         : 0;
     const use = record.useMb;
     const useMb = isFiniteNumber(use) && use >= 0 && use <= totalMb ? floorMb(use) : 0;
-    reservedMb += Math.max(0, mb - useMb);
+    const owed = record.owedMb;
+    const owedMb = isFiniteNumber(owed) && owed >= 0 && owed <= totalMb ? floorMb(owed) : 0;
+    const leftMb = Math.max(0, mb - useMb);
+    unusedReservedMb += leftMb;
+    reservedMb += Math.max(0, leftMb - owedMb);
   }
   const swap: Readings["swap"] = (() => {
     const value: unknown = facts.swap;
@@ -241,6 +252,7 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
     pieces,
     demandSumMb: pieces.reduce((sum, piece) => sum + piece.demandMb, 0),
     reservedMb,
+    unusedReservedMb,
     swap,
     psi: readPsi(facts.psi),
     boxPsi: readPsi(facts.boxPsi),
@@ -476,12 +488,18 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
   const afterMb = readings.availableMb - owedMb - floorCostMb;
   const aboveSevere = afterMb * 100 >= marginMb * rule.pressure.severe.availableBelowMarginPercent;
   // Agents hardly ever all grow at once, so the only job leaves room for the two largest debts, not
-  // for all of them ("budget": the level is ok and its cores fit).
+  // for all of them ("budget": the level is ok and its cores fit). Debts it does not pay come off no
+  // reservation either: it leaves all that is reserved and not used.
   const firstJob =
     fail === "budget" &&
     spec.group === "job" &&
     groupLive === 0 &&
-    cost.mb <= freeMb + debts.slice(2).reduce((sum, mb) => sum + mb, 0);
+    cost.mb <=
+      readings.availableMb -
+        marginMb -
+        readings.unusedReservedMb -
+        (debts[0] ?? 0) -
+        (debts[1] ?? 0);
   if (groupLive < rule.floors[spec.group] && (aboveSevere || firstJob)) {
     return result(true, "floor");
   }

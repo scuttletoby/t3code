@@ -252,11 +252,13 @@ def _read_facts(rule, facts):
     reservations = [] if reservations is None else reservations
     if not isinstance(reservations, list):
         return None
-    reserved = 0
+    reserved = unused = 0
     for res in reservations:
         rec = res if isinstance(res, dict) else {}
         mb = min(math.ceil(rec['mb']), b['maxTotalMb']) if is_num(rec.get('mb')) and rec['mb'] > 0 else 0
-        reserved += max(0, mb - reading(rec.get('useMb')))
+        left = max(0, mb - reading(rec.get('useMb')))
+        unused += left
+        reserved += max(0, left - reading(rec.get('owedMb')))
     swap = facts.get('swap')
     if swap is not None:
         st, sf = (swap.get('totalMb'), swap.get('freeMb')) if isinstance(swap, dict) else (None, None)
@@ -269,8 +271,8 @@ def _read_facts(rule, facts):
         os_level = 'unreadable'
     return {'totalMb': total, 'availableMb': math.floor(avail), 'centiCores': math.floor(cores * 100),
             'pieces': pieces, 'demandSumMb': sum(p['demandMb'] for p in pieces), 'reservedMb': reserved,
-            'swap': swap, 'psi': read_psi(facts.get('psi')), 'boxPsi': read_psi(facts.get('boxPsi')),
-            'osLevel': os_level}
+            'unusedReservedMb': unused, 'swap': swap, 'psi': read_psi(facts.get('psi')),
+            'boxPsi': read_psi(facts.get('boxPsi')), 'osLevel': os_level}
 
 
 def capacity_kind(rule, kind):
@@ -386,8 +388,9 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
     after = r['availableMb'] - owed - min(cost['mb'], cost['unlearnedMb'])
     above_severe = after * 100 >= margin * rule['pressure']['severe']['availableBelowMarginPercent']
     # #1762: agents hardly ever all grow at once, so the only job leaves room for the two largest debts, not for all.
+    # Debts it does not pay come off no reservation either: it leaves all that is reserved and not used.
     first_job = (why == 'budget' and spec['group'] == 'job' and group_live == 0
-                 and cost['mb'] <= free + sum(debts[2:]))
+                 and cost['mb'] <= r['availableMb'] - margin - r['unusedReservedMb'] - sum(debts[:2]))
     if group_live < rule['floors'][spec['group']] and (above_severe or first_job):
         return result(True, 'floor')
     return result(False, why)

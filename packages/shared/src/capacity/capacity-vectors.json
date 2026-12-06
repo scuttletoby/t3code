@@ -2852,6 +2852,29 @@
       "expect": { "admit": false, "reason": "budget", "freeMb": -1618, "reservedMb": 1930 }
     },
     {
+      "name": "#1762: a reservation is left whole for the first job, whatever pieces in it owe",
+      "why": "2500 reserved, 804 used, 1500 owed by pieces in it: 196 for the free budget, 1696 for the first job. 7703 - 1190 - 1696 - 2 x 1140 = 2537.",
+      "facts": "owing-agents-12gb",
+      "patch": { "reservations": [{ "mb": 2500, "useMb": 804, "owedMb": 1500 }] },
+      "learned": { "agent-writer": { "mb": 1408 } },
+      "ask": { "kind": "job-test", "declaredMb": 2537 },
+      "expect": { "admit": true, "reason": "floor", "freeMb": 116, "reservedMb": 196 }
+    },
+    {
+      "name": "#1762: a job that needs one MB of that reservation is refused",
+      "why": "2538 > 2537. A broken owedMb takes nothing off the second reservation.",
+      "facts": "owing-agents-12gb",
+      "patch": {
+        "reservations": [
+          { "mb": 2400, "useMb": 804, "owedMb": 1500 },
+          { "mb": 100, "useMb": 0, "owedMb": -5 }
+        ]
+      },
+      "learned": { "agent-writer": { "mb": 1408 } },
+      "ask": { "kind": "job-test", "declaredMb": 2538 },
+      "expect": { "admit": false, "reason": "budget", "freeMb": 116, "reservedMb": 196 }
+    },
+    {
       "name": "#1762: at level elevated every debt counts",
       "why": "Some avg10 60, full avg10 9 is elevated, not severe; above the severe line it does not fit, as in the first case.",
       "facts": "owing-agents-12gb",

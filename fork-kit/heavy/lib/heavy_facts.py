@@ -1725,7 +1725,8 @@ def own_piece(readings, group, job):
 def facts_for(readings, group, cwds, job=None):
     """The rule's facts for a piece of the group, as its caller sees them (its own reservations left out, and its
     own heavy job for a job-group ask: own_piece)."""
-    res = [{'mb': r['mb'], 'useMb': r['useMb'] + r['owedMb']} for r in readings['reservations'] if not own(r, cwds)]
+    res = [{'mb': r['mb'], 'useMb': r['useMb'], 'owedMb': r['owedMb']}
+           for r in readings['reservations'] if not own(r, cwds)]
     facts = dict(readings['facts'], boxPsi=readings['boxPsi'][group], reservations=res)
     if own_piece(readings, group, job) is not None:
         facts['pieces'] = [p for p in facts['pieces'] if not (isinstance(p, dict) and p.get('scope') == job)]
@@ -2479,7 +2480,10 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
             # Without a cache folder nothing carries the pressure level from one call to the next: start every call
             # "elevated" (the rule's floors only) so the level never drops straight to ok past the hold-down.
             readings, carry = read_cache(folder, name, now_ms, where['key']) if folder else (None, no_carry())
-            if readings is None or opts.get('--fresh'):
+            # a reading from before the caller's own job was admitted counts that job nowhere: read again
+            job = own_job(slice_name)
+            before_job = readings is not None and job is not None and own_piece(readings, 'job', job) is None
+            if readings is None or before_job or opts.get('--fresh'):
                 readings = read_machine(rule, where, carry, now)
                 readings['pressure'] = {g: cr.level(rule, dict(readings['facts'], boxPsi=readings['boxPsi'][g]),
                                                     (carry or {}).get(g), now_ms)[1] for g in ('agent', 'job')}
@@ -2500,7 +2504,7 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
             readings = dict(readings, facts=dict(readings['facts']), notes=list(readings['notes']))
             readings['notes'] += apply_caps(readings['facts'], caps)
         code, out = answer(rule, readings, opts.get('--kind'), int(opts['--mb']) if '--mb' in opts else None,
-                           (os.getcwd(),), own_job(slice_name))
+                           (os.getcwd(),), job)
     except Exception as e:      # a reading this code did not expect: no answer, never "free"
         print(f'heavy: facts: {e.__class__.__name__}: {e}', file=sys.stderr)
         return EXIT_ERROR
