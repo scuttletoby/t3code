@@ -11,7 +11,16 @@
 #                    uses the fleet (upstream code runs GitHub-hosted only; tag_prefix in
 #                    .github/fork-fleet.json, which must say the same). Already at SHA (a re-run) tags
 #                    it and is success; moved elsewhere is a refusal.
-#   cleanup          Deletes the branch fork-follow/candidate; a failure is only a warning.
+#   upstream TAG SHA Keeps SHA, the upstream commit of TAG that a stopped plan was rebasing onto, as
+#                    the ref refs/fork-follow/upstream/TAG (created once, never moved: an existing one
+#                    at another commit is a refusal). Not a branch or tag: GitHub starts no workflow
+#                    for it and no pull request can use it, so upstream's workflow files in that
+#                    commit (also the ones the fork deletes) never run here; a push still takes the
+#                    commits it reaches as the fork's own, so a series rebased by hand pushes only its
+#                    own commits. Keeps at most UPSTREAM_REFS_KEEP (3) such refs, deleting the oldest.
+#   cleanup          Deletes the branch fork-follow/candidate, and the refs/fork-follow/upstream/*
+#                    whose commit the checked-out series (HEAD) contains, then all but the newest
+#                    UPSTREAM_REFS_KEEP of the others; a failure is only a warning.
 #
 # Environment: FORK_PUSH_TOKEN, FORK_PUSH_ENVIRONMENT (the GitHub Environment that should hold the
 # token; named when it is missing), REPOSITORY (owner/name; GITHUB_REPOSITORY in a run), PUSH_URL
@@ -28,6 +37,8 @@ SERIES_BRANCH="${SERIES_BRANCH:-main}"
 REPORT="${REPORT:-fork-follow-report.md}"
 OUTPUT="${GITHUB_OUTPUT:-/dev/stdout}"
 CANDIDATE_BRANCH=fork-follow/candidate
+UPSTREAM_REF_PREFIX=refs/fork-follow/upstream/
+UPSTREAM_REFS_KEEP=3 # kept upstream commits for hand rebases still in progress, newest by tag name
 SYNCED_TAG_PREFIX=fork-follow/synced/
 err="$(mktemp)"
 trap 'rm -f "$err"' EXIT
@@ -40,6 +51,14 @@ die() {
 }
 
 git_said() { printf '%s\n' '```' "$(tail -n 15 "$err")" '```'; }
+fetch_hint() { printf '`git fetch origin %s`' "$1"; }
+
+# The arguments go into a refspec and a report: a commit is 40 hex digits, a tag a plain ref name.
+valid_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]] || die "Not a commit id (40 hex digits): '$1'; nothing was pushed."; }
+valid_tag() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] && git check-ref-format "$UPSTREAM_REF_PREFIX$1" \
+    || die "Not a plain tag name: '$1'; nothing was pushed."
+}
 
 with_token() {
   if [[ -z "${FORK_PUSH_TOKEN:-}" && -n "${FORK_PUSH_ENVIRONMENT:-}" ]]; then
@@ -60,8 +79,9 @@ with_token() {
   export GIT_TERMINAL_PROMPT=0
 }
 
-remote_ref() { # prints the remote's commit for a ref, or nothing; fails if the remote cannot be read
-  git ls-remote "$PUSH_URL" "$1" 2> "$err" | cut -f1
+remote_ref() { # prints the remote's commit for exactly this ref, or nothing; fails if the remote cannot be read
+  # ls-remote matches a pattern against the end of each name (refs/heads/x/<ref> too): keep the exact one.
+  git ls-remote "$PUSH_URL" "$1" 2> "$err" | awk -v r="$1" '$2 == r { print $1 }'
 }
 
 cmd_check() {
@@ -79,12 +99,81 @@ cmd_check() {
 
 cmd_candidate() {
   local sha="${1:?SHA}"
+  valid_sha "$sha"
   with_token
   git push --force "$PUSH_URL" "$sha:refs/heads/$CANDIDATE_BRANCH" > /dev/null 2> "$err" \
     || die "Could not push the candidate ${sha:0:12} to $CANDIDATE_BRANCH." \
       "If the rebase brought workflow file changes, the token also needs Workflows read and write. git said:" "$(git_said)"
   echo "candidate_pushed=true" >> "$OUTPUT"
   echo "Pushed ${sha:0:12} to $CANDIDATE_BRANCH."
+}
+
+delete_upstream_ref() { # delete_upstream_ref REF SHA WHY: only while REF is still at SHA; a failure is a warning
+  git push --force-with-lease="$1:$2" "$PUSH_URL" ":$1" > /dev/null 2> "$err" \
+    || echo "::warning::Could not delete $1 ($3): $(tail -n 3 "$err" | tr '\n' ' ')"
+}
+
+prune_upstream_refs() { # prune_upstream_refs contained|bound [TAG]: see cleanup and upstream above; never TAG's ref
+  local mode="$1" keep_ref="$UPSTREAM_REF_PREFIX${2:-}" refs sha ref i limit="$UPSTREAM_REFS_KEEP"
+  local -a others=()
+  [[ -z "${2:-}" ]] || limit=$((limit - 1)) # TAG's ref is one of the kept
+  if ! refs="$(git ls-remote --refs "$PUSH_URL" "${UPSTREAM_REF_PREFIX}*" 2> "$err")"; then
+    echo "::warning::Could not read the kept upstream commits ($UPSTREAM_REF_PREFIX*); none deleted."
+    return 0
+  fi
+  while read -r sha ref; do
+    [[ -n "$ref" && "$ref" != "$keep_ref" ]] || continue
+    # ls-remote matches by suffix: a branch or tag named like keep/refs/fork-follow/upstream/x is not ours.
+    [[ "$ref" == "$UPSTREAM_REF_PREFIX"* ]] || continue
+    # Only a commit the series has: one this checkout does not know is kept.
+    if [[ "$mode" == contained ]] && git merge-base --is-ancestor "$sha" HEAD 2> /dev/null; then
+      delete_upstream_ref "$ref" "$sha" "the series contains it"
+    else
+      others+=("$ref $sha")
+    fi
+  done <<< "$refs"
+  ((${#others[@]} > limit)) || return 0
+  mapfile -t others < <(printf '%s\n' "${others[@]}" | sort -t ' ' -k1,1V)
+  for ((i = 0; i < ${#others[@]} - limit; i++)); do
+    read -r ref sha <<< "${others[i]}"
+    delete_upstream_ref "$ref" "$sha" "only the newest $UPSTREAM_REFS_KEEP are kept"
+  done
+}
+
+not_kept() { # not_kept TAG SHA REASON: the refusal of cmd_upstream, naming any older kept commit
+  local older
+  # Best effort, and never a silent exit (set -e, pipefail): the refusal below is what matters.
+  older="$(git ls-remote --refs "$PUSH_URL" "${UPSTREAM_REF_PREFIX}*" 2> /dev/null \
+    | awk -v own="$UPSTREAM_REF_PREFIX$1" -v pfx="$UPSTREAM_REF_PREFIX" 'index($2, pfx) == 1 && $2 != own { print "`" $2 "`" }' | sort -V | paste -sd, - | sed 's/,/, /g')" \
+    || older=""
+  if [[ -n "$older" ]]; then
+    older="**Only other upstream commits are kept**: $older. Fetching one that $1 contains still keeps the push from sending the upstream commits up to it."
+  else
+    older="No other upstream commit is kept on the fork."
+  fi
+  die "Could not keep the commit of $1 (${2:0:12}) as $UPSTREAM_REF_PREFIX$1: $3" \
+    "A series rebased by hand onto $1 then pushes every upstream commit since its old base too." "$older" \
+    "git said:" "$(git_said)"
+}
+
+cmd_upstream() {
+  local tag="${1:?TAG}" sha="${2:?SHA}" ref now
+  valid_tag "$tag"
+  valid_sha "$sha"
+  ref="$UPSTREAM_REF_PREFIX$tag"
+  with_token
+  now="$(remote_ref "$ref")" || not_kept "$tag" "$sha" "could not read it."
+  if [[ -z "$now" ]]; then
+    # Created only where there is none: a lease on "absent".
+    git push --force-with-lease="$ref:" "$PUSH_URL" "$sha:$ref" > /dev/null 2> "$err" \
+      || not_kept "$tag" "$sha" "the push failed."
+  elif [[ "$now" != "$sha" ]]; then
+    : > "$err"
+    not_kept "$tag" "$sha" "it already holds ${now:0:12} (upstream moved the tag?) and is never moved: a hand rebase may be using it."
+  fi
+  printf '%s\n' "This run kept the commit of $tag (${sha:0:12}) on this fork as \`$ref\` (the push succeeded). Before pushing a series rebased by hand onto $tag, run $(fetch_hint "$ref"): the push then sends only the series' own commits. It is not a branch: no workflow runs on it and no pull request can use it." > "$REPORT"
+  prune_upstream_refs bound "$tag"
+  echo "Kept ${sha:0:12} ($tag) as $ref."
 }
 
 tag_synced() { # tag_synced SHA OUTCOME: the tag keeping the push run of SHA off the fleet, made before main is SHA
@@ -128,6 +217,7 @@ cmd_cleanup() {
   elif [[ -n "$now" ]] && ! git push "$PUSH_URL" --delete "refs/heads/$CANDIDATE_BRANCH" > /dev/null 2> "$err"; then
     echo "::warning::Could not delete $CANDIDATE_BRANCH (the next run force-pushes over it): $(tail -n 3 "$err" | tr '\n' ' ')"
   fi
+  prune_upstream_refs contained
   return 0
 }
 
@@ -135,6 +225,7 @@ case "${1:-}" in
   check) cmd_check ;;
   candidate) cmd_candidate "${@:2}" ;;
   advance) cmd_advance "${@:2}" ;;
+  upstream) cmd_upstream "${@:2}" ;;
   cleanup) cmd_cleanup ;;
-  *) echo "usage: $0 check | candidate SHA | advance PREV SHA | cleanup" >&2; exit 2 ;;
+  *) echo "usage: $0 check | candidate SHA | upstream TAG SHA | advance PREV SHA | cleanup" >&2; exit 2 ;;
 esac
