@@ -1,12 +1,4 @@
 {
   "why": "Fork CI flake: upstream's test \"highlights Jupyter kernel languages while keeping labels and raw cells plain\" loads each kernel grammar on first use, and C++'s grammar can take longer than waitFor's default 1 s on a slow Test Web runner. The fork lines give that waitFor a 5 s timeout. Drop this seam when upstream gives that wait a longer timeout.",
-  "added": [
-    "// Each kernel's grammar loads on first use, and C++'s is large: on a slow runner its colours",
-    "// take longer than the default second to show.",
-    "await vi.waitFor(",
-    "() => {",
-    "},",
-    "{ timeout: 5_000 },",
-    ");"
-  ]
+  "added": []
 }

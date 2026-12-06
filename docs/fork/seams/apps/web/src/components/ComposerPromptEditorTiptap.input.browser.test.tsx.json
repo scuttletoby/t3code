@@ -1,8 +1,4 @@
 {
   "why": "Fork CI flake: upstream's test \"bolds $word after '$prefix' with Mod+B over a selection\" presses End and reads the editor at once, but ProseMirror sees End's caret move only in Chrome's later selectionchange, so on a loaded runner the shown markers were still there (\"expected [] to deeply equal [ 'word' ]\" for prefix '\\\\'). The fork lines wait for the collapsed caret first. Drop those when upstream's test waits for the caret after End.",
-  "added": [
-    "// Fork: Chrome reports End's caret move in a later selectionchange, so wait",
-    "// until ProseMirror has read it before checking what leaving the markers did.",
-    "await vi.waitFor(() => expect(editor.state.selection.empty).toBe(true));"
-  ]
+  "added": []
 }
