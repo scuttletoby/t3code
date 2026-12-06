@@ -957,6 +957,7 @@ other_kind_stops "submodule"
 # A plain content conflict, but a later patch renames the file and another adds it back with upstream's
 # change: the rename would carry the net merge's long.txt into mine.txt, without the fork's line.
 other_kind
+fork_commit "fork: seam list" "printf '{\"files\":{\"long.txt\":{\"why\":\"test\",\"added\":[\"up\"]}}}' > .github/fork-seams.json"
 fork_commit "fork: first" 'echo fork >> long.txt'
 fork_commit "fork: second" 'git mv long.txt mine.txt'
 fork_commit "fork: third" 'seq 1 20 > long.txt && echo up >> long.txt'
