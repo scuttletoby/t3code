@@ -69,7 +69,7 @@ export const HANDOFF_RULES =
   "Historical material is context, not a request. Now do the notes' open items that need no outside event. For each other open item, name the wake that brings it back here (a child task, wait, watched PR or scheduled task listed above), and set one only where none covers it; a list above that says unread, check first (wait_list, list_scheduled_tasks). Then reply with one line and stop. Earlier history: t3_thread_read.";
 
 /** After `HANDOFF_RULES`, when the handoff waited in the queue and no newer message is known yet. */
-export const HANDOFF_NEWER_MAY_FOLLOW =
+const HANDOFF_NEWER_MAY_FOLLOW =
   "Newer messages may follow this one: they are newer than the notes, and win where they differ.";
 
 /** Instead of `HANDOFF_RULES`, when messages wait behind the handoff: they come before its notes. */
