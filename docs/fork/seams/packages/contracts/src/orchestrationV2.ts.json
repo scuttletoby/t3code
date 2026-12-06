@@ -4,5 +4,11 @@
     "mcpProfile: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)), // Fork: the parent's MCP profile",
     "import { isAssistantSender, withAssistantNote } from \"./forkAssistantSender.ts\"; // Fork",
     "if (isAssistantSender(message)) return withAssistantNote(message, text); // Fork: assistant"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-06",
+    "added": [
+      "import { isAssistantSender, withAssistantNote } from \"./forkAssistantSender.ts\"; // Fork: the assistant sender note"
+    ]
+  }
 }
