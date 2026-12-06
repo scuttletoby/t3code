@@ -108,6 +108,38 @@ nor add an output.
 
 A change to the config itself, or to a workflow file (`.github/workflows/`), always runs every test.
 
+### Declared mode
+
+`"mode": "declared"` traces nothing. Use it where tracing cannot follow how the tests reach their inputs: modules
+loaded by a computed name (`importlib.import_module('pkg.' + name)`), folders a caller passes in, installed scripts
+that import repository code. Each test's inputs are then its own file plus the `reads` of its `inputs` entry, and
+the config says the rest:
+
+```json
+{
+  "mode": "declared",
+  "tests": ["tools/*/tests/*.test.py"],
+  "always_all": [{ "glob": "tools/common/**", "why": "every tool loads it" }],
+  "inputs": [
+    {
+      "test": "tools/backup/tests/*.test.py",
+      "reads": ["tools/backup/**", "config/hosts.json"],
+      "why": "the backup tool and the host list its tests load"
+    }
+  ],
+  "no_test_reads": [{ "glob": "apps/**", "why": "the app: its own CI tests it" }]
+}
+```
+
+- Every test needs an `inputs` entry (`reads` may list folders in other places). A test without one fails the step,
+  so a new test file cannot quietly drop out of every pull request.
+- A `reads` or `no_test_reads` glob that names no file of the repository fails the step (a renamed file must be
+  renamed here too).
+- `no_test_reads`: paths no test reads. A changed path that is no test file, no test's read and none of these is
+  **unmapped** and runs every test (fail closed: a new shared file nobody declared never picks none).
+- `import_roots` and `follow_calls` belong to the traced mode and fail the step here.
+- `--check-config` also reports every gap above, one line each.
+
 ### Checking the config against the full run
 
 A project's own test that the config names exactly the files its full run runs can match more widely than the
