@@ -1,12 +1,12 @@
 // Fork (assistant look): flipping the switch, or the assistant role moving, redraws the rows the
 // feed has already drawn (the look is part of the list's extraData), not only the rows drawn later.
+import type { ThreadFeedEntry } from "@t3tools/client-runtime/work-log/thread-feed";
 import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
 import { act, createElement, Fragment, useEffect, useMemo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { ThreadFeed } from "../../features/threads/ThreadFeed";
-import type { ThreadFeedEntry } from "../../lib/threadActivity";
 import type { MarkdownImageRenderer } from "../../native/SelectableMarkdownText";
 import { OFF_LOOK, ON_LOOK } from "./assistantLook.logic";
 
@@ -128,6 +128,8 @@ vi.mock("../../components/ui/AppText", () => ({
   AppText: ({ children }: { children?: ReactNode }) => createElement("span", null, children),
 }));
 vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
+// Upstream's feed shows a toast now; the real one pulls in the native gesture handler.
+vi.mock("../../components/ui/Toast", () => ({ Toast: () => null }));
 vi.mock("../../components/ui/Button", () => ({
   Button: (props: { label: string; onPress(): void; disabled?: boolean }) =>
     createElement("button", { onClick: props.onPress, disabled: props.disabled }, props.label),

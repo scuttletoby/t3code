@@ -17,7 +17,9 @@ import { Atom } from "effect/reactivity";
 import type { ReactNode } from "react";
 
 import { registerThreadDismissal } from "../../features/home/thread-dismissal";
+import type { ThreadListV2ShelfSpacerItem } from "../../features/threads/thread-list-shelf-anchor";
 import {
+  isThreadListV2ListItem,
   threadHasUnseenCompletion,
   threadListV2ListItemsAreEqual,
   type ThreadListV2ListItem,
@@ -314,7 +316,14 @@ function sameCard(a: AssistantCard | undefined, b: AssistantCard | undefined): b
 }
 
 /** Upstream's row equality, plus the group heading the last role row draws and the card. */
-export function calmHomeItemsAreEqual(a: ThreadListV2ListItem, b: ThreadListV2ListItem): boolean {
+/**
+ * An item of upstream's home list: its rows plus the shelf spacer it inserts. Calm's own `data`
+ * holds no spacer, but its props sit on upstream's list, so they take the list's item type.
+ */
+export type CalmHomeListItem = ThreadListV2ListItem | ThreadListV2ShelfSpacerItem;
+
+export function calmHomeItemsAreEqual(a: CalmHomeListItem, b: CalmHomeListItem): boolean {
+  if (!isThreadListV2ListItem(a) || !isThreadListV2ListItem(b)) return a.type === b.type;
   return (
     threadListV2ListItemsAreEqual(a, b) &&
     sameGroup(GROUP_BY_ITEM.get(a), GROUP_BY_ITEM.get(b)) &&
@@ -322,7 +331,8 @@ export function calmHomeItemsAreEqual(a: ThreadListV2ListItem, b: ThreadListV2Li
   );
 }
 
-function calmItemType(item: ThreadListV2ListItem): string {
+function calmItemType(item: CalmHomeListItem): string {
+  if (!isThreadListV2ListItem(item)) return item.type;
   const grouped = GROUP_BY_ITEM.has(item);
   if (CARD_BY_ITEM.has(item)) {
     return grouped ? "fork-calm-assistant-card-group-row" : "fork-calm-assistant-card";
@@ -330,18 +340,18 @@ function calmItemType(item: ThreadListV2ListItem): string {
   return grouped ? "fork-calm-group-row" : item.type;
 }
 
-export interface CalmHomeListProps<Info extends { readonly item: ThreadListV2ListItem }> {
+export interface CalmHomeListProps<Info extends { readonly item: CalmHomeListItem }> {
   readonly data?: ThreadListV2ListItem[];
   readonly renderItem?: (info: Info) => ReactNode;
-  readonly getItemType?: (item: ThreadListV2ListItem) => string;
-  readonly itemsAreEqual?: (a: ThreadListV2ListItem, b: ThreadListV2ListItem) => boolean;
+  readonly getItemType?: (item: CalmHomeListItem) => string;
+  readonly itemsAreEqual?: (a: CalmHomeListItem, b: CalmHomeListItem) => boolean;
 }
 
 /**
  * The props spread after upstream's own on the home list: `{}` while calm is off, so the list is
  * upstream's. Upstream's onLoad, extraData, header and footer are set after the spread and stay.
  */
-export function calmHomeListProps<Info extends { readonly item: ThreadListV2ListItem }>(
+export function calmHomeListProps<Info extends { readonly item: CalmHomeListItem }>(
   layout: CalmHomeLayout,
   render: (info: Info, group: CalmHomeGroup | null, card: AssistantCard | null) => ReactNode,
 ): CalmHomeListProps<Info> {
@@ -351,8 +361,10 @@ export function calmHomeListProps<Info extends { readonly item: ThreadListV2List
   for (const [cardItem, card] of cards) CARD_BY_ITEM.set(cardItem, card);
   return {
     data: layout.data,
-    renderItem: (info) =>
-      render(info, info.item === groupItem ? group : null, cards.get(info.item) ?? null),
+    renderItem: (info) => {
+      const card = isThreadListV2ListItem(info.item) ? cards.get(info.item) : undefined;
+      return render(info, info.item === groupItem ? group : null, card ?? null);
+    },
     getItemType: calmItemType,
     itemsAreEqual: calmHomeItemsAreEqual,
   };
