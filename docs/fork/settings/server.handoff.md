@@ -22,7 +22,10 @@ its output is the handoff). Saved profiles without `source` still read as `none`
 configurations start no write turns until `agent` is chosen.
 `sizeTokens` (150,000) is the size backstop, `idleTokens` (75,000; `0` never) the
 smallest idle thread handed off before its cache expires, and `modelSelection` the new session's
-model (not set: the thread's current one). A save with a bad value, a field T3 does not know (a
+model (not set: the thread's current one). `refuseMarginTokens` (not set: 12,000; `0` never) is how
+far under Claude's auto-compact point a turn past `sizeTokens` has its tool calls refused, so it ends
+and hands off (file-writing tools and small reads still run, on any path:
+[past the hard line](../handoff.md#past-the-hard-line)); a T3 from before this field reads a `handoff` that holds it as off. A save with a bad value, a field T3 does not know (a
 typo), or `source: command` without a command, is refused; a hand-edited value that is not valid reads as off (with a warning in the
 server log), never as `handoff`. The server also refuses a save that sets a new `command` (here or
 in a project's `handoff`) whose program is not a full path to a file on the server, or lies inside a

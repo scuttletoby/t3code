@@ -7,6 +7,7 @@
 import {
   accountThreadRuleOf,
   CommandId,
+  holdsThreadRole,
   MessageId,
   type ModelSelection,
   type OrchestrationV2Run,
@@ -22,12 +23,13 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as FiberMap from "effect/FiberMap";
-import * as FiberSet from "effect/FiberSet";
 import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 
@@ -76,6 +78,9 @@ import {
   handoffAtTurnEnd,
   handoffDecision,
   handoffDueAt,
+  handoffHardLine,
+  handoffSizeGuard,
+  sizeHandoffHolds,
 } from "./handoffDecision.ts";
 import { leaveLine } from "../agentSlotRoutes.ts";
 import {
@@ -85,18 +90,31 @@ import {
   cleanPauseDecision,
   cleanPauseResumeMessage,
 } from "../cleanPause.ts";
-import { type CleanPauseGateAnswer, registerCleanPauseCheck } from "../cleanPauseGate.ts";
+import {
+  type CleanPauseGateAnswer,
+  type CompactReport,
+  registerCleanPauseCheck,
+} from "../cleanPauseGate.ts";
 import {
   dispatchHandoff,
+  HANDOFF_NOT_SENT_TITLE,
   handoffPlace,
+  type HandoffRefused,
   type HandoffWaitsForSlot,
+  noticeHandoffNotSent,
   readHandoffRecords,
 } from "./handoffDispatch.ts";
+import { makeEndBackgroundWork } from "./handoffEndWork.ts";
 import {
+  backgroundWaits,
+  HANDOFF_AGENT_WAIT_MS,
   HANDOFF_LOUD_SUFFIX,
   HANDOFF_MESSAGE_PREFIX,
   HANDOFF_RETRY_SUFFIX,
+  type HandoffRecords,
+  compactAtTokens,
   handoffThreadFacts,
+  newestTokenUsage,
   handoffWriteChain,
   handoffWriteIds,
   latestStartedRun,
@@ -112,6 +130,13 @@ import { handoffInstanceBlocked, threadHandoff, threadHandoffSettings } from "./
 
 /** Part 3 reads the turn items of this many latest runs; the budget keeps the newest of them. */
 const TRANSCRIPT_RUNS = 20;
+
+const isWork = (blocker: HandoffBlocker) => blocker.kind === "background-work";
+/** What a handoff's message says it ended when the session gave T3 no list of it. */
+const UNNAMED_WORK: HandoffBlocker = {
+  kind: "background-work",
+  detail: "T3 has no name for (a wakeup the session set, for example)",
+};
 
 const CLEAN_PAUSE_RUN: CleanPauseGateAnswer = { kind: "run" };
 
@@ -138,11 +163,22 @@ const noAccounts = (selection: ModelSelection): CleanPauseAccounts => ({
  */
 const HANDOFF_REARM_LOOKBACK = Duration.hours(1);
 
+/**
+ * A thread whose last run is a notes turn this recent still gets its handoff after a restart: its
+ * send can wait for a slot for hours, and the server may have been down.
+ */
+const HANDOFF_REARM_NOTES_LOOKBACK = Duration.hours(24);
+/** An older one, up to this, gets no late run but a notice, once. */
+const HANDOFF_REARM_NOTICE_LOOKBACK = Duration.days(7);
+
 /** The open-waits and scheduled-tasks reads for the handoff message; a slower read says unread. */
 export const HANDOFF_LISTS_READ_LIMIT = Duration.seconds(2);
 
 /** A handoff refused a slot asks again after this (or at the thread's next event). */
 export const HANDOFF_SLOT_RETRY = Duration.seconds(5);
+
+/** A send the orchestrator refused, or a failed read, is tried again after this, for `HANDOFF_AGENT_WAIT_MS` in all. */
+const HANDOFF_REFUSED_RETRY = Duration.minutes(1);
 
 /**
  * A write turn not ended this long after it was requested (the idle window the agent source starts
@@ -215,8 +251,12 @@ function withoutWriteTurns(
   return drop.size === 0 ? items : items.filter((item) => !drop.has(item.id));
 }
 
-const waitsForSlot = (outcome: unknown): outcome is HandoffWaitsForSlot =>
+const hasType = (outcome: unknown): outcome is { readonly type: unknown } =>
   typeof outcome === "object" && outcome !== null && "type" in outcome;
+const waitsForSlot = (outcome: unknown): outcome is HandoffWaitsForSlot =>
+  hasType(outcome) && outcome.type === "waitsForSlot";
+const wasRefused = (outcome: unknown): outcome is HandoffRefused =>
+  hasType(outcome) && outcome.type === "refused";
 
 /**
  * The answer to a person's "Hand off now" (design 4.5): `started`, or why not now. `wait` names
@@ -262,6 +302,8 @@ export const make = Effect.gen(function* () {
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
   // The account order's paces (handoffAccount.ts); a server without a pacer moves nothing.
   const pacer = yield* Effect.serviceOption(UsagePacer.UsagePacer);
+  // The size guard's look at a Read's file size (none: such a Read past the hard line is refused).
+  const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const commandSource = yield* HandoffCommand.HandoffCommand;
   // Each thread's last move off an account (handoffAccountMoves.ts); the layer gives it, a test
@@ -271,6 +313,8 @@ export const make = Effect.gen(function* () {
   // the sink logs only. The thread's open waits go into the handoff message, where waits run.
   const eventSink = yield* Effect.serviceOption(EventSink.EventSinkV2);
   const idAllocator = yield* Effect.serviceOption(IdAllocator.IdAllocatorV2);
+  // Ends an old session whose background work a size handoff no longer waits for.
+  const endWork = yield* makeEndBackgroundWork;
   const waits = yield* Effect.serviceOption(Waits);
   const scheduled = yield* Effect.serviceOption(ScheduledTaskService.ScheduledTaskService);
   // One per waiting thread; any event of that thread completes it, so the wait reads again.
@@ -495,6 +539,7 @@ export const make = Effect.gen(function* () {
       source: resolved.settings.source,
       sizeTokens: resolved.settings.sizeTokens,
       idleTokens: resolved.settings.idleTokens,
+      refuseMarginTokens: resolved.settings.refuseMarginTokens,
       accountDue: decided.decision.hold.next === "move",
       nowMs: read.nowMs,
     });
@@ -548,6 +593,292 @@ export const make = Effect.gen(function* () {
       kind: "hold",
       refusal: `${decision.refusal} ${CLEAN_PAUSE_END_TURN}`,
     } satisfies CleanPauseGateAnswer;
+  });
+
+  // When a size handoff past the hard line first waited for each background task of a thread. Kept
+  // over later turns, so a monitor that wakes the agent again and again does not restart its wait.
+  // In memory: the work itself ends with the server.
+  const waitedSince = new Map<ThreadId, ReadonlyMap<string, number>>();
+
+  /** Until when a size handoff past the hard line waits for the thread's background work. */
+  const backgroundWait = (records: HandoffRecords, nowMs: number) => {
+    const known = waitedSince.get(records.thread.id);
+    const tasks = backgroundWaits(records);
+    const since = new Map(tasks.map(({ taskId }) => [taskId, known?.get(taskId) ?? nowMs]));
+    return {
+      since,
+      untilMs:
+        tasks.length === 0
+          ? undefined
+          : Math.max(...tasks.map(({ taskId, waitMs }) => (since.get(taskId) ?? nowMs) + waitMs)),
+    };
+  };
+
+  /**
+   * Which blockers still hold a size handoff as `records` read now (`sizeHandoffHolds`), and the
+   * ones it goes past. The write turn's and the send's own checks use it, so what the decision went
+   * past does not drop them. `byWork`: background work is all that holds it.
+   */
+  const sizeHolds = (
+    records: HandoffRecords,
+    refuseMarginTokens: number | undefined,
+    nowMs: number,
+  ) => {
+    const facts = handoffThreadFacts(records);
+    const wait = backgroundWait(records, nowMs);
+    const hold = {
+      usedTokens: facts.usedTokens ?? 0,
+      hardLine: handoffHardLine(facts.compactAtTokens, refuseMarginTokens),
+      nowMs,
+      backgroundUntilMs: wait.untilMs,
+    };
+    const holds = (blocker: HandoffBlocker) => sizeHandoffHolds(blocker, hold);
+    const holding = facts.blockers.filter(holds);
+    return {
+      holds,
+      passed: facts.blockers.filter((blocker) => !holds(blocker)),
+      byWork: holding.length > 0 && holding.every((blocker) => blocker.kind === "background-work"),
+      wait,
+    };
+  };
+
+  // Since when the orchestrator refuses the handoff of a thread's run (`tryRefusedAgain`).
+  const refusedSince = new Map<ThreadId, { readonly runId: string; readonly sinceMs: number }>();
+  const refusedTooLong = (threadId: ThreadId, runId: string, nowMs: number) => {
+    const refused = refusedSince.get(threadId);
+    return refused?.runId === runId && nowMs - refused.sinceMs >= HANDOFF_AGENT_WAIT_MS;
+  };
+  // The background work ended for a run's handoff that was then refused: its next try still names
+  // it, another run's does not.
+  const endedWork = new Map<
+    ThreadId,
+    { readonly runId: string; readonly blocker: HandoffBlocker }
+  >();
+
+  /**
+   * After a refused send: pauses, then true to decide and send again. Refused for
+   * `HANDOFF_AGENT_WAIT_MS`: false, with a notice on the thread.
+   */
+  const tryRefusedAgain = Effect.fn("HandoffService.tryRefusedAgain")(function* (
+    threadId: ThreadId,
+    run: OrchestrationV2Run,
+    messageId: string,
+    refused: HandoffRefused,
+  ) {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    if (refusedTooLong(threadId, run.id, nowMs)) {
+      refusedSince.delete(threadId);
+      endedWork.delete(threadId);
+      yield* withStores(
+        noticeHandoffNotSent({
+          threadId,
+          messageId,
+          runId: run.id,
+          message: `Handoff not sent: T3 refused it for ${HANDOFF_AGENT_WAIT_MS / 60_000} minutes (${refused.detail}). This session carries on; the next turn end decides again.`,
+        }),
+      );
+      return false;
+    }
+    if (refusedSince.get(threadId)?.runId !== run.id) {
+      refusedSince.set(threadId, { runId: run.id, sinceMs: nowMs });
+      yield* Effect.logWarning("handoff refused; it is tried again", {
+        threadId,
+        runId: run.id,
+        detail: refused.detail,
+      });
+    }
+    yield* Effect.sleep(HANDOFF_REFUSED_RETRY);
+    return true;
+  });
+
+  // The session whose turn end hands off for size, as the guard last read it: a later read that
+  // fails past the hard line refuses only there, never on a thread that would not hand off.
+  const handsOffAtEnd = new Map<ThreadId, string | null>();
+  // Threads whose size the guard could not read, logged once until it reads again.
+  const sizeUnknownLogged = new Set<ThreadId>();
+
+  /**
+   * The size guard's cheap read (issue 877), on every Claude tool call of a handoff thread: its
+   * settings, its row and one size row. Null: not a handoff thread, or the size is not known.
+   */
+  const sizeReading = Effect.fn("HandoffService.sizeReading")(function* (threadId: ThreadId) {
+    const current = yield* serverSettings.getSettings;
+    const thread = yield* projections.getThread(threadId);
+    // Handoff threads only: elsewhere compaction is the plan, and a refusal would strand the turn.
+    const resolved = threadHandoffSettings(current, thread.projectId, threadId);
+    if (resolved.mode !== "handoff") return null;
+    const active = thread.activeProviderThreadId;
+    const { providerTurns } =
+      active === null
+        ? { providerTurns: [] }
+        : yield* projections.getThreadRecords(threadId, ["providerTurns"], {
+            providerTurnThreadIds: [active],
+            latestProviderTurnUsageOnly: true,
+          });
+    const usage = newestTokenUsage(providerTurns, active);
+    if (usage === undefined || !Number.isFinite(usage.usedTokens)) {
+      if (!sizeUnknownLogged.has(threadId)) {
+        sizeUnknownLogged.add(threadId);
+        yield* Effect.logInfo("handoff size guard: size unknown; tool calls run", { threadId });
+      }
+      return null;
+    }
+    sizeUnknownLogged.delete(threadId);
+    return {
+      current,
+      thread,
+      settings: resolved.settings,
+      usedTokens: usage.usedTokens,
+      hardLine: handoffHardLine(compactAtTokens(usage), resolved.settings.refuseMarginTokens),
+    };
+  });
+
+  /**
+   * Past the size backstop: the guard's answer where the turn's end hands off for size (the same
+   * rule, as if the turn ended now), at once or after a limited wait for background work. A thread
+   * whose handoff waits on anything else or cannot run is never refused. Null: the call runs.
+   */
+  const sizeGuardDecide = Effect.fn("HandoffService.sizeGuardDecide")(function* (
+    threadId: ThreadId,
+    reading: NonNullable<Effect.Success<ReturnType<typeof sizeReading>>>,
+    tool: CleanPauseToolCall,
+    readPath: string | undefined,
+  ) {
+    const { blocked } = yield* threadHandoff(reading.current, reading.thread).pipe(
+      Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
+    );
+    if (blocked !== null) return null;
+    const records = yield* withStores(readHandoffRecords(threadId));
+    const run = runUnderWay(records.runs);
+    if (run === undefined) return null;
+    const atEndRecords = recordsAtRunEnd(records, run.id);
+    const facts = handoffThreadFacts(atEndRecords);
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const atEnd = handoffAtTurnEnd({
+      ...facts,
+      runId: run.id,
+      threadId,
+      mode: "handoff",
+      source: reading.settings.source,
+      sizeTokens: reading.settings.sizeTokens,
+      idleTokens: reading.settings.idleTokens,
+      refuseMarginTokens: reading.settings.refuseMarginTokens,
+      backgroundUntilMs: backgroundWait(atEndRecords, nowMs).untilMs,
+      nowMs,
+    });
+    const handsOff =
+      atEnd.kind === "handoff" || (atEnd.kind === "wait" && atEnd.untilMs !== undefined);
+    if (!handsOff || facts.usedTokens === undefined) return null;
+    const hardLine = handoffHardLine(facts.compactAtTokens, reading.settings.refuseMarginTokens);
+    const pastLine = hardLine !== undefined && facts.usedTokens >= hardLine;
+    // A file that cannot be read counts as big: its Read is refused past the line.
+    const readBytes =
+      pastLine && tool.name === "Read" && readPath !== undefined
+        ? Option.isNone(fileSystem)
+          ? undefined
+          : yield* fileSystem.value.stat(readPath).pipe(
+              Effect.map((stats) => Number(stats.size)),
+              Effect.orElseSucceed(() => undefined),
+            )
+        : undefined;
+    return handoffSizeGuard({
+      usedTokens: facts.usedTokens,
+      hardLine,
+      tool: { name: tool.name, readBytes },
+    });
+  });
+
+  /**
+   * A Claude tool call of a thread past its size backstop (issue 877): a wrap-up note, and past the
+   * hard line a refusal, so the turn ends and hands off before Claude compacts it. Reads only, so
+   * the hook running twice for one call answers the same. An unread size runs the call (logged). So
+   * does a failed read past the hard line, unless this session's last read said it hands off.
+   */
+  const sizeGuard = Effect.fn("HandoffService.sizeGuard")(function* (
+    threadId: ThreadId,
+    tool: CleanPauseToolCall,
+    readPath: string | undefined,
+  ) {
+    const unread = <E>(cause: Cause.Cause<E>) =>
+      Effect.logWarning("handoff size guard unread; the tool call runs", {
+        threadId,
+        cause: Cause.pretty(cause),
+      }).pipe(Effect.as(null));
+    const reading = yield* sizeReading(threadId).pipe(
+      Effect.timeout(CLEAN_PAUSE_CHECK_TIMEOUT),
+      Effect.catchCauseIf((cause) => !Cause.hasInterruptsOnly(cause), unread),
+    );
+    // Most calls end here: a size under the backstop is never due.
+    if (reading === null || reading.usedTokens < reading.settings.sizeTokens) {
+      return CLEAN_PAUSE_RUN;
+    }
+    const session = reading.thread.activeProviderThreadId;
+    const guard = yield* sizeGuardDecide(threadId, reading, tool, readPath).pipe(
+      Effect.timeout(CLEAN_PAUSE_CHECK_TIMEOUT),
+      Effect.tap((decided) =>
+        Effect.sync(() =>
+          decided === null ? handsOffAtEnd.delete(threadId) : handsOffAtEnd.set(threadId, session),
+        ),
+      ),
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterruptsOnly(cause),
+        (cause) =>
+          reading.hardLine !== undefined &&
+          reading.usedTokens >= reading.hardLine &&
+          handsOffAtEnd.has(threadId) &&
+          handsOffAtEnd.get(threadId) === session
+            ? Effect.logWarning(
+                "handoff size guard unread past the hard line; the call is refused",
+                {
+                  threadId,
+                  cause: Cause.pretty(cause),
+                },
+              ).pipe(
+                Effect.as(
+                  handoffSizeGuard({
+                    usedTokens: reading.usedTokens,
+                    hardLine: reading.hardLine,
+                    tool: { name: tool.name },
+                  }),
+                ),
+              )
+            : unread(cause),
+      ),
+    );
+    if (guard === null) return CLEAN_PAUSE_RUN;
+    if (guard.kind === "note") return { kind: "note", note: guard.text } as const;
+    yield* Effect.logInfo("handoff size guard refuses a tool call past the hard line", {
+      threadId,
+      tool: tool.name,
+      usedTokens: reading.usedTokens,
+    });
+    return { kind: "hold", refusal: guard.text } as const;
+  });
+
+  /**
+   * Claude compacts a thread's session (its PreCompact hook): in a handoff thread that is a slip the
+   * handoff should have prevented (issue 877), so it is logged as an error for the machine's alerts.
+   * A person's `/compact` is only noted.
+   */
+  const compacted = Effect.fn("HandoffService.compacted")(function* (
+    threadId: ThreadId,
+    trigger: string,
+  ) {
+    const current = yield* serverSettings.getSettings;
+    const thread = yield* projections.getThread(threadId);
+    const resolved = threadHandoffSettings(current, thread.projectId, threadId);
+    if (resolved.mode !== "handoff") return;
+    const reading = yield* sizeReading(threadId);
+    const fields = {
+      threadId,
+      trigger,
+      role: holdsThreadRole(current.threadRoles, thread, current.assistant.enabled),
+      usedTokens: reading?.usedTokens,
+      sizeTokens: resolved.settings.sizeTokens,
+    };
+    yield* trigger === "auto"
+      ? Effect.logError("handoff thread compacted: Claude compacted it before its handoff", fields)
+      : Effect.logInfo("handoff thread compacted on request", fields);
   });
 
   /** The "Paused before tool X" line for the handoff that moves a held turn's thread. */
@@ -654,6 +985,16 @@ export const make = Effect.gen(function* () {
     command: HandoffCommand.HandoffCommandResult | undefined,
     agent?: HandoffAgentResult,
   ) {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const sized =
+      reason === "size"
+        ? sizeHolds(read.records, read.settings.refuseMarginTokens, nowMs)
+        : undefined;
+    // Work that began after the decision (in the write turn) gets its wait too.
+    if (sized?.byWork === true) {
+      waitedSince.set(threadId, sized.wait.since);
+      return { type: "work" } as const;
+    }
     // An `account` handoff whose send-time plan no longer moves the session (the target went
     // stale or spent during the write turn) sends nothing below the size backstop: a fresh
     // session on the spent account is what it was to avoid. The old session carries on.
@@ -698,6 +1039,24 @@ export const make = Effect.gen(function* () {
         })
       : { selection: proposed, switched: false, note: undefined };
     const modelSelection = policyPlan.selection;
+    // A size handoff goes past some blockers (issue 877); its message names them.
+    if (sized !== undefined && sized.passed.length > 0) {
+      yield* Effect.logInfo("size handoff goes past what it would wait on", {
+        threadId,
+        passed: sized.passed,
+      });
+    }
+    // The orchestrator also refuses for work T3 has no name for (a wakeup the session set itself).
+    const unnamedWork =
+      sized !== undefined && !sized.passed.some(isWork) && refusedTooLong(threadId, run.id, nowMs)
+        ? UNNAMED_WORK
+        : undefined;
+    const endsWork = unnamedWork !== undefined || sized?.passed.some(isWork) === true;
+    const before = endedWork.get(threadId);
+    const endedBefore =
+      sized?.passed.some(isWork) === true || before?.runId !== run.id ? undefined : before.blocker;
+    const namedWork = endedBefore ?? unnamedWork;
+    const passed = [...(sized?.passed ?? []), ...(namedWork === undefined ? [] : [namedWork])];
     // The turn a clean pause held is the one handing off: its message says what did not run.
     const held = cleanPauseHolds.get(threadId);
     const pauseNote =
@@ -719,90 +1078,109 @@ export const make = Effect.gen(function* () {
       );
     }
     const outcome = yield* withStores(
-      dispatchHandoff({
-        type: "message.dispatch",
-        commandId: CommandId.make(ids.commandId),
-        messageId: MessageId.make(ids.messageId),
-        threadId,
-        // Built only with a slot: a refused handoff asks again every 5 s and reads nothing more.
-        text: Effect.gen(function* () {
-          // The latest runs, write turns (and their restart continuations) not counted; the write
-          // turns among them are read too.
-          const isWrite = (other: OrchestrationV2Run) =>
-            handoffWriteChain(threadId, other, read.records.runs) !== null;
-          const newest = read.records.runs.toSorted((left, right) => right.ordinal - left.ordinal);
-          const oldest = newest.filter((other) => !isWrite(other)).at(TRANSCRIPT_RUNS - 1);
-          const recent = newest.filter(
-            (other) => oldest === undefined || other.ordinal >= oldest.ordinal,
-          );
-          const more = yield* projections.getThreadRecords(
-            threadId,
-            ["attempts", "subagents", "turnItems"],
-            { turnItemRunIds: recent.map((recentRun) => recentRun.id), omitSettledSubagents: true },
-          );
-          // The thread's open waits and scheduled tasks, so the new session sets no second wake.
-          // Unread (no service, a store problem, or slower than the limit) says so in part 1; the
-          // reads may stop, as the send around them may not.
-          const unread = () => Effect.succeed("unread" as const);
-          const boundedRead = <A, E>(read: Effect.Effect<A, E>) =>
-            read.pipe(
-              Effect.interruptible,
-              Effect.timeoutOrElse({ duration: HANDOFF_LISTS_READ_LIMIT, orElse: unread }),
-              Effect.orElseSucceed(() => "unread" as const),
+      dispatchHandoff(
+        {
+          type: "message.dispatch",
+          commandId: CommandId.make(ids.commandId),
+          messageId: MessageId.make(ids.messageId),
+          threadId,
+          // Built only with a slot: a refused handoff asks again every 5 s and reads nothing more.
+          text: Effect.gen(function* () {
+            // The latest runs, write turns (and their restart continuations) not counted; the write
+            // turns among them are read too.
+            const isWrite = (other: OrchestrationV2Run) =>
+              handoffWriteChain(threadId, other, read.records.runs) !== null;
+            const newest = read.records.runs.toSorted(
+              (left, right) => right.ordinal - left.ordinal,
             );
-          const openWaits = Option.isNone(waits)
-            ? ("unread" as const)
-            : yield* boundedRead(
-                waits.value
-                  .list({ threadId, projectId: read.records.thread.projectId, scope: "thread" })
-                  .pipe(
-                    Effect.map((result) =>
-                      !result.enabled
-                        ? ("off" as const)
-                        : result.storeError === undefined
-                          ? result.waits
-                          : ("unread" as const),
+            const oldest = newest.filter((other) => !isWrite(other)).at(TRANSCRIPT_RUNS - 1);
+            const recent = newest.filter(
+              (other) => oldest === undefined || other.ordinal >= oldest.ordinal,
+            );
+            const more = yield* projections.getThreadRecords(
+              threadId,
+              ["attempts", "subagents", "turnItems"],
+              {
+                turnItemRunIds: recent.map((recentRun) => recentRun.id),
+                omitSettledSubagents: true,
+              },
+            );
+            // The thread's open waits and scheduled tasks, so the new session sets no second wake.
+            // Unread (no service, a store problem, or slower than the limit) says so in part 1; the
+            // reads may stop, as the send around them may not.
+            const unread = () => Effect.succeed("unread" as const);
+            const boundedRead = <A, E>(read: Effect.Effect<A, E>) =>
+              read.pipe(
+                Effect.interruptible,
+                Effect.timeoutOrElse({ duration: HANDOFF_LISTS_READ_LIMIT, orElse: unread }),
+                Effect.orElseSucceed(() => "unread" as const),
+              );
+            const openWaits = Option.isNone(waits)
+              ? ("unread" as const)
+              : yield* boundedRead(
+                  waits.value
+                    .list({ threadId, projectId: read.records.thread.projectId, scope: "thread" })
+                    .pipe(
+                      Effect.map((result) =>
+                        !result.enabled
+                          ? ("off" as const)
+                          : result.storeError === undefined
+                            ? result.waits
+                            : ("unread" as const),
+                      ),
                     ),
-                  ),
-              );
-          const scheduledTasks = Option.isNone(scheduled)
-            ? ("unread" as const)
-            : yield* boundedRead(
-                scheduled.value
-                  .list()
-                  .pipe(Effect.map((result) => threadScheduledTasks(result.tasks, threadId))),
-              );
-          return handoffMessageText({
-            records: {
-              ...read.records,
-              ...more,
-              turnItems: withoutWriteTurns(recent.filter(isWrite), more.turnItems),
-            },
-            sourceRunId: run.id,
-            number: firstSends.size + 1,
-            nowIso: DateTime.formatIso(yield* DateTime.now),
-            modelSelection,
-            accountNote: read.account?.note,
-            modelNote: policyPlan.note,
-            pauseNote,
-            ...(read.limitHitRunId === run.id
-              ? { stoppedAtLimit: { autoResume: read.autoResume } }
-              : {}),
-            command,
-            agent,
-            waits: openWaits,
-            scheduledTasks,
-          });
-        }),
-        attachments: [],
-        createdBy: "agent",
-        creationSource: "server",
-        freshContext: true,
-        modelSelection,
-        dispatchMode: { type: "start_immediately" },
-      }),
+                );
+            const scheduledTasks = Option.isNone(scheduled)
+              ? ("unread" as const)
+              : yield* boundedRead(
+                  scheduled.value
+                    .list()
+                    .pipe(Effect.map((result) => threadScheduledTasks(result.tasks, threadId))),
+                );
+            return handoffMessageText({
+              records: {
+                ...read.records,
+                ...more,
+                turnItems: withoutWriteTurns(recent.filter(isWrite), more.turnItems),
+              },
+              sourceRunId: run.id,
+              number: firstSends.size + 1,
+              nowIso: DateTime.formatIso(yield* DateTime.now),
+              modelSelection,
+              accountNote: read.account?.note,
+              modelNote: policyPlan.note,
+              pauseNote,
+              passed,
+              ...(read.limitHitRunId === run.id
+                ? { stoppedAtLimit: { autoResume: read.autoResume } }
+                : {}),
+              command,
+              agent,
+              waits: openWaits,
+              scheduledTasks,
+            });
+          }),
+          attachments: [],
+          createdBy: "agent",
+          creationSource: "server",
+          freshContext: true,
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        },
+        sized?.holds,
+        endsWork ? endWork : undefined,
+      ),
     );
+    if (wasRefused(outcome) && outcome.endedWork) {
+      endedWork.set(threadId, {
+        runId: run.id,
+        blocker: passed.find(isWork) ?? UNNAMED_WORK,
+      });
+    }
     if (outcome === "sent") {
+      waitedSince.delete(threadId);
+      refusedSince.delete(threadId);
+      endedWork.delete(threadId);
       // Handed off: the new session's turns are decided again.
       cleanPauseUnused.delete(threadId);
       if (pauseNote !== undefined && cleanPauseHolds.get(threadId) === held) {
@@ -826,7 +1204,10 @@ export const make = Effect.gen(function* () {
       return key === undefined ? Effect.void : leaveLine(gate, [key]);
     });
 
-  /** Sends a handoff, asking again for a slot until one is free or the check drops it. */
+  /**
+   * Sends a handoff after its write turn: again until a slot is free, background work of the old
+   * session ended or had its wait, or a refusal passed; the check drops it once the thread moved on.
+   */
   const sendWithSlot = Effect.fn("HandoffService.sendWithSlot")(function* (
     threadId: ThreadId,
     run: OrchestrationV2Run,
@@ -838,13 +1219,20 @@ export const make = Effect.gen(function* () {
   ) {
     let outcome = yield* send(threadId, run, ids, first, reason, undefined, agent);
     if (waitsForSlot(outcome)) yield* logSlotWait(threadId, outcome);
-    while (waitsForSlot(outcome)) {
-      waiting.key = handoffPlace(ids.commandId).key;
-      const wake = yield* Deferred.make<void>();
-      wakes.set(threadId, wake);
-      yield* Deferred.await(wake).pipe(
-        Effect.timeoutOrElse({ duration: HANDOFF_SLOT_RETRY, orElse: () => Effect.void }),
-      );
+    while (typeof outcome === "object") {
+      if (outcome.type === "refused") {
+        if (!(yield* tryRefusedAgain(threadId, run, ids.messageId, outcome))) return "refused";
+      } else if (outcome.type === "work") {
+        yield* leavePlace(waiting);
+        yield* Effect.sleep(HANDOFF_REFUSED_RETRY);
+      } else {
+        waiting.key = handoffPlace(ids.commandId).key;
+        const wake = yield* Deferred.make<void>();
+        wakes.set(threadId, wake);
+        yield* Deferred.await(wake).pipe(
+          Effect.timeoutOrElse({ duration: HANDOFF_SLOT_RETRY, orElse: () => Effect.void }),
+        );
+      }
       // Read again at each try: part 1 is T3's state at the send, and a thread off now sends nothing.
       const again = yield* readThread(threadId);
       if (again === null) return "dropped" as const;
@@ -1146,7 +1534,7 @@ export const make = Effect.gen(function* () {
         agent,
         waiting,
       );
-      if (outcome !== "sent" && outcome !== "not-due") {
+      if (outcome !== "sent" && outcome !== "not-due" && outcome !== "refused") {
         yield* Effect.logWarning("handoff write turn spent, nothing sent: the thread moved on", {
           threadId,
           runId: write.id,
@@ -1203,7 +1591,13 @@ export const make = Effect.gen(function* () {
     ) {
       let runId = sourceRunId;
       // An agent's request decides as a press does, but a busy thread is waited for, not dropped.
-      let trigger: HandoffTrigger = firstTrigger === "requested" ? "asked" : firstTrigger;
+      // Read again after a failed read, a press that already ended does not come back.
+      let trigger: HandoffTrigger =
+        firstTrigger !== "requested" && firstTrigger !== "asked"
+          ? firstTrigger
+          : pressed.get(threadId)?.loop === waiting
+            ? "asked"
+            : "turn-end";
       // An agent's request made while a person's press runs joins it: read at each wait, not once.
       const waitsWhenBusy = () => {
         const mark = pressed.get(threadId);
@@ -1267,19 +1661,35 @@ export const make = Effect.gen(function* () {
           continue;
         }
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-        const decision = handoffDecision({
+        const work = backgroundWait(read.records, nowMs);
+        const facts = {
           ...handoffThreadFacts(read.records),
-          trigger,
           runId,
           threadId,
           mode: read.mode,
           source: read.settings.source,
           sizeTokens: read.settings.sizeTokens,
           idleTokens: read.settings.idleTokens,
+          refuseMarginTokens: read.settings.refuseMarginTokens,
           accountDue: read.account?.due === true,
           lastRunLimitHit: read.limitHitRunId === runId,
+          backgroundUntilMs: work.untilMs,
           nowMs,
-        });
+        };
+        let decision = handoffDecision({ ...facts, trigger });
+        if (decision.kind !== "skip" && trigger === "asked" && waitsWhenBusy()) {
+          // An agent's request waits for a quiet thread; due for its size too, it is a size handoff:
+          // it waits no longer than one, and ends the work that one ends.
+          const atEnd = handoffAtTurnEnd(facts);
+          if (
+            (atEnd.kind === "handoff" && atEnd.reason === "size") ||
+            (atEnd.kind === "wait" && atEnd.untilMs !== undefined)
+          ) {
+            decision = atEnd;
+          }
+        }
+        const workUntilMs = decision.kind === "wait" ? decision.untilMs : undefined;
+        if (workUntilMs !== undefined) waitedSince.set(threadId, work.since);
         if (decision.kind !== "handoff") yield* endSettle;
         // Not due now: it needs no slot, so it holds no place from the waiters behind it.
         if (decision.kind !== "handoff") yield* leavePlace(waiting);
@@ -1307,7 +1717,16 @@ export const make = Effect.gen(function* () {
           waitingOn.set(threadId, { loop: waiting, blockers: decision.blockers });
           yield* Effect.logInfo("handoff waiting", { threadId, blockers: decision.blockers });
           // Read again when the thread changes: the work ending decides, not only the next turn.
-          yield* Deferred.await(wake);
+          // Past the hard line the turn was cut short, so work that never ends is waited for only
+          // until its limit.
+          yield* workUntilMs === undefined
+            ? Deferred.await(wake)
+            : Deferred.await(wake).pipe(
+                Effect.timeoutOrElse({
+                  duration: Duration.millis(workUntilMs - nowMs),
+                  orElse: () => Effect.void,
+                }),
+              );
           continue;
         }
         // Settle first, on upstream's own view: the relay holds a "finished" alert while a run may
@@ -1369,8 +1788,9 @@ export const make = Effect.gen(function* () {
             ? `${decision.messageId}${HANDOFF_LOUD_SUFFIX}`
             : decision.messageId,
         };
-        // The command waiting for a slot: the handoff, or the write turn before it.
+        // The command waiting for a slot or refused: the handoff, or the write turn before it.
         let place = decision.commandId;
+        let messageId = ids.messageId;
         let outcome: Effect.Success<ReturnType<typeof send>> | undefined;
         let agentResult: HandoffAgentResult | undefined;
         if (source === "agent") {
@@ -1403,17 +1823,22 @@ export const make = Effect.gen(function* () {
               account: decision.reason === "account",
             });
             const written = yield* withStores(
-              dispatchHandoff({
-                type: "message.dispatch",
-                commandId: CommandId.make(writeIds.commandId),
-                messageId: MessageId.make(writeIds.messageId),
-                threadId,
-                text: handoffWriteText(read.settings.instructions),
-                attachments: [],
-                createdBy: "agent",
-                creationSource: "server",
-                dispatchMode: { type: "start_immediately" },
-              }),
+              dispatchHandoff(
+                {
+                  type: "message.dispatch",
+                  commandId: CommandId.make(writeIds.commandId),
+                  messageId: MessageId.make(writeIds.messageId),
+                  threadId,
+                  text: handoffWriteText(read.settings.instructions),
+                  attachments: [],
+                  createdBy: "agent",
+                  creationSource: "server",
+                  dispatchMode: { type: "start_immediately" },
+                },
+                decision.reason === "size"
+                  ? sizeHolds(read.records, read.settings.refuseMarginTokens, nowMs).holds
+                  : undefined,
+              ),
             );
             if (written === "sent") {
               const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {});
@@ -1428,6 +1853,7 @@ export const make = Effect.gen(function* () {
             // Dropped or queued behind a newer run: that run's turn end decides.
             if (written === "dropped" || written === "cancelled") return;
             place = writeIds.commandId;
+            messageId = writeIds.messageId;
             outcome = written;
           }
         }
@@ -1458,11 +1884,25 @@ export const make = Effect.gen(function* () {
           if (again === null) return;
           outcome = yield* send(threadId, run, ids, again, decision.reason, undefined, agentResult);
         }
-        if (!waitsForSlot(outcome)) return;
+        if (typeof outcome !== "object") return;
+        if (outcome.type === "refused") {
+          if (!(yield* tryRefusedAgain(threadId, run, messageId, outcome))) return;
+        }
       }
     },
-    (effect, threadId) =>
+    (effect, threadId, _sourceRunId, waiting) =>
       effect.pipe(
+        Effect.tapError((cause) =>
+          Effect.andThen(
+            leavePlace(waiting),
+            Effect.logWarning("handoff: a read failed", { threadId, cause }),
+          ),
+        ),
+        Effect.retry({
+          schedule: Schedule.spaced(HANDOFF_REFUSED_RETRY),
+          times: HANDOFF_AGENT_WAIT_MS / Duration.toMillis(HANDOFF_REFUSED_RETRY),
+          while: (error) => error._tag !== "ProjectionStoreThreadNotFoundError",
+        }),
         Effect.catch((cause) => Effect.logWarning("handoff skipped", { threadId, cause })),
       ),
   );
@@ -1672,36 +2112,39 @@ export const make = Effect.gen(function* () {
           ...blocked,
         });
       }
+      const messageId = `${run.userMessageId}${HANDOFF_RETRY_SUFFIX}`;
       const resend = withStores(
-        dispatchHandoff({
-          type: "message.dispatch",
-          commandId: CommandId.make(`server:${run.userMessageId}${HANDOFF_RETRY_SUFFIX}`),
-          messageId: MessageId.make(`${run.userMessageId}${HANDOFF_RETRY_SUFFIX}`),
-          threadId,
-          text: message.text,
-          attachments: [],
-          createdBy: "agent",
-          creationSource: "server",
-          freshContext: true,
-          modelSelection: run.modelSelection,
-          dispatchMode: { type: "start_immediately" },
-        }),
+        dispatchHandoff(
+          {
+            type: "message.dispatch",
+            commandId: CommandId.make(`server:${messageId}`),
+            messageId: MessageId.make(messageId),
+            threadId,
+            text: message.text,
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            freshContext: true,
+            modelSelection: run.modelSelection,
+            dispatchMode: { type: "start_immediately" },
+          },
+          // As its first send: a child result still landing arrives in this thread either way.
+          (blocker) => blocker.kind !== "child-result-waiting",
+        ),
       );
       // The busy check runs again at each try: a thread that moved on drops it.
       let outcome = yield* resend;
       if (waitsForSlot(outcome)) yield* logSlotWait(threadId, outcome);
       // Its place in the line goes when it stops waiting, whichever way.
       yield* Effect.gen(function* () {
-        while (waitsForSlot(outcome)) {
-          yield* Effect.sleep(HANDOFF_SLOT_RETRY);
+        while (typeof outcome === "object") {
+          if (outcome.type === "refused") {
+            if (!(yield* tryRefusedAgain(threadId, run, messageId, outcome))) return;
+          } else yield* Effect.sleep(HANDOFF_SLOT_RETRY);
           if ((yield* readThread(threadId)) === null) return;
           outcome = yield* resend;
         }
-      }).pipe(
-        Effect.ensuring(
-          leaveLine(gate, [handoffPlace(`server:${run.userMessageId}${HANDOFF_RETRY_SUFFIX}`).key]),
-        ),
-      );
+      }).pipe(Effect.ensuring(leaveLine(gate, [handoffPlace(`server:${messageId}`).key])));
     },
     (effect, run) =>
       effect.pipe(
@@ -1712,10 +2155,50 @@ export const make = Effect.gen(function* () {
   );
 
   /**
-   * After a restart: the idle timer of each handoff thread whose last turn ended in a warm prompt
-   * cache. It is set as the idle timer, not as a turn end: a restart is no turn end, so the size
-   * backstop waits for the next one, and the decision sleeps to the window or skips a cold cache.
-   * A thread that already has a loop (a turn end or a press since the start) keeps it.
+   * The write turn that is still the thread's last run, so no handoff followed it, and how long ago
+   * it ended; undefined for none, one that ended over `HANDOFF_REARM_NOTICE_LOOKBACK` ago, or one
+   * whose end sends none (not completed, no fallback).
+   */
+  const unsentNotes = (
+    threadId: ThreadId,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+    nowMs: number,
+  ) => {
+    const run = latestStartedRun(runs);
+    const write = run === undefined ? undefined : handoffWriteChain(threadId, run, runs)?.write;
+    if (run === undefined || write === undefined) return undefined;
+    const endedAgoMs =
+      run.completedAt === null ? 0 : nowMs - DateTime.toEpochMillis(run.completedAt);
+    return (run.status === "completed" || write.fallback) &&
+      endedAgoMs <= Duration.toMillis(HANDOFF_REARM_NOTICE_LOOKBACK)
+      ? { run, sourceRunId: write.runId as RunId, endedAgoMs }
+      : undefined;
+  };
+
+  /** Notes too old to hand off now: one notice, unless the handoff already left one. */
+  const noticeOldNotes = Effect.fn("HandoffService.noticeOldNotes")(function* (
+    threadId: ThreadId,
+    notes: NonNullable<ReturnType<typeof unsentNotes>>,
+  ) {
+    const { turnItems } = yield* projections.getThreadRecords(threadId, ["turnItems"], {
+      turnItemRunIds: [notes.run.id, notes.sourceRunId],
+      turnItemTypes: ["system_notice"],
+    });
+    if (turnItems.some((item) => item.title === HANDOFF_NOT_SENT_TITLE)) return;
+    yield* withStores(
+      noticeHandoffNotSent({
+        threadId,
+        messageId: `${HANDOFF_MESSAGE_PREFIX}${threadId}:${notes.sourceRunId}`,
+        runId: notes.run.id,
+        message: `Handoff not sent: the server stopped before it went out, and its notes are over ${Duration.toHours(HANDOFF_REARM_NOTES_LOOKBACK)} hours old. This session carries on; the next turn end decides again.`,
+      }),
+    );
+  });
+
+  /**
+   * After a restart: each handoff thread's idle timer, if its prompt cache is warm. Not a turn end, so
+   * the size backstop waits for the next one, except past the hard line, where the turn was cut short
+   * for its handoff. `unsentNotes` go on to their handoff. A thread that has a loop by now keeps it.
    */
   const rearm = Effect.fn("HandoffService.rearm")(function* () {
     const startMs = DateTime.toEpochMillis(yield* DateTime.now);
@@ -1725,13 +2208,41 @@ export const make = Effect.gen(function* () {
     // the settings again for each thread it reads.
     const current = yield* serverSettings.getSettings;
     for (const entry of threads) {
-      if (startMs - DateTime.toEpochMillis(entry.updatedAt) > lookbackMs) continue;
+      const touchedAgoMs = startMs - DateTime.toEpochMillis(entry.updatedAt);
+      if (touchedAgoMs > Duration.toMillis(HANDOFF_REARM_NOTICE_LOOKBACK)) continue;
       if (threadHandoffSettings(current, entry.projectId, entry.id).mode !== "handoff") continue;
       const rearmed = Effect.gen(function* () {
+        if (touchedAgoMs > lookbackMs) {
+          if (entry.settledAt !== null) return;
+          const { runs } = yield* projections.getThreadRecords(entry.id, ["runs"], {});
+          if (unsentNotes(entry.id, runs, startMs) === undefined) return;
+        }
         const read = yield* readThread(entry.id);
         if (read === null) return;
-        const last = handoffThreadFacts(read.records).lastRun;
+        const notes = unsentNotes(entry.id, read.records.runs, startMs);
+        if (notes !== undefined) {
+          if (notes.endedAgoMs > Duration.toMillis(HANDOFF_REARM_NOTES_LOOKBACK)) {
+            return yield* noticeOldNotes(entry.id, notes);
+          }
+          carrying.add(notes.run.id);
+          yield* FiberMap.run(timers, entry.id, handOffWhenDue(entry.id, notes.sourceRunId), {
+            onlyIfMissing: true,
+          });
+          yield* Effect.logInfo("handoff after its write turn carried on after a restart", {
+            threadId: entry.id,
+            runId: notes.run.id,
+          });
+          return;
+        }
+        const facts = handoffThreadFacts(read.records);
+        const last = facts.lastRun;
         if (last?.kind !== "turn") return;
+        const hardLine = handoffHardLine(facts.compactAtTokens, read.settings.refuseMarginTokens);
+        const cutShort =
+          last.state === "completed" &&
+          hardLine !== undefined &&
+          facts.usedTokens !== undefined &&
+          facts.usedTokens >= hardLine;
         // A run that failed at the usage limit before the restart: its turn end decides again
         // (another account in the order may take the thread), with the same per-run ids.
         const limitHit = last.state === "failed" && read.limitHitRunId === last.id;
@@ -1739,7 +2250,11 @@ export const make = Effect.gen(function* () {
         yield* FiberMap.run(
           timers,
           entry.id,
-          handOffWhenDue(entry.id, last.id as RunId, limitHit ? "turn-end" : "idle-timer"),
+          handOffWhenDue(
+            entry.id,
+            last.id as RunId,
+            limitHit || cutShort ? "turn-end" : "idle-timer",
+          ),
           {
             onlyIfMissing: true,
           },
@@ -1747,7 +2262,9 @@ export const make = Effect.gen(function* () {
         yield* Effect.logInfo(
           limitHit
             ? "handoff for a run stopped at the usage limit read again after a restart"
-            : "handoff idle timer set again after a restart",
+            : cutShort
+              ? "handoff for a turn cut short past the hard line read again after a restart"
+              : "handoff idle timer set again after a restart",
           { threadId: entry.id },
         );
       });
@@ -1768,20 +2285,41 @@ export const make = Effect.gen(function* () {
   const start = Effect.fn("HandoffService.start")(function* () {
     // Claude's tool calls ask the clean pause through the gate (the adapter is built below this).
     const runCleanPause = Effect.runPromiseWith(yield* Effect.context<never>());
-    yield* registerCleanPauseCheck(({ threadId, tool }) =>
-      runCleanPause(
-        cleanPause(threadId, tool).pipe(
+    const onCompact: CompactReport = ({ threadId, trigger }) => {
+      void runCleanPause(
+        compacted(threadId, trigger).pipe(
           Effect.catchCause((cause) =>
-            Effect.logWarning("clean pause unread; the tool call runs", {
+            Effect.logWarning("handoff: a compaction report was not read", {
               threadId,
+              trigger,
               cause: Cause.pretty(cause),
-            }).pipe(Effect.as(CLEAN_PAUSE_RUN)),
+            }),
           ),
         ),
-      ),
+      );
+    };
+    yield* registerCleanPauseCheck(
+      ({ threadId, tool, readPath, subagent }) =>
+        runCleanPause(
+          Effect.gen(function* () {
+            const pause = yield* cleanPause(threadId, tool);
+            // A sub-agent's calls grow its own context, not the thread's.
+            if (pause.kind !== "run" || subagent === true) return pause;
+            return yield* sizeGuard(threadId, tool, readPath);
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("clean pause unread; the tool call runs", {
+                threadId,
+                cause: Cause.pretty(cause),
+              }).pipe(Effect.as(CLEAN_PAUSE_RUN)),
+            ),
+          ),
+        ),
+      onCompact,
     );
     // Off the event stream: a dispatch from inside its handler would wait on the stream itself.
-    const followUps = yield* FiberSet.make();
+    // One per thread: a run reported again replaces the follow-up it already has.
+    const followUps = yield* FiberMap.make<ThreadId>();
     yield* forkParked(
       Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
         Effect.gen(function* () {
@@ -1811,7 +2349,7 @@ export const make = Effect.gen(function* () {
               run.status === "failed" ||
               run.status === "interrupted"
             )
-              yield* FiberSet.run(followUps, handoffRunEnded(run, handoff));
+              yield* FiberMap.run(followUps, run.threadId, handoffRunEnded(run, handoff));
             return;
           }
           // The write turn's update wakes its wait (above); it is no turn end of its own. With no
@@ -1872,7 +2410,7 @@ export const make = Effect.gen(function* () {
       ),
     );
   });
-  return { start, ask, request, threadState, cleanPause };
+  return { start, ask, request, threadState, cleanPause, sizeGuard };
 });
 
 /** The running handoff service: a person's "Hand off now" and a thread's state (fork/handoff/handoffRoutes.ts). */
