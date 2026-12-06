@@ -347,6 +347,9 @@ class Refusals(Case):
         shell = {'comm': 'bash', 'cmdline': ['/bin/bash'], 'start': self.now - 20 * DAY}
         # The user's service manager, even one that can be read: what it starts is no agent's.
         manager = {'comm': 'systemd', 'cmdline': ['/lib/systemd/systemd', '--user'], 'parent': 1}
+        priv = {'comm': 'sshd', 'cmdline': ['sshd: me [priv]'], 'uid': 0, 'start': self.now - 3 * DAY, 'parent': 1}
+        sshd = {'comm': 'sshd', 'cmdline': ['sshd: me'], 'hidden': True, 'uid': os.getuid(),
+                'start': self.now - 2 * DAY, 'parent': 150}
         cases = (
             # a Codex started by another session's tool: that session's, not this one's
             ('other session', {300: {**shell, 'environ': {'CLAUDE_CODE_SESSION_ID': OTHER}}, 200: {**codex, 'parent': 300}}, None),
@@ -363,6 +366,25 @@ class Refusals(Case):
             ('under a hidden service manager', {250: {**manager, 'hidden': True}, 200: {**codex, 'parent': 250}}, 'could not read'),
             ('its parent ended', {200: {**codex, 'parent': 4321}}, 'could not read'),
             ('a parent that is its own child', {200: {**codex, 'parent': 201}, 201: {**codex, 'parent': 200}}, 'could not read'),
+            # a root daemon's helper handed to the user (sshd's session process): the daemon's, no agent's
+            ('sshd\'s session process', {150: priv, 200: sshd}, None),
+            ('the parent is root only in part', {150: {**priv, 'uid': (os.getuid(), 0, 0, 0)}, 200: sshd}, 'could not read'),
+            ('the parent has another name', {150: {**priv, 'comm': 'sudo'}, 200: sshd}, 'could not read'),
+            ('the parent started after it', {150: {**priv, 'start': self.now - 1 * DAY}, 200: sshd}, 'could not read'),
+            ('OpenSSH 9.8 and later', {150: {**priv, 'comm': 'sshd-session'}, 200: {**sshd, 'comm': 'sshd-session'}},
+             None),
+            # hidden for another reason than "not dumpable" (a root id or capability kept): it may have run a program
+            ('it kept a root user id', {150: priv, 200: {**sshd, 'uid': (os.getuid(), os.getuid(), 0, os.getuid())}},
+             'could not read'),
+            ('it kept root\'s group', {150: priv, 200: {**sshd, 'gid': 0}}, 'could not read'),
+            ('it kept capabilities', {150: priv, 200: {**sshd, 'cap': 0x3fffffffff}}, 'could not read'),
+            ('its own status unread', {150: priv, 200: {**sshd, 'status': False}}, 'could not read'),
+            ('a root python3 starts python3 as the user',
+             {150: {**priv, 'comm': 'python3'}, 200: {**sshd, 'comm': 'python3', 'gid': 0}}, 'could not read'),
+            # only the known privilege-separated helpers: another root service's session child stays unknown
+            ('a vsftpd session', {150: {**priv, 'comm': 'vsftpd'}, 200: {**sshd, 'comm': 'vsftpd'}}, 'could not read'),
+            # what the helper forks again (an internal-sftp worker) is the user's helper's, not root's
+            ('under the helper', {150: priv, 200: {**sshd, 'parent': 201}, 201: sshd}, 'could not read'),
         )
         for name, processes, code in cases:
             with self.subTest(case=name):
@@ -371,6 +393,17 @@ class Refusals(Case):
                     self.assertDeletes(plan, path)
                 else:
                     self.assertKept(plan, path, code)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root reads every process')
+    def test_a_root_parent_whose_status_cannot_be_read_is_no_root_parent(self):
+        priv = {'comm': 'sshd', 'cmdline': ['sshd: me [priv]'], 'uid': 0, 'start': self.now - 3 * DAY, 'parent': 1}
+        sshd = {'comm': 'sshd', 'cmdline': ['sshd: me'], 'hidden': True, 'uid': os.getuid(),
+                'start': self.now - 2 * DAY, 'parent': 150}
+        for status, forked in ((True, True), (False, False)):
+            with self.subTest(status=status):
+                root = self.fake_proc({100: {'cwd': '/'}, 150: {**priv, 'status': status}, 200: sshd})
+                own = {p.pid: p for p in self.c.facts.read_processes(root, 100).own}
+                self.assertIs(own[200].forked_by_root, forked)
 
     @unittest.skipIf(os.geteuid() == 0, 'root reads every process')
     def test_a_helper_name_excuses_only_what_cannot_be_read(self):
@@ -832,6 +865,7 @@ class Machine(Case):
         self.assertEqual(list(kept), [f'/s/{OTHER}'])
 
 
+ANCESTOR = 'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'
 MUTATIONS = {
     'session alive': ('rules', 'if processes.names(sid):', 'if False:', Refusals, 'test_a_live_session_is_kept_by_its_command_line'),
     'session alive: whole words': ('facts', 'return word in self.words', 'return any(word in w for w in self.words)',
@@ -864,6 +898,24 @@ MUTATIONS = {
                                           'fds = []', Refusals, 'test_a_process_of_the_user_that_cannot_be_read_keeps_it'),
     'could not read: a hidden process is its readable ancestor\'s': ('rules', 'and _judged_by(p, processes.own) is None]', ']',
                                                                     Refusals, 'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'),
+    'root helper': ('rules', 'and not (p.forked_by_root and p.name in ROOT_HELPERS)\n', '\n', Refusals,
+        ANCESTOR),
+    'root helper, only known daemons': ('rules', 'p.forked_by_root and p.name in ROOT_HELPERS', 'p.forked_by_root',
+        Refusals, ANCESTOR),
+    'root helper, by its parent\'s name': ('facts', 'return (name == one.name and started', 'return (started',
+        Refusals, ANCESTOR),
+    'root helper, started after its parent': ('facts', 'started is not None and started <= one.start\n', 'True\n',
+        Refusals, ANCESTOR),
+    'root helper, a parent root in full': ('facts', "_status(base).get('Uid') == ['0'] * 4",
+        "_status(base).get('Uid', [''])[1] == '0'", Refusals, ANCESTOR),
+    'root helper, a root parent': ('facts', "and _status(base).get('Uid') == ['0'] * 4)", ')', Refusals, ANCESTOR),
+    'root helper, all its user ids': ('facts', "mine.get('Uid') != [str(os.getuid())] * 4",
+        "mine.get('Uid', [''])[1] != str(os.getuid())", Refusals, ANCESTOR),
+    'root helper, its group ids': ('facts', "or mine.get('Gid') != [str(os.getgid())] * 4", '', Refusals, ANCESTOR),
+    'root helper, no capability': ('facts', '\n            or not _no_caps(mine)):', '):', Refusals, ANCESTOR),
+    'root helper, a parent status unread': ('facts', '    except OSError:\n        return {}',
+        "    except OSError:\n        return {'Uid': ['0'] * 4}", Refusals,
+        'test_a_root_parent_whose_status_cannot_be_read_is_no_root_parent'),
     'could not read: the parent from stat': ('facts', 'one.start, one.parent = _stat(base, boot)',
                                              'one.start, one.parent = _stat(base, boot)[0], None',
                                              Refusals, 'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'),
