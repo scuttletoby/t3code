@@ -26,10 +26,19 @@ token (the repository's API does not say which), `disabled_inactivity` is GitHub
 
 It never switches a workflow off, and it never touches a workflow its entry does not name: the GitHub client has no
 call that switches one off (github.py), and only the named rows (or, with `every`, the rows not in `off`) are acted on.
+
+Cheap when nothing changes (`lists` in keep-on.json, one record per repository): the list call sends the ETag of the
+last answer (If-None-Match), and GitHub's 304 (free of the rate limit) reuses that answer's rows. A repository whose
+list came back unchanged with nothing to turn on and no error waits longer before its next call: 30 s, 60 s, ... up
+to the entry's maxBackoffSeconds (default 60); its targets keep the last call's status meanwhile. Any change, enable,
+error, config change of the entry or of its login, or `--accept` is back to a call every pass. A record that is
+missing, broken or of another shape is no record: a full list call, as before. The 304 trusts that GitHub's ETag
+changes with any row (it is a hash of the body, which has each workflow's `state`). Should it ever not, a switch-off
+must not stay hidden for good: a call more than FULL_EVERY after the last full answer goes without the ETag.
 """
 import datetime, fcntl, json, os, subprocess
 
-from .github import LIST_LIMIT, ApiError, iso
+from .github import LIST_LIMIT, ApiError, _workflow_rows, etag_text, iso
 
 TURNED_ON = ('disabled_manually', 'disabled_inactivity')   # the off states keep-on turns back on
 ALERT_EVERY = datetime.timedelta(hours=1)                    # one alert channel message per target and hour at most
@@ -42,6 +51,51 @@ WHO = {   # what GitHub's workflow state says about who switched a workflow off
     'disabled_inactivity': 'GitHub switched it off itself, after 60 days without activity in the repository',
 }
 GONE = 'deleted'          # a workflow whose file is gone: nothing to keep on
+STEP = 15                 # seconds: the timer's period; the first longer wait is twice this
+SLACK = 5                 # seconds: a timer pass a little early still counts as due
+QUIET = ('on', 'off', 'held')   # the results of a pass that changed nothing
+FULL_EVERY = datetime.timedelta(minutes=10)   # a list call without the ETag at least this often
+
+
+def _record(repo, r):
+    """The `lists` record of `repo` (lower case) as written by _remember(), or None (no record: a full list call).
+    Its cached status names only that repository's targets: a corrupt record cannot add rows for other ones."""
+    if not isinstance(r, dict) or not isinstance(r.get('shape'), str) or type(r.get('wait')) is not int \
+            or r['wait'] < 0 or not isinstance(r.get('next'), (str, type(None))) \
+            or not isinstance(r.get('fullAt'), (str, type(None))) \
+            or (r.get('etag') is not None and etag_text(r['etag']) != r['etag']) \
+            or not isinstance(r.get('warnings'), list) or not all(isinstance(w, str) for w in r['warnings']) \
+            or not isinstance(r.get('status'), dict) or not all(
+                isinstance(v, dict) and v.get('result') in QUIET and isinstance(v.get('message'), str)
+                for v in r['status'].values()) \
+            or not all(k.startswith(f'{repo} ') for k in r['status']):
+        return None
+    try:
+        r['rows'] = _workflow_rows(r.get('rows'), 'cached rows')
+    except ApiError:
+        return None
+    return r
+
+
+def _shape(entry, login):
+    """What the cached status depends on: the entry's config and the login (kind, path) its repository uses. A change
+    of either makes the next pass call."""
+    return json.dumps([entry.workflows, entry.every, entry.off, entry.per_pass, list(login)], sort_keys=True)
+
+
+def _etag(r, now):
+    """The ETag to send: the record's, unless its last full answer is FULL_EVERY old or more (or in the future)."""
+    if r is None or r['fullAt'] is None or not iso(now - FULL_EVERY) < r['fullAt'] <= iso(now):
+        return None
+    return r['etag']
+
+
+def _due(r, shape, entry, now):
+    """Is a list call due? Yes without a record, after a config or login change, at no wait, or once the wait is over
+    (a `next` further ahead than the longest wait is a clock that went back: due)."""
+    if r is None or r['shape'] != shape or r['wait'] == 0 or r['next'] is None:
+        return True
+    return not iso(now) < r['next'] <= iso(now + datetime.timedelta(seconds=entry.max_backoff))
 
 
 def _load(path, warn):
@@ -49,14 +103,16 @@ def _load(path, warn):
         with open(path, encoding='utf-8') as f:
             raw = json.load(f)
     except FileNotFoundError:
-        return {'version': VERSION, 'targets': {}}
+        return {'version': VERSION, 'targets': {}, 'lists': {}}
     except (OSError, ValueError) as e:
         warn(f'keep-on state {path} cannot be read ({e}); starting from empty state')
-        return {'version': VERSION, 'targets': {}}
+        return {'version': VERSION, 'targets': {}, 'lists': {}}
     if not isinstance(raw, dict) or raw.get('version') != VERSION or not isinstance(raw.get('targets'), dict):
         warn(f'keep-on state {path} is not version {VERSION} state; starting from empty state')
-        return {'version': VERSION, 'targets': {}}
+        return {'version': VERSION, 'targets': {}, 'lists': {}}
     raw['targets'] = {k: v for k, v in raw['targets'].items() if isinstance(v, dict)}
+    lists = raw.get('lists')        # missing in state from before it: no ETag, a call every pass until quiet
+    raw['lists'] = {k: v for k, v in (lists.items() if isinstance(lists, dict) else ()) if _record(k, v) is not None}
     return raw
 
 
@@ -125,6 +181,7 @@ def accept(cfg, folder, repo, now, out, err, write_json):
                   'reports what it would turn on)', file=err)
             return 1
         t.update(held=[], heldTold=True, acceptedAt=iso(now))
+        state['lists'].pop(entry.repo.lower(), None)    # the next pass calls and turns them on
         write_json(path, state)
     names = ', '.join(held) if held else 'none'
     print(f'schedule-kick keep-on: {entry.repo}: accepted; held until now: {names}. The next pass turns on the ones '
@@ -142,6 +199,8 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
     keys = {f'{e.repo.lower()} {w}' for e in cfg.keep_on for w in e.workflows}
     every = tuple(f'{e.repo.lower()} ' for e in cfg.keep_on if e.every)
     state['targets'] = {k: v for k, v in state['targets'].items() if k in keys or k.startswith(every)}
+    lists = state['lists'] = {k: v for k, v in state['lists'].items() if k in {e.repo.lower() for e in cfg.keep_on}}
+    fetched = []    # (entry, shape, rows, etag, time of the last full answer, unchanged) of each list call this pass
     status, warnings, failed = {}, [], False
     paused = waiting_until(state.get('pauseUntil'), now)
     outbox = []     # alert-channel messages: sent after every entry's enables, so a hanging command cannot stall them
@@ -180,9 +239,20 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
             for key, _, _ in targets:
                 status[key] = {'result': 'paused', 'message': f'GitHub API budget: paused until {iso(paused)}'}
             continue
+        old = lists.get(entry.repo.lower())
+        shape = _shape(entry, cfg.auth_for(entry.repo)[:2])
+        if not _due(old, shape, entry, now):     # unchanged lately: the last call's status holds until the wait is over
+            status.update(old['status'])
+            warnings.extend(old['warnings'])
+            continue
         try:
-            rows = api.workflows(entry.repo)
+            sent = _etag(old, now)
+            got, etag = api.workflows(entry.repo, etag=sent)
+            if got is None and sent is None:
+                raise ApiError(f'workflows of {entry.repo}: "not modified" without an earlier answer')
         except ApiError as e:
+            if old is not None:
+                old['wait'] = 0
             for key, label, _ in targets:
                 problem(key, label, f'cannot list the workflows: {e}')
             failed = True
@@ -191,6 +261,9 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
                       else epoch(e.reset))
                 paused = waiting_until(state.get('pauseUntil'), now)
             continue
+        rows = old['rows'] if got is None else got      # a 304: the cached answer still holds
+        fetched.append((entry, shape, rows, etag, old['fullAt'] if got is None else iso(now),
+                        old is not None and rows == old['rows']))
         by_file = {}
         for r in rows:
             if r['path'].startswith('.github/workflows/'):
@@ -310,6 +383,8 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
         if remaining is not None and remaining < min_remaining:
             pause(state, now, epoch(getattr(api, 'reset', None)))
             paused = waiting_until(state.get('pauseUntil'), now)
+    for entry, shape, rows, etag, full_at, unchanged in fetched:
+        _remember(lists, entry, shape, rows, etag, full_at, unchanged, status, warnings, now)
     if paused is not None:
         print(f'schedule-kick keep-on: GitHub API budget: paused until {iso(paused)}', file=err)
     else:
@@ -332,3 +407,20 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
             print(f'schedule-kick keep-on: {label}: {why} (tried again in an hour)', file=err)
             break                                   # one failed send a pass: the rest wait for the next pass
     return 1 if failed else 0
+
+
+def _remember(lists, entry, shape, rows, etag, full_at, unchanged, status, warnings, now):
+    """Write the entry's `lists` record after its list call. Unchanged with every target on, off or held (nothing
+    turned on, no error, no pause): the wait doubles (30 s first, at most maxBackoffSeconds). Anything else: no wait."""
+    prefix = f'{entry.repo.lower()} '
+    mine = {k: v for k, v in status.items() if k.startswith(prefix)}
+    old = lists.get(entry.repo.lower())
+    wait = old['wait'] if old is not None and old['shape'] == shape else 0
+    quiet = unchanged and all(v['result'] in QUIET for v in mine.values())
+    wait = min(entry.max_backoff, wait * 2 if wait else 2 * STEP) if quiet else 0
+    if any(v['result'] == 're-enabled' for v in mine.values()):
+        etag = None     # the rows predate the enable: the next call is a full one, never a 304 on them
+    lists[entry.repo.lower()] = {
+        'etag': etag, 'rows': rows, 'shape': shape, 'wait': wait, 'fullAt': full_at,
+        'next': iso(now + datetime.timedelta(seconds=wait - SLACK)) if wait > SLACK else None,
+        'status': mine if quiet else {}, 'warnings': [w for w in warnings if w.startswith(f'{entry.repo}: ')]}

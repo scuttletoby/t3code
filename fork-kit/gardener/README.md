@@ -335,6 +335,12 @@ All report only, and none needs root. Options as in each script's header.
   is asked again once with fewer pull requests. An old, broken or other-repository cache, or one written by other
   gate code (a kit upgrade), is read as empty, a broken resume point is dropped, and a newer cache is never
   overwritten. Its findings name the pull request (`#N`). Never fixes: a review is done by people.
+  The project files (queue config, tiers registry) are read at `base` after a fetch of the root's `origin` and
+  `git remote set-head origin --auto`, each run (`fetch`, default true; `fetchTimeoutSeconds`, 60: add it to the
+  check's `timeoutSeconds`). A failed fetch (network, login, a root that is missing or not a git repository) is one
+  `review-tiers.fetch-failed` error and nothing is judged: never verdicts by stale rules. A root without an `origin`
+  is read as it is; a dry run does not fetch. With verdicts, `review-tiers.rules` (info) names the commit they were
+  judged at and whether it was fetched this run.
 
 ## Report issue
 
