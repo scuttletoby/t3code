@@ -11,31 +11,53 @@ import type * as Scope from "effect/Scope";
 
 import type { CleanPauseToolCall } from "./cleanPause.ts";
 
-/** What the gate answers: the call runs, or it is held and refused with `refusal`. */
+/**
+ * What the gate answers: the call runs, runs with a `note` for the agent (the handoff's wrap-up,
+ * issue 877), or it is held and refused with `refusal`.
+ */
 export type CleanPauseGateAnswer =
   | { readonly kind: "run" }
+  | { readonly kind: "note"; readonly note: string }
   | { readonly kind: "hold"; readonly refusal: string };
 
 export type CleanPauseCheck = (ask: {
   readonly threadId: ThreadId;
   readonly tool: CleanPauseToolCall;
+  /** A `Read` call's file, so a small read can run past the handoff's hard line. */
+  readonly readPath?: string | undefined;
+  /** A Claude sub-agent's call: its own context, not the thread's, grows. */
+  readonly subagent?: boolean | undefined;
 }) => Promise<CleanPauseGateAnswer>;
+
+/** Claude is about to compact the thread's session (its PreCompact hook). */
+export type CompactReport = (report: {
+  readonly threadId: ThreadId;
+  readonly trigger: string;
+}) => void;
 
 const RUN: CleanPauseGateAnswer = { kind: "run" };
 
 let registered: CleanPauseCheck | undefined;
+let compactReport: CompactReport | undefined;
 
-/** Registers `check` for the scope's life; a later registration replaces it, its close leaves a newer one. */
+/**
+ * Registers `check` (and `onCompact`) for the scope's life; a later registration replaces it, its
+ * close leaves a newer one.
+ */
 export const registerCleanPauseCheck = (
   check: CleanPauseCheck,
+  onCompact?: CompactReport,
 ): Effect.Effect<void, never, Scope.Scope> =>
   Effect.acquireRelease(
     Effect.sync(() => {
       registered = check;
+      compactReport = onCompact;
     }),
     () =>
       Effect.sync(() => {
-        if (registered === check) registered = undefined;
+        if (registered !== check) return;
+        registered = undefined;
+        compactReport = undefined;
       }),
   );
 
@@ -48,7 +70,8 @@ export async function askCleanPause(ask: Parameters<CleanPauseCheck>[0]) {
   if (check === undefined) return RUN;
   try {
     const answer = await check(ask);
-    return answer.kind === "hold" && typeof answer.refusal === "string" ? answer : RUN;
+    if (answer.kind === "hold" && typeof answer.refusal === "string") return answer;
+    return answer.kind === "note" && typeof answer.note === "string" ? answer : RUN;
   } catch {
     return RUN;
   }
@@ -62,18 +85,35 @@ export async function askCleanPause(ask: Parameters<CleanPauseCheck>[0]) {
 export const cleanPauseHook = (threadId: ThreadId): HookCallbackMatcher => ({
   hooks: [
     async (input) => {
-      let tool: CleanPauseToolCall;
+      let ask: Parameters<CleanPauseCheck>[0];
       try {
         if (input.hook_event_name !== "PreToolUse") return {};
-        const { tool_use_id: id, tool_name: name } = input;
+        const { tool_use_id: id, tool_name: name, tool_input: toolInput } = input;
         // A call it cannot name runs: other hooks refuse what they cannot read.
         if (typeof id !== "string" || typeof name !== "string") return {};
-        tool = { id, name };
+        const readPath =
+          name === "Read" && typeof toolInput === "object" && toolInput !== null
+            ? (toolInput as { readonly file_path?: unknown }).file_path
+            : undefined;
+        ask = {
+          threadId,
+          tool: { id, name },
+          ...(typeof readPath === "string" ? { readPath } : {}),
+          ...(typeof input.agent_id === "string" ? { subagent: true } : {}),
+        };
       } catch {
         return {};
       }
-      const answer = await askCleanPause({ threadId, tool });
+      const answer = await askCleanPause(ask);
       if (answer.kind === "run") return {};
+      if (answer.kind === "note") {
+        return {
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse" as const,
+            additionalContext: answer.note,
+          },
+        };
+      }
       return {
         hookSpecificOutput: {
           hookEventName: "PreToolUse" as const,
@@ -81,6 +121,26 @@ export const cleanPauseHook = (threadId: ThreadId): HookCallbackMatcher => ({
           permissionDecisionReason: answer.refusal,
         },
       };
+    },
+  ],
+});
+
+/**
+ * The PreCompact matcher for one thread's Claude queries: Claude is about to compact the session.
+ * It only reports (a handoff thread compacting is a slip the handoff service logs, issue 877) and
+ * never blocks: a context past its window has no other way on.
+ */
+export const compactReportHook = (threadId: ThreadId): HookCallbackMatcher => ({
+  hooks: [
+    async (input) => {
+      try {
+        if (input.hook_event_name === "PreCompact") {
+          compactReport?.({ threadId, trigger: String(input.trigger) });
+        }
+      } catch {
+        // A report that fails changes nothing.
+      }
+      return {};
     },
   ],
 });

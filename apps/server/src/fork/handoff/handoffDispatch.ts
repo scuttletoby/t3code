@@ -15,6 +15,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { isActiveRun } from "../../orchestration-v2/CommandPolicy.ts";
@@ -23,13 +24,17 @@ import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as SlotGate from "../../slots/SlotGate.ts";
 import { admitSend, leaveLine, reasonHere } from "../agentSlotRoutes.ts";
+import type { HandoffBlocker } from "./handoffDecision.ts";
+import type { EndBackgroundWork } from "./handoffEndWork.ts";
 import {
   type HandoffRecords,
   handoffBlockers,
   handoffDispatchDropped,
   latestStartedRun,
   parseHandoffMessageId,
+  sameHandoffMessage,
   sessionStartRun,
+  threadAvailable,
 } from "./handoffFacts.ts";
 
 export type HandoffDispatchCommand = Extract<
@@ -98,15 +103,26 @@ export interface HandoffWaitsForSlot {
   readonly detail: string;
 }
 
+/**
+ * Nothing was sent: the orchestrator refused it (`detail` says why). `endedWork`: the old session and
+ * its background work were ended before that.
+ */
+export interface HandoffRefused {
+  readonly type: "refused";
+  readonly detail: string;
+  readonly endedWork: boolean;
+}
+
 /** The notice's turn item signal, per message: a repeat of the same handoff replaces it. */
 const NOT_SENT_SIGNAL = "fork-handoff-not-sent";
+export const HANDOFF_NOT_SENT_TITLE = "Handoff not sent";
 
 /**
  * A handoff (or its write turn) that did not go: a log line, and one `system_notice` on `runId`
  * that the thread and `t3_thread_read` show. The notice needs the server's event sink; a server
  * without one (tests) logs only. A failed write is logged, never fails the handoff.
  */
-const noticeHandoffNotSent = Effect.fn("HandoffDispatch.noticeNotSent")(
+export const noticeHandoffNotSent = Effect.fn("HandoffDispatch.noticeNotSent")(
   function* (input: {
     readonly threadId: ThreadId;
     readonly messageId: string;
@@ -145,7 +161,7 @@ const noticeHandoffNotSent = Effect.fn("HandoffDispatch.noticeNotSent")(
             // EventSink allocates the real position, after the run's existing items.
             ordinal: 0,
             status: "completed",
-            title: "Handoff not sent",
+            title: HANDOFF_NOT_SENT_TITLE,
             startedAt: now,
             completedAt: now,
             updatedAt: now,
@@ -178,28 +194,58 @@ export const handoffPlace = (commandId: string): SlotGate.SlotPlace => ({
   key: `handoff:${commandId}`,
 });
 
+/** Why the orchestrator refused, in its own words for a person where it has them. */
+const refusalDetail = (error: Orchestrator.OrchestratorV2Error) =>
+  "cause" in error && typeof error.cause === "string" ? error.cause : error.message;
+
+const sending = new Map<ThreadId, { readonly lock: Semaphore.Semaphore; users: number }>();
+
 /**
- * Sends a handoff message only to a quiet thread at its source run (see the file comment), with an
- * agent slot when the server has a gate. One uninterruptible step: a replaced timer or a shutdown
- * cannot stop it between the send and the cancel. A text given as an effect is built only once
- * the gate gave a slot, so a refused handoff reads nothing more.
+ * One send per thread at a time, from its check to its dispatch: after a refusal each try has a
+ * command id of its own, so only the check stops a second handoff, and it must see the first one's
+ * run. Held for one try only; the waits between tries are the caller's. Waiting for it may stop.
  */
-export const dispatchHandoff = Effect.fn("HandoffDispatch.dispatch")(function* <
-  E = never,
-  R = never,
->(
-  command: Omit<HandoffDispatchCommand, "text"> & {
-    readonly text: string | Effect.Effect<string, E, R>;
-  },
+const oneSendAtATime = <A, E, R>(threadId: ThreadId, send: Effect.Effect<A, E, R>) =>
+  Effect.suspend(() => {
+    const entry = sending.get(threadId) ?? { lock: Semaphore.makeUnsafe(1), users: 0 };
+    entry.users += 1;
+    sending.set(threadId, entry);
+    return entry.lock.withPermit(send).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          entry.users -= 1;
+          if (entry.users === 0) sending.delete(threadId);
+        }),
+      ),
+    );
+  });
+
+type HandoffSend<E, R> = Omit<HandoffDispatchCommand, "text"> & {
+  readonly text: string | Effect.Effect<string, E, R>;
+};
+
+const dispatchOne = Effect.fn("HandoffDispatch.dispatch")(function* <E = never, R = never>(
+  command: HandoffSend<E, R>,
+  holds?: (blocker: HandoffBlocker) => boolean,
+  endWork?: EndBackgroundWork,
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
   const place = handoffPlace(command.commandId);
   const records = yield* readHandoffRecords(command.threadId);
-  if (handoffDispatchDropped(command, records)) {
+  const isThisSend = (run: OrchestrationV2Run) =>
+    sameHandoffMessage(command.threadId, command.messageId, run.userMessageId);
+  if (handoffDispatchDropped(command, records, holds)) {
     yield* leaveLine(gate, [place.key]);
-    // A repeat of a send that already made its run (a restart's carry-on): nothing new to tell.
-    if (records.runs.some((run) => run.userMessageId === command.messageId)) {
+    if (!threadAvailable(records.thread)) {
+      yield* Effect.logInfo("handoff not sent: its thread is archived or deleted", {
+        threadId: command.threadId,
+      });
+      return "dropped" as const;
+    }
+    // A repeat of a send that already made its run (a restart's carry-on, a second trigger):
+    // nothing new to tell.
+    if (records.runs.some(isThisSend)) {
       yield* Effect.logInfo("handoff already sent", {
         threadId: command.threadId,
         messageId: command.messageId,
@@ -221,10 +267,7 @@ export const dispatchHandoff = Effect.fn("HandoffDispatch.dispatch")(function* <
   // command's receipt and makes no new run, and the cancel already wrote the notice.
   if (
     records.runs.some(
-      (run) =>
-        run.userMessageId === command.messageId &&
-        run.status === "cancelled" &&
-        run.startedAt === null,
+      (run) => isThisSend(run) && run.status === "cancelled" && run.startedAt === null,
     )
   ) {
     yield* leaveLine(gate, [place.key]);
@@ -244,7 +287,57 @@ export const dispatchHandoff = Effect.fn("HandoffDispatch.dispatch")(function* <
   if (slot.type === "refuse")
     return { type: "waitsForSlot", detail: reasonHere(slot.refusal) } satisfies HandoffWaitsForSlot;
   const text = typeof command.text === "string" ? command.text : yield* command.text;
-  yield* orchestrator.dispatch({ ...command, text });
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const work = endWork
+    ? yield* endWork(
+        command.threadId,
+        latestStartedRun(records.runs)?.ordinal ?? 0,
+        readHandoffRecords(command.threadId).pipe(
+          Effect.map((now) => handoffDispatchDropped(command, now, holds)),
+          // Unread: the thread may have moved on, so the session stays.
+          Effect.orElseSucceed(() => true),
+          Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),
+        ),
+      ).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("handoff could not end the old session", {
+            threadId: command.threadId,
+            cause,
+          }).pipe(Effect.as("none" as const)),
+        ),
+      )
+    : ("none" as const);
+  if (work === "kept") {
+    return {
+      type: "refused",
+      detail: "The old session is at work again.",
+      endedWork: false,
+    } satisfies HandoffRefused;
+  }
+  const refusal = yield* orchestrator.dispatch({ ...command, text }).pipe(
+    // Upstream keeps a refusal under its command id and answers every repeat with it. A refused
+    // command made nothing, so a later try goes under an id of its own; the check above still
+    // allows one handoff for the source run.
+    Effect.catchTags({
+      OrchestratorCommandPreviouslyRejectedError: () =>
+        Effect.flatMap(DateTime.now, (now) =>
+          orchestrator.dispatch({
+            ...command,
+            text,
+            commandId: CommandId.make(`${command.commandId}:${DateTime.toEpochMillis(now)}`),
+          }),
+        ),
+    }),
+    Effect.as(null),
+    Effect.catch((error) => Effect.succeed(error)),
+  );
+  if (refusal !== null) {
+    return {
+      type: "refused",
+      detail: refusalDetail(refusal),
+      endedWork: work === "ended",
+    } satisfies HandoffRefused;
+  }
   // Events from here on wake the watch below; the check that follows sees all before.
   const sink = yield* Effect.serviceOption(EventSink.EventSinkV2);
   const afterSequence = Option.isNone(sink)
@@ -275,6 +368,18 @@ export const dispatchHandoff = Effect.fn("HandoffDispatch.dispatch")(function* <
   );
   return "sent" as const;
 }, Effect.uninterruptible);
+
+/**
+ * Sends a handoff message only to a quiet thread at its source run, with an agent slot when the
+ * server has a gate; uninterruptible between the send and the cancel. A text given as an effect is
+ * built only once the gate gave a slot. `holds`: the blockers that drop it (`handoffDispatchDropped`).
+ * `endWork`: ends the background work the old session still runs, before the send.
+ */
+export const dispatchHandoff = <E = never, R = never>(
+  command: HandoffSend<E, R>,
+  holds?: (blocker: HandoffBlocker) => boolean,
+  endWork?: EndBackgroundWork,
+) => oneSendAtATime(command.threadId, dispatchOne(command, holds, endWork));
 
 /** A handoff queued behind a capture is watched this long at most; then upstream's queue decides. */
 const HANDOFF_QUEUED_WATCH_LIMIT = Duration.hours(1);

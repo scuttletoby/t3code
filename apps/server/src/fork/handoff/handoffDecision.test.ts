@@ -5,10 +5,13 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   HANDOFF_IDLE_LEAD_MS,
+  HANDOFF_WRAP_UP_READ_BYTES,
   type HandoffBlocker,
   type HandoffFacts,
   handoffAtTurnEnd,
   handoffDecision,
+  handoffHardLine,
+  handoffSizeGuard,
 } from "./handoffDecision.ts";
 
 const NOW = 1_000_000_000;
@@ -56,9 +59,7 @@ describe("handoffDecision: when", () => {
   it.each<[string, HandoffBlocker]>([
     ["a queued or active run", { kind: "run-active" }],
     ["a pending approval or question", { kind: "request-pending" }],
-    ["a child result not yet delivered", { kind: "child-result-waiting" }],
     ["a fork or merge-back being applied", { kind: "fork-or-merge" }],
-    ["the session's own background work", { kind: "background-work", detail: "command X" }],
     ["an active goal", { kind: "goal-active" }],
   ])("waits at the backstop on %s, naming it for the chip", (_name, blocker) => {
     expect(handoffDecision(facts({ blockers: [blocker] }))).toEqual({
@@ -130,6 +131,110 @@ describe("handoffDecision: when", () => {
     expect(asked({ blockers: [{ kind: "run-active" }] })).toMatchObject({ kind: "wait" });
     // A person may hand off after a failed run; T3 never does unasked.
     expect(asked({ lastRun: { ...run, state: "failed" } })).toMatchObject({ kind: "handoff" });
+  });
+});
+
+// Issue 877: a role thread is seldom quiet, so a held size handoff grew until Claude compacted it.
+describe("handoffDecision: what a size handoff goes past", () => {
+  const background: HandoffBlocker = { kind: "background-work", detail: "command X" };
+  const landing: HandoffBlocker = { kind: "child-result-waiting" };
+  // Claude compacts at 167K; the 12K margin puts the hard line at 155K.
+  const line = { compactAtTokens: 167_000, refuseMarginTokens: 12_000 };
+
+  it("goes past a child result still landing, and names it", () => {
+    expect(handoffDecision(facts({ ...line, blockers: [landing] }))).toEqual({
+      kind: "handoff",
+      reason: "size",
+      ...IDS,
+      passed: [landing],
+    });
+  });
+
+  it("waits on the session's background work: below the hard line without end, from there until its limit", () => {
+    const at = (over: Partial<HandoffFacts>) =>
+      handoffDecision(facts({ ...line, blockers: [background], ...over }));
+    const untilMs = NOW + MINUTE;
+    const over = { backgroundUntilMs: NOW };
+    expect(at({ usedTokens: 154_999, ...over })).toEqual({ kind: "wait", blockers: [background] });
+    expect(at({ usedTokens: 155_000, backgroundUntilMs: untilMs })).toEqual({
+      kind: "wait",
+      blockers: [background],
+      untilMs,
+    });
+    expect(at({ usedTokens: 155_000, ...over })).toEqual({
+      kind: "handoff",
+      reason: "size",
+      ...IDS,
+      passed: [background],
+    });
+    // No compact point known, or a 0 margin: no hard line, so the limit alone bounds the wait.
+    for (const none of [{ compactAtTokens: undefined }, { refuseMarginTokens: 0 }]) {
+      expect(at({ ...none, backgroundUntilMs: untilMs })).toMatchObject({ kind: "wait", untilMs });
+      expect(at({ ...none, ...over })).toMatchObject({ kind: "handoff", passed: [background] });
+    }
+  });
+
+  it("still waits on a run, a request, a fork or merge and a goal, past the hard line too", () => {
+    const run: HandoffBlocker = { kind: "run-active" };
+    expect(
+      handoffDecision(
+        facts({
+          ...line,
+          usedTokens: 166_000,
+          blockers: [run, landing, background],
+          backgroundUntilMs: NOW,
+        }),
+      ),
+    ).toEqual({ kind: "wait", blockers: [run] });
+  });
+
+  it("goes past nothing at the idle trigger or when a person asks", () => {
+    const quietTimer = idle({ trigger: "idle-timer", cacheExpiresAtMs: NOW + 3 * MINUTE });
+    expect(handoffDecision({ ...quietTimer, blockers: [landing] })).toEqual({
+      kind: "skip",
+      reason: "busy",
+    });
+    expect(handoffDecision(facts({ trigger: "asked", blockers: [landing] }))).toEqual({
+      kind: "wait",
+      blockers: [landing],
+    });
+  });
+});
+
+describe("handoffSizeGuard: a tool call in a turn past the size backstop", () => {
+  const hardLine = handoffHardLine(167_000, 12_000);
+
+  it("puts the hard line the margin under the compact point; none without both", () => {
+    expect(hardLine).toBe(155_000);
+    expect(handoffHardLine(undefined, 12_000)).toBeUndefined();
+    expect(handoffHardLine(167_000, 0)).toBeUndefined();
+    // Settings and policies from before the field hold no margin: the default applies.
+    expect(handoffHardLine(167_000, undefined)).toBe(155_000);
+    expect(handoffHardLine(Number.NaN, 12_000)).toBeUndefined();
+  });
+
+  it("notes every call below the hard line, saying where refusal starts", () => {
+    expect(handoffSizeGuard({ usedTokens: 151_400, hardLine, tool: { name: "Bash" } })).toEqual({
+      kind: "note",
+      text: "Context 151K: finish this step, write your state and end the turn; the handoff runs at the turn end. From 155K tool calls are refused except Write and Edit of your own notes.",
+    });
+    // No hard line: the note only, never a refusal.
+    expect(
+      handoffSizeGuard({ usedTokens: 190_000, hardLine: undefined, tool: { name: "Bash" } }),
+    ).toMatchObject({ kind: "note" });
+  });
+
+  it("past the hard line refuses all but writing the agent's own state", () => {
+    const at = (name: string, readBytes?: number) =>
+      handoffSizeGuard({ usedTokens: 155_000, hardLine, tool: { name, readBytes } }).kind;
+    expect(at("Bash")).toBe("refuse");
+    expect(at("mcp__t3-code__delegate_task")).toBe("refuse");
+    expect(at("Write")).toBe("note");
+    expect(at("Edit")).toBe("note");
+    // A small read (Edit needs the file read first) runs; a big or unsized one does not.
+    expect(at("Read", HANDOFF_WRAP_UP_READ_BYTES)).toBe("note");
+    expect(at("Read", HANDOFF_WRAP_UP_READ_BYTES + 1)).toBe("refuse");
+    expect(at("Read")).toBe("refuse");
   });
 });
 

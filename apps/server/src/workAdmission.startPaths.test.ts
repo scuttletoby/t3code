@@ -84,6 +84,9 @@ describe("agent turn start paths stay behind the work gate", () => {
     [
       "ProviderSessionManagerV2",
       [
+        // Fork: only reads `get` and calls `releaseUnlessBusy` on the old session of a thread that
+        // hands off; never starts a session or a turn.
+        "fork/handoff/handoffEndWork.ts",
         // Fork: only reads `isLive`/`get` and calls `releaseUnlessBusy` on a finished delegated
         // child's idle session; never starts a session or a turn.
         "fork/stopFinishedChildren.ts",

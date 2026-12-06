@@ -328,8 +328,10 @@ applied, the session itself still runs background agents or commands, or the ses
 active. Running T3 child tasks never count: their results arrive in the new session.
 
 At the size backstop, a thread that is not quiet waits: the service reads it again each time the
-thread changes, and hands off as soon as it is quiet (unless a newer run finished meanwhile). In the
-idle window it does not wait: the next turn end starts over.
+thread changes, and hands off as soon as it is quiet (unless a newer run finished meanwhile). A
+child's result on its way does not hold a size handoff: it arrives in the same thread. In the
+idle window it does not wait: the next turn end starts over. Background work holds a size handoff only
+for a time [past the hard line](#past-the-hard-line).
 
 The service decides from what it read, but something else can land before the handoff does. So it
 checks twice more around the send:
@@ -362,13 +364,44 @@ checks twice more around the send:
 - **Never silent.** A handoff (or write turn) that is dropped right before or cancelled right after
   logs a warning and writes a `system_notice` "Handoff not sent" on the thread (on the cancelled
   run, or on the thread's latest run for a drop), which the thread and `t3_thread_read` show. Its
-  id is fixed per handoff message, so a repeat replaces it.
+  id is fixed per handoff message, so a repeat replaces it. A repeat of a handoff that already went
+  out, and one whose thread was archived or deleted meanwhile, is only logged.
+- **One at a time.** A thread's sends run one after the other, each from its check to its dispatch, so
+  two triggers at once make one handoff, also after a refusal (each try then has a command id of its
+  own). No wait between two tries holds the others up.
 
 A message from the person or a child result that lands first always wins, and nothing of theirs is
 lost. The send and the cancel are one step that a late event or a shutdown cannot cut in half. One
 narrow case remains: if that message's whole run ends between the send and the cancel, the handoff
 runs after it. Nothing is lost then either, but the handoff's text does not include that
 last turn; the new session can read it in the thread.
+
+### Past the hard line
+
+The hard line is `refuseMarginTokens` under Claude's auto-compact point. Past it, a turn whose end
+hands off for size has its tool calls refused, so it ends before Claude compacts it. The exceptions go
+by tool name, not by path: `Write`, `Edit`, `MultiEdit`, `NotebookEdit` and `TodoWrite` run on any
+file, and so does a `Read` of a file up to 16 KB. They are meant for the agent's notes, but T3 does
+not check that. If T3 cannot read the thread for this check, it refuses only where its last read of
+the same session said the turn end hands off.
+
+Background work of the session (its own agents, commands and monitors) ends with the session, so the
+handoff waits for it there too, but not forever, because the turn was cut short and nothing else
+moves the thread on:
+
+- An agent, or a command the agent said it waits for, gets 30 minutes. Any other command or monitor
+  gets 10, as it is often a dev server. The time counts for each task from when the handoff first
+  waited for it, and a later turn does not restart it.
+- Then T3 ends the old session with the work that is left and sends the handoff, which names that
+  work. A provider whose one process serves several threads keeps its process.
+- Below the hard line the handoff waits for as long as the work runs. With no known compact point, or
+  a margin of 0, there is no line and the time limits apply from the size backstop on.
+
+When the orchestrator refuses a send (the session can have work T3 has no row for, such as a wakeup
+it set itself), the service tries again each minute. After 30 minutes a size handoff ends that work
+too; one that is still refused leaves a "Handoff not sent" notice on the thread. An agent's
+`handoff_now` on a thread at the size backstop is a size handoff here too. A read of the thread that
+fails is tried again each minute as well, for 30 tries.
 
 ## The message
 
@@ -474,6 +507,12 @@ The new session's first message has these parts:
        latest run: a late update of the source run (a child settling, say), or a restart while
        it runs, starts a new loop, and that loop carries the write turn on to its handoff, with the
        same ids. A write turn that did not stop even after T3's stop sends its handoff when it ends.
+       A restart after the write turn ended but before its handoff went out (it waited for a slot or
+       for background work, or was refused) is found at the start: a thread whose last run is still
+       that write turn goes on to its handoff if the write turn ended within 24 hours. An older one, up
+       to a week, gets one "Handoff not sent" notice instead. A thread that is archived, moved on to a
+       newer run, or is settled and was last touched over an hour before the start is left alone. The
+       handoff then does not name background work T3 ended just before the restart.
        A restart that cuts the write turn short ends it `cancelled`, and upstream continues it in a
        new run (`restartContinuationOfRunId`, with upstream's own "continue" prompt; a
        continuation that fails before it starts is continued again, up to 3 in a row). T3 takes
@@ -568,7 +607,8 @@ model](#the-new-sessions-model)). The message says when no effort is set.
   active thread with handoff on whose last turn completed less than an hour before (no prompt cache lasts
   longer): as the idle timer, not as a turn end, so it sleeps to the window, hands off at a quiet thread
   while the cache is warm, and skips a cold one. A size backstop's handoff, or a wait on a busy thread, that
-  a restart cut short waits for the next turn end. A thread with a loop by then (a turn end, a press,
+  a restart cut short waits for the next turn end, except past the hard line: that turn's end decides
+  again at the start (the session's background work ended with the server). A thread with a loop by then (a turn end, a press,
   an agent's `handoff_now`) keeps it, and a press or a `handoff_now` after the start takes the re-set
   idle timer's place. A crash between the send and the cancel leaves a queued handoff queued; it runs
   after the newer run.
