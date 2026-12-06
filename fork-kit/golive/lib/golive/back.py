@@ -26,13 +26,13 @@ its own rerun follows it: W1, and the other of W2 and W3, are not run behind it.
 same way, with nothing unfinished since, finds the build that back verified running and does nothing. `t3-golive
 back` lists the ways by the same rule its `--way` goes by (possible, _follow).
 """
-import functools, http.client, json, os, re, sys, urllib.error, urllib.request
+import functools, json, os, re, sys
 
 from golive import check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter, strays
 from golive.config import EXACT_VERSION
 from golive.keptruntime import installed_t3
 
-UPDATE_TIMEOUT, HTTP_TIMEOUT, MB = 900, 5, 1024 * 1024
+UPDATE_TIMEOUT, MB = 900, 1024 * 1024
 T3_STUB = None  # tests only: a program run in place of any t3 the kit runs
 FOLLOWS = ('back', 'switch')
 _FORK = live.FORK_BUILD
@@ -233,7 +233,7 @@ def went_forward(cfg, adapter, run):
         found = strays.find(cfg.home)
         if found:
             return None, strays.problem(found)
-        ok, said = _http(cfg, server)
+        ok, said = live.http_answers(server)
         if not ok:
             return None, said
         report, why = live_report(cfg, adapter)  # steady: service state, nothing pending, no markers, unchanged
@@ -778,20 +778,6 @@ def _d(value):
     return value if isinstance(value, dict) else {}
 
 
-def _http(cfg, server):
-    """Asks this machine only (127.0.0.1 and the port the server recorded), whatever host its origin names."""
-    url = f'http://127.0.0.1:{int(server["port"])}/'
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never through a proxy
-    try:
-        with opener.open(url, timeout=HTTP_TIMEOUT) as r:
-            code = r.status
-    except urllib.error.HTTPError as e:
-        code = e.code  # an answer all the same (a login page, say)
-    except (OSError, ValueError, http.client.HTTPException) as e:
-        return False, f'{url} does not answer: {e}'
-    return True, f'{url} answers (HTTP {code})'
-
-
 def _links(cfg, expected, add, notes):
     """The launchers upstream recorded (runtime/launchers): each link must lead to the expected build."""
     try:
@@ -927,7 +913,7 @@ def _status(cfg, adapter, add, notes, seen):
     seen['server'] = server
     add('live server', server['version'] == expected, f't3 {server["version"]}, pid {server["pid"]}, port '
         f'{server["port"]}' + (f'; expected t3 {expected}' if server['version'] != expected else ''))
-    add('http', *_http(cfg, server))
+    add('http', *live.http_answers(server))
     _links(cfg, expected, add, notes)
     _report(cfg, adapter, add, notes, runs)
     return 'up'

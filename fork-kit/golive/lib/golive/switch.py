@@ -22,7 +22,7 @@ which gives a stop time to put T3 back; the `t3` children die with the run (live
 
 Every change is made inside a journalled step (journal.py); the refusals all come first.
 """
-import datetime, hashlib, json, math, os, re, shutil, signal, sys, time, urllib.error, urllib.request
+import datetime, hashlib, json, math, os, re, shutil, signal, sys, time
 
 from golive import back as back_mod, check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter, \
     prune
@@ -173,20 +173,6 @@ def _repoint(run, home, version):
     return moved
 
 
-def answers(port):
-    """True when something answers HTTP on 127.0.0.1:<port> (any status)."""
-    if type(port) is not int:
-        return False
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        opener.open(f'http://127.0.0.1:{port}/', timeout=5).close()
-    except urllib.error.HTTPError:
-        return True
-    except (OSError, ValueError):
-        return False
-    return True
-
-
 def _identity(cfg, archive, sha):
     """[] when the home's runtime of the target holds exactly the staged archive the rehearsal ran (sha), and
     upstream's .install-complete; else what differs."""
@@ -243,8 +229,8 @@ def _look(cfg, adapter, version, before, binary, build=None):
     if active != version or pending:
         said.append(f'the service state names t3 {active}{" with an update pending" if pending else ""}')
     said += [f'marker {m}' for m in live.markers(cfg.home)]
-    if not answers(server['port']):
-        said.append(f'nothing answers HTTP on port {server["port"]}')
+    ok, http = live.http_answers(server)
+    said += [] if ok else [f'no HTTP answer: {http}']
     want = os.path.realpath(os.path.join(cfg.home, 'runtime', 'versions', version, 't3'))
     said += [f'the t3 link {p} points at {os.path.realpath(p)}' for p in launchers(cfg.home)
              if os.path.realpath(p) != want]
@@ -652,6 +638,9 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
     failed = (failed or features_changed(cfg, p['binary'], server, p['features'])
               or check_mod.server_changed(cfg, adapter, server) or coldcopy._home_problem(cfg)
               or check_mod.clients_problem(cfg, server, p.get('sshClientsOk'), lambda *_: True))
+    if failed is None:  # check asked too, but the wait for quiet may have been long (a VPN address can go)
+        ok, http = live.http_answers(server)
+        failed = None if ok else f'no HTTP answer, so the new build could not be verified: {http}'
     if failed is None and not coldcopy._guard_alive(adapter, unit):
         failed = f'the guard {unit} is not running any more'
     if failed is None and stops.got:
