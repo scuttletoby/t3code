@@ -108,14 +108,19 @@ and `keepOn` are described in [Heads](#heads-every-trusted-head-gets-a-run) and 
   ```
 
   Each value is one `auth` of the two kinds above, with the same checks (a token file of this user with mode 600;
-  root's `gh-as`); owner names match without case, at most 20. `auth` stays required and is the login of every
-  other owner, so a config without `authByOwner`, or with `{}`, works as before. Two owners with the same token
-  file share one login and its budget. The status file (`auth` of each entry; `auth` of each repository in
+  root's `gh-as`); owner names match without case, at most 20, and an owner given twice (in any case) refuses the
+  config. `auth` stays required and is the login of every other owner, so a config without `authByOwner`, or with
+  `{}`, works as before (but for a refused token, below). Two owners with the same token file share one login and
+  its budget. The status file (`auth` of each entry; `auth` of each repository in
   `keep-on-status.json`) and `schedule-kick check` name the login each entry uses, by kind and where it comes from
   (`tokenFile (authByOwner ORG)`, `ghAs (auth)`), never a token. `check` also warns of an owner no repository uses.
   One owner's token failing (revoked, no access: HTTP 401 or 404) is that owner's entries' error: they wait as for
   any error and the other owners' entries still run. A rate limit or a low budget of any login pauses every entry,
-  as with one login (a refused token's answer carries no login's budget and pauses nothing).
+  as with one login. That is right for fine-grained tokens, whose budget GitHub counts per user (two tokens of one
+  user share it anyway); with two `gh-as` app logins, whose budgets are apart, one login running low holds the other
+  owner's entries up to an hour. A refused token's answer (HTTP 401) carries no login's budget and pauses nothing,
+  with one login too: before `authByOwner` a revoked token paused the tick after its first call; now each entry
+  calls once, shows the error and waits on its own (5 minutes, doubling, at most an hour).
 
   Why one login per owner rather than an `auth` on each entry: the token's owner is what decides which token a
   repository needs, so the owner is the key. One line per owner covers its `entries`, `heads` and `keepOn` alike,

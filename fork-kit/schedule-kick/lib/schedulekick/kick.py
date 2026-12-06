@@ -242,6 +242,14 @@ def _auth(raw, where='auth'):
     return ('ghAs', gh_as_path(path, where))
 
 
+class _Object(dict):
+    """A JSON object that keeps its pairs as written: json.loads keeps only the last of a key given twice."""
+
+    def __init__(self, pairs):
+        super().__init__(pairs)
+        self.pairs = pairs
+
+
 def _auth_by_owner(raw):
     """authByOwner: {"OWNER": auth} -> {lower-case owner: (OWNER, kind, path)}, each login checked as `auth` is."""
     if raw is None:
@@ -250,7 +258,7 @@ def _auth_by_owner(raw):
         raise ConfigError(f'authByOwner must be an object of at most {MAX_AUTH_BY_OWNER} owners, each '
                           '{"OWNER": {"tokenFile": ...} or {"ghAs": ...}}')
     out = {}
-    for owner, auth in raw.items():
+    for owner, auth in getattr(raw, 'pairs', raw.items()):
         if not OWNER_RE.match(owner):
             raise ConfigError(f'authByOwner: {owner!r} is not a GitHub owner name')
         if owner.lower() in out:
@@ -395,7 +403,7 @@ def load_config(path):
     if len(data) > MAX_CONFIG_BYTES:
         raise ConfigError(f'{path}: larger than {MAX_CONFIG_BYTES} bytes')
     try:
-        raw = json.loads(data)
+        raw = json.loads(data, object_pairs_hook=_Object)
     except ValueError as e:
         raise ConfigError(f'{path}: not JSON ({e})') from None
     if not isinstance(raw, dict):
@@ -455,7 +463,8 @@ class ByOwner:
 
     remaining, reset = _budget('remaining'), _budget('reset')
     graphql_remaining, graphql_reset = _budget('graphql_remaining'), _budget('graphql_reset')
-    runs_since, run, dispatch = _routed('runs_since'), _routed('run'), _routed('dispatch')
+    runs_since, dispatch = _routed('runs_since'), _routed('dispatch')     # no `run`: nothing calls it here, and
+    # routed to a gh-as login it would reach GhAsApi.run, the subprocess runner, with the repository as the program
     graphql, workflows, enable = _routed('graphql'), _routed('workflows'), _routed('enable')
 
     def __init__(self, cfg, login=_login):
