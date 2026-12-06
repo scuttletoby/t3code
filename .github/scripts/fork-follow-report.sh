@@ -10,7 +10,8 @@
 # Environment (from the run): REPOSITORY, SERIES_BRANCH, RUN_URL, ACTION, GUARD_RESULT,
 # GUARD_ATTEMPT (the run attempt the guard passed in), RUN_ATTEMPT, PLAN_RESULT, RELEASE_RESULT,
 # ADVANCE_RESULT, BASE_TAG, PREVIOUS_TAG, PREVIOUS_HEAD, CANDIDATE, RELEASED_TAG, UPSTREAM_TAG (the
-# newer upstream tag the plan chose before it rebased, also when it then stopped), DROPPED, DISABLED,
+# newer upstream tag the plan step stopped on; empty when it did not stop) and UPSTREAM_COMMIT (its
+# commit), DROPPED, DISABLED,
 # CANCELLED, FINISHED, UNREGISTERED, UNREGISTERED_OLD (from the workflow sweeps), SWEEP_RESULT,
 # REPORTS (directory of the jobs' reason files), ORIGIN (git URL of this fork, default GitHub).
 # Summary to $GITHUB_STEP_SUMMARY, else stdout.
@@ -81,10 +82,14 @@ if refs="$(git ls-remote "$ORIGIN" "refs/heads/$SERIES_BRANCH" refs/heads/fork-f
   kept="$(awk '$2 ~ "^refs/fork-follow/upstream/" { print $2 " at `" substr($1, 1, 12) "`" }' <<< "$refs" | sort -V \
     | sed 's/^[^ ]*/`&`/' | paste -sd, - | sed 's/,/, /g')"
   upstream_ref="refs/fork-follow/upstream/${UPSTREAM_TAG:-}"
-  if [[ -n "${UPSTREAM_TAG:-}" && "${PLAN_RESULT:-}" != success ]]; then
-    if [[ -n "$(at "$upstream_ref")" ]]; then
+  upstream_now="$(at "$upstream_ref")"
+  # Only a plan that stopped (no action written) leaves a rebase by hand; a later failed step does not.
+  if [[ -n "${UPSTREAM_TAG:-}" && "${PLAN_RESULT:-}" != success && -z "$ACTION" ]]; then
+    if [[ -n "$upstream_now" && ( -z "${UPSTREAM_COMMIT:-}" || "$upstream_now" == "${UPSTREAM_COMMIT:-}" ) ]]; then
       row "Upstream commit of $UPSTREAM_TAG, kept for a rebase by hand" \
-        "\`$upstream_ref\` at $(short "$(at "$upstream_ref")"): fetch it before pushing the rebased series"
+        "\`$upstream_ref\` at $(short "$upstream_now"): fetch it before pushing the rebased series"
+    elif [[ -n "$upstream_now" ]]; then
+      row "**Upstream commit of $UPSTREAM_TAG not kept**" "\`$upstream_ref\` holds $(short "$upstream_now"), not $(short "$UPSTREAM_COMMIT") (upstream moved the tag?), and is never moved; fetching it does not keep the push small"
     elif [[ -n "$kept" ]]; then
       row "**Upstream commit of $UPSTREAM_TAG not kept**" "only other ones: $kept; a push of the series rebased onto $UPSTREAM_TAG sends the upstream commits after them too"
     else

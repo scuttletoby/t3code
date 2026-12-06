@@ -396,6 +396,8 @@ change, or a fork line beyond the seams, it stops and opens one issue. Then:
    own commits, not every upstream commit since the old base (one nightly can be too big for a
    guarded push). It is not a branch, so no workflow or pull request can use it; a clean follow
    deletes the ones the series contains, and at most 3 are kept.
+   If that ref is gone (only the newest 3 are kept), fetch the newest kept
+   `refs/fork-follow/upstream/*` instead: a newer nightly contains yours, so the push stays small.
 
 ### The follow config: `.github/fork-follow.json`
 

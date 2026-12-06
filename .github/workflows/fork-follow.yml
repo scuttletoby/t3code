@@ -207,7 +207,9 @@ jobs:
       dropped: ${{ steps.plan.outputs.dropped }}
       own_workflows: ${{ steps.plan.outputs.own_workflows }}
       new_workflows: ${{ steps.plan.outputs.new_workflows }}
-      upstream_tag: ${{ steps.plan.outputs.upstream_tag }}
+      # Only when the plan step stopped: a later failed step leaves no rebase by hand to report.
+      upstream_tag: ${{ steps.plan.outcome == 'failure' && steps.plan.outputs.upstream_tag || '' }}
+      upstream_commit: ${{ steps.plan.outcome == 'failure' && steps.plan.outputs.upstream_commit || '' }}
       disabled: ${{ steps.sweep_plan.outputs.disabled }},${{ steps.sweep_push.outputs.disabled }}
       cancelled: ${{ steps.sweep_push.outputs.cancelled }}
     steps:
@@ -675,6 +677,7 @@ jobs:
           CANDIDATE: ${{ needs.plan.outputs.candidate }}
           RELEASED_TAG: ${{ needs.plan.outputs.released_tag }}
           UPSTREAM_TAG: ${{ needs.plan.outputs.upstream_tag }}
+          UPSTREAM_COMMIT: ${{ needs.plan.outputs.upstream_commit }}
           DROPPED: ${{ needs.plan.outputs.dropped }}
           DISABLED: ${{ needs.plan.outputs.disabled }},${{ needs.advance.outputs.disabled }},${{ steps.sweep.outputs.disabled }}
           CANCELLED: ${{ needs.plan.outputs.cancelled }},${{ needs.advance.outputs.cancelled }},${{ steps.sweep.outputs.cancelled }}

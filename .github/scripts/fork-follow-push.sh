@@ -79,8 +79,9 @@ with_token() {
   export GIT_TERMINAL_PROMPT=0
 }
 
-remote_ref() { # prints the remote's commit for a ref, or nothing; fails if the remote cannot be read
-  git ls-remote "$PUSH_URL" "$1" 2> "$err" | cut -f1
+remote_ref() { # prints the remote's commit for exactly this ref, or nothing; fails if the remote cannot be read
+  # ls-remote matches a pattern against the end of each name (refs/heads/x/<ref> too): keep the exact one.
+  git ls-remote "$PUSH_URL" "$1" 2> "$err" | awk -v r="$1" '$2 == r { print $1 }'
 }
 
 cmd_check() {
@@ -116,12 +117,14 @@ prune_upstream_refs() { # prune_upstream_refs contained|bound [TAG]: see cleanup
   local mode="$1" keep_ref="$UPSTREAM_REF_PREFIX${2:-}" refs sha ref i limit="$UPSTREAM_REFS_KEEP"
   local -a others=()
   [[ -z "${2:-}" ]] || limit=$((limit - 1)) # TAG's ref is one of the kept
-  if ! refs="$(git ls-remote "$PUSH_URL" "${UPSTREAM_REF_PREFIX}*" 2> "$err")"; then
+  if ! refs="$(git ls-remote --refs "$PUSH_URL" "${UPSTREAM_REF_PREFIX}*" 2> "$err")"; then
     echo "::warning::Could not read the kept upstream commits ($UPSTREAM_REF_PREFIX*); none deleted."
     return 0
   fi
   while read -r sha ref; do
     [[ -n "$ref" && "$ref" != "$keep_ref" ]] || continue
+    # ls-remote matches by suffix: a branch or tag named like keep/refs/fork-follow/upstream/x is not ours.
+    [[ "$ref" == "$UPSTREAM_REF_PREFIX"* ]] || continue
     # Only a commit the series has: one this checkout does not know is kept.
     if [[ "$mode" == contained ]] && git merge-base --is-ancestor "$sha" HEAD 2> /dev/null; then
       delete_upstream_ref "$ref" "$sha" "the series contains it"
@@ -140,8 +143,8 @@ prune_upstream_refs() { # prune_upstream_refs contained|bound [TAG]: see cleanup
 not_kept() { # not_kept TAG SHA REASON: the refusal of cmd_upstream, naming any older kept commit
   local older
   # Best effort, and never a silent exit (set -e, pipefail): the refusal below is what matters.
-  older="$(git ls-remote "$PUSH_URL" "${UPSTREAM_REF_PREFIX}*" 2> /dev/null \
-    | awk -v own="$UPSTREAM_REF_PREFIX$1" '$2 != own { print "`" $2 "`" }' | sort -V | paste -sd, - | sed 's/,/, /g')" \
+  older="$(git ls-remote --refs "$PUSH_URL" "${UPSTREAM_REF_PREFIX}*" 2> /dev/null \
+    | awk -v own="$UPSTREAM_REF_PREFIX$1" -v pfx="$UPSTREAM_REF_PREFIX" 'index($2, pfx) == 1 && $2 != own { print "`" $2 "`" }' | sort -V | paste -sd, - | sed 's/,/, /g')" \
     || older=""
   if [[ -n "$older" ]]; then
     older="**Only other upstream commits are kept**: $older. Fetching one that $1 contains still keeps the push from sending the upstream commits up to it."
