@@ -208,10 +208,9 @@ def leak_cases(bash):
     from agent_guards import leak
     settings = config.load('leakGuard')[0]
     pats = leak.load(settings['patternsFile'])
-    # a repo the guard checks: the first of leakGuard.repos with its globs filled in (none: every repo is checked)
-    first = next((r for r in settings.get('repos') or []
-                  if isinstance(r, str) and re.fullmatch(r'[\w.*?\[\]-]+/[\w.*?\[\]-]+', r)), 'example/example')
-    repo = re.sub(r'\[[!^]?([^]])[^]]*\]|[*?]', lambda m: m.group(1) or 'x', first)
+    # a repo the guard reads: one not in leakGuard.privateRepos
+    private = {r.lower() for r in settings.get('privateRepos') or [] if isinstance(r, str)}
+    repo = next(r for r in (f'example/leak-guard-check{i or ""}' for i in range(len(private) + 1)) if r not in private)
     out = [('leak-guard', 'PreToolUse', 'a comment with nothing personal',
             bash(f"gh issue comment 1 -R {repo} --body 'agent-guards check'"),
             'refused' if pats.problem else 'passed', None)]
