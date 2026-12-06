@@ -21,10 +21,10 @@ import { isActiveRun } from "../../orchestration-v2/CommandPolicy.ts";
 import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
-import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
 import * as SlotGate from "../../slots/SlotGate.ts";
 import { admitSend, leaveLine, reasonHere } from "../agentSlotRoutes.ts";
 import type { HandoffBlocker } from "./handoffDecision.ts";
+import type { EndBackgroundWork } from "./handoffEndWork.ts";
 import {
   type HandoffRecords,
   handoffBlockers,
@@ -190,55 +190,6 @@ export const handoffPlace = (commandId: string): SlotGate.SlotPlace => ({
   key: `handoff:${commandId}`,
 });
 
-const OLD_SESSION_ENDED = "Handed off to a fresh session; its wait for background work was over.";
-
-/**
- * Ends the old session with the background work it still runs, as upstream's Stop does: the
- * orchestrator refuses a fresh start beside such a session. `kept`: a turn began on it, or the thread
- * moved on, checked in one step with the removal. A session without such work, or a process shared
- * with other threads (never refused), is left as it is.
- */
-const endBackgroundWork = Effect.fn("HandoffDispatch.endBackgroundWork")(function* (
-  threadId: ThreadId,
-  movedOn: Effect.Effect<boolean>,
-) {
-  const sessions = yield* Effect.serviceOption(ProviderSessionManager.ProviderSessionManagerV2);
-  if (Option.isNone(sessions)) return "none" as const;
-  const projections = yield* ProjectionStore.ProjectionStoreV2;
-  const { thread, runs, providerSessions, providerThreads } = yield* projections.getThreadRecords(
-    threadId,
-    ["runs", "providerSessions", "providerThreads"],
-  );
-  const active = providerThreads.find((one) => one.id === thread.activeProviderThreadId);
-  const session = providerSessions.find(
-    (one) =>
-      one.id === active?.providerSessionId &&
-      !one.capabilities.sessions.supportsMultipleProviderThreadsPerSession,
-  );
-  if (active === undefined || session === undefined) return "none" as const;
-  const runtime = yield* sessions.value
-    .get(session.id)
-    .pipe(Effect.orElseSucceed(() => Option.none()));
-  const pending = Option.isSome(runtime) ? runtime.value.hasPendingBackgroundWork : undefined;
-  if (pending === undefined) return "none" as const;
-  // As the orchestrator's own check: a failed probe cannot confirm that the work ended.
-  if (!(yield* pending.pipe(Effect.catchCause(() => Effect.succeed(true))))) return "none" as const;
-  const released = yield* sessions.value.releaseUnlessBusy({
-    providerSessionId: session.id,
-    ownProviderThreadIds: [active.id],
-    throughRunOrdinal: latestStartedRun(runs)?.ordinal ?? 0,
-    keepIf: movedOn,
-    reason: "manual_shutdown",
-    detail: OLD_SESSION_ENDED,
-  });
-  if (!released) return "kept" as const;
-  yield* Effect.logInfo("handoff ended the old session with its background work", {
-    threadId,
-    providerSessionId: session.id,
-  });
-  return "ended" as const;
-});
-
 /** Why the orchestrator refused, in its own words for a person where it has them. */
 const refusalDetail = (error: Orchestrator.OrchestratorV2Error) =>
   "cause" in error && typeof error.cause === "string" ? error.cause : error.message;
@@ -247,7 +198,7 @@ const refusalDetail = (error: Orchestrator.OrchestratorV2Error) =>
  * Sends a handoff message only to a quiet thread at its source run, with an agent slot when the
  * server has a gate; uninterruptible between the send and the cancel. A text given as an effect is
  * built only once the gate gave a slot. `holds`: the blockers that drop it (`handoffDispatchDropped`).
- * `endsWork`: background work the old session still runs is ended first (`endBackgroundWork`).
+ * `endWork`: ends the background work the old session still runs, before the send.
  */
 export const dispatchHandoff = Effect.fn("HandoffDispatch.dispatch")(function* <
   E = never,
@@ -257,7 +208,7 @@ export const dispatchHandoff = Effect.fn("HandoffDispatch.dispatch")(function* <
     readonly text: string | Effect.Effect<string, E, R>;
   },
   holds?: (blocker: HandoffBlocker) => boolean,
-  endsWork = false,
+  endWork?: EndBackgroundWork,
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
@@ -312,8 +263,8 @@ export const dispatchHandoff = Effect.fn("HandoffDispatch.dispatch")(function* <
     return { type: "waitsForSlot", detail: reasonHere(slot.refusal) } satisfies HandoffWaitsForSlot;
   const text = typeof command.text === "string" ? command.text : yield* command.text;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
-  const work = endsWork
-    ? yield* endBackgroundWork(
+  const work = endWork
+    ? yield* endWork(
         command.threadId,
         readHandoffRecords(command.threadId).pipe(
           Effect.map((now) => handoffDispatchDropped(command, now, holds)),

@@ -39,7 +39,6 @@ import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
-import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
 import * as RuntimeLayer from "../../orchestration-v2/runtimeLayer.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import { continuationStartRetryDelayMs } from "../../orchestration-v2/RestartBackgroundNote.ts";
@@ -104,6 +103,7 @@ import {
   noticeHandoffNotSent,
   readHandoffRecords,
 } from "./handoffDispatch.ts";
+import { makeEndBackgroundWork } from "./handoffEndWork.ts";
 import {
   backgroundWaits,
   HANDOFF_AGENT_WAIT_MS,
@@ -169,7 +169,7 @@ export const HANDOFF_LISTS_READ_LIMIT = Duration.seconds(2);
 export const HANDOFF_SLOT_RETRY = Duration.seconds(5);
 
 /** A send the orchestrator refused is tried again after this, for `HANDOFF_AGENT_WAIT_MS` in all. */
-export const HANDOFF_REFUSED_RETRY = Duration.minutes(1);
+const HANDOFF_REFUSED_RETRY = Duration.minutes(1);
 
 /**
  * A write turn not ended this long after it was requested (the idle window the agent source starts
@@ -305,7 +305,7 @@ export const make = Effect.gen(function* () {
   const eventSink = yield* Effect.serviceOption(EventSink.EventSinkV2);
   const idAllocator = yield* Effect.serviceOption(IdAllocator.IdAllocatorV2);
   // Ends an old session whose background work a size handoff no longer waits for.
-  const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const endWork = yield* makeEndBackgroundWork;
   const waits = yield* Effect.serviceOption(Waits);
   const scheduled = yield* Effect.serviceOption(ScheduledTaskService.ScheduledTaskService);
   // One per waiting thread; any event of that thread completes it, so the wait reads again.
@@ -317,7 +317,6 @@ export const make = Effect.gen(function* () {
     effect.pipe(
       Effect.provideService(Orchestrator.OrchestratorV2, orchestrator),
       Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),
-      Effect.provideService(ProviderSessionManager.ProviderSessionManagerV2, sessions),
       (provided) =>
         Option.isSome(gate)
           ? Effect.provideService(provided, SlotGate.SlotGate, gate.value)
@@ -1153,7 +1152,7 @@ export const make = Effect.gen(function* () {
           dispatchMode: { type: "start_immediately" },
         },
         sized?.holds,
-        endsWork,
+        endsWork ? endWork : undefined,
       ),
     );
     if (wasRefused(outcome) && outcome.endedWork) {

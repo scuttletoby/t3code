@@ -46,6 +46,7 @@ import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionM
 import * as ProviderReplayHarness from "../../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import { dispatchHandoff, type HandoffDispatchCommand } from "./handoffDispatch.ts";
 import { HANDOFF_LOUD_SUFFIX, handoffWriteIds } from "./handoffFacts.ts";
+import { makeEndBackgroundWork } from "./handoffEndWork.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "gpt-5.1-codex" };
@@ -745,6 +746,7 @@ it.effect.each(["the work ends by itself", "its wait is over"] as const)(
           ],
         });
         const old = before.providerSessions[0]!.id;
+        const endWork = yield* makeEndBackgroundWork;
         const handoff = { ...handoffCommand(threadId, first.id), modelSelection: selection };
         const refused = yield* dispatchHandoff(handoff);
         assert.deepInclude(refused, { type: "refused", endedWork: false });
@@ -757,7 +759,11 @@ it.effect.each(["the work ends by itself", "its wait is over"] as const)(
         // handoff must still land afterwards.
         if (then === "the work ends by itself") work.running = false;
         assert.equal(
-          yield* dispatchHandoff(handoff, undefined, then === "its wait is over"),
+          yield* dispatchHandoff(
+            handoff,
+            undefined,
+            then === "its wait is over" ? endWork : undefined,
+          ),
           "sent",
         );
         assert.equal(yield* sessions.isLive(old), then === "the work ends by itself");
