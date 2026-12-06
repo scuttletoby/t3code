@@ -4564,9 +4564,7 @@ MUTATIONS = {
         "                backoff = self.waiting_on(it['id'], name)\n",
         "                backoff = self.waiting_on(it['id'], 'local') or self.waiting_on(it['id'], 'north')\n",
         'Caps.test_an_offline_machine_does_not_hold_back_a_free_one'),
-    'token file mode': (
-        "                if mode & 0o077:\n", "                if False:\n",
-        'Caps.test_the_token_file_must_be_private'),
+    # 'token file mode': the token file is read by fork-kit/common/t3_api.py, tested in common/tests/t3_api.test.py
     'settled parent stops only its items': (
         "            hold = self.parent_hold(self.parent_of(it))\n", "            hold = None\n",
         'Caps.test_each_item_starts_under_its_own_parent_and_a_settled_or_gone_one_stops_only_its_items'),
