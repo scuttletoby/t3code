@@ -14,6 +14,7 @@ const unitSetup = [
 ];
 
 const reactTests = [
+  "src/fork/assistantLook/assistantLookRedraw.test.tsx", // Fork (assistant look): first, away from upstream's additions
   "src/features/browser/LocalPreviewRouteScreen.test.tsx",
   "src/features/settings/ReadAloudSection.test.tsx",
   "src/features/threads/ThreadGuestShareSheet.test.tsx",
@@ -68,7 +69,6 @@ const reactTests = [
   "src/features/devices/device-stream.browser.test.ts",
   "src/features/keyboard/keyboardControllerState.test.tsx",
   "src/widgets/SubscriptionUsageCoordinator.test.tsx",
-  "src/fork/assistantLook/assistantLookRedraw.test.tsx", // Fork (assistant look)
 ];
 
 const sourceRoot = `${normalizePath(NodeURL.fileURLToPath(new URL("./src", import.meta.url)))}/`;
