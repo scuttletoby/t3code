@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "command": [
+    "/usr/bin/pnpm",
+    "exec",
+    "next",
+    "dev",
+    "--hostname",
+    "127.0.0.1",
+    "--port",
+    "{port}"
+  ],
+  "ports": { "from": 4100, "to": 4109 },
+  "envFile": "/home/t3/.config/playtest-web/example.env",
+  "targets": ["web"],
+  "leaseMinutes": 30,
+  "readySeconds": 90
+}

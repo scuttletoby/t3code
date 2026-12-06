@@ -1,0 +1,52 @@
+#!/usr/bin/python3 -IB
+"""playtest-web-install: install, uninstall or check the playtest-web kit, as root (fork-kit/playtest-web/README.md).
+
+  playtest-web-install install --source KIT_FOLDER --sha RELEASE_SHA
+  playtest-web-install uninstall
+  playtest-web-install self-check
+
+install copies bin/playtest-web, sbin/playtest-web-install, lib/playtestweb/, README.md, project.example.json and
+fork-kit/common/{kit_install,machine_file}.py of one release into /usr/local/libexec/playtest-web/versions/<sha>/
+(with MANIFEST.sha256), checks the copy (every module imports, `playtest-web --help`), switches the link `current` to
+it and links /usr/local/bin/playtest-web and /usr/local/sbin/playtest-web-install to it. It writes no project file:
+the owner writes /etc/fork-kit/playtest-web/<project>.json by hand (README.md, Project file). uninstall is refused
+while a playtest's dev server runs (its supervisor runs code from /usr/local/libexec/playtest-web) and leaves the
+project files where they are. Safe to run again, and to stop at any step; one installer at a time. The steps every
+kit shares are in fork-kit/common/kit_install.py.
+"""
+import os, sys
+_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_common = os.path.join(_kit, 'common')
+sys.path[:0] = [_common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common')]
+try:
+    import kit_install  # noqa: E402
+except ImportError as e:     # a copy without common/kit_install.py (changed or partly removed by hand)
+    sys.exit(f'playtest-web-install: cannot load its installer code ({e}): install again with the bootstrap, as root '
+             '(fork-kit/playtest-web/README.md, Install)')
+
+
+class PlaytestWebInstaller(kit_install.Installer):
+    PROG = 'playtest-web-install'
+    PROGRAM = __file__
+    KIT = 'playtest-web'
+    ETC = '/etc/playtest-web'
+    LIBEXEC = '/usr/local/libexec/playtest-web'
+    LINKS = {'/usr/local/bin/playtest-web': 'bin/playtest-web',
+             '/usr/local/sbin/playtest-web-install': 'sbin/playtest-web-install'}
+    SOURCE_FILES = ('bin/playtest-web', 'sbin/playtest-web-install', 'README.md', 'project.example.json',
+                    'common/kit_install.py', 'common/machine_file.py')
+    EXECUTABLE = frozenset({'bin/playtest-web', 'sbin/playtest-web-install'})
+    PACKAGE = 'playtestweb'
+    MODULES = ('__init__', 'config', 'procs', 'state', 'steps')
+    HELP = ('bin/playtest-web', 'playtest-web claim|renew|push|release')
+
+
+INSTALLER = PlaytestWebInstaller()
+
+
+def main(argv, stop_after=None):
+    return INSTALLER.main(argv, stop_after, doc=__doc__)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -463,7 +463,7 @@ def load(rel, name):
     loader.exec_module(mod)
     return mod
 failed = []
-if how == 'kit_install':        # agent-guards, ci-lane, cleaner, gardener, golive, heartbeat, schedule-kick, turn-end-guard, unit-watch, update-policy: check_options' file part
+if how == 'kit_install':        # agent-guards, ci-lane, cleaner, gardener, golive, heartbeat, playtest-web, schedule-kick, turn-end-guard, unit-watch, update-policy: check_options' file part
     m = load(installer, 'kit_installer')
     inst, missing = m.INSTALLER, []
     for rel in inst.source_files():
@@ -527,6 +527,7 @@ KITS = {"agent-guards": ("kit_install", "sbin/agent-guards-install", "kit"),
         "gardener": ("kit_install", "sbin/gardener-install", "kit"),
         "golive": ("kit_install", "sbin/t3-golive-install", "kit"),
         "heartbeat": ("kit_install", "sbin/t3-heartbeat-install", "kit"),
+        "playtest-web": ("kit_install", "sbin/playtest-web-install", "kit"),
         "schedule-kick": ("kit_install", "sbin/schedule-kick-install", "kit"),
         "turn-end-guard": ("kit_install", "sbin/turn-end-guard-install", "kit"),
         "unit-watch": ("kit_install", "sbin/unit-watch-install", "kit"),
