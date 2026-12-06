@@ -181,17 +181,19 @@ def missing(body, changed, repo, located):
     return out
 
 
-def linked(body, repo):
-    """The issue numbers the body links in this repository, in order, at most MAX_ISSUES."""
-    text, nums = '\n'.join(visible_lines(body)), []
+def links(text, repo):
+    """Each link in the text to an issue of this repository, in order: (match, its numbers). issue-state reads what
+    stands after a match, so the two actions agree on what a link is."""
     for m in LINK.finditer(text):
         other = m.group('repo') or m.group('url')
-        if other and other.lower() != repo.lower():
-            continue
-        for n in [m.group('n'), *MORE.findall(m.group('more') or '')]:
-            if int(n) not in nums:
-                nums.append(int(n))
-    return nums[:MAX_ISSUES]
+        if not other or other.lower() == repo.lower():
+            yield m, [int(n) for n in [m.group('n'), *MORE.findall(m.group('more') or '')]]
+
+
+def linked(body, repo):
+    """The issue numbers the body links in this repository, in order, at most MAX_ISSUES."""
+    nums = [n for _, found in links('\n'.join(visible_lines(body)), repo) for n in found]
+    return list(dict.fromkeys(nums))[:MAX_ISSUES]
 
 
 def is_bug(issue, labels, title):
