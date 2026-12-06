@@ -1,0 +1,47 @@
+#!/usr/bin/python3 -IB
+"""turn-end-guard: a Claude Code Stop hook that keeps a registered orchestrator thread from ending its turn while
+something open has nothing that will wake it again (fork-kit/turn-end-guard/README.md).
+
+  turn-end-guard              the Stop hook: Stop JSON on stdin, the hook's answer on stdout
+  turn-end-guard status       what a stop of this thread ($T3CODE_THREAD_ID) would get now, without counting it
+
+Acts only for a thread its config (~/.config/turn-end-guard/config.json) registers; every other session stops as
+usual, and so does a Claude Code session started inside the thread's own one. Never traps a session: its own error
+lets the stop through with a visible warning, and the same open items block at most three stops in a row (any items
+five) before one goes through and an escalation is logged.
+"""
+import json, os, sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+
+
+def main(argv):
+    if argv[:1] in (['--help'], ['-h']):
+        print(__doc__.strip())
+        return 0
+    if argv not in ([], ['status']):
+        sys.stderr.write('usage: turn-end-guard [status]\n')
+        return 2
+    environ = dict(os.environ)
+    try:
+        from turn_end_guard import guard
+        if argv == ['status']:
+            print(json.dumps(guard.status(environ), indent=2))
+            return 0
+        event = json.load(sys.stdin)
+        out = guard.decide(event if isinstance(event, dict) else {}, environ)
+    except Exception as e:  # noqa: BLE001 - fail open, loudly: never trap a session
+        try:
+            from turn_end_guard import guard
+            out = guard.crashed(e, environ)
+        except Exception:  # noqa: BLE001 - not even the lib: say it plainly
+            out = {'systemMessage': f'turn-end-guard: internal error ({type(e).__name__}: {e}): this stop was let '
+                                    'through WITHOUT the check. Tell the owner.'}
+        sys.stderr.write(out['systemMessage'] + '\n')
+    if out:
+        print(json.dumps(out))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
