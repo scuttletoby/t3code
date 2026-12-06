@@ -1,0 +1,5 @@
+- Change: unit-watch kit: a failed systemd unit (user, and system read-only) sends one message into a configured T3 thread within minutes (an `OnFailure=` drop-in on every user service, and a timer every 2 minutes), with its last journal lines redacted; one alert per failure streak, a reminder every 6 hours, a line when it recovers, an allowlist; undelivered messages are kept and retried. The gardener's `units` check now runs by default as the daily backstop. Upgrade: a slot filler copied out of the checkout and updated file by file needs `common/t3_api.py` beside it too (it now imports it); upgrade the gardener before the machine file sets `unitsCheck`, and remove that key before rolling the gardener back (an older gardener refuses unknown keys).
+- Why: a job failed on every run for three days and no agent was told (the alert command was journal only, the daily report wakes nobody).
+- Setting: none
+- Default: not installed; installed with the kit's `--timer`, enabled by the T3 user; gardener `unitsCheck` on
+- PR: [#1733](https://github.com/scuttletoby/t3code/pull/1733)
