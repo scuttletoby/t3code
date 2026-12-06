@@ -2427,9 +2427,10 @@ class WaitingAgents(Case):
     def test_a_scope_with_other_work_started_after_its_heavy_is_not_marked(self):
         self.wait(0, 1, 2, 3)
 
-        def third(parent, start, stdin=None):
+        def third(parent, start, stdin=None, heavy_parent=103):
             """Agent 3 with one more process: is a job let in?"""
             self.agent(3, more=(300,))
+            self.m.stat(203, heavy_parent, 1000)
             shutil.rmtree(f'{self.m.root}/proc/300', ignore_errors=True)
             if start is not None:
                 self.m.stat(300, parent, start)
@@ -2441,6 +2442,7 @@ class WaitingAgents(Case):
         os.symlink('pipe:[7]', f'{self.m.root}/proc/203/fd/1')
         for name, want, *process in (
                 ('a helper server from before', True, 103, 999),
+                ('the shell that ran the heavy, in the same clock tick', True, 103, 1000, None, 300),
                 ('a child of the heavy (its own check)', True, 203, 1500),
                 ('the reader of its output (heavy ... | tail)', True, 103, 1000, 'pipe:[7]'),
                 ('a later command', False, 103, 1500),
