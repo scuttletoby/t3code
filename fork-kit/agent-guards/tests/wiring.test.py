@@ -491,6 +491,53 @@ class Command(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("PROBLEM: machine file: agent-guards: unknown key 'gardener'", out.getvalue())
 
+    def test_self_check_verifies_codex_policy_and_launch_shell(self):
+        from agent_guards import codex
+        import contextlib
+        drop_in = os.path.join(self.tmp, 'none.json')
+        req = os.path.join(self.tmp, 'requirements.toml')
+        fake_fish = os.path.join(self.tmp, 'fish')
+        with open(fake_fish, 'w') as f:
+            f.write('#!/bin/sh\n')
+        os.chmod(fake_fish, 0o755)
+        # Without Codex policy active, a non-POSIX launch shell warns rather than failing.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = self.cli.self_check(fx.BIN, drop_in, self.tmp, codex_requirements=req,
+                                       shells=[('agent login shell', fake_fish)])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn('WARNING: Codex launch shell: agent login shell', out.getvalue())
+        # With Codex policy active for this release and a POSIX shell, self-check passes.
+        with open(req, 'w') as f:
+            f.write(codex.requirements_text(fx.BIN))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = self.cli.self_check(fx.BIN, drop_in, self.tmp, codex_requirements=req,
+                                       shells=[('agent login shell', '/bin/sh')])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn('Codex managed hooks are wired for this release', out.getvalue())
+        # With Codex policy active, a non-POSIX shell or missing /bin/sh is a PROBLEM.
+        for label, sh_bin, shells, needle in (
+            ('non-POSIX shell', '/bin/sh', [('agent login shell', fake_fish)], 'not a supported POSIX shell'),
+            ('missing /bin/sh', '/nonexistent/sh', [('agent login shell', '/bin/sh')], 'missing or not executable'),
+        ):
+            with self.subTest(label):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = self.cli.self_check(fx.BIN, drop_in, self.tmp, codex_requirements=req,
+                                               sh_bin=sh_bin, shells=shells)
+                self.assertEqual(code, 1, out.getvalue())
+                self.assertIn(needle, out.getvalue())
+        # A kit-owned requirements file pointing at another release is flagged as stale.
+        with open(req, 'w') as f:
+            f.write(codex.requirements_text('/opt/other/bin'))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = self.cli.self_check(fx.BIN, drop_in, self.tmp, codex_requirements=req,
+                                       shells=[('agent login shell', '/bin/sh')])
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("not the kit's Codex policy of this release", out.getvalue())
+
 
 if __name__ == '__main__':
     unittest.main()

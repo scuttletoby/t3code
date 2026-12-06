@@ -969,6 +969,7 @@ jobs:
             /fork-kit/
             /packages/shared/src/capacity/
             /.github/fork-ci-tests.txt
+            /docs/fork/ci-tests/fork-kit/agent-guards/tests/codex.test.py.txt
             /.github/scripts/fork-ci-tests.cjs
             /.github/scripts/fork-ci-unittest.py
             /.github/scripts/fork-ci-node-counts.cjs
@@ -1006,6 +1007,27 @@ jobs:
           FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
           FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}
         run: XDG_RUNTIME_DIR="/run/user/$(id -u)" node .github/scripts/fork-ci-tests.cjs --run fork-kit/heavy/tests/heavy.test.py
+
+      # Pinned Codex CLI 0.172.0 release binary, verified by SHA-256 (fork-release-downloads.test.py),
+      # for the offline managed /etc/codex/requirements.toml contract below (zero real Codex API usage).
+      - name: Download pinned Codex CLI
+        env:
+          VERSION: 0.172.0
+          SHA256: a2342a8f7f68f088be30620ccfe9cb84162c93a6b56177855961cda3ed6be392
+        run: |
+          archive="codex-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL --retry 5 --retry-all-errors --retry-max-time 120 --connect-timeout 20 --max-time 120 \
+            -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/openai/codex/releases/download/rust-v${VERSION}/${archive}"
+          echo "$SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" codex-x86_64-unknown-linux-musl
+      - name: Install pinned Codex CLI
+        run: sudo install -m 0755 "$RUNNER_TEMP/codex-x86_64-unknown-linux-musl" /usr/local/bin/codex
+      - name: agent-guards managed Codex policy contract
+        env:
+          FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
+          FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}
+        run: node .github/scripts/fork-ci-tests.cjs --run fork-kit/agent-guards/tests/codex.test.py
       # What each fork test of this job ran (fork-ci-tests.cjs's records), for fork-ci-result, keyed by job, leg and
       # attempt so no other job's, leg's or attempt's records can stand in; none fails the job (fork-contracts.test.py).
       - name: Upload the fork test records

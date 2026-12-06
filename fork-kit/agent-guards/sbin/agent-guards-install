@@ -19,17 +19,21 @@ kit shares are in fork-kit/common/kit_install.py. A run killed while writing a f
 (`.agent-guards.json.XXXXXXXX.tmp`, which names the hooks); the next run removes it, uninstall too. Keys of
 config.json other than the kit's own (version, settings, settingsOff), added by hand, are kept.
 
-Rolling back is `install --no-settings`: the hooks stay, new sessions no longer run them. A session that started
+Rolling back is `install --no-settings`: the hooks stay, new sessions no longer run them. Managed Codex policy
+(/etc/codex/requirements.toml) points at the release's versioned adapter directory
+(/usr/local/libexec/agent-guards/versions/<sha>/bin), which stays on disk across upgrades and downgrades to older
+releases that predate Codex support; to downgrade to a pre-Codex release with Codex hooks turned off, run
+`install --no-settings` from the Codex-aware release first, then install the earlier release. A session that started
 while the hooks were wired keeps running the hooks it started with, so uninstall (which removes the hook files)
 refuses while a settings file the kit did not write names a kit hook (managed-settings.json, another
-managed-settings.d file, a user's ~/.claude*/settings*.json, a running session's project .claude/settings*.json),
-and while such a session runs: a Claude Code process (found by the real path of its program, not its name) older
-than the drop-in's removal ("settingsOff" in config.json), or older than this uninstall when a hand-wired entry was
-seen before (hand-wired-seen.json) or the drop-in was never on. It refuses with its own message when it runs inside
-such a session: run it from a terminal. A hook that is gone refuses every Bash command there. Uninstall with the
-drop-in still there removes it first, then checks.
+managed-settings.d file, a user's ~/.claude*/settings*.json, a running session's project .claude/settings*.json,
+or foreign Codex config/hooks files), and while such a session runs: a Claude Code or Codex process (found by the
+real path of its program, not its name) older than the drop-in's removal ("settingsOff" in config.json), or older
+than this uninstall when a hand-wired entry was seen before (hand-wired-seen.json) or the drop-in was never on. It
+refuses with its own message when it runs inside such a session: run it from a terminal. A hook that is gone refuses
+every Bash command there. Uninstall with managed policies still there removes them first, then scans sessions again.
 """
-import contextlib, glob, json, os, pwd, sys, time
+import contextlib, glob, json, os, pwd, stat, sys, time
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
 sys.path[:0] = [_common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'),
@@ -37,7 +41,7 @@ sys.path[:0] = [_common if os.path.isdir(_common) else os.path.join(os.path.dirn
 try:
     import kit_install  # noqa: E402
     import machine_file  # noqa: E402
-    from agent_guards import config as guard_config, wiring  # noqa: E402
+    from agent_guards import codex, config as guard_config, wiring  # noqa: E402
 except ImportError as e:     # a copy with a part missing: the bootstrap makes it whole again
     sys.exit(f'agent-guards-install: cannot load its installer code ({e}): install again with the bootstrap, as root '
              '(fork-kit/agent-guards/README.md, Install)')
@@ -57,13 +61,13 @@ class AgentGuardsInstaller(kit_install.Installer):
     LINKS = dict({f'{wiring.BIN}/{h}': f'bin/{h}' for h in HOOKS + COMMANDS + HELPERS},
                  **{'/usr/local/sbin/agent-guards-install': 'sbin/agent-guards-install'})
     OPTIONAL_LINKS = (f'{wiring.BIN}/facts',)   # a common name: another program called facts is left alone
-    SOURCE_FILES = tuple(f'bin/{h}' for h in HOOKS + COMMANDS + HELPERS) + (
-        'sbin/agent-guards-install', 'README.md', 'FACTS.md', 'LEAK.md', 'COMMANDS.md', 'common/machine_file.py',
+    SOURCE_FILES = tuple(f'bin/{h}' for h in HOOKS + COMMANDS + HELPERS + (codex.ADAPTER,)) + (
+        'sbin/agent-guards-install', 'README.md', 'FACTS.md', 'LEAK.md', 'COMMANDS.md', 'CODEX.md', 'common/machine_file.py',
         'common/kit_install.py', 'common/t3_slot_count.py', 'common/t3_codex_usage.py')
-    EXECUTABLE = frozenset([f'bin/{h}' for h in HOOKS + COMMANDS + HELPERS] + ['sbin/agent-guards-install'])
+    EXECUTABLE = frozenset([f'bin/{h}' for h in HOOKS + COMMANDS + HELPERS] + ['sbin/agent-guards-install', f'bin/{codex.ADAPTER}'])
     PACKAGE = 'agent_guards'
-    MODULES = ('__init__', 'approval', 'check', 'config', 'facts', 'fast', 'issuedup', 'kitcmds', 'leak', 'lenspacket',
-               'quick', 'wiring')
+    MODULES = ('__init__', 'approval', 'check', 'codex', 'config', 'facts', 'fast', 'issuedup', 'kitcmds', 'leak',
+               'lenspacket', 'quick', 'wiring')
     # the hooks the fast path runs from bytecode (agent_guards.fast), and the lib they import
     BYTECODE = tuple(f'bin/{h}' for h in wiring.FAST_HOOKS) + tuple(f'lib/agent_guards/{m}.py' for m in MODULES)
     HELP = ('bin/agent-guards', 'agent-guards check')
@@ -100,15 +104,57 @@ class AgentGuardsInstaller(kit_install.Installer):
             raise self.Refused(f'{wiring.DROP_IN} exists and was not written by this kit: remove it and run again, '
                                'or run with --no-settings to leave it alone')
 
+    def codex_policy(self, enabling=False):
+        """Return whether the kit owns the Codex requirements file, without touching other policy."""
+        directory = os.path.dirname(codex.REQUIREMENTS)
+        folder = self.p(directory)
+        if os.path.lexists(folder):
+            info = os.lstat(folder)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != self.ROOT_UID or info.st_mode & 0o022:
+                if enabling:
+                    raise self.Refused(f'{directory} must be a root-owned directory writable only by root')
+                return False
+        path = self.p(codex.REQUIREMENTS)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return False
+        except OSError as e:
+            if enabling:
+                raise self.Refused(
+                    f'{codex.REQUIREMENTS} exists and is not a root-owned regular file writable only by root '
+                    f'({e.strerror})'
+                ) from None
+            return False
+        with os.fdopen(fd, encoding='utf-8', errors='replace') as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != self.ROOT_UID or info.st_mode & 0o022:
+                if enabling:
+                    raise self.Refused(
+                        f'{codex.REQUIREMENTS} exists and is not a root-owned regular file writable only by root'
+                    )
+                return False
+            if codex.ours(f.read()):
+                return True
+        if enabling:
+            raise self.Refused(f'{codex.REQUIREMENTS} already contains administrator policy. '
+                               'Keep that policy and integrate the agent-guards entries by hand '
+                               '(`agent-guards hooks --codex`).')
+        return False
+
     def plan(self, a):
         settings = a.settings if a.settings is not None else bool(self.read_config().get('settings'))
         if settings or self.drop_in_ours():
             self.check_managed()
         off = self.read_config().get('settingsOff')
-        if not settings and self.drop_in_ours():
+        if not settings and (self.drop_in_ours() or self.codex_policy()):
             off = 'pending'          # written before the drop-in goes; the time once it is gone (kit_step)
         out = {'settings': settings, 'settingsOff': None if settings else off}
         if settings:
+            sh_problems = codex.launch_shell_problems((), sh_bin=self.SH_BIN)
+            if sh_problems:
+                raise self.Refused(sh_problems[0])
+            self.codex_policy(enabling=True)
             out['env'] = self.harness_env()
         return out
 
@@ -148,6 +194,17 @@ class AgentGuardsInstaller(kit_install.Installer):
             if self.write_file(wiring.DROP_IN, wiring.drop_in_text(env=env)):
                 self.say(f'wrote {wiring.DROP_IN}: every new Claude Code session runs the hooks '
                          '(sessions already running keep the hooks they started with)')
+            self.codex_policy(enabling=True)
+            directory = os.path.dirname(codex.REQUIREMENTS)
+            if not os.path.lexists(self.p(directory)):
+                self.ensure_dir(directory)
+            # Pin the immutable versioned bin directory so the adapter stays available through
+            # downgrades to pre-Codex releases (which switch `current` without deleting old versions)
+            # and while already-running sessions drain after `--no-settings`.
+            if self.write_file(codex.REQUIREMENTS, codex.requirements_text(f'{self.VERSIONS}/{a.sha}/bin')):
+                self.say(f'wrote {codex.REQUIREMENTS}: managed hooks enabled for new Codex sessions')
+            for problem in codex.launch_shell_problems(self.interactive_shells(), sh_bin=self.SH_BIN):
+                self.say(f'warning: {problem}')
             self.say('managed settings env: ' + (' '.join(f'{k}={v}' for k, v in env.items()) or 'none'))
         else:
             self.settings_off(plan)
@@ -155,7 +212,8 @@ class AgentGuardsInstaller(kit_install.Installer):
     def kit_rows(self, plan):
         if not plan['settings']:
             return []
-        return [(wiring.DROP_IN, 'file', kit_install.sha256_file(self.p(wiring.DROP_IN)))]
+        return [(path, 'file', kit_install.sha256_file(self.p(path)))
+                for path in (wiring.DROP_IN, codex.REQUIREMENTS)]
 
     def settings_off(self, plan=None):
         """Remove the kit's drop-in, keeping in config.json when that was: "pending" before, the time after (a stop
@@ -164,15 +222,23 @@ class AgentGuardsInstaller(kit_install.Installer):
         drop-in off (an uninstall that refuses has already removed it)."""
         cfg = self.read_config()
         self.drop_temp_leftovers(wiring.DROP_IN)   # a killed write's copy of the drop-in names the hooks too
-        if self.drop_in_ours():
+        own_claude = self.drop_in_ours()
+        own_codex = self.codex_policy()
+        directory = self.p(os.path.dirname(codex.REQUIREMENTS))
+        if os.path.isdir(directory) and not os.path.islink(directory):
+            info = os.lstat(directory)
+            if info.st_uid == self.ROOT_UID and not info.st_mode & 0o022:
+                self.drop_temp_leftovers(codex.REQUIREMENTS)
+        if own_claude or own_codex:
             if cfg.get('settingsOff') != 'pending':
                 self.write_file(self.CONFIG, json.dumps(dict(cfg, settings=False, settingsOff='pending'), indent=2,
                                                         sort_keys=True) + '\n')
-            os.unlink(self.p(wiring.DROP_IN))
-            self.say(f'removed {wiring.DROP_IN}: new sessions do not run the hooks; sessions already running keep '
-                     'them until they end')
+            for path, ours in ((wiring.DROP_IN, own_claude), (codex.REQUIREMENTS, own_codex)):
+                if ours:
+                    os.unlink(self.p(path))
+                    self.say(f'removed {path}: existing sessions keep their hooks until they end')
             cfg = self.read_config()
-        if cfg.get('settingsOff') == 'pending' and not os.path.lexists(self.p(wiring.DROP_IN)):
+        if cfg.get('settingsOff') == 'pending':
             cfg['settingsOff'] = int(time.time()) + 1   # +1: a session started in this very second counts as older
             self.write_file(self.CONFIG, json.dumps(cfg, indent=2, sort_keys=True) + '\n')
             if plan is not None:
@@ -182,8 +248,21 @@ class AgentGuardsInstaller(kit_install.Installer):
         self.settings_off()
 
     HOMES = None          # tests only: the home folders searched for user settings (default: every passwd entry)
+    SH_BIN = '/bin/sh'    # tests only: POSIX shell checked before enabling managed hooks
     HAND_WIRED = ETC + '/hand-wired-seen.json'   # when a settings file the kit did not write last named a hook
     CLAUDE_PATHS = ('/claude/versions/', '/@anthropic-ai/claude-code')   # in a Claude Code program's real path
+
+    def interactive_shells(self):
+        """(label, shell) for interactive user login shells on the host."""
+        if self.HOMES is not None:
+            return []
+        out = []
+        for entry in pwd.getpwall():
+            shell = entry.pw_shell
+            if not shell or os.path.basename(shell) in codex.NON_INTERACTIVE_SHELLS:
+                continue
+            out.append((f'user {entry.pw_name} login shell', shell))
+        return out
 
     def homes(self):
         return self.HOMES if self.HOMES is not None else sorted({e.pw_dir for e in pwd.getpwall() if e.pw_dir})
@@ -191,14 +270,13 @@ class AgentGuardsInstaller(kit_install.Installer):
     def home_path(self, home, *rel):
         return os.path.join(self.p(home) if self.HOMES is None else home, *rel)
 
-    def installed_claude(self):
-        """The real paths of the Claude Code programs installed where a session finds them: each user's
-        ~/.local/bin/claude, /usr/local/bin/claude, /usr/bin/claude."""
+    def installed_harnesses(self):
+        """The real paths of the Claude Code and Codex programs in standard install locations."""
         out = set()
-        for path in [self.home_path(h, '.local', 'bin', 'claude') for h in self.homes()] + \
-                [self.p('/usr/local/bin/claude'), self.p('/usr/bin/claude')]:
-            if os.path.exists(path):
-                out.add(os.path.realpath(path))
+        for executable in ('claude', 'codex'):
+            paths = [self.home_path(h, '.local', 'bin', executable) for h in self.homes()]
+            paths.extend(self.p(f'{directory}/{executable}') for directory in ('/usr/local/bin', '/usr/bin'))
+            out.update(os.path.realpath(path) for path in paths if os.path.exists(path))
         return out
 
     def proc_link(self, pid, name):
@@ -208,22 +286,20 @@ class AgentGuardsInstaller(kit_install.Installer):
         except OSError:
             return None
 
-    def is_claude(self, pid, args, installed):
-        """Whether the process runs Claude Code, by the real path of its program (/proc/<pid>/exe: the native build
-        in .../claude/versions/<v>, under any name or link), of the script node runs (argv[1] in the
-        @anthropic-ai/claude-code package, through any link), or of an installed `claude`. The name alone (argv[0]
-        `claude`) counts too."""
+    def is_harness(self, pid, args, installed):
+        """Identify installed Claude Code and Codex processes by program paths and names."""
         cwd = self.proc_link(pid, 'cwd') or '/'
         paths = [self.proc_link(pid, 'exe') or '']
         for a in args[:2]:
             paths.append(a)
             if '/' in a:
                 paths.append(os.path.realpath(os.path.join(cwd, a)))
-        return any(p and (os.path.basename(p) == 'claude' or any(c in p for c in self.CLAUDE_PATHS)
+        return any(p and (os.path.basename(p) in ('claude', 'codex')
+                          or any(c in p for c in (*self.CLAUDE_PATHS, '/@openai/codex'))
                           or p in installed) for p in paths)
 
     def sessions(self):
-        """The running Claude Code sessions: dicts with pid, args, start (epoch seconds, None when unreadable), cwd
+        """The running Claude Code and Codex sessions: dicts with pid, args, start (epoch seconds, None when unreadable), cwd
         (None when unreadable) and own (an ancestor of this uninstall: it runs inside that session)."""
         ancestors, pid, clock = set(), os.getpid(), []
         while pid > 1 and pid not in ancestors:   # this uninstall and what started it (sudo, a shell, a session)
@@ -233,12 +309,12 @@ class AgentGuardsInstaller(kit_install.Installer):
                     pid = int(f.read().rpartition(b')')[2].split()[1])
             except (OSError, ValueError, IndexError):
                 break
-        installed, out = self.installed_claude(), []
+        installed, out = self.installed_harnesses(), []
         try:
             pids = sorted((n for n in os.listdir(self.PROC) if n.isdigit()), key=int)
         except OSError as e:
             raise self.Refused(f'{self.PROC} cannot be read ({e.strerror}): uninstall cannot see which Claude Code '
-                               'sessions run') from None
+                               'or Codex sessions run') from None
         for name in pids:
             if int(name) == os.getpid():
                 continue
@@ -247,14 +323,14 @@ class AgentGuardsInstaller(kit_install.Installer):
                     args = [a.decode('utf-8', 'replace') for a in f.read().split(b'\0') if a]
             except OSError:
                 continue
-            if not self.is_claude(name, args, installed):
+            if not self.is_harness(name, args, installed):
                 continue
             if not clock:   # read only when a session runs
                 try:
                     clock[:] = [self.boot_time(), os.sysconf('SC_CLK_TCK')]
                 except (OSError, ValueError) as e:
                     raise self.Refused(f'{self.PROC}/stat cannot be read ({e}): uninstall cannot see which Claude '
-                                       'Code sessions are older than the hooks\' removal') from None
+                                       'Code or Codex sessions are older than the hooks\' removal') from None
             try:
                 with open(f'{self.PROC}/{name}/stat', 'rb') as f:
                     start = clock[0] + int(f.read().rpartition(b')')[2].split()[19]) / clock[1]
@@ -330,19 +406,64 @@ class AgentGuardsInstaller(kit_install.Installer):
     def show(self, f):
         return f[len(self.PREFIX):] if self.PREFIX and f.startswith(self.PREFIX) else f
 
+    def foreign_codex_settings(self, sessions=()):
+        """Codex settings files the kit did not write that name the Codex adapter or a kit hook (or cannot be read)."""
+        files = [self.p(path) for path in (codex.REQUIREMENTS, '/etc/codex/hooks.json', '/etc/codex/config.toml')]
+        for home in self.homes():
+            files.extend(self.home_path(home, '.codex', name) for name in ('hooks.json', 'config.toml'))
+        for s in sessions:
+            d = s['cwd']
+            while d and os.path.isabs(d):
+                files.extend(os.path.join(d, '.codex', name) for name in ('hooks.json', 'config.toml'))
+                if d == os.path.dirname(d):
+                    break
+                d = os.path.dirname(d)
+        own_req = os.path.realpath(self.p(codex.REQUIREMENTS)) if self.codex_policy() else None
+        names = [codex.ADAPTER] + [f'{wiring.BIN}/{h}' for h in HOOKS]
+        found = []
+        for f in dict.fromkeys(files):
+            if own_req and os.path.realpath(f) == own_req:
+                continue
+            try:
+                fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                found.append((f, f'cannot be read ({e.strerror}), so it may name one'))
+                continue
+            with os.fdopen(fd, encoding='utf-8', errors='replace') as fh:
+                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                    found.append((f, 'is not a regular file, so it may name one'))
+                    continue
+                text = fh.read()
+            hit = [n for n in names if n in text]
+            if hit:
+                why = 'names the Codex guard adapter' if hit[0] == codex.ADAPTER else f'names {hit[0]}'
+                found.append((f, why))
+        return found
+
+    def _refuse_foreign(self, foreign):
+        if os.path.isdir(self.p(self.ETC)):   # the second run still checks the sessions that read those entries
+            self.write_file(self.HAND_WIRED, json.dumps({'seen': int(time.time()) + 1}) + '\n')
+        raise self.Refused('uninstall refused: a settings file this kit did not write names a kit hook, and '
+                           'with the hook gone it would refuse every Bash command there:\n  '
+                           + '\n  '.join(f'{self.show(f)}: {why}' for f, why in foreign)
+                           + '\nRemove those entries by hand and run uninstall again (it then also waits for the '
+                           'sessions that started with them)')
+
     @contextlib.contextmanager
     def uninstall_guard(self):
         sessions = self.sessions()
-        foreign = self.foreign_settings(sessions)
+        foreign = self.foreign_settings(sessions) + self.foreign_codex_settings(sessions)
         if foreign:
-            if os.path.isdir(self.p(self.ETC)):   # the second run still checks the sessions that read those entries
-                self.write_file(self.HAND_WIRED, json.dumps({'seen': int(time.time()) + 1}) + '\n')
-            raise self.Refused('uninstall refused: a settings file this kit did not write names a kit hook, and '
-                               'with the hook gone it would refuse every Bash command there:\n  '
-                               + '\n  '.join(f'{self.show(f)}: {why}' for f, why in foreign)
-                               + '\nRemove those entries by hand and run uninstall again (it then also waits for the '
-                               'sessions that started with them)')
+            self._refuse_foreign(foreign)
         self.settings_off()
+        # Rescan running sessions after removing the managed policies so a session that started
+        # between the first scan and policy removal cannot be missed before deleting the adapter.
+        sessions = self.sessions()
+        foreign = self.foreign_settings(sessions) + self.foreign_codex_settings(sessions)
+        if foreign:
+            self._refuse_foreign(foreign)
         off = self.read_config().get('settingsOff')
         seen = self.hand_wired_seen()
         if seen is not None:
@@ -359,9 +480,13 @@ class AgentGuardsInstaller(kit_install.Installer):
         older = self.older_sessions(since, sessions)
         own = [s for s in older if s['own']]
         if own:
-            raise self.Refused(f'uninstall refused: it runs inside Claude Code session process {own[0]["pid"]}, which '
+            process = own[0]
+            paths = [self.proc_link(process['pid'], 'exe') or '', *process['args'][:2]]
+            name = ('Codex' if any(os.path.basename(p) == 'codex' or '/@openai/codex' in p for p in paths)
+                    else 'Claude Code')
+            raise self.Refused(f'uninstall refused: it runs inside {name} session process {process["pid"]}, which '
                                'has the hooks; with them gone that session would refuse every Bash command. Run '
-                               'uninstall from a terminal, not from a Claude Code session that has the hooks')
+                               'uninstall from a terminal after the guarded session ends')
         if older:
             raise self.Refused(f'uninstall refused: {why}; with the hooks gone they would refuse every Bash '
                                'command:\n  ' + '\n  '.join(f'process {s["pid"]}: {" ".join(s["args"])[:200]}'

@@ -4,6 +4,8 @@ Eleven Claude Code hooks, a lookup command, a scan and ready-made commands for a
 the moment they make it. A line in the agents' instructions did not stop any of them. The hooks are general: a project gives only its facts
 (file paths, a command name, a budget) in the machine file's `"agent-guards"` section.
 
+The installer also wires supported guards for [Codex CLI 0.172.0](CODEX.md) when managed settings are enabled (requiring `/bin/sh` and a POSIX-compatible login shell; `WriteStdin` interactive terminal input is outside the 0.172.0 `PreToolUse` hook contract — see [CODEX.md](CODEX.md)).
+
 Linux, Python 3 standard library only. One file per hook in [bin/](bin/), the shared parts in
 [lib/agent_guards/](lib/agent_guards/).
 
@@ -389,7 +391,8 @@ saw a hand-wired entry, or the drop-in was never on, every session older than th
 session may have read an entry that is gone now. Run uninstall from a terminal: from inside a session that has the
 hooks it refuses, because that session would lose them.
 To take the hooks out of new sessions at once and keep the files, run the installer with `--no-settings` (the
-rollback).
+rollback; to downgrade to a release from before Codex support with Codex hooks turned off, run `--no-settings` on the
+Codex-aware release first, then install the earlier release — see [CODEX.md](CODEX.md)).
 
 Without `--settings`, put the entries in a settings file by hand: `agent-guards hooks` prints the `"hooks"` object.
 A hook that is in both the drop-in and a user's settings runs twice. That is harmless for the refusing hooks, but

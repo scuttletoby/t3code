@@ -4645,10 +4645,12 @@ check("quiet: a test that declares an own run no step makes fails",
 check("records: every `fork-ci:` line of a listed test is one the runner reads", not DECLARATION_PROBLEMS,
       "; ".join(DECLARATION_PROBLEMS))
 check("records: the own runs are read from the tests' own lines (root and gh-apps switch, heavy switch, the fleet "
-      "launcher as root in one class, owned-reads plain)",
+      "launcher as root in one class, managed Codex contract as root in one class, owned-reads plain)",
       OWN_RUNS.get(ROOT_TEST) == [{"root": True, "vars": ["GH_APPS_ROOT_TESTS=1"], "only": None}]
       and OWN_RUNS.get(HEAVY) == [{"root": False, "vars": ["HEAVY_REAL_TESTS=1"], "only": None}]
       and OWN_RUNS.get(FLEET_TEST) == [{"root": True, "vars": ["FORK_FLEET_ROOT_TESTS=1"], "only": "LauncherAsRoot"}]
+      and OWN_RUNS.get("fork-kit/agent-guards/tests/codex.test.py") == [
+          {"root": True, "vars": ["AGENT_GUARDS_CODEX_ROOT_TESTS=1"], "only": "ManagedCodexContract"}]
       and OWN_RUNS.get(".github/scripts/fork-owned-reads.test.py") == [{"root": False, "vars": [], "only": None}],
       json.dumps(OWN_RUNS))
 
@@ -4669,7 +4671,14 @@ MAY_SKIP = {
     "fork-ci/actions/head-check/review_guide.test.py": ["ReleaseTags." + t for t in (
         "test_override_authors_is_first_in_the_release_after_the_one_the_notes_name",
         "test_the_path_rules_are_first_in_the_release_the_guide_names")],
+    # Optional user-hook Codex CLI tests (AGENT_GUARDS_CODEX_TEST=1 locally); ManagedCodexContract runs as root in kit_root_tests.
+    "fork-kit/agent-guards/tests/codex.test.py": [
+        "CodexSession.test_pre_tool_use_blocks_json_and_stderr_guards",
+        "CodexSession.test_session_start_user_prompt_submit_and_stop_events",
+        "ManagedCodexContract.test_managed_requirements_deny_allow_and_suppress_user_hooks"],
     # Run older releases' installers, found by their ci/vN tags; CI's checkout fetches none.
+    "fork-kit/agent-guards/tests/install.test.py": [
+        "Install.test_downgrade_to_real_pre_codex_release"],
     "fork-kit/heavy/tests/install.test.py": [
         "Install.test_a_rollback_with_a_real_older_installer_rolls_t3_capacity_back_too",
         "Install.test_older_installers_install_and_uninstall_keep_the_hosts_t3_capacity"],
