@@ -155,6 +155,7 @@ it("refuses a user's change to any field of a whole-locked handoff or modelPolic
     { instructions: "write a summary" },
     { sizeTokens: 200_000 },
     { idleTokens: 0 },
+    { refuseMarginTokens: 0 },
     { threads: { "thread-1": "handoff" } },
   ];
   for (const change of handoffChanges) {
@@ -172,7 +173,7 @@ it("refuses a user's change to any field of a whole-locked handoff or modelPolic
   }
 });
 
-it("accepts a whole locked handoff policy encoded without the optional roles field", () => {
+it("accepts a whole locked handoff policy encoded without the optional roles and refuseMarginTokens fields", () => {
   const withoutRoles = {
     mode: "off",
     threads: {},
@@ -190,6 +191,15 @@ it("accepts a whole locked handoff policy encoded without the optional roles fie
   assert.strictEqual(applied.handoff.mode, "off");
   assert.strictEqual(applied.handoff.source, "none");
   assert.isUndefined(applied.handoff.roles);
+  assert.isUndefined(applied.handoff.refuseMarginTokens);
+
+  // A policy that does set the margin keeps it, 0 (never refuse) included.
+  const withMargin = makeManagedSettings({
+    handoff: { value: { ...withoutRoles, refuseMarginTokens: 0 }, locked: true },
+  });
+  if (withMargin._tag !== "Valid") assert.fail(withMargin.reason);
+  const margin = withMargin.settings.applyLocks(DEFAULT_SERVER_SETTINGS).handoff.refuseMarginTokens;
+  assert.strictEqual(margin, 0);
 
   // Likewise, a whole locked agentSlots policy encoded without optional mode validates cleanly.
   const slotsWithoutMode = {
