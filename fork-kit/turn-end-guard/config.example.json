@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "threads": {
+    "THREAD_ID_OF_THE_ORCHESTRATOR": "PROJECT_NAME"
+  },
+  "projects": {
+    "PROJECT_NAME": {
+      "repo": "OWNER/REPO",
+      "author": "GITHUB_LOGIN",
+      "waitListCommand": ["/usr/bin/cat", "~/.t3/userdata/waits.json"],
+      "armPattern": "ARM_COMMAND .*--pr {pr}( |$)",
+      "prCacheSeconds": 60,
+      "silentEndHours": 24
+    }
+  }
+}
