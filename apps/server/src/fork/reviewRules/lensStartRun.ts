@@ -23,6 +23,7 @@ import {
 } from "./lensStart.ts";
 import type { PacingTie } from "../pacingExemption.ts";
 import type { ReviewBlock } from "./plan.ts";
+import { type NoLensRepo, noLensRepoMessage } from "./lensRepo.ts";
 import { reviewBlockProblems } from "./reviewConfig.ts";
 
 /** One comment, review or inline review comment as GitHub gave it, in the gate's list order. */
@@ -118,6 +119,8 @@ export interface LensStartWorld {
   readonly rules: EffectiveReviewRules;
   /** owner/name of the calling thread's project; null: it has none lens_start can read. */
   readonly repo: string | null;
+  /** With `repo` null: why (the lookup's answer, for the refusal). */
+  readonly noRepo?: NoLensRepo;
   readonly readPull: (number: number) => Effect.Effect<PullRead | null, LensReadError>;
   /** A file's text at a ref; null: there is no such file. */
   readonly readFile: (ref: string, path: string) => Effect.Effect<string | null, LensReadError>;
@@ -472,9 +475,7 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
     ]);
   }
   if (world.repo === null) {
-    return refusedResult(request.pr, null, [
-      "this thread's project has no GitHub repository lens_start can read (its remote)",
-    ]);
+    return refusedResult(request.pr, null, [noLensRepoMessage("lens_start", "read", world.noRepo)]);
   }
   const repo = world.repo;
   const read = yield* readPlan(world, request, repo).pipe(

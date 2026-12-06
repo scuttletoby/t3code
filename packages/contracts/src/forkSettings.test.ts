@@ -9,6 +9,7 @@ import {
   FORK_INLINE_SERVER_KEYS,
   FORK_PATCH_RULES,
   FORK_PERSON_ONLY_KEYS,
+  FORK_PROJECT_ONLY_KEYS,
   FORK_PROJECT_SCOPED_KEYS,
   ForkClientSettingsFields,
   ForkClientSettingsPatchFields,
@@ -219,8 +220,13 @@ describe("fork settings seam", () => {
     expect(Object.keys(ForkServerSettingsPatchFields).toSorted()).toEqual(keys);
     expect(Object.keys(FORK_PATCH_RULES).toSorted()).toEqual(keys);
     expect(Object.keys(ForkProjectOverrideFields).toSorted()).toEqual(
-      [...FORK_PROJECT_SCOPED_KEYS].toSorted(),
+      [...FORK_PROJECT_SCOPED_KEYS, ...FORK_PROJECT_ONLY_KEYS].toSorted(),
     );
+    // A project-only key has no server value to fall back to.
+    for (const key of FORK_PROJECT_ONLY_KEYS) {
+      expect(Object.keys(ServerSettings.fields)).not.toContain(key);
+      expect(PROJECT_SCOPED_SERVER_SETTING_KEYS).not.toContain(key);
+    }
     // No agent tool may write a fork setting until a pull request gives the reason.
     expect(FORK_AGENT_WRITABLE_KEYS).toEqual([]);
   });

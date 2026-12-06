@@ -61,6 +61,39 @@ const isRepoRelativePath = (path: string): boolean =>
   !path.split(/[\\/]/u).includes("..") &&
   !/[\u0000-\u001f\u007f]/u.test(path);
 
+/**
+ * A project's `reviewRulesRepo`: the GitHub repository, as `owner/name`, its lens tools act on when its
+ * workspace has no GitHub remote. GitHub's own rules: an owner of 1 to 39 letters, digits or `-`, not
+ * starting with `-`; a name of 1 to 100 letters, digits, `.`, `_` or `-`, not `.`, `..` or ending `.git`.
+ * It goes into `repos/<repo>/…` API paths, so nothing else (no URL, host, space or newline) passes.
+ */
+export const isReviewRulesRepo = (repo: string): boolean => {
+  const match = /^([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100})$/u.exec(repo);
+  const name = match?.[2];
+  return (
+    name !== undefined && name !== "." && name !== ".." && !name.toLowerCase().endsWith(".git")
+  );
+};
+
+/**
+ * `reviewRulesRepo` as the settings file holds it: text is kept as written, even a bad one (the lens
+ * tools then refuse for that project, naming it; its review rules stay as they are). Any other value
+ * reads as a marker no repo can have, so the rest of the file still loads. A save of a new value is
+ * checked by the server (packages/shared/src/forkSettingsPatch.ts).
+ */
+export const ReviewRulesRepoFromSettingsFile = Schema.Unknown.pipe(
+  Schema.decodeTo(
+    Schema.String,
+    SchemaTransformation.transform<string, unknown>({
+      decode: (value) =>
+        typeof value === "string"
+          ? value
+          : `(unreadable ${Array.isArray(value) ? "list" : typeof value})`,
+      encode: (repo) => repo,
+    }),
+  ),
+);
+
 const ReviewRulesFields = {
   preset: ReviewRulesPreset,
   runner: Schema.optionalKey(ReviewRunner),
