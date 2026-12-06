@@ -43,9 +43,12 @@ else
 # exit 1) unless the file is there; a .gitleaksignore (--gitleaks-ignore-path, default ".", and
 # SOURCE) line `<commit>:...` ignores the keys of that commit, a line `file:aws-access-token:line`
 # the key on that line of that file in any commit. `gitleaks stdin`: the same settings, a key id
-# on a line of the input fails, with each line in the --report-path JSON as "StartLine".
+# on a line of the input fails, with each line in the --report-path JSON as "StartLine". A finding of
+# `gitleaks git` goes in the --report-path JSON (RuleID, File, StartLine, Commit). --verbose prints
+# each finding as gitleaks 8.30.1 does with --redact: the value redacted, but the commit's author and
+# message (git) or the matched line (stdin) as they are. Log lines carry gitleaks' levels (INF, WRN, ERR, FTL).
 set -uo pipefail
-opts="" config="" ignore_path="." source="." mode=git report=""
+opts="" config="" ignore_path="." source="." mode=git report="" verbose=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --log-opts=*) opts="${1#--log-opts=}" ;;
@@ -53,6 +56,7 @@ while [[ $# -gt 0 ]]; do
     --gitleaks-ignore-path) ignore_path="$2"; shift ;;
     --report-path) report="$2"; shift ;;
     --report-format) shift ;;
+    --verbose) verbose=1 ;;
     -*) ;;
     git | stdin) mode="$1" ;;
     *) source="$1" ;;
@@ -77,15 +81,17 @@ done
 if [[ "$mode" == stdin ]]; then
   lines=""
   if ! grep -qE '^[[:space:]]*\[allowlist\]' <<< "$settings"; then
-    lines="$(grep -nE 'AKIA[A-Z2-7]{16}' | cut -d: -f1)"
+    matches="$(grep -nE 'AKIA[A-Z2-7]{16}')"
+    lines="$(cut -d: -f1 <<< "$matches")"
+    if [[ -n "$verbose" && -n "$matches" ]]; then printf 'Finding:     REDACTED\nMatch:       %s\n\n' "${matches#*:}"; fi
   else
     cat > /dev/null
   fi
   if [[ -n "$report" ]]; then
     { echo "["; sed 's/.*/ {\n  "StartLine": &,\n  "RuleID": "aws-access-token"\n },/' <<< "$lines"; echo "]"; } > "$report"
   fi
-  if [[ -n "$lines" ]]; then echo "leaks found: $(wc -l <<< "$lines")"; exit 1; fi
-  echo "no leaks found"
+  if [[ -n "$lines" ]]; then echo "WRN leaks found: $(wc -l <<< "$lines")"; exit 1; fi
+  echo "INF no leaks found"
   exit 0
 fi
 # Into a file first: `grep -q` stops reading early, and pipefail would read git's SIGPIPE as no match.
@@ -93,7 +99,7 @@ fi
 if ! git log -p -U0 $opts > "$TMPDIR/fake-gitleaks.log" 2> "$TMPDIR/fake-gitleaks.err"; then
   echo "ERR [git] $(head -n 1 "$TMPDIR/fake-gitleaks.err")"
   echo "INF 0 commits scanned."
-  echo "no leaks found"
+  echo "INF no leaks found"
   exit 0
 fi
 # Like gitleaks 8.30.1: any stderr line from git is logged as an error, and the scan goes on.
@@ -105,20 +111,42 @@ fi
 scanned="$(awk '/^commit / { c = $2 } /^diff --git / { d = 0 } /^deleted file mode / { d = 1 }
   /^@@ / && !d && !(c in s) { s[c] = 1; n++ } END { print n + 0 }' "$TMPDIR/fake-gitleaks.log")"
 echo "INF $scanned commits scanned."
+found=()
 if ! grep -qE '^[[:space:]]*\[allowlist\]' <<< "$settings"; then
-  # Each added line with a key: "commit file:aws-access-token:line", minus the ignored ones.
-  while read -r sha fingerprint; do
+  # Each added line with a key ("commit file:aws-access-token:line"), minus the ignored ones.
+  while IFS=$'\t' read -r sha file line author subject; do
+    fingerprint="$file:aws-access-token:$line"
     if [[ "$ignored" != *" $sha:$fingerprint "* && "$ignored" != *" $fingerprint "* ]]; then
-      echo "leaks found: 1"; exit 1
+      found+=("$sha"$'\t'"$file"$'\t'"$line")
+      if [[ -n "$verbose" ]]; then
+        printf 'Finding:     REDACTED\nFile:        %s\nLine:        %s\nCommit:      %s\nAuthor:      %s\nMessage:     %s\n\n' \
+          "$file" "$line" "$sha" "$author" "$subject"
+      fi
     fi
   done < <(LC_ALL=C awk '
-    /^commit / { c = $2; next }
+    /^commit / { c = $2; au = ""; sub_ = ""; next }
+    /^Author: / && au == "" { au = substr($0, 9); next }
+    /^    / && sub_ == "" { sub_ = substr($0, 5); next }
     /^\+\+\+ / { f = substr($0, 7); next }
     /^@@ / { split($3, a, ","); l = substr(a[1], 2) + 0; next }
-    /^\+/ { if ($0 ~ /AKIA[A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7]/) print c, f ":aws-access-token:" l; l++ }' \
+    /^\+/ { if ($0 ~ /AKIA[A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7]/) print c "\t" f "\t" l "\t" au "\t" sub_; l++ }' \
     "$TMPDIR/fake-gitleaks.log")
 fi
-echo "no leaks found"
+if [[ -n "$report" ]]; then
+  sep=""
+  {
+    echo "["
+    for one in ${found[@]+"${found[@]}"}; do
+      IFS=$'\t' read -r sha file line <<< "$one"
+      printf '%s {"RuleID": "aws-access-token", "File": "%s", "StartLine": %s, "Commit": "%s", "Secret": "REDACTED"}\n' \
+        "$sep" "$file" "$line" "$sha"
+      sep=","
+    done
+    echo "]"
+  } > "$report"
+fi
+if [[ ${#found[@]} -gt 0 ]]; then echo "WRN leaks found: ${#found[@]}"; exit 1; fi
+echo "INF no leaks found"
 FAKE
   chmod +x "$gitleaks"
 fi
@@ -293,10 +321,13 @@ BEFORE="$fork_point" AFTER="$leaky" check "push: the pushed commits are scanned"
 BEFORE="$(git rev-parse leaky~1)" AFTER="$leaky" check "push: only commits after the old tip" 0
 BEFORE="$clean" AFTER="$leaky" check "force push: commits the old tip had not" 1 "force push"
 BEFORE="$fork_point" AFTER="$evil" check "push: a key added only in a merge commit is found" 1
+# No baseline on the default branch (see "push, no BEFORE"): the pushed tip's whole history, so a key
+# an earlier commit of the same push added and deleted again is found (main 2's, PR A's).
 BEFORE="0000000000000000000000000000000000000000" AFTER="$leaky" \
-  check "push of a new branch: only its newest commit, with a warning" 0 "::warning.*new branch"
+  check "push with no earlier tip (a new repository's first push of several commits): its whole history" 1 \
+  "::warning.*no earlier tip.*whole history of ${leaky:0:12}" "" "Scanning the whole history of ${leaky:0:12} \\([0-9]+ commit"
 BEFORE="1111111111111111111111111111111111111111" AFTER="$leaky" \
-  check "push: an old tip that cannot be fetched warns" 0 "::warning.*cannot be fetched"
+  check "push: an old tip that cannot be fetched: the whole history" 1 "::warning.*cannot be fetched.*whole history of ${leaky:0:12}"
 # A push to any branch but the default one, or a tag (see the script's header): every commit its tip
 # has that the default branch has not, whatever the old tip.
 zeros="0000000000000000000000000000000000000000"
@@ -469,13 +500,17 @@ BEFORE="$old_series" AFTER="$rebased_leaky" \
 BEFORE="$old_series" AFTER="$stable" \
   check "force push onto an upstream tag off its default branch: the tag's commits are left out" 0
 BEFORE="0000000000000000000000000000000000000000" AFTER="$(git -C "$root/up" rev-parse v1.1.0-nightly.1~1)" \
-  check "push of a new branch whose tip is upstream's commit with a key: left out" 0 "::warning.*new branch"
+  check "push with no earlier tip whose whole history is upstream's (a key there): left out" 0 "::warning.*no earlier tip.*whole history"
 BEFORE="$rebased" AFTER="$rebased_leaky" check "push after the rebase: the fork's new commit is scanned" 1 "pushed after"
 # Fail closed: no upstream, nothing left out, even in a clone where an earlier run fetched upstream.
 UPSTREAM_URL="file://$root/no-such-upstream.git" BEFORE="$old_series" AFTER="$rebased" \
   check "force push, upstream cannot be fetched: the full range, with a warning" 1 "::warning.*could not be fetched"
 UPSTREAM="" BEFORE="$old_series" AFTER="$rebased" \
   check "force push, upstream unknown: the full range, with a warning" 1 "::warning.*not known"
+# The secret-scan action in a repository that follows no upstream: the full range, and no warning about it.
+NO_UPSTREAM=1 UPSTREAM="" BEFORE="$old_series" AFTER="$rebased" \
+  check "force push, no upstream (secret-scan action): the full range, no upstream warning" 1 "" \
+  "::warning.*(not known|could not be fetched)"
 BEFORE="$old_series" AFTER="$rebased" \
   check "force push: upstream reachable again, the scan passes again" 0
 # A push to another branch leaves upstream's commits out too: the branch on upstream's stable tag
@@ -581,15 +616,24 @@ msgs_author=$(git rev-parse HEAD)
 git checkout -q -b pr-committer "$msgs_base"
 GIT_COMMITTER_EMAIL="$key@example.invalid" commit c.txt "c" "a plain message"
 msgs_committer=$(git rev-parse HEAD)
+# The job log is public: a key in the diff, in the message and in the author name, which gitleaks
+# 8.30.1 --verbose prints as they are (the stand-in does too).
+git checkout -q -b pr-logged "$msgs_base"
+GIT_AUTHOR_NAME="dev $key2" commit z.txt "aws_access_key_id=$key2" "add the key $key2"
+msgs_logged=$(git rev-parse HEAD)
 git checkout -q main
 GIT_COMMITTER_DATE="@$date" git tag -a v9 -m "release notes: token $key" "$msgs_base"
 GIT_COMMITTER_DATE="@$date" git tag -a v8 -m "release notes" "$msgs_base"
-git push -q origin main pr pr-clean pr-author pr-committer v9 v8
+git push -q origin main pr pr-clean pr-author pr-committer pr-logged v9 v8
 checkout msgs pr
 EVENT_NAME=pull_request BEFORE="" AFTER="" HEAD_SHA="$msgs_pr" \
   check "pull request: a key in a commit message is found" 1 "message, author or committer of commit $msgs_pr"
 EVENT_NAME=pull_request BEFORE="" AFTER="" HEAD_SHA="$msgs_clean" \
   check "pull request: plain commit messages pass (control)" 0 "Scanning the commit objects.*1 in all"
+EVENT_NAME=pull_request BEFORE="" AFTER="" HEAD_SHA="$msgs_logged" \
+  check "a finding's key never reaches the job output: rule, file, line and short commit only" 1 \
+  "::error title=Secret scan::A possible secret \\(rule aws-access-token\\) in z\\.txt:1, commit ${msgs_logged:0:12} \\(value withheld\\)" \
+  "$key2" "message, author or committer of commit $msgs_logged"
 EVENT_NAME=pull_request BEFORE="" AFTER="" HEAD_SHA="$msgs_author" \
   check "pull request: a key in a commit's author name is found" 1 "author or committer of commit $msgs_author"
 EVENT_NAME=pull_request BEFORE="" AFTER="" HEAD_SHA="$msgs_committer" \
@@ -980,7 +1024,7 @@ fi
 fresh_sweep
 script="$root/low-arg-max" OLD_HEADS="" OLD_HEADS_FILE="$root/many-list" EVENT_NAME=schedule \
   check "daily sweep: a list of tips several times ARG_MAX is all scanned (the key in its last tip found)" 1 \
-  "$many tip\\(s\\) no ref holds" "::error" "leaks found: [1-9]"
+  "$many tip\\(s\\) no ref holds" "::error::" "leaks found: [1-9]"
 # Scanning nothing never passes as "no leaks": a gitleaks that reads no commit (as 8.30.1 does when
 # its git fails) or cannot start at all (exit 126, "Argument list too long") fails the sweep.
 cat > "$root/blind-gitleaks" <<BLIND
@@ -1918,13 +1962,19 @@ git push -q origin main
 checkout pushset main
 EVENT_NAME=push BEFORE="$pushset_before" AFTER="$pushset_after" \
   check "push: the settings of the tip before the push apply" 0 "settings .* from the tip before the push"
-# A new branch (or an old tip that cannot be fetched): AFTER's first parent, as the header says.
+# No earlier tip (or one that cannot be fetched): gitleaks' built-in settings, so the push's own
+# .gitleaks.toml (here its first parent's) cannot allow the key it brings.
 EVENT_NAME=push BEFORE="0000000000000000000000000000000000000000" AFTER="$pushset_after" \
-  check "push of a new branch: the settings of the pushed commit's first parent apply" 0 "settings .* from the pushed commit's first parent \\(${pushset_before:0:12}\\)"
+  check "push with no earlier tip: built-in settings, not the push's own, so its allowlist hides nothing" 1 \
+  "settings .* from none: no tip before the push" "first parent"
+EVENT_NAME=push BEFORE="2222222222222222222222222222222222222222" AFTER="$pushset_after" \
+  check "push with an old tip that cannot be fetched: built-in settings too" 1 "settings .* from none: no tip before the push"
 EVENT_NAME=push BEFORE="$pushset_after" AFTER="$pushset_change" \
   check "push: a settings change gets a notice that it applies from the next push" 0 "::notice.*applies from the next push" "re-run"
-# No .gitleaks.toml on the settings commit: gitleaks' built-in settings, with a warning.
+# No settings commit, or none with a .gitleaks.toml: gitleaks' built-in settings, with a warning.
 EVENT_NAME=push BEFORE="0000000000000000000000000000000000000000" AFTER="$pushset_before" \
+  check "no settings commit (no earlier tip): a warning" 0 "::warning.*built-in settings apply \\(settings: none"
+clone="$root/clone" EVENT_NAME=push BEFORE="$(git -C "$root/work" rev-parse leaky~1)" AFTER="$leaky" \
   check "no .gitleaks.toml on the settings commit: a warning" 0 "::warning.*No \\.gitleaks\\.toml on .*built-in settings"
 EVENT_NAME=push BEFORE="$pushset_before" AFTER="$pushset_after" \
   check "a .gitleaks.toml on the settings commit: no such warning" 0 "" "No \\.gitleaks\\.toml"

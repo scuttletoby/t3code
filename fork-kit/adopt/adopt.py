@@ -8,15 +8,19 @@
                 is refused.
   github check  check a template and print a summary (no GitHub access).
 
+A template with "labels": true also wants the fork kit's general label set (fork-kit/labels/general.json, the one list
+fork CI and the label tools read): plan names each label to create; a label the repository has is kept, and its colour,
+description and name's case change only with --update-labels.
+
 GitHub only, through `gh api` with the caller's token (reading rulesets, Actions settings and secret names needs
 admin on the repository). Python standard library only. Usage: README.md next to this file.
 """
-import argparse, difflib, json, re, subprocess, sys
+import argparse, difflib, functools, importlib.util, json, re, subprocess, sys, urllib.parse
 from pathlib import Path
 
 REPOSITORY = re.compile(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+')
 SECRET_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
-TOP_KEYS = ('rulesets', 'actions', 'secrets')
+TOP_KEYS = ('rulesets', 'actions', 'secrets', 'labels')
 RULESET_KEYS = ('name', 'target', 'enforcement', 'conditions', 'rules', 'bypass_actors')
 TARGETS = ('branch', 'tag')
 ENFORCEMENTS = ('active', 'evaluate', 'disabled')
@@ -134,7 +138,9 @@ def _ruleset(where, raw):
 
 def parse_template(raw):
     _keys('template', raw, TOP_KEYS)
-    template = {'rulesets': [], 'actions': {}, 'secrets': []}
+    template = {'rulesets': [], 'actions': {}, 'secrets': [], 'labels': raw.get('labels', False)}
+    if type(template['labels']) is not bool:
+        raise TemplateError('template: "labels" must be true (the fork kit\'s general label set) or false')
     rulesets = raw.get('rulesets', [])
     if not isinstance(rulesets, list):
         raise TemplateError('template: "rulesets" must be a list')
@@ -231,9 +237,27 @@ def _repo_ruleset(raw):
     return out
 
 
-def read_repo(gh, repo):
-    """The repository's own rulesets (not an organisation's), its Actions settings and its Actions secret names.
-    Every read must succeed: a refused one stops the run, nothing is guessed."""
+@functools.cache
+def labels_kit():
+    """fork-kit/labels/labels.py, the one place the general label set is read and compared."""
+    path = Path(__file__).resolve().parents[1] / 'labels' / 'labels.py'
+    spec = importlib.util.spec_from_file_location('fork_kit_labels', path)
+    kit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(kit)
+    return kit
+
+
+def general_labels():
+    kit = labels_kit()
+    try:
+        return kit.load_general()[0]
+    except kit.ConfigError as e:
+        raise TemplateError(f'the fork kit\'s label set: {e}') from None
+
+
+def read_repo(gh, repo, labels=True):
+    """The repository's own rulesets (not an organisation's), its Actions settings and its Actions secret names, and
+    with `labels` its labels. Every read must succeed: a refused one stops the run, nothing is guessed."""
     ids = _api(gh, f'repos/{repo}/rulesets?includes_parents=false&per_page=100', paginate=True, jq='.[] | .id')
     if any(type(rid) is not int or rid <= 0 for rid in ids) or len(set(ids)) != len(ids):
         raise ReadError('GitHub returned invalid or duplicate ruleset IDs')
@@ -244,8 +268,10 @@ def read_repo(gh, repo):
         action_settings[endpoint] = values
         actions.update({k: values.get(k) for k, (_, e) in ACTIONS.items() if e == endpoint})
     secrets = _api(gh, f'repos/{repo}/actions/secrets?per_page=100', paginate=True, jq='.secrets[] | .name | @json')
+    have_labels = (_api(gh, f'repos/{repo}/labels?per_page=100', paginate=True,
+                        jq='.[] | {name, color, description: (.description // "")} | @json') if labels else None)
     return {'rulesets': rulesets, 'rule_ids': ids, 'actions': actions,
-            'action_settings': action_settings, 'secrets': sorted(secrets)}
+            'action_settings': action_settings, 'secrets': sorted(secrets), 'labels': have_labels}
 
 
 def show(repo_state):
@@ -321,7 +347,26 @@ def _ruleset_changes(want, have):
     return out
 
 
-def plan(template, repo_state):
+def label_plan(template, repo_state, update_labels):
+    """(creates, updates, kept, unknown) for the template's labels: the general set's labels the repository lacks,
+    the ones that differ (colour, description or the name's case) split by --update-labels into updates and kept, and
+    the count of the repository's labels the set does not know (never touched)."""
+    if not template['labels']:
+        return [], [], [], 0
+    creates, differ, unknown = labels_kit().plan_sync(repo_state['labels'], general_labels())
+    return creates, (differ if update_labels else []), ([] if update_labels else differ), len(unknown)
+
+
+def _label_difference(old, new):
+    what = [f'name {old["name"]} -> {new["name"]}'] if old['name'] != new['name'] else []
+    if old['color'].lower() != new['color'].lower():
+        what.append(f'colour #{old["color"]} -> #{new["color"]}')
+    if (old['description'] or '') != new['description']:
+        what.append(f'description {_short(old["description"] or "")} -> {_short(new["description"])}')
+    return '; '.join(what)
+
+
+def plan(template, repo_state, update_labels=False):
     """(changes, left alone): what makes the repository match the template, and what it has that the template does
     not name (left alone, not a change: dropping it is a person's decision)."""
     changes, left = [], []
@@ -344,6 +389,12 @@ def plan(template, repo_state):
                            f' {secret["why"]}')
     wanted = {s['name'].upper() for s in template['secrets']}
     left += [f'secret {s}' for s in repo_state['secrets'] if s.upper() not in wanted]
+    creates, updates, kept, unknown = label_plan(template, repo_state, update_labels)
+    changes += [f'label "{l["name"]}": create (#{l["color"]}, {_short(l["description"])})' for l in creates]
+    changes += [f'label "{new["name"]}": {_label_difference(old, new)}' for old, new in updates]
+    left += [f'label "{old["name"]}" ({_label_difference(old, new)}; --update-labels changes it)'
+             for old, new in kept]
+    left += [f'{unknown} label{"s" if unknown != 1 else ""} not in the fork\'s set'] if unknown else []
     return changes, left
 
 
@@ -372,7 +423,7 @@ def _desired_ruleset(want, current):
     return {**want, 'rules': rules}
 
 
-def write_plan(template, state):
+def write_plan(template, state, update_labels=False):
     """Validate the entire mutation plan before writing anything. Paths are relative to repos/<repo>."""
     writes = []
     for wanted in template['rulesets']:
@@ -400,19 +451,31 @@ def write_plan(template, state):
         if endpoint == 'actions/permissions' and type(payload.get('enabled')) is not bool:
             raise ReadError('GitHub did not report whether Actions is enabled')
         writes.append(('PUT', endpoint, payload))
+    creates, updates, _, _ = label_plan(template, state, update_labels)
+    writes += [('POST', 'labels', label) for label in creates]
+    writes += [('PATCH', f'labels/{urllib.parse.quote(old["name"], safe="")}',
+                {'new_name': new['name'], 'color': new['color'], 'description': new['description']})
+               for old, new in updates]
     return writes
 
 
-def apply(template, state, gh, repo, out):
-    writes = write_plan(template, state)
+def apply(template, state, gh, repo, out, update_labels=False):
+    writes = write_plan(template, state, update_labels)
     for method, path, body in writes:
         endpoint = f'repos/{repo}/{path}'
         result = gh('api', '--method', method, endpoint, '--input', '-', input=json.dumps(body))
+        if result.returncode and path == 'labels' and labels_kit().ALREADY_EXISTS.search(
+                (result.stderr or '') + (result.stdout or '')):
+            # Made by someone else since the read: kept, never a second label (the plan below shows any difference).
+            out(f'label "{body["name"]}" exists already: kept')
+            continue
         if result.returncode:
             detail = (result.stderr or '').strip()[:300] or 'no message'
             raise ReadError(f'{method} {endpoint} failed: {detail}. Rerun plan to see what remains.')
         out(f'applied {method} {path}')
-    return plan(template, read_repo(gh, repo))[0] if writes else plan(template, state)[0]
+    if not writes:
+        return plan(template, state, update_labels)[0]
+    return plan(template, read_repo(gh, repo, template['labels']), update_labels)[0]
 
 
 # The command line.
@@ -439,6 +502,9 @@ def cli(argv=None, gh=None, out=print, err=None):
     ap = gsub.add_parser('apply', help='print and apply the plan, then verify the result')
     ap.add_argument('--repo', required=True, help='owner/name')
     ap.add_argument('--template', required=True, help='the template file (JSON)')
+    for sp in (pl, ap):
+        sp.add_argument('--update-labels', action='store_true',
+                        help='also change the colour and description of labels that differ from the fork\'s set')
     c = gsub.add_parser('check', help='check a template (no GitHub access)')
     c.add_argument('--template', required=True, help='the template file (JSON)')
     try:
@@ -450,20 +516,21 @@ def cli(argv=None, gh=None, out=print, err=None):
             template = load_template(a.template)
         if a.command == 'check':
             out(f'template {a.template}: {len(template["rulesets"])} rulesets, {len(template["actions"])} Actions'
-                f' settings, {len(template["secrets"])} secrets')
+                f' settings, {len(template["secrets"])} secrets'
+                + (f', the fork\'s {len(general_labels())} general labels' if template['labels'] else ''))
             for r in template['rulesets']:
                 out(f'ruleset "{r["name"]}": {_ruleset_summary(r)}')
             return 0
         if not REPOSITORY.fullmatch(a.repo) or a.repo.split('/')[1] in ('.', '..'):
             raise TemplateError(f'--repo {a.repo!r} is not owner/name')
-        state = read_repo(gh, a.repo)
+        state = read_repo(gh, a.repo, a.command != 'show' and template['labels'])
         if a.command == 'show':
             shown, notes = show(state)
             out(json.dumps(shown, indent=2))
             for note in notes:
                 err(f'adopt: {note}')
             return 0
-        changes, left = plan(template, state)
+        changes, left = plan(template, state, a.update_labels)
         if changes:
             out(f'plan for {a.repo} from {a.template}: {len(changes)} to change')
             for i, line in enumerate(changes, 1):
@@ -473,7 +540,7 @@ def cli(argv=None, gh=None, out=print, err=None):
         if left:
             out(f'left alone (not in the template): {"; ".join(left)}')
         if a.command == 'apply':
-            changes = apply(template, state, gh, a.repo, out)
+            changes = apply(template, state, gh, a.repo, out, a.update_labels)
             for change in changes:
                 out(f'remaining: {change}')
         return 2 if changes else 0

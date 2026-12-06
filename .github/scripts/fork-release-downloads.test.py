@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Every pinned release download in the fork's workflows (gitleaks, actionlint, shellcheck): one curl with the same
+"""Every pinned release download in the fork's workflows and fork-ci's actions (gitleaks, actionlint, shellcheck): one curl with the same
 bounded retries on every error (GitHub's release downloads now and then answer 403, 429 or 5xx for a moment, which
 curl's plain --retry does not retry for a 403), then the pinned SHA256 checked before anything is unpacked, so a
-mismatch fails the step. End to end: each step's own run text, against a local HTTP server that answers with errors
+mismatch fails the step, and every gitleaks step has the same pin. End to end: each step's own run text, against a local HTTP server that answers with errors
 first (a curl on PATH sends the step's own flags there instead of to github.com). Nothing reaches GitHub.
+The secret-scan action's other steps too, each its own run text: the checkout's token taken out of the git config, the
+earlier heads handed over in a file (each once, any length), none looked up for a pull request from another repository,
+and the token given back for this repository's URL only.
 Run: python3 <this>. Needs PyYAML."""
 import concurrent.futures, fcntl, functools, gzip, hashlib, lzma, http.server, io, os, pathlib, re, shutil, subprocess, sys, tarfile, tempfile
 import threading, unittest
@@ -13,6 +16,7 @@ import yaml
 sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
+ACTIONS = ROOT / "fork-ci/actions"
 # The one download line every such step uses, flags in this order.
 CURL = ('curl -fsSL --retry 5 --retry-all-errors --retry-max-time 120 --connect-timeout 20 --max-time 120 \\\n'
         '-o "$RUNNER_TEMP/$archive" \\\n')
@@ -23,7 +27,8 @@ VERSION = "9.9.9"
 
 
 def download_steps():
-    """(label, step) for every step of a fork workflow whose run downloads a GitHub release."""
+    """(label, step) for every step of a fork workflow or a fork-ci composite action whose run downloads a GitHub
+    release."""
     found = []
     for path in sorted(WORKFLOWS.glob("fork-*.y*ml")):
         wf = yaml.safe_load(path.read_text())
@@ -31,6 +36,10 @@ def download_steps():
             for step in job.get("steps") or []:
                 if "releases/download/" in str(step.get("run", "")):
                     found.append((f"{path.name}/{job_id}/{step.get('name')}", step))
+    for path in sorted(ACTIONS.glob("*/action.y*ml")):
+        for step in (yaml.safe_load(path.read_text()).get("runs") or {}).get("steps") or []:
+            if "releases/download/" in str(step.get("run", "")):
+                found.append((f"{path.parent.name}/{step.get('name')}", step))
     return found
 
 
@@ -188,7 +197,12 @@ def tools(tmp):
 class Flags(unittest.TestCase):
     def test_found(self):
         names = [label for label, _ in download_steps()]
-        self.assertEqual(len(names), 4, names)  # two gitleaks (scan, tests), actionlint, shellcheck
+        self.assertEqual(len(names), 5, names)  # three gitleaks (scan, tests, the secret-scan action), actionlint, shellcheck
+
+    def test_every_gitleaks_step_has_the_same_pin(self):
+        # One version and checksum: the fork's scan and the secret-scan action other repositories use.
+        pins = {(str(s["env"]["VERSION"]), s["env"]["SHA256"]) for label, s in download_steps() if "gitleaks" in s["run"]}
+        self.assertEqual(len(pins), 1, pins)
 
     def test_each_step_retries_and_checks_before_unpacking(self):
         for label, step in download_steps():
@@ -237,6 +251,15 @@ class EndToEnd(unittest.TestCase):
         self.assertLess(max(writes), min(spawns), f"a fake curl written after a process started: {seen}")
         self.assertEqual([fds for kind, fds in seen if kind == "spawn" and fds], [], "a fake curl open at a start")
 
+    def test_a_download_that_keeps_failing_fails_the_step(self):
+        # Never a pass without gitleaks: after the last retry the step fails, with nothing unpacked.
+        label, step = next((label, s) for label, s in download_steps() if label.startswith("secret-scan/"))
+        p, requests, tmp = run_step(step["run"], [503] * 10)
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(requests, 6)  # the first try and 5 retries
+        self.assertEqual(tools(tmp), [])
+        shutil.rmtree(tmp)
+
     def test_checksum_mismatch_fails_closed(self):
         for label, step in download_steps():
             with self.subTest(label):
@@ -259,6 +282,96 @@ class EndToEnd(unittest.TestCase):
                 self.assertEqual(requests, 1)
                 self.assertEqual(tools(tmp), [])
                 shutil.rmtree(tmp)
+
+
+def action_step(name):
+    steps = yaml.safe_load((ACTIONS / "secret-scan/action.yml").read_text())["runs"]["steps"]
+    return next(s for s in steps if s.get("name") == name)
+
+
+class SecretScanAction(unittest.TestCase):
+    """The secret-scan action's own steps, run as GitHub runs them, the scan script a stub that records what it got."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="secret-scan-action."))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        (self.tmp / "runner").mkdir()
+        (self.tmp / "bin").mkdir()
+        self.repo = self.tmp / "repo"
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+
+    def bash(self, run, env):
+        env = {"PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}", "HOME": str(self.tmp),
+               "RUNNER_TEMP": str(self.tmp / "runner"), "GIT_CONFIG_NOSYSTEM": "1", **env}
+        return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", run], cwd=self.repo, env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_the_checkouts_token_is_taken_out_before_any_fetch(self):
+        # As checkout v6 leaves it: an include of a file under RUNNER_TEMP holding the header; and an older header.
+        creds = self.tmp / "runner/git-credentials-1.config"
+        creds.write_text('[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic c2VjcmV0\n')
+        git = ["git", "-C", str(self.repo), "config", "--local"]
+        subprocess.run([*git, f"includeIf.gitdir:{self.repo}/.git.path", str(creds)], check=True)
+        subprocess.run([*git, "http.https://github.com/.extraheader", "AUTHORIZATION: basic b2xk"], check=True)
+        run = action_step("Drop the checkout's token from the git config")["run"]
+        for attempt in ("first", "again"):   # a re-run with nothing to remove passes too
+            with self.subTest(attempt):
+                p = self.bash(run, {})
+                self.assertEqual(p.returncode, 0, p.stderr)
+                left = subprocess.run(["git", "-C", str(self.repo), "config", "--get-regexp", "extraheader"],
+                                      capture_output=True, text=True, env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1",
+                                                                           "HOME": str(self.tmp)})
+                self.assertEqual((left.returncode, left.stdout), (1, ""))
+                self.assertFalse(creds.exists())
+
+    def scan(self, *, head_repo, activity):
+        """The Scan step on a pull request event; returns (process, what the script got, whether gh was asked)."""
+        action = self.tmp / "release/fork-ci/actions/secret-scan"
+        action.mkdir(parents=True)
+        script = self.tmp / "release/.github/scripts/fork-secret-scan.sh"
+        script.parent.mkdir(parents=True)
+        got = self.tmp / "got"
+        # The stub: its environment (no OLD_HEADS, no LOOKUP_TOKEN), the file it was handed, and how git sees the URLs.
+        script.write_text(f'''set -eu
+{{ echo "OLD_HEADS=${{OLD_HEADS-unset}}"
+  echo "LOOKUP_TOKEN=${{LOOKUP_TOKEN-unset}}"
+  echo "file=$(tr '\\n' ' ' < "$OLD_HEADS_FILE")"
+  echo "origin=$(git config --get-urlmatch http.extraheader https://github.com/owner/repo || true)"
+  echo "upstream=$(git config --get-urlmatch http.extraheader https://github.com/up/name.git || true)"
+  echo "other=$(git config --get-urlmatch http.extraheader https://github.com/owner/repo-other || true)"
+}} > {got}
+''')
+        asked = self.tmp / "asked"
+        write_stub(self.tmp / "bin/gh", f"#!/bin/bash\ntouch {asked}\ncat {self.tmp / 'activity'}\n")
+        (self.tmp / "activity").write_text(activity)
+        env = {"GITLEAKS": "/nonexistent", "MODE": "event", "EVENT": "pull_request", "HEAD_SHA": "b" * 40,
+               "HEAD_REF": "main", "HEAD_REPO": head_repo, "PR_BEFORE": "", "PUSH_BEFORE": "", "AFTER": "b" * 40,
+               "PUSH_REF": "", "CONFIG_BRANCH": "main", "UPSTREAM_INPUT": "", "LOOKUP_TOKEN": "tok",
+               "GITHUB_REPOSITORY": "owner/repo", "GITHUB_SERVER_URL": "https://github.com",
+               "GITHUB_ACTION_PATH": str(action)}
+        p = self.bash(action_step("Scan")["run"], env)
+        return p, dict(line.split("=", 1) for line in got.read_text().splitlines()) if got.exists() else {}, asked.exists()
+
+    def test_earlier_heads_go_in_a_file_each_once_whatever_their_length(self):
+        # 6000 ids from 3000 pushes: about 240 KiB, far past what the environment of a program can hold (#637).
+        heads = [f"{i:040x}" for i in range(3000)]
+        activity = "".join(f"{a}\n{b}\n" for a, b in zip(heads, heads[1:] + heads[:1]))
+        p, got, asked = self.scan(head_repo="owner/repo", activity=activity)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(asked)
+        self.assertEqual(got["file"].split(), sorted(heads))
+        self.assertEqual((got["OLD_HEADS"], got["LOOKUP_TOKEN"]), ("unset", "unset"))
+        # The token again, for this repository's URL only: never to upstream, never to a repository named alike.
+        self.assertEqual(got["origin"], "AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46dG9r")   # x-access-token:tok
+        self.assertEqual((got["upstream"], got["other"]), ("", ""))
+
+    def test_a_pull_request_from_another_repository_looks_up_no_earlier_heads(self):
+        # This repository's record under the other repository's branch name would be this repository's main.
+        p, got, asked = self.scan(head_repo="someone/repo", activity=f"{'c' * 40}\n")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(asked)
+        self.assertEqual(got["file"].strip(), "")
+        self.assertIn("a pull request from someone/repo", p.stdout)
 
 
 if __name__ == "__main__":
