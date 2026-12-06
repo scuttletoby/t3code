@@ -81,14 +81,15 @@ const fixture = Effect.fn("AntigravityLimitsTest.fixture")(function* (
   const backgroundIntervalMs = yield* Ref.make<number | null>(
     options.backgroundIntervalMs === undefined ? TEN_MINUTES : options.backgroundIntervalMs,
   );
-  let baseUsageRefreshes = 0;
+  const baseUsageRefreshes: Array<boolean> = [];
   const base: ManagedServerProvider = {
     resolveMaintenance: () => Effect.die("unused"),
     getSnapshot: Ref.get(snapshot),
     refresh: Ref.get(snapshot),
-    refreshUsage: Effect.sync(() => {
-      baseUsageRefreshes++;
-    }),
+    refreshUsage: (refresh) =>
+      Effect.sync(() => {
+        baseUsageRefreshes.push(refresh?.fresh ?? false);
+      }),
     streamChanges: Stream.never,
     applyUsageLimits: () => Effect.void,
   };
@@ -118,7 +119,8 @@ const fixture = Effect.fn("AntigravityLimitsTest.fixture")(function* (
     limits,
     runs: () => contexts.length,
     contexts,
-    baseUsageRefreshes: () => baseUsageRefreshes,
+    /** One entry per call of upstream's own refresh: whether it was a user's (`fresh`). */
+    baseUsageRefreshes,
     setSnapshot: (patch: Partial<ServerProvider>) =>
       Ref.update(snapshot, (current) => ({ ...current, ...patch })),
     setEnabled: (next: boolean) => Ref.set(enabled, next),
@@ -185,13 +187,13 @@ describe("Antigravity limits from /usage", () => {
       const { limits, runs, baseUsageRefreshes } = yield* fixture([reading]);
       yield* advance("1 minute");
       expect(runs()).toBe(1);
-      yield* limits.refreshUsage!;
+      yield* limits.refreshUsage!();
       expect(runs()).toBe(1);
       yield* advance("1 minute");
-      yield* limits.refreshUsage!;
+      yield* limits.refreshUsage!({ fresh: true });
       expect(runs()).toBe(2);
-      // Upstream's own forced refresh still runs first.
-      expect(baseUsageRefreshes()).toBe(2);
+      // Upstream's own refresh still runs first, and hears when a user asked.
+      expect(baseUsageRefreshes).toEqual([false, true]);
     }).pipe(Effect.scoped),
   );
 
@@ -211,7 +213,7 @@ describe("Antigravity limits from /usage", () => {
       // Ticks and refreshes during the run leave it be; refreshUsage waits for it.
       yield* advance("12 minutes");
       yield* limits.refresh;
-      const waiting = yield* Effect.forkChild(limits.refreshUsage!);
+      const waiting = yield* Effect.forkChild(limits.refreshUsage!());
       yield* advance("1 minute");
       expect(runs()).toBe(1);
       yield* Deferred.succeed(gate, undefined);
@@ -292,7 +294,7 @@ describe("Antigravity limits from /usage", () => {
       ]);
       yield* advance("1 minute");
       yield* advance("30 minutes");
-      yield* limits.refreshUsage!;
+      yield* limits.refreshUsage!();
       yield* limits.refresh;
       yield* advance("1 minute");
       expect(runs()).toBe(1);
@@ -315,7 +317,7 @@ describe("Antigravity limits from /usage", () => {
       ]) {
         const { limits, runs } = yield* fixture([reading], { snapshot });
         yield* advance("11 minutes");
-        yield* limits.refreshUsage!;
+        yield* limits.refreshUsage!();
         expect(runs()).toBe(0);
         expect((yield* limits.getSnapshot).usageLimits).toBeUndefined();
       }
@@ -345,7 +347,7 @@ describe("Antigravity limits from /usage", () => {
         const off = yield* fixture([reading], { enabled: false });
         yield* advance("11 minutes");
         yield* off.limits.refresh;
-        yield* off.limits.refreshUsage!;
+        yield* off.limits.refreshUsage!();
         yield* advance("1 minute");
         expect(off.runs()).toBe(0);
         expect((yield* off.limits.getSnapshot).usageLimits).toBeUndefined();
