@@ -18,7 +18,7 @@ an unprivileged user (fork-kit/pc-agents/README.md).
                                            when T3 is idle, check it, roll back on failure. --clear: forget the
                                            alert and the releases it does not try again
 Standard library only."""
-import contextlib, fcntl, io, json, os, re, shutil, stat, sys, tarfile, time, zlib
+import contextlib, fcntl, io, json, os, re, shutil, signal, stat, sys, tarfile, time, zlib
 
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 LIB = os.path.join(HERE, 'lib')
@@ -125,6 +125,9 @@ def preflight(c, files):
         st = k.lstat(path)
         if st and not (stat.S_ISLNK(st.st_mode) and os.readlink(k.ROOT + path) == '/dev/null'):
             bad.append(f'{path} exists and is not a mask (a link to /dev/null)')
+    # here, as failing only the check after the writes would take T3 down; last, as a refused setup asks systemd nothing
+    if not bad and (why := managed_problem(c, t3_root())):
+        bad.append(why)
     return bad
 
 
@@ -691,14 +694,109 @@ def sshd_problem():
             '`Include /etc/ssh/sshd_config.d/*.conf` at its top (as Debian and Ubuntu ship it)')
 
 
-def gpu_seen():
-    """The GPU device nodes (k.GPU_NODE) in the running T3's own /dev, as root sees it through /proc/PID/root; None
-    when no T3 runs (stopped, or still in its ExecStartPre check) or its /dev cannot be read (it just ended)."""
+def t3_root():
+    """The running T3's own view of the files (/proc/PID/root), or None when no T3 runs (stopped, just ended, or still
+    in its ExecStartPre check)."""
     r = k.run(['/usr/bin/systemctl', 'show', '-p', 'MainPID', k.UNIT])
     pid = k.props(r.stdout).get('MainPID', '')
-    if r.returncode or not pid.isdigit() or pid == '0':
+    root = f'{k.ROOT}/proc/{pid}/root'
+    return root if r.returncode == 0 and pid.isdigit() and pid != '0' and os.path.isdir(root) else None
+
+
+def look_up(base, windows):
+    """Why Claude Code could not load its managed settings with base as its root folder, or None (none there: nothing
+    to load). Its own look-ups: Windows' policy folder (windows: on WSL2), which must not exist, then k.MANAGED's
+    managed-settings.json and drop-ins, which must be readable."""
+    def there(path):   # not os.path.lexists, which takes "permission denied" for "not there"
+        try:
+            return bool(os.lstat(base + path))
+        except FileNotFoundError:
+            return False
+    path = k.WINDOWS_POLICY
+    try:
+        if windows and there(path):
+            return f'{path} is there: Windows\' files are not hidden'
+    except OSError as e:
+        return (f'{path} gives "{e.strerror}", not "No such file or directory", so Claude Code skips all of '
+                f'{k.MANAGED} and no guard hook runs: run pc-agents setup')
+    path, dropins = k.MANAGED, k.MANAGED + '/managed-settings.d'
+    try:
+        if not there(path):
+            return None
+        os.stat(base + path)   # a link to nothing (or to a folder the unit hides) is not "not there"
+        files = [k.MANAGED + '/managed-settings.json']
+        path = dropins
+        if there(path):
+            files += [f'{path}/{n}' for n in sorted(os.listdir(base + path)) if re.fullmatch(r'[^.].*\.json', n, re.S)]
+        for path in files:
+            if there(path):   # else none, or removed just now
+                fd = os.open(base + path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+                try:
+                    os.read(fd, 1)
+                finally:
+                    os.close(fd)
+    except OSError as e:
+        return (f'{k.USER} cannot read {path} ({e.strerror}), so Claude Code does not load it: make it readable for '
+                'every user (folders 755, files 644)')
+    return None
+
+
+def managed_problem(c, inside, windows=False):
+    """look_up's answer as the agent gets it: in a child with the agent's uid and gid (root passes every permission, so
+    root's own look would not tell) and, as its root folder, the running T3's (inside, t3_root()) or, with None, this
+    machine's."""
+    if os.geteuid() != 0:   # the tests (or a check not run as root, which other walls fail)
+        return look_up(inside or k.ROOT, windows)
+    gid = k.gid(k.USER)
+    gid = c['agentUid'] if gid is None else gid   # before setup made the user
+    r, w = os.pipe()
+    child = os.fork()
+    if child == 0:
+        try:
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            signal.alarm(20)   # a look that hangs ends here, with no answer
+            os.chroot(inside or '/')
+            os.chdir('/')
+            os.setgroups([gid])
+            os.setresgid(gid, gid, gid)
+            os.setresuid(0, c['agentUid'], 0)   # the agent's rights on files, but the agent cannot signal it
+            answer = look_up('', windows) or 'ok'
+        except BaseException as e:   # never back into the parent's code
+            answer = f'cannot look as {k.USER} ({e.__class__.__name__}: {e})'
+        try:
+            os.write(w, answer.encode(errors='replace')[:2000])
+        finally:
+            os._exit(0)
+    os.close(w)
+    with os.fdopen(r, encoding='utf-8', errors='replace') as f:
+        answer = f.read()
+    os.waitpid(child, 0)
+    return None if answer == 'ok' else answer or f'cannot look as {k.USER} (no answer)'
+
+
+def managed_wall(c):
+    """(wall, what, why or None): whether Claude Code in T3's unit can load its managed settings (the guard hooks).
+    Windows' folder is judged only in a T3 that runs under the unit as it is now: without one, only the unit hides it,
+    and a T3 older than setup's last change is about to restart (the restart wall judges it; failing it here would
+    make setup take T3 down instead of restarting it)."""
+    what = f'Claude Code in T3\'s unit can load its managed settings ({k.MANAGED}, when there)'
+    inside, wsl2 = t3_root(), c['platform'] == 'wsl2'
+    windows = bool(wsl2 and inside and not k.restart_problem())
+    why = managed_problem(c, inside, windows)
+    if why and inside and not os.path.isdir(inside):   # that T3 ended during the look
+        windows, why = False, managed_problem(c, None)
+    if wsl2 and not windows:
+        what += '; Windows\' policy folder is looked for once T3 runs under this unit'
+    return 'managed-settings', what, why
+
+
+def gpu_seen():
+    """The GPU device nodes (k.GPU_NODE) in the running T3's own /dev, as root sees it through /proc/PID/root; None
+    when no T3 runs or its /dev cannot be read (it just ended)."""
+    inside = t3_root()
+    if inside is None:
         return None
-    dev = f'{k.ROOT}/proc/{pid}/root/dev'
+    dev = inside + '/dev'
     try:
         names = ['/dev/' + n for n in os.listdir(dev)]
         if os.path.isdir(dev + '/nvidia-caps') and not os.path.islink(dev + '/nvidia-caps'):
@@ -850,6 +948,7 @@ def own_walls(c, before_enable=False):
             rt = [f'{folder}/t3 is not the one pc-agents setup installed']
     out.append(('runtime', f'T3 {c["t3Version"]} is root\'s alone, as installed', rt and '; '.join(rt)))
     out.append(gpu_wall(c))
+    out.append(managed_wall(c))
     if wsl2:   # a plain Linux box's own mounts are the owner's: there the unit hides /mnt and /media
         out.append(('automount', 'no Windows drive is mounted', windows_drives()))
     saved = None

@@ -8,7 +8,7 @@ so the agent cannot undo it. The same kit sets up a plain Linux box too (the mac
 
 | Wall                    | What the kit does                                                                                                                                                                                                                                                                                                                                  |
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| No Windows files        | `/etc/wsl.conf`: `[automount] enabled=false`, `mountFsTab=false`; the unit also hides `/mnt`, `/run/WSL`, `/tmp/.X11-unix`, `/usr/lib/wsl` (but for its GPU folders, read-only, with `gpu`) and `/run/tailscale` (the Tailscale daemon's socket)                                                                                                   |
+| No Windows files        | `/etc/wsl.conf`: `[automount] enabled=false`, `mountFsTab=false`; the unit also hides `/mnt` (an empty read-only folder in its place), `/run/WSL`, `/tmp/.X11-unix`, `/usr/lib/wsl` (but for its GPU folders, read-only, with `gpu`) and `/run/tailscale` (the Tailscale daemon's socket)                                                          |
 | No Windows programs     | `[interop] enabled=false`, `appendWindowsPath=false`; WSL's binfmt handler masked                                                                                                                                                                                                                                                                  |
 | No way out of the user  | one login user (`agent`), in no group but its own, no sudo rule, login shell `/usr/sbin/nologin`; the distro's default user is `root`, not `agent`; cron, at, ssh and the agent's systemd user manager (`user@<uid>.service`) masked, so no login, linger or user unit of the agent runs anything outside T3's unit                                |
 | A sandboxed unit        | `t3code-agents.service` (system unit, `User=agent`): `ProtectSystem=strict`, only `/home/agent` writable, no `AF_VSOCK` (Hyper-V sockets to Windows), io_uring off, no namespaces, `PrivateDevices`, `MemoryMax`, `CPUQuota`                                                                                                                       |
@@ -164,9 +164,12 @@ Commands are for Windows PowerShell unless a step says otherwise. `<distro>` is 
    `HOME`, `T3CODE_HOME`, `PATH` and `SHELL` set. Codex: its browser login waits on `localhost` port 1455, outside
    `devPorts`, so the walls refuse it: use its device-code login instead, the same with `-- codex login --device-auth`
    (`codex login --help` names it).
-   If Claude says it cannot read its managed settings on `/mnt/c` (`EACCES`), choose "Continue without these
-   settings": that is Windows' folder, which the walls hide on purpose. Then restart T3, which looks for providers
-   only when it starts: `wsl -d <distro> -u root -- systemctl restart t3code-agents` (its start runs the check first).
+   If Claude says its managed settings failed to load, do not continue without them: no guard hook would run in any
+   session. Leave it and run `pc-agents check`; the `managed-settings` line names the cause. `EACCES` on `/mnt/c` means
+   the unit is from a kit before #1771: run step 3 with a newer `<sha>`. A file under `/etc/claude-code` the agent
+   cannot read: make it readable (folders 755, files 644). Then start `claude` again.
+   After the login restart T3, which looks for providers only when it starts:
+   `wsl -d <distro> -u root -- systemctl restart t3code-agents` (its start runs the check first).
    Every agent of this T3 runs as `agent`, in the one home, so a tool installed there once is every agent's: install a
    project's toolchain (Node, its package manager) the same way, through `as-agent`, before the first agent needs it.
    Setup installs the system libraries they need (`libatomic1`, without which Node does not start, and `unzip`).
@@ -213,6 +216,23 @@ Commands are for Windows PowerShell unless a step says otherwise. `<distro>` is 
 
 Run step 3 again for a new release or a changed machine file (and steps 4 and 5 if it asks); T3 restarts only when
 something changed. To remove everything: `wsl --unregister <distro>`.
+
+## Claude Code's managed settings
+
+The guard hooks reach Claude Code through root's `/etc/claude-code` (`managed-settings.json` and the drop-ins in
+`managed-settings.d/`). On WSL, Claude Code first looks for a Windows policy folder,
+`/mnt/c/Program Files/ClaudeCode`. "No such file" there and it goes on to `/etc/claude-code`; "permission denied" and it
+loads no managed settings at all, so no hook runs (#1771). So on WSL2 the unit puts an empty read-only folder over
+`/mnt` (`TemporaryFileSystem=/mnt:ro`), with `gpu` on or off: Windows' drives and WSL's own mounts stay hidden, also one
+mounted while T3 runs, and the agent can neither write nor mount there. A plain Linux box keeps `/mnt` in
+`InaccessiblePaths=`: Claude Code does not look there outside WSL.
+
+`pc-agents check` does the same look-ups as the agent's user, inside the running T3's own view of the files, and its
+`managed-settings` wall fails (so the 2-minute check stops T3) when the Windows folder gives anything but "no such
+file", or when `/etc/claude-code`, its `managed-settings.json` or a drop-in is there and the agent cannot read it. It
+starts no Claude Code and uses no network. No `/etc/claude-code`, or no Claude Code: nothing to load, no failure. With
+no T3 running (its own start runs the check first) it reads `/etc/claude-code` from outside the unit and leaves the
+Windows folder to the next check, at most 2 minutes later.
 
 ## Automatic updates (opt-in)
 
@@ -389,16 +409,16 @@ A machine of its own (a spare PC or laptop, a VM) with systemd and Debian 12 or 
 distro is around the agent: the box is also yours, so the kit walls in one user, `agent`, and leaves the rest of
 the box as it is. Same kit, same files and walls, but for these:
 
-| On WSL2                                                                        | On a plain Linux box                                                                                                                                                                                                                                                                               |
-| ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/etc/wsl.conf`, the interop binfmt mask, the `automount` wall                 | none of them                                                                                                                                                                                                                                                                                       |
-| `agent` is the only login user                                                 | your own users stay; `agent` must be the kit's: its uid (`agentUid`), home `/home/agent`, its own group as its primary group and no other group, no login shell                                                                                                                                    |
-| cron, at and ssh masked                                                        | left running for you; the agent cannot use them: it has no login shell, sshd refuses it (`DenyUsers agent` in `/etc/ssh/sshd_config.d/pc-agents.conf`, the `ssh` wall checks sshd reads that folder), and in T3's unit `crontab` and `at` cannot write (`ProtectSystem=strict`, `NoNewPrivileges`) |
-| other homes read-only (`ProtectHome=read-only`)                                | other homes are not there at all (`ProtectHome=tmpfs`, only `/home/agent` bound in)                                                                                                                                                                                                                |
-| the kit writes `/etc/resolv.conf` with `nameservers`                           | the box's `/etc/resolv.conf` stays yours; T3's unit sees the kit's `/etc/pc-agents/resolv.conf` (the same `nameservers`) in its place, since the box's own stub (`127.0.0.53`) is on the agent's blocked localhost                                                                                 |
-| hidden: `/mnt`, `/run/WSL`, `/usr/lib/wsl`, `/tmp/.X11-unix`, `/run/tailscale` | hidden: `/mnt`, `/media`, `/run/media` (your drives), `/tmp/.X11-unix`, `/run/tailscale`, `/run/docker.sock`, `/run/containerd`                                                                                                                                                                    |
-| `gpu`: `/dev/dxg` and WSL's GPU folders                                        | `gpu`: NVIDIA's device nodes (see "GPU access"); with it on and no NVIDIA driver loaded, `check` only notes it                                                                                                                                                                                     |
-| the gateway wall: the Windows host                                             | the gateway wall: the router                                                                                                                                                                                                                                                                       |
+| On WSL2                                                                                | On a plain Linux box                                                                                                                                                                                                                                                                               |
+| -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/etc/wsl.conf`, the interop binfmt mask, the `automount` wall                         | none of them                                                                                                                                                                                                                                                                                       |
+| `agent` is the only login user                                                         | your own users stay; `agent` must be the kit's: its uid (`agentUid`), home `/home/agent`, its own group as its primary group and no other group, no login shell                                                                                                                                    |
+| cron, at and ssh masked                                                                | left running for you; the agent cannot use them: it has no login shell, sshd refuses it (`DenyUsers agent` in `/etc/ssh/sshd_config.d/pc-agents.conf`, the `ssh` wall checks sshd reads that folder), and in T3's unit `crontab` and `at` cannot write (`ProtectSystem=strict`, `NoNewPrivileges`) |
+| other homes read-only (`ProtectHome=read-only`)                                        | other homes are not there at all (`ProtectHome=tmpfs`, only `/home/agent` bound in)                                                                                                                                                                                                                |
+| the kit writes `/etc/resolv.conf` with `nameservers`                                   | the box's `/etc/resolv.conf` stays yours; T3's unit sees the kit's `/etc/pc-agents/resolv.conf` (the same `nameservers`) in its place, since the box's own stub (`127.0.0.53`) is on the agent's blocked localhost                                                                                 |
+| hidden: `/mnt` (empty), `/run/WSL`, `/usr/lib/wsl`, `/tmp/.X11-unix`, `/run/tailscale` | hidden: `/mnt`, `/media`, `/run/media` (your drives), `/tmp/.X11-unix`, `/run/tailscale`, `/run/docker.sock`, `/run/containerd`                                                                                                                                                                    |
+| `gpu`: `/dev/dxg` and WSL's GPU folders                                                | `gpu`: NVIDIA's device nodes (see "GPU access"); with it on and no NVIDIA driver loaded, `check` only notes it                                                                                                                                                                                     |
+| the gateway wall: the Windows host                                                     | the gateway wall: the router                                                                                                                                                                                                                                                                       |
 
 **Sudo helpers.** A sudo rule for the agent fails the `sudoers` wall, on both kinds, but for one exact form: the
 line `agent ALL=(root) NOPASSWD: <command>[, <command>]` in `/etc/sudoers` or `/etc/sudoers.d`, every command named
@@ -510,6 +530,11 @@ the fleet's other kits: remove its `pc-agents` section, or the file if nothing e
   or gone later (a note: setup, T3's start and the automatic update all go on) or added later changes no file: once
   it is loaded, a T3 restart gives the agent the nodes. A machine file without `platform` or `gpu` reads as before
   (`wsl2`, off).
+- **Managed settings (#1771):** a kit from before the `/mnt` change gets the new unit at its next setup, and T3 restarts
+  once. While that restart is pending, the `managed-settings` wall does not judge the Windows folder in the T3 still
+  running under the old unit (the `restart` wall judges that T3), so setup restarts it instead of taking it down. An
+  `/etc/claude-code` the agent cannot read is refused before anything is written, and T3 runs on. Setup with an older
+  `<sha>` writes the older unit and check together, and restarts T3 once.
 - **Start limit:** a rerun within 10 minutes of five failed starts still starts T3 (`systemctl reset-failed` first).
 - **An older kit's distro:** an `agent` made with a login shell gets `/usr/sbin/nologin` (`usermod`), once.
 - **Packages:** setup installs `nftables`, `libatomic1` and `unzip` when `dpkg` does not list one as installed (held
