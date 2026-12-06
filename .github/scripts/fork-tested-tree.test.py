@@ -462,7 +462,8 @@ GATES = {'sha': '', 'typecheck': 'true', 'build': 'true', 'desktop_launch': 'tru
          'test_packages': '', 'test_web': 'true', 'test_server': 'true', 'rust': 'true', 'release_smoke': 'true',
          'mobile_native': 'false', 'fork_only': 'false', 'runners': '', 'fleet_mode': '', 'fleet_attempt': '',
          'fleet_watch': 'false', 'tested_main': '', 'probe_seconds': '40', 'tested_tree': 'a' * 40, 'tested_by': '',
-         'tested_by_url': ''}
+         'tested_by_url': '', 'tooling': 'all', 'action_tests': 'true', 'kit_tests': 'true',
+         'kit_root_tests': 'true', 'secret_tests': 'true'}
 SUITE = ['workflows', 'action_tests', 'kit_tests', 'kit_root_tests', 'lint', 'build', 'test', 'test_web',
          'test_server']
 
@@ -515,6 +516,7 @@ class Mark(unittest.TestCase):
         cases = {
             'a gate off': needs({'test_server': 'false'}),
             'some packages only': needs({'test_packages': '@t3tools/contracts'}),
+            'some tooling tests only': needs({'tooling': '[".github/scripts/fork-ci-plan.test.py"]'}),
             'a skipping push': needs({'tested_by': '10'}, **{j: 'skipped' for j in SUITE}),
             'a skipping push, jobs green': needs({'tested_by': '10'}),
             'tree unknown': needs({'tested_tree': ''}),

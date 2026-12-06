@@ -1,0 +1,1478 @@
+{
+  "mode": "declared",
+  "tests": [
+    ".github/scripts/fork-ci-tests.test.cjs",
+    ".github/scripts/fork-ci-quarantine.test.cjs",
+    ".github/scripts/fork-ci-cache-keys.test.cjs",
+    ".github/scripts/fork-merge-skip.test.cjs",
+    ".github/scripts/fork-checks-ran.test.py",
+    ".github/scripts/fork-ci-pressure.test.py",
+    ".github/scripts/fork-ci-plan.test.py",
+    ".github/scripts/fork-ci-rerun.test.py",
+    ".github/scripts/fork-ci-tested-main.test.py",
+    ".github/scripts/fork-tooling-select.test.py",
+    ".github/scripts/fork-android.test.py",
+    ".github/scripts/fork-contracts.test.py",
+    ".github/scripts/fork-fleet-desk-agent.test.py",
+    ".github/scripts/fork-fleet-desk-key.test.py",
+    ".github/scripts/fork-fleet-desk-seed.test.py",
+    ".github/scripts/fork-fleet-desk.test.py",
+    ".github/scripts/fork-fleet.test.py",
+    ".github/scripts/fork-fleet-refresh.test.py",
+    ".github/scripts/fork-fleet-walls.test.py",
+    ".github/scripts/fork-fleet-walls-contract.test.py",
+    ".github/scripts/fork-fleet-walls-wsl2.test.py",
+    ".github/scripts/fork-gate-trust-docs.test.py",
+    ".github/scripts/fork-git-retry.test.py",
+    ".github/scripts/fork-head-gate-workflow.test.py",
+    ".github/scripts/fork-follow.test.sh",
+    ".github/scripts/fork-follow-config.test.cjs",
+    ".github/scripts/fork-follow-config.test.sh",
+    ".github/scripts/fork-interaction-limit.test.sh",
+    ".github/scripts/fork-owned-paths.test.py",
+    ".github/scripts/fork-owned-reads.test.py",
+    ".github/scripts/fork-pr-queue-workflow.test.py",
+    ".github/scripts/fork-ci-release.test.py",
+    ".github/scripts/fork-ci-release-cleanup.test.py",
+    ".github/scripts/fork-changes-list.test.cjs",
+    ".github/scripts/fork-release-workflow.test.py",
+    ".github/scripts/fork-release.test.sh",
+    ".github/scripts/fork-release-downloads.test.py",
+    ".github/scripts/fork-run-alert.test.sh",
+    ".github/scripts/fork-reusable-permissions.test.py",
+    ".github/scripts/fork-schema-check.test.cjs",
+    ".github/scripts/fork-seam-check.test.cjs",
+    ".github/scripts/fork-server-shards.test.cjs",
+    ".github/scripts/fork-temp-files.test.sh",
+    ".github/scripts/fork-secret-scan.test.sh",
+    ".github/scripts/fork-setup-copy-check.test.cjs",
+    ".github/scripts/fork-test-names-check.test.cjs",
+    ".github/scripts/fork-test-seconds.test.cjs",
+    ".github/scripts/fork-test-shards.test.cjs",
+    ".github/scripts/fork-tested-tree.test.py",
+    ".github/scripts/fork-tests-drift.test.cjs",
+    ".github/scripts/fork-typecheck-failures.test.py",
+    ".github/scripts/fork-upstream-files-check.test.cjs",
+    ".github/scripts/fork-vitest-gc-check.test.cjs",
+    ".github/scripts/fork-workflow-triggers.test.cjs",
+    "fork-ci/actions/checkout-state/checkout_state.test.py",
+    "fork-ci/actions/ci-demand/ci_demand.test.py",
+    "fork-ci/actions/deploy/deploy.test.py",
+    "fork-ci/actions/deploy/deploy_laws.test.py",
+    "fork-ci/actions/doc-check/doc_check.test.py",
+    "fork-ci/actions/docs-scope/docs-scope.test.py",
+    "fork-ci/actions/fleet-route/fleet_route.test.py",
+    "fork-ci/actions/frame-time/frame_time.test.py",
+    "fork-ci/actions/fleet-watch/fleet_watch.test.py",
+    "fork-ci/actions/git-clean/git_clean.test.py",
+    "fork-ci/actions/gradle-cache/gradle_cache.test.py",
+    "fork-ci/actions/handoff-put/handoff.test.py",
+    "fork-ci/actions/head-check/head_check.test.py",
+    "fork-ci/actions/head-check/head_gate.test.py",
+    "fork-ci/actions/head-check/review_guide.test.py",
+    "fork-ci/actions/issue-labels/issue_labels.test.py",
+    "fork-ci/actions/job-changed/job-changed.test.py",
+    "fork-ci/actions/mutation-report/mutation_report.test.py",
+    "fork-ci/actions/nightly-lock/nightly_lock.test.py",
+    "fork-ci/actions/owner-questions/owner_questions.test.py",
+    "fork-ci/actions/pinned/pinned.test.py",
+    "fork-ci/actions/pr-queue/lens.test.py",
+    "fork-ci/actions/pr-queue/pr_queue.test.py",
+    "fork-ci/actions/pr-queue/pr_queue_laws.test.py",
+    "fork-ci/actions/pr-queue/review_config.test.py",
+    "fork-ci/actions/pr-queue/review_glob.test.py",
+    "fork-ci/actions/pr-queue/review_judge.test.py",
+    "fork-ci/actions/pr-queue/tested-base/tested_base.test.py",
+    "fork-ci/actions/root-cause/root_cause.test.py",
+    "fork-ci/actions/test-select/test-select.test.py",
+    "fork-ci/actions/test-select/trace-check.test.py",
+    "fork-ci/actions/weakened-tests/weakened_tests.test.py",
+    "fork-ci/lanes/lanes.test.py",
+    "fork-ci/laws/laws.test.py",
+    "fork-kit/agent-guards/tests/actions-disable.test.py",
+    "fork-kit/adopt/tests/adopt.test.py",
+    "fork-kit/agent-guards/tests/agent-slots.test.py",
+    "fork-kit/agent-guards/tests/batch-nudge.test.py",
+    "fork-kit/agent-guards/tests/bg-guard.test.py",
+    "fork-kit/agent-guards/tests/capacity-pipe.test.py",
+    "fork-kit/agent-guards/tests/config.test.py",
+    "fork-kit/agent-guards/tests/facts.test.py",
+    "fork-kit/agent-guards/tests/fast.test.py",
+    "fork-kit/agent-guards/tests/install.test.py",
+    "fork-kit/agent-guards/tests/kitcmds.test.py",
+    "fork-kit/agent-guards/tests/leak-guard.test.py",
+    "fork-kit/agent-guards/tests/lens-packet.test.py",
+    "fork-kit/agent-guards/tests/memory-index.test.py",
+    "fork-kit/agent-guards/tests/poll-loop.test.py",
+    "fork-kit/agent-guards/tests/read-size.test.py",
+    "fork-kit/agent-guards/tests/rule-guard.test.py",
+    "fork-kit/agent-guards/tests/usage-guard.test.py",
+    "fork-kit/agent-guards/tests/wiring.test.py",
+    "fork-kit/blindspot/tests/blindspot.test.py",
+    "fork-kit/ci-lane/tests/install.test.py",
+    "fork-kit/ci-lane/tests/lane.test.py",
+    "fork-kit/ci-lane/tests/parity.test.py",
+    "fork-kit/ci-lane/tests/parts.test.py",
+    "fork-kit/claude-login/tests/claude-login.test.py",
+    "fork-kit/claude-login/tests/install.test.py",
+    "fork-kit/claude-settings/tests/settings.test.py",
+    "fork-kit/cleaner/tests/clones.test.py",
+    "fork-kit/cleaner/tests/compress.test.py",
+    "fork-kit/cleaner/tests/daily.test.py",
+    "fork-kit/cleaner/tests/dedupe.test.py",
+    "fork-kit/cleaner/tests/engine.test.py",
+    "fork-kit/cleaner/tests/guard.test.py",
+    "fork-kit/cleaner/tests/idle.test.py",
+    "fork-kit/cleaner/tests/install.test.py",
+    "fork-kit/cleaner/tests/pack.test.py",
+    "fork-kit/cleaner/tests/report.test.py",
+    "fork-kit/cleaner/tests/scratch.test.py",
+    "fork-kit/cleaner/tests/worktrees.test.py",
+    "fork-kit/common/tests/alert.test.py",
+    "fork-kit/common/tests/branch_work.test.py",
+    "fork-kit/common/tests/free_contract.test.py",
+    "fork-kit/common/tests/kit_install.test.py",
+    "fork-kit/common/tests/machine_file.test.py",
+    "fork-kit/common/tests/t3_api.test.py",
+    "fork-kit/desk/tests/install.test.py",
+    "fork-kit/desk/tests/windows.test.py",
+    "fork-kit/gardener/tests/checks.test.py",
+    "fork-kit/gardener/tests/ci_cost.test.py",
+    "fork-kit/gardener/tests/install.test.py",
+    "fork-kit/gardener/tests/report.test.py",
+    "fork-kit/gardener/tests/run.test.py",
+    "fork-kit/labels/tests/labels.test.py",
+    "fork-kit/labels/tests/status.test.py",
+    "fork-kit/golive/tests/back.test.py",
+    "fork-kit/golive/tests/check.test.py",
+    "fork-kit/golive/tests/contract.test.py",
+    "fork-kit/golive/tests/copy.test.py",
+    "fork-kit/golive/tests/gap.test.py",
+    "fork-kit/golive/tests/install.test.py",
+    "fork-kit/golive/tests/journal.test.py",
+    "fork-kit/golive/tests/rehearse.test.py",
+    "fork-kit/golive/tests/switch.test.py",
+    "fork-kit/gh-apps/tests/install.test.py",
+    "fork-kit/gh-apps/tests/mint.test.py",
+    "fork-kit/gh-apps/tests/parity.test.py",
+    "fork-kit/gh-apps/tests/policy.test.py",
+    "fork-kit/gh-apps/tests/run.test.py",
+    "fork-kit/gh-apps/tests/wrapper.test.py",
+    "fork-kit/gh-apps/tests/root.test.py",
+    "fork-kit/heartbeat/tests/check.test.py",
+    "fork-kit/heartbeat/tests/install.test.py",
+    "fork-kit/heartbeat/tests/judge.test.py",
+    "fork-kit/heavy/tests/capacity_rule.test.py",
+    "fork-kit/heavy/tests/facts.test.py",
+    "fork-kit/heavy/tests/install.test.py",
+    "fork-kit/heavy/tests/measure.test.py",
+    "fork-kit/heavy/tests/queue.test.py",
+    "fork-kit/heavy/tests/sweep.test.py",
+    "fork-kit/heavy/tests/heavy.test.py",
+    "fork-kit/homelab/tests/check.test.py",
+    "fork-kit/homelab/tests/lease.test.py",
+    "fork-kit/model-guard/tests/guard.test.py",
+    "fork-kit/model-guard/tests/install.test.py",
+    "fork-kit/pc-agents/tests/check.test.py",
+    "fork-kit/pc-agents/tests/linux.test.py",
+    "fork-kit/pc-agents/tests/setup.test.py",
+    "fork-kit/pc-agents/tests/update.test.py",
+    "fork-kit/placement-facts/tests/scripts.test.py",
+    "fork-kit/review/tests/comments.test.py",
+    "fork-kit/review/tests/eval.test.py",
+    "fork-kit/review/tests/merge.test.py",
+    "fork-kit/review/tests/packet.test.py",
+    "fork-kit/review/tests/plan.test.py",
+    "fork-kit/schedule-kick/tests/cron.test.py",
+    "fork-kit/schedule-kick/tests/heads.test.py",
+    "fork-kit/schedule-kick/tests/install.test.py",
+    "fork-kit/schedule-kick/tests/keepon.test.py",
+    "fork-kit/schedule-kick/tests/kick.test.py",
+    "fork-kit/schedule-kick/tests/late.test.py",
+    "fork-kit/slot-filler/tests/catch-up.test.py",
+    "fork-kit/slot-filler/tests/filler.test.py",
+    "fork-kit/toolfit/tests/toolfit.test.py",
+    "fork-kit/turn-end-guard/tests/guard.test.py",
+    "fork-kit/turn-end-guard/tests/install.test.py",
+    "fork-kit/turn-end-guard/tests/watchdog.test.py",
+    "fork-kit/unit-watch/tests/install.test.py",
+    "fork-kit/unit-watch/tests/watch.test.py",
+    "fork-kit/update-policy/tests/baseline.test.py",
+    "fork-kit/update-policy/tests/exposure.test.py",
+    "fork-kit/update-policy/tests/idle.test.py",
+    "fork-kit/update-policy/tests/install.test.py",
+    "fork-kit/update-policy/tests/tick.test.py"
+  ],
+  "always_all": [
+    {
+      "glob": ".github/fork-ci-tests.txt",
+      "why": "the list of fork tests and where they run (a ledger)"
+    },
+    {
+      "glob": "docs/fork/ci-tests/**",
+      "why": "the same list, one file per test: its format and weight show only when that test runs"
+    },
+    {
+      "glob": ".github/fork-test-select.json",
+      "why": "this map: what each tooling test reads"
+    },
+    {
+      "glob": ".github/fork-seams.json",
+      "why": "the fork's seams ledger"
+    },
+    {
+      "glob": ".github/workflows/**",
+      "why": "a workflow: CI itself changes"
+    },
+    {
+      "glob": ".github/actions/**",
+      "why": "a shared CI action: CI itself changes"
+    },
+    {
+      "glob": ".github/scripts/fork-ci-tests.cjs",
+      "why": "the fork test runner"
+    },
+    {
+      "glob": ".github/scripts/fork-ci-unittest.py",
+      "why": "the runner's unittest counter"
+    },
+    {
+      "glob": ".github/scripts/fork-ci-node-counts.cjs",
+      "why": "the runner's node:test counter"
+    },
+    {
+      "glob": ".github/scripts/fork-tooling-select.py",
+      "why": "the pull-request tooling selection itself"
+    },
+    {
+      "glob": "fork-ci/actions/test-select/test_select.py",
+      "why": "the selector itself"
+    },
+    {
+      "glob": "fork-ci/actions/docs-scope/docs_scope.py",
+      "why": "the selector's glob matching"
+    },
+    {
+      "glob": ".github/fork-pr-queue.json",
+      "why": "the queue config: read by tests in many folders"
+    },
+    {
+      "glob": "fork-kit/common/**",
+      "why": "shared kit code: every kit loads it"
+    }
+  ],
+  "inputs": [
+    {
+      "test": "fork-ci/actions/root-cause/**",
+      "reads": ["fork-ci/actions/root-cause/**"],
+      "why": "the action, root-cause checker and test fixtures"
+    },
+    {
+      "test": "fork-ci/actions/checkout-state/**",
+      "reads": ["fork-ci/actions/checkout-state/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/ci-demand/**",
+      "reads": ["fork-ci/actions/ci-demand/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/deploy/**",
+      "reads": ["fork-ci/actions/deploy/**", "fork-ci/laws/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/frame-time/**",
+      "reads": ["fork-ci/actions/frame-time/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/doc-check/**",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": "fork-ci/actions/docs-scope/**",
+      "reads": [
+        ".github/**",
+        ".github/ISSUE_TEMPLATE/**",
+        ".github/fork-ci-tests.txt",
+        "docs/fork/README.md",
+        "docs/fork/about.md",
+        "docs/fork/agent-rules.md",
+        "docs/fork/anchor-machine.md",
+        "docs/fork/assistant.md",
+        "docs/fork/changes/README.md",
+        "docs/fork/changes/app/1-server-cli-and-desktop-app-look.md",
+        "docs/fork/changes/app/104-settings-page-fork-settings-fork-every.md",
+        "docs/fork/changes/app/1048-chat-file-link-can-name-environment.md",
+        "docs/fork/changes/app/1076-delegate-prepare-plain-node-script-that.md",
+        "docs/fork/changes/app/1109-account-order-when-delegated-tasks-account.md",
+        "docs/fork/changes/app/1146-usage-tabs-limits-list-every-provider.md",
+        "docs/fork/changes/app/1147-antigravity-subscription-limits-come-from-clis.md",
+        "docs/fork/changes/app/1156-lanes-part-1-settings-and-contracts.md",
+        "docs/fork/changes/app/1246-assistant-finds-orchestrators-thread-roles.md",
+        "docs/fork/changes/app/134-placement-part-1-settings-only-placement.md",
+        "docs/fork/changes/app/17-file-links-in-chat-open-in.md",
+        "docs/fork/changes/app/171-every-fork-setting-has-pinned-default.md",
+        "docs/fork/changes/app/172-hidden-read-only-command-t3-fork.md",
+        "docs/fork/changes/app/174-forks-checks-on-delegate-task-pacing.md",
+        "docs/fork/changes/app/175-t3-serve-hold-work-starts-server.md",
+        "docs/fork/changes/app/203-pure-capacity-rule-for-dynamic-slots.md",
+        "docs/fork/changes/app/227-mcp-profiles-named-profiles-which-outside.md",
+        "docs/fork/changes/app/24-server-keeps-history-of-each-provider.md",
+        "docs/fork/changes/app/25-docs-one-machine-for-new-work.md",
+        "docs/fork/changes/app/260-playtest-mode-part-1-settings-for.md",
+        "docs/fork/changes/app/261-playtest-mode-part-2-session-store.md",
+        "docs/fork/changes/app/262-playtest-mode-part-3-worker-renews.md",
+        "docs/fork/changes/app/268-model-policy-setting-for-which-models.md",
+        "docs/fork/changes/app/282-handoff-instead-of-compaction-part-1.md",
+        "docs/fork/changes/app/291-review-rules-part-1-setting-for.md",
+        "docs/fork/changes/app/320-handoff-instead-of-compaction-part-2.md",
+        "docs/fork/changes/app/323-interval-setting-settings-file-cannot-hold.md",
+        "docs/fork/changes/app/384-forks-service-layers-in-server-are.md",
+        "docs/fork/changes/app/412-task-delegated-to-linked-environment-is.md",
+        "docs/fork/changes/app/42-server-reads-usage-limits-every-10.md",
+        "docs/fork/changes/app/5-server-installed-as-boot-service-can.md",
+        "docs/fork/changes/app/52-usage-pacing-reserve-of-each-limit.md",
+        "docs/fork/changes/app/547-local-read-only-is-t3-busy.md",
+        "docs/fork/changes/app/588-run-records-one-line-per-agent.md",
+        "docs/fork/changes/app/622-delegated-results-task-list-lists-threads.md",
+        "docs/fork/changes/app/73-pacing-gate-on-delegate-task-advise.md",
+        "docs/fork/changes/app/808-task-delegated-to-thread-on-this.md",
+        "docs/fork/changes/app/809-playtest-mode-part-4-agents-playtest.md",
+        "docs/fork/changes/app/815-task-delegated-to-linked-environment-reports.md",
+        "docs/fork/changes/app/820-machine-facts-t3-environment-read-also.md",
+        "docs/fork/changes/app/828-owner-questions-part-1-rule-label.md",
+        "docs/fork/changes/app/84-agent-slots-delegate-task-is-refused.md",
+        "docs/fork/changes/app/84-waits-agents-can-wait-for-pull.md",
+        "docs/fork/changes/app/885-host-tools-agents-on-owners-computers.md",
+        "docs/fork/changes/app/887-owner-questions-inbox-on-waiting-on.md",
+        "docs/fork/changes/app/887-projects-t3code-issues-json-repositories-owner.md",
+        "docs/fork/changes/app/889-playtest-mode-part-5-thread-whose.md",
+        "docs/fork/changes/app/925-stop-finished-children-once-delegated-childs.md",
+        "docs/fork/changes/app/928-calm-sidebar-part-1-settings-threadroles.md",
+        "docs/fork/changes/app/953-assistant-setup-switch-assistant-enabled-off.md",
+        "docs/fork/changes/repo/1094-agent-guards-kit-ready-made-commands.md",
+        "docs/fork/changes/repo/1094-pre-commit-hook-formats-and-lints.md",
+        "docs/fork/changes/repo/12-pull-requests-from-outside-run-nothing.md",
+        "docs/fork/changes/repo/15-fork-ci-ci-actions-any-repository.md",
+        "docs/fork/changes/repo/18-fork-ci-pr-queue-merges-armed.md",
+        "docs/fork/changes/repo/2-fork-release-workflow-builds-v-upstream.md",
+        "docs/fork/changes/repo/26-design-notes-host-tools-agents-on.md",
+        "docs/fork/changes/repo/3-checks-that-refuse-database-schema-and.md",
+        "docs/fork/changes/repo/30-weekly-check-that-repositorys-interaction-limit.md",
+        "docs/fork/changes/repo/33-fork-ci-head-check-and-head.md",
+        "docs/fork/changes/repo/4-fork-follow-once-day-rebase-fork.md",
+        "docs/fork/changes/repo/53-fleet-runners-one-job-runners-started.md",
+        "docs/fork/changes/repo/545-pc-agents-kit-opt-in-automatic.md",
+        "docs/fork/changes/repo/6-fork-tests-upstreams-test-jobs-run.md",
+        "docs/fork/changes/repo/75-secret-scan-on-every-push-and.md",
+        "docs/fork/changes/repo/86-host-kits-fork-kit-gh-apps.md",
+        "docs/fork/changes/repo/879-fork-phone-build-android.md",
+        "docs/fork/changes/repo/887-fork-ci-action-owner-questions-lists.md",
+        "docs/fork/delegate-prepare.md",
+        "docs/fork/gate-trust.md",
+        "docs/fork/go-live.md",
+        "docs/fork/handoff.md",
+        "docs/fork/host-tools.md",
+        "docs/fork/machine-move.md",
+        "docs/fork/model-policy.md",
+        "docs/fork/phone-build.md",
+        "docs/fork/playtest.md",
+        "docs/fork/run-records.md",
+        "docs/fork/updates.md",
+        "fork-ci/README.md",
+        "fork-ci/actions/docs-scope/**"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/fleet-route/**",
+      "reads": [
+        ".github/fork-ci-release.json",
+        ".github/fork-fleet.json",
+        ".github/fork-fleet.md",
+        ".github/scripts/fork-fleet.py",
+        ".github/scripts/fork-fleet.test.py",
+        "fork-ci/actions/fleet-route/**"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/fleet-watch/**",
+      "reads": [
+        ".github/fork-fleet.json",
+        ".github/scripts/fork-fleet.py",
+        "fork-ci/actions/fleet-watch/**"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/git-clean/**",
+      "reads": [".github/fork-fleet.md", "fork-ci/actions/**"],
+      "why": "every action of fork-ci/actions: git_clean.test.py walks each action.yml and the scripts beside it (a new action that runs git is caught too); and the fleet doc it names (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/gradle-cache/**",
+      "reads": [".github/fork-ci-tests.txt", "fork-ci/actions/gradle-cache/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/handoff-put/**",
+      "reads": [
+        ".github/fork-ci-release.json",
+        ".github/fork-fleet.json",
+        ".github/scripts/fork-fleet.py",
+        "fork-ci/actions/fleet-route/**",
+        "fork-ci/actions/handoff-get/**",
+        "fork-ci/actions/handoff-put/**"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/head-check/**",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": "fork-ci/actions/issue-labels/**",
+      "reads": [".t3code/issues.json", "fork-ci/actions/issue-labels/**", "fork-kit/labels/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/job-changed/**",
+      "reads": [".github/fork-ci-tests.txt", "fork-ci/actions/job-changed/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/mutation-report/**",
+      "reads": ["fork-ci/actions/mutation-report/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/nightly-lock/**",
+      "reads": ["fork-ci/actions/nightly-lock/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/owner-questions/**",
+      "reads": [
+        ".t3code/issues.json",
+        "docs/fork/owner-questions.md",
+        "fork-ci/actions/owner-questions/**",
+        "packages/contracts/src/desktopBootstrap.ts",
+        "packages/contracts/src/modelPolicy.ts"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out); owner_questions.test.py checks the template docs/fork/owner-questions.md"
+    },
+    {
+      "test": "fork-ci/actions/pinned/**",
+      "reads": [
+        ".github/fork-ci-tests.txt",
+        ".github/fork-fleet.json",
+        ".github/scripts/fork-fleet.py",
+        "fork-ci/actions/ci-demand/**",
+        "fork-ci/actions/docs-scope/**",
+        "fork-ci/actions/fleet-watch/**",
+        "fork-ci/actions/gradle-cache/**",
+        "fork-ci/actions/head-check/**",
+        "fork-ci/actions/job-changed/**",
+        "fork-ci/actions/pinned/**",
+        "fork-ci/actions/pr-queue/**",
+        "fork-ci/actions/test-select/**"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/pr-queue/**",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": "fork-ci/actions/test-select/**",
+      "reads": ["fork-ci/actions/docs-scope/**", "fork-ci/actions/test-select/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/weakened-tests/**",
+      "reads": [
+        ".github/fork-ci-tests.txt",
+        "fork-ci/README.md",
+        "fork-ci/actions/weakened-tests/**"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/lanes/**",
+      "reads": ["fork-ci/lanes/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/laws/**",
+      "reads": ["fork-ci/actions/pr-queue/**", "fork-ci/laws/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/adopt/**",
+      "reads": [
+        ".t3code/issues.json",
+        "fork-kit/adopt/**",
+        "fork-kit/labels/**",
+        "fork-kit/toolfit/toolfit.py"
+      ],
+      "why": "the adopter, its example template and test fixtures, the labels kit (the general label set), and toolfit, which it runs to render a project"
+    },
+    {
+      "test": "fork-kit/agent-guards/**",
+      "reads": [
+        ".github/fork-actions-policies.json",
+        ".github/fork-ci-tests.txt",
+        ".github/fork-fleet.json",
+        ".github/fork-fleet.md",
+        ".github/fork-lens-state.md",
+        ".github/fork-owned-paths.txt",
+        ".github/fork-pr-queue.json",
+        ".github/fork-removed-workflows.txt",
+        ".github/fork-review-kit.json",
+        ".github/fork-seams.json",
+        ".github/fork-secret-sweep-gone-tips.txt",
+        ".github/fork-server-test-seconds.json",
+        ".github/fork-server-test-seconds.md",
+        ".github/fork-test-seconds.json",
+        ".github/fork-test-seconds.md",
+        ".github/fork-tests-upstream.json",
+        ".github/fork-windows-tests-upstream.json",
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/fork-channel.sh",
+        ".github/scripts/fork-checks-ran.py",
+        ".github/scripts/fork-ci-node-counts.cjs",
+        ".github/scripts/fork-ci-tests.cjs",
+        ".github/scripts/fork-ci-unittest.py",
+        ".github/scripts/fork-contracts.test.py",
+        ".github/scripts/fork-fleet-desk-agent.py",
+        ".github/scripts/fork-fleet-desk-agent.service",
+        ".github/scripts/fork-fleet-desk-seed.py",
+        ".github/scripts/fork-fleet-desk-wire.py",
+        ".github/scripts/fork-fleet-hook.sh",
+        ".github/scripts/fork-fleet-job-paths.txt",
+        ".github/scripts/fork-fleet-launch.sh",
+        ".github/scripts/fork-fleet-refresh.service",
+        ".github/scripts/fork-fleet-refresh.timer",
+        ".github/scripts/fork-fleet-seed.service",
+        ".github/scripts/fork-fleet-seed.timer",
+        ".github/scripts/fork-fleet-walls-proof.sh",
+        ".github/scripts/fork-fleet-walls.py",
+        ".github/scripts/fork-fleet-walls/**",
+        ".github/scripts/fork-fleet.py",
+        ".github/scripts/fork-fleet.test.py",
+        ".github/scripts/fork-follow-guard.sh",
+        ".github/scripts/fork-follow-push.sh",
+        ".github/scripts/fork-follow-report.sh",
+        ".github/scripts/fork-follow.sh",
+        ".github/scripts/fork-follow.test.sh",
+        ".github/scripts/fork-gh-guard.sh",
+        ".github/scripts/fork-interaction-limit.sh",
+        ".github/scripts/fork-interaction-limit.test.sh",
+        ".github/scripts/fork-owned-paths.cjs",
+        ".github/scripts/fork-owned-paths.test.py",
+        ".github/scripts/fork-owned-reads.test.py",
+        ".github/scripts/fork-release.sh",
+        ".github/scripts/fork-release.test.sh",
+        ".github/scripts/fork-run-alert.sh",
+        ".github/scripts/fork-run-alert.test.sh",
+        ".github/scripts/fork-schema-check.cjs",
+        ".github/scripts/fork-schema-check.test.cjs",
+        ".github/scripts/fork-seam-check.cjs",
+        ".github/scripts/fork-secret-scan.sh",
+        ".github/scripts/fork-secret-scan.test.sh",
+        ".github/scripts/fork-server-shards.cjs",
+        ".github/scripts/fork-temp-files.test.sh",
+        ".github/scripts/fork-test-gh.sh",
+        ".github/scripts/fork-test-shards.cjs",
+        ".github/scripts/fork-tests-drift.cjs",
+        ".github/scripts/fork-upstream-files-check.cjs",
+        ".github/scripts/fork-upstream-files-check.test.cjs",
+        ".github/scripts/fork-vitest-gc-check.cjs",
+        ".github/scripts/fork-workflow-triggers.cjs",
+        ".github/scripts/fork-workflow-triggers.test.cjs",
+        ".github/scripts/fork-workflows.sh",
+        ".github/scripts/fork_workflow_expr.py",
+        ".github/scripts/relay-state-output.test.cjs",
+        ".github/scripts/stage-preview-bundle.py",
+        ".github/scripts/stage-preview-bundle.test.py",
+        ".github/scripts/test-delta.cjs",
+        ".github/secret_scanning.yml",
+        ".t3code/issues.json",
+        "apps/server/src/auth/EnvironmentAuth.ts",
+        "apps/server/src/claudeModelOptions.ts",
+        "apps/server/src/cli/auth.ts",
+        "apps/server/src/cli/config.ts",
+        "apps/server/src/cli/forkReport.ts",
+        "apps/server/src/cli/server.ts",
+        "apps/server/src/cli/servicePreflight.ts",
+        "apps/server/src/cli/sshHelper.ts",
+        "apps/server/src/cli/update.ts",
+        "apps/server/src/cloud/bootService.ts",
+        "apps/server/src/cloud/pinnedRuntime.ts",
+        "apps/server/src/cloud/servicePreflight.ts",
+        "apps/server/src/cloud/serviceProtocol.ts",
+        "apps/server/src/config.ts",
+        "apps/server/src/desktopUpdate/DesktopUpdateMarker.ts",
+        "apps/server/src/fork/agentSlotsCountFile.ts",
+        "apps/server/src/fork/modelPolicyRoutesMarker.ts",
+        "apps/server/src/golive/forkReport.ts",
+        "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts",
+        "apps/server/src/persistence/Sqlite.ts",
+        "apps/server/src/provider/Drivers/AntigravityDriver.ts",
+        "apps/server/src/provider/Drivers/ClaudeDriver.ts",
+        "apps/server/src/provider/Drivers/CodexDriver.ts",
+        "apps/server/src/provider/ModelManifest.ts",
+        "apps/server/src/provider/builtInDrivers.ts",
+        "apps/server/src/provider/model-manifest.json",
+        "apps/server/src/serverOwnership.ts",
+        "apps/server/src/serverRuntimeState.ts",
+        "apps/server/src/serviceLauncher.ts",
+        "apps/server/src/usage/UsagePacingGate.ts",
+        "docs/fork/**",
+        "fork-ci/README.md",
+        "fork-ci/RELEASE-NOTES.md",
+        "fork-ci/actions/ci-demand/**",
+        "fork-ci/actions/docs-scope/**",
+        "fork-ci/actions/fleet-watch/**",
+        "fork-ci/actions/gradle-cache/**",
+        "fork-ci/actions/head-check/**",
+        "fork-ci/actions/job-changed/**",
+        "fork-ci/actions/pinned/**",
+        "fork-ci/actions/pr-queue/**",
+        "fork-ci/actions/test-select/**",
+        "fork-kit/adopt/**",
+        "fork-kit/agent-guards/**",
+        "fork-kit/desk/**",
+        "fork-kit/gh-apps/**",
+        "fork-kit/heavy/**",
+        "fork-kit/labels/**",
+        "fork-kit/review/**",
+        "fork-kit/toolfit/toolfit.py"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/blindspot/**",
+      "reads": ["fork-kit/blindspot/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/ci-lane/**",
+      "reads": [
+        ".github/fork-ci-plan.json",
+        ".github/fork-fleet.json",
+        ".github/scripts/fork-fleet-launch.sh",
+        "fork-kit/ci-lane/**"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/claude-login/**",
+      "reads": ["fork-kit/claude-login/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/claude-settings/**",
+      "reads": ["fork-kit/claude-settings/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/cleaner/**",
+      "reads": ["fork-kit/README.md", "fork-kit/cleaner/**"],
+      "why": "its own folder, and the kit list (daily.test.py: the README's cleaner row names every rule) (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/common/**",
+      "reads": [
+        "apps/server/src/auth/EnvironmentAuth.ts",
+        "apps/server/src/claudeModelOptions.ts",
+        "apps/server/src/cli/auth.ts",
+        "apps/server/src/cli/config.ts",
+        "apps/server/src/cli/forkReport.ts",
+        "apps/server/src/cli/server.ts",
+        "apps/server/src/cli/servicePreflight.ts",
+        "apps/server/src/cli/sshHelper.ts",
+        "apps/server/src/cli/update.ts",
+        "apps/server/src/cloud/bootService.ts",
+        "apps/server/src/cloud/pinnedRuntime.ts",
+        "apps/server/src/cloud/servicePreflight.ts",
+        "apps/server/src/cloud/serviceProtocol.ts",
+        "apps/server/src/config.ts",
+        "apps/server/src/desktopUpdate/DesktopUpdateMarker.ts",
+        "apps/server/src/fork/modelPolicyRoutesMarker.ts",
+        "apps/server/src/golive/forkReport.ts",
+        "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts",
+        "apps/server/src/persistence/Sqlite.ts",
+        "apps/server/src/provider/Drivers/AntigravityDriver.ts",
+        "apps/server/src/provider/Drivers/ClaudeDriver.ts",
+        "apps/server/src/provider/Drivers/CodexDriver.ts",
+        "apps/server/src/provider/ModelManifest.ts",
+        "apps/server/src/provider/builtInDrivers.ts",
+        "apps/server/src/provider/model-manifest.json",
+        "apps/server/src/serverOwnership.ts",
+        "apps/server/src/serverRuntimeState.ts",
+        "apps/server/src/serviceLauncher.ts",
+        "apps/server/src/usage/UsagePacingGate.ts",
+        "docs/fork/**",
+        "fork-ci/actions/pr-queue/**",
+        "fork-kit/*/sbin/*-install",
+        "fork-kit/agent-guards/**",
+        "fork-kit/claude-login/**",
+        "fork-kit/cleaner/**",
+        "fork-kit/common/**",
+        "fork-kit/gardener/**",
+        "fork-kit/golive/**",
+        "fork-kit/schedule-kick/**",
+        "fork-kit/update-policy/**",
+        "packages/shared/src/capacity/README.md",
+        "packages/shared/src/capacity/capacity-format.json",
+        "packages/shared/src/capacity/capacity-readings.json",
+        "packages/shared/src/capacity/capacity-rule.json",
+        "packages/shared/src/capacity/capacity-vectors.json",
+        "packages/shared/src/capacity/free-fixtures.json",
+        "packages/shared/src/cliRelease.ts",
+        "packages/shared/src/model.ts"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/desk/**",
+      "reads": [
+        ".github/fork-fleet.json",
+        ".github/fork-fleet.md",
+        ".github/scripts/fork-ci-release.test.py",
+        ".github/scripts/fork-fleet-desk-agent.py",
+        ".github/scripts/fork-fleet-desk-agent.service",
+        ".github/scripts/fork-fleet-desk-seed.py",
+        ".github/scripts/fork-fleet-desk-wire.py",
+        ".github/scripts/fork-fleet-hook.sh",
+        ".github/scripts/fork-fleet-job-paths.txt",
+        ".github/scripts/fork-fleet-launch.sh",
+        ".github/scripts/fork-fleet-refresh.service",
+        ".github/scripts/fork-fleet-refresh.timer",
+        ".github/scripts/fork-fleet-seed.service",
+        ".github/scripts/fork-fleet-seed.timer",
+        ".github/scripts/fork-fleet-walls.py",
+        ".github/scripts/fork-fleet-walls/**",
+        ".github/scripts/fork-fleet.py",
+        "fork-kit/desk/**"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/gardener/**",
+      "reads": [
+        "fork-ci/actions/pr-queue/**",
+        "fork-kit/agent-guards/**",
+        "fork-kit/cleaner/**",
+        "fork-kit/gardener/**",
+        "fork-kit/heavy/**"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/labels/**",
+      "reads": [".t3code/issues.json", "fork-ci/actions/owner-questions/**", "fork-kit/labels/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/golive/**",
+      "reads": [
+        "apps/server/src/auth/EnvironmentAuth.ts",
+        "apps/server/src/claudeModelOptions.ts",
+        "apps/server/src/cli/auth.ts",
+        "apps/server/src/cli/config.ts",
+        "apps/server/src/cli/forkReport.ts",
+        "apps/server/src/cli/server.ts",
+        "apps/server/src/cli/servicePreflight.ts",
+        "apps/server/src/cli/sshHelper.ts",
+        "apps/server/src/cli/update.ts",
+        "apps/server/src/cloud/bootService.ts",
+        "apps/server/src/cloud/pinnedRuntime.ts",
+        "apps/server/src/cloud/servicePreflight.ts",
+        "apps/server/src/cloud/serviceProtocol.ts",
+        "apps/server/src/config.ts",
+        "apps/server/src/desktopUpdate/DesktopUpdateMarker.ts",
+        "apps/server/src/fork/modelPolicyRoutesMarker.ts",
+        "apps/server/src/golive/forkReport.ts",
+        "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts",
+        "apps/server/src/persistence/Sqlite.ts",
+        "apps/server/src/provider/Drivers/AntigravityDriver.ts",
+        "apps/server/src/provider/Drivers/ClaudeDriver.ts",
+        "apps/server/src/provider/Drivers/CodexDriver.ts",
+        "apps/server/src/provider/ModelManifest.ts",
+        "apps/server/src/provider/builtInDrivers.ts",
+        "apps/server/src/provider/model-manifest.json",
+        "apps/server/src/serverOwnership.ts",
+        "apps/server/src/serverRuntimeState.ts",
+        "apps/server/src/serviceLauncher.ts",
+        "apps/server/src/usage/UsagePacingGate.ts",
+        "docs/fork/**",
+        "fork-kit/golive/**",
+        "packages/contracts/src/desktopBootstrap.ts",
+        "packages/contracts/src/modelPolicy.ts",
+        "packages/shared/src/capacity/README.md",
+        "packages/shared/src/capacity/capacity-format.json",
+        "packages/shared/src/capacity/capacity-readings.json",
+        "packages/shared/src/capacity/capacity-rule.json",
+        "packages/shared/src/capacity/capacity-vectors.json",
+        "packages/shared/src/capacity/free-fixtures.json",
+        "packages/shared/src/cliRelease.ts",
+        "packages/shared/src/model.ts",
+        "packages/ssh/src/tunnel.ts"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/gh-apps/**",
+      "reads": [
+        ".github/scripts/fork-ci-release.test.py",
+        ".github/scripts/fork-ci-tests.cjs",
+        "fork-kit/gh-apps/**"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_root_tests/kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/heartbeat/**",
+      "reads": ["fork-kit/heartbeat/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/heavy/**",
+      "reads": [
+        ".github/scripts/fork-ci-release.test.py",
+        ".github/scripts/fork-ci-tests.cjs",
+        "docs/fork/**",
+        "fork-kit/gardener/**",
+        "fork-kit/heavy/**",
+        "packages/shared/src/capacity/**",
+        "packages/shared/src/cliRelease.ts",
+        "packages/shared/src/model.ts"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_root_tests/kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/homelab/**",
+      "reads": ["fork-kit/homelab/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/model-guard/**",
+      "reads": [
+        ".github/scripts/fork-ci-release.test.py",
+        "apps/server/src/auth/EnvironmentAuth.ts",
+        "apps/server/src/claudeModelOptions.ts",
+        "apps/server/src/cli/auth.ts",
+        "apps/server/src/cli/config.ts",
+        "apps/server/src/cli/forkReport.ts",
+        "apps/server/src/cli/server.ts",
+        "apps/server/src/cli/servicePreflight.ts",
+        "apps/server/src/cli/sshHelper.ts",
+        "apps/server/src/cli/update.ts",
+        "apps/server/src/cloud/bootService.ts",
+        "apps/server/src/cloud/pinnedRuntime.ts",
+        "apps/server/src/cloud/servicePreflight.ts",
+        "apps/server/src/cloud/serviceProtocol.ts",
+        "apps/server/src/config.ts",
+        "apps/server/src/desktopUpdate/DesktopUpdateMarker.ts",
+        "apps/server/src/fork/modelPolicyRoutesMarker.ts",
+        "apps/server/src/golive/forkReport.ts",
+        "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts",
+        "apps/server/src/persistence/Sqlite.ts",
+        "apps/server/src/provider/Drivers/AntigravityDriver.ts",
+        "apps/server/src/provider/Drivers/ClaudeDriver.ts",
+        "apps/server/src/provider/Drivers/CodexDriver.ts",
+        "apps/server/src/provider/ModelManifest.ts",
+        "apps/server/src/provider/builtInDrivers.ts",
+        "apps/server/src/provider/model-manifest.json",
+        "apps/server/src/serverOwnership.ts",
+        "apps/server/src/serverRuntimeState.ts",
+        "apps/server/src/serviceLauncher.ts",
+        "apps/server/src/usage/UsagePacingGate.ts",
+        "docs/fork/**",
+        "fork-kit/model-guard/**",
+        "packages/contracts/src/desktopBootstrap.ts",
+        "packages/contracts/src/modelPolicy.ts",
+        "packages/provider-acp-registry/src/client.ts",
+        "packages/provider-cursor/src/client.ts",
+        "packages/provider-fx/src/client.ts",
+        "packages/provider-fx/src/server/acpSupport.ts",
+        "packages/provider-kiro/src/client.ts",
+        "packages/provider-kiro/src/server/acpSupport.ts",
+        "packages/provider-kiro/src/server/adapter.ts",
+        "packages/provider-muse/src/client.ts",
+        "packages/provider-muse/src/server/adapter.ts",
+        "packages/provider-opencode/src/client.ts",
+        "packages/provider-opencode/src/server/OpenCodeRuntime.ts",
+        "packages/provider-opencode/src/server/adapter.ts",
+        "packages/provider-opencode/src/server/v2/adapter.ts",
+        "packages/provider-pi/src/client.ts",
+        "packages/provider-pi/src/server/adapter.ts",
+        "packages/shared/src/capacity/README.md",
+        "packages/shared/src/capacity/capacity-format.json",
+        "packages/shared/src/capacity/capacity-readings.json",
+        "packages/shared/src/capacity/capacity-rule.json",
+        "packages/shared/src/capacity/capacity-vectors.json",
+        "packages/shared/src/capacity/free-fixtures.json",
+        "packages/shared/src/cliRelease.ts",
+        "packages/shared/src/model.ts"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/pc-agents/**",
+      "reads": [
+        ".github/fork-fleet.json",
+        ".github/fork-fleet.md",
+        ".github/scripts/fork-ci-release.test.py",
+        ".github/scripts/fork-fleet-desk-wire.py",
+        ".github/scripts/fork-fleet-job-paths.txt",
+        ".github/scripts/fork-fleet-launch.sh",
+        ".github/scripts/fork-fleet-refresh.service",
+        ".github/scripts/fork-fleet-refresh.timer",
+        ".github/scripts/fork-fleet-walls.py",
+        ".github/scripts/fork-fleet-walls/**",
+        ".github/scripts/fork-fleet.py",
+        "apps/server/src/auth/EnvironmentAuth.ts",
+        "apps/server/src/claudeModelOptions.ts",
+        "apps/server/src/cli/auth.ts",
+        "apps/server/src/cli/config.ts",
+        "apps/server/src/cli/forkReport.ts",
+        "apps/server/src/cli/server.ts",
+        "apps/server/src/cli/servicePreflight.ts",
+        "apps/server/src/cli/sshHelper.ts",
+        "apps/server/src/cli/update.ts",
+        "apps/server/src/cloud/bootService.ts",
+        "apps/server/src/cloud/pinnedRuntime.ts",
+        "apps/server/src/cloud/servicePreflight.ts",
+        "apps/server/src/cloud/serviceProtocol.ts",
+        "apps/server/src/config.ts",
+        "apps/server/src/desktopUpdate/DesktopUpdateMarker.ts",
+        "apps/server/src/fork/modelPolicyRoutesMarker.ts",
+        "apps/server/src/golive/forkReport.ts",
+        "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts",
+        "apps/server/src/persistence/Sqlite.ts",
+        "apps/server/src/provider/Drivers/AntigravityDriver.ts",
+        "apps/server/src/provider/Drivers/ClaudeDriver.ts",
+        "apps/server/src/provider/Drivers/CodexDriver.ts",
+        "apps/server/src/provider/ModelManifest.ts",
+        "apps/server/src/provider/builtInDrivers.ts",
+        "apps/server/src/provider/model-manifest.json",
+        "apps/server/src/serverOwnership.ts",
+        "apps/server/src/serverRuntimeState.ts",
+        "apps/server/src/serviceLauncher.ts",
+        "apps/server/src/usage/UsagePacingGate.ts",
+        "fork-kit/desk/**",
+        "fork-kit/pc-agents/**",
+        "packages/shared/src/capacity/README.md",
+        "packages/shared/src/capacity/capacity-format.json",
+        "packages/shared/src/capacity/capacity-readings.json",
+        "packages/shared/src/capacity/capacity-rule.json",
+        "packages/shared/src/capacity/capacity-vectors.json",
+        "packages/shared/src/capacity/free-fixtures.json",
+        "packages/shared/src/cliRelease.ts",
+        "packages/shared/src/model.ts",
+        "scripts/build-cli-archive.ts",
+        "scripts/install.sh"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/placement-facts/**",
+      "reads": ["docs/fork/**", "fork-kit/placement-facts/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/review/**",
+      "reads": [
+        ".gitattributes",
+        ".github/*review-kit*.json",
+        ".github/fork-ci-tests.txt",
+        ".github/fork-lens-approach.md",
+        ".github/fork-lens-code.md",
+        ".github/fork-lens-merge-path.md",
+        ".github/fork-lens-state.md",
+        ".github/fork-pr-queue.json",
+        ".github/fork-review-kit.json",
+        ".github/fork-seams.json",
+        ".gitignore",
+        "README.md",
+        "apps/server/**",
+        "docs/fork/**",
+        "fork-ci/actions/head-check/**",
+        "fork-ci/actions/pr-queue/**",
+        "fork-kit/review/**",
+        "package.json"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name"
+    },
+    {
+      "test": "fork-kit/schedule-kick/**",
+      "reads": ["fork-kit/schedule-kick/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/slot-filler/**",
+      "reads": [
+        ".github/fork-ci-tests.txt",
+        ".github/fork-pr-queue.json",
+        "apps/server/src/auth/EnvironmentAuth.ts",
+        "apps/server/src/claudeModelOptions.ts",
+        "apps/server/src/cli/auth.ts",
+        "apps/server/src/cli/config.ts",
+        "apps/server/src/cli/forkReport.ts",
+        "apps/server/src/cli/server.ts",
+        "apps/server/src/cli/servicePreflight.ts",
+        "apps/server/src/cli/sshHelper.ts",
+        "apps/server/src/cli/update.ts",
+        "apps/server/src/cloud/bootService.ts",
+        "apps/server/src/cloud/pinnedRuntime.ts",
+        "apps/server/src/cloud/servicePreflight.ts",
+        "apps/server/src/cloud/serviceProtocol.ts",
+        "apps/server/src/config.ts",
+        "apps/server/src/desktopUpdate/DesktopUpdateMarker.ts",
+        "apps/server/src/fork/modelPolicyRoutesMarker.ts",
+        "apps/server/src/golive/forkReport.ts",
+        "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts",
+        "apps/server/src/persistence/Sqlite.ts",
+        "apps/server/src/provider/Drivers/AntigravityDriver.ts",
+        "apps/server/src/provider/Drivers/ClaudeDriver.ts",
+        "apps/server/src/provider/Drivers/CodexDriver.ts",
+        "apps/server/src/provider/ModelManifest.ts",
+        "apps/server/src/provider/builtInDrivers.ts",
+        "apps/server/src/provider/model-manifest.json",
+        "apps/server/src/serverOwnership.ts",
+        "apps/server/src/serverRuntimeState.ts",
+        "apps/server/src/serviceLauncher.ts",
+        "apps/server/src/usage/UsagePacingGate.ts",
+        "docs/fork/**",
+        "fork-kit/slot-filler/**"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/toolfit/**",
+      "reads": ["fork-kit/toolfit/**"],
+      "why": "the kit itself: toolfit.py, its README, SKILL.md and report.example.json"
+    },
+    {
+      "test": "fork-kit/turn-end-guard/**",
+      "reads": ["fork-kit/turn-end-guard/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/unit-watch/**",
+      "reads": ["fork-kit/unit-watch/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/update-policy/**",
+      "reads": [
+        "apps/server/src/auth/EnvironmentAuth.ts",
+        "apps/server/src/claudeModelOptions.ts",
+        "apps/server/src/cli/auth.ts",
+        "apps/server/src/cli/config.ts",
+        "apps/server/src/cli/forkReport.ts",
+        "apps/server/src/cli/server.ts",
+        "apps/server/src/cli/servicePreflight.ts",
+        "apps/server/src/cli/sshHelper.ts",
+        "apps/server/src/cli/update.ts",
+        "apps/server/src/cloud/bootService.ts",
+        "apps/server/src/cloud/pinnedRuntime.ts",
+        "apps/server/src/cloud/servicePreflight.ts",
+        "apps/server/src/cloud/serviceProtocol.ts",
+        "apps/server/src/config.ts",
+        "apps/server/src/desktopUpdate/DesktopUpdateMarker.ts",
+        "apps/server/src/fork/modelPolicyRoutesMarker.ts",
+        "apps/server/src/golive/forkReport.ts",
+        "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts",
+        "apps/server/src/persistence/Sqlite.ts",
+        "apps/server/src/provider/Drivers/AntigravityDriver.ts",
+        "apps/server/src/provider/Drivers/ClaudeDriver.ts",
+        "apps/server/src/provider/Drivers/CodexDriver.ts",
+        "apps/server/src/provider/ModelManifest.ts",
+        "apps/server/src/provider/builtInDrivers.ts",
+        "apps/server/src/provider/model-manifest.json",
+        "apps/server/src/serverOwnership.ts",
+        "apps/server/src/serverRuntimeState.ts",
+        "apps/server/src/serviceLauncher.ts",
+        "apps/server/src/usage/UsagePacingGate.ts",
+        "fork-kit/update-policy/**"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/*/tests/install.test.py",
+      "reads": ["fork-ci/actions/pr-queue/**", "fork-kit/*/sbin/*-install"],
+      "why": "the install tests: install_fixture.py copies fork-ci/actions/pr-queue (the gardener gate) beside the kit, and fork-kit/common/bootstrap.sh, which they run, names every kit's installer"
+    },
+    {
+      "test": ".github/scripts/fork-ci-tests.test.cjs",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-ci-cache-keys.test.cjs",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-merge-skip.test.cjs",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-checks-ran.test.py",
+      "reads": [".github/**", "fork-kit/schedule-kick/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-ci-plan.test.py",
+      "reads": [".github/**", "fork-kit/ci-lane/**"],
+      "why": "all of .github, and the ci-lane kit whose plan reader it runs (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-ci-pressure.test.py",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-ci-rerun.test.py",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-ci-tested-main.test.py",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-android.test.py",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-contracts.test.py",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-fleet-desk-agent.test.py",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-fleet-desk-key.test.py",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-fleet-desk-seed.test.py",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-fleet-desk.test.py",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-fleet.test.py",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-fleet-refresh.test.py",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-fleet-walls.test.py",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-fleet-walls-contract.test.py",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-fleet-walls-wsl2.test.py",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-gate-trust-docs.test.py",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-head-gate-workflow.test.py",
+      "reads": [
+        ".github/**",
+        "fork-ci/RELEASE-NOTES.md",
+        "fork-ci/actions/head-check/**",
+        "fork-ci/actions/pr-queue/**"
+      ],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-git-retry.test.py",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-follow.test.sh",
+      "reads": [".github/**", "docs/fork/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-follow-config.test.*",
+      "reads": [".github/**"],
+      "why": "the follow config script beside it and the gh stub (fork-test-gh.sh); its temporary repositories are made in the test"
+    },
+    {
+      "test": ".github/scripts/fork-interaction-limit.test.sh",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-owned-paths.test.py",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-owned-reads.test.py",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-pr-queue-workflow.test.py",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-ci-release.test.py",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-ci-release-cleanup.test.py",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-changes-list.test.cjs",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-release-workflow.test.py",
+      "reads": [
+        ".github/**",
+        "apps/server/package.json",
+        "apps/server/src/auth/EnvironmentAuth.ts",
+        "apps/server/src/claudeModelOptions.ts",
+        "apps/server/src/cli/auth.ts",
+        "apps/server/src/cli/config.ts",
+        "apps/server/src/cli/forkReport.ts",
+        "apps/server/src/cli/server.ts",
+        "apps/server/src/cli/servicePreflight.ts",
+        "apps/server/src/cli/sshHelper.ts",
+        "apps/server/src/cli/update.ts",
+        "apps/server/src/cloud/bootService.ts",
+        "apps/server/src/cloud/pinnedRuntime.ts",
+        "apps/server/src/cloud/servicePreflight.ts",
+        "apps/server/src/cloud/serviceProtocol.ts",
+        "apps/server/src/config.ts",
+        "apps/server/src/desktopUpdate/DesktopUpdateMarker.ts",
+        "apps/server/src/fork/modelPolicyRoutesMarker.ts",
+        "apps/server/src/golive/forkReport.ts",
+        "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts",
+        "apps/server/src/persistence/Sqlite.ts",
+        "apps/server/src/provider/Drivers/AntigravityDriver.ts",
+        "apps/server/src/provider/Drivers/ClaudeDriver.ts",
+        "apps/server/src/provider/Drivers/CodexDriver.ts",
+        "apps/server/src/provider/ModelManifest.ts",
+        "apps/server/src/provider/builtInDrivers.ts",
+        "apps/server/src/provider/model-manifest.json",
+        "apps/server/src/serverOwnership.ts",
+        "apps/server/src/serverRuntimeState.ts",
+        "apps/server/src/serviceLauncher.ts",
+        "apps/server/src/usage/UsagePacingGate.ts",
+        "scripts/lib/release-repository.ts",
+        "scripts/linux-glibc.ts"
+      ],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-release.test.sh",
+      "reads": [
+        ".github/**",
+        "apps/server/package.json",
+        "apps/server/src/auth/EnvironmentAuth.ts",
+        "apps/server/src/claudeModelOptions.ts",
+        "apps/server/src/cli/auth.ts",
+        "apps/server/src/cli/config.ts",
+        "apps/server/src/cli/forkReport.ts",
+        "apps/server/src/cli/server.ts",
+        "apps/server/src/cli/servicePreflight.ts",
+        "apps/server/src/cli/sshHelper.ts",
+        "apps/server/src/cli/update.ts",
+        "apps/server/src/cloud/bootService.ts",
+        "apps/server/src/cloud/pinnedRuntime.ts",
+        "apps/server/src/cloud/servicePreflight.ts",
+        "apps/server/src/cloud/serviceProtocol.ts",
+        "apps/server/src/config.ts",
+        "apps/server/src/desktopUpdate/DesktopUpdateMarker.ts",
+        "apps/server/src/fork/modelPolicyRoutesMarker.ts",
+        "apps/server/src/golive/forkReport.ts",
+        "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts",
+        "apps/server/src/persistence/Sqlite.ts",
+        "apps/server/src/provider/Drivers/AntigravityDriver.ts",
+        "apps/server/src/provider/Drivers/ClaudeDriver.ts",
+        "apps/server/src/provider/Drivers/CodexDriver.ts",
+        "apps/server/src/provider/ModelManifest.ts",
+        "apps/server/src/provider/builtInDrivers.ts",
+        "apps/server/src/provider/model-manifest.json",
+        "apps/server/src/serverOwnership.ts",
+        "apps/server/src/serverRuntimeState.ts",
+        "apps/server/src/serviceLauncher.ts",
+        "apps/server/src/usage/UsagePacingGate.ts",
+        "apps/web/package.json",
+        "packages/shared/package.json",
+        "packages/shared/src/capacity/README.md",
+        "packages/shared/src/capacity/capacity-format.json",
+        "packages/shared/src/capacity/capacity-readings.json",
+        "packages/shared/src/capacity/capacity-rule.json",
+        "packages/shared/src/capacity/capacity-vectors.json",
+        "packages/shared/src/capacity/free-fixtures.json",
+        "packages/shared/src/cliRelease.ts",
+        "packages/shared/src/model.ts",
+        "scripts/build-cli-archive.ts"
+      ],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-release-downloads.test.py",
+      "reads": [".github/**", "fork-ci/actions/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-run-alert.test.sh",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-reusable-permissions.test.py",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-schema-check.test.cjs",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-seam-check.test.cjs",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-server-shards.test.cjs",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-temp-files.test.sh",
+      "reads": [".github/**", "scripts/build-cli-archive.ts"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-secret-scan.test.sh",
+      "reads": [
+        ".gitattributes",
+        ".github/**",
+        ".gitleaks.toml",
+        ".gitleaksignore",
+        "apps/server/**",
+        "fork-kit/heavy/**",
+        "pnpm-lock.yaml"
+      ],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name"
+    },
+    {
+      "test": ".github/scripts/fork-setup-copy-check.test.cjs",
+      "reads": [".github/**", "apps/web/package.json", "pnpm-workspace.yaml"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-test-seconds.test.cjs",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-test-shards.test.cjs",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-tests-drift.test.cjs",
+      "reads": [".github/**", "apps/web/package.json"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-typecheck-failures.test.py",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-upstream-files-check.test.cjs",
+      "reads": ["**"],
+      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+    },
+    {
+      "test": ".github/scripts/fork-vitest-gc-check.test.cjs",
+      "reads": [".github/**", "apps/web/package.json"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-workflow-triggers.test.cjs",
+      "reads": [".github/**"],
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the workflows job checks out)"
+    },
+    {
+      "test": ".github/scripts/fork-ci-quarantine.test.cjs",
+      "reads": [".github/**"],
+      "why": "the test runner and its quarantine ledger"
+    },
+    {
+      "test": ".github/scripts/fork-test-names-check.test.cjs",
+      "reads": [".github/**", "docs/fork/tooling-tests.md"],
+      "why": "the test-name checker, its allowlist and tooling test rules"
+    },
+    {
+      "test": ".github/scripts/fork-tested-tree.test.py",
+      "reads": [".github/**", "apps/web/package.json", "pnpm-workspace.yaml"],
+      "why": "the tested-tree lookup, cache inputs and workflow wiring"
+    },
+    {
+      "test": ".github/scripts/fork-tooling-select.test.py",
+      "reads": [
+        ".github/**",
+        "fork-ci/actions/docs-scope/**",
+        "fork-ci/actions/test-select/**",
+        "fork-kit/pc-agents/**",
+        "fork-kit/review/**"
+      ],
+      "why": "the wrapper, the selector it runs, and the real map with the kits whose cross-folder reads it checks"
+    }
+  ]
+}

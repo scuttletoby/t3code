@@ -7,7 +7,9 @@ step it is in, and its shards. One plan, two runners: a call added, changed, mov
 without the plan (or the other way round) fails here, so the lane can never run a different set of tests than
 Actions and still be compared with it. The lane reads the plan at the commit it tests, through the kit's own
 reader, which must accept this file too. Nothing else may change what a call runs either: a call step has only a
-name, its env (the records folder, and the shard where the job is sharded) and the call; the job and the workflow
+name, its env (the records folder, the shard where the job is sharded, and the `changes` job's tooling selection,
+#1390: on a pull request run Actions may run only the tests the change can affect, the lane runs them all, so a
+narrowed run is never a false pass of the lane's) and the call; the job and the workflow
 set no env, defaults, container or services; words before the call (VAR=value) are only for a part the lane leaves
 to Actions. Run: python3 <this>.
 """
@@ -26,6 +28,8 @@ CALL = 'node .github/scripts/fork-ci-tests.cjs'
 SCRIPT = 'fork-ci-tests.cjs'
 SHARD_ENV = '${{ matrix.shard }}/${{ strategy.job-total }}'
 RECORDS_ENV = '${{ runner.temp }}/fork-test-records'
+SELECT_ENV = '${{ needs.changes.outputs.tooling }}'
+CALL_ENV = {'FORK_CI_TEST_RECORDS', 'FORK_CI_TEST_SHARD', 'FORK_CI_TEST_SELECT'}
 STEP_KEYS = {'name', 'env', 'run'}
 CALLER_KEYS = ('env', 'defaults', 'container', 'services')     # what would change every call of a job or workflow
 
@@ -67,10 +71,12 @@ def workflow_calls(text):
                 if caller in job:
                     raise ValueError(f'{key}: the job sets {caller}: it would change its calls')
             env = step.get('env') or {}
-            if not isinstance(env, dict) or set(env) - {'FORK_CI_TEST_RECORDS', 'FORK_CI_TEST_SHARD'}:
-                raise ValueError(f'{where}: env other than the records folder and the shard')
+            if not isinstance(env, dict) or set(env) - CALL_ENV:
+                raise ValueError(f'{where}: env other than the records folder, the shard and the tooling selection')
             if env.get('FORK_CI_TEST_RECORDS') != RECORDS_ENV:
                 raise ValueError(f'{where}: FORK_CI_TEST_RECORDS is not {RECORDS_ENV}')
+            if 'FORK_CI_TEST_SELECT' in env and env['FORK_CI_TEST_SELECT'] != SELECT_ENV:
+                raise ValueError(f'{where}: FORK_CI_TEST_SELECT is not {SELECT_ENV}')
             args = shlex.split(after)
             sharded = env.get('FORK_CI_TEST_SHARD')
             if sharded is not None and sharded != SHARD_ENV:
@@ -185,10 +191,18 @@ class RedCheck(unittest.TestCase):
                 workflow_calls(self.text.replace(at, "      - name: Fork kit tests\n" + extra + "        env:\n"))
         with self.assertRaises(ValueError):
             workflow_calls(self.text.replace(at, at + "          NODE_OPTIONS: --inspect\n"))
-        rec = "          FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records\n        run: node .github/scripts/fork-ci-tests.cjs fork-kit/\n"
-        self.assertEqual(self.text.count(rec), 1)
+        rec = "          FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records\n"
+        call = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/\n"
+        sel = "          FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}\n"
+        self.assertEqual(self.text.count(rec + sel + call), 1)
         with self.assertRaises(ValueError):
-            workflow_calls(self.text.replace(rec, rec.replace('fork-test-records', 'elsewhere')))
+            workflow_calls(self.text.replace(rec + sel + call, rec.replace('fork-test-records', 'elsewhere') + sel + call))
+        # The tooling selection may only be the `changes` job's: any other value, or a literal list, is an error.
+        for other in ('all', '["x.test.py"]', '${{ vars.FORK_CI_TEST_SELECT }}'):
+            with self.subTest(select=other), self.assertRaises(ValueError):
+                workflow_calls(self.text.replace(rec + sel + call, rec + f"          FORK_CI_TEST_SELECT: '{other}'\n" + call))
+        # Without it the call is still read: the selection is optional (a release run has every test).
+        self.assertEqual(len(workflow_calls(self.text.replace(rec + sel + call, rec + call))), len(workflow_calls(self.text)))
 
     def test_env_or_defaults_of_the_job_or_the_workflow_is_an_error(self):
         at = "    name: Fork kit tests ${{ matrix.shard }}\n"

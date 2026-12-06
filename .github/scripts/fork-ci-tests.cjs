@@ -1,7 +1,7 @@
 // Fork only: every `*.test.*` under .github/scripts, fork-ci and fork-kit is listed (LIST, or ENTRIES below) and runs
 // here by extension (RUNNER, Python through fork-ci-unittest.py), FORK_CI_TEST_JOBS at once, or `run by <file>`
 // (only fork-tests.yml, or as RUN_ELSEWHERE says). Unlisted, runner-less, or gone-once-listed tests fail.
-// Arguments pick a part by path prefix (`fork-kit/`, `!fork-kit/`; none: all), FORK_CI_TEST_SHARD one shard of it.
+// Arguments pick a part by path prefix (`fork-kit/`, `!fork-kit/`); FORK_CI_TEST_SHARD, FORK_CI_TEST_SELECT narrow it.
 const childProcess = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
@@ -601,6 +601,45 @@ function ownRuns(entry, text) {
     declared.runs.push({ root: false, vars: [], only: null });
   return declared;
 }
+
+// The workflows fork-tests.yml calls that run listed fork tests (the secret scan's own test, in its `secrets` job).
+const CALLED_WORKFLOWS = new Set([".github/workflows/fork-secret-scan.yml"]);
+
+// The fork's tooling tests, in list order: every listed present test a part runs, a fork test fork-tests.yml runs on
+// its own (`--run`), and one a workflow it calls runs. Not upstream's tests run by a plain step: they test the app
+// and run on every run. fork-tooling-select.py picks a pull request's tests from these (`--tooling-tests`).
+function toolingTests(entries, present) {
+  return entries
+    .filter(
+      (entry) =>
+        present.includes(entry.file) &&
+        (!entry.runBy ||
+          (entry.runBy === THIS_WORKFLOW && FORK_OWN.test(entry.file)) ||
+          CALLED_WORKFLOWS.has(entry.runBy)),
+    )
+    .map((entry) => entry.file);
+}
+
+// FORK_CI_TEST_SELECT: null (unset, empty or `all`: every test), else the set of test files that run (a JSON list).
+// Anything else throws, so a broken value cannot quietly run fewer tests.
+function readSelect(env = process.env) {
+  const value = env.FORK_CI_TEST_SELECT ?? "";
+  if (value === "" || value === "all") return null;
+  let files;
+  try {
+    files = JSON.parse(value);
+  } catch {
+    files = null;
+  }
+  if (!Array.isArray(files) || !files.every((f) => typeof f === "string" && /^[^\s]+$/.test(f)))
+    throw new Error(
+      `FORK_CI_TEST_SELECT: expected "all" or a JSON list of test files, not ${JSON.stringify(value.slice(0, 80))}`,
+    );
+  return new Set(files);
+}
+
+// The test file a record key names (runKey()).
+const keyFile = (key) => key.split(" ")[0];
 
 // The name of a test's record: the test for its run in a part, `<test> --run [only <TestClass>[.<test_method>]]` for an own run.
 function runKey(file, run = null) {
@@ -1206,6 +1245,22 @@ async function runOwn(args, { runTest: run = runTest } = {}) {
     process.exitCode = 1;
     return;
   }
+  // Not among a pull request's affected tests: an empty record (fork-ci-result then wants none of its runs).
+  const selected = readSelect();
+  if (selected && !selected.has(file)) {
+    console.log(
+      `::notice::${file}: not affected by this pull request, not run (the full suite runs it on main)`,
+    );
+    if (to)
+      writeRecords(to, `run-${file}`, {
+        sha: headSha(),
+        call: { run: file },
+        all: null,
+        owed: [],
+        results: [],
+      });
+    return;
+  }
   const results = [];
   for (const how of own.runs) {
     const result = await run(file, how, { limit: fileLimit(entry.weight) });
@@ -1447,6 +1502,10 @@ async function main(
   } = {},
 ) {
   if (parts[0] === "--run") return runOwn(parts.slice(1), { runTest: run });
+  if (parts[0] === "--tooling-tests") {
+    for (const file of toolingTests(readEntries(), presentTests())) console.log(file);
+    return;
+  }
   const to = recordsTo();
   const { index, count } = readShard();
   const listed = readEntries();
@@ -1469,7 +1528,15 @@ async function main(
       failed += 1;
       console.log(`::error file=${file}::${problem}`);
     }
-  const mine = shard(result.run, entries, index, count);
+  // A pull request's selection: only its affected tests run, the shards split those. Each part still checks the
+  // whole list above (unlisted, deleted, no runner), selected or not.
+  const selected = readSelect();
+  const mine = shard(
+    selected ? result.run.filter((file) => selected.has(file)) : result.run,
+    entries,
+    index,
+    count,
+  );
   const jobs = jobCount();
   const started = now();
   // The ledger at the part's start (one clock read: `now` also times the part).
@@ -1538,10 +1605,13 @@ async function main(
         failed += 1;
         console.log(`::error file=${r.test}::${problem}`);
       }
+    // `every`: what a full run records; `all`: what this run must (the selected ones). fork-ci-result checks both.
+    const every = expectedKeys(listed, everyPresent, readFile);
     writeRecords(to, `part-${index}of${count}-${parts.join("_") || "all"}`, {
       sha: headSha(),
       call: { parts, shard: `${index}/${count}` },
-      all: expectedKeys(listed, everyPresent, readFile),
+      every,
+      all: selected ? every.filter((key) => selected.has(keyFile(key))) : every,
       owed: mine.map((file) => runKey(file)).toSorted(),
       results: records,
     });
@@ -1577,8 +1647,14 @@ async function main(
     );
   for (const { file, why } of result.notRun)
     console.log(`::error file=${file}::${file} is not run: ${why}`);
-  // A part that runs nothing is a wrong argument (a typo, a renamed folder): its tests would never run.
-  const empty = (parts.length > 0 || count > 1) && mine.length === 0;
+  // A part that runs nothing is a wrong argument (a typo, a renamed folder): its tests would never run. Not when a
+  // selection leaves it nothing: fork-ci-result checks every selected test has its record.
+  const empty = !selected && (parts.length > 0 || count > 1) && mine.length === 0;
+  if (selected)
+    console.log(
+      `::notice::affected tests only (a pull request): ${mine.length} of this ${count > 1 ? "shard" : "part"}'s ` +
+        `tests run; the full suite runs on main, in merge trains and on ready-to-merge pull requests`,
+    );
   const named = [...parts, ...(count > 1 ? [`shard ${index}/${count}`] : [])].join(" ");
   if (empty) {
     failed += 1;
@@ -1657,6 +1733,9 @@ module.exports = {
   ownRuns,
   runKey,
   expectedKeys,
+  toolingTests,
+  readSelect,
+  keyFile,
   countTests,
   readCounts,
   failedTestNames,
