@@ -62,6 +62,7 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
     "checks": [
       { "name": "context-budget", "options": { "files": { "AGENTS.md": 6000 } } },
       { "name": "worktrees", "fix": true },
+      { "name": "review-tiers", "options": { "tiersFile": "ops/review-tiers.json" } },
       { "path": "/srv/example/bin/doc-check", "id": "docs", "timeoutSeconds": 120 }
     ]
   }]
@@ -309,9 +310,23 @@ All report only, and none needs root. Options as in each script's header.
 - **review-tiers**: merged pull requests (last `days`, 7) of the project's own repository (`repo`; there is no
   option for another one) that had less review than their tier asks for. Without options it judges by the merge
   gate's own `review` block in the queue config (`queueConfig`, default `.github/pr-queue.json`, read from git at
-  `base`); with `tiers` by the project's tiers: `rules` (globs to a tier), a `registry` file in the repository (rows
-  of paths with a tier, for example a list of modules), `unmatched`, and per tier `requires` {`minLenses`,
-  `lenses`: [{`name`, `match` (a regex on lens names), `count`}]}.
+  `base`); with `tiersFile` by the project's tiers: `rules` (globs to a tier), a `registry` file in the repository
+  (rows of paths with a tier, for example a list of modules, read from git at `base`), `unmatched`, and per tier
+  `requires` {`minLenses`, `lenses`: [{`name`, `match` (a regex on lens names), `count`}]}.
+  **The tiers have one source, the project's repository.** `tiersFile` is a path in it, read from GitHub at its
+  default branch on every run (one REST call: `repos/OWNER/REPO/contents/PATH`), so the tiers that judge are the
+  ones the project merged, the same file its own CI and review rules read. The file is either that tiers object, or
+  a gardener project entry kept in the repository (a `projects[]` entry like the machine file's) whose one
+  `review-tiers` check has `options.tiers`. The machine file only says where the file is; no copy of the tiers
+  lives there.
+  `tiers` written in the machine file itself (the old way) are **ignored** when `tiersFile` is set, with one
+  `gardener.config-drift` warning (`inline tiers ignored, project file wins`, and whether the copy differs);
+  without `tiersFile` they still judge, so an old machine file keeps working, and the same warning says the
+  copy may be older than the project's rules. A stale copy is never used without a word.
+  A `tiersFile` that cannot be used (not on the default branch: missing or renamed; no access, which GitHub also
+  answers 404; another HTTP error; offline; not JSON; no tiers in it, or two `review-tiers` entries with tiers;
+  tiers the check refuses) is one `review-tiers.tiers-file-unreadable` error naming why, and nothing is judged
+  that run: no search, no cache write, and never the inline copy in its place.
   Lens comments are read by the gate's own code (`fork-ci/actions/pr-queue`, copied into the install as `gate/`),
   so a comment counts exactly when the gate would take it as a lens, and only those posted by the queue config's
   lens authors; a valid override comment before the merge settles a pull request, and so does a comment of a
@@ -329,6 +344,8 @@ All report only, and none needs root. Options as in each script's header.
   seconds a page in its `timeoutSeconds`); below `minRemaining` (1000) points left this hour it does not search and
   judges from its cache. The cache (in `cacheDir`) keeps per pull request only what the verdict needs (paths, lens
   names, no comment text), so the next run searches only pull requests updated since the day before: a page or two.
+  The tiers are not cached: each run judges the cached pull requests by the file as it is that day, so a tiers change
+  the project merges clears (or raises) findings on the next run.
   A search cut off half-way (`maxPages`, the budget) is a `review-tiers.partial` warning; the cache keeps where it
   stopped, and the next runs go on from there (older pull requests first) until every pull request in the window was
   read, then search from the new day. A GitHub error fails the check and writes nothing; a page GitHub cannot answer
@@ -471,8 +488,19 @@ copy of the code and shows its test then fails.
 ## General vs project
 
 General (this kit): the runner, the check contract, the report issue, the state, the general checks (review-tiers
-too: tiers and how a review is shown come from options, the lens rules from the merge gate) and the timer.
-Project (the machine file only): which projects, their repositories and folders, their schedule, their budgets,
-their review tiers and waiver words, the local checkouts `checkouts` watches and which of them it may
-fast-forward, and their own checks, given by path. The kit never names a project or a
+too: how a tier is judged; the lens rules come from the merge gate) and the timer.
+Project, in the project's own repository: its review tiers (the file `tiersFile` names, read from the default
+branch each run) and the queue config's review rules: what the project's CI and reviews follow is what the
+gardener judges by, with no copy on any machine to go stale.
+Machine (the machine file only): which projects, their repositories and folders, their schedule, their budgets,
+where each project's tiers file is (`tiersFile`) and its waiver words, the local checkouts `checkouts` watches and
+which of them it may fast-forward, and their own checks, given by path. The kit never names a project or a
 project's check.
+
+**Moving a machine file's tiers into the project** (an install that still has `tiers` in its review-tiers options):
+commit the tiers to the project's repository (or keep the project's gardener entry there, with the tiers in its
+review-tiers check), merge it to the default branch, then in the machine file replace `"tiers": {...}` with
+`"tiersFile": "PATH"`. Until the second step the report shows `gardener.config-drift`: with only the inline copy, it
+still judges and says so; with both, the file judges and the copy is ignored. Done the other way round (the machine
+file first), the runs in between are one `review-tiers.tiers-file-unreadable` error each and judge nothing; no
+step ever judges by a copy without saying so.
