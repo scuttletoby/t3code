@@ -22,13 +22,16 @@ import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ServerSettings from "../../serverSettings.ts";
@@ -690,87 +693,167 @@ const claudeAdapter = (cwd: string, work: { running: boolean }) => {
   } as ProviderAdapter.ProviderAdapterV2["Service"];
 };
 
+/**
+ * A Claude thread whose first run completed beside the old session's background work, and its
+ * handoff, which the orchestrator already refused once for that work.
+ */
+const refusedBesideWork = Effect.gen(function* () {
+  const { work, selection, cwd } = yield* ClaudeThread;
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+  const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const threadId = ThreadId.make("thread:handoff-background-work");
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make(`create:${threadId}`),
+    threadId,
+    projectId: ProjectId.make("project:handoff"),
+    title: threadId,
+    modelSelection: selection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: cwd,
+    createdBy: "user",
+    creationSource: "web",
+  });
+  yield* send(threadId, "first");
+  yield* worker.drain();
+  const before = yield* orchestrator.getThreadProjection(threadId);
+  const first = before.runs[0]!;
+  const now = yield* DateTime.now;
+  yield* (yield* EventSink.EventSinkV2).write({
+    events: [
+      {
+        id: EventId.make("event:first:completed"),
+        type: "run.updated",
+        threadId,
+        runId: first.id,
+        occurredAt: now,
+        payload: { ...first, status: "completed", completedAt: now },
+      },
+    ],
+  });
+  const old = before.providerSessions[0]!.id;
+  const handoff = { ...handoffCommand(threadId, first.id), modelSelection: selection };
+  const refused = yield* dispatchHandoff(handoff);
+  assert.deepInclude(refused, { type: "refused", endedWork: false });
+  assert.include(
+    typeof refused === "object" && refused.type === "refused" ? refused.detail : "",
+    "still running background agents or commands",
+  );
+  assert.isTrue(yield* sessions.isLive(old));
+  return { orchestrator, worker, sessions, threadId, first, old, handoff, work };
+});
+
+/** The Claude provider under {@link refusedBesideWork}, with its work still running. */
+class ClaudeThread extends Context.Service<
+  ClaudeThread,
+  {
+    readonly cwd: string;
+    readonly work: { running: boolean };
+    readonly selection: { readonly instanceId: ProviderInstanceId; readonly model: string };
+  }
+>()("t3/fork/handoff/handoffBusyCheck.test/ClaudeThread") {}
+
+const layerClaudeThread = Layer.unwrap(
+  Effect.gen(function* () {
+    const cwd = yield* checkpointWorkspace("handoff-background-work");
+    const work = { running: true };
+    const claude = claudeAdapter(cwd, work);
+    return Layer.mergeAll(
+      Layer.succeed(ClaudeThread, {
+        cwd,
+        work,
+        selection: { instanceId: claude.instanceId, model: "claude-opus-5-5" },
+      }),
+      ProjectionStore.layer.pipe(
+        Layer.provide(NodeCrypto.layerDigest),
+        Layer.provide(layerDatabase),
+      ),
+      ProviderReplayHarness.layerWithRegistry(
+        { name: "handoff-background-work" },
+        ProviderAdapterRegistry.layerFromAdapters([claude]),
+        { databaseLayer: layerDatabase, runEffectWorker: false },
+      ),
+      IdAllocator.layer,
+    );
+  }),
+);
+
 it.effect.each(["the work ends by itself", "its wait is over"] as const)(
   "a handoff beside the old session's background work is refused, then lands once %s",
   (then) =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace("handoff-background-work");
-      const work = { running: true };
-      const claude = claudeAdapter(cwd, work);
-      const layerClaude = Layer.mergeAll(
-        ProjectionStore.layer.pipe(
-          Layer.provide(NodeCrypto.layerDigest),
-          Layer.provide(layerDatabase),
+      const { orchestrator, sessions, threadId, first, old, handoff, work } =
+        yield* refusedBesideWork;
+      const endWork = yield* makeEndBackgroundWork;
+      // Upstream answers a repeat of the refused command with its stored refusal: the same
+      // handoff must still land afterwards.
+      if (then === "the work ends by itself") work.running = false;
+      assert.equal(
+        yield* dispatchHandoff(
+          handoff,
+          undefined,
+          then === "its wait is over" ? endWork : undefined,
         ),
-        ProviderReplayHarness.layerWithRegistry(
-          { name: "handoff-background-work" },
-          ProviderAdapterRegistry.layerFromAdapters([claude]),
-          { databaseLayer: layerDatabase, runEffectWorker: false },
-        ),
+        "sent",
       );
-      yield* Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
-        const threadId = ThreadId.make("thread:handoff-background-work");
-        const selection = { instanceId: claude.instanceId, model: "claude-opus-5-5" };
-        yield* orchestrator.dispatch({
-          type: "thread.create",
-          commandId: CommandId.make(`create:${threadId}`),
-          threadId,
-          projectId: ProjectId.make("project:handoff"),
-          title: threadId,
-          modelSelection: selection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: cwd,
-          createdBy: "user",
-          creationSource: "web",
-        });
-        yield* send(threadId, "first");
-        yield* worker.drain();
-        const before = yield* orchestrator.getThreadProjection(threadId);
-        const first = before.runs[0]!;
-        const now = yield* DateTime.now;
-        yield* (yield* EventSink.EventSinkV2).write({
-          events: [
-            {
-              id: EventId.make("event:first:completed"),
-              type: "run.updated",
-              threadId,
-              runId: first.id,
-              occurredAt: now,
-              payload: { ...first, status: "completed", completedAt: now },
-            },
-          ],
-        });
-        const old = before.providerSessions[0]!.id;
-        const endWork = yield* makeEndBackgroundWork;
-        const handoff = { ...handoffCommand(threadId, first.id), modelSelection: selection };
-        const refused = yield* dispatchHandoff(handoff);
-        assert.deepInclude(refused, { type: "refused", endedWork: false });
-        assert.include(
-          typeof refused === "object" && refused.type === "refused" ? refused.detail : "",
-          "still running background agents or commands",
-        );
-        assert.isTrue(yield* sessions.isLive(old));
-        // Upstream answers a repeat of the refused command with its stored refusal: the same
-        // handoff must still land afterwards.
-        if (then === "the work ends by itself") work.running = false;
-        assert.equal(
-          yield* dispatchHandoff(
-            handoff,
-            undefined,
-            then === "its wait is over" ? endWork : undefined,
-          ),
-          "sent",
-        );
-        assert.equal(yield* sessions.isLive(old), then === "the work ends by itself");
-        assert.equal(yield* dispatchHandoff(handoff), "dropped");
-        const after = yield* orchestrator.getThreadProjection(threadId);
-        assert.equal(handoffRuns(after.runs).length, 1);
-        assert.notEqual(after.runs.at(-1)?.providerThreadId, first.providerThreadId);
-      }).pipe(Effect.provide(layerClaude));
-    }),
+      assert.equal(yield* sessions.isLive(old), then === "the work ends by itself");
+      assert.equal(yield* dispatchHandoff(handoff), "dropped");
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(handoffRuns(after.runs).length, 1);
+      assert.notEqual(after.runs.at(-1)?.providerThreadId, first.providerThreadId);
+    }).pipe(Effect.provide(layerClaudeThread)),
+);
+
+it.effect("a turn that starts while the handoff's text is built keeps its session", () =>
+  Effect.gen(function* () {
+    const { worker, sessions, threadId, old, handoff, work } = yield* refusedBesideWork;
+    const outcome = yield* dispatchHandoff(
+      {
+        ...handoff,
+        // A person's message starts its turn on the old session before the old work is ended.
+        text: send(threadId, "second").pipe(
+          Effect.andThen(worker.drain()),
+          Effect.orDie,
+          Effect.as(handoff.text),
+        ),
+      },
+      undefined,
+      yield* makeEndBackgroundWork,
+    );
+    assert.deepInclude(outcome, { type: "refused", endedWork: false });
+    // The old work ends; the new turn stays silent (a long tool call) past the idle time.
+    work.running = false;
+    yield* TestClock.adjust("10 minutes");
+    assert.isTrue(yield* sessions.isLive(old));
+  }).pipe(Effect.provide(layerClaudeThread)),
+);
+
+it.effect("two sends at once after a refusal make one handoff, with no false notice", () =>
+  Effect.gen(function* () {
+    const { orchestrator, threadId, handoff, work } = yield* refusedBesideWork;
+    work.running = false;
+    // Each builds its text for a while, and the second trigger's relay view made it one that alerts.
+    const text = Effect.sleep("1 second").pipe(Effect.as(handoff.text));
+    const both = yield* Effect.forkChild(
+      Effect.all(
+        [
+          dispatchHandoff({ ...handoff, text }),
+          dispatchHandoff({
+            ...handoff,
+            messageId: MessageId.make(`${handoff.messageId}${HANDOFF_LOUD_SUFFIX}`),
+            text,
+          }),
+        ],
+        { concurrency: "unbounded" },
+      ),
+    );
+    for (let second = 0; second < 3; second++) yield* TestClock.adjust("1 second");
+    assert.deepEqual(yield* Fiber.join(both), ["sent", "dropped"]);
+    const after = yield* orchestrator.getThreadProjection(threadId);
+    assert.equal(handoffRuns(after.runs).length, 1);
+    assert.isFalse(after.turnItems.some((item) => item.type === "system_notice"));
+  }).pipe(Effect.provide(layerClaudeThread)),
 );

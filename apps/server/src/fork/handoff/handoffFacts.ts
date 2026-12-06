@@ -101,6 +101,17 @@ export function parseHandoffWrite(
 export const parseHandoffWriteMessageId = (threadId: ThreadId, messageId: string): string | null =>
   parseHandoffWrite(threadId, messageId)?.runId ?? null;
 
+/** Whether two message ids are one handoff, or one write turn, of a source run; `:loud` and the other marks aside. */
+export function sameHandoffMessage(threadId: ThreadId, left: string, right: string): boolean {
+  const handoff = parseHandoffMessageId(threadId, left);
+  if (handoff !== null) {
+    const other = parseHandoffMessageId(threadId, right);
+    return other?.runId === handoff.runId && other.retry === handoff.retry;
+  }
+  const write = parseHandoffWriteMessageId(threadId, left);
+  return write !== null && write === parseHandoffWriteMessageId(threadId, right);
+}
+
 /** More than upstream's chain of restart continuations (3, `RestartContinuation.ts`) ever makes. */
 const MAX_CONTINUATIONS = 8;
 
@@ -280,6 +291,9 @@ export function compactAtTokens(usage: ReturnType<typeof newestTokenUsage>): num
     : undefined;
 }
 
+export const threadAvailable = (thread: HandoffRecords["thread"]) =>
+  thread.deletedAt === null && thread.archivedAt === null;
+
 /** The decision's facts, less the settings and the trigger, which the service adds. */
 export function handoffThreadFacts(
   records: HandoffRecords,
@@ -309,7 +323,7 @@ export function handoffThreadFacts(
           .filter((turn) => turn.runAttemptId === startAttempt && turn.tokenUsage !== undefined)
           .toSorted((left, right) => left.ordinal - right.ordinal)[0]?.tokenUsage;
   return {
-    threadAvailable: thread.deletedAt === null && thread.archivedAt === null,
+    threadAvailable: threadAvailable(thread),
     lastRun:
       run === undefined
         ? undefined
@@ -337,8 +351,8 @@ export function handoffThreadFacts(
 }
 
 /**
- * The busy check: true drops a handoff message for a thread no longer quiet, or no longer at the
- * run it was made from. `dispatchHandoff` asks it right before the send; other messages pass.
+ * The busy check: true drops a handoff message for a thread archived, deleted, no longer quiet, or
+ * no longer at the run it was made from. `dispatchHandoff` asks it right before the send; other messages pass.
  * `holds`: which blockers count (a size handoff goes past some, `sizeHandoffHolds`); default all.
  */
 export function handoffDispatchDropped(
@@ -349,6 +363,7 @@ export function handoffDispatchDropped(
   const handoff = parseHandoffMessageId(command.threadId, command.messageId);
   const write = parseHandoffWriteMessageId(command.threadId, command.messageId);
   if (handoff === null && write === null) return false;
+  if (!threadAvailable(projection.thread)) return true;
   if (handoffBlockers(projection).some(holds)) return true;
   const latest = latestStartedRun(projection.runs);
   // A write turn starts only at its source run.

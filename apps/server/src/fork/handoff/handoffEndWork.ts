@@ -9,7 +9,6 @@ import * as Option from "effect/Option";
 
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
-import { latestStartedRun } from "./handoffFacts.ts";
 
 const OLD_SESSION_ENDED = "Handed off to a fresh session; its wait for background work was over.";
 
@@ -23,11 +22,12 @@ export const makeEndBackgroundWork = Effect.gen(function* () {
    */
   return Effect.fn("HandoffEndWork.end")(function* (
     threadId: ThreadId,
+    throughRunOrdinal: number,
     movedOn: Effect.Effect<boolean>,
   ) {
-    const { thread, runs, providerSessions, providerThreads } = yield* projections.getThreadRecords(
+    const { thread, providerSessions, providerThreads } = yield* projections.getThreadRecords(
       threadId,
-      ["runs", "providerSessions", "providerThreads"],
+      ["providerSessions", "providerThreads"],
     );
     const active = providerThreads.find((one) => one.id === thread.activeProviderThreadId);
     const session = providerSessions.find(
@@ -44,8 +44,10 @@ export const makeEndBackgroundWork = Effect.gen(function* () {
     if (!works) return "none" as const;
     const released = yield* sessions.releaseUnlessBusy({
       providerSessionId: session.id,
+      // Busy marks up to here are dropped even if the session is kept: the run the handoff was
+      // checked on, not one read now, or a turn that just began would get the idle timer.
       ownProviderThreadIds: [active.id],
-      throughRunOrdinal: latestStartedRun(runs)?.ordinal ?? 0,
+      throughRunOrdinal,
       keepIf: movedOn,
       reason: "manual_shutdown",
       detail: OLD_SESSION_ENDED,
