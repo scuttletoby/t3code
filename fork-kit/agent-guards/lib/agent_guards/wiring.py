@@ -28,10 +28,12 @@ file (`agent-guards hooks`). Monitor runs shell text like Bash, so every hook th
 Monitor too, except poll-loop-guard: an until-condition in a Monitor is the right way to wait for a file, so it
 is wired for Bash only. Claude Code still runs the Bash entries for a Monitor call, with tool_name "Bash", so
 poll-loop-guard tells a Monitor apart by its tool_use_id in the transcript and lets its local waits through.
-leak-guard has a second entry for the fork's own MCP tools that post to GitHub (leak.POST_TOOLS_MATCHER).
+leak-guard has a second entry for the fork's own MCP tools that post to GitHub (leak.POST_TOOLS_MATCHER), and rule-guard
+one for the tool that makes an issue (issuedup.TOOL_MATCHER, #1769).
 """
 import json
 
+from agent_guards.issuedup import TOOL_MATCHER as CREATE_ISSUE_MATCHER
 from agent_guards.leak import POST_TOOLS_MATCHER
 
 BIN = '/usr/local/bin'
@@ -69,6 +71,7 @@ ENTRIES = (
     ('PreToolUse', 'Bash|Monitor', [('leak-guard', 60)]),   # a big push is read whole (leak-guard BUDGET)
     ('PreToolUse', POST_TOOLS_MATCHER, [('leak-guard', 10)]),   # the fork's GitHub post tools (MCP)
     ('PreToolUse', 'Bash|Monitor|Read|Grep', [('rule-guard', 10)]),   # Read, Grep: secretRead (#870)
+    ('PreToolUse', CREATE_ISSUE_MATCHER, [('rule-guard', 10)]),   # issueDuplicates (#1769)
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('memory-index-guard', 5)]),
     ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [('batch-nudge', 5)]),
     ('UserPromptSubmit', None, [('agent-slots', 5)]),

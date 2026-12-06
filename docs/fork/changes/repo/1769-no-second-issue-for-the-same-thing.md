@@ -1,0 +1,5 @@
+- Change: agent-guards kit: `rule-guard` compares an agent's new issue (`gh issue create` or T3's `create_issue` tool) with the repository's open and recently closed ones; with close matches it refuses, shows at most 5, and asks to add to one of them or to say in the body why this is a different thing.
+- Why: agents opened issues without looking for an existing one, and each review's small leftovers became issues of their own.
+- Setting: the machine file's `agent-guards.ruleGuard.issueDuplicates`
+- Default: off (no repository)
+- PR: [#1769](https://github.com/scuttletoby/t3code/issues/1769)

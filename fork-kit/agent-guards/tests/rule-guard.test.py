@@ -3,14 +3,15 @@
 when broken once, #1220): a CI-skip marker in a commit message, `git stash` in a shared worktree, a T3 CLI that is not
 the running server's, a write to the upstream repo, a whole-repo knip or test run, an unquoted heredoc with backticks,
 a PR merged or its branch updated with gh, a recursive rm of a path with an unguarded variable, reading a secrets or
-key file (Bash, and the Read and Grep tools; #870), a new issue without its labels (#1255).
+key file (Bash, and the Read and Grep tools; #870), a new issue without its labels (#1255) or close to one the repo has
+(#1769).
 The guard is loaded with no machine file (the defaults: no upstream repo, no T3 binary) and, in Configured, with one.
 The real git runs in temporary repositories (no network). Its settings entry is tested in wiring.test.py; the fast
 path in fast.test.py.
 
   python3 -I -B fork-kit/agent-guards/tests/rule-guard.test.py
 """
-import json, os, shutil, subprocess, sys, tempfile, unittest
+import datetime, glob, json, os, shutil, stat, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1229,6 +1230,240 @@ class IssueLabels(unittest.TestCase):
                 self.assertIsNone(g.decide(f'gh issue create -R {FORK} -t x'))
                 self.assertIsNotNone(g.decide('git stash'))   # the other rules stay
         self.assertEqual(self.calls(), [])
+
+
+class IssueDuplicates(unittest.TestCase):
+    """#1769: a new issue for a repo of ruleGuard.issueDuplicates is compared with the issues it has. gh is a stand-in
+    on PATH that answers the GraphQL call with <name of the repo>.json (no file: it fails) and writes down the repo it
+    was asked for; HOME (the cache) is the test's own."""
+    TITLE = 'golive switch: the verify step asks the wrong address'
+    PRIVATE = 'example-fork/private'
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='rule-guard-issues-')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(fx.use_machine, fx.NO_MACHINE)
+        with open(os.path.join(self.tmp, 'gh'), 'w') as f:
+            f.write(f'#!/bin/sh\nfor a; do case $a in name=*) n=${{a#name=}};; esac; done\necho "$n" >> {self.tmp}/calls\n'
+                    f'[ ! -e {self.tmp}/slow ] || exec sleep 20\nexec cat "{self.tmp}/$n.json"\n')
+        os.chmod(os.path.join(self.tmp, 'gh'), 0o755)
+        env = mock.patch.dict(os.environ, {'PATH': f'{self.tmp}:{os.environ["PATH"]}', 'HOME': self.tmp})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('GH_REPO', None)
+        self.issues((12, 'golive switch: verify asks one address only'), (13, 'README: say how to install'))
+        self.machine = fx.machine_file(self.tmp, {'ruleGuard': {'issueDuplicates': [FORK, self.PRIVATE]}})
+        self.g = fx.load_hook('rule-guard', self.machine)
+
+    def issues(self, *rows, repo=FORK):
+        """rows: (number, title[, body[, days since it was closed]])"""
+        def node(number, title, body='', days=None):
+            at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days or 0)
+            return {'number': number, 'title': title, 'body': body, 'state': 'OPEN' if days is None else 'CLOSED',
+                    'closedAt': None if days is None else f'{at:%Y-%m-%dT%H:%M:%SZ}'}
+        nodes = [node(*r) for r in rows]
+        with open(os.path.join(self.tmp, repo.split('/')[1] + '.json'), 'w') as f:
+            json.dump({'data': {'repository': {'a': {'nodes': nodes}, 'b': {'nodes': nodes}}}}, f)
+
+    def calls(self):
+        try:
+            with open(os.path.join(self.tmp, 'calls')) as f:
+                return f.read().split()
+        except FileNotFoundError:
+            return []
+
+    def forget(self):
+        shutil.rmtree(os.path.join(self.tmp, '.cache'), True)
+
+    def create(self, title=TITLE, body='x', repo=FORK):
+        return self.g.decide(f"gh issue create -R {repo} -t '{title}' -b '{body}'")
+
+    def test_a_close_issue_is_shown_and_a_line_naming_each_one_shown_lets_it_through(self):
+        self.issues((12, 'golive switch: verify asks one address only'), (13, 'README: say how to install'),
+                    (15, 'golive switch: verify step, wrong address', '', 3))
+        why = self.create()
+        self.assertIn('  #12 open: golive switch: verify asks one address only\n', why)
+        self.assertIn('  #15 closed: golive switch: verify step, wrong address\n', why)
+        self.assertNotIn('#13', why)
+        self.assertIn('issue-state', why)
+        self.assertIn('\nNot a duplicate of #15, #12: <reason>', why)
+        self.assertIsNotNone(self.create(body='Not a duplicate of #12: that one is about IPv6'))
+        self.assertIsNotNone(self.create(body='Not a duplicate of #15, #12: <reason>'))
+        self.assertIsNone(self.create(body='Text.\n\nNot a duplicate of #12, #15: those are about IPv6\n'))
+        self.issues(*[(n, self.TITLE) for n in range(20, 30)])
+        self.forget()
+        self.assertEqual(self.create().count(' open: '), 5)
+
+    def test_no_close_issue_passes(self):
+        for title in ('Usage tab: show every account', 'golive: keep two backups', 'Flaky test fix: review follow-ups'):
+            with self.subTest(title=title):
+                self.assertIsNone(self.create(title))
+        self.issues()   # an empty repository
+        self.forget()
+        self.assertIsNone(self.create())
+
+    def test_file_names_and_numbers_both_name_count_and_a_closed_issue_must_be_closer(self):
+        title, body = 'golive switch: no rollback after a timeout', 'In `kit/lib/switch.py`, seen in #7.'
+        other = 'golive switch: wrong exit code on a full disk'
+        for row, refused in (((12, other), False), ((12, other, 'switch.py and back.py, from #7'), True),
+                             ((12, other, 'switch.py and back.py, from #7', 2), False),
+                             ((12, other, 'switch.py and back.py, from other/repo#7'), True),
+                             ((12, title, '', 2), True), ((12, title, '', 31), False)):
+            with self.subTest(row=row):
+                self.issues(row)
+                self.forget()
+                self.assertEqual(bool(self.create(title, body)), refused)
+
+    def test_the_ways_an_agent_gives_the_repo_and_the_body_are_read(self):
+        clone, said = os.path.join(self.tmp, 'clone'), 'Not a duplicate of #12: another step'
+        subprocess.run(['git', 'init', '-q', clone], check=True)
+        subprocess.run(['git', '-C', clone, 'remote', 'add', 'origin', f'https://github.com/{FORK}.git'], check=True)
+        for text, refused in (('x', True), (said, False)):
+            with open(os.path.join(clone, 'body.md'), 'w') as f:
+                f.write(f'What.\n\n{text}\n')
+            for cmd in (f"gh issue create -t '{self.TITLE}' -F body.md",
+                        f"gh issue create -t '{self.TITLE}' --body \"$(cat body.md)\"",
+                        f"GH_REPO={FORK} gh issue new --title='{self.TITLE}' -b '{text}'",
+                        f"gh issue create -R {FORK} -t '{self.TITLE}' -b \"$(cat <<'EOF'\nA `b`\n{text}\nEOF\n)\"",
+                        f"cat > new.md <<'EOF'\n{text}\nEOF\ngh issue create -t '{self.TITLE}' --body-file new.md",
+                        f"printf 'A\\n{text}\\n' > new.md && gh issue create -t '{self.TITLE}' -F new.md",
+                        f"echo '{text}' | gh issue create -t '{self.TITLE}' -F -",
+                        f"gh issue create -t '{self.TITLE}' -F - <<EOF\n{text}\nEOF",
+                        f"printf '%s\\n' A '{text}' | tee new.md && gh issue create -t '{self.TITLE}' -F new.md",
+                        f"python3 gen.py > new.md; echo '{text}' > new.md; gh issue create -t '{self.TITLE}' -F new.md",
+                        f"cd \"$D\" && echo '{text}' > n.md && gh issue create -R {FORK} -t '{self.TITLE}' -F n.md",
+                        f"if true; then echo '{text}' > n.md; gh issue create -t '{self.TITLE}' -F n.md; fi",
+                        f"gh issue create -t '{self.TITLE}' --body '{said}' -b '{text}' -l \"$LABEL\"",
+                        f"gh issue list; echo more >> body.md && gh issue create -t '{self.TITLE}' -F body.md"):
+                with self.subTest(cmd=cmd):
+                    self.assertEqual('issueDuplicates' in (self.g.decide(cmd, clone) or ''), refused)
+
+    def test_what_it_cannot_read_and_a_script_pass_without_asking_gh(self):
+        new = f"gh issue create -t '{self.TITLE}'"
+        for cmd in (f'{new} -b x', f'{new} -b x -R {UP}', f'{new} -b x -R "$REPO"', f'{new} -b "$BODY" -R {FORK}',
+                    f'{new} -F /nonexistent-rule-guard/b -R {FORK}', f'gh issue create -t "$T" -b x -R {FORK}',
+                    f'{new} "${{args[@]}}" -R {FORK}', f'{new} --web -R {FORK}', f"ssh box \"{new} -b x -R {FORK}\"",
+                    f'echo x | xargs {new} -R {FORK} -b', f'bash .github/scripts/fork-run-alert.sh {FORK}',
+                    f'gh issue comment 12 -R {FORK} -b x'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, self.tmp))
+        self.assertEqual(self.calls(), [])
+
+    def test_a_body_it_does_not_know_whole_passes(self):
+        with open(os.path.join(self.tmp, 'b.md'), 'w') as f:
+            f.write('x\n')   # what an earlier call left there
+        new, said = f"gh issue create -R {FORK} -t '{self.TITLE}'", 'Not a duplicate of #12: another step'
+        for cmd in (f'echo "$BODY" > b.md && {new} -F b.md', f"printf '%s\\n' \"$BODY\" > b.md && {new} -F b.md",
+                    f"printf 'Not a duplicate of %s: %s\\n' '#12' 'another step' | {new} -F -",
+                    f'echo "$BODY" | tee b.md && {new} -F b.md', f'cat > b.md <<EOF\n$BODY\nEOF\n{new} -F b.md',
+                    f'{new} -F - <<EOF\n$BODY\nEOF', f'cat <<EOF | {new} -F -\n$BODY\nEOF',
+                    f'{new} -b "$(cat <<EOF\n$BODY\nEOF\n)"', f'{new} -b "$(sed s/a/b/ "$(cat b.md)")"',
+                    f"{new} --body-file <(printf '{said}\\n')", f"cat b.md <(echo '{said}') | {new} -F -",
+                    f'echo a > b.md && python3 gen.py >> b.md && {new} -F b.md', f'python3 gen.py && {new} -F b.md',
+                    f'echo a > b.md; sed -i s/a/b/ b.md; {new} -F b.md',
+                    f'python3 gen.py; echo a >> b.md; {new} -F b.md',
+                    f'{{ echo a; echo "$BODY"; }} > b.md && {new} -F b.md', f'(python3 gen.py) > b.md; {new} -F b.md',
+                    f'for i in 1 2; do echo "$i"; done > b.md; {new} -F b.md', f'cd "$D" && {new} -F b.md',
+                    f'[ -s c.md ] || echo a > c.md; {new} -F c.md', f'echo "$BODY" > "$F"; {new} -F b.md',
+                    f'if [ -n "$A" ]; then echo a > c.md; fi; {new} -F c.md'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, self.tmp))
+        self.assertEqual(self.calls(), [])
+
+    def test_t3_s_own_tool_goes_through_the_same_rule(self):
+        tool, clone = 'mcp__t3-code__create_issue', os.path.join(self.tmp, 'clone')
+        subprocess.run(['git', 'init', '-q', clone], check=True)
+        subprocess.run(['git', '-C', clone, 'remote', 'add', 'origin', f'git@github.com:{FORK}.git'], check=True)
+        for given, refused in (({'scope': FORK}, True), ({}, True), ({'scope': FORK, 'projectId': 'p'}, True),
+                               ({'projectId': 'p'}, False), ({'scope': 'OPS'}, False), ({'scope': UP}, False),
+                               ({'owner': 'a', 'repo': 'b'}, False),   # another server's tool
+                               ({'scope': FORK, 'body': 'Not a duplicate of #12: another step'}, False)):
+            for via in (None, 'fast'):
+                with self.subTest(given=given, via=via), mock.patch.object(fx, 'VIA', via):
+                    r = fx.run_hook('rule-guard', {'hook_event_name': 'PreToolUse', 'tool_name': tool, 'cwd': clone,
+                                                   'tool_input': {'title': self.TITLE, **given}}, self.machine)
+                    self.assertEqual((r.returncode, '#12 open' in r.stderr), (2, True) if refused else (0, False))
+
+    def test_a_list_gh_cannot_give_passes_in_time(self):
+        from agent_guards import issuedup
+        path = os.path.join(self.tmp, 'repo.json')
+        with open(path) as f:
+            answer = json.load(f)
+        answer['data']['repository']['a']['nodes'][:0] = [None, {'number': 9, 'title': self.TITLE, 'body': None,
+                                                                 'state': 'CLOSED', 'closedAt': None}]
+        with open(path, 'w') as f:
+            json.dump(answer, f)
+        self.assertIn('#12', self.create())   # null where GitHub may give it: the rest still counts
+        self.forget()
+        for text in ('', '{', '[]', '{"data": {"repository": null}}', '{"data": {"repository": {"a": {"nodes": [1]}}}}'):
+            with self.subTest(text=text):
+                with open(path, 'w') as f:
+                    f.write(text)
+                self.assertIsNone(self.create())
+        os.remove(path)
+        self.assertIsNone(self.create())
+        self.assertEqual(glob.glob(f'{self.tmp}/.cache/agent-guards/issues/*.json*'), [])   # no failure is kept
+        open(os.path.join(self.tmp, 'slow'), 'w').close()
+        self.assertEqual(issuedup.SECONDS, 4)
+        with mock.patch.object(issuedup, 'SECONDS', 0.3):
+            start = time.monotonic()   # two repos in one command share the time
+            self.assertIsNone(self.g.decide('; '.join(f'gh issue create -R {r} -t a -b b' for r in (FORK, self.PRIVATE))))
+            self.assertLess(time.monotonic() - start, 10)
+            self.assertNotIn('private', self.calls())
+
+    def test_the_list_is_kept_a_few_minutes_but_never_past_a_new_issue(self):
+        from agent_guards import issuedup
+        self.issues((12, self.TITLE, 'a secret body, see lib/switch.py and #7'))
+        self.assertIsNotNone(self.create())
+        self.assertIsNotNone(self.create())
+        self.assertEqual(self.calls(), ['repo'])   # the second one from the cache
+        path, = glob.glob(f'{self.tmp}/.cache/agent-guards/issues/*.json')
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        with open(path) as f:
+            kept = json.load(f)
+        self.assertEqual(kept['issues'], [{'number': 12, 'state': 'open', 'title': self.TITLE, 'files': ['switch.py'],
+                                           'refs': [7]}])
+        self.assertIsNone(self.create('Usage tab: show every account'))   # made now: the list is read again
+        self.issues((12, self.TITLE), (14, 'Usage tab: show every account'))
+        self.assertIn('#14', self.create('Usage tab: show each account on the fleet'))
+        self.assertEqual(len(self.calls()), 2)
+        for bad in (dict(kept, at=time.time() - issuedup.KEEP - 1), dict(kept, at=time.time() + 900),
+                    dict(kept, version=0), dict(kept, repo='a/b'), dict(kept, issues=[{'number': '12'}]), [], None,
+                    dict(kept, issues={}), dict(kept, issues=[dict(kept['issues'][0], files='a.py')]),
+                    dict(kept, issues=[dict(kept['issues'][0], refs={})])):
+            with self.subTest(bad=bad):   # too old, from the future, another version or repo, broken
+                self.forget()
+                os.makedirs(os.path.dirname(path))
+                with open(path, 'w') as f:
+                    f.write(json.dumps(bad) if bad is not None else '{"version": 1, "iss')
+                before = len(self.calls())
+                self.assertIsNotNone(self.create())
+                self.assertEqual(len(self.calls()), before + 1)
+        self.forget()
+        open(os.path.join(self.tmp, '.cache'), 'w').close()   # no folder to keep it in
+        self.assertIsNotNone(self.create())
+        self.assertIsNone(self.create('Usage page: totals per week'))
+
+    def test_one_repository_s_titles_never_show_for_another(self):
+        self.issues((12, self.TITLE + ' (private)'), repo=self.PRIVATE)
+        self.issues((13, 'README: say how to install'))
+        self.assertIn('(private)', self.create(repo=self.PRIVATE))
+        self.assertIsNone(self.create())
+        self.assertEqual(self.calls(), ['private', 'repo'])
+
+    def test_no_config_an_old_one_a_wrong_type_and_off_change_nothing(self):
+        for part, problem in (({}, False), ({'issueLabels': {}}, False), ({'issueDuplicates': FORK}, True),
+                              ({'issueDuplicates': ['example-fork/*']}, True), ({'issueDuplicates': [1]}, True),
+                              ({'issueDuplicates': [FORK], 'off': ['issueDuplicates']}, False)):
+            with self.subTest(part=part):
+                self.g = fx.load_hook('rule-guard', fx.machine_file(self.tmp, {'ruleGuard': part}))
+                self.assertEqual(bool(self.g.SETTINGS_PROBLEM), problem)
+                self.assertIsNone(self.create())
+                self.assertIsNone(self.g.decide_create('mcp__t3-code__create_issue',
+                                                       {'title': self.TITLE, 'scope': FORK}))
+                self.assertIsNotNone(self.g.decide('git stash'))   # the other rules stay
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, '.cache')))
 
 
 class Hook(unittest.TestCase):

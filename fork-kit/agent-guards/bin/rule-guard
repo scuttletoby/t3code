@@ -96,6 +96,13 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             cannot tell passes: no repo named, a label or an argument in a variable, arguments from xargs, `--web`,
             `--template` and `--recover` (they bring labels of their own), help, a label list it cannot read, and a
             prefix the repo has no label for.
+  issueDuplicates (#1769) only for the repos in ruleGuard.issueDuplicates (none by default): `gh issue create|new` and
+            T3's own `create_issue` tool for such a repo (also the one gh picks from the clone), when the repo has an
+            issue close to it, open or closed in the last 30 days (agent_guards.issuedup: how it compares, its list
+            and cache). The refusal shows at most 5; a body line `Not a duplicate of #12, #15: <reason>` naming each
+            one shown lets it through. About tidiness too, so what it cannot tell passes: a title or body it cannot
+            read (a variable, a command's output but `$(cat ..)`), another machine's command (ssh), a tool call that
+            names a project but no repo, and a list gh cannot give within 4 s.
 
 How it reads a command (the shell reader of capacity-pipe-guard, collecting instead of stopping): quotes,
 backslashes, comments, `&& || ; & |` and newlines; wrappers (sudo, env, timeout, nice, ...) and NAME=value before
@@ -109,7 +116,7 @@ marker itself, which is what ciSkip reads).
 
 Not covered (a mistake guard, not a wall): a command built at run time or kept in a variable, a script file, a
 heredoc piped into a shell (`cat <<EOF | bash`), `$(..)` inside `${..}`, the fork's MCP post tools (they are no
-shell text), a remote's URL rewritten by `insteadOf`, a heavy command's flag outside HEAVY_VALUES with its value as
+shell text; issueDuplicates reads `create_issue`), a remote's URL rewritten by `insteadOf`, a heavy command's flag outside HEAVY_VALUES with its value as
 the next word after the row's words (`vp test --shard 1/4` reads `1/4` as a filter and passes), a message given by
 `-C|-c COMMIT`, a `gh api graphql` mutation for upstream (it names a node id, not a repo), a message file written by
 another program (cp, a script) or a `cat` of a file into the message across a pipe of more than one step, xargs
@@ -130,13 +137,13 @@ and an interpreter that opens it.
 ruleGuard.off names rules to turn off. A broken ruleGuard part keeps the built-in defaults and says so on every call.
 Fail open: on its own failure (broken input, a bug) it writes one line to stderr and exits 1, which Claude Code shows
 as a hook error and then runs the command. Exit 2 (refuse) is only ever the answer to a pattern it found. It writes
-nothing. Tests: fork-kit/agent-guards/tests/rule-guard.test.py (and fast.test.py: the fast path).
+nothing but issueDuplicates' cache. Tests: fork-kit/agent-guards/tests/rule-guard.test.py (and fast.test.py: the fast path).
 """
 import fnmatch, json, os, re, shlex, shutil, subprocess, sys
 
 NAME = 'rule-guard'
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
-         'issueLabels')
+         'issueLabels', 'issueDuplicates')
 
 
 # the built-in defaults, for a copy without the kit's lib (config.SPEC['ruleGuard'] is the same: rule-guard.test.py)
@@ -153,7 +160,7 @@ FALLBACK = {'off': [], 'upstreamRepos': [], 't3Names': ['t3'], 't3Binaries': [],
     {'words': ['vp', 'run', '-r', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
     {'words': ['vp', 'run', '--recursive', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
     {'words': ['vp', 'check'], 'scopedBy': [], 'why': 'a whole-repo check'}],
-    'issueLabels': {}, 'testJobs': False, 'testKind': 'test', 'testMb': 768,
+    'issueLabels': {}, 'issueDuplicates': [], 'testJobs': False, 'testKind': 'test', 'testMb': 768,
     'testCommands': [{'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', 'py.test')] + [
         {'words': ['vp', 'test']}, {'words': ['bun', 'test']}, {'words': ['deno', 'test']},
         {'words': ['node', '--test']}] + [
@@ -324,6 +331,14 @@ GH_SHORT_VALUES.update({'pr.new': GH_SHORT_VALUES['pr.create'], 'issue.new': GH_
 GH_SHORT_ANY = 'ABFHLRTXabcdefghjlmnopqrstv'
 # issueLabels (#1255): `gh issue create` flags that open no issue here or may bring labels of their own
 ISSUE_PASS = {'--help', '-h', '--web', '-w', '--template', '-T', '--recover'}
+GH_ISSUE_LONG = {'-R': '--repo', '-t': '--title', '-b': '--body', '-F': '--body-file'}
+# issueDuplicates (#1769): a body given as `"$(cat <<'EOF' .. EOF)"` or `"$(cat FILE)"`
+CAT_TEXT = re.compile(r'''\$\(\s*cat\s+<<-?\s*(['"]?)(\w+)\1[ \t]*\n(.*?)\n[ \t]*\2\s*\)''', re.S)
+CAT_FILE = re.compile(r'''\$\(\s*(?:cat\s+|<\s*)(["']?)([^\s"'$`()<>|;&]+)\1\s*\)''')
+# the programs that write no file but by a redirection (tee: its arguments), `}`: a group; gh only without GH_SAVES
+QUIET = set(''': [ [[ } cat cd cut date declare diff echo export false gh grep head jq local ls mkdir popd printf pushd
+    pwd readonly rg set sleep tail tee test tr true type typeset uniq unset wc which'''.split())
+GH_SAVES = {'checkout', 'clone', 'develop', 'download'}
 CURL_WRITES = ('--data', '--json', '--form', '--upload-file')   # long options (also --data-raw, --form-string, ...)
 CURL_SHORT_VALUES = 'AbcCdDeEFHKmoPQrTtuUwxXyYz'   # curl's one-letter flags that take a value (glued or the next word)
 # package scripts: `vp run NAME`, `pnpm [run] NAME`, `npm run|test`, `bun run NAME`, `yarn [run] NAME`
@@ -362,20 +377,27 @@ class Cmd:
     redirections ((op, target)), the command piped into it, whether it runs on another machine (ssh text), whether
     its folder is unknown (a `cd` to a variable), the command it was read from (an alias), and the variables an
     `export NAME=value` or `unset NAME` that reaches it set ({name: value, None: unset, or UNSURE: set or unset by
-    one that may not reach it}), as they were when it was read, and whether it runs inside a heavy job (a child shell
-    of `heavy --kind K bash -c '..'`)."""
+    one that may not reach it}), as they were when it was read, whether it runs inside a heavy job (a child shell
+    of `heavy --kind K bash -c '..'`), and the branches, loops, function bodies and `||` it runs in (when: a command
+    whose `when` starts with another's runs only where that one ran). The op `<(` in its redirections: it reads
+    something that cannot be known (a `<(..)`, an unquoted heredoc with a variable)."""
     __slots__ = ('words', 'raws', 'docs', 'pipe_in', 'cwd', 'redirs', 'prev', 'remote', 'unknown', 'origin', 'env',
-                 'job')
+                 'job', 'when')
 
     def __init__(self, words, raws, pipe_in, cwd, remote=False, unknown=False, env=None):
         self.words, self.raws, self.docs, self.pipe_in, self.cwd = words, raws, [], pipe_in, cwd
         self.redirs, self.prev, self.remote, self.unknown, self.origin = [], None, remote, unknown, None
-        self.env, self.job = dict(env or {}), False
+        self.env, self.job, self.when = dict(env or {}), False, ()
 
     def copy(self, words, raws):
         c = Cmd(words, raws, self.pipe_in, self.cwd, self.remote, self.unknown, self.env)
         c.docs, c.redirs, c.prev, c.origin, c.job = self.docs, self.redirs, self.prev, self.origin or self, self.job
         return c
+
+
+def literal(quoted, text):
+    """Whether the text of a heredoc (quoted: its delimiter is) reaches the command as it is written."""
+    return bool(quoted) or not ('$' in text or '`' in text)
 
 
 def base(word):
@@ -444,6 +466,9 @@ class Reader:
         self.frames = []   # the groups of this shell open around what is read (an eval's text is read inside them)
         # {variable: how many exports may set it}; the function bodies' commands ((start, stop, their own counts))
         self.touched, self.bodies = {}, []
+        # (how many commands were read before it, a Cmd `}` or `:` with the redirections): `{ ..; } > F`, `(..) > F`,
+        # `done > F` and a bare `> F`. Not in cmds: only Known reads them
+        self.spills = []
 
     def remote_read(self, text, depth):
         """Read shell text that runs on another machine (ssh): its folder and its exports are not this machine's."""
@@ -688,13 +713,20 @@ class Reader:
             groups.append(kind)
             frames.append({'kind': kind, 'func': state['func'], 'env': dict(self.env), 'cwd': self.cwd,
                            'unknown': self.unknown, 'op': state['op'], 'chain': state['chain'],
-                           'piped': state['from'] is not None, 'start': len(self.cmds), 'touched': {}, 'first': {}})
+                           'piped': state['from'] is not None, 'start': len(self.cmds), 'touched': {}, 'first': {},
+                           'part': 0})
             state['func'], state['op'], state['chain'] = False, None, set()
 
         def branch():
             """then, else, elif, do, `;;`: what the part before set may not have been set."""
             if frames and frames[-1]['kind'] not in ('{', '('):
                 unsure(frames[-1]['touched'])
+                frames[-1]['part'] += 1
+
+        def when():
+            inside = [(f['start'], f['part']) for f in frames
+                      if f['func'] or f['op'] == '||' or f['kind'] not in ('{', '(')]
+            return (*inside, (len(self.cmds), '||')) if state['op'] == '||' else tuple(inside)
 
         def close_(sep):
             groups.pop()
@@ -795,7 +827,7 @@ class Reader:
                 else:
                     pipe_in = s[state['pipe']:start] if start is not None and start > state['pipe'] else ''
                     c = Cmd(cmd, rs, pipe_in, self.cwd, self.remote, self.unknown, self.env)
-                    c.redirs, c.prev, c.job = mine.get('redirs', []), state['from'], self.job
+                    c.redirs, c.prev, c.job, c.when = mine.get('redirs', []), state['from'], self.job, when()
                     self.cmds.append(c)
                     mine['cmd'] = c
                     mine['shell'], mine['remote'] = self.handed_on(cmd, depth, place(sep) == 'sure')
@@ -812,6 +844,10 @@ class Reader:
                 made = Cmd([], [], '', self.cwd, self.remote, self.unknown, self.env)
                 made.redirs = mine['redirs']
                 self.cmds.append(made)
+            if made is None and not self.remote and any('>' in op for op, _t in mine.get('redirs', ())):
+                c = Cmd([':' if empty and not state['closed'] else '}'], [], '', self.cwd, False, self.unknown)
+                c.redirs, c.when = mine['redirs'], when()
+                self.spills.append((len(self.cmds), c))
             state['from'] = made if piped else None
             if not piped:
                 state['pipe'] = None
@@ -841,6 +877,8 @@ class Reader:
                     self.heredocs.append((quoted, body))
                     if owner.get('cmd'):
                         owner['cmd'].docs.append(body)
+                    if not literal(quoted, body):
+                        owner['redirs'].append(('<(', HID))
                     if owner.get('shell'):
                         if owner.get('remote') or (owner.get('cmd') and owner['cmd'].remote):
                             self.remote_read(body, depth)
@@ -894,6 +932,8 @@ class Reader:
                 i += len(op)
                 if op in ('<', '>') and s[i:i + 1] == '(':
                     i = self.child(self.read, s, i + 1, ')', depth + 1)
+                    if op == '<':
+                        holder.setdefault('redirs', []).append(('<(', HID))
                     continue
                 while i < n and s[i] in ' \t':
                     i += 1
@@ -1399,7 +1439,7 @@ def git_config(where):
     return cfg
 
 
-_CONFIG = {}   # git_config's (and repo_labels') answers in one decide()
+_CONFIG = {}   # the answers of git_config, repo_labels and duplicate_reason in one decide()
 
 
 def git_alias(sub, aliases, where):
@@ -1679,8 +1719,8 @@ def fix_upstream(repo):
 class Ctx:
     """One decide(): every command read (a message file written in the same call) and the errors met judging."""
 
-    def __init__(self, cmds, command=''):
-        self.cmds, self.errors = cmds, []
+    def __init__(self, cmds, command='', spills=()):
+        self.cmds, self.spills, self.errors = cmds, spills, []
         # rmVar: `tmp=$(mktemp -d) && rm -rf "$tmp"`, a name set nowhere else in the command
         self.safe = {v for v in MKTEMP_SET.findall(command)
                      if len(re.findall(r'(?<![\w$])' + v + r'\+?=', command)) == 1}
@@ -1920,6 +1960,169 @@ def known_file(path, where, ctx, reader):
             return f.read(MAX_FILE)
     except (OSError, ValueError):
         return None
+
+
+class Known:
+    """The texts `cmd` can read that are known WHOLE, for the body of a new issue (#1769): None is a text of which any
+    part is not known, and an issue with such a body passes. It goes through the commands of the call before `cmd` in
+    order and keeps what each prints and leaves in files. A program not in QUIET may have written any file: what was
+    known of files until then is not known any more. The other rules look for something in the part they can see:
+    they read with file_text and known_file."""
+
+    def __init__(self, cmd, ctx):
+        # files: {file: its text}; shown: {id of a command: what it prints}; cds: how many `cd` ran; lost: the files on
+        # disk may have changed; vague: names of files written in a folder that is not known
+        self.files, self.shown, self.cds, self.lost, self.vague = {}, {}, 0, False, set()
+        me, spills = cmd.origin or cmd, list(ctx.spills)
+        self.when = me.when
+        for n, c in enumerate(ctx.cmds):
+            while spills and spills[0][0] <= n:
+                self.run(spills.pop(0)[1])
+            if c is me:
+                break
+            if not c.remote:
+                self.run(c)
+        else:   # from the text of an alias: what ran before it there was not read here
+            self.forget()
+
+    def forget(self):
+        self.files, self.lost = {}, True
+
+    def run(self, c):
+        ws, k = command_at(c.words)
+        prog, args = base(ws[k]) if k < len(ws) else '', ws[k + 1:]
+        if any(base(w) == 'xargs' for w in ws[:k]) or (prog and prog not in QUIET) or (
+                prog == 'gh' and GH_SAVES & set(args)):
+            self.forget()
+            prog = ''
+        self.cds += prog in ('cd', 'pushd', 'popd')
+        text = self.shown[id(c)] = self.printed(prog, args, c)
+        outs = [(t, '>>' in op) for op, t in c.redirs if '>' in op and not (op == '>&' and (t.isdigit() or t == '-'))]
+        if prog == 'tee':
+            more = any(w == '--append' or re.match(r'-\w*a', w) for w in args)
+            outs += [(w, more) for w in args if not w.startswith('-')]
+        for path, more in outs:
+            self.write(path, c, text if c.when == self.when[:len(c.when)] else None, more)   # else: it may not have run
+
+    def printed(self, prog, args, c):
+        if any(HID in w for w in args) or any(op == '<(' for op, _t in c.redirs):
+            return None
+        if prog in (':', 'true'):
+            return ''
+        if prog == 'echo':
+            flag = args[0] if args and re.fullmatch('-[neE]+', args[0]) else ''
+            return ' '.join(args[1:] if flag else args) + ('' if 'n' in flag else '\n')
+        if prog == 'printf':   # a text, or a format that only puts its arguments in a row
+            args = args[1:] if args[:1] == ['--'] else args
+            return ' '.join(args) if args and re.fullmatch(r'[^%]*|(?:%[sb]|\\n|\s)*', args[0]) else None
+        if prog == 'tee':
+            return self.stdin(c)
+        if prog == 'cat':
+            texts = [self.file(f, c) for f in _cat_files([prog, *args], 0) or ['-']]
+            return None if None in texts else ''.join(texts)
+        return None
+
+    def stdin(self, c):
+        parts = [doc + '\n' for doc in c.docs]
+        for op, target in c.redirs:
+            if op == '<<<':
+                parts.append(None if HID in target else target + '\n')
+            elif op in ('<', '<(', '<&', '<>'):
+                parts.append(self.file(target, c) if op == '<' else None)
+        if c.prev is not None:
+            parts.append(self.shown.get(id(c.prev)))
+        return None if not parts or None in parts else ''.join(parts)   # no parts: the stdin of the agent's shell
+
+    def key(self, path, c):
+        """The file `path` is for `c`; in a folder that is not known, one that is the same only until the next cd."""
+        path = os.path.expanduser(path)
+        if not os.path.isabs(path) and (c.unknown or c.cwd is None):
+            return f'{HID}{self.cds}/{_path(path, c.cwd)}'
+        return os.path.realpath(_path(path, c.cwd))
+
+    def write(self, path, c, text, more):
+        if HID in path:   # any file
+            return self.forget()
+        key = self.key(path, c)
+        for other in self.files:   # maybe the same file
+            if other != key and HID in other + key and base(other) == base(key):
+                self.files[other] = None
+        if HID in key:
+            self.vague.add(base(key))
+        if more and text is not None:
+            old = self.at(key, '')
+            text = None if old is None else old + text
+        self.files[key] = text
+
+    def file(self, path, c):
+        if path in ('-', '/dev/stdin'):
+            return self.stdin(c)
+        return None if HID in path or path.startswith(('/dev/fd/', '/proc/')) else self.at(self.key(path, c))
+
+    def at(self, key, missing=None):
+        """The text of a file: what the call left there, else what is on disk (missing: there is no such file)."""
+        if key in self.files:
+            return self.files[key]
+        if self.lost or HID in key or base(key) in self.vague:
+            return None
+        try:
+            if not os.path.isfile(key):
+                return None if os.path.lexists(key) else missing
+            with open(key, encoding='utf-8', errors='replace') as f:
+                text = f.read(MAX_FILE + 1)
+            return text if len(text) <= MAX_FILE else None
+        except (OSError, ValueError):
+            return None
+
+
+def cat_shown(word, raw, cmd, known):
+    """`word` with the text of its `$(cat ..)` (source text: raw) in place of HID, when that is all it hides and the
+    text is known whole."""
+    start = re.match(r'[^$`]*', raw).end()
+    doc, file = CAT_TEXT.match(raw, start), CAT_FILE.match(raw, start)
+    if word.count(HID) != 1 or not (doc or file) or (doc or file).group() in word:   # in word: quoted, so no command
+        return word
+    text = known.file(file.group(2), cmd) if file else doc.group(3) if literal(doc.group(1), doc.group(3)) else None
+    return word if text is None else word.replace(HID, text)
+
+
+def duplicate_reason(repo, title, body):
+    """A refusal when `repo` is one of ruleGuard.issueDuplicates and has an issue close to this new one (#1769). A title
+    or body that is None or holds HID cannot be read: it passes."""
+    repo = repo_of(repo) if isinstance(repo, str) else None
+    if not repo or repo.lower() not in (r.lower() for r in SETTINGS['issueDuplicates']):
+        return None
+    import time
+    from agent_guards import issuedup
+    why = None
+    if title and body is not None and HID not in title + body:
+        until = _CONFIG.setdefault(' issues until', time.monotonic() + issuedup.SECONDS)   # for every repo asked about
+        key = ' issues ' + repo.lower()
+        if key not in _CONFIG:
+            _CONFIG[key] = issuedup.recent(repo, until - time.monotonic())
+        why = issuedup.refusal(repo, title, body, _CONFIG[key] or [])
+    if why:
+        return f'Refused by {NAME}: {why}'
+    issuedup.made(repo)
+    return None
+
+
+def issue_duplicates_reason(ws, raws, k, cmd, ctx):
+    """`gh issue create|new` at ws[k] (in the order gh reads it): duplicate_reason of the issue it makes."""
+    if ws[k + 1:k + 2] != ['issue'] or ws[k + 2:k + 3] not in (['create'], ['new']) or cmd.remote:
+        return None
+    known = Known(cmd, ctx)
+    flags = gh_flags([cat_shown(w, r, cmd, known) for w, r in zip(ws[k + 3:], raws[k + 3:])], f'issue.{ws[k + 2]}')
+    if any(f in ISSUE_PASS or HID in (f or v or '') for f, v in flags):
+        return None
+    given = {GH_ISSUE_LONG.get(f, f): v for f, v in flags}   # the last one counts, as for gh: also `--body a -b b`
+    repo = given.get('--repo') or gh_env_repo(ws, k, cmd.env)
+    if repo is None and not cmd.unknown:
+        repo = gh_default(cmd.cwd)
+    body = given.get('--body', '')
+    if '--body-file' in given:   # with no value: a `<(..)`, which is no word here
+        body = None if given['--body-file'] is None else known.file(given['--body-file'], cmd)
+    return duplicate_reason(repo, given.get('--title'), body)
 
 
 def gql_texts(args, cmd, ctx):
@@ -2273,6 +2476,21 @@ def secret_read_reason(cmd, ws, p):
     return None
 
 
+def decide_create(tool, tool_input, cwd=None):
+    """The refusal reason for a call of T3's `create_issue` tool (#1769), or None. It files into `scope`, else into the
+    thread's project: the repo gh would pick too. A `projectId` alone names a project only T3 knows."""
+    if 'issueDuplicates' in OFF or not SETTINGS['issueDuplicates'] or not isinstance(tool_input, dict):
+        return None
+    from agent_guards import issuedup
+    if not re.match(issuedup.TOOL_MATCHER, tool) or set(tool_input) - issuedup.TOOL_KEYS:
+        return None
+    _CONFIG.clear()
+    repo, title, body = tool_input.get('scope'), tool_input.get('title'), tool_input.get('body') or ''
+    if repo is None and tool_input.get('projectId') is None:
+        repo = gh_default(cwd)
+    return duplicate_reason(repo, title, body) if isinstance(title, str) and isinstance(body, str) else None
+
+
 def decide_tool(tool, tool_input):
     """The refusal reason for a Read or Grep tool call (#870), or None: Read of a secrets or key file, or Grep
     printing lines (output_mode content) of one named by its path or glob."""
@@ -2318,6 +2536,11 @@ def reasons(cmd, ctx, depth=0):
                 return fix_upstream(hit)
         if 'issueLabels' not in OFF and SETTINGS['issueLabels'] and not any(base(w) == 'xargs' for w in ws[:k]):
             why = ctx.run(issue_labels_reason, ws[k + 1:], gh_env_repo(ws, k, cmd.env))
+            if why:
+                return why
+        if ('issueDuplicates' not in OFF and SETTINGS['issueDuplicates']
+                and not any(base(w) == 'xargs' for w in ws[:k])):
+            why = ctx.run(issue_duplicates_reason, ws, raws, k, cmd, ctx)
             if why:
                 return why
         return ctx.run(pr_merge_reason, ws[k + 1:], cmd, ctx) if 'prMerge' not in OFF else None
@@ -2442,7 +2665,7 @@ def decide(command, cwd=None):
                         'between them as a command and writes its output instead (a brief\'s code spans run). '
                         'Quote the delimiter (`<<\'EOF\'`) so the text is written as it is; for a command\'s output '
                         'in it, write `$(cmd)`, or escape the backtick (\\`).')
-    ctx = Ctx(r.cmds, command)
+    ctx = Ctx(r.cmds, command, r.spills)
     for cmd in r.cmds:
         why = ctx.run(reasons, cmd, ctx)
         if why:
@@ -2460,13 +2683,14 @@ def main(argv=None):
         return 1
     try:
         event = json.loads(sys.stdin.read())
-        why = None
+        why, cwd = None, event.get('cwd') if isinstance(event.get('cwd'), str) else None
         if event.get('tool_name') in TOOLS:
             command = (event.get('tool_input') or {}).get('command')
-            cwd = event.get('cwd')
-            why = decide(command, cwd if isinstance(cwd, str) else None) if isinstance(command, str) else None
+            why = decide(command, cwd) if isinstance(command, str) else None
         elif event.get('tool_name') in FILE_TOOLS:
             why = decide_tool(event['tool_name'], event.get('tool_input'))
+        elif isinstance(event.get('tool_name'), str):
+            why = decide_create(event['tool_name'], event.get('tool_input'), cwd)
         if not why:
             _say_problem(event)
             return 0
