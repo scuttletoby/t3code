@@ -273,6 +273,7 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as BackgroundWait from "../../fork/backgroundWait.ts"; // Fork: background wait (F7)
 import * as Downgrade from "../../fork/claudeModelDowngrade.ts"; // Fork: no model downgrade
+import * as Overload from "../../fork/claudeOverloadRetry.ts"; // Fork: continue after a 529
 
 export const CLAUDE_PROVIDER = ProviderDriverKind.make("claudeAgent");
 /** The query exited before the turn attached, so the prompt was never offered. */
@@ -13754,10 +13755,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           });
         });
 
+        const overloadTurns = { activeTurn, queryContext, interruptedTurns, random }; // Fork: continue after a 529
+        const overloadSegments = { absorbHeldResult, cutOffStreamedText, resultLedgerUsage }; // Fork: continue after a 529
+        const overloads = yield* Overload.make(overloadTurns, overloadSegments); // Fork: continue after a 529
         const routeSdkMessage = Effect.fnUntraced(function* (input: {
           readonly query: ClaudeAgentSdkQuerySession;
           readonly message: SDKMessage;
         }) {
+          input = { ...input, message: yield* overloads.hold(input) }; // Fork: continue after a 529
           if (input.message.type !== "system" || input.message.subtype !== "task_started") {
             for (const message of yield* takeReleasableSubagentFrames(input.message)) {
               yield* handleSdkMessageFrame({ query: input.query, message, replayed: true });

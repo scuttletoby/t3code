@@ -1,0 +1,5 @@
+- Change: A Claude turn that ends on an overload (529) stays open and goes on by itself: up to 6 tries, after waits of at most 30 s, 1, 2, 4, 5 and 5 minutes (each a random 50-100% of that). Messages queued behind it keep their place, and a delegated child stays running, so its parent hears of a failure only when the tries are used up.
+- Why: A short provider overload stopped threads and delegated children until someone restarted them by hand, and kept the user's queued messages waiting.
+- Setting: none
+- Default: always
+- PR: [#1788](https://github.com/scuttletoby/t3code/issues/1788)
