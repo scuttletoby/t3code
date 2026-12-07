@@ -278,7 +278,7 @@ function readEntries(root = ROOT) {
   );
 }
 
-// A test without a weight counts this much when shards are split: one over 30 s fails until it has one.
+// A test without a weight counts this much when shards are split: one over 30 s gets a warning until it has one.
 const UNWEIGHTED = 10;
 
 // The files to run in start order: those without a weight first (a new test may be long), in list order, then the
@@ -366,7 +366,8 @@ function runSpeed(runs, weights) {
 
 // Why a test's weight must change (null: it need not), from its time on a runner of `speed` (runSpeed()): a weight
 // missing on a test over 30 s, or off by more than half or double and by more than 30 s (load moves times less than
-// that). Shards are split by the weights, so a stale one can push a shard to its time limit: it fails the run.
+// that). Only a warning, in every run: weights only spread the tests over the shards, and one slow runner can push a
+// test far over its weight.
 function weightNote(file, weight, seconds, speed = 1) {
   const usual = Math.max(1, Math.round(seconds / speed));
   const took = `${file} took ${Math.round(seconds)} s${speed === 1 ? "" : ` (~${usual}s on a usual runner)`}`;
@@ -377,8 +378,7 @@ function weightNote(file, weight, seconds, speed = 1) {
 }
 
 // The paths a pull request changes, from GitHub's merge commit (its first parent is the base, so HEAD^1..HEAD is the
-// change), or null: not a pull_request run, or the change cannot be read (a checkout without the parents). Null keeps
-// every weight note an error.
+// change), or null: not a pull_request run, or the change cannot be read (a checkout without the parents).
 function prChanges(env = process.env, git = gitHere) {
   if (env.GITHUB_EVENT_NAME !== "pull_request") return null;
   try {
@@ -398,18 +398,6 @@ function gitHere(args) {
     stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 64 * 1024 * 1024,
   });
-}
-
-// Whether a test's weight note only warns: on a pull request (`changes`, prChanges()) that changes neither the test
-// nor the list. A slow runner can push a test the pull request never touched over its weight; that is no reason to
-// hold the pull request. Pushes to main and release runs (changes null) still fail on it, and so does a pull request
-// that changes the test or the weights, which is where the weight gets fixed.
-function weightOnlyWarns(file, changes) {
-  return (
-    Array.isArray(changes) &&
-    !changes.includes(file) &&
-    !changes.some((change) => change === LIST || change.startsWith(`${ENTRIES}/`))
-  );
 }
 
 // One shard's results: its failed tests, the passed ones whose weight must change (weightNote(), at the runner's
@@ -1491,7 +1479,7 @@ function quarantineVerdict(run, counts, live, { changes = null, oldEnough = () =
 }
 
 // `runTest`, `now` and `changes` are the real ones unless a test hands in fakes (a shard's time, its slow warning, the
-// paths a pull request changes).
+// paths a pull request changes, for the quarantine verdict).
 async function main(
   parts = process.argv.slice(2),
   {
@@ -1559,13 +1547,11 @@ async function main(
   const judged = judge(runs, weight);
   const { speed } = judged;
   const stale = judged.stale.map(({ note }) => note);
-  let changesRead = null;
-  const changesOnce = () => (changesRead ??= { value: readChanges() }).value;
-  const changes = judged.stale.length ? changesOnce() : null;
   const formats = new Map(listed.map((entry) => [entry.file, entry.format]));
   const quarantined = runs.filter(
     (r) => r.status !== 0 && ledger.live.some((entry) => entry.test === r.file),
   );
+  const changes = quarantined.length ? readChanges() : null;
   for (const r of quarantined) {
     const counts = countTests(r.file, r.stdout ?? "", r.stderr ?? "", r.unittest ?? [], {
       format: formats.get(r.file),
@@ -1574,7 +1560,7 @@ async function main(
       r,
       counts && { failed: counts.failed, failedNames: failedTestNames(r.unittest ?? []) },
       ledger.live,
-      { changes: changesOnce(), oldEnough: (file, name) => oldEnough(file, name, ledgerAt) },
+      { changes, oldEnough: (file, name) => oldEnough(file, name, ledgerAt) },
     );
     if (r.quarantine)
       console.log(
@@ -1583,8 +1569,7 @@ async function main(
           `(${r.quarantine.entries.join(", ")}); it fails this run either way`,
       );
   }
-  const warned = judged.stale.filter(({ file }) => weightOnlyWarns(file, changes));
-  failed += judged.failed.length + stale.length - warned.length;
+  failed += judged.failed.length;
   if (to) {
     const format = new Map(entries.map((entry) => [entry.file, entry.format]));
     const records = runs.map((r) => ({
@@ -1617,12 +1602,7 @@ async function main(
     });
   }
   for (const { file, note } of judged.stale)
-    console.log(
-      warned.some((each) => each.file === file)
-        ? `::warning file=${file}::${note} in ${entryFile(file)} (a warning only: this pull request changes neither ` +
-            `the test nor the list; a push to main still fails on it)`
-        : `::error file=${file}::${note} in ${entryFile(file)}`,
-    );
+    console.log(`::warning file=${file}::${note} in ${entryFile(file)}`);
   const slow = slowNote(mine, weight, jobs, seconds);
   if (slow) console.log(`::warning::${slow}`);
   for (const run of runs) {
@@ -1714,7 +1694,6 @@ module.exports = {
   weightNote,
   judge,
   prChanges,
-  weightOnlyWarns,
   expectedSeconds,
   slowNote,
   findTests,
