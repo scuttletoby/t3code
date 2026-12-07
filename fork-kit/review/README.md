@@ -77,8 +77,10 @@ pull request is held and the held line names the file to pass.
   - the running code is not the base tip's;
   - the base config requires `fork-ci-result` and no green run of it on the head had every tooling test. A pull request's
     own run may test only the tooling its change reaches, and is green all the same. The check's `tooling tests` notice
-    says `all` or `chosen`; only `all` merges. A green check without the notice is held too. The held line has the
-    command that starts a full run. A newer run that is red or still going holds, whatever an older one said;
+    says `all` only when the run tested the head with every tooling test; nothing else merges. A green check without the
+    notice is held too. The held line has the command that starts a full run. A newer red run holds, whatever an older
+    one said. So does a newer run that is still going, but only once its `fork-ci-result` exists, at the end of the run:
+    until then an older full green run counts;
   - GitHub or git cannot be read (every gh call times out after 120 s);
   - the pull request is a draft, closed, into another branch, or at another head than `--head`;
   - the head or the base tip moved between the judgement and the merge call (both are read again right before it);

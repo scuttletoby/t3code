@@ -131,10 +131,11 @@ access), so lens_arm refuses (`gate`) unless the base's rules require the config
 way that binds T3's login (an admin): a ruleset whose `current_user_can_bypass` is `never`, or
 classic protection that includes administrators. That required check holds a later head until its
 lenses read it. When the config's `required_checks` has `fork-ci-result`, lens_arm also refuses
-(`fullRun`) unless that check is green on the head and one of its runs had every tooling test: its
-`tooling tests` notice says `all`, not `chosen` (`fullRun.ts`). A green check without the notice is
-refused too. The answer has the command that starts a full run, and T3's override stays for the
-next call. Whenever a plan refuses a head (also a later call's, after a restart), or T3 cannot
+(`fullRun`) unless that check is green on the head and one of its runs tested the head with every
+tooling test: its `tooling tests` notice says `all` (`fullRun.ts`). A green check without the notice
+is refused too. The answer has the command that starts a full run, and T3's override stays for the
+next call. A later push while auto-merge is on gets a run of every tooling test. Whenever a plan
+refuses a head (also a later call's, after a restart), or T3 cannot
 confirm the override it just posted (the read back fails or does not list it yet), T3 hides its own
 override for that head (Outdated) and says so; a hide that fails answers `failed` with a "hide it"
 step, and the next call that refuses the head tries again. A repeat finds T3's override and posts

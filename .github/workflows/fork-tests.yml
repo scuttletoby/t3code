@@ -238,7 +238,8 @@ jobs:
       # .github/fork-test-select.json; everything else runs every one, and so does a pull request that changes a CI
       # file, the map, a ledger or shared code, or a path only the whole-tree (`**`) tests read that a tooling-only
       # job checks out (its sparse checkout below: why this job checks out this workflow), has fork:merge-ready when
-      # the run starts (adding the label starts no run: the merge conveyor starts its own full head run), or when the
+      # the run starts (adding the label starts no run: the merge conveyor starts its own full head run), has auto-merge
+      # on when the run starts (GitHub keeps it on after a push and merges on this run's green), or when the
       # repository variable FORK_CI_TOOLING_SELECT is `off`. A tooling test the map does not name runs on every pull
       # request. Never fails: any error means every test. Release runs skip it (every test).
       - name: Tooling tests to run
@@ -2353,14 +2354,26 @@ jobs:
               | "| \(.name) | \($queued)s | \($ran / 60 | floor)m \($ran % 60)s |"'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Did this run have every tooling test (`all`), or only the ones chosen for a pull request's change (`chosen`)?
-      # `review_kit.py merge` and lens_arm read this notice and take only `all`. No `if`, like the steps after it.
+      # Did this run have every tooling test of the commit its checks land on (`all`)? Else: only the ones chosen for a
+      # pull request's change (`chosen`), none because another run tested this push's tree (`none`), or a run with a
+      # `ref` that is no head run (a train, a release, the daily run, a dispatch by hand), which tests that ref and not
+      # the run's own commit (`another commit`). `review_kit.py merge` and lens_arm read this notice and take only
+      # `all`. No `if`, like the steps after it. Test: fork-ci-tested-main.test.py.
       - name: Tooling scope
         env:
           TOOLING: ${{ needs.changes.outputs.tooling }}
+          TESTED_BY: ${{ needs.changes.outputs.tested_by }}
+          REF: ${{ inputs.ref }}
+          HEAD_RUN: ${{ inputs.head == true }}
         run: |
           scope=chosen
-          if [ "$TOOLING" = all ]; then scope=all; fi
+          if [[ -n "$REF" && "$HEAD_RUN" != true ]]; then
+            scope="another commit"
+          elif [[ -n "$TESTED_BY" ]]; then
+            scope=none
+          elif [[ "$TOOLING" == all ]]; then
+            scope=all
+          fi
           echo "::notice title=tooling tests::$scope"
           echo "Tooling tests: $scope" >> "$GITHUB_STEP_SUMMARY"
 

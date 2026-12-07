@@ -829,7 +829,11 @@ describe("lens_arm's run (review rules T5 part 2)", () => {
             null,
           ],
           ["a red run after the full one", [ciRun(1, "all"), ciRun(2, null, red)], ["is failure"]],
-          ["a run still going", [ciRun(1, "all"), ciRun(2, null, going)], ["is in_progress"]],
+          [
+            "still going, listed first",
+            [ciRun(2, null, going), ciRun(1, "all")],
+            ["is in_progress"],
+          ],
           ["another App's green", [ciRun(1, "all", { app: "other" })], ["not by GitHub Actions"]],
         ];
         for (const [name, ciRuns, says] of rows) {

@@ -1,7 +1,7 @@
 /**
  * Fork: whether a head's green `fork-ci-result` is from a full run. A pull request's own run may test only the tooling
- * its change reaches and still end green; the check's `tooling tests` notice says `all` or `chosen`. The same rule as
- * `full_run_problem` in fork-kit/review/lib/review_merge.py.
+ * its change reaches and still end green; the check's `tooling tests` notice says `all` only when the run tested the
+ * head with every tooling test. The same rule as `full_run_problem` in fork-kit/review/lib/review_merge.py.
  */
 import * as Effect from "effect/Effect";
 

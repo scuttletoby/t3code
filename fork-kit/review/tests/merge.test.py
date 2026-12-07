@@ -226,9 +226,9 @@ class Merge(unittest.TestCase):
         code, out, gh = self.run_merge(head, ['code'])
         self.assertHeld(code, out, gh, 'merge-path')
 
-    def test_a_dry_run_judges_and_merges_nothing(self):
+    def test_a_dry_run_judges_the_review_only_and_merges_nothing(self):   # a merge queue asks before the full run
         head = self.head(**{'apps/server/src/x.ts': 'changed\n'})
-        code, out, gh = self.run_merge(head, ['code'], dry_run=True)
+        code, out, gh = self.run_merge(head, ['code'], dry_run=True, routes=ci(head, (ci_run(1), 'chosen')))
         self.assertEqual((code, gh.merges()), (review_merge.MERGED, []), out)
         self.assertIn(f'would merge: #7 at {head} (squash)', out)
 
@@ -243,7 +243,7 @@ class Merge(unittest.TestCase):
             ('a full run after the partial one', [part(1), full(2)], None),
             ('a partial run that ended after the full one', [full(1), part(2)], None),
             ('a red run after the full one', [full(1), (ci_run(2, 'failure'), None)], 'is failure'),
-            ('a run still going after the full one', [full(1), (ci_run(2, None), None)], 'is in_progress'),
+            ('a newer run still going, listed first', [(ci_run(2, None), None), full(1)], 'is in_progress'),
             ("another App's green", [(ci_run(1, app='other'), 'all')], 'not by GitHub Actions'),
         ]
         for name, runs, says in rows:
@@ -271,12 +271,6 @@ class Merge(unittest.TestCase):
                                                                PULL: pull(head, auto={'merge_method': 'squash'})})
         self.assertHeld(code, out, gh, 'ran only some tooling tests')
         self.assertEqual(len(gh.disarms()), 1)
-
-    def test_a_dry_run_judges_the_review_only(self):   # a merge queue asks before it starts the full run
-        head = self.head(**{'apps/server/src/x.ts': 'changed\n'})
-        code, out, gh = self.run_merge(head, ['code'], dry_run=True, routes=ci(head, (ci_run(1), 'chosen')))
-        self.assertEqual((code, gh.merges()), (review_merge.MERGED, []), out)
-        self.assertIn('would merge: ', out)
 
     def test_a_config_without_the_check_asks_for_no_full_run(self):   # a project with its own CI
         own = json.dumps({**json.loads(FORK_CONFIG), 'required_checks': ['build', 'head_check']})

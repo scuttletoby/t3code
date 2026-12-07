@@ -195,6 +195,11 @@ class Wiring(unittest.TestCase):
         self.assertEqual(post['env'], {'TESTED_MAIN': '${{ needs.changes.outputs.tested_main }}'})
         self.assertNotIn('if', post, 'the notice step must run only when every step before it passed')
         self.assertIn('changes', jobs()['fork_ci_result']['needs'])
+        scope = step('fork_ci_result', 'Tooling scope')
+        self.assertNotIn('if', scope, 'a red run must not carry the tooling notice')
+        self.assertEqual(scope['env'], {'TOOLING': '${{ needs.changes.outputs.tooling }}',
+                                        'TESTED_BY': '${{ needs.changes.outputs.tested_by }}',
+                                        'REF': '${{ inputs.ref }}', 'HEAD_RUN': '${{ inputs.head == true }}'})
 
     def test_the_notice_comes_after_every_check_of_fork_ci_result(self):
         # A step after it that fails (a missing test record, say) would leave a red result carrying the notice. Only
@@ -206,11 +211,11 @@ class Wiring(unittest.TestCase):
 
 
 class Notice(unittest.TestCase):
-    def post(self, value, name='Tested main', key='TESTED_MAIN'):
+    def post(self, value='', name='Tested main', **env):
         with tempfile.NamedTemporaryFile() as summary:
             r = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c',
                                 step('fork_ci_result', name)['run']],
-                               env={**BASE_ENV, key: value, 'GITHUB_STEP_SUMMARY': summary.name},
+                               env={**BASE_ENV, 'TESTED_MAIN': value, **env, 'GITHUB_STEP_SUMMARY': summary.name},
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             return r.stdout, pathlib.Path(summary.name).read_text()
@@ -227,13 +232,23 @@ class Notice(unittest.TestCase):
                 self.assertNotIn('::notice', out)
                 self.assertIn('none', summary)
 
-    def test_the_tooling_scope_is_all_only_for_a_run_of_every_tooling_test(self):
+    def test_the_tooling_scope_is_all_only_for_a_full_run_of_the_commit_its_check_lands_on(self):
         # `review_kit.py merge` and lens_arm take a green fork-ci-result only with `all`.
-        self.assertEqual(step('fork_ci_result', 'Tooling scope')['env'],
-                         {'TOOLING': '${{ needs.changes.outputs.tooling }}'})
-        for value, scope in (('all', 'all'), ('[]', 'chosen'), ('["a.test.py"]', 'chosen'), ('', 'chosen')):
-            with self.subTest(value=value):
-                out, _ = self.post(value, 'Tooling scope', 'TOOLING')
+        sha = 'a' * 40
+        rows = [
+            ('a pull request, or a push to main', {}, 'all'),
+            ('a pull request that ran some', {'TOOLING': '["a.test.py"]'}, 'chosen'),
+            ('a pull request that ran none', {'TOOLING': '[]'}, 'chosen'),
+            ('no answer from changes', {'TOOLING': ''}, 'chosen'),
+            ("a push whose tree another run tested", {'TESTED_BY': '123'}, 'none'),
+            ('a head run (the conveyor, the refusals\' command)', {'REF': sha, 'HEAD_RUN': 'true'}, 'all'),
+            ('main dispatched on a branch', {'REF': 'main'}, 'another commit'),
+            ('a train, the daily run or a release', {'REF': sha}, 'another commit'),
+        ]
+        for name, env, scope in rows:
+            with self.subTest(name):
+                out, _ = self.post(name='Tooling scope', **{'TOOLING': 'all', 'TESTED_BY': '', 'REF': '',
+                                                            'HEAD_RUN': 'false', **env})
                 self.assertEqual(out.strip(), f'::notice title=tooling tests::{scope}')
 
 
