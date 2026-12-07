@@ -2353,6 +2353,17 @@ jobs:
               | "| \(.name) | \($queued)s | \($ran / 60 | floor)m \($ran % 60)s |"'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Did this run have every tooling test (`all`), or only the ones chosen for a pull request's change (`chosen`)?
+      # `review_kit.py merge` and lens_arm read this notice and take only `all`. No `if`, like the steps after it.
+      - name: Tooling scope
+        env:
+          TOOLING: ${{ needs.changes.outputs.tooling }}
+        run: |
+          scope=chosen
+          if [ "$TOOLING" = all ]; then scope=all; fi
+          echo "::notice title=tooling tests::$scope"
+          echo "Tooling tests: $scope" >> "$GITHUB_STEP_SUMMARY"
+
       # The main commit this run tested (the `changes` job's `tested` step), for the merge conveyor (#862): it
       # reads this notice from the fork-ci-result check of a green head. Like the two steps after it, with no `if`: it
       # runs only when every step before it passed (the refusal of an outside pull request, every job passed, every

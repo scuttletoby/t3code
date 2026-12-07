@@ -75,6 +75,10 @@ pull request is held and the held line names the file to pass.
   - a required lens has not read the head, or a finding or round is open;
   - the config at the base tip is missing, has no `review` block or is refused;
   - the running code is not the base tip's;
+  - the base config requires `fork-ci-result` and no green run of it on the head had every tooling test. A pull request's
+    own run may test only the tooling its change reaches, and is green all the same. The check's `tooling tests` notice
+    says `all` or `chosen`; only `all` merges. A green check without the notice is held too. The held line has the
+    command that starts a full run. A newer run that is red or still going holds, whatever an older one said;
   - GitHub or git cannot be read (every gh call times out after 120 s);
   - the pull request is a draft, closed, into another branch, or at another head than `--head`;
   - the head or the base tip moved between the judgement and the merge call (both are read again right before it);
@@ -86,7 +90,8 @@ pull request is held and the held line names the file to pass.
   the pull request is held. When the merge call fails or times out, the pull request is read again: one GitHub merged
   at the judged head is reported `merged`, exit 0. A run again on a merged pull request says `merged` too (held when
   `--head` names another head). Every run judges from scratch and keeps no state.
-- `--dry-run` judges and says `would merge`, exit 0, and merges nothing. Exit 2 is a bad call.
+- `--dry-run` judges the review and says `would merge`, exit 0, and merges nothing. It reads no CI result: a merge queue
+  asks it before it starts the full run. Exit 2 is a bad call.
 
 It does not replace the required check: a `gh pr merge` that skips it is not stopped. That wall is the gate App's check
 required by the ruleset ([gate trust](../../docs/fork/gate-trust.md), the owner's steps).
