@@ -125,13 +125,12 @@ refuses when it runs out of time with a guarded word unread), well inside its 10
 **Repos without a merge conveyor** (#870, `ruleGuard.directMergeRepos`). `rule-guard` refuses a merge by hand and says to
 add the conveyor's label; in a repo that no conveyor serves, nothing reads that label. For a repo in this list every kind
 of merge passes: `--merge`, `--squash`, `--rebase`, each also with `--auto` or `--match-head-commit <sha>`. The command must
-name the repo and the pull request in plain text: `gh pr merge 12 -R owner/repo --squash`, the pull request's full URL, or
-`gh api -X PUT repos/owner/repo/pulls/12/merge` (fields: `merge_method`, `sha`). A variable, a repo gh would pick from the
-clone or `GH_REPO`, a branch name, GraphQL, an alias, `xargs`, `--admin` and `update-branch` stay refused.
+name the repo and the pull request in plain text: `gh pr merge 12 -R owner/repo --squash`, or the pull request's full URL
+in place of both. A variable, a repo gh would pick from the clone or `GH_REPO`, a branch name, `gh api` (REST and GraphQL),
+an alias, `xargs`, `--admin` and `update-branch` stay refused.
 
 A listed repo is guarded only by its own GitHub checks and branch rules: list only repos without a conveyor, and give
-them rules that hold for admins too. The REST call has no `--admin` to refuse: where the rules let the token's account
-bypass them, GitHub may merge before the checks are green.
+them rules that hold for admins too.
 
 **No second issue for the same thing** (#1769, `ruleGuard.issueDuplicates`). `rule-guard` compares a new issue with the
 repo's open issues and those closed in the last 30 days: the words of the titles without filler words, the rare ones

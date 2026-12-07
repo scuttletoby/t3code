@@ -1243,8 +1243,6 @@ class DirectMerge(unittest.TestCase):
         'gh pr merge 12 --repo={} -sd', 'gh -R {} pr merge 12 --merge', 'gh pr -R{} merge "12" -m',
         'gh pr merge https://github.com/{}/pull/12 --squash --delete-branch',
         "gh pr merge 12 -R '{}' --squash --subject 'fix: {{a,b}} for $5 (#12)' --body \"- it's done?\"",
-        'gh api -X PUT repos/{}/pulls/12/merge',
-        'gh api --method PUT /repos/{}/pulls/12/merge -f merge_method=squash -f sha=0a1b',
         "cd /nonexistent-rule-guard && bash -c 'gh pr merge 12 -R {} --squash'")
     # each refused, also for a listed repo
     NEVER = (
@@ -1266,8 +1264,8 @@ class DirectMerge(unittest.TestCase):
         'gh pr merge 12 -R {} --squash && gh pr merge 3 -R o/r --squash', 'gh pr merge 3 -R o/r; gh pr merge 12 -R {}',
         'gh pr update-branch 12 -R {}', 'gh api -X PUT repos/{}/pulls/12/update-branch',
         'gh api -X POST repos/{}/merges -f base=main -f head=x', 'gh api -X PUT repos/{}/pulls/$N/merge',
-        'gh api -X PUT repos/{}/pulls/12/merge --hostname git.example.com',
-        'gh api -X PUT repos/{}/pulls/12/merge --input -',
+        'gh api -X PUT repos/{}/pulls/12/merge',   # REST has no --admin to refuse
+        'gh api --method PUT /repos/{}/pulls/12/merge -f merge_method=squash -f sha=0a1b',
         "gh -R {} api graphql -f query='mutation {{ mergePullRequest(input: {{}}) {{ x }} }}'",
         "gh alias set m 'pr merge -R {}'", "gh alias set m 'pr merge 12 -R {} --squash'",
         "gh alias set --shell m 'gh pr merge 12 -R {} --squash'")
@@ -1298,7 +1296,8 @@ class DirectMerge(unittest.TestCase):
         for cmd in self.NEVER:
             with self.subTest(cmd=cmd):
                 self.assertIn('fork:merge-ready', g.decide(cmd.format(FORK), '/tmp') or '')
-        self.assertIn('ruleGuard.directMergeRepos', g.decide('gh pr merge 12 --squash', '/tmp'))
+        for cmd in ('gh pr merge 12 --squash', f'gh api -X PUT repos/{FORK}/pulls/12/merge'):   # the form that passes
+            self.assertIn('`gh pr merge <number> -R owner/repo --squash`', g.decide(cmd, '/tmp'))
         # the other rules stay
         self.assertIn('CI-skip', g.decide(f"gh pr merge 12 -R {FORK} -s -t 'x [skip ci]'", '/tmp'))
 
