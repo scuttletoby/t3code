@@ -11,9 +11,10 @@ import type { TimelineRow } from "../../chat/timelineRowContext";
 const SLOT_FILLER_MESSAGE_PREFIX = "message:slot-filler:";
 /** Every filler text starts with this tag (the filler's own and the server's default wake). */
 const SLOT_FILLER_TAG = /^\[slot filler\]\s*/i;
-/** A start's wake: filler `Starting "<title>" (<item>) on <machine> as your child`; server default without the
- * item and machine. The title is cut at 80 and may hold quotes, so the last quote before the rest closes it. */
-const START = /^Starting "(.*)"(?: \([^()]*\))?(?: on (\S+))? as your child\b/;
+/** A start's wake: filler `About to start "<title>" (<item>) on <machine> as your child` (stored older ones:
+ * `Starting "..."`); server default without the item and machine. The title is cut at 80 and may hold quotes, so
+ * the last quote before the rest closes it. */
+const START = /^(?:About to start|Starting) "(.*)"(?: \([^()]*\))?(?: on (\S+))? as your child\b/;
 /** The idle alarm: `slots idle: <machine> <free> free since <time>; ...`. */
 const IDLE = /^slots idle: (.*)$/;
 const IDLE_MACHINE = /^(\S+) (.+?) free since \S+$/;
