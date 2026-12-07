@@ -849,9 +849,9 @@ jobs:
   # The host kits' tests (fork-kit/), split from `workflows` so the fork's script tests run
   # side by side: one job of all of them was the longest in the run. They are CPU-bound (every
   # file at once on the runner's cores), so they are split again into shards of about equal
-  # weight (the ~Ns weights in .github/fork-ci-tests.txt; a weight far from a file's time fails
-  # the shard that ran it, so the split stays even). One job of them reached 8 to 9 minutes of
-  # its 10. More shards: add a number here; nothing else names them.
+  # weight (the ~Ns weights in .github/fork-ci-tests.txt; a weight far from a file's time gets
+  # a warning with the one to write). One job of them reached 8 to 9 minutes of its 10. More shards:
+  # add a number here; nothing else names them.
   kit_tests:
     name: Fork kit tests ${{ matrix.shard }}
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.kit_tests != 'false' && !needs.changes.outputs.tested_by) }}
@@ -869,7 +869,7 @@ jobs:
         with:
           ref: ${{ needs.changes.outputs.sha }}
           # Two commits: on a pull request, the merge commit and its base, so fork-ci-tests.cjs can see which files
-          # the pull request changes (a weight note on a test it did not touch only warns).
+          # the pull request changes (the quarantine verdict).
           fetch-depth: 2
           sparse-checkout: |
             /.github/
