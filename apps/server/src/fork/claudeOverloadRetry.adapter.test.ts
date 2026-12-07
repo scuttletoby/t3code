@@ -7,6 +7,7 @@ import {
   CommandId,
   MessageId,
   type ModelSelection,
+  type OrchestrationV2Command,
   ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
@@ -14,25 +15,33 @@ import {
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
 import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderRuntimeRecovery from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
 
 const INSTANCE = ProviderInstanceId.make(ClaudeAdapterV2.CLAUDE_PROVIDER);
 const MODEL = { instanceId: INSTANCE, model: "claude-sonnet-4-6" } satisfies ModelSelection;
@@ -108,6 +117,7 @@ const reply = (text: string) => ({
 const makeClaude = Effect.fn("test.makeClaude")(function* (
   seen: Queue.Queue<string>,
   processes: Array<ClaudeProcess>,
+  continuationRequests?: ProviderContinuationRequests.ProviderContinuationRequests["Service"],
 ) {
   return yield* ClaudeAdapterV2.makeClaudeAdapterV2({
     instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
@@ -118,6 +128,7 @@ const makeClaude = Effect.fn("test.makeClaude")(function* (
     path: yield* Path.Path,
     random: yield* SecureRandom.SecureRandom,
     idAllocator: yield* IdAllocator.IdAllocatorV2,
+    ...(continuationRequests === undefined ? {} : { continuationRequests }),
     queryRunner: {
       allocateSessionId: Effect.sync(nextUuid),
       open: (input) =>
@@ -350,12 +361,19 @@ const withOrchestrator = <A, E, R>(
     readonly next: Effect.Effect<string>;
   }) => Effect.Effect<A, E, R>,
   options: Parameters<typeof ProviderReplayHarness.layerWithRegistry>[2] = {},
+  workspace = checkpointWorkspace(name),
 ) =>
   Effect.gen(function* () {
-    const cwd = yield* checkpointWorkspace(name);
+    const cwd = yield* workspace;
     const seen = yield* Queue.unbounded<string>();
     const processes: Array<ClaudeProcess> = [];
-    const adapter = yield* makeClaude(seen, processes);
+    // Without the orchestrator's own queue, a turn Claude starts by itself never gets a run.
+    const registry = Layer.unwrap(
+      Effect.gen(function* () {
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        return ProviderAdapterRegistry.layerSingle(yield* makeClaude(seen, processes, requests));
+      }),
+    );
     return yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const ended = new Set<string>();
@@ -386,7 +404,7 @@ const withOrchestrator = <A, E, R>(
       Effect.provide(
         ProviderReplayHarness.layerWithRegistry(
           { name, runtimePolicyOverride: { cwd } },
-          ProviderAdapterRegistry.layerSingle(adapter),
+          registry,
           { runContinuationWorker: true, ...options },
         ),
       ),
@@ -411,10 +429,14 @@ const createThread = Effect.fn("test.createThread")(function* (threadId: ThreadI
   });
 });
 
-const sendUserMessage = Effect.fn("test.sendUserMessage")(function* (
+const sendMessage = Effect.fn("test.sendMessage")(function* (
   threadId: ThreadId,
   text: string,
   mode: "start_immediately" | "queue_after_active",
+  from: Pick<
+    Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+    "createdBy" | "creationSource"
+  > = { createdBy: "user", creationSource: "web" },
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   yield* orchestrator.dispatch({
@@ -424,8 +446,7 @@ const sendUserMessage = Effect.fn("test.sendUserMessage")(function* (
     messageId: MessageId.make(`message:${text}`),
     text,
     attachments: [],
-    createdBy: "user",
-    creationSource: "web",
+    ...from,
     dispatchMode: { type: mode },
   });
 });
@@ -436,10 +457,10 @@ describe("Claude overload (529) on the orchestrator", () => {
       Effect.gen(function* () {
         const threadId = ThreadId.make("thread:claude-overload-queue");
         yield* createThread(threadId, cwd);
-        yield* sendUserMessage(threadId, "First.", "start_immediately");
+        yield* sendMessage(threadId, "First.", "start_immediately");
         assert.equal(yield* next, "prompt: First.");
-        yield* sendUserMessage(threadId, "Second.", "queue_after_active");
-        yield* sendUserMessage(threadId, "Third.", "queue_after_active");
+        yield* sendMessage(threadId, "Second.", "queue_after_active");
+        yield* sendMessage(threadId, "Third.", "queue_after_active");
         const claude = processes[0]!;
         yield* send(claude, init, apiError(529));
         assert.equal(yield* next, "waiting");
@@ -466,7 +487,7 @@ describe("Claude overload (529) on the orchestrator", () => {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const parentThreadId = ThreadId.make("thread:claude-overload-parent");
         yield* createThread(parentThreadId, cwd);
-        yield* sendUserMessage(parentThreadId, "Delegate.", "start_immediately");
+        yield* sendMessage(parentThreadId, "Delegate.", "start_immediately");
         assert.equal(yield* next, "prompt: Delegate.");
         const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
         yield* orchestrator.dispatch({
@@ -490,15 +511,17 @@ describe("Claude overload (529) on the orchestrator", () => {
           .pipe(Effect.map((parent) => parent.subagents[0]));
         yield* send(child, init, apiError(529));
         assert.equal(yield* next, "waiting");
+        // The parent's turn ends during the wait, so only the child's report can wake it.
+        yield* send(processes[0]!, init, reply("Delegated."), result());
+        assert.equal(yield* next, "run completed");
         assert.equal((yield* childOfParent)?.status, "running");
         yield* TestClock.adjust("30 seconds");
         assert.equal(yield* next, `prompt: ${CONTINUE}`);
+        assert.equal((yield* childOfParent)?.status, "running");
         yield* send(child, init, reply("Child report."), result());
         assert.equal(yield* next, "run completed");
-        // The parent's turn ends, and the child's report wakes it.
-        yield* send(processes[0]!, init, reply("Delegated."), result());
-        assert.equal(yield* next, "run completed");
         assert.include(yield* next, "Child report.");
+        assert.lengthOf(processes[0]!.prompts, 2);
         const told = yield* childOfParent;
         assert.equal(told?.status, "completed");
         assert.equal(told?.result, "Child report.");
@@ -511,7 +534,7 @@ describe("Claude overload (529) on the orchestrator", () => {
       Effect.gen(function* () {
         const threadId = ThreadId.make("thread:claude-overload-wake");
         yield* createThread(threadId, cwd);
-        yield* sendUserMessage(threadId, "First.", "start_immediately");
+        yield* sendMessage(threadId, "First.", "start_immediately");
         assert.equal(yield* next, "prompt: First.");
         const claude = processes[0]!;
         yield* send(claude, init, reply("Done."), result());
@@ -529,42 +552,107 @@ describe("Claude overload (529) on the orchestrator", () => {
     ),
   );
 
-  it.effect("a server restart during the wait continues the run and then the queue", () =>
-    Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
-      const databaseLayer = SqlitePersistence.layerFromPath(
-        path.join(directory, "state.sqlite"),
-      ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
-      const threadId = ThreadId.make("thread:claude-overload-restart");
-      yield* withOrchestrator(
-        "claude-overload-before-restart",
-        ({ cwd, processes, next }) =>
-          Effect.gen(function* () {
-            yield* createThread(threadId, cwd);
-            yield* sendUserMessage(threadId, "First.", "start_immediately");
-            assert.equal(yield* next, "prompt: First.");
-            yield* sendUserMessage(threadId, "Second.", "queue_after_active");
-            yield* send(processes[0]!, init, apiError(529));
-            assert.equal(yield* next, "waiting");
-          }),
-        { databaseLayer },
-      );
-      yield* withOrchestrator(
-        "claude-overload-after-restart",
-        ({ processes, next }) =>
-          Effect.gen(function* () {
-            const resumed = yield* next;
-            assert.match(resumed, /^prompt: /);
-            assert.notInclude(resumed, "First.");
-            yield* send(processes[0]!, init, reply("Done."), result());
-            assert.equal(yield* next, "run completed");
-            assert.include(yield* next, "Second.");
-            yield* send(processes[0]!, init, reply("Done."), result());
-            assert.equal(yield* next, "run completed");
-          }),
-        { databaseLayer, recoverOnStartup: true, continueThreadsAfterServerUpdate: true },
-      );
-    }).pipe(Effect.scoped, Effect.provide(layerAdapter)),
+  it.effect.each(["stop", "crash"] as const)(
+    "a server %s during the wait: the run goes on, and the user's queued message is kept, held",
+    (ending) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+        const database = (file: string) =>
+          SqlitePersistence.layerFromPath(path.join(directory, file)).pipe(
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          );
+        const databaseLayer = database("state.sqlite");
+        const workspace = Effect.succeed(yield* checkpointWorkspace("claude-overload-restart"));
+        const threadId = ThreadId.make("thread:claude-overload-restart");
+        yield* withOrchestrator(
+          "claude-overload-before-restart",
+          ({ cwd, processes, next }) =>
+            Effect.gen(function* () {
+              const worker = yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+              yield* createThread(threadId, cwd);
+              yield* sendMessage(threadId, "First.", "start_immediately");
+              assert.equal(yield* next, "prompt: First.");
+              yield* sendMessage(threadId, "Second.", "queue_after_active");
+              yield* sendMessage(threadId, "From an agent.", "queue_after_active", {
+                createdBy: "agent",
+                creationSource: "mcp",
+              });
+              yield* send(processes[0]!, init, apiError(529));
+              assert.equal(yield* next, "waiting");
+              if (ending === "crash") {
+                // What a crash leaves: closing this server's layers would first record its exit.
+                yield* Effect.gen(function* () {
+                  const sql = yield* SqlClient.SqlClient;
+                  yield* sql`VACUUM INTO ${path.join(directory, "crash.sqlite")}`;
+                }).pipe(Effect.provide(databaseLayer));
+                return;
+              }
+              // The steps of the server's own shutdown, in its order.
+              yield* Fiber.interrupt(worker);
+              const recovery = yield* ProviderRuntimeRecovery.make.pipe(
+                Effect.provide(
+                  Layer.merge(
+                    ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+                    ProjectionStore.layer.pipe(Layer.provide(databaseLayer)),
+                  ),
+                ),
+              );
+              yield* recovery.prepareForShutdown;
+              yield* (yield* ProviderSessionManager.ProviderSessionManagerV2).shutdown;
+              yield* recovery.reconcile("shutdown");
+            }),
+          { databaseLayer, runEffectWorker: false },
+          workspace,
+        );
+        yield* withOrchestrator(
+          "claude-overload-after-restart",
+          ({ processes, next }) =>
+            Effect.gen(function* () {
+              const orchestrator = yield* Orchestrator.OrchestratorV2;
+              const queued = orchestrator
+                .getThreadProjection(threadId)
+                .pipe(
+                  Effect.map(({ runs }) =>
+                    runs
+                      .filter((run) => run.status === "queued")
+                      .map((run) => ({ message: run.userMessageId, held: run.queueHeld })),
+                  ),
+                );
+              const resumed = yield* next;
+              assert.match(resumed, /^prompt: .*Continue where you left off\./s);
+              assert.notInclude(resumed, "First.");
+              const claude = processes[0]!;
+              // Still overloaded: the new server waits and continues like the old one.
+              yield* send(claude, init, apiError(529));
+              assert.equal(yield* next, "waiting");
+              yield* TestClock.adjust("30 seconds");
+              assert.equal(yield* next, `prompt: ${CONTINUE}`);
+              yield* send(claude, init, reply("Done."), result());
+              assert.equal(yield* next, "run completed");
+              assert.include(yield* next, "From an agent.");
+              yield* send(claude, init, reply("Done."), result());
+              assert.equal(yield* next, "run completed");
+              // Every restart holds what the user had queued until the user sends something.
+              assert.deepEqual(yield* queued, [
+                { message: MessageId.make("message:Second."), held: true },
+              ]);
+              yield* sendMessage(threadId, "Third.", "queue_after_active");
+              for (const following of ["Second.", "Third."]) {
+                assert.equal(yield* next, `prompt: ${following}`);
+                yield* send(claude, init, reply("Done."), result());
+                assert.equal(yield* next, "run completed");
+              }
+              assert.lengthOf(processes, 1);
+              assert.lengthOf(claude.prompts, 5);
+            }),
+          {
+            databaseLayer: ending === "crash" ? database("crash.sqlite") : databaseLayer,
+            recoverOnStartup: true,
+            continueThreadsAfterServerUpdate: true,
+          },
+          workspace,
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerAdapter)),
   );
 });
