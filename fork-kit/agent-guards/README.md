@@ -123,11 +123,21 @@ or times out lets the call run, so run 2.1.295 or later. The guard also answers 
 refuses when it runs out of time with a guarded word unread), well inside its 10 s.
 
 **Repos without a merge conveyor** (#870, `ruleGuard.directMergeRepos`). `rule-guard` refuses a merge by hand and says to
-add the conveyor's label; in a repo that no conveyor serves, nothing reads that label. For a repo in this list every kind
-of merge passes: `--merge`, `--squash`, `--rebase`, each also with `--auto` or `--match-head-commit <sha>`. The command must
-name the repo and the pull request in plain text: `gh pr merge 12 -R owner/repo --squash`, or the pull request's full URL
-in place of both. A variable, a repo gh would pick from the clone or `GH_REPO`, a branch name, `gh api` (REST and GraphQL),
-an alias, `xargs`, `--admin` and `update-branch` stay refused.
+add the conveyor's label; in a repo that no conveyor serves, nothing reads that label. For a repo in this list
+exactly one form passes, as a call of its own with nothing before or after it:
+
+```
+gh pr merge 12 -R owner/repo --squash
+```
+
+`--repo` may stand for `-R`, and the pull request's full URL for the number and the repo. The flags are `--merge`,
+`--squash`, `--rebase`, `--auto`, `--delete-branch` and `--match-head-commit <full SHA>`, each at most once, in any order,
+a value after a space. `env -u GH_TOKEN` may come before `gh`. Everything else stays refused: any other flag (`--admin`,
+`--subject`), quotes, variables, a second command (`cd x && ..`), `bash -c`, `xargs`, a branch name, a `GH_HOST` other
+than github.com in the session, `gh api`, an alias and `update-branch`.
+
+This guard stops mistakes; it is not a security wall. A script file, or a shell function or alias named `gh` from the
+agent's shell, can still add `--admin` unseen.
 
 A listed repo is guarded only by its own GitHub checks and branch rules: list only repos without a conveyor, and give
 them rules that hold for admins too.
