@@ -83,7 +83,11 @@ const runs = (threadId: ThreadId) =>
     orchestrator.getThreadProjection(threadId),
   ).pipe(Effect.map((projection) => projection.runs));
 
-const send = (threadId: ThreadId, text: string) =>
+const send = (
+  threadId: ThreadId,
+  text: string,
+  attachments: HandoffDispatchCommand["attachments"] = [],
+) =>
   Orchestrator.OrchestratorV2.use((orchestrator) =>
     orchestrator.dispatch({
       type: "message.dispatch",
@@ -91,7 +95,7 @@ const send = (threadId: ThreadId, text: string) =>
       threadId,
       messageId: MessageId.make(`message:${threadId}:${text}`),
       text,
-      attachments: [],
+      attachments,
       dispatchMode: { type: "start_immediately" },
       createdBy: "user",
       creationSource: "web",
@@ -633,10 +637,17 @@ it.effect.each(["message"] as const)(
     }).pipe(Effect.provide(layerTest)),
 );
 
-/** The size handoff, queued behind its write turn as soon as that one runs. */
-const queueBehindWrite = (threadId: ThreadId, sourceRunId: string) =>
+/** The size handoff, queued behind its write turn; `meanwhile` happens while its text is built. */
+const queueBehindWrite = <E = never, R = never>(
+  threadId: ThreadId,
+  sourceRunId: string,
+  meanwhile: Effect.Effect<unknown, E, R> = Effect.void as never,
+) =>
   dispatchHandoff(
-    { ...handoffCommand(threadId, sourceRunId), text: "[T3 handoff 1] notes to come" },
+    {
+      ...handoffCommand(threadId, sourceRunId),
+      text: Effect.as(meanwhile, "[T3 handoff 1] notes to come"),
+    },
     undefined,
     undefined,
     "behindWrite",
@@ -695,7 +706,23 @@ const endRun = (run: OrchestrationV2Run, status: "completed" | "failed" = "compl
     });
   });
 
-it.effect.each(["while the write turn runs", "between its end and the send"] as const)(
+/** An interrupt by a person or another agent. */
+const stop = (run: OrchestrationV2Run, holdQueue = true) =>
+  Orchestrator.OrchestratorV2.use((orchestrator) =>
+    orchestrator.dispatch({
+      type: "run.interrupt",
+      commandId: CommandId.make(`stop:${run.id}`),
+      threadId: run.threadId,
+      runId: run.id,
+      holdQueue,
+    }),
+  );
+
+it.effect.each([
+  "just before the handoff",
+  "while the write turn runs",
+  "between its end and the send",
+] as const)(
   "a message that queues %s does not cancel the handoff; it runs next, in the new session",
   (lands) =>
     Effect.gen(function* () {
@@ -708,7 +735,16 @@ it.effect.each(["while the write turn runs", "between its end and the send"] as 
         Effect.map(projection, ({ messages }) => messages.filter((one) => one.text === text));
       yield* writeTurn(threadId, first.id);
       const write = (yield* runs(threadId)).at(-1)!;
-      yield* queueBehindWrite(threadId, first.id);
+      // Passed by a reorder, with what it carries.
+      const image = {
+        type: "image" as const,
+        id: "late-image",
+        name: "late.png",
+        mimeType: "image/png",
+        sizeBytes: 4,
+      };
+      if (lands === "just before the handoff") yield* send(threadId, "second", [image]);
+      assert.equal(yield* queueBehindWrite(threadId, first.id), "sent");
       if (lands === "while the write turn runs") yield* send(threadId, "second");
       // The write turn ends; upstream starts the queue once its capture commits.
       yield* holdCapture(write);
@@ -716,6 +752,7 @@ it.effect.each(["while the write turn runs", "between its end and the send"] as 
       if (lands === "between its end and the send") yield* send(threadId, "second");
       yield* send(threadId, "third");
       const before = yield* messageOf("second");
+      assert.deepEqual(before[0]!.attachments, lands === "just before the handoff" ? [image] : []);
       assert.equal(yield* sendHandoff(threadId, first.id), "sent");
       yield* commitCapture(write);
       yield* until(threadId, (all) => (handoffRuns(all)[0]?.status ?? "queued") !== "queued");
@@ -743,6 +780,24 @@ it.effect.each(["while the write turn runs", "between its end and the send"] as 
         [message!.id, message!.attachments, message!.createdBy, message!.creationSource],
         [before[0]!.id, before[0]!.attachments, before[0]!.createdBy, before[0]!.creationSource],
       );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["ends", "is stopped by a person"] as const)(
+  "a write turn that %s while the handoff's text is built: none is queued, and none starts",
+  (act) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make(`thread:handoff-text-${act.split(" ")[0]}`);
+      const first = yield* quietThread(threadId);
+      yield* writeTurn(threadId, first.id);
+      const write = (yield* runs(threadId)).at(-1)!;
+      const meanwhile = Effect.gen(function* () {
+        if (act === "ends") yield* complete(write);
+        else yield* stop(write);
+      });
+      const outcome = yield* queueBehindWrite(threadId, first.id, meanwhile);
+      assert.equal(outcome, "dropped");
+      assert.deepEqual(handoffRuns(yield* runs(threadId)), []);
     }).pipe(Effect.provide(layerTest)),
 );
 

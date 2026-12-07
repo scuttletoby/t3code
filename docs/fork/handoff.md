@@ -381,28 +381,38 @@ last turn; the new session can read it in the thread.
 With the `agent` source, a size handoff costs a whole write turn, and messages often come while it
 runs. Such a message does not cancel the handoff; it runs after it, in the new session:
 
-- **Queued early.** While the write turn runs, the service already queues the handoff behind it, as a
-  fresh start with the handoff's usual ids. Upstream runs a thread's queue in order and runs what is
+- **Queued early.** Once the write turn runs at its provider, the service already queues the handoff
+  behind it, as a fresh start with the handoff's usual ids. Not sooner: a stop would end the turn at once
+  and start the handoff. Upstream runs a thread's queue in order and runs what is
   queued behind a fresh start in the new session. So a later message (a person's, a PR watch's, a child
   result) stays the run it is, with its text, attachments, sender and place, and runs once. A message
   that queued just before the handoff is passed with upstream's reorder.
 - **Filled in at the end.** When the write turn ends, the service edits the queued run
-  (`queued-run.edit`): the notes, T3's state as it is now, and the model. If upstream starts the run
-  before that edit, its first text already tells the new session to read the notes in the thread's last
-  reply. If the queue is held (the write turn timed out or failed, or the server restarted), the service
-  resumes it.
+  (`queued-run.edit`): the notes, T3's state as it is now, and the model. If the queue is held (the
+  write turn timed out or failed, or the server restarted), the service resumes it.
+- **Started before the edit.** Upstream can start the queued run first. Its first text stands on its
+  own: it tells the new session to read the notes in the thread's last reply, and what applies when
+  there are none. The service then counts the thread as handed off, keeps the account move and, if the
+  messages behind it are held, resumes the queue.
 - **Old notes, newer message.** The text tells the new session that newer messages may follow. When
   some already wait, it says to start none of the open items in that turn and to act on them first.
 - **Background work** that began in the write turn is not waited for any more: the service ends it and
   the message names it. If the decision already went past such work, nothing is queued early.
-- **The old session stays** when a person stops the write turn or steers a message into it, and when
-  another run has already started in it. The service then takes the handoff out of the queue, the
-  messages stay, and the next turn end decides again.
+- **The old session stays** when the write turn was taken back: someone (not T3's own timeout) stopped
+  it, or steered a message into it. Both are read from the stored turn, so a restart loses neither:
+  before the handoff is queued, again when its text is built, at each change of the thread while it
+  waits, and at the end. It also stays when another run has already started in it. The service takes
+  the handoff out of the queue, the messages stay, and the next turn end decides again.
+- **What is left of that race.** Upstream has no "start only if" for a queued run. If the write turn
+  ends between the service's last look and its send, or a stopped one ends before the service has taken
+  the handoff out, the handoff can start with its first text.
 - **A failed handoff run** is sent again before the messages that wait behind it; they follow the retry.
 
 A restart loses nothing: the handoff and the messages are ordinary queued runs, which upstream keeps and
 holds. The service picks the write turn up again and fills in the same queued run, so there is never a
-second handoff. If the thread has passed that write turn, the queued handoff is removed.
+second handoff. The queued handoff is removed if the thread has passed that write turn, or if handoff is
+now off or cannot run (its provider instance is off or missing): at the restart, or at the next turn end.
+A person's message sent while nothing runs starts at once in the old session; the handoff is then removed.
 
 Two cases still cancel the handoff: a child result that queues in the moment between the write turn's
 start and the early queueing (upstream does not let a reorder pass it), and a message that lands at the
@@ -523,9 +533,9 @@ The new session's first message has these parts:
      - **Part 3 leaves out** the write turn's prompt and its marked reply. A message the person
        steered into a write turn, and the answer to it, stay in later handoffs' part 3.
      - **No handoff at all** (the old session carries on with everything it had, and the next turn
-       end decides again): a person stopped the write turn, or another message joined it (steered
-       in, so the old session answered it there). The handoff's check also drops it when anything
-       ran after the write turn.
+       end decides again): the write turn was stopped by anyone but T3's timeout, also when it
+       still completed, or another message joined it (steered in, so the old session answered it
+       there). The handoff's check also drops it when anything ran after the write turn.
      - **A write turn that does not count**, which fails as below: it failed; it did not end within
        4 minutes of its request (the idle window it starts in), so T3 stops it (`run.interrupt`
        with T3's own reason, which tells it from a person's Stop) and waits up to a minute more

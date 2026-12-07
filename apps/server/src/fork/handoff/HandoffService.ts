@@ -65,6 +65,8 @@ import {
   type HandoffAgentResult,
   handoffAgentReply,
   handoffWriteJoined,
+  handoffWriteStopped,
+  handoffWriteTakenBack,
   handoffWriteText,
   handoffWriteTimedOut,
 } from "./handoffAgent.ts";
@@ -104,6 +106,8 @@ import {
   type HandoffWaitsForSlot,
   noticeHandoffNotSent,
   readHandoffRecords,
+  readWriteItems,
+  resumeBehindStarted,
 } from "./handoffDispatch.ts";
 import { makeEndBackgroundWork } from "./handoffEndWork.ts";
 import {
@@ -119,6 +123,7 @@ import {
   newestTokenUsage,
   handoffWriteChain,
   handoffWriteIds,
+  handoffWriteItems,
   latestStartedRun,
   recordsAtRunEnd,
   runUnderWay,
@@ -210,25 +215,14 @@ export const continuationEffectId = (runId: string) => `effect:restart-continuat
  */
 const CONTINUATION_RECHECK = Duration.seconds(5);
 
-/**
- * A write turn's chain (`handoffWriteChain`) as one turn's items, in order: the continuations'
- * prompts are upstream's, not a message that joined the write turn, so they are left out.
- */
-function chainItems(
-  chain: ReadonlyArray<OrchestrationV2Run>,
-  items: ReadonlyArray<OrchestrationV2TurnItem>,
-): ReadonlyArray<OrchestrationV2TurnItem> {
-  const position = new Map(chain.map((member, index) => [member.id as string, index]));
-  const prompts = new Set<string>(chain.slice(1).map((member) => member.userMessageId));
-  return items
-    .flatMap((item) => {
-      const at = item.runId === null ? undefined : position.get(item.runId);
-      if (at === undefined) return [];
-      return item.type === "user_message" && prompts.has(item.messageId) ? [] : [{ at, item }];
-    })
-    .toSorted((left, right) => left.at - right.at || left.item.ordinal - right.item.ordinal)
-    .map(({ item }, ordinal) => ({ ...item, ordinal }));
-}
+/** The session is at the size backstop. */
+const sizeDue = (
+  facts: Pick<ReturnType<typeof handoffThreadFacts>, "usedTokens" | "startTokens">,
+  sizeTokens: number,
+) =>
+  facts.usedTokens !== undefined &&
+  Number.isFinite(facts.usedTokens) &&
+  facts.usedTokens >= handoffDueAt(sizeTokens, facts.startTokens);
 
 /**
  * The write turns' own items left out of part 3: the prompt and the notes are not conversation.
@@ -1364,20 +1358,23 @@ export const make = Effect.gen(function* () {
   /**
    * Queues a size handoff while its write turn runs, so a message that comes meanwhile runs after it,
    * in the new session; the send after the write turn puts the notes in. Best effort: one that did
-   * not queue is sent after the write turn, if nothing else runs first. True: one waits there now.
+   * not queue is sent after the write turn, if nothing else runs first. Returns the account move it
+   * was queued with, if any. No `reason` (found after a restart): only where the size is due.
    */
   const queueBehindWrite = Effect.fn("HandoffService.queueBehindWrite")(function* (
     threadId: ThreadId,
     write: OrchestrationV2Run,
     parsed: { readonly runId: string; readonly loud: boolean },
+    reason: HandoffReason | undefined,
   ) {
-    if (!isActiveRun(write)) return false;
     const read = yield* readThread(threadId);
-    if (read === null) return false;
-    if (read.queued !== undefined) return true;
+    if (read === null || read.queued !== undefined) return undefined;
     const started = withoutQueued(read.records);
+    if (reason === undefined && !sizeDue(handoffThreadFacts(started), read.settings.sizeTokens)) {
+      return undefined;
+    }
     const source = started.runs.find((candidate) => candidate.id === parsed.runId);
-    if (source === undefined) return false;
+    if (source === undefined) return undefined;
     const outcome = yield* send(
       threadId,
       source,
@@ -1392,7 +1389,34 @@ export const make = Effect.gen(function* () {
       undefined,
       "writing",
     );
-    return outcome === "sent";
+    return outcome === "sent" ? (read.account?.keep ?? undefined) : undefined;
+  });
+
+  /**
+   * Upstream started the queued handoff before the send reached it (or a replaced loop sent it): the
+   * thread is handed off all the same. `move`: the account move it was queued with. `resume`: the
+   * messages behind it follow.
+   */
+  const startedFirst = Effect.fn("HandoffService.startedFirst")(function* (
+    threadId: ThreadId,
+    write: OrchestrationV2Run,
+    sourceRunId: string,
+    move: AccountMove | undefined,
+    resume: boolean,
+  ) {
+    const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {});
+    const own = latestStartedRun(
+      withoutQueued({ runs }).runs.filter(
+        (one) => parseHandoffMessageId(threadId, one.userMessageId)?.runId === sourceRunId,
+      ),
+    );
+    if (own === undefined) return false;
+    handedOff(threadId, sourceRunId);
+    if (move !== undefined && own.providerInstanceId !== write.providerInstanceId) {
+      yield* keepAccountMove(threadId, move);
+    }
+    if (resume) yield* withStores(resumeBehindStarted(own, runs));
+    return true;
   });
 
   /**
@@ -1426,9 +1450,12 @@ export const make = Effect.gen(function* () {
       const stopWaitMs = Duration.toMillis(HANDOFF_WRITE_STOP_WAIT);
       let stopAsked = false;
       let owedLogged: string | undefined;
-      let queuedBehind =
-        (reason === "size" || (reason === undefined && parsed.fallback && !parsed.account)) &&
-        (yield* queueBehindWrite(threadId, write, parsed));
+      const queuesEarly =
+        reason === "size" || (reason === undefined && parsed.fallback && !parsed.account);
+      // The run of the chain the early queueing was tried for: once each.
+      let queuedFor: string | undefined;
+      let queuedMove: AccountMove | undefined;
+      let takenBack = false;
       while (true) {
         // Set before the read, so the run's end between the read and the wait is not missed.
         const wake = yield* Deferred.make<void>();
@@ -1505,21 +1532,27 @@ export const make = Effect.gen(function* () {
           stopAsked = false;
           continue;
         }
-        // A message steered into the write turn keeps the old session: the queued handoff goes now,
-        // not at the turn's end, where upstream may start it first.
-        if (queuedBehind) {
-          const { turnItems } = yield* projections.getThreadRecords(threadId, ["turnItems"], {
-            turnItemRunIds: chain.map((member) => member.id),
-            turnItemTypes: ["user_message"],
-          });
-          if (handoffWriteJoined(chain[0]!, chainItems(chain, turnItems))) {
-            queuedBehind = false;
+        // Read from what is stored, at every change and in a restart's continuation too. Taken back:
+        // the queued handoff goes now, not at the turn's end, where upstream may start it first.
+        if (queuesEarly && !takenBack) {
+          const items = yield* withStores(readWriteItems(threadId, chain));
+          takenBack = handoffWriteTakenBack(chain[0]!, items);
+          if (takenBack) {
             yield* withStores(dropBehindWrite(threadId, parsed.runId));
+          } else if (write.status === "running" && queuedFor !== write.id) {
+            // Not before its provider has it: until then a stop ends the turn at once, and upstream
+            // would start the handoff before it can be taken out.
+            queuedFor = write.id;
+            queuedMove = (yield* queueBehindWrite(threadId, write, parsed, reason)) ?? queuedMove;
+            // Read again: it may have been taken back while the handoff was queued.
+            continue;
           }
         }
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
         if (!stopAsked && nowMs >= deadlineMs) {
           stopAsked = true;
+          // Upstream keeps one stop per run: T3's would replace a person's, and read as a timeout.
+          if (handoffWriteStopped(yield* withStores(readWriteItems(threadId, [write])))) continue;
           yield* Effect.logWarning("handoff write turn did not end in time; T3 stops it", {
             threadId,
             runId: write.id,
@@ -1563,7 +1596,14 @@ export const make = Effect.gen(function* () {
       // without upstream's "Continue where you left off" prompts (no person's message).
       const agent = handoffAgentReply(
         { status: write.status, userMessageId: chain[0]!.userMessageId },
-        chainItems(chain, turnItems),
+        handoffWriteItems(chain, turnItems),
+      );
+      const upstreamStartedIt = startedFirst(
+        threadId,
+        write,
+        parsed.runId,
+        queuedMove,
+        !("noHandoff" in agent),
       );
       if ("noHandoff" in agent) yield* withStores(dropBehindWrite(threadId, parsed.runId));
       // Read now: part 1 is T3's state at the send, not before the write turn.
@@ -1572,18 +1612,13 @@ export const make = Effect.gen(function* () {
       const latest = latestStartedRun(read.records.runs);
       if (latest?.id !== write.id) {
         // Sent already (a loop replaced after its send), or the thread moved on.
-        if (parseHandoffMessageId(threadId, latest?.userMessageId ?? "")?.runId === parsed.runId) {
-          handedOff(threadId, parsed.runId);
-          return "sent" as const;
-        }
+        if (yield* upstreamStartedIt) return "sent" as const;
         yield* Effect.logWarning("handoff write turn spent, nothing sent: the thread moved on", {
           threadId,
           runId: write.id,
         });
         return;
       }
-      const facts = handoffThreadFacts(read.records);
-      const size = facts.usedTokens;
       // Found after a restart: `:account` keeps the account reason (so the send-time guard still
       // stops a fresh session on a spent account); `:fallback` was started where the fallback
       // follows its failure (and its failure is quiet for that), so it gets it; else the size
@@ -1592,10 +1627,7 @@ export const make = Effect.gen(function* () {
         reason ??
         (parsed.account
           ? "account"
-          : parsed.fallback ||
-              (size !== undefined &&
-                Number.isFinite(size) &&
-                size >= handoffDueAt(read.settings.sizeTokens, facts.startTokens))
+          : parsed.fallback || sizeDue(handoffThreadFacts(read.records), read.settings.sizeTokens)
             ? "size"
             : "idle");
       if (!agent.ok) {
@@ -1623,6 +1655,8 @@ export const make = Effect.gen(function* () {
       );
       if (outcome === "sent") return outcome;
       if (outcome !== "not-due" && outcome !== "refused") {
+        // Started while the send waited, for a slot say.
+        if (yield* upstreamStartedIt) return "sent" as const;
         yield* Effect.logWarning("handoff write turn spent, nothing sent: the thread moved on", {
           threadId,
           runId: write.id,
@@ -1704,6 +1738,7 @@ export const make = Effect.gen(function* () {
         return mark?.loop === waiting && mark.waits;
       };
       let slotWaitLogged = false;
+      let leftDropped = false;
       // The `command` source's result for one handoff (its ids and command): a slot wait reuses it.
       let commandRun:
         | { readonly key: string; readonly result: HandoffCommand.HandoffCommandResult }
@@ -1738,7 +1773,8 @@ export const make = Effect.gen(function* () {
         const wake = yield* Deferred.make<void>();
         wakes.set(threadId, wake);
         const read = yield* readThread(threadId);
-        if (read === null) return;
+        // Off or blocked: a handoff queued before that must not start later, on old notes.
+        if (read === null) return yield* withStores(dropBehindWrite(threadId));
         // A write turn is the latest run: the loop that started it was replaced (a late update of
         // its source run) or lost (a restart). Carry it on to its handoff, never skip it.
         const latestRun = latestStartedRun(read.records.runs);
@@ -1757,7 +1793,12 @@ export const make = Effect.gen(function* () {
           read.queued === undefined
             ? null
             : parseHandoffMessageId(threadId, read.queued.userMessageId);
-        if (left !== null) yield* withStores(dropBehindWrite(threadId, left.runId));
+        if (left !== null && !leftDropped) {
+          leftDropped = true;
+          yield* withStores(dropBehindWrite(threadId, left.runId));
+          // Read again: the messages that waited behind it count now.
+          continue;
+        }
         const latest = handoffThreadFacts(read.records).lastRun;
         // A late update of an earlier run replaced the latest run's timer or wait: take it over, as
         // upstream's idle compaction does. That run's turn end decides again, with the same ids, and
@@ -2314,21 +2355,23 @@ export const make = Effect.gen(function* () {
     const startMs = DateTime.toEpochMillis(yield* DateTime.now);
     const threads = yield* orchestrator.listActiveThreads();
     const lookbackMs = Duration.toMillis(HANDOFF_REARM_LOOKBACK);
-    // Read once, so a server with handoff off (the default) reads no thread; `readThread` reads
-    // the settings again for each thread it reads.
+    // Read once: a thread with handoff off (the default) reads its queue only. `readThread` reads the
+    // settings again for each thread it reads.
     const current = yield* serverSettings.getSettings;
     for (const entry of threads) {
       const touchedAgoMs = startMs - DateTime.toEpochMillis(entry.updatedAt);
       if (touchedAgoMs > Duration.toMillis(HANDOFF_REARM_NOTICE_LOOKBACK)) continue;
-      if (threadHandoffSettings(current, entry.projectId, entry.id).mode !== "handoff") continue;
+      const { mode } = threadHandoffSettings(current, entry.projectId, entry.id);
       const rearmed = Effect.gen(function* () {
+        // Queued before the restart, and off or blocked since: it must not start later.
+        if (mode !== "handoff") return yield* withStores(dropBehindWrite(entry.id));
         if (touchedAgoMs > lookbackMs) {
           if (entry.settledAt !== null) return;
           const { runs } = yield* projections.getThreadRecords(entry.id, ["runs"], {});
           if (unsentNotes(entry.id, runs, startMs) === undefined) return;
         }
         const read = yield* readThread(entry.id);
-        if (read === null) return;
+        if (read === null) return yield* withStores(dropBehindWrite(entry.id));
         const notes = unsentNotes(entry.id, read.records.runs, startMs);
         if (notes !== undefined) {
           if (notes.endedAgoMs > Duration.toMillis(HANDOFF_REARM_NOTES_LOOKBACK)) {

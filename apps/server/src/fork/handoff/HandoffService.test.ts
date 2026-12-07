@@ -422,7 +422,10 @@ const harness = (state: {
             else if (
               command.type === "message.dispatch" &&
               state.data.runs.some(
-                (one) => one.status === "running" && one.userMessageId.startsWith("handoff-write:"),
+                (one) =>
+                  one.status === "running" &&
+                  (one.userMessageId.startsWith("handoff-write:") ||
+                    one.restartContinuationOfRunId !== undefined),
               )
             )
               queueRun(command.messageId, nowMs);
@@ -855,13 +858,13 @@ const freshPastBackstop = () => {
 };
 
 describe("HandoffService", () => {
-  it.effect("default off reads no records and sends nothing", () =>
+  it.effect("default off reads the queue only and sends nothing", () =>
     Effect.gen(function* () {
       const state = { data: projection({ usedTokens: 400_000 }), settings: {} };
       const { sent, emit, reads } = yield* harness(state);
       yield* emit(runUpdated(run()), "handOffWhenDue", 1);
       expect(sent).toEqual([]);
-      expect(reads.count).toBe(0);
+      expect(reads.count).toBe(1);
     }),
   );
 
@@ -1969,8 +1972,8 @@ describe("HandoffService", () => {
         yield* settle;
         yield* emit(null, "handOffWhenDue", 1);
         expect(messages(sent)).toHaveLength(sends);
-        // Off for the thread reads nothing more than its settings.
-        if (sends === 0) expect(reads.count).toBe(0);
+        // Off for the thread reads nothing more than its settings and its queue.
+        if (sends === 0) expect(reads.count).toBe(1);
       }),
   );
 
@@ -2445,8 +2448,8 @@ describe("HandoffService: a handoff that cannot run (#608)", () => {
         expect(messages(sent)[0]?.modelSelection?.instanceId).toBe(
           entry.target ?? data.thread.modelSelection.instanceId,
         );
-      // One that cannot run reads no records, as with handoff off.
-      if (!entry.runs) expect(reads.count).toBe(0);
+      // One that cannot run reads the queue only, as with handoff off.
+      if (!entry.runs) expect(reads.count).toBe(1);
     }),
   );
 
@@ -2985,9 +2988,9 @@ describe("HandoffService, agent source", () => {
     SHORT_TIMEOUT_MS,
   );
 
-  it.effect(
-    "a write turn that ends later: its end wakes the wait; one write turn, one handoff",
-    () =>
+  it.effect.each(["still waits", "was started by upstream"] as const)(
+    "a write turn that ends later, its queued handoff %s: one write turn, one handoff",
+    (then) =>
       Effect.gen(function* () {
         const state: Parameters<typeof harness>[0] = {
           data: projection(usage.size),
@@ -3025,9 +3028,25 @@ describe("HandoffService, agent source", () => {
         expect(messages(sent)).toEqual([]);
         state.data = {
           ...state.data,
-          runs: state.data.runs.map((one) => (one.id === done.id ? done : one)),
+          runs: state.data.runs.map((one) =>
+            one.id === done.id
+              ? done
+              : then === "still waits"
+                ? one
+                : one.userMessageId === handoffMessageId
+                  ? { ...one, status: "running" as const, startedAt: at() }
+                  : // After a restart upstream keeps a person's message held.
+                    one.status === "queued"
+                    ? { ...one, queueHeld: true }
+                    : one,
+          ),
         };
         yield* emit(threadChanged(state.data), "finishWrite", 1);
+        if (then === "was started by upstream") {
+          // Nothing sent twice, and the person's message follows.
+          expect(sent.slice(2).map((one) => one.type)).toEqual(["queue.resume"]);
+          return;
+        }
         expect(messages(sent).map((one) => one.messageId)).toEqual([handoffMessageId]);
         expect(part2(sent)[0]).toContain("Goal: ship X.");
         expect(messages(sent)[0]?.text.endsWith(handoffNewerRules(1))).toBe(true);
@@ -3044,12 +3063,21 @@ describe("HandoffService, agent source", () => {
         const state: Parameters<typeof harness>[0] = {
           data: projection(usage.size),
           settings: on,
-          write: { status: "running" },
+          write: { status: "starting" },
         };
         const { sent, emit, events } = yield* harness(state);
         yield* emit(runUpdated(run()), "readThread", 1);
         yield* settle;
         yield* emit(null, "HandoffDispatch.dispatch", 1);
+        yield* TestClock.adjust(1_000);
+        // Its provider does not have it yet: a stop would end it at once and start a queued handoff.
+        expect(state.data.runs.filter((one) => one.status === "queued")).toEqual([]);
+        const running = { ...writeOf(state), status: "running" as const };
+        state.data = {
+          ...state.data,
+          runs: state.data.runs.map((one) => (one.id === running.id ? running : one)),
+        };
+        yield* Queue.offer(events, runUpdated(running));
         yield* TestClock.adjust(MINUTE_MS);
         const queued = state.data.runs.find((one) => one.status === "queued")!;
         expect(queued.userMessageId).toBe(handoffMessageId);
@@ -3072,6 +3100,21 @@ describe("HandoffService, agent source", () => {
           expect(cancels()).toEqual([queued.id]);
           yield* endWrite(state, events);
         } else {
+          // Upstream keeps the Stop's reason at once; the run ends when its provider stopped. A
+          // message sent in between releases the held queue, the handoff first.
+          state.data = {
+            ...state.data,
+            turnItems: [
+              ...state.data.turnItems,
+              turnItem(writeOf(state).id, 4, {
+                type: "run_interrupt_request",
+                message: "Stopped by user",
+              }),
+            ],
+          };
+          yield* Queue.offer(events, threadChanged(state.data));
+          yield* TestClock.adjust(1_000);
+          expect(cancels()).toEqual([queued.id]);
           const stopped = {
             ...writeOf(state),
             status: "interrupted" as const,
@@ -3457,12 +3500,12 @@ describe("HandoffService, agent source", () => {
   );
 
   /** Upstream's restart: the write run ended cancelled; `continuation` carries it on. */
-  const cutShort = () => {
+  const cutShort = (writeId = `handoff-write:${threadId}:${runId}`) => {
     const data = projection(usage.size);
     const write = run({
       id: RunId.make("write-2"),
       ordinal: 2,
-      userMessageId: MessageId.make(`handoff-write:${threadId}:${runId}`),
+      userMessageId: MessageId.make(writeId),
       status: "cancelled",
       requestedAt: at(),
       startedAt: at(),
@@ -3513,6 +3556,100 @@ describe("HandoffService, agent source", () => {
     };
     return { state, write, continuation, put };
   };
+
+  it.effect.each(["at the restart", "at the next turn end"] as const)(
+    "switched off since a handoff was queued behind its write turn: %s it is taken out",
+    (when) =>
+      Effect.gen(function* () {
+        const data = projection({ usedTokens: 400_000 });
+        const state: Parameters<typeof harness>[0] = {
+          data: {
+            ...data,
+            runs: [
+              ...data.runs,
+              run({
+                id: RunId.make("write-2"),
+                ordinal: 2,
+                userMessageId: MessageId.make(
+                  handoffWriteIds(threadId, runId, { fallback: true }).messageId,
+                ),
+              }),
+              run({
+                id: RunId.make("queued-3"),
+                ordinal: 3,
+                userMessageId: handoffMessageId,
+                status: "queued",
+                queueHeld: true,
+                startedAt: null,
+                completedAt: null,
+              }),
+              ...(when === "at the restart" ? [] : [run9]),
+            ],
+          },
+          settings: {},
+          ...(when === "at the restart" ? { restart: { touchedAgoMs: MINUTE_MS } } : {}),
+        };
+        const { sent, emit } = yield* harness(state);
+        if (when === "at the restart") yield* emit(null, "rearm", 1);
+        else yield* emit(runUpdated(run9), "handOffWhenDue", 1);
+        expect(sent).toMatchObject([{ type: "queued-run.cancel", runId: "queued-3" }]);
+      }),
+  );
+
+  it.effect.each(["queued before the restart", "not queued yet"] as const)(
+    "a restart in a size write turn, its handoff %s: a steer into the continuation takes it out",
+    (before) =>
+      Effect.gen(function* () {
+        const { state, write, continuation, put } = cutShort(
+          handoffWriteIds(threadId, runId, { fallback: true }).messageId,
+        );
+        if (before === "queued before the restart") {
+          put(
+            run({
+              id: RunId.make("queued-3"),
+              ordinal: 3,
+              userMessageId: handoffMessageId,
+              status: "queued",
+              queueHeld: true,
+              startedAt: null,
+              completedAt: null,
+            }),
+          );
+        }
+        state.effects!.set(HandoffService.continuationEffectId(write.id), {
+          status: "pending",
+          availableAt: NOW_MS,
+        });
+        const { sent, emit, events } = yield* harness(state);
+        yield* emit(runUpdated(write), "readThread", 1);
+        const next = put(continuation(4, write.id));
+        yield* Queue.offer(events, runUpdated(next));
+        yield* TestClock.adjust(1_000);
+        const queued = state.data.runs.filter((one) => one.status === "queued");
+        expect(queued.map((one) => one.userMessageId)).toEqual([handoffMessageId]);
+        expect(queuedEarly(sent).length).toBe(before === "not queued yet" ? 1 : 0);
+        state.data = {
+          ...state.data,
+          turnItems: [
+            ...state.data.turnItems,
+            turnItem(next.id, 2, { type: "user_message", messageId: "joined", text: "And X?" }),
+          ],
+        };
+        yield* Queue.offer(events, threadChanged(state.data));
+        yield* TestClock.adjust(1_000);
+        // While the continuation still runs.
+        expect(sent.filter((one) => one.type === "queued-run.cancel")).toMatchObject([
+          { runId: queued[0]!.id },
+        ]);
+        yield* Queue.offer(
+          events,
+          runUpdated(put({ ...next, status: "completed", completedAt: at() }, WRITTEN)),
+        );
+        yield* emit(null, "finishWrite", 1);
+        expect(messages(sent)).toEqual([]);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
 
   it.effect.each([
     ["the cancel is seen before upstream dispatches the continuation", "pending"],
@@ -4808,7 +4945,8 @@ describe("HandoffService: the idle timer after a restart (#877)", () => {
     // Its runs only, for notes a restart left unsent.
     { name: "last touched over an hour before", settings: on, touchedAgoMs: 61, reads: 1 },
     { name: "last touched over a week before", settings: on, touchedAgoMs: 10_081, reads: 0 },
-    { name: "with handoff off (the default)", settings: {}, touchedAgoMs: 1, reads: 0 },
+    // Its queue only, for a handoff queued before it was switched off.
+    { name: "with handoff off (the default)", settings: {}, touchedAgoMs: 1, reads: 1 },
   ])(
     "a thread $name the start is read $reads times",
     ({ settings, touchedAgoMs, reads: expected }) =>

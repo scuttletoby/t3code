@@ -5,6 +5,7 @@
 import type {
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
+  OrchestrationV2TurnItem,
   ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -143,6 +144,26 @@ export function handoffWriteChain(
   }
   const write = parseHandoffWrite(threadId, chain[0]!.userMessageId);
   return write === null ? null : { write, chain };
+}
+
+/**
+ * A write turn's chain (`handoffWriteChain`) as one turn's items, in order: the continuations'
+ * prompts are upstream's, not a message that joined the write turn, so they are left out.
+ */
+export function handoffWriteItems(
+  chain: ReadonlyArray<OrchestrationV2Run>,
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+): ReadonlyArray<OrchestrationV2TurnItem> {
+  const position = new Map(chain.map((member, index) => [member.id as string, index]));
+  const prompts = new Set<string>(chain.slice(1).map((member) => member.userMessageId));
+  return items
+    .flatMap((item) => {
+      const at = item.runId === null ? undefined : position.get(item.runId);
+      if (at === undefined) return [];
+      return item.type === "user_message" && prompts.has(item.messageId) ? [] : [{ at, item }];
+    })
+    .toSorted((left, right) => left.at - right.at || left.item.ordinal - right.item.ordinal)
+    .map(({ item }, ordinal) => ({ ...item, ordinal }));
 }
 
 /** A write turn that ended this way may be followed by its handoff (the service judged it). */
