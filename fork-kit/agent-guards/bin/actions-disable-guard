@@ -105,6 +105,11 @@ How it reads a command (by parsing, not by pattern):
          bin link and `current`), changed after the run started neither reads nor writes it: the code in memory may
          be another release's. Shell scripts are still read every time (their reading depends on the command
          around them).
+       - within one run, in memory only: what a variable can hold (var_texts), a text that the readings of one command
+         share (read_kept), a call of a function (call_reason) and what a word may spell (hits, canon) are worked out
+         once, as long as working them out again would give the same. A message a script prints (`say "$unit is up
+         on $port"`, which may be shell text) is read in full until each of its words was in one that passed; more
+         mixes of the same words pass with it (read_once, message_pairs). A refusal always comes from a full reading.
 
 Refused:
   - gh workflow disable ...                    (also through gh aliases: existing ones are expanded, new ones refused;
@@ -846,7 +851,7 @@ class Lex:
         if self.cur['words'] or self.cur['redirs'] or any(c is self.cur for _, c, _ in self.pending):
             self.cmds.append(self.cur)
             plain, k = case_head(self.cur)
-            if case_opens(self.cur):
+            if plain[k:k + 1] == ['case'] and case_opens(self.cur):
                 self.pat_from = len(self.cmds) - 1   # `case W in a|b)`: the list starts in this command
             elif plain[k:k + 1] == ['esac']:
                 self.pat_from = None
@@ -1562,6 +1567,9 @@ SELF_CUT = re.compile(r'(?:0|BASH_SOURCE(?:\[0\])?)%/\*')
 PLAIN_DIR = re.compile(r'/[\w./@+:,%=-]*')
 
 
+LAST_NOTES = [None, ()]
+
+
 def parse(text, me=None):
     """(every simple command of the text, also those inside $(..) `..` <(..); the text without heredoc bodies;
     names that get a value no reader can know; the pieces left unread at the 400-piece limit, which decide_text
@@ -1571,6 +1579,8 @@ def parse(text, me=None):
         sub, array = queue.pop(0)
         lx = Lex(sub, me=me)   # TooDeep, Unsure: to the caller (decide_text refuses)
         done += 1
+        if done == 1 and len(text) > 2000:
+            LAST_NOTES[:] = [text, lx.notes]   # shell_uncomment() of a long script: where its comments are
         plain = lx.plain() if plain is None else plain
         for c in lx.cmds:
             c['sub'] = done > 1   # inside $(..), `..`, <(..): its output goes into another command
@@ -1790,7 +1800,7 @@ def no_alias(cmds, pairs):
     '''The arrays of option pairs, or none when the text may make an alias: `alias`, BASH_ALIASES, or a command word
     or a setter's word made at run time (`a=alias; $a f='P=(gh)'`). An alias body may set an array where the text does
     not show it. A word that is one of these arrays reads as its pairs here, and an assignment is no command word.'''
-    for c in cmds:
+    for c in cmds if pairs else ():
         if c.get('array'):
             continue
         texts, lit = [word_text(w) for w in c['words']], []
@@ -1845,15 +1855,40 @@ def option_pairs(cmds, other):
     return out
 
 
+def kept_texts(env):
+    """The answers var_texts() has given for these variables, by (name, stack). Kept in env, and only while all they
+    are made from is the same: another env made from this one (other vals, open off), or a name taken out of it or
+    opened (decide_text), starts with none."""
+    of = (env['vals'], env['set'], env.get('loose'), env.get('base'))
+    state = (bool(env['open']),) + tuple(len(x or ()) for x in of)
+    kept = env.get('texts')
+    if kept is None or kept[1] != state or any(a is not b for a, b in zip(kept[0], of)):
+        kept = env['texts'] = (of, state, {})
+    return kept[2]
+
+
 def var_texts(name, env, stack=()):
-    """Every text $name can be; HID for what cannot be known."""
+    """Every text $name can be; HID for what cannot be known. Each answer is kept (kept_texts): read again at every
+    use, and again for every value that names it, a chain of names that each function of a script sets anew
+    (`dir="$root/a"`, `bin="$dir/b"` ..) cost its values to the power of its length. Reading a name also notes the
+    glob names it meets (GLOB_NAMES, which other texts add to), so an answer counts only while there are as many as
+    when its reading began: reading it again would then note nothing new."""
+    kept, key, globs = kept_texts(env), (name, stack), len(GLOB_NAMES)
+    got = kept.get(key)
+    if got is None or got[0] != globs:
+        got = kept[key] = (globs, tuple(var_texts_now(name, env, stack)))
+    return list(got[1])
+
+
+def var_texts_now(name, env, stack):
+    """var_texts, not kept."""
     vals = env['vals']
     if name not in vals or name in stack or len(stack) > 4:
         base = env.get('base', {}).get(name)   # $HOME as the hook got it, when the text never sets it
         if base and name not in env['set'] and not hidden(base):
             return [base, HID] if env['open'] else [base]
         return [HID]
-    out, seen = [], set()
+    out, have, seen = [], set(), set()   # have: what is in out
     for from_for, value in vals[name]:
         if (from_for, tuple(value)) in seen:   # 2000 lines of `for f in lib/*.sh`: one value, read once
             continue
@@ -1881,7 +1916,8 @@ def var_texts(name, env, stack=()):
             texts = [a + b for a in texts for b in opts]
             if len(texts) > 32:
                 return [HID]
-        out += [x for x in texts if x not in out]
+        out += [x for x in texts if x not in have]
+        have.update(texts)
     if (env['open'] or name in env.get('loose', ())) and HID not in out:
         out.append(HID)
     return out if len(out) <= 32 else [HID]
@@ -1892,6 +1928,7 @@ def var_texts(name, env, stack=()):
 SHIELD_QUOTED = str.maketrans('{},.*?[(', '')
 SHIELD_VALUE = str.maketrans('{},.', '')
 UNSHIELD = {v: k for k, v in SHIELD_QUOTED.items()}
+SHIELDED = re.compile('[' + ''.join(map(chr, UNSHIELD)) + ']')
 # * ? [..], and the extglob patterns ?(..) *(..) +(..) @(..) !(..) (bash reads them as one word with extglob on,
 # and stops at a syntax error with it off: Lex keeps such a word whole, #1208)
 GLOB = re.compile(r'[?*+@!]\((?:[^()]|\([^()]*\))*\)|[*?]|\[[^\]\s]+\]')
@@ -1933,6 +1970,12 @@ def expand_word(w, bind):
     """The tokens one word becomes. Quoted text stays one piece. An unquoted $X with a known value is split at
     blanks (at $IFS when the text sets it). Unknown text is HID inside the word; when it is unquoted the shell may
     split it anywhere, so the word also gets the WILD mark: it may be no word at all, or several."""
+    if w and all([p[2] for p in w]):   # "..": its text as it stands, where no name in it holds a glob's value
+        tok = ''.join([p[1] if p[0] == 'L' else bind.get(p[1], HID) if p[0] == 'V' else WILD if p[0] == 'M' else HID
+                       for p in w])
+        if not SHIELDED.search(tok) and not any([p[0] == 'V' and (
+                p[1] in GLOB_NAMES or bind.get(p[1], HID) in GLOB_VALUES) for p in w]):
+            return [tok]
     out, cur, has, wild, globbed, by = [], '', False, False, False, []
     ifs = bind.get('IFS', IFS)
     if w and w[0][0] == 'L' and not w[0][2] and re.match(r'~[+-](?=/|$)', w[0][1]):
@@ -1996,13 +2039,18 @@ def readings(cmd, env):
             o = [HID]
         total *= len(o)
         opts.append(o)
-    out = []
+    out, words = [], []   # words: each word's names (IFS splits each), and what it becomes, by their values
+    for w in cmd['words']:
+        core = [p for p in w if p[:2] != ('L', '')]   # "${P[@]}" alone, a fixed array of option pairs: its words
+        pairs = len(core) == 1 and core[0][0] == 'M' and core[0][2] and env.get('arrays', {}).get(core[0][1][:-3])
+        words.append((w, pairs, [k for k, n in enumerate(names) if n == 'IFS' or ('V', n) in {p[:2] for p in w}], {}))
     for combo in itertools.product(*opts):
         bind, toks = dict(zip(names, combo)), []
-        for w in cmd['words']:
-            core = [p for p in w if p[:2] != ('L', '')]   # "${P[@]}" alone, a fixed array of option pairs: its words
-            pairs = len(core) == 1 and core[0][0] == 'M' and core[0][2] and env.get('arrays', {}).get(core[0][1][:-3])
-            toks += [t for e in pairs for t in expand_word(e, {})] if pairs else expand_word(w, bind)
+        for w, pairs, mine, kept in words:
+            key = tuple([combo[k] for k in mine])
+            if key not in kept:
+                kept[key] = [t for e in pairs for t in expand_word(e, {})] if pairs else expand_word(w, bind)
+            toks += kept[key]
         out.append(toks)
     braced = brace_reading(cmd['words'], out[0] if len(out) == 1 else None)
     out += [braced] if braced else []
@@ -2021,8 +2069,8 @@ def split_reading(toks):
     """The words of a command whose env splits a word into the command it runs (`env -S 'bash -s'`, -S"bash -s",
     -iS 'bash -s', --split-string=bash, --split-string 'sh -s'): that word's words in place of the flag, read as a
     shell reads them; the flags before it stay. None without one, or when the word cannot be split."""
-    at = next((i for i, t in enumerate(toks) if os.path.basename(t) == 'env' and ('/' not in t or os.path.dirname(t)
-                                                                                 in STD_BINS)), None)
+    at = next((i for i, t in enumerate(toks) if os.path.basename(t) == 'env' and (
+        '/' not in t or os.path.dirname(t) in STD_BINS)), None) if any([t[-3:] == 'env' for t in toks]) else None
     if at is None or at > 0 and not all(is_assign(t) or os.path.basename(t) in WRAPPERS or t.startswith('-')
                                         for t in toks[:at]):
         return None
@@ -2120,7 +2168,7 @@ def brace_reading(words, plain):
     makes of it (`{bash,run.sh}` runs `bash run.sh`, `b{a,}sh f` runs `bash bsh f`). The first reading keeps such
     a word as hidden text; this one lets the rest of the guard see a command word or a file it spells. Only when
     the command has no variables (plain: its one reading), and at most 32 words come out of one word."""
-    if plain is None or not any(not q and k == 'L' and BRACE.search(t) for w in words for k, t, q in w):
+    if plain is None or not any('{' in t and not q and k == 'L' and BRACE.search(t) for w in words for k, t, q in w):
         return None
     toks = []
     for w in words:
@@ -2315,12 +2363,19 @@ def forms(tok):
 
 
 _SPELLS = {}   # spells(): a word's expression, made once (a script read whole asks ~500 000 times, of ~1000 words)
+SHOWN = re.compile(f'[^{HID}{WILD}]*')
 
 
 def spells(tok, want):
     """Whether a word is `want`, or has hidden parts that can make it so."""
     if not hidden(tok):
         return tok == want
+    # what the word shows before its first hidden part must start `want`: most words end here, with no expression
+    # made for them (that took longer than all the rest of reading a path). Plain letters only: the expression
+    # also takes the few others that are the same letter in another case.
+    start = SHOWN.match(tok).group()
+    if start.isascii() and want.isascii() and not want.lower().startswith(start.lower()):
+        return False
     rx = _SPELLS.get(tok)
     if rx is None:
         if len(_SPELLS) > 20_000:
@@ -2368,20 +2423,76 @@ def path_cuts(path):
     return [path] + [path[:i].rstrip('/') for i, c in enumerate(path) if c in (HID, WILD)]
 
 
+PATH_LETTERS = [frozenset(w) for pats in GUARDED.values() for pat, _ in pats[1] for w in pat if isinstance(w, str)]
+PATH_WORDS = ('disable', 'permissions', 'protection', 'rulesets')   # each expression in GUARDED needs one written out
+PATH_RUN, HIDDEN_RUN = re.compile(f'[a-z{HID}{WILD}]*'), re.compile(f'[{HID}{WILD}]+')
+
+
+def may_spell_path(path):
+    """False when no reading of a path with hidden parts can be a guarded one, told from its letters (a long script
+    asks this of every message it prints). For seg_match() one part between two /, or its start up to any hidden part
+    (path_cuts), must show three letters or more, all of them letters of one word of a guarded path."""
+    low = path.lower()
+    if any(w in low for w in PATH_WORDS) or not low.replace(HID, '').replace(WILD, '').isascii():
+        return True
+    for part in low.split('/'):
+        run, shown = PATH_RUN.match(part).group(), ''
+        pieces = HIDDEN_RUN.split(run)
+        for k, piece in enumerate(pieces):
+            shown += piece
+            if (k + 1 < len(pieces) or run == part) and len(shown) >= 3 and \
+                    any([w.issuperset(shown) for w in PATH_LETTERS]):
+                return True
+    return False
+
+
+_HITS = {}   # hits(): one answer per word and kind (each reading of a command asks again for the words all share)
+
+
 def hits(tok, kind):
     """2: the word spells the guarded path; 1: hidden text in it could complete it; 0: neither."""
+    got = _HITS.get((tok, kind))
+    if got is None:
+        if len(_HITS) > 20_000:
+            _HITS.clear()
+        got = _HITS[tok, kind] = hits_now(tok, kind)
+    return got
+
+
+def hits_now(tok, kind):
+    """hits, not kept."""
     rx, pats = GUARDED[kind]
     best = 0
-    for f in forms(tok):
+    for f, cuts in path_forms(tok):
         if rx.search(f):
             return 2
-        g = PLACEHOLDER.sub(HID, f)
-        if hidden(g):   # also cut at each hidden or glob part: an unquoted `?` may start the query string
-            for path in path_cuts(url_path(g)):
-                segs = [x.lower() for x in path.split('/') if x]
-                if rx.search(path) or any(seg_match(segs, pat, more) for pat, more in pats):
-                    best = 1
+        for path, segs in cuts:
+            if rx.search(path) or any(seg_match(segs, pat, more) for pat, more in pats):
+                best = 1
     return best
+
+
+_PATHS = {}   # path_forms(): each kind asks it of the same word
+
+
+def path_forms(tok):
+    """[(a form of the word (forms), [(path, its parts) it may be with its hidden parts filled in])]: the path, also
+    cut at each hidden or glob part (an unquoted `?` may start the query string), when it may be a guarded one. A
+    form that can be none is left out."""
+    got = _PATHS.get(tok)
+    if got is None:
+        if len(_PATHS) > 20_000:
+            _PATHS.clear()
+        got = _PATHS[tok] = []
+        for f in forms(tok):
+            g = PLACEHOLDER.sub(HID, f)
+            g = url_path(g) if hidden(g) else ''
+            cuts = [(path, [x.lower() for x in path.split('/') if x]) for path in path_cuts(g)] \
+                if g and may_spell_path(g) else []
+            if cuts or not f.isascii() and not f.replace(HID, '').replace(WILD, '').isascii() or \
+                    any(w in f.lower() for w in PATH_WORDS):   # else no expression in GUARDED can match it
+                got.append((f, cuts))
+    return got
 
 
 def far_hits(tok, kind):
@@ -2390,6 +2501,12 @@ def far_hits(tok, kind):
     if best < 2 and ('\\' in tok or '%' in tok):
         best = max(best, hits(canon(tok), kind))
     return best
+
+
+def best_hits(words):
+    """By kind, the best far_hits() of the words; words that can be no guarded path of any kind are left out first."""
+    words = [a for a in words if '\\' in a or '%' in a or path_forms(a)]
+    return {k: max([far_hits(a, k) for a in words]) if words else 0 for k in GUARDED}
 
 
 def visible_path(tok):
@@ -2458,10 +2575,13 @@ def gh_config(ctx):
     """(the gh aliases [(the words of the name, the expansion)], whether a config may hold an alias this reader
     missed) from the gh config of the hook's environment and of every config folder the command text points gh
     at (GH_CONFIG_DIR=.. gh ..). A name can be several words (`pr wd` is `gh pr wd`)."""
-    env = ctx['env']
-    dirs = [env.get('GH_CONFIG_DIR') or os.path.join(env.get('XDG_CONFIG_HOME') or os.path.join(
-        env.get('HOME', os.path.expanduser('~')), '.config'), 'gh')] + list(ctx.get('cfg', ()))
-    memo, key = ctx.setdefault('memo', {}), ('gh config', tuple(dirs))
+    env, memo = ctx['env'], ctx.setdefault('memo', {})
+    own = ('gh config', *map(env.get, ('GH_CONFIG_DIR', 'XDG_CONFIG_HOME', 'HOME')))
+    if own not in memo:
+        memo[own] = env.get('GH_CONFIG_DIR') or os.path.join(env.get('XDG_CONFIG_HOME') or os.path.join(
+            env.get('HOME', os.path.expanduser('~')), '.config'), 'gh')
+    dirs = [memo[own]] + list(ctx.get('cfg', ()))
+    key = ('gh config', tuple(dirs))
     if key not in memo:
         memo[key] = gh_config_cached(dirs, ctx)
     return list(memo[key][0]), memo[key][1], memo[key][2]
@@ -2662,7 +2782,13 @@ def gh_sub_reason(sub, rest, after, ctx, guess, top):
                               UNREADABLE)
         return None
     if sub == 'api':
-        return api_reason(rest, ctx, top)
+        # each reading of a command asks it of the words all share; besides the words it reads the input, the text
+        # around it and files
+        memo = ctx.setdefault('memo', {})
+        key = ('api', tuple(rest), top, ctx.get('stdin'), ctx.get('raw'), tuple(folders(ctx)))
+        if key not in memo:
+            memo[key] = api_reason(rest, ctx, top)
+        return memo[key]
     if sub == 'alias':
         verb = [a for a in after if not a.startswith('-')][:1]
         tail = after[after.index(verb[0]) + 1:] if verb else []
@@ -2830,7 +2956,7 @@ def api_reason(args, ctx, top=False):
     cands = pos if exact else args   # an unreadable call: any word may be the path
     how = f'a {eff} with' if exact and eff != '?' else 'a call the guard cannot read fully ' \
         f'({bad or "the method is hidden"}), so it counts as a write, with'
-    best = {k: max([far_hits(a, k) for a in cands] or [0]) for k in GUARDED}
+    best = best_hits(cands)
     if best['disable'] == 2 or (best['disable'] and write):
         return reason('a call to the GitHub `.../actions/workflows/<id>/disable` endpoint' if best['disable'] == 2
                       else f'{how} `gh api` to a path that hidden text can turn into `.../actions/workflows/<id>/'
@@ -3203,7 +3329,7 @@ def net_reason(word, args, ctx):
     """curl, wget, httpie and the like next to a guarded path. Only a call that is plainly a read passes: the
     tool's known read-only flags and nothing the guard cannot read. (Each tool reads flags its own way, so there
     is one table per tool, and a tool without a table may carry no flags at all.)"""
-    best = {k: max([far_hits(a, k) for a in args] or [0]) for k in GUARDED}
+    best = best_hits(args)
     if best['disable'] == 2:
         return reason('a call to the GitHub `.../actions/workflows/<id>/disable` endpoint')
     if not (best['disable'] or best['perm'] or best['protect']):
@@ -3524,6 +3650,9 @@ def home_path_dirs(path, home):
     return _HOME_DIRS[key]
 
 
+SCRIPTS = ('scripts read',)   # in ctx 'memo': the files file_reason() read, one entry per reading
+
+
 def file_reason(path, ctx, force_shell=False, source_at_limit=False):
     if not path or os.path.realpath(path) == SELF:
         return None   # the guard's own text is full of what it refuses
@@ -3536,6 +3665,7 @@ def file_reason(path, ctx, force_shell=False, source_at_limit=False):
            bool(ctx.get('fn_open')),
            ctx.get('chain') if ctx['depth'] == MAX_DEPTH - 1 else None)   # its sourced globs: who wrote around it
     if key not in memo:
+        memo.setdefault(SCRIPTS, []).append(path)   # reading_state
         memo[key] = None   # a script that runs itself: the run that is being read already answers for it
         if ctx['depth'] >= MAX_DEPTH and not source_at_limit:
             memo[key] = deep_reason(path, ctx)
@@ -4391,7 +4521,22 @@ def _unescape(m):
         return m.group(0)
 
 
+_CANON = {}   # canon() of a word or a short text: each rule asks it of the same ones
+
+
 def canon(text, blank=True, cue=True):
+    """canon_now(), kept."""
+    if len(text) > 2000:
+        return canon_now(text, blank, cue)
+    got = _CANON.get((text, blank, cue))
+    if got is None:
+        if len(_CANON) > 20_000:
+            _CANON.clear()
+        got = _CANON[text, blank, cue] = canon_now(text, blank, cue)
+    return got
+
+
+def canon_now(text, blank, cue):
     """Text as the program at the far end may read it: \\uXXXX, \\xXX, octal and %XX decoded (up to three rounds),
     backslashes and all quotes dropped (blank: \\n \\t \\r read as a blank first), 'a' + 'b' joined, lower case,
     /./ // and /x/../ in paths resolved. '' when no guarded word is left at all (cue=False: the text all the same,
@@ -4421,7 +4566,7 @@ def named(text):
     """What guarded thing the text names after decoding (for the message), or None."""
     if not text:
         return None
-    for blank in ((True, False) if re.search(r'\\+[ntr]', text) else (True,)):
+    for blank in ((True, False) if '\\' in text and re.search(r'\\+[ntr]', text) else (True,)):
         s = canon(text, blank)
         label = next((label for label, rx in TOKENS if rx.search(s)), None) if s else None
         if label:
@@ -4434,7 +4579,11 @@ def shell_uncomment(text):
     of a file the shell reads for CLAUDE_CODE_SIMPLE (~/.bashrc, a sourced file) is no command. Not for the command
     itself (it can read its own comments from $BASH_EXECUTION_STRING), nor for Python, JS or other code: a guess at
     another language's comments is a way past the guard (#1108)."""
-    return Lex(text).uncommented()
+    if text != LAST_NOTES[0]:
+        return Lex(text).uncommented()
+    lx = Lex(text, run=False)
+    lx.notes = LAST_NOTES[1]
+    return lx.uncommented()
 
 
 REFUSE_TAG = "this machine's refuseScripts"   # in the label refuse_script_named() gives
@@ -4450,7 +4599,7 @@ def unproven(label, what, hint=SEPARATE):
 
 def is_gh(tok, ctx):
     """gh under its own name, or under a name the same command gave it (ln -s /usr/bin/gh g; cp gh hub)."""
-    base = os.path.basename(tok)
+    base = tok[tok.rfind('/') + 1:]   # its basename: asked of every word of every reading
     return base == 'gh' or (base != '' and base in ctx.get('ghs', ()))
 
 
@@ -4484,6 +4633,20 @@ def which(name, ctx):
         _WHICH[key] = next((p for p in (os.path.join(d, name) for d in key[1].split(':') if d)
                             if os.path.isfile(p) and os.access(p, os.X_OK)), None)
     return _WHICH[key]
+
+
+def known_by_file(tok, ctx):
+    """'gh', or agent_kind()'s answer, when a command word runs a program that a rule knows although its name does not
+    say so: a link to it or a copy of it, in any PATH folder or at a path; else None. Every other program is known by
+    its name alone. The one place that answers this for gh: segment_reason() reads such a word as gh, and a message
+    (plain_word) holds none, so a message is never judged by less than the command it is. A new rule that goes by a
+    command word's file belongs here."""
+    if hidden(tok):
+        return None
+    bare = which(tok, ctx) if '/' not in tok else None
+    if any(gh_file(p, ctx) for p in [q for q, _ in cmd_files(tok, ctx, False)] + ([bare] if bare else [])):
+        return 'gh'   # renamed or linked earlier
+    return agent_kind(tok, ctx)
 
 
 def is_self(path, ctx):
@@ -5277,8 +5440,10 @@ def path_script(tok, ctx):
 
 def cmd_files(tok, ctx, via_shell):
     """[(file, folder)]: the script files a command word may run, one per folder the command may run in."""
-    out = []
-    for d in folders(ctx):
+    out, dirs = [], folders(ctx)
+    if not via_shell and '/' not in tok or tok.startswith('/'):   # found on PATH, or a full path: the same file
+        dirs = dirs[:1]                                           # from every folder (a script may cd 100 times)
+    for d in dirs:
         p = resolve_cmd(tok, dict(ctx, cwd=d), via_shell)
         if p and os.path.isfile(p) and all(p != q for q, _ in out):
             out.append((p, d))
@@ -6594,7 +6759,8 @@ def each_file_reason(files, stop, runs, ctx, loose, who, cwd_of=None, spell=Fals
     for p in files:
         c = dict(ctx, stdin=None, cmd={}, leak=False, targets=())
         if cwd_of:
-            c.update(cwd=os.path.dirname(p), cwds=[os.path.dirname(p)])
+            # its own store of messages: what a word names there is another file (plain_word)
+            c.update(cwd=os.path.dirname(p), cwds=[os.path.dirname(p)], messages={})
         for q in spellings(p, c) if spell else [p]:
             toks = runs(q)
             r = not syntax_only(toks) and segment_reason(toks, c, loose)
@@ -6634,6 +6800,147 @@ def find_exec_reason(args, ctx, loose):
         if r:
             return r
     return None
+
+
+def reading_state(ctx):
+    """What the reading of a text may change for what is read after it: the flow, the late reasons and the notes in
+    MARKS (these only grow, so their sizes tell; the sets in GLOB_BY_NAME too), and how many files were read as scripts
+    (the first reading of one changes the flow, the next ones take the kept answer). flow['unknown'] is not in it: no
+    rule reads it before the whole command is read (flow_reason), and read_kept() sets it as the reading did."""
+    return {k: v for k, v in ctx['flow'].items() if k != 'unknown'}, len(ctx.get('late', ())), \
+        len(ctx['memo'].get(SCRIPTS, ())), [len(m) for m in MARKS], sum(len(words) for words in GLOB_BY_NAME.values())
+
+
+def read_kept(text, ctx):
+    """decide_text(), read once where the same text comes again for the same command (ctx 'reads'). Passed without
+    reading it again only when an earlier reading, of the same text in an equal ctx and from the same state
+    (reading_state), passed it and changed nothing but flow['unknown']: this one would do the same."""
+    kept, flow = ctx['reads'], ctx['flow']
+    before = {k: v for k, v in ctx.items() if k not in STORES}   # a copy: decide_text adds to the ctx it gets
+    state = reading_state(ctx)
+    got = kept.get(text)
+    if got and got[1] == state and got[0] == before:
+        flow.update(got[2])
+        return None
+    was = {'unknown': flow.pop('unknown')} if 'unknown' in flow else {}
+    r = decide_text(text, ctx)
+    said = {'unknown': flow['unknown']} if 'unknown' in flow else {}
+    flow.update(said or was)
+    if not r and reading_state(ctx) == state:
+        kept[text] = (before, state, said)
+    return r
+
+
+# A message: words, and ; & ( ) and line breaks between its commands. No quote, $, `, \\, |, <, >, =, #, !, glob or {}
+MESSAGE = re.compile(rf'[\w{HID}{WILD} .,:/@+;&()\n-]*')
+MESSAGE_CUT = re.compile(r'[;&()\n]+')
+# what may be no such cut: ;; and ;& (case), a ( that no blank, ; or & goes before, one in another, an empty or an
+# open one, a ) without its (
+MESSAGE_ODD = re.compile(r';\s*[;&]|&\s*;|[^\s;&]\(|\([^()]*(?:\(|\Z)|\(\s*\)|\A[^(]*\)|\)[^(]*\)')
+MESSAGE_CUE = re.compile('|'.join([CRASH_RE.pattern, LOOSE_RE.pattern, GQL_RE.pattern, *CUES,
+                                   *map(re.escape, AGENT_PKGS)]), re.I)   # claude@1.0, @Openai/codex@latest too
+
+
+WHOLE = None   # ends a command that counts as a whole, so that one of two words is no pair
+
+
+def message_pairs(text, ctx):
+    """What the answer for a message depends on (`say "part 3 ($rel): empty; run status again"`: text a command may
+    run as shell, most often none), or None for any other text: a list with, for each of its commands, the command
+    word with each word behind it, one by one, or the command as a whole (below). None unless
+      - the text is no more than words and ; & ( ) and line breaks between them (MESSAGE), and no word holds a word of
+        a guarded token (named() needs one of CUES), nor gh, an HTTP client, claude, codex or GraphQL (MESSAGE_CUE): a
+        rule may look for those in the whole text, so also with words of two commands. Each of them has a part that is
+        one word, so it is asked word by word (plain_word)
+      - every command word can run nothing (runs_nothing): it sets no name, folder, function or file name for the
+        commands after it, and nothing behind it is read as a command or a flag's value. Where it is hidden, or also
+        the name of a function in the text around it (`say "$unit is down; go on"` next to `go() { .. }`), the command
+        counts as a whole: it passes only as it was read, its words are not mixed
+      - no word is one the guard reads on from (runner_at), runs gh or an agent under another name (known_by_file), or
+        names a file that is there (plain_word)
+      - the text stands in a script, not in the command an agent types: there built_reason() also asks what all the
+        words of a call together make of a function (`run $a $b`).
+    A command word that runs nothing is judged by itself, and each word behind it by itself (launcher_gate: is it a
+    runner, does it name a script): so a message of pairs that each passed before passes."""
+    if not ctx['depth'] or ctx.get('written_at') != (ctx['depth'], ctx.get('nest')) or not ctx.get('wrote_any') or \
+            not MESSAGE.fullmatch(text) or (';' in text or '(' in text or ')' in text) and MESSAGE_ODD.search(text):
+        return None
+    out, seen = [], ctx['messages'].setdefault('commands', {})
+    for x in MESSAGE_CUT.split(text):
+        if x not in seen:
+            toks = x.split()
+            if not all(plain_word(t, ctx) for t in toks) or toks and not hidden(toks[0]) and \
+                    not runs_nothing(toks[0], ctx) or head(toks[:1]) != (0 if toks else None, frozenset()):
+                seen[x] = None
+            elif toks and (hidden(toks[0]) or toks[0] in ctx.get('funcs', ())):
+                seen[x] = [tuple(toks) + (WHOLE,)]
+            else:
+                seen[x] = [(toks[0], t) for t in toks]
+        if seen[x] is None:
+            return None
+        if seen[x]:
+            out.append(seen[x])
+    return out
+
+
+def runs_nothing(tok, ctx):
+    """Whether a command word of a message, a plain_word(), can run nothing: PATH has no program of that name, it is no
+    alias of the text around it, no builtin or keyword of the shell, and no rule knows it by name (KEYED_WORDS,
+    INTERPRETERS, CRASH_SHELL), in any case: some rules ask in lower case (package_agent: `NPX x`). A function of the
+    text around it is message_pairs()'s to tell apart."""
+    low = os.path.basename(tok).lower()
+    return not (low in KEYED_WORDS or INTERPRETERS.match(low) or CRASH_SHELL.match(low) or
+                tok in ctx.get('aliases', {}) or '/' not in tok and which(tok, ctx))
+
+
+def plain_word(tok, ctx):
+    """Whether a word of a message is no more than a word: nothing a rule looks for (MESSAGE_CUE), no runner, shell,
+    interpreter, gh or agent, also not under another name on PATH (known_by_file), and no file or folder of that name
+    from any folder the command may run in, nor a command of that name in a PATH folder under $HOME (cmd_files)."""
+    # kept for a whole text: its folders, functions, names of gh and PATH are one. What changes one of them for a part
+    # of a text gives that part its own 'messages' (decide_text, each_file_reason)
+    seen = ctx['messages'].setdefault('words', {})
+    if tok not in seen:
+        base = os.path.basename(tok)
+        known = MESSAGE_CUE.search(tok) or runner_at([tok], 0) is not None or is_gh(tok, ctx) or \
+            known_by_file(tok, ctx) or CRASH_SHELL.match(base)
+        seen[tok] = not known and (hidden(tok) or not cmd_files(tok, ctx, False) and not any(
+            os.path.lexists(resolve_path(tok, d)) for d in folders(ctx)))
+    return seen[tok]
+
+
+STORES = {'reads', 'messages'}   # where passed texts are kept: in no copy of a ctx kept there (it would hold itself)
+# what decide_text() sets anew for each command of the text it reads: the outer command's counts for none of them
+PER_COMMAND = STORES | {'cmd', 'stdin', 'writes', 'leak', 'targets', 'feeds_code', 'feeds_script', 'quiet', 'pipe_from'}
+
+
+def read_once(text, ctx):
+    """decide_text() of a text a command runs or may run (ssh's words, a message). The readings of one command share
+    most of it: `ssh "$user@$host" "cd $dir"` has one reading per user, host and dir and as many texts as dirs, so a
+    text is read once (read_kept). `say "$unit is up on $port; keep $n"` has a text for each unit, port and n: such a
+    message passes unread when all its answer depends on (message_pairs) was in messages that a full reading passed,
+    of commands of the same text, in an equal ctx (PER_COMMAND aside) and from the same state, without a change but
+    flow['unknown'] (set here as the reading of a message with the same command words set it). With one new word the
+    whole text is read. A refusal always comes from reading the whole text."""
+    if ctx.get('reads') is None:
+        return decide_text(text, ctx)
+    pairs = message_pairs(text, ctx)
+    if not pairs:
+        return read_kept(text, ctx)
+    flow, state, heads = ctx['flow'], reading_state(ctx), tuple(c[0][0] for c in pairs)
+    before = {k: v for k, v in ctx.items() if k not in PER_COMMAND}
+    key = tuple(bool(ctx.get(k)) for k in ('guess', 'nogate', 'built_args', 'cwd_lost', 'proven'))
+    got = ctx['messages'].get(key)
+    if got is None or got[1] != state or got[0] != before:
+        got = ctx['messages'][key] = (before, state, set(), {})
+    if heads in got[3] and all(x in got[2] for c in pairs for x in c):
+        flow.update(got[3][heads])
+        return None
+    r = read_kept(text, ctx)
+    if not r and text in ctx['reads'] and reading_state(ctx) == state:   # kept: it changed nothing
+        got[2].update(x for c in pairs for x in c)
+        got[3][heads] = ctx['reads'][text][2]
+    return r
 
 
 def segment_reason(toks, ctx, loose):
@@ -6754,10 +7061,10 @@ def segment_reason(toks, ctx, loose):
     guesses |= {t.replace('\\n', '\n') for t in guesses}
     inner = dict(ctx, nogate=True) if lost and not loose else ctx   # the gate below speaks for the whole command
     for text in dict.fromkeys(texts):
-        r = text and decide_text(text, dict(inner, guess=text in guesses or inner.get('guess'),
-                                            me=None if text in foreign else inner.get('me'),
-                                            file_text_nest=inner.get('nest', 0) + 1 if text in foreign else
-                                            inner.get('file_text_nest')))
+        r = text and read_once(text, dict(inner, guess=text in guesses or inner.get('guess'),
+                                          me=None if text in foreign else inner.get('me'),
+                                          file_text_nest=inner.get('nest', 0) + 1 if text in foreign else
+                                          inner.get('file_text_nest')))
         if r and lost and not loose and text in toks[h + 1:]:   # -m/--what/-p text of a tool the guard does not know
             what = r[len(PREFIX):] if r.startswith(PREFIX) else r
             return PREFIX + (f'an argument of `{redact(word)}`, a tool the guard does not know, is text that reads as '
@@ -6932,9 +7239,8 @@ def segment_reason(toks, ctx, loose):
     files = cmd_files(toks[h], ctx, False)
     if any(is_self(p, ctx) for p, _ in files):
         return None
-    bare = '/' not in toks[h] and which(toks[h], ctx)
-    if any(gh_file(p, ctx) for p in [q for q, _ in files] + ([bare] if bare else [])):
-        return gh_reason(args, ctx, sure=True) or gh_gate(args, ctx, own)   # gh, renamed or linked earlier
+    if known_by_file(toks[h], ctx) == 'gh':
+        return gh_reason(args, ctx, sure=True) or gh_gate(args, ctx, own)
     read = False
     for p, d in files:
         f = facts(p, ctx)
@@ -8047,6 +8353,8 @@ PLUS_PLAIN = re.compile(r'[A-Za-z_]\w*(?:\[\d+\])?\+=')
 # it reads, emptied by decide(); a name in it is never a plain `+=` (plus_plain). ELEMENT_NAMES: arrays the text sets
 # an element of, whose plain `a+=` is not counted plain either (an element `a[0]+=` still is).
 TYPED_NAMES, ELEMENT_NAMES = set(), set()
+# every note the reading of one text leaves for the texts after it; decide() empties them
+MARKS = (GLOBBED, GLOBSTAR, GLOB_VALUES, GLOB_NAMES, GLOB_OVER, GLOB_BY_NAME, TYPED_NAMES, ELEMENT_NAMES)
 TYPED_DECL = re.compile(r'\b(?:declare|typeset|local)\b([^;&|\n)}]*)')
 
 
@@ -9339,10 +9647,16 @@ def positional_readings(runs, env):
     written-out stand-in (POS): what a script's commands are when the words it gets are written out."""
     vals = {n: [(f, pos_lit(v)) for f, v in vs] for n, vs in env['vals'].items()}
     env2 = dict(env, vals=vals) if vals != env['vals'] else None
-    out = []
+    out, same = [], {}   # same: by name, whether it reads the same with the stand-ins (readings() asks no more)
     for cmd, variants in runs:
         words = [pos_lit(w) for w in cmd['words']]
-        uses = words != cmd['words'] or (env2 and any(p[0] == 'V' for w in words for p in w))
+        uses = words != cmd['words']
+        for name in {p[1] for w in words for p in w if p[0] == 'V'} if env2 and not uses else ():
+            for n in (name, 'IFS'):
+                if n not in same:
+                    same[n] = var_texts(n, env) == var_texts(n, env2)
+                uses = uses or not same[n]
+        uses = uses or env2 and file_sub(cmd, env)
         out.append(readings(dict(cmd, words=words), env2 or env) if uses else variants)
     return out
 
@@ -9366,6 +9680,12 @@ def bind_pos(toks, args):
             continue
         out.append(POS.sub(lambda m: HID if m.group(1)[0] in '@*' else ''.join(picked(m.group(1))), t))
     return out
+
+
+def takes_words(toks):
+    """Whether bind_pos() gives other words for other calls: "$1", or "$@" as a word of its own. Inside a word "$*" is
+    hidden text whatever the call (`die() { say "error: $*"; }`)."""
+    return any(m.group(1)[0] not in '@*' or m.group() == t for t in toks for m in POS.finditer(t))
 
 
 ASSIGNS = re.compile(r'[A-Za-z_]\w*(?:\[[^\]]*\]|' + HID + r')?\+?=')
@@ -9411,12 +9731,14 @@ def body_at(text, at):
     return rest
 
 
-def func_body(name, texts):
-    """The text of the last definition of the shell function name in texts, or None."""
+def func_body(name, texts, kept):
+    """The text of the last definition of the shell function name in texts, or None. kept: where each function of a
+    text is last defined, by text (a long script has a hundred functions: it is looked through once, not for each)."""
     for text in reversed(texts):
-        ms = [m for m in FUNC_RE.finditer(text) if (m.group(1) or m.group(2)) == name]
-        if ms:
-            return body_at(text, ms[-1].end())
+        if text not in kept:
+            kept[text] = {m.group(1) or m.group(2): m.end() for m in FUNC_RE.finditer(text)}
+        if name in kept[text]:
+            return body_at(text, kept[text][name])
     return None
 
 
@@ -9438,16 +9760,37 @@ def call_reason(toks, env, ctx, texts, cue, stack=()):
     functions it calls; also, when the text has rule 2's cue, a function that runs its words as shell text (`eval
     "$2"`, `bash -c "$1"`: runs_as_shell). The function is read with the words of this call; one that calls itself
     (or `command gh` in a function named gh) is read once. The answer is kept per call (its words, the texts, the
-    cue, the functions it is called through and the names gh has): a function called again with the same words is not
-    read again, so the cost grows with the different calls, not with calls times depth (#1094)."""
+    cue, the names gh has, and the functions it is called through where they matter): a function called again with the
+    same words is not read again, so the cost grows with the different calls, not with calls times depth (#1094)."""
     h, _ = head(toks)
-    if h is None or hidden(toks[h]) or toks[h] in stack or not any(hidden(t) for t in toks[h + 1:]):
+    if h is None or hidden(toks[h]) or not any(hidden(t) for t in toks[h + 1:]):
         return None
-    memo = ctx.setdefault('fn_calls', {})
-    key = (tuple(toks), texts, cue, stack, frozenset(ctx.get('ghs', ())))
-    if key not in memo:
-        memo[key] = call_reason_now(toks, h, env, ctx, texts, cue, stack)
-    return memo[key]
+    # seen: for each call being read, the names its answer depends on (is one of them a function it is called
+    # through?) and how many functions deep the calls in it go
+    memo, seen = ctx.setdefault('fn_calls', {}), ctx.setdefault('fn_seen', [])
+    if toks[h] in stack:
+        seen[-1][0].add(toks[h])
+        return None
+    # a function that takes no word of its call (die() { say "error: $*"; }) has one answer for all its calls
+    body = ctx.get('fn_bodies', {}).get((toks[h], texts))
+    words = tuple(toks) if body is None or any([uses for _, uses in body]) else toks[h]
+    key = (words, texts, cue, frozenset(ctx.get('ghs', ())))
+    got = memo.get(key)   # it passed when called through other functions: so it does through these, when none of
+    if not got or got[1] & set(stack) or len(stack) + got[2] > 8:   # them is a name it looked for, and 8 are enough
+        got = memo.get(key + (stack,))
+    if not got:
+        seen.append([{toks[h]}, 0])
+        try:
+            r = call_reason_now(toks, h, env, ctx, texts, cue, stack)
+        finally:
+            names, deep = seen.pop()
+        got = memo[key + (stack,)] = (r, frozenset(names), deep + 1 if ctx['fn_bodies'][toks[h], texts] else 0)
+        if not r and not names & set(stack):
+            memo[key] = got
+    if seen:
+        seen[-1][0].update(got[1])
+        seen[-1][1] = max(seen[-1][1], got[2])
+    return got[0]
 
 
 def call_reason_now(toks, h, env, ctx, texts, cue, stack):
@@ -9455,32 +9798,36 @@ def call_reason_now(toks, h, env, ctx, texts, cue, stack):
     bodies = ctx.setdefault('fn_bodies', {})
     key = (toks[h], texts)
     if key not in bodies:
-        text = func_body(toks[h], texts)
+        text = func_body(toks[h], texts, ctx.setdefault('fn_ends', {}))
         bodies[key] = []
         if text:
             cmds, _, taint, _ = parse(text, ctx.get('me'))
             runs = [(c, readings(c, env)) for c in cmds if not c.get('pat') and not c.get('array')]
-            bodies[key] = [t for v in positional_readings(runs, env) for t in v if t]
+            bodies[key] = [(t, takes_words(t)) for v in positional_readings(runs, env) for t in v if t]
     if not bodies[key]:
         return None
     if len(stack) >= 8:   # functions calling functions this deep: fail closed
         return reason(f'a call of the shell function `{toks[h]}` with words made at run time, through more '
                       'functions than the guard follows', WORDS_HINT)
+    passed = ctx.setdefault('fn_passed', set())   # the commands of a body that are the same for every call
     args, shifts = toks[h + 1:], {0}   # after `shift N` the words start N later, or not (a shift in an if): both
-    for body in bodies[key]:
+    for body, uses in bodies[key]:   # uses: what it is depends on the words of the call
         b = head(body)[0]
         if b is not None and body[b] == 'shift':
             n = body[b + 1] if len(body) > b + 1 else '1'
             steps = [int(n)] if n.isdigit() else range(1, len(args) + 1)
             shifts |= {o + d for o in shifts for d in steps if o + d <= len(args)}
             continue
-        for bound in (bind_pos(body, args[o:]) for o in sorted(shifts)):
-            if words_reason(bound, ctx) or (cue and runs_as_shell(bound)) or \
+        for bound in (bind_pos(body, args[o:]) for o in sorted(shifts)) if uses else (bind_pos(body, ()),):
+            own = None if uses else (tuple(bound), bool(cue), frozenset(ctx.get('ghs', ())))
+            if own not in passed and (words_reason(bound, ctx) or (cue and runs_as_shell(bound))) or \
                     call_reason(bound, env, ctx, texts, cue, stack + (toks[h],)):
                 return reason(f'a call of the shell function `{toks[h]}` with words made at run time, where the '
                               'function puts its words ("$@", $1) in the place of gh\'s subcommand or of the '
                               'program it runs, or runs them as shell text, so the guard cannot read which command '
                               'runs', WORDS_HINT)
+            if own:
+                passed.add(own)
     return None
 
 
@@ -9990,7 +10337,7 @@ def decide_text(text, ctx, scan_raw=True):
     # ( .. ) it is in (lost_shells: a subshell's cd ends with it), or between a `pushd` and the `popd` that undoes
     # it (pushed, in text order; one never popped holds for the whole text). A cd inside $(..) moves only that shell.
     cwd_lost, lost_shells, pushed, in_push = ctx.get('cwd_lost', False), set(), [], {}
-    every = cwds[-1]   # the folder after every `cd` so far worked
+    every, over = cwds[-1], False   # the folder after every `cd` so far worked; over: past the 16 folders
     for cmd, (toks, *_) in ((c, r) for c, r in runs if r[0]):
         h, _ = head(toks)
         if h is not None and toks[h] in ('pushd', 'popd') and not cmd.get('sub') and not cmd.get('shells'):
@@ -10024,8 +10371,9 @@ def decide_text(text, ctx, scan_raw=True):
             else:
                 lost = True
                 cwds += [every] if to and not hidden(to[0]) and every not in cwds else []   # past 16: one per cd
-                r = to and not hidden(to[0]) and stopped(text, 'more than 16 folders to follow (cd)', flow,
-                                                         'Run it as smaller commands.')
+                r = to and not hidden(to[0]) and not over and stopped(
+                    text, 'more than 16 folders to follow (cd)', flow, 'Run it as smaller commands.')
+                over = over or bool(to) and not hidden(to[0])   # the whole text was looked through: once is enough
                 if r:
                     return r
     cfg_hidden, closed = ctx.get('cfg_hidden', False), dict(env, open=False)
@@ -10041,10 +10389,11 @@ def decide_text(text, ctx, scan_raw=True):
             return True
         if cmd.get('sub'):   # $(..) in a subshell or between pushd and popd: it may run there
             return bool(lost_shells) or any(in_push.values())
-        return any(cmd.get('shells', ())[:len(sh)] == sh for sh in lost_shells)
+        shells = cmd.get('shells', ())   # in a ( .. ) of lost_shells, however deep
+        return any(shells[:k] in lost_shells for k in range(1, len(shells) + 1))
 
     c = dict(ctx, raw=plain if scan_raw else ctx.get('raw', text), scan_raw=scan_raw, nest=nest + 1, funcs=funcs,
-             aliases=aliases, cfg=cfg, cfg_hidden=cfg_hidden, cwds=cwds, cwd_lost=cwd_lost)
+             aliases=aliases, cfg=cfg, cfg_hidden=cfg_hidden, cwds=cwds, cwd_lost=cwd_lost, messages={})   # read_once
     gh_set = list(ctx.get('gh_set', ()))
     for cmd, variants in runs:
         for toks in variants:
@@ -10179,7 +10528,7 @@ def decide_text(text, ctx, scan_raw=True):
         feeds = feeds_at[k] or (cmd.get('sub') and sub_runs)
         c['pipe_from'] = (cmd, runs[piped_from[k]][1]) if k in piped_from else None   # the stage piping into it
         cc = dict(c, stdin=stdin_of(cmd, env, c), writes=how, cmd=cmd, leak=leaks[k], targets=tgts[k], feeds_code=feeds,
-                  cwd_lost=lost_at(cmd),
+                  cwd_lost=lost_at(cmd), reads={},   # reads: read_once, for the readings of this one command
                   feeds_script='' if how else outs[k], quiet=quiet[k] and not feeds,
                   built_args=c.get('built_args') or any(hidden(t) for toks in variants if toks
                                                         for h in [head(toks)[0]] if h is not None
@@ -10201,8 +10550,8 @@ def decide(cmd, cwd, env, budget=None, use_id=None, saves=None):
     (cache_save catches it) must not leave the marker's reads with no time limit."""
     if not cmd or (QUICK and quick_pass(cmd) and not quick_shadowed(cmd, cwd, env)):
         return None
-    for marks in (GLOBBED, GLOBSTAR, GLOB_VALUES, GLOB_NAMES, GLOB_OVER, GLOB_BY_NAME, TYPED_NAMES, ELEMENT_NAMES):   # which glob made which
-        marks.clear()                                                                     # word: this command's only
+    for marks in MARKS:   # which glob made which word: this command's only
+        marks.clear()
     ctx = {'cwd': cwd or os.getcwd(), 'env': env, 'depth': 0, 'raw': cmd, 'all': cmd, 'memo': {}, 'flow': {},
            'stop_at': None if budget is None else time.monotonic() + budget, 'cache': {}, 'late': [],
            'listings': {}, 'names': {}}   # folder listings and name_files answers, for this command only
@@ -10340,6 +10689,19 @@ CRASH_RUNNERS = WRAPPERS | SHELLS | LOGIN_RUNNERS | {
     'expect', 'vi', 'vim', 'nvim', 'view', 'ex', 'emacs', 'less', 'more', 'man', 'Rscript', 'julia'} | LAUNCHERS
 # any sh or csh family name (rbash, mksh, tcsh ..), also after a link is resolved
 CRASH_SHELL = re.compile(r'^r?(?:ba|z|k|mk|lk|ok|pdk|da|a|ya|po|tc|c|fi)?sh[\d.]*$')
+
+
+# the command words the shell or some rule knows by name, in lower case (runs_nothing)
+KEYED_WORDS = frozenset(w.lower() for w in set().union(
+    KNOWN_WORDS, CRASH_RUNNERS, CRASH_KEYWORDS, RUNNERS, SETTERS, TAINTERS, NAME_SETTING, EXPORTERS, RESERVED, OPENERS,
+    CLOSERS, AWKS, TEXT_ARGS, WRITERS, COPIERS, FILE_WRITERS, CREATORS, COMPRESSORS, PAGERS, PKG_RUNNERS, NET_CLIENTS,
+    LOGIN_RUNNERS, UNPACKERS, AGENT_PKGS, {'link', 'gh-as', 'uv', 'openssl'},
+    # every builtin and keyword of bash 5.2 (compgen -b; compgen -k)
+    '''! . : [ [[ ]] alias bg bind break builtin caller case cd command compgen complete compopt continue coproc declare
+    dirs disown do done echo elif else enable esac eval exec exit export false fc fg fi for function getopts hash help
+    history if in jobs kill let local logout mapfile popd printf pushd pwd read readarray readonly return select set shift
+    shopt source suspend test then time times trap true type typeset ulimit umask unalias unset until wait while { }
+    '''.split()))
 
 
 def crash_runner(word):
