@@ -31,7 +31,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
                        "readOnlyCommands": ["cat", "head", "tail", "sed", "grep", "ls", ...]},
     "ruleGuard":      {"off": [], "upstreamRepos": ["upstream-owner/repo"], "t3Names": ["t3"],
                        "t3Binaries": ["/opt/t3/bin/t3"], "issueLabels": {"owner/name": ["type:", "size:"]},
-                       "issueDuplicates": ["owner/name"],
+                       "issueDuplicates": ["owner/name"], "directMergeRepos": ["owner/name"],
                        "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...],
                        "testJobs": false, "testKind": "test", "testMb": 768,
                        "testCommands": [{"words": ["vitest"]}, {"words": ["python3", "-m", "pytest"]}, ...]}
@@ -274,6 +274,7 @@ SPEC = {
         't3Binaries': (list, [], _paths),
         'issueLabels': (dict, {}, _issue_labels),
         'issueDuplicates': (list, [], _exact_repos),
+        'directMergeRepos': (list, [], _exact_repos),
         'heavyCommands': (list, HEAVY_COMMANDS, None),
         'testJobs': (bool, False, None),
         'testCommands': (list, TEST_COMMANDS, None),
