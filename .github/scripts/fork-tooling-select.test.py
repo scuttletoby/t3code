@@ -141,9 +141,9 @@ class Fixture(unittest.TestCase):
         git(self.root, 'add', '-A')
         git(self.root, 'commit', '-q', '-m', 'more')
 
-    def labels(self, names):
+    def labels(self, names, auto_merge=None):
         with open(self.event, 'w') as f:
-            json.dump({'pull_request': {'labels': [{'name': n} for n in names]}}, f)
+            json.dump({'pull_request': {'labels': [{'name': n} for n in names], 'auto_merge': auto_merge}}, f)
 
     def run_select(self, changed, event='pull_request', base='main', default='main', switch='', changed_file=True):
         out = os.path.join(self.tmp, 'out')
@@ -201,6 +201,11 @@ class EveryTestRuns(Fixture):
         self.runs_all('fork:merge-ready', changed=['fork-kit/alpha/lib/a.py'])
         self.labels(['docs', 'fork:merge-blocked'])
         self.picks(['fork-kit/alpha/lib/a.py'], ['fork-kit/alpha/tests/a.test.py'])
+
+    def test_an_armed_auto_merge(self):
+        # GitHub keeps it on after a push and merges the new head on this run's green.
+        self.labels([], auto_merge={'merge_method': 'squash'})
+        self.runs_all('auto-merge is on', changed=['fork-kit/alpha/lib/a.py'])
 
     def test_an_event_without_labels_it_can_read(self):
         with open(self.event, 'w') as f:

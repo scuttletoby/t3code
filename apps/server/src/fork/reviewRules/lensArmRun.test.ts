@@ -87,6 +87,9 @@ interface Fake {
   /** The head check's runs on each head. */
   runs: Map<string, HeadCheckRun[]>;
   runsReadFails: boolean;
+  /** The fork-ci-result runs on the head, each with its `tooling tests` notice (null: it posted none). */
+  ciRuns: Array<{ run: HeadCheckRun; scope: string | null }>;
+  notesReadFail: boolean;
   /** The head after the runs are read (a push lands before the re-run). */
   headAfterRunsRead: string | null;
   /**
@@ -167,6 +170,8 @@ function fake(over: Partial<Fake> = {}): { fake: Fake; world: LensArmWorld } {
     merged: [],
     runs: new Map(),
     runsReadFails: false,
+    ciRuns: [],
+    notesReadFail: false,
     headAfterRunsRead: null,
     workflowRuns: new Map(),
     rerunAnswer: { type: "rerun" },
@@ -281,11 +286,21 @@ function fake(over: Partial<Fake> = {}): { fake: Fake; world: LensArmWorld } {
       Effect.gen(function* () {
         yield* read("checkRuns");
         if (f.runsReadFails) return yield* new LensReadError({ message: "gh timed out" });
+        if (name === "fork-ci-result") return f.ciRuns.map(({ run }) => run);
         assert.strictEqual(name, "head_check");
         const runs = [...(f.runs.get(sha) ?? [])];
         if (f.headAfterRunsRead !== null) f.head = f.headAfterRunsRead;
         return runs;
       }),
+    checkRunNotes: (id) =>
+      f.notesReadFail
+        ? Effect.fail(new LensReadError({ message: "gh timed out" }))
+        : Effect.sync(() => [
+            { title: "tested main", message: A },
+            ...f.ciRuns.flatMap(({ run, scope }) =>
+              run.id === id && scope !== null ? [{ title: "tooling tests", message: scope }] : [],
+            ),
+          ]),
     workflowRunsOn: (sha) =>
       Effect.gen(function* () {
         yield* read("workflowRuns");
@@ -779,6 +794,100 @@ describe("lens_arm's run (review rules T5 part 2)", () => {
       }
     }),
   );
+
+  describe("the config requires fork-ci-result", () => {
+    const config = configOf({ required_checks: ["fork-ci-result", "head_check"] });
+    const ciRun = (id: number, scope: string | null, over: Partial<HeadCheckRun> = {}) => ({
+      scope,
+      run: {
+        id,
+        status: "completed",
+        conclusion: "success",
+        app: "github-actions",
+        suite: null,
+        workflowRun: null,
+        job: null,
+        url: null,
+        startedAt: null,
+        ...over,
+      },
+    });
+
+    it.effect("only a full run's green check arms; a refusal posts nothing", () =>
+      Effect.gen(function* () {
+        const red = { conclusion: "failure" };
+        const going = { status: "in_progress", conclusion: null };
+        const START = `-f ref=${A} -f head=true`;
+        const rows: Array<[string, Fake["ciRuns"], ReadonlyArray<string> | null]> = [
+          ["a partial run", [ciRun(1, "chosen")], ["ran only some tooling tests", START]],
+          ["a green from before the notice", [ciRun(1, null)], ["no `tooling tests`", START]],
+          ["no run yet", [], ["has no fork-ci-result run", START]],
+          ["a full run after a partial one", [ciRun(1, "chosen"), ciRun(2, "all")], null],
+          [
+            "a partial run that ended after the full one",
+            [ciRun(1, "all"), ciRun(2, "chosen")],
+            null,
+          ],
+          ["a red run after the full one", [ciRun(1, "all"), ciRun(2, null, red)], ["is failure"]],
+          [
+            "still going, listed first",
+            [ciRun(2, null, going), ciRun(1, "all")],
+            ["is in_progress"],
+          ],
+          ["another App's green", [ciRun(1, "all", { app: "other" })], ["not by GitHub Actions"]],
+        ];
+        for (const [name, ciRuns, says] of rows) {
+          const { fake: f, world } = fake({ config, ciRuns, posts: [lens("code", B)] });
+          const result = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+          if (says === null) {
+            assert.strictEqual(result.state, "armed", `${name}: ${result.next}`);
+            assert.lengthOf(f.merged, 1, name);
+            continue;
+          }
+          assert.deepStrictEqual([result.state, result.code], ["refused", "fullRun"], name);
+          for (const text of says) assert.include(result.next, text, name);
+          assert.deepStrictEqual([f.posted, f.merged], [[], []], name);
+        }
+      }),
+    );
+
+    it.effect("its runs or notices cannot be read: nothing posted or armed", () =>
+      Effect.gen(function* () {
+        for (const broken of [{ runsReadFails: true }, { notesReadFail: true }]) {
+          const { fake: f, world } = fake({
+            config,
+            ciRuns: [ciRun(1, "all")],
+            posts: [lens("code", B)],
+            ...broken,
+          });
+          const result = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+          assert.strictEqual(result.state, "failed", result.next);
+          assert.deepStrictEqual([f.posted, f.merged], [[], []]);
+        }
+      }),
+    );
+
+    it.effect("a partial run keeps T3's earlier override, so a later call can arm from it", () =>
+      Effect.gen(function* () {
+        const { fake: f, world } = fake({
+          config,
+          ciRuns: [ciRun(1, "all")],
+          posts: [lens("code", B)],
+          merge: { type: "refused", reason: "try later" },
+        });
+        yield* runLensArm(world, { pr: 7, why: "typo fix" });
+        assert.lengthOf(f.posted, 1);
+        f.merge = { type: "on" };
+        f.ciRuns = [ciRun(2, "chosen")];
+        const partial = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+        assert.deepStrictEqual([partial.code, f.hidden], ["fullRun", []], partial.next);
+        f.ciRuns.push(ciRun(3, "all"));
+        const full = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+        assert.strictEqual(full.state, "armed", full.next);
+        assert.lengthOf(f.posted, 1);
+      }),
+    );
+  });
 
   it.effect("the record of T3's overrides cannot be read: refused, saying what a person does", () =>
     Effect.gen(function* () {

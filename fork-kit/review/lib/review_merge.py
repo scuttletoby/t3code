@@ -16,12 +16,13 @@ pull request's worktree that changes that code, or from a stale checkout, it jud
 Fail closed: the merge runs only after a pass. Anything else holds the pull request and says why: GitHub or git cannot
 be read, the pull request is not open, a draft, into another branch or at another head than the caller named, the
 running code is not the base tip's, the config at the base tip is missing or the gate refuses it, the path rules cannot
-judge the change, a required lens has not read the head, a finding or round is open, the head or the base tip moved
-between the judgement and the merge call. A hold also turns GitHub's auto-merge off when it is on (or when GitHub does
-not say), since an armed auto-merge would merge the held head once CI is green. The merge itself is pinned to the
-judged head (`gh pr merge --match-head-commit`), so a push after the judgement is refused by GitHub, and it is no
-auto-merge: GitHub's required checks must already pass, or GitHub refuses and the pull request is held. A merge call
-that fails or times out is checked against GitHub again: a pull request GitHub merged at the judged head is merged.
+judge the change, a required lens has not read the head, a finding or round is open, the head's green fork-ci-result is
+not from a full run (full_run_problem), the head or the base tip moved between the judgement and the merge call. A hold
+also turns GitHub's auto-merge off when it is on (or when GitHub does not say), since an armed auto-merge would merge
+the held head once CI is green. The merge itself is pinned to the judged head (`gh pr merge --match-head-commit`), so a
+push after the judgement is refused by GitHub, and it is no auto-merge: GitHub's required checks must already pass, or
+GitHub refuses and the pull request is held. A merge call that fails or times out is checked against GitHub again: a
+pull request GitHub merged at the judged head is merged.
 
 Exit codes: 0 merged (with --dry-run: would merge; also a pull request already merged at the head asked for), 1 held,
 2 a bad call (review_kit.Problem).
@@ -47,6 +48,11 @@ GH_TIMEOUT = 120   # seconds for one gh call: a hung gh holds the pull request i
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 # The code that judges: this command, the kit it is part of, and the gate code they import. It must be the base tip's.
 CODE_DIRS = ('fork-kit/review/lib', 'fork-ci/actions/head-check', 'fork-ci/actions/pr-queue')
+
+# A pull request's own run may test only the tooling its change reaches and still end green. The fork's CI says which it
+# was in a notice on this check; a config that does not require the check asks for none. lens_arm has the same rule:
+# apps/server/src/fork/reviewRules/fullRun.ts.
+FULL_RUN_CHECK, FULL_RUN_WORKFLOW, FULL_RUN_NOTICE = 'fork-ci-result', 'fork-tests.yml', 'tooling tests'
 
 
 def gh_run(*a, stdin=None):
@@ -162,10 +168,49 @@ def judge_at(repo, number, branch, tip, settings, required_text, work, remote, g
         cfg = head_check.base_config(checkout, config_path, [])
         if cfg is None:   # decide read it a moment ago: unknown never merges
             return False, f'the config {config_path} at the base tip cannot be read again', sha, None
-        return True, why, sha, cfg.merge_method
+        return True, why, sha, cfg
     finally:
         if path:
             shutil.rmtree(path, ignore_errors=True)
+
+
+def full_run_problem(repo, number, sha, required_checks, gh):
+    """None when FULL_RUN_CHECK on `sha` is green and one of its runs had every tooling test, or when the config does
+    not require that check; else why the pull request is held, with how to start a full run. Newest first: an older full
+    run counts while every newer one is green too (a partial run that ends later takes no proof away)."""
+    if FULL_RUN_CHECK not in required_checks:
+        return None
+    start = (f'start a full run and merge when it is green: gh workflow run {FULL_RUN_WORKFLOW} --repo {repo} --ref '
+             f'"$(gh pr view {number} --repo {repo} --json headRefName -q .headRefName)" -f ref={sha} -f head=true')
+    data, why, _ = head_gate.api(
+        gh, f'repos/{repo}/commits/{sha}/check-runs?check_name={FULL_RUN_CHECK}&filter=all&per_page=100')
+    runs = data.get('check_runs') if isinstance(data, dict) else None
+    if not isinstance(runs, list) or data.get('total_count') != len(runs):   # over one page: the newest may be missing
+        return f'could not read the {FULL_RUN_CHECK} runs of {sha[:12]}: {why or "not one whole page of check runs"}'
+    runs = sorted((r for r in runs if r['name'] == FULL_RUN_CHECK), key=lambda r: r['id'], reverse=True)
+    if not runs:
+        return f'{sha[:12]} has no {FULL_RUN_CHECK} run: {start}'
+    newest = None
+    for run in runs:
+        state = run['conclusion'] if run['status'] == 'completed' else run['status']
+        if state != 'success':
+            newest = newest or f'{FULL_RUN_CHECK} on {sha[:12]} is {state}, not green: wait for it, or fix it'
+            break
+        if (run.get('app') or {}).get('slug') != 'github-actions':
+            newest = newest or f'{FULL_RUN_CHECK} on {sha[:12]} is not by GitHub Actions'
+            break
+        notes, why, _ = head_gate.api(gh, f'repos/{repo}/check-runs/{run["id"]}/annotations?per_page=100')
+        if not isinstance(notes, list):
+            return f'could not read the notices of {FULL_RUN_CHECK} run {run["id"]}: {why or "no list"}'
+        scopes = {n['message'] for n in notes if n['title'] == FULL_RUN_NOTICE}
+        if scopes == {'all'}:
+            return None
+        newest = newest or (
+            f'the green {FULL_RUN_CHECK} on {sha[:12]} ran only some tooling tests: {start}' if scopes else
+            f'the green {FULL_RUN_CHECK} on {sha[:12]} has no `{FULL_RUN_NOTICE}` notice (it is from before full runs '
+            f'were marked): merge the base branch into the pull request if its {FULL_RUN_WORKFLOW} posts none, then '
+            f'{start}')
+    return newest
 
 
 def unchanged(repo, number, branch, tip, sha, gh):
@@ -238,15 +283,18 @@ def merge(repo, number, settings=None, required_text='', head=None, dry_run=Fals
             branch, tip, why = base_tip(repo, gh)
             if why:
                 return held(why)
-            ok, why, sha, method = judge_at(repo, number, branch, tip, settings, required_text, work, remote, gh,
-                                            out, sleep, decide, head, root)
-            moved = unchanged(repo, number, branch, tip, sha, gh) if ok else None
-            if moved:
-                ok, why = False, moved
+            ok, why, sha, cfg = judge_at(repo, number, branch, tip, settings, required_text, work, remote, gh,
+                                         out, sleep, decide, head, root)
+            # A dry run judges the review only: a merge queue asks it before it starts the full run.
+            partial = full_run_problem(repo, number, sha, cfg.required_checks, gh) if ok and not dry_run else None
+            problem = partial or (unchanged(repo, number, branch, tip, sha, gh) if ok else None)
+            if problem:
+                ok, why = False, problem
         except Exception as e:   # unknown never merges
             return held(f'the judgement failed: {type(e).__name__}: {e}', sha)
         if not ok:
             return held(why, sha)
+        method = cfg.merge_method
         if dry_run:
             out(f'would merge: #{number} at {sha} ({method}): {head_check.escape(why)}')
             return MERGED

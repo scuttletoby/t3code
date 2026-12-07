@@ -43,6 +43,7 @@ import {
   type LensArmRequest,
   type LensArmWorld,
 } from "./lensArmRun.ts";
+import { parseCheckRunNotes } from "./fullRun.ts";
 import {
   parseHeadCheckRuns,
   parseLatestJobs,
@@ -1027,6 +1028,22 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
           });
         }
         return runs;
+      }),
+      checkRunNotes: Effect.fn("LensStartServer.checkRunNotes")(function* (id: number) {
+        const notes = parseCheckRunNotes(
+          yield* ghJson(
+            world.cwd,
+            ["api", `repos/${repo}/check-runs/${id}/annotations?per_page=100`],
+            undefined,
+            RERUN_GH_TIMEOUT,
+          ),
+        );
+        if (notes === null) {
+          return yield* new LensReadError({
+            message: `GitHub's notices of check run ${id} were no list`,
+          });
+        }
+        return notes;
       }),
       workflowRunsOn: Effect.fn("LensStartServer.workflowRunsOn")(function* (sha: string) {
         const answer = yield* ghJson(

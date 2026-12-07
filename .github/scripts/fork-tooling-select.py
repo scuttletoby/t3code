@@ -7,6 +7,8 @@ reads, cross-folder reads included). Every other run runs every tooling test, an
   - it is not into the default branch (a stacked pull request: its diff is against its parent);
   - it has the label fork:merge-ready when the run starts (adding the label starts no run: the merge conveyor never
     counts a pull request run, it starts a full run of the head itself, so a run for the label would only be spent);
+  - its auto-merge is on when the run starts (GitHub keeps it on after a push and merges the new head on this run's
+    green);
   - the repository variable FORK_CI_TOOLING_SELECT is `off` (the kill switch; anything else is on);
   - the changed paths are missing or empty (ci-changes could not diff);
   - a changed path looks like a fork test (`*.test.*` under .github/scripts/fork-*, fork-ci/ or fork-kit/) but the
@@ -364,11 +366,14 @@ def choose(root, event, base_ref, default_branch, switch, event_path, changed_pa
                       'its change is not against the default branch')
         try:
             with open(event_path, encoding='utf-8') as f:
-                labels = [x.get('name') for x in json.load(f)['pull_request'].get('labels') or []]
+                pull = json.load(f)['pull_request']
+            labels = [x.get('name') for x in pull.get('labels') or []]
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             raise All(f'cannot read the pull request\'s labels ({type(e).__name__})')
         if READY_LABEL in labels:
             raise All(f'the pull request has {READY_LABEL}: the conveyor tests it next')
+        if pull.get('auto_merge') is not None:
+            raise All('the pull request\'s auto-merge is on: GitHub merges it on this run\'s green')
         try:
             with open(changed_path, encoding='utf-8') as f:
                 changed = sorted({x for x in f.read().split('\n') if x})
