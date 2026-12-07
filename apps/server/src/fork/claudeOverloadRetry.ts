@@ -9,6 +9,7 @@ import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
+import type * as Semaphore from "effect/Semaphore";
 
 import type { ClaudeAgentSdkQuerySession } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { addClaudeLedgerUsage, type ClaudeLedgerUsage } from "../provider/ClaudeTurnTokenUsage.ts";
@@ -64,6 +65,16 @@ const startsWork = (message: SDKMessage) =>
   ((message.type === "assistant" || message.type === "stream_event") &&
     message.parent_tool_use_id === null);
 
+/** The uuid of a prompt Claude removed unread. The SDK's types do not have this frame. */
+const droppedPrompt = (message: SDKMessage): string | undefined => {
+  const frame: { type: string; command_uuid?: unknown; state?: unknown } = message;
+  return frame.type === "command_lifecycle" &&
+    (frame.state === "cancelled" || frame.state === "discarded" || frame.state === "refused") &&
+    typeof frame.command_uuid === "string"
+    ? frame.command_uuid
+    : undefined;
+};
+
 /** `turns` is the adapter's own state; `segments` are its helpers for a part of a turn that ended. */
 export const make = Effect.fn("ClaudeOverloadRetry.make")(function* <
   TurnId,
@@ -81,6 +92,8 @@ export const make = Effect.fn("ClaudeOverloadRetry.make")(function* <
     readonly cutOffStreamedText: (context: C) => Effect.Effect<void>;
     readonly resultLedgerUsage: WeakMap<SDKMessage, ClaudeLedgerUsage>;
   },
+  /** The adapter holds it while it handles a frame, `hold` included. */
+  sdkMessageLock: Semaphore.Semaphore,
 ) {
   const scope = yield* Effect.scope;
   const overloads = new WeakMap<C, Overload>();
@@ -92,8 +105,8 @@ export const make = Effect.fn("ClaudeOverloadRetry.make")(function* <
     delayMs: number,
   ) {
     const uuid = yield* turns.random.uuidV4();
-    yield* Effect.sleep(delayMs);
-    while (true) {
+    /** Whether the wait is over: the prompt is sent, or no longer wanted. */
+    const trySend = Effect.gen(function* () {
       if (
         overloads.get(context) !== overload ||
         (yield* Ref.get(turns.activeTurn)) !== context ||
@@ -102,27 +115,28 @@ export const make = Effect.fn("ClaudeOverloadRetry.make")(function* <
         context.retryBudgetFailure !== undefined ||
         (yield* Ref.get(turns.interruptedTurns)).has(context.providerTurnId)
       ) {
-        return;
+        return true;
       }
-      if (
-        // Claude answers a steer in a native turn of its own.
-        !overload.working &&
-        context.steerUuids.size === overload.steers
-      ) {
-        break;
-      }
+      // Claude answers a steer in a native turn of its own.
+      if (overload.working || context.steerUuids.size !== overload.steers) return false;
+      // A result can echo only this prompt's uuid, as it can a steer's.
+      context.steerUuids.add(uuid);
+      overload.steers = context.steerUuids.size;
+      yield* live.query.offer({
+        type: "user",
+        message: { role: "user", content: CONTINUE_PROMPT },
+        parent_tool_use_id: null,
+        priority: "next",
+        uuid: uuid as NonNullable<SDKUserMessage["uuid"]>,
+      });
+      return true;
+    });
+    yield* Effect.sleep(delayMs);
+    // Under the lock no frame is half handled: a result that ends the turn has ended it. Only the
+    // check and the send hold it, and the send only queues the prompt; a Stop does not take it.
+    while (!(yield* sdkMessageLock.withPermits(1)(trySend))) {
       yield* Effect.sleep(RECHECK);
     }
-    // A result can echo only this prompt's uuid, as it can a steer's.
-    context.steerUuids.add(uuid);
-    overload.steers = context.steerUuids.size;
-    yield* live.query.offer({
-      type: "user",
-      message: { role: "user", content: CONTINUE_PROMPT },
-      parent_tool_use_id: null,
-      priority: "next",
-      uuid: uuid as NonNullable<SDKUserMessage["uuid"]>,
-    });
   });
 
   /**
@@ -141,6 +155,9 @@ export const make = Effect.fn("ClaudeOverloadRetry.make")(function* <
     const known = overloads.get(context);
     if (known !== undefined) {
       if (startsWork(message)) known.working = true;
+      // The adapter keeps the uuid of a steer Claude dropped, but no turn will answer it.
+      const dropped = droppedPrompt(message);
+      if (dropped !== undefined) context.steerUuids.delete(dropped);
       if (message.type === "result") {
         known.working = false;
         known.steers = context.steerUuids.size - context.pendingSteers.size;

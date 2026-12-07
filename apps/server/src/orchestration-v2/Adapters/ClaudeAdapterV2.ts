@@ -13757,7 +13757,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
         const overloadTurns = { activeTurn, queryContext, interruptedTurns, random }; // Fork: continue after a 529
         const overloadSegments = { absorbHeldResult, cutOffStreamedText, resultLedgerUsage }; // Fork: continue after a 529
-        const overloads = yield* Overload.make(overloadTurns, overloadSegments); // Fork: continue after a 529
+        const overloads = yield* Overload.make(overloadTurns, overloadSegments, sdkMessageLock); // Fork: continue after a 529
         const routeSdkMessage = Effect.fnUntraced(function* (input: {
           readonly query: ClaudeAgentSdkQuerySession;
           readonly message: SDKMessage;

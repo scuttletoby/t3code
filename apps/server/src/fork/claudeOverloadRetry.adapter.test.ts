@@ -50,6 +50,9 @@ const CONTINUE = "Continue where you left off.";
 /** The longest each wait can be; a wait is at least half of it. */
 const WAITS_MS = [30_000, 60_000, 120_000, 240_000, 300_000, 300_000];
 
+/** How long Claude takes to report its MCP servers, which a turn's result waits for. */
+const MCP_STATUS_DELAY = "1500 millis";
+
 let uuidSequence = 0;
 const nextUuid = () => `00000000-0000-4000-8000-${String(++uuidSequence).padStart(12, "0")}`;
 
@@ -57,6 +60,7 @@ const nextUuid = () => `00000000-0000-4000-8000-${String(++uuidSequence).padStar
 interface ClaudeProcess {
   readonly nativeThreadId: string;
   readonly prompts: Array<string>;
+  readonly promptUuids: Array<string | undefined>;
   readonly frames: Queue.Queue<SDKMessage>;
 }
 
@@ -73,7 +77,15 @@ const send = (process: ClaudeProcess, ...frames: ReadonlyArray<object>) =>
     ),
   );
 
+/** What Claude did with the last prompt it was sent. */
+const lifecycle = (process: ClaudeProcess, state: string) => ({
+  type: "command_lifecycle",
+  command_uuid: process.promptUuids.at(-1),
+  state,
+});
 const init = { type: "system", subtype: "init" };
+/** An init after which the adapter asks for the MCP servers' status at the turn's result. */
+const initWithPendingMcp = { ...init, mcp_servers: [{ name: "slow", status: "pending" }] };
 const usage = {
   input_tokens: 1,
   output_tokens: 1,
@@ -137,6 +149,7 @@ const makeClaude = Effect.fn("test.makeClaude")(function* (
           const process: ClaudeProcess = {
             nativeThreadId: input.options.sessionId ?? input.options.resume ?? "",
             prompts: [],
+            promptUuids: [],
             frames,
           };
           processes.push(process);
@@ -147,6 +160,7 @@ const makeClaude = Effect.fn("test.makeClaude")(function* (
                 const content = message.message.content;
                 const text = typeof content === "string" ? content : JSON.stringify(content);
                 process.prompts.push(text);
+                process.promptUuids.push(message.uuid);
                 return Queue.offer(seen, `prompt: ${text}`);
               }),
             setModel: () => Effect.void,
@@ -154,7 +168,7 @@ const makeClaude = Effect.fn("test.makeClaude")(function* (
             setPermissionMode: () => Effect.void,
             renameSession: () => Effect.void,
             backgroundTasks: () => Effect.succeed(false),
-            mcpServerStatus: Effect.succeed([]),
+            mcpServerStatus: Effect.sleep(MCP_STATUS_DELAY).pipe(Effect.as([])),
             readMcpResource: () => Effect.die("unused"),
             mcpAuthenticate: () => Effect.die("unused"),
             mcpSubmitOAuthCallbackUrl: () => Effect.die("unused"),
@@ -318,6 +332,72 @@ describe("Claude overload (529)", () => {
       yield* TestClock.adjust("10 minutes");
       assert.deepEqual(turn.process.prompts, ["Task.", "Also this."]);
     }).pipe(Effect.scoped, Effect.provide(layerAdapter)),
+  );
+
+  it.effect.each(["message", "background task's report"] as const)(
+    "a %s answered just before the wait ends gets no continue prompt after it",
+    (trigger) =>
+      Effect.gen(function* () {
+        const turn = yield* startTurn;
+        yield* send(turn.process, initWithPendingMcp, apiError(529));
+        assert.equal(yield* turn.next, "waiting");
+        if (trigger === "message") {
+          yield* turn.steer("Also this.");
+          assert.equal(yield* turn.next, "prompt: Also this.");
+          yield* send(turn.process, lifecycle(turn.process, "started"));
+        }
+        yield* TestClock.adjust((turn.retries[0]?.retryDelayMs ?? 0) - 1_000);
+        yield* send(
+          turn.process,
+          initWithPendingMcp,
+          reply("All done."),
+          result(trigger === "message" ? {} : { origin: { kind: "task-notification" } }),
+        );
+        // The wait ends while the adapter still works on that result.
+        yield* TestClock.adjust("1 second");
+        yield* TestClock.adjust("1 second");
+        assert.equal(yield* turn.next, "completed");
+        yield* TestClock.adjust("10 minutes");
+        assert.deepEqual(
+          turn.process.prompts,
+          trigger === "message" ? ["Task.", "Also this."] : ["Task."],
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerAdapter)),
+  );
+
+  it.effect("a Stop goes through while the ended wait is held up by a frame in work", () =>
+    Effect.gen(function* () {
+      const turn = yield* startTurn;
+      yield* send(turn.process, initWithPendingMcp, apiError(529));
+      assert.equal(yield* turn.next, "waiting");
+      yield* TestClock.adjust((turn.retries[0]?.retryDelayMs ?? 0) - 1_000);
+      yield* send(turn.process, initWithPendingMcp, reply("All done."), result());
+      yield* TestClock.adjust("1 second");
+      const stop = yield* turn.stop.pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      yield* Fiber.join(stop);
+      assert.equal(yield* turn.next, "interrupted");
+      yield* TestClock.adjust("10 minutes");
+      assert.deepEqual(turn.process.prompts, ["Task."]);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapter)),
+  );
+
+  it.effect.each(["cancelled", "discarded", "refused"])(
+    "a message sent into the wait that Claude %s unread does not lose the next try",
+    (state) =>
+      Effect.gen(function* () {
+        const turn = yield* startTurn;
+        yield* send(turn.process, init, apiError(529));
+        assert.equal(yield* turn.next, "waiting");
+        yield* turn.steer("Also this.");
+        assert.equal(yield* turn.next, "prompt: Also this.");
+        yield* send(turn.process, lifecycle(turn.process, state));
+        yield* TestClock.adjust("1 minute");
+        assert.equal(yield* turn.next, `prompt: ${CONTINUE}`);
+        yield* send(turn.process, init, reply("Done."), result());
+        assert.equal(yield* turn.next, "completed");
+        assert.deepEqual(turn.process.prompts, ["Task.", "Also this.", CONTINUE]);
+      }).pipe(Effect.scoped, Effect.provide(layerAdapter)),
   );
 
   it.effect("a background task's report during the wait does not lose the next try", () =>
