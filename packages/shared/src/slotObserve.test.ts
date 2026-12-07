@@ -504,8 +504,8 @@ describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
   });
 
   it("only the last 20 runs count, so old big runs are forgotten", () => {
-    let peaks = runsOf(LIGHT_KIND, 2000, 3);
-    for (let run = 0; run < AGENT_PEAK_RUNS - 3; run++)
+    let peaks = runsOf(LIGHT_KIND, 2000, 4);
+    for (let run = 0; run < AGENT_PEAK_RUNS - 4; run++)
       peaks = recordAgentPeak(peaks, LIGHT_KIND, 300);
     // 2000 x 1.15 = 2300, up to 2304: past the rule's 400 % (1536 MB), so 1536.
     expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(1536);
