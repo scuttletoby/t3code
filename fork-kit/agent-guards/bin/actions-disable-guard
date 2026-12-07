@@ -1845,15 +1845,40 @@ def option_pairs(cmds, other):
     return out
 
 
+def kept_texts(env):
+    """The answers var_texts() has given for these variables, by (name, stack). Kept in env, and only while all they
+    are made from is the same: another env made from this one (other vals, open off), or a name taken out of it or
+    opened (decide_text), starts with none."""
+    of = (env['vals'], env['set'], env.get('loose'), env.get('base'))
+    state = (bool(env['open']),) + tuple(len(x or ()) for x in of)
+    kept = env.get('texts')
+    if kept is None or kept[1] != state or any(a is not b for a, b in zip(kept[0], of)):
+        kept = env['texts'] = (of, state, {})
+    return kept[2]
+
+
 def var_texts(name, env, stack=()):
-    """Every text $name can be; HID for what cannot be known."""
+    """Every text $name can be; HID for what cannot be known. Each answer is kept (kept_texts): read again at every
+    use, and again for every value that names it, a chain of names that each function of a script sets anew
+    (`dir="$root/a"`, `bin="$dir/b"` ..) cost its values to the power of its length. Reading a name also notes the
+    glob names it meets (GLOB_NAMES, which other texts add to), so an answer counts only while there are as many as
+    when its reading began: reading it again would then note nothing new."""
+    kept, key, globs = kept_texts(env), (name, stack), len(GLOB_NAMES)
+    got = kept.get(key)
+    if got is None or got[0] != globs:
+        got = kept[key] = (globs, tuple(var_texts_now(name, env, stack)))
+    return list(got[1])
+
+
+def var_texts_now(name, env, stack):
+    """var_texts, not kept."""
     vals = env['vals']
     if name not in vals or name in stack or len(stack) > 4:
         base = env.get('base', {}).get(name)   # $HOME as the hook got it, when the text never sets it
         if base and name not in env['set'] and not hidden(base):
             return [base, HID] if env['open'] else [base]
         return [HID]
-    out, seen = [], set()
+    out, have, seen = [], set(), set()   # have: what is in out
     for from_for, value in vals[name]:
         if (from_for, tuple(value)) in seen:   # 2000 lines of `for f in lib/*.sh`: one value, read once
             continue
@@ -1881,7 +1906,8 @@ def var_texts(name, env, stack=()):
             texts = [a + b for a in texts for b in opts]
             if len(texts) > 32:
                 return [HID]
-        out += [x for x in texts if x not in out]
+        out += [x for x in texts if x not in have]
+        have.update(texts)
     if (env['open'] or name in env.get('loose', ())) and HID not in out:
         out.append(HID)
     return out if len(out) <= 32 else [HID]
@@ -2368,8 +2394,21 @@ def path_cuts(path):
     return [path] + [path[:i].rstrip('/') for i, c in enumerate(path) if c in (HID, WILD)]
 
 
+_HITS = {}   # hits(): one answer per word and kind (each reading of a command asks again for the words all share)
+
+
 def hits(tok, kind):
     """2: the word spells the guarded path; 1: hidden text in it could complete it; 0: neither."""
+    got = _HITS.get((tok, kind))
+    if got is None:
+        if len(_HITS) > 20_000:
+            _HITS.clear()
+        got = _HITS[tok, kind] = hits_now(tok, kind)
+    return got
+
+
+def hits_now(tok, kind):
+    """hits, not kept."""
     rx, pats = GUARDED[kind]
     best = 0
     for f in forms(tok):
@@ -5277,8 +5316,10 @@ def path_script(tok, ctx):
 
 def cmd_files(tok, ctx, via_shell):
     """[(file, folder)]: the script files a command word may run, one per folder the command may run in."""
-    out = []
-    for d in folders(ctx):
+    out, dirs = [], folders(ctx)
+    if not via_shell and '/' not in tok or tok.startswith('/'):   # found on PATH, or a full path: the same file
+        dirs = dirs[:1]                                           # from every folder (a script may cd 100 times)
+    for d in dirs:
         p = resolve_cmd(tok, dict(ctx, cwd=d), via_shell)
         if p and os.path.isfile(p) and all(p != q for q, _ in out):
             out.append((p, d))
@@ -6636,6 +6677,32 @@ def find_exec_reason(args, ctx, loose):
     return None
 
 
+def reading_state(ctx):
+    """What the reading of a text may change for what is read after it: the flow, the late reasons and the notes in
+    MARKS (these only grow, so their sizes tell; the sets in GLOB_BY_NAME too). The other things the texts of a
+    command share are kept answers."""
+    return dict(ctx['flow']), len(ctx.get('late', ())), [len(m) for m in MARKS], \
+        sum(len(words) for words in GLOB_BY_NAME.values())
+
+
+def read_once(text, ctx):
+    """decide_text() of a text a command runs or may run (ssh's words, a message), read once where the readings of
+    the command share it: `ssh "$user@$host" "cd $dir"` has one reading per user, host and dir, and as many texts as
+    there are dirs. Passed without reading it again only when an earlier reading, of the same text in the same ctx
+    and from the same state (reading_state), passed it and changed nothing: this one would do the same."""
+    kept = ctx.get('reads')
+    if kept is None:
+        return decide_text(text, ctx)
+    before, state = dict(ctx), reading_state(ctx)   # decide_text adds to the ctx it gets
+    got = kept.get(text)
+    if got and got[1] == state and got[0] == before:
+        return None
+    r = decide_text(text, ctx)
+    if not r and reading_state(ctx) == state:
+        kept[text] = (before, state)
+    return r
+
+
 def segment_reason(toks, ctx, loose):
     h, via = head(toks)
     why = nested_agent(toks, h, ctx)
@@ -6754,10 +6821,10 @@ def segment_reason(toks, ctx, loose):
     guesses |= {t.replace('\\n', '\n') for t in guesses}
     inner = dict(ctx, nogate=True) if lost and not loose else ctx   # the gate below speaks for the whole command
     for text in dict.fromkeys(texts):
-        r = text and decide_text(text, dict(inner, guess=text in guesses or inner.get('guess'),
-                                            me=None if text in foreign else inner.get('me'),
-                                            file_text_nest=inner.get('nest', 0) + 1 if text in foreign else
-                                            inner.get('file_text_nest')))
+        r = text and read_once(text, dict(inner, guess=text in guesses or inner.get('guess'),
+                                          me=None if text in foreign else inner.get('me'),
+                                          file_text_nest=inner.get('nest', 0) + 1 if text in foreign else
+                                          inner.get('file_text_nest')))
         if r and lost and not loose and text in toks[h + 1:]:   # -m/--what/-p text of a tool the guard does not know
             what = r[len(PREFIX):] if r.startswith(PREFIX) else r
             return PREFIX + (f'an argument of `{redact(word)}`, a tool the guard does not know, is text that reads as '
@@ -8047,6 +8114,8 @@ PLUS_PLAIN = re.compile(r'[A-Za-z_]\w*(?:\[\d+\])?\+=')
 # it reads, emptied by decide(); a name in it is never a plain `+=` (plus_plain). ELEMENT_NAMES: arrays the text sets
 # an element of, whose plain `a+=` is not counted plain either (an element `a[0]+=` still is).
 TYPED_NAMES, ELEMENT_NAMES = set(), set()
+# every note the reading of one text leaves for the texts after it; decide() empties them
+MARKS = (GLOBBED, GLOBSTAR, GLOB_VALUES, GLOB_NAMES, GLOB_OVER, GLOB_BY_NAME, TYPED_NAMES, ELEMENT_NAMES)
 TYPED_DECL = re.compile(r'\b(?:declare|typeset|local)\b([^;&|\n)}]*)')
 
 
@@ -9990,7 +10059,7 @@ def decide_text(text, ctx, scan_raw=True):
     # ( .. ) it is in (lost_shells: a subshell's cd ends with it), or between a `pushd` and the `popd` that undoes
     # it (pushed, in text order; one never popped holds for the whole text). A cd inside $(..) moves only that shell.
     cwd_lost, lost_shells, pushed, in_push = ctx.get('cwd_lost', False), set(), [], {}
-    every = cwds[-1]   # the folder after every `cd` so far worked
+    every, over = cwds[-1], False   # the folder after every `cd` so far worked; over: past the 16 folders
     for cmd, (toks, *_) in ((c, r) for c, r in runs if r[0]):
         h, _ = head(toks)
         if h is not None and toks[h] in ('pushd', 'popd') and not cmd.get('sub') and not cmd.get('shells'):
@@ -10024,8 +10093,9 @@ def decide_text(text, ctx, scan_raw=True):
             else:
                 lost = True
                 cwds += [every] if to and not hidden(to[0]) and every not in cwds else []   # past 16: one per cd
-                r = to and not hidden(to[0]) and stopped(text, 'more than 16 folders to follow (cd)', flow,
-                                                         'Run it as smaller commands.')
+                r = to and not hidden(to[0]) and not over and stopped(
+                    text, 'more than 16 folders to follow (cd)', flow, 'Run it as smaller commands.')
+                over = over or bool(to) and not hidden(to[0])   # the whole text was looked through: once is enough
                 if r:
                     return r
     cfg_hidden, closed = ctx.get('cfg_hidden', False), dict(env, open=False)
@@ -10041,7 +10111,8 @@ def decide_text(text, ctx, scan_raw=True):
             return True
         if cmd.get('sub'):   # $(..) in a subshell or between pushd and popd: it may run there
             return bool(lost_shells) or any(in_push.values())
-        return any(cmd.get('shells', ())[:len(sh)] == sh for sh in lost_shells)
+        shells = cmd.get('shells', ())   # in a ( .. ) of lost_shells, however deep
+        return any(shells[:k] in lost_shells for k in range(1, len(shells) + 1))
 
     c = dict(ctx, raw=plain if scan_raw else ctx.get('raw', text), scan_raw=scan_raw, nest=nest + 1, funcs=funcs,
              aliases=aliases, cfg=cfg, cfg_hidden=cfg_hidden, cwds=cwds, cwd_lost=cwd_lost)
@@ -10179,7 +10250,7 @@ def decide_text(text, ctx, scan_raw=True):
         feeds = feeds_at[k] or (cmd.get('sub') and sub_runs)
         c['pipe_from'] = (cmd, runs[piped_from[k]][1]) if k in piped_from else None   # the stage piping into it
         cc = dict(c, stdin=stdin_of(cmd, env, c), writes=how, cmd=cmd, leak=leaks[k], targets=tgts[k], feeds_code=feeds,
-                  cwd_lost=lost_at(cmd),
+                  cwd_lost=lost_at(cmd), reads={},   # reads: read_once, for the readings of this one command
                   feeds_script='' if how else outs[k], quiet=quiet[k] and not feeds,
                   built_args=c.get('built_args') or any(hidden(t) for toks in variants if toks
                                                         for h in [head(toks)[0]] if h is not None
@@ -10201,8 +10272,8 @@ def decide(cmd, cwd, env, budget=None, use_id=None, saves=None):
     (cache_save catches it) must not leave the marker's reads with no time limit."""
     if not cmd or (QUICK and quick_pass(cmd) and not quick_shadowed(cmd, cwd, env)):
         return None
-    for marks in (GLOBBED, GLOBSTAR, GLOB_VALUES, GLOB_NAMES, GLOB_OVER, GLOB_BY_NAME, TYPED_NAMES, ELEMENT_NAMES):   # which glob made which
-        marks.clear()                                                                     # word: this command's only
+    for marks in MARKS:   # which glob made which word: this command's only
+        marks.clear()
     ctx = {'cwd': cwd or os.getcwd(), 'env': env, 'depth': 0, 'raw': cmd, 'all': cmd, 'memo': {}, 'flow': {},
            'stop_at': None if budget is None else time.monotonic() + budget, 'cache': {}, 'late': [],
            'listings': {}, 'names': {}}   # folder listings and name_files answers, for this command only
