@@ -138,6 +138,7 @@
       "t3Binaries": ["/opt/example/t3/bin/t3"],
       "issueLabels": { "example-owner/repo": ["type:", "size:", "area:"] },
       "issueDuplicates": ["example-owner/repo"],
+      "directMergeRepos": ["example-owner/repo-without-conveyor"],
       "heavyCommands": [
         { "words": ["knip"], "scopedBy": ["--workspace", "-W"], "why": "a whole-repo knip run" },
         { "words": ["vp", "test"], "scopedBy": [], "why": "the whole test suite" }

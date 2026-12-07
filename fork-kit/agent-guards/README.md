@@ -122,6 +122,26 @@ call. Claude Code honours `onFailure` from version 2.1.295 on; an older one igno
 or times out lets the call run, so run 2.1.295 or later. The guard also answers by itself within 5 s of its start (it
 refuses when it runs out of time with a guarded word unread), well inside its 10 s.
 
+**Repos without a merge conveyor** (#870, `ruleGuard.directMergeRepos`). `rule-guard` refuses a merge by hand and says to
+add the conveyor's label; in a repo that no conveyor serves, nothing reads that label. For a repo in this list
+exactly one form passes, as a call of its own with nothing before or after it:
+
+```
+gh pr merge 12 -R owner/repo --squash
+```
+
+`--repo` may stand for `-R`, and the pull request's full URL for the number and the repo. The flags are `--merge`,
+`--squash`, `--rebase`, `--auto`, `--delete-branch` and `--match-head-commit <full SHA>`, each at most once, in any order,
+a value after a space. `env -u GH_TOKEN` may come before `gh`. Everything else stays refused: any other flag (`--admin`,
+`--subject`), quotes, variables, a second command (`cd x && ..`), `bash -c`, `xargs`, a branch name, a `GH_HOST` other
+than github.com in the session, `gh api`, an alias and `update-branch`.
+
+This guard stops mistakes; it is not a security wall. A script file, or a shell function or alias named `gh` from the
+agent's shell, can still add `--admin` unseen.
+
+A listed repo is guarded only by its own GitHub checks and branch rules: list only repos without a conveyor, and give
+them rules that hold for admins too.
+
 **No second issue for the same thing** (#1769, `ruleGuard.issueDuplicates`). `rule-guard` compares a new issue with the
 repo's open issues and those closed in the last 30 days: the words of the titles without filler words, the rare ones
 counting more, plus the file names and `#N` both name. When some are close it refuses and shows at most 5. The agent reads
@@ -298,6 +318,7 @@ says so the same loud way, once a session for each hook, #1151), and so does a l
 | `ruleGuard.t3Binaries`         | `[]`                                                                                        | The running server's own T3 binary (by its real path), the only one allowed to run; empty: every T3 CLI run is refused (`--version`, `--help` pass)                                                                                                                                                                                                                      |
 | `ruleGuard.issueLabels`        | `{}`                                                                                        | `{"owner/name": ["type:", "size:", "area:"]}`: the label prefixes a new issue of that repo needs one label of each of; empty: the rule does nothing. A prefix the repo has no label for yet is not asked for. Set it after the kit with this rule is installed (an older one names the key as unknown on every call)                                                     |
 | `ruleGuard.issueDuplicates`    | `[]`                                                                                        | The repos (`owner/name`, exact) whose new issues are compared with the ones they have; empty: the rule does nothing. Set it after the kit with this rule is installed (an older one names the key as unknown on every call)                                                                                                                                              |
+| `ruleGuard.directMergeRepos`   | `[]`                                                                                        | The repos (`owner/name`, exact, any case) whose pull requests agents may merge directly; empty: `prMerge` refuses every merge. A listed repo is guarded only by its own GitHub checks and branch rules, so list only repos without a merge conveyor (above). Set it after the kit with this setting is installed (an older one names the key as unknown on every call)   |
 | `ruleGuard.heavyCommands`      | knip, `vp test`, `vp run -r test`, `vp check`, ... (config.py)                              | `{"words": [...], "scopedBy": [...], "why": "..."}`: whole-repo runs; refused unless an argument that is no flag, or a `scopedBy` flag, narrows them                                                                                                                                                                                                                     |
 | `ruleGuard.testJobs`           | `false`                                                                                     | Agents' Node and Python test runs only as heavy jobs (#1538). On only where `heavy` works for the agent: the heavy kit is installed and the agent has a systemd user manager (not on pc-agents WSL hosts, which mask it). rule-guard refuses a bare run; fork-precheck runs the touched tests through `heavy`, and not at all without it                                 |
 | `ruleGuard.testCommands`       | vitest, jest, mocha, pytest, `vp test`, `node --test`, `python3 *.test.py`, ... (config.py) | `{"words": [...]}`: what counts as a test run (`*` matches inside one word)                                                                                                                                                                                                                                                                                              |
