@@ -668,12 +668,16 @@ after another, up to the group's ceiling), the memory budget, the queue and note
 
 - **--kind K:** does the rule admit one piece of K (`agent-writer`, `job-build`, heavy's own `build`, or a dotted
   job sub-kind like `test.unit`, which maps to `job-test` and uses its own `peaks.json` entry). **--mb
-  MB** alone: do MB fit the free budget at level "ok"; with --kind, the piece declares MB (a floor of its cost) and
-  the rule alone decides, its job floor too: while no other job runs, one job may start above the free budget when
+  MB** alone: does the rule admit one job that costs exactly MB, without the job floor (below); with --kind, the piece
+  declares MB (a floor of its cost) and the rule alone decides, its job floor too: while no other job runs, one job may start above the free budget when
   the machine stays above the severe line with every debt paid, or, at level ok, when its whole cost fits above the
   margin, all that is reserved and not used, and the two largest agent debts (#1762). A job beside running ones may
   also start above the free budget at level ok: it leaves the same, what those jobs owe, and each agent's usual use
-  (half its kind's start cost) too. `freeMb` always counts every debt, so it can be below 0 in a free answer. The queue is per user and another
+  (half its kind's start cost) too. MB alone gets the same room at level ok, with the same ceiling and cores, so it answers as
+  `--kind job-default --mb MB` and heavy do for a job of that cost. Two differences: a kind's own cost is a floor (a
+  `job-default` never asks for less than its 3072 MB), and MB alone never gets the job floor at level elevated or down
+  to the severe line. That floor lets one job in because it then counts as the running job; what asks with MB alone
+  (an agent start, a plain command) does not, so every asker would get it. `freeMb` always counts every debt, so it can be below 0 in a free answer. The queue is per user and another
   user's job counts once its scope exists, so two users who ask at the same moment can both get their first job in.
 - **Asked from inside its own heavy job** (a command heavy runs asks `t3-capacity 3072` before it starts a test
   server, say): the caller's cgroup (`/proc/self/cgroup`; never `$HEAVY_SCOPE`, which a process that left the scope
@@ -687,7 +691,8 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   that memory above the margin and the reservations' holds (#1683): heavy admitted the job with that room and its
   command could use it without asking, so when other pieces overdraw the free budget (agents a floor let in, say),
   the job is never told to wait for its own room while its unused debt refuses everyone else (`freeMb` is then that
-  room). One past it needs only the difference from the free room. A `job-*` kind asks the rule, its
+  room). One past it needs only the difference from the room the rule
+  gives a job. A `job-*` kind asks the rule, its
   job floor too, which counts the other jobs only: from inside the only running job such an ask may start above the
   free budget, as one from outside may while no job runs (by the two largest debts too, so not always above the severe
   line with every debt paid). A cached reading that does not count its job yet is read again. The object adds `ownJob`

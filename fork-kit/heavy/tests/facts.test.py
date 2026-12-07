@@ -817,6 +817,18 @@ class Ledger(Case):
         self.assertEqual(self.facts('--kind', 'build')[1]['kind'],
                          'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job'])
 
+    def test_mb_alone_keeps_a_job_s_ceiling_and_cores_and_few_cores_never_refuse_the_first(self):
+        asks = (('--mb', '3072'), ('--kind', 'job-default', '--mb', '3072'))
+        for cores, jobs, why in (('0-1', 0, None), ('0-3', 1, 'cores'), ('0-63', RULE['ceilings']['job'], 'ceiling')):
+            with self.subTest(cores=cores, jobs=jobs):
+                self.m.write('/sys/devices/system/cpu/online', cores + '\n')
+                for _ in range(jobs - len(self.m.held)):
+                    self.m.job('build', 64, demand_mb=2048)
+                for ask in asks:
+                    code, d = self.facts(*ask, '--fresh')
+                    self.assertEqual(code, hf.EXIT_BUSY if why else hf.EXIT_FREE, (ask, d))
+                    self.assertIn(f': {why} (' if why else '', d.get('reason', ''))
+
     def test_wrong_calls(self):
         for args in (['--kind'], ['--kind', 'Bad Kind'], ['--mb', 'x'], ['--mb', '1', '--mb', '2'], ['extra']):
             self.assertEqual(self.facts(*args)[0], 2, args)
@@ -2406,9 +2418,30 @@ class FirstJob(Case):
             with self.subTest(name):
                 with open(path, 'w') as f:
                     f.write(text)
-                code, d = self.facts('--kind', 'test', '--mb', str(largest), '--fresh')
-                self.assertEqual((code, d['memory']['marginMb'], d['memory']['owedMb']), (hf.EXIT_FREE, 1190, owed))
-                self.assertEqual(self.facts('--kind', 'test', '--mb', str(largest + 1), '--fresh')[0], hf.EXIT_BUSY)
+                for kind in (('--kind', 'test'), ('--kind', 'job-default'), ()):        # MB alone: the same answer
+                    code, d = self.facts(*kind, '--mb', str(largest), '--fresh')
+                    self.assertEqual((code, d['memory']['marginMb'], d['memory']['owedMb'], d['memory']['costMb']),
+                                     (hf.EXIT_FREE, 1190, owed, largest), kind)
+                    code, d = self.facts(*kind, '--mb', str(largest + 1), '--fresh')
+                    self.assertEqual(code, hf.EXIT_BUSY, kind)
+                    self.assertIn(': budget (', d['reason'])
+        with open(path, 'w') as f:
+            json.dump({'v': 2, 'runs': {WRITER: runs}, 'live': {}}, f)
+        # really low: 5000 - 1190 - 1594 (the build) - 422 (usual use) - 512 (two that grow) = 1282
+        high, low = (self.m.meminfo(11900, mb, swap_free=2610) for mb in (7282, 5000))
+        self.m.write('/proc/meminfo', low)
+        self.assertEqual([self.facts('--mb', mb, '--fresh')[0] for mb in ('1282', '1283')],
+                         [hf.EXIT_FREE, hf.EXIT_BUSY])
+        self.m.write('/proc/meminfo', high)
+        os.unlink(self.m.cache)
+        for mb in ('3072', '1536'):                             # before a build, before a writer
+            code, out, err = self.cli([T3CAP, mb])
+            self.assertEqual((code, out.startswith(f'OK: free=2796MB need={mb}MB available=7282MB')), (0, True), out + err)
+        self.m.write('/proc/meminfo', low)
+        os.unlink(self.m.cache)
+        for mb in ('3072', '1536'):
+            code, out, err = self.cli([T3CAP, mb])
+            self.assertEqual((code, out.startswith(f'NOT OK: {mb} MB: budget (')), (1, True), out + err)
 
     def test_the_first_job_leaves_a_reservation_whole_that_agents_work_in(self):
         """The start debts of agents in a reserved folder (3 x 500 MB) come off its hold, but the first job does not
@@ -4263,7 +4296,7 @@ class OwnJob(Case):
     def test_a_job_floor_ask_from_inside_the_only_job_may_pass_the_free_budget(self):
         # README: with --kind job-* the rule's job floor counts live jobs without the caller's own, so from inside
         # the only running job a job-* ask may start above the free budget (never past the severe line), as one from
-        # outside may while no job runs; an MB-alone ask only ever gets what the job still holds
+        # outside may while no job runs; an ask of MB alone gets no floor (_mb_rule)
         self.m.write('/sys/devices/system/cpu/online', '0-63\n')
         self.job(2048, 500)
         self.outside()
@@ -4276,7 +4309,7 @@ class OwnJob(Case):
         self.assertEqual(self.facts('--kind', 'job-build', '--mb', str(over))[0], hf.EXIT_BUSY, 'outside: budget')
         self.inside(self.J)
         self.assertEqual(self.facts('--kind', 'job-build', '--mb', str(over))[0], hf.EXIT_FREE, 'inside: floor')
-        self.assertEqual(self.facts('--mb', str(over))[0], hf.EXIT_BUSY, 'MB alone: only what it holds')
+        self.assertEqual(self.facts('--mb', str(over))[0], hf.EXIT_BUSY, 'MB alone: no floor')
         self.assertEqual(self.facts('--kind', 'job-build', '--mb', str(severe + 1))[0], hf.EXIT_BUSY,
                          'never past the severe line')
 
@@ -4378,7 +4411,9 @@ class OwnJob(Case):
         self.assertEqual(d['ownJob'], {'scope': self.PLAIN, 'heldMb': held}, d)
         self.assertEqual((code, d['memory']['freeMb']), (hf.EXIT_FREE, held), d)    # #1334 alone: 1617 MB, busy
         self.assertEqual(self.facts('--mb', str(held))[0], hf.EXIT_FREE, 'all it holds')
-        self.assertEqual(self.facts('--mb', str(held + 1))[0], hf.EXIT_BUSY, 'one MB more is new room')
+        # past it the rule decides, as for any job: 7000 - the margin 1639 - the two largest debts (2 x 468) = 4425
+        self.assertEqual(self.facts('--mb', '4425')[0], hf.EXIT_FREE)
+        self.assertEqual(self.facts('--mb', '4426')[0], hf.EXIT_BUSY, 'one MB more than the machine has for a job')
         self.assertEqual(self.facts('--kind', 'job-test')[0], hf.EXIT_FREE, 'a job-* kind within it too')
         self.assertEqual(self.facts('--kind', WRITER)[0], hf.EXIT_BUSY, 'never an agent')
         self.inside(self.PLAIN, '/sub')              # a cgroup below it (no nested heavy there) gets nothing
