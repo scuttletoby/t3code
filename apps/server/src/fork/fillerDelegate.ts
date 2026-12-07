@@ -1,7 +1,8 @@
 /**
  * Fork: POST/GET /api/fork/delegate start and list a parent thread's children for a program (the slot filler)
- * through this server's own delegate_task. A session token only, no browser. A requestId is looked up before any
- * refusal, so a retry returns its task; an idle parent is woken once per request and WAKE_WINDOW (docs/fork/README.md).
+ * through this server's own delegate_task (docs/fork/README.md). A session token only, no browser. A requestId is
+ * looked up before any refusal, so a retry returns its task. An idle parent is woken, at most START_WAKES_MAX times per
+ * request and WAKE_WINDOW; its run is held until the child is in, and one left held is let go at the next start.
  */
 import {
   AuthOrchestrationOperateScope,
@@ -12,14 +13,17 @@ import {
   OrchestratorMcpClientRequestId,
   OrchestratorMcpDelegateTaskInput,
   ProviderInstanceId,
+  type RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { McpSchema } from "effect/ai";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
@@ -27,9 +31,12 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import { forkParked } from "../serverActivation.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
+import { WorkAdmission } from "../workAdmission.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
 import * as PacingExemption from "./pacingExemption.ts";
 
@@ -51,10 +58,14 @@ export const NOTIFY_TEXT_MAX = 1500;
 /** One namespace per parent thread: the same request id gives the same task after a restart. */
 const fillerNamespace = (threadId: string) => `slot_filler:${threadId}`;
 
-/** How long a start waits for an idle parent's run (the wake starts it): 20 tries, 2 s apart. */
+/** How often a start asks after its wake, 2 s apart. The first ask is at once, under the run the wake holds; the
+ * others are for a wake that had to queue behind another run. */
 export const PARENT_RUN_TRIES = 20;
-/** One wake per request in this window: retries in it never wake again; a parent idle again later can be. */
+/** The window the wake limits count in: a parent idle again in a later one can be woken again. */
 const WAKE_WINDOW_MS = 30 * 60 * 1000;
+/** The most wakes one start request sends in a window (each costs the parent a whole turn). The second is only sent
+ * when the first one's run ended and nothing started. A message (notify) is always sent once. */
+export const START_WAKES_MAX = 2;
 
 /**
  * The command id delegate_task gives a request (OrchestratorMcpService's stableCommandId for "delegate-task",
@@ -186,6 +197,16 @@ export type Existing =
   | { readonly type: "rejected" }
   | { readonly type: "none" };
 
+/**
+ * A start's wake. "awake": its run is there or will be; `heldRunId` is that run when this call made it and it is held
+ * before its turn (the caller must release it), null when it runs or queues by itself or is another call's to release.
+ * "limit": this window's wakes are used up.
+ */
+export type StartWake =
+  | { readonly type: "awake"; readonly heldRunId: RunId | null }
+  | { readonly type: "no_slot" }
+  | { readonly type: "limit" };
+
 export interface FillerWorld {
   /** The task this request id started, if any, whatever the parent's state now. */
   readonly existing: (parentThreadId: ThreadId, requestId: string) => Effect.Effect<Existing>;
@@ -201,6 +222,14 @@ export interface FillerWorld {
     requestId: string,
     text: string,
   ) => Effect.Effect<"sent" | "no_slot">;
+  /** The start's wake that still has a run to come or going, else a new one, up to START_WAKES_MAX in a window. */
+  readonly wakeForStart: (
+    parent: FillerParent,
+    requestId: string,
+    text: string,
+  ) => Effect.Effect<StartWake>;
+  /** Lets a held run take its turn. */
+  readonly release: (parent: FillerParent, runId: RunId) => Effect.Effect<void>;
   readonly pause: Effect.Effect<void>;
 }
 
@@ -213,13 +242,14 @@ const refused = (code: string, message: string): StartAnswer => ({
 const wakeTextOf = (input: FillerStartInput) =>
   (
     input.wake?.trim() ||
-    `[slot filler] Starting "${input.task.title ?? input.requestId}" as your child; no action needed unless it fails.`
+    `[slot filler] About to start "${input.task.title ?? input.requestId}" as your child; its result will follow. Nothing to do now.`
   ).slice(0, WAKE_TEXT_MAX);
 
 /**
- * One start: as the parent, waking it once if it has no run. Never two children for one request id: the request's
- * task is looked up first (delegate_task checks the parent's run before its own replay), and again after any
- * refusal, since a refusal that comes after the dispatch can hide a start.
+ * One start: as the parent, waking it if it has no run. The woken run is held (no turn yet) while delegate_task is
+ * asked, so a short turn cannot end before the child is in; whatever the answer, it is then released. Never two
+ * children for one request id: the request's task is looked up first (delegate_task checks the parent's run before
+ * its own replay), and again after any refusal, since a refusal that comes after the dispatch can hide a start.
  */
 export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
   world: FillerWorld,
@@ -270,20 +300,38 @@ export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
           }),
         );
   let answer = yield* delegate();
-  if (answer.type === "started" || answer.code !== "parent_not_active")
-    return yield* settle(answer);
-  const woke = yield* world.wake(parent, input.requestId, wakeTextOf(input));
-  if (woke === "no_slot") {
-    return refused(
-      "slots_full",
-      "the parent has no run and no agent slot is free to wake it; nothing started",
-    );
-  }
   for (let attempt = 0; attempt < PARENT_RUN_TRIES; attempt += 1) {
-    yield* world.pause;
-    answer = yield* delegate();
-    if (answer.type === "started" || answer.code !== "parent_not_active")
-      return yield* settle(answer);
+    if (answer.type === "started" || answer.code !== "parent_not_active") break;
+    if (attempt > 0) {
+      yield* world.pause;
+      // A start that got in after all is never woken for again.
+      const found = yield* settle(answer);
+      if (found.type === "started") return found;
+    }
+    const idle = answer;
+    const next = yield* Effect.acquireUseRelease(
+      world.wakeForStart(parent, input.requestId, wakeTextOf(input)),
+      (woke) =>
+        woke.type === "awake"
+          ? Effect.map(delegate(), (given) => ({ given, again: true }))
+          : Effect.succeed({
+              given:
+                woke.type === "limit"
+                  ? idle
+                  : refused(
+                      "slots_full",
+                      "the parent has no run and no agent slot is free to wake it; nothing started",
+                    ),
+              again: false,
+            }),
+      // Also when the caller hangs up: a run left held would block the parent's queue.
+      (woke) =>
+        woke.type === "awake" && woke.heldRunId !== null
+          ? world.release(parent, woke.heldRunId)
+          : Effect.void,
+    );
+    answer = next.given;
+    if (!next.again) break;
   }
   return yield* settle(answer);
 });
@@ -726,14 +774,147 @@ const handleMemory = Effect.fn("FillerDelegate.handleMemory")(function* (
   return json(200, { machines });
 });
 
+const ENDED_RUNS: ReadonlySet<string> = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "interrupted",
+  "rolled_back",
+]);
+
+const heldRunId = (run: { readonly id: RunId; readonly status: string } | undefined) =>
+  run?.status === "preparing" ? run.id : null;
+
+const wakeMessagePrefix = (threadId: ThreadId) => `message:slot-filler:${threadId}:`;
+
+/** A wake's ids: one per request and window, with a suffix for a start's later wakes. */
+const wakeIds = (parent: FillerParent, requestId: string, window: number, nth: number) => {
+  const key = `${requestId}:${window}${nth === 0 ? "" : `:again-${nth}`}`;
+  return {
+    commandId: CommandId.make(`slot-filler:wake:${parent.threadId}:${key}`),
+    messageId: MessageId.make(`${wakeMessagePrefix(parent.threadId)}${key}`),
+  };
+};
+
+/** One message to the parent through the slot gate; null: no slot, not sent. */
+const sendWake = Effect.fn("FillerDelegate.sendWake")(function* (
+  threads: Pick<ThreadManagement.ThreadManagementService["Service"], "dispatch">,
+  gate: Option.Option<SlotGate.SlotGate["Service"]>,
+  parent: FillerParent,
+  ids: ReturnType<typeof wakeIds>,
+  text: string,
+  mode: "queue_after_active" | "defer_start",
+) {
+  const slot = yield* admitSend(gate, {
+    callerThreadId: parent.threadId,
+    threadId: parent.threadId,
+    instanceId: parent.providerInstanceId,
+    keepsHeld: true,
+  });
+  if (slot.type === "refuse") return null;
+  return yield* threads.dispatch({
+    type: "message.dispatch",
+    ...ids,
+    threadId: parent.threadId,
+    text,
+    attachments: [],
+    dispatchMode: { type: mode },
+    createdBy: "agent",
+    creationSource: "server",
+  });
+});
+
+type Threads = Pick<
+  ThreadManagement.ThreadManagementService["Service"],
+  "getThreadShell" | "getThreadRecords" | "dispatch"
+>;
+
+/** The held wakes a start of this process still needs: the message id while it is sent, then its run's id. */
+type InUse = Set<MessageId | RunId>;
+
+/** Runs `effect`; when it fails (the store is down), keeps trying it beside the caller. */
+const keepTrying = <E>(effect: Effect.Effect<void, E>, threadId: ThreadId) =>
+  effect.pipe(
+    Effect.catchCause((cause) =>
+      Effect.logWarning("slot filler: a woken run may still be held", { threadId, cause }).pipe(
+        Effect.andThen(
+          effect.pipe(
+            Effect.sandbox,
+            Effect.retry(Schedule.spaced("10 seconds")),
+            Effect.interruptible,
+            Effect.forkDetach,
+          ),
+        ),
+        Effect.asVoid,
+      ),
+    ),
+  );
+
+/** Lets a held run take its turn. One T3 refuses to release (the parent's account was switched off) is ended instead,
+ * so it never stays held. */
+const letGo = (threads: Threads, inUse: InUse, threadId: ThreadId, runId: RunId) =>
+  threads
+    .dispatch({
+      type: "prepared-run.release",
+      commandId: CommandId.make(`slot-filler:release:${runId}`),
+      threadId,
+      runId,
+    })
+    .pipe(
+      Effect.catchCause((cause) =>
+        Effect.gen(function* () {
+          const { runs } = yield* threads.getThreadRecords(threadId, ["runs"], {
+            runIds: [runId],
+          });
+          if (heldRunId(runs.find((run) => run.id === runId)) === null) return;
+          yield* threads.dispatch({
+            type: "prepared-run.fail",
+            commandId: CommandId.make(`slot-filler:release-failed:${runId}`),
+            threadId,
+            runId,
+            failure: makeProviderFailure({
+              cause,
+              message: "The slot filler's wake could not start its turn.",
+              class: "validation_error",
+              retryable: false,
+            }),
+          });
+        }),
+      ),
+      Effect.andThen(Effect.sync(() => void inUse.delete(runId))),
+      (effect) => keepTrying(effect, threadId),
+    );
+
+/**
+ * Lets go of this thread's held wakes that no start of this process uses: one a restart left (an automatic update keeps
+ * every `preparing` run, then only prepares worktrees again), or one whose dispatch failed after it was stored. T3's
+ * own held runs have a workspacePreparation and are left alone.
+ */
+const letGoLeftHeld = (threads: Threads, inUse: InUse, threadId: ThreadId) =>
+  threads.getThreadRecords(threadId, ["runs"]).pipe(
+    Effect.flatMap(({ runs }) =>
+      Effect.forEach(
+        runs.filter(
+          (run) =>
+            heldRunId(run) !== null &&
+            run.workspacePreparation === undefined &&
+            run.userMessageId.startsWith(wakeMessagePrefix(threadId)) &&
+            !inUse.has(run.userMessageId) &&
+            !inUse.has(run.id),
+        ),
+        (run) => letGo(threads, inUse, threadId, run.id),
+        { discard: true },
+      ),
+    ),
+    (effect) => keepTrying(effect, threadId),
+  );
+
 /** The route's world: this server's delegate_task, its thread store, the slot gate for the wake. */
 const makeWorld = (
-  threads: Pick<
-    ThreadManagement.ThreadManagementService["Service"],
-    "getThreadShell" | "getThreadRecords" | "dispatch"
-  >,
+  threads: Threads,
   receipts: Pick<CommandReceiptStore.CommandReceiptStoreV2["Service"], "getByCommandId">,
   gate: Option.Option<SlotGate.SlotGate["Service"]>,
+  inUse: InUse,
 ): FillerWorld => ({
   // A failed read is "none": the start then goes through delegate_task, whose own replay still holds.
   existing: Effect.fn("FillerDelegate.existing")(
@@ -820,33 +1001,86 @@ const makeWorld = (
   wake: Effect.fn("FillerDelegate.wake")(
     function* (parent: FillerParent, requestId: string, text: string) {
       const window = Math.floor((yield* Clock.currentTimeMillis) / WAKE_WINDOW_MS);
-      const commandId = CommandId.make(
-        `slot-filler:wake:${parent.threadId}:${requestId}:${window}`,
-      );
-      const sent = yield* receipts.getByCommandId(commandId);
+      const ids = wakeIds(parent, requestId, window, 0);
+      const sent = yield* receipts.getByCommandId(ids.commandId);
       if (Option.isSome(sent) && sent.value.status !== "rejected") return "sent" as const;
-      const slot = yield* admitSend(gate, {
-        callerThreadId: parent.threadId,
-        threadId: parent.threadId,
-        instanceId: parent.providerInstanceId,
-        keepsHeld: true,
-      });
-      if (slot.type === "refuse") return "no_slot" as const;
-      yield* threads.dispatch({
-        type: "message.dispatch",
-        commandId,
-        threadId: parent.threadId,
-        messageId: MessageId.make(`message:slot-filler:${parent.threadId}:${requestId}:${window}`),
-        text,
-        attachments: [],
-        dispatchMode: { type: "queue_after_active" },
-        createdBy: "agent",
-        creationSource: "server",
-      });
-      return "sent" as const;
+      const given = yield* sendWake(threads, gate, parent, ids, text, "queue_after_active");
+      return given === null ? ("no_slot" as const) : ("sent" as const);
     },
     Effect.orElseSucceed(() => "no_slot" as const),
   ),
+  wakeForStart: Effect.fn("FillerDelegate.wakeForStart")(
+    function* (parent: FillerParent, requestId: string, text: string) {
+      const window = Math.floor((yield* Clock.currentTimeMillis) / WAKE_WINDOW_MS);
+      const { thread, runs } = yield* threads.getThreadRecords(parent.threadId, ["runs"]);
+      // A wake of the window before that still queues or runs is this start's wake: no second one beside it.
+      for (let nth = 0; nth < START_WAKES_MAX; nth += 1) {
+        const { messageId } = wakeIds(parent, requestId, window - 1, nth);
+        const run = runs.find((candidate) => candidate.userMessageId === messageId);
+        if (run !== undefined && !ENDED_RUNS.has(run.status)) {
+          return { type: "awake", heldRunId: null } as const;
+        }
+      }
+      for (let nth = 0; nth < START_WAKES_MAX; nth += 1) {
+        const ids = wakeIds(parent, requestId, window, nth);
+        const sent = yield* receipts.getByCommandId(ids.commandId);
+        if (Option.isSome(sent)) {
+          // Rejected: that id can never send. Ended (or ended by a restart) with no child: the next wake may go.
+          if (sent.value.status === "rejected") continue;
+          const run = runs.find((candidate) => candidate.userMessageId === ids.messageId);
+          if (run !== undefined && ENDED_RUNS.has(run.status)) continue;
+          return { type: "awake", heldRunId: null } as const;
+        }
+        // The same request, asked twice at once: the other call is sending this wake, and lets its run go.
+        if (inUse.has(ids.messageId)) return { type: "awake", heldRunId: null } as const;
+        // A held start skips T3's wait for a worktree that is still being made or failed to be, so a parent that
+        // never ran, or has such a run, is woken the plain way.
+        const holds =
+          runs.some((run) => run.startedAt !== null) &&
+          !(
+            thread.worktreePath === null &&
+            runs.some(
+              (run) => run.startedAt === null && run.workspacePreparation?.type === "worktree",
+            )
+          );
+        inUse.add(ids.messageId);
+        const given = yield* sendWake(
+          threads,
+          gate,
+          parent,
+          ids,
+          text,
+          holds ? "defer_start" : "queue_after_active",
+        ).pipe(
+          // It can fail after the run was stored; the caller then has no run to release.
+          Effect.onError(() => {
+            inUse.delete(ids.messageId);
+            return letGoLeftHeld(threads, inUse, parent.threadId);
+          }),
+        );
+        // Read from the dispatch's own events: no second read that could fail and leave the run held. A replayed
+        // dispatch was sent by another call, which lets its run go.
+        const run =
+          given === null || given.replayed === true
+            ? undefined
+            : given.storedEvents
+                .flatMap(({ event }) =>
+                  event.type === "run.created" || event.type === "run.updated"
+                    ? [event.payload]
+                    : [],
+                )
+                .findLast((candidate) => candidate.userMessageId === ids.messageId);
+        const mine = heldRunId(run);
+        if (mine !== null) inUse.add(mine);
+        inUse.delete(ids.messageId);
+        if (given === null) return { type: "no_slot" } as const;
+        return { type: "awake", heldRunId: mine } as const;
+      }
+      return { type: "limit" } as const;
+    },
+    Effect.orElseSucceed((): StartWake => ({ type: "no_slot" })),
+  ),
+  release: (parent, runId) => letGo(threads, inUse, parent.threadId, runId),
   pause: Effect.sleep(Duration.seconds(2)),
 });
 
@@ -889,7 +1123,26 @@ export const layerRoutes = Layer.unwrap(
     const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
     const links = yield* PeerLinks.PeerLinks;
-    const world = makeWorld(threads, receipts, gate);
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const inUse: InUse = new Set();
+    const world = makeWorld(threads, receipts, gate, inUse);
+    // Once the server is active: after T3's recovery and its start of the work an update held, and never in an update's
+    // trial that can still roll back. `serve --hold-work` starts nothing.
+    if (!(yield* WorkAdmission).heldFromBoot) {
+      yield* forkParked(
+        projections.getRecoveryThreadIds("runtime").pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("slot filler: could not look for held wakes", { cause }),
+          ),
+          Effect.retry(Schedule.spaced("10 seconds")),
+          Effect.flatMap((threadIds) =>
+            Effect.forEach(threadIds, (threadId) => letGoLeftHeld(threads, inUse, threadId), {
+              discard: true,
+            }),
+          ),
+        ),
+      );
+    }
     return Layer.mergeAll(
       HttpRouter.add("POST", FILLER_DELEGATE_PATH, handleStart(auth, world)),
       HttpRouter.add("GET", FILLER_DELEGATE_PATH, handleList(auth, threads)),
@@ -904,6 +1157,10 @@ export const layerRoutes = Layer.unwrap(
 export const layer = layerRoutes.pipe(
   Layer.provide(
     // The server's one gate and receipt store: layers memoize by reference.
-    Layer.mergeAll(SlotGate.layer, CommandReceiptStore.layerFromApplicationReceipts),
+    Layer.mergeAll(
+      SlotGate.layer,
+      CommandReceiptStore.layerFromApplicationReceipts,
+      ProjectionStore.layer,
+    ),
   ),
 );
