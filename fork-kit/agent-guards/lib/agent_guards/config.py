@@ -29,6 +29,10 @@ problem in its answer (systemMessage, and additionalContext where the event take
     "batchNudge":     {"enabled": true, "afterTurns": 3, "tailBytes": 1048576,
                        "readOnlyTools": ["Read", "Grep", "Glob", "LS", "NotebookRead"],
                        "readOnlyCommands": ["cat", "head", "tail", "sed", "grep", "ls", ...]},
+    "overseerGuard":  {"logOnly": false, "callCapSeconds": 30, "turnBudgetSeconds": 120, "turnWallSeconds": 600,
+                       "passTools": [], "editDirs": ["~/.local/state/example-orch"],
+                       "refuseCommands": [{"match": "guest-run\\b", "why": "runs a VM guest script"}],
+                       "stateDir": "~/.local/state/overseer-guard"},
     "ruleGuard":      {"off": [], "upstreamRepos": ["upstream-owner/repo"], "t3Names": ["t3"],
                        "t3Binaries": ["/opt/t3/bin/t3"], "issueLabels": {"owner/name": ["type:", "size:"]},
                        "issueDuplicates": ["owner/name"], "directMergeRepos": ["owner/name"],
@@ -99,6 +103,26 @@ def _projects(value):
 def _records(value):
     for k, v in enumerate(value):
         p = _record_problem(k, v)
+        if p:
+            return p
+    return None
+
+
+def _command_row_problem(k, v):
+    """The problem of one overseerGuard.refuseCommands row, or None."""
+    if not isinstance(v, dict) or set(v) - {'match', 'why'} or not isinstance(v.get('match'), str) \
+            or not v['match'] or not isinstance(v.get('why'), str) or not v['why']:
+        return f'entry {k} must be {{"match": "<regex at the start of a command>", "why": "<what it does>"}}'
+    try:
+        re.compile(v['match'])
+    except re.error as e:
+        return f'entry {k}: "match" is not a regular expression ({e})'
+    return None
+
+
+def _command_rows(value):
+    for k, v in enumerate(value):
+        p = _command_row_problem(k, v)
         if p:
             return p
     return None
@@ -281,6 +305,16 @@ SPEC = {
         'testKind': (str, 'test', _kind),
         'testMb': (int, 768, _positive),
     },
+    'overseerGuard': {
+        'logOnly': (bool, False, None),
+        'callCapSeconds': (int, 30, _positive),
+        'turnBudgetSeconds': (int, 120, _positive),
+        'turnWallSeconds': (int, 600, _positive),
+        'passTools': (list, [], _tools),
+        'editDirs': (list, [], _paths),
+        'refuseCommands': (list, [], _command_rows),
+        'stateDir': (str, '~/.local/state/overseer-guard', _path),
+    },
     'batchNudge': {
         'enabled': (bool, True, None),
         'afterTurns': (int, 3, _positive),
@@ -416,7 +450,8 @@ def _record_problem(k, v):
 
 
 ROW_CHECKS = {'refuseScripts': _row_problem, 'projects': _project_problem, 'records': _record_problem,
-              'heavyCommands': _heavy_problem, 'testCommands': _heavy_problem}
+              'heavyCommands': _heavy_problem, 'testCommands': _heavy_problem,
+              'refuseCommands': _command_row_problem}
 
 
 def _own(section, hook):

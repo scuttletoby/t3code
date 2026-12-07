@@ -200,6 +200,16 @@
       ]
     },
     "pollLoop": { "enabled": true, "maxSleepSeconds": 120, "loopSleepSeconds": 5 },
+    "overseerGuard": {
+      "logOnly": true,
+      "callCapSeconds": 30,
+      "turnBudgetSeconds": 120,
+      "turnWallSeconds": 600,
+      "passTools": [],
+      "editDirs": ["~/.local/state/example-orch"],
+      "refuseCommands": [{ "match": "guest-run\\b", "why": "runs a VM guest script" }],
+      "stateDir": "~/.local/state/overseer-guard"
+    },
     "readSize": { "enabled": true, "maxChars": 20000 },
     "batchNudge": {
       "enabled": true,

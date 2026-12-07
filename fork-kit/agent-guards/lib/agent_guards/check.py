@@ -118,6 +118,12 @@ def cases(tmp, sid):
         ('bg-guard', 'Stop', 'stop with none', {'hook_event_name': 'Stop', 'session_id': sid}, 'passed', 'idle'),
         ('agent-slots', 'Stop', 'a session it does not watch', {'hook_event_name': 'Stop', 'session_id': sid},
          'passed', None),
+        # run as an overseer session (run() sets the marker): a build is refused (only logged with logOnly), a short
+        # command runs
+        ('overseer-guard', 'PreToolUse', 'an overseer\'s build', bash('vp run build'),
+         'passed' if config.load('overseerGuard')[0]['logOnly'] else 'refused', None),
+        ('overseer-guard', 'PreToolUse', 'an overseer\'s short command',
+         dict(bash('git status'), tool_input={'command': 'git status', 'timeout': 1000}), 'passed', None),
     ]
     if 'gitStash' not in config.load('ruleGuard')[0]['off']:   # a machine may turn that rule off
         out.append(('rule-guard', 'PreToolUse', 'git stash', bash('git stash'), 'refused', None))
@@ -248,6 +254,8 @@ def run(settings, source, say=print):
                     say(f'MISSING {hook} ({event}{", " + tool if tool else ""}): not wired in {source}')
                 continue
             env = dict(os.environ, HOME=home) if hook not in READ_ONLY else dict(os.environ)
+            if hook == 'overseer-guard':    # its entry runs the hook only in a session T3 marked an overseer
+                env['T3CODE_THREAD_ROLE'] = 'overseer'
             if hook == 'poll-loop-guard':   # its own-job case waits on a task file under tmp (speed_cases)
                 env['CLAUDE_CODE_TMPDIR'] = tmp
             if how:

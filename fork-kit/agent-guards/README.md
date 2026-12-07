@@ -1,6 +1,6 @@
 # agent-guards: Claude Code hooks that guard every agent on a machine
 
-Eleven Claude Code hooks, a lookup command, a scan and ready-made commands for agents ([below](#ready-made-commands)). Each hook stops one mistake that agents made on a shared machine, at
+Twelve Claude Code hooks, a lookup command, a scan and ready-made commands for agents ([below](#ready-made-commands)). Each hook stops one mistake that agents made on a shared machine, at
 the moment they make it. A line in the agents' instructions did not stop any of them. The hooks are general: a project gives only its facts
 (file paths, a command name, a budget) in the machine file's `"agent-guards"` section.
 
@@ -69,6 +69,7 @@ unreadable history, or a failed linked reader leaves the decision unknown and ho
 | `batch-nudge`           | PostToolUse (`Read\|Grep\|Glob\|LS\|NotebookRead\|Bash`), 5 s                                        | Nothing; it adds one line of context after every `batchNudge.afterTurns` turns in a row that each made one read-only call: put the next independent reads in one call                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Passes (exit 1, "no batching hint")                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `leak-guard`            | PreToolUse (`Bash\|Monitor` 60 s: a big push; the MCP GitHub post tools 10 s), `onFailure: block`    | A post or a push (`gh` that writes, `git commit\|push\|tag`, curl to github; also behind `env -u`, `sudo -u`, `bash -c`; an MCP `create_issue`, `comment_on_issue` or `pull_request_*` call) to a guarded repo whose text, read files or pushed commits match a line of the private pattern file: nothing personal in the public fork. See [LEAK.md](LEAK.md)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | **Refuses** (exit 2), as `actions-disable-guard`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `rule-guard`            | PreToolUse (`Bash\|Monitor\|Read\|Grep`, and the MCP `create_issue`), 10 s                           | Written rules that cost a lot when broken once (#1220), one pattern each: a CI-skip marker in a commit message (`git commit -m`, `-F`, `gh pr merge --subject`; quoted in prose too), `git stash` that changes the stash (one stash list serves every worktree of the clone), a T3 CLI that is not the running server's (`ruleGuard.t3Binaries`), a write to an upstream repo (`ruleGuard.upstreamRepos`: gh, also with no `-R` where gh picks the clone's upstream remote, `git push`, curl to its API), a whole-repo run (`ruleGuard.heavyCommands`: knip, `vp test`, `vp run -r test`, `vp check` with nothing that narrows it; also a package script that runs one, like the root's `vp run tc`), an unquoted heredoc whose text holds backticks (they run), a pull request merged or its branch updated with gh (`gh pr merge`, `gh pr update-branch`, also with `-R` before the verb, their `gh api` REST and GraphQL calls, a gh alias of one; #870: label it `fork:merge-ready` for the conveyor), a recursive `rm` of a path with a variable that may be empty (`"$WT/build"`; `${WT:?}` passes), printing a secrets or key file (`.env`, ssh private keys, `*.pem`/`*.key`, `.netrc`, ...; any case, a backup copy, a glob or brace naming one; by cat, grep, sed and the like (not their pattern), the Read tool, or Grep printing lines; templates and `*.pub` pass), and, where the machine file turns on `ruleGuard.testJobs` (#1538), a Node or Python test run (`ruleGuard.testCommands`: vitest, `vp test`, `node --test`, pytest, `python3 *.test.py`, ...; also a package script that runs one) that is not inside a `heavy --kind` job, and, for the repos in `ruleGuard.issueLabels` (#1255), `gh issue create` without a label of each group the repo needs (the reason lists the labels to pick from; what it cannot tell for certain passes), and, for the repos in `ruleGuard.issueDuplicates` (#1769), a new issue (`gh issue create` or T3's own `create_issue`) close to one the repo already has (below). The reason says the fix; text that only mentions a command passes; `ruleGuard.off` turns a rule off                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `overseer-guard` | PreToolUse (10 s, closed), PostToolUse, PostToolUseFailure, UserPromptSubmit and Stop (5 s, open), all tools; only in a session T3 marked `T3CODE_THREAD_ROLE=overseer` | Long work in an overseer's own turn, see [Overseer sessions](#overseer-sessions) |
 
 How each hook answers is what Claude Code reads: PreToolUse refuses with exit 2 and the reason on stderr. PostToolUse
 and Stop block with `{"decision": "block", "reason": ...}` on stdout. UserPromptSubmit and SessionStart add `additionalContext`; PreCompact
@@ -103,7 +104,9 @@ template) with the version in a comment. Copy the files to `tests/data/runner-co
 `SOURCE="${BASH_SOURCE[0]}"` and the final `DIR=` line is still the same loop. If it is not, the release needs a
 code change, not a new hash.
 
-**Why two fail closed and the others open.** `actions-disable-guard` guards against a step that cannot be undone
+**Why three fail closed and the others open.** `overseer-guard` fails closed only before a tool call of a session T3
+marked an overseer (its entry exits at once for every other session); its other events fail open, so it never blocks
+the owner's message. `actions-disable-guard` guards against a step that cannot be undone
 by an agent (Actions turned off on a repo), and `leak-guard` against one that cannot be taken back at all (a
 personal detail posted to a public repo keeps its edit history). If one is gone or broken, refusing every Bash command is the safe answer,
 and the message says so. The other nine guard mistakes or only add context. Refusing every call because a helper is gone would stop all
@@ -239,6 +242,47 @@ leaves the old packet or none). The text of the pull request, its comments, its 
 file lines with line breaks or control characters are escaped, so none of it reads as one of the packet's headings. Code: [lib/agent_guards/lenspacket.py](lib/agent_guards/lenspacket.py); tests:
 `tests/lens-packet.test.py`.
 
+## Overseer sessions
+
+T3's server marks the Claude process of an overseer thread (the assistant, an orchestrator) with
+`T3CODE_THREAD_ROLE=overseer`. An overseer reads, decides, delegates and replies. While its turn runs, the owner's
+messages wait, so `overseer-guard` keeps the turn short. Children, sub-agents and all other threads are not held to it.
+It refuses, and says to delegate instead:
+
+- a foreground sub-agent, a background Bash command, and tools that wait (`WaitForMcpServers`, `preview_wait_for`,
+  `playtest`);
+- a read or search of agent transcripts;
+- a command that runs as root, installs, builds, tests or lints, runs a job through `heavy`, starts a server or
+  background work, or waits. It is read word by word as the shell runs it: quoted text and heredoc bodies are not
+  commands; `$(...)`, `sh -c`, `eval`, `find -exec` and wrappers such as `timeout`, `env` and `xargs` are looked through;
+- an Edit or Write outside `editDirs`, and a command that writes into a git checkout outside `editDirs`: a redirect,
+  `tee`, `cp`, `mv`, `sed -i`, `perl -i`, `patch`, `git apply`, and Python or Node text (`-c`, `-e`, a heredoc) that
+  opens a file to write;
+- a Bash call over `callCapSeconds` (cut to it with `bypassPermissions`, else refused with the timeout to pass);
+- past `turnBudgetSeconds` of tool time or `turnWallSeconds` since the turn began: every tool but the pass tools.
+
+**What it cannot see.** The work of a script it does not read, code piped into an interpreter, a path made at run time,
+a command on another machine over `ssh`, and how long an MCP tool runs. The cap and the two turn limits are the net
+under these.
+
+**It never locks a session for good.** The pass tools pass whatever the machine file says. The end of a turn, a new
+message or 10 minutes without a call starts a new turn. A garbled or empty turn state locks only its own turn. A
+`stateDir` that cannot be used costs the turn limits, not the other rules, and is named once. A bad key keeps its
+default.
+
+**Watch it first, then let it refuse.** With `"logOnly": true` nothing is refused or cut.
+
+1. Before you install, put `"overseerGuard": {"logOnly": true, "editDirs": [...]}` in the machine file's
+   `"agent-guards"` section, with the overseers' own state and brief folders in `editDirs`.
+2. Let it run for a day and read `~/.local/state/overseer-guard/log.jsonl`: one line per call it would have refused
+   (`"what": "refuse"`) or cut (`"cut"`), with the reason and the first 200 characters of the command or path (they can
+   hold private text: the file is readable by its user only; past 1 MB it becomes `log.jsonl.1`).
+3. A line that should have passed: add its folder to `editDirs` or its tool to `passTools`, or report the rule.
+4. To refuse, set `"logOnly": false` or remove the key. It holds from the next tool call; nothing needs a restart. To go
+   back, set it to `true` again.
+
+A machine file that does not parse, or a lib that cannot load, means `logOnly` cannot be read: the guard then refuses.
+
 ## What the guards are and are not
 
 The guards stop **mistakes and casual misuse** by an agent: a command typed from habit, a step copied from an old
@@ -324,6 +368,14 @@ says so the same loud way, once a session for each hook, #1151), and so does a l
 | `ruleGuard.testCommands`       | vitest, jest, mocha, pytest, `vp test`, `node --test`, `python3 *.test.py`, ... (config.py) | `{"words": [...]}`: what counts as a test run (`*` matches inside one word)                                                                                                                                                                                                                                                                                              |
 | `ruleGuard.testKind`           | `"test"`                                                                                    | The heavy kind of a test job (heavy maps `test` to the capacity rule's `job-test`; a rule without it: `job-default`, 3072 MB)                                                                                                                                                                                                                                            |
 | `ruleGuard.testMb`             | `768`                                                                                       | The `--mb` the fix in the refusal and fork-precheck give heavy (job-test's start value)                                                                                                                                                                                                                                                                                  |
+| `overseerGuard.logOnly` | `false` | `true`: nothing is refused or cut; what would be is written to `log.jsonl` in `stateDir` |
+| `overseerGuard.callCapSeconds` | `30` | Seconds a foreground Bash call of an overseer may run |
+| `overseerGuard.turnBudgetSeconds` | `120` | Seconds of tool time an overseer turn may spend; past it only the pass tools pass until the turn ends |
+| `overseerGuard.turnWallSeconds` | `600` | Seconds since an overseer turn began (many quick calls cost little tool time); past it the same |
+| `overseerGuard.passTools` | `[]` | More tool names that pass in a locked turn (an MCP tool by its name after the server). The built-in ones (reply, delegate, queue, watch, stop: `PASS_TOOLS` in the hook) always pass |
+| `overseerGuard.editDirs` | `[]` | The only folders an overseer may edit (its own state and briefs); empty: no edits, so name them when you install |
+| `overseerGuard.refuseCommands` | `[]` | `{"match": regex, "why": text}`: more commands refused at the start of a command (a project's own long script, say) |
+| `overseerGuard.stateDir` | `~/.local/state/overseer-guard` | One turn state per session, written under a lock (states idle for 7 days are removed), and the log |
 
 Paths are absolute or start with `~/` (the home of the user the hook runs as). An example is in
 [machine.example.json](../common/machine.example.json).
@@ -373,7 +425,7 @@ file differ. `--no-settings` removes the env with the hooks.
 **State and logs.** Each hook keeps going when its state folder or log cannot be written (a full disk, a folder
 that is not writable): the answer never depends on it. `memory-index-guard` writes its state whole (a temporary
 file, then a rename). `bg-guard` counts under a lock, so two Stop hooks at once count two blocks.
-`actions-disable-guard` appends one line per refusal. `rule-guard` writes only the issue lists above. `agent-slots` and `facts-hook` write nothing; the three speed hooks write only an empty marker file per session in `~/.cache/agent-guards/notices` when the machine file is broken (so they say it once; kept 7 days).
+`actions-disable-guard` appends one line per refusal. `overseer-guard` does too, and without its turn state has no turn limits. `rule-guard` writes only the issue lists above. `agent-slots` and `facts-hook` write nothing; the three speed hooks write only an empty marker file per session in `~/.cache/agent-guards/notices` when the machine file is broken (so they say it once; kept 7 days).
 
 ## Install
 
@@ -393,6 +445,9 @@ link, the installer leaves it alone and says so (a warning; the install goes on,
 wait for it to stop running). Installing a release from before `facts` was added leaves `/usr/local/bin/facts` as a
 link to a file that is not there (`facts` then says "No such file") until a newer release is installed again or the
 kit is uninstalled.
+
+An overseer session may edit only the folders in `overseerGuard.editDirs`, empty by default: name them when you install,
+and start with `logOnly` ([Overseer sessions](#overseer-sessions)).
 
 `--settings` also writes the hooks' entries as a Claude Code **managed settings drop-in**,
 `/etc/claude-code/managed-settings.d/agent-guards.json`. Every Claude Code session of every user on the machine
@@ -441,6 +496,8 @@ big a Read, how many one-read turns) are machine settings with general defaults;
 (`t3_background_wait`, `watch_pull_request`) are the host's, with Claude Code's own Monitor and `run_in_background`
 beside them. The tables themselves live with the machine or the
 project they describe, never in the kit. Nothing in the hooks names a project, a person or a path of one machine.
+`overseer-guard` acts on a marker T3's server sets and on general command rows; a project adds only its own rows
+(`refuseCommands`) and folders (`editDirs`).
 
 ## Ready-made commands
 

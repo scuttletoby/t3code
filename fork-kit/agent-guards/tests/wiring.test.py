@@ -34,7 +34,8 @@ class Entries(unittest.TestCase):
             self.stand_in(hook)
         self.home = os.path.join(self.tmp, 'home')
         os.makedirs(self.home)
-        self.env = dict(os.environ, HOME=self.home)
+        # an overseer session's marker: overseer-guard's entry runs its hook only with it
+        self.env = dict(os.environ, HOME=self.home, T3CODE_THREAD_ROLE='overseer')
         self.settings = {'hooks': wiring.hooks(self.bin, sys.executable)}
 
     def stand_in(self, hook, text=None):
@@ -48,7 +49,7 @@ class Entries(unittest.TestCase):
                               timeout=timeout, env=self.env, cwd=self.tmp)
 
     def test_the_entries_are_the_ones_settings_had(self):
-        self.assertEqual(sorted((e, x.get('matcher'), [h['timeout'] for h in x['hooks']])
+        self.assertEqual(sorted((e, x.get('matcher') or '', [h['timeout'] for h in x['hooks']])
                                 for e, xs in wiring.hooks().items() for x in xs),
                          sorted([('PreToolUse', 'Write|Edit|MultiEdit', [5]), ('PreToolUse', 'Bash|Monitor', [10]),
                                  ('PreToolUse', 'Bash|Monitor', [10]),
@@ -57,10 +58,12 @@ class Entries(unittest.TestCase):
                                  ('PreToolUse', issuedup.TOOL_MATCHER, [10]),   # rule-guard (#1769)
                                  ('PreToolUse', leak.POST_TOOLS_MATCHER, [10]),
                                  ('PreToolUse', 'Bash', [5]), ('PreToolUse', 'Read', [5]),
+                                 ('PreToolUse', '', [10]), ('PostToolUse', '', [5]),   # overseer-guard
+                                 ('PostToolUseFailure', '', [5]),
                                  ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [5]),
                                  ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [5]),
-                                 ('UserPromptSubmit', None, [5]), ('Stop', None, [5, 5]),
-                                 ('SessionStart', None, [5]), ('PreCompact', None, [5])]))
+                                 ('UserPromptSubmit', '', [5, 5]), ('Stop', '', [5, 5, 5]),
+                                 ('SessionStart', '', [5]), ('PreCompact', '', [5])]))
         for _e, _m, cmd in wiring.commands_in({'hooks': wiring.hooks()}):
             self.assertIn('/usr/local/bin/', cmd)
             fast = any(f'g=/usr/local/bin/{h};' in cmd for h in wiring.FAST_HOOKS)
@@ -103,10 +106,10 @@ class Entries(unittest.TestCase):
     def test_the_closed_hook_blocks_on_a_timeout(self):
         """Lens B minor: Claude Code lets the call run when a hook times out, unless the entry says
         "onFailure": "block". The closed hook says it; the open ones do not."""
-        for _event, entries in wiring.hooks().items():
+        for event, entries in wiring.hooks().items():
             for e in entries:
                 for h in e['hooks']:
-                    closed = any(f'/{c};' in h['command'] for c in wiring.CLOSED)
+                    closed = any(f'/{c};' in h['command'] and wiring.closed(c, event) for c in wiring.CLOSED)
                     self.assertEqual(h.get('onFailure'), 'block' if closed else None, h['command'])
 
     def test_find_matches_whole_names_only(self):
@@ -225,7 +228,7 @@ class Check(unittest.TestCase):
     def test_the_kit_entries_pass(self):
         code, lines = self.run_check(self.settings)
         self.assertEqual(code, 0, '\n'.join(lines))
-        self.assertEqual(sum(ln.startswith('PASS') for ln in lines), 25, '\n'.join(lines))
+        self.assertEqual(sum(ln.startswith('PASS') for ln in lines), 27, '\n'.join(lines))
         self.assertEqual(lines[-1], 'check: test settings: OK')
         # lens A nit: the hooks ran with HOME in check's own temporary folder; nothing (log, cache, state) is
         # written in the caller's HOME
@@ -243,7 +246,7 @@ class Check(unittest.TestCase):
                                                     hook=os.path.join(fx.BIN, 'leak-guard')))
         code, lines = self.run_check(self.settings)
         self.assertEqual(code, 0, '\n'.join(lines))
-        self.assertEqual(sum(ln.startswith('PASS') for ln in lines), 26, '\n'.join(lines))
+        self.assertEqual(sum(ln.startswith('PASS') for ln in lines), 28, '\n'.join(lines))
         self.assertIn('PASS leak-guard (PreToolUse) a comment that holds pattern line 2', '\n'.join(lines))
 
     def test_facts_hook_with_a_home_folder_table_wants_and_gets_context(self):
@@ -274,7 +277,8 @@ class Check(unittest.TestCase):
     def test_a_guard_wired_for_bash_only_is_missing_for_monitor(self):
         s = json.loads(json.dumps(self.settings))
         for e in s['hooks']['PreToolUse']:
-            e['matcher'] = e['matcher'].replace('|Monitor', '')
+            if e.get('matcher'):
+                e['matcher'] = e['matcher'].replace('|Monitor', '')
         code, lines = self.run_check(s)
         self.assertEqual(code, 1)
         self.assertIn('MISSING actions-disable-guard (PreToolUse, Monitor): not wired in test settings', lines)
