@@ -19,12 +19,12 @@ export const REPLACED_ORCHESTRATION_TEXT = [
 export const CLAUDE_BACKGROUND_AGENT_GUIDANCE = `T3 fork, replacing "${REPLACED_ORCHESTRATION_TEXT[0]}" and "${REPLACED_ORCHESTRATION_TEXT[1]}" in the T3 Code orchestration Subagents line: start a native \`Agent\` child that may take more than a few minutes with \`run_in_background:true\`. T3 wakes this thread with its result when it finishes, even after your turn ends, so keep working or end your turn instead of waiting; don't poll it, sleep, or call \`t3_background_wait\` for it. Use \`run_in_background:false\` only for a short child whose result your very next step needs. A child on another provider, with user-asked settings, or in its own checkout still goes through \`delegate_task\`.`;
 
 /**
- * Hooks that add the guidance to a session's first prompt in this Claude process, and again to the
- * first prompt after a compaction (which may summarise it away), so it does not pile up in a long
- * thread. One set per plan: the adapter reads a plan's options only to open a new process, so each
- * process (a resume or a rollback to an earlier turn opens one) starts with nothing added yet.
+ * Hooks that add `text` to a session's first prompt in this Claude process, and again to the first
+ * prompt after a compaction (which may summarise it away), so it does not pile up in a long thread.
+ * One set per plan: the adapter reads a plan's options only to open a new process, so each process
+ * (a resume or a rollback to an earlier turn opens one) starts with nothing added yet.
  */
-const guidanceHooks = () => {
+export const firstPromptContextHooks = (text: string) => {
   const guided = new Set<string>();
   const onPrompt: HookCallbackMatcher = {
     hooks: [
@@ -34,7 +34,7 @@ const guidanceHooks = () => {
         return {
           hookSpecificOutput: {
             hookEventName: "UserPromptSubmit" as const,
-            additionalContext: CLAUDE_BACKGROUND_AGENT_GUIDANCE,
+            additionalContext: text,
           },
         };
       },
@@ -99,7 +99,7 @@ export const withBackgroundAgentGuidance = (
     };
   }
   if (overrides.mcpServers === undefined) return plan;
-  const { onPrompt, onCompact } = guidanceHooks();
+  const { onPrompt, onCompact } = firstPromptContextHooks(CLAUDE_BACKGROUND_AGENT_GUIDANCE);
   const hooks = plan.options.hooks;
   return {
     ...plan,
