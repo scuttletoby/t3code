@@ -1,0 +1,5 @@
+- Change: agent-guards kit: `rule-guard` lets an agent merge a pull request directly in the repos a machine lists, when the command names the repo and the pull request in plain text; `--admin`, GraphQL, aliases and every other repo stay refused.
+- Why: in a repo that no merge conveyor serves, nothing reads the conveyor's label, so no agent could merge there.
+- Setting: the machine file's `agent-guards.ruleGuard.directMergeRepos`
+- Default: off (no repository)
+- PR: [#870](https://github.com/scuttletoby/t3code/issues/870)

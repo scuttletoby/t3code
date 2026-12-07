@@ -1232,6 +1232,96 @@ class IssueLabels(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
 
+class DirectMerge(unittest.TestCase):
+    """#870: the repos of ruleGuard.directMergeRepos (no merge conveyor) take a pull request's merge by hand."""
+    # {}: the repo. Each passes for a listed repo and is refused for any other
+    MERGES = (
+        'gh pr merge 12 -R {} --merge', 'gh pr merge 12 -R {} --squash', 'gh pr merge 12 -R {} --rebase',
+        'gh pr merge 12 -R {} --auto --merge', 'gh pr merge 12 -R {} --squash --auto',
+        'gh pr merge 12 -R {} --squash --match-head-commit 0a1b2c3',
+        'gh pr merge 12 -R {} --merge --match-head-commit=0a1b2c3',
+        'gh pr merge 12 --repo={} -sd', 'gh -R {} pr merge 12 --merge', 'gh pr -R{} merge "12" -m',
+        'gh pr merge https://github.com/{}/pull/12 --squash --delete-branch',
+        "gh pr merge 12 -R '{}' --squash --subject 'fix: {{a,b}} for $5 (#12)' --body \"- it's done?\"",
+        'gh api -X PUT repos/{}/pulls/12/merge',
+        'gh api --method PUT /repos/{}/pulls/12/merge -f merge_method=squash -f sha=0a1b',
+        "cd /nonexistent-rule-guard && bash -c 'gh pr merge 12 -R {} --squash'")
+    # each refused, also for a listed repo
+    NEVER = (
+        'gh pr merge 12 -R {} --admin', 'gh pr merge --admin 12 -R {} --squash',
+        'gh pr merge 12 -R {} --squash --admin=true',
+        'gh pr merge 12 -R {} --auto --merge --admin', "gh pr merge 12 -R {} --squash '--admin'",
+        'gh pr merge 12 -R {} --squash --ad""min', 'gh pr merge 12 -R {} --a{{dmin,uto}}',
+        "gh pr merge 12 -R {} $'--admin'",
+        'gh pr merge 12 -R {} --squash --subject {{x,--admin}}', 'gh pr merge 12 -R {} --subject >(cat) --admin',
+        'gh pr merge 12 -R {} --squash $FLAGS', 'gh pr merge $N -R {} --squash', 'gh pr merge "$N" -R {} --squash',
+        'R={}; gh pr merge 12 -R "$R" --squash', 'gh pr merge 12 -R "${{R:-{}}}"', 'gh pr merge 12 -R $(echo {})',
+        'GH_REPO={} gh pr merge 12 --squash', 'export GH_REPO={} && gh pr merge 12 --squash',
+        'GH_HOST=git.example.com gh pr merge 12 -R {} --squash', 'gh pr merge 12 -R git.example.com/{}',
+        'echo 12 --admin | xargs gh pr merge -R {} --squash', 'gh pr merge -R {} --squash',
+        'gh pr merge my-branch -R {}',
+        'gh pr merge 12 -R {} --new-flag', 'gh pr merge 12 -R {} -R o/r',
+        'gh pr merge https://github.com/o/r/pull/1 -R {}',
+        'gh pr merge HTTPS://github.com/o/r/pull/1 -R {}', 'gh pr merge https://github.com/{}/pull/1 -R o/r',
+        'gh pr merge 12 -R {} --squash && gh pr merge 3 -R o/r --squash', 'gh pr merge 3 -R o/r; gh pr merge 12 -R {}',
+        'gh pr update-branch 12 -R {}', 'gh api -X PUT repos/{}/pulls/12/update-branch',
+        'gh api -X POST repos/{}/merges -f base=main -f head=x', 'gh api -X PUT repos/{}/pulls/$N/merge',
+        'gh api -X PUT repos/{}/pulls/12/merge --hostname git.example.com',
+        'gh api -X PUT repos/{}/pulls/12/merge --input -',
+        "gh -R {} api graphql -f query='mutation {{ mergePullRequest(input: {{}}) {{ x }} }}'",
+        "gh alias set m 'pr merge -R {}'", "gh alias set m 'pr merge 12 -R {} --squash'",
+        "gh alias set --shell m 'gh pr merge 12 -R {} --squash'")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='rule-guard-test-')
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(fx.use_machine, fx.NO_MACHINE)
+        kept = {k: v for k, v in os.environ.items() if k not in ('GH_HOST', 'GH_REPO')}
+        env = mock.patch.dict(os.environ, kept, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def load(self, part):
+        return fx.load_hook('rule-guard', fx.machine_file(self.tmp, {'ruleGuard': part}))
+
+    def test_a_listed_repo_takes_every_kind_of_merge_and_no_other_repo_does(self):
+        g = self.load({'directMergeRepos': ['Example-Fork/Repo']})
+        self.assertIsNone(g.SETTINGS_PROBLEM)
+        for cmd in self.MERGES:
+            for repo, passes in ((FORK, True), (FORK.upper(), True), (FORK + '2', False), ('o/r', False)):
+                with self.subTest(cmd=cmd, repo=repo):
+                    why = g.decide(cmd.format(repo), '/tmp')
+                    self.assertIsNone(why) if passes else self.assertIn('fork:merge-ready', why or '')
+
+    def test_what_is_no_plain_merge_of_a_listed_repo_stays_refused(self):
+        g = self.load({'directMergeRepos': [FORK]})
+        for cmd in self.NEVER:
+            with self.subTest(cmd=cmd):
+                self.assertIn('fork:merge-ready', g.decide(cmd.format(FORK), '/tmp') or '')
+        self.assertIn('ruleGuard.directMergeRepos', g.decide('gh pr merge 12 --squash', '/tmp'))
+        # the other rules stay
+        self.assertIn('CI-skip', g.decide(f"gh pr merge 12 -R {FORK} -s -t 'x [skip ci]'", '/tmp'))
+
+    def test_an_upstream_repo_stays_refused_when_listed(self):
+        g = self.load({'directMergeRepos': [UP], 'upstreamRepos': [UP]})
+        self.assertIn('upstream repository', g.decide(f'gh pr merge 12 -R {UP} --squash', '/tmp') or '')
+
+    def test_no_list_an_old_one_and_a_malformed_one_refuse_as_before(self):
+        """State question: an empty, missing or broken setting and a kit lib older than the hook let nothing through."""
+        for part, problem in (({}, False), ({'directMergeRepos': []}, False), ({'issueLabels': {}}, False),
+                              ({'directMergeRepos': FORK}, True), ({'directMergeRepos': None}, True),
+                              ({'directMergeRepos': {FORK: True}}, True), ({'directMergeRepos': [FORK, 1]}, True),
+                              ({'directMergeRepos': ['example-fork/*']}, True), ({'directMergeRepos': ['repo']}, True)):
+            with self.subTest(part=part):
+                g = self.load(part)
+                self.assertEqual(bool(g.SETTINGS_PROBLEM), problem)
+                for cmd in self.MERGES:
+                    self.assertIn('fork:merge-ready', g.decide(cmd.format(FORK), '/tmp') or '', cmd)
+        g = self.load({'directMergeRepos': [FORK]})
+        del g.SETTINGS['directMergeRepos']
+        self.assertIn('fork:merge-ready', g.decide(f'gh pr merge 12 -R {FORK} --squash', '/tmp') or '')
+
+
 class IssueDuplicates(unittest.TestCase):
     """#1769: a new issue for a repo of ruleGuard.issueDuplicates is compared with the issues it has. gh is a stand-in
     on PATH that answers the GraphQL call with <name of the repo>.json (no file: it fails) and writes down the repo it

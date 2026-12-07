@@ -72,7 +72,11 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             mergeBranch, in a field, an `@FILE`, `--input FILE` or stdin it can read (one it cannot: refused); a gh
             alias that does (`gh alias set|import`, or one of gh's config.yml used). Merges go through the merge
             conveyor only (the `fork:merge-ready` label). Judged after upstream, so a merge into an upstream repo
-            still says upstream.
+            still says upstream. For the repos in ruleGuard.directMergeRepos (no conveyor serves them; none by default)
+            a pull request's merge passes, of every kind (merge commit, squash, rebase, --auto), when the command itself
+            names the repo and the pull request in plain text (direct_merge: `gh pr merge N -R owner/repo`, its URL, or
+            `gh api -X PUT repos/owner/repo/pulls/N/merge`). What it cannot tell for certain stays refused, and so do
+            `--admin`, update-branch, a branch merge, GraphQL, an alias and arguments from xargs.
   rmVar     (#870) a recursive `rm` (`-r`, `-R`, `--recursive` or a prefix like `--rec`, in any flag group; also
             in a `trap` text and run by xargs: the text piped in) of a path whose text holds a variable that may be
             empty: `$X`, `${X}`, `${X%/}`, `${X:-}`, `$1`, `$@`, or one a shell already expanded (`bash -c "rm -rf
@@ -160,7 +164,8 @@ FALLBACK = {'off': [], 'upstreamRepos': [], 't3Names': ['t3'], 't3Binaries': [],
     {'words': ['vp', 'run', '-r', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
     {'words': ['vp', 'run', '--recursive', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
     {'words': ['vp', 'check'], 'scopedBy': [], 'why': 'a whole-repo check'}],
-    'issueLabels': {}, 'issueDuplicates': [], 'testJobs': False, 'testKind': 'test', 'testMb': 768,
+    'issueLabels': {}, 'issueDuplicates': [], 'directMergeRepos': [],
+    'testJobs': False, 'testKind': 'test', 'testMb': 768,
     'testCommands': [{'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', 'py.test')] + [
         {'words': ['vp', 'test']}, {'words': ['bun', 'test']}, {'words': ['deno', 'test']},
         {'words': ['node', '--test']}] + [
@@ -247,6 +252,16 @@ GH_MERGES = {'merge', 'update-branch'}
 PR_MERGE_PATH = re.compile(r'/pulls/[^/]+/(?:merge|update-branch)/?(?:[?#]|$)|/repos/[^/]+/[^/]+/merges/?(?:[?#]|$)')
 GQL_MERGES = re.compile(r'mergePullRequest|updatePullRequestBranch|enablePullRequestAutoMerge|enqueuePullRequest'
                         r'|mergeBranch')
+# a merge let through for ruleGuard.directMergeRepos: the flags it may have (no --admin, and none this guard does not
+# know), the repo, pull request URL and REST path it must name, and what the shell may make other words of (outside
+# quotes: a variable, a command, a brace, a glob)
+DIRECT_SWITCHES = {'--merge', '-m', '--squash', '-s', '--rebase', '-r', '--auto', '--delete-branch', '-d'}
+DIRECT_VALUES = {'--match-head-commit', '--subject', '-t', '--body', '-b', '--body-file', '-F', '--author-email', '-A'}
+DIRECT_REPO = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
+DIRECT_URL = re.compile(r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/[0-9]+/?', re.I)
+DIRECT_PATH = re.compile(r'/?repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pulls/[0-9]+/merge')
+DIRECT_FIELD = re.compile(r'(?:merge_method|sha)=[A-Za-z0-9]+')
+QUOTED = re.compile(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*"''', re.S)
 GH_VERB_GROUPS = GH_REPO_GROUPS | {'repo', 'gist', 'alias', 'auth', 'config', 'extension', 'ext', 'codespace', 'cs',
                                    'org', 'ssh-key', 'gpg-key', 'search'}
 # rmVar (#870): variables that are never empty ($$, $#, $?, $!, $-, $PWD)
@@ -1720,7 +1735,7 @@ class Ctx:
     """One decide(): every command read (a message file written in the same call) and the errors met judging."""
 
     def __init__(self, cmds, command='', spills=()):
-        self.cmds, self.spills, self.errors = cmds, spills, []
+        self.cmds, self.command, self.spills, self.errors = cmds, command, spills, []
         # rmVar: `tmp=$(mktemp -d) && rm -rf "$tmp"`, a name set nowhere else in the command
         self.safe = {v for v in MKTEMP_SET.findall(command)
                      if len(re.findall(r'(?<![\w$])' + v + r'\+?=', command)) == 1}
@@ -2156,6 +2171,47 @@ def gql_texts(args, cmd, ctx):
     return out
 
 
+def direct_merge(ws, raws, k, cmd, ctx, depth):
+    """Whether the gh command at ws[k] (in the order gh reads it) only merges a pull request of a repo in
+    ruleGuard.directMergeRepos, for certain (#870): every word is plain text, every flag is one this guard knows, and
+    every repo it names (`-R`, the pull request's URL, the REST path) is listed. All else is pr_merge_reason's."""
+    listed = {r.lower() for r in SETTINGS.get('directMergeRepos') or ()}   # .get: the kit's lib may be an older one
+    args = ws[k + 1:]
+    if (not listed or depth or any(base(w) == 'xargs' for w in ws[:k])   # depth: the text of an alias
+            or any(HID in w or w.startswith('--admin') for w in args)
+            or any(re.search(r'[$`{*?\[]', QUOTED.sub('', r)) for r in raws[k + 1:])
+            or any(op == '<(' for op, _t in cmd.redirs) or '>(' in ctx.command   # a word this guard does not see
+            or 'GH_HOST' in ctx.command or os.environ.get('GH_HOST', 'github.com') != 'github.com'):
+        return False
+    repos, items = [], []
+    if args[:2] == ['pr', 'merge']:
+        for flag, value in gh_flags(args[2:], 'pr.merge'):
+            if flag is None:
+                items.append(value)
+            elif flag in ('-R', '--repo'):
+                repos.append(value or '')
+            elif not (flag in DIRECT_SWITCHES and value is None or flag in DIRECT_VALUES and value is not None):
+                return False
+        url = DIRECT_URL.fullmatch(items[0]) if len(items) == 1 else None
+        if len(items) != 1 or not (url or repos and re.fullmatch('#?[0-9]+', items[0])):
+            return False
+        repos += [url.group(1)] if url else []
+    elif args[:1] == ['api']:
+        methods = []
+        for flag, value in gh_flags(args[1:], 'api'):
+            if flag is None:
+                items.append(value)
+            elif flag in ('-X', '--method'):
+                methods.append(value)
+            elif not (flag in ('-f', '-F', '--field', '--raw-field') and DIRECT_FIELD.fullmatch(value or '')):
+                return False
+        path = DIRECT_PATH.fullmatch(items[0]) if len(items) == 1 else None
+        if not path or methods != ['PUT']:
+            return False
+        repos.append(path.group(1))
+    return bool(repos) and all(DIRECT_REPO.fullmatch(r) and r.lower() in listed for r in repos)
+
+
 def pr_merge_reason(args, cmd, ctx):
     """`gh ARGS` (in the order gh reads them: gh_canon): a refusal when it merges a pull request, updates its branch,
     or merges a branch (#870), by gh pr, REST or GraphQL. Help, and taking auto-merge off, pass. A GraphQL call whose
@@ -2200,7 +2256,10 @@ def pr_merge_reason(args, cmd, ctx):
         return (f'Refused by {NAME}: `{verb}` merges by hand. Merges go through the merge conveyor '
                 'only: it tests each PR on main\'s tip and merges in order. Add the label instead (`gh pr edit N '
                 '--add-label fork:merge-ready`) and stop; the conveyor merges it when it is green. `gh pr merge N '
-                '--disable-auto` and `--help` pass.')
+                '--disable-auto` and `--help` pass. A repo that no conveyor serves has nothing that reads the label: '
+                'the owner can list it in this machine\'s ruleGuard.directMergeRepos. For a listed repo, name the repo '
+                'and the number in plain text, no variables (`gh pr merge 12 -R owner/repo --squash`, also --merge, '
+                '--auto, --match-head-commit SHA); `--admin`, GraphQL and aliases stay refused there too.')
     return (f'Refused by {NAME}: `{verb}` updates a pull request\'s branch on GitHub, which only the merge conveyor '
             'does (it brings each ready PR up to main\'s tip itself). Label the PR `fork:merge-ready` and stop; for '
             'a conflict, `git fetch origin && git merge origin/main` in your checkout, fix it and push.')
@@ -2543,7 +2602,9 @@ def reasons(cmd, ctx, depth=0):
             why = ctx.run(issue_duplicates_reason, ws, raws, k, cmd, ctx)
             if why:
                 return why
-        return ctx.run(pr_merge_reason, ws[k + 1:], cmd, ctx) if 'prMerge' not in OFF else None
+        if 'prMerge' in OFF or ctx.run(direct_merge, ws, raws, k, cmd, ctx, depth):
+            return None
+        return ctx.run(pr_merge_reason, ws[k + 1:], cmd, ctx)
     if name in ('curl', 'wget'):
         if 'upstream' not in OFF and SETTINGS['upstreamRepos']:
             hit = ctx.run(net_upstream, name, ws[k + 1:])
