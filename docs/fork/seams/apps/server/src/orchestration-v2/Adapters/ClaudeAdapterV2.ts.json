@@ -31,7 +31,7 @@
       "import * as Overload from \"../../fork/claudeOverloadRetry.ts\"; // Fork: continue after a 529",
       "const overloadTurns = { activeTurn, queryContext, interruptedTurns, random }; // Fork: continue after a 529",
       "const overloadSegments = { absorbHeldResult, cutOffStreamedText, resultLedgerUsage }; // Fork: continue after a 529",
-      "const overloads = yield* Overload.make(overloadTurns, overloadSegments); // Fork: continue after a 529",
+      "const overloads = yield* Overload.make(overloadTurns, overloadSegments, sdkMessageLock); // Fork: continue after a 529",
       "input = { ...input, message: yield* overloads.hold(input) }; // Fork: continue after a 529"
     ]
   }
