@@ -671,8 +671,9 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   MB** alone: do MB fit the free budget at level "ok"; with --kind, the piece declares MB (a floor of its cost) and
   the rule alone decides, its job floor too: while no other job runs, one job may start above the free budget when
   the machine stays above the severe line with every debt paid, or, at level ok, when its whole cost fits above the
-  margin, all that is reserved and not used, and the two largest agent debts (#1762). The next job needs the real free
-  budget (`freeMb`, which always counts every debt, so it can be below 0 in a free answer). The queue is per user and another
+  margin, all that is reserved and not used, and the two largest agent debts (#1762). A job beside running ones may
+  also start above the free budget at level ok: it leaves the same, what those jobs owe, and each agent's usual use
+  (half its kind's start cost) too. `freeMb` always counts every debt, so it can be below 0 in a free answer. The queue is per user and another
   user's job counts once its scope exists, so two users who ask at the same moment can both get their first job in.
 - **Asked from inside its own heavy job** (a command heavy runs asks `t3-capacity 3072` before it starts a test
   server, say): the caller's cgroup (`/proc/self/cgroup`; never `$HEAVY_SCOPE`, which a process that left the scope
@@ -736,8 +737,9 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   both read. A live tagged scope owes its own kind's cost whatever is asked (a light agent the learned light cost); a terminal, the
   preview browser, a shared (Codex) or untagged agent scope owes as a writer but is never a run. A scope that is surely gone becomes one finished run of its kind, and writers and light agents
   are learned apart, so light runs never lower the writer cost. As in T3's gate, a run whose readings span less
-  than 30 s (read once, a failed start) counts only when it raises its kind's cost. Each kind costs what T3's own agent learning
-  gives for its runs (the highest of the last 20 runs x 1.15, rounded up to 128 MB; the start cost until 10 runs,
+  than 30 s (read once, a failed start) counts only when it used more than its kind's cost, and never lowers it. Each kind costs what T3's own agent learning
+  gives for its runs (the highest of the last 20 runs without the top 15 %, at least one run, x 1.15, rounded up to 128 MB; so
+  one huge run never sets a cost; the start cost until 10 runs,
   then never below half of it, never above 4x it; one shared case file, `agent-learning.json`, checks both). Two
   readers at once record a run once: under the file lock a scope that is no longer followed is followed again
   only while its cgroup is still there. Growth between two readings, or after a scope's last one, is not seen; a

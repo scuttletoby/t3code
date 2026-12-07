@@ -67,7 +67,7 @@ heavy's peaks, the highest demand (anon + shmem + swap) of each live agent scope
 the units the server's slot gate learns from; a terminal, the preview browser or a shared scope never is); a scope
 that is surely gone becomes one finished run of its kind, and each agent kind then costs what the server's agent
 learning gives for its own runs (capacity_rule.learned_agent_mb, the same cases as agent-learning.json): the start
-cost until 10 runs, never above 4x it; a run read over less than 30 s only raises it. A live agent scope owes its
+cost until 10 runs, never above 4x it; a run read over less than 30 s never lowers it. A live agent scope owes its
 unit's kind (none named: a writer). Other users' agents cost the start cost, never a learned one. A missing, broken,
 older or newer file is no runs (the start cost); a busy file lock skips learning once.
 """
@@ -1369,7 +1369,7 @@ def learn_agents(rule, path, seen, notes, now_s=None):
     demand (anon + shmem + swap from memory.stat; never memory.peak, which counts page cache). Each live scope's
     highest is kept (rounded up to AGENT_STEP_MB); once its cgroup is surely gone that is one finished run of its
     kind. As the server's gate (SlotGate.runEnded): a run whose readings span less than AGENT_RUN_SECONDS (read once,
-    a failed start) only counts when it raises its kind's cost. now_s: this reading's epoch seconds. Returns the
+    a failed start) only counts when it used more than its kind's cost. now_s: this reading's epoch seconds. Returns the
     learned costs by kind ({} while there are no runs: the start cost). Never blocks the answer: a busy lock or a
     file that cannot be written learns nothing this time."""
     runs, live, writable = read_agent_runs(rule, path, notes)
@@ -1412,11 +1412,10 @@ def learn_agents(rule, path, seen, notes, now_s=None):
                 for scope in sorted(s for s in live if s not in seen and _scope_gone(s)):
                     rec = live.pop(scope)
                     kind, before = rec['kind'], runs.get(rec['kind'], [])
-                    after = cr.record_agent_peak(before, rec['mb'])
                     lasted = rec['first'] is not None and rec['last'] is not None and \
                         rec['last'] - rec['first'] >= AGENT_RUN_SECONDS
-                    if lasted or cr.learned_agent_mb(rule, after, kind) > cr.learned_agent_mb(rule, before, kind):
-                        runs[kind] = after
+                    if lasted or cr.short_run_counts(rule, before, kind, rec['mb']):
+                        runs[kind] = cr.record_agent_peak(before, rec['mb'])
                 if len(live) > AGENT_LIVE_MAX:          # only scopes still there can be this many: keep this read's
                     keep = sorted(live, key=lambda s: (s not in seen, s))[:AGENT_LIVE_MAX]
                     notes.append(f'{len(live)} live agent scopes: only {AGENT_LIVE_MAX} are followed')

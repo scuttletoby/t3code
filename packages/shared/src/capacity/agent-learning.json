@@ -33,21 +33,93 @@
       "expectMb": 256
     },
     {
-      "name": "one big run raises a lowered cost again at once",
+      "name": "one big run does not raise a lowered cost",
       "kind": "agent-writer",
       "runs": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 1000],
+      "expectMb": 384
+    },
+    {
+      "name": "the second big run raises it",
+      "kind": "agent-writer",
+      "runs": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 1000, 1000],
+      "expectMb": 1152
+    },
+    {
+      "name": "20 real runs: the three highest (832, 768, 480) are left out, the next 480 counts",
+      "kind": "agent-writer",
+      "runs": [
+        320, 288, 320, 768, 352, 352, 288, 320, 352, 832, 288, 480, 480, 320, 288, 224, 384, 352,
+        256, 320
+      ],
+      "expectMb": 640
+    },
+    {
+      "name": "the same runs with one 5120 MB run: the same cost",
+      "kind": "agent-writer",
+      "runs": [
+        320, 288, 320, 768, 352, 352, 288, 320, 352, 832, 288, 480, 480, 320, 288, 224, 384, 352,
+        256, 5120
+      ],
+      "expectMb": 640
+    },
+    {
+      "name": "one 5120 MB run among 20 changes nothing",
+      "kind": "agent-writer",
+      "runs": [
+        320, 320, 320, 320, 320, 320, 320, 320, 320, 320, 5120, 320, 320, 320, 320, 320, 320, 320,
+        320, 320
+      ],
+      "expectMb": 384
+    },
+    {
+      "name": "one 5120 MB run among 10 changes nothing",
+      "kind": "agent-writer",
+      "runs": [5120, 320, 320, 320, 320, 320, 320, 320, 320, 320],
+      "expectMb": 384
+    },
+    {
+      "name": "three big runs of 20 are left out",
+      "kind": "agent-writer",
+      "runs": [
+        1000, 1000, 1000, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300,
+        300, 300
+      ],
+      "expectMb": 384
+    },
+    {
+      "name": "three big runs of 19 count: two are left out",
+      "kind": "agent-writer",
+      "runs": [
+        1000, 1000, 1000, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300,
+        300
+      ],
+      "expectMb": 1152
+    },
+    {
+      "name": "four big runs of 20 count",
+      "kind": "agent-writer",
+      "runs": [
+        1000, 1000, 1000, 1000, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300,
+        300, 300, 300
+      ],
       "expectMb": 1152
     },
     {
       "name": "a few big runs raise the start cost",
       "kind": "agent-writer",
-      "runs": [1000, 400],
+      "runs": [1000, 1000, 400],
       "expectMb": 1152
     },
     {
-      "name": "a huge run is capped at maxPercent of the start cost",
+      "name": "a single run never sets a cost",
       "kind": "agent-writer",
       "runs": [5000],
+      "expectMb": 768
+    },
+    {
+      "name": "huge runs are capped at maxPercent of the start cost",
+      "kind": "agent-writer",
+      "runs": [5000, 5000],
       "expectMb": 3072
     },
     {

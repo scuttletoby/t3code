@@ -185,6 +185,7 @@ interface Readings extends PressureReadings {
 const floorMb = (value: number): number => Math.floor(value);
 const ceilDiv = (numerator: number, denominator: number): number =>
   Math.ceil(numerator / denominator);
+const sumOf = (values: ReadonlyArray<number>): number => values.reduce((sum, mb) => sum + mb, 0);
 
 function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
   const bounds = rule.readingBounds;
@@ -427,10 +428,8 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
       demandMb: piece.demandMb,
     };
   });
-  const debts = live
-    .map((piece) => Math.max(0, piece.cost.mb - piece.demandMb))
-    .sort((a, b) => b - a);
-  const owedMb = debts.reduce((sum, mb) => sum + mb, 0);
+  const debts = live.map((piece) => Math.max(0, piece.cost.mb - piece.demandMb));
+  const owedMb = sumOf(debts);
   const freeMb = readings.availableMb - marginMb - owedMb - readings.reservedMb;
   const pressure = pressureOf(rule, readings, marginMb, input);
   const result = (admit: boolean, reason: CapacityReason): CapacityDecision => ({
@@ -487,21 +486,26 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
   const floorCostMb = Math.min(cost.mb, cost.unlearnedMb);
   const afterMb = readings.availableMb - owedMb - floorCostMb;
   const aboveSevere = afterMb * 100 >= marginMb * rule.pressure.severe.availableBelowMarginPercent;
-  // Agents hardly ever all grow at once, so the only job leaves room for the two largest debts, not
-  // for all of them ("budget": the level is ok and its cores fit). Debts it does not pay come off no
+  if (groupLive < rule.floors[spec.group] && aboveSevere) return result(true, "floor");
+  // Agents hardly ever all grow at once, so a job ("budget": the level is ok and its cores fit) leaves
+  // room for two of them to grow in full, not for all. Beside other jobs it also leaves what those owe
+  // and each agent's usual use (the lowest cost its kind can learn). Debts it does not pay come off no
   // reservation either: it leaves all that is reserved and not used.
-  const firstJob =
-    fail === "budget" &&
-    spec.group === "job" &&
-    groupLive === 0 &&
-    cost.mb <=
-      readings.availableMb -
-        marginMb -
-        readings.unusedReservedMb -
-        (debts[0] ?? 0) -
-        (debts[1] ?? 0);
-  if (groupLive < rule.floors[spec.group] && (aboveSevere || firstJob)) {
-    return result(true, "floor");
+  if (fail === "budget" && spec.group === "job") {
+    const usual = live.map((piece, index) => {
+      if (groupLive === 0) return 0;
+      if (piece.group === "job") return debts[index]!;
+      const lowestMb = ceilDiv(
+        rule.kinds[piece.kind]!.startMb * rule.learnedBounds.minPercent,
+        100,
+      );
+      return Math.min(debts[index]!, Math.max(0, lowestMb - piece.demandMb));
+    });
+    const spikes = debts.map((mb, index) => mb - usual[index]!).sort((a, b) => b - a);
+    const keptMb = sumOf(usual) + sumOf(spikes.slice(0, 2));
+    if (cost.mb <= readings.availableMb - marginMb - readings.unusedReservedMb - keptMb) {
+      return result(true, groupLive < rule.floors.job ? "floor" : "fits");
+    }
   }
   return result(false, fail);
 }

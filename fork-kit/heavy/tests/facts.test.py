@@ -2071,11 +2071,11 @@ NOW_S, LATER_S = int(NOW.timestamp()), int(LATER.timestamp())
 
 
 def learned_mb(runs, kind):
-    """The highest of the last 20 runs x 1.15, up to 128 MB; the start cost the floor below 10 runs, then half of it;
-    at most 4x it."""
+    """The highest of the last 20 runs without the top 15 % (at least one) x 1.15, up to 128 MB; the start cost the
+    floor below 10 runs, then half of it; at most 4x it."""
     start, runs = RULE['kinds'][kind]['startMb'], runs[-PEAK_RUNS:]
-    if not runs:
-        return start
+    out = max(1, len(runs) * 15 // 100)
+    runs = sorted(runs)[:-out] + [0] * out                      # left out, but still counted as runs
     b = RULE['learnedBounds']
     floor = -(-start * b['minPercent'] // 100) if len(runs) >= RUNS_TO_LOWER else start
     return min(start * b['maxPercent'] // 100, max(floor, -(-max(runs) * 115 // (100 * 128)) * 128))
@@ -2206,19 +2206,20 @@ class AgentCosts(Case):
         self.assertEqual(self.runs(), {WRITER: [224] * RUNS_TO_LOWER + [320]})
         self.assertEqual(d['memory']['costMb'], learned_mb([224] * RUNS_TO_LOWER + [320], WRITER))
 
-    def test_a_scope_keeps_its_highest_demand_and_one_big_run_raises_the_cost(self):
+    def test_a_scope_keeps_its_highest_demand_and_the_second_big_run_raises_the_cost(self):
         for i in range(RUNS_TO_LOWER):
             self.finish(i, 200)
-        unit = self.unit(50)
-        for demand in (300, 1500, 400):                         # it fell again: its peak stays
-            self.m.agent(None, demand, unit=unit)
-            self.facts('--kind', WRITER, '--fresh')
-        # Read only at NOW (under 30 s): still a run, as it raises the cost
-        self.assertEqual(self.file().get('live'), {f'{AGENTS}/{unit}': self.live(1504)})
-        shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
-        self.m.agent('now', 100)
-        d = self.facts('--kind', WRITER, '--fresh')[1]
-        self.assertEqual(d['memory']['owedMb'], learned_mb([224] * 9 + [1504], WRITER) - 100)
+        for n, cost in ((1, 384), (2, 1792)):                   # 384: half the start cost; 1504 x 1.15, up to 128
+            unit = self.unit(50 + n)
+            for demand in (300, 1500, 400):                     # it fell again: its peak stays
+                self.m.agent(None, demand, unit=unit)
+                self.facts('--kind', WRITER, '--fresh')
+            # Read only at NOW (under 30 s): still a run, as it used more than its kind's cost
+            self.assertEqual(self.file().get('live'), {f'{AGENTS}/{unit}': self.live(1504)})
+            shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
+            d = self.facts('--kind', WRITER, '--fresh')[1]
+            self.assertEqual(self.runs(), {WRITER: [224] * RUNS_TO_LOWER + [1504] * n})
+            self.assertEqual(d['memory']['costMb'], cost)
 
     def test_a_scope_that_is_still_there_never_ends_even_when_its_demand_cannot_be_read(self):
         # memory.stat gone: the scope is not counted at all; unreadable (EACCES) or broken: it owes its full cost.
@@ -2356,7 +2357,7 @@ class FirstJob(Case):
         state = os.path.join(self.m.home, '.local', 'state', 'heavy')
         os.makedirs(state)
         with open(os.path.join(state, RUNS_FILE), 'w') as f:
-            json.dump({'v': 2, 'runs': {WRITER: [1200]}, 'live': {}}, f)        # x 1.15: 1408 MB
+            json.dump({'v': 2, 'runs': {WRITER: [1200] * 2}, 'live': {}}, f)    # x 1.15: 1408 MB
         for i in range(7):
             tag, use = ('writer', 268) if i < 5 else ('light', 124)
             self.m.agent(None, use, unit=f't3code-claude-{tag}-{i:08x}.scope')
@@ -2388,6 +2389,27 @@ class FirstJob(Case):
             hq.release(q, first)
             self.assertEqual(q.look(second)[:2], (True, 'fits'))
 
+    def test_a_3072_mb_job_fits_beside_a_running_one_while_the_agents_use_little(self):
+        """The follow-up of #1762: 5 writers that use 234 to 363 MB and one build, with the writers' real last 20 runs.
+        At the highest run (832, so 1024 MB a writer) they owed 5216 MB with the build and 876 MB was free."""
+        self.m.write('/proc/meminfo', self.m.meminfo(11900, 7282, swap_free=2610))
+        runs = [320, 288, 320, 768, 352, 352, 288, 320, 352, 832, 288, 480, 480, 320, 288, 224, 384, 352, 256, 320]
+        path = os.path.join(self.m.home, '.local', 'state', 'heavy', RUNS_FILE)
+        os.makedirs(os.path.dirname(path))
+        for i, use in enumerate((234, 280, 300, 321, 363)):
+            self.m.agent(None, use, unit=f't3code-claude-writer-{i:08x}.scope')
+        self.m.job('build', 2048, demand_mb=454)
+        for name, text, owed, largest in (
+                ('the real runs', json.dumps({'v': 2, 'runs': {WRITER: runs}, 'live': {}}), 3296, 3564),
+                ('one 5120 MB run', json.dumps({'v': 2, 'runs': {WRITER: runs[:-1] + [5120]}, 'live': {}}), 3296, 3564),
+                ('a damaged file: the start cost', '{"v": 2, "ru', 3936, 3308)):
+            with self.subTest(name):
+                with open(path, 'w') as f:
+                    f.write(text)
+                code, d = self.facts('--kind', 'test', '--mb', str(largest), '--fresh')
+                self.assertEqual((code, d['memory']['marginMb'], d['memory']['owedMb']), (hf.EXIT_FREE, 1190, owed))
+                self.assertEqual(self.facts('--kind', 'test', '--mb', str(largest + 1), '--fresh')[0], hf.EXIT_BUSY)
+
     def test_the_first_job_leaves_a_reservation_whole_that_agents_work_in(self):
         """The start debts of agents in a reserved folder (3 x 500 MB) come off its hold, but the first job does not
         pay them, so it leaves what is reserved and not used: 7703 - 1190 - (2500 - 804) - 2 x 1208 = 2401 MB."""
@@ -2395,7 +2417,7 @@ class FirstJob(Case):
         state = os.path.join(self.m.home, '.local', 'state', 'heavy')
         os.makedirs(state)
         with open(os.path.join(state, RUNS_FILE), 'w') as f:
-            json.dump({'v': 2, 'runs': {WRITER: [1200]}, 'live': {}}, f)        # x 1.15: 1408 MB
+            json.dump({'v': 2, 'runs': {WRITER: [1200] * 2}, 'live': {}}, f)    # x 1.15: 1408 MB
         app = os.path.join(self.tmp, 'app')
         with open(os.path.join(self.m.reserve, 'app.conf'), 'w') as f:
             f.write(f'2500 {app}/\n')

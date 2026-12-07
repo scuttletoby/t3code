@@ -347,7 +347,7 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
         live.append({'kind': pk, 'group': rule['kinds'][pk]['group'],
                      'cost': cost_of(rule, pk, None if p['unlearned'] else learned, p['declaredMb']),
                      'demandMb': p['demandMb']})
-    debts = sorted((max(0, p['cost']['mb'] - p['demandMb']) for p in live), reverse=True)
+    debts = [max(0, p['cost']['mb'] - p['demandMb']) for p in live]
     owed = sum(debts)
     free = r['availableMb'] - margin - owed - r['reservedMb']
     pressure = _pressure_of(rule, r, margin, previous, now_ms)
@@ -387,12 +387,24 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
     # The floor never takes the machine below the severe line (capacityRule.ts).
     after = r['availableMb'] - owed - min(cost['mb'], cost['unlearnedMb'])
     above_severe = after * 100 >= margin * rule['pressure']['severe']['availableBelowMarginPercent']
-    # #1762: agents hardly ever all grow at once, so the only job leaves room for the two largest debts, not for all.
-    # Debts it does not pay come off no reservation either: it leaves all that is reserved and not used.
-    first_job = (why == 'budget' and spec['group'] == 'job' and group_live == 0
-                 and cost['mb'] <= r['availableMb'] - margin - r['unusedReservedMb'] - sum(debts[:2]))
-    if group_live < rule['floors'][spec['group']] and (above_severe or first_job):
+    if group_live < rule['floors'][spec['group']] and above_severe:
         return result(True, 'floor')
+    # #1762: agents hardly ever all grow at once, so a job leaves room for two of them to grow in full, not for all.
+    # Beside other jobs it also leaves what those owe and each agent's usual use (the lowest cost its kind can learn).
+    # Debts it does not pay come off no reservation either: it leaves all that is reserved and not used.
+    if why == 'budget' and spec['group'] == 'job':
+        def usual_of(p, debt):
+            if group_live == 0:
+                return 0
+            if p['group'] == 'job':
+                return debt
+            lowest = _ceil_div(rule['kinds'][p['kind']]['startMb'] * rule['learnedBounds']['minPercent'], 100)
+            return min(debt, max(0, lowest - p['demandMb']))
+        usual = [usual_of(p, debt) for p, debt in zip(live, debts)]
+        spikes = sorted((debt - u for debt, u in zip(debts, usual)), reverse=True)
+        kept = sum(usual) + sum(spikes[:2])
+        if cost['mb'] <= r['availableMb'] - margin - r['unusedReservedMb'] - kept:
+            return result(True, 'floor' if group_live < rule['floors']['job'] else 'fits')
     return result(False, why)
 
 
@@ -423,7 +435,8 @@ def fill(rule, facts, steps, learned=None, previous=None, now_ms=None):
 
 AGENT_PEAK_RUNS = 20            # finished runs a kind's learned cost looks back on
 AGENT_RUNS_TO_LOWER = 10        # finished runs before a learned cost may go below the start cost
-PEAK_HEADROOM_PERCENT = 115     # a learned cost is the highest peak plus this much...
+PEAK_OUTLIER_PERCENT = 15       # the highest runs a learned cost leaves out, at least one (3 of 20)
+PEAK_HEADROOM_PERCENT = 115     # a learned cost is the highest peak left plus this much...
 PEAK_ROUND_MB = 128             # ...rounded up to this many MB
 
 
@@ -435,14 +448,23 @@ def record_agent_peak(runs, peak_mb):
     return (list(runs) + [math.ceil(peak_mb)])[-AGENT_PEAK_RUNS:]
 
 
+def short_run_counts(rule, runs, kind, peak_mb):
+    """shortAgentRunCounts: a run too short to show what its kind needs (a failed start) counts only when it used more
+    than the kind's cost, and never when counting it would lower that cost."""
+    before = learned_agent_mb(rule, runs, kind)
+    return peak_mb > before and learned_agent_mb(rule, record_agent_peak(runs, peak_mb), kind) >= before
+
+
 def learned_agent_mb(rule, runs, kind):
-    """learnedAgentMb: the highest of the kind's last runs x 1.15, rounded up to 128 MB, at most maxPercent of the
-    start cost. Below AGENT_RUNS_TO_LOWER runs the start cost is the floor (few runs only raise it); from then on
-    the rule's minPercent of it."""
+    """learnedAgentMb: the highest of the kind's last runs without the top 15 % (at least one: a single run never
+    sets a cost) x 1.15, rounded up to 128 MB, at most maxPercent of the start cost. Below AGENT_RUNS_TO_LOWER runs
+    the start cost is the floor (few runs only raise it); from then on the rule's minPercent of it."""
     start = rule['kinds'][kind]['startMb']
-    if not runs:
+    left_out = max(1, len(runs) * PEAK_OUTLIER_PERCENT // 100)
+    if len(runs) <= left_out:
         return start
-    learned = math.ceil((max(runs) * PEAK_HEADROOM_PERCENT) / (100 * PEAK_ROUND_MB)) * PEAK_ROUND_MB
+    peak = sorted(runs, reverse=True)[left_out]
+    learned = math.ceil((peak * PEAK_HEADROOM_PERCENT) / (100 * PEAK_ROUND_MB)) * PEAK_ROUND_MB
     lo, hi = rule['learnedBounds']['minPercent'], rule['learnedBounds']['maxPercent']
     floor = math.ceil((start * lo) / 100) if len(runs) >= AGENT_RUNS_TO_LOWER else start
     return min(math.floor((start * hi) / 100), learned if learned > floor else floor)
