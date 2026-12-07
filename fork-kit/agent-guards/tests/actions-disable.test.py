@@ -7817,7 +7817,8 @@ class KeptAnswersTest(Case):
 
     def programs(self, name):
         """A PATH folder outside $HOME with `tool-link` (a link to the program `name`) and `tool-copy` (a copy of it), a
-        second one with the program itself, and the environment with both on PATH."""
+        second one with the program itself, and the environment with only these on PATH: a word of a message that the
+        machine has a program for (`go` in /usr/bin) is no message's."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         for d in ('bin', 'real'):
@@ -7827,7 +7828,7 @@ class KeptAnswersTest(Case):
                 f.write(b'\x7fELF\0\0' + name.encode() * 50)
             os.chmod(os.path.join(tmp.name, p), 0o755)
         os.symlink(f'../real/{name}', os.path.join(tmp.name, 'bin/tool-link'))
-        return dict(self.env, PATH=f'{tmp.name}/bin:{tmp.name}/real:/usr/bin:/bin')
+        return dict(self.env, PATH=f'{tmp.name}/bin:{tmp.name}/real')
 
     def in_full(self, env):
         with mock.patch.object(self.g, 'message_pairs', lambda *_: None):
