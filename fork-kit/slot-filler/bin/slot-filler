@@ -10,10 +10,10 @@ Each run (one at a time: a flock; a second run exits at once):
     again on its machine, with its request id and parent, which the server answers with the task it already
     started, if any; a start never runs twice. A marker of an older parent is only looked up, never started. Each
     queue item keeps ONE request id (state/requests/<id>.json) on every try until it starts or T3 refuses that id
-    for good (request_rejected), so a retry after a lost answer finds its task and an idle parent is woken once
-    per item. A clear refusal backs that machine off for the item (1, 2, 4 ... at most 15 minutes) and the next
-    machine may be tried; an unclear answer (orchestration_error, an unknown code) keeps the marker on that machine,
-    and no other machine is tried until that one answers clearly; the log says why;
+    for good (request_rejected), so a retry after a lost answer finds its task and an idle parent is woken at
+    most twice per item and half hour. A clear refusal backs that machine off for the item (1, 2, 4 ... at most 15
+    minutes) and the next machine may be tried; an unclear answer (orchestration_error, an unknown code) keeps the
+    marker on that machine, and no other machine is tried until that one answers clearly; the log says why;
  3. renders lens items: a lens-watch file names a PR and its lenses; once the PR's CI check is green on its head,
     one lens item per lens and head is queued (at most maxRounds heads per lens); counts the live children of
     the parent per machine (GET /api/fork/delegate), plus each start still without a clear answer;
@@ -3594,8 +3594,8 @@ class Filler:
             if it.get(k):
                 task[k] = it[k]
         body = {'parentThreadId': parent, 'requestId': request_id,
-                'wake': f'[slot filler] Starting "{it["title"][:80]}" ({it["id"]}) on {name} as your child; '
-                        'nothing to do unless it fails.',
+                'wake': f'[slot filler] About to start "{it["title"][:80]}" ({it["id"]}) on {name} as your child; '
+                        'its result will follow. Nothing to do now.',
                 'task': task}
         # The issue or PR the item is for (its `issue`, else its `pr`): T3's pacing gate reads its labels
         # (usagePacingExempt.issueLabels, fork issue #1638). Never guessed from the brief.
