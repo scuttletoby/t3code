@@ -396,22 +396,28 @@ runs. Such a message does not cancel the handoff; it runs after it, in the new s
   messages behind it are held, resumes the queue.
 - **Old notes, newer message.** The text tells the new session that newer messages may follow. When
   some already wait, it says to start none of the open items in that turn and to act on them first.
+  The first text cannot know that yet: it tells the new session to list the queued messages
+  (`t3_queue`) before any open item.
 - **Background work** that began in the write turn is not waited for any more: the service ends it and
   the message names it. If the decision already went past such work, nothing is queued early.
 - **The old session stays** when the write turn was taken back: someone (not T3's own timeout) stopped
-  it, or steered a message into it. Both are read from the stored turn, so a restart loses neither:
-  before the handoff is queued, again when its text is built, at each change of the thread while it
-  waits, and at the end. It also stays when another run has already started in it. The service takes
-  the handoff out of the queue, the messages stay, and the next turn end decides again.
+  it, or steered a message into it. A Stop after the write turn ended counts too, while the handoff
+  waits for a slot, for background work or for its next try. Both are read from the stored turn, so a
+  restart loses neither: at each change of the thread while the handoff waits, and right before each
+  send, edit and resume of a handoff (`dispatchUnlessTakenBack`, the one place they all pass). It also
+  stays when another run has already started in it. The service takes the handoff out of the queue, the
+  messages stay (held, if a Stop held them), and the next turn end decides again.
 - **What is left of that race.** Upstream has no "start only if" for a queued run. If the write turn
   ends between the service's last look and its send, or a stopped one ends before the service has taken
-  the handoff out, the handoff can start with its first text.
+  the handoff out, the handoff can start with its first text. Upstream also keeps one stop per run: a
+  person's Stop after T3's own timeout stopped the same write turn is not stored, so it is not seen.
 - **A failed handoff run** is sent again before the messages that wait behind it; they follow the retry.
 
 A restart loses nothing: the handoff and the messages are ordinary queued runs, which upstream keeps and
 holds. The service picks the write turn up again and fills in the same queued run, so there is never a
-second handoff. The queued handoff is removed if the thread has passed that write turn, or if handoff is
-now off or cannot run (its provider instance is off or missing): at the restart, or at the next turn end.
+second handoff. The queued handoff is removed if the thread has passed that write turn, if the turn was
+taken back, or if handoff is now off or cannot run (its provider instance is off or missing): at the
+restart (threads used in the last week), or at the next turn end.
 A person's message sent while nothing runs starts at once in the old session; the handoff is then removed.
 
 Two cases still cancel the handoff: a child result that queues in the moment between the write turn's

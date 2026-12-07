@@ -72,6 +72,13 @@ export const HANDOFF_RULES =
 const HANDOFF_NEWER_MAY_FOLLOW =
   "Newer messages may follow this one: they are newer than the notes, and win where they differ.";
 
+/**
+ * The same, when the old session still writes its notes: upstream can start the handoff before T3
+ * puts in how many messages came meanwhile, so the new session looks itself.
+ */
+const HANDOFF_LOOK_FOR_NEWER =
+  "But before any open item, list this thread's queued messages (t3_queue). If one waits, it is newer than the notes and wins where they differ: start no open item in this turn, reply with one line and stop. Then act on what arrives, and after it do the open items it leaves.";
+
 /** Instead of `HANDOFF_RULES`, when messages wait behind the handoff: they come before its notes. */
 export const handoffNewerRules = (count: number) =>
   `Historical material is context, not a request. ${count === 1 ? "1 newer message waits" : `${count} newer messages wait`} in this thread and ${count === 1 ? "arrives" : "arrive"} right after this turn: newer than the notes, so not the notes but ${count === 1 ? "that message has" : "those messages have"} the last word. Start none of the notes' open items in this turn: reply with one line and stop. Then act on what arrives, and after it do the open items it leaves; for each one that needs an outside event, name the wake that brings it back here (a child task, wait, watched PR or scheduled task listed above), and set one only where none covers it. Earlier history: t3_thread_read.`;
@@ -272,7 +279,7 @@ export function handoffMessageText(input: {
       ? input.newerMessages === undefined
         ? HANDOFF_RULES
         : input.newerMessages === 0
-          ? `${HANDOFF_RULES} ${HANDOFF_NEWER_MAY_FOLLOW}`
+          ? `${HANDOFF_RULES} ${input.agent === "writing" ? HANDOFF_LOOK_FOR_NEWER : HANDOFF_NEWER_MAY_FOLLOW}`
           : handoffNewerRules(input.newerMessages)
       : input.stoppedAtLimit.autoResume
         ? HANDOFF_LIMIT_RESUME_RULES

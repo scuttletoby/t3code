@@ -2185,6 +2185,9 @@ describe("HandoffService", () => {
       const place = { key: `handoff:server:handoff:${threadId}:${runId}` };
       expect(gate.slots.asks.slice(asked + 1).map((one) => one.place)).toEqual([place]);
       expect(gate.slots.left).toEqual([writePlace.key]);
+      // A long wait changes nothing: nobody took the handoff back.
+      yield* TestClock.adjust(20 * MINUTE_MS);
+      expect(messages(sent)).toEqual([]);
       gate.slots.free = 1;
       yield* TestClock.adjust(HandoffService.HANDOFF_SLOT_RETRY);
       yield* emit(null, "handOffWhenDue", 1);
@@ -3005,6 +3008,10 @@ describe("HandoffService, agent source", () => {
         // The handoff waits behind the write turn; a message that comes now runs after it.
         expect(sent.map((one) => one.type)).toEqual(["message.dispatch", "message.dispatch"]);
         expect(queuedEarly(sent).map((one) => one.messageId)).toEqual([handoffMessageId]);
+        // Upstream can start it as it is: the new session looks for such a message itself.
+        expect(queuedEarly(sent)[0]?.text).toContain(
+          "list this thread's queued messages (t3_queue)",
+        );
         state.data = {
           ...state.data,
           runs: [
@@ -4630,6 +4637,41 @@ describe("HandoffService: background work past the hard line (#877)", () => {
       }),
   );
 
+  it.effect.each(["refused send", "background work"] as const)(
+    "a person's Stop after the write turn, in the wait for %s, ends the wait at once",
+    (wait) =>
+      Effect.gen(function* () {
+        const { state, events, sent, refused, ended } = yield* endedTurn(null);
+        state.settings = on;
+        yield* pass(HANDOFF_SETTLE_MS + 2 * MINUTE_MS);
+        expect([writes(sent).length, messages(sent).length]).toEqual([1, 0]);
+        if (wait === "background work") {
+          state.data = working(state.data, "command");
+          yield* pass(2 * MINUTE_MS);
+        }
+        expect(ended.get("HandoffService.finishWrite")).toBeUndefined();
+        const tries = refused.count;
+        const write = state.data.runs.find((one) =>
+          one.userMessageId.startsWith("handoff-write:"),
+        )!;
+        state.data = {
+          ...state.data,
+          turnItems: [
+            ...state.data.turnItems,
+            turnItem(write.id, 9, { type: "run_interrupt_request", message: "Stopped by user" }),
+          ],
+        };
+        // No time passes: the thread's change is enough.
+        yield* Queue.offer(events, threadChanged(state.data));
+        yield* turns;
+        expect(ended.get("HandoffService.finishWrite")).toBe(1);
+        state.session.busy = false;
+        yield* pass(HANDOFF_AGENT_WAIT_MS + 2 * MINUTE_MS);
+        expect([messages(sent).length, refused.count, state.session.ended]).toEqual([0, tries, 0]);
+        expect(ended.get("HandoffDispatch.noticeNotSent")).toBeUndefined();
+      }),
+  );
+
   it.effect("a failed read does not end the handoff: it is read again a minute later", () =>
     Effect.gen(function* () {
       const { state, sent } = yield* endedTurn(null);
@@ -4849,6 +4891,74 @@ describe("HandoffService: the idle timer after a restart (#877)", () => {
         yield* settle;
         expect(sent).toEqual([]);
         expect(ended.get("HandoffDispatch.noticeNotSent")).toBe(notices);
+      }),
+    SHORT_TIMEOUT_MS,
+  );
+
+  it.effect.each([
+    { name: "the last run failed", after: "failed", gone: true },
+    { name: "the last run was stopped", after: "interrupted", gone: true },
+    {
+      name: "over an hour ago the thread moved on",
+      after: "completed",
+      agoMs: 2 * HOUR_MS,
+      gone: true,
+    },
+    { name: "over an hour ago it was settled", agoMs: 2 * HOUR_MS, settled: true, gone: true },
+    { name: "a person stopped its notes turn", agoMs: 2 * HOUR_MS, stopped: true, gone: true },
+    { name: "its notes turn still runs", write: "running", gone: false },
+  ] as ReadonlyArray<{
+    readonly name: string;
+    /** How a later run of the old session ended (none: the notes turn is the last run). */
+    readonly after?: OrchestrationV2Run["status"];
+    readonly write?: OrchestrationV2Run["status"];
+    readonly agoMs?: number;
+    readonly settled?: boolean;
+    readonly stopped?: boolean;
+    readonly gone: boolean;
+  }>)(
+    "a restart with a handoff queued behind its notes turn, $name: taken out $gone",
+    ({ after, write = "completed", agoMs = 10 * MINUTE_MS, settled = false, stopped, gone }) =>
+      Effect.gen(function* () {
+        const data = withNotes(projection({ usedTokens: 100_000 }), agoMs, write);
+        const { sent } = yield* restarted({
+          data: {
+            ...data,
+            runs: [
+              ...data.runs,
+              run({
+                id: RunId.make("queued-3"),
+                ordinal: 3,
+                userMessageId: handoffMessageId,
+                status: "queued",
+                queueHeld: true,
+                startedAt: null,
+                completedAt: null,
+              }),
+              ...(after === undefined
+                ? []
+                : [run({ id: RunId.make("run-4"), ordinal: 4, status: after })]),
+            ],
+            turnItems: [
+              ...data.turnItems,
+              ...(stopped === true
+                ? [
+                    turnItem(RunId.make("write-2"), 3, {
+                      type: "run_interrupt_request",
+                      message: "Stopped by user",
+                    }),
+                  ]
+                : []),
+            ],
+          },
+          settings: on,
+          restart: { touchedAgoMs: agoMs, settled },
+        });
+        yield* settle;
+        expect(sent.filter((one) => one.type === "queued-run.cancel")).toMatchObject(
+          gone ? [{ runId: "queued-3" }] : [],
+        );
+        expect(messages(sent)).toEqual([]);
       }),
     SHORT_TIMEOUT_MS,
   );

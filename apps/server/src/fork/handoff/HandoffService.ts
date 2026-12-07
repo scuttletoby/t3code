@@ -100,6 +100,7 @@ import {
 import {
   dispatchHandoff,
   dropBehindWrite,
+  handoffTakenBack,
   HANDOFF_NOT_SENT_TITLE,
   handoffPlace,
   type HandoffRefused,
@@ -664,6 +665,7 @@ export const make = Effect.gen(function* () {
     run: OrchestrationV2Run,
     messageId: string,
     refused: HandoffRefused,
+    pause: Effect.Effect<void> = Effect.sleep(HANDOFF_REFUSED_RETRY),
   ) {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     if (refusedTooLong(threadId, run.id, nowMs)) {
@@ -687,7 +689,7 @@ export const make = Effect.gen(function* () {
         detail: refused.detail,
       });
     }
-    yield* Effect.sleep(HANDOFF_REFUSED_RETRY);
+    yield* pause;
     return true;
   });
 
@@ -1230,6 +1232,27 @@ export const make = Effect.gen(function* () {
       return key === undefined ? Effect.void : leaveLine(gate, [key]);
     });
 
+  /** Whether the handoff was taken back; unread, the send's own look decides. */
+  const takenBackNow = (threadId: ThreadId, messageId: string) =>
+    withStores(handoffTakenBack(threadId, messageId)).pipe(Effect.orElseSucceed(() => false));
+
+  /**
+   * The pause between two tries after a write turn. It ends when the handoff is taken back: a handoff
+   * left in the queue after a person's Stop would start with their next message.
+   */
+  const pauseUnlessTakenBack = Effect.fn("HandoffService.pauseUnlessTakenBack")(
+    function* (threadId: ThreadId, messageId: string) {
+      while (true) {
+        // Set before the read, so a change between the read and the wait is not missed.
+        const wake = yield* Deferred.make<void>();
+        wakes.set(threadId, wake);
+        if (yield* takenBackNow(threadId, messageId)) return;
+        yield* Deferred.await(wake);
+      }
+    },
+    Effect.timeoutOrElse({ duration: HANDOFF_REFUSED_RETRY, orElse: () => Effect.void }),
+  );
+
   /**
    * Sends a handoff after its write turn: again until a slot is free, background work of the old
    * session ended or had its wait, or a refusal passed; the check drops it once the thread moved on.
@@ -1243,14 +1266,16 @@ export const make = Effect.gen(function* () {
     agent: HandoffAgentResult,
     waiting: Waiting,
   ) {
+    const pause = pauseUnlessTakenBack(threadId, ids.messageId);
     let outcome = yield* send(threadId, run, ids, first, reason, undefined, agent);
     if (waitsForSlot(outcome)) yield* logSlotWait(threadId, outcome);
     while (typeof outcome === "object") {
       if (outcome.type === "refused") {
-        if (!(yield* tryRefusedAgain(threadId, run, ids.messageId, outcome))) return "refused";
+        if (!(yield* tryRefusedAgain(threadId, run, ids.messageId, outcome, pause)))
+          return "refused";
       } else if (outcome.type === "work") {
         yield* leavePlace(waiting);
-        yield* Effect.sleep(HANDOFF_REFUSED_RETRY);
+        yield* pause;
       } else {
         waiting.key = handoffPlace(ids.commandId).key;
         const wake = yield* Deferred.make<void>();
@@ -1259,6 +1284,8 @@ export const make = Effect.gen(function* () {
           Effect.timeoutOrElse({ duration: HANDOFF_SLOT_RETRY, orElse: () => Effect.void }),
         );
       }
+      // Here too: a try that still waits for background work does not reach the send's look.
+      if (yield* takenBackNow(threadId, ids.messageId)) return "dropped" as const;
       // Read again at each try: part 1 is T3's state at the send, and a thread off now sends nothing.
       const again = yield* readThread(threadId);
       if (again === null) return "dropped" as const;
@@ -2346,6 +2373,24 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  /** At a start: a queued handoff the thread has passed, or that was taken back, does not wait on. */
+  const dropPassed = Effect.fn("HandoffService.dropPassed")(function* (
+    threadId: ThreadId,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    const queued = handoffBehindWrite(threadId, runs);
+    if (queued === undefined) return;
+    const latest = latestStartedRun(withoutQueued({ runs }).runs);
+    // A write turn still under way, or continued after the restart, leads to its handoff.
+    if (
+      latest === undefined ||
+      handoffWriteChain(threadId, latest, runs) === null ||
+      (yield* takenBackNow(threadId, queued.userMessageId))
+    ) {
+      yield* withStores(dropBehindWrite(threadId));
+    }
+  });
+
   /**
    * After a restart: each handoff thread's idle timer, if its prompt cache is warm. Not a turn end, so
    * the size backstop waits for the next one, except past the hard line, where the turn was cut short
@@ -2366,9 +2411,12 @@ export const make = Effect.gen(function* () {
         // Queued before the restart, and off or blocked since: it must not start later.
         if (mode !== "handoff") return yield* withStores(dropBehindWrite(entry.id));
         if (touchedAgoMs > lookbackMs) {
-          if (entry.settledAt !== null) return;
+          // A settled thread sends none, so one still queued goes too.
+          if (entry.settledAt !== null) return yield* withStores(dropBehindWrite(entry.id));
           const { runs } = yield* projections.getThreadRecords(entry.id, ["runs"], {});
-          if (unsentNotes(entry.id, runs, startMs) === undefined) return;
+          if (unsentNotes(entry.id, runs, startMs) === undefined) {
+            return yield* dropPassed(entry.id, runs);
+          }
         }
         const read = yield* readThread(entry.id);
         if (read === null) return yield* withStores(dropBehindWrite(entry.id));
@@ -2386,6 +2434,9 @@ export const make = Effect.gen(function* () {
             runId: notes.run.id,
           });
           return;
+        }
+        if (read.queued !== undefined) {
+          yield* dropPassed(entry.id, [...read.records.runs, read.queued]);
         }
         const facts = handoffThreadFacts(read.records);
         const last = facts.lastRun;

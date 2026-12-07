@@ -801,6 +801,79 @@ it.effect.each(["ends", "is stopped by a person"] as const)(
     }).pipe(Effect.provide(layerTest)),
 );
 
+/** A person's Stop on the thread, also once its turn ended. */
+const stopThread = (threadId: ThreadId) =>
+  Orchestrator.OrchestratorV2.use((orchestrator) =>
+    orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make(`stop:${threadId}`),
+      threadId,
+    }),
+  );
+
+it.effect.each([
+  { handoff: "queued", at: "before the send's next try", ended: "completed" },
+  { handoff: "queued", at: "while its text is built", ended: "completed" },
+  { handoff: "queued", at: "before the send's next try", ended: "failed" },
+  { handoff: "not queued", at: "before the send's next try", ended: "completed" },
+  { handoff: "not queued", at: "while its text is built", ended: "completed" },
+] as const)(
+  "a person's Stop after the write turn $ended, $at, handoff $handoff: it goes, the messages stay held",
+  ({ handoff, at, ended }) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:handoff-stop-after-write");
+      const first = yield* quietThread(threadId);
+      yield* writeTurn(threadId, first.id);
+      const write = (yield* runs(threadId)).at(-1)!;
+      const second = (all: ReadonlyArray<OrchestrationV2Run>) =>
+        all.find((run) => run.userMessageId === `message:${threadId}:second`)!;
+      if (handoff === "queued") {
+        assert.equal(yield* queueBehindWrite(threadId, first.id), "sent");
+        yield* send(threadId, "second");
+      }
+      if (ended === "completed") {
+        yield* holdCapture(write);
+        yield* complete(write);
+      } else {
+        yield* endRun(write, "failed");
+        yield* until(threadId, (all) => second(all).queueHeld === true);
+      }
+      if (at === "before the send's next try") yield* stopThread(threadId);
+      const outcome = yield* dispatchHandoff({
+        ...handoffCommand(threadId, first.id),
+        text: Effect.as(
+          at === "while its text is built" ? stopThread(threadId) : Effect.void,
+          "[T3 handoff 1] context",
+        ),
+      });
+      const after = yield* runs(threadId);
+      assert.equal(outcome, "dropped");
+      assert.deepEqual(
+        handoffRuns(after).map((run) => [run.status, run.startedAt]),
+        handoff === "queued" ? [["cancelled", null]] : [],
+      );
+      if (handoff === "queued") {
+        assert.deepEqual([second(after).status, second(after).queueHeld], ["queued", true]);
+      }
+      // Later turns of the old session can hand off again.
+      if (handoff === "not queued") yield* send(threadId, "second");
+      else {
+        yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.dispatch({
+            type: "queued-run.start",
+            commandId: CommandId.make(`start:${threadId}`),
+            threadId,
+            runId: second(after).id,
+          }),
+        );
+      }
+      const next = second(yield* runs(threadId));
+      assert.equal(next.providerThreadId, first.providerThreadId);
+      yield* complete(next);
+      assert.equal(yield* sendHandoff(threadId, next.id), "sent");
+    }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("a run that already started in the old session is left; the queued handoff goes", () =>
   Effect.gen(function* () {
     const threadId = ThreadId.make("thread:handoff-late-started");
