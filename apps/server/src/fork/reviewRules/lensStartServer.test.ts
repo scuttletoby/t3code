@@ -958,6 +958,35 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
       }),
     );
 
+    it.effect("fork-ci-result required: the full run is read from its check run's notices", () =>
+      Effect.gen(function* () {
+        for (const [scope, state] of [
+          ["all", "armed"],
+          ["chosen", "refused"],
+        ] as const) {
+          const gh = github(HEAD);
+          const script: Script = (command, args, stdin) => {
+            if (args[1] === "repos/owner/repo/check-runs/31/annotations?per_page=100") {
+              return { stdout: JSON.stringify([{ title: "tooling tests", message: scope }]) };
+            }
+            if (args[1]?.includes("/check-runs?check_name=fork-ci-result&")) {
+              const run = { id: 31, name: "fork-ci-result", status: "completed" };
+              const green = { ...run, conclusion: "success", app: { slug: "github-actions" } };
+              return { stdout: JSON.stringify({ total_count: 1, check_runs: [green] }) };
+            }
+            if (args.some((arg) => arg.includes("/contents/"))) {
+              return { stdout: CONFIG.replace('["test",', '["fork-ci-result",') };
+            }
+            return gh.script(command, args, stdin);
+          };
+          const built = yield* make(script, orchestrator()).server;
+          const result = yield* built.arm({ threadId: THREAD, projectId: PROJECT, pr: 7 });
+          assert.strictEqual(result.state, state, result.next);
+          assert.lengthOf(gh.merges, state === "armed" ? 1 : 0);
+        }
+      }),
+    );
+
     it.effect(
       "the project names another repo than its remote: refused naming both, nothing armed",
       () =>
