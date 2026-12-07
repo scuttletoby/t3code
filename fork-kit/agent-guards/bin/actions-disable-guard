@@ -1790,7 +1790,7 @@ def no_alias(cmds, pairs):
     '''The arrays of option pairs, or none when the text may make an alias: `alias`, BASH_ALIASES, or a command word
     or a setter's word made at run time (`a=alias; $a f='P=(gh)'`). An alias body may set an array where the text does
     not show it. A word that is one of these arrays reads as its pairs here, and an assignment is no command word.'''
-    for c in cmds:
+    for c in cmds if pairs else ():
         if c.get('array'):
             continue
         texts, lit = [word_text(w) for w in c['words']], []
@@ -2047,8 +2047,8 @@ def split_reading(toks):
     """The words of a command whose env splits a word into the command it runs (`env -S 'bash -s'`, -S"bash -s",
     -iS 'bash -s', --split-string=bash, --split-string 'sh -s'): that word's words in place of the flag, read as a
     shell reads them; the flags before it stay. None without one, or when the word cannot be split."""
-    at = next((i for i, t in enumerate(toks) if os.path.basename(t) == 'env' and ('/' not in t or os.path.dirname(t)
-                                                                                 in STD_BINS)), None)
+    at = next((i for i, t in enumerate(toks) if t.endswith('env') and os.path.basename(t) == 'env' and (
+        '/' not in t or os.path.dirname(t) in STD_BINS)), None)
     if at is None or at > 0 and not all(is_assign(t) or os.path.basename(t) in WRAPPERS or t.startswith('-')
                                         for t in toks[:at]):
         return None
@@ -2146,7 +2146,7 @@ def brace_reading(words, plain):
     makes of it (`{bash,run.sh}` runs `bash run.sh`, `b{a,}sh f` runs `bash bsh f`). The first reading keeps such
     a word as hidden text; this one lets the rest of the guard see a command word or a file it spells. Only when
     the command has no variables (plain: its one reading), and at most 32 words come out of one word."""
-    if plain is None or not any(not q and k == 'L' and BRACE.search(t) for w in words for k, t, q in w):
+    if plain is None or not any('{' in t and not q and k == 'L' and BRACE.search(t) for w in words for k, t, q in w):
         return None
     toks = []
     for w in words:
@@ -2341,12 +2341,19 @@ def forms(tok):
 
 
 _SPELLS = {}   # spells(): a word's expression, made once (a script read whole asks ~500 000 times, of ~1000 words)
+SHOWN = re.compile(f'[^{HID}{WILD}]*')
 
 
 def spells(tok, want):
     """Whether a word is `want`, or has hidden parts that can make it so."""
     if not hidden(tok):
         return tok == want
+    # what the word shows before its first hidden part must start `want`: most words end here, with no expression
+    # made for them (that took longer than all the rest of reading a path). Plain letters only: the expression
+    # also takes the few others that are the same letter in another case.
+    start = SHOWN.match(tok).group()
+    if start.isascii() and want.isascii() and not want.lower().startswith(start.lower()):
+        return False
     rx = _SPELLS.get(tok)
     if rx is None:
         if len(_SPELLS) > 20_000:
@@ -9480,12 +9487,14 @@ def body_at(text, at):
     return rest
 
 
-def func_body(name, texts):
-    """The text of the last definition of the shell function name in texts, or None."""
+def func_body(name, texts, kept):
+    """The text of the last definition of the shell function name in texts, or None. kept: where each function of a
+    text is last defined, by text (a long script has a hundred functions: it is looked through once, not for each)."""
     for text in reversed(texts):
-        ms = [m for m in FUNC_RE.finditer(text) if (m.group(1) or m.group(2)) == name]
-        if ms:
-            return body_at(text, ms[-1].end())
+        if text not in kept:
+            kept[text] = {m.group(1) or m.group(2): m.end() for m in FUNC_RE.finditer(text)}
+        if name in kept[text]:
+            return body_at(text, kept[text][name])
     return None
 
 
@@ -9524,7 +9533,7 @@ def call_reason_now(toks, h, env, ctx, texts, cue, stack):
     bodies = ctx.setdefault('fn_bodies', {})
     key = (toks[h], texts)
     if key not in bodies:
-        text = func_body(toks[h], texts)
+        text = func_body(toks[h], texts, ctx.setdefault('fn_ends', {}))
         bodies[key] = []
         if text:
             cmds, _, taint, _ = parse(text, ctx.get('me'))
