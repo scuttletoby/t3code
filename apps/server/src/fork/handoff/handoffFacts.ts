@@ -5,6 +5,7 @@
 import type {
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
+  OrchestrationV2TurnItem,
   ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -145,6 +146,26 @@ export function handoffWriteChain(
   return write === null ? null : { write, chain };
 }
 
+/**
+ * A write turn's chain (`handoffWriteChain`) as one turn's items, in order: the continuations'
+ * prompts are upstream's, not a message that joined the write turn, so they are left out.
+ */
+export function handoffWriteItems(
+  chain: ReadonlyArray<OrchestrationV2Run>,
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+): ReadonlyArray<OrchestrationV2TurnItem> {
+  const position = new Map(chain.map((member, index) => [member.id as string, index]));
+  const prompts = new Set<string>(chain.slice(1).map((member) => member.userMessageId));
+  return items
+    .flatMap((item) => {
+      const at = item.runId === null ? undefined : position.get(item.runId);
+      if (at === undefined) return [];
+      return item.type === "user_message" && prompts.has(item.messageId) ? [] : [{ at, item }];
+    })
+    .toSorted((left, right) => left.at - right.at || left.item.ordinal - right.item.ordinal)
+    .map(({ item }, ordinal) => ({ ...item, ordinal }));
+}
+
 /** A write turn that ended this way may be followed by its handoff (the service judged it). */
 const WRITE_ENDS_BEFORE_HANDOFF = new Set(["completed", "failed", "interrupted"]);
 
@@ -168,9 +189,39 @@ export function sessionStartRun(
   runs: ReadonlyArray<OrchestrationV2Run>,
 ): OrchestrationV2Run | undefined {
   return latestStartedRun(
-    runs.filter((run) => run.userMessageId.startsWith(HANDOFF_MESSAGE_PREFIX)),
+    runs.filter(
+      (run) => run.status !== "queued" && run.userMessageId.startsWith(HANDOFF_MESSAGE_PREFIX),
+    ),
   );
 }
+
+/**
+ * The handoff that waits queued behind its own write turn (`dispatchBehindWrite`), so a message
+ * that comes later runs after it; undefined for none. `sourceRunId`: only that run's.
+ */
+export function handoffBehindWrite(
+  threadId: ThreadId,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  sourceRunId?: string,
+): OrchestrationV2Run | undefined {
+  return runs.find((run) => {
+    if (run.status !== "queued") return false;
+    const handoff = parseHandoffMessageId(threadId, run.userMessageId);
+    return (
+      handoff !== null &&
+      !handoff.retry &&
+      (sourceRunId === undefined || handoff.runId === sourceRunId) &&
+      runs.some(
+        (other) => parseHandoffWriteMessageId(threadId, other.userMessageId) === handoff.runId,
+      )
+    );
+  });
+}
+
+/** The records without the queued runs: the thread as the first of them finds it. */
+export const withoutQueued = <Records extends { readonly runs: ReadonlyArray<OrchestrationV2Run> }>(
+  records: Records,
+): Records => ({ ...records, runs: records.runs.filter((run) => run.status !== "queued") });
 
 /**
  * The run a tool call belongs to: the one under way. A queued follow-up is newer but has not
