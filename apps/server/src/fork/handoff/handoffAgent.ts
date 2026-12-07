@@ -43,6 +43,25 @@ export const handoffWriteJoined = (
   items: ReadonlyArray<OrchestrationV2TurnItem>,
 ) => items.some((item) => item.type === "user_message" && item.messageId !== run.userMessageId);
 
+/** Something other than T3's timeout stopped the turn: a person's Stop, or another agent's. */
+export const handoffWriteStopped = (items: ReadonlyArray<OrchestrationV2TurnItem>) =>
+  items.some(
+    (item) =>
+      item.type === "run_interrupt_request" &&
+      item.status !== "cancelled" &&
+      item.message !== HANDOFF_WRITE_STOP_REASON,
+  );
+
+/**
+ * The write turn was taken back, so the old session stays and no handoff may start: someone stopped
+ * it or steered a message into it. Both are stored at once, before the turn ends, and stay after a
+ * restart. Asked before the handoff is queued, while it waits, and when the turn ended.
+ */
+export const handoffWriteTakenBack = (
+  run: Pick<OrchestrationV2Run, "userMessageId">,
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+) => handoffWriteJoined(run, items) || handoffWriteStopped(items);
+
 /** T3 stopped the write turn at its timeout (not a person's Stop). */
 export const handoffWriteTimedOut = (items: ReadonlyArray<OrchestrationV2TurnItem>) =>
   items.some(
@@ -62,6 +81,10 @@ export function handoffAgentReply(
   // A message steered into the turn was answered there: the old session keeps that exchange.
   if (handoffWriteJoined(run, items)) {
     return { ok: false, reason: "another message joined the write turn", noHandoff: true };
+  }
+  // Also when it still completed or failed before the stop reached it.
+  if (handoffWriteStopped(items)) {
+    return { ok: false, reason: "the write turn was stopped", noHandoff: true };
   }
   if (run.status === "failed") return { ok: false, reason: "the write turn failed" };
   if (run.status === "interrupted" && handoffWriteTimedOut(items)) {

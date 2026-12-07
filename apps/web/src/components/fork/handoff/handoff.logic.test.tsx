@@ -270,7 +270,7 @@ describe("slot filler messages as one gray line (#1614)", () => {
   }
 
   const startText =
-    '[slot filler] Starting "#1578 code lens round 2" (w-1578-lens) on mac as your child; nothing to do unless it fails.';
+    '[slot filler] About to start "#1578 code lens round 2" (w-1578-lens) on mac as your child; its result will follow. Nothing to do now.';
   const idleText =
     "[slot filler] slots idle: mac 4/4 agents (2/2 writers) free since 2026-12-04T08:00:00Z; " +
     "rift-wsl room for 3 agents (1 writers) by memory free since 2026-12-04T08:10:00Z" +
@@ -284,14 +284,13 @@ describe("slot filler messages as one gray line (#1614)", () => {
       failure: false,
       text: startText,
     });
-    // The server's own default wake (no item id, no machine) reads the same way.
-    expect(
-      slotFillerLine(
-        row(
-          '[slot filler] Starting "Fix the "quoted" title" as your child; no action needed unless it fails.',
-        ),
-      )?.summary,
-    ).toBe('starting "Fix the "quoted" title"');
+    // The server's own default wake (no item id, no machine) and a stored older one read the same way.
+    for (const text of [
+      '[slot filler] About to start "Fix the "quoted" title" as your child; its result will follow. Nothing to do now.',
+      '[slot filler] Starting "Fix the "quoted" title" as your child; no action needed unless it fails.',
+    ]) {
+      expect(slotFillerLine(row(text))?.summary).toBe('starting "Fix the "quoted" title"');
+    }
   });
 
   it("shows the idle alarm as one line listing each idle machine's free slots", () => {
