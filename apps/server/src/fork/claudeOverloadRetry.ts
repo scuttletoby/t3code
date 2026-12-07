@@ -4,8 +4,14 @@
  * keep their place and a delegated child stays running. The adapter calls `make` and `hold`, one
  * seam line each.
  */
-import type { SDKMessage, SDKResultMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  SDKAssistantMessage,
+  SDKMessage,
+  SDKResultMessage,
+  SDKUserMessage,
+} from "@anthropic-ai/claude-agent-sdk";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
@@ -41,6 +47,7 @@ interface LiveLike {
   readonly resumed: boolean;
   readonly receivedInit: boolean;
   readonly stopping: boolean;
+  readonly promptEchoMode: string;
 }
 
 /** A turn's latest wait; a new one replaces it, which ends the older one's timer. */
@@ -48,32 +55,32 @@ interface Overload {
   readonly tries: number;
   /** Claude started a native turn since the last result, so that turn is the next try. */
   working: boolean;
-  /** Steers Claude had read by the last result. */
-  steers: number;
+  /** Pending steers that failed with a result which did not name them. */
+  readonly failedSteers: Set<string>;
 }
 
 const isOverload = (message: SDKMessage): message is SDKResultMessage =>
   message.type === "result" &&
   message.subtype === "success" &&
   message.api_error_status === 529 &&
-  message.local_command === undefined &&
+  message.local_command == null &&
   message.terminal_reason !== "aborted_tools" &&
   message.terminal_reason !== "aborted_streaming";
 
 const startsWork = (message: SDKMessage) =>
+  // Claude took a prompt. The SDK's types do not have this frame.
+  ((message.type as string) === "command_lifecycle" &&
+    Reflect.get(message, "state") === "started") ||
   (message.type === "system" && message.subtype === "init") ||
   ((message.type === "assistant" || message.type === "stream_event") &&
     message.parent_tool_use_id === null);
 
-/** The uuid of a prompt Claude removed unread. The SDK's types do not have this frame. */
-const droppedPrompt = (message: SDKMessage): string | undefined => {
-  const frame: { type: string; command_uuid?: unknown; state?: unknown } = message;
-  return frame.type === "command_lifecycle" &&
-    (frame.state === "cancelled" || frame.state === "discarded" || frame.state === "refused") &&
-    typeof frame.command_uuid === "string"
-    ? frame.command_uuid
-    : undefined;
-};
+/** The reply Claude Code writes itself before an overload result. */
+const isOverloadText = (message: SDKMessage): message is SDKAssistantMessage =>
+  message.type === "assistant" &&
+  message.parent_tool_use_id === null &&
+  message.message.model === "<synthetic>" &&
+  message.error === "overloaded";
 
 /** `turns` is the adapter's own state; `segments` are its helpers for a part of a turn that ended. */
 export const make = Effect.fn("ClaudeOverloadRetry.make")(function* <
@@ -117,11 +124,16 @@ export const make = Effect.fn("ClaudeOverloadRetry.make")(function* <
       ) {
         return true;
       }
-      // Claude answers a steer in a native turn of its own.
-      if (overload.working || context.steerUuids.size !== overload.steers) return false;
+      // Claude answers a steer in a native turn of its own. A steer it dropped, or that could not
+      // be sent, is no longer pending.
+      if (
+        overload.working ||
+        [...context.pendingSteers.keys()].some((steer) => !overload.failedSteers.has(steer))
+      ) {
+        return false;
+      }
       // A result can echo only this prompt's uuid, as it can a steer's.
       context.steerUuids.add(uuid);
-      overload.steers = context.steerUuids.size;
       yield* live.query.offer({
         type: "user",
         message: { role: "user", content: CONTINUE_PROMPT },
@@ -142,7 +154,8 @@ export const make = Effect.fn("ClaudeOverloadRetry.make")(function* <
   /**
    * Sees every frame on its way to the adapter's handler. An overload result that still has a try
    * left comes back as Claude Code's own retry notice, which shows the wait and fails a turn that
-   * stays silent; every other frame comes back as it is.
+   * stays silent, and Claude Code's own text about it comes back empty; every other frame comes
+   * back as it is.
    */
   const hold = Effect.fnUntraced(function* (input: {
     readonly query: ClaudeAgentSdkQuerySession;
@@ -155,18 +168,12 @@ export const make = Effect.fn("ClaudeOverloadRetry.make")(function* <
     const known = overloads.get(context);
     if (known !== undefined) {
       if (startsWork(message)) known.working = true;
-      // The adapter keeps the uuid of a steer Claude dropped, but no turn will answer it.
-      const dropped = droppedPrompt(message);
-      if (dropped !== undefined) context.steerUuids.delete(dropped);
-      if (message.type === "result") {
-        known.working = false;
-        known.steers = context.steerUuids.size - context.pendingSteers.size;
-      }
+      if (message.type === "result") known.working = false;
     }
     const tries = known?.tries ?? 0;
     const longest = WAITS_MS[tries];
     if (
-      !isOverload(message) ||
+      !(isOverload(message) || isOverloadText(message)) ||
       longest === undefined ||
       live.stopping ||
       // Without a session there is nothing to continue.
@@ -176,11 +183,21 @@ export const make = Effect.fn("ClaudeOverloadRetry.make")(function* <
     ) {
       return message;
     }
+    // The retry notice says it, and the thread would get this text at every try.
+    if (message.type === "assistant") {
+      return { ...message, message: { ...message.message, content: [] } };
+    }
     const delayMs = Math.round(longest * (0.5 + 0.5 * (yield* Random.next)));
     const overload: Overload = {
       tries: tries + 1,
       working: false,
-      steers: context.steerUuids.size - context.pendingSteers.size,
+      failedSteers: new Set(
+        // A Claude Code that names the prompts it answers has already taken these off the list, so
+        // one still on it is unread and gets its own turn. An older one never names them.
+        live.promptEchoMode === "unknown" && (message.origin?.kind ?? "human") === "human"
+          ? context.pendingSteers.keys()
+          : known?.failedSteers,
+      ),
     };
     overloads.set(context, overload);
     // The failed part ends here, as a part that a steer cut off does.
@@ -199,8 +216,9 @@ export const make = Effect.fn("ClaudeOverloadRetry.make")(function* <
     });
     yield* continueAfter(context, live, overload, delayMs).pipe(
       // A process that cannot take the prompt ends the turn by its exit or by its silence.
-      Effect.catchCause((cause) =>
-        Effect.logWarning("orchestration-v2.claude-overload-continue-failed", { cause }),
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterruptsOnly(cause),
+        (cause) => Effect.logWarning("orchestration-v2.claude-overload-continue-failed", { cause }),
       ),
       Effect.forkIn(scope),
     );

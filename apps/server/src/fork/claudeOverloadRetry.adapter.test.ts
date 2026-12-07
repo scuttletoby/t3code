@@ -61,6 +61,8 @@ interface ClaudeProcess {
   readonly nativeThreadId: string;
   readonly prompts: Array<string>;
   readonly promptUuids: Array<string | undefined>;
+  /** The next prompt cannot be handed to the process. */
+  refusesPrompt: boolean;
   readonly frames: Queue.Queue<SDKMessage>;
 }
 
@@ -110,6 +112,11 @@ const result = (fields: object = {}) => ({
 });
 const apiError = (status: number) =>
   result({ is_error: true, api_error_status: status, result: `API Error: ${status}` });
+const emptyTaskReport = result({
+  num_turns: 0,
+  result: "",
+  origin: { kind: "task-notification" },
+});
 const reply = (text: string) => ({
   type: "assistant",
   message: {
@@ -124,6 +131,13 @@ const reply = (text: string) => ({
   },
   parent_tool_use_id: null,
 });
+
+/** The reply Claude Code writes itself before the result of a failed request. */
+const overloadText = {
+  ...reply("API Error: 529 Overloaded"),
+  message: { ...reply("API Error: 529 Overloaded").message, model: "<synthetic>" },
+  error: "overloaded",
+};
 
 /** A Claude adapter on fake processes. `seen` gets each prompt as Claude is sent it. */
 const makeClaude = Effect.fn("test.makeClaude")(function* (
@@ -150,6 +164,7 @@ const makeClaude = Effect.fn("test.makeClaude")(function* (
             nativeThreadId: input.options.sessionId ?? input.options.resume ?? "",
             prompts: [],
             promptUuids: [],
+            refusesPrompt: false,
             frames,
           };
           processes.push(process);
@@ -157,6 +172,15 @@ const makeClaude = Effect.fn("test.makeClaude")(function* (
             messages: Stream.fromQueue(frames),
             offer: (message) =>
               Effect.suspend(() => {
+                if (process.refusesPrompt) {
+                  process.refusesPrompt = false;
+                  return Effect.fail(
+                    new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                      method: "offer",
+                      cause: "refused",
+                    }),
+                  );
+                }
                 const content = message.message.content;
                 const text = typeof content === "string" ? content : JSON.stringify(content);
                 process.prompts.push(text);
@@ -219,9 +243,13 @@ const startTurn = Effect.gen(function* () {
     runtimePolicy,
   });
   const retries: Array<{ readonly attempt: number; readonly retryDelayMs: number | null }> = [];
+  const replies = new Set<string>();
   let providerTurnId: ProviderAdapter.ProviderAdapterV2InterruptInput["providerTurnId"] | undefined;
   yield* runtime.events.pipe(
     Stream.runForEach((event) => {
+      if (event.type === "turn_item.updated" && event.turnItem.type === "assistant_message") {
+        replies.add(event.turnItem.text);
+      }
       if (event.type === "provider_turn.updated") providerTurnId = event.providerTurn.id;
       if (event.type === "turn.terminal") {
         return Queue.offer(
@@ -260,6 +288,7 @@ const startTurn = Effect.gen(function* () {
     process: processes[0]!,
     processes,
     retries,
+    replies,
     next: Queue.take(seen),
     stop: Effect.suspend(() =>
       runtime.interruptTurn({ providerThread, providerTurnId: providerTurnId! }),
@@ -280,7 +309,7 @@ describe("Claude overload (529)", () => {
     Effect.gen(function* () {
       const turn = yield* startTurn;
       for (const wait of WAITS_MS) {
-        yield* send(turn.process, init, apiError(529));
+        yield* send(turn.process, init, overloadText, apiError(529));
         assert.equal(yield* turn.next, "waiting");
         const delay = turn.retries.at(-1)?.retryDelayMs ?? 0;
         assert.isAtLeast(delay, wait / 2);
@@ -295,8 +324,11 @@ describe("Claude overload (529)", () => {
         turn.retries.map((retry) => retry.attempt),
         WAITS_MS.map((_, index) => index + 1),
       );
-      yield* send(turn.process, init, apiError(529));
+      // Claude Code's error text shows only once nothing is tried any more.
+      assert.deepEqual([...turn.replies], []);
+      yield* send(turn.process, init, overloadText, apiError(529));
       assert.equal(yield* turn.next, "failed: api_error_529");
+      assert.deepEqual([...turn.replies], ["API Error: 529 Overloaded"]);
       // The user's prompt went out once.
       assert.deepEqual(turn.process.prompts, ["Task.", ...WAITS_MS.map(() => CONTINUE)]);
     }).pipe(Effect.scoped, Effect.provide(layerAdapter)),
@@ -400,17 +432,64 @@ describe("Claude overload (529)", () => {
       }).pipe(Effect.scoped, Effect.provide(layerAdapter)),
   );
 
+  it.effect("a message that could not be sent into the wait does not lose the next try", () =>
+    Effect.gen(function* () {
+      const turn = yield* startTurn;
+      yield* send(turn.process, init, apiError(529));
+      assert.equal(yield* turn.next, "waiting");
+      turn.process.refusesPrompt = true;
+      yield* Effect.flip(turn.steer("Also this."));
+      yield* TestClock.adjust("1 minute");
+      assert.equal(yield* turn.next, `prompt: ${CONTINUE}`);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapter)),
+  );
+
+  // Older Claude Code versions do not say which prompt a result answers.
+  it.effect.each([{ names: true }, { names: false }])(
+    "a message sent into the wait that fails on a 529 too gets the next try (named: $names)",
+    ({ names }) =>
+      Effect.gen(function* () {
+        const turn = yield* startTurn;
+        const answered = () =>
+          names ? { user_message_uuids: turn.process.promptUuids.slice(-1) } : {};
+        yield* send(turn.process, init, { ...apiError(529), ...answered() });
+        assert.equal(yield* turn.next, "waiting");
+        yield* turn.steer("Also this.");
+        assert.equal(yield* turn.next, "prompt: Also this.");
+        yield* send(turn.process, init, { ...apiError(529), ...answered() });
+        assert.equal(yield* turn.next, "waiting");
+        yield* TestClock.adjust("1 minute");
+        assert.equal(yield* turn.next, `prompt: ${CONTINUE}`);
+        yield* send(turn.process, init, reply("Both done."), { ...result(), ...answered() });
+        assert.equal(yield* turn.next, "completed");
+        assert.deepEqual(turn.process.prompts, ["Task.", "Also this.", CONTINUE]);
+      }).pipe(Effect.scoped, Effect.provide(layerAdapter)),
+  );
+
+  it.effect("a message Claude has yet to read is still the next try after a task's report", () =>
+    Effect.gen(function* () {
+      const turn = yield* startTurn;
+      yield* send(turn.process, init, apiError(529));
+      assert.equal(yield* turn.next, "waiting");
+      yield* turn.steer("Also this.");
+      assert.equal(yield* turn.next, "prompt: Also this.");
+      yield* send(turn.process, init, emptyTaskReport);
+      yield* TestClock.adjust("1 minute");
+      yield* send(turn.process, lifecycle(turn.process, "started"));
+      yield* TestClock.adjust("1 minute");
+      yield* send(turn.process, init, reply("Both done."), result());
+      assert.equal(yield* turn.next, "completed");
+      assert.deepEqual(turn.process.prompts, ["Task.", "Also this."]);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapter)),
+  );
+
   it.effect("a background task's report during the wait does not lose the next try", () =>
     Effect.gen(function* () {
       const turn = yield* startTurn;
       yield* send(turn.process, init, apiError(529));
       assert.equal(yield* turn.next, "waiting");
       // Claude Code starts and ends an empty turn of its own; it settles nothing.
-      yield* send(
-        turn.process,
-        init,
-        result({ num_turns: 0, result: "", origin: { kind: "task-notification" } }),
-      );
+      yield* send(turn.process, init, emptyTaskReport);
       yield* TestClock.adjust("1 minute");
       assert.equal(yield* turn.next, `prompt: ${CONTINUE}`);
       yield* send(turn.process, init, reply("Done."), result());
