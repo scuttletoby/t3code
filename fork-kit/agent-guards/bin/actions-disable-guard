@@ -6759,7 +6759,8 @@ def each_file_reason(files, stop, runs, ctx, loose, who, cwd_of=None, spell=Fals
     for p in files:
         c = dict(ctx, stdin=None, cmd={}, leak=False, targets=())
         if cwd_of:
-            c.update(cwd=os.path.dirname(p), cwds=[os.path.dirname(p)])
+            # its own store of messages: what a word names there is another file (plain_word)
+            c.update(cwd=os.path.dirname(p), cwds=[os.path.dirname(p)], messages={})
         for q in spellings(p, c) if spell else [p]:
             toks = runs(q)
             r = not syntax_only(toks) and segment_reason(toks, c, loose)
@@ -6896,7 +6897,9 @@ def plain_word(tok, ctx):
     """Whether a word of a message is no more than a word: nothing a rule looks for (MESSAGE_CUE), no runner, shell,
     interpreter, gh or agent, also not under another name on PATH (known_by_file), and no file or folder of that name
     from any folder the command may run in, nor a command of that name in a PATH folder under $HOME (cmd_files)."""
-    seen = ctx['messages'].setdefault('words', {})   # the folders, the names of gh and the PATH are the whole text's
+    # kept for a whole text: its folders, functions, names of gh and PATH are one. What changes one of them for a part
+    # of a text gives that part its own 'messages' (decide_text, each_file_reason)
+    seen = ctx['messages'].setdefault('words', {})
     if tok not in seen:
         base = os.path.basename(tok)
         known = MESSAGE_CUE.search(tok) or runner_at([tok], 0) is not None or is_gh(tok, ctx) or \
@@ -10692,7 +10695,7 @@ CRASH_SHELL = re.compile(r'^r?(?:ba|z|k|mk|lk|ok|pdk|da|a|ya|po|tc|c|fi)?sh[\d.]
 KEYED_WORDS = frozenset(w.lower() for w in set().union(
     KNOWN_WORDS, CRASH_RUNNERS, CRASH_KEYWORDS, RUNNERS, SETTERS, TAINTERS, NAME_SETTING, EXPORTERS, RESERVED, OPENERS,
     CLOSERS, AWKS, TEXT_ARGS, WRITERS, COPIERS, FILE_WRITERS, CREATORS, COMPRESSORS, PAGERS, PKG_RUNNERS, NET_CLIENTS,
-    LOGIN_RUNNERS, UNPACKERS, AGENT_PKGS, {'link', 'gh-as', 'uv'},
+    LOGIN_RUNNERS, UNPACKERS, AGENT_PKGS, {'link', 'gh-as', 'uv', 'openssl'},
     # every builtin and keyword of bash 5.2 (compgen -b; compgen -k)
     '''! . : [ [[ ]] alias bg bind break builtin caller case cd command compgen complete compopt continue coproc declare
     dirs disown do done echo elif else enable esac eval exec exit export false fc fg fi for function getopts hash help

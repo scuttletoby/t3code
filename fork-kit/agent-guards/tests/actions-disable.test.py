@@ -7862,13 +7862,11 @@ class KeptAnswersTest(Case):
         (['PNPM dlx Claude@2 --version', 'PNPM dlx ok -p hi'], 'PNPM dlx Claude@2 -p hi'),
         (['NODE ok -p hi', 'NODE @anthropic-ai/claude-code/cli.js --version'], 'NODE @anthropic-ai/claude-code/cli.js -p hi'),
         (['TOOL alias list', 'TOOL set -', 'TOOL x ok'], 'TOOL alias set x -'),
-        (['TOOL api ok', 'TOOL -X PUT ok', 'TOOL repos/o/r/actions/workf$x'], 'TOOL api -X PUT repos/o/r/actions/workf$x'),
-        (['TOOL pr list', 'TOOL issue wd 5'], 'TOOL pr wd 5')]
+        (['TOOL api ok', 'TOOL -X PUT ok', 'TOOL repos/o/r/actions/workf$x'], 'TOOL api -X PUT repos/o/r/actions/workf$x')]
 
     def test_words_of_harmless_commands_make_no_other_command_pass(self):
         env = self.programs('gh')
         self.write('.bashrc', 'export CLAUDE_CODE_SIMPLE=1\n', 0o644)
-        self.write('gh/config.yml', "version: 1\naliases:\n    pr wd: workflow disable\n", 0o644)
         head = '#!/bin/bash\n. "$CONF"\nx="$(cat x.txt)"\necho hi > tmp.txt\nsay() { echo "$*" >&2; }\nsay "init 1"\n'
         for harmless, other in self.RECOMBINED:
             for run in ('say "%s"\n', 'ssh app.example "%s"\n', 'su app -c "step 5; %s"\n'):
@@ -7881,6 +7879,43 @@ class KeptAnswersTest(Case):
                         got = self.decide('./deploy.sh', env)
                         self.assertIsNotNone(got)
                         self.assertEqual(got, self.in_full(env))
+
+    def test_what_is_kept_in_one_folder_is_not_used_in_another(self):
+        # find -execdir runs its command in the folder of each file it finds: there ./tool-link is gh, body.json
+        # switches a ruleset off and ./run.sh makes a guarded call; in the script's own folder none of them does
+        env = self.programs('gh')
+        real = env['PATH'].split(':')[1] + '/gh'
+        os.mkdir(os.path.join(self.dir, 'sub'))
+        os.symlink(real, os.path.join(self.dir, 'sub/tool-link'))
+        with open(real, 'rb') as f, open(os.path.join(self.dir, 'sub/tool-copy'), 'wb') as t:
+            t.write(f.read())
+        os.chmod(os.path.join(self.dir, 'sub/tool-copy'), 0o755)
+        self.write('gh/config.yml', "version: 1\naliases:\n    pr wd: workflow disable\n", 0o644)
+        self.write('sub/plain.sh', '#!/bin/sh\nls\n')
+        self.write('run.sh', '#!/bin/sh\nls\n')
+        self.write('sub/run.sh', '#!/bin/sh\ngh workflow disable 1\n')
+        self.write('body.json', '{"enforcement": "active"}\n', 0o644)
+        self.write('sub/body.json', '{"enforcement": "disabled"}\n', 0o644)
+        api = ['TOOL issue -XPUT repos/o/r/actions/$p', 'TOOL api -XGET repos/o/r/actions/$p']
+        alias = ['TOOL pr list', 'TOOL issue wd 5']
+        rows = [(run, tool, texts, last) for texts, last in ((api, 'TOOL api -XPUT repos/o/r/actions/$p'), (alias, 'TOOL pr wd 5'))
+                for run in (('su app {} -c',) if texts is api else ('su app {} -c', 'bash {}', '{}'))
+                for tool in ('./tool-link', './tool-copy')]
+        rows += [(run, '', ['ls | sort'], last) for run in ('su app {} -c', 'bash {}') for last in (
+            './run.sh | sort', 'ls && gh api -X PUT repos/o/r/rulesets/5 --input body.json')]
+        head = '#!/bin/bash\n. "$CONF"\np="$(cat p.txt)"\n'
+        for run, tool, texts, last in rows:
+            with self.subTest(run=run, tool=tool, last=last):
+                def find(words):
+                    return f'find sub -name plain.sh -execdir {run} ' + ' '.join(f'"{w}"' for w in words).replace(
+                        'TOOL', tool) + ' \\;\n'
+                here = '' if tool else f'su app -c "{last}"\n' * 2   # the same text, where it is harmless
+                self.write('deploy.sh', head + here + find(texts))
+                self.assertIsNone(self.decide('./deploy.sh', env))
+                self.write('deploy.sh', head + here + find(texts + [last]))
+                got = self.decide('./deploy.sh', env)
+                self.assertIsNotNone(got)
+                self.assertEqual(got, self.in_full(env))
 
     def test_other_programs_under_another_name_get_the_answer_of_a_full_reading(self):
         # claude and codex are known by their file too (agent_kind); the rest by name only, so the new name is any word
