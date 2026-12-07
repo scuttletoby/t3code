@@ -21,6 +21,7 @@ import {
   type LensArmPlan,
   type MergeMethod,
 } from "./lensArm.ts";
+import { fullRunProblem, type FullRunWorld } from "./fullRun.ts";
 import type { LensArmRecordError, PostedOverrides } from "./lensArmOverrides.ts";
 import {
   ARM_CALL_BUDGET,
@@ -54,7 +55,7 @@ export interface PostedComment {
   readonly url: string | null;
 }
 
-export interface LensArmWorld extends HeadCheckWorld {
+export interface LensArmWorld extends HeadCheckWorld, FullRunWorld {
   readonly rules: EffectiveReviewRules;
   /** owner/name of the calling thread's project; null: it has none. */
   readonly repo: string | null;
@@ -123,6 +124,8 @@ export type LensArmRunCode =
   | "poster"
   /** GitHub does not require the config's head check on the base, or T3's login may bypass it. */
   | "gate"
+  /** The config requires fork-ci-result, and no green run of it on the head had every tooling test (fullRun.ts). */
+  | "fullRun"
   /** T3 posted its override and could not read it back: hidden again, never armed from. */
   | "unconfirmed"
   /** The record of the overrides T3 posted cannot be read: a person moves it aside. */
@@ -625,6 +628,20 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
         head: first.head,
         pull: read.pull,
         prefix,
+      });
+    }
+    const partial = yield* fullRunProblem(world, {
+      repo,
+      pr: request.pr,
+      head: first.head,
+      requiredChecks: config.requiredChecks,
+    });
+    if (partial !== null) {
+      // Only CI is missing, so T3's override stays: one it hides is never posted again for this head.
+      return result("refused", {
+        head: first.head,
+        code: "fullRun",
+        next: `Nothing armed: ${partial}.`,
       });
     }
     let override: LensArmResult["override"] = null;
