@@ -7615,20 +7615,24 @@ main "$@"
         self.write('deploy.sh', text)
         return text
 
-    def work(self, make, size):
-        """How many calls (Python's and C's) the guard makes to read a script of that size: its work, whatever else the
-        machine does meanwhile."""
+    def work(self, make, size, most=50_000_000):
+        """How many calls (Python's and C's) the guard makes to read a script of that size: its work, whatever the speed
+        of the machine. Past `most` it is stopped as if its time were up, so a guard that goes back to the power of
+        something fails here soon, and not after minutes."""
         make(size)
         made = [0]
 
         def count(_frame, what, _arg):
             made[0] += what in ('call', 'c_call')
+            if made[0] > most:
+                raise self.g.Slow()
         was = sys.getprofile()
         sys.setprofile(count)
         try:
             got = self.decide(self.RUN)
         finally:
             sys.setprofile(was)
+        self.assertLessEqual(made[0], most, f'{size} of {make.__name__}: more work than that')
         self.assertIsNone(got)
         return made[0]
 
@@ -7663,11 +7667,21 @@ main "$@"
             self.assertIsNone(self.decide(self.RUN))
         self.assertLess(len(read), 1000)   # 5200 when each reading of a message was read as shell of its own
 
-    def test_a_long_script_passes_as_the_hook(self):
-        # the bound is the guard's own limit (5 s), several times what it needs, not a tight wall clock
-        for make, size in ((self.script, self.STEPS), (self.second, 1)):
+    def test_a_long_script_is_read_with_little_work(self):
+        # in millions of calls: 3.7 and 7.6 now; more than 60, and 43, when each use of a name worked out all its values
+        # again and each reading of a message was read as shell of its own
+        for make, size, most in ((self.script, self.STEPS, 10), (self.second, 1, 18)):
             with self.subTest(make=make.__name__):
-                self.assertGreater(make(size).count('\n'), 1400)
+                self.work(make, size, most * 1_000_000)
+                with open(os.path.join(self.dir, 'deploy.sh')) as f:
+                    self.assertGreater(f.read().count('\n'), 1400)
+
+    def test_such_a_script_passes_as_the_hook(self):
+        # the whole hook with its own limit, so the shortest ones (most of their time is its start): a machine may be
+        # many times slower. How long a script may be is told by the work above, not by the speed of the machine
+        for make, size in ((self.script, 1), (self.second, .01)):
+            with self.subTest(make=make.__name__):
+                make(size)
                 self.assertNotIn('permissionDecision', self.hook())
 
     def test_a_call_near_the_end_is_still_refused(self):
