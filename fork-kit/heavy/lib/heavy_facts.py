@@ -1754,9 +1754,9 @@ MB_KIND = 'MB alone'            # no ticket or scope can have this kind (KIND_RE
 def _mb_rule(rule, need_mb, cpu_cores):
     """A view of `rule` for an ask of MB alone: a job that costs exactly need_mb, with the cores of a job of unknown
     kind. A kind of its own, so no live piece's cost changes and no start cost raises a small ask. Without the job
-    floor: that lets ONE job past the elevated level, the margin and the reservations because it then counts as the
-    running job, and what asks with MB alone (an agent start, a plain command) never counts as one, so every asker
-    would get it. The cores are at most the machine's job share, so few cores alone never refuse it."""
+    floor: that lets ONE job past the elevated level, the margin, the reservations and the agents' usual use because
+    it then counts as the running job, and what asks with MB alone (an agent start, a plain command) never counts as
+    one, so every asker would get it. The cores are at most the machine's job share, so few cores alone never refuse it."""
     cores = rule['kinds'][rule['unknownKinds']['job']]['startCentiCores']
     if cr.is_num(cpu_cores):
         cores = min(cores, math.floor(math.floor(cpu_cores * 100) * rule['jobCoresPercent'] / 100))

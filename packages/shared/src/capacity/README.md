@@ -41,8 +41,8 @@ A piece is admitted, in this order:
    `cost <= available - margin - unused reservations - kept` (#1762). `owed` is every agent at its kind's cost at the
    same moment; several agents could owe more than the machine has free, and then no job started. So a job leaves
    room for what is likely:
-   - while no other job runs, `kept` is the two largest debts (reason `floor`);
-   - beside other jobs (reason `fits`), `kept` is what those jobs owe, what each agent lacks to its usual use
+   - while no other job runs and `floors.job` is above 0, `kept` is the two largest debts (reason `floor`);
+   - else (reason `fits`), `kept` is what the running jobs owe, what each agent lacks to its usual use
      (`minPercent` of its kind's start cost, the lowest cost it can learn), and the two largest rests of the debts.
 
    Unused is `mb - useMb`, without `owedMb` taken off: this job does not pay most debts, so they free no reservation.

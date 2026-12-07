@@ -390,11 +390,15 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
     if group_live < rule['floors'][spec['group']] and above_severe:
         return result(True, 'floor')
     # #1762: agents hardly ever all grow at once, so a job leaves room for two of them to grow in full, not for all.
-    # Beside other jobs it also leaves what those owe and each agent's usual use (the lowest cost its kind can learn).
+    # It also leaves what other jobs owe and each agent's usual use (the lowest cost its kind can learn), but for the one
+    # job the floor lets in: that then counts as running. Without a job floor (heavy_facts._mb_rule: an ask that never
+    # counts as a job) every asker would get that room.
     # Debts it does not pay come off no reservation either: it leaves all that is reserved and not used.
     if why == 'budget' and spec['group'] == 'job':
+        first_job = group_live == 0 and rule['floors']['job'] > 0
+
         def usual_of(p, debt):
-            if group_live == 0:
+            if first_job:
                 return 0
             if p['group'] == 'job':
                 return debt

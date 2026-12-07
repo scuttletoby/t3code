@@ -3124,6 +3124,448 @@
         "reason": "budget",
         "reservedMb": 0
       }
+    },
+    {
+      "name": "agents that grow: without a job floor, fresh agents keep their usual use while no job runs",
+      "why": "No floor is an ask that never counts as a job (heavy facts --mb alone), so the next asker sees no job either. 8 writers at 50 MB: 7000 - 1190 - 8 x 334 - 2 x 256 = 2626.",
+      "facts": "growing-agents-12gb",
+      "patch": {
+        "availableMb": 7000,
+        "pieces": [
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          }
+        ]
+      },
+      "floors": {
+        "agent": 2,
+        "job": 0
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 640
+        }
+      },
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 2626
+      },
+      "expect": {
+        "admit": true,
+        "reason": "fits",
+        "freeMb": 1090
+      }
+    },
+    {
+      "name": "agents that grow: without a job floor, one MB more is refused",
+      "why": "2627 > 2626. With the first job's room it would be 7000 - 1190 - 2 x 590 = 4630.",
+      "facts": "growing-agents-12gb",
+      "patch": {
+        "availableMb": 7000,
+        "pieces": [
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          }
+        ]
+      },
+      "floors": {
+        "agent": 2,
+        "job": 0
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 640
+        }
+      },
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 2627
+      },
+      "expect": {
+        "admit": false,
+        "reason": "budget",
+        "level": "ok"
+      }
+    },
+    {
+      "name": "agents that grow: without a job floor, the same beside a job that owes nothing",
+      "why": "The running job has grown to its 768 MB: 2626 again.",
+      "facts": "growing-agents-12gb",
+      "patch": {
+        "availableMb": 7000,
+        "pieces": [
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "job-test",
+            "demandMb": 768
+          }
+        ]
+      },
+      "floors": {
+        "agent": 2,
+        "job": 0
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 640
+        }
+      },
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 2626
+      },
+      "expect": {
+        "admit": true,
+        "reason": "fits"
+      }
+    },
+    {
+      "name": "agents that grow: without a job floor, one MB more beside that job is refused",
+      "why": "2627 > 2626.",
+      "facts": "growing-agents-12gb",
+      "patch": {
+        "availableMb": 7000,
+        "pieces": [
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "job-test",
+            "demandMb": 768
+          }
+        ]
+      },
+      "floors": {
+        "agent": 2,
+        "job": 0
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 640
+        }
+      },
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 2627
+      },
+      "expect": {
+        "admit": false,
+        "reason": "budget"
+      }
+    },
+    {
+      "name": "agents that grow: with the floor the first job keeps its room",
+      "why": "One job may start, and then it counts: 7000 - 1190 - 2 x 590 = 4630.",
+      "facts": "growing-agents-12gb",
+      "patch": {
+        "availableMb": 7000,
+        "pieces": [
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 50
+          }
+        ]
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 640
+        }
+      },
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 4630
+      },
+      "expect": {
+        "admit": true,
+        "reason": "floor",
+        "freeMb": 1090
+      }
+    },
+    {
+      "name": "agents that grow: a second reading, 9 writers and a test job",
+      "why": "The job owes 2048 - 404 = 1644, usual use lacks 1246 (the writer at 454 MB lacks none), two grow by 256: 5876 - 1190 - 1644 - 1246 - 512 = 1284.",
+      "facts": "growing-agents-12gb",
+      "patch": {
+        "availableMb": 5876,
+        "swap": {
+          "totalMb": 4096,
+          "freeMb": 2341
+        },
+        "pieces": [
+          {
+            "kind": "agent-writer",
+            "demandMb": 215
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 195
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 454
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 255
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 177
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 230
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 282
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 278
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 194
+          },
+          {
+            "kind": "job-test",
+            "demandMb": 404,
+            "declaredMb": 2048
+          }
+        ]
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 640
+        }
+      },
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 1284
+      },
+      "expect": {
+        "admit": true,
+        "reason": "fits",
+        "marginMb": 1190,
+        "owedMb": 5124,
+        "freeMb": -438
+      }
+    },
+    {
+      "name": "agents that grow: a second reading, one MB more is refused",
+      "why": "1285 > 1284.",
+      "facts": "growing-agents-12gb",
+      "patch": {
+        "availableMb": 5876,
+        "swap": {
+          "totalMb": 4096,
+          "freeMb": 2341
+        },
+        "pieces": [
+          {
+            "kind": "agent-writer",
+            "demandMb": 215
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 195
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 454
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 255
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 177
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 230
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 282
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 278
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 194
+          },
+          {
+            "kind": "job-test",
+            "demandMb": 404,
+            "declaredMb": 2048
+          }
+        ]
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 640
+        }
+      },
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 1285
+      },
+      "expect": {
+        "admit": false,
+        "reason": "budget",
+        "level": "ok"
+      }
     }
   ]
 }

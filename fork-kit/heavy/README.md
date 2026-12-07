@@ -673,10 +673,11 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   the machine stays above the severe line with every debt paid, or, at level ok, when its whole cost fits above the
   margin, all that is reserved and not used, and the two largest agent debts (#1762). A job beside running ones may
   also start above the free budget at level ok: it leaves the same, what those jobs owe, and each agent's usual use
-  (half its kind's start cost) too. MB alone gets the same room at level ok, with the same ceiling and cores, so it answers as
-  `--kind job-default --mb MB` and heavy do for a job of that cost. Two differences: a kind's own cost is a floor (a
-  `job-default` never asks for less than its 3072 MB), and MB alone never gets the job floor at level elevated or down
-  to the severe line. That floor lets one job in because it then counts as the running job; what asks with MB alone
+  (half its kind's start cost) too. MB alone gets the room of a job beside running ones, with the same ceiling and
+  cores, so beside a running job it answers as `--kind job-default --mb MB` and heavy do for a job of that cost. Two
+  differences: a kind's own cost is a floor (a `job-default` never asks for less than its 3072 MB or its learned peak),
+  and MB alone never gets the job floor: not at level elevated, not down to the severe line, and not the first job's
+  room, so while no job runs it still leaves each agent's usual use. That floor lets one job in because it then counts as the running job; what asks with MB alone
   (an agent start, a plain command) does not, so every asker would get it. `freeMb` always counts every debt, so it can be below 0 in a free answer. The queue is per user and another
   user's job counts once its scope exists, so two users who ask at the same moment can both get their first job in.
 - **Asked from inside its own heavy job** (a command heavy runs asks `t3-capacity 3072` before it starts a test

@@ -487,13 +487,14 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
   const afterMb = readings.availableMb - owedMb - floorCostMb;
   const aboveSevere = afterMb * 100 >= marginMb * rule.pressure.severe.availableBelowMarginPercent;
   if (groupLive < rule.floors[spec.group] && aboveSevere) return result(true, "floor");
-  // Agents hardly ever all grow at once, so a job ("budget": the level is ok and its cores fit) leaves
-  // room for two of them to grow in full, not for all. Beside other jobs it also leaves what those owe
-  // and each agent's usual use (the lowest cost its kind can learn). Debts it does not pay come off no
-  // reservation either: it leaves all that is reserved and not used.
+  // A job leaves room for what other jobs owe, each agent's usual use (the lowest cost its kind can
+  // learn) and two agents that grow in full, not all. Only the one job the floor lets in skips the usual
+  // use: it then counts as running; without a job floor every asker would get that room. Debts it does
+  // not pay come off no reservation.
   if (fail === "budget" && spec.group === "job") {
+    const firstJob = groupLive === 0 && rule.floors.job > 0;
     const usual = live.map((piece, index) => {
-      if (groupLive === 0) return 0;
+      if (firstJob) return 0;
       if (piece.group === "job") return debts[index]!;
       const lowestMb = ceilDiv(
         rule.kinds[piece.kind]!.startMb * rule.learnedBounds.minPercent,

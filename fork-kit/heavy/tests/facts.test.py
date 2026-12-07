@@ -2443,6 +2443,20 @@ class FirstJob(Case):
             code, out, err = self.cli([T3CAP, mb])
             self.assertEqual((code, out.startswith(f'NOT OK: {mb} MB: budget (')), (1, True), out + err)
 
+    def test_mb_alone_beside_fresh_agents_gets_no_first_job_room(self):
+        """MB alone never counts as a job, so with no job running every asker would get the first job's room. 8 fresh
+        writers at the start cost: 7000 - 1190 - 8 x 334 (usual use) - 2 x 384 = 2370; heavy's first job, which then
+        counts, 7000 - 1190 - 2 x 718 = 4374."""
+        self.m.write('/proc/meminfo', self.m.meminfo(11900, 7000, swap_free=2610))
+        for i in range(8):
+            self.m.agent(None, 50, unit=f't3code-claude-writer-{i:08x}.scope')
+        for ask, largest in ((('--kind', 'test'), 4374), ((), 2370)):
+            self.assertEqual([self.facts(*ask, '--mb', str(mb), '--fresh')[0] for mb in (largest, largest + 1)],
+                             [hf.EXIT_FREE, hf.EXIT_BUSY], ask)
+        self.m.job('test', 768, demand_mb=768)                  # beside a job that owes nothing: the same
+        self.assertEqual([self.facts('--mb', mb, '--fresh')[0] for mb in ('2370', '2371')],
+                         [hf.EXIT_FREE, hf.EXIT_BUSY])
+
     def test_the_first_job_leaves_a_reservation_whole_that_agents_work_in(self):
         """The start debts of agents in a reserved folder (3 x 500 MB) come off its hold, but the first job does not
         pay them, so it leaves what is reserved and not used: 7703 - 1190 - (2500 - 804) - 2 x 1208 = 2401 MB."""
@@ -4411,9 +4425,9 @@ class OwnJob(Case):
         self.assertEqual(d['ownJob'], {'scope': self.PLAIN, 'heldMb': held}, d)
         self.assertEqual((code, d['memory']['freeMb']), (hf.EXIT_FREE, held), d)    # #1334 alone: 1617 MB, busy
         self.assertEqual(self.facts('--mb', str(held))[0], hf.EXIT_FREE, 'all it holds')
-        # past it the rule decides, as for any job: 7000 - the margin 1639 - the two largest debts (2 x 468) = 4425
-        self.assertEqual(self.facts('--mb', '4425')[0], hf.EXIT_FREE)
-        self.assertEqual(self.facts('--mb', '4426')[0], hf.EXIT_BUSY, 'one MB more than the machine has for a job')
+        # past it the rule decides: 7000 - the margin 1639 - usual use (8 x 84) - two that grow (2 x 384) = 3921
+        self.assertEqual(self.facts('--mb', '3921')[0], hf.EXIT_FREE)
+        self.assertEqual(self.facts('--mb', '3922')[0], hf.EXIT_BUSY, 'one MB more than the machine has for a job')
         self.assertEqual(self.facts('--kind', 'job-test')[0], hf.EXIT_FREE, 'a job-* kind within it too')
         self.assertEqual(self.facts('--kind', WRITER)[0], hf.EXIT_BUSY, 'never an agent')
         self.inside(self.PLAIN, '/sub')              # a cgroup below it (no nested heavy there) gets nothing

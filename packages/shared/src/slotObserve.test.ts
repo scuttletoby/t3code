@@ -476,14 +476,14 @@ describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
   });
 
   it("a short run counts only above its kind's cost, and never when that lowers the cost", () => {
-    const counts = (peaks: AgentPeaks, mb: number) =>
-      shortAgentRunCounts(CAPACITY_RULE, peaks, LIGHT_KIND, mb);
-    expect(counts({}, LIGHT_MB)).toBe(false);
-    expect(counts({}, LIGHT_MB + 1)).toBe(true);
-    // As the tenth run it would be left out itself and lower the cost to 256 MB.
-    const nine = runsOf(LIGHT_KIND, 200, AGENT_RUNS_TO_LOWER - 1);
-    expect(counts(nine, 1000)).toBe(false);
-    expect(counts(runsOf(LIGHT_KIND, 200, AGENT_RUNS_TO_LOWER), 1000)).toBe(true);
+    for (const { name, kind, runs, peakMb, expect: counts } of agentLearning.short) {
+      let peaks: AgentPeaks = {};
+      for (const run of runs) peaks = recordAgentPeak(peaks, kind, run);
+      expect([name, shortAgentRunCounts(CAPACITY_RULE, peaks, kind, peakMb)]).toEqual([
+        name,
+        counts,
+      ]);
+    }
   });
 
   it("peaks that are no reading (NaN, negative, zero, infinite) are no runs and never lower", () => {
