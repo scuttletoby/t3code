@@ -1035,9 +1035,9 @@ export const makeClaudeMcpProfiles = Effect.gen(function* () {
   const agentPolicy = yield* makeClaudeAgentModelPolicyHook;
   // Overseer threads read the roles as each process opens, and again at each blocking T3 call.
   const settingsService = yield* Effect.serviceOption(ServerSettingsService.ServerSettingsService);
-  const rolesNow = Option.match(settingsService, {
+  const settingsNow = Option.match(settingsService, {
     onNone: () => Effect.succeed(null),
-    onSome: (service) => Effect.map(service.getSettings, (settings) => settings.threadRoles),
+    onSome: (service) => service.getSettings,
   });
   const planFor = Effect.fn("ClaudeMcpProfile.planFor")(function* (
     thread: LineageThread,
@@ -1077,7 +1077,7 @@ export const makeClaudeMcpProfiles = Effect.gen(function* () {
       ),
       thread,
       t3ServerNames.map((name) => `mcp__${toolNameServer(name)}__`),
-      rolesNow,
+      settingsNow,
     );
     const hooked = withCleanPause(guided, thread.id);
     return fixedWhenOpened(hooked, thread.id, set, turn);

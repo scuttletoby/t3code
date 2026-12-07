@@ -13,18 +13,32 @@ import type { ClaudeMcpProfilePlan, LineageThread } from "./claudeMcpProfile.ts"
 import { MAX_T3_TOOL_SETS } from "./mcpT3ToolSets.ts";
 import { roleHeldBy, type RoleQuestionRole } from "./roleQuestion.ts";
 
+/** The settings a role is read from: who holds one, and whether the assistant is on at all. */
+export interface OverseerSettings {
+  readonly threadRoles: ThreadRoles;
+  readonly assistant: { readonly enabled: boolean };
+}
+
 /** T3's tools that can hold a turn, and what an overseer does instead of each. */
 const INSTEAD = {
   t3_thread_wait:
-    "Read the thread once with `t3_thread_read`, or delegate the wait to a child (`delegate_task`) and end your turn: its completion wakes you.",
+    "For a task you delegated, end your turn: its completion wakes you. For another thread, read it once with `t3_thread_read`, or delegate the wait to a child (`delegate_task`) and end your turn.",
   delegate_task:
     'Call `delegate_task` again without `mode: "wait"` (the default is "async"): its completion wakes this thread.',
   t3_background_wait:
-    "Do not hold this thread in Working: end your turn, the task's notification wakes you; to wait on it, delegate the wait to a child.",
+    "End your turn: the task's notification wakes this thread without the mark. In a sub-agent, run the command in the foreground instead.",
   watch_pull_request:
-    'Watch it without `until: "merged"` (the watch then ends with its checks), or delegate the merge watch to a child.',
+    'Watch it with `until: "checks"` and end your turn: the watch stays on after the checks and still wakes this thread on the merge or close. `until` only sets how long the thread stays Working.',
 } as const;
 type WaitTool = keyof typeof INSTEAD;
+/**
+ * The waits that hold only their caller. A native sub-agent shares the overseer's process and MCP
+ * session but has its own run, so it may use these; the other two act on the overseer's thread.
+ */
+const HOLDS_ONLY_CALLER: ReadonlySet<string> = new Set<WaitTool>([
+  "t3_thread_wait",
+  "delegate_task",
+]);
 const isWaitTool = (tool: string): tool is WaitTool => Object.hasOwn(INSTEAD, tool);
 
 const ROLE_NAMES: Record<RoleQuestionRole, string> = {
@@ -54,7 +68,7 @@ export function overseerWaitRefusal(
   if (tool === "t3_background_wait" && (fields.waiting === false || fields.waiting === "false")) {
     return null;
   }
-  return `T3 refused this call: this thread is ${ROLE_NAMES[role]}, an overseer, and never blocks on a wait (delegate the wait). ${INSTEAD[tool]}`;
+  return `T3 refused this call: this thread is ${ROLE_NAMES[role]}, an overseer, and never blocks on a wait. ${INSTEAD[tool]}`;
 }
 
 /**
@@ -74,7 +88,6 @@ const rememberRole = (threadId: ThreadId, role: RoleQuestionRole | null) => {
 
 /** Refuses a blocking T3 call while the thread holds a role now; any other call goes on. */
 const waitGuard = (
-  thread: LineageThread,
   t3ToolPrefixes: ReadonlyArray<string>,
   roleNow: Effect.Effect<RoleQuestionRole | null>,
 ): HookCallbackMatcher => ({
@@ -84,11 +97,10 @@ const waitGuard = (
       if (input.hook_event_name !== "PreToolUse") return {};
       const prefix = t3ToolPrefixes.find((candidate) => input.tool_name.startsWith(candidate));
       if (prefix === undefined) return {};
+      const tool = input.tool_name.slice(prefix.length);
+      if (typeof input.agent_id === "string" && HOLDS_ONLY_CALLER.has(tool)) return {};
       const role = await Effect.runPromise(roleNow);
-      const refusal =
-        role === null
-          ? null
-          : overseerWaitRefusal(role, input.tool_name.slice(prefix.length), input.tool_input);
+      const refusal = role === null ? null : overseerWaitRefusal(role, tool, input.tool_input);
       if (refusal === null) return {};
       return {
         hookSpecificOutput: {
@@ -104,17 +116,19 @@ const waitGuard = (
 /**
  * The plan with the overseer hooks, for a session with T3's tools (`t3ToolPrefixes`: each T3
  * server's `mcp__<name>__`); without them there is nothing to refuse and the plan is unchanged.
- * `rolesNow` reads the server's `threadRoles` (`null`: none here).
+ * `settingsNow` reads the server's settings (`null`: none here).
  */
 export const withOverseerThreads = Effect.fnUntraced(function* (
   plan: ClaudeMcpProfilePlan,
   thread: LineageThread,
   t3ToolPrefixes: ReadonlyArray<string>,
-  rolesNow: Effect.Effect<ThreadRoles | null, ServerSettingsError>,
+  settingsNow: Effect.Effect<OverseerSettings | null, ServerSettingsError>,
 ) {
   if (t3ToolPrefixes.length === 0) return plan;
-  const readRole = rolesNow.pipe(
-    Effect.map((roles) => roleHeldBy(roles, thread)),
+  const readRole = settingsNow.pipe(
+    Effect.map((settings) =>
+      roleHeldBy(settings?.threadRoles, thread, settings?.assistant.enabled),
+    ),
     Effect.tap((role) => Effect.sync(() => rememberRole(thread.id, role))),
   );
   // Read again once; then the role last read for the thread, so a failed read keeps its guards.
@@ -123,7 +137,7 @@ export const withOverseerThreads = Effect.fnUntraced(function* (
     Effect.catchCause((cause) => {
       const last = lastRoles.get(thread.id) ?? null;
       return Effect.logError(
-        "Overseer threads: thread roles not read, so this session opens with the role last read for it",
+        "Overseer threads: thread roles not read; a session opened for this turn gets the role last read for the thread, a running one keeps its own",
         { threadId: thread.id, role: last, cause: Cause.pretty(cause) },
       ).pipe(Effect.as(last));
     }),
@@ -138,7 +152,7 @@ export const withOverseerThreads = Effect.fnUntraced(function* (
       ...plan.options,
       hooks: {
         ...hooks,
-        PreToolUse: [...(hooks?.PreToolUse ?? []), waitGuard(thread, t3ToolPrefixes, roleNow)],
+        PreToolUse: [...(hooks?.PreToolUse ?? []), waitGuard(t3ToolPrefixes, roleNow)],
         ...(note === undefined
           ? {}
           : {

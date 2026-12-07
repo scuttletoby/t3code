@@ -1,29 +1,46 @@
 import type { HookInput } from "@anthropic-ai/claude-agent-sdk";
 import { assert, describe, it } from "@effect/vitest";
-import { ProjectId, ServerSettingsError, ThreadId, type ThreadRoles } from "@t3tools/contracts";
+import { ProjectId, ServerSettingsError, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import type { ClaudeMcpProfilePlan, LineageThread } from "./claudeMcpProfile.ts";
 import {
   overseerSessionNote,
+  type OverseerSettings,
   overseerWaitRefusal,
   withOverseerThreads,
 } from "./overseerThreads.ts";
 
 const PROJECT = ProjectId.make("project:a");
 const OTHER = ProjectId.make("project:b");
-type Kind = "none" | "assistant" | "orchestrator" | "otherProject" | "unreadable" | "throws";
-/** `threadRoles` for the thread `me`, or a read that fails or throws. */
-const rolesFor = (kind: Kind, me: ThreadId): Effect.Effect<ThreadRoles, ServerSettingsError> => {
+type Kind =
+  | "none"
+  | "assistant"
+  | "assistantOff"
+  | "orchestrator"
+  | "otherProject"
+  | "unreadable"
+  | "throws";
+const roles = (
+  threadRoles: OverseerSettings["threadRoles"],
+  enabled = true,
+): Effect.Effect<OverseerSettings> => Effect.succeed({ threadRoles, assistant: { enabled } });
+/** The settings with the roles of the thread `me`, or a read that fails or throws. */
+const settingsFor = (
+  kind: Kind,
+  me: ThreadId,
+): Effect.Effect<OverseerSettings, ServerSettingsError> => {
   switch (kind) {
     case "none":
-      return Effect.succeed({ assistant: null, orchestrators: {} });
+      return roles({ assistant: null, orchestrators: {} });
     case "assistant":
-      return Effect.succeed({ assistant: me, orchestrators: {} });
+      return roles({ assistant: me, orchestrators: {} });
+    case "assistantOff":
+      return roles({ assistant: me, orchestrators: {} }, false);
     case "orchestrator":
-      return Effect.succeed({ assistant: null, orchestrators: { [PROJECT]: me } });
+      return roles({ assistant: null, orchestrators: { [PROJECT]: me } });
     case "otherProject":
-      return Effect.succeed({ assistant: null, orchestrators: { [OTHER]: me } });
+      return roles({ assistant: null, orchestrators: { [OTHER]: me } });
     case "unreadable":
       return Effect.fail(
         new ServerSettingsError({ settingsPath: "settings.json", operation: "read-file" }),
@@ -57,9 +74,11 @@ const decisions = async (
   options: ClaudeMcpProfilePlan["options"],
   tool: string,
   toolInput: unknown,
+  nativeSubagent: boolean,
 ) => {
   const input = {
     ...base,
+    ...(nativeSubagent ? { agent_id: "agent" } : {}),
     hook_event_name: "PreToolUse",
     tool_name: tool,
     tool_input: toolInput,
@@ -84,6 +103,8 @@ const decisions = async (
 interface Row {
   readonly name: string;
   readonly subagent?: true;
+  /** The call comes from a native sub-agent inside the thread's own Claude process. */
+  readonly native?: true;
   /** A plan made for the thread earlier (the role this server last read for it). */
   readonly earlier?: Kind;
   /** `threadRoles` as the process opens, then at the call. */
@@ -209,8 +230,52 @@ const rows: ReadonlyArray<Row> = [
     name: "orchestrator: a PR watch until its checks",
     opened: "orchestrator",
     tool: `${T3}watch_pull_request`,
-    input: { number: 1 },
+    input: { number: 1, until: "checks" },
     note: "orchestrator",
+    refused: null,
+  },
+  {
+    name: "native sub-agent: a thread wait holds only itself",
+    native: true,
+    opened: "orchestrator",
+    tool: `${T3}t3_thread_wait`,
+    input: { threadId: "t" },
+    note: "orchestrator",
+    refused: null,
+  },
+  {
+    name: "native sub-agent: a delegate in wait mode holds only itself",
+    native: true,
+    opened: "orchestrator",
+    tool: `${T3}delegate_task`,
+    input: { task: "x", mode: "wait" },
+    note: "orchestrator",
+    refused: null,
+  },
+  {
+    name: "native sub-agent: a background wait holds the overseer's thread",
+    native: true,
+    opened: "orchestrator",
+    tool: `${T3}t3_background_wait`,
+    input: { taskIds: ["b1"] },
+    note: "orchestrator",
+    refused: "orchestrator",
+  },
+  {
+    name: "native sub-agent: a PR watch until the merge holds the overseer's thread",
+    native: true,
+    opened: "orchestrator",
+    tool: `${T3}watch_pull_request`,
+    input: { number: 1, until: "merged" },
+    note: "orchestrator",
+    refused: "orchestrator",
+  },
+  {
+    name: "the assistant is switched off: its thread holds no role",
+    opened: "assistantOff",
+    tool: `${T3}t3_thread_wait`,
+    input: {},
+    note: null,
     refused: null,
   },
   {
@@ -266,20 +331,22 @@ describe("withOverseerThreads", () => {
             }
           : top;
       let kind: Kind = row.earlier ?? row.opened;
-      const rolesNow = Effect.suspend(() => rolesFor(kind, me));
+      const settingsNow = Effect.suspend(() => settingsFor(kind, me));
       const empty: ClaudeMcpProfilePlan = {
         name: "all",
         options: {},
         servers: "all",
         t3Tools: "all",
       };
-      if (row.earlier !== undefined) yield* withOverseerThreads(empty, thread, [T3], rolesNow);
+      if (row.earlier !== undefined) yield* withOverseerThreads(empty, thread, [T3], settingsNow);
       kind = row.opened;
-      const plan = yield* withOverseerThreads(empty, thread, [T3], rolesNow);
+      const plan = yield* withOverseerThreads(empty, thread, [T3], settingsNow);
       kind = row.now ?? row.opened;
       const added = yield* Effect.promise(() => firstPromptContext(plan.options));
       assert.deepStrictEqual(added, row.note === null ? [] : [overseerSessionNote(row.note)]);
-      const found = yield* Effect.promise(() => decisions(plan.options, row.tool, row.input));
+      const found = yield* Effect.promise(() =>
+        decisions(plan.options, row.tool, row.input, row.native === true),
+      );
       const refusal =
         row.refused === null
           ? null
@@ -289,7 +356,6 @@ describe("withOverseerThreads", () => {
               row.input,
             );
       assert.deepStrictEqual(found, refusal === null ? [] : [`deny: ${refusal}`]);
-      if (row.refused !== null) assert.include(refusal ?? "", "delegate the wait");
     }),
   );
 });
