@@ -1478,10 +1478,16 @@ function quarantineVerdict(run, counts, live, { changes = null, oldEnough = () =
   };
 }
 
-// `runTest` and `now` are the real ones unless a test hands in fakes (a shard's time, its slow warning).
+// `runTest`, `now` and `changes` are the real ones unless a test hands in fakes (a shard's time, its slow warning, the
+// paths a pull request changes, for the quarantine verdict).
 async function main(
   parts = process.argv.slice(2),
-  { runTest: run = runTest, now = Date.now, oldEnough = quarantineOldEnough } = {},
+  {
+    runTest: run = runTest,
+    now = Date.now,
+    changes: readChanges = prChanges,
+    oldEnough = quarantineOldEnough,
+  } = {},
 ) {
   if (parts[0] === "--run") return runOwn(parts.slice(1), { runTest: run });
   if (parts[0] === "--tooling-tests") {
@@ -1545,7 +1551,7 @@ async function main(
   const quarantined = runs.filter(
     (r) => r.status !== 0 && ledger.live.some((entry) => entry.test === r.file),
   );
-  const changes = quarantined.length ? prChanges() : null;
+  const changes = quarantined.length ? readChanges() : null;
   for (const r of quarantined) {
     const counts = countTests(r.file, r.stdout ?? "", r.stderr ?? "", r.unittest ?? [], {
       format: formats.get(r.file),
