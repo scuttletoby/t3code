@@ -2,4 +2,4 @@
 - Why: A short provider overload stopped threads and delegated children until someone restarted them by hand, and kept the user's queued messages waiting.
 - Setting: none
 - Default: always
-- PR: [#1788](https://github.com/scuttletoby/t3code/issues/1788)
+- PR: [#1793](https://github.com/scuttletoby/t3code/pull/1793)
