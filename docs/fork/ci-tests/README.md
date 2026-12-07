@@ -32,7 +32,8 @@ file says nothing more. It never says `run by`: that test's line is in `.github/
 - `~<seconds>s`: the same, with its usual time on CI: the longest start first, and a part split into
   shards (`FORK_CI_TEST_SHARD`) is split by them. Tests without one start first and count as 10 s. A
   test over 30 s without one, or far from its weight (more than 30 s and more than double or under
-  half, after allowing for the runner's speed), fails its job, which says the weight to write.
+  half, after allowing for the runner's speed), gets a warning with the weight to write. It never fails
+  the run: one slow runner can cause it.
 - Then, for a Python test only and always, its format: `unittest` (its tests are unittest tests,
   counted through `fork-ci-unittest.py`) or `ok lines` (it prints ok lines, below). The runner judges
   it by this word alone: a unittest test that wrote no plan line, or an ok-lines test without its end
