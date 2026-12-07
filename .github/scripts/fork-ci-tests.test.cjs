@@ -46,7 +46,6 @@ const {
   weightNote,
   judge,
   prChanges,
-  weightOnlyWarns,
   expectedSeconds,
   slowNote,
   findTests,
@@ -898,13 +897,13 @@ test("one part runs only its files, heaviest first; an unlisted file fails only 
   try {
     const groups = (out) => [...out.matchAll(/::group::(\S+)/g)].map((m) => m[1]);
     assert.deepEqual(groups(kit.run.stdout), ["fork-kit/heavy.test.sh", "fork-kit/light.test.sh"]);
-    // heavy.test.sh ends at once, far from its ~60s: a stale weight fails the run and names the one to write.
-    assert.equal(kit.run.status, 1, kit.run.stdout + kit.run.stderr);
+    // heavy.test.sh ends at once, far from its ~60s: a stale weight only warns and names the one to write.
+    assert.equal(kit.run.status, 0, kit.run.stdout + kit.run.stderr);
     assert.match(
       kit.run.stdout,
-      /::error file=fork-kit\/heavy\.test\.sh::fork-kit\/heavy\.test\.sh took \d+ s, its weight is ~60s: make it "~1s" in docs\/fork\/ci-tests\/fork-kit\/heavy\.test\.sh\.txt/,
+      /::warning file=fork-kit\/heavy\.test\.sh::fork-kit\/heavy\.test\.sh took \d+ s, its weight is ~60s: make it "~1s" in docs\/fork\/ci-tests\/fork-kit\/heavy\.test\.sh\.txt/,
     );
-    assert.doesNotMatch(kit.run.stdout, /::error file=fork-kit\/light/);
+    assert.doesNotMatch(kit.run.stdout, /::error|::warning file=fork-kit\/light/);
     assert.equal(rest.run.status, 1, rest.run.stdout + rest.run.stderr);
     assert.deepEqual(groups(rest.run.stdout), ["fork-ci/other.test.sh"]);
     assert.match(
@@ -3325,9 +3324,8 @@ test("--run of a failing own run fails, and its record says so", () => {
   }
 });
 
-// main() in this process on a scratch copy, each test taking the seconds `took` gives it, with `changes` as the paths
-// the pull request changes (null: a push to main or a release run).
-async function mainWith(list, took, changes) {
+// main() in this process on a scratch copy, each test taking the seconds `took` gives it.
+async function mainWith(list, took) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "fork-ci-main-"));
   const script = path.join(root, ".github/scripts/fork-ci-tests.cjs");
   fs.mkdirSync(path.dirname(script), { recursive: true });
@@ -3350,7 +3348,6 @@ async function mainWith(list, took, changes) {
     await require(script).main(["fork-ci/"], {
       runTest: async (file) => took(file),
       now: () => 0,
-      changes: () => changes,
     });
     return { out: out.join("\n"), exitCode: process.exitCode };
   } finally {
@@ -3372,74 +3369,25 @@ const SLOW_RUNNER = (file) => ({
 const OVER =
   /fork-ci\/slow\.test\.sh took 56 s, its weight is ~20s: make it "~56s" in docs\/fork\/ci-tests\/fork-ci\/slow\.test\.sh\.txt/;
 
-test("a weight note fails a push to main or a release run (no pull request changes)", async () => {
-  const run = await mainWith(WEIGHTED, SLOW_RUNNER, null);
-  assert.equal(run.exitCode, 1, run.out);
-  assert.match(run.out, new RegExp(`^::error file=fork-ci/slow\\.test\\.sh::${OVER.source}$`, "m"));
-});
-
-test("on a pull request that changes neither the test nor the list, a weight note only warns", async () => {
-  for (const changes of [["apps/server/src/fork/a.ts"], []]) {
-    const run = await mainWith(WEIGHTED, SLOW_RUNNER, changes);
-    assert.equal(run.exitCode, undefined, run.out);
-    assert.doesNotMatch(run.out, /::error/);
-    assert.match(
-      run.out,
-      new RegExp(
-        `^::warning file=fork-ci/slow\\.test\\.sh::${OVER.source} \\(a warning only: `,
-        "m",
-      ),
-    );
-  }
-});
-
-test("a pull request that changes the test or the weight list still fails on its weight note", async () => {
-  for (const changes of [
-    ["fork-ci/slow.test.sh"],
-    ["docs/fork/ci-tests/fork-ci/slow.test.sh.txt", "apps/a.ts"],
-    ["docs/fork/ci-tests/fork-ci/other.test.sh.txt"],
-    [".github/fork-ci-tests.txt"],
-  ]) {
-    const run = await mainWith(WEIGHTED, SLOW_RUNNER, changes);
-    assert.equal(run.exitCode, 1, `${changes}: ${run.out}`);
-    assert.match(
-      run.out,
-      new RegExp(`^::error file=fork-ci/slow\\.test\\.sh::${OVER.source}$`, "m"),
-    );
-  }
-});
-
-test("a warned weight note hides neither a failed test nor the note of a test the pull request changed", async () => {
-  // runTest prints a failed test's error itself; main() still fails the part on it.
-  const broken = await mainWith(
-    [...WEIGHTED, "fork-ci/broken.test.sh ~5s"],
-    (file) => ({ ...SLOW_RUNNER(file), status: file.includes("broken") ? 1 : 0 }),
-    ["apps/a.ts"],
+test("a weight note only warns, with or without a weight in the list, and hides no failed test", async () => {
+  const run = await mainWith([...WEIGHTED, "fork-ci/slow-new.test.sh"], SLOW_RUNNER);
+  assert.equal(run.exitCode, undefined, run.out);
+  assert.doesNotMatch(run.out, /::error/);
+  assert.match(
+    run.out,
+    new RegExp(`^::warning file=fork-ci/slow\\.test\\.sh::${OVER.source}$`, "m"),
   );
+  assert.match(
+    run.out,
+    /^::warning file=fork-ci\/slow-new\.test\.sh::.*no weight: add "~56s" in /m,
+  );
+  // runTest prints a failed test's error itself; main() still fails the part on it.
+  const broken = await mainWith([...WEIGHTED, "fork-ci/broken.test.sh ~5s"], (file) => ({
+    ...SLOW_RUNNER(file),
+    status: file.includes("broken") ? 1 : 0,
+  }));
   assert.equal(broken.exitCode, 1, broken.out);
   assert.match(broken.out, /^::warning file=fork-ci\/slow\.test\.sh::/m);
-  const touched = await mainWith([...WEIGHTED, "fork-ci/slow-too.test.sh ~20s"], SLOW_RUNNER, [
-    "fork-ci/slow-too.test.sh",
-  ]);
-  assert.equal(touched.exitCode, 1, touched.out);
-  assert.match(touched.out, /^::warning file=fork-ci\/slow\.test\.sh::/m);
-  assert.match(touched.out, /^::error file=fork-ci\/slow-too\.test\.sh::.*make it "~56s"/m);
-});
-
-test("weightOnlyWarns: only with a pull request's changes that name neither the test nor the list", () => {
-  assert.equal(weightOnlyWarns("fork-ci/a.test.sh", null), false);
-  assert.equal(weightOnlyWarns("fork-ci/a.test.sh", undefined), false);
-  assert.equal(weightOnlyWarns("fork-ci/a.test.sh", []), true);
-  assert.equal(weightOnlyWarns("fork-ci/a.test.sh", ["fork-ci/b.test.sh"]), true);
-  assert.equal(weightOnlyWarns("fork-ci/a.test.sh", ["fork-ci/a.test.sh"]), false);
-  assert.equal(weightOnlyWarns("fork-ci/a.test.sh", [".github/fork-ci-tests.txt"]), false);
-  // Any entry file counts as a change to the list, as any line of the one-file list did.
-  assert.equal(weightOnlyWarns("fork-ci/a.test.sh", [entryFile("fork-ci/a.test.sh")]), false);
-  assert.equal(weightOnlyWarns("fork-ci/a.test.sh", [entryFile("fork-ci/b.test.sh")]), false);
-  assert.equal(
-    weightOnlyWarns("fork-ci/a.test.sh", ["docs/fork/ci-tests-x/a.txt", "docs/fork/README.md"]),
-    true,
-  );
 });
 
 test("prChanges: a pull request's merge commit gives its paths; any other run, or no merge commit, gives null", () => {
