@@ -7330,5 +7330,298 @@ class RunnerScriptPinTest(Case):
             self.assertIsNone(self.decide('cd sub && ./x.sh', dict(self.env, CDPATH='.')))
 
 
+class LongScriptTest(Case):
+    """A long deploy script is read to its end in time, with the answers of a short one. What made it run out of
+    time: each function sets the same local names, one from the other (root, rel, cur, bin), and the guard worked out
+    every value of every name again at each use, values to the power of the chain's length."""
+    HEAD = r"""#!/usr/bin/env bash
+# deploy.sh --conf FILE (status | step NAME): roll out the services
+set -euo pipefail
+CONF=""
+TMP="$(mktemp -d)"
+HOST="${HOST:-app.example}"
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
+die() { log "error: $*"; exit 1; }
+trap 'rm -f "$TMP"/*.conf' EXIT
+pick() {
+  case "$1" in
+    prod) stage=prod; base=/srv/prod; user=deploy ;;
+    test) stage=test; base=/srv/test; user=tester ;;
+    *) stage=dev; base=/srv/dev; user="$USER" ;;
+  esac
+}
+"""
+    STEP = r"""
+# step @N@: roll out service @N@ (don't run it by hand)
+step_@N@() {
+  local name="$1" rc=0 out port
+  local root="$base/app@N@"
+  local rel="$root/releases-@N@"
+  local cur="$rel/current-@N@"
+  local bin="$cur/bin@N@"
+  [[ -n "$name" ]] || { log "step @N@: no name; give one"; return 2; }
+  if ! ssh "$user@$HOST" "test -d $root && ls -1 $rel | tail -n 5" > "$TMP/list@N@"; then
+    log "step @N@ ($stage): cannot list $rel on $HOST; is $user allowed there?"
+    return 1
+  fi
+  case "$name" in
+    web|api) port=$((8000 + @N@)) ;;
+    db-*) port=5432 ;;
+    *) port=0 ;;
+  esac
+  while read -r line; do
+    [ -z "$line" ] && continue
+    log "seen $line"
+  done < "$TMP/list@N@"
+  out="$(basename "$(dirname "$(readlink -f "$TMP/list@N@")")")"
+  cat > "$TMP/unit@N@.conf" <<EOF
+[Unit]
+Description=app @N@ ($stage, $out)
+[Service]
+User=$user
+Environment=PORT=$port
+WorkingDirectory=$cur
+ExecStart=$bin/server --port $port --dir ${root}
+EOF
+  scp -q "$TMP/unit@N@.conf" "$user@$HOST:$root/unit.conf" || die "copy @N@ failed; see $TMP"
+  ssh "$HOST" 'set -e
+    systemctl is-active app@N@ >/dev/null && echo up || echo down
+    for f in a b; do [ -e "/run/$f" ] && echo "$f"; done' | grep -q up || rc=1
+  (cd "$TMP" && tar -cf "pack@N@.tar" "unit@N@.conf")
+  for part in web@N@ api@N@; do
+    log "part $part of $name: done"
+  done
+@LAST@  return $rc
+}
+"""
+    TAIL = r"""
+status() {
+  local s
+  s="$(ssh "$HOST" 'uptime')"
+  printf 'status: %s\n' "$s"
+}
+main() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --conf) CONF="$2"; shift 2 ;;
+      status) status; shift ;;
+@CALLS@
+      *) die "what is $1" ;;
+    esac
+  done
+}
+main "$@"
+"""
+    RUN = './deploy.sh --conf x status'
+    STEPS = 36   # over 1500 lines
+    # the same call where a script may hold it, in the last function; @V@ is the verb
+    PLACES = {
+        'a function': '  gh workflow @V@ 1\n',
+        'a heredoc a shell runs': '  bash <<EOF\ngh workflow @V@ 1\nEOF\n',
+        'a heredoc for a shell over ssh': '  ssh "$HOST" bash -s <<\'EOF\'\ncd /srv\ngh workflow @V@ 1\nEOF\n',
+        'a $(..) in a heredoc': '  cat > "$TMP/x" <<EOF\n$(gh workflow @V@ 1)\nEOF\n',
+        'a nested $(..)': '  out="$(basename "$(dirname "$(gh workflow @V@ 1)")")"\n',
+        "the '..' of ssh": "  ssh \"$user@$HOST\" 'cd /srv && gh workflow @V@ 1'\n",
+        'a message read as shell': '  log "step ($stage): $user; gh workflow @V@ 1"\n',
+        'a subshell in a loop': '  for x in a b; do (cd "$TMP" && gh workflow @V@ 1); done\n',
+    }
+
+    def script(self, steps, last='', fixed=False):
+        """deploy.sh with that many steps, and these lines at the end of the last one. fixed: the host and the text
+        of each ssh, and the file each loop reads, are written out. With values in them, a script that calls gh
+        anywhere is refused at the first of them (built_reason, rule 2), whatever its end says."""
+        text = self.HEAD + ''.join(
+            self.STEP.replace('@LAST@', last if i == steps - 1 else '').replace('@N@', str(i))
+            for i in range(steps)) + self.TAIL.replace(
+            '@CALLS@', '\n'.join(f'      step{i}) step_{i} "$2"; shift 2 ;;' for i in range(steps)))
+        if fixed:
+            text = text.replace('"test -d $root && ls -1 $rel | tail -n 5"', "'ls -1 /srv | tail -n 5'")
+            text = re.sub(r'ssh "(?:\$user@)?\$HOST"', 'ssh app.example', text)
+            text = text.replace('done < "$TMP/list', 'done < "/srv/list')
+        self.write('deploy.sh', text)
+        return text
+
+    def work(self, steps):
+        """How many calls (Python's and C's) the guard makes to read a script of that many steps: its work, whatever
+        else the machine does meanwhile."""
+        self.script(steps)
+        made = [0]
+
+        def count(_frame, what, _arg):
+            made[0] += what in ('call', 'c_call')
+        was = sys.getprofile()
+        sys.setprofile(count)
+        try:
+            got = self.decide(self.RUN)
+        finally:
+            sys.setprofile(was)
+        self.assertIsNone(got)
+        return made[0]
+
+    def hook(self):
+        """The whole hook's answer to the run of deploy.sh ({}: it passes)."""
+        r = subprocess.run([sys.executable, '-I', HOOK], capture_output=True, text=True, timeout=60, cwd=self.dir,
+                           input=json.dumps({'session_id': 't', 'hook_event_name': 'PreToolUse', 'tool_name': 'Bash',
+                                             'cwd': self.dir, 'tool_input': {'command': self.RUN}}),
+                           env={'PATH': '/usr/bin:/bin', 'HOME': self.dir})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return (json.loads(r.stdout).get('hookSpecificOutput') or {}) if r.stdout else {}
+
+    def test_the_script_is_one_bash_takes(self):
+        self.script(3, ''.join(x.replace('@V@', 'enable') for x in self.PLACES.values()))
+        r = subprocess.run(['bash', '-n', os.path.join(self.dir, 'deploy.sh')], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+
+    def test_the_work_grows_with_the_length_of_the_script(self):
+        self.work(2)   # what is made once (expressions, kept words)
+        short, long = self.work(15), self.work(30)
+        self.assertLess(long, 2.6 * short, 'twice the script, far more than twice the work')
+
+    def test_a_long_script_passes_as_the_hook(self):
+        # the bound is the guard's own limit (5 s), several times what it needs, not a tight wall clock
+        self.assertGreater(self.script(self.STEPS).count('\n'), 1500)
+        self.assertNotIn('permissionDecision', self.hook())
+
+    def test_a_call_near_the_end_is_still_refused(self):
+        for where, line in self.PLACES.items():
+            with self.subTest(where=where):
+                text = self.script(self.STEPS, line.replace('@V@', 'disable'), fixed=True)
+                self.assertGreater(text.index('workflow disable'), .9 * len(text))
+                self.assertRegex(self.decide(self.RUN) or '',   # the second: what ssh gets on its input
+                                 '`gh workflow disable` disables a GitHub Actions workflow|names `workflow disable` in')
+                self.script(self.STEPS, line.replace('@V@', 'enable'), fixed=True)   # that one word decides
+                self.assertIsNone(self.decide(self.RUN))
+
+    def test_a_call_made_of_values_near_the_end_is_still_refused(self):
+        # root holds a value per step by then; verb and act have the few given here
+        for line in ('  local verb="$stage"\n  verb=dis\n  gh workflow "${verb}able" 1\n',
+                     '  local root=disable\n  gh workflow "$root" 1\n',
+                     '  local verb=disable\n  local act="$verb"\n  ssh "$user@$HOST" "gh workflow $act 1"\n',
+                     '  ssh "$user@$HOST" "cd $root; ls $stage && gh workflow disable 1"\n'):
+            for fixed in (True, False):
+                with self.subTest(line=line, fixed=fixed):
+                    self.script(self.STEPS, line, fixed)
+                    got = self.decide(self.RUN) or ''
+                    self.assertTrue(got.startswith(self.g.PREFIX), got)
+                    self.assertNotIn('could not finish', got)
+                    self.script(self.STEPS, line.replace('gh workflow', 'ls'), fixed)
+                    self.assertIsNone(self.decide(self.RUN))
+
+    def test_a_script_that_cannot_be_read_in_time_is_still_refused(self):
+        # 64 readings a line, each another text: far more than 5 s of reading, with nothing forbidden in it
+        self.write('deploy.sh', '#!/bin/bash\nwarn() { echo "$*" >&2; }\n' + ''.join(
+            f'{v}={v}{i}\n' for v in ('aa', 'bb') for i in range(8)) + ''.join(
+            f'warn "step {i}: cannot reach $aa; try $bb again (see log) & stop"\n' for i in range(3000)))
+        got = self.hook()
+        self.assertEqual(got.get('permissionDecision'), 'deny')
+        self.assertIn('could not finish', got['permissionDecisionReason'])
+        self.script(self.STEPS)   # and one it can read, with less time than that takes
+        self.assertIn('could not finish', self.g.decide(self.RUN, self.dir, self.env, budget=0.01) or '')
+
+
+class KeptAnswersTest(Case):
+    """What the guard keeps while it reads one command is used only where reading again gives the same."""
+
+    def variables(self, text):
+        cmds, _, taint, _ = self.g.parse(text)
+        return dict(self.g.variables(cmds, taint, text), base={})
+
+    def test_a_names_texts_follow_every_change_of_the_variables(self):
+        g, hid = self.g, self.g.HID
+        env = self.variables('a=1; a=2; b="$a/x"; c="$b"')
+        g.var_texts('c', env).append('changed by a caller')
+        self.assertEqual(g.var_texts('c', env), ['1/x', '2/x'])
+        self.assertIn(hid, g.var_texts('c', dict(env, open=True)))
+        self.assertEqual(g.var_texts('c', env), ['1/x', '2/x'])
+        other = dict(env, vals=dict(env['vals'], a=[(False, [('L', '3', False)])]))   # as many names, another value
+        self.assertEqual(g.var_texts('c', other), ['3/x'])
+        env['vals'].pop('a')   # decide_text: a name a command may set at run time
+        env['set'].add('a')
+        self.assertEqual(g.var_texts('c', env), [hid + '/x'])
+        env = self.variables('a=1; c="$a"')
+        self.assertEqual(g.var_texts('c', env), ['1'])
+        env.update(open=True, arrays={}, loose=set())   # decide_text: any name may be set
+        self.assertEqual(g.var_texts('c', env), ['1', hid])
+
+    def test_a_glob_name_noted_later_still_counts(self):
+        # g="$f" is a glob's word once any text of the command says f is (`for f in *`), also after g was read
+        g = self.g
+        for marks in g.MARKS:
+            marks.clear()
+        env = self.variables('g="$f"')
+        g.var_texts('g', env)
+        self.assertNotIn('g', g.GLOB_NAMES)
+        g.GLOB_NAMES.add('f')
+        g.var_texts('g', env)
+        self.assertIn('g', g.GLOB_NAMES)
+
+    def test_a_text_is_read_again_unless_that_changes_nothing(self):
+        g, ctx = self.g, {'flow': {}, 'late': [], 'reads': {}, 'guess': False}
+
+        def times(text, c=ctx, why=None, note=None):
+            """(the answer, how often the text was read for it)"""
+            read = []
+
+            def decide_text(_, inner):
+                read.append(1)
+                inner['fn_cue'] = 'what decide_text adds to the ctx it gets'
+                if note:
+                    note()
+                return why
+            with mock.patch.object(g, 'decide_text', decide_text):
+                return g.read_once(text, dict(c)), len(read)
+        for marks in g.MARKS:
+            marks.clear()
+        self.assertEqual(times('a', note=lambda: ctx['flow'].update(ran=True)), (None, 1))
+        self.assertEqual(times('a'), (None, 1))   # the first reading changed the flow: read once more
+        self.assertEqual(times('a'), (None, 0))
+        self.assertEqual(times('b'), (None, 1))
+        self.assertEqual(times('a', dict(ctx, guess=True)), (None, 1))
+        self.assertEqual(times('a'), (None, 1))
+        for change in (lambda: ctx['flow'].update(unknown='x'), lambda: ctx['late'].append('y'),
+                       lambda: g.GLOB_BY_NAME.update(f={'one'}), lambda: g.GLOB_BY_NAME['f'].add('two'),
+                       lambda: g.TYPED_NAMES.add('n'), lambda: g.GLOBBED.add('w')):
+            self.assertEqual(times('a'), (None, 0))
+            change()
+            self.assertEqual(times('a'), (None, 1))
+        self.assertEqual([times('c', why='no'), times('c', why='no')], [('no', 1)] * 2)   # never kept as a pass
+        alone = {k: v for k, v in ctx.items() if k != 'reads'}
+        self.assertEqual([times('a', alone), times('a', alone)], [(None, 1)] * 2)
+
+    def test_a_hidden_word_spells_what_its_expression_says(self):
+        import random
+        g, rnd = self.g, random.Random(1)
+        letters = 'disabDISAB/ſK' + 3 * (g.HID + g.WILD)   # two that are s and k in another case
+        for _ in range(4000):
+            tok = rnd.choice('dsSpſK' + g.HID) + g.HID + ''.join(rnd.choices(letters, k=rnd.randint(0, 4)))
+            rx = '.*'.join(re.escape(x) for x in re.split(f'[{g.HID}{g.WILD}]+', tok))
+            for want in ('disable', 'Disable', 'permissions', 'skis', 'kid', ''):
+                self.assertEqual(g.spells(tok, want), re.fullmatch(rx, want, re.S | re.I) is not None, (tok, want))
+
+    def test_a_command_word_is_found_from_every_folder(self):
+        g = self.g
+        for name in ('bin/tool', 'one/run.sh', 'two/run.sh'):
+            self.write(name, '#!/bin/sh\nls\n')
+        one, two = (os.path.join(self.dir, d) for d in ('one', 'two'))
+        ctx = {'cwd': one, 'cwds': [self.dir, one, two], 'env': dict(self.env, PATH=os.path.join(self.dir, 'bin'))}
+        tool, run = os.path.join(self.dir, 'bin/tool'), os.path.join(two, 'run.sh')
+        self.assertEqual(g.cmd_files('tool', ctx, False), [(tool, self.dir)])
+        self.assertEqual(g.cmd_files(run, ctx, False), [(run, self.dir)])
+        self.assertEqual(g.cmd_files(run, ctx, True), [(run, self.dir)])
+        both = [(os.path.join(d, 'run.sh'), d) for d in (one, two)]
+        self.assertEqual(g.cmd_files('./run.sh', ctx, False), both)
+        self.assertEqual(g.cmd_files('run.sh', ctx, True), both)
+
+    def test_many_folders_are_still_judged_by_the_whole_text(self):
+        many = ''.join(f'(cd /srv/a{i} && ls)\n' for i in range(40))
+        self.write('cds.sh', '#!/bin/bash\n' + many)
+        self.assertIsNone(self.decide('./cds.sh'))
+        self.write('cds.sh', '#!/bin/bash\n' + many + '# .../actions/workflows/1/disable\n')
+        self.assertIn('more than 16 folders', self.decide('./cds.sh') or '')
+        self.write('cds.sh', '#!/bin/bash\n' + ''.join(f'(cd "$X{i}" && ls)\n' for i in range(40)) +
+                   '(cd "$Y"; (ls; (ls; ./x.sh)))\n')   # a script after a cd it cannot follow, groups deeper
+        self.assertIn('after a `cd` to a folder the guard cannot know', self.decide('./cds.sh') or '')
+
+
 if __name__ == '__main__':
     unittest.main()

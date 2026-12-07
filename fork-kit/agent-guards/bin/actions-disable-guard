@@ -105,6 +105,9 @@ How it reads a command (by parsing, not by pattern):
          bin link and `current`), changed after the run started neither reads nor writes it: the code in memory may
          be another release's. Shell scripts are still read every time (their reading depends on the command
          around them).
+       - within one run, in memory only: what a variable can hold (var_texts) and a text that the readings of one
+         command share (read_once) are worked out once, as long as reading them again would give the same. A script
+         of 3000 lines is read whole; nothing in it is skipped.
 
 Refused:
   - gh workflow disable ...                    (also through gh aliases: existing ones are expanded, new ones refused;
