@@ -117,7 +117,7 @@ const reply = (text: string) => ({
 const makeClaude = Effect.fn("test.makeClaude")(function* (
   seen: Queue.Queue<string>,
   processes: Array<ClaudeProcess>,
-  continuationRequests?: ProviderContinuationRequests.ProviderContinuationRequests["Service"],
+  continuationRequests?: ClaudeAdapterV2.ClaudeAdapterV2Options["continuationRequests"],
 ) {
   return yield* ClaudeAdapterV2.makeClaudeAdapterV2({
     instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
@@ -373,7 +373,7 @@ const withOrchestrator = <A, E, R>(
         const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
         return ProviderAdapterRegistry.layerSingle(yield* makeClaude(seen, processes, requests));
       }),
-    );
+    ).pipe(Layer.provide(Layer.mergeAll(IdAllocator.layer, NodeServices.layer, NodeCrypto.layer)));
     return yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const ended = new Set<string>();
