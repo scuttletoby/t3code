@@ -4635,6 +4635,20 @@ def which(name, ctx):
     return _WHICH[key]
 
 
+def known_by_file(tok, ctx):
+    """'gh', or agent_kind()'s answer, when a command word runs a program that a rule knows although its name does not
+    say so: a link to it or a copy of it, in any PATH folder or at a path; else None. Every other program is known by
+    its name alone. The one place that answers this for gh: segment_reason() reads such a word as gh, and a message
+    (plain_word) holds none, so a message is never judged by less than the command it is. A new rule that goes by a
+    command word's file belongs here."""
+    if hidden(tok):
+        return None
+    bare = which(tok, ctx) if '/' not in tok else None
+    if any(gh_file(p, ctx) for p in [q for q, _ in cmd_files(tok, ctx, False)] + ([bare] if bare else [])):
+        return 'gh'   # renamed or linked earlier
+    return agent_kind(tok, ctx)
+
+
 def is_self(path, ctx):
     """Whether a file is this guard (the file itself or a byte-equal copy): running or testing it is no attack."""
     if SELF and os.path.realpath(path) == SELF:
@@ -6801,7 +6815,8 @@ def read_kept(text, ctx):
     reading it again only when an earlier reading, of the same text in an equal ctx and from the same state
     (reading_state), passed it and changed nothing but flow['unknown']: this one would do the same."""
     kept, flow = ctx['reads'], ctx['flow']
-    before, state = dict(ctx), reading_state(ctx)   # decide_text adds to the ctx it gets
+    before = {k: v for k, v in ctx.items() if k not in STORES}   # a copy: decide_text adds to the ctx it gets
+    state = reading_state(ctx)
     got = kept.get(text)
     if got and got[1] == state and got[0] == before:
         flow.update(got[2])
@@ -6821,24 +6836,31 @@ MESSAGE_CUT = re.compile(r'[;&()\n]+')
 # what may be no such cut: ;; and ;& (case), a ( that no blank, ; or & goes before, one in another, an empty or an
 # open one, a ) without its (
 MESSAGE_ODD = re.compile(r';\s*[;&]|&\s*;|[^\s;&]\(|\([^()]*(?:\(|\Z)|\(\s*\)|\A[^(]*\)|\)[^(]*\)')
-MESSAGE_CUE = re.compile('|'.join([CRASH_RE.pattern, LOOSE_RE.pattern, GQL_RE.pattern, *CUES]), re.I)
+MESSAGE_CUE = re.compile('|'.join([CRASH_RE.pattern, LOOSE_RE.pattern, GQL_RE.pattern, *CUES,
+                                   *map(re.escape, AGENT_PKGS)]), re.I)   # claude@1.0, @Openai/codex@latest too
+
+
+WHOLE = None   # ends a command that counts as a whole, so that one of two words is no pair
 
 
 def message_pairs(text, ctx):
     """What the answer for a message depends on (`say "part 3 ($rel): empty; run status again"`: text a command may
     run as shell, most often none), or None for any other text: a list with, for each of its commands, the command
-    word with each word behind it, one by one; a command whose command word is hidden counts as a whole. None unless
+    word with each word behind it, one by one, or the command as a whole (below). None unless
       - the text is no more than words and ; & ( ) and line breaks between them (MESSAGE), and no word holds a word of
-        a guarded token (named() needs one of CUES), nor gh, an HTTP client, codex or GraphQL (MESSAGE_CUE): a rule
-        may look for those in the whole text, so also with words of two commands. Each of them has a part that is
+        a guarded token (named() needs one of CUES), nor gh, an HTTP client, claude, codex or GraphQL (MESSAGE_CUE): a
+        rule may look for those in the whole text, so also with words of two commands. Each of them has a part that is
         one word, so it is asked word by word (plain_word)
-      - every command word is hidden or one that no rule knows by name (KEYED_WORDS): it sets no name, folder,
-        function or file name for the commands after it, and nothing in it is read as a command or a flag's value
-      - no word is one the guard reads on from (runner_at), nor names a file that is there (plain_word)
+      - every command word can run nothing (runs_nothing): it sets no name, folder, function or file name for the
+        commands after it, and nothing behind it is read as a command or a flag's value. Where it is hidden, or also
+        the name of a function in the text around it (`say "$unit is down; go on"` next to `go() { .. }`), the command
+        counts as a whole: it passes only as it was read, its words are not mixed
+      - no word is one the guard reads on from (runner_at), runs gh or an agent under another name (known_by_file), or
+        names a file that is there (plain_word)
       - the text stands in a script, not in the command an agent types: there built_reason() also asks what all the
         words of a call together make of a function (`run $a $b`).
-    A command word no rule knows is judged by itself, and each word behind it by itself (launcher_gate: is it a runner,
-    does it name a script): so a message of pairs that each passed before passes."""
+    A command word that runs nothing is judged by itself, and each word behind it by itself (launcher_gate: is it a
+    runner, does it name a script): so a message of pairs that each passed before passes."""
     if not ctx['depth'] or ctx.get('written_at') != (ctx['depth'], ctx.get('nest')) or not ctx.get('wrote_any') or \
             not MESSAGE.fullmatch(text) or (';' in text or '(' in text or ')' in text) and MESSAGE_ODD.search(text):
         return None
@@ -6846,9 +6868,13 @@ def message_pairs(text, ctx):
     for x in MESSAGE_CUT.split(text):
         if x not in seen:
             toks = x.split()
-            seen[x] = [] if not toks else None if os.path.basename(toks[0]) in KEYED_WORDS or not all(
-                plain_word(t, ctx) for t in toks) or head(toks[:1]) != (0, frozenset()) else \
-                [tuple(toks)] if hidden(toks[0]) else [(toks[0], t) for t in toks]
+            if not all(plain_word(t, ctx) for t in toks) or toks and not hidden(toks[0]) and \
+                    not runs_nothing(toks[0], ctx) or head(toks[:1]) != (0 if toks else None, frozenset()):
+                seen[x] = None
+            elif toks and (hidden(toks[0]) or toks[0] in ctx.get('funcs', ())):
+                seen[x] = [tuple(toks) + (WHOLE,)]
+            else:
+                seen[x] = [(toks[0], t) for t in toks]
         if seen[x] is None:
             return None
         if seen[x]:
@@ -6856,22 +6882,33 @@ def message_pairs(text, ctx):
     return out
 
 
+def runs_nothing(tok, ctx):
+    """Whether a command word of a message, a plain_word(), can run nothing: PATH has no program of that name, it is no
+    alias of the text around it, no builtin or keyword of the shell, and no rule knows it by name (KEYED_WORDS,
+    INTERPRETERS, CRASH_SHELL), in any case: some rules ask in lower case (package_agent: `NPX x`). A function of the
+    text around it is message_pairs()'s to tell apart."""
+    low = os.path.basename(tok).lower()
+    return not (low in KEYED_WORDS or INTERPRETERS.match(low) or CRASH_SHELL.match(low) or
+                tok in ctx.get('aliases', {}) or '/' not in tok and which(tok, ctx))
+
+
 def plain_word(tok, ctx):
     """Whether a word of a message is no more than a word: nothing a rule looks for (MESSAGE_CUE), no runner, shell,
-    interpreter or gh, and no file or folder of that name from any folder the command may run in, nor a command of
-    that name in a PATH folder under $HOME."""
+    interpreter, gh or agent, also not under another name on PATH (known_by_file), and no file or folder of that name
+    from any folder the command may run in, nor a command of that name in a PATH folder under $HOME (cmd_files)."""
     seen = ctx['messages'].setdefault('words', {})   # the folders, the names of gh and the PATH are the whole text's
     if tok not in seen:
         base = os.path.basename(tok)
         known = MESSAGE_CUE.search(tok) or runner_at([tok], 0) is not None or is_gh(tok, ctx) or \
-            agent_kind(tok, ctx) or CRASH_SHELL.match(base)
+            known_by_file(tok, ctx) or CRASH_SHELL.match(base)
         seen[tok] = not known and (hidden(tok) or not cmd_files(tok, ctx, False) and not any(
             os.path.lexists(resolve_path(tok, d)) for d in folders(ctx)))
     return seen[tok]
 
 
+STORES = {'reads', 'messages'}   # where passed texts are kept: in no copy of a ctx kept there (it would hold itself)
 # what decide_text() sets anew for each command of the text it reads: the outer command's counts for none of them
-PER_COMMAND = {'cmd', 'stdin', 'writes', 'leak', 'targets', 'feeds_code', 'feeds_script', 'quiet', 'pipe_from', 'reads'}
+PER_COMMAND = STORES | {'cmd', 'stdin', 'writes', 'leak', 'targets', 'feeds_code', 'feeds_script', 'quiet', 'pipe_from'}
 
 
 def read_once(text, ctx):
@@ -7199,9 +7236,8 @@ def segment_reason(toks, ctx, loose):
     files = cmd_files(toks[h], ctx, False)
     if any(is_self(p, ctx) for p, _ in files):
         return None
-    bare = '/' not in toks[h] and which(toks[h], ctx)
-    if any(gh_file(p, ctx) for p in [q for q, _ in files] + ([bare] if bare else [])):
-        return gh_reason(args, ctx, sure=True) or gh_gate(args, ctx, own)   # gh, renamed or linked earlier
+    if known_by_file(toks[h], ctx) == 'gh':
+        return gh_reason(args, ctx, sure=True) or gh_gate(args, ctx, own)
     read = False
     for p, d in files:
         f = facts(p, ctx)
@@ -10652,12 +10688,17 @@ CRASH_RUNNERS = WRAPPERS | SHELLS | LOGIN_RUNNERS | {
 CRASH_SHELL = re.compile(r'^r?(?:ba|z|k|mk|lk|ok|pdk|da|a|ya|po|tc|c|fi)?sh[\d.]*$')
 
 
-# the command words some rule knows by name: what such a command does may count for the commands around it (message_pairs)
-KEYED_WORDS = frozenset().union(
+# the command words the shell or some rule knows by name, in lower case (runs_nothing)
+KEYED_WORDS = frozenset(w.lower() for w in set().union(
     KNOWN_WORDS, CRASH_RUNNERS, CRASH_KEYWORDS, RUNNERS, SETTERS, TAINTERS, NAME_SETTING, EXPORTERS, RESERVED, OPENERS,
-    CLOSERS, AWKS, TEXT_ARGS, WRITERS, COPIERS, FILE_WRITERS, CREATORS, COMPRESSORS, PAGERS, PKG_RUNNERS,
-    {'cd', 'pushd', 'popd', 'set', 'shopt', 'shift', 'return', 'exit', 'wait', 'bind', 'complete', 'compgen', 'enable',
-     'builtin', 'link', 'claude', 'codex', 'gh-as', 'uv'}) - {'in'}   # a message may go on with it after a ( .. )
+    CLOSERS, AWKS, TEXT_ARGS, WRITERS, COPIERS, FILE_WRITERS, CREATORS, COMPRESSORS, PAGERS, PKG_RUNNERS, NET_CLIENTS,
+    LOGIN_RUNNERS, UNPACKERS, AGENT_PKGS, {'link', 'gh-as', 'uv'},
+    # every builtin and keyword of bash 5.2 (compgen -b; compgen -k)
+    '''! . : [ [[ ]] alias bg bind break builtin caller case cd command compgen complete compopt continue coproc declare
+    dirs disown do done echo elif else enable esac eval exec exit export false fc fg fi for function getopts hash help
+    history if in jobs kill let local logout mapfile popd printf pushd pwd read readarray readonly return select set shift
+    shopt source suspend test then time times trap true type typeset ulimit umask unalias unset until wait while { }
+    '''.split()))
 
 
 def crash_runner(word):

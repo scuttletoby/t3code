@@ -7781,6 +7781,7 @@ class KeptAnswersTest(Case):
             change()
             self.assertEqual(times('a'), (None, 1))
         self.assertEqual([times('c', why='no'), times('c', why='no')], [('no', 1)] * 2)   # never kept as a pass
+        self.assertFalse([k for before, *_ in ctx['reads'].values() for k in before if k in g.STORES])   # holds itself
         alone = {k: v for k, v in ctx.items() if k != 'reads'}
         self.assertEqual([times('a', alone), times('a', alone)], [(None, 1)] * 2)
 
@@ -7807,30 +7808,123 @@ class KeptAnswersTest(Case):
             for extra in ('', 'say "step up is web on 5; go on"\n', 'ln -s /usr/bin/gh web\n', 'cd sub\n', 'cd "$X"\n',
                           'b=off.sh\n', 'b=codex\n', 'a=bash\n', 'n=disable\n', 'a="gh workflow"\n'):
                 text = head + extra + line + '\n' + line + ' "$n"\n'
-                for cmd in ('./deploy.sh', text):
+                for cmd in ('./deploy.sh', text) if extra in ('', 'b=off.sh\n') else ('./deploy.sh',):
                     with self.subTest(line=line, extra=extra, cmd=cmd[:11]):
                         self.write('deploy.sh', text)
                         got = self.decide(cmd)
                         with mock.patch.object(self.g, 'message_pairs', lambda *_: None):
                             self.assertEqual(got, self.decide(cmd))
 
+    def programs(self, name):
+        """A PATH folder outside $HOME with `tool-link` (a link to the program `name`) and `tool-copy` (a copy of it), a
+        second one with the program itself, and the environment with both on PATH."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for d in ('bin', 'real'):
+            os.mkdir(os.path.join(tmp.name, d))
+        for p in (f'real/{name}', 'bin/tool-copy'):
+            with open(os.path.join(tmp.name, p), 'wb') as f:
+                f.write(b'\x7fELF\0\0' + name.encode() * 50)
+            os.chmod(os.path.join(tmp.name, p), 0o755)
+        os.symlink(f'../real/{name}', os.path.join(tmp.name, 'bin/tool-link'))
+        return dict(self.env, PATH=f'{tmp.name}/bin:{tmp.name}/real:/usr/bin:/bin')
+
+    def in_full(self, env):
+        with mock.patch.object(self.g, 'message_pairs', lambda *_: None):
+            return self.decide('./deploy.sh', env)
+
+    def test_gh_under_another_name_on_path_is_no_plain_word(self):
+        # gh is judged by all its words together: `issue -XPUT` and `api -XGET` pass, `api -XPUT` does not
+        env = self.programs('gh')
+        self.write('gh/config.yml', "version: 1\naliases:\n    pr wd: workflow disable\n", 0o644)
+        head = '#!/bin/bash\n. "$CONF"\nsay() { echo "$*" >&2; }\np="$(cat p.txt)"\n'
+        loop = 'for m in -XGET -XPUT; do for c in issue api; do %s "@ $c $m repos/o/r/actions/$p"; done; done\n'
+        fine = '%s "@ pr list"\n%s "@ pr list"\n%s "@ issue wd 5"\n%s "@ issue wd 5"\n'
+        for tool in ('tool-link', 'tool-copy'):
+            for run in ('su app -c', 'ssh app.example', 'say'):
+                for what, lines, refused in (
+                        ('the loop', loop, True), ('the alias after harmless lines', fine + '%s "@ pr wd 5"\n', True),
+                        ('the alias in a loop', 'for a in issue pr; do for b in list wd; do %s "@ $a $b 5"; done; done\n', True),
+                        ('the harmless lines', fine, False)):
+                    with self.subTest(tool=tool, run=run, what=what):
+                        self.write('deploy.sh', head + lines.replace('%s', run).replace('@', tool))
+                        got = self.decide('./deploy.sh', env)
+                        self.assertEqual(got is not None, refused, got)
+                        self.assertEqual(got, self.in_full(env))
+
+    # harmless commands, and one made of their words that is not: (the harmless ones, the other one). TOOL is gh under
+    # another name on PATH; ~/.bashrc sets what makes a claude session run without the hooks
+    RECOMBINED = [
+        (['NPX claude@1.0 --version', 'NPX ok -p hi'], 'NPX claude@1.0 -p hi'),
+        (['npx claude@1.0 --version', 'npx ok -p hi'], 'npx claude@1.0 -p hi'),
+        (['Bunx @anthropic-ai/claude-code@1.0 --version', 'Bunx ok -p hi'], 'Bunx @anthropic-ai/claude-code@1.0 -p hi'),
+        (['PNPM dlx Claude@2 --version', 'PNPM dlx ok -p hi'], 'PNPM dlx Claude@2 -p hi'),
+        (['NODE ok -p hi', 'NODE @anthropic-ai/claude-code/cli.js --version'], 'NODE @anthropic-ai/claude-code/cli.js -p hi'),
+        (['TOOL alias list', 'TOOL set -', 'TOOL x ok'], 'TOOL alias set x -'),
+        (['TOOL api ok', 'TOOL -X PUT ok', 'TOOL repos/o/r/actions/workf$x'], 'TOOL api -X PUT repos/o/r/actions/workf$x'),
+        (['TOOL pr list', 'TOOL issue wd 5'], 'TOOL pr wd 5')]
+
+    def test_words_of_harmless_commands_make_no_other_command_pass(self):
+        env = self.programs('gh')
+        self.write('.bashrc', 'export CLAUDE_CODE_SIMPLE=1\n', 0o644)
+        self.write('gh/config.yml', "version: 1\naliases:\n    pr wd: workflow disable\n", 0o644)
+        head = '#!/bin/bash\n. "$CONF"\nx="$(cat x.txt)"\necho hi > tmp.txt\nsay() { echo "$*" >&2; }\nsay "init 1"\n'
+        for harmless, other in self.RECOMBINED:
+            for run in ('say "%s"\n', 'ssh app.example "%s"\n', 'su app -c "step 5; %s"\n'):
+                for tool in ('tool-link', 'tool-copy') if 'TOOL' in other else ('',):
+                    with self.subTest(other=other, run=run, tool=tool):
+                        fine = head + ''.join(run % x for x in harmless + harmless).replace('TOOL', tool)
+                        self.write('deploy.sh', fine)
+                        self.assertIsNone(self.decide('./deploy.sh', env))
+                        self.write('deploy.sh', fine + (run % other).replace('TOOL', tool))
+                        got = self.decide('./deploy.sh', env)
+                        self.assertIsNotNone(got)
+                        self.assertEqual(got, self.in_full(env))
+
+    def test_other_programs_under_another_name_get_the_answer_of_a_full_reading(self):
+        # claude and codex are known by their file too (agent_kind); the rest by name only, so the new name is any word
+        self.write('off.sh', 'gh workflow disable 1\n')
+        words = {'codex': 'mcp exec --version', 'claude': '-p --bare --version', 'bash': '-n off.sh -c', 'python3': '-c off.sh x',
+                 'curl': '-XPUT -q repos/o/r/actions/$p', 'env': '-i bash off.sh', 'xargs': 'bash off.sh x', 'git': 'x push off.sh',
+                 'sudo': 'bash off.sh x', 'ssh': 'h off.sh x'}
+        seen = set()
+        for name, args in words.items():
+            env = self.programs(name)
+            for tool in ('tool-link', 'tool-copy'):
+                with self.subTest(name=name, tool=tool):
+                    self.write('deploy.sh', f'#!/bin/bash\n. "$CONF"\np="$(cat p.txt)"\nfor a in {args}; do for b in {args}; '
+                                            f'do su app -c "{tool} $a $b"; su app -c "step $a {tool} $b"; done; done\n')
+                    got = self.decide('./deploy.sh', env)
+                    self.assertEqual(got, self.in_full(env))
+                    seen.add((name in ('codex', 'claude'), got is None))
+        self.assertIn((True, False), seen)   # an agent by its file is refused
+        self.assertNotIn((True, True), seen)
+
     def test_what_is_a_message(self):
         g = self.g
         self.write('here.txt', 'x\n', 0o644)
         self.write('bin/mine', '#!/bin/sh\nls\n')
+        path = self.programs('some-program')['PATH']   # tool-link and tool-copy: programs no rule knows
         ctx = {'depth': 1, 'nest': 1, 'written_at': (1, 1), 'wrote_any': True, 'cwd': self.dir, 'messages': {}, 'memo': {},
-               'env': dict(self.env, PATH=os.path.join(self.dir, 'bin'))}
-        self.assertEqual(g.message_pairs(f'step 5 ({g.HID} up) in /none: no; go', ctx), [
-            [('step', 'step'), ('step', '5')], [(g.HID, 'up')], [('in', 'in'), ('in', '/none:'), ('in', 'no')],
-            [('go', 'go')]])
+               'funcs': {'go'}, 'aliases': {'ll': ['ls']}, 'env': dict(self.env, PATH=f'{self.dir}/bin:{path}')}
+        self.assertEqual(g.message_pairs(f'step 5 ({g.HID} up) /none: no; go on', ctx), [
+            [('step', 'step'), ('step', '5')], [(g.HID, 'up', g.WHOLE)], [('/none:', '/none:'), ('/none:', 'no')],
+            [('go', 'on', g.WHOLE)]])
+        self.assertEqual(g.message_pairs('step tool-link', ctx), [[('step', 'step'), ('step', 'tool-link')]])
         for text in ('step here.txt', 'here.txt up', 'mine up', 'step mine', 'bash x', 'step bash', 'cd x', 'set x; y', 'uv run',
                      'step gh', 'codex x', 'step; codex', 'step workflow', 'x | y', 'x > y', 'x "y"', "x 'y'", 'x $y', 'x `y`',
                      'x=1', 'x *', 'x {a,b}', 'x \\y', 'x # y', 'x ;; y', 'x () y', 'x(y)', 'x ((y))', 'x ) y', 'x ( y',
-                     'case x in y', 'for x', 'if x', 'time x', 'python3 x', 'step python3', 'curl x', 'ruleset x', 'echo x'):
+                     'case x in y', 'for x', 'if x', 'time x', 'python3 x', 'step python3', 'curl x', 'ruleset x', 'echo x',
+                     # a word that runs something, or that some rule knows in another case or with a version
+                     'tool-link x', 'step; tool-copy x', 'll x', 'step (in x)', 'NPX x', 'Node x', 'BASH x', 'Pnpm dlx x',
+                     'step claude@1.0', 'step Claude', 'x @Anthropic-AI/claude-code@1', 'x @openai/codex@2'):
             with self.subTest(text=text):
                 self.assertIsNone(g.message_pairs(text, ctx))
         for change in ({'depth': 0, 'written_at': (0, 1)}, {'written_at': (1, 0)}, {'wrote_any': False}):
             self.assertIsNone(g.message_pairs('step 5; go', dict(ctx, messages={}, **change)), change)
+        r = subprocess.run(['bash', '--norc', '-c', 'compgen -b; compgen -k'], capture_output=True, text=True)
+        self.assertGreater(len(r.stdout.split()), 60, r.stderr)
+        self.assertEqual(set(r.stdout.split()) - g.KEYED_WORDS, set())   # a builtin or keyword runs something
 
     def test_a_call_is_judged_by_the_functions_it_goes_through(self):
         # each f calls the next: from f4 on it is 6 deep and passes; that answer does not count for f0, 10 deep
