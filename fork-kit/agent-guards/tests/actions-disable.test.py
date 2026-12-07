@@ -7331,9 +7331,13 @@ class RunnerScriptPinTest(Case):
 
 
 class LongScriptTest(Case):
-    """A long deploy script is read to its end in time, with the answers of a short one. What made it run out of
-    time: each function sets the same local names, one from the other (root, rel, cur, bin), and the guard worked out
-    every value of every name again at each use, values to the power of the chain's length."""
+    """A long deploy script is read to its end in time, with the answers of a short one. Two of them, for what made the
+    guard run out of time:
+      - the first (script): each function sets the same local names, one from the other (root, rel, cur, bin), and the
+        guard worked out every value of every name again at each use, values to the power of the chain's length
+      - the second (second): a hundred small functions that print messages with the script's settings in them, through
+        the same few helpers (say, die). It sources a file, so each setting may also hold something else: up to 64
+        readings of a message, and each was read as shell of its own."""
     HEAD = r"""#!/usr/bin/env bash
 # deploy.sh --conf FILE (status | step NAME): roll out the services
 set -euo pipefail
@@ -7412,6 +7416,159 @@ main() {
 }
 main "$@"
 """
+    HEAD2 = r'''#!/usr/bin/env bash
+# deploy.sh --conf FILE (status | plan | go | back): move the service to a new release
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONF="" MODE=status FORCE=0 DRY=0 PORT=8080 NEXT_PORT=8081 KEEP=3 WAIT=60 TRIES=5
+STATE="${STATE_DIR:-$HOME/.local/state/app}"
+RELS="$STATE/releases"
+UNIT=app.service
+UNIT_NEXT=app-next.service
+say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+die() { say "error: $*"; exit 1; }
+warn() { say "warning: $*"; }
+on() { ssh -o BatchMode=yes -o ConnectTimeout=5 "$TARGET" "$@"; }
+run() { if [ "$DRY" = 1 ]; then say "would run: $*"; else "$@"; fi; }
+have() { command -v "$1" >/dev/null 2>&1; }
+now() { date +%s; }
+field() { sed -n "s/^$1=//p" "$2" | tail -n 1; }
+is_up() { systemctl --user is-active --quiet "$1"; }
+port_of() { case "$1" in "$UNIT") echo "$PORT" ;; *) echo "$NEXT_PORT" ;; esac; }
+'''
+    PARTS2 = (   # a name, how many of them, its text
+        ('path', 23, r'''path_@N@() { local d="$STATE/part-@N@"; [ -d "$d" ] && readlink -f "$d" || echo "$HERE/none"; }
+'''),
+        ('check', 23, r'''
+# part @N@: look at release @N@ before it is used. The version in the meta file is what the release calls itself; the
+# link "current" says which one is live, and a release that is live already needs no second look (that's what --force
+# is for). Everything here only reads: a part that isn't complete stops the run before anything was changed.
+check_@N@() {
+  local rel="$1" why="" n=0 f
+  local meta="$RELS/$rel/meta"
+  [ -n "$rel" ] || die "check @N@: no release given (see --help)"
+  [ -d "$RELS/@N@" ] && [ -r "$meta" ] || return 1
+  for f in "$RELS/@N@"/*.json "$RELS/@N@/bin/server"; do
+    [ -s "$f" ] || { why="empty $(basename "$f")"; break; }
+    n=$((n + 1))
+  done
+  [ "$(id -u)" != 0 ] || return 1
+  f="$(field version "$meta" | tr -d ' ')"
+  if [ -n "$why" ] || [ -z "$f" ]; then
+    die "part @N@ of $rel in $RELS: ${why:-no version}, $UNIT stays on $PORT, $MODE again with $KEEP kept after $WAIT s"
+  fi
+  case "$f" in
+    "$rel") say "part @N@: $rel is live on $PORT already, nothing to do for $UNIT in $MODE, force is $FORCE" ;;
+    *-rc*) [ "$FORCE" = 1 ] || return 1 ;;
+  esac
+  printf '%s\t%s\n' "$rel" "$(stat -c %Y "$meta" | cut -d. -f1)" >> "$STATE/seen"
+}
+'''),
+        ('switch', 18, r'''
+# switch @N@: start the next unit beside the one that runs, wait until it answers, then say so. The old unit keeps its
+# port until the new one is up, so a release that doesn't start costs nothing but the time it took to find out.
+switch_@N@() {
+  local port t0
+  t0="$(now)"
+  say "switch @N@: $UNIT on $PORT to $UNIT_NEXT on $NEXT_PORT, keep $KEEP, wait $WAIT s, dry is $DRY"
+  run systemctl --user restart "$UNIT_NEXT" || die "cannot restart $UNIT_NEXT in $MODE, see journalctl --user -u $UNIT_NEXT"
+  while ! is_up "$UNIT_NEXT"; do
+    if [ $(($(now) - t0)) -gt "$WAIT" ]; then
+      run systemctl --user stop "$UNIT_NEXT" || true
+      die "switch @N@: $UNIT_NEXT not up on $NEXT_PORT after $WAIT s in $MODE; go on with $UNIT on $PORT"
+    fi
+    sleep 1
+  done
+  ssh "$TARGET" "ls -1 $STATE/rel-@N@ | sort | tail -n $KEEP; systemctl --user is-active $UNIT" | sed 's/^/  /'
+  for port in "$PORT" "$NEXT_PORT"; do
+    ss -ltn | grep -q ":$port " || true
+  done
+}
+'''),
+        ('list', 14, r'''
+# list @N@: what is there, here and on the other host; it's only for the eye and changes nothing. A host that can't be
+# reached is a warning, as the run doesn't need it (the copy there is made later, by its own timer, not from here).
+list_@N@() {
+  local a b
+  while read -r a b; do
+    [ "$a" = "#" ] && continue
+    printf '%s -> %s\n' "$a" "${b:-none}"
+  done < <(sort -u "$STATE/list-@N@" | grep -v '^$')
+  systemctl --user show "$UNIT" -p ActiveState,SubState | cut -d= -f2 | paste -sd' ' -
+  on 'set -e; cd "$HOME/app" && ls -1t releases | head -n 5' | sed 's/^/  /' || warn "cannot list @N@ on $TARGET"
+  a="$(ls -1 "$STATE" | wc -l)"
+  [ "$a" -le "$KEEP" ] || say "$a releases kept in $STATE, the limit is $KEEP, $MODE on $TARGET cleans up"
+}
+'''),
+        ('clean', 12, r'''
+# clean @N@: keep the newest releases and the one the link names, whatever its age. The folders stay, only the meta
+# files go: a release without one is no release for check, and its folder is taken by the next run that needs it.
+clean_@N@() {
+  local old gone=0
+  for old in $(ls -1t "$STATE" | tail -n "+$((KEEP + 1))"); do
+    [ "$old" = "$(basename "$(readlink "$STATE/current")")" ] && continue
+    run rm -f -- "$STATE/${old:?}/meta" && gone=$((gone + 1)) || warn "cannot remove $old; left there"
+  done
+  for old in "$STATE"/tmp.*; do [ -e "$old" ] && run rm -f "$old" || true; done
+  case "$gone" in 0) : ;; *) say "clean @N@: $gone removed from $STATE for $UNIT, $KEEP kept, dry is $DRY" ;; esac
+}
+'''),
+        ('ask', 10, r'''
+ask_@N@() {
+  local got
+  got="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$STATE/s@N@.json" 2>/dev/null)" || got=unknown
+  have jq || warn "no jq; python3 is used"
+  [ "$got" = ready ] || die "state @N@ is $got; have a look at $STATE, then go $MODE"
+}
+'''),
+        ('web', 3, r'''
+web_@N@() {
+  local code i
+  for i in $(seq 1 "$TRIES"); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health")" && [ "$code" = 200 ] && return 0
+    sleep 1
+  done
+  die "health: $code after $TRIES tries; see journalctl --user -u $UNIT"
+}
+'''),
+    )
+    TAIL2 = r'''
+usage() {
+  cat <<'EOF'
+deploy.sh --conf FILE (status | plan | go | back)
+EOF
+}
+load() {
+  [ -r "$CONF" ] || die "no config at '$CONF'; give --conf FILE"
+  . "$CONF"
+  [ ! -r "$STATE/env" ] || source "$STATE/env"
+  TARGET="${TARGET:-local}"
+}
+status() {
+  load
+  say "target $TARGET, state $STATE"
+  is_up "$UNIT" && say "$UNIT: up" || say "$UNIT: down"
+  is_up "$UNIT_NEXT" && say "$UNIT_NEXT: up" || say "$UNIT_NEXT: down"
+}
+go() {
+  load
+@CALLS@
+}
+main() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --conf) CONF="$2"; shift 2 ;;
+      --force) FORCE=1; shift ;;
+      --dry) DRY=1; shift ;;
+      --help) usage; exit 0 ;;
+      status|plan|go|back) MODE="$1"; shift ;;
+      *) die "what is '$1'? see --help" ;;
+    esac
+  done
+  case "$MODE" in status) status ;; *) go ;; esac
+}
+main "$@"
+'''
     RUN = './deploy.sh --conf x status'
     STEPS = 36   # over 1500 lines
     # the same call where a script may hold it, in the last function; @V@ is the verb
@@ -7441,10 +7598,27 @@ main "$@"
         self.write('deploy.sh', text)
         return text
 
-    def work(self, steps):
-        """How many calls (Python's and C's) the guard makes to read a script of that many steps: its work, whatever
-        else the machine does meanwhile."""
-        self.script(steps)
+    def second(self, share=1.0, last='', fixed=False):
+        """The second deploy.sh, or that share of its functions; last and fixed as for script()."""
+        parts, calls = [], []
+        for name, n, text in self.PARTS2:
+            for i in range(max(1, round(n * share))):
+                parts.append(text.replace('@N@', str(i)))
+                arg = ' "$(field version "$CONF")"' if name == 'check' else ''
+                calls.append(f'  {name}_{i}{arg} || die "{name} {i} failed in $MODE"')
+        text = self.HEAD2 + ''.join(parts) + (f'last() {{\n{last}}}\n' if last else '') + \
+            self.TAIL2.replace('@CALLS@', '\n'.join(calls))
+        if fixed:
+            text = re.sub(r'ssh "\$TARGET" "[^"]*"', "ssh app.example 'ls -1 /srv'", text)
+            text = re.sub(r'(ssh [^"\n]*)"\$(?:TARGET|HOST|user@\$HOST)"', r'\1app.example', text)
+            text = re.sub(r'done < <\(.*', 'done < /srv/list', text)
+        self.write('deploy.sh', text)
+        return text
+
+    def work(self, make, size):
+        """How many calls (Python's and C's) the guard makes to read a script of that size: its work, whatever else the
+        machine does meanwhile."""
+        make(size)
         made = [0]
 
         def count(_frame, what, _arg):
@@ -7468,29 +7642,45 @@ main "$@"
         return (json.loads(r.stdout).get('hookSpecificOutput') or {}) if r.stdout else {}
 
     def test_the_script_is_one_bash_takes(self):
-        self.script(3, ''.join(x.replace('@V@', 'enable') for x in self.PLACES.values()))
-        r = subprocess.run(['bash', '-n', os.path.join(self.dir, 'deploy.sh')], capture_output=True, text=True)
-        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        lines = ''.join(x.replace('@V@', 'enable') for x in self.PLACES.values())
+        for make, size in ((self.script, 3), (self.second, .1)):
+            for fixed in (False, True):
+                make(size, lines, fixed)
+                r = subprocess.run(['bash', '-n', os.path.join(self.dir, 'deploy.sh')], capture_output=True, text=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ''))
 
     def test_the_work_grows_with_the_length_of_the_script(self):
-        self.work(2)   # what is made once (expressions, kept words)
-        short, long = self.work(15), self.work(30)
-        self.assertLess(long, 2.6 * short, 'twice the script, far more than twice the work')
+        for make, least, size in ((self.script, 2, 15), (self.second, .1, .3)):
+            with self.subTest(make=make.__name__):
+                self.work(make, least)   # what is made once (expressions, kept words)
+                short, long = self.work(make, size), self.work(make, 2 * size)
+                self.assertLess(long, 2.6 * short, 'twice the script, far more than twice the work')
+
+    def test_a_message_is_not_read_once_per_mix_of_its_values(self):
+        read, real = [], self.g.decide_text
+        with mock.patch.object(self.g, 'decide_text', lambda *a, **k: read.append(1) or real(*a, **k)):
+            self.assertGreater(self.second().count('\n'), 1400)
+            self.assertIsNone(self.decide(self.RUN))
+        self.assertLess(len(read), 1000)   # 5200 when each reading of a message was read as shell of its own
 
     def test_a_long_script_passes_as_the_hook(self):
         # the bound is the guard's own limit (5 s), several times what it needs, not a tight wall clock
-        self.assertGreater(self.script(self.STEPS).count('\n'), 1500)
-        self.assertNotIn('permissionDecision', self.hook())
+        for make, size in ((self.script, self.STEPS), (self.second, 1)):
+            with self.subTest(make=make.__name__):
+                self.assertGreater(make(size).count('\n'), 1400)
+                self.assertNotIn('permissionDecision', self.hook())
 
     def test_a_call_near_the_end_is_still_refused(self):
-        for where, line in self.PLACES.items():
-            with self.subTest(where=where):
-                text = self.script(self.STEPS, line.replace('@V@', 'disable'), fixed=True)
-                self.assertGreater(text.index('workflow disable'), .9 * len(text))
-                self.assertRegex(self.decide(self.RUN) or '',   # the second: what ssh gets on its input
-                                 '`gh workflow disable` disables a GitHub Actions workflow|names `workflow disable` in')
-                self.script(self.STEPS, line.replace('@V@', 'enable'), fixed=True)   # that one word decides
-                self.assertIsNone(self.decide(self.RUN))
+        for make, size in ((self.script, self.STEPS), (self.second, 1)):
+            for where, line in self.PLACES.items():
+                with self.subTest(make=make.__name__, where=where):
+                    text = make(size, line.replace('@V@', 'disable'), fixed=True)
+                    self.assertGreater(text.index('workflow disable'), .85 * len(text))
+                    self.assertRegex(self.decide(self.RUN) or '',   # the second: what ssh gets on its input
+                                     '`gh workflow disable` disables a GitHub Actions workflow|'
+                                     'names `workflow disable` in')
+                    make(size, line.replace('@V@', 'enable'), fixed=True)   # that one word decides
+                    self.assertIsNone(self.decide(self.RUN))
 
     def test_a_call_made_of_values_near_the_end_is_still_refused(self):
         # root holds a value per step by then; verb and act have the few given here
@@ -7508,10 +7698,10 @@ main "$@"
                     self.assertIsNone(self.decide(self.RUN))
 
     def test_a_script_that_cannot_be_read_in_time_is_still_refused(self):
-        # 64 readings a line, each another text: far more than 5 s of reading, with nothing forbidden in it
-        self.write('deploy.sh', '#!/bin/bash\nwarn() { echo "$*" >&2; }\n' + ''.join(
-            f'{v}={v}{i}\n' for v in ('aa', 'bb') for i in range(8)) + ''.join(
-            f'warn "step {i}: cannot reach $aa; try $bb again (see log) & stop"\n' for i in range(3000)))
+        # 64 readings a line, each another shell text with a pipe in it (no message): far more than 5 s of reading, with
+        # nothing forbidden in it
+        self.write('deploy.sh', '#!/bin/bash\n' + ''.join(f'{v}={v}{i}\n' for v in ('aa', 'bb') for i in range(8)) +
+                   ''.join(f'ssh app.example "cd /srv/$aa/{i} && ls $bb | sort"\n' for i in range(3000)))
         got = self.hook()
         self.assertEqual(got.get('permissionDecision'), 'deny')
         self.assertIn('could not finish', got['permissionDecisionReason'])
@@ -7556,7 +7746,7 @@ class KeptAnswersTest(Case):
         self.assertIn('g', g.GLOB_NAMES)
 
     def test_a_text_is_read_again_unless_that_changes_nothing(self):
-        g, ctx = self.g, {'flow': {}, 'late': [], 'reads': {}, 'guess': False}
+        g, ctx = self.g, {'flow': {}, 'late': [], 'reads': {}, 'guess': False, 'memo': {}, 'messages': {}, 'depth': 0}
 
         def times(text, c=ctx, why=None, note=None):
             """(the answer, how often the text was read for it)"""
@@ -7578,7 +7768,13 @@ class KeptAnswersTest(Case):
         self.assertEqual(times('b'), (None, 1))
         self.assertEqual(times('a', dict(ctx, guess=True)), (None, 1))
         self.assertEqual(times('a'), (None, 1))
-        for change in (lambda: ctx['flow'].update(unknown='x'), lambda: ctx['late'].append('y'),
+        # what it says last of a program it cannot read (flow_reason's message) is said again, not read again
+        self.assertEqual(times('u', note=lambda: ctx['flow'].update(unknown='u')), (None, 1))
+        ctx['flow']['unknown'] = 'x'
+        self.assertEqual((times('a'), ctx['flow']['unknown']), ((None, 0), 'x'))
+        self.assertEqual((times('u'), ctx['flow']['unknown']), ((None, 0), 'u'))
+        for change in (lambda: ctx['flow'].update(free='x'), lambda: ctx['late'].append('y'),
+                       lambda: ctx['memo'].setdefault(g.SCRIPTS, []).append('x.sh'),
                        lambda: g.GLOB_BY_NAME.update(f={'one'}), lambda: g.GLOB_BY_NAME['f'].add('two'),
                        lambda: g.TYPED_NAMES.add('n'), lambda: g.GLOBBED.add('w')):
             self.assertEqual(times('a'), (None, 0))
@@ -7587,6 +7783,96 @@ class KeptAnswersTest(Case):
         self.assertEqual([times('c', why='no'), times('c', why='no')], [('no', 1)] * 2)   # never kept as a pass
         alone = {k: v for k, v in ctx.items() if k != 'reads'}
         self.assertEqual([times('a', alone), times('a', alone)], [(None, 1)] * 2)
+
+    # lines of a script whose names a, b and n hold several values; each message has words that may be no message's
+    MESSAGES = [
+        'say "step $a is $b on $n"', 'say "step ($a) in $b: no $n; run $a again"', 'die "$a $b & $n"', 'say "$a; $b; $n"',
+        'say "$a;; $b" ', 'say "x($a) $b"', 'say "f() $a $b"', 'say "($a ($b))"', 'say "$a) $b"', 'say "($a $b"',
+        'say "case $a in x) $b"', 'say "for $a in $b; do $n"', 'say "cd $a; ./off.sh $b"', 'say "cd sub; off.sh $a $b"',
+        'say "step $a off.sh $b"', 'say "step $a sub/off.sh $b"', 'say "sub $a; $b"', 'say "try bash off.sh $a $b"',
+        'say "step $a; bash $b off.sh"', 'say "sudo $a; $b off.sh"', 'say "workflow $a; disable $b"',
+        'say "gh workflow $a; step $b"', 'say "step $a; gh workflow disable $b"', 'say "gh $a $b"', 'say "$a workflow $b"',
+        'say "$a exec $b; see codex"', 'say "codex $a; $b"', 'say "$a --bare $b"', 'say "step claude --bare $a; $b"',
+        'say "$a api graphql $b; deleteRepositoryRuleset"', 'say "curl $a; $b"', 'say "export $a; $b x"',
+        'say "source off.sh $a; $b"', 'say "$a off.sh; $b sub/off.sh"', 'say "in off.sh $a $b"', 'say "x86 web $a $b"',
+        'say "step $a | bash $b"', 'say "step $a > $b"', 'say "a=$a; $b"', 'say "run $a $b"', 'say "$a run $b; go $n"',
+        'mytool -m "step $a is $b; on $n"', 'ssh app.example "step $a is $b; on $n"', 'ssh app.example "$a $b; go $n"']
+
+    def test_a_message_gets_the_answer_of_reading_it_in_full(self):
+        self.write('off.sh', 'gh workflow disable 1\n')
+        self.write('sub/off.sh', 'gh workflow disable 2\n')
+        head = '#!/bin/bash\n. "$CONF"\nsay() { echo "$*" >&2; }\ndie() { say "error: $*"; exit 1; }\n' \
+               'run() { "$@"; }\na=up\na=down\na="$1"\nb=web\nb=api\nn=5\nn=6\n'
+        for line in self.MESSAGES:
+            for extra in ('', 'say "step up is web on 5; go on"\n', 'ln -s /usr/bin/gh web\n', 'cd sub\n', 'cd "$X"\n',
+                          'b=off.sh\n', 'b=codex\n', 'a=bash\n', 'n=disable\n', 'a="gh workflow"\n'):
+                text = head + extra + line + '\n' + line + ' "$n"\n'
+                for cmd in ('./deploy.sh', text):
+                    with self.subTest(line=line, extra=extra, cmd=cmd[:11]):
+                        self.write('deploy.sh', text)
+                        got = self.decide(cmd)
+                        with mock.patch.object(self.g, 'message_pairs', lambda *_: None):
+                            self.assertEqual(got, self.decide(cmd))
+
+    def test_what_is_a_message(self):
+        g = self.g
+        self.write('here.txt', 'x\n', 0o644)
+        self.write('bin/mine', '#!/bin/sh\nls\n')
+        ctx = {'depth': 1, 'nest': 1, 'written_at': (1, 1), 'wrote_any': True, 'cwd': self.dir, 'messages': {}, 'memo': {},
+               'env': dict(self.env, PATH=os.path.join(self.dir, 'bin'))}
+        self.assertEqual(g.message_pairs(f'step 5 ({g.HID} up) in /none: no; go', ctx), [
+            [('step', 'step'), ('step', '5')], [(g.HID, 'up')], [('in', 'in'), ('in', '/none:'), ('in', 'no')],
+            [('go', 'go')]])
+        for text in ('step here.txt', 'here.txt up', 'mine up', 'step mine', 'bash x', 'step bash', 'cd x', 'set x; y', 'uv run',
+                     'step gh', 'codex x', 'step; codex', 'step workflow', 'x | y', 'x > y', 'x "y"', "x 'y'", 'x $y', 'x `y`',
+                     'x=1', 'x *', 'x {a,b}', 'x \\y', 'x # y', 'x ;; y', 'x () y', 'x(y)', 'x ((y))', 'x ) y', 'x ( y',
+                     'case x in y', 'for x', 'if x', 'time x', 'python3 x', 'step python3', 'curl x', 'ruleset x', 'echo x'):
+            with self.subTest(text=text):
+                self.assertIsNone(g.message_pairs(text, ctx))
+        for change in ({'depth': 0, 'written_at': (0, 1)}, {'written_at': (1, 0)}, {'wrote_any': False}):
+            self.assertIsNone(g.message_pairs('step 5; go', dict(ctx, messages={}, **change)), change)
+
+    def test_a_call_is_judged_by_the_functions_it_goes_through(self):
+        # each f calls the next: from f4 on it is 6 deep and passes; that answer does not count for f0, 10 deep
+        chain = ''.join(f'f{i}() {{ f{i + 1} "$1"; }}\n' for i in range(9)) + 'f9() { ls "$1"; }\n'
+        for calls, refused in (('f4 "$(date)"\n', False), ('f4 "$(date)"\nf0 "$(date)"\n', True), ('f0 "$(date)"\n', True),
+                               ('f1 "$(date)"\n', True), ('f2 "$(date)"\n', False)):
+            with self.subTest(calls=calls):
+                self.assertEqual('more functions than the guard follows' in str(self.decide(chain + calls)) or
+                                 'made at run time' in str(self.decide(chain + calls)), refused)
+        # ghq hands its words to gh; die hands its own text on, whatever its words are
+        text = 'ghq() { gh "$@"; }\nsay() { echo "$*"; }\ndie() { say "error: $*"; ghq pr list; }\n'
+        self.assertIsNone(self.decide(text + 'die "$(date)"; die x "$(ls)"'))
+        self.assertIn('`ghq`', self.decide(text + 'die "$(date)"; ghq "$(ls)" 1') or '')
+        self.assertIn('`die`', self.decide(text.replace('ghq pr list', 'ghq "$1" 1') + 'die x; die "$(ls)"') or '')
+
+    def test_a_word_that_is_skipped_can_be_no_guarded_path(self):
+        import random
+        g, rnd = self.g, random.Random(2)
+
+        def slow(tok, kind):   # hits() as it was before words were told apart by their letters
+            (rx, pats), best = g.GUARDED[kind], 0
+            for f in g.forms(tok):
+                if rx.search(f):
+                    return 2
+                h = g.PLACEHOLDER.sub(g.HID, f)
+                for path in g.path_cuts(g.url_path(h)) if g.hidden(h) else ():
+                    segs = [x.lower() for x in path.split('/') if x]
+                    if rx.search(path) or any(g.seg_match(segs, pat, more) for pat, more in pats):
+                        best = 1
+            return best
+        bits = ['actions', 'workflows', 'disable', 'permissions', 'branches', 'protection', 'rulesets', 'act', 'ions', 'dis',
+                'able', 'work', 'prot', 'RULE', 'sets', 'x', '5', ' ', 'foo ', '.', '-', '?', '#', '{repo}', 'ruſe',
+                'https://h/', 'actions/workflows/5/dis'] + 6 * ['/'] + 5 * [g.HID] + 2 * [g.WILD]
+        seen = set()
+        for _ in range(30000):
+            tok = ''.join(rnd.choices(bits, k=rnd.randint(2, 9)))
+            for kind in g.GUARDED:
+                want = slow(tok, kind)
+                seen.add((kind, want))
+                self.assertEqual(g.hits(tok, kind), want, (tok, kind))
+            self.assertEqual(g.best_hits([tok]), {k: g.far_hits(tok, k) for k in g.GUARDED})
+        self.assertEqual(len(seen), 12)   # each kind with each answer
 
     def test_a_hidden_word_spells_what_its_expression_says(self):
         import random

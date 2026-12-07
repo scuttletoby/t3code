@@ -105,9 +105,11 @@ How it reads a command (by parsing, not by pattern):
          bin link and `current`), changed after the run started neither reads nor writes it: the code in memory may
          be another release's. Shell scripts are still read every time (their reading depends on the command
          around them).
-       - within one run, in memory only: what a variable can hold (var_texts) and a text that the readings of one
-         command share (read_once) are worked out once, as long as reading them again would give the same. A script
-         of 3000 lines is read whole; nothing in it is skipped.
+       - within one run, in memory only: what a variable can hold (var_texts), a text that the readings of one command
+         share (read_kept), a call of a function (call_reason) and what a word may spell (hits, canon) are worked out
+         once, as long as working them out again would give the same. A message a script prints (`say "$unit is up
+         on $port"`, which may be shell text) is read in full until each of its words was in one that passed; more
+         mixes of the same words pass with it (read_once, message_pairs). A refusal always comes from a full reading.
 
 Refused:
   - gh workflow disable ...                    (also through gh aliases: existing ones are expanded, new ones refused;
@@ -2423,23 +2425,24 @@ def path_cuts(path):
 
 PATH_LETTERS = [frozenset(w) for pats in GUARDED.values() for pat, _ in pats[1] for w in pat if isinstance(w, str)]
 PATH_WORDS = ('disable', 'permissions', 'protection', 'rulesets')   # each expression in GUARDED needs one written out
-PATH_RUN = re.compile(f'[a-z{HID}{WILD}]*')
+PATH_RUN, HIDDEN_RUN = re.compile(f'[a-z{HID}{WILD}]*'), re.compile(f'[{HID}{WILD}]+')
 
 
 def may_spell_path(path):
     """False when no reading of a path with hidden parts can be a guarded one, told from its letters (a long script
-    asks this of every message it prints). For seg_match() one part between two / (or its start, up to a hidden
-    part: path_cuts) must show three letters or more, all of them letters of one word of a guarded path."""
+    asks this of every message it prints). For seg_match() one part between two /, or its start up to any hidden part
+    (path_cuts), must show three letters or more, all of them letters of one word of a guarded path."""
     low = path.lower()
     if any(w in low for w in PATH_WORDS) or not low.replace(HID, '').replace(WILD, '').isascii():
         return True
     for part in low.split('/'):
-        run = PATH_RUN.match(part).group()
-        if run != part:   # cut where its last hidden part starts
-            run = run[:max(run.rfind(HID), run.rfind(WILD), 0)]
-        shown = run.replace(HID, '').replace(WILD, '')
-        if len(shown) >= 3 and any(w.issuperset(shown) for w in PATH_LETTERS):
-            return True
+        run, shown = PATH_RUN.match(part).group(), ''
+        pieces = HIDDEN_RUN.split(run)
+        for k, piece in enumerate(pieces):
+            shown += piece
+            if (k + 1 < len(pieces) or run == part) and len(shown) >= 3 and \
+                    any([w.issuperset(shown) for w in PATH_LETTERS]):
+                return True
     return False
 
 
@@ -2781,7 +2784,8 @@ def gh_sub_reason(sub, rest, after, ctx, guess, top):
     if sub == 'api':
         # each reading of a command asks it of the words all share; besides the words it reads the input, the text
         # around it and files
-        memo, key = ctx.setdefault('memo', {}), ('api', tuple(rest), top, ctx.get('stdin'), ctx.get('raw'), tuple(folders(ctx)))
+        memo = ctx.setdefault('memo', {})
+        key = ('api', tuple(rest), top, ctx.get('stdin'), ctx.get('raw'), tuple(folders(ctx)))
         if key not in memo:
             memo[key] = api_reason(rest, ctx, top)
         return memo[key]
@@ -6785,11 +6789,11 @@ def find_exec_reason(args, ctx, loose):
 
 def reading_state(ctx):
     """What the reading of a text may change for what is read after it: the flow, the late reasons and the notes in
-    MARKS (these only grow, so their sizes tell; the sets in GLOB_BY_NAME too), and how many files were
-    read as scripts (the first reading of one changes the flow, the next ones take the kept answer). flow['unknown'] is not in
-    it: no rule reads it before the whole command is read (flow_reason), and read_kept() sets it as the reading did."""
-    return {k: v for k, v in ctx['flow'].items() if k != 'unknown'}, len(ctx.get('late', ())), len(ctx['memo'].get(SCRIPTS, ())), \
-        [len(m) for m in MARKS], sum(len(words) for words in GLOB_BY_NAME.values())
+    MARKS (these only grow, so their sizes tell; the sets in GLOB_BY_NAME too), and how many files were read as scripts
+    (the first reading of one changes the flow, the next ones take the kept answer). flow['unknown'] is not in it: no
+    rule reads it before the whole command is read (flow_reason), and read_kept() sets it as the reading did."""
+    return {k: v for k, v in ctx['flow'].items() if k != 'unknown'}, len(ctx.get('late', ())), \
+        len(ctx['memo'].get(SCRIPTS, ())), [len(m) for m in MARKS], sum(len(words) for words in GLOB_BY_NAME.values())
 
 
 def read_kept(text, ctx):
@@ -6817,8 +6821,6 @@ MESSAGE_CUT = re.compile(r'[;&()\n]+')
 # what may be no such cut: ;; and ;& (case), a ( that no blank, ; or & goes before, one in another, an empty or an
 # open one, a ) without its (
 MESSAGE_ODD = re.compile(r';\s*[;&]|&\s*;|[^\s;&]\(|\([^()]*(?:\(|\Z)|\(\s*\)|\A[^(]*\)|\)[^(]*\)')
-
-
 MESSAGE_CUE = re.compile('|'.join([CRASH_RE.pattern, LOOSE_RE.pattern, GQL_RE.pattern, *CUES]), re.I)
 
 
@@ -6861,10 +6863,10 @@ def plain_word(tok, ctx):
     seen = ctx['messages'].setdefault('words', {})   # the folders, the names of gh and the PATH are the whole text's
     if tok not in seen:
         base = os.path.basename(tok)
-        seen[tok] = not (MESSAGE_CUE.search(tok) or runner_at([tok], 0) is not None or is_gh(tok, ctx) or agent_kind(tok, ctx) or
-                         CRASH_SHELL.match(base) or (
-            not hidden(tok) and (cmd_files(tok, ctx, False) or any(
-                os.path.lexists(resolve_path(tok, d)) for d in folders(ctx)))))
+        known = MESSAGE_CUE.search(tok) or runner_at([tok], 0) is not None or is_gh(tok, ctx) or \
+            agent_kind(tok, ctx) or CRASH_SHELL.match(base)
+        seen[tok] = not known and (hidden(tok) or not cmd_files(tok, ctx, False) and not any(
+            os.path.lexists(resolve_path(tok, d)) for d in folders(ctx)))
     return seen[tok]
 
 
