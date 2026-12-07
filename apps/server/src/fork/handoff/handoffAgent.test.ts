@@ -76,10 +76,11 @@ describe("handoffAgentReply", () => {
       ...items(`${M}\nGoal: X.`),
       turnItem(writeRun, 20, { type: "run_interrupt_request", message }),
     ];
-    for (const status of ["interrupted", "cancelled"] as const) {
+    // Also one that completed or failed before the stop reached it.
+    for (const status of ["interrupted", "cancelled", "completed", "failed"] as const) {
       expect(handoffAgentReply(ended(status), stoppedBy("Stopped by user"))).toEqual({
         ok: false,
-        reason: `the write turn ended ${status}`,
+        reason: "the write turn was stopped",
         noHandoff: true,
       });
     }
