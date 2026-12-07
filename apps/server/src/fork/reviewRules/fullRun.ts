@@ -9,7 +9,7 @@ import type { HeadCheckRun } from "./lensArmRerun.ts";
 import type { LensReadError } from "./lensStartRun.ts";
 
 /** A config that does not require this check asks for no full run. */
-export const FULL_RUN_CHECK = "fork-ci-result";
+const FULL_RUN_CHECK = "fork-ci-result";
 const WORKFLOW = "fork-tests.yml";
 const NOTICE = "tooling tests";
 
