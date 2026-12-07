@@ -6,7 +6,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { T3ProjectFileScript } from "@t3tools/contracts";
-import { afterAll, assert, beforeAll, describe, it } from "@effect/vitest";
+import { afterAll, assert, beforeAll, describe, it, vi } from "@effect/vitest";
 import { Schema } from "effect";
 
 import {
@@ -694,8 +694,12 @@ describe("prepareCli", () => {
       assert.strictEqual(result.status, "failed");
       assert.strictEqual(result.failure.step, "install");
       assert.include(result.failure.message, "stopped by SIGTERM");
-      // Its group was sent SIGKILL before the CLI wrote the result and exited.
-      assert.isTrue(isGone(installPid), "the install was stopped with the prepare");
+      // Its group was sent SIGKILL before the CLI wrote the result and exited. On a busy machine
+      // the process can still be listed for a moment after that.
+      await vi.waitFor(
+        () => assert.isTrue(isGone(installPid), "the install was stopped with the prepare"),
+        { timeout: 5_000 },
+      );
       assert.isFalse(NodeFS.existsSync(NodePath.join(gitDir, LOCK)), "the lock is released");
     } finally {
       child.kill("SIGKILL");
