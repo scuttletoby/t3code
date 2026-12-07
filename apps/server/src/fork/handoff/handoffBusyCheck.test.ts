@@ -17,6 +17,7 @@ import {
   ProviderInstanceId,
   ProviderThreadId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -82,7 +83,11 @@ const runs = (threadId: ThreadId) =>
     orchestrator.getThreadProjection(threadId),
   ).pipe(Effect.map((projection) => projection.runs));
 
-const send = (threadId: ThreadId, text: string) =>
+const send = (
+  threadId: ThreadId,
+  text: string,
+  attachments: HandoffDispatchCommand["attachments"] = [],
+) =>
   Orchestrator.OrchestratorV2.use((orchestrator) =>
     orchestrator.dispatch({
       type: "message.dispatch",
@@ -90,7 +95,7 @@ const send = (threadId: ThreadId, text: string) =>
       threadId,
       messageId: MessageId.make(`message:${threadId}:${text}`),
       text,
-      attachments: [],
+      attachments,
       dispatchMode: { type: "start_immediately" },
       createdBy: "user",
       creationSource: "web",
@@ -630,6 +635,296 @@ it.effect.each(["message"] as const)(
       assert.equal(next.providerThreadId, first.providerThreadId);
       assert.deepEqual(handoffRuns(yield* runs(threadId)), []);
     }).pipe(Effect.provide(layerTest)),
+);
+
+/** The size handoff, queued behind its write turn; `meanwhile` happens while its text is built. */
+const queueBehindWrite = <E = never, R = never>(
+  threadId: ThreadId,
+  sourceRunId: string,
+  meanwhile: Effect.Effect<unknown, E, R> = Effect.void as never,
+) =>
+  dispatchHandoff(
+    {
+      ...handoffCommand(threadId, sourceRunId),
+      text: Effect.as(meanwhile, "[T3 handoff 1] notes to come"),
+    },
+    undefined,
+    undefined,
+    "behindWrite",
+  );
+
+/**
+ * The run ends through the event sink, as a provider's turn end does: upstream's queue reacts. Failed:
+ * with the provider's error, for which upstream holds the queue.
+ */
+const endRun = (run: OrchestrationV2Run, status: "completed" | "failed" = "completed") =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const sink = yield* EventSink.EventSinkV2;
+    const of = { threadId: run.threadId, runId: run.id, occurredAt: now };
+    yield* sink.write({
+      events: [
+        ...(status === "failed"
+          ? [
+              {
+                ...of,
+                id: EventId.make(`event:${run.id}:error`),
+                type: "turn-item.updated" as const,
+                payload: {
+                  id: TurnItemId.make(`turn-item:${run.id}:error`),
+                  type: "error" as const,
+                  threadId: run.threadId,
+                  runId: run.id,
+                  nodeId: run.rootNodeId,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 1,
+                  status: "failed" as const,
+                  title: "Provider failure",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  failure: {
+                    class: "provider_error" as const,
+                    message: "Provider failed.",
+                    code: null,
+                    retryable: null,
+                  },
+                },
+              },
+            ]
+          : []),
+        {
+          ...of,
+          id: EventId.make(`event:${run.id}:ended`),
+          type: "run.updated",
+          payload: { ...run, status, completedAt: now },
+        },
+      ],
+    });
+  });
+
+/** An interrupt by a person or another agent. */
+const stop = (run: OrchestrationV2Run, holdQueue = true) =>
+  Orchestrator.OrchestratorV2.use((orchestrator) =>
+    orchestrator.dispatch({
+      type: "run.interrupt",
+      commandId: CommandId.make(`stop:${run.id}`),
+      threadId: run.threadId,
+      runId: run.id,
+      holdQueue,
+    }),
+  );
+
+it.effect.each([
+  "just before the handoff",
+  "while the write turn runs",
+  "between its end and the send",
+] as const)(
+  "a message that queues %s does not cancel the handoff; it runs next, in the new session",
+  (lands) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make(`thread:handoff-late-${lands.split(" ")[0]}`);
+      const first = yield* quietThread(threadId);
+      const projection = Orchestrator.OrchestratorV2.use((orchestrator) =>
+        orchestrator.getThreadProjection(threadId),
+      );
+      const messageOf = (text: string) =>
+        Effect.map(projection, ({ messages }) => messages.filter((one) => one.text === text));
+      yield* writeTurn(threadId, first.id);
+      const write = (yield* runs(threadId)).at(-1)!;
+      // Passed by a reorder, with what it carries.
+      const image = {
+        type: "image" as const,
+        id: "late-image",
+        name: "late.png",
+        mimeType: "image/png",
+        sizeBytes: 4,
+      };
+      if (lands === "just before the handoff") yield* send(threadId, "second", [image]);
+      assert.equal(yield* queueBehindWrite(threadId, first.id), "sent");
+      if (lands === "while the write turn runs") yield* send(threadId, "second");
+      // The write turn ends; upstream starts the queue once its capture commits.
+      yield* holdCapture(write);
+      yield* complete(write);
+      if (lands === "between its end and the send") yield* send(threadId, "second");
+      yield* send(threadId, "third");
+      const before = yield* messageOf("second");
+      assert.deepEqual(before[0]!.attachments, lands === "just before the handoff" ? [image] : []);
+      assert.equal(yield* sendHandoff(threadId, first.id), "sent");
+      yield* commitCapture(write);
+      yield* until(threadId, (all) => (handoffRuns(all)[0]?.status ?? "queued") !== "queued");
+      const [handoff, ...more] = handoffRuns(yield* runs(threadId));
+      assert.deepEqual(more, []);
+      assert.notEqual(handoff!.status, "cancelled");
+      assert.notEqual(handoff!.providerThreadId, first.providerThreadId);
+      // With the notes, not the text it queued with.
+      assert.equal((yield* messageOf("[T3 handoff 1] context")).length, 1);
+      const byText = (all: ReadonlyArray<OrchestrationV2Run>, text: string) =>
+        all.filter((run) => run.userMessageId === `message:${threadId}:${text}`);
+      assert.equal(byText(yield* runs(threadId), "second")[0]?.status, "queued");
+      yield* endRun(handoff!);
+      yield* until(threadId, (all) => byText(all, "second")[0]?.status !== "queued");
+      const after = yield* runs(threadId);
+      const [second, ...again] = byText(after, "second");
+      assert.deepEqual(again, []);
+      assert.notEqual(second!.status, "cancelled");
+      assert.equal(second!.providerThreadId, handoff!.providerThreadId);
+      // In their order, and the message is the one that was sent.
+      assert.equal(byText(after, "third")[0]?.status, "queued");
+      const [message, ...copies] = yield* messageOf("second");
+      assert.deepEqual(copies, []);
+      assert.deepEqual(
+        [message!.id, message!.attachments, message!.createdBy, message!.creationSource],
+        [before[0]!.id, before[0]!.attachments, before[0]!.createdBy, before[0]!.creationSource],
+      );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["ends", "is stopped by a person"] as const)(
+  "a write turn that %s while the handoff's text is built: none is queued, and none starts",
+  (act) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make(`thread:handoff-text-${act.split(" ")[0]}`);
+      const first = yield* quietThread(threadId);
+      yield* writeTurn(threadId, first.id);
+      const write = (yield* runs(threadId)).at(-1)!;
+      const meanwhile = Effect.gen(function* () {
+        if (act === "ends") yield* complete(write);
+        else yield* stop(write);
+      });
+      const outcome = yield* queueBehindWrite(threadId, first.id, meanwhile);
+      assert.equal(outcome, "dropped");
+      assert.deepEqual(handoffRuns(yield* runs(threadId)), []);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+/** A person's Stop on the thread, also once its turn ended. */
+const stopThread = (threadId: ThreadId) =>
+  Orchestrator.OrchestratorV2.use((orchestrator) =>
+    orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make(`stop:${threadId}`),
+      threadId,
+    }),
+  );
+
+it.effect.each([
+  { handoff: "queued", at: "before the send's next try", ended: "completed" },
+  { handoff: "queued", at: "while its text is built", ended: "completed" },
+  { handoff: "queued", at: "before the send's next try", ended: "failed" },
+  { handoff: "not queued", at: "before the send's next try", ended: "completed" },
+  { handoff: "not queued", at: "while its text is built", ended: "completed" },
+] as const)(
+  "a person's Stop after the write turn $ended, $at, handoff $handoff: it goes, the messages stay held",
+  ({ handoff, at, ended }) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:handoff-stop-after-write");
+      const first = yield* quietThread(threadId);
+      yield* writeTurn(threadId, first.id);
+      const write = (yield* runs(threadId)).at(-1)!;
+      const second = (all: ReadonlyArray<OrchestrationV2Run>) =>
+        all.find((run) => run.userMessageId === `message:${threadId}:second`)!;
+      if (handoff === "queued") {
+        assert.equal(yield* queueBehindWrite(threadId, first.id), "sent");
+        yield* send(threadId, "second");
+      }
+      if (ended === "completed") {
+        yield* holdCapture(write);
+        yield* complete(write);
+      } else {
+        yield* endRun(write, "failed");
+        yield* until(threadId, (all) => second(all).queueHeld === true);
+      }
+      if (at === "before the send's next try") yield* stopThread(threadId);
+      const outcome = yield* dispatchHandoff({
+        ...handoffCommand(threadId, first.id),
+        text: Effect.as(
+          at === "while its text is built" ? stopThread(threadId) : Effect.void,
+          "[T3 handoff 1] context",
+        ),
+      });
+      const after = yield* runs(threadId);
+      assert.equal(outcome, "dropped");
+      assert.deepEqual(
+        handoffRuns(after).map((run) => [run.status, run.startedAt]),
+        handoff === "queued" ? [["cancelled", null]] : [],
+      );
+      if (handoff === "queued") {
+        assert.deepEqual([second(after).status, second(after).queueHeld], ["queued", true]);
+      }
+      // Later turns of the old session can hand off again.
+      if (handoff === "not queued") yield* send(threadId, "second");
+      else {
+        yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.dispatch({
+            type: "queued-run.start",
+            commandId: CommandId.make(`start:${threadId}`),
+            threadId,
+            runId: second(after).id,
+          }),
+        );
+      }
+      const next = second(yield* runs(threadId));
+      assert.equal(next.providerThreadId, first.providerThreadId);
+      yield* complete(next);
+      assert.equal(yield* sendHandoff(threadId, next.id), "sent");
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a run that already started in the old session is left; the queued handoff goes", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("thread:handoff-late-started");
+    const first = yield* quietThread(threadId);
+    yield* writeTurn(threadId, first.id);
+    const write = (yield* runs(threadId)).at(-1)!;
+    yield* queueBehindWrite(threadId, first.id);
+    yield* send(threadId, "second");
+    const second = (all: ReadonlyArray<OrchestrationV2Run>) =>
+      all.find((run) => run.userMessageId === `message:${threadId}:second`)!;
+    yield* complete(write);
+    // The person pressed "Send now" on their own message.
+    yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+      Effect.flatMap(runs(threadId), (all) =>
+        orchestrator.dispatch({
+          type: "queued-run.start",
+          commandId: CommandId.make(`start:${threadId}`),
+          threadId,
+          runId: second(all).id,
+        }),
+      ),
+    );
+    assert.equal(yield* sendHandoff(threadId, first.id), "cancelled");
+    const after = yield* runs(threadId);
+    assert.deepEqual(
+      handoffRuns(after).map((run) => [run.status, run.startedAt]),
+      [["cancelled", null]],
+    );
+    assert.notInclude(["queued", "interrupted", "cancelled"], second(after).status);
+    assert.equal(second(after).providerThreadId, first.providerThreadId);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a failed handoff run is sent again before the message that waits behind it", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("thread:handoff-late-retry");
+    const first = yield* quietThread(threadId);
+    yield* sendHandoff(threadId, first.id);
+    yield* send(threadId, "second");
+    const second = (all: ReadonlyArray<OrchestrationV2Run>) =>
+      all.find((run) => run.userMessageId === `message:${threadId}:second`)!;
+    yield* endRun(handoffRuns(yield* runs(threadId))[0]!, "failed");
+    yield* until(threadId, (all) => second(all).queueHeld === true);
+    assert.equal(yield* dispatchHandoff(handoffCommand(threadId, first.id, "", ":retry1")), "sent");
+    const retry = handoffRuns(yield* runs(threadId)).at(-1)!;
+    assert.notEqual(retry.status, "queued");
+    assert.equal(second(yield* runs(threadId)).status, "queued");
+    yield* endRun(retry);
+    yield* until(threadId, (all) => second(all).status !== "queued");
+    assert.equal(second(yield* runs(threadId)).providerThreadId, retry.providerThreadId);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 /** A Claude session (one process per thread) that runs background work while `work.running`. */
