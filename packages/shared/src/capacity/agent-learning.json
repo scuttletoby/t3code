@@ -1,6 +1,6 @@
 {
   "format": "agent-learning/1",
-  "//": "Cases of a learned agent cost (packages/shared/src/slotObserve.ts recordAgentPeak + learnedAgentMb, and the host kit's twin of them). Each case feeds `runs` one by one through recordAgentPeak (a peak that is not a positive finite number is no run; the last 20 are kept) and expects learnedAgentMb of `kind` against capacity-rule.json. slotObserve.test.ts and the host kit's rule tests both run every case. `units`: what a scope unit's name says (slotObserve.ts readAgentUnit, heavy_facts.agent_unit, both against agent-units.json): `name`, and `kind` only for a tagged agent unit (null: never a learned run); `expect` null: not a T3 scope unit. `names`: the unit name part the server gives an agent of `kind` (agentUnitName; kind null: none known); both sides read each back.",
+  "//": "Cases of a learned agent cost (packages/shared/src/slotObserve.ts recordAgentPeak + learnedAgentMb, and the host kit's twin of them). Each case feeds `runs` one by one through recordAgentPeak (a peak that is not a positive finite number is no run; the last 20 are kept) and expects learnedAgentMb of `kind` against capacity-rule.json. slotObserve.test.ts and the host kit's rule tests both run every case. `short`: after `runs`, does a run too short to show what its kind needs count with this peak (shortAgentRunCounts, short_run_counts). `units`: what a scope unit's name says (slotObserve.ts readAgentUnit, heavy_facts.agent_unit, both against agent-units.json): `name`, and `kind` only for a tagged agent unit (null: never a learned run); `expect` null: not a T3 scope unit. `names`: the unit name part the server gives an agent of `kind` (agentUnitName; kind null: none known); both sides read each back.",
   "cases": [
     {
       "name": "no runs: the start cost",
@@ -33,21 +33,93 @@
       "expectMb": 256
     },
     {
-      "name": "one big run raises a lowered cost again at once",
+      "name": "one big run does not raise a lowered cost",
       "kind": "agent-writer",
       "runs": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 1000],
+      "expectMb": 384
+    },
+    {
+      "name": "the second big run raises it",
+      "kind": "agent-writer",
+      "runs": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 1000, 1000],
+      "expectMb": 1152
+    },
+    {
+      "name": "20 real runs: the three highest (832, 768, 480) are left out, the next 480 counts",
+      "kind": "agent-writer",
+      "runs": [
+        320, 288, 320, 768, 352, 352, 288, 320, 352, 832, 288, 480, 480, 320, 288, 224, 384, 352,
+        256, 320
+      ],
+      "expectMb": 640
+    },
+    {
+      "name": "the same runs with one 5120 MB run: the same cost",
+      "kind": "agent-writer",
+      "runs": [
+        320, 288, 320, 768, 352, 352, 288, 320, 352, 832, 288, 480, 480, 320, 288, 224, 384, 352,
+        256, 5120
+      ],
+      "expectMb": 640
+    },
+    {
+      "name": "one 5120 MB run among 20 changes nothing",
+      "kind": "agent-writer",
+      "runs": [
+        320, 320, 320, 320, 320, 320, 320, 320, 320, 320, 5120, 320, 320, 320, 320, 320, 320, 320,
+        320, 320
+      ],
+      "expectMb": 384
+    },
+    {
+      "name": "one 5120 MB run among 10 changes nothing",
+      "kind": "agent-writer",
+      "runs": [5120, 320, 320, 320, 320, 320, 320, 320, 320, 320],
+      "expectMb": 384
+    },
+    {
+      "name": "three big runs of 20 are left out",
+      "kind": "agent-writer",
+      "runs": [
+        1000, 1000, 1000, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300,
+        300, 300
+      ],
+      "expectMb": 384
+    },
+    {
+      "name": "three big runs of 19 count: two are left out",
+      "kind": "agent-writer",
+      "runs": [
+        1000, 1000, 1000, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300,
+        300
+      ],
+      "expectMb": 1152
+    },
+    {
+      "name": "four big runs of 20 count",
+      "kind": "agent-writer",
+      "runs": [
+        1000, 1000, 1000, 1000, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300,
+        300, 300, 300
+      ],
       "expectMb": 1152
     },
     {
       "name": "a few big runs raise the start cost",
       "kind": "agent-writer",
-      "runs": [1000, 400],
+      "runs": [1000, 1000, 400],
       "expectMb": 1152
     },
     {
-      "name": "a huge run is capped at maxPercent of the start cost",
+      "name": "a single run never sets a cost",
       "kind": "agent-writer",
       "runs": [5000],
+      "expectMb": 768
+    },
+    {
+      "name": "huge runs are capped at maxPercent of the start cost",
+      "kind": "agent-writer",
+      "runs": [5000, 5000],
       "expectMb": 3072
     },
     {
@@ -70,6 +142,43 @@
       "kind": "agent-writer",
       "runs": [556.1, 556.1, 556.1, 556.1, 556.1, 556.1, 556.1, 556.1, 556.1, 556.1],
       "expectMb": 768
+    }
+  ],
+  "short": [
+    {
+      "name": "at its kind's cost a short run is none",
+      "kind": "agent-writer",
+      "runs": [],
+      "peakMb": 768,
+      "expect": false
+    },
+    {
+      "name": "above it a short run counts",
+      "kind": "agent-writer",
+      "runs": [],
+      "peakMb": 769,
+      "expect": true
+    },
+    {
+      "name": "as the tenth run it would be left out and lower the cost: no run",
+      "kind": "agent-writer",
+      "runs": [200, 200, 200, 200, 200, 200, 200, 200, 200],
+      "peakMb": 1000,
+      "expect": false
+    },
+    {
+      "name": "with ten runs it lowers nothing: it counts",
+      "kind": "agent-writer",
+      "runs": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200],
+      "peakMb": 1000,
+      "expect": true
+    },
+    {
+      "name": "under a lowered cost it is none",
+      "kind": "agent-writer",
+      "runs": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200],
+      "peakMb": 384,
+      "expect": false
     }
   ],
   "units": [

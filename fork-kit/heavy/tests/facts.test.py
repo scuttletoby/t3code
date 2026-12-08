@@ -817,6 +817,18 @@ class Ledger(Case):
         self.assertEqual(self.facts('--kind', 'build')[1]['kind'],
                          'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job'])
 
+    def test_mb_alone_keeps_a_job_s_ceiling_and_cores_and_few_cores_never_refuse_the_first(self):
+        asks = (('--mb', '3072'), ('--kind', 'job-default', '--mb', '3072'))
+        for cores, jobs, why in (('0-1', 0, None), ('0-3', 1, 'cores'), ('0-63', RULE['ceilings']['job'], 'ceiling')):
+            with self.subTest(cores=cores, jobs=jobs):
+                self.m.write('/sys/devices/system/cpu/online', cores + '\n')
+                for _ in range(jobs - len(self.m.held)):
+                    self.m.job('build', 64, demand_mb=2048)
+                for ask in asks:
+                    code, d = self.facts(*ask, '--fresh')
+                    self.assertEqual(code, hf.EXIT_BUSY if why else hf.EXIT_FREE, (ask, d))
+                    self.assertIn(f': {why} (' if why else '', d.get('reason', ''))
+
     def test_wrong_calls(self):
         for args in (['--kind'], ['--kind', 'Bad Kind'], ['--mb', 'x'], ['--mb', '1', '--mb', '2'], ['extra']):
             self.assertEqual(self.facts(*args)[0], 2, args)
@@ -2071,11 +2083,11 @@ NOW_S, LATER_S = int(NOW.timestamp()), int(LATER.timestamp())
 
 
 def learned_mb(runs, kind):
-    """The highest of the last 20 runs x 1.15, up to 128 MB; the start cost the floor below 10 runs, then half of it;
-    at most 4x it."""
+    """The highest of the last 20 runs without the top 15 % (at least one) x 1.15, up to 128 MB; the start cost the
+    floor below 10 runs, then half of it; at most 4x it."""
     start, runs = RULE['kinds'][kind]['startMb'], runs[-PEAK_RUNS:]
-    if not runs:
-        return start
+    out = max(1, len(runs) * 15 // 100)
+    runs = sorted(runs)[:-out] + [0] * out                      # left out, but still counted as runs
     b = RULE['learnedBounds']
     floor = -(-start * b['minPercent'] // 100) if len(runs) >= RUNS_TO_LOWER else start
     return min(start * b['maxPercent'] // 100, max(floor, -(-max(runs) * 115 // (100 * 128)) * 128))
@@ -2206,19 +2218,20 @@ class AgentCosts(Case):
         self.assertEqual(self.runs(), {WRITER: [224] * RUNS_TO_LOWER + [320]})
         self.assertEqual(d['memory']['costMb'], learned_mb([224] * RUNS_TO_LOWER + [320], WRITER))
 
-    def test_a_scope_keeps_its_highest_demand_and_one_big_run_raises_the_cost(self):
+    def test_a_scope_keeps_its_highest_demand_and_the_second_big_run_raises_the_cost(self):
         for i in range(RUNS_TO_LOWER):
             self.finish(i, 200)
-        unit = self.unit(50)
-        for demand in (300, 1500, 400):                         # it fell again: its peak stays
-            self.m.agent(None, demand, unit=unit)
-            self.facts('--kind', WRITER, '--fresh')
-        # Read only at NOW (under 30 s): still a run, as it raises the cost
-        self.assertEqual(self.file().get('live'), {f'{AGENTS}/{unit}': self.live(1504)})
-        shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
-        self.m.agent('now', 100)
-        d = self.facts('--kind', WRITER, '--fresh')[1]
-        self.assertEqual(d['memory']['owedMb'], learned_mb([224] * 9 + [1504], WRITER) - 100)
+        for n, cost in ((1, 384), (2, 1792)):                   # 384: half the start cost; 1504 x 1.15, up to 128
+            unit = self.unit(50 + n)
+            for demand in (300, 1500, 400):                     # it fell again: its peak stays
+                self.m.agent(None, demand, unit=unit)
+                self.facts('--kind', WRITER, '--fresh')
+            # Read only at NOW (under 30 s): still a run, as it used more than its kind's cost
+            self.assertEqual(self.file().get('live'), {f'{AGENTS}/{unit}': self.live(1504)})
+            shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
+            d = self.facts('--kind', WRITER, '--fresh')[1]
+            self.assertEqual(self.runs(), {WRITER: [224] * RUNS_TO_LOWER + [1504] * n})
+            self.assertEqual(d['memory']['costMb'], cost)
 
     def test_a_scope_that_is_still_there_never_ends_even_when_its_demand_cannot_be_read(self):
         # memory.stat gone: the scope is not counted at all; unreadable (EACCES) or broken: it owes its full cost.
@@ -2356,7 +2369,7 @@ class FirstJob(Case):
         state = os.path.join(self.m.home, '.local', 'state', 'heavy')
         os.makedirs(state)
         with open(os.path.join(state, RUNS_FILE), 'w') as f:
-            json.dump({'v': 2, 'runs': {WRITER: [1200]}, 'live': {}}, f)        # x 1.15: 1408 MB
+            json.dump({'v': 2, 'runs': {WRITER: [1200] * 2}, 'live': {}}, f)    # x 1.15: 1408 MB
         for i in range(7):
             tag, use = ('writer', 268) if i < 5 else ('light', 124)
             self.m.agent(None, use, unit=f't3code-claude-{tag}-{i:08x}.scope')
@@ -2388,6 +2401,62 @@ class FirstJob(Case):
             hq.release(q, first)
             self.assertEqual(q.look(second)[:2], (True, 'fits'))
 
+    def test_a_3072_mb_job_fits_beside_a_running_one_while_the_agents_use_little(self):
+        """The follow-up of #1762: 5 writers that use 234 to 363 MB and one build, with the writers' real last 20 runs.
+        At the highest run (832, so 1024 MB a writer) they owed 5216 MB with the build and 876 MB was free."""
+        self.m.write('/proc/meminfo', self.m.meminfo(11900, 7282, swap_free=2610))
+        runs = [320, 288, 320, 768, 352, 352, 288, 320, 352, 832, 288, 480, 480, 320, 288, 224, 384, 352, 256, 320]
+        path = os.path.join(self.m.home, '.local', 'state', 'heavy', RUNS_FILE)
+        os.makedirs(os.path.dirname(path))
+        for i, use in enumerate((234, 280, 300, 321, 363)):
+            self.m.agent(None, use, unit=f't3code-claude-writer-{i:08x}.scope')
+        self.m.job('build', 2048, demand_mb=454)
+        for name, text, owed, largest in (
+                ('the real runs', json.dumps({'v': 2, 'runs': {WRITER: runs}, 'live': {}}), 3296, 3564),
+                ('one 5120 MB run', json.dumps({'v': 2, 'runs': {WRITER: runs[:-1] + [5120]}, 'live': {}}), 3296, 3564),
+                ('a damaged file: the start cost', '{"v": 2, "ru', 3936, 3308)):
+            with self.subTest(name):
+                with open(path, 'w') as f:
+                    f.write(text)
+                for kind in (('--kind', 'test'), ('--kind', 'job-default'), ()):        # MB alone: the same answer
+                    code, d = self.facts(*kind, '--mb', str(largest), '--fresh')
+                    self.assertEqual((code, d['memory']['marginMb'], d['memory']['owedMb'], d['memory']['costMb']),
+                                     (hf.EXIT_FREE, 1190, owed, largest), kind)
+                    code, d = self.facts(*kind, '--mb', str(largest + 1), '--fresh')
+                    self.assertEqual(code, hf.EXIT_BUSY, kind)
+                    self.assertIn(': budget (', d['reason'])
+        with open(path, 'w') as f:
+            json.dump({'v': 2, 'runs': {WRITER: runs}, 'live': {}}, f)
+        # really low: 5000 - 1190 - 1594 (the build) - 422 (usual use) - 512 (two that grow) = 1282
+        high, low = (self.m.meminfo(11900, mb, swap_free=2610) for mb in (7282, 5000))
+        self.m.write('/proc/meminfo', low)
+        self.assertEqual([self.facts('--mb', mb, '--fresh')[0] for mb in ('1282', '1283')],
+                         [hf.EXIT_FREE, hf.EXIT_BUSY])
+        self.m.write('/proc/meminfo', high)
+        os.unlink(self.m.cache)
+        for mb in ('3072', '1536'):                             # before a build, before a writer
+            code, out, err = self.cli([T3CAP, mb])
+            self.assertEqual((code, out.startswith(f'OK: free=2796MB need={mb}MB available=7282MB')), (0, True), out + err)
+        self.m.write('/proc/meminfo', low)
+        os.unlink(self.m.cache)
+        for mb in ('3072', '1536'):
+            code, out, err = self.cli([T3CAP, mb])
+            self.assertEqual((code, out.startswith(f'NOT OK: {mb} MB: budget (')), (1, True), out + err)
+
+    def test_mb_alone_beside_fresh_agents_gets_no_first_job_room(self):
+        """MB alone never counts as a job, so with no job running every asker would get the first job's room. 8 fresh
+        writers at the start cost: 7000 - 1190 - 8 x 334 (usual use) - 2 x 384 = 2370; heavy's first job, which then
+        counts, 7000 - 1190 - 2 x 718 = 4374."""
+        self.m.write('/proc/meminfo', self.m.meminfo(11900, 7000, swap_free=2610))
+        for i in range(8):
+            self.m.agent(None, 50, unit=f't3code-claude-writer-{i:08x}.scope')
+        for ask, largest in ((('--kind', 'test'), 4374), ((), 2370)):
+            self.assertEqual([self.facts(*ask, '--mb', str(mb), '--fresh')[0] for mb in (largest, largest + 1)],
+                             [hf.EXIT_FREE, hf.EXIT_BUSY], ask)
+        self.m.job('test', 768, demand_mb=768)                  # beside a job that owes nothing: the same
+        self.assertEqual([self.facts('--mb', mb, '--fresh')[0] for mb in ('2370', '2371')],
+                         [hf.EXIT_FREE, hf.EXIT_BUSY])
+
     def test_the_first_job_leaves_a_reservation_whole_that_agents_work_in(self):
         """The start debts of agents in a reserved folder (3 x 500 MB) come off its hold, but the first job does not
         pay them, so it leaves what is reserved and not used: 7703 - 1190 - (2500 - 804) - 2 x 1208 = 2401 MB."""
@@ -2395,7 +2464,7 @@ class FirstJob(Case):
         state = os.path.join(self.m.home, '.local', 'state', 'heavy')
         os.makedirs(state)
         with open(os.path.join(state, RUNS_FILE), 'w') as f:
-            json.dump({'v': 2, 'runs': {WRITER: [1200]}, 'live': {}}, f)        # x 1.15: 1408 MB
+            json.dump({'v': 2, 'runs': {WRITER: [1200] * 2}, 'live': {}}, f)    # x 1.15: 1408 MB
         app = os.path.join(self.tmp, 'app')
         with open(os.path.join(self.m.reserve, 'app.conf'), 'w') as f:
             f.write(f'2500 {app}/\n')
@@ -4241,7 +4310,7 @@ class OwnJob(Case):
     def test_a_job_floor_ask_from_inside_the_only_job_may_pass_the_free_budget(self):
         # README: with --kind job-* the rule's job floor counts live jobs without the caller's own, so from inside
         # the only running job a job-* ask may start above the free budget (never past the severe line), as one from
-        # outside may while no job runs; an MB-alone ask only ever gets what the job still holds
+        # outside may while no job runs; an ask of MB alone gets no floor (_mb_rule)
         self.m.write('/sys/devices/system/cpu/online', '0-63\n')
         self.job(2048, 500)
         self.outside()
@@ -4254,7 +4323,7 @@ class OwnJob(Case):
         self.assertEqual(self.facts('--kind', 'job-build', '--mb', str(over))[0], hf.EXIT_BUSY, 'outside: budget')
         self.inside(self.J)
         self.assertEqual(self.facts('--kind', 'job-build', '--mb', str(over))[0], hf.EXIT_FREE, 'inside: floor')
-        self.assertEqual(self.facts('--mb', str(over))[0], hf.EXIT_BUSY, 'MB alone: only what it holds')
+        self.assertEqual(self.facts('--mb', str(over))[0], hf.EXIT_BUSY, 'MB alone: no floor')
         self.assertEqual(self.facts('--kind', 'job-build', '--mb', str(severe + 1))[0], hf.EXIT_BUSY,
                          'never past the severe line')
 
@@ -4356,7 +4425,9 @@ class OwnJob(Case):
         self.assertEqual(d['ownJob'], {'scope': self.PLAIN, 'heldMb': held}, d)
         self.assertEqual((code, d['memory']['freeMb']), (hf.EXIT_FREE, held), d)    # #1334 alone: 1617 MB, busy
         self.assertEqual(self.facts('--mb', str(held))[0], hf.EXIT_FREE, 'all it holds')
-        self.assertEqual(self.facts('--mb', str(held + 1))[0], hf.EXIT_BUSY, 'one MB more is new room')
+        # past it the rule decides: 7000 - the margin 1639 - usual use (8 x 84) - two that grow (2 x 384) = 3921
+        self.assertEqual(self.facts('--mb', '3921')[0], hf.EXIT_FREE)
+        self.assertEqual(self.facts('--mb', '3922')[0], hf.EXIT_BUSY, 'one MB more than the machine has for a job')
         self.assertEqual(self.facts('--kind', 'job-test')[0], hf.EXIT_FREE, 'a job-* kind within it too')
         self.assertEqual(self.facts('--kind', WRITER)[0], hf.EXIT_BUSY, 'never an agent')
         self.inside(self.PLAIN, '/sub')              # a cgroup below it (no nested heavy there) gets nothing
