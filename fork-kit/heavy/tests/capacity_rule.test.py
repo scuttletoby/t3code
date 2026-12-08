@@ -260,6 +260,15 @@ class AgentLearning(unittest.TestCase):
             with self.subTest(case['name']):
                 self.assertEqual(cr.learned_agent_mb(rule, runs, case['kind']), case['expectMb'])
 
+    def test_every_short_run_case(self):
+        rule = cr.shipped_rule(SHARED)
+        for case in AGENT_LEARNING['short']:
+            runs = []
+            for peak in case['runs']:
+                runs = cr.record_agent_peak(runs, peak)
+            with self.subTest(case['name']):
+                self.assertIs(cr.short_run_counts(rule, runs, case['kind'], case['peakMb']), case['expect'])
+
     def test_a_bool_or_text_is_no_run(self):
         self.assertEqual(cr.record_agent_peak([5], True), [5])
         self.assertEqual(cr.record_agent_peak([5], '700'), [5])

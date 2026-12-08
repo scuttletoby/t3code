@@ -1642,19 +1642,20 @@ describe("SlotGate enforce mode", () => {
       );
     });
 
-  /** One light child runs at `mb`; then the next light start beside two running agents. */
-  const afterOneRun = (
+  /** Two light children run at `mb` (one run never sets a cost); then the next light start. */
+  const afterTwoRuns = (
     mb: number,
     peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile> | null = null,
-  ) => afterRuns([mb], peaksFile);
+  ) => afterRuns([mb, mb], peaksFile);
 
-  /** A peaks file in memory: no runs to load, and each write kept in `saves`, after `writable`. */
+  /** A peaks file in memory: `loaded` to load, and each write kept in `saves`, after `writable`. */
   const memoryPeaksFile = (
     saves: Array<AgentPeaks>,
     writable: Deferred.Deferred<void> | null = null,
+    loaded: AgentPeaks = {},
   ) =>
     Layer.succeed(AgentPeaksFile.AgentPeaksFile, {
-      load: () => Effect.succeed({}),
+      load: () => Effect.succeed(loaded),
       save: (peaks) =>
         (writable === null ? Effect.void : Deferred.await(writable)).pipe(
           Effect.andThen(Effect.sync(() => saves.push(peaks) > 0)),
@@ -1683,18 +1684,21 @@ describe("SlotGate enforce mode", () => {
     return yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-agent-peaks-" }));
   });
 
-  it.effect("the light cost learned from a 1000 MB run still applies after a restart", () =>
+  it.effect("the light cost learned from two 1000 MB runs still applies after a restart", () =>
     Effect.gen(function* () {
       const baseDir = yield* stateBase;
-      const [first] = yield* afterOneRun(1000, peaksFileIn(baseDir));
+      const [first] = yield* afterTwoRuns(1000, peaksFileIn(baseDir));
       assert.strictEqual(first.type, "refuse");
-      // The run's peak is on disk, in the server's state folder.
+      // The runs' peaks are on disk, in the server's state folder.
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const text = yield* fs.readFileString(
         path.join(baseDir, "userdata", AgentPeaksFile.AGENT_PEAKS_FILE),
       );
-      assert.deepStrictEqual(JSON.parse(text), { version: 1, peaks: { [LIGHT_KIND]: [1000] } });
+      assert.deepStrictEqual(JSON.parse(text), {
+        version: 1,
+        peaks: { [LIGHT_KIND]: [1000, 1000] },
+      });
       // A new gate over the same folder still owes 1152 MB (on main: back to 384 MB, allowed).
       const [next, shown] = yield* afterRestart(peaksFileIn(baseDir));
       assert.strictEqual(next.type, "refuse");
@@ -1717,18 +1721,18 @@ describe("SlotGate enforce mode", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("a light run that used 1000 MB makes the next light start owe 1152 MB", () =>
+  it.effect("two light runs that used 1000 MB make the next light start owe 1152 MB", () =>
     Effect.gen(function* () {
-      const [next, shown] = yield* afterOneRun(1000);
+      const [next, shown] = yield* afterTwoRuns(1000);
       assert.strictEqual(next.type, "refuse");
       if (next.type === "refuse") assert.include(next.message, "574 MB of memory is free");
       assert.deepInclude(shown?.last, { rule: "refuse", reason: "budget", costMb: 1152 });
     }),
   );
 
-  it.effect("a light run that stayed small keeps the rule's light cost", () =>
+  it.effect("light runs that stayed small keep the rule's light cost", () =>
     Effect.gen(function* () {
-      const [next, shown] = yield* afterOneRun(200);
+      const [next, shown] = yield* afterTwoRuns(200);
       assert.strictEqual(next.type, "allow");
       assert.deepInclude(shown?.last, { rule: "allow", reason: "fits", costMb: 384 });
     }),
@@ -1746,9 +1750,11 @@ describe("SlotGate enforce mode", () => {
     }),
   );
 
-  it.effect("one big run raises a lowered light cost again at once", () =>
+  it.effect("one big run leaves a lowered light cost as it is, the second raises it", () =>
     Effect.gen(function* () {
-      const [next, shown] = yield* afterRuns([...Array(10).fill(200), 1000]);
+      const [, one] = yield* afterRuns([...Array(10).fill(200), 5000]);
+      assert.deepInclude(one?.last, { rule: "allow", reason: "fits", costMb: 256 });
+      const [next, shown] = yield* afterRuns([...Array(10).fill(200), 5000, 1000]);
       assert.strictEqual(next.type, "refuse");
       assert.deepInclude(shown?.last, { rule: "refuse", reason: "budget", costMb: 1152 });
     }),
@@ -1839,7 +1845,7 @@ describe("SlotGate enforce mode", () => {
           assert.isTrue(answered, "an ask waited for the hung save");
           return yield* Fiber.join(asks);
         }),
-        memoryPeaksFile(saves, writable),
+        memoryPeaksFile(saves, writable, { [LIGHT_KIND]: [1000] }),
       );
       // The learned cost applied at once, and the newest peaks reached the disk by the stop.
       assert.deepStrictEqual(
@@ -1847,7 +1853,7 @@ describe("SlotGate enforce mode", () => {
         ["refuse", "refuse"],
       );
       assert.deepInclude(answers[2]?.last, { reason: "budget", costMb: 1152 });
-      assert.deepStrictEqual(saves.at(-1), { [LIGHT_KIND]: [1000] });
+      assert.deepStrictEqual(saves.at(-1), { [LIGHT_KIND]: [1000, 1000] });
     }),
   );
 
@@ -1888,8 +1894,8 @@ describe("SlotGate enforce mode", () => {
       yield* fs.makeDirectory(stateDir, { recursive: true });
       const newer = JSON.stringify({ version: 2, kinds: { [LIGHT_KIND]: { runs: [5000] } } });
       yield* fs.writeFileString(file, newer);
-      // This server still learns in memory (1152 MB after a 1000 MB run)...
-      const [next, shown] = yield* afterOneRun(1000, peaksFileIn(baseDir));
+      // This server still learns in memory (1152 MB after two 1000 MB runs)...
+      const [next, shown] = yield* afterTwoRuns(1000, peaksFileIn(baseDir));
       assert.strictEqual(next.type, "refuse");
       assert.deepInclude(shown?.last, { reason: "budget", costMb: 1152 });
       // ...and leaves the newer file alone (on main: written over as version 1).
@@ -1939,10 +1945,10 @@ describe("SlotGate enforce mode", () => {
       yield* fs.writeFileString(file, kept);
       yield* fs.chmod(file, 0o000);
       // The read fails (EACCES): start costs, learned in memory only...
-      const [next, shown] = yield* afterOneRun(1000, peaksFileIn(baseDir));
+      const [next, shown] = yield* afterTwoRuns(1000, peaksFileIn(baseDir));
       assert.strictEqual(next.type, "refuse");
       assert.deepInclude(shown?.last, { reason: "budget", costMb: 1152 });
-      // ...and the twenty runs it holds are still there (on main: replaced by this server's one).
+      // ...and the twenty runs it holds are still there (on main: replaced by this server's own).
       yield* fs.chmod(file, 0o600);
       assert.strictEqual(yield* fs.readFileString(file), kept);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -1985,7 +1991,7 @@ describe("SlotGate enforce mode", () => {
       }),
   );
 
-  it.effect("runs read only once never lower a cost; one big one still raises it", () =>
+  it.effect("runs read only once never lower a cost; two big ones still raise it", () =>
     Effect.gen(function* () {
       // Ten children that failed soon after starting (one reading each, 200 MB): no runs, the
       // start cost (on main: lowered to 256 MB, toward the 50 % floor).
@@ -1993,8 +1999,8 @@ describe("SlotGate enforce mode", () => {
       const [, short] = yield* afterRuns(Array(10).fill(200), memoryPeaksFile(saves), null);
       assert.deepInclude(short?.last, { rule: "allow", reason: "fits", costMb: 384 });
       assert.deepStrictEqual(saves, []);
-      // A run read once at 1000 MB raises it at once, as a longer run does. A guard: as on main.
-      const [next, shown] = yield* afterRuns([1000], null, null);
+      // Two runs read once at 1000 MB raise it, as longer runs do.
+      const [next, shown] = yield* afterRuns([1000, 1000], null, null);
       assert.strictEqual(next.type, "refuse");
       assert.deepInclude(shown?.last, { reason: "budget", costMb: 1152 });
     }),
