@@ -391,12 +391,17 @@ export function fallbackStep(
 /** Finished runs a kind's learned cost looks back on (heavy keeps as many in its `peaks.json`). */
 export const AGENT_PEAK_RUNS = 20;
 /**
- * Finished runs of a kind before its learned cost may go below the start cost. After 10 alike runs
- * the next tops them all at most 1 time in 11 (and the 15 % headroom covers most of those); half of
+ * Finished runs of a kind before its learned cost may go below the start cost: half of
  * `AGENT_PEAK_RUNS`, so it lowers before the window is full. `learnedBounds.minPercent` is the floor.
  */
 export const AGENT_RUNS_TO_LOWER = 10;
-/** A learned cost is the highest peak plus this much (heavy's x 1.15)... */
+/**
+ * The highest runs a learned cost leaves out, at least one: 3 of 20. About one writer in ten spikes
+ * (832 and 768 MB among 20 runs of mostly 320), so one huge run beside those must not set the cost
+ * either; the capacity rule keeps room for two agents that grow past their usual use.
+ */
+const PEAK_OUTLIER_PERCENT = 15;
+/** A learned cost is the highest peak left plus this much (heavy's x 1.15)... */
 const PEAK_HEADROOM_PERCENT = 115;
 /** ...rounded up to this many MB. */
 const PEAK_ROUND_MB = 128;
@@ -488,23 +493,41 @@ function isNewerVersion(version: unknown): boolean {
 }
 
 /**
- * A kind's cost before raises: its last runs' highest peak x 1.15, up to 128 MB, within the rule's
- * `learnedBounds` of the start cost. Below `AGENT_RUNS_TO_LOWER` runs the start cost is the floor
- * (few runs only raise it); then it follows the peaks down too. One big run raises it at once.
+ * A kind's cost before raises: its last runs' highest peak without the top `PEAK_OUTLIER_PERCENT`
+ * x 1.15, up to 128 MB, within the rule's `learnedBounds` of the start cost. Below
+ * `AGENT_RUNS_TO_LOWER` runs the start cost is the floor (few runs only raise it); then it follows the
+ * peaks down too. A single run never sets a cost.
  */
 export function learnedAgentMb(rule: CapacityRule, peaks: AgentPeaks, kind: string): number {
   const startMb = rule.kinds[kind]!.startMb;
   const runs = peaks[kind] ?? [];
-  if (runs.length === 0) return startMb;
-  const highest = Math.max(...runs);
-  const learned =
-    Math.ceil((highest * PEAK_HEADROOM_PERCENT) / (100 * PEAK_ROUND_MB)) * PEAK_ROUND_MB;
+  const leftOut = Math.max(1, Math.floor((runs.length * PEAK_OUTLIER_PERCENT) / 100));
+  const peak = [...runs].sort((a, b) => b - a)[leftOut];
+  if (peak === undefined) return startMb;
+  const learned = Math.ceil((peak * PEAK_HEADROOM_PERCENT) / (100 * PEAK_ROUND_MB)) * PEAK_ROUND_MB;
   const { minPercent, maxPercent } = rule.learnedBounds;
   const floorMb =
     runs.length >= AGENT_RUNS_TO_LOWER ? Math.ceil((startMb * minPercent) / 100) : startMb;
   const maxMb = Math.floor((startMb * maxPercent) / 100);
   // `!(learned > floorMb)`: a learned cost that is not a number (NaN) never lowers one.
   return Math.min(maxMb, !(learned > floorMb) ? floorMb : learned);
+}
+
+/**
+ * Whether a run too short to show what its kind needs (a failed start) counts: only when it used more
+ * than the kind's cost, and never when counting it would lower that cost.
+ */
+export function shortAgentRunCounts(
+  rule: CapacityRule,
+  peaks: AgentPeaks,
+  kind: string,
+  peakMb: number,
+): boolean {
+  const beforeMb = learnedAgentMb(rule, peaks, kind);
+  return (
+    peakMb > beforeMb &&
+    learnedAgentMb(rule, recordAgentPeak(peaks, kind, peakMb), kind) >= beforeMb
+  );
 }
 
 /**

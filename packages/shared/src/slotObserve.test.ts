@@ -38,6 +38,7 @@ import {
   observeSlotAnswers,
   recordAgentPeak,
   runningKind,
+  shortAgentRunCounts,
   slotRuleObservation,
   SWAP_TREND_MIN_MS,
   UNREADABLE_FIXED_MS,
@@ -425,12 +426,14 @@ describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
     }
   });
 
-  it("no run yet: the start cost; then the highest peak x 1.15, rounded up to 128 MB", () => {
+  it("no run or one: the start cost; then the second highest x 1.15, rounded up to 128 MB", () => {
     expect(learnedAgentMb(CAPACITY_RULE, {}, LIGHT_KIND)).toBe(LIGHT_MB);
+    const one = recordAgentPeak({}, LIGHT_KIND, 5000);
+    expect(learnedAgentMb(CAPACITY_RULE, one, LIGHT_KIND)).toBe(LIGHT_MB);
     // 1000 x 1.15 = 1150, up to 9 x 128 = 1152.
-    const peaks = recordAgentPeak({}, LIGHT_KIND, 1000);
+    const peaks = recordAgentPeak(one, LIGHT_KIND, 1000);
     expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(1152);
-    // The highest run counts, not the last one; other kinds learn nothing from it.
+    // The highest runs count, not the last one; other kinds learn nothing from it.
     const more = recordAgentPeak(peaks, LIGHT_KIND, 200);
     expect(learnedAgentMb(CAPACITY_RULE, more, LIGHT_KIND)).toBe(1152);
     expect(learnedAgentMb(CAPACITY_RULE, more, WRITER_KIND)).toBe(WRITER_MB);
@@ -464,12 +467,23 @@ describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
     expect(learnedAgentMb(CAPACITY_RULE, runsOf(WRITER_KIND, 1, 20), WRITER_KIND)).toBe(384);
   });
 
-  it("one big run raises a lowered cost again at once", () => {
-    const small = runsOf(LIGHT_KIND, 200, AGENT_PEAK_RUNS);
-    expect(learnedAgentMb(CAPACITY_RULE, small, LIGHT_KIND)).toBe(256);
-    expect(
-      learnedAgentMb(CAPACITY_RULE, recordAgentPeak(small, LIGHT_KIND, 1000), LIGHT_KIND),
-    ).toBe(1152);
+  it("three big runs of 20 leave a lowered cost as it is, the fourth raises it", () => {
+    let peaks = runsOf(LIGHT_KIND, 200, AGENT_PEAK_RUNS);
+    for (const expected of [256, 256, 256, 1152]) {
+      peaks = recordAgentPeak(peaks, LIGHT_KIND, 1000);
+      expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(expected);
+    }
+  });
+
+  it("a short run counts only above its kind's cost, and never when that lowers the cost", () => {
+    for (const { name, kind, runs, peakMb, expect: counts } of agentLearning.short) {
+      let peaks: AgentPeaks = {};
+      for (const run of runs) peaks = recordAgentPeak(peaks, kind, run);
+      expect([name, shortAgentRunCounts(CAPACITY_RULE, peaks, kind, peakMb)]).toEqual([
+        name,
+        counts,
+      ]);
+    }
   });
 
   it("peaks that are no reading (NaN, negative, zero, infinite) are no runs and never lower", () => {
@@ -489,9 +503,9 @@ describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
     expect(learnedAgentMb(CAPACITY_RULE, read, LIGHT_KIND)).toBe(LIGHT_MB);
   });
 
-  it("only the last 20 runs count, so one big run is forgotten", () => {
-    let peaks = recordAgentPeak({}, LIGHT_KIND, 2000);
-    for (let run = 0; run < AGENT_PEAK_RUNS - 1; run++)
+  it("only the last 20 runs count, so old big runs are forgotten", () => {
+    let peaks = runsOf(LIGHT_KIND, 2000, 4);
+    for (let run = 0; run < AGENT_PEAK_RUNS - 4; run++)
       peaks = recordAgentPeak(peaks, LIGHT_KIND, 300);
     // 2000 x 1.15 = 2300, up to 2304: past the rule's 400 % (1536 MB), so 1536.
     expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(1536);
@@ -509,18 +523,18 @@ describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
 
   it("a learned cost is clamped at the rule's upper bound, as the gate counts it", () => {
     // The gate logs this number when a kind's cost changes: two runs past the bound change nothing.
-    const peaks = recordAgentPeak({}, LIGHT_KIND, 2000);
+    const peaks = runsOf(LIGHT_KIND, 2000, 2);
     expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(4 * LIGHT_MB);
     expect(
       learnedAgentMb(CAPACITY_RULE, recordAgentPeak(peaks, LIGHT_KIND, 2100), LIGHT_KIND),
     ).toBe(4 * LIGHT_MB);
-    expect(learnedAgentMb(CAPACITY_RULE, recordAgentPeak({}, WRITER_KIND, 9000), WRITER_KIND)).toBe(
+    expect(learnedAgentMb(CAPACITY_RULE, runsOf(WRITER_KIND, 9000, 2), WRITER_KIND)).toBe(
       4 * WRITER_MB,
     );
   });
 
   it("raises multiply the learned cost, and the rule still clamps it at its upper bound", () => {
-    const peaks = recordAgentPeak({}, LIGHT_KIND, 1000);
+    const peaks = runsOf(LIGHT_KIND, 1000, 2);
     expect(enforceCosts(CAPACITY_RULE, 0, peaks)[LIGHT_KIND]?.mb).toBe(1152);
     expect(enforceCosts(CAPACITY_RULE, 1, peaks)[LIGHT_KIND]?.mb).toBe(1440);
     expect(enforceCosts(CAPACITY_RULE, 1, peaks)[WRITER_KIND]?.mb).toBe(960);
@@ -662,14 +676,14 @@ describe("enforce: ceilings and floors", () => {
     const facts = machine({ availableMb: 1639 + 900, totalMb: 16_384 });
     const running = lights(2, 1152);
     expect(decide({ facts, running })).toMatchObject({ admit: true, reason: "fits" });
-    const peaks = recordAgentPeak({}, LIGHT_KIND, 1000);
+    const peaks = runsOf(LIGHT_KIND, 1000, 2);
     expect(decide({ facts, running, peaks })).toMatchObject({
       admit: false,
       reason: "budget",
       costMb: 1152,
     });
-    // A run far past the bound: the cost stops at maxPercent of the start cost.
-    const huge = recordAgentPeak({}, LIGHT_KIND, 100_000);
+    // Runs far past the bound: the cost stops at maxPercent of the start cost.
+    const huge = runsOf(LIGHT_KIND, 100_000, 2);
     expect(decide({ facts, running, peaks: huge }).costMb).toBe(
       (LIGHT_MB * CAPACITY_RULE.learnedBounds.maxPercent) / 100,
     );

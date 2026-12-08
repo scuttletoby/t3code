@@ -37,13 +37,19 @@ A piece is admitted, in this order:
    `available - owed - min(cost, start cost) >= severe line` (`margin x severe.availableBelowMarginPercent`).
    The floor passes the budget, the elevated brake, reservations and a bad learned cost; never a ceiling,
    `severe` or the severe line, so on a machine smaller than the floor physical memory wins.
-   While no job runs, a job refused only by `budget` also starts (`floor`) when
-   `cost <= available - margin - unused reservations - the two largest debts` (#1762). Unused is
-   `mb - useMb`, without `owedMb` taken off: this job does not pay most debts, so they free no reservation. `owed` is every agent at its kind's peak
-   at the same moment; several agents could owe more than the machine has free, and then no job ever started. If
-   three or more do grow in full while that job runs, they grow into the margin and then into swap. Once the job
-   runs it owes its own cost and the next one needs `free`.
-4. **Else refused** with the first failed check: `elevated`, `writers`, `cores`, `budget`.
+4. **Else a job refused only by `budget` is admitted** when
+   `cost <= available - margin - unused reservations - kept` (#1762). `owed` is every agent at its kind's cost at the
+   same moment; several agents could owe more than the machine has free, and then no job started. So a job leaves
+   room for what is likely:
+   - while no other job runs and `floors.job` is above 0, `kept` is the two largest debts (reason `floor`);
+   - else (reason `fits`), `kept` is what the running jobs owe, what each agent lacks to its usual use
+     (`minPercent` of its kind's start cost, the lowest cost it can learn), and the two largest rests of the debts.
+
+   Unused is `mb - useMb`, without `owedMb` taken off: this job does not pay most debts, so they free no reservation.
+   If three or more agents do grow in full, they grow into the margin and then into swap. An agent start still needs
+   `free`.
+
+5. **Else refused** with the first failed check: `elevated`, `writers`, `cores`, `budget`.
 
 Writers cap: `max(writers.min, writers.perBuildThatFits x builds that fit the idle machine)`, where the idle
 machine is `available + demand of live pieces - margin - reserved`, and builds are also limited by job cores.
