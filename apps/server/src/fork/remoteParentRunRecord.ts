@@ -4,21 +4,32 @@
  * there; the task still goes under the run it was chosen for. Imports no orchestration service (no
  * import cycle).
  */
-import type { OrchestrationV2Run } from "@t3tools/contracts";
+import type { OrchestrationV2Run, OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
 import { hasPendingBackgroundSubagent } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Effect from "effect/Effect";
 
 import type * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 
+/** The reads the check needs, from the projection store or ThreadManagementService. */
+interface RecordStore<E> {
+  readonly getThreadShell: (
+    threadId: ThreadId,
+  ) => Effect.Effect<OrchestrationV2ThreadShell | null, E>;
+  readonly getThreadRecords: <K extends ProjectionStore.ProjectionRecordField>(
+    threadId: ThreadId,
+    fields: ReadonlyArray<K>,
+  ) => Effect.Effect<ProjectionStore.ProjectionRecords<K>, E>;
+}
+
 /**
  * Whether a remote task goes under `run`, not active: the latest run, settled, with a pending
  * background subagent of its instance; or, once newer runs followed it (active or settled), a
  * subagent that run started still pending on its provider thread. A subagent a newer run started
- * does not count. A failed read refuses (false).
+ * does not count. A failed read fails (recordsUnderSettledRun refuses on it).
  */
-export const recordsUnderSettledRun = Effect.fn("ForkRemoteParentRunRecord.recordsUnderSettledRun")(
-  function* (
-    store: Pick<ProjectionStore.ProjectionStoreV2Shape, "getThreadShell" | "getThreadRecords">,
+export const settledRunQualifies = Effect.fn("ForkRemoteParentRunRecord.settledRunQualifies")(
+  function* <E>(
+    store: RecordStore<E>,
     run: OrchestrationV2Run,
     runs: ReadonlyArray<OrchestrationV2Run>,
   ) {
@@ -40,5 +51,12 @@ export const recordsUnderSettledRun = Effect.fn("ForkRemoteParentRunRecord.recor
         ),
     );
   },
-  Effect.orElseSucceed(() => false),
 );
+
+/** settledRunQualifies for the record; a failed read refuses (false). */
+export const recordsUnderSettledRun = <E>(
+  store: RecordStore<E>,
+  run: OrchestrationV2Run,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): Effect.Effect<boolean> =>
+  settledRunQualifies(store, run, runs).pipe(Effect.orElseSucceed(() => false));
