@@ -11,7 +11,11 @@ const placement = { labels: [], available: true, slotsFree: 2, factsAt: 5 };
 
 describe("factsFromAnswer and usage", () => {
   it("decodes placement beside a usage part it cannot read", () => {
-    const facts = factsFromAnswer({ placement, usage: { readAt: "not a number" } }, 10);
+    // agentCostMb is the slot filler's alone: one placement cannot read never refuses either.
+    const facts = factsFromAnswer(
+      { placement, usage: { readAt: "not a number" }, agentCostMb: { "agent-writer": "x" } },
+      10,
+    );
     expect(facts).toEqual({ placement, receivedAt: 10 });
   });
 

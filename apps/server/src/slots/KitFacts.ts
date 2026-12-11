@@ -50,6 +50,10 @@ export class KitFacts extends Context.Service<
   {
     readonly ask: (input: KitAsk) => Effect.Effect<KitAnswer>;
     readonly locate: Effect.Effect<KitLocation>;
+    /** Each kind's learned cost per start (`readKitCosts`); a kind the kit cannot say is left out. */
+    readonly costs: (
+      kinds: ReadonlyArray<string>,
+    ) => Effect.Effect<Readonly<Record<string, number>>>;
   }
 >()("t3/slots/KitFacts") {}
 
@@ -193,6 +197,68 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
   }
 });
 
+/**
+ * The learned cost per start in one `heavy facts --kind K` answer (`memory.costMb`: what that kind's
+ * last runs used, its start cost until it has runs), when it is a whole number above 0; else none.
+ * Its exit code does not matter: heavy exits 75 when the kind does not fit now, with the same answer.
+ */
+export const costOf = (stdout: string): number | undefined => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return undefined;
+  }
+  const memory =
+    typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>).memory
+      : undefined;
+  const mb =
+    typeof memory === "object" && memory !== null && !Array.isArray(memory)
+      ? (memory as Record<string, unknown>).costMb
+      : undefined;
+  return typeof mb === "number" && Number.isInteger(mb) && mb > 0 ? mb : undefined;
+};
+
+/**
+ * Fork: the kit's learned cost per start of each kind, from `heavy facts --kind K` (the
+ * slot filler reads this machine's the same way), so a filler on another machine can place by them.
+ * A kind whose answer is missing, slow, cut or not a whole cost is left out; never fails.
+ */
+export const readKitCosts = Effect.fn("KitFacts.readKitCosts")(function* (
+  heavyPath: string,
+  uid: number,
+  kinds: ReadonlyArray<string>,
+) {
+  const resolved = yield* Effect.promise(() => resolveTrusted(heavyPath, uid));
+  if (resolved.type !== "file") return {};
+  const runner = yield* ProcessRunner.ProcessRunner;
+  const one = (kind: string) =>
+    runner
+      .run({
+        command: resolved.path,
+        args: ["facts", "--kind", kind],
+        cwd: "/",
+        timeout: KIT_FACTS_TIMEOUT,
+        timeoutBehavior: "timedOutResult",
+        maxOutputBytes: FREE_MAX_BYTES + 1,
+        outputMode: "truncate",
+      })
+      .pipe(
+        Effect.map((out) =>
+          out.timedOut || out.stdoutTruncated || out.stdoutInvalidUtf8
+            ? undefined
+            : costOf(out.stdout),
+        ),
+        Effect.orElseSucceed(() => undefined),
+        Effect.map((mb) => [kind, mb] as const),
+      );
+  const answers = yield* Effect.forEach(kinds, one, { concurrency: "unbounded" });
+  return Object.fromEntries(
+    answers.flatMap(([kind, mb]) => (mb === undefined ? [] : [[kind, mb] as const])),
+  ) as Readonly<Record<string, number>>;
+});
+
 /** Where the kit at `heavyPath` is, its path judged as an ask judges it; never runs it. */
 export const locateKit = (heavyPath: string, uid: number): Effect.Effect<KitLocation> =>
   Effect.promise(() => resolveTrusted(heavyPath, uid)).pipe(
@@ -221,6 +287,10 @@ const layerAt = (heavyPath: string, uid: number) =>
           );
         }),
         locate: Effect.suspend(() => locateKit(heavyPath, uid)),
+        costs: (kinds) =>
+          readKitCosts(heavyPath, uid, kinds).pipe(
+            Effect.provideService(ProcessRunner.ProcessRunner, runner),
+          ),
       });
     }),
   );
@@ -239,6 +309,7 @@ export const layer = Layer.unwrap(
               return yield* Effect.succeed({ type: "absent" } satisfies KitAnswer);
             }),
             locate: Effect.succeed({ type: "absent", path: null } satisfies KitLocation),
+            costs: () => Effect.succeed({}),
           }),
         );
   }),
