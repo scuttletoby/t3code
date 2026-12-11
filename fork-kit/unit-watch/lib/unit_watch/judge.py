@@ -74,6 +74,16 @@ def block(kind, k, facts, kept, now, lines=True):
                 f'{span(now - kept.get("since", now))}).')
     what = f'{facts.get("result") or "failed"}, exit status {facts.get("status") or "?"}'
     again = ' again, after a run that ended well' if facts.get('again') else ''
+    if facts.get('noGoodRun'):
+        again = ' and no run of it has ended well since (running again, as a run that hangs until it times out?)'
+    elif facts.get('firstFailedAt') and facts['firstFailedAt'] != facts.get('failedAt'):
+        again = f' on its next run too (first at {facts["firstFailedAt"]})'
+    elif 'firstFailedAt' in facts:
+        again = ' and stayed failed'
+    elif isinstance(facts.get('oneOffAt'), (int, float)):
+        again = f' again, after a one-off at {when(facts["oneOffAt"])} (it fails on and off)'
+    if kind == 'reminder' and facts.get('running'):
+        what = 'running again now, no run of it has ended well since'
     head = (f'- {scope} unit {unit} FAILED{again} ({what}) at {facts.get("failedAt") or "?"}.' if kind == 'failed' else
             f'- {scope} unit {unit} STILL FAILED ({what}), failing since {when(kept.get("since"))} '
             f'({span(now - kept.get("since", now))}); last failure {facts.get("failedAt") or "?"}.')
