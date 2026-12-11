@@ -102,6 +102,7 @@
     "scopes": ["user", "system"],
     "allow": ["xdg-desktop-portal*.service", "system:example-vendor-*.service"],
     "remindHours": 6,
+    "holdMinutes": 15,
     "journalLines": 5,
     "stateDir": "~/.local/state/unit-watch"
   },

@@ -285,16 +285,25 @@ class Watchdog(unittest.TestCase):
         with open(self.paths.config, 'w') as f:
             json.dump({'version': 1, 'threads': {THREAD: 'proj'}, 'projects': {'proj': {'waitListCommand': ['false']}}},
                       f)
-        code, log = self.run_once()
-        self.assertEqual(code, 1)
+        code, log = self.run_once()                 # one failed list (a timeout on a loaded disk) is no fault yet
+        self.assertEqual(code, 0)
         self.assertIn('waits not read', log[0])
+        self.assertIn('run 1 of 3 in a row', ' '.join(log))
+        self.assertEqual([self.run_once()[0] for _ in range(2)], [0, 1])     # the third in a row is
+        self.waits([])                               # a run that reads the list sets the count back
+        self.config(projects={'proj': {'waitListCommand': ['cat', self.waits_file]}})
+        self.run_once()
+        self.assertEqual(watchdog.read_strikes(self.paths), {})
+        with open(watchdog.strikes_path(self.paths), 'w') as f:
+            f.write('{broken')                       # broken or old state: counts from 0
+        self.assertEqual(watchdog.read_strikes(self.paths), {})
 
     def test_a_failing_wait_source_holds_back_only_its_own_waits(self):
         self.ledger('- [ ] x | wake: wait:w_aaaaaaaaaa\n- [ ] y | wake: wait:w_bbbbbbbbbb\n')
         self.waits([self.wait('w_aaaaaaaaaa'), self.wait('w_bbbbbbbbbb', 'waiting')])
         self.config(projects={'proj': {'waitListCommand': [['false'], ['cat', self.waits_file]]}})
         code, log = self.run_once()
-        self.assertEqual(code, 1, 'the failing source is a fault')
+        self.assertEqual(code, 0, 'one failure of a source is no fault yet')
         self.assertIn('waits not read (the wait list command false failed', ' '.join(log))
         (thread, rid, text), = self.client.sent
         self.assertIn('w_aaaaaaaaaa', text, "the other source's silent end still wakes its thread")
