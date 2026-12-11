@@ -19,6 +19,9 @@ A passing fault (ApiError.transient: no answer at all, such as a name that does 
 connection, or GitHub's own 5xx) of a call that is safe to repeat (every read, and enable) is tried again for up to
 RETRY_SECONDS (2, 4, 8 s apart), so a few seconds of DNS or a single GitHub 502 never reach the caller. A dispatch is
 never repeated here: GitHub may have taken it before it failed, and the next tick looks at the run list first.
+deadline(seconds) bounds every later call of the client, its retries and its own timeout included (keep-on: one
+deadline for the whole pass, shared by every repository, so a pass ends and saves its state well inside its unit's
+TimeoutStartSec); a call once it has passed fails at once as a passing fault.
 """
 import json, re, subprocess, time, urllib.error, urllib.parse, urllib.request
 
@@ -30,11 +33,12 @@ MAX_RETRY_AFTER = 24 * 3600
 SECONDARY = 'secondary rate limit'
 MAX_ETAG = 200              # characters of an ETag kept and sent back at most
 RETRY_SECONDS = 20          # a passing fault of a repeatable call is tried again while this has not run out
-# gh's words for "no answer" (gh-as prints no status then): a name not resolved, a connection refused, reset or
-# timed out, TLS cut off
-NO_ANSWER = re.compile(r'could not resolve|no such host|connection (refused|reset)|timed? ?out|i/o timeout|'
-                       r'unexpected eof|tls handshake|network is unreachable|temporary failure in name resolution',
-                       re.IGNORECASE)
+# gh's words for "no answer" (gh-as prints no status then). gh says only "error connecting to api.github.com"
+# (and "check your internet connection or https://githubstatus.com") for any network fault, a name not resolved
+# included; the rest are Go's own words, which other gh versions and gh-as may print
+NO_ANSWER = re.compile(r'error connecting to |check your internet connection|could not resolve|no such host|'
+                       r'connection (refused|reset)|timed? ?out|i/o timeout|unexpected eof|tls handshake|'
+                       r'network is unreachable|temporary failure in name resolution', re.IGNORECASE)
 
 
 class ApiError(Exception):
@@ -49,18 +53,36 @@ class ApiError(Exception):
         self.transient = transient or (status is not None and 500 <= status <= 599)
 
 
-def retrying(call, sleep=time.sleep, clock=time.monotonic, seconds=RETRY_SECONDS):
-    """call() again after a passing fault while `seconds` have not run out since the first try (waits of 2, 4, 8 s);
-    any other fault, or the last one, goes to the caller."""
+def retrying(call, sleep=time.sleep, clock=time.monotonic, seconds=RETRY_SECONDS, until=None):
+    """call() again after a passing fault while `seconds` have not run out since the first try (waits of 2, 4, 8 s)
+    and the wait ends before `until` (a clock() time, or None); any other fault, or the last one, goes to the
+    caller."""
     start, wait = clock(), 2
     while True:
         try:
             return call()
         except ApiError as e:
-            if not e.transient or clock() - start + wait > seconds:
+            if not e.transient or clock() - start + wait > seconds or (until is not None and clock() + wait >= until):
                 raise
         sleep(wait)
         wait *= 2
+
+
+class _Deadline:
+    """deadline(): one end for every later call of a client (the clients below set `timeout`, `clock`, `until`)."""
+
+    def deadline(self, seconds):
+        self.until = self.clock() + seconds
+
+    def _time_left(self, what):
+        """This call's timeout: the client's, cut to the time left before the deadline; none left: a passing fault
+        at once, nothing sent."""
+        if self.until is None:
+            return self.timeout
+        left = self.until - self.clock()
+        if left < 1:
+            raise ApiError(f'{what}: not tried: the time for this pass ran out', transient=True)
+        return min(self.timeout, left)
 
 
 
@@ -125,10 +147,10 @@ REST_BUDGET = ('remaining', 'reset')
 GRAPHQL_BUDGET = ('graphql_remaining', 'graphql_reset')     # a budget of its own: never written into the REST one
 
 
-class TokenApi:
+class TokenApi(_Deadline):
     def __init__(self, token, base=API, timeout=30, sleep=time.sleep, clock=time.monotonic):
         self.token, self.base, self.timeout = token, base, timeout
-        self.sleep, self.clock = sleep, clock
+        self.sleep, self.clock, self.until = sleep, clock, None
         self.remaining = None       # x-ratelimit-remaining of the last REST answer
         self.reset = None           # x-ratelimit-reset of the last REST answer (epoch seconds)
         self.graphql_remaining = self.graphql_reset = None      # the same of the last GraphQL answer
@@ -148,10 +170,12 @@ class TokenApi:
         """(HTTP status, the answer's JSON, its headers). With `etag` it asks with If-None-Match, and GitHub's 304
         is (304, None, headers), not an error. `again`: a passing fault is tried again (retrying())."""
         if again:
-            return retrying(lambda: self._once(method, path, body, budget, etag), self.sleep, self.clock)
+            return retrying(lambda: self._once(method, path, body, budget, etag), self.sleep, self.clock,
+                            until=self.until)
         return self._once(method, path, body, budget, etag)
 
     def _once(self, method, path, body, budget, etag):
+        timeout = self._time_left(f'{method} {path}')
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.base + path, data=data, method=method, headers={
             'Accept': 'application/vnd.github+json', 'Authorization': f'Bearer {self.token}',
@@ -159,7 +183,7 @@ class TokenApi:
             **({'Content-Type': 'application/json'} if data is not None else {}),
             **({'If-None-Match': etag} if etag is not None else {})})
         try:
-            with self.opener.open(req, timeout=self.timeout) as r:
+            with self.opener.open(req, timeout=timeout) as r:
                 self._limits(r.headers, budget)
                 text = self._read(r)
                 return r.status if isinstance(getattr(r, 'status', None), int) else 200, \
@@ -237,23 +261,24 @@ class TokenApi:
         self._call('PUT', f'/repos/{repo}/actions/workflows/{int(workflow_id)}/enable')
 
 
-class GhAsApi:
+class GhAsApi(_Deadline):
     def __init__(self, path, home, run=subprocess.run, timeout=120, sleep=time.sleep, clock=time.monotonic):
         self.path, self.run, self.timeout = path, run, timeout
-        self.sleep, self.clock = sleep, clock
+        self.sleep, self.clock, self.until = sleep, clock, None
         self.env = {'PATH': '/usr/bin:/bin', 'HOME': home, 'LANG': 'C.UTF-8'}     # nothing of the caller's gh
         self.remaining = None
         self.reset = None
 
     def _gh(self, repo, args, again=True):
         if again:
-            return retrying(lambda: self._gh_once(repo, args), self.sleep, self.clock)
+            return retrying(lambda: self._gh_once(repo, args), self.sleep, self.clock, until=self.until)
         return self._gh_once(repo, args)
 
     def _gh_once(self, repo, args):
+        timeout = self._time_left(f'gh-as {" ".join(args[:2])}')
         try:
             r = self.run([self.path, '--repo', repo, 'gh', *args], capture_output=True, text=True,
-                         timeout=self.timeout, env=self.env, stdin=subprocess.DEVNULL)
+                         timeout=timeout, env=self.env, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired as e:
             raise ApiError(f'{self.path}: {type(e).__name__}: {e}', transient=True) from None
         except (OSError, ValueError, subprocess.SubprocessError) as e:

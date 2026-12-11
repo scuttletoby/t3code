@@ -38,9 +38,15 @@ must not stay hidden for good: a call more than FULL_EVERY after the last full a
 
 A passing fault of a list call (no answer from GitHub, such as a name that does not resolve for a few seconds while
 the machine's updates restart its resolver, or GitHub's 5xx; github.py has already tried it again for ~20 s) is
-printed on every pass but is not an error until SHAKY_PASSES passes in a row had one: `shakyPasses` in keep-on.json
-counts them, and a pass without one sets it back to 0 (missing or not a number: 0). Only then does the pass exit 1
-and alert. A refusal (401, 403, 404), a failed enable and every other fault fail the pass at once, as before.
+printed on every pass but is not an error until SHAKY_PASSES passes within SHAKY_WINDOW had one: `shakyAt` in
+keep-on.json keeps the times of the last ones (missing or of another shape: none). A good pass does not set it back,
+so a list that fails on every other pass is an error at its third fault too, and a pass that made no list call (the
+list unchanged lately) counts for nothing. Only then does the pass exit 1 and alert. A refusal (401, 403, 404), a
+failed enable and every other fault fail the pass at once, as before.
+
+All of a pass's GitHub calls, their retries and a gh-as that hangs included, end within PASS_SECONDS (the client's
+deadline(), shared by every entry): a call after that fails at once as a passing fault, so the pass always writes
+its state, `shakyAt` included, well inside the unit's TimeoutStartSec (2 min), before it sends any alert.
 """
 import datetime, fcntl, json, os, subprocess
 
@@ -61,7 +67,9 @@ STEP = 15                 # seconds: the timer's period; the first longer wait i
 SLACK = 5                 # seconds: a timer pass a little early still counts as due
 QUIET = ('on', 'off', 'held')   # the results of a pass that changed nothing
 FULL_EVERY = datetime.timedelta(minutes=10)   # a list call without the ETag at least this often
-SHAKY_PASSES = 3          # passes in a row with a passing list fault before it is an error (alert, exit 1)
+SHAKY_PASSES = 3          # passes with a passing list fault within SHAKY_WINDOW before it is an error (alert, exit 1)
+SHAKY_WINDOW = datetime.timedelta(minutes=10)
+PASS_SECONDS = 60         # all of a pass's GitHub calls together, retries included: the unit's TimeoutStartSec is 2 min
 
 
 def _record(repo, r):
@@ -201,6 +209,8 @@ def accept(cfg, folder, repo, now, out, err, write_json):
 
 
 def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epoch, min_remaining, send):
+    if callable(getattr(api, 'deadline', None)):
+        api.deadline(PASS_SECONDS)
     path = os.path.join(folder, 'keep-on.json')
     state = _load(path, lambda m: print(f'schedule-kick keep-on: {m}', file=err))
     keys = {f'{e.repo.lower()} {w}' for e in cfg.keep_on for w in e.workflows}
@@ -394,19 +404,27 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
         if remaining is not None and remaining < min_remaining:
             pause(state, now, epoch(getattr(api, 'reset', None)))
             paused = waiting_until(state.get('pauseUntil'), now)
-    before = state.get('shakyPasses')
-    count = (max(0, before) if type(before) is int else 0) + 1 if shaky else 0
-    state['shakyPasses'] = count
+    # the passes with a passing list fault within SHAKY_WINDOW; a time ahead of now (a clock set back) is kept: an
+    # error too early, never one lost
+    before = state.pop('shakyAt', None)
+    state.pop('shakyPasses', None)                  # the count of an earlier version: not used
+    recent = sorted(t for t in (before if isinstance(before, list) else []) if isinstance(t, str)
+                    and t > iso(now - SHAKY_WINDOW))[-SHAKY_PASSES:]
+    if shaky:
+        recent = (recent + [iso(now)])[-SHAKY_PASSES:]
+    if recent:
+        state['shakyAt'] = recent
+    count, within = len(recent), f'within {int(SHAKY_WINDOW.total_seconds()) // 60} min'
     for targets, message in shaky:
         if count >= SHAKY_PASSES:
             for key, label, _ in targets:
-                problem(key, label, f'{message} ({count} passes in a row)')
+                problem(key, label, f'{message} ({count} passes with one {within})')
             failed = True
             continue
         for key, label, _ in targets:
-            print(f'schedule-kick keep-on: {label}: passing fault, pass {count} of {SHAKY_PASSES} in a row before it '
-                  f'is an error: {message}', file=err)
-            status[key] = {'result': 'error', 'message': f'{message} (pass {count} of {SHAKY_PASSES})'}
+            print(f'schedule-kick keep-on: {label}: passing fault, pass {count} of {SHAKY_PASSES} with one {within} '
+                  f'before it is an error: {message}', file=err)
+            status[key] = {'result': 'error', 'message': f'{message} (pass {count} of {SHAKY_PASSES} {within})'}
     for entry, shape, rows, etag, full_at, unchanged in fetched:
         _remember(lists, entry, shape, rows, etag, full_at, unchanged, status, warnings, now)
     if paused is not None:

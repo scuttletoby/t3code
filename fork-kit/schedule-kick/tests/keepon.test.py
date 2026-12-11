@@ -17,7 +17,7 @@ next pass; broken state is a first pass again), a full page refused, and the con
 RedCheck breaks each rule in a copy of lib/schedulekick/ and shows
 its test then fails.
 """
-import datetime, fcntl, io, json, os, re, shutil, sys, tempfile, unittest, urllib.error
+import datetime, fcntl, io, json, os, re, shutil, subprocess, sys, tempfile, unittest, urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kick_fixture import LIB, FakeApi, at, github, keepon, kick, red_check  # noqa: E402
@@ -231,32 +231,51 @@ class KeepOn(unittest.TestCase):
         self.assertEqual(len([c for c in self.api.calls if c[0] == 'workflows']), 1)
         self.assertEqual(self.keep_on(NOW + datetime.timedelta(minutes=3))[0], 0)    # the pause is over
 
-    def test_a_passing_list_fault_fails_only_at_the_third_pass_in_a_row(self):
+    def test_a_passing_list_fault_fails_at_the_third_pass_with_one_within_ten_minutes(self):
         # no answer (a name not resolved while updates restart the resolver) or GitHub's 5xx: printed every pass, an
-        # error (exit 1, alert) only at SHAKY_PASSES in a row; a good pass, or old state without the count, starts at 0
+        # error (exit 1, alert) at SHAKY_PASSES passes with one within SHAKY_WINDOW. A good pass between them does not
+        # set the count back: a list that fails on every other pass is an error at its third fault
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
         dns = github.ApiError('GET ...: URLError: [Errno -3] Temporary failure in name resolution', transient=True)
-        when = [NOW + datetime.timedelta(seconds=15 * n) for n in range(8)]
-        self.api.fail['workflows'] = dns
-        code, out = self.keep_on(when[0])
-        self.assertEqual(code, 0)
-        self.assertIn('passing fault, pass 1 of 3', out)
-        self.assertTrue(self.status()['ok'])
-        self.assertEqual(self.keep_on(when[1])[0], 0)
-        del self.api.fail['workflows']                          # a good pass sets the count back
-        self.assertEqual(self.keep_on(when[2])[0], 0)
-        self.api.fail['workflows'] = github.ApiError('HTTP 503', status=503)
-        self.assertEqual([self.keep_on(t)[0] for t in when[3:6]], [0, 0, 1])
+        when = [NOW + datetime.timedelta(seconds=30 * n) for n in range(5)]    # a good list waits 30 s for the next
+        codes = []
+        for n, t in enumerate(when):
+            if n % 2:
+                self.api.fail.pop('workflows', None)
+            else:
+                self.api.fail['workflows'] = dns if n < 4 else github.ApiError('HTTP 503', status=503)
+            code, out = self.keep_on(t)
+            codes.append(code)
+            if n == 0:
+                self.assertIn('passing fault, pass 1 of 3 with one within 10 min', out)
+                self.assertTrue(self.status()['ok'])
+        self.assertEqual(codes, [0, 0, 0, 0, 1])
         self.assertEqual(len(self.alerts), 2)                   # one a workflow, as for any error
-        self.assertTrue(all('(3 passes in a row)' in a for a in self.alerts))
+        self.assertTrue(all('(3 passes with one within 10 min)' in a for a in self.alerts))
         self.assertFalse(self.status()['ok'])
+        # faults further apart than the window never add up; old or broken state counts from none
+        del self.api.fail['workflows']
+        later = when[-1] + keepon.SHAKY_WINDOW + datetime.timedelta(minutes=1)
+        self.assertEqual(self.keep_on(later)[0], 0)
         with open(os.path.join(self.folder, 'keep-on.json')) as f:
             state = json.load(f)
-        state['shakyPasses'] = 'x'                              # old or broken state: counts from 0
+        self.assertNotIn('shakyAt', state)
+        state.update(shakyAt='x', shakyPasses=7)
         kick.write_json(os.path.join(self.folder, 'keep-on.json'), state)
-        self.assertEqual(self.keep_on(when[6])[0], 0)
+        self.api.fail['workflows'] = dns
+        code, out = self.keep_on(later + datetime.timedelta(seconds=30))
+        self.assertEqual(code, 0)
+        self.assertIn('pass 1 of 3', out)
         self.api.fail['workflows'] = github.ApiError('HTTP 401 Bad credentials', status=401)
-        self.assertEqual(self.keep_on(when[7])[0], 1)          # a refusal: at once
+        self.assertEqual(self.keep_on(later + datetime.timedelta(seconds=45))[0], 1)     # a refusal: at once
+
+    def test_a_pass_sets_one_deadline_for_all_its_github_calls(self):
+        seen = []
+        self.api.deadline = seen.append
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
+        self.assertEqual(self.keep_on()[0], 0)
+        self.assertEqual(seen, [keepon.PASS_SECONDS])
+        self.assertLessEqual(keepon.PASS_SECONDS, 60)           # the unit's TimeoutStartSec is 2 min
 
     def test_a_rate_limit_on_turning_on_pauses_and_stops_the_pass(self):
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually', 'fork-follow': 'disabled_manually'})}
@@ -780,13 +799,49 @@ class Clients(unittest.TestCase):
 
         def gh(argv, **kw):
             tried.append(argv[4])
-            return type('R', (), {'returncode': 1, 'stdout': '',
-                                  'stderr': 'error connecting to api.github.com: could not resolve host'})()
+            return type('R', (), {'returncode': 1, 'stdout': '',      # gh's own words, all it says
+                                  'stderr': 'error connecting to api.github.com\n'
+                                            'check your internet connection or https://githubstatus.com\n'})()
         tried.clear()
         with self.assertRaises(github.ApiError) as e:
             github.GhAsApi('/usr/local/bin/gh-as', '/home/x', run=gh, sleep=sleep,
                            clock=lambda: clock[0]).workflows(REPO)
         self.assertEqual((len(tried), e.exception.transient), (4, True))
+
+    def test_one_deadline_bounds_every_call_of_a_pass_and_a_hanging_gh(self):
+        clock, timeouts = [0.0], []
+
+        def sleep(s):
+            clock[0] += s
+
+        def hang(argv, timeout, **kw):                          # gh-as that never answers: killed at its timeout
+            timeouts.append(timeout)
+            clock[0] += timeout
+            raise subprocess.TimeoutExpired(argv, timeout)
+        api = github.GhAsApi('/usr/local/bin/gh-as', '/home/x', run=hang, sleep=sleep, clock=lambda: clock[0])
+        api.deadline(60)
+        for repo in (REPO, 'example-owner/other', 'example-owner/third'):
+            with self.assertRaises(github.ApiError) as e:
+                api.workflows(repo)
+            self.assertTrue(e.exception.transient)
+        self.assertEqual(timeouts, [60])                        # cut from 120 to the time left; the rest not tried
+        self.assertIn('the time for this pass ran out', str(e.exception))
+        self.assertEqual(clock[0], 60)
+
+        class Slow:                                             # a name that does not resolve, 5 s a try at most
+            def open(self, req, timeout):
+                timeouts.append(timeout)
+                clock[0] += min(5, timeout)
+                raise urllib.error.URLError(OSError(-3, 'Temporary failure in name resolution'))
+        clock[0], timeouts[:] = 0.0, []
+        api = github.TokenApi('t', sleep=sleep, clock=lambda: clock[0])
+        api.opener = Slow()
+        api.deadline(20)
+        for repo in (REPO, 'example-owner/other'):
+            with self.assertRaises(github.ApiError):
+                api.workflows(repo)
+        self.assertEqual(timeouts, [20, 13, 4])                 # each try cut to the time left; the second repository
+        self.assertEqual(clock[0], 20)                          # is not tried: the pass is over at its deadline
 
     def test_token_api_keeps_the_status_of_a_refusal(self):
         class Opener:
@@ -820,12 +875,19 @@ class RedCheck(unittest.TestCase):
                                      'KeepOn.test_a_rate_limit_on_turning_on_pauses_and_stops_the_pass'),
             'a passing fault waits for three passes': (
                 'keepon', 'if count >= SHAKY_PASSES:', 'if True:',
-                'KeepOn.test_a_passing_list_fault_fails_only_at_the_third_pass_in_a_row'),
+                'KeepOn.test_a_passing_list_fault_fails_at_the_third_pass_with_one_within_ten_minutes'),
+            'a good pass does not set the fault count back': (
+                'keepon', "        recent = (recent + [iso(now)])[-SHAKY_PASSES:]\n",
+                "        recent = (recent + [iso(now)])[-SHAKY_PASSES:]\n    else:\n        recent = []\n",
+                'KeepOn.test_a_passing_list_fault_fails_at_the_third_pass_with_one_within_ten_minutes'),
             'a refusal fails at once': (
                 'keepon', 'if e.transient and not e.rate_limited:', 'if not e.rate_limited:',
-                'KeepOn.test_a_passing_list_fault_fails_only_at_the_third_pass_in_a_row'),
+                'KeepOn.test_a_passing_list_fault_fails_at_the_third_pass_with_one_within_ten_minutes'),
+            'one deadline a pass': (
+                'github', '        left = self.until - self.clock()\n', '        left = self.timeout\n',
+                'Clients.test_one_deadline_bounds_every_call_of_a_pass_and_a_hanging_gh'),
             'a passing fault is tried again': (
-                'github', 'if not e.transient or clock() - start + wait > seconds:', 'if True:',
+                'github', 'if not e.transient or clock() - start + wait > seconds or', 'if True or',
                 'Clients.test_a_passing_fault_is_tried_again_for_twenty_seconds_but_a_dispatch_never'),
             'a dispatch is never tried again': (
                 'github', "{'ref': ref, 'inputs': dict(inputs)}, again=False)", "{'ref': ref, 'inputs': dict(inputs)})",
