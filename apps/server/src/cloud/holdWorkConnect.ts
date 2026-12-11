@@ -76,8 +76,11 @@ const holdConnect = (
     recoverManagedTunnel: Effect.fn("HoldWorkConnect.recoverManagedTunnel")(() =>
       Effect.succeed(false),
     ),
+    // Starts nothing, and says there is nothing left to start (true): startup then skips the random
+    // wait of up to 30 s that spreads tunnel registrations over the relay, which a held copy never
+    // calls, and starts no connector after an unavailable registration (a no-op here anyway).
     startManagedTunnelIfOriginConfirmed: Effect.fn("HoldWorkConnect.startManagedTunnel")(() =>
-      Effect.succeed(false),
+      Effect.succeed(true),
     ),
     releaseManagedTunnelOnShutdown: Effect.fn("HoldWorkConnect.releaseManagedTunnel")(() =>
       Effect.succeed(false),

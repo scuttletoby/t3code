@@ -72,7 +72,7 @@ describe("holdWorkConnect", () => {
         status: "not_linked",
       });
       expect(yield* cloudLink.recoverManagedTunnel(ORIGIN)).toBe(false);
-      expect(yield* cloudLink.startManagedTunnelIfOriginConfirmed(ORIGIN)).toBe(false);
+      expect(yield* cloudLink.startManagedTunnelIfOriginConfirmed(ORIGIN)).toBe(true);
       expect(yield* cloudLink.releaseManagedTunnelOnShutdown()).toBe(false);
       // A client's request to link or change the link: refused, with the reason.
       const refused = yield* Effect.all([
@@ -255,7 +255,7 @@ describe("holdWorkConnect normal boot of a marked copy", () => {
       expect(yield* cloudLink.registerManagedTunnelRecovery(ORIGIN)).toEqual({
         status: "not_linked",
       });
-      expect(yield* cloudLink.startManagedTunnelIfOriginConfirmed(ORIGIN)).toBe(false);
+      expect(yield* cloudLink.startManagedTunnelIfOriginConfirmed(ORIGIN)).toBe(true);
       // The shutdown release would delete the running server's tunnel under the shared id.
       expect(yield* cloudLink.releaseManagedTunnelOnShutdown()).toBe(false);
       const refused = yield* Effect.flip(cloudLink.unlink());
@@ -449,7 +449,7 @@ describe("holdWorkConnect one marker read per boot", () => {
         yield* fs.writeFileString(`${baseDir}/${HoldWorkConnect.HELD_COPY_MARKER_FILE}`, "marked");
         const boot = yield* bootBoth(baseDir, deleteMarkerWhileCloudLinkBuilds);
         expect(boot.checks).toEqual(["exists"]);
-        expect(yield* boot.cloudLink.startManagedTunnelIfOriginConfirmed(ORIGIN)).toBe(false);
+        expect(yield* boot.cloudLink.startManagedTunnelIfOriginConfirmed(ORIGIN)).toBe(true);
         expect(yield* boot.cloudLink.releaseManagedTunnelOnShutdown()).toBe(false);
         expect(boot.cloud.calls).toEqual([]);
         yield* useRelay(boot.relay);
