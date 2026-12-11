@@ -361,8 +361,9 @@ const HELD_LINES = [
 const PUBLISHER_STARTED = /agent activity publishing (enabled|disabled|standby)/;
 
 /**
- * Startup registers the tunnel after a random wait of up to 30 s, then reconciles the desired link.
- * The held boot waits for the held calls' own spans, so both steps have been reached.
+ * Startup registers the tunnel, then reconciles the desired link. A held CloudLink skips the random
+ * wait of up to 30 s before registration (it calls no relay), so both boots of the held copy reach
+ * these at once. The held boot waits for the held calls' own spans, so both steps were reached.
  */
 const HELD_CONNECT_STEPS = [
   "HoldWorkConnect.registerManagedTunnelRecovery",
@@ -926,7 +927,7 @@ describe("serve --hold-work on a seeded home", () => {
           // The holds outside the work gate. Each part logs this instead of starting, so a part
           // that ignored the hold never logs it and the wait fails.
           HELD_LINES.every((line) => output.includes(line)) &&
-          // Past the random wait before registration, and past the desired-link reconcile.
+          // Past registration (no random wait when held), and past the desired-link reconcile.
           HELD_CONNECT_STEPS.every((name) => spans.has(name))
         );
       });
@@ -1008,7 +1009,7 @@ describe("serve --hold-work on a seeded home", () => {
             // ends after the instance read inside it), so the check below has its spans.
             TURN_CHECK_READERS.every((name) => spans.has(name)) &&
             markedLines(marker).every((line) => marked.output().includes(line)) &&
-            // Past the random wait before registration, and past the desired-link reconcile.
+            // Past registration (no random wait when held), and past the desired-link reconcile.
             HELD_CONNECT_STEPS.every((name) => spans.has(name))
           );
         },
