@@ -98,7 +98,6 @@ function FleetActivityBody(props: {
           .get(record.remoteChild!.environmentId)
           ?.find((provider) => provider.instanceId === record.providerInstanceId),
         providerInstanceId: record.providerInstanceId,
-        parentProviders: providers.get(props.environmentId),
         isDriver: isKnownDriver,
       }),
     ),
