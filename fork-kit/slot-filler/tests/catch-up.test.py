@@ -7,7 +7,8 @@ Real git repositories in a temp folder; GitHub is a fake `gh` (a PR list file an
 
   python3 -I -B fork-kit/slot-filler/tests/catch-up.test.py
 """
-import datetime, fcntl, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, unittest
+import datetime, fcntl, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, threading
+import unittest
 from unittest import mock
 
 THIS = os.path.abspath(__file__)
@@ -172,6 +173,10 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix='catch-up-test-')
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        # A test that holds filler.lock holds it past the wait; test_waits_for_the_filler_lock sets its own.
+        wait = mock.patch.object(cu, 'FILLER_LOCK_WAIT_S', 0, create=True)
+        wait.start()
+        self.addCleanup(wait.stop)
         for k, v in {'GIT_AUTHOR_NAME': 'test', 'GIT_AUTHOR_EMAIL': 'test@example.invalid',
                      'GIT_COMMITTER_NAME': 'test', 'GIT_COMMITTER_EMAIL': 'test@example.invalid',
                      'GIT_CONFIG_NOSYSTEM': '1', 'HOME': self.tmp}.items():
@@ -407,6 +412,28 @@ class CatchUp(Base):
         self.assertEqual(self.read_state()['tags'][TAG]['state'], 'done')
         new = self.repo.branch('pr1')
         self.assertEqual(self.repo.og('rev-list', '--parents', '-n', '1', new).split()[1:], [self.repo.new_main])
+
+    def test_stale_pull_ref_falls_back_to_the_branch(self):
+        """GitHub left refs/pull/1/head on an older commit (#1704): the branch decides. It is tried again only while
+        the branch differs from the PR list's head too."""
+        r = self.repo
+        r.catch_up()
+        self.mergeable = {1: 'CONFLICTING'}
+        head = r.commit({'app.txt': lines('a1', 'a2 by A', 'a3 later', *APP[3:])}, 'A later', parent=r.pr_heads[1])
+        other = r.commit({'app.txt': lines('a1', 'a2 by A', 'a3 other', *APP[3:])}, 'A other', parent=r.pr_heads[1])
+        r.g('push', '-q', '-f', 'origin', f'{other}:refs/heads/pr1')   # refs/pull/1/head stays on pr_heads[1]
+        out = self.run_tool(heads={1: head})
+        self.assertEqual(r.branch('pr1'), other)
+        self.assertNotIn('1', self.read_state()['prs'])
+        self.assertTrue(any('head moved' in line for line in out), out)
+        r.g('push', '-q', '-f', 'origin', f'{head}:refs/heads/pr1')
+        out = self.run_tool(heads={1: head})
+        self.assertEqual(r.og('rev-parse', 'refs/pull/1/head'), r.pr_heads[1])
+        new = r.branch('pr1')
+        self.assertEqual(r.og('rev-list', '--parents', '-n', '1', new).split()[1:], [r.new_main], out)
+        self.assertEqual(r.show(new, 'app.txt').splitlines()[2], 'a3 later')
+        rec = self.read_state()['prs']['1']
+        self.assertEqual((rec['result'], rec['head']), ('pushed', head))
 
     def test_unknown_keeps_the_catch_up_pending_until_pending_hours(self):
         self.repo.catch_up()
@@ -786,6 +813,22 @@ class CatchUp(Base):
         self.assertEqual(self.read_state()['tags'][TAG]['state'], 'pending')
         self.run_tool()
         self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+    def test_waits_for_the_filler_lock(self):
+        """A filler run that holds its lock for a moment delays the push instead of putting it off to the next run
+        (#1700)."""
+        self.repo.catch_up()
+        self.mergeable = {1: 'CONFLICTING'}
+        with open(os.path.join(self.state, 'filler.lock'), 'w') as lock, \
+                mock.patch.object(cu, 'FILLER_LOCK_WAIT_S', 20, create=True):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            release = threading.Timer(0.5, fcntl.flock, (lock, fcntl.LOCK_UN))
+            release.start()
+            out = self.run_tool()
+            release.join()
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1], out)
+        self.assertEqual(self.read_state()['prs']['1']['result'], 'pushed')
+        self.assertEqual(self.read_state()['tags'][TAG]['state'], 'done')
 
     def test_older_item_being_started_is_left_alone(self):
         self.repo.catch_up()

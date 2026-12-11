@@ -1036,9 +1036,9 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   `"pr": <n>`. When the head or main moved, its own older `rebase-<n>-*` still in the queue is moved to
   `cancelledDir` (default `<queueDir>/../cancelled`), so one PR never has two. The last check, that move and the
   push or queue item all run under the filler's `filler.lock`, so the filler starts nothing for the PR in
-  between (filler running: next run). **Not seen:** a writer that is not in the queue or `started/` (a delegate
-  an orchestrator started directly, a person working on the branch); the push lease (below) still refuses to
-  overwrite a branch that moved.
+  between (it waits up to 30 s for that lock; still held: next run). **Not seen:** a writer that is not in the
+  queue or `started/` (a delegate an orchestrator started directly, a person working on the branch); the push
+  lease (below) still refuses to overwrite a branch that moved.
 - **The replay:** base = the PR's merge base with main or with an old series tip (either tag kind), whichever
   leaves it the fewest own commits; `git merge-tree --merge-base=<base> main <head>`, with attributes from main (so
   a `merge=union` in main's `.github/.gitattributes` applies). Clean: when the head holds old-series commits (on a
@@ -1073,8 +1073,10 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   (with the error) and one "## Rebase" comment in fixed words (git text can hold local paths); never on a PR
   closed, merged, left alone or on another head since (its `errors.<n>` entry is dropped).
 - **Push:** with `--force-with-lease=refs/heads/<branch>:<head>` (a compare-and-swap: a
-  branch moved on or back since it was read is refused, never overwritten); a "## Rebase" comment (given up after
-  5 failed tries). Not clean: `<queueDir>/rebase-<pr>-<head7>-<main7>.json`
+  branch moved on or back since it was read is refused, never overwritten). The head is read again first from
+  `refs/pull/<n>/head`; GitHub can leave that ref stale for hours on a conflicting PR, so when it differs from the
+  PR list's head the branch is read too and decides (tried again next run only when both differ). A "## Rebase"
+  comment (given up after 5 failed tries). Not clean: `<queueDir>/rebase-<pr>-<head7>-<main7>.json`
   (kind `writer`) and its brief in `<queueDir>/briefs/`, naming the files that still conflict and the commands
   that give the writer the same replay with markers (one commit on main with a count check and a lease when main
   was rewritten; the brief forbids merging main then, as does the "do not replay" brief).
