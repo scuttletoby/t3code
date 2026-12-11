@@ -15,9 +15,12 @@ entry's "fix" are true; then the one fix below.
   checkouts.missing        warn   the path is not a folder
   checkouts.not-a-repo     warn   the folder is not a git checkout git can read
   checkouts.unreadable     warn   a git command on it failed (no commit yet, a broken ref, a lock): the others go on
+  checkouts.stale-lock     warn   a git lock file (a ref's .lock, index.lock) older than LOCK_STALE_SECONDS: every
+                                  git command that needs it fails until it is removed
   checkouts.out-of-time    warn   the run's timeoutSeconds was spent before this checkout was checked to the end
   checkouts.fast-forwarded info   the fix moved the checkout forward
   checkouts.fix-failed     warn   the fix was tried and git refused
+  checkouts.fix-stopped    warn   the run's time ran out during the fast-forward: its files may be half-updated
 
 The fix (both "fix" true, the gardener run is no dry run): `git merge --ff-only --no-overwrite-ignore` to
 <remote>/<default>, and only for a checkout that is on its default branch (the local branch whose upstream is
@@ -25,8 +28,11 @@ The fix (both "fix" true, the gardener run is no dry run): `git merge --ff-only 
 its own. Never a reset, a rebase, a merge commit or a stash (autostash off whatever the user's git config says); a
 dirty tree, another branch, a detached head or a diverged branch is reported and left as it is. An ignored local file
 (a `.env`) that the remote starts tracking is never overwritten: git refuses, and that is fix-failed. No hook of the
-checkout runs (core.hooksPath=/dev/null, for the fetch too). The merge gets the rest of the run's time, and is not
-started with less than MERGE_MIN_SECONDS left (out-of-time instead), so it is never cut half-way through the files.
+checkout runs (core.hooksPath=/dev/null, for the fetch too), nor its fsmonitor, a credential helper (but for the
+fetch, which may need a login) or submodule recursion. A fast-forward whose incoming files a filter driver would
+write (git-lfs smudge, a decrypting filter: a program that may download) is not made: behind says so, to do by hand.
+The merge gets the rest of the run's time, and is not started with less than MERGE_MIN_SECONDS left (out-of-time
+instead); if it is cut all the same, fix-stopped names the checkout.
 
 Each run fetches every checkout first (`git fetch --prune <remote>`, no prompt, `fetchTimeoutSeconds` each), so
 "behind" and "gone" are as of now; a dry run does not fetch (it writes nothing) and compares with the last fetch.
@@ -37,12 +43,14 @@ Mid-rebase: in-progress, nothing else read or touched. A missing path: missing; 
 Each finding's `where` is the checkout's folder, a machine path, so the report issue only counts them.
 `git status` takes no index lock (GIT_OPTIONAL_LOCKS=0), so a commit in the checkout at that moment is not refused.
 A checkout's own ssh command (core.sshCommand, a deploy key) is used; only when neither it, GIT_SSH nor
-GIT_SSH_COMMAND is set is ssh run with BatchMode, so it never prompts.
+GIT_SSH_COMMAND is set is ssh run with BatchMode, so it never prompts. The caller's other GIT_* variables (GIT_DIR
+from a hook, GIT_CONFIG_PARAMETERS, GIT_INDEX_FILE) are dropped, so git reads the listed folder and nothing else.
 
-Time: all git commands of one run share timeoutSeconds (keep it under the check's own checks[].timeoutSeconds, 300 by
-default, so the findings so far show instead of a failed check); each fetch also stops at fetchTimeoutSeconds. Git
-runs in the check's own process group: past its time git is stopped, and anything it started (ssh, a remote helper)
-ends with the check, when the runner stops the group, as does git itself if the runner's timeout comes first.
+Time: all git commands of one run share timeoutSeconds, capped at the check's own checks[].timeoutSeconds (300 by
+default; the context's timeoutSeconds) less STOP_MARGIN, so the findings so far show instead of a failed check; each
+fetch also stops at fetchTimeoutSeconds. Past its time git gets TERM, so it removes its lock files, and KILL after
+TERM_GRACE seconds. Git runs in the check's own process group: anything it started (ssh, a remote helper) ends with
+the check, when the runner stops the group, as does git itself if the runner's timeout comes first.
 
 Options:
   checkouts         required: [path or {"path", "remote" ("origin"), "branch" (default: <remote>/HEAD), "fix" (false)}];
@@ -51,7 +59,8 @@ Options:
   maxBehindCommits  50: behind when more commits than this are missing; 0: any missing commit
   fetch             true: fetch before judging; false: judge on the last fetch only
   fetchTimeoutSeconds  60 (1 to 600): per fetch; then the fetch is stopped (fetch-failed)
-  timeoutSeconds    240 (1 to 3600): all git commands of the run together; the checkouts left get out-of-time
+  timeoutSeconds    240 (1 to 3600): all git commands of the run together (at most the check's own timeout less
+                    STOP_MARGIN); the checkouts left get out-of-time
 """
 import datetime, os, re, shlex, subprocess, sys, time
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -108,18 +117,31 @@ CHECKOUTS = [entry(i, e) for i, e in enumerate(opt['checkouts'])]
 MAX_DAYS = number('maxBehindDays', 7, 0, 3650)
 MAX_COMMITS = number('maxBehindCommits', 50, 0, 1 << 20)
 FETCH_TIMEOUT = number('fetchTimeoutSeconds', 60, 1, 600)
+TERM_GRACE = 2              # seconds git gets after TERM to remove its locks, before KILL
+STOP_MARGIN = 6             # the check's own timeout less this: a stopped git (TERM_GRACE + 2 s) and the findings fit
 RUN_TIMEOUT = number('timeoutSeconds', 240, 1, 3600)
+if isinstance(ctx.get('timeoutSeconds'), int):
+    RUN_TIMEOUT = min(RUN_TIMEOUT, max(1, ctx['timeoutSeconds'] - STOP_MARGIN))
 DEADLINE = time.monotonic() + RUN_TIMEOUT
-MERGE_MIN_SECONDS = 30
+MERGE_MIN_SECONDS = min(30, max(1, RUN_TIMEOUT // 2))  # a short run still fixes: never all its time spent first
+LOCK_STALE_SECONDS = 600
 if not isinstance(opt.get('fetch', True), bool):
     sys.exit('fetch must be true or false')
 FETCH = opt.get('fetch', True) and ctx.get('dryRun') is not True
 FIX = ctx['fix'] is True
 today = datetime.date.fromisoformat(ctx['today'])
-# no prompt, no pager, no hook, fixed words; the user's autostash, gc and maintenance never run from here
+# no prompt, no pager, no hook, no fsmonitor, no submodule, fixed words; the user's autostash, gc and maintenance
+# never run from here
 GIT = ['git', '-c', 'merge.autoStash=false', '-c', 'rebase.autoStash=false', '-c', 'gc.auto=0',
-       '-c', 'maintenance.auto=false', '-c', 'core.pager=cat', '-c', 'core.hooksPath=/dev/null']
-ENV = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_ASKPASS='', SSH_ASKPASS='', LC_ALL='C', GIT_OPTIONAL_LOCKS='0')
+       '-c', 'maintenance.auto=false', '-c', 'core.pager=cat', '-c', 'core.hooksPath=/dev/null',
+       '-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false']
+# of the caller's GIT_* only those that say how to reach a remote or which user config to read: the rest (GIT_DIR from
+# a hook, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_CONFIG_PARAMETERS/_COUNT) would point git at another repository
+KEEP_GIT = {'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_SSH_VARIANT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM',
+            'GIT_CONFIG_NOSYSTEM', 'GIT_EXEC_PATH', 'GIT_SSL_CAINFO', 'GIT_SSL_CAPATH', 'GIT_PROXY_COMMAND'}
+ENV = dict({k: v for k, v in os.environ.items() if not k.startswith('GIT_') or k in KEEP_GIT},
+           GIT_TERMINAL_PROMPT='0', GIT_ASKPASS='', SSH_ASKPASS='', GCM_INTERACTIVE='never', LC_ALL='C',
+           GIT_OPTIONAL_LOCKS='0')
 
 
 class GitError(Exception):
@@ -130,21 +152,27 @@ class OutOfTime(Exception):
     pass
 
 
-def git(repo, *args, ok=(0,), timeout=60, env=ENV):
+def git(repo, *args, ok=(0,), timeout=60, env=ENV, login=False, input=None):
     """A git command in repo, in the check's own process group: the runner's stop reaches it and what it started.
-    It stops at its timeout or at the run's deadline (OutOfTime), whichever comes first."""
+    It stops at its timeout or at the run's deadline (OutOfTime), whichever comes first: TERM, then KILL.
+    login: the user's credential helper may run (the fetch); input: text for its stdin."""
     left = DEADLINE - time.monotonic()
     if left <= 0:
         raise OutOfTime()
+    helper = [] if login else ['-c', 'credential.helper=']
     try:
-        p = subprocess.Popen([*GIT, '-C', repo, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True, env=env)
+        p = subprocess.Popen([*GIT, *helper, '-C', repo, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             stdin=subprocess.DEVNULL if input is None else subprocess.PIPE, text=True, env=env)
     except OSError as e:
         raise GitError(f'git could not start ({e.strerror or e})')
     try:
-        out, err = p.communicate(timeout=min(timeout, left))
+        out, err = p.communicate(input, timeout=min(timeout, left))
     except subprocess.TimeoutExpired:
-        p.kill()
+        p.terminate()                          # git removes its lock files on TERM; never on KILL
+        try:
+            p.wait(timeout=TERM_GRACE)
+        except subprocess.TimeoutExpired:
+            p.kill()
         try:
             p.communicate(timeout=2)
         except subprocess.TimeoutExpired:      # what git started still holds its output: it ends with the check
@@ -167,6 +195,53 @@ def fetch_env(folder):
         return ENV
     code, out = git(folder, 'config', '--get', 'core.sshCommand', ok=(0, 1))
     return ENV if code == 0 and out.strip() else dict(ENV, GIT_SSH_COMMAND='ssh -o BatchMode=yes')
+
+
+def stale_locks(gitdir):
+    """Lock files git left (a killed git, a crash) older than LOCK_STALE_SECONDS: (paths under the git folder,
+    absolute paths, age in seconds of the oldest). A younger one may belong to a git running now."""
+    try:
+        with open(os.path.join(gitdir, 'commondir')) as f:          # a linked worktree: refs are in the common one
+            common = os.path.normpath(os.path.join(gitdir, f.read().strip()))
+    except OSError:
+        common = gitdir
+    found = [os.path.join(gitdir, n) for n in ('index.lock', 'HEAD.lock')]
+    found += [os.path.join(common, n) for n in ('packed-refs.lock', 'config.lock', 'shallow.lock')]
+    for top, _, names in os.walk(os.path.join(common, 'refs')):
+        found += [os.path.join(top, n) for n in names if n.endswith('.lock')]
+    now, old = time.time(), []
+    for p in found:
+        try:
+            age = now - os.lstat(p).st_mtime
+        except OSError:
+            continue
+        if age > LOCK_STALE_SECONDS:
+            old.append((p, age))
+    old.sort()
+    return [os.path.relpath(p, common) for p, _ in old], [p for p, _ in old], max((a for _, a in old), default=0)
+
+
+def filtered(folder, target):
+    """The filter drivers (git-lfs, a decrypting filter) that would write files the fast-forward to target brings:
+    their names, or [] when none would run."""
+    _, out = git(folder, 'config', '-z', '--get-regexp', r'^filter\..+\.(smudge|process)$', ok=(0, 1))
+    drivers = set()
+    for item in out.split('\0'):
+        key, _, value = item.partition('\n')
+        if value.strip():
+            drivers.add(key[len('filter.'):].rpartition('.')[0])
+    if not drivers:
+        return []
+    _, out = git(folder, 'diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv',
+                 '--diff-filter=d', 'HEAD', target)
+    if not out.strip('\0'):
+        return []
+    try:        # the attributes as they will be after the fast-forward (git 2.40+)
+        _, out = git(folder, 'check-attr', '-z', '--stdin', '--source', target, 'filter', input=out)
+    except GitError:
+        return sorted(drivers)          # an older git cannot tell: any of them may run
+    fields = out.split('\0')
+    return sorted({v for v in fields[2::3] if v in drivers})
 
 
 def qp(p):
@@ -194,10 +269,17 @@ def judge(c):
         if os.path.exists(os.path.join(gitdir, name)):
             return say('in-progress', 'warn', f'{what} is under way: nothing else was checked or changed',
                        f'finish or abort it in {qp(path)}')
+    names, locks, age = stale_locks(gitdir)
+    if locks:
+        say('stale-lock', 'warn', f'{plural(len(locks), "git lock file")} left behind, the oldest '
+            f'{plural(int(age // 86400), "day") if age >= 86400 else plural(int(age // 60), "minute")} old '
+            f'({", ".join(names[:3])}{", ..." if len(names) > 3 else ""}): git commands that need '
+            f'{"it" if len(locks) == 1 else "them"} fail until removed',
+            'once no git command runs in it: rm ' + ' '.join(q(p) for p in locks[:3]))
     if FETCH:
         try:
             git(folder, 'fetch', '--quiet', '--prune', '--no-recurse-submodules', '--', remote, timeout=FETCH_TIMEOUT,
-                env=fetch_env(folder))
+                env=fetch_env(folder), login=True)
         except GitError as e:
             try:
                 age = (today - datetime.datetime.fromtimestamp(
@@ -249,10 +331,20 @@ def judge(c):
     why_not = ('it is dirty' if changed else 'it is not on its default branch' if not on_default
                else 'it has commits of its own' if ahead else '')
     if c['fix'] and FIX and not why_not:
+        drivers = filtered(folder, target)
+        if drivers:
+            why_not = (f'the filter {", ".join(drivers)} (a program: git-lfs, a decrypting filter) would write '
+                       'files it brings')
+    if c['fix'] and FIX and not why_not:
         if DEADLINE - time.monotonic() < MERGE_MIN_SECONDS:
             raise OutOfTime()
         try:
             git(folder, 'merge', '--ff-only', '--no-overwrite-ignore', '--quiet', target, timeout=RUN_TIMEOUT)
+        except OutOfTime:
+            return say('fix-stopped', 'warn', f'{where_on}: the fast-forward to {remote}/{default} was stopped '
+                       f'half-way when the run\'s {RUN_TIMEOUT} s ran out: files may be half-updated',
+                       f'look at {g} status; it was clean before, so once nothing in it is yours: {g} reset --hard '
+                       f'{q(remote + "/" + default)} (remove .git/index.lock first if no git runs there)')
         except GitError as e:
             return say('fix-failed', 'warn', f'{where_on}: {behind} commits behind; the fast-forward failed ({e})',
                        f'{g} merge --ff-only --no-overwrite-ignore {q(remote + "/" + default)} by hand and fix why it '
@@ -274,6 +366,7 @@ for c in CHECKOUTS:
     except GitError as e:
         emit('checkouts.unreadable', 'warn', f'git could not read it ({e})', folder, 'look at the checkout by hand')
     except OutOfTime:
-        emit('checkouts.out-of-time', 'warn', f'not checked to the end: the run\'s {RUN_TIMEOUT} s (timeoutSeconds) '
-             'for all git commands were spent', folder, 'raise timeoutSeconds (under the check\'s own '
-             'checks[].timeoutSeconds), lower fetchTimeoutSeconds, or list fewer checkouts')
+        emit('checkouts.out-of-time', 'warn', f'not checked to the end: the run\'s {RUN_TIMEOUT} s for all git '
+             'commands were spent', folder, 'raise timeoutSeconds (the option, and the check\'s own '
+             f'checks[].timeoutSeconds, which caps it at {STOP_MARGIN} s less), lower fetchTimeoutSeconds, or list '
+             'fewer checkouts')

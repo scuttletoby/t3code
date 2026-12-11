@@ -26,12 +26,13 @@ def command(check):
 
 def context(project, check, today, gh, cache_dir='', dry_run=False):
     """The contract's context. cacheDir: a folder the check may keep files in between runs (it makes it; empty when
-    there is none); dryRun: true in `gardener run --dry-run`, when a check writes nothing, its cache neither."""
+    there is none); dryRun: true in `gardener run --dry-run`, when a check writes nothing, its cache neither;
+    timeoutSeconds: the check's own timeout, after which the runner stops it."""
     return {'version': contract.VERSION,
             'project': {'name': project['name'], 'repo': project['repo'],
                         'root': config.expand(project['root']) if project['root'] else ''},
             'check': check['id'], 'options': check['options'], 'fix': check['fix'], 'today': today, 'gh': gh,
-            'cacheDir': cache_dir, 'dryRun': dry_run}
+            'cacheDir': cache_dir, 'dryRun': dry_run, 'timeoutSeconds': check['timeoutSeconds']}
 
 
 def failed(check, text, detail='', fix=''):
