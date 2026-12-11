@@ -496,7 +496,7 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
   // learn) and two agents that grow in full, not all. Only the one job the floor lets in skips the usual
   // use: it then counts as running; without a job floor every asker would get that room. Debts it does
   // not pay come off no reservation. An agent start gets the same room (never the first job's): six idle
-  // agents at a 2 GB learned peak each owed 10 GB and refused every next agent (#1811).
+  // agents at a 2 GB learned peak each owed 10 GB and refused every next agent.
   if (fail === "budget") {
     const firstJob = spec.group === "job" && groupLive === 0 && rule.floors.job > 0;
     const usual = live.map((piece, index) => {
