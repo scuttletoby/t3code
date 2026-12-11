@@ -699,6 +699,20 @@ describe("enforce: ceilings and floors", () => {
     );
   });
 
+  it("an unread agent never settles: it keeps its whole debt where a read one leaves room", () => {
+    // Six writers at a light start owe 6 x 384. Read and run ten minutes, only two of them may
+    // still grow (2 x 384 kept): a light agent fits in the 1200 MB above the margin.
+    const facts = machine({ availableMb: 1639 + 1200 });
+    const read = Array.from({ length: 6 }, () => ({
+      kind: WRITER_KIND,
+      demandMb: LIGHT_MB,
+      runSeconds: CAPACITY_RULE.growthRoom.agentSettledSeconds,
+    }));
+    const unread = read.map(({ kind }) => ({ kind, demandMb: null }));
+    expect(decide({ facts, running: unread })).toMatchObject({ admit: false, reason: "budget" });
+    expect(decide({ facts, running: read })).toMatchObject({ admit: true, reason: "fits" });
+  });
+
   it("a kind lie: a light agent that grew past a light cost counts as a writer", () => {
     // 2 cores: room for no build, so two writers at most.
     const facts = machine({ cpuCores: 2 });
