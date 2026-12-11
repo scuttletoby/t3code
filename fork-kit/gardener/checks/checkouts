@@ -31,6 +31,9 @@ dirty tree, another branch, a detached head or a diverged branch is reported and
 checkout runs (core.hooksPath=/dev/null, for the fetch too), nor its fsmonitor, a credential helper (but for the
 fetch, which may need a login) or submodule recursion. A fast-forward whose incoming files a filter driver would
 write (git-lfs smudge, a decrypting filter: a program that may download) is not made: behind says so, to do by hand.
+Git before 2.40 cannot read the incoming attributes: the checkout's own, as committed (its index, never a locally
+edited skip-worktree file), are used, unless the fast-forward adds, changes or deletes a .gitattributes (then any
+configured filter counts). Any other failure to read them: no fast-forward.
 The merge gets the rest of the run's time, and is not started with less than MERGE_MIN_SECONDS left (out-of-time
 instead); if it is cut all the same, fix-stopped names the checkout.
 
@@ -135,17 +138,25 @@ today = datetime.date.fromisoformat(ctx['today'])
 GIT = ['git', '-c', 'merge.autoStash=false', '-c', 'rebase.autoStash=false', '-c', 'gc.auto=0',
        '-c', 'maintenance.auto=false', '-c', 'core.pager=cat', '-c', 'core.hooksPath=/dev/null',
        '-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false']
-# of the caller's GIT_* only those that say how to reach a remote or which user config to read: the rest (GIT_DIR from
-# a hook, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_CONFIG_PARAMETERS/_COUNT) would point git at another repository
+# of the caller's GIT_* only those that say how to reach a remote, which user config to read, or what git may not do
+# (a protocol limit, no lazy fetch: never lifted here): the rest (GIT_DIR from a hook, GIT_WORK_TREE, GIT_INDEX_FILE,
+# GIT_CONFIG_PARAMETERS/_COUNT) would point git at another repository
 KEEP_GIT = {'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_SSH_VARIANT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM',
-            'GIT_CONFIG_NOSYSTEM', 'GIT_EXEC_PATH', 'GIT_SSL_CAINFO', 'GIT_SSL_CAPATH', 'GIT_PROXY_COMMAND'}
+            'GIT_CONFIG_NOSYSTEM', 'GIT_EXEC_PATH', 'GIT_SSL_CAINFO', 'GIT_SSL_CAPATH', 'GIT_SSL_CERT', 'GIT_SSL_KEY',
+            'GIT_PROXY_COMMAND', 'GIT_PROTOCOL_FROM_USER', 'GIT_NO_LAZY_FETCH'}
 ENV = dict({k: v for k, v in os.environ.items() if not k.startswith('GIT_') or k in KEEP_GIT},
            GIT_TERMINAL_PROMPT='0', GIT_ASKPASS='', SSH_ASKPASS='', GCM_INTERACTIVE='never', LC_ALL='C',
            GIT_OPTIONAL_LOCKS='0')
+# GIT_ALLOW_PROTOCOL replaces git's own protocol rules: kept only as a limit, never to allow ext:: (a remote URL that
+# runs a command), which git refuses unless it is listed there. Nothing left of it allows no protocol at all.
+if 'GIT_ALLOW_PROTOCOL' in os.environ:
+    ENV['GIT_ALLOW_PROTOCOL'] = ':'.join(p for p in os.environ['GIT_ALLOW_PROTOCOL'].split(':') if p != 'ext')
 
 
 class GitError(Exception):
-    pass
+    def __init__(self, text, code=None):
+        super().__init__(text)
+        self.code = code        # git's exit code, when it ran and failed
 
 
 class OutOfTime(Exception):
@@ -159,6 +170,10 @@ def git(repo, *args, ok=(0,), timeout=60, env=ENV, login=False, input=None):
     left = DEADLINE - time.monotonic()
     if left <= 0:
         raise OutOfTime()
+    # An empty credential.helper empties the helper list read so far, and -c is read after every config file, so
+    # the per-URL ones (credential.<url>.helper) are dropped too: git reads them into the same list, in file order.
+    # It does not stop core.askPass (GIT_ASKPASS='' does) nor a helper the caller passes in GIT_CONFIG_PARAMETERS
+    # (dropped with the other GIT_*).
     helper = [] if login else ['-c', 'credential.helper=']
     try:
         p = subprocess.Popen([*GIT, *helper, '-C', repo, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -185,7 +200,7 @@ def git(repo, *args, ok=(0,), timeout=60, env=ENV, login=False, input=None):
     if p.returncode not in ok:
         said = [ln.strip() for ln in (err or out).splitlines() if ln.strip()]
         first = next((ln for ln in said if ln.startswith(('fatal:', 'error:'))), said[-1] if said else '')
-        raise GitError(f'git {args[0]}: {(first or f"exit {p.returncode}")[:200]}')
+        raise GitError(f'git {args[0]}: {(first or f"exit {p.returncode}")[:200]}', p.returncode)
     return p.returncode, out
 
 
@@ -232,14 +247,25 @@ def filtered(folder, target):
             drivers.add(key[len('filter.'):].rpartition('.')[0])
     if not drivers:
         return []
-    _, out = git(folder, 'diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv',
-                 '--diff-filter=d', 'HEAD', target)
-    if not out.strip('\0'):
+    # every path the fast-forward touches, a deleted one too (a deleted .gitattributes changes the attributes)
+    _, out = git(folder, 'diff', '--name-status', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', 'HEAD',
+                 target)
+    fields = out.split('\0')
+    touched = [(st, p) for st, p in zip(fields[0::2], fields[1::2]) if p]
+    paths = ''.join(p + '\0' for st, p in touched if st != 'D')
+    if not paths:
         return []
     try:        # the attributes as they will be after the fast-forward (git 2.40+)
-        _, out = git(folder, 'check-attr', '-z', '--stdin', '--source', target, 'filter', input=out)
-    except GitError:
-        return sorted(drivers)          # an older git cannot tell: any of them may run
+        _, out = git(folder, 'check-attr', '-z', '--stdin', '--source', target, 'filter', input=paths)
+    except GitError as e:
+        if not (e.code == 129 and 'unknown option' in str(e) and 'source' in str(e)):
+            raise       # not an older git: unreadable, no fast-forward
+        # an older git has no --source: the checkout's committed attributes (the index; --cached, so a skip-worktree
+        # .gitattributes edited by hand is not read) are target's when the fast-forward adds, changes or deletes no
+        # .gitattributes; when it does, any of the drivers may run
+        if any(p == '.gitattributes' or p.endswith('/.gitattributes') for _, p in touched):
+            return sorted(drivers)
+        _, out = git(folder, 'check-attr', '-z', '--stdin', '--cached', 'filter', input=paths)
     fields = out.split('\0')
     return sorted({v for v in fields[2::3] if v in drivers})
 
@@ -344,7 +370,8 @@ def judge(c):
             return say('fix-stopped', 'warn', f'{where_on}: the fast-forward to {remote}/{default} was stopped '
                        f'half-way when the run\'s {RUN_TIMEOUT} s ran out: files may be half-updated',
                        f'look at {g} status; it was clean before, so once nothing in it is yours: {g} reset --hard '
-                       f'{q(remote + "/" + default)} (remove .git/index.lock first if no git runs there)')
+                       f'{q(remote + "/" + default)} (first, if no git runs there: rm '
+                       f'{q(os.path.join(gitdir, "index.lock"))})')
         except GitError as e:
             return say('fix-failed', 'warn', f'{where_on}: {behind} commits behind; the fast-forward failed ({e})',
                        f'{g} merge --ff-only --no-overwrite-ignore {q(remote + "/" + default)} by hand and fix why it '

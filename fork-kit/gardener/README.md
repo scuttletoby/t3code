@@ -300,10 +300,12 @@ All report only, and none needs root. Options as in each script's header.
   own; never a reset, rebase, merge commit or stash, so a dirty tree, another branch, a detached head and a rebased
   remote are reported and left as they are, and an ignored local file (a `.env`) the remote starts tracking is never
   overwritten (`checkouts.fast-forwarded` note, `fix-failed` warning). A fast-forward that a filter driver
-  (git-lfs, a decrypting filter) would write files for is left by hand (`behind` says so); one the run's time cuts
-  half-way is `fix-stopped`, naming the checkout. Running twice
-  is safe: the second run fetches again and finds only what is left. `where` is the checkout folder, a machine path,
-  so the issue only counts them.
+  (git-lfs, a decrypting filter) would write files for is left by hand (`behind` says so; git before 2.40 judges by
+  the checkout's committed attributes, never a hand edit hidden by skip-worktree, and by any configured filter when
+  the update adds, changes or deletes a `.gitattributes`; any other failure to read them is `unreadable`, not
+  fast-forwarded); one the run's time cuts half-way is `fix-stopped`, naming the checkout and its `index.lock`.
+  A caller's `GIT_ALLOW_PROTOCOL` stays a limit, without `ext`. Running twice is safe: the second run fetches again
+  and finds only what is left. `where` is the checkout folder, a machine path, so the issue only counts them.
 - **reservations**: the memory reservations of the [heavy](../heavy/README.md) kit's `t3-capacity` gate
   (`~/.config/t3-capacity/reserve.d`, or `reserveDir`), read by the kit itself (`t3-capacity --reservations`, so
   the rules are the gate's own; `command`, default the kit's
