@@ -29,7 +29,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
     "batchNudge":     {"enabled": true, "afterTurns": 3, "tailBytes": 1048576,
                        "readOnlyTools": ["Read", "Grep", "Glob", "LS", "NotebookRead"],
                        "readOnlyCommands": ["cat", "head", "tail", "sed", "grep", "ls", ...]},
-    "overseerGuard":  {"logOnly": false, "callCapSeconds": 30, "turnBudgetSeconds": 120, "turnWallSeconds": 600,
+    "overseerGuard":  {"logOnly": true, "callCapSeconds": 30, "turnBudgetSeconds": 120, "turnWallSeconds": 600,
                        "passTools": [], "editDirs": ["~/.local/state/example-orch"],
                        "refuseCommands": [{"match": "guest-run\\b", "why": "runs a VM guest script"}],
                        "stateDir": "~/.local/state/overseer-guard"},
@@ -306,7 +306,7 @@ SPEC = {
         'testMb': (int, 768, _positive),
     },
     'overseerGuard': {
-        'logOnly': (bool, False, None),
+        'logOnly': (bool, True, None),      # true unless the file says false: a bad key only logs
         'callCapSeconds': (int, 30, _positive),
         'turnBudgetSeconds': (int, 120, _positive),
         'turnWallSeconds': (int, 600, _positive),

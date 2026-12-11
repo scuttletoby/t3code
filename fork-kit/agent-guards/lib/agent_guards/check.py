@@ -118,8 +118,8 @@ def cases(tmp, sid):
         ('bg-guard', 'Stop', 'stop with none', {'hook_event_name': 'Stop', 'session_id': sid}, 'passed', 'idle'),
         ('agent-slots', 'Stop', 'a session it does not watch', {'hook_event_name': 'Stop', 'session_id': sid},
          'passed', None),
-        # run as an overseer session (run() sets the marker): a build is refused (only logged with logOnly), a short
-        # command runs
+        # run as an overseer session (run() sets the marker): a build is refused with "logOnly": false (only logged
+        # by default), a short command runs
         ('overseer-guard', 'PreToolUse', 'an overseer\'s build', bash('vp run build'),
          'passed' if config.load('overseerGuard')[0]['logOnly'] else 'refused', None),
         ('overseer-guard', 'PreToolUse', 'an overseer\'s short command',

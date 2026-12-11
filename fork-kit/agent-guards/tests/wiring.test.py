@@ -191,6 +191,32 @@ class Entries(unittest.TestCase):
                         self.assertNotEqual(r.returncode, 2)
                     self.stand_in(hook)
 
+    def test_the_overseer_guard_fails_open(self):
+        """#1525 review: overseer-guard limits an overseer's turn; it is not a security guard. A missing python3, a
+        crash or Claude Code's timeout must not refuse every call (replies, delegate_task and send_to_user too), so
+        none of its entries blocks: no "onFailure": "block", no exit 2 of its own."""
+        entries = [(e, h) for e, xs in wiring.hooks(self.bin, sys.executable).items() for x in xs for h in x['hooks']
+                   if '/overseer-guard;' in h['command']]
+        self.assertEqual(sorted(e for e, _h in entries),
+                         ['PostToolUse', 'PostToolUseFailure', 'PreToolUse', 'Stop', 'UserPromptSubmit'])
+        for event, h in entries:
+            with self.subTest(event):
+                self.assertNotIn('onFailure', h)
+                self.assertNotIn('exit 2', h['command'])
+                self.assertFalse(wiring.closed('overseer-guard', event))
+        pre = next(h['command'] for e, h in entries if e == 'PreToolUse')
+        for name, text in {'crash': 'raise SystemExit(3)', 'traceback': 'raise RuntimeError("broken")',
+                           'cut half-way': 'import json\ndef main(:\n'}.items():
+            with self.subTest(name):
+                self.stand_in('overseer-guard', text)
+                r = self.sh('overseer-guard', BASH, pre)
+                self.assertNotEqual(r.returncode, 2, r.stderr)
+        self.stand_in('overseer-guard')
+        for python in ('/nonexistent/python3', ''):
+            with self.subTest(python=python):
+                r = self.sh('overseer-guard', BASH, wiring.command('overseer-guard', self.bin, python, 'PreToolUse'))
+                self.assertNotEqual(r.returncode, 2, r.stderr)
+
     def test_a_hook_killed_by_a_timeout_refuses_only_the_closed_one(self):
         """Killed by a signal on its own (the machine ran out of memory, say), the closed entry still refuses.
         Claude Code's own timeout is the entry's "onFailure" (test_the_closed_hook_blocks_on_a_timeout)."""

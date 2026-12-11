@@ -11,7 +11,9 @@ first checks that the hook file is there, so a missing hook fails the way its ki
   leak-guard             fails CLOSED the same way: a personal detail posted to a public repo cannot be taken
                          back (an edit keeps its history).
   overseer-guard         runs only in a session T3 marked an overseer (GATES: every other session exits at once);
-                         there its PreToolUse entry fails CLOSED and its other entries fail open.
+                         there it fails OPEN like the hooks below: it limits an overseer's turn, it is not a
+                         security guard, and refusing every call (replies and delegate_task too) because python3 is
+                         gone, the guard crashed or it timed out would stop the overseer altogether.
   capacity-pipe-guard,   fail OPEN: exit 1, which Claude Code shows as a hook error and then runs the call. These
   memory-index-guard,    guard mistakes, not attacks; refusing every call because a helper is gone would stop all
   bg-guard, agent-slots, work on the machine.
@@ -46,9 +48,9 @@ DROP_IN = f'{MANAGED_DIR}/managed-settings.d/{DROP_IN_NAME}'
 HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'memory-index-guard', 'bg-guard', 'agent-slots',
          'facts-hook', 'poll-loop-guard', 'read-size-guard', 'batch-nudge',
          'leak-guard', 'rule-guard', 'overseer-guard')
-CLOSED = {'actions-disable-guard', 'leak-guard', 'overseer-guard'}   # a missing or failed hook refuses
-# overseer-guard runs only in a session marked an overseer (T3's server sets the variable), and refuses only before a
-# tool call: its other events fail open, so a broken guard never blocks the owner's message
+CLOSED = {'actions-disable-guard', 'leak-guard'}   # a missing or failed hook refuses
+# overseer-guard runs only in a session marked an overseer (T3's server sets the variable); its entries fail open. The
+# third item is the event a gated CLOSED hook would fail closed on (closed()); none does today
 GATES = {'overseer-guard': ('T3CODE_THREAD_ROLE', 'overseer', 'PreToolUse')}
 FAST = 'agent-guards-fast'                       # the fast path (bin/agent-guards-fast), linked beside the hooks
 FAST_HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'leak-guard', 'memory-index-guard',
@@ -65,7 +67,7 @@ WHAT_IS_LOST = {
     'batch-nudge': 'hook skipped, no batching hint',
     'leak-guard': 'every Bash and Monitor command and GitHub post tool call is refused until it is back',
     'rule-guard': 'hook skipped, the written-rule patterns are NOT checked',
-    'overseer-guard': 'every tool call of an overseer session is refused until it is back',
+    'overseer-guard': 'hook skipped, an overseer\'s turn is NOT limited',
 }
 # (event, matcher or None, [(hook, timeout)]): one settings entry each, in this order
 ENTRIES = (
@@ -78,7 +80,7 @@ ENTRIES = (
     ('PreToolUse', POST_TOOLS_MATCHER, [('leak-guard', 10)]),   # the fork's GitHub post tools (MCP)
     ('PreToolUse', 'Bash|Monitor|Read|Grep', [('rule-guard', 10)]),   # Read, Grep: secretRead (#870)
     ('PreToolUse', CREATE_ISSUE_MATCHER, [('rule-guard', 10)]),   # issueDuplicates (#1769)
-    ('PreToolUse', None, [('overseer-guard', 10)]),   # closed: 10 s, as the other closed hooks
+    ('PreToolUse', None, [('overseer-guard', 10)]),   # open: a failure or timeout lets the call run
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('memory-index-guard', 5)]),
     ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [('batch-nudge', 5)]),
     ('PostToolUse', None, [('overseer-guard', 5)]),

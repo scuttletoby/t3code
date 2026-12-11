@@ -5,7 +5,7 @@ before a tool call) is tested in wiring.test.py.
 
   python3 -I -B fork-kit/agent-guards/tests/overseer.test.py
 """
-import json, os, runpy, shutil, subprocess, sys, tempfile, time, unittest
+import fcntl, json, os, runpy, shutil, subprocess, sys, tempfile, time, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
@@ -29,6 +29,8 @@ def post(ms, prompt=PROMPT, tool='Read', **tool_input):
 
 
 SHORT = {'timeout': 1000}
+DROP, DIR = object(), object()                          # settings: leave this key out of the machine file
+NO_SESSION = {'session_id': None}
 BUDGET_SPENT = [post(130_000)]          # 130 s of the 120 s budget
 STOP = {'hook_event_name': 'Stop', 'session_id': SID, 'prompt_id': PROMPT}
 # many quick calls: 1 s of tool time, and the turn began 700 s ago
@@ -38,8 +40,10 @@ PY_EDIT = "python3 - <<'EOF'\np = 'src/a.ts'\ns = open(p).read()\nopen(p, 'w').w
 HEREDOC = "cat > {own}/STATE.md <<'EOF'\nwait for the merge\nsu note: vp test run\nEOF"
 # (name, events before, the call, its answer: passed | refused | rewritten, what the answer says, options)
 #   options: marker (default True), machine ('garbled': a file that does not parse), nolib (a copy without the kit's
-#   lib), state (the turn file's text), stateDir ('file': a path that is a file), settings (more overseerGuard keys),
-#   logged (what the last line of the guard's log says it did)
+#   lib), state (the turn file's text, or DIR: a folder), stateDir ('file': a path that is a file), settings (more
+#   overseerGuard keys; logOnly is false unless a row sets it, DROP leaves it out), held (the turn state's lock is held
+#   by another process during the call), logged (what the last line of the guard's log says it did), logged_once (and
+#   no other line of the log says that)
 # {repo} is a checkout with src/a.ts, {own} (editDirs) a folder of another one, {out} a folder in none
 ROWS = [
     ('no marker: not an overseer', [], bash('vp run build'), 'passed', '', {'marker': False}),
@@ -101,8 +105,31 @@ ROWS = [
      {}),
     ('a turn idle for 10 minutes starts afresh', [], pre('Read', file_path='/repo/a.ts'), 'passed', '',
      {'state': json.dumps({'prompt': PROMPT, 'spentMs': 999_000, 'at': 1})}),
-    ('an empty turn state: spent', [], pre('Read', file_path='/repo/a.ts'), 'refused', "cannot read this turn's time",
-     {'state': ''}),
+    # 5: a garbled, empty or older state starts a fresh turn (fail open), and says so in the log
+    ('an empty turn state: a fresh turn', [], pre('Read', file_path='/repo/a.ts'), 'passed', '',
+     {'state': '', 'logged': 'reset'}),
+    ('a turn state that is not JSON: a fresh turn', [], pre('Read', file_path='/repo/a.ts'), 'passed', '',
+     {'state': '{"prompt": "prompt-1", "spe', 'logged': 'reset'}),
+    ('a turn state without spentMs: a fresh turn', [], pre('Read', file_path='/repo/a.ts'), 'passed', '',
+     {'state': json.dumps({'prompt': PROMPT, 'at': time.time()}), 'logged': 'reset'}),
+    ("an older kit's locked state: its turn is not locked", [], pre('Read', file_path='/repo/a.ts'), 'passed', '',
+     {'state': json.dumps({'prompt': PROMPT, 'spentMs': 0, 'locked': True, 'at': time.time()})}),
+    ('a garbled turn state still counts the calls after it', [post(130_000)], pre('Read', file_path='/repo/a.ts'),
+     'refused', 'over the overseer budget of 120 s', {'state': ''}),
+    # 6: a turn state that is a folder: no turn limits, logged once in the turn
+    ('a turn state that is a folder: no limits, logged once', [pre('Read', file_path='/repo/a.ts')],
+     pre('Read', file_path='/repo/a.ts'), 'passed', '', {'state': DIR, 'logged_once': 'no-limit'}),
+    # 3: the state lock is waited on LOCK_WAIT_SECONDS at most, well under the entry's 10 s timeout
+    ('a turn state lock held by another call: no limits, no hang', [], pre('Read', file_path='/repo/a.ts'), 'passed',
+     '', {'held': True, 'logged': 'no-limit'}),
+    # 3: the guard's own error lets the call run, and is logged
+    ("the guard's own error: the call runs", [], pre('Edit', file_path='{own}/a\u0000b'), 'passed', '',
+     {'logged': 'error'}),
+    # 7: events without a session id do not share one turn state
+    ('no session id: no shared turn', [dict(post(130_000), **NO_SESSION)],
+     dict(pre('Read', file_path='/repo/a.ts'), **NO_SESSION), 'passed', '', {}),
+    ('no session id: the other rules stand', [], dict(bash('vp run build', **SHORT), **NO_SESSION), 'refused',
+     'builds or tests', {}),
     ('an empty turn state, then a new prompt', [pre('Read', file_path='/repo/a.ts')],
      pre('Read', prompt='prompt-2', file_path='/repo/a.ts'), 'passed', '', {'state': ''}),
     ('a state folder it cannot use does not lock it', [], pre('Read', file_path='/repo/a.ts'), 'passed', '',
@@ -111,10 +138,18 @@ ROWS = [
      'builds or tests', {'stateDir': 'file'}),
     ('a garbled machine file: built-in defaults, not locked', [], pre('Read', file_path='/repo/a.ts'), 'passed', '',
      {'machine': 'garbled'}),
-    ('a garbled machine file: the defaults still refuse', [], bash('vp run build', **SHORT), 'refused',
-     'builds or tests', {'machine': 'garbled'}),
-    ('a lib that cannot load: a read', [], pre('Read', file_path='/repo/a.ts'), 'refused', 'until the kit is fixed',
-     {'nolib': True}),
+    # 1: every fallback is log-only; only an explicit "logOnly": false refuses
+    ('a garbled machine file: log-only, a build runs and is logged', [], bash('vp run build', **SHORT), 'passed', '',
+     {'machine': 'garbled', 'logged': 'refuse'}),
+    ('a lib that cannot load: log-only, a build runs and is logged', [], bash('vp run build', **SHORT), 'passed', '',
+     {'nolib': True, 'logged': 'refuse'}),
+    ('a lib that cannot load: a read', [], pre('Read', file_path='/repo/a.ts'), 'passed', '', {'nolib': True}),
+    ('no logOnly key: log-only, a build runs and is logged', [], bash('vp run build', **SHORT), 'passed', '',
+     {'settings': {'logOnly': DROP}, 'logged': 'refuse'}),
+    ('logOnly "false" as text: a bad key, log-only', [], bash('vp run build', **SHORT), 'passed', '',
+     {'settings': {'logOnly': 'false'}, 'logged': 'refuse'}),
+    ('logOnly false: a build is refused', [], bash('vp run build', **SHORT), 'refused', 'builds or tests',
+     {'settings': {'logOnly': False}}),
     ('a lib that cannot load: delegate', [], pre('mcp__t3-code__delegate_task', task='x'), 'passed', '',
      {'nolib': True}),
     ('a bad pass list: the built-in one stands', BUDGET_SPENT, pre('mcp__t3-code__send_to_user', message='x'),
@@ -157,6 +192,18 @@ ROWS = [
     ('log-only: nothing is cut, a call that ran over is logged', [post(40_000, tool='Bash', command='git log')],
      bash('git log'), 'passed', '', {'settings': {'logOnly': True}, 'logged': 'cut'}),
     ('a refusal is logged too', [], bash('vp run build', **SHORT), 'refused', 'builds or tests', {'logged': 'refuse'}),
+    # 2: a locked overseer still writes its own notes, briefs and queue files, so it can hand the work on
+    ('past the budget: a Write into editDirs', BUDGET_SPENT, pre('Write', file_path='{own}/notes.md', content='x'),
+     'passed', '', {}),
+    ('past the budget: an Edit of a queue file in editDirs', BUDGET_SPENT,
+     pre('Edit', file_path='{own}/queue/w-1.json', old_string='a', new_string='b'), 'passed', '', {}),
+    ('past the budget: a Write outside editDirs', BUDGET_SPENT, pre('Write', file_path='{out}/notes.md', content='x'),
+     'refused', 'over the overseer budget of 120 s', {}),
+    # 4: pass tools by their exact names: another MCP server's tool of the same name does not pass a locked turn
+    *((f"past the budget: another server's {t}", BUDGET_SPENT, pre(f'mcp__other__{t}', run_in_background=True),
+       'refused', 'over the overseer budget of 120 s', {}) for t in ('send_to_user', 'delegate_task', 'Agent', 'Task',
+                                                                     'ToolSearch', 'wait_for')),
+    ("another server's Task is not a sub-agent", [], pre('mcp__other__Task'), 'passed', '', {}),
 ]
 # what a locked overseer needs to reply, hand work on and end its turn
 ROWS += [(f'past the budget: {tool}', BUDGET_SPENT, pre(tool, **more), 'passed', '', {}) for tool, more in (
@@ -170,7 +217,7 @@ class Table(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix='overseer-guard-')
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def run_row(self, before, call, opts):
+    def run_row(self, before, call, opts):  # noqa: C901 - one row's whole set-up
         tmp = tempfile.mkdtemp(dir=self.tmp)
         own, state, home, repo, out = (os.path.join(tmp, d) for d in ('ops/own', 'state', 'home', 'repo', 'out'))
         for d in (own, home, out, os.path.join(tmp, 'ops', '.git'), os.path.join(repo, 'src')):
@@ -181,14 +228,19 @@ class Table(unittest.TestCase):
             open(state, 'w').close()
         else:
             os.makedirs(state)
+        logs = state
+        if opts.get('machine') == 'garbled' or opts.get('nolib'):    # the built-in stateDir, under HOME
+            logs = os.path.join(home, '.local', 'state', 'overseer-guard')
         if opts.get('machine') == 'garbled':
             machine = fx.machine_file(tmp, text='{"version": 1, "agent-guards": ')
         else:
-            machine = fx.own_machine(tmp, {'overseerGuard': {
-                'stateDir': state, 'editDirs': [own],
-                'refuseCommands': [{'match': r'guest-run\b', 'why': 'runs a VM guest script'}],
-                **opts.get('settings', {})}})
-        if 'state' in opts:
+            section = {'logOnly': False, 'stateDir': state, 'editDirs': [own],
+                       'refuseCommands': [{'match': r'guest-run\b', 'why': 'runs a VM guest script'}],
+                       **opts.get('settings', {})}
+            machine = fx.own_machine(tmp, {'overseerGuard': {k: v for k, v in section.items() if v is not DROP}})
+        if opts.get('state') is DIR:
+            os.makedirs(os.path.join(state, SID + '.json'))
+        elif 'state' in opts:
             with open(os.path.join(state, SID + '.json'), 'w') as f:
                 f.write(opts['state'])
         hook = None
@@ -200,10 +252,11 @@ class Table(unittest.TestCase):
         if opts.get('marker', True):
             env['T3CODE_THREAD_ROLE'] = 'overseer'
         def run(event):
+            # 8 s: under the settings entry's 10 s timeout, past which Claude Code would let the call run unchecked
             if hook:     # as installed without its lib: the test runner would put the kit's lib on the path
                 return subprocess.run([sys.executable, '-I', '-B', hook], input=json.dumps(event), capture_output=True,
-                                      text=True, timeout=60, env=env)
-            return fx.run_hook('overseer-guard', event, machine, env=env)
+                                      text=True, timeout=8, env=env)
+            return fx.run_hook('overseer-guard', event, machine, env=env, timeout=8)
 
         def real(event):
             text = json.dumps(event)
@@ -216,11 +269,18 @@ class Table(unittest.TestCase):
             if event['hook_event_name'] != 'PreToolUse':
                 self.assertEqual(r.returncode, 0, r.stderr)
         call = real(call)
+        if opts.get('held'):     # another call of the session holds the turn state's lock (and never lets go)
+            lock = open(os.path.join(state, SID + '.json.lock'), 'a')
+            self.addCleanup(lock.close)
+            fcntl.flock(lock, fcntl.LOCK_EX)
         r = run(call)
-        if 'logged' in opts:
-            with open(os.path.join(state, 'log.jsonl')) as f:
-                line = json.loads(f.readlines()[-1])
-            self.assertEqual((line['what'], line['session']), (opts['logged'], SID))
+        if 'logged' in opts or 'logged_once' in opts:
+            with open(os.path.join(logs, 'log.jsonl')) as f:
+                lines = [json.loads(x) for x in f]
+            want = opts.get('logged') or opts['logged_once']
+            self.assertEqual((lines[-1]['what'], lines[-1]['session']), (want, call.get('session_id')), lines)
+            if 'logged_once' in opts:
+                self.assertEqual([x['what'] for x in lines].count(want), 1, lines)
         return r, call
 
     def test_rows(self):

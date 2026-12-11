@@ -10,8 +10,9 @@ at once without it, so other sessions pay one `[` test. A sub-agent's calls (age
 PreToolUse, in this order (every refusal says what to do instead: delegate it to a child or a sub-orchestrator):
   foreground   an Agent/Task call without run_in_background: true
   locked       past turnBudgetSeconds of tool time or turnWallSeconds since the turn began (many quick calls cost
-               little tool time, and still hold the owner's messages), a garbled turn state, or a lib that cannot
-               load: only the pass tools (PASS_TOOLS: reply, delegate, queue, watch, stop, ToolSearch to load them)
+               little tool time, and still hold the owner's messages): only the pass tools (PASS_TOOLS and
+               T3_PASS_TOOLS: reply, delegate, queue, watch, stop, ToolSearch to load them; by their exact names) and
+               a Write/Edit into editDirs (its notes, briefs and queue files, so it can hand the work on)
   waits        tools that hold the call (WaitForMcpServers, preview_wait_for, playtest)
   transcript   a Read, Grep, Glob or LS of agent transcripts (a .claude* folder, its projects/ except a project's
                memory/, sub-agent files), or a command that names them
@@ -34,30 +35,36 @@ the time a question waits for a person (PERSON_TOOLS) is not counted. The turn i
 UserPromptSubmit, Stop (the turn ended, so a wake that kept its prompt id is a new one), or no tool call for
 IDLE_RESET_SECONDS starts a new one.
 
-Settings (machine file, overseerGuard): logOnly false (true: nothing is refused or cut; each call that would be is
-written to the log), callCapSeconds 30, turnBudgetSeconds 120, turnWallSeconds 600, passTools [] (more tool names that
-pass; an MCP tool matches by its name after the server), editDirs [], refuseCommands [] ({"match": regex at the start
-of a command's own words, "why": text}), stateDir ~/.local/state/overseer-guard (one turn state per session, written
-under a lock; states idle for PRUNE_DAYS are removed; and log.jsonl, its older half log.jsonl.1).
-A bad key or machine file keeps that key's built-in default (the strict one) and names the problem, as every hook
-does. Nothing locks a session for good: the pass tools always pass, a garbled turn state locks its own turn only, and
-a stateDir that cannot be used costs the turn limits, not the other rules. A lib that cannot load, or the guard's own
-error, leaves only the pass tools (fails closed). Tests: fork-kit/agent-guards/tests/overseer.test.py
+Settings (machine file, overseerGuard): logOnly true (nothing is refused or cut; each call that would be is written
+to the log; only an explicit false refuses), callCapSeconds 30, turnBudgetSeconds 120, turnWallSeconds 600, passTools
+[] (more tool names that pass: the exact name, or a T3 tool's name after its server), editDirs [], refuseCommands []
+({"match": regex at the start of a command's own words, "why": text}), stateDir ~/.local/state/overseer-guard (one turn
+state per session, written under a lock held LOCK_WAIT_SECONDS at most; states idle for PRUNE_DAYS are removed; and
+log.jsonl, its older half log.jsonl.1).
+A bad key or machine file keeps that key's built-in default and names the problem, as every hook does; logOnly's
+default is true, so a bad logOnly, a machine file that does not parse or a lib that cannot load only log. This is a
+turn-budget guard, not a security one: it fails OPEN. Its settings entry lets the call run when it is missing, fails
+or times out; its own error lets the call run and is logged; a garbled, empty or older turn state starts a fresh
+turn (logged); a stateDir or state file that cannot be used, a lock held too long, or an event without a session id
+costs the turn limits, not the other rules (logged once per turn). Tests: fork-kit/agent-guards/tests/overseer.test.py
 """
 import fcntl, json, os, re, sys, time
 
 NAME = 'overseer-guard'
 ROLE_ENV, ROLE = 'T3CODE_THREAD_ROLE', 'overseer'
 # the tools that pass when a turn is locked, whatever the machine file says: each returns at once, and is how an
-# overseer replies, delegates, queues, watches or stops work. ToolSearch: T3's tools are deferred in Claude Code, so
-# without it a locked session could not load the others
-PASS_TOOLS = ('send_to_user', 'needs_you_step', 'AskUserQuestion', 't3_submit_output',
-              'delegate_task', 'Agent', 'Task', 'SendMessage', 't3_thread_send', 't3_thread_launch', 'create_threads',
-              'lens_start', 'lens_arm', 'lane_start', 'lane_stop', 't3_queue', 'schedule_task',
-              'wait_for', 'wait_cancel', 'watch_pull_request', 'unwatch_pull_request',
-              'task_cancel', 'TaskStop', 'handoff_now', 'role_pass', 'ToolSearch')
+# overseer replies, delegates, queues, watches or stops work. Matched by the exact name: Claude Code's own tools
+# (PASS_TOOLS), and T3's MCP tools under T3's server name (T3_PREFIX + T3_PASS_TOOLS), never another server's tool of
+# the same name. ToolSearch: T3's tools are deferred in Claude Code, so without it a locked session could not load them
+T3_PREFIX = 'mcp__t3-code__'
+PASS_TOOLS = ('AskUserQuestion', 'Agent', 'Task', 'SendMessage', 'TaskStop', 'ToolSearch')
+T3_PASS_TOOLS = ('send_to_user', 'needs_you_step', 't3_submit_output', 'delegate_task', 't3_thread_send',
+                 't3_thread_launch', 'create_threads', 'lens_start', 'lens_arm', 'lane_start', 'lane_stop', 't3_queue',
+                 'schedule_task', 'wait_for', 'wait_cancel', 'watch_pull_request', 'unwatch_pull_request',
+                 'task_cancel', 'handoff_now', 'role_pass')
 PERSON_TOOLS = ('AskUserQuestion', 'request_secret')   # their time is a person's, not the overseer's
-DEFAULTS = {'logOnly': False, 'callCapSeconds': 30, 'turnBudgetSeconds': 120, 'turnWallSeconds': 600, 'passTools': [],
+LOCK_WAIT_SECONDS = 2        # the turn state's lock, waited for at most this long (the entry's timeout is 5 or 10 s)
+DEFAULTS = {'logOnly': True, 'callCapSeconds': 30, 'turnBudgetSeconds': 120, 'turnWallSeconds': 600, 'passTools': [],
             'editDirs': [], 'refuseCommands': [], 'stateDir': '~/.local/state/overseer-guard'}
 INSTEAD = 'Delegate this to a child or a sub-orchestrator (delegate_task, or a background Agent), or queue it.'
 AGENT_TOOLS = ('Agent', 'Task')
@@ -129,7 +136,7 @@ def _settings():
         c['stateDir'] = config.expand(c['stateDir'])
         c['editDirs'] = [config.expand(d) for d in c['editDirs']]
         return c, problem, config
-    except BaseException as e:   # noqa: BLE001 - the guard works (locked) without its config
+    except BaseException as e:   # noqa: BLE001 - the guard works (log-only, the default) without its config
         return dict(DEFAULTS, stateDir=os.path.expanduser(DEFAULTS['stateDir'])), \
             f'cannot load the kit\'s config code ({type(e).__name__}: {e})', None
 
@@ -146,9 +153,12 @@ def refusal(event, settings, locked):
     background = ti.get('run_in_background') in (True, 'true')
     if tool in AGENT_TOOLS and not background:
         return 'a foreground sub-agent holds this overseer\'s turn. Start it with run_in_background: true.'
-    if locked and not passes(tool, (*PASS_TOOLS, *settings['passTools'])):
+    own_edit = tool in EDIT_TOOLS and isinstance(ti.get(EDIT_TOOLS[tool]), str) \
+        and inside(ti[EDIT_TOOLS[tool]], settings['editDirs'])
+    if locked and not own_edit and not passes(tool, (*PASS_TOOLS, *settings['passTools']),
+                                              (*T3_PASS_TOOLS, *settings['passTools'])):
         return locked
-    if passes(tool, WAIT_TOOLS):
+    if isinstance(tool, str) and any(tool == n or tool.endswith('__' + n) for n in WAIT_TOOLS):
         return 'this tool waits on other work, which holds an overseer\'s turn.'
     texts = [ti.get(k) for k in PATH_KEYS.get(tool, ()) if isinstance(ti.get(k), str)]
     if tool in ('Grep', 'Glob') and not isinstance(ti.get('path'), str):
@@ -182,8 +192,10 @@ def own_folders(dirs):
             'a repo or a kit.')
 
 
-def passes(tool, names):
-    return isinstance(tool, str) and any(tool == n or tool.endswith('__' + n) for n in names)
+def passes(tool, names, t3_names=()):
+    """True for a tool named exactly one of `names`, or T3's MCP tool named one of `t3_names` (any other MCP server's
+    tool of that name does not pass)."""
+    return isinstance(tool, str) and (tool in names or tool.startswith(T3_PREFIX) and tool[len(T3_PREFIX):] in t3_names)
 
 
 def transcript(text):
@@ -568,11 +580,14 @@ def _prune(folder, keep):
 
 def turn(settings, event, add_ms=0, new=False, person=False):
     """(tool time, time since it began) of the turn in ms, after adding a call of `add_ms` that just ended (`person`:
-    it waited for a person, so neither time counts it); None when this turn's state is garbled (it counts as spent).
-    Raises OSError when the state cannot be kept. A missing file, another prompt's, or one idle for
-    IDLE_RESET_SECONDS starts at 0. Parallel calls count once: only the time after the last counted end is added. A
-    garbled file is replaced by a locked state of this prompt, so the next turn starts afresh."""
+    it waited for a person, so neither time counts it). Raises OSError when the state cannot be kept (TimeoutError:
+    its lock is held past LOCK_WAIT_SECONDS) or the event has no session id. A missing file, another prompt's, one
+    idle for IDLE_RESET_SECONDS, or a garbled one (empty, not JSON, no spentMs: logged) starts at 0 (fails open).
+    Parallel calls count once: only the time after the last counted end is added. The state is written to a
+    temporary file and renamed, so a run stopped half-way leaves the old state or the new one."""
     path, now = state_path(settings, event), time.time()
+    if path is None:
+        raise OSError('the hook event has no session id, so its turn cannot be kept')
     prompt = event.get('prompt_id')
 
     def write(**state):
@@ -587,7 +602,15 @@ def turn(settings, event, add_ms=0, new=False, person=False):
 
     os.makedirs(settings['stateDir'], mode=0o700, exist_ok=True)
     with open(path + '.lock', 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f'its lock was held past {LOCK_WAIT_SECONDS} s') from None
+                time.sleep(0.02)
         try:
             with open(path, encoding='utf-8') as f:
                 read = json.load(f)
@@ -596,15 +619,13 @@ def turn(settings, event, add_ms=0, new=False, person=False):
         except FileNotFoundError:
             read = {}
             _prune(settings['stateDir'], {os.path.basename(path), os.path.basename(path) + '.lock', LOG, LOG + '.1'})
-        except (OSError, ValueError):
+        except ValueError as e:      # empty, not JSON or UTF-8, no spentMs: a fresh turn (a directory: OSError, raised)
             read = {}
-            if not new:
-                write(spentMs=0, locked=True)
-                return None
+            log(settings, event, 'reset', f'the turn state {path} cannot be read ({type(e).__name__}: {e}); a fresh '
+                'turn starts')
+        # an older kit's {"locked": true} (a garbled state it locked) is ignored: its time counts as any other
         same = bool(read) and not new and (prompt is None or read.get('prompt') == prompt) \
             and now - number('at', 0) < IDLE_RESET_SECONDS
-        if same and read.get('locked'):
-            return None
         call = add_ms / 1000
         spent = number('spentMs', 0) if same else 0
         busy = number('busyUntil', 0) if same else 0
@@ -620,8 +641,12 @@ def turn(settings, event, add_ms=0, new=False, person=False):
 
 
 def state_path(settings, event):
-    sid = re.sub(r'[^A-Za-z0-9_-]', '_', str(event.get('session_id') or 'none'))[:128]
-    return os.path.join(settings['stateDir'], sid + '.json')
+    """The session's turn state, or None for an event without a session id (no turn is kept: two sessions would
+    share one file)."""
+    sid = event.get('session_id')
+    if not isinstance(sid, str) or not sid.strip():
+        return None
+    return os.path.join(settings['stateDir'], re.sub(r'[^A-Za-z0-9_-]', '_', sid)[:128] + '.json')
 
 
 def log(settings, event, what_, why):
@@ -651,10 +676,11 @@ def after(settings, event):
         ms = int(ms) if isinstance(ms, (int, float)) and ms > 0 else 0
         if settings['logOnly'] and event.get('tool_name') == 'Bash' and ms > settings['callCapSeconds'] * 1000:
             log(settings, event, 'cut', f'ran {ms // 1000} s, over the cap of {settings["callCapSeconds"]} s')
-        turn(settings, event, ms, person=passes(event.get('tool_name'), PERSON_TOOLS))
-    elif name == 'UserPromptSubmit':
+        if state_path(settings, event):
+            turn(settings, event, ms, person=passes(event.get('tool_name'), PERSON_TOOLS, PERSON_TOOLS))
+    elif name == 'UserPromptSubmit' and state_path(settings, event):
         turn(settings, event, new=True)
-    elif name == 'Stop' and os.path.exists(state_path(settings, event)):
+    elif name == 'Stop' and state_path(settings, event) and os.path.isfile(state_path(settings, event)):
         os.unlink(state_path(settings, event))
 
 
@@ -690,34 +716,36 @@ def main(argv=None):
         if notice:
             print(json.dumps(notice))
         return 0
+    def say(text):
+        nonlocal notice
+        notice = dict(notice or {}, systemMessage=' '.join(x for x in ((notice or {}).get('systemMessage'), text) if x))
+
     try:
-        only = 'only reply, delegate, queue and watch tools pass'
+        only = 'only reply, delegate, queue and watch tools (and writes into editDirs) pass'
         until = 'until this turn ends. End it: the next message or task notification starts a new one.'
         locked = None
-        if config is None:
-            locked = (f'the overseer guard cannot load its config code ({problem}): {only} until the kit is fixed. '
-                      'Tell the owner, and delegate the fix.')
-        else:
-            try:
-                times = turn(settings, event)
-            except OSError as e:     # no turn limits then; the other rules stand, so this never locks a session
-                times = (0, 0)
-                text = (f'{NAME}: {settings["stateDir"]} cannot be used ({type(e).__name__}: {e}), so this turn has no '
-                        'time limit. Tell the owner, and delegate the fix.')
-                if config.first_notice(text, event):
-                    notice = dict(notice or {}, systemMessage=' '.join(
-                        x for x in ((notice or {}).get('systemMessage'), text) if x))
-            if times is None:
-                locked = (f'the overseer guard cannot read this turn\'s time ({settings["stateDir"]}): {only} {until}')
-            elif times[0] >= settings['turnBudgetSeconds'] * 1000:
-                locked = (f'this turn has spent {times[0] // 1000} s in tools, over the overseer budget of '
-                          f'{settings["turnBudgetSeconds"]} s: {only} {until}')
-            elif times[1] >= settings['turnWallSeconds'] * 1000:
-                locked = (f'this turn began {times[1] // 1000} s ago, over the overseer limit of '
-                          f'{settings["turnWallSeconds"]} s, and messages wait behind it: {only} {until}')
+        try:
+            times = turn(settings, event)
+        except OSError as e:     # no turn limits then; the other rules stand, so this never locks a session
+            times = (0, 0)
+            text = (f'{NAME}: this turn\'s state in {settings["stateDir"]} cannot be kept ({type(e).__name__}: {e}), '
+                    'so it has no time limit. Tell the owner, and delegate the fix.')
+            # once per turn (a marker per session and prompt), in the log and in the session
+            if config is None or config.first_notice(f'{text} [turn {event.get("prompt_id")}]', event):
+                log(settings, event, 'no-limit', text)
+                say(text)
+        if times[0] >= settings['turnBudgetSeconds'] * 1000:
+            locked = (f'this turn has spent {times[0] // 1000} s in tools, over the overseer budget of '
+                      f'{settings["turnBudgetSeconds"]} s: {only} {until}')
+        elif times[1] >= settings['turnWallSeconds'] * 1000:
+            locked = (f'this turn began {times[1] // 1000} s ago, over the overseer limit of '
+                      f'{settings["turnWallSeconds"]} s, and messages wait behind it: {only} {until}')
         found = refusal(event, settings, locked)
-    except BaseException as e:   # noqa: BLE001 - fail closed: only the pass tools
-        found = None if passes(event.get('tool_name'), PASS_TOOLS) else f'the guard failed ({type(e).__name__}: {e}).'
+    except BaseException as e:   # noqa: BLE001 - fail open: a turn-budget guard never stops a session by its own bug
+        found = None
+        text = f'{NAME}: the guard failed ({type(e).__name__}: {e}), so this call runs unchecked. Tell the owner.'
+        log(settings, event, 'error', text)
+        say(text)
     if isinstance(found, str):
         log(settings, event, 'refuse', found)
     if settings['logOnly']:
