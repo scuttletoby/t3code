@@ -1,0 +1,158 @@
+// Fork (remote child look, fork issue 1599): the lineage row for a task delegated to a linked
+// machine, rendered whole. Each test names the question it answers. Mocks as upstream's
+// ThreadRelationshipsControl.browser.test.tsx, whose own file the fork does not change.
+import "~/index.css";
+import {
+  EnvironmentId,
+  NodeId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import { expect, it, vi } from "vite-plus/test";
+
+const state = vi.hoisted(() => ({
+  projection: null as unknown,
+  phases: new Map<string, string>(),
+  providers: new Map<unknown, ReadonlyArray<unknown>>(),
+}));
+
+vi.mock(import("../../../state/query"), async (original) => ({
+  ...(await original()),
+  useEnvironmentQuery: (() => ({ data: null, isSuccess: false, isPending: false })) as never,
+}));
+vi.mock(import("@effect/atom-react"), async (original) => ({
+  ...(await original()),
+  useAtomValue: (() => false) as never,
+}));
+vi.mock(import("../../../state/entities"), () => ({
+  useReopenedRemoteTasks: () => new Set(),
+  useQuietThreadShell: (() => null) as never,
+  useQuietThreadProjection: ((ref: unknown) =>
+    ref === null ? null : { projection: state.projection }) as never,
+  useThreadRelationshipShells: (() =>
+    state.projection === null ? [] : [(state.projection as { thread: unknown }).thread]) as never,
+  useProjects: (() => []) as never,
+  useHiddenThreadKeys: (() => new Set()) as never,
+  useAnyEnvironmentHiding: (() => false) as never,
+}));
+vi.mock(import("../../../state/environments"), () => ({
+  useEnvironments: (() => []) as never,
+  usePrimaryEnvironment: (() => null) as never,
+  useEnvironment: ((id: string | null) => {
+    const phase = id === null ? undefined : state.phases.get(id);
+    return phase === undefined ? null : { label: "Linked machine", connection: { phase } };
+  }) as never,
+  useEnvironmentProviders: (() => state.providers) as never,
+}));
+vi.mock(import("../../../state/peerLinks"), () => ({
+  peerLinkEnvironment: { readThread: {} } as never,
+  useLinkedEnvironments: (() => new Map()) as never,
+}));
+vi.mock(import("../../../lib/archivedThreadsState"), () => ({
+  useArchivedThreadSnapshots: (() => ({ snapshots: [] })) as never,
+}));
+
+import { render } from "../../../../test/render";
+import { makeThreadProjectionFixture } from "../../../test-fixtures";
+import { ThreadRelationshipsPanel } from "../../chat/ThreadRelationshipsControl";
+
+const here = EnvironmentId.make("local");
+const there = EnvironmentId.make("linked");
+
+function remoteTask(
+  title: string,
+  instanceId: string,
+  projection: ReturnType<typeof makeThreadProjectionFixture>,
+) {
+  return {
+    id: NodeId.make(`task-${instanceId}`),
+    threadId: projection.thread.id,
+    runId: null,
+    parentNodeId: NodeId.make("parent"),
+    origin: "app_owned",
+    createdBy: "agent",
+    driver: "remote",
+    providerInstanceId: ProviderInstanceId.make(instanceId),
+    providerThreadId: null,
+    childThreadId: null,
+    nativeTaskRef: null,
+    prompt: "Work there",
+    title,
+    model: null,
+    status: "running",
+    result: null,
+    startedAt: null,
+    completedAt: null,
+    updatedAt: projection.thread.updatedAt,
+    remoteChild: {
+      environmentId: there,
+      threadId: ThreadId.make(`there-${instanceId}`),
+      label: "Rig",
+    },
+  };
+}
+
+it("a child on an unreachable machine keeps its icon from the task record, never a local instance's, and is marked offline", async () => {
+  const projection = makeThreadProjectionFixture();
+  state.phases = new Map([[there, "offline"]]);
+  // This machine has an instance named "work" too, on another driver than the one there.
+  state.providers = new Map([
+    [
+      here,
+      [
+        {
+          instanceId: ProviderInstanceId.make("work"),
+          driver: ProviderDriverKind.make("codex"),
+        } as unknown as ServerProvider,
+      ],
+    ],
+  ]);
+  state.projection = {
+    ...projection,
+    subagents: [
+      remoteTask("Default instance task", "claudeAgent", projection),
+      remoteTask("Named instance task", "work", projection),
+    ],
+  };
+  await using screen = await render(
+    <ThreadRelationshipsPanel
+      environmentId={here}
+      threadId={projection.thread.id}
+      showLineage
+      showSideChats
+    />,
+  );
+  const row = async (name: string) => {
+    const button = screen.getByRole("button", { name: new RegExp(name) });
+    await expect.element(button).toBeVisible();
+    return button.element().closest("li")!;
+  };
+  const known = await row("Default instance task");
+  expect(known.querySelector("svg")).not.toBeNull();
+  expect(known.querySelector(".lucide-bot")).toBeNull();
+  expect(known.querySelector('[data-testid="fork-remote-child-offline"]')).not.toBeNull();
+  // Its id names an instance there; this machine's "work" (codex) must not lend its icon.
+  const named = await row("Named instance task");
+  expect(named.querySelector(".lucide-bot")).not.toBeNull();
+  expect(named.querySelector('[data-testid="fork-remote-child-offline"]')).not.toBeNull();
+
+  // The machine comes back: the mark clears.
+  state.phases = new Map([[there, "connected"]]);
+  await screen.rerender(
+    <ThreadRelationshipsPanel
+      environmentId={here}
+      threadId={projection.thread.id}
+      showLineage
+      showSideChats
+    />,
+  );
+  await vi.waitFor(async () =>
+    expect(
+      (await row("Default instance task")).querySelector(
+        '[data-testid="fork-remote-child-offline"]',
+      ),
+    ).toBeNull(),
+  );
+});

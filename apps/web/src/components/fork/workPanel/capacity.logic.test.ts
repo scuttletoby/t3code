@@ -9,6 +9,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   capacityLine,
   type FleetMachine,
+  fleetMachineStatus,
   machineAnswerOf,
   machineCapacity,
   REASON_FAILED,
@@ -54,6 +55,19 @@ describe("machineCapacity", () => {
       expect(part.used).toBeUndefined();
     }
     expect(capacityLine(view)).toEqual({ text: "capacity unknown", unknownReason: reason });
+  });
+});
+
+describe("fleetMachineStatus", () => {
+  const answered = { kind: "answered", answer: answer({ used: 1, total: 4 }) } as const;
+  it("a machine on its first connect (page load) is waiting, not offline; one known unreachable is offline", () => {
+    for (const phase of ["connecting", "available", undefined] as const) {
+      expect(fleetMachineStatus(phase, () => answered)).toEqual({ kind: "pending" });
+    }
+    for (const phase of ["offline", "reconnecting", "error", "unsupported"] as const) {
+      expect(fleetMachineStatus(phase, () => answered)).toEqual({ kind: "unreachable" });
+    }
+    expect(fleetMachineStatus("connected", () => answered)).toBe(answered);
   });
 });
 

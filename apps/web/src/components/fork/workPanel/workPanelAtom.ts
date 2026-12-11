@@ -9,7 +9,7 @@ import { Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../../../connection/runtime";
 import { environmentPresentations } from "../../../state/presentation";
-import { type FleetMachine, machineAnswerOf } from "./capacity.logic";
+import { type FleetMachine, fleetMachineStatus, machineAnswerOf } from "./capacity.logic";
 
 const WORK_PANEL_REFRESH_MS = 60_000;
 
@@ -23,7 +23,8 @@ const forkWorkPanelAtom = createEnvironmentRpcQueryAtomFamily(connectionAtomRunt
 
 /**
  * Every machine the client knows, with its capacity and slot filler queue read (`fork.workPanel`
- * without a thread). A machine that is not connected is not asked.
+ * without a thread). A machine that is not connected is not asked; it reads offline only once it
+ * is known unreachable, and waiting while it still connects.
  */
 export const forkFleetAtom = Atom.make((get): ReadonlyArray<FleetMachine> => {
   const machines: Array<FleetMachine> = [];
@@ -31,10 +32,9 @@ export const forkFleetAtom = Atom.make((get): ReadonlyArray<FleetMachine> => {
     machines.push({
       environmentId,
       label: presentation.entry.target.label,
-      status:
-        presentation.connection.phase !== "connected"
-          ? { kind: "unreachable" }
-          : machineAnswerOf(get(forkWorkPanelAtom({ environmentId, input: {} }))),
+      status: fleetMachineStatus(presentation.connection.phase, () =>
+        machineAnswerOf(get(forkWorkPanelAtom({ environmentId, input: {} }))),
+      ),
     });
   }
   return machines;
