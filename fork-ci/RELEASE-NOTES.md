@@ -92,8 +92,10 @@ set it.
 
 Before it posts or edits the report comment, the step reads the pull request and checks that the run's `head` is still
 its head. A run for an older head (a manual re-run of an old run, a run whose head a push replaced while it ran) writes
-only its job summary and logs "comment left alone"; the newer head's run writes the comment. A pull request that cannot
-be read leaves the comment alone too, with a warning. The `head` input must be the full SHA (the default is).
+only its job summary and warns "comment left alone"; the newer head's run writes the comment. A pull request that cannot
+be read, or an empty head on either side, leaves the comment alone too. Each of these warns (`::warning::`), naming
+why, so a `head` input that is a short SHA or the merge commit, which never gets a comment, shows. The `head` input
+must be the full SHA of the pull request's head (the default is).
 
 ### fleet-route: `upstream_sync` is refused together with `"private": true` (#1626)
 
@@ -102,7 +104,9 @@ every push run with "cannot be told". The config check now says so.
 
 **Upgrade:** a private repository whose fleet config has an `upstream_sync` block drops it before the move (a private
 repository has no anonymous sync check to make). Otherwise the route step and the dispatcher stop on the config error,
-and the run's jobs take the caller's fallback label ([fleet-route README](actions/fleet-route/README.md), step 3).
+and the run's jobs take the caller's fallback label ([fleet-route README](actions/fleet-route/README.md), step 3):
+if your step 3 names a self-hosted label (the README example used to), drop the block before moving the pin, or those
+pushes, the upstream sync's code included, run self-hosted.
 
 ### root-cause: a new action for bug-fix pull request bodies (#864)
 

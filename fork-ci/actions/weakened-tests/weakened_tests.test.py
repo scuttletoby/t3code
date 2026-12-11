@@ -4,6 +4,7 @@ a fake `gh` that records each call.
 Run: python3 fork-ci/actions/weakened-tests/weakened_tests.test.py
 """
 import json, os, re, shutil, stat, subprocess, sys, tempfile, unittest, unittest.mock
+from types import SimpleNamespace
 
 import yaml
 
@@ -623,6 +624,18 @@ class Comment(unittest.TestCase):
         c.run(new, gh)
         self.assertEqual(gh.writes(), [])   # cannot tell whether `new` is current: no edit
         self.assertIn('::warning::weakened-tests: comment left alone', c.log)
+        for name, head, pr_head, why in (   # the head cannot be told, or is not one a run gets a comment for
+                ('both heads empty', '', None, 'cannot be told'),
+                ('a short SHA', new[:12], new, 'short SHA'),
+                ('a commit that is not the head (the merge commit)', old, new, 'merge commit')):
+            with self.subTest(name):
+                gh, log = FakeGh(comments=[{'id': 3, 'login': BOT, 'body': MARK + '\nold list'}]), []
+                pr = {'body': ''} if pr_head is None else {'body': '', 'head': {'sha': pr_head}}
+                wt.comment(gh, SimpleNamespace(head=head, repo='o/r', pr='7', comment_author=BOT), pr,
+                           MARK + '\nnew list', False, log.append)
+                self.assertEqual(gh.writes(), [])
+                self.assertIn('::warning::weakened-tests: comment left alone', '\n'.join(log))
+                self.assertIn(why, '\n'.join(log))
 
     def test_nothing_found_and_no_comment_yet_posts_nothing(self):
         r = Repo(self)

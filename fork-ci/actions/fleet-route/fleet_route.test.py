@@ -268,8 +268,9 @@ class Action(unittest.TestCase):
         """The README's runs-on expression, evaluated with the action's real outputs (lens #55 correctness, major 1;
         lens #53 correctness, major 2): a route that passed for this attempt gives its labels; one that passed for an
         earlier attempt (a re-run of failed jobs) gives `fallback`, never a dispatcher label (whose runner is made for
-        one attempt); a failed route gives the always-on pool only to a push or a pull_request whose head is this
-        repository, and every other event goes GitHub-hosted."""
+        one attempt); a failed route gives the step-3 label (GitHub-hosted in the README, so a config that fails to load
+        never sends a run self-hosted) only to a push or a pull_request whose head is this repository, and every other
+        event goes to `ubuntu-latest`."""
         expression = usage_runs_on()
         repo = self.cfg['repository']
         fork = 'someone/example-app'
@@ -304,7 +305,7 @@ class Action(unittest.TestCase):
                                            'event': event}})
                             flat = labels if isinstance(labels, list) else [labels]
                             if result == 'failure':
-                                self.assertEqual(labels, ['self-hosted', 'example-build'] if ours else 'ubuntu-latest')
+                                self.assertEqual(labels, ['ubuntu-24.04'] if ours else 'ubuntu-latest')
                             elif attempt == '1':
                                 self.assertEqual(labels, json.loads(got['runners'])['plugins'])
                             else:

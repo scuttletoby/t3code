@@ -388,16 +388,26 @@ def comment(gh, a, pull, text, quiet, out):
     """Posts or edits the report comment, only when --head is the pull request's current head (#1447). A run for an
     older head (a re-run of an old run, a run whose head a push replaced while it ran) leaves the comment alone, so an
     older head's report never replaces a newer one; its report is its job summary. The newer head's run writes the
-    comment (the caller's concurrency group starts it after this run ends). A pull request that cannot be read leaves
-    the comment alone too: whether this head is current cannot be told."""
+    comment (the caller's concurrency group starts it after this run ends). A pull request that cannot be read, or an
+    empty head on either side, leaves the comment alone too: whether this head is current cannot be told. Each case
+    warns: a `head` input that is a short SHA or the merge commit would otherwise never get a comment, unseen."""
     if pull is None:
         out('::warning::weakened-tests: comment left alone: the pull request could not be read, so whether this '
             'run\'s head is its current head cannot be told')
         return
-    now = str((pull.get('head') or {}).get('sha') or '')
-    if now.lower() != a.head.strip().lower():
-        out(f'weakened-tests: comment left alone: head {escape(a.head[:12])} is not the pull request\'s current head '
-            f'{escape(now[:12]) or "(none)"}, so this report is stale (the job summary has it)')
+    now = str((pull.get('head') or {}).get('sha') or '').strip().lower()
+    head = a.head.strip().lower()
+    if not now or not head:
+        out('::warning::weakened-tests: comment left alone: '
+            + ('the pull request has no head' if not now else 'this run has no head')
+            + ', so whether this run\'s head is its current head cannot be told')
+        return
+    if now != head:
+        why = ('a short SHA: pass the full SHA' if len(head) < len(now) and now.startswith(head) else
+               'a run for an older head (its report is stale), or a `head` input that is not the pull request\'s '
+               'head SHA (such as github.sha, the merge commit, on pull_request), which never gets a comment')
+        out(f'::warning::weakened-tests: comment left alone (the job summary has the report): head '
+            f'{escape(a.head[:12])} is not the pull request\'s current head {escape(now[:12])}: {escape(why)}')
         return
     try:
         out(f'weakened-tests: comment {publish(gh, a.repo, a.pr, text, a.comment_author, quiet)}')
