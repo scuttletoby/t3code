@@ -647,6 +647,7 @@
         "fork-ci/actions/pinned/**",
         "fork-ci/actions/pr-queue/**",
         "fork-ci/actions/test-select/**",
+        "fork-kit/*/sbin/*-install",
         "fork-kit/adopt/**",
         "fork-kit/agent-guards/**",
         "fork-kit/desk/**",
