@@ -447,7 +447,8 @@ class Case(unittest.TestCase):
         pid (1 when not given), 'uid': its user id, or its four (real, effective, saved, file system) in
         /proc/<pid>/status (no status when not given: the owner of /proc/<pid>, the test's user, counts), 'gid': its
         group id or its four (the test's group when not given), 'cap': its permitted capabilities (`CapPrm:`, 0 when
-        not given), 'status': False (a status file that cannot be read)}}."""
+        not given), 'status': False (a status file that cannot be read), 'cgroup': its cgroup (no cgroup file when not
+        given)}}."""
         if os.path.isdir(self.path('proc')):
             for d in os.listdir(self.path('proc')):
                 if os.path.isdir(self.path('proc', d, 'fd')) and not os.path.islink(self.path('proc', d, 'fd')):
@@ -477,6 +478,8 @@ class Case(unittest.TestCase):
                 f.write(''.join(f'7f00-7f01 r--p 00000000 08:01 {i + 5}    {m}\n' for i, m in enumerate(p.get('maps', []))))
             if 'comm' in p:
                 self.file(os.path.join(d, 'comm'), p['comm'] + '\n')
+            if 'cgroup' in p:
+                self.file(os.path.join(d, 'cgroup'), f"0::{p['cgroup']}\n")
             if 'start' in p or 'parent' in p:
                 ticks = round((p.get('start', boot) - boot) * os.sysconf('SC_CLK_TCK'))
                 self.file(os.path.join(d, 'stat'), f'{pid} ({p.get("comm", "x")}) S {p.get("parent", 1)} {pid} {pid} 0 -1 4194560 '

@@ -615,6 +615,9 @@ def _remove_own(partial):
 # other hidden process of the user is judged by its nearest readable ancestor (_judged_by); one with none keeps
 # every session ("could not read"). Compared with /proc/<pid>/comm.
 HIDDEN_OK = ('systemd', '(sd-pam)', 'gpg-agent', 'ssh-agent', 'scdaemon', 'keyboxd', 'gnome-keyring-d')
+# A hidden process a system service runs (Proc.system_service: a unit root installed, whose cgroup holds no readable
+# process of the user) is that service's, like a root daemon's helper: the tunnel an `ssh` client in a system unit
+# with User= keeps open hides itself, and no agent starts in a system service's cgroup.
 # Root daemons whose helper handed to the user (Proc.forked_by_root) runs only the daemon's own code and opens no
 # agent's files: sshd's session process (`sshd: <user>`; `sshd-session` from OpenSSH 9.8). Such a helper is that
 # daemon's, like the root processes whose open files the cleaner never sees. Another root service's session child
@@ -663,19 +666,35 @@ def session_alive(cfg, facts, path, look):
         processes = facts.processes()
     except Unreadable as ex:
         return Refusal('could not read', f'the process list ({ex})')
+    newest = max(look.newest if look is not None else 0.0, said or 0.0)
+    refusal = _processes_refusal(processes, path, sid, project, newest)
+    # A hidden process may only be starting or ending: one look again after a pause, for all of them at once
+    # (read_processes). Then whatever it shows is asked again from the start, a process that started in the pause too.
+    if refusal is not None and refusal.code == 'could not read' and processes.look_again():
+        refusal = _processes_refusal(processes, path, sid, project, newest)
+    return refusal
+
+
+def _hidden_unread(processes):
+    """The user's hidden processes nothing can be said of: not a helper that hides on purpose (HIDDEN_OK), not a root
+    daemon's helper (ROOT_HELPERS), not a system service's (Proc.system_service), and without a readable ancestor."""
+    return [p for p in processes.own if p.hidden and p.name not in HIDDEN_OK
+            and not (p.forked_by_root and p.name in ROOT_HELPERS) and p.system_service is None
+            and _judged_by(p, processes.own) is None]
+
+
+def _processes_refusal(processes, path, sid, project, newest):
+    """session_alive's questions to the process list: a refusal, or None."""
     if processes.uses(path):
         return Refusal('session alive', 'a process works in it, has a file or folder in it open, or names its path')
     if processes.names(sid):
         return Refusal('session alive', 'a process names its id (command line or environment)')
     # A hidden process with a readable ancestor is that ancestor's: the ancestor's command line, environment, working
     # folder and open files were asked above and are asked below, like every other process.
-    unread = [p for p in processes.own if p.hidden and p.name not in HIDDEN_OK
-              and not (p.forked_by_root and p.name in ROOT_HELPERS)
-              and _judged_by(p, processes.own) is None]
+    unread = _hidden_unread(processes)
     if unread:
         return Refusal('could not read', f'process {unread[0].pid} ({unread[0].name or "?"}) of this user does not '
                                          'show its open files or environment')
-    newest = max(look.newest if look is not None else 0.0, said or 0.0)
     for p in processes.own:
         for where in sorted(p.paths):
             if where.endswith(DELETED):

@@ -294,9 +294,18 @@ class Refusals(Case):
         path = self.session(files={'scratchpad/notes.md': REPORT, 'scratchpad/clone/yarn.lock': ''})
         self.assertDeletes(self.plan(self.scfg()), path)                   # deeper: a clone's own, not the session's
 
-    def live(self, processes):
+    def live(self, processes, again=None, pauses=None):
+        """Facts readers with a fake /proc of `processes` (and the cleaner itself, pid 100). `again`: what /proc holds
+        after the pause before the second look (the same when not given; `100: None` leaves the cleaner out); `pauses`
+        gets each pause asked for."""
         root = self.fake_proc({100: {'cwd': '/'}, **processes})
-        return {'processes': lambda: self.c.facts.read_processes(root, 100)}
+
+        def sleep(seconds):
+            if pauses is not None:
+                pauses.append(seconds)
+            if again is not None:
+                self.fake_proc({pid: p for pid, p in {100: {'cwd': '/'}, **again}.items() if p is not None})
+        return {'processes': lambda: self.c.facts.read_processes(root, 100, sleep=sleep)}
 
     def test_a_process_with_a_handle_or_its_folder_in_it_keeps_it(self):
         path = self.session()
@@ -393,6 +402,103 @@ class Refusals(Case):
                     self.assertDeletes(plan, path)
                 else:
                     self.assertKept(plan, path, code)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root reads every process')
+    def test_a_hidden_process_is_read_again_after_one_pause(self):
+        """#1784: a process read as hidden once may only be starting or ending. After one pause for all of them it
+        is read again: ended, it blocks nothing; readable, it is judged by what it shows; still hidden, it keeps."""
+        path = self.session()
+        cfg = self.scfg()
+        started = self.now - 20 * DAY
+        node = {'comm': 'node', 'hidden': True, 'start': started, 'cmdline': ['node']}
+        shown = {'comm': 'node', 'start': started, 'cmdline': ['node']}
+        on_other = os.path.join(self.scratch, PROJECT, OTHER, 'tasks')
+        cases = (
+            ('hidden then ended', {}, None),
+            ('hidden then readable, elsewhere', {200: shown}, None),
+            # (the guard read the list before the second look: the second look's answer is "session alive")
+            ('hidden then readable and using the folder', {200: {**shown, 'cwd': os.path.join(path, 'scratchpad')}},
+             'session alive'),
+            ('still hidden', {200: node}, 'could not read'),
+            # another process under the pid: judged by its own read (its own start time: it began after this
+            # session was left, so working in another session of the project says nothing of this one)
+            ('pid reused by a new process', {200: {**shown, 'start': self.now, 'fd': [on_other]}}, None),
+            ('pid reused by a new hidden process', {200: {**node, 'start': self.now}}, 'could not read'),
+            # the first read had this one's start: the same process, now readable, works there since before
+            ('the same process, readable', {200: {**shown, 'fd': [on_other]}}, 'session alive'),
+            # a process that started in the pause is read too
+            ('a new process uses the folder', {300: {'cmdline': ['/opt/agent/bin/claude'], 'start': self.now,
+                                                     'cwd': os.path.join(path, 'scratchpad')}}, 'session alive'),
+            # a second list without the cleaner itself is no list: the first answer stands
+            ('the second list does not show the cleaner', {100: None}, 'could not read'),
+        )
+        for name, again, code in cases:
+            with self.subTest(case=name):
+                pauses = []
+                plan = self.plan(cfg, **self.live({200: node}, again, pauses))
+                self.assertEqual(pauses, [self.c.facts.HIDDEN_PAUSE])
+                if code is None:
+                    self.assertDeletes(plan, path)
+                else:
+                    self.assertKept(plan, path, code)
+        # One pause for all hidden processes and every folder of the check, not one each.
+        second = self.session(sid=OTHER)
+        pauses = []
+        plan = self.plan(cfg, **self.live({200: node, 201: {**node, 'comm': 'python3'}}, {}, pauses))
+        self.assertEqual(pauses, [self.c.facts.HIDDEN_PAUSE])
+        self.assertDeletes(plan, path)
+        self.assertDeletes(plan, second)
+        # Still hidden: both folders stay, and the second look is still taken once.
+        pauses = []
+        plan = self.plan(cfg, **self.live({200: node, 201: {**node, 'comm': 'python3'}}, None, pauses))
+        self.assertEqual(pauses, [self.c.facts.HIDDEN_PAUSE])
+        self.assertKept(plan, path, 'could not read')
+        self.assertKept(plan, second, 'could not read')
+        # Nothing hidden: no pause.
+        pauses = []
+        self.assertDeletes(self.plan(cfg, **self.live({200: shown}, None, pauses)), path)
+        self.assertEqual(pauses, [])
+
+    @unittest.skipIf(os.geteuid() == 0, 'root reads every process')
+    def test_a_hidden_process_of_a_system_service_is_the_services(self):
+        """A hidden process a system service runs (an `ssh` tunnel in a unit with User=) is that service's: no
+        agent starts in a system service's cgroup. Only a unit root installed, and only when no readable process of
+        the user shares its cgroup (an agent runner set up as a system service)."""
+        path = self.session()
+        cfg = self.scfg()
+        units = self.mkdir('units')
+        for name in ('tunnel.service', 'runner.service', 'tunnel@.service'):
+            self.file(os.path.join(units, name), '[Service]\n')
+        tunnel = {'comm': 'ssh', 'hidden': True, 'parent': 1, 'cmdline': ['/usr/bin/ssh', '-N', 'host'],
+                  'cgroup': '/system.slice/tunnel.service'}
+        user = f'/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice'
+        cases = (
+            ('a system service', {200: tunnel}, None),
+            ('in a slice of its own', {200: {**tunnel, 'cgroup': '/system.slice/net.slice/tunnel.service'}}, None),
+            ('a template unit', {200: {**tunnel, 'cgroup': '/system.slice/tunnel@one.service'}}, None),
+            ('what it shows still counts', {200: {**tunnel, 'cmdline': ['ssh', '-o', f'ControlPath={path}/sock']}},
+             'in use'),
+            ('a transient unit (systemd-run)', {200: {**tunnel, 'cgroup': '/system.slice/run-u7.service'}},
+             'could not read'),
+            ('a readable process of the user in it', {200: {**tunnel, 'cgroup': '/system.slice/runner.service'},
+                                                      300: {'comm': 'node', 'cmdline': ['node', 'server.js'],
+                                                            'cgroup': '/system.slice/runner.service'}}, 'could not read'),
+            ('a user service', {200: {**tunnel, 'cgroup': f'{user}/tunnel.service'}}, 'could not read'),
+            # (a name that is installed: only the main cgroup counts, not one a service made below its own)
+            ('a sub-cgroup of a service', {200: {**tunnel, 'cgroup': '/system.slice/runner.service/tunnel.service'}},
+             'could not read'),
+            ('a service of another slice', {200: {**tunnel, 'cgroup': '/machine.slice/tunnel.service'}},
+             'could not read'),
+            ('no cgroup known', {200: {k: v for k, v in tunnel.items() if k != 'cgroup'}}, 'could not read'),
+        )
+        with mock.patch.object(self.c.facts, 'SYSTEM_UNIT_DIRS', (units,)):
+            for name, processes, code in cases:
+                with self.subTest(case=name):
+                    plan = self.plan(cfg, **self.live(processes))
+                    if code is None:
+                        self.assertDeletes(plan, path)
+                    else:
+                        self.assertKept(plan, path, code)
 
     @unittest.skipIf(os.geteuid() == 0, 'root reads every process')
     def test_a_root_parent_whose_status_cannot_be_read_is_no_root_parent(self):
@@ -866,6 +972,8 @@ class Machine(Case):
 
 
 ANCESTOR = 'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'
+AGAIN = 'test_a_hidden_process_is_read_again_after_one_pause'
+SERVICE = 'test_a_hidden_process_of_a_system_service_is_the_services'
 MUTATIONS = {
     'session alive': ('rules', 'if processes.names(sid):', 'if False:', Refusals, 'test_a_live_session_is_kept_by_its_command_line'),
     'session alive: whole words': ('facts', 'return word in self.words', 'return any(word in w for w in self.words)',
@@ -886,8 +994,8 @@ MUTATIONS = {
     'session alive: a process\'s own open files': ('facts', '            paths.add(target)           # an open file\n            one.paths.add(target)',
                                                   '            paths.add(target)           # an open file', Refusals,
                                                   'test_a_session_cleared_into_a_new_id_is_kept_by_its_process'),
-    'session alive: when a process started': ('facts', 'one.start, one.parent = _stat(base, boot)',
-                                              'one.start, one.parent = None, _stat(base, boot)[1]',
+    'session alive: when a process started': ('facts', 'one.start, one.parent = _stat(base, self.boot)',
+                                              'one.start, one.parent = None, _stat(base, self.boot)[1]',
                                               Refusals, 'test_a_session_cleared_into_a_new_id_is_kept_by_its_process'),
     'could not read: a hidden process of the user': ('rules', "    if unread:\n        return Refusal('could not read'",
                                                      "    if False:\n        return Refusal('could not read'",
@@ -898,7 +1006,27 @@ MUTATIONS = {
                                           'fds = []', Refusals, 'test_a_process_of_the_user_that_cannot_be_read_keeps_it'),
     'could not read: a hidden process is its readable ancestor\'s': ('rules', 'and _judged_by(p, processes.own) is None]', ']',
                                                                     Refusals, 'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'),
-    'root helper': ('rules', 'and not (p.forked_by_root and p.name in ROOT_HELPERS)\n', '\n', Refusals,
+    'second look': ('rules', "refusal.code == 'could not read' and processes.look_again():",
+                    "refusal.code == 'could not read' and False:", Refusals, AGAIN),
+    'second look: once for all': ('facts', '        again, self.again = self.again, None\n',
+                                  '        again = self.again\n', Refusals, AGAIN),
+    'second look: a process that started in the pause': ('facts', 'if int(pid) in hidden or pid not in first:',
+                                                          'if int(pid) in hidden:', Refusals, AGAIN),
+    'second look: the list shows the cleaner': ('facts', '        if str(me) not in now:\n', '        if False:\n',
+                                                Refusals, AGAIN),
+    'second look: an ended one blocks nothing': ('facts', 'reading.own = [one for one in reading.own if one.pid not in hidden]',
+                                                 'reading.own = list(reading.own)', Refusals, AGAIN),
+    'system service': ('rules', 'and p.system_service is None\n', '\n', Refusals, SERVICE),
+    'system service: installed by root': ('facts', 'and one.cgroup not in readable and _installed_unit(unit) else',
+                                          'and one.cgroup not in readable else', Refusals, SERVICE),
+    'system service: no readable process of the user in it': ('facts', 'unit if unit and one.cgroup not in readable and',
+                                                              'unit if unit and', Refusals, SERVICE),
+    'system service: only the system slice': ('facts', "parts[1] != 'system.slice'", 'False', Refusals, SERVICE),
+    'system service: its main cgroup only': ('facts', "if any(not part.endswith('.slice') for part in parts[2:-1]):",
+                                             'if False:', Refusals, SERVICE),
+    'system service: a template unit': ('facts', "([name.split('@', 1)[0] + '@.service'] if '@' in name else [])", '[]',
+                                        Refusals, SERVICE),
+    'root helper': ('rules', 'and not (p.forked_by_root and p.name in ROOT_HELPERS) and', 'and', Refusals,
         ANCESTOR),
     'root helper, only known daemons': ('rules', 'p.forked_by_root and p.name in ROOT_HELPERS', 'p.forked_by_root',
         Refusals, ANCESTOR),
@@ -916,8 +1044,8 @@ MUTATIONS = {
     'root helper, a parent status unread': ('facts', '    except OSError:\n        return {}',
         "    except OSError:\n        return {'Uid': ['0'] * 4}", Refusals,
         'test_a_root_parent_whose_status_cannot_be_read_is_no_root_parent'),
-    'could not read: the parent from stat': ('facts', 'one.start, one.parent = _stat(base, boot)',
-                                             'one.start, one.parent = _stat(base, boot)[0], None',
+    'could not read: the parent from stat': ('facts', 'one.start, one.parent = _stat(base, self.boot)',
+                                             'one.start, one.parent = _stat(base, self.boot)[0], None',
                                              Refusals, 'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'),
     'could not read: the walk goes past a hidden parent': ('rules', '        pid = q.parent\n    return None', '        return None\n    return None',
                                                            Refusals, 'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'),

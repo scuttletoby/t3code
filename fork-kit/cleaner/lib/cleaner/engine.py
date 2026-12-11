@@ -49,6 +49,20 @@ UNREAD = ('could not read', 'half deleted')     # kept codes that make the exit 
 UNREAD_NAMED = 20
 
 
+class Budget:
+    """How long a run may go on starting deletes (`fork-cleaner daily`: daily.RUN_SECONDS, below the unit's
+    TimeoutStartSec). Once `seconds` have passed on `clock` since it was made, the run starts no new delete: the one
+    in progress ends, then the totals, the report and the status are written. `left`: the deletes it did not start
+    (0 when it did not stop early); `deleted`: the deletes it finished."""
+
+    def __init__(self, seconds, clock=time.monotonic):
+        self.seconds, self.clock = seconds, clock
+        self.end, self.left, self.deleted = clock() + seconds, 0, 0
+
+    def over(self):
+        return self.clock() >= self.end
+
+
 class Busy(Exception):
     """Another run holds the lock."""
 
@@ -239,11 +253,16 @@ def half_deleted(cfg, entries, facts=None):
 
 
 # --- deleting -----------------------------------------------------------------------------------------------------
-def delete_all(cfg, facts, items, really, out, log=None, journal=None):
+def delete_all(cfg, facts, items, really, out, log=None, journal=None, budget=None):
     """Goes through the plan's items; returns how many deletes failed. Each item gets `done`: deleted, refused or
-    failed (None in a plan). `journal` is the list of journal lines to keep (a run only)."""
+    failed (None in a plan), or left (a run whose `budget` ran out before it: never started, so nothing of it is
+    gone, and the next run plans it again). `journal` is the list of journal lines to keep (a run only)."""
     failed = 0
     for item in sorted(items, key=lambda i: i.label):
+        if really and budget is not None and (budget.left or budget.over()):
+            item.done = 'left'
+            budget.left += 1
+            continue
         told = f'{item.label} ({human(item.size)}, {item.rule}: {item.why})'
         would, doing, done = rules.WORDS.get(item.kind, ('would delete', 'deleting', 'deleted'))
         journaled = item.kind not in rules.UNJOURNALED
@@ -307,6 +326,8 @@ def delete_all(cfg, facts, items, really, out, log=None, journal=None):
             journal.remove(entry)
             write_journal(cfg, journal)
         item.done = 'deleted'
+        if budget is not None:
+            budget.deleted += 1
         out(f'{done} {getattr(item, "result", None) or told}')
     return failed
 
@@ -327,7 +348,7 @@ def _groups(things, key):
     return sorted(groups.items())
 
 
-def _execute(cfg, facts, really, say, log):
+def _execute(cfg, facts, really, say, log, budget=None):
     def out(line):
         line = one_line(line)
         say(line)
@@ -362,7 +383,7 @@ def _execute(cfg, facts, really, say, log):
         say(one_line(f'kept {shown} ({kept.rule}: {kept.code}{": " + kept.detail if kept.detail else ""})'))
     for note in plan.notes:
         say(one_line(note))
-    failed = delete_all(cfg, facts, plan.items, really, out, log, journal)
+    failed = delete_all(cfg, facts, plan.items, really, out, log, journal, budget)
     if really:
         for after in plan.after:
             problem = after()
@@ -389,11 +410,17 @@ def _execute(cfg, facts, really, say, log):
         say(f'  {rule}: kept {len(group)} ({sized(group)}): {code}')
     for (rule, code), group in _groups(refused, lambda i: (i.rule, i.refusal.code)):
         say(f'  {rule}: kept {len(group)} ({sized(group)}): {code} (at the last check before the delete)')
+    left = [item for item in plan.items if item.done == 'left']
+    for (rule, kind), group in _groups(left, lambda i: (i.rule, i.kind)):
+        say(f'  {rule}: left {count(len(group), rules.NOUNS.get(kind, kind))} ({sized(group)}) for the next run')
+    if left:
+        out(f'stopped early: the time budget ({budget.seconds / 60:.0f} min) ran out; {count(len(left), "delete")} '
+            'not started, left for the next run')
     kept = len(plan.kept) + len(refused)
     out(f'total: {verb} {len(gone)} ({sized(gone)})'
         + (f', {"compressed" if really else "would compress"} {len(packed)} ({_compressed(packed, really)})' if packed else '')
         + (f', {"linked" if really else "would link"} {len(linked)} ({sized(linked)}{" freed" if really else ""})' if linked else '')
-        + f', kept {kept}' + (f', failed {failed}' if really else ''))
+        + f', kept {kept}' + (f', failed {failed}' if really else '') + (f', left {len(left)}' if left else ''))
 
     unread = [k for k in plan.kept if k.code in UNREAD]
     unread += [rules.Kept(item.label, item.rule, item.refusal.code, item.refusal.detail) for item in refused
@@ -409,8 +436,9 @@ def _execute(cfg, facts, really, say, log):
     return 1 if unread_journal or unread or failed else 0
 
 
-def execute(cfg, facts, really, say=print):
-    """One plan (really=False) or one run. Returns the exit code."""
+def execute(cfg, facts, really, say=print, budget=None):
+    """One plan (really=False) or one run. Returns the exit code. `budget` (a Budget, a run only): when it runs out,
+    the run starts no new delete and says what it left (budget.left); stopping early is no failure."""
     if not really:
         problem = log_problem(path=cfg.log_file)
         if problem is not None:
@@ -428,7 +456,7 @@ def execute(cfg, facts, really, say=print):
         say(f'fork-cleaner: cannot open the log {cfg.log_file} or its lock ({ex.strerror}): nothing deleted')
         return 1
     try:
-        return _execute(cfg, facts, really, say, log)
+        return _execute(cfg, facts, really, say, log, budget)
     except LogError as ex:
         say(f'fork-cleaner: stopped, cannot write {ex}: nothing more deleted')
         return 1

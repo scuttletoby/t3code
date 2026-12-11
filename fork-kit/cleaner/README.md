@@ -608,6 +608,23 @@ the first unlink (the copy can take a while). A session folder is kept when any 
    `internal-sftp` worker, whose parent is the user's helper, not root) is judged as above: with no readable
    ancestor it keeps every session ("could not read"). One sshd login no longer makes every session
    folder unknown.
+   A hidden process of a system service is that service's, not an agent's: one whose main cgroup
+   (`/proc/<pid>/cgroup`, which every user may read) is a unit under `system.slice` (such as a tunnel service
+   with `User=` that runs `ssh`), whose unit file (or its template, `name@.service`) is installed in a system
+   unit folder only root writes, and whose cgroup holds no process of the user that can be read. Only root
+   puts a process in a system service, and an agent's session runs under the user's own slice or a user
+   service, never there. A transient unit (`systemd-run`, which needs root for the system manager but has no
+   unit file), a cgroup below the service's own, the user's services and one with no readable cgroup are
+   judged as before. What can be read of it still counts under 1 and 2.
+   **A second look.** Before a hidden process with nothing above to judge it by keeps a session, the
+   process list is read once more after one short pause (half a second; one pause for the whole run's
+   snapshot, not one per process). A hidden process is often one that is just starting (not yet running its
+   program) or just ending: likely, not proven. In the second read a process that ended blocks nothing, one
+   that can now be read is judged like any process, and one still hidden keeps the session as before. A
+   process that started in the pause is read too, and a pid now held by a new process is that new process
+   (its start time differs), judged on its own. What the first read saw (open files, locks, sockets) still
+   counts: the second read only adds to what keeps a folder. A second list that cannot be read, or does not
+   show the cleaner itself, leaves the first answer (`could not read`).
 4. `session alive`: after `/clear` (or a resume under a new id) the same process works on under another id. So a
    process of the user that works in or holds open another session folder of the _same project_ without naming
    that session's id, and that started before this session last changed (its folder or its transcript; a start
@@ -1121,6 +1138,17 @@ words:
 | 3    | compare mode: every step worked, and the compare found "new only" paths (each a bug until explained)                                         |
 
 A 1 always wins over a 3: exit 3 never hides a real failure.
+
+**A time budget.** A `run` stops starting new deletes once it has run 90 minutes (`RUN_SECONDS` in
+`daily.py`: the unit's `TimeoutStartSec=2h` less half an hour, `UNIT_TIMEOUT_SECONDS` there, and a test ties
+the two to the unit file). The delete under way is finished; the rest is left and named in the run file
+(`left N ... for the next run`, `stopped early: ...`, and `left N` in the total line), then the report, the run
+file and `last.json` (with `stoppedEarly: {left, deleted}`) are written as for any run. Such a run is not the
+day's whole run: the next hourly start runs again, whatever the disk, until a run ends without stopping early.
+An early stop that deleted something exits 0; one that deleted nothing exits 1 (and alerts), so a run that
+only ever runs out of time stays visible. A run killed by the unit's limit anyway works as before: the delete
+journal finishes or names what was half deleted. A `last.json` from before this field, one of another day, a
+broken one or none reads as before: today's run file decides.
 
 Each whole run writes `outDir/last.json` (whole, by a rename): when, the mode, the exit code, the last line and the
 lines naming what it could not read. A run that crashes (an uncaught error) still writes it (exit 1, the error's class
