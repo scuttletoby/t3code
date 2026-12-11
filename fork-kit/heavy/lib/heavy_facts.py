@@ -275,21 +275,6 @@ def ticket_kind(rule, kind):
     return rule['unknownKinds']['job']
 
 
-def job_start_mb(kind, default_mb, rule=None):
-    """(MB, how) a heavy job of `kind` starts from without --mb: its rule job kind's startMb (test.unit -> job-test
-    768; an unknown kind -> unknownKinds.job's), else default_mb: a kind whose cost adds a declared size (its ticket's
-    mb is that size), or a rule that cannot be read."""
-    try:
-        rule = rule or cr.shipped_rule()
-        rk = ticket_kind(rule, kind)
-        spec = rule['kinds'][rk]
-    except (OSError, ValueError, KeyError, TypeError) as e:
-        return default_mb, f'default (the capacity rule cannot be read: {e})'
-    if spec.get('plusDeclared') or not (cr.is_num(spec.get('startMb')) and 64 <= spec['startMb'] <= 1 << 20):
-        return default_mb, f'default ({rk} has no start cost of its own)'
-    return int(math.ceil(spec['startMb'])), f'{rk} start cost'
-
-
 def folder_prefixes(folder):
     """A reservation's folder as prefixes that end in exactly one '/': as written and with its links resolved."""
     out = []
@@ -304,6 +289,21 @@ def under(cwd, prefixes):
     """Is the working folder cwd the reservation's folder or below it (never a sibling sharing its first letters)?"""
     c = cwd.rstrip('/') + '/'
     return any(c.startswith(p) for p in prefixes)
+
+
+def job_start_mb(kind, default_mb, rule=None):
+    """(MB, how) a heavy job of `kind` starts from without --mb: its rule job kind's startMb (test.unit -> job-test
+    768; an unknown kind -> unknownKinds.job's), else default_mb: a kind whose cost adds a declared size (its ticket's
+    mb is that size), or a rule that cannot be read."""
+    try:
+        rule = rule or cr.shipped_rule()
+        rk = ticket_kind(rule, kind)
+        spec = rule['kinds'][rk]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return default_mb, f'default (the capacity rule cannot be read: {e})'
+    if spec.get('plusDeclared') or not (cr.is_num(spec.get('startMb')) and 64 <= spec['startMb'] <= 1 << 20):
+        return default_mb, f'default ({rk} has no start cost of its own)'
+    return int(math.ceil(spec['startMb'])), f'{rk} start cost'
 
 
 DURATION_RE = re.compile(r'^([0-9]{1,6})([smhd])\Z')
