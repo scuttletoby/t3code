@@ -49,6 +49,12 @@
     "elevatedClearSeconds": 60,
     "severeClearSeconds": 120
   },
+  "growthRoom": {
+    "//": "What an ask refused only by the budget leaves for live pieces that grow (README.md beside this file, \"The rule\", step 4).",
+    "keptGrowths": 2,
+    "agentsPerKeptGrowth": 3,
+    "agentSettledSeconds": 600
+  },
   "cpu": {
     "//": "The CPU brake for one more job (README.md beside this file, \"CPU brake\"). Read only by the host kit's evaluator for now, not by the TypeScript one; optional, absent = no brake.",
     "pressureSomeAvg10Pct": 80,

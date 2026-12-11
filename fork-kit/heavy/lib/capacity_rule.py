@@ -147,6 +147,8 @@ def parse_rule(value, fmt=None):
         errors.append('rule.learnedBounds: minPercent is above maxPercent')
     if rule['readingBounds']['minTotalMb'] > rule['readingBounds']['maxTotalMb']:
         errors.append('rule.readingBounds: minTotalMb is above maxTotalMb')
+    if rule['growthRoom']['agentsPerKeptGrowth'] < 1:
+        errors.append('rule.growthRoom.agentsPerKeptGrowth: must be at least 1')
     return (None, errors) if errors else (rule, [])
 
 
@@ -247,7 +249,11 @@ def _read_facts(rule, facts):
         rec = piece if isinstance(piece, dict) else {}
         pieces.append({'kind': rec['kind'] if isinstance(rec.get('kind'), str) else '',
                        'demandMb': reading(rec.get('demandMb')), 'declaredMb': rec.get('declaredMb'),
-                       'unlearned': rec.get('unlearned') is True})
+                       'unlearned': rec.get('unlearned') is True,
+                       # measured after it settled: a trusted reading of a piece that ran long enough to grow
+                       'settled': is_num(rec.get('demandMb')) and 0 <= rec['demandMb'] <= total_raw
+                       and is_num(rec.get('runSeconds'))
+                       and rec['runSeconds'] >= rule['growthRoom']['agentSettledSeconds']})
     reservations = facts.get('reservations')
     reservations = [] if reservations is None else reservations
     if not isinstance(reservations, list):
@@ -346,7 +352,7 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
         pk = capacity_kind(rule, p['kind'])
         live.append({'kind': pk, 'group': rule['kinds'][pk]['group'],
                      'cost': cost_of(rule, pk, None if p['unlearned'] else learned, p['declaredMb']),
-                     'demandMb': p['demandMb']})
+                     'demandMb': p['demandMb'], 'settled': p['settled']})
     debts = [max(0, p['cost']['mb'] - p['demandMb']) for p in live]
     owed = sum(debts)
     free = r['availableMb'] - margin - owed - r['reservedMb']
@@ -394,21 +400,29 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
     # job the floor lets in: that then counts as running. Without a job floor (heavy_facts._mb_rule: an ask that never
     # counts as a job) every asker would get that room.
     # Debts it does not pay come off no reservation either: it leaves all that is reserved and not used.
-    if why == 'budget' and spec['group'] == 'job':
-        first_job = group_live == 0 and rule['floors']['job'] > 0
+    if why == 'budget':
+        # An agent start gets that room only beside agents measured after they settled (younger or unread ones keep
+        # their whole debt), and it keeps one whole growth per agentsPerKeptGrowth agents, not a fixed two.
+        room = rule['growthRoom']
+        agent_ask = spec['group'] == 'agent'
+        first_job = not agent_ask and group_live == 0 and rule['floors']['job'] > 0
+        growths = max(room['keptGrowths'], _ceil_div(group_live, room['agentsPerKeptGrowth'])) if agent_ask \
+            else room['keptGrowths']
 
         def usual_of(p, debt):
             if first_job:
                 return 0
             if p['group'] == 'job':
                 return debt
+            if agent_ask and not p['settled']:
+                return debt
             lowest = _ceil_div(rule['kinds'][p['kind']]['startMb'] * rule['learnedBounds']['minPercent'], 100)
             return min(debt, max(0, lowest - p['demandMb']))
         usual = [usual_of(p, debt) for p, debt in zip(live, debts)]
         spikes = sorted((debt - u for debt, u in zip(debts, usual)), reverse=True)
-        kept = sum(usual) + sum(spikes[:2])
+        kept = sum(usual) + sum(spikes[:growths])
         if cost['mb'] <= r['availableMb'] - margin - r['unusedReservedMb'] - kept:
-            return result(True, 'floor' if group_live < rule['floors']['job'] else 'fits')
+            return result(True, 'floor' if group_live < rule['floors'][spec['group']] else 'fits')
     return result(False, why)
 
 

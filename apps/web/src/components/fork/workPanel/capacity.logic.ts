@@ -5,7 +5,10 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this view is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import type { EnvironmentId, ForkCapacityPart, ForkWorkPanelAnswer } from "@t3tools/contracts";
+import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import { AsyncResult } from "effect/reactivity";
+
+import { machineUnreachable } from "../remoteChild/remoteChildLook.logic";
 
 /** What one machine of the fleet gave for its `fork.workPanel` read. */
 export type MachineAnswer =
@@ -31,6 +34,18 @@ export function machineAnswerOf(
     return { kind: "answered", answer: result.value, receivedAt: result.timestamp };
   }
   return { kind: "pending" };
+}
+
+/**
+ * A machine's status from its connection phase: its read while connected, offline only once it is
+ * known unreachable (as the lineage row marks it), else waiting (first connect, page load).
+ */
+export function fleetMachineStatus(
+  phase: EnvironmentConnectionPhase | undefined,
+  read: () => MachineAnswer,
+): MachineAnswer {
+  if (phase === "connected") return read();
+  return machineUnreachable(phase) ? { kind: "unreachable" } : { kind: "pending" };
 }
 
 export interface FleetMachine {
