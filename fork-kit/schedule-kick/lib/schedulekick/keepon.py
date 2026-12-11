@@ -35,6 +35,12 @@ error, config change of the entry or of its login, or `--accept` is back to a ca
 missing, broken or of another shape is no record: a full list call, as before. The 304 trusts that GitHub's ETag
 changes with any row (it is a hash of the body, which has each workflow's `state`). Should it ever not, a switch-off
 must not stay hidden for good: a call more than FULL_EVERY after the last full answer goes without the ETag.
+
+A passing fault of a list call (no answer from GitHub, such as a name that does not resolve for a few seconds while
+the machine's updates restart its resolver, or GitHub's 5xx; github.py has already tried it again for ~20 s) is
+printed on every pass but is not an error until SHAKY_PASSES passes in a row had one: `shakyPasses` in keep-on.json
+counts them, and a pass without one sets it back to 0 (missing or not a number: 0). Only then does the pass exit 1
+and alert. A refusal (401, 403, 404), a failed enable and every other fault fail the pass at once, as before.
 """
 import datetime, fcntl, json, os, subprocess
 
@@ -55,6 +61,7 @@ STEP = 15                 # seconds: the timer's period; the first longer wait i
 SLACK = 5                 # seconds: a timer pass a little early still counts as due
 QUIET = ('on', 'off', 'held')   # the results of a pass that changed nothing
 FULL_EVERY = datetime.timedelta(minutes=10)   # a list call without the ETag at least this often
+SHAKY_PASSES = 3          # passes in a row with a passing list fault before it is an error (alert, exit 1)
 
 
 def _record(repo, r):
@@ -202,6 +209,7 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
     lists = state['lists'] = {k: v for k, v in state['lists'].items() if k in {e.repo.lower() for e in cfg.keep_on}}
     fetched = []    # (entry, shape, rows, etag, time of the last full answer, unchanged) of each list call this pass
     status, warnings, failed = {}, [], False
+    shaky = []      # (targets, message) of each list call that failed with a passing fault this pass
     paused = waiting_until(state.get('pauseUntil'), now)
     outbox = []     # alert-channel messages: sent after every entry's enables, so a hanging command cannot stall them
 
@@ -253,6 +261,9 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
         except ApiError as e:
             if old is not None:
                 old['wait'] = 0
+            if e.transient and not e.rate_limited:
+                shaky.append((targets, f'cannot list the workflows: {e}'))
+                continue
             for key, label, _ in targets:
                 problem(key, label, f'cannot list the workflows: {e}')
             failed = True
@@ -383,6 +394,19 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
         if remaining is not None and remaining < min_remaining:
             pause(state, now, epoch(getattr(api, 'reset', None)))
             paused = waiting_until(state.get('pauseUntil'), now)
+    before = state.get('shakyPasses')
+    count = (max(0, before) if type(before) is int else 0) + 1 if shaky else 0
+    state['shakyPasses'] = count
+    for targets, message in shaky:
+        if count >= SHAKY_PASSES:
+            for key, label, _ in targets:
+                problem(key, label, f'{message} ({count} passes in a row)')
+            failed = True
+            continue
+        for key, label, _ in targets:
+            print(f'schedule-kick keep-on: {label}: passing fault, pass {count} of {SHAKY_PASSES} in a row before it '
+                  f'is an error: {message}', file=err)
+            status[key] = {'result': 'error', 'message': f'{message} (pass {count} of {SHAKY_PASSES})'}
     for entry, shape, rows, etag, full_at, unchanged in fetched:
         _remember(lists, entry, shape, rows, etag, full_at, unchanged, status, warnings, now)
     if paused is not None:

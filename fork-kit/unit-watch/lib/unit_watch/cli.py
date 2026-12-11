@@ -73,6 +73,7 @@ SPEC = {
     'allow': (list, [], _names),               # units failed on purpose or not ours: never alerted
     'transient': (bool, False, None),          # also systemd-run's run-u<N> units
     'remindHours': (int, 6, _between(1, 168)),
+    'holdMinutes': (int, 15, _between(0, 120)),     # a first failure waits this long for the unit's next run; 0: none
     'journalLines': (int, 5, _between(0, 20)),
     'machineName': (str, '', lambda v: None if len(v) <= 64 and '\n' not in v else 'must be one short line'),
     'stateDir': (str, '~/.local/state/unit-watch', _path),
@@ -439,6 +440,7 @@ def _scan(cfg, world, say, woken_by, path):
         say(f'unit-watch: {why}: that scope is not judged this time')
     now = world.now()
     failed = {k: _again(world, state['units'].get(k), f, k) for k, f in failed.items()}
+    state, failed = hold(state, failed, judged, now, cfg['holdMinutes'] * 60, say)
     failed = {k: (f if k in state['units'] and not f.get('again') and not _due(state['units'][k], now, cfg)
                   else add_journal(cfg, world, f, k)) for k, f in failed.items()}
     state, events = judge.step(state, failed, judged, now, cfg['remindHours'] * 3600, lambda k: allowed(cfg, k))
@@ -457,6 +459,39 @@ def _scan(cfg, world, say, woken_by, path):
         except Broken as ex:
             say(f'unit-watch: {ex}')
     return 2 if problems else code
+
+
+def _held_entries(state):
+    """The held units of the state, the well-shaped ones only (state from before holding has none)."""
+    held = state.get('held')
+    return {k: h for k, h in held.items() if _key(k) and isinstance(h, dict) and _num(h.get('since'))
+            and isinstance(h.get('failedAt'), str)} if isinstance(held, dict) else {}
+
+
+def hold(state, failed, judged, now, seconds, say):
+    """(state, failed): a unit's first failure is held, not alerted, for up to `seconds`: a unit whose next run
+    ends well (no longer failed: a name not resolved for a minute while updates restart the resolver, a GitHub
+    5xx) is dropped with a journal line only. It is alerted once it fails again (a later run failed too: a new
+    failure time) or is still failed when the hold is over (a unit that runs rarely). A unit of a scope not read
+    this scan stays held; an alerted streak is never held again."""
+    held, out = _held_entries(state), {}
+    for k, facts in failed.items():
+        h = held.get(k)
+        if seconds <= 0 or k in state['units']:
+            out[k] = facts
+        elif h is None:
+            held[k] = {'since': now, 'failedAt': facts.get('failedAt') or ''}
+            say(f'unit-watch: {k} failed ({facts.get("failedAt") or "?"}): held up to {seconds // 60} min; alerted '
+                'if its next run fails too or it is still failed then')
+        elif (facts.get('failedAt') and facts['failedAt'] != h['failedAt']) or not 0 <= now - h['since'] < seconds:
+            held.pop(k)
+            out[k] = dict(facts, firstFailedAt=h['failedAt'])
+        # else: still held
+    for k in sorted(set(held) - set(failed)):
+        if k.split(':', 1)[0] in judged:
+            say(f'unit-watch: {k} no longer failed (failed at {held.pop(k)["failedAt"] or "?"}): a one-off, not '
+                'alerted')
+    return dict(state, held=held), out
 
 
 def _again(world, kept, facts, k):
@@ -496,6 +531,9 @@ def status(cfg, world, say=print):
     state = load(path, lambda line: say(line.replace('starting again', 'a scan would start again')), read_only=True)
     say(f'thread {cfg["threadId"] or "(none: journal only)"}; scopes {", ".join(cfg["scopes"])}; reminder every '
         f'{cfg["remindHours"]} h; allow {cfg["allow"] or "nothing"}')
+    for k, h in sorted(_held_entries(state).items()):
+        say(f'held: {k} failed at {h["failedAt"] or "?"}, seen {judge.when(h["since"])}: alerted if it fails again '
+            'or stays failed')
     for k, u in sorted(state['units'].items()):
         say(f'kept: {k} failing since {judge.when(u.get("since"))}, {u.get("alerts")} alert(s), last '
             f'{judge.when(u.get("alertedAt"))}')

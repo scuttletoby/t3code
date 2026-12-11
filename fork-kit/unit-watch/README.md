@@ -6,6 +6,13 @@ T3's `POST /api/fork/delegate/notify` route, through the shared client
 [common/t3_api.py](../common/t3_api.py). The message wakes that thread's agent. One alert per failure streak, a
 reminder every `remindHours` (6) while the unit stays failed, and one line when it recovers.
 
+**A one-off failure is not alerted.** A unit's first failure is held for up to `holdMinutes` (15): a unit whose
+next run ends well (a name that did not resolve for a minute while the machine's updates restarted
+systemd-resolved, one GitHub 5xx, a T3 restart) is only a journal line. It is alerted at once when its next run
+fails too, and when it is still failed at the end of the hold (a unit that runs rarely). This is the one general
+place for "fail only when it stays failed"; a unit does not need a retry of its own for it. `holdMinutes: 0`
+alerts every failure at once, as before.
+
 It exists because a job can fail on every run for days with nobody told: an alert command that only writes the
 journal, and a daily report issue that wakes no agent, are not enough. The gardener's
 [`units` check](../gardener/README.md) stays as the daily backstop (on by default).
@@ -83,6 +90,10 @@ taken by T3.
   saved again after each message T3 takes. A scan stopped in between sends the kept message on the next scan, with
   the same request id. T3 sends one message per request id within its 30-minute wake window, so a retry inside
   the window is the same message, and one after it may be a second: at least once, never lost.
+- **Held units** (`held` in the state: first seen, failure time) are dropped when a scan of their scope finds
+  them no longer failed, and alerted when the failure time changes or the hold is over. State from before holding
+  has no `held`: read as none; a held entry of the wrong shape is dropped (at worst a failure is held again from
+  now). A clock set back ends the hold: an alert too early, never one lost.
 - **First install with units already failed:** there is no state, so every unit failed now is new: one message
   lists them all. Allowlist the ones that fail on purpose before enabling the timer (`unit-watch status` shows
   them).
@@ -128,6 +139,7 @@ The machine file's `"unit-watch"` section ([fork-kit/common/README.md](../common
 | `allow`                   | `[]`                               | shell patterns of units never alerted: a unit name, or `scope:name` (`system:snapd.*`)        |
 | `transient`               | `false`                            | also alert systemd-run's `run-u<N>` units                                                     |
 | `remindHours`             | 6                                  | a reminder while a unit stays failed (1 to 168)                                               |
+| `holdMinutes`             | 15                                 | a first failure waits this long for the unit's next run (0 to 120; 0: alert at once)          |
 | `journalLines`            | 5                                  | journal lines per unit (0 to 20)                                                              |
 | `machineName`             | the host name                      | the name in the message                                                                       |
 | `stateDir`                | `~/.local/state/unit-watch`        | the state file and the lock                                                                   |

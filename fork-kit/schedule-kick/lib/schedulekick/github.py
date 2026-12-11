@@ -14,8 +14,13 @@ switches a workflow off: keep-on only ever turns the workflows it names back on.
 workflows() is a conditional request when given the ETag of an earlier answer (TokenApi only: `gh workflow list`
 cannot send one): GitHub's `304 Not Modified` does not count against the rate limit and gives (None, etag), meaning
 "the rows of that answer still hold". A 304 is never an error.
+
+A passing fault (ApiError.transient: no answer at all, such as a name that does not resolve, a refused or dropped
+connection, or GitHub's own 5xx) of a call that is safe to repeat (every read, and enable) is tried again for up to
+RETRY_SECONDS (2, 4, 8 s apart), so a few seconds of DNS or a single GitHub 502 never reach the caller. A dispatch is
+never repeated here: GitHub may have taken it before it failed, and the next tick looks at the run list first.
 """
-import json, re, subprocess, urllib.error, urllib.parse, urllib.request
+import json, re, subprocess, time, urllib.error, urllib.parse, urllib.request
 
 API = 'https://api.github.com'
 LIST_LIMIT = 100            # the most one page holds: pull_request or push runs can come first
@@ -24,15 +29,38 @@ MAX_RESET = 10 ** 11        # an x-ratelimit-reset past this (year 5138) is not 
 MAX_RETRY_AFTER = 24 * 3600
 SECONDARY = 'secondary rate limit'
 MAX_ETAG = 200              # characters of an ETag kept and sent back at most
+RETRY_SECONDS = 20          # a passing fault of a repeatable call is tried again while this has not run out
+# gh's words for "no answer" (gh-as prints no status then): a name not resolved, a connection refused, reset or
+# timed out, TLS cut off
+NO_ANSWER = re.compile(r'could not resolve|no such host|connection (refused|reset)|timed? ?out|i/o timeout|'
+                       r'unexpected eof|tls handshake|network is unreachable|temporary failure in name resolution',
+                       re.IGNORECASE)
 
 
 class ApiError(Exception):
-    def __init__(self, message, rate_limited=False, reset=None, retry_after=None, status=None):
+    def __init__(self, message, rate_limited=False, reset=None, retry_after=None, status=None, transient=False):
         super().__init__(message)
         self.rate_limited = rate_limited
         self.reset = reset              # epoch seconds GitHub gave for the end of the limit, or None
         self.retry_after = retry_after  # seconds GitHub asked to wait (secondary limit), or None
         self.status = status            # the HTTP status of a refusal (422, 404 ...), or None (no answer, no status)
+        # a passing fault: no answer at all, or GitHub's 5xx. A refusal (401, 403, 404, 422) or an answer that cannot
+        # be read is not: trying again gets the same
+        self.transient = transient or (status is not None and 500 <= status <= 599)
+
+
+def retrying(call, sleep=time.sleep, clock=time.monotonic, seconds=RETRY_SECONDS):
+    """call() again after a passing fault while `seconds` have not run out since the first try (waits of 2, 4, 8 s);
+    any other fault, or the last one, goes to the caller."""
+    start, wait = clock(), 2
+    while True:
+        try:
+            return call()
+        except ApiError as e:
+            if not e.transient or clock() - start + wait > seconds:
+                raise
+        sleep(wait)
+        wait *= 2
 
 
 
@@ -98,8 +126,9 @@ GRAPHQL_BUDGET = ('graphql_remaining', 'graphql_reset')     # a budget of its ow
 
 
 class TokenApi:
-    def __init__(self, token, base=API, timeout=30):
+    def __init__(self, token, base=API, timeout=30, sleep=time.sleep, clock=time.monotonic):
         self.token, self.base, self.timeout = token, base, timeout
+        self.sleep, self.clock = sleep, clock
         self.remaining = None       # x-ratelimit-remaining of the last REST answer
         self.reset = None           # x-ratelimit-reset of the last REST answer (epoch seconds)
         self.graphql_remaining = self.graphql_reset = None      # the same of the last GraphQL answer
@@ -112,12 +141,17 @@ class TokenApi:
             raise ValueError(f'an answer larger than {MAX_REPLY} bytes')
         return data.decode('utf-8', 'replace')
 
-    def _call(self, method, path, body=None, budget=REST_BUDGET):
-        return self._request(method, path, body, budget)[1]
+    def _call(self, method, path, body=None, budget=REST_BUDGET, again=True):
+        return self._request(method, path, body, budget, again=again)[1]
 
-    def _request(self, method, path, body=None, budget=REST_BUDGET, etag=None):
+    def _request(self, method, path, body=None, budget=REST_BUDGET, etag=None, again=True):
         """(HTTP status, the answer's JSON, its headers). With `etag` it asks with If-None-Match, and GitHub's 304
-        is (304, None, headers), not an error."""
+        is (304, None, headers), not an error. `again`: a passing fault is tried again (retrying())."""
+        if again:
+            return retrying(lambda: self._once(method, path, body, budget, etag), self.sleep, self.clock)
+        return self._once(method, path, body, budget, etag)
+
+    def _once(self, method, path, body, budget, etag):
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.base + path, data=data, method=method, headers={
             'Accept': 'application/vnd.github+json', 'Authorization': f'Bearer {self.token}',
@@ -150,8 +184,11 @@ class TokenApi:
                 or SECONDARY in detail.lower()))
             raise ApiError(f'{method} {path}: HTTP {e.code} {detail}'.strip(), limited,
                            _number(headers.get('x-ratelimit-reset'), MAX_RESET), retry_after, e.code) from None
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            raise ApiError(f'{method} {path}: {type(e).__name__}: {getattr(e, "reason", e)}') from None
+        except (urllib.error.URLError, OSError) as e:      # no answer: a name, a connection, a timeout
+            raise ApiError(f'{method} {path}: {type(e).__name__}: {getattr(e, "reason", e)}',
+                           transient=True) from None
+        except ValueError as e:                             # an answer that cannot be read: the same next time
+            raise ApiError(f'{method} {path}: {type(e).__name__}: {e}') from None
 
     def _limits(self, headers, budget=REST_BUDGET):
         if not headers:
@@ -180,7 +217,7 @@ class TokenApi:
 
     def dispatch(self, repo, workflow, ref, inputs):
         self._call('POST', f'/repos/{repo}/actions/workflows/{urllib.parse.quote(workflow)}/dispatches',
-                   {'ref': ref, 'inputs': dict(inputs)})
+                   {'ref': ref, 'inputs': dict(inputs)}, again=False)
 
     def graphql(self, repo, query, variables):
         got = self._call('POST', '/graphql', {'query': query, 'variables': dict(variables)}, GRAPHQL_BUDGET)
@@ -201,16 +238,24 @@ class TokenApi:
 
 
 class GhAsApi:
-    def __init__(self, path, home, run=subprocess.run, timeout=120):
+    def __init__(self, path, home, run=subprocess.run, timeout=120, sleep=time.sleep, clock=time.monotonic):
         self.path, self.run, self.timeout = path, run, timeout
+        self.sleep, self.clock = sleep, clock
         self.env = {'PATH': '/usr/bin:/bin', 'HOME': home, 'LANG': 'C.UTF-8'}     # nothing of the caller's gh
         self.remaining = None
         self.reset = None
 
-    def _gh(self, repo, args):
+    def _gh(self, repo, args, again=True):
+        if again:
+            return retrying(lambda: self._gh_once(repo, args), self.sleep, self.clock)
+        return self._gh_once(repo, args)
+
+    def _gh_once(self, repo, args):
         try:
             r = self.run([self.path, '--repo', repo, 'gh', *args], capture_output=True, text=True,
                          timeout=self.timeout, env=self.env, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as e:
+            raise ApiError(f'{self.path}: {type(e).__name__}: {e}', transient=True) from None
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             raise ApiError(f'{self.path}: {type(e).__name__}: {e}') from None
         if r.returncode != 0:
@@ -218,7 +263,8 @@ class GhAsApi:
             m = re.search(r'\bHTTP (\d{3})\b', err)
             raise ApiError(f'gh-as {" ".join(args[:2])}: exit {r.returncode}: {err[-300:]}',
                            'rate limit' in err.lower(),     # the primary and the secondary limit
-                           status=int(m.group(1)) if m else None)
+                           status=int(m.group(1)) if m else None,
+                           transient=m is None and bool(NO_ANSWER.search(err)))
         if len(r.stdout or '') > MAX_REPLY:
             raise ApiError(f'gh-as {" ".join(args[:2])}: an answer larger than {MAX_REPLY} bytes')
         return r.stdout
@@ -238,7 +284,7 @@ class GhAsApi:
         args = ['workflow', 'run', workflow, '--ref', ref]
         for key, value in inputs.items():
             args += ['-f', f'{key}={value}']
-        self._gh(repo, args)
+        self._gh(repo, args, again=False)
 
     def graphql(self, repo, query, variables):
         args = ['api', 'graphql', '-f', f'query={query}']

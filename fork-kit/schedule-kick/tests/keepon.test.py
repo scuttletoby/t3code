@@ -231,6 +231,33 @@ class KeepOn(unittest.TestCase):
         self.assertEqual(len([c for c in self.api.calls if c[0] == 'workflows']), 1)
         self.assertEqual(self.keep_on(NOW + datetime.timedelta(minutes=3))[0], 0)    # the pause is over
 
+    def test_a_passing_list_fault_fails_only_at_the_third_pass_in_a_row(self):
+        # no answer (a name not resolved while updates restart the resolver) or GitHub's 5xx: printed every pass, an
+        # error (exit 1, alert) only at SHAKY_PASSES in a row; a good pass, or old state without the count, starts at 0
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
+        dns = github.ApiError('GET ...: URLError: [Errno -3] Temporary failure in name resolution', transient=True)
+        when = [NOW + datetime.timedelta(seconds=15 * n) for n in range(8)]
+        self.api.fail['workflows'] = dns
+        code, out = self.keep_on(when[0])
+        self.assertEqual(code, 0)
+        self.assertIn('passing fault, pass 1 of 3', out)
+        self.assertTrue(self.status()['ok'])
+        self.assertEqual(self.keep_on(when[1])[0], 0)
+        del self.api.fail['workflows']                          # a good pass sets the count back
+        self.assertEqual(self.keep_on(when[2])[0], 0)
+        self.api.fail['workflows'] = github.ApiError('HTTP 503', status=503)
+        self.assertEqual([self.keep_on(t)[0] for t in when[3:6]], [0, 0, 1])
+        self.assertEqual(len(self.alerts), 2)                   # one a workflow, as for any error
+        self.assertTrue(all('(3 passes in a row)' in a for a in self.alerts))
+        self.assertFalse(self.status()['ok'])
+        with open(os.path.join(self.folder, 'keep-on.json')) as f:
+            state = json.load(f)
+        state['shakyPasses'] = 'x'                              # old or broken state: counts from 0
+        kick.write_json(os.path.join(self.folder, 'keep-on.json'), state)
+        self.assertEqual(self.keep_on(when[6])[0], 0)
+        self.api.fail['workflows'] = github.ApiError('HTTP 401 Bad credentials', status=401)
+        self.assertEqual(self.keep_on(when[7])[0], 1)          # a refusal: at once
+
     def test_a_rate_limit_on_turning_on_pauses_and_stops_the_pass(self):
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually', 'fork-follow': 'disabled_manually'})}
         self.api.fail['enable'] = github.ApiError('HTTP 403 rate limit', rate_limited=True, retry_after=300, status=403)
@@ -580,13 +607,13 @@ class Every(unittest.TestCase):
 
     def test_a_list_error_names_the_whole_entry_and_alerts_once_an_hour(self):
         self.started(a='active')
-        self.api.fail['workflows'] = github.ApiError('HTTP 502', status=502)
+        self.api.fail['workflows'] = github.ApiError('HTTP 404', status=404)
         self.assertEqual(self.keep_on()[0], 1)
         self.assertEqual(self.status()[f'{REPO} *']['result'], 'error')
         self.assertIn(f'{REPO} (every workflow): keep-on cannot keep it on: cannot list', self.alerts[0])
         del self.api.fail['workflows']                          # it works between two errors: still one alert
         self.assertEqual(self.keep_on(NOW + datetime.timedelta(minutes=10))[0], 0)
-        self.api.fail['workflows'] = github.ApiError('HTTP 502', status=502)
+        self.api.fail['workflows'] = github.ApiError('HTTP 404', status=404)
         self.assertEqual(self.keep_on(NOW + datetime.timedelta(minutes=30))[0], 1)
         self.assertEqual(len(self.alerts), 1)
 
@@ -713,6 +740,54 @@ class Clients(unittest.TestCase):
         self.assertEqual(e.exception.status, 422)
 
 
+    def test_a_passing_fault_is_tried_again_for_twenty_seconds_but_a_dispatch_never(self):
+        tried, slept, clock = [], [], [0.0]
+
+        class Opener:
+            def __init__(self, faults):
+                self.faults = faults
+
+            def open(self, req, timeout):
+                tried.append(req.get_method())
+                if self.faults:
+                    raise self.faults.pop(0)
+                return type('R', (), {'status': 200, 'headers': {}, 'read': lambda s, n: b'{"workflows": []}',
+                                      '__enter__': lambda s: s, '__exit__': lambda s, *a: None})()
+
+        def sleep(s):
+            slept.append(s)
+            clock[0] += s
+        dns = urllib.error.URLError(OSError(-3, 'Temporary failure in name resolution'))
+        api = github.TokenApi('t', sleep=sleep, clock=lambda: clock[0])
+        api.opener = Opener([dns, urllib.error.HTTPError('u', 502, 'Bad Gateway', {}, io.BytesIO(b'{}'))])
+        self.assertEqual(api.workflows(REPO), ([], None))      # two faults, then the answer
+        self.assertEqual(slept, [2, 4])
+        api.opener = Opener([dns] * 9)
+        with self.assertRaises(github.ApiError) as e:
+            api.workflows(REPO)
+        self.assertTrue(e.exception.transient)
+        self.assertEqual(slept[2:], [2, 4, 8])                  # 14 s waited; a 16 s wait would pass 20 s
+        tried.clear()
+        api.opener = Opener([urllib.error.HTTPError('u', 500, 'Server Error', {}, io.BytesIO(b'{}'))])
+        with self.assertRaises(github.ApiError) as e:
+            api.dispatch(REPO, 'a.yml', 'main', {})
+        self.assertEqual((tried, e.exception.transient), (['POST'], True))     # GitHub may have taken it
+        api.opener = Opener([urllib.error.HTTPError('u', 404, 'Not Found', {}, io.BytesIO(b'{}'))] * 3)
+        tried.clear()
+        with self.assertRaises(github.ApiError) as e:
+            api.workflows(REPO)
+        self.assertEqual((tried, e.exception.transient), (['GET'], False))      # a refusal: the same next time
+
+        def gh(argv, **kw):
+            tried.append(argv[4])
+            return type('R', (), {'returncode': 1, 'stdout': '',
+                                  'stderr': 'error connecting to api.github.com: could not resolve host'})()
+        tried.clear()
+        with self.assertRaises(github.ApiError) as e:
+            github.GhAsApi('/usr/local/bin/gh-as', '/home/x', run=gh, sleep=sleep,
+                           clock=lambda: clock[0]).workflows(REPO)
+        self.assertEqual((len(tried), e.exception.transient), (4, True))
+
     def test_token_api_keeps_the_status_of_a_refusal(self):
         class Opener:
             def open(self, req, timeout):
@@ -743,6 +818,18 @@ class RedCheck(unittest.TestCase):
             'pause stops the pass': ('keepon', "                    paused = waiting_until(state.get('pauseUntil'), now)\n                continue",
                                      '                    pass\n                continue',
                                      'KeepOn.test_a_rate_limit_on_turning_on_pauses_and_stops_the_pass'),
+            'a passing fault waits for three passes': (
+                'keepon', 'if count >= SHAKY_PASSES:', 'if True:',
+                'KeepOn.test_a_passing_list_fault_fails_only_at_the_third_pass_in_a_row'),
+            'a refusal fails at once': (
+                'keepon', 'if e.transient and not e.rate_limited:', 'if not e.rate_limited:',
+                'KeepOn.test_a_passing_list_fault_fails_only_at_the_third_pass_in_a_row'),
+            'a passing fault is tried again': (
+                'github', 'if not e.transient or clock() - start + wait > seconds:', 'if True:',
+                'Clients.test_a_passing_fault_is_tried_again_for_twenty_seconds_but_a_dispatch_never'),
+            'a dispatch is never tried again': (
+                'github', "{'ref': ref, 'inputs': dict(inputs)}, again=False)", "{'ref': ref, 'inputs': dict(inputs)})",
+                'Clients.test_a_passing_fault_is_tried_again_for_twenty_seconds_but_a_dispatch_never'),
             'the alert line': ('keepon', 'ALERT {label}', '{label}',
                                'KeepOn.test_a_switched_off_target_is_turned_back_on_with_an_alert_line'),
             'a pause is never shortened': ('kick', '    if current is not None and current > until:\n        return\n',
