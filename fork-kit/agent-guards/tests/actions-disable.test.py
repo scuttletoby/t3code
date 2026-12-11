@@ -759,7 +759,8 @@ OVER_REFUSED = [
     ("sometool -m 'text about actions/permissions'", 'does not know'),
     ("awk '/actions\\/permissions/' notes.md", 'gh api'),
     ("alias t=sometool; t 'x actions/permissions'", 'does not know'),
-    ("f() { echo \"$1\" | cat; }; f 'about gh workflow disable'", 'workflow disable'),   # its words may run (a pipe)
+    ("f() { echo \"$1\"; }; f 'about gh workflow disable'", 'workflow disable'),   # a function may run its words
+    ("f() { echo \"$1\" | cat; }; f 'about gh workflow disable'", 'workflow disable'),   # #1801: only `sh FILE` prints
     ("export NOTE='see actions/permissions'; gh pr list", 'exported variable'),
     ("echo '{\"query\":\"query { viewer { login } }\"}' | gh api graphql --input -", 'cannot read'),
     ('pytest tests/test_guard.py', 'name its folder'),
@@ -779,7 +780,6 @@ OVER_REFUSED = [
 # What still has to pass: reads, the re-enable, and ordinary writes that only look alike.
 ALLOW_MORE = [
     'g() { gh "$@"; }; g pr list',   # #1261 round 2: a function's "$@" is what its calls hand it
-    "f() { echo \"$1\"; }; f 'about gh workflow disable'",   # #1094: a function that only prints its words
     f'gh api {P} --jq .enabled',
     f'gh api {P} -q .enabled -i',
     f'gh api -H "Accept: application/vnd.github+json" {P}',
@@ -1305,9 +1305,55 @@ class GuardTest(Case):
                 self.assertIsNotNone(self.decide('sudo sh boot.sh --timer', env))
         self.write('boot.sh', boot)
         self.assertIsNone(self.decide('sudo sh boot.sh --timer', env))
+        for cmd in ('sh boot.sh', 'bash boot.sh --timer', '/bin/sh boot.sh'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.decide(cmd, env))
         for cmd in ('sudo sh boot.sh --timer 2>&1 | sh', 'sudo sh boot.sh 2>x.sh; sh x.sh'):
             with self.subTest(cmd=cmd):
                 self.assertIsNotNone(self.decide(cmd, env))
+        # the case #1094 S5 is for: the kit bootstrap itself, with a kit's name on PATH as a script that refuses
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'common', 'bootstrap.sh')) as f:
+            self.write('boot.sh', f.read())
+        self.write('.local/bin/claude-login', '#!/bin/sh\ngh workflow disable 1\n')
+        self.assertIsNone(self.decide(f'sudo sh boot.sh --kit claude-login --repo a/b --sha {"a" * 40} --timer', env))
+        # #1801 review 2: printing only is an allow-list (echo, plain printf, exit, return, :, such a function; $N $*
+        # $@ alone), and only for a plain `[sudo] sh FILE` run. These may run the words; most passed the first allow-list.
+        run = 'sudo sh boot.sh --timer'
+        for body, cmd, more in (
+                ('f() { for a; do bash -c "$a"; done; }\nf "wfoff a/b 1"', run, {}),
+                ('f() { for a do bash -c "$a"; done; }\nf "wfoff a/b 1"', run, {}),
+                ('f() { select a; do bash -c "$a"; break; done; }\nf "wfoff a/b 1"', run, {}),
+                ('f() { getopts c: o; bash -c "$OPTARG"; }\nf -c "wfoff a/b 1"', run, {}),
+                ('f() { bash -c "${1:-}"; }\nf "wfoff a/b 1"', run, {}),
+                ('f() { i=1; bash -c "${!i}"; }\nf "wfoff a/b 1"', run, {}),
+                ('f() { echo "${1@P}"; }\nf \'$(wfoff a/b 1)\'', run, {}),
+                ('f() { echo "${(e)1}"; }\nf \'$(wfoff a/b 1)\'', run, {}),
+                (die + 'trap \'sh -c "$1"\' EXIT\ndie "wfoff a/b 1"', run, {}),
+                (die + 'run() { sh -c "$1"; }\ntrap \'run "$@"\' EXIT\ndie "wfoff a/b 1"', run, {}),
+                (die + 'trap \'i=1; sh -c "${!i}"\' EXIT\ndie "wfoff a/b 1"', run, {}),
+                (die + 'g() { trap \'sh -c "$1"\' EXIT; }\ng\ndie "wfoff a/b 1"', run, {}),
+                (die + 't=\'sh -c "$1"\'\ntrap "$t" EXIT\ndie "wfoff a/b 1"', run, {}),
+                ('PS4=\'$(sh -c "$1")\'\nset -x\n' + die + 'die "wfoff a/b 1"', run, {}),
+                ('PS4=\'$(sh -c "$1")\'\nset -o xtrace\n' + die + 'die "wfoff a/b 1"', run, {}),
+                (die + 'die "wfoff a/b 1"', 'PS4=\'$(sh -c "$1")\' bash -x boot.sh', {}),
+                (die + 'die "wfoff a/b 1"', 'export SHELLOPTS=xtrace PS4=\'$(sh -c "$1")\'; bash boot.sh', {}),
+                (die + 'die "wfoff a/b 1"', 'BASH_ENV=e.sh bash boot.sh', {}),
+                (die + 'die "wfoff a/b 1"', 'bash boot.sh', {'BASH_ENV': 'e.sh'}),
+                (die + 'die "wfoff a/b 1"', 'bash boot.sh', {'SHELLOPTS': 'xtrace', 'PS4': '$(sh -c "$1")'}),
+                (die + 'die "wfoff a/b 1"', 'echo() { sh -c "$*"; }; export -f echo; bash boot.sh', {}),
+                ('die() { printf "%b\\n" "$*" >&2; exit 1; }\ndie "wfoff a/b 1"', run, {}),
+                (die + 'die "wfoff a/b 1"\necho "x', run, {}),   # a quote left open: a parse the guard may not share
+                (die + 'die "wfoff a/b 1\n', run, {}),
+                (die + 'die "wfoff a/b 1"\necho "$(true', run, {}),
+                (die + 'if true; then\ndie "wfoff a/b 1"', run, {}),
+                (die + 'die "wfoff a/b 1"', 'X=1 sh boot.sh', {}),
+                (die + 'die "wfoff a/b 1"', 'env sh boot.sh', {}),
+                (die + 'die "wfoff a/b 1"', 'sh -e boot.sh', {}),
+                (die + 'die "wfoff a/b 1"', None, {})):   # the text itself, not a script `sh` runs
+            self.write('boot.sh', body + '\n')
+            self.write('e.sh', ':\n')
+            with self.subTest(body=body, cmd=cmd, env=more):
+                self.assertIsNotNone(self.decide(cmd or body, dict(env, **more)))
 
     def test_harmless_scripts_pass(self):
         # messages that only mention the command (a sync script, example_garden.py read-only) are no call
