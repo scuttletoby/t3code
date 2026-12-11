@@ -396,7 +396,7 @@ class Checks(gf.Temp):
         cache = os.path.join(self.state_dir, 'example', 'cache', 'spy')
         self.assertEqual(ctx, {'version': contract.VERSION, 'check': 'spy', 'options': {'a': 1}, 'fix': False,
                                'today': '2026-11-23', 'gh': 'gh', 'cwd': self.root, 'cacheDir': cache,
-                               'dryRun': False,
+                               'dryRun': False, 'timeoutSeconds': 300,
                                'project': {'name': 'example', 'repo': 'example-owner/app', 'root': self.root}})
         self.assertFalse(os.path.exists(cache))                        # the check makes it when it needs it
         self.assertEqual(self.run_cli('run', '--dry-run')[0], 0)
