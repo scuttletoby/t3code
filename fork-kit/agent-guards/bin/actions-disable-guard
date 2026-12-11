@@ -229,8 +229,9 @@ Known over-refusals (harmless, but not provable from the text; the message says 
     a text, a .py file): change or search such text with an edit or search tool; this guard's own test file run
     directly: run it through a test runner that is handed its folder
   - a token in the words of a tool the guard does not know (`sometool -m "text about actions/permissions"`,
-    awk '/actions\\/permissions/'), in the words handed to a shell function, or written to a file / piped on in
-    the same command that runs such a tool
+    awk '/actions\\/permissions/'), in the words handed to a shell function (not one defined earlier in the text
+    that only prints them, like a script's `die() { echo "x: $*" >&2; exit 1; }`), or written to a file / piped
+    on in the same command that runs such a tool
   - a code file that names a token (this guard, its tests) as an argument of a tool the guard does not know
     (`pytest tests/test_x.py`, `ruff check x.py`, a project commit tool): name the folder, or use git add
   - a code file too big to read whole, as an argument of a tool the guard does not know (`gzip -c big.js`): pipe
@@ -6998,7 +6999,9 @@ def segment_reason(toks, ctx, loose):
     rest = toks[h + 1:] if kind == 'gh-as' else []
     cut = rest.index('--') if '--' in rest else -1
     gh_as = rest[cut + 2:] if 0 <= cut <= 2 and rest[cut + 1:cut + 2] == ['gh'] else None
-    lost = h is not None and not (shellish or gh_word or interp or kind in DATA or kind in NET_CLIENTS
+    # a function of the text that only prints its words (die "usage: .."): no tool, its words run nowhere
+    printer = h is not None and toks[h] in ctx.get('printers', ()) and toks[h] not in ctx.get('aliases', {})
+    lost = h is not None and not (shellish or gh_word or interp or printer or kind in DATA or kind in NET_CLIENTS
                                   or kind in TEXT_ARGS or kind == 'git' or gh_as is not None)
     texts = []   # words that are shell text themselves
     if 'eval' in via and h is not None:   # eval bash x.sh: the text is what follows eval, not the command word
@@ -9845,6 +9848,57 @@ def func_spans(text):
     return [(m.end(), m.end() + len(body_at(text, m.end()))) for m in FUNC_RE.finditer(text)]
 
 
+PRINTERS = frozenset({'echo', 'printf'})
+
+
+def printing_funcs(runs, env, text):
+    """{name: where its first definition starts} for each shell function of the text that only prints the words of
+    its calls: every command of its bodies that gets them ("$@", $1, "$*", also through a variable) is echo, printf
+    without -v, or a call of another such function, and none names a redirection with them (`die() { echo "x: $*"
+    >&2; exit 1; }`). Such a call hands its words to no program, so segment_reason does not read them as the shell
+    text of a tool it does not know (#1094: `die "--kit must be one of: .. claude-login .."`). Fails closed: a command
+    of the text the guard cannot place makes the answer empty."""
+    matches = list(FUNC_RE.finditer(text))
+    if not matches:
+        return {}
+    spans = func_spans(text)
+    owner = {sp: m.group(1) or m.group(2) for sp, m in zip(spans, matches)}
+    first = {}
+    for (start, _), name in owner.items():
+        first[name] = min(first.get(name, start), start)
+    calls, bad = {}, set()   # calls: the functions each one hands its words to
+    for (cmd, _), variants in zip(runs, positional_readings(runs, env)):
+        redir = any(is_pos(p) for _, w in cmd['redirs'] for p in w)
+        uses = [t for t in variants if t and any(POS.search(w) for w in t)]
+        if not redir and not uses:
+            continue
+        at = text_at(text, cmd)
+        if at is None:
+            return {}
+        sp = scope_of(at, spans)
+        if sp is None:
+            continue   # the text's own words, not a function's
+        name = owner[sp]
+        for toks in uses:
+            h, via = head(toks)
+            word = toks[h] if h is not None else ''
+            if redir or via or cmd.get('pat') or cmd.get('array') or word not in PRINTERS | set(first) or \
+                    word == 'printf' and any(t.startswith('-v') for t in toks[h + 1:]):
+                bad.add(name)
+            elif word in first:
+                calls.setdefault(name, set()).add(word)
+        if redir:
+            bad.add(name)
+    changed = True
+    while changed:   # a function that hands its words to one that is no printer is none either
+        changed = False
+        for name, callees in calls.items():
+            if name not in bad and callees & bad:
+                bad.add(name)
+                changed = True
+    return {name: at for name, at in first.items() if name not in bad}
+
+
 def scope_of(at, spans):
     """The innermost function body that holds offset at, or None for the text's own level."""
     inner = [sp for sp in spans if at is not None and sp[0] <= at < sp[1]]
@@ -10313,6 +10367,7 @@ def decide_text(text, ctx, scan_raw=True):
     ran = {'shell': set(), 'exec': set(), 'code': set()}   # the files the text runs, by how: see written()
     for m in FUNC_RE.finditer(plain):
         funcs.add(m.group(1) or m.group(2))
+    printers = printing_funcs(runs, env, text) if funcs else {}
     for toks in (t for _, r in runs for t in r if t):
         h, via = head(toks)
         if h is None:
@@ -10527,7 +10582,9 @@ def decide_text(text, ctx, scan_raw=True):
                     return r
         feeds = feeds_at[k] or (cmd.get('sub') and sub_runs)
         c['pipe_from'] = (cmd, runs[piped_from[k]][1]) if k in piped_from else None   # the stage piping into it
+        call_at = text_at(text, cmd) if printers else None   # a printing function called after its definition
         cc = dict(c, stdin=stdin_of(cmd, env, c), writes=how, cmd=cmd, leak=leaks[k], targets=tgts[k], feeds_code=feeds,
+                  printers=frozenset(n for n, d in printers.items() if call_at is not None and call_at > d),
                   cwd_lost=lost_at(cmd), reads={},   # reads: read_once, for the readings of this one command
                   feeds_script='' if how else outs[k], quiet=quiet[k] and not feeds,
                   built_args=c.get('built_args') or any(hidden(t) for toks in variants if toks

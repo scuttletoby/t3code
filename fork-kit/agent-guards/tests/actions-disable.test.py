@@ -1264,6 +1264,19 @@ class GuardTest(Case):
         self.write('.local/bin/wfoff', '#!/bin/sh\ngh api -X PUT "repos/$1/actions/workflows/$2/disable"\n')
         env = dict(self.env, PATH=os.path.join(self.dir, '.local/bin') + ':/usr/bin')
         self.assertIsNotNone(self.decide('wfoff a/b 1', env))
+        # #1094: a script's function that only prints its words (a kit bootstrap's die) names that script in a
+        # message: no call. One that may run its words, or a call before the definition, still has them read.
+        die = 'die() { echo "boot: $*" >&2; exit 1; }\n'
+        for body, refused in ((die + 'die "--kit must be one of: wfoff a/b 1"', False),
+                              ('log() { printf "%s\\n" "$*" >&2; }\ndie() { log "error: $*"; exit 1; }\n'
+                               'die "run wfoff a/b 1"', False),
+                              ('die "run wfoff a/b 1"\n' + die, True),
+                              ('die() { eval "$1"; }\ndie "wfoff a/b 1"', True),
+                              ('die() { m=$1; echo "$m"; bash -c "$m"; }\ndie "wfoff a/b 1"', True),
+                              (die + 'die "wfoff a/b 1" 2>&1 | sh', True)):
+            self.write('boot.sh', body + '\n')
+            with self.subTest(body=body):
+                self.assertEqual(self.decide('sudo sh boot.sh --timer', env) is not None, refused)
 
     def test_harmless_scripts_pass(self):
         # messages that only mention the command (a sync script, example_garden.py read-only) are no call
