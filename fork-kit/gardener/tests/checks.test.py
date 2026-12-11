@@ -2177,6 +2177,51 @@ class Checkouts(Check):
         self.assertEqual(self.head(), before)
         self.assertFalse(os.path.exists(ran))
 
+    def test_an_ignored_gitattributes_counts_for_a_written_file_whose_folder_differs_only_in_case(self):
+        """On a case-insensitive file system build/.gitattributes bears on Build/x.bin: folder names are matched
+        without case, here too (matching too much only holds more back). Listed by a folder inside the checkout too:
+        ls-files runs from the top folder, as from sub/ it would print ../build/.gitattributes."""
+        ran = os.path.join(self.tmp, 'ran')
+        self.git(self.co, 'config', 'filter.evil.smudge', self.script('evil', f'echo evil >> {ran}\ncat\n'))
+        self.ignore_locally('build/', 'sub/')
+        os.makedirs(os.path.join(self.co, 'build'))
+        os.makedirs(os.path.join(self.co, 'sub'))
+        with open(os.path.join(self.co, 'build', '.gitattributes'), 'w') as f:
+            f.write('*.bin filter=evil\n')
+        os.makedirs(os.path.join(self.seed, 'Build'))
+        self.commit(self.seed, 'Build/x.bin')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        before = self.head()
+        for listed in ('top', 'sub'):
+            with self.subTest(listed_by=listed):
+                path = self.co if listed == 'top' else os.path.join(self.co, 'sub')
+                found = self.check(fix=True, maxBehindCommits=0, entry={'path': path, 'fix': True})
+                self.assertEqual(self.ids(found), ['checkouts.behind'])
+                self.assertIn('filter evil', found[0]['fix'])
+                self.assertEqual(self.head(), before)
+                self.assertFalse(os.path.exists(ran))
+
+    def test_an_ignored_nested_repository_with_a_gitattributes_counts_every_filter(self):
+        """ls-files does not go into an ignored nested repository: it lists vendor/ (its trailing slash makes vendor
+        the folder), and vendor/.gitattributes bears on vendor/x.bin."""
+        ran = os.path.join(self.tmp, 'ran')
+        self.git(self.co, 'config', 'filter.evil.smudge', self.script('evil', f'echo evil >> {ran}\ncat\n'))
+        self.ignore_locally('vendor/')
+        vendor = os.path.join(self.co, 'vendor')
+        os.makedirs(vendor)
+        self.git(vendor, 'init', '-q')
+        with open(os.path.join(vendor, '.gitattributes'), 'w') as f:
+            f.write('*.bin filter=evil\n')
+        os.makedirs(os.path.join(self.seed, 'vendor'))
+        self.commit(self.seed, 'vendor/x.bin')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        before = self.head()
+        found = self.check(fix=True, maxBehindCommits=0)
+        self.assertEqual(self.ids(found), ['checkouts.behind'])
+        self.assertIn('filter evil', found[0]['fix'])
+        self.assertEqual(self.head(), before)
+        self.assertFalse(os.path.exists(ran))
+
     def test_an_ignored_gitattributes_above_no_written_file_holds_nothing_back(self):
         """One in an ignored package folder (node_modules) bears on no file the fast-forward writes."""
         ran = os.path.join(self.tmp, 'ran')
@@ -2661,14 +2706,20 @@ MUTATIONS = {
         'checks/checkouts', "    if ignored_attributes(top, written):\n        return sorted(drivers)\n", '',
         'Checkouts.test_an_ignored_gitattributes_the_checkout_would_read_counts_every_filter'),
     "checkouts: ignored .gitattributes files below the top folder are listed": (
-        'checks/checkouts', ", ':(glob,top)**/.gitattributes')", ')',
+        'checks/checkouts', ", ':(glob,icase,top)**/.gitattributes')", ')',
         'Checkouts.test_an_ignored_gitattributes_in_a_folder_above_a_written_file_counts_every_filter'),
     "checkouts: every folder above a written file counts": (
         'checks/checkouts', '        while d and d not in folders:', '        while False:',
         'Checkouts.test_an_ignored_gitattributes_in_a_folder_above_a_written_file_counts_every_filter'),
     "checkouts: an ignored .gitattributes above no written file does not count": (
-        'checks/checkouts', 'if p and os.path.dirname(p) in folders}', 'if p}',
+        'checks/checkouts', 'if p and os.path.dirname(p).casefold() in folders}', 'if p}',
         'Checkouts.test_an_ignored_gitattributes_above_no_written_file_holds_nothing_back'),
+    "checkouts: folders above a written file are matched without case": (
+        'checks/checkouts', '        d = os.path.dirname(p).casefold()\n', '        d = os.path.dirname(p)\n',
+        'Checkouts.test_an_ignored_gitattributes_counts_for_a_written_file_whose_folder_differs_only_in_case'),
+    "checkouts: ignored .gitattributes files are listed from the top folder": (
+        'checks/checkouts', "    if ignored_attributes(top, written):", "    if ignored_attributes(folder, written):",
+        'Checkouts.test_an_ignored_gitattributes_counts_for_a_written_file_whose_folder_differs_only_in_case'),
     "checkouts: the merge goes to the commit that was checked": (
         'checks/checkouts', "'--quiet', target, timeout=RUN_TIMEOUT)", "'--quiet', ref, timeout=RUN_TIMEOUT)",
         'Checkouts.test_the_fast_forward_goes_to_the_commit_the_filters_were_checked_for'),

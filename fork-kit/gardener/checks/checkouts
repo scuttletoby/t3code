@@ -245,16 +245,19 @@ def stale_locks(gitdir):
 def ignored_attributes(top, written):
     """The ignored .gitattributes files in the working tree (`status` does not show them) that bear on a path the
     fast-forward writes: one in the top folder or in a folder above such a path. Where the new index has no
-    .gitattributes, the checkout reads the working tree's, which neither check-attr --source nor --cached sees."""
+    .gitattributes, the checkout reads the working tree's, which neither check-attr --source nor --cached sees.
+    Names are matched without case (a case-insensitive file system: core.ignorecase, /mnt/c, CIFS, ext4 casefold,
+    where build/.gitattributes bears on Build/x.bin and .GitAttributes is read): matching too much only holds more
+    back. Run from the top folder: from a folder inside it the paths come back as ../.gitattributes."""
     _, out = git(top, 'ls-files', '-z', '-o', '-i', '--exclude-standard', '--',
-                 ':(glob,top).gitattributes', ':(glob,top)**/.gitattributes')
+                 ':(glob,icase,top).gitattributes', ':(glob,icase,top)**/.gitattributes')
     folders = {''}
     for p in written:
-        d = os.path.dirname(p)
+        d = os.path.dirname(p).casefold()
         while d and d not in folders:
             folders.add(d)
             d = os.path.dirname(d)
-    return sorted({p for p in out.split('\0') if p and os.path.dirname(p) in folders})
+    return sorted({p for p in out.split('\0') if p and os.path.dirname(p).casefold() in folders})
 
 
 def filtered(folder, target):
