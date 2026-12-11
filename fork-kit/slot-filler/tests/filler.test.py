@@ -3110,7 +3110,8 @@ class Autostep(Base):
         self.assertEqual(len(said()), 1, 'said again while nothing changed')
 
     def test_the_in_thread_line_lasts_through_a_sweep_the_machine_is_offline(self):
-        """Read each sweep whatever else holds the machine: offline for one sweep is no change, so no new line."""
+        """Read each sweep whatever else holds the machine: offline for one sweep is no change, so no new line. (A
+        run between two due sweeps keeps the autostep notes as they are: these runs are each a due sweep.)"""
         self.cfg['autostep']['repository'] = 'example/lib'
         self.cfg['machines']['north']['maxAgents'] = 0
         self.w.repos['example/lib'] = {7: green()}
@@ -3118,10 +3119,10 @@ class Autostep(Base):
         said = lambda: [ln for ln in self.log_lines() if 'autostep: local starts none of the example/lib items' in ln]  # noqa: E731
         self.run_filler()
         self.cfg['machines']['local']['offline'] = True
-        self.at(1)
+        self.at(sf.AUTOSTEP_EVERY_MIN)
         self.run_filler()
         del self.cfg['machines']['local']['offline']
-        self.at(2)
+        self.at(2 * sf.AUTOSTEP_EVERY_MIN)
         self.run_filler()
         self.assertEqual(self.started_ids(), [])
         self.assertEqual(len(said()), 1, self.log_lines())
