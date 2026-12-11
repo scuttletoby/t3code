@@ -172,6 +172,8 @@ class FakeWorld:
         self.local_memory = {'availableMb': 64000, 'totalMb': 65536, 'swapFreeMb': 8000, 'swapTotalMb': 8192,
                              'pressure': 'none'}
         self.memory_reads = 0
+        self.learned = {}       # this machine's learned cost per start class (read_learned_costs's answer)
+        self.learned_reads = 0
         self.token_scopes = ['repo']
         self.scope_reads = 0
         self.token_fp = 'sha256:aaaaaaaaaaaa'   # this machine's token fingerprint (None: gh has no token)
@@ -181,6 +183,10 @@ class FakeWorld:
 
     def fingerprint(self):
         return self.token_fp
+
+    def learned_costs(self):
+        self.learned_reads += 1
+        return dict(self.learned)
 
     def push_probe(self, machine):
         self.probes.append(machine)
@@ -3063,11 +3069,41 @@ class Autostep(Base):
         self.run_filler()
         self.assertEqual([i for i in self.ids() if i.startswith('auto-')], [f'auto-7-{H7}-fix', f'auto-9-{H7}-fix'])
 
+    def lib_autostep(self):
+        """autostep sweeps example/lib, and its children report to a parent thread of example/lib's project."""
+        self.cfg['autostep'].update(repository='example/lib', parentThreadId='thread-lib')
+        self.cfg['parents'] = [{'id': 'thread-lib', 'name': 'lib', 'repo': 'example/lib'}]
+        self.w.api.own = {'thread-lib': []}
+
     def test_an_item_reads_its_pull_request_again_in_autosteps_repository(self):
-        self.cfg['autostep']['repository'] = 'example/lib'
+        self.lib_autostep()
         self.w.repos['example/lib'] = {7: green()}
         del self.w.prs[7]                                        # example/app has no #7
         self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [f'auto-7-{H7}-lens-r1-code-opus'])
+
+    def test_items_of_another_repository_carry_it_as_their_repo(self):
+        self.cfg['autostep']['repository'] = 'example/lib'
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.w.repos['example/lib'] = {7: green(), 8: green()}
+        self.w.api.steps = [row(7, LENS1), row(8, {'type': 'fix', 'failing': []})]
+        self.run_filler()
+        self.assertEqual(self.record(f'auto-7-{H7}-lens-r1-code-opus').get('repo'), 'example/lib')
+        self.assertEqual(self.record(f'auto-8-{H7}-fix').get('repo'), 'example/lib')
+
+    def test_an_item_of_another_repository_reads_it_after_autostep_is_turned_off(self):
+        self.lib_autostep()
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.w.repos['example/lib'] = {7: green()}
+        del self.w.prs[7]                                        # example/app has no #7
+        self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()                                        # queued, no room yet
+        self.cfg['autostep']['enabled'] = False
+        self.cfg['machines']['local']['maxAgents'] = 3
+        self.at(1)
         self.run_filler()
         self.assertEqual(self.started_ids(), [f'auto-7-{H7}-lens-r1-code-opus'])
 
@@ -3993,11 +4029,19 @@ class FixRed(Base):
                             for l in self.log_lines()))
 
     def test_a_live_child_named_owner_name_n_holds_back_only_that_repos_pr(self):
+        self.cfg['machines']['north']['projects'] = {'example/app': 'project-app', 'example/lib': 'project-lib'}
         self.w.prs[7] = red()
         self.w.api.live.append({'taskId': 'task-lib', 'status': 'running', 'live': True,
                                 'title': 'Fix the red CI of example/lib#7 (abc1234)'})   # not example/app#7
         self.run_filler()
         self.assertIn('fix-red-7-a1b2c3d', self.started_ids())
+
+    def test_only_a_known_other_repos_owner_name_n_is_another_repos(self):
+        known = {'example/app', 'example/lib'}
+        self.assertTrue(sf.title_names_pr('ci/lint#7 tidy', 7, 'example/app', known))     # ours, glued to a path
+        self.assertTrue(sf.title_names_pr('fix x.example/app#7', 7, 'example/app', known))
+        self.assertFalse(sf.title_names_pr('Fix example/lib#7', 7, 'example/app', known))
+        self.assertTrue(sf.title_names_pr('example/lib#7 and #7', 7, 'example/app', known))
 
     def test_two_items_waiting_on_one_pr_get_one_writer_on_their_machines_above_every_lens(self):
         self.w.prs[7] = red()
@@ -4286,15 +4330,24 @@ MUTATIONS = {
         "(m.get('projectId') if config_repo else None)", "m.get('projectId')",
         'OtherRepos.test_the_servers_machine_sends_its_project_id_only_for_the_configs_repo'),
     'repos: a child named owner/name#n holds back only that repo\'s fix-red': (
-        "title_names_pr(title, n, repo):", "title_names_pr(title, n):",
+        "title_names_pr(title, n, repo, known):", "title_names_pr(title, n):",
         'FixRed.test_a_live_child_named_owner_name_n_holds_back_only_that_repos_pr'),
     'repos: a child named owner/name#n holds back only that repo\'s step': (
-        "PR_REF_RE.findall(without_other_repos(it.get('title'), repo))",
+        "PR_REF_RE.findall(without_other_repos(it.get('title'), repo, known))",
         "PR_REF_RE.findall(str(it.get('title') or ''))",
         'Autostep.test_hand_work_of_another_repository_holds_no_step'),
     'autostep: an item reads its pull request in autostep\'s repository': (
-        "p = self.pr(n, (self.autostep_cfg()[0] or {}).get('repository'))", "p = self.pr(n)",
-        'Autostep.test_an_item_reads_its_pull_request_again_in_autosteps_repository'),
+        "repo = self.item_repo(it) if it.get('repo') else (self.autostep_cfg()[0] or {}).get('repository')",
+        "repo = None", 'Autostep.test_an_item_reads_its_pull_request_again_in_autosteps_repository'),
+    'autostep: an item it wrote carries autostep\'s repository as its repo': (
+        "it['repo'] = a['repository']", "pass", 'Autostep.test_items_of_another_repository_carry_it_as_their_repo'),
+    'autostep: an item reads its own repo when autostep is off': (
+        "repo = self.item_repo(it) if it.get('repo') else (self.autostep_cfg()[0] or {}).get('repository')",
+        "repo = (self.autostep_cfg()[0] or {}).get('repository')",
+        'Autostep.test_an_item_of_another_repository_reads_it_after_autostep_is_turned_off'),
+    'repos: only a known other repo\'s owner/name#n is dropped': (
+        "' ' if m.group(1).lower() in other else m.group(0)", "m.group(0) if same_repo(m.group(1), repo) else ' '",
+        'FixRed.test_only_a_known_other_repos_owner_name_n_is_another_repos'),
     'repos: a writer holds back only the fix-red of its own repo': (
         "if self.item_repo(it) != repo or it.get('kind') == 'lens' or (", "if it.get('kind') == 'lens' or (",
         'FixRed.test_a_red_pr_of_another_repo_gets_its_own_fix_red_writer_never_confused_with_ours'),
@@ -4347,6 +4400,21 @@ MUTATIONS = {
     'memory: an older T3 places only a capped machine': (
         "return None, None if self.capped(name) else (", "return None, None if True else (",
         'Memory.test_an_older_t3_without_the_memory_route_waits_unless_it_keeps_a_count'),
+    'memory: a learned cost only raises the fallback cost': (
+        'base = max(learned or 0,', 'base = (lambda a, b: a or b)(learned,',
+        'Memory.test_a_learned_cost_below_the_cold_one_never_lowers_it'),
+    'memory: a config cost is a floor under the learned one': (
+        'base = max(learned or 0,', 'base = (lambda a, b: a or b)(learned,',
+        'Memory.test_a_config_cost_is_a_floor_a_learned_one_only_raises_it'),
+    'memory: the kit is read once per run': (
+        '        if self._learned is None:\n            self._learned = read_learned_costs()\n        return self._learned',
+        '        return read_learned_costs()', 'Memory.test_the_kit_is_read_once_per_run_however_many_passes'),
+    'memory: a deeply nested kit answer falls back': (
+        'AttributeError, RecursionError)', 'AttributeError)',
+        'Memory.test_a_broken_kit_answer_falls_back_to_the_cold_cost'),
+    'memory: a non-integer kit cost falls back': (
+        'if type(mb) is int and mb > 0:', 'if mb:',
+        'Memory.test_a_cost_that_is_not_a_whole_number_above_0_falls_back_to_the_cold_cost'),
     'workflowPush: only a token with the workflow scope': (
         "can, how = 'workflow' in scopes, 'token scopes'", "can, how = True, 'token scopes'",
         'Memory.test_a_workflow_writer_goes_only_where_the_token_can_push_workflows'),
@@ -4513,7 +4581,7 @@ MUTATIONS = {
         "        if True:\n            return again, None",
         'Autostep.test_a_reviewer_that_never_reports_is_asked_once_more_then_the_filler_stops'),
     'autostep: an item checks its pull request when it starts': (
-        "            why = self.still_wanted(mark)\n", "            why = None\n",
+        "            why = self.still_wanted(mark, it)\n", "            why = None\n",
         'Autostep.test_an_item_does_not_start_when_its_pull_request_moved_since_the_sweep'),
     'autostep: hand work holds by every number it names': (
         "            got.update(int(m) for m in ID_NUM_RE.findall(str(iid or it.get('id') or '')))",
@@ -4877,6 +4945,85 @@ class Memory(Base):
                             and 'north low on memory' in l for l in self.log_lines()))
         self.assertEqual(self.w.memory_reads, 5)          # once, then again after each of the 4 local starts
         self.assertEqual(self.w.api.mem_asked, [['env-north']])     # one call for the linked machines per pass
+
+    def test_this_machines_learned_cost_places_its_writers_and_linked_ones_keep_the_cold_cost(self):
+        self.w.learned = {'writer': 2048}
+        for i in range(1, 9):
+            self.item(f'w{i}')
+        self.run_filler()
+        # local: 8000 - 1024 kept free fits 3 x 2048 (learned); north: 6000 - 1024 fits 3 x 1536 (cold)
+        self.assertEqual(sorted(self.machine_of(i) for i in self.started_ids()), ['local'] * 3 + ['north'] * 3)
+        self.assertTrue(any('waiting w7:' in l and '2048 MB needed' in l for l in self.log_lines()))
+        self.assertEqual(self.w.learned_reads, 1)         # once per pass (the World keeps it for the run)
+
+    def test_a_learned_cost_below_the_cold_one_never_lowers_it(self):
+        # the kit's writer cost is the agent alone (768 MB cold, it can learn down to 384); the 1536 MB here is a
+        # writer with its tests, which the kit counts as separate heavy jobs
+        self.w.learned = {'writer': 384, 'light': 100}
+        for i in range(1, 9):
+            self.item(f'w{i}')
+        self.run_filler()
+        # local: 8000 - 1024 kept free fits 4 x 1536; north 6000 - 1024 fits 3 x 1536: as with no learned cost
+        self.assertEqual(sorted(self.machine_of(i) for i in self.started_ids()), ['local'] * 4 + ['north'] * 3)
+
+    def test_a_config_cost_is_a_floor_a_learned_one_only_raises_it(self):
+        self.cfg['memory']['costMb'] = {'writer': 2000}
+        self.w.learned = {'writer': 1024}
+        for i in range(1, 9):
+            self.item(f'w{i}')
+        self.run_filler()
+        # local: 6976 fits 3 x 2000 (config; not 6 x 1024 learned); north: 4976 fits 2 x 2000
+        self.assertEqual(sorted(self.machine_of(i) for i in self.started_ids()), ['local'] * 3 + ['north'] * 2)
+        self.w.learned = {'writer': 2500}
+        f = sf.Filler(self.cfg, self.w)
+        self.assertEqual(f.cost_mb({'kind': 'writer'}, 'local'), 2500)     # a higher learned cost raises it
+        self.assertEqual(f.cost_mb({'kind': 'writer'}, 'north'), 2000)     # a linked machine keeps the config
+
+    def test_the_kit_is_read_once_per_run_however_many_passes(self):
+        reads = []
+        with patch.object(sf, 'read_learned_costs', lambda: reads.append(1) or {'writer': 2048}):
+            w = sf.World(self.cfg)
+            for _ in range(sf.RERUNS + 1):
+                self.assertEqual(sf.Filler(self.cfg, w).cost_mb({'kind': 'writer'}, 'local'), 2048)
+        self.assertEqual(len(reads), 1)       # a slow kit costs its timeout once under the lock, not once a pass
+
+    def heavy(self, script):
+        path = self.write('kit/heavy', '#!/bin/sh\n' + script)
+        os.chmod(path, 0o755)
+        return path
+
+    def test_the_kits_learned_costs_are_read_per_kind_also_when_it_does_not_fit_now(self):
+        heavy = self.heavy('[ "$1 $2" = "facts --kind" ] || exit 2\n'
+                           'case "$3" in\n'
+                           '  agent-writer) echo \'{"memory": {"costMb": 2048}}\'; exit 75 ;;\n'   # does not fit now
+                           '  agent-light) echo \'{"memory": {"costMb": 384}}\' ;;\n'
+                           'esac\n')
+        self.assertEqual(sf.read_learned_costs(heavy), {'writer': 2048, 'light': 384})
+
+    def test_a_slow_kit_falls_back_to_the_cold_cost(self):
+        heavy = self.heavy('exec sleep 5\n')
+        t = time.monotonic()
+        self.assertEqual(sf.read_learned_costs(heavy, timeout=0.3), {})
+        self.assertLess(time.monotonic() - t, 3)
+
+    def test_a_broken_kit_answer_falls_back_to_the_cold_cost(self):
+        deep = self.write('kit/deep.json', '[' * 200000)          # json raises RecursionError, not ValueError
+        for body in ('echo not json', 'echo \'{"memory": {"costMb"\'', f'cat {deep}', 'echo []',
+                     'echo \'{"memory": [1]}\'', 'exit 1'):
+            with self.subTest(body):
+                self.assertEqual(sf.read_learned_costs(self.heavy(body + '\n')), {})
+
+    def test_a_cost_that_is_not_a_whole_number_above_0_falls_back_to_the_cold_cost(self):
+        for cost in ('true', '"2048"', '2048.5', '0', '-512', 'null'):
+            with self.subTest(cost):
+                heavy = self.heavy(f"echo '{{\"memory\": {{\"costMb\": {cost}}}}}'\n")
+                self.assertEqual(sf.read_learned_costs(heavy), {})
+
+    def test_an_older_or_missing_kit_falls_back_to_the_cold_cost(self):
+        heavy = self.heavy('echo \'{"kind": "agent-writer", "memory": {"availableMb": 8000}}\'\n')   # no costMb
+        self.assertEqual(sf.read_learned_costs(heavy), {})
+        self.assertEqual(sf.read_learned_costs(self.heavy("echo '{}'\n")), {})               # no memory at all
+        self.assertEqual(sf.read_learned_costs(os.path.join(self.tmp, 'kit', 'gone')), {})
 
     def test_no_count_cap_without_max_agents(self):
         self.w.local_memory['availableMb'] = 64000
