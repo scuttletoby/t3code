@@ -906,10 +906,14 @@ const make = Effect.gen(function* () {
     const capacity =
       (record: boolean) =>
       (ask: CapacityAsk): CapacityRefusal | null => {
-        const running = ask.running.map((agent) => ({
-          kind: kinds.get(agent.threadId) ?? WRITER_KIND,
-          demandMb: facts?.demand.get(agent.threadId) ?? null,
-        }));
+        const running = ask.running.map((agent) => {
+          const kind = kinds.get(agent.threadId) ?? WRITER_KIND;
+          const demandMb = facts?.demand.get(agent.threadId) ?? null;
+          const run = runPeaks.get(agent.threadId);
+          return demandMb === null || run === undefined
+            ? { kind, demandMb }
+            : { kind, demandMb, runSeconds: Math.max(0, Math.floor((nowMs - run.firstMs) / 1000)) };
+        });
         const starting = [
           ...ask.starting.map((entry) => entry.kind ?? WRITER_KIND),
           // A held slot is for a slot wait, which names no kind: it owes a writer's cost.
