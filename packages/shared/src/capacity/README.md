@@ -37,17 +37,20 @@ A piece is admitted, in this order:
    `available - owed - min(cost, start cost) >= severe line` (`margin x severe.availableBelowMarginPercent`).
    The floor passes the budget, the elevated brake, reservations and a bad learned cost; never a ceiling,
    `severe` or the severe line, so on a machine smaller than the floor physical memory wins.
-4. **Else a job refused only by `budget` is admitted** when
-   `cost <= available - margin - unused reservations - kept` (#1762). `owed` is every agent at its kind's cost at the
-   same moment; several agents could owe more than the machine has free, and then no job started. So a job leaves
+4. **Else a piece refused only by `budget` is admitted** when
+   `cost <= available - margin - unused reservations - kept` (#1762 for jobs, #1811 for agents). `owed` is every
+   agent at its kind's cost at the same moment; several agents could owe more than the machine has free, and then no
+   job or agent started (six idle writers at a learned 2 GB peak owed 10 GB on a 16 GB machine). So a piece leaves
    room for what is likely:
-   - while no other job runs and `floors.job` is above 0, `kept` is the two largest debts (reason `floor`);
+   - for a job while no other job runs and `floors.job` is above 0, `kept` is the two largest debts (reason `floor`);
    - else (reason `fits`), `kept` is what the running jobs owe, what each agent lacks to its usual use
      (`minPercent` of its kind's start cost, the lowest cost it can learn), and the two largest rests of the debts.
+     Beside an agent start, an agent whose demand is not measured (`null`, or not trusted) keeps its whole debt: a
+     fan-out of new agents all grow at once.
 
-   Unused is `mb - useMb`, without `owedMb` taken off: this job does not pay most debts, so they free no reservation.
-   If three or more agents do grow in full, they grow into the margin and then into swap. An agent start still needs
-   `free`.
+   Unused is `mb - useMb`, without `owedMb` taken off: this piece does not pay most debts, so they free no
+   reservation. If three or more agents do grow in full, they grow into the margin and then into swap; the pressure
+   level (step 1 and `elevated`) then refuses, and the agents' ceiling and the writers cap still hold.
 
 5. **Else refused** with the first failed check: `elevated`, `writers`, `cores`, `budget`.
 

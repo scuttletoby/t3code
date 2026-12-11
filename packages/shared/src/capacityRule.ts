@@ -172,6 +172,8 @@ interface Readings extends PressureReadings {
   readonly pieces: ReadonlyArray<{
     readonly kind: string;
     readonly demandMb: number;
+    /** `demandMb` was read; a piece not measured (or not trusted) owes its whole cost. */
+    readonly measured: boolean;
     readonly declaredMb: unknown;
     readonly unlearned: boolean;
   }>;
@@ -202,10 +204,12 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
   const pieces = facts.pieces.map((piece: unknown) => {
     const record = isPlainObject(piece) ? piece : {};
     const demand = record.demandMb;
+    const measured = isFiniteNumber(demand) && demand >= 0 && demand <= totalMb;
     return {
       kind: typeof record.kind === "string" ? record.kind : "",
       // An impossible demand (negative, larger than the machine) is not trusted: it owes in full.
-      demandMb: isFiniteNumber(demand) && demand >= 0 && demand <= totalMb ? floorMb(demand) : 0,
+      demandMb: measured ? floorMb(demand) : 0,
+      measured,
       declaredMb: record.declaredMb,
       unlearned: record.unlearned === true,
     };
@@ -426,6 +430,7 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
       group: rule.kinds[pieceKind]!.group,
       cost: pieceCost,
       demandMb: piece.demandMb,
+      measured: piece.measured,
     };
   });
   const debts = live.map((piece) => Math.max(0, piece.cost.mb - piece.demandMb));
@@ -490,12 +495,16 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
   // A job leaves room for what other jobs owe, each agent's usual use (the lowest cost its kind can
   // learn) and two agents that grow in full, not all. Only the one job the floor lets in skips the usual
   // use: it then counts as running; without a job floor every asker would get that room. Debts it does
-  // not pay come off no reservation.
-  if (fail === "budget" && spec.group === "job") {
-    const firstJob = groupLive === 0 && rule.floors.job > 0;
+  // not pay come off no reservation. An agent start gets the same room (never the first job's): six idle
+  // agents at a 2 GB learned peak each owed 10 GB and refused every next agent (#1811).
+  if (fail === "budget") {
+    const firstJob = spec.group === "job" && groupLive === 0 && rule.floors.job > 0;
     const usual = live.map((piece, index) => {
       if (firstJob) return 0;
       if (piece.group === "job") return debts[index]!;
+      // Beside an agent start, an agent not measured yet (a fan-out just starting: it grows)
+      // keeps its whole debt.
+      if (spec.group !== "job" && !piece.measured) return debts[index]!;
       const lowestMb = ceilDiv(
         rule.kinds[piece.kind]!.startMb * rule.learnedBounds.minPercent,
         100,
@@ -505,7 +514,7 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
     const spikes = debts.map((mb, index) => mb - usual[index]!).sort((a, b) => b - a);
     const keptMb = sumOf(usual) + sumOf(spikes.slice(0, 2));
     if (cost.mb <= readings.availableMb - marginMb - readings.unusedReservedMb - keptMb) {
-      return result(true, groupLive < rule.floors.job ? "floor" : "fits");
+      return result(true, groupLive < rule.floors[spec.group] ? "floor" : "fits");
     }
   }
   return result(false, fail);
