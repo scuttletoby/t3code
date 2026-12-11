@@ -61,6 +61,13 @@
             "severeClearSeconds": "uint"
           }
         },
+        "growthRoom": {
+          "object": {
+            "keptGrowths": "uint",
+            "agentsPerKeptGrowth": "uint",
+            "agentSettledSeconds": "uint"
+          }
+        },
         "cpu?": {
           "object": { "pressureSomeAvg10Pct": "@nonneg", "loadPerCorePercent": "uint" }
         }

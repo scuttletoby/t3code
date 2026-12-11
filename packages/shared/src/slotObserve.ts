@@ -757,8 +757,15 @@ export interface EnforceInput {
   /** The machine as read for this decision (its `pieces` are set here); `null`: unread. */
   readonly facts: CapacityFacts | null;
   readonly tier: EnforceTier;
-  /** Agents that show a run: their kind and memory demand now (`null`: unread). */
-  readonly running: ReadonlyArray<{ readonly kind: string; readonly demandMb: number | null }>;
+  /**
+   * Agents that show a run: their kind, memory demand now (`null`: unread) and seconds since their
+   * demand was first read (absent: not known).
+   */
+  readonly running: ReadonlyArray<{
+    readonly kind: string;
+    readonly demandMb: number | null;
+    readonly runSeconds?: number;
+  }>;
   /**
    * Kinds of the agents allowed but not running yet (starts, held slots, wake-ups, waiters ahead):
    * each owes its full cost from the second it was allowed (the owed term).
@@ -787,10 +794,13 @@ export function enforceDecision(rule: CapacityRule, input: EnforceInput): Capaci
   const learned = enforceCosts(rule, input.state.fallback.raises, input.peaks);
   const inUseMb = rule.kinds[LIGHT_KIND]!.startMb;
   const pieces: Array<CapacityPiece> = [
-    ...input.running.map((piece) => ({
-      kind: runningKind(rule, piece.kind, piece.demandMb, learned),
-      demandMb: piece.demandMb ?? inUseMb,
-    })),
+    ...input.running.map((piece): CapacityPiece => {
+      const kind = runningKind(rule, piece.kind, piece.demandMb, learned);
+      // Unread: in use at a light start, but never settled, so it keeps its whole debt.
+      if (piece.demandMb === null || piece.runSeconds === undefined)
+        return { kind, demandMb: piece.demandMb ?? inUseMb };
+      return { kind, demandMb: piece.demandMb, runSeconds: piece.runSeconds };
+    }),
     ...input.starting.map((kind) => ({ kind, demandMb: null })),
   ];
   const facts = input.facts;
