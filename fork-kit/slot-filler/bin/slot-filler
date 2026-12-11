@@ -1312,6 +1312,7 @@ class Filler:
         self.stopped = {}        # item id -> (machine, stopped record, marker path), read each run
         self.notes_changed = False
         self.pr_cache = {}
+        self.known_repos_cache = None   # known_repos(), read once per run
         self.codex_usage = {}   # (environment, instance) -> usage answer, read once per pass
         self.antigravity_usage = {}   # (machine, instance, model) -> usage answer, read once per pass
         self.ledger_path = os.path.join(self.state, LEDGER_FILE)
@@ -1586,7 +1587,13 @@ class Filler:
     def known_repos(self):
         """Every repository the filler knows of: the config's `repo`, autostep's, the parents' and the machines'
         projects, and the `repo` of each queued, backlog, in-flight and started item. A title's `owner/name#<n>`
-        is another repository's only when it names one of these."""
+        is another repository's only when it names one of these. Read once per run, not for each red pull request:
+        an item queued later in the run (autostep's, fix-red's) is of a repository already among them."""
+        if self.known_repos_cache is None:
+            self.known_repos_cache = self.read_known_repos()
+        return self.known_repos_cache
+
+    def read_known_repos(self):
         out = {self.cfg.get('repo'), (self.cfg.get('autostep') or {}).get('repository')}
         out.update(p.get('repo') for p in self.cfg.get('parents') or [] if isinstance(p, dict))
         for m in (self.cfg.get('machines') or {}).values():
@@ -3066,6 +3073,22 @@ class Filler:
             except ApiError as e:
                 self.log(f'recovery note NOT delivered to {parent}: {e}')
 
+    def warn_in_thread(self, it, name):
+        """An autostep item of another repository that a machine without environmentId refuses because its parent
+        thread is not in that repository's project (a child there runs in its parent's project): said on a line of
+        its own, once while it lasts, not only inside the item's "no machine has room". It holds every item autostep
+        queues for that repository back there until the config names another parent."""
+        if not isinstance(it.get('autostep'), dict) or self.cfg['machines'][name].get('environmentId'):
+            return
+        parent, repo = self.parent_of(it), self.item_repo(it)
+        own = self.parent_repo(parent)
+        if same_repo(repo, own):
+            return
+        self.note(f'autostep/in-thread/{parent}/{name}',
+                  f'autostep: {name} starts none of the {repo} items: their parent thread {parent} is in the {own} '
+                  f'project, and a child on {name} runs in its parent\'s project; set "autostep.parentThreadId" to a '
+                  f'"parents" entry with "repo": "{repo}", or give a linked machine a project for {repo}')
+
     def lacks(self, name, it):
         """Why the machine cannot finish the item (what it needs of the machine), or None. A workflow push: the
         machine can push .github/workflows/ changes, measured, not listed by hand: here its record in
@@ -4380,6 +4403,7 @@ class Filler:
                 lack = self.lacks(name, it)
                 if lack:
                     reasons.append(lack)
+                    self.warn_in_thread(it, name)
                     continue
                 left, r = None, self.room(name, it['kind'], counts)
                 if not r:

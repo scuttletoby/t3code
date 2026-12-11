@@ -312,7 +312,9 @@ reviewer's tag. The items have no `readyWhen`, but each checks its pull request 
 moved, closed, became a draft or got a hands-off label since the sweep does not start (the next sweep cancels it).
 When `autostep.repository` is not the config's `repo`, each item also gets `"repo": "<autostep.repository>"`: it is
 placed, checked and started as an item of that repository (its parent, `autostep.parentThreadId`, should be a
-`parents` entry with that `repo`), and it keeps reading that repository if autostep is turned off later.
+`parents` entry with that `repo`: else a machine without `environmentId` starts none of them, and the log says so
+once, `autostep: <machine> starts none of the <repo> items`), and it keeps reading that repository if autostep is
+turned off later.
 
 - **Work by hand still goes first:** a pull request with other work in flight waits: a queue or backlog item, a
   start without a clear answer, or a live child naming it by its `pr`/`prs`, `readyWhen` (not `pr-merged`) or
