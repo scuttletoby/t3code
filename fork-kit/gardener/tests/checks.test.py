@@ -2001,14 +2001,66 @@ class Checkouts(Check):
         self.assertEqual(self.ids(found), ['checkouts.out-of-time'])
 
     def test_a_fast_forward_cut_by_the_run_time_says_it_was_stopped_half_way(self):
+        """In a linked worktree, whose index.lock is in its own git folder (.git/worktrees/<name>), not .git."""
+        self.git(self.co, 'switch', '-q', '-c', 'side')
+        wt = os.path.join(self.tmp, 'wt')
+        self.git(self.co, 'worktree', 'add', '-q', wt, 'main')
         self.upstream(1)
-        before = self.head()
+        before = self.git(wt, 'rev-parse', 'HEAD')
         self.fake_git('merge', self.hang(os.path.join(self.tmp, 'mark')))
-        found = self.check(fix=True, timeoutSeconds=4)
+        # the merge starts only with half the run's time left: 8 s for the fetch and the reads before it, on a slow CI
+        found = self.check(fix=True, entry=dict(path=wt, fix=True), timeoutSeconds=16)
         self.assertEqual(self.ids(found), ['checkouts.fix-stopped'])
         self.assertIn('on main: the fast-forward to origin/main was stopped half-way', found[0]['text'])
-        self.assertIn(self.co, found[0]['fix'])
+        self.assertIn(wt, found[0]['fix'])
+        self.assertIn(os.path.join('.git', 'worktrees', 'wt', 'index.lock'), found[0]['fix'])
+        self.assertEqual(self.git(wt, 'rev-parse', 'HEAD'), before)
+
+    def test_a_callers_protocol_limit_still_holds_for_the_fetch(self):
+        """A caller that allows git only some protocols (GIT_ALLOW_PROTOCOL, GIT_PROTOCOL_FROM_USER) is not lifted."""
+        self.git(self.co, 'config', 'protocol.file.allow', 'user')
+        self.assertEqual(self.check(), [])                       # the fetch (of a folder: the file protocol) works
+        for limit in ({'GIT_ALLOW_PROTOCOL': 'https'}, {'GIT_PROTOCOL_FROM_USER': '0'}):
+            with self.subTest(limit=limit):
+                self.env = dict(Checkouts.env, **limit)
+                self.assertEqual(self.ids(self.check()), ['checkouts.fetch-failed'])
+
+    def test_no_credential_helper_nor_submodule_recursion_and_the_callers_tls_and_lazy_fetch_kept(self):
+        """The fast-forward (every git command but the fetch) gets credential.helper= and submodule.recurse=false;
+        the caller's TLS client certificate and key and its no-lazy-fetch reach git."""
+        said = os.path.join(self.tmp, 'said')
+        self.fake_git('merge', f'echo "$*" >> {said}\nenv | grep "^GIT_" >> {said}')
+        self.env = dict(self.env, GIT_SSL_CERT=os.path.join(self.tmp, 'cert.pem'),
+                        GIT_SSL_KEY=os.path.join(self.tmp, 'key.pem'), GIT_NO_LAZY_FETCH='1')
+        self.upstream(1)
+        self.assertEqual(self.ids(self.check(fix=True)), ['checkouts.fast-forwarded'])
+        with open(said) as f:
+            said = f.read()
+        for want in ('-c credential.helper= ', '-c submodule.recurse=false ', 'GIT_SSL_CERT=', 'GIT_SSL_KEY=',
+                     'GIT_NO_LAZY_FETCH=1'):
+            with self.subTest(want=want):
+                self.assertIn(want, said)
+
+    def test_a_git_without_check_attr_source_judges_by_the_checkouts_own_attributes(self):
+        """Git before 2.40 has no `check-attr --source`: a filter no incoming file uses (a global `git lfs install`)
+        holds no fast-forward back, unless the update changes a .gitattributes."""
+        ran = os.path.join(self.tmp, 'ran')
+        self.git(self.co, 'config', 'filter.lfs.process', self.script('lfs', f'echo lfs >> {ran}\n'))
+        self.git(self.co, 'config', 'filter.lfs.smudge', self.script('lfs-smudge', f'echo lfs >> {ran}\ncat\n'))
+        self.fake_git('--source', '    echo "error: unknown option source" >&2\n    exit 129')
+        self.upstream(1)
+        self.assertEqual(self.ids(self.check(fix=True)), ['checkouts.fast-forwarded'])
+        with open(os.path.join(self.seed, '.gitattributes'), 'w') as f:
+            f.write('*.dat filter=lfs\n')
+        self.git(self.seed, 'add', '.gitattributes')
+        self.commit(self.seed, 'x.dat')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        before = self.head()
+        found = self.check(fix=True, maxBehindCommits=0)
+        self.assertEqual(self.ids(found), ['checkouts.behind'])
+        self.assertIn('filter lfs', found[0]['fix'])
         self.assertEqual(self.head(), before)
+        self.assertFalse(os.path.exists(ran))
 
 
 class Units(Check):
@@ -2377,6 +2429,32 @@ MUTATIONS = {
     'machine-tools: a copy that drifted is told apart': (
         'checks/machine-tools', '        if named:\n', '        if False:\n',
         'MachineTools.test_a_copy_of_a_committed_file_has_a_source'),
+    "checkouts: a caller's protocol limit is kept": (
+        'checks/checkouts', "'GIT_ALLOW_PROTOCOL', 'GIT_PROTOCOL_FROM_USER', ", '',
+        'Checkouts.test_a_callers_protocol_limit_still_holds_for_the_fetch'),
+    "checkouts: a caller's TLS client certificate and key are kept": (
+        'checks/checkouts', "'GIT_SSL_CERT', 'GIT_SSL_KEY',", '',
+        'Checkouts.test_no_credential_helper_nor_submodule_recursion_and_the_callers_tls_and_lazy_fetch_kept'),
+    "checkouts: a caller's no-lazy-fetch is kept": (
+        'checks/checkouts', ", 'GIT_NO_LAZY_FETCH'}", '}',
+        'Checkouts.test_no_credential_helper_nor_submodule_recursion_and_the_callers_tls_and_lazy_fetch_kept'),
+    "checkouts: no credential helper runs but for the fetch": (
+        'checks/checkouts', "helper = [] if login else ['-c', 'credential.helper=']", 'helper = []',
+        'Checkouts.test_no_credential_helper_nor_submodule_recursion_and_the_callers_tls_and_lazy_fetch_kept'),
+    "checkouts: no submodule recursion": (
+        'checks/checkouts', "'-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false']",
+        "'-c', 'core.fsmonitor=false']",
+        'Checkouts.test_no_credential_helper_nor_submodule_recursion_and_the_callers_tls_and_lazy_fetch_kept'),
+    "checkouts: an older git reads the checkout's own attributes": (
+        'checks/checkouts', "        _, out = git(folder, 'check-attr', '-z', '--stdin', 'filter', input=paths)\n",
+        '        return sorted(drivers)\n',
+        'Checkouts.test_a_git_without_check_attr_source_judges_by_the_checkouts_own_attributes'),
+    "checkouts: an older git counts every filter when a .gitattributes changes": (
+        'checks/checkouts', "if any(p == '.gitattributes' or p.endswith('/.gitattributes') for p in paths.split('\\0')):",
+        'if False:', 'Checkouts.test_a_git_without_check_attr_source_judges_by_the_checkouts_own_attributes'),
+    "checkouts: fix-stopped names the index.lock of the checkout's own git folder": (
+        'checks/checkouts', 'f\'{q(os.path.join(gitdir, "index.lock"))})\')', "'.git/index.lock)')",
+        'Checkouts.test_a_fast_forward_cut_by_the_run_time_says_it_was_stopped_half_way'),
     'install-drift: no prefix option': (
         'checks/install-drift', "prefix = os.environ.get('GARDENER_TEST_PREFIX', '')",
         "prefix = opt.get('prefix') or os.environ.get('GARDENER_TEST_PREFIX', '')",
