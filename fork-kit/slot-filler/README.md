@@ -1086,7 +1086,10 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
 - **Push:** with `--force-with-lease=refs/heads/<branch>:<head>` (a compare-and-swap: a
   branch moved on or back since it was read is refused, never overwritten). The head is read again first from
   `refs/pull/<n>/head`; GitHub can leave that ref stale for hours on a conflicting PR, so when it differs from the
-  PR list's head the branch is read too and decides (tried again next run only when both differ). A "## Rebase"
+  PR list's head the branch is read too and decides (tried again next run only when both differ). A branch deleted
+  on GitHub is "branch gone": left alone, no error record, not tried again. That branch read leaves
+  `refs/pr-branch/<n>` in the clone; each run that reads the PR list (a full page) drops those of PRs no longer
+  open (one `update-ref` transaction; a failure is logged, next such run). A "## Rebase"
   comment (given up after 5 failed tries). Not clean: `<queueDir>/rebase-<pr>-<head7>-<main7>.json`
   (kind `writer`) and its brief in `<queueDir>/briefs/`, naming the files that still conflict and the commands
   that give the writer the same replay with markers (one commit on main with a count check and a lease when main
