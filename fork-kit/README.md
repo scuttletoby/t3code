@@ -32,6 +32,7 @@ Every kit follows the same pattern:
 | [labels](labels/README.md)                   | One general issue label set and a project's labels on top, from its `.t3code/issues.json`: `sync` (create and fix, never delete) and `relabel` (a reviewed list); no installer, used from a checkout                                                                                                                              |
 | [model-guard](model-guard/README.md)         | A Claude Code hook that keeps agents' model picks (T3 tools and `Agent`) inside a policy file (Linux)                                                                                                                                                                                                                             |
 | [pc-agents](pc-agents/README.md)             | Run T3's agents on a Windows PC in a walled WSL2 distro, checked before every start (WSL2)                                                                                                                                                                                                                                        |
+| [playtest-web](playtest-web/README.md)       | `playtest-web`: a general playtest adapter for web projects: claim starts the project's hot-reload dev server on the session's worktree on a free port (its own session), push checks it, release stops it; project facts in a root-owned file on the host (Linux)                                                                |
 | [placement-facts](placement-facts/README.md) | Example `factsCommand` programs for placement (Linux, macOS, Windows): busy file, busy programs, battery, `gpu`, `ci-runner`; no installer, copied by hand                                                                                                                                                                        |
 | [review](review/README.md)                   | A review skill for the merge gate: lenses picked by changed paths, the state question, a comment format checked against the gate's parser, a model eval; no installer, used from a checkout                                                                                                                                       |
 | [schedule-kick](schedule-kick/README.md)     | `schedule-kick`: start scheduled GitHub workflows on time by `workflow_dispatch` when no run exists for the slot; timer every 5 minutes (Linux, systemd)                                                                                                                                                                          |
@@ -43,7 +44,7 @@ Every kit follows the same pattern:
 
 [common](common/README.md) is code the kits share, copied into each kit's version folder: the loader of the one
 private machine file (`/etc/fork-kit/machine.json`) where the facts of one machine live, and the installer and
-bootstrap of the agent-guards, ci-lane, claude-login, cleaner, gardener, golive, heartbeat, schedule-kick, turn-end-guard, unit-watch and
+bootstrap of the agent-guards, ci-lane, claude-login, cleaner, gardener, golive, heartbeat, playtest-web, schedule-kick, turn-end-guard, unit-watch and
 update-policy kits.
 
 [review](review/README.md), [adopt](adopt/README.md), [toolfit](toolfit/README.md), [labels](labels/README.md),
