@@ -100,8 +100,10 @@ KEEP_RUNS = 5          # started/ records kept per repeating backlog item (its n
 # more, never less.
 COLD_COST_MB = {'writer': 1536, 'light': 322}
 # This machine's learned cost per start (#882 D5): the host kit's `heavy facts --kind K` memory.costMb, what that
-# kind's last runs used (the start cost until it has runs, never more than 4x it). The kit's own path, as the server
-# slot gate asks it; 5 s at most per kind.
+# kind's last runs used (the start cost until it has runs, never more than 4x it). It may only raise the cost above
+# the fallback, never lower it: the kit's agent-writer cost is the agent alone (its tests are separate heavy jobs),
+# while the 1536 MB here is a writer with its tests. The kit's own path, as the server slot gate asks it; 5 s at most
+# per kind, read once per run.
 HEAVY_PATH = '/usr/local/libexec/heavy/current/bin/heavy'
 HEAVY_KINDS = {'writer': 'agent-writer', 'light': 'agent-light'}
 HEAVY_TIMEOUT_S = 5
@@ -988,7 +990,7 @@ def read_learned_costs(path=HEAVY_PATH, timeout=HEAVY_TIMEOUT_S):
         try:
             r = subprocess.run([path, 'facts', '--kind', kind], capture_output=True, text=True, timeout=timeout)
             mb = (json.loads(r.stdout).get('memory') or {}).get('costMb')
-        except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError, RecursionError):
             continue
         if type(mb) is int and mb > 0:
             out[cls] = mb
@@ -1264,12 +1266,19 @@ class World:
         self.gh_text = lambda args: gh_text(cfg, args)
         self.run = run_cmd
         self.memory = read_local_memory
-        self.learned_costs = read_learned_costs
+        self._learned = None
         self.scopes = lambda: token_scopes(cfg)
         self.fingerprint = lambda: token_fingerprint(cfg)
         gh = shlex.join(cfg.get('gh') or ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN', 'gh'])
         self.push_probe = lambda machine: probe_workflow_push(
             f'https://github.com/{cfg.get("repo")}.git', probe_ref(machine), f'!{gh} auth git-credential')
+
+    def learned_costs(self):
+        """read_learned_costs, once per run (one World serves every pass of a run): a slow kit costs its timeout
+        once under the lock, not once per pass."""
+        if self._learned is None:
+            self._learned = read_learned_costs()
+        return self._learned
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1311,7 +1320,7 @@ class Filler:
         self.full_why = {}      # machine -> why not even a light start fits there this pass
         self.pending = []       # (machine, MB, item id): starts whose own memory may not show in a reading yet
         self.recs = None        # the started/ records, read once per pass (count)
-        self.learned = None     # this machine's learned cost per start class (heavy facts), read once per run
+        self.learned = None     # this machine's learned cost per start class (heavy facts; the World reads it once)
         self.caps_path = os.path.join(self.state, 'capabilities.json')
         # Folders only this machine has: a file under them cannot be read on another machine. System files (/usr,
         # /bin, ...) are on every machine. '/' alone is never one (it would refuse every path).
@@ -2763,15 +2772,17 @@ class Filler:
 
     def cost_mb(self, it, name):
         """What one start of the item on machine `name` costs: its kind's cost (writer, or light for every other
-        kind), or its capacityMb when that is more. The kind's cost is this machine's learned one (heavy facts) when
-        `name` is this machine and the kit says it, else config memory.costMb, else the cold constant."""
+        kind), or its capacityMb when that is more. The kind's cost is config memory.costMb, else the cold constant;
+        on this machine the kit's learned one (heavy facts) when that is more. A learned cost only raises it: the
+        kit's agent-writer cost leaves out the writer's tests, which the 1536 MB counts."""
         cls = 'writer' if it.get('kind') == 'writer' else 'light'
         learned = None
         if not (self.cfg['machines'].get(name) or {}).get('environmentId'):
             if self.learned is None:
                 self.learned = self.w.learned_costs()
             learned = self.learned.get(cls)
-        base = learned or int(((self.cfg.get('memory') or {}).get('costMb') or {}).get(cls) or COLD_COST_MB[cls])
+        base = max(learned or 0,
+                   int(((self.cfg.get('memory') or {}).get('costMb') or {}).get(cls) or COLD_COST_MB[cls]))
         return max(base, whole_mb(it.get('capacityMb')) or 0)
 
     def reading(self, name):
