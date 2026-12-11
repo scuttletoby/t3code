@@ -174,16 +174,18 @@ def names_pr(item, iid, n, brief_text=''):
     return re.search(rf'(#|/pull/|\bPR\s+#?){n}(?![0-9])', brief_text) is not None
 
 
-def title_names_pr(title, n, repo=None):
+def title_names_pr(title, n, repo=None, known=()):
     """Whether a child's title names PR n: `#<n>`, `PR <n>` or `pull/<n>`. With `repo`, an `owner/name#<n>` of
-    another repository names none of repo's."""
-    title = str(title or '') if repo is None else without_other_repos(title, repo)
+    another known repository (`known`) names none of repo's."""
+    title = str(title or '') if repo is None else without_other_repos(title, repo, known)
     return re.search(rf'(#|\bpull/|\bPR\s+#?){n}(?![0-9])', title) is not None
 
 
-def without_other_repos(title, repo):
-    """The title without its `owner/name#<n>` references to repositories other than repo (case ignored)."""
-    return OWNER_REF_RE.sub(lambda m: m.group(0) if same_repo(m.group(1), repo) else ' ', str(title or ''))
+def without_other_repos(title, repo, known):
+    """The title without its `owner/name#<n>` references to the known repositories (`known`) other than repo (case
+    ignored). Any other `word/word#<n>` stays, so a path glued to repo's own `#<n>` (`ci/lint#7`) still names it."""
+    other = {k.lower() for k in known if isinstance(k, str) and not same_repo(k, repo)}
+    return OWNER_REF_RE.sub(lambda m: ' ' if m.group(1).lower() in other else m.group(0), str(title or ''))
 
 
 def same_repo(a, b):
@@ -1545,6 +1547,25 @@ class Filler:
             return self.cfg.get('repo')
         return r.lower()
 
+    def known_repos(self):
+        """Every repository the filler knows of: the config's `repo`, autostep's, the parents' and the machines'
+        projects, and the `repo` of each queued, backlog, in-flight and started item. A title's `owner/name#<n>`
+        is another repository's only when it names one of these."""
+        out = {self.cfg.get('repo'), (self.cfg.get('autostep') or {}).get('repository')}
+        out.update(p.get('repo') for p in self.cfg.get('parents') or [] if isinstance(p, dict))
+        for m in (self.cfg.get('machines') or {}).values():
+            if isinstance(m, dict) and isinstance(m.get('projects'), dict):
+                out.update(m['projects'])
+        for d in (self.q, self.backlog_dir, self.inflight_dir, self.started_dir):
+            for path in self.queue_files(d):
+                try:
+                    it = read_json(path)
+                    it = it.get('item', it) if d == self.inflight_dir else it
+                    out.add(it.get('repo'))
+                except (OSError, ValueError, AttributeError):
+                    pass
+        return {r for r in out if isinstance(r, str) and r}
+
     def parent_repo(self, parent):
         """The repository of the parent thread's project: its `repo` in the config's `parents`, else the config's."""
         for p in self.cfg.get('parents') or []:
@@ -1682,7 +1703,7 @@ class Filler:
         """None when ready, else why not."""
         mark = it.get('autostep')
         if isinstance(mark, dict) and isinstance(mark.get('pr'), int):
-            why = self.still_wanted(mark)
+            why = self.still_wanted(mark, it)
             if why:
                 return why
         rw = it['readyWhen']
@@ -1707,13 +1728,15 @@ class Filler:
             hint = '' if pr == f'PR #{n}' else f'; can gh\'s token here read {repo}?'
             return f'{pr} unreadable ({str(e)[:120]}){hint}'
 
-    def still_wanted(self, mark):
+    def still_wanted(self, mark, it):
         """None when an autostep item's pull request is still open, not a draft, hands-off or moved from the item's
         head, read now (the sweep that queued it can be minutes old); else why it does not start (the next sweep
-        cancels it)."""
+        cancels it). The item's own `repo` when it has one (autostep writes it, and it holds when autostep is off
+        later), else autostep's repository, as the sweep read it."""
         n = mark['pr']
+        repo = self.item_repo(it) if it.get('repo') else (self.autostep_cfg()[0] or {}).get('repository')
         try:
-            p = self.pr(n, (self.autostep_cfg()[0] or {}).get('repository'))   # autostep's repo, as it read it
+            p = self.pr(n, repo)
         except Exception as e:  # noqa: BLE001 - GitHub down: never start on an unknown state
             return f'PR #{n} unreadable ({str(e)[:120]})'
         if p['state'] != 'OPEN':
@@ -1893,11 +1916,12 @@ class Filler:
                     names_pr(rec, iid, n, self.brief_of(rec.get('brief'), briefs)) and self.run_live(rec):
                 busy.append(f'started {iid}')
         other = repo != self.cfg.get('repo')
+        known = self.known_repos()
         for c in children:
             if c.get('taskId') in ours or not c.get('live', c.get('status') not in SETTLED):
                 continue
             title = str(c.get('title') or '')
-            if re.search(rf'{re.escape(repo)}#{n}(?![0-9])', title, re.I) if other else title_names_pr(title, n, repo):
+            if re.search(rf'{re.escape(repo)}#{n}(?![0-9])', title, re.I) if other else title_names_pr(title, n, repo, known):
                 busy.append(f'live child "{title[:80]}"')
         return busy
 
@@ -2311,6 +2335,7 @@ class Filler:
         it (catch-up-rebase names its items the same way). An item whose own `repo` is not `repo` (autostep's)
         names none of its pull requests."""
         out = {}
+        known = self.known_repos()
 
         def add(ns, name):
             for n in ns:
@@ -2332,7 +2357,7 @@ class Filler:
                 got.add(it['pr'])
             if isinstance(it.get('prs'), list):
                 got.update(x for x in it['prs'] if pr_number_ok(x))
-            got.update(int(m) for m in PR_REF_RE.findall(without_other_repos(it.get('title'), repo)))
+            got.update(int(m) for m in PR_REF_RE.findall(without_other_repos(it.get('title'), repo, known)))
             got.update(int(m) for m in ID_NUM_RE.findall(str(iid or it.get('id') or '')))
             if rw.get('type') == 'pr-merged' and pr_number_ok(pr):
                 got.discard(pr)   # it waits for that pull request to merge: it never holds its steps
@@ -2508,6 +2533,7 @@ class Filler:
                         if r.get(k) is not None:
                             it[k] = r[k]
                     it.update({k: a[k] for k in PARENT_KEYS if a.get(k)})
+                    self.set_step_repo(a, it)
                     out.append((it, ('lens', n, head, step, row, lens, r)))
             return out, None
         if not a['writerRules'] or not os.path.isfile(a['writerRules']):
@@ -2526,8 +2552,15 @@ class Filler:
             if (a.get('writer') or {}).get(k) is not None:
                 it[k] = a['writer'][k]
         it.update({k: a[k] for k in PARENT_KEYS if a.get(k)})
+        self.set_step_repo(a, it)
         self.mark_workflow_push(it, n)
         return [(it, ('writer', n, head, step, row))], None
+
+    def set_step_repo(self, a, it):
+        """An item autostep writes names autostep's repository as its `repo` when that is not the config's: placing
+        it, its workflow check, fix-red, catch-up and its start then all read the repository its pull request is in."""
+        if not same_repo(a['repository'], self.cfg.get('repo')) and ITEM_REPO_RE.match(a['repository']):
+            it['repo'] = a['repository']
 
     def brief_text(self, a, parts):
         """The whole brief: the rules inlined (a child on another machine cannot read this one's files), then the
