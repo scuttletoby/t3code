@@ -68,7 +68,7 @@ jobs:
               || fromJSON(needs.route.outputs.fallback))
           || (github.event_name == 'push'
               || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
-          && fromJSON('["self-hosted", "example-build"]')
+          && fromJSON('["ubuntu-24.04"]')
           || 'ubuntu-latest' }}
 ```
 
@@ -88,18 +88,19 @@ The `runs-on` reads, in order:
    re-run that a trusted person started (`github.triggering_actor` in `rerun.actors`) goes to that dispatcher pool
    first, as `<run label>-a<this attempt>` (the dispatcher makes a runner for that attempt only, and checks the
    person again); a re-run that a bot started (fleet-watch) takes `fallback`;
-3. when the route job failed: the always-on pool (here `example-build`), but **only for a `push` event or a
+3. when the route job failed: a fixed label (here the GitHub-hosted `ubuntu-24.04`), **only for a `push` event or a
    `pull_request` event whose head is this repository**. `pull_request_target`, `workflow_run` and every other
    event may run another repository's code, so they never get a self-hosted label here;
 4. otherwise `ubuntu-latest`.
 
-Step 3 is **wider than the trust rule**. It does not check the config's `trusted` actors, workflows and branches,
-bots, `private` or `hosted`: when the route job fails, any push and any pull request from this repository (say a
-dependency bot's) gets the self-hosted label, where the router sends an untrusted one to `hosted`. A **public**
-repository, and any project whose config has a `hosted` label, puts its hosted label there instead of the
-self-hosted one (`fromJSON('["ubuntu-24.04"]')`), so a failed route never gives anyone a self-hosted runner. Only a
-private project with `"hosted": false` needs a self-hosted label in step 3 (its router sends untrusted runs of this
-repository to the always-on pool too); the example above is one.
+Step 3 is **wider than the trust rule** when it names a self-hosted label. It does not check the config's `trusted`
+actors, workflows and branches, bots, `private` or `hosted`: when the route job fails, any push and any pull request
+from this repository (say a dependency bot's) gets that label, where the router sends an untrusted one to `hosted`. So
+keep the GitHub-hosted label there, as the example does, and a failed route never gives anyone a self-hosted runner.
+That covers every config that fails to load, such as a private one with an `upstream_sync` block, which then runs its
+pushes (the upstream sync's code too) GitHub-hosted. Only a private project with `"hosted": false` puts a self-hosted
+label in step 3 (`fromJSON('["self-hosted", "example-build"]')`, its always-on pool): it has nothing GitHub-hosted, and
+its router sends untrusted runs of this repository to the always-on pool too.
 
 `fleet_route.test.py` runs this exact expression (copied from this README) for each of those cases.
 
