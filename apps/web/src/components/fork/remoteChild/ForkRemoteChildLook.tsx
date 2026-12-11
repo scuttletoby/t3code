@@ -13,28 +13,25 @@ import type {
 
 import { getProviderClient } from "@t3tools/client-runtime/provider-clients";
 
-import { useEnvironment, useEnvironmentProviders } from "../../../state/environments";
+import { useEnvironment } from "../../../state/environments";
 import { machineUnreachable, remoteChildDriver } from "./remoteChildLook.logic";
 
 export const isKnownDriver = (kind: string) => getProviderClient(kind) !== undefined;
 
-/** The row's props as upstream passes them: the task record, its parent, the provider there. */
+/** The row's props as upstream passes them: the task record and the provider there. */
 export function useRemoteChildLook(row: {
   readonly agent: {
     readonly providerInstanceId: ProviderInstanceId;
     readonly remoteChild: { readonly environmentId: EnvironmentId };
   };
-  readonly parentRef: { readonly environmentId: EnvironmentId };
   readonly provider: ServerProvider | undefined;
 }): { readonly driver: ProviderDriverKind | undefined; readonly offline: boolean } {
   const { agent } = row;
-  const providers = useEnvironmentProviders();
   const machine = useEnvironment(agent.remoteChild.environmentId);
   return {
     driver: remoteChildDriver({
       remoteProvider: row.provider,
       providerInstanceId: agent.providerInstanceId,
-      parentProviders: providers.get(row.parentRef.environmentId),
       isDriver: isKnownDriver,
     }),
     offline: machineUnreachable(machine?.connection.phase),

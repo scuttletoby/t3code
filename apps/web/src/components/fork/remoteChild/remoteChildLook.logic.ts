@@ -12,22 +12,16 @@ interface ProviderLike {
 }
 
 /**
- * The driver to draw for a remote child: the machine there's own provider while it is known,
- * else the parent machine's provider with the task record's instance id (a remote task inherits
- * the parent's instance unless the caller named another), else that id itself when it names a
- * driver (a driver's default instance has the driver's name). `undefined`: none is known.
+ * The driver for a remote child: the machine there's own provider while known, else the record's
+ * instance id when it names a driver (a default instance). The id names an instance there, so it
+ * is never looked up here, where the same id can run another driver. `undefined`: the robot.
  */
 export function remoteChildDriver(input: {
   readonly remoteProvider: ProviderLike | undefined;
   readonly providerInstanceId: ProviderInstanceId;
-  readonly parentProviders: ReadonlyArray<ProviderLike> | undefined;
   readonly isDriver: (kind: string) => boolean;
 }): ProviderDriverKind | undefined {
   if (input.remoteProvider !== undefined) return input.remoteProvider.driver;
-  const parent = input.parentProviders?.find(
-    (provider) => provider.instanceId === input.providerInstanceId,
-  );
-  if (parent !== undefined) return parent.driver;
   return input.isDriver(input.providerInstanceId)
     ? (input.providerInstanceId as string as ProviderDriverKind)
     : undefined;

@@ -16,35 +16,25 @@ describe("remoteChildDriver", () => {
       remoteChildDriver({
         remoteProvider: { instanceId: instance("work"), driver: codex },
         providerInstanceId: instance("work"),
-        parentProviders: [{ instanceId: instance("work"), driver: claude }],
         isDriver,
       }),
     ).toBe(codex);
   });
 
-  it("an unreachable machine (no list there): the task record's instance on the parent's machine, else the instance's own driver name", () => {
-    expect(
-      remoteChildDriver({
-        remoteProvider: undefined,
-        providerInstanceId: instance("work"),
-        parentProviders: [{ instanceId: instance("work"), driver: codex }],
-        isDriver,
-      }),
-    ).toBe(codex);
-    // A link that expired takes the parent's list away too; the default instance keeps its icon.
+  it("an unreachable machine (no list there): the task record's instance id when it names a driver, else none", () => {
+    // A link that expired takes the list away too; the default instance keeps its icon.
     expect(
       remoteChildDriver({
         remoteProvider: undefined,
         providerInstanceId: instance("claudeAgent"),
-        parentProviders: undefined,
         isDriver,
       }),
     ).toBe(claude);
+    // A named instance's driver is not known here: the plain robot, never a guess.
     expect(
       remoteChildDriver({
         remoteProvider: undefined,
-        providerInstanceId: instance("custom-one"),
-        parentProviders: [],
+        providerInstanceId: instance("work"),
         isDriver,
       }),
     ).toBeUndefined();
