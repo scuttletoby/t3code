@@ -125,17 +125,21 @@ when that fits; the others wait in order. Without `--kind` a job does not queue:
 rule (Capacity first, above), and still counts (its real use is in the slice's figures, and `heavy facts` counts
 its scope as a job).
 
-- **What a job reserves:** `--mb` (the project's start value for the kind), else 3072 MB, raised by what the kind has
-  used. While a queued job runs, heavy samples its scope's memory every second and once more when the command ends;
-  the highest sample of every run (or, when higher, its need from the kernel's `memory.peak`) goes into the kind's
-  history (`peaks.json`, last 20 runs), failed and OOM-killed runs too (they often peak highest). The reservation is
-  the highest of those peaks x 1.15, rounded up to 128 MB, never below the start value, at most 4x it, and a learned
-  value at most the budget minus `vmReserveMb`. That last cap keeps one run that leaked (and hit the slice's
-  `memory.high`) from learning a value at or above the budget, which could then only run while the slice is near empty
-  and so never while plain `heavy` jobs run: the kind would give up with 76 again and again and never record a lower
-  peak. It is the one case where the reservation can be below a real peak; the slice's `memory.high`/`memory.max`
-  still catch a real overrun. A start value above the budget stays as set. Kinds and start values are project facts:
-  they live in the project's config, which passes them as `--kind`/`--mb`.
+- **What a job reserves:** `--mb` (the project's start value for the kind), else the kind's start cost in the
+  capacity rule (`test` or `test.unit`: `job-test`'s 768 MB, `build`: 2048 MB), else 3072 MB (a kind the rule does
+  not know: `unknownKinds.job`; a kind whose cost adds a declared size, `job-server`; a rule that cannot be read),
+  raised by what the kind has used. While a queued job runs, heavy samples its scope's memory every second and once
+  more when the command ends; the highest sample of every run (or, when higher, its need from the kernel's
+  `memory.peak`) goes into the kind's history (`peaks.json`, last 20 runs), failed and OOM-killed runs too (they
+  often peak highest). The reservation is the highest of those peaks x 1.15, rounded up to 128 MB, never below the
+  start value, at most 4x it, and a learned value at most the budget minus `vmReserveMb`. That last cap keeps one
+  run that leaked (and hit the slice's `memory.high`) from learning a value at or above the budget, which could then
+  only run while the slice is near empty and so never while plain `heavy` jobs run: the kind would give up with 76
+  again and again and never record a lower peak. It is the one case where the reservation can be below a real peak;
+  the slice's `memory.high`/`memory.max` still catch a real overrun. A start value above the budget stays as set.
+  Kinds and start values are project facts: they live in the project's config, which passes them as
+  `--kind`/`--mb`; without `--mb` the shared rule's figure holds, so a light job does not hold 3072 MB (which
+  `heavy facts` and `t3-capacity` count as its floor).
 - **Dotted sub-kinds (`A.B`):** a queue kind may have dot-separated segments (lower-case letters, digits, `_`, `-`,
   each segment starting with a letter or digit, at most 40 chars; leading/trailing dots and empty segments are
   refused). It keeps its own peak history in `peaks.json` (and `measured.jsonl` / `waits.log`) under its full name
