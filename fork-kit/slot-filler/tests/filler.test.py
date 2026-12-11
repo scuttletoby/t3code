@@ -172,6 +172,8 @@ class FakeWorld:
         self.local_memory = {'availableMb': 64000, 'totalMb': 65536, 'swapFreeMb': 8000, 'swapTotalMb': 8192,
                              'pressure': 'none'}
         self.memory_reads = 0
+        self.learned = {}       # this machine's learned cost per start class (read_learned_costs's answer)
+        self.learned_reads = 0
         self.token_scopes = ['repo']
         self.scope_reads = 0
         self.token_fp = 'sha256:aaaaaaaaaaaa'   # this machine's token fingerprint (None: gh has no token)
@@ -181,6 +183,10 @@ class FakeWorld:
 
     def fingerprint(self):
         return self.token_fp
+
+    def learned_costs(self):
+        self.learned_reads += 1
+        return dict(self.learned)
 
     def push_probe(self, machine):
         self.probes.append(machine)
@@ -4347,6 +4353,21 @@ MUTATIONS = {
     'memory: an older T3 places only a capped machine': (
         "return None, None if self.capped(name) else (", "return None, None if True else (",
         'Memory.test_an_older_t3_without_the_memory_route_waits_unless_it_keeps_a_count'),
+    'memory: a learned cost only raises the fallback cost': (
+        'base = max(learned or 0,', 'base = (lambda a, b: a or b)(learned,',
+        'Memory.test_a_learned_cost_below_the_cold_one_never_lowers_it'),
+    'memory: a config cost is a floor under the learned one': (
+        'base = max(learned or 0,', 'base = (lambda a, b: a or b)(learned,',
+        'Memory.test_a_config_cost_is_a_floor_a_learned_one_only_raises_it'),
+    'memory: the kit is read once per run': (
+        '        if self._learned is None:\n            self._learned = read_learned_costs()\n        return self._learned',
+        '        return read_learned_costs()', 'Memory.test_the_kit_is_read_once_per_run_however_many_passes'),
+    'memory: a deeply nested kit answer falls back': (
+        'AttributeError, RecursionError)', 'AttributeError)',
+        'Memory.test_a_broken_kit_answer_falls_back_to_the_cold_cost'),
+    'memory: a non-integer kit cost falls back': (
+        'if type(mb) is int and mb > 0:', 'if mb:',
+        'Memory.test_a_cost_that_is_not_a_whole_number_above_0_falls_back_to_the_cold_cost'),
     'workflowPush: only a token with the workflow scope': (
         "can, how = 'workflow' in scopes, 'token scopes'", "can, how = True, 'token scopes'",
         'Memory.test_a_workflow_writer_goes_only_where_the_token_can_push_workflows'),
@@ -4877,6 +4898,85 @@ class Memory(Base):
                             and 'north low on memory' in l for l in self.log_lines()))
         self.assertEqual(self.w.memory_reads, 5)          # once, then again after each of the 4 local starts
         self.assertEqual(self.w.api.mem_asked, [['env-north']])     # one call for the linked machines per pass
+
+    def test_this_machines_learned_cost_places_its_writers_and_linked_ones_keep_the_cold_cost(self):
+        self.w.learned = {'writer': 2048}
+        for i in range(1, 9):
+            self.item(f'w{i}')
+        self.run_filler()
+        # local: 8000 - 1024 kept free fits 3 x 2048 (learned); north: 6000 - 1024 fits 3 x 1536 (cold)
+        self.assertEqual(sorted(self.machine_of(i) for i in self.started_ids()), ['local'] * 3 + ['north'] * 3)
+        self.assertTrue(any('waiting w7:' in l and '2048 MB needed' in l for l in self.log_lines()))
+        self.assertEqual(self.w.learned_reads, 1)         # once per pass (the World keeps it for the run)
+
+    def test_a_learned_cost_below_the_cold_one_never_lowers_it(self):
+        # the kit's writer cost is the agent alone (768 MB cold, it can learn down to 384); the 1536 MB here is a
+        # writer with its tests, which the kit counts as separate heavy jobs
+        self.w.learned = {'writer': 384, 'light': 100}
+        for i in range(1, 9):
+            self.item(f'w{i}')
+        self.run_filler()
+        # local: 8000 - 1024 kept free fits 4 x 1536; north 6000 - 1024 fits 3 x 1536: as with no learned cost
+        self.assertEqual(sorted(self.machine_of(i) for i in self.started_ids()), ['local'] * 4 + ['north'] * 3)
+
+    def test_a_config_cost_is_a_floor_a_learned_one_only_raises_it(self):
+        self.cfg['memory']['costMb'] = {'writer': 2000}
+        self.w.learned = {'writer': 1024}
+        for i in range(1, 9):
+            self.item(f'w{i}')
+        self.run_filler()
+        # local: 6976 fits 3 x 2000 (config; not 6 x 1024 learned); north: 4976 fits 2 x 2000
+        self.assertEqual(sorted(self.machine_of(i) for i in self.started_ids()), ['local'] * 3 + ['north'] * 2)
+        self.w.learned = {'writer': 2500}
+        f = sf.Filler(self.cfg, self.w)
+        self.assertEqual(f.cost_mb({'kind': 'writer'}, 'local'), 2500)     # a higher learned cost raises it
+        self.assertEqual(f.cost_mb({'kind': 'writer'}, 'north'), 2000)     # a linked machine keeps the config
+
+    def test_the_kit_is_read_once_per_run_however_many_passes(self):
+        reads = []
+        with patch.object(sf, 'read_learned_costs', lambda: reads.append(1) or {'writer': 2048}):
+            w = sf.World(self.cfg)
+            for _ in range(sf.RERUNS + 1):
+                self.assertEqual(sf.Filler(self.cfg, w).cost_mb({'kind': 'writer'}, 'local'), 2048)
+        self.assertEqual(len(reads), 1)       # a slow kit costs its timeout once under the lock, not once a pass
+
+    def heavy(self, script):
+        path = self.write('kit/heavy', '#!/bin/sh\n' + script)
+        os.chmod(path, 0o755)
+        return path
+
+    def test_the_kits_learned_costs_are_read_per_kind_also_when_it_does_not_fit_now(self):
+        heavy = self.heavy('[ "$1 $2" = "facts --kind" ] || exit 2\n'
+                           'case "$3" in\n'
+                           '  agent-writer) echo \'{"memory": {"costMb": 2048}}\'; exit 75 ;;\n'   # does not fit now
+                           '  agent-light) echo \'{"memory": {"costMb": 384}}\' ;;\n'
+                           'esac\n')
+        self.assertEqual(sf.read_learned_costs(heavy), {'writer': 2048, 'light': 384})
+
+    def test_a_slow_kit_falls_back_to_the_cold_cost(self):
+        heavy = self.heavy('exec sleep 5\n')
+        t = time.monotonic()
+        self.assertEqual(sf.read_learned_costs(heavy, timeout=0.3), {})
+        self.assertLess(time.monotonic() - t, 3)
+
+    def test_a_broken_kit_answer_falls_back_to_the_cold_cost(self):
+        deep = self.write('kit/deep.json', '[' * 200000)          # json raises RecursionError, not ValueError
+        for body in ('echo not json', 'echo \'{"memory": {"costMb"\'', f'cat {deep}', 'echo []',
+                     'echo \'{"memory": [1]}\'', 'exit 1'):
+            with self.subTest(body):
+                self.assertEqual(sf.read_learned_costs(self.heavy(body + '\n')), {})
+
+    def test_a_cost_that_is_not_a_whole_number_above_0_falls_back_to_the_cold_cost(self):
+        for cost in ('true', '"2048"', '2048.5', '0', '-512', 'null'):
+            with self.subTest(cost):
+                heavy = self.heavy(f"echo '{{\"memory\": {{\"costMb\": {cost}}}}}'\n")
+                self.assertEqual(sf.read_learned_costs(heavy), {})
+
+    def test_an_older_or_missing_kit_falls_back_to_the_cold_cost(self):
+        heavy = self.heavy('echo \'{"kind": "agent-writer", "memory": {"availableMb": 8000}}\'\n')   # no costMb
+        self.assertEqual(sf.read_learned_costs(heavy), {})
+        self.assertEqual(sf.read_learned_costs(self.heavy("echo '{}'\n")), {})               # no memory at all
+        self.assertEqual(sf.read_learned_costs(os.path.join(self.tmp, 'kit', 'gone')), {})
 
     def test_no_count_cap_without_max_agents(self):
         self.w.local_memory['availableMb'] = 64000
