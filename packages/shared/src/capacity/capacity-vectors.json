@@ -20,6 +20,54 @@
         { "kind": "agent-light", "demandMb": 133 }
       ]
     },
+    "idle-agents-16gb": {
+      "//": "#1811, the laptop reading: 6 writers that learned a 1976 MB peak and wait at 200 MB each, read after the 600 s settle time. Its vectors pass a learned 1024 MB build too, so the writers cap stays 8 (4 builds by cores) down to 4468 MB available (idle room 4468 + 1200 - 1572 = 4096).",
+      "totalMb": 15720,
+      "availableMb": 9128,
+      "cpuCores": 12,
+      "pieceCaps": true,
+      "swap": { "totalMb": 4096, "freeMb": 3140 },
+      "psi": { "someAvg10Pct": 0, "fullAvg10Pct": 0 },
+      "pieces": [
+        { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+        { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+        { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+        { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+        { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+        { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 }
+      ]
+    },
+    "idle-light-agents-16gb": {
+      "//": "20 light agents that settled at 200 MB each, on the server's full tier (agent ceiling min(3 x 12 cores, 64) = 36).",
+      "totalMb": 15720,
+      "availableMb": 11000,
+      "cpuCores": 12,
+      "pieceCaps": true,
+      "swap": { "totalMb": 4096, "freeMb": 3140 },
+      "psi": { "someAvg10Pct": 0, "fullAvg10Pct": 0 },
+      "pieces": [
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 },
+        { "kind": "agent-light", "demandMb": 200, "runSeconds": 3600 }
+      ]
+    },
     "growing-agents-12gb": {
       "//": "The follow-up of #1762: 5 writers that use 234 to 363 MB and a build that still owes 1594. At the 1024 MB a writer learned then, owed is 5216 and free 876.",
       "totalMb": 11900,
@@ -2910,12 +2958,140 @@
       "expect": { "admit": false, "reason": "cores", "level": "ok" }
     },
     {
-      "name": "#1762: another agent gets no such room",
-      "why": "The room is for a job only: the light agent needs 384 <= 312, and 7 agents are past the agents' floor.",
+      "name": "#1762: an agent beside agents of no known age gets no such room",
+      "why": "Its agents carry no run time, so none has settled and each keeps its whole debt: the light agent needs 384, more than the 312 free, and 7 agents are past the agents' floor.",
       "facts": "owing-agents-12gb",
       "learned": { "agent-writer": { "mb": 1408 } },
       "ask": { "kind": "agent-light" },
       "expect": { "admit": false, "reason": "budget", "freeMb": 312 }
+    },
+    {
+      "name": "#1811: idle agents at a learned 2 GB peak do not keep the next agent out",
+      "why": "The laptop reading: margin 1572, owed 6 x (1976 - 200) = 10656, free 9128 - 1572 - 10656 = -3100, under the 1976 a writer learned. Writers cap: idle room 9128 + 1200 - 1572 = 8756 holds 8 builds of 1024, 4 by cores: 8 writers. The agents settled, so the agent leaves each one's usual use (6 x (384 - 200) = 1104) and max(2, ceil(6 / 3)) = 2 that grow in full (2 x 1592): 9128 - 1572 - 4288 = 3268.",
+      "facts": "idle-agents-16gb",
+      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
+      "ask": { "kind": "agent-writer" },
+      "expect": {
+        "admit": true,
+        "reason": "fits",
+        "level": "ok",
+        "marginMb": 1572,
+        "owedMb": 10656,
+        "freeMb": -3100,
+        "costMb": 1976
+      }
+    },
+    {
+      "name": "#1811: the same agent at the last MB that holds it",
+      "why": "1976 + 1572 + 4288 = 7836 available: exactly room for it.",
+      "facts": "idle-agents-16gb",
+      "patch": { "availableMb": 7836 },
+      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
+      "ask": { "kind": "agent-writer" },
+      "expect": { "admit": true, "reason": "fits", "freeMb": -4392 }
+    },
+    {
+      "name": "#1811: one MB less memory and the agent waits",
+      "why": "7835 available: 7835 - 1572 - 4288 = 1975, under 1976.",
+      "facts": "idle-agents-16gb",
+      "patch": { "availableMb": 7835 },
+      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
+      "ask": { "kind": "agent-writer" },
+      "expect": { "admit": false, "reason": "budget", "level": "ok", "freeMb": -4393 }
+    },
+    {
+      "name": "#1811: real low memory still refuses",
+      "why": "5000 available: 5000 - 1572 - 4288 = -860, no room for the 1976 MB writer.",
+      "facts": "idle-agents-16gb",
+      "patch": { "availableMb": 5000 },
+      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
+      "ask": { "kind": "agent-writer" },
+      "expect": { "admit": false, "reason": "budget", "freeMb": -7228 }
+    },
+    {
+      "name": "#1811: agents not measured yet keep their whole debt beside an agent start",
+      "why": "The same 6 writers just started (no demand read): each owes its whole 1976, 11856 together; free 9128 - 1572 - 11856 = -4300 and the room beside them is no larger.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": null },
+          { "kind": "agent-writer", "demandMb": null },
+          { "kind": "agent-writer", "demandMb": null },
+          { "kind": "agent-writer", "demandMb": null },
+          { "kind": "agent-writer", "demandMb": null },
+          { "kind": "agent-writer", "demandMb": null }
+        ]
+      },
+      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
+      "ask": { "kind": "agent-writer" },
+      "expect": { "admit": false, "reason": "budget", "owedMb": 11856, "freeMb": -4300 }
+    },
+    {
+      "name": "#1811: at level elevated every debt counts for an agent too",
+      "why": "Some avg10 60, full avg10 9 is elevated, not severe: the room is for a refusal by the budget only.",
+      "facts": "idle-agents-16gb",
+      "patch": { "psi": { "someAvg10Pct": 60, "fullAvg10Pct": 9 } },
+      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
+      "ask": { "kind": "agent-writer" },
+      "expect": { "admit": false, "reason": "elevated", "level": "elevated" }
+    },
+    {
+      "name": "#1811: a reading taken before the agent settled is not its usual use",
+      "why": "599 s, one under the settle time: each writer keeps its whole 1776 (10656 together), 9128 - 1572 - 10656 = -3100. The server passes no run time for an agent it could not read: the same.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 599 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 599 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 599 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 599 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 599 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 599 }
+        ]
+      },
+      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
+      "ask": { "kind": "agent-writer" },
+      "expect": { "admit": false, "reason": "budget", "owedMb": 10656, "freeMb": -3100 }
+    },
+    {
+      "name": "#1811: a second fan-out wave read at boot memory stops near 10",
+      "why": "The incident fan-out let 10 of 24 in. Read 20 s later at 120 MB each they have not settled: each still owes 384 - 120 = 264, so 6777 - 1209 - (906 + 2640) - 1715 = 307 holds no more: 10 in all, not 23.",
+      "facts": "measured-host-now",
+      "patch": {
+        "availableMb": 6777,
+        "pieces": [
+          { "kind": "agent-light", "demandMb": 209 },
+          { "kind": "agent-light", "demandMb": 230 },
+          { "kind": "agent-light", "demandMb": 250 },
+          { "kind": "agent-light", "demandMb": 260 },
+          { "kind": "agent-light", "demandMb": 270 },
+          { "kind": "agent-light", "demandMb": 285 },
+          { "kind": "agent-light", "demandMb": 278 },
+          { "kind": "agent-light", "demandMb": 845 },
+          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
+          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
+          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
+          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
+          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
+          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
+          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
+          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
+          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
+          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 }
+        ]
+      },
+      "fill": [{ "kind": "agent-light", "count": 14 }],
+      "ceilings": { "agent": 64, "job": 16 },
+      "expect": { "admitted": [0], "stoppedBy": ["budget"] }
+    },
+    {
+      "name": "#1811: settled idle light agents keep one whole growth per three agents",
+      "why": "Each owes 1024 - 200 = 824, free 11000 - 1572 - 16480 < 0. Settled above their usual 192 MB, an agent start leaves max(2, ceil(n / 3)) whole growths: n = 20 keeps 7 x 824 = 5768 and 11000 - 1572 - 5768 = 3660 holds a 1024 MB light agent; n = 21 keeps 5768 + 1024 (the new one, unread), 2636 holds a second; n = 22 keeps 8 x 824 + 2048 = 8640, 788 is too little. A fixed two growths let 7 in.",
+      "facts": "idle-light-agents-16gb",
+      "learned": { "agent-light": { "mb": 1024 } },
+      "fill": [{ "kind": "agent-light", "count": 16 }],
+      "ceilings": { "agent": 36, "job": 4 },
+      "expect": { "admitted": [2], "stoppedBy": ["budget"] }
     },
     {
       "name": "agents that grow: a 3072 MB job fits beside a running one",

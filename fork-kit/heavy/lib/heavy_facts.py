@@ -1080,6 +1080,14 @@ def empty_cgroup(folder):
     return False
 
 
+def scope_age(folder):
+    """Seconds since systemd made a scope's folder (its process moved in a moment later), or None when unreadable."""
+    try:
+        return max(0, int(time.time() - os.stat(ROOT + folder).st_mtime))
+    except OSError:
+        return None
+
+
 def scope_demand(host, folder, empty=None):
     """A live piece's demand in MB (None: owes its whole cost), or False when its cgroup has ended or has no process
     left in it (empty_cgroup; the folder is added to `empty`). For scopes found by listing a folder only: a ticket's
@@ -1504,6 +1512,9 @@ def read_machine(rule, where, carry, now):
                 unit = agent_unit(os.path.basename(s))
                 kind = unit[1] if unit and unit[1] in rule['kinds'] else rule['unknownKinds']['other']
                 pieces.append({'kind': kind, 'demandMb': demand})
+                age = scope_age(s)
+                if age is not None:      # an agent's reading is its usual use only after it settled (capacity rule)
+                    pieces[-1]['runSeconds'] = age
                 agents += 1
                 # Learned only from units that name their kind (the gate's runs), from their real use (anon + shmem
                 # + swap, memory.stat). Never memory.peak: it counts page cache, so one agent that read files learns
