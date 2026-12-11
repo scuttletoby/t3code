@@ -147,6 +147,8 @@ def parse_rule(value, fmt=None):
         errors.append('rule.learnedBounds: minPercent is above maxPercent')
     if rule['readingBounds']['minTotalMb'] > rule['readingBounds']['maxTotalMb']:
         errors.append('rule.readingBounds: minTotalMb is above maxTotalMb')
+    if rule['growthRoom']['agentsPerKeptGrowth'] < 1:
+        errors.append('rule.growthRoom.agentsPerKeptGrowth: must be at least 1')
     return (None, errors) if errors else (rule, [])
 
 
@@ -247,16 +249,22 @@ def _read_facts(rule, facts):
         rec = piece if isinstance(piece, dict) else {}
         pieces.append({'kind': rec['kind'] if isinstance(rec.get('kind'), str) else '',
                        'demandMb': reading(rec.get('demandMb')), 'declaredMb': rec.get('declaredMb'),
-                       'unlearned': rec.get('unlearned') is True, 'waiting': rec.get('waiting') is True})
+                       'unlearned': rec.get('unlearned') is True,
+                       # measured after it settled: a trusted reading of a piece that ran long enough to grow
+                       'settled': is_num(rec.get('demandMb')) and 0 <= rec['demandMb'] <= total_raw
+                       and is_num(rec.get('runSeconds'))
+                       and rec['runSeconds'] >= rule['growthRoom']['agentSettledSeconds']})
     reservations = facts.get('reservations')
     reservations = [] if reservations is None else reservations
     if not isinstance(reservations, list):
         return None
-    reserved = 0
+    reserved = unused = 0
     for res in reservations:
         rec = res if isinstance(res, dict) else {}
         mb = min(math.ceil(rec['mb']), b['maxTotalMb']) if is_num(rec.get('mb')) and rec['mb'] > 0 else 0
-        reserved += max(0, mb - reading(rec.get('useMb')))
+        left = max(0, mb - reading(rec.get('useMb')))
+        unused += left
+        reserved += max(0, left - reading(rec.get('owedMb')))
     swap = facts.get('swap')
     if swap is not None:
         st, sf = (swap.get('totalMb'), swap.get('freeMb')) if isinstance(swap, dict) else (None, None)
@@ -269,8 +277,8 @@ def _read_facts(rule, facts):
         os_level = 'unreadable'
     return {'totalMb': total, 'availableMb': math.floor(avail), 'centiCores': math.floor(cores * 100),
             'pieces': pieces, 'demandSumMb': sum(p['demandMb'] for p in pieces), 'reservedMb': reserved,
-            'swap': swap, 'psi': read_psi(facts.get('psi')), 'boxPsi': read_psi(facts.get('boxPsi')),
-            'osLevel': os_level}
+            'unusedReservedMb': unused, 'swap': swap, 'psi': read_psi(facts.get('psi')),
+            'boxPsi': read_psi(facts.get('boxPsi')), 'osLevel': os_level}
 
 
 def capacity_kind(rule, kind):
@@ -344,8 +352,9 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
         pk = capacity_kind(rule, p['kind'])
         live.append({'kind': pk, 'group': rule['kinds'][pk]['group'],
                      'cost': cost_of(rule, pk, None if p['unlearned'] else learned, p['declaredMb']),
-                     'demandMb': p['demandMb'], 'waiting': p['waiting']})
-    owed = sum(max(0, p['cost']['mb'] - p['demandMb']) for p in live)
+                     'demandMb': p['demandMb'], 'settled': p['settled']})
+    debts = [max(0, p['cost']['mb'] - p['demandMb']) for p in live]
+    owed = sum(debts)
     free = r['availableMb'] - margin - owed - r['reservedMb']
     pressure = _pressure_of(rule, r, margin, previous, now_ms)
 
@@ -384,14 +393,36 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
     # The floor never takes the machine below the severe line (capacityRule.ts).
     after = r['availableMb'] - owed - min(cost['mb'], cost['unlearnedMb'])
     above_severe = after * 100 >= margin * rule['pressure']['severe']['availableBelowMarginPercent']
-    # #1762: agents with a process that waits in the job queue often cannot end before a job runs. At level ok what
-    # they owe, but for the largest of those debts, does not refuse a job under the floor (capacityRule.ts).
-    debts = [max(0, p['cost']['mb'] - p['demandMb']) for p in live if p['waiting'] and p['group'] == 'agent']
-    spared = sum(debts) - max(debts, default=0)
-    fits_waiting = (spec['group'] == 'job' and pressure['level'] == 'ok' and spared > 0
-                    and cost['mb'] <= free + spared)
-    if group_live < rule['floors'][spec['group']] and (above_severe or fits_waiting):
+    if group_live < rule['floors'][spec['group']] and above_severe:
         return result(True, 'floor')
+    # #1762: agents hardly ever all grow at once, so a job leaves room for two of them to grow in full, not for all.
+    # It also leaves what other jobs owe and each agent's usual use (the lowest cost its kind can learn), but for the one
+    # job the floor lets in: that then counts as running. Without a job floor (heavy_facts._mb_rule: an ask that never
+    # counts as a job) every asker would get that room.
+    # Debts it does not pay come off no reservation either: it leaves all that is reserved and not used.
+    if why == 'budget':
+        # An agent start gets that room only beside agents measured after they settled (younger or unread ones keep
+        # their whole debt), and it keeps one whole growth per agentsPerKeptGrowth agents, not a fixed two.
+        room = rule['growthRoom']
+        agent_ask = spec['group'] == 'agent'
+        first_job = not agent_ask and group_live == 0 and rule['floors']['job'] > 0
+        growths = max(room['keptGrowths'], _ceil_div(group_live, room['agentsPerKeptGrowth'])) if agent_ask \
+            else room['keptGrowths']
+
+        def usual_of(p, debt):
+            if first_job:
+                return 0
+            if p['group'] == 'job':
+                return debt
+            if agent_ask and not p['settled']:
+                return debt
+            lowest = _ceil_div(rule['kinds'][p['kind']]['startMb'] * rule['learnedBounds']['minPercent'], 100)
+            return min(debt, max(0, lowest - p['demandMb']))
+        usual = [usual_of(p, debt) for p, debt in zip(live, debts)]
+        spikes = sorted((debt - u for debt, u in zip(debts, usual)), reverse=True)
+        kept = sum(usual) + sum(spikes[:growths])
+        if cost['mb'] <= r['availableMb'] - margin - r['unusedReservedMb'] - kept:
+            return result(True, 'floor' if group_live < rule['floors'][spec['group']] else 'fits')
     return result(False, why)
 
 
@@ -422,7 +453,8 @@ def fill(rule, facts, steps, learned=None, previous=None, now_ms=None):
 
 AGENT_PEAK_RUNS = 20            # finished runs a kind's learned cost looks back on
 AGENT_RUNS_TO_LOWER = 10        # finished runs before a learned cost may go below the start cost
-PEAK_HEADROOM_PERCENT = 115     # a learned cost is the highest peak plus this much...
+PEAK_OUTLIER_PERCENT = 15       # the highest runs a learned cost leaves out, at least one (3 of 20)
+PEAK_HEADROOM_PERCENT = 115     # a learned cost is the highest peak left plus this much...
 PEAK_ROUND_MB = 128             # ...rounded up to this many MB
 
 
@@ -434,14 +466,23 @@ def record_agent_peak(runs, peak_mb):
     return (list(runs) + [math.ceil(peak_mb)])[-AGENT_PEAK_RUNS:]
 
 
+def short_run_counts(rule, runs, kind, peak_mb):
+    """shortAgentRunCounts: a run too short to show what its kind needs (a failed start) counts only when it used more
+    than the kind's cost, and never when counting it would lower that cost."""
+    before = learned_agent_mb(rule, runs, kind)
+    return peak_mb > before and learned_agent_mb(rule, record_agent_peak(runs, peak_mb), kind) >= before
+
+
 def learned_agent_mb(rule, runs, kind):
-    """learnedAgentMb: the highest of the kind's last runs x 1.15, rounded up to 128 MB, at most maxPercent of the
-    start cost. Below AGENT_RUNS_TO_LOWER runs the start cost is the floor (few runs only raise it); from then on
-    the rule's minPercent of it."""
+    """learnedAgentMb: the highest of the kind's last runs without the top 15 % (at least one: a single run never
+    sets a cost) x 1.15, rounded up to 128 MB, at most maxPercent of the start cost. Below AGENT_RUNS_TO_LOWER runs
+    the start cost is the floor (few runs only raise it); from then on the rule's minPercent of it."""
     start = rule['kinds'][kind]['startMb']
-    if not runs:
+    left_out = max(1, len(runs) * PEAK_OUTLIER_PERCENT // 100)
+    if len(runs) <= left_out:
         return start
-    learned = math.ceil((max(runs) * PEAK_HEADROOM_PERCENT) / (100 * PEAK_ROUND_MB)) * PEAK_ROUND_MB
+    peak = sorted(runs, reverse=True)[left_out]
+    learned = math.ceil((peak * PEAK_HEADROOM_PERCENT) / (100 * PEAK_ROUND_MB)) * PEAK_ROUND_MB
     lo, hi = rule['learnedBounds']['minPercent'], rule['learnedBounds']['maxPercent']
     floor = math.ceil((start * lo) / 100) if len(runs) >= AGENT_RUNS_TO_LOWER else start
     return min(math.floor((start * hi) / 100), learned if learned > floor else floor)

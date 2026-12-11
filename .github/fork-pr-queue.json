@@ -3,6 +3,7 @@
     "fork-ci-result",
     "No database schema changes",
     "Outside pull request",
+    "Issues named",
     "head_check"
   ],
   "merge_method": "squash",
@@ -32,6 +33,7 @@
           ".github/fork-ci-rerun.json",
           ".github/fork-fleet.json",
           ".github/fork-follow.json",
+          ".github/fork-issue-state.json",
           ".github/fork-known-flakes.json",
           ".github/fork-merge-skip.json",
           ".github/fork-owned-paths.txt",

@@ -13,6 +13,29 @@ nothing.
 
 ## After ci/v14
 
+### pr-queue and head-check: `pin_only.replaces`, the project's own rules a pin bump does not keep (#1776)
+
+A rule of the project's own that matches a changed file keeps its lenses in a pin-only change, so a project with a rule
+over `.github/**` still needed all of that rule's lenses for a pure pin bump. The optional `pin_only.replaces` (names
+from `rules`) lists the rules that give way: a change proven pin-only then needs the `pin_only` lenses and those of the
+matching rules that are not named. One lens can be enough, whatever `min_lenses.critical` says: that counts the lenses a
+rule lists. Every other change, the weight and what counts as pin-only stay as they are. A name that is not in `rules`,
+a name written twice and the catch-all rule (it gives way already) are config errors.
+
+**Upgrade**: nothing. To use it, add `replaces` only once every reader of the queue config has it, or that reader
+refuses the unknown key: the gate's pin (an older gate refuses every head), the T3 app (its lens tools) and the
+installed fork-kit copy on each machine that runs the gardener or plans and merges reviews. Add it in a pull request of
+its own, after the pin move: the gate reads the key from the base only. Before a release without the key is pinned
+again, or an older app or kit comes back, take the key out.
+
+### issue-state: a new action that keeps issues true (#1769)
+
+[issue-state](actions/issue-state/README.md) has two commands. `check` reads a pull request body and names what is
+missing: each issue it touches as `Fixes #N` or `Part of #N: done S1, S3`, or `No issue: why`. `merge` works merged
+pull requests into those issues: it ticks the steps of an issue's state block, adds new ones and closes a finished
+issue. Off without a `state` section in the project's `.t3code/issues.json`, so nothing changes for a project that does
+not add it. root-cause reads issue links as before; issue-state uses its reader.
+
 ### pr-queue and head-check: `pin_only.links`, the review-kit links a pin PR moves (#1746)
 
 A project whose tests hold its links to the review kit to the pin (lens prompts, its review skill, a comment naming
@@ -69,8 +92,10 @@ set it.
 
 Before it posts or edits the report comment, the step reads the pull request and checks that the run's `head` is still
 its head. A run for an older head (a manual re-run of an old run, a run whose head a push replaced while it ran) writes
-only its job summary and logs "comment left alone"; the newer head's run writes the comment. A pull request that cannot
-be read leaves the comment alone too, with a warning. The `head` input must be the full SHA (the default is).
+only its job summary and warns "comment left alone"; the newer head's run writes the comment. A pull request that cannot
+be read, or an empty head on either side, leaves the comment alone too. Each of these warns (`::warning::`), naming
+why, so a `head` input that is a short SHA or the merge commit, which never gets a comment, shows. The `head` input
+must be the full SHA of the pull request's head (the default is).
 
 ### fleet-route: `upstream_sync` is refused together with `"private": true` (#1626)
 
@@ -79,7 +104,9 @@ every push run with "cannot be told". The config check now says so.
 
 **Upgrade:** a private repository whose fleet config has an `upstream_sync` block drops it before the move (a private
 repository has no anonymous sync check to make). Otherwise the route step and the dispatcher stop on the config error,
-and the run's jobs take the caller's fallback label ([fleet-route README](actions/fleet-route/README.md), step 3).
+and the run's jobs take the caller's fallback label ([fleet-route README](actions/fleet-route/README.md), step 3):
+if your step 3 names a self-hosted label (the README example used to), drop the block before moving the pin, or those
+pushes, the upstream sync's code included, run self-hosted.
 
 ### root-cause: a new action for bug-fix pull request bodies (#864)
 

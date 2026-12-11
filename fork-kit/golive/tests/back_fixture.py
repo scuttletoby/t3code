@@ -1,9 +1,8 @@
 """More of the fake machine (golive_fixture.py) for `back` and `status`: a stub t3 that acts as the fork build (its
-report), the old build or an upstream nightly (`update <version> --allow-downgrade --yes`), an adapter on which that
-update starts the service again, and an HTTP listener of the test's own. Nothing here touches a real T3, its port or
-~/.t3: every server-runtime record the tests write names the test's own port.
+report), the old build or an upstream nightly (`update <version> --allow-downgrade --yes`), and an adapter on which
+that update starts the service again. Nothing here touches a real T3, its port or ~/.t3.
 """
-import http.server, json, os, shutil, socket, subprocess, sys, threading
+import json, os, shutil, socket, subprocess, sys
 
 import golive_fixture as fx
 
@@ -109,25 +108,12 @@ class Adapter(fx.FakeAdapter):
 
 
 class Machine(fx.Machine):
-    """A fake machine whose server-runtime records name the test's own HTTP port, never T3's default one."""
+    """A fake machine whose t3 builds can also `update` (STUB_T3)."""
 
     def __init__(self):
         super().__init__()
-        self.http = http.server.HTTPServer(('127.0.0.1', 0), Quiet)
-        threading.Thread(target=self.http.serve_forever, daemon=True).start()
-        self.port = self.http.server_address[1]
         self.write('bin/t3-stub', STUB_T3.format(python=sys.executable, root=self.root,
                                                  sleep=shutil.which('sleep', path='/usr/bin:/bin')), mode=0o755)
-
-    def runtime_file(self, **fields):
-        port = fields.pop('port', getattr(self, 'port', None) or closed_port())
-        fields.setdefault('origin', f'http://127.0.0.1:{port}')
-        super().runtime_file(port=port, **fields)
-
-    def close(self):
-        self.http.shutdown()
-        self.http.server_close()
-        super().close()
 
     def hooks(self, *names):
         """Pre and post hooks in the machine file (pre-*, post-* by name); each logs its name to hooks.log."""
@@ -163,15 +149,6 @@ class Machine(fx.Machine):
         self.write('home/userdata/statev2.sqlite-wal', b'migrated wal')
         self.write('home/userdata/settings.json', '{"agentSlots": true}')
         self.spawn_server(version)
-
-
-class Quiet(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(401)  # any HTTP answer counts: T3 asks for a login first
-        self.end_headers()
-
-    def log_message(self, *args):
-        pass
 
 
 def closed_port():

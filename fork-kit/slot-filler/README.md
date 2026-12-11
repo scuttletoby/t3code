@@ -310,11 +310,19 @@ go on. Each brief (`<queueDir>/briefs/<id>.md`) inlines the rules file (`writerR
 lenses), so a child on another machine gets the whole text; a lens brief names the exact header line, with the
 reviewer's tag. The items have no `readyWhen`, but each checks its pull request again when it starts: one that
 moved, closed, became a draft or got a hands-off label since the sweep does not start (the next sweep cancels it).
+When `autostep.repository` is not the config's `repo`, each item also gets `"repo": "<autostep.repository>"`: it is
+placed, checked and started as an item of that repository (its parent, `autostep.parentThreadId`, should be a
+`parents` entry with that `repo`: else a machine without `environmentId` starts none of them, and when no allowed
+linked machine has a project for that repository either, the log says so once while it lasts, `autostep: <machine>
+starts none of the <repo> items`), and it keeps reading that repository if autostep is turned off later.
 
 - **Work by hand still goes first:** a pull request with other work in flight waits: a queue or backlog item, a
   start without a clear answer, or a live child naming it by its `pr`/`prs`, `readyWhen` (not `pr-merged`) or
   `autostep` field, any `#<n>`, `PR <n>` or `pull/<n>` in its title, or a number segment of its id (`w-fix-<n>`,
-  `rebase-<n>-<head7>`); a `lens-watch` file holds that pull request's lens steps. A later step of the same head
+  `rebase-<n>-<head7>`); a `lens-watch` file holds that pull request's lens steps. A title's `owner/name#<n>` is
+  another repository's (and names none of these) only when the filler knows that repository: the config's or
+  autostep's, a `parents` or machine `projects` repository, or an item's `repo`; any other `word/word#<n>` still
+  names `#<n>`. A later step of the same head
   waits while an earlier one runs.
 - **A reviewer that never reports:** a lens item whose child finished, failed or was dropped, and whose pair T3
   still asks for a whole sweep later, is queued once more as `<id>-again`; after that the filler stops for that
@@ -973,8 +981,13 @@ ones in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s eac
 
 `available - pending - cost - floor >= 0`
 
-- `cost`: the item kind's cost, `memory.costMb.writer` (default 1536) for a writer, `memory.costMb.light` (default 322) for any other kind, or the item's `capacityMb` when that is more. The defaults are the measured cold costs
-  (one constant in the code) until the learned per-kind costs (#882 D5) are read.
+- `cost`: the item kind's cost (writer, or light for any other kind), or the item's `capacityMb` when that is more.
+  The kind's cost is `memory.costMb.writer` (default 1536) or `memory.costMb.light` (default 322); the defaults are
+  the measured cold costs (one constant in the code). On this machine the host kit's learned cost (`heavy facts
+  --kind agent-writer` or `agent-light`, its `memory.costMb`: what that kind's last runs used, #882 D5) raises it
+  when it is more, never lowers it: the kit's writer cost is the agent alone (its tests are separate heavy jobs),
+  while 1536 MB is a writer with its tests. The kit is read once per run, 5 s at most per kind; where it is
+  missing, slow or does not say, and on linked machines, the config or default cost stands.
 - `pending`: the cost of each start on that machine whose task is still live, until that task ends (a task that
   runs on under the old parent after a handover too). A writer's memory comes late (its tests run minutes after it
   starts) and the reading cannot tell which task uses what, so its early use counts twice, the safe side. A live child counts twice on purpose: its cost stays pending and its
@@ -1036,9 +1049,9 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   `"pr": <n>`. When the head or main moved, its own older `rebase-<n>-*` still in the queue is moved to
   `cancelledDir` (default `<queueDir>/../cancelled`), so one PR never has two. The last check, that move and the
   push or queue item all run under the filler's `filler.lock`, so the filler starts nothing for the PR in
-  between (filler running: next run). **Not seen:** a writer that is not in the queue or `started/` (a delegate
-  an orchestrator started directly, a person working on the branch); the push lease (below) still refuses to
-  overwrite a branch that moved.
+  between (it waits up to 30 s for that lock; still held: next run). **Not seen:** a writer that is not in the
+  queue or `started/` (a delegate an orchestrator started directly, a person working on the branch); the push
+  lease (below) still refuses to overwrite a branch that moved.
 - **The replay:** base = the PR's merge base with main or with an old series tip (either tag kind), whichever
   leaves it the fewest own commits; `git merge-tree --merge-base=<base> main <head>`, with attributes from main (so
   a `merge=union` in main's `.github/.gitattributes` applies). Clean: when the head holds old-series commits (on a
@@ -1073,8 +1086,15 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   (with the error) and one "## Rebase" comment in fixed words (git text can hold local paths); never on a PR
   closed, merged, left alone or on another head since (its `errors.<n>` entry is dropped).
 - **Push:** with `--force-with-lease=refs/heads/<branch>:<head>` (a compare-and-swap: a
-  branch moved on or back since it was read is refused, never overwritten); a "## Rebase" comment (given up after
-  5 failed tries). Not clean: `<queueDir>/rebase-<pr>-<head7>-<main7>.json`
+  branch moved on or back since it was read is refused, never overwritten). The head is read again first from
+  `refs/pull/<n>/head`; GitHub can leave that ref stale for hours on a conflicting PR, so when it differs from the
+  PR list's head the branch is read too and decides (tried again next run only when both differ). A branch not on
+  GitHub is "branch gone": left alone, no error record, tried again next run (never marked done: a deleted branch
+  closes the PR, so the next PR list drops it; a branch renamed since the list was read is listed under its new
+  name). That branch read leaves `refs/pr-branch/<n>` in the clone; each run that reads the PR list (a full page)
+  drops those of PRs no longer open (one `update-ref` transaction; a failure is logged, next such run; a dry run
+  deletes no ref and logs "would prune N"). A "## Rebase"
+  comment (given up after 5 failed tries). Not clean: `<queueDir>/rebase-<pr>-<head7>-<main7>.json`
   (kind `writer`) and its brief in `<queueDir>/briefs/`, naming the files that still conflict and the commands
   that give the writer the same replay with markers (one commit on main with a count check and a lease when main
   was rewritten; the brief forbids merging main then, as does the "do not replay" brief).
@@ -1096,6 +1116,7 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   CONFLICTING, a writer on it, to try again, another run holds the lock, or already handled for this head and
   this main); 1: refused or stopped.
   `--dry-run` logs what it would do and changes nothing (it fetches no blobs for the content check either).
+  A failing run (exit 1, "refused" or "stopped") prints its reason to stderr as well as to the log.
 - **Config:** a `catchUp` block in this config. No block, or `"enabled": false`: off.
 
 ```json

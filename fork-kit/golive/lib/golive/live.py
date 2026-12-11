@@ -4,13 +4,17 @@ File names and shapes are upstream's (tests/contract.test.py checks they still e
 <home>/runtime/service-state.json, .restart-pending, .service-stopping, db-backup/<id>/.restore-pending,
 versions/<v>/t3; <home>/userdata/server-runtime.json and statev2.sqlite.
 """
-import ctypes, glob, hashlib, json, os, platform, re, signal, subprocess, sys, tarfile, tempfile
+import ctypes, glob, hashlib, http.client, ipaddress, json, os, platform, re, signal, socket, struct, subprocess, sys, \
+    tarfile, tempfile
 
 from golive.config import EXACT_VERSION
 
 DATABASE = 'statev2.sqlite'
 REPORT_VERSION = 1
 REPORT_TIMEOUT = 120
+HTTP_TIMEOUT = 5
+LOOPBACK = '127.0.0.1'
+ENVIRONMENT = '/.well-known/t3/environment'  # upstream's, without a login: it names the server's version
 
 
 class NotLive(Exception):
@@ -136,7 +140,8 @@ def _proc(pid):
 
 def live_server(home, service_main_pid):
     """The server serving `home`, found from its own runtime file and its process (never from PATH):
-    {'pid', 'version', 'binary', 'port'}. NotLive with the reason when anything disagrees."""
+    {'pid', 'version', 'binary', 'host', 'port'} (host: None when the record names none). NotLive with the reason when
+    anything disagrees."""
     path = os.path.join(home, 'userdata', 'server-runtime.json')
     try:
         with open(path, encoding='utf-8') as f:
@@ -166,7 +171,108 @@ def live_server(home, service_main_pid):
     version = m.group(1)
     if rt.get('serverVersion') not in (None, version):
         raise NotLive(f'{path} says version {rt.get("serverVersion")} but the process runs {version}')
-    return {'pid': pid, 'version': version, 'binary': exe, 'port': rt.get('port')}
+    return {'pid': pid, 'version': version, 'binary': exe, 'host': rt.get('host'), 'port': rt.get('port')}
+
+
+def _own_addresses(host):
+    """The addresses a recorded host names that this machine has now (the kernel binds no other one). [] for none,
+    for all addresses (0.0.0.0, ::: loopback reaches those) and for a missing or unreadable host."""
+    found = []
+    try:
+        named = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM) if isinstance(host, str) and host else []
+    except (OSError, ValueError):
+        return found
+    for family, kind, proto, _, address in named:
+        try:
+            with socket.socket(family, kind, proto) as s:
+                s.bind(address)
+        except OSError:
+            continue
+        if not ipaddress.ip_address(address[0]).is_unspecified:
+            found.append(address[0])
+    return found
+
+
+def _listeners(port):
+    """{address: inodes of the sockets that listen on it at `port`}, as this machine's kernel lists them."""
+    found = {}
+    for path in ('/proc/net/tcp', '/proc/net/tcp6'):
+        try:
+            with open(path, encoding='ascii') as f:
+                rows = [line.split() for line in f.readlines()[1:]]
+        except OSError:  # no IPv6 here
+            continue
+        for row in rows:
+            words, _, at = row[1].partition(':')
+            if row[3] == '0A' and int(at, 16) == port:  # LISTEN; the address is 32-bit words in this CPU's byte order
+                ip = ipaddress.ip_address(b''.join(struct.pack('=I', int(words[i:i + 8], 16))
+                                                   for i in range(0, len(words), 8)))
+                found.setdefault(getattr(ip, 'ipv4_mapped', None) or ip, set()).add(row[9])
+    return found
+
+
+def _listens(pid, address, port):
+    """Whether a connection to address:port reaches process `pid`: the kernel hands it to the socket on that very
+    address, else to the one on all addresses. False when that cannot be read."""
+    own, listeners = set(), _listeners(port)
+    try:
+        for fd in os.listdir(f'/proc/{pid}/fd'):
+            try:
+                own.add(os.readlink(f'/proc/{pid}/fd/{fd}'))
+            except FileNotFoundError:  # closed meanwhile
+                continue
+    except OSError:
+        return False
+    ip = ipaddress.ip_address(address)
+    ip = getattr(ip, 'ipv4_mapped', None) or ip
+    for bound in (ip, ipaddress.ip_address('0.0.0.0' if ip.version == 4 else '::'), ipaddress.ip_address('::')):
+        if bound in listeners:
+            return all(f'socket:[{inode}]' in own for inode in listeners[bound])
+    return False
+
+
+def _ask(server, address):
+    """(whether the live server answers HTTP on this address, what happened)."""
+    port = server['port']
+    url = f'http://{f"[{address}]" if ":" in address else address}:{port}'
+    conn = http.client.HTTPConnection(address, port, timeout=HTTP_TIMEOUT)  # no proxy, and no redirect is followed
+    try:
+        conn.connect()
+        if not _listens(server['pid'], address, port):  # before a request: another program's answer is never read
+            return False, f'{url} is not the live server: pid {server["pid"]} does not listen there'
+        conn.request('GET', ENVIRONMENT)
+        answer = conn.getresponse()
+        body = answer.read(1 << 16)
+    except (OSError, http.client.HTTPException) as e:
+        return False, f'{url} does not answer: {e or type(e).__name__}'
+    finally:
+        conn.close()
+    try:
+        version = json.loads(body).get('serverVersion')
+    except (ValueError, AttributeError):  # any HTTP answer counts (a login page, say): the process is the right one
+        version = None
+    if version not in (None, server['version']):
+        return False, f'{url} answers as t3 {version}, not t3 {server["version"]}'
+    return True, f'{url} answers (HTTP {answer.status})'
+
+
+def http_answers(server):
+    """(True, what answered) when the live server (live_server()) answers HTTP, with any status; else (False, why,
+    naming each address asked). Asks this machine only: the host the server recorded while it is an address of this
+    machine, then 127.0.0.1. Only an answer from the server's own process counts, and when it names a version, only
+    the server's own."""
+    host, port = server['host'], server['port']
+    if type(port) is not int or not 0 < port < 65536:
+        return False, f'the server recorded no port to ask ({port})'
+    own, said = _own_addresses(host), []
+    for address in dict.fromkeys([*own, LOOPBACK]):
+        ok, what = _ask(server, address)
+        if ok:
+            return True, what
+        said.append(what)
+    if host and not own and host not in ('0.0.0.0', '::', '[::]'):
+        said.append(f'the host the server recorded ({host}) is not an address of this machine now, so it was not asked')
+    return False, '; '.join(said)
 
 
 def traces(home):

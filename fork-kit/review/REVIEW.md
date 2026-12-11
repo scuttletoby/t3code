@@ -28,7 +28,8 @@ then only reports what it would ask for. Start from the gate's
   `blob/ci/vN/...`, its review skill, a comment naming the tag), list those files as globs in `"links": [...]`: a
   line there may only move the pin's tag and sha, and the pin must move in the same change. Writing it is the project's
   decision to review pin bumps with fewer lenses than critical. A rule of the project's own for a workflow (a deploy
-  rule) keeps its lenses in a pin-only change. The gate checks where each pin line sits, that it names the fork CI
+  rule) keeps its lenses in a pin-only change, unless `"replaces": [...]` names it: list there a rule over all of
+  `.github/**`, which every pin bump touches. The gate checks where each pin line sits, that it names the fork CI
   repository the base names and that the tag goes up; it cannot check the
   release itself, so the `pin_only` lens's prompt must ask it to confirm that the new sha is the commit the new
   `ci/vN` tag names in that repository (on `ci-release`, not an untagged commit or one of a fork), that the move is
