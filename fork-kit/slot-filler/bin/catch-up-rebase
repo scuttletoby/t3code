@@ -27,9 +27,11 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
       delegate an orchestrator started directly, a person) cannot be seen; the push lease below still refuses
       to overwrite anything it pushed. This check runs first and again under the slot filler's lock
       (`<stateDir>/filler.lock`, held across the check, moving our older item aside and the push or the queue
-      item, so the filler starts nothing for the PR in between; the filler running = try next run). Our own
-      older `rebase-<n>-*` still in the queue is replaced: moved to `<cancelledDir>`, never a second (one being
-      started, with an `inflight/` marker, is left alone: next run);
+      item, so the filler starts nothing for the PR in between; waited for up to FILLER_LOCK_WAIT_S, then try next
+      run). Our own older `rebase-<n>-*` still in the queue is replaced: moved to `<cancelledDir>`, never a
+      second (one being started, with an `inflight/` marker, is left alone: next run);
+    - its head is read again: `refs/pull/<n>/head`, or its branch when GitHub left that ref stale (it can for hours
+      on a conflicting PR); neither equal to the PR list's head = try next run;
     - its base for the replay is the candidate that leaves the fewest commits of its own: its merge base with
       main, or with any old series tip (a `<tagPrefix>*` or `<landingTagPrefix>*` tag; without the backup tag,
       a PR on the old main of a landing counted the whole old series as its own: 12-06). Then `git merge-tree
@@ -129,7 +131,7 @@ state):
 Config: the `catchUp` block of the slot filler's config (README.md). Tests: tests/catch-up.test.py.
 """
 import argparse, contextlib, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shutil, subprocess
-import sys, tempfile
+import sys, tempfile, time
 
 NO_TOKEN = ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN']
 # Git ignores the host's global and system config (hooks, url rewrites, signing, log.showSignature) and replace refs;
@@ -146,6 +148,7 @@ CATCH_UP_MARK = 'catch-up-rebase (fork-kit/slot-filler)'
 SKIPPED = 3   # --pr: nothing done for the PR (left alone, not conflicting, busy, retry, lock held, already handled)
 COMMENT_TRIES = 5   # a "## Rebase" comment that fails this many times is given up (logged)
 LIST_LIMIT = 300    # gh pr list --limit: a full page may miss open PRs, so none counts as closed then
+FILLER_LOCK_WAIT_S = 30   # the filler holds filler.lock for most of a busy minute: wait this long for it
 DEFAULTS = {'tagPrefix': 'fork-follow/pre-', 'landingTagPrefix': 'backup/main-pre-', 'branch': 'main',
             'maxAgeHours': 24, 'pendingHours': 6, 'skipLabels': ['do-not-touch'], 'comment': True, 'priority': 6,
             'protectedBranches': ['main']}
@@ -718,19 +721,24 @@ class Tool:
     @contextlib.contextmanager
     def filler_lock(self, what):
         """Holds the slot filler's own lock (`<stateDir>/filler.lock`, as bin/slot-filler takes it), so the filler
-        starts no queue item meanwhile. Yields False when the filler holds it (try next run). A dry run takes no
-        lock."""
+        starts no queue item meanwhile. Waits up to FILLER_LOCK_WAIT_S for it; yields False when the filler still
+        holds it then (try next run). A dry run takes no lock."""
         if self.dry:
             yield True
             return
         fd = os.open(os.path.join(self.state_dir, 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                self.log(f'{what}: the slot filler is running; next run')
-                yield False
-                return
+            end = time.monotonic() + FILLER_LOCK_WAIT_S
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= end:
+                        self.log(f'{what}: the slot filler held its lock for {FILLER_LOCK_WAIT_S:g} s; next run')
+                        yield False
+                        return
+                    time.sleep(0.2)
             yield True
         finally:
             os.close(fd)
@@ -771,6 +779,14 @@ class Tool:
             return 'retry'
         self.fetch([f'+refs/pull/{n}/head:refs/pr/{n}'])
         got = self.git('rev-parse', f'refs/pr/{n}').stdout.strip()
+        if got != head and pr.get('isCrossRepository') is False:
+            # GitHub can leave refs/pull/<n>/head on an old commit for hours on a conflicting PR (#1695, 12-05):
+            # the branch itself decides. The push's lease is on the branch, so it still refuses a branch that moves.
+            self.fetch([f'+refs/heads/{branch}:refs/pr-branch/{n}'])
+            tip = self.git('rev-parse', f'refs/pr-branch/{n}').stdout.strip()
+            if tip == head:
+                self.log(f'#{n}: refs/pull/{n}/head is stale ({got[:12]}); its branch {branch} is at {head[:12]}')
+                got = tip
         if got != head:
             self.log(f'#{n}: head moved ({head[:12]} -> {got[:12]}) since the PR list; next run')
             return 'retry'
