@@ -3079,24 +3079,33 @@ class Filler:
         parent's project), and no allowed linked machine has a project for it. Said on a line of its own per
         repository, parent and machine, once while it lasts, not only inside each item's "no machine has room".
         Read from the config for every queued item each sweep, whatever else holds the item or the machine (offline,
-        full, not ready), so the line is not logged again when it did not change."""
-        for it, *_ in items:
-            if not isinstance(it.get('autostep'), dict):
-                continue
-            parent, repo = self.parent_of(it), self.item_repo(it)
-            own = self.parent_repo(parent)
-            if same_repo(repo, own):
-                continue
-            allowed = [n for n in it.get('machines') or self.cfg['machines'] if n in self.cfg['machines']]
-            if any(self.cfg['machines'][n].get('environmentId') and not self.project_on(n, it)[1] for n in allowed):
-                continue     # a linked machine with a project for the repo takes it
-            for name in allowed:
-                if not self.cfg['machines'][name].get('environmentId'):
-                    self.note(f'autostep/in-thread/{repo}/{parent}/{name}',
-                              f'autostep: {name} starts none of the {repo} items: their parent thread {parent} is in '
-                              f'the {own} project, and a child on {name} runs in its parent\'s project; set '
-                              f'"autostep.parentThreadId" to a "parents" entry with "repo": "{repo}", or give a '
-                              f'linked machine a project for {repo}')
+        full, not ready), so the line is not logged again when it did not change. An item it cannot read (a field of
+        a type the item check let through) is skipped with a line of its own: the sweep goes on."""
+        for it, _, key, *_ in items:
+            try:
+                self.warn_in_thread_item(it)
+            except Exception as e:  # noqa: BLE001 - a malformed item: skipped, never the end of every sweep
+                self.note(f'autostep/in-thread-unread/{key}',
+                          f'autostep: the in-thread check skipped {key}: it could not be read '
+                          f'({type(e).__name__}: {str(e)[:120]})')
+
+    def warn_in_thread_item(self, it):
+        if not isinstance(it.get('autostep'), dict):
+            return
+        parent, repo = self.parent_of(it), self.item_repo(it)
+        own = self.parent_repo(parent)
+        if same_repo(repo, own):
+            return
+        allowed = [n for n in it.get('machines') or self.cfg['machines'] if n in self.cfg['machines']]
+        if any(self.cfg['machines'][n].get('environmentId') and not self.project_on(n, it)[1] for n in allowed):
+            return     # a linked machine with a project for the repo takes it
+        for name in allowed:
+            if not self.cfg['machines'][name].get('environmentId'):
+                self.note(f'autostep/in-thread/{repo}/{parent}/{name}',
+                          f'autostep: {name} starts none of the {repo} items: their parent thread {parent} is in '
+                          f'the {own} project, and a child on {name} runs in its parent\'s project; set '
+                          f'"autostep.parentThreadId" to a "parents" entry with "repo": "{repo}", or give a '
+                          f'linked machine a project for {repo}')
 
     def lacks(self, name, it):
         """Why the machine cannot finish the item (what it needs of the machine), or None. A workflow push: the
