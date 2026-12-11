@@ -28,6 +28,7 @@ PROPS = ('Id', 'Names', 'LoadState', 'ActiveState', 'Result', 'ExecMainStatus', 
 LINE_MAX = 200          # characters of one journal line in a message
 SYSTEMD_TIMEOUT = 30    # seconds for one systemctl or journalctl call
 UNIT_SUCCESS = '7ad2d189f7e94e70a38c781354912448'   # sd-messages.h SD_MESSAGE_UNIT_SUCCESS: a run that ended well
+ONE_OFF_WINDOW = 6 * 3600   # seconds: a unit's next failure within this after a one-off is alerted (fails on and off)
 
 
 def _path(value):
@@ -440,7 +441,8 @@ def _scan(cfg, world, say, woken_by, path):
         say(f'unit-watch: {why}: that scope is not judged this time')
     now = world.now()
     failed = {k: _again(world, state['units'].get(k), f, k) for k, f in failed.items()}
-    state, failed = hold(state, failed, judged, now, cfg['holdMinutes'] * 60, say)
+    state, failed = hold(cfg, world, state, failed, judged, now, say)
+    failed = still_running(cfg, world, state, failed, judged)
     failed = {k: (f if k in state['units'] and not f.get('again') and not _due(state['units'][k], now, cfg)
                   else add_journal(cfg, world, f, k)) for k, f in failed.items()}
     state, events = judge.step(state, failed, judged, now, cfg['remindHours'] * 3600, lambda k: allowed(cfg, k))
@@ -468,30 +470,96 @@ def _held_entries(state):
             and isinstance(h.get('failedAt'), str)} if isinstance(held, dict) else {}
 
 
-def hold(state, failed, judged, now, seconds, say):
-    """(state, failed): a unit's first failure is held, not alerted, for up to `seconds`: a unit whose next run
-    ends well (no longer failed: a name not resolved for a minute while updates restart the resolver, a GitHub
-    5xx) is dropped with a journal line only. It is alerted once it fails again (a later run failed too: a new
-    failure time) or is still failed when the hold is over (a unit that runs rarely). A unit of a scope not read
-    this scan stays held; an alerted streak is never held again."""
-    held, out = _held_entries(state), {}
+def _one_offs(state, now):
+    """{key: [epoch of a one-off, ...]} of the state, the ones younger than ONE_OFF_WINDOW (a time in the future, a
+    clock set back, is kept: an alert too early, never one lost); anything of the wrong shape is none."""
+    got = state.get('oneOffs')
+    out = {}
+    for k, times in (got.items() if isinstance(got, dict) else ()):
+        keep = [t for t in times if _num(t) and now - t < ONE_OFF_WINDOW][-4:] if isinstance(times, list) else []
+        if _key(k) and keep:
+            out[k] = keep
+    return out
+
+
+def ended_well(world, k, since):
+    """Proof that a run of the unit ended well at or after `since`: systemd's "Deactivated successfully" in the
+    journal, or the unit now active or inactive with Result=success (a run that ended well, a service up again, a
+    reset-failed, a unit that is gone). A unit that is running again (activating: a run that may hang until its
+    TimeoutStartSec and fail again, which is what an outage looks like) is no proof, nor is a systemd that does not
+    answer."""
+    scope, unit = k.split(':', 1)
+    if world.ran_ok_since(scope, unit, since):
+        return True
+    try:
+        out = world.systemctl(scope, 'show', '--property=ActiveState,Result', '--', unit)
+    except Broken:
+        return False
+    p = dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+    return p.get('ActiveState') in ('active', 'inactive') and p.get('Result') == 'success'
+
+
+def hold(cfg, world, state, failed, judged, now, say):
+    """(state, failed): a unit's first failure is held, not alerted, for up to holdMinutes. It is dropped as a
+    one-off (a journal line only: a name not resolved for a minute while updates restart the resolver, a GitHub 5xx)
+    only on proof that a run of it ended well since the hold began (ended_well): a unit that is merely not failed
+    now (running again) stays held. It is alerted once it fails again (a new failure time), when the hold is over
+    and no run of it has ended well (still failed, or running again: a run that hangs every time), and at once when
+    it had a one-off already within ONE_OFF_WINDOW (it fails on and off: every other run). A unit of a scope not
+    read this scan stays held; an alerted streak is never held again. holdMinutes 0, a scope no longer watched or
+    an allowlisted unit clears what is held of it."""
+    seconds = cfg['holdMinutes'] * 60
+    keep = (lambda k: seconds > 0 and k.split(':', 1)[0] in cfg['scopes'] and not allowed(cfg, k))
+    held = {k: h for k, h in _held_entries(state).items() if keep(k) and k not in state['units']}
+    one_offs = {k: t for k, t in _one_offs(state, now).items() if keep(k)}
+    out = {}
     for k, facts in failed.items():
         h = held.get(k)
         if seconds <= 0 or k in state['units']:
             out[k] = facts
+        elif h is None and k in one_offs:
+            out[k] = dict(facts, oneOffAt=one_offs.pop(k)[-1])
         elif h is None:
-            held[k] = {'since': now, 'failedAt': facts.get('failedAt') or ''}
+            held[k] = {'since': now, 'failedAt': facts.get('failedAt') or '', 'result': facts.get('result') or '',
+                       'status': facts.get('status') or ''}
             say(f'unit-watch: {k} failed ({facts.get("failedAt") or "?"}): held up to {seconds // 60} min; alerted '
-                'if its next run fails too or it is still failed then')
+                'if its next run fails too, or no run of it ended well by then')
         elif (facts.get('failedAt') and facts['failedAt'] != h['failedAt']) or not 0 <= now - h['since'] < seconds:
             held.pop(k)
             out[k] = dict(facts, firstFailedAt=h['failedAt'])
         # else: still held
     for k in sorted(set(held) - set(failed)):
-        if k.split(':', 1)[0] in judged:
-            say(f'unit-watch: {k} no longer failed (failed at {held.pop(k)["failedAt"] or "?"}): a one-off, not '
-                'alerted')
-    return dict(state, held=held), out
+        if k.split(':', 1)[0] not in judged:
+            continue
+        h = held[k]
+        if ended_well(world, k, h['since']):
+            held.pop(k)
+            one_offs[k] = one_offs.get(k, []) + [now]
+            say(f'unit-watch: {k} ran well again (failed at {h["failedAt"] or "?"}): a one-off, not alerted; a '
+                f'second failure within {ONE_OFF_WINDOW // 3600} h is')
+        elif not 0 <= now - h['since'] < seconds:
+            held.pop(k)
+            out[k] = {'result': h.get('result') if isinstance(h.get('result'), str) else '',
+                      'status': h.get('status') if isinstance(h.get('status'), str) else '',
+                      'failedAt': h['failedAt'], 'firstFailedAt': h['failedAt'], 'noGoodRun': True}
+        else:
+            say(f'unit-watch: {k} is not failed now, but no run of it has ended well since it failed (running '
+                'again?): still held')
+    return dict(state, held=held, oneOffs=one_offs), out
+
+
+def still_running(cfg, world, state, failed, judged):
+    """`failed`, plus each kept (alerted) unit that is not failed now but has no run that ended well since a scan
+    last saw it failed (ended_well: it is running again, as a run that hangs until it times out): it is not called
+    recovered, so a unit that hangs on every run is one streak with its reminders, not an alert and a "recovered"
+    line each run."""
+    out = dict(failed)
+    for k, kept in state['units'].items():
+        if k in failed or k.split(':', 1)[0] not in judged or allowed(cfg, k):
+            continue
+        if not ended_well(world, k, kept.get('seenAt', kept.get('alertedAt'))):
+            out[k] = {'result': '', 'status': '', 'failedAt': kept.get('failedAt') or '', 'running': True}
+    return out
 
 
 def _again(world, kept, facts, k):
@@ -533,7 +601,10 @@ def status(cfg, world, say=print):
         f'{cfg["remindHours"]} h; allow {cfg["allow"] or "nothing"}')
     for k, h in sorted(_held_entries(state).items()):
         say(f'held: {k} failed at {h["failedAt"] or "?"}, seen {judge.when(h["since"])}: alerted if it fails again '
-            'or stays failed')
+            'or no run of it ends well in time')
+    for k, times in sorted(_one_offs(state, world.now()).items()):
+        say(f'one-off: {k} at {judge.when(times[-1])}: its next failure within {ONE_OFF_WINDOW // 3600} h is alerted '
+            'at once')
     for k, u in sorted(state['units'].items()):
         say(f'kept: {k} failing since {judge.when(u.get("since"))}, {u.get("alerts")} alert(s), last '
             f'{judge.when(u.get("alertedAt"))}')
