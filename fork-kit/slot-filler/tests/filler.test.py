@@ -3109,6 +3109,33 @@ class Autostep(Base):
         self.run_filler()
         self.assertEqual(len(said()), 1, 'said again while nothing changed')
 
+    def test_the_in_thread_line_lasts_through_a_sweep_the_machine_is_offline(self):
+        """Read each sweep whatever else holds the machine: offline for one sweep is no change, so no new line."""
+        self.cfg['autostep']['repository'] = 'example/lib'
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.w.repos['example/lib'] = {7: green()}
+        self.w.api.steps = [row(7, LENS1)]
+        said = lambda: [ln for ln in self.log_lines() if 'autostep: local starts none of the example/lib items' in ln]  # noqa: E731
+        self.run_filler()
+        self.cfg['machines']['local']['offline'] = True
+        self.at(1)
+        self.run_filler()
+        del self.cfg['machines']['local']['offline']
+        self.at(2)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(len(said()), 1, self.log_lines())
+
+    def test_an_item_of_another_repository_a_linked_machine_takes_says_nothing_of_the_in_thread_one(self):
+        """local refuses it by its parent, but north has a project for example/lib and takes it in the same pass."""
+        self.cfg['autostep']['repository'] = 'example/lib'
+        self.cfg['machines']['north']['projects'] = {'example/lib': 'project-lib'}
+        self.w.repos['example/lib'] = {7: green()}
+        self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [f'auto-7-{H7}-lens-r1-code-opus'])
+        self.assertEqual([ln for ln in self.log_lines() if 'starts none' in ln], [])
+
     def test_an_item_of_another_repository_reads_it_after_autostep_is_turned_off(self):
         self.lib_autostep()
         self.cfg['machines']['local']['maxAgents'] = 0
@@ -4381,8 +4408,16 @@ MUTATIONS = {
         '        if self.known_repos_cache is None:\n', '        if True:\n',
         'FixRed.test_the_known_repositories_are_read_once_per_run_for_every_red_pr'),
     'autostep: an in-thread machine that refuses an item by its parent says so': (
-        '                    self.warn_in_thread(it, name)\n', '',
+        '        self.warn_in_thread(queue + backlog)\n', '',
         'Autostep.test_an_item_of_another_repository_an_in_thread_machine_refuses_by_its_parent_says_so_once'),
+    'autostep: the in-thread line is read whatever holds the machine': (
+        "                if not self.cfg['machines'][name].get('environmentId'):\n",
+        "                if not self.cfg['machines'][name].get('environmentId') and name not in self.offline:\n",
+        'Autostep.test_the_in_thread_line_lasts_through_a_sweep_the_machine_is_offline'),
+    'autostep: no in-thread line when a linked machine has a project for the repository': (
+        "            if any(self.cfg['machines'][n].get('environmentId') and not self.project_on(n, it)[1] for n in allowed):\n",
+        '            if False:\n',
+        'Autostep.test_an_item_of_another_repository_a_linked_machine_takes_says_nothing_of_the_in_thread_one'),
     'repos: only a known other repo\'s owner/name#n is dropped': (
         "' ' if m.group(1).lower() in other else m.group(0)", "m.group(0) if same_repo(m.group(1), repo) else ' '",
         'FixRed.test_only_a_known_other_repos_owner_name_n_is_another_repos'),

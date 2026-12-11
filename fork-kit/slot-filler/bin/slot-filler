@@ -3073,21 +3073,30 @@ class Filler:
             except ApiError as e:
                 self.log(f'recovery note NOT delivered to {parent}: {e}')
 
-    def warn_in_thread(self, it, name):
-        """An autostep item of another repository that a machine without environmentId refuses because its parent
-        thread is not in that repository's project (a child there runs in its parent's project): said on a line of
-        its own, once while it lasts, not only inside the item's "no machine has room". It holds every item autostep
-        queues for that repository back there until the config names another parent."""
-        if not isinstance(it.get('autostep'), dict) or self.cfg['machines'][name].get('environmentId'):
-            return
-        parent, repo = self.parent_of(it), self.item_repo(it)
-        own = self.parent_repo(parent)
-        if same_repo(repo, own):
-            return
-        self.note(f'autostep/in-thread/{parent}/{name}',
-                  f'autostep: {name} starts none of the {repo} items: their parent thread {parent} is in the {own} '
-                  f'project, and a child on {name} runs in its parent\'s project; set "autostep.parentThreadId" to a '
-                  f'"parents" entry with "repo": "{repo}", or give a linked machine a project for {repo}')
+    def warn_in_thread(self, items):
+        """Autostep items of another repository that no allowed machine can start: a machine without environmentId
+        refuses them because their parent thread is not in that repository's project (a child there runs in its
+        parent's project), and no allowed linked machine has a project for it. Said on a line of its own per
+        repository, parent and machine, once while it lasts, not only inside each item's "no machine has room".
+        Read from the config for every queued item each sweep, whatever else holds the item or the machine (offline,
+        full, not ready), so the line is not logged again when it did not change."""
+        for it, *_ in items:
+            if not isinstance(it.get('autostep'), dict):
+                continue
+            parent, repo = self.parent_of(it), self.item_repo(it)
+            own = self.parent_repo(parent)
+            if same_repo(repo, own):
+                continue
+            allowed = [n for n in it.get('machines') or self.cfg['machines'] if n in self.cfg['machines']]
+            if any(self.cfg['machines'][n].get('environmentId') and not self.project_on(n, it)[1] for n in allowed):
+                continue     # a linked machine with a project for the repo takes it
+            for name in allowed:
+                if not self.cfg['machines'][name].get('environmentId'):
+                    self.note(f'autostep/in-thread/{repo}/{parent}/{name}',
+                              f'autostep: {name} starts none of the {repo} items: their parent thread {parent} is in '
+                              f'the {own} project, and a child on {name} runs in its parent\'s project; set '
+                              f'"autostep.parentThreadId" to a "parents" entry with "repo": "{repo}", or give a '
+                              f'linked machine a project for {repo}')
 
     def lacks(self, name, it):
         """Why the machine cannot finish the item (what it needs of the machine), or None. A workflow push: the
@@ -4403,7 +4412,6 @@ class Filler:
                 lack = self.lacks(name, it)
                 if lack:
                     reasons.append(lack)
-                    self.warn_in_thread(it, name)
                     continue
                 left, r = None, self.room(name, it['kind'], counts)
                 if not r:
@@ -4767,6 +4775,7 @@ class Filler:
             for n in os.listdir(self.requests_dir):
                 if n.endswith('.json') and n[:-5] not in keep:
                     self.forget_request(n[:-5])   # its queue or backlog file is gone
+        self.warn_in_thread(queue + backlog)
         full, wanted = set(), {}
         backing = self.fill(queue, counts, pinned, full, wanted)     # queue items always go first,
         self.hold(backing, counts)                                   # also while they back off
