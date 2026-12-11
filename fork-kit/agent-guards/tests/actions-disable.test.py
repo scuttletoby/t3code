@@ -759,7 +759,7 @@ OVER_REFUSED = [
     ("sometool -m 'text about actions/permissions'", 'does not know'),
     ("awk '/actions\\/permissions/' notes.md", 'gh api'),
     ("alias t=sometool; t 'x actions/permissions'", 'does not know'),
-    ("f() { echo \"$1\"; }; f 'about gh workflow disable'", 'workflow disable'),   # a function may run its words
+    ("f() { echo \"$1\" | cat; }; f 'about gh workflow disable'", 'workflow disable'),   # its words may run (a pipe)
     ("export NOTE='see actions/permissions'; gh pr list", 'exported variable'),
     ("echo '{\"query\":\"query { viewer { login } }\"}' | gh api graphql --input -", 'cannot read'),
     ('pytest tests/test_guard.py', 'name its folder'),
@@ -779,6 +779,7 @@ OVER_REFUSED = [
 # What still has to pass: reads, the re-enable, and ordinary writes that only look alike.
 ALLOW_MORE = [
     'g() { gh "$@"; }; g pr list',   # #1261 round 2: a function's "$@" is what its calls hand it
+    "f() { echo \"$1\"; }; f 'about gh workflow disable'",   # #1094: a function that only prints its words
     f'gh api {P} --jq .enabled',
     f'gh api {P} -q .enabled -i',
     f'gh api -H "Accept: application/vnd.github+json" {P}',
@@ -1277,6 +1278,36 @@ class GuardTest(Case):
             self.write('boot.sh', body + '\n')
             with self.subTest(body=body):
                 self.assertEqual(self.decide('sudo sh boot.sh --timer', env) is not None, refused)
+        # #1801 review: the bootstrap's own shape passes; every way the words may still reach a shell is read
+        boot = "unset TMPDIR || true\n" + die + "trap 'rm -rf \"${w:?}\"' EXIT\ntrap 'exit 1' INT TERM HUP\n" \
+            'while [ $# -gt 0 ]; do\n  case "$1" in\n    --timer) shift ;;\n' \
+            '    *) [ -n "$1" ] || die "--kit must be one of: wfoff a/b 1" ;;\n  esac\ndone\n'
+        say = 'say() { echo "$*"; }\n'
+        self.write('more.sh', 'say() { eval "$*"; }\n')
+        for body in (say + 'x=$(say "wfoff a/b 1")\nsh -c "$x"', say + 'x=$(say "wfoff a/b 1")\nbash -c "$x"',
+                     say + 'x=$(say "wfoff a/b 1")\n$x', say + 'sh <(say "wfoff a/b 1")',
+                     say + 'crontab <(say "wfoff a/b 1")', say + 'say "wfoff a/b 1"\nsh -c "$_"',
+                     'exec 2>x.sh\nsay() { echo "$*" >&2; }\nsay "wfoff a/b 1"\nsh x.sh',
+                     'say() { echo "$*"; } > x.sh\nsay "wfoff a/b 1"\nsh x.sh',
+                     say + 'say "wfoff a/b 1" > x.sh\nsh x.sh', say + '{ say "wfoff a/b 1"; } | sh',
+                     say + '( say "wfoff a/b 1"; true ) | sh', say + 'if true; then say "wfoff a/b 1"; fi > x.sh\nsh x.sh',
+                     'say() { echo "$*" > x.sh; sh x.sh; }\nsay "wfoff a/b 1"',
+                     'say() { echo "$*" | sh; }\nsay "wfoff a/b 1"',
+                     'say() { x=$(echo "$*"); sh -c "$x"; }\nsay "wfoff a/b 1"',
+                     say + '. ./more.sh\nsay "wfoff a/b 1"',
+                     ": 'x; say() { echo \"$*\"; }'\nsay \"wfoff a/b 1\"",
+                     'shopt -s expand_aliases\nalias echo=eval\n' + say + 'say "wfoff a/b 1"',
+                     "set -o functrace\ntrap 'sh -c \"$1\"' RETURN\n" + say + 'say "wfoff a/b 1"',
+                     say + 'unset -f say\nsay "wfoff a/b 1"', 'if false; then\n' + say + 'fi\nsay "wfoff a/b 1"',
+                     say + 'command say "wfoff a/b 1"'):
+            self.write('boot.sh', body + '\n')
+            with self.subTest(body=body):
+                self.assertIsNotNone(self.decide('sudo sh boot.sh --timer', env))
+        self.write('boot.sh', boot)
+        self.assertIsNone(self.decide('sudo sh boot.sh --timer', env))
+        for cmd in ('sudo sh boot.sh --timer 2>&1 | sh', 'sudo sh boot.sh 2>x.sh; sh x.sh'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.decide(cmd, env))
 
     def test_harmless_scripts_pass(self):
         # messages that only mention the command (a sync script, example_garden.py read-only) are no call

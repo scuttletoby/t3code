@@ -7000,7 +7000,8 @@ def segment_reason(toks, ctx, loose):
     cut = rest.index('--') if '--' in rest else -1
     gh_as = rest[cut + 2:] if 0 <= cut <= 2 and rest[cut + 1:cut + 2] == ['gh'] else None
     # a function of the text that only prints its words (die "usage: .."): no tool, its words run nowhere
-    printer = h is not None and toks[h] in ctx.get('printers', ()) and toks[h] not in ctx.get('aliases', {})
+    printer = not via and plain_call(toks, h) and toks[h] in ctx.get('printers', ()) and \
+        toks[h] not in ctx.get('aliases', {})
     lost = h is not None and not (shellish or gh_word or interp or printer or kind in DATA or kind in NET_CLIENTS
                                   or kind in TEXT_ARGS or kind == 'git' or gh_as is not None)
     texts = []   # words that are shell text themselves
@@ -9849,23 +9850,112 @@ def func_spans(text):
 
 
 PRINTERS = frozenset({'echo', 'printf'})
+# Shapes that may hand the words of a call to code the text does not show: no function of such a text prints only
+# (#1801 review): other code (eval, source, `.`, an alias, enable, exec with a redirection, coproc, history), a trap
+# that runs inside a function (DEBUG, RETURN, ERR) or that reads $BASH_COMMAND, $_ or $BASH_ARGV
+UNSEEN_RUNNERS = frozenset({'eval', 'source', '.', 'alias', 'enable', 'exec', 'coproc', 'fc', 'history'})
+UNSEEN_VARS = re.compile(r'BASH_COMMAND|BASH_ARGV|BASH_ARGC|\$\{?_(?![A-Za-z0-9_])')
+QUIET_SIGNALS = re.compile(r'(?i)(?:sig)?(?:exit|int|term|hup|quit|pipe|alrm|usr1|usr2|chld)|\d+')
+BLOCK_OPEN = frozenset({'if', 'while', 'until', 'for', 'select', 'case', '{'})
+BLOCK_CLOSE = frozenset({'fi', 'done', 'esac', '}'})
+
+
+def bare(w):
+    """The text of a word that is one unquoted literal piece, else None."""
+    return w[0][1] if len(w) == 1 and w[0][0] == 'L' and not w[0][2] else None
+
+
+def plain_call(toks, h):
+    """Whether the command word at h runs as the shell finds it, so a function of the text when one has that name:
+    only reserved words and assignments before it (`then die ..`, `X=1 die ..`), no wrapper (`command die`, `sudo
+    die`, `exec die` run a program of that name)."""
+    return h is not None and all(t in RESERVED | {'then', 'elif', 'else', 'do'} or is_assign(t) for t in toks[:h])
+
+
+def to_terminal(cmd):
+    """Whether a command's output stays where the text's output goes: not into $(..) or <(..), no pipe, not in a
+    ( .. ) group (whose pipe the parser keeps on its last command only), and every redirection that may move its
+    output is >&1, >&2 or to /dev/null (the parser drops the fd number, so `2>f` reads as `>f`)."""
+    if cmd.get('sub') or cmd.get('pipe') or cmd.get('psubs') or cmd.get('shells') or cmd.get('group_redir'):
+        return False
+    for op, w in cmd['redirs']:
+        t = word_text(w)
+        if op in ('<', '<<<'):
+            continue
+        if not (op == '>&' and t in ('1', '2') or op in ('>', '>>', '>|', '&>') and t == '/dev/null'):
+            return False
+    return True
 
 
 def printing_funcs(runs, env, text):
-    """{name: where its first definition starts} for each shell function of the text that only prints the words of
-    its calls: every command of its bodies that gets them ("$@", $1, "$*", also through a variable) is echo, printf
-    without -v, or a call of another such function, and none names a redirection with them (`die() { echo "x: $*"
-    >&2; exit 1; }`). Such a call hands its words to no program, so segment_reason does not read them as the shell
-    text of a tool it does not know (#1094: `die "--kit must be one of: .. claude-login .."`). Fails closed: a command
-    of the text the guard cannot place makes the answer empty."""
+    """{name: where its definition starts} for each shell function of the text that only prints the words of its
+    calls: every command of its bodies that gets them ("$@", $1, "$*", also through a variable) is echo, printf with
+    a written-out format and no -v, or a call of another such function, and its output stays the text's (to_terminal;
+    `die() { echo "x: $*" >&2; exit 1; }`). Such a call hands its words to no program, so segment_reason does not
+    read them as the shell text of a tool it does not know (#1094: `die "--kit must be one of: .. claude-login ..")`.
+    Fails closed (no printers at all) when the text may hand the words on in a way this cannot follow (#1801 review):
+    - code it does not show (UNSEEN_RUNNERS, UNSEEN_VARS, a trap other than on EXIT or a signal, unset of a function);
+    - a definition the parser does not place as one, or not made for certain before what follows: in a quoted word,
+      a heredoc body, a block, a function body, a ( .. ) group, $(..), after && / || / |;
+    - a call of any function of the text whose output may not stay the text's ($(..), <(..), a pipe, a redirection,
+      a wrapper such as `command`), or a block or definition whose output is redirected or piped (`} > x.sh`)."""
     matches = list(FUNC_RE.finditer(text))
-    if not matches:
+    if not matches or UNSEEN_VARS.search(text):
+        return {}
+    names = {m.group(1) or m.group(2) for m in matches}
+    placed = []
+    for cmd, variants in runs:
+        if cmd.get('group_redir'):
+            return {}
+        plain = [bare(w) for w in cmd['words']]
+        if plain[:1] and plain[0] in BLOCK_CLOSE and not to_terminal(cmd):
+            return {}   # `done > x.sh`, `fi | sh`, `die() { ..; } > x.sh`
+        for toks in variants:
+            if not toks:
+                continue
+            h, via = head(toks)
+            for k, x in enumerate(toks if h is None else toks[:h + 1]):
+                b = os.path.basename(x)
+                rest = toks[k + 1:]
+                if b in UNSEEN_RUNNERS or b == 'unset' and any(hidden(t) or t in names for t in rest):
+                    return {}
+                if b == 'trap':
+                    rest = rest[1:] if rest[:1] == ['--'] else rest
+                    if rest[:1] not in (['-p'], ['-l'], []) and not all(QUIET_SIGNALS.fullmatch(t) for t in rest[1:]):
+                        return {}
+            if h is not None and toks[h] in names and (via or not plain_call(toks, h) or not to_terminal(cmd)):
+                placed.append(cmd)   # maybe a definition (`die` before its `()`): checked below, else refused
+    tops = sorted((at, id(cmd), cmd) for cmd, _ in runs if not cmd.get('sub')
+                  for at in [text_at(text, cmd)] if at is not None)
+    depth, depth_at = 0, {}
+    for at, _, cmd in tops:   # the blocks open at each command: a definition in one may never run
+        depth_at[at] = depth
+        if cmd.get('pat'):
+            continue
+        plain = [bare(w) for w in cmd['words']]
+        k = 2 if plain[:1] == ['function'] else 0
+        while k < len(plain) and plain[k] in (RESERVED | BLOCK_OPEN | BLOCK_CLOSE | {'then', 'elif', 'else', 'do'}):
+            depth += (plain[k] in BLOCK_OPEN) - (plain[k] in BLOCK_CLOSE)
+            k += 1
+        if depth < 0:
+            return {}
+    by_at = {at: cmd for at, _, cmd in tops}
+    first, defs = {}, set()
+    for m in matches:
+        name = m.group(1) or m.group(2)
+        at = m.start(2) if m.group(2) else text.index('function', m.start())
+        cmd = by_at.get(at)
+        before = text[:at].rstrip(' \t')
+        if cmd is None or depth_at.get(at) or cmd.get('groups') or cmd.get('shells') or \
+                [bare(w) for w in cmd['words'][:2]] not in ([name], ['function', name]) or \
+                before and not before.endswith(';') and not (before.endswith('\n') and not before.endswith('\\\n')):
+            return {}
+        defs.add(id(cmd))
+        first[name] = min(first.get(name, at), at)
+    if any(id(cmd) not in defs for cmd in placed):
         return {}
     spans = func_spans(text)
     owner = {sp: m.group(1) or m.group(2) for sp, m in zip(spans, matches)}
-    first = {}
-    for (start, _), name in owner.items():
-        first[name] = min(first.get(name, start), start)
     calls, bad = {}, set()   # calls: the functions each one hands its words to
     for (cmd, _), variants in zip(runs, positional_readings(runs, env)):
         redir = any(is_pos(p) for _, w in cmd['redirs'] for p in w)
@@ -9879,16 +9969,18 @@ def printing_funcs(runs, env, text):
         if sp is None:
             continue   # the text's own words, not a function's
         name = owner[sp]
+        if redir or not to_terminal(cmd):
+            bad.add(name)   # `echo "$*" > x.sh`, `echo "$*" | sh`, `x=$(echo "$*")`
         for toks in uses:
             h, via = head(toks)
             word = toks[h] if h is not None else ''
-            if redir or via or cmd.get('pat') or cmd.get('array') or word not in PRINTERS | set(first) or \
-                    word == 'printf' and any(t.startswith('-v') for t in toks[h + 1:]):
-                bad.add(name)
+            fmt = toks[h + 1] if word == 'printf' and h + 1 < len(toks) else ''
+            if via or not plain_call(toks, h) or cmd.get('pat') or cmd.get('array') or \
+                    word not in PRINTERS | set(first) or \
+                    word == 'printf' and (not fmt or fmt.startswith('-') or hidden(fmt) or POS.search(fmt)):
+                bad.add(name)   # printf "$1" ..: the words may be -v NAME
             elif word in first:
                 calls.setdefault(name, set()).add(word)
-        if redir:
-            bad.add(name)
     changed = True
     while changed:   # a function that hands its words to one that is no printer is none either
         changed = False
