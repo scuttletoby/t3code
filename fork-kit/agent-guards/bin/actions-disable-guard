@@ -10082,6 +10082,12 @@ def printing_funcs(runs, text):
                 rest = toks[k + 1:]
                 if b in UNSEEN_RUNNERS or b == 'unset' and any(hidden(t) or t in names for t in rest):
                     return {}
+                # the words as the shell makes them, as UNSEEN_TEXT reads the text: set "-x", o=-x; set $o
+                if b == 'shopt' or b == 'set' and any(hidden(t) or t in ('xtrace', 'functrace', 'errtrace') or
+                                                      t[:1] in '-+' and re.search('[xTE]', t) for t in rest) or \
+                        b in ('export', 'declare', 'typeset', 'local', 'readonly') and \
+                        any(hidden(t) or re.match(r'-[A-Za-z]*f', t) for t in rest):
+                    return {}
                 if b == 'trap':
                     rest = rest[1:] if rest[:1] == ['--'] else rest
                     if rest[:1] in (['-p'], ['-l'], []):

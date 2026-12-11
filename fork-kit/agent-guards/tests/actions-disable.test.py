@@ -1335,6 +1335,8 @@ class GuardTest(Case):
                 (die + 't=\'sh -c "$1"\'\ntrap "$t" EXIT\ndie "wfoff a/b 1"', run, {}),
                 ('PS4=\'$(sh -c "$1")\'\nset -x\n' + die + 'die "wfoff a/b 1"', run, {}),
                 ('PS4=\'$(sh -c "$1")\'\nset -o xtrace\n' + die + 'die "wfoff a/b 1"', run, {}),
+                ('P""S4=\'$(sh -c "$1")\'\nset "-x"\n' + die + 'die "wfoff a/b 1"', run, {}),   # the words, not the text
+                (die + 't=trap\n$t \'sh -c "$1"\' EXIT\ndie "wfoff a/b 1"', run, {}),
                 (die + 'die "wfoff a/b 1"', 'PS4=\'$(sh -c "$1")\' bash -x boot.sh', {}),
                 (die + 'die "wfoff a/b 1"', 'export SHELLOPTS=xtrace PS4=\'$(sh -c "$1")\'; bash boot.sh', {}),
                 (die + 'die "wfoff a/b 1"', 'BASH_ENV=e.sh bash boot.sh', {}),
