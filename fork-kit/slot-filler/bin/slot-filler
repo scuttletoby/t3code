@@ -3084,7 +3084,7 @@ class Filler:
         for it, _, key, *_ in items:
             try:
                 self.warn_in_thread_item(it)
-            except Exception as e:  # noqa: BLE001 - a malformed item: skipped, never the end of every sweep
+            except Exception as e:  # noqa: BLE001 - a malformed item: skipped, the sweep goes on
                 self.note(f'autostep/in-thread-unread/{key}',
                           f'autostep: the in-thread check skipped {key}: it could not be read '
                           f'({type(e).__name__}: {str(e)[:120]})')

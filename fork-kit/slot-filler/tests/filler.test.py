@@ -4435,7 +4435,7 @@ MUTATIONS = {
         '        if False:\n',
         'Autostep.test_an_item_of_another_repository_a_linked_machine_takes_says_nothing_of_the_in_thread_one'),
     'autostep: a malformed item is skipped by the in-thread check, the sweep goes on': (
-        '            except Exception as e:  # noqa: BLE001 - a malformed item: skipped, never the end of every sweep\n',
+        '            except Exception as e:  # noqa: BLE001 - a malformed item: skipped, the sweep goes on\n',
         '            except OSError as e:\n',
         'Autostep.test_a_malformed_item_is_skipped_by_the_in_thread_check_with_a_line_and_the_rest_are_read'),
     'repos: only a known other repo\'s owner/name#n is dropped': (
