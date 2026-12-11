@@ -54,6 +54,7 @@ import {
 } from "./claudeAgentModelPolicy.ts";
 import { withBackgroundAgentGuidance } from "./claudeBackgroundAgents.ts";
 import { cleanPauseHook, compactReportHook } from "./cleanPauseGate.ts";
+import { withOverseerThreads } from "./overseerThreads.ts";
 import {
   assistantThreadMarksUnreadable,
   makeAssistantThreadMarks,
@@ -1032,6 +1033,12 @@ export const makeClaudeMcpProfiles = Effect.gen(function* () {
   const profileFor = yield* makeThreadMcpProfiles;
   // Every query also gets the model policy's check of Claude's own Agent and Skill tools.
   const agentPolicy = yield* makeClaudeAgentModelPolicyHook;
+  // Overseer threads read the roles as each process opens, and again at each blocking T3 call.
+  const settingsService = yield* Effect.serviceOption(ServerSettingsService.ServerSettingsService);
+  const settingsNow = Option.match(settingsService, {
+    onNone: () => Effect.succeed(null),
+    onSome: (service) => service.getSettings,
+  });
   const planFor = Effect.fn("ClaudeMcpProfile.planFor")(function* (
     thread: LineageThread,
     overrides: McpOverrides,
@@ -1062,14 +1069,17 @@ export const makeClaudeMcpProfiles = Effect.gen(function* () {
       fixT3ToolSet(thread.id, set, turn);
     }
     // The hooks go in before the options are made lazy, so adding them reads nothing early.
-    const hooked = withCleanPause(
+    const guided = yield* withOverseerThreads(
       withBackgroundAgentGuidance(
         withAgentModelPolicy(plan, yield* agentPolicy),
         thread,
         overrides,
       ),
-      thread.id,
+      thread,
+      t3ServerNames.map((name) => `mcp__${toolNameServer(name)}__`),
+      settingsNow,
     );
+    const hooked = withCleanPause(guided, thread.id);
     return fixedWhenOpened(hooked, thread.id, set, turn);
   });
 

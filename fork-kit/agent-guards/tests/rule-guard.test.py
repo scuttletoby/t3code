@@ -11,7 +11,7 @@ path in fast.test.py.
 
   python3 -I -B fork-kit/agent-guards/tests/rule-guard.test.py
 """
-import datetime, glob, json, os, shutil, stat, subprocess, sys, tempfile, time, unittest
+import datetime, glob, json, os, re, shutil, stat, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1230,6 +1230,103 @@ class IssueLabels(unittest.TestCase):
                 self.assertIsNone(g.decide(f'gh issue create -R {FORK} -t x'))
                 self.assertIsNotNone(g.decide('git stash'))   # the other rules stay
         self.assertEqual(self.calls(), [])
+
+
+class DirectMerge(unittest.TestCase):
+    """#870: the repos of ruleGuard.directMergeRepos (no merge conveyor) take a pull request's merge by hand."""
+    SHA = '0a1b2c3d' * 5
+    # {}: the repo. Each passes for a listed repo and is refused for any other
+    MERGES = (
+        'gh pr merge 12 -R {} --merge', 'gh pr merge --rebase --delete-branch --repo {} 12\n',
+        f'env -u GH_TOKEN gh pr merge 12 -R {{}} --squash --auto --match-head-commit {SHA}',
+        'gh pr merge https://github.com/{}/pull/12 --squash')
+    # each refused, also for a listed repo: one row per way around the form
+    NEVER = (
+        # a flag or a word that is not in the form, or is there twice
+        'gh pr merge 12 -R {} --squash --admin', 'gh pr merge 12 -R {} --squash --admin=true',
+        'gh pr merge 12 -R {} --squash -t= --repo=o/r', 'gh pr merge 12 -R {} --squash -b= -Ro/r',
+        'gh pr merge 12 -R {} --squash --subject x', 'gh pr merge 12 -R {} -sd', 'gh pr merge 12 -R {} -- --squash',
+        'gh pr merge 12 -R {} -R o/r', 'gh pr merge 12 13 -R {}', 'gh pr merge 12 -R {} --match-head-commit 0a1b2c3',
+        # no pull request or repo named, or another one
+        'gh pr merge -R {} --squash', 'gh pr merge my-branch -R {}', 'gh pr merge 12 -R', 'GH_REPO={} gh pr merge 12',
+        'gh pr merge https://github.com/o/r/pull/1 -R {}', 'gh pr merge https://github.com/{}/pull/1 -R o/r',
+        'gh pr merge https://git.example.com/{}/pull/1', 'gh pr merge 12 -R git.example.com/{}',
+        # characters the shell reads
+        "gh pr merge 12 -R {} '--admin'", 'gh pr merge 12 -R {} --ad\\min', 'gh pr merge 12 -R {} $FLAGS',
+        'gh pr merge 12 -R {} `cat f`', 'gh pr merge 12 -R {} --a{{dmin,uto}}', 'gh pr merge 12 -R {} --a*',
+        'gh pr merge 12 -R {} \\\n--admin', 'gh pr merge 12 -R {} --squash < f',
+        # a wrapper, or text handed on
+        "env -S 'gh pr merge 12 -R {} --squash --subject x\\_--admin'", 'env -i gh pr merge 12 -R {}',
+        'sudo gh pr merge 12 -R {}', "bash -c 'gh pr merge 12 -R {} --squash'", 'eval gh pr merge 12 -R {}',
+        "bash <<EOF\ngh pr merge 12 -R {} --squash --subject '$X'\nEOF", '(gh pr merge 12 -R {} --squash)',
+        'echo 12 --admin | xargs gh pr merge -R {} --squash',
+        "echo 'x --admin' | xargs -I@ bash -c 'gh pr merge 12 -R {} --squash --subject @'",
+        # another command in the call: it may change what gh is, or its host
+        'export GH_""HOST=git.example.com; gh pr merge 12 -R {} --squash',
+        'GH_HOST=git.example.com gh pr merge 12 -R {}',
+        'gh() {{ command gh "$@" --admin; }}\ngh pr merge 12 -R {} --squash',
+        'gh pr merge 12 -R {} --squash && gh pr merge 3 -R o/r --squash', 'cd /tmp\ngh pr merge 12 -R {} --squash',
+        # other ways to merge
+        'gh pr update-branch 12 -R {}', 'gh api -X PUT repos/{}/pulls/12/merge',   # REST has no --admin to refuse
+        "gh -R {} api graphql -f query='mutation {{ mergePullRequest(input: {{}}) {{ x }} }}'",
+        "gh alias set m 'pr merge 12 -R {} --squash'")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='rule-guard-test-')
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(fx.use_machine, fx.NO_MACHINE)
+        kept = {k: v for k, v in os.environ.items() if k not in ('GH_HOST', 'GH_REPO')}
+        env = mock.patch.dict(os.environ, kept, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def load(self, part):
+        return fx.load_hook('rule-guard', fx.machine_file(self.tmp, {'ruleGuard': part}))
+
+    def test_a_listed_repo_takes_every_kind_of_merge_and_no_other_repo_does(self):
+        g = self.load({'directMergeRepos': ['Example-Fork/Repo']})
+        self.assertIsNone(g.SETTINGS_PROBLEM)
+        for cmd in self.MERGES:
+            for repo, passes in ((FORK, True), (FORK.upper(), True), (FORK + '2', False), ('o/r', False)):
+                with self.subTest(cmd=cmd, repo=repo):
+                    why = g.decide(cmd.format(repo), '/tmp')
+                    self.assertIsNone(why) if passes else self.assertIn('fork:merge-ready', why or '')
+
+    def test_what_is_no_plain_merge_of_a_listed_repo_stays_refused(self):
+        g = self.load({'directMergeRepos': [FORK]})
+        for cmd in self.NEVER:
+            with self.subTest(cmd=cmd):
+                self.assertIn('fork:merge-ready', g.decide(cmd.format(FORK), '/tmp') or '')
+        with mock.patch.dict(os.environ, GH_HOST='git.example.com'):
+            self.assertIn('fork:merge-ready', g.decide(self.MERGES[0].format(FORK), '/tmp') or '')
+
+    def test_the_refusal_for_a_listed_repo_shows_a_command_that_passes(self):
+        g = self.load({'directMergeRepos': ['o/r', FORK]})
+        for cmd in ('cd /tmp && gh pr merge 12 -R {} --squash', 'gh api -X PUT repos/{}/pulls/12/merge'):
+            why = g.decide(cmd.format(FORK), '/tmp')
+            shown = re.search(r'`(gh pr merge \d+ -R [^`]+)`', why).group(1)
+            self.assertIn(f' {FORK} ', shown)
+            self.assertIsNone(g.decide(shown, '/tmp'))
+        self.assertNotIn(f' {FORK} ', g.decide(f'gh pr merge 12 -R {FORK}2', '/tmp'))   # not another repo's
+
+    def test_an_upstream_repo_stays_refused_when_listed(self):
+        g = self.load({'directMergeRepos': [UP], 'upstreamRepos': [UP]})
+        self.assertIn('upstream repository', g.decide(f'gh pr merge 12 -R {UP} --squash', '/tmp') or '')
+
+    def test_no_list_an_old_one_and_a_malformed_one_refuse_as_before(self):
+        """State question: an empty, missing or broken setting and a kit lib older than the hook let nothing through."""
+        for part, problem in (({}, False), ({'directMergeRepos': []}, False), ({'issueLabels': {}}, False),
+                              ({'directMergeRepos': FORK}, True), ({'directMergeRepos': None}, True),
+                              ({'directMergeRepos': {FORK: True}}, True), ({'directMergeRepos': [FORK, 1]}, True),
+                              ({'directMergeRepos': ['example-fork/*']}, True), ({'directMergeRepos': ['repo']}, True)):
+            with self.subTest(part=part):
+                g = self.load(part)
+                self.assertEqual(bool(g.SETTINGS_PROBLEM), problem)
+                for cmd in self.MERGES:
+                    self.assertIn('fork:merge-ready', g.decide(cmd.format(FORK), '/tmp') or '', cmd)
+        g = self.load({'directMergeRepos': [FORK]})
+        del g.SETTINGS['directMergeRepos']
+        self.assertIn('fork:merge-ready', g.decide(f'gh pr merge 12 -R {FORK} --squash', '/tmp') or '')
 
 
 class IssueDuplicates(unittest.TestCase):

@@ -42,8 +42,13 @@ NAME_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,63}\Z')
 USER_RE = re.compile(r'^[a-z_][a-z0-9_-]{0,31}\Z')
 REPO_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}\Z')
 SHA_RE = re.compile(r'^[0-9a-f]{40}\Z')
-TOKEN_RE = re.compile(r'^[A-Za-z0-9_.-]{20,255}\Z')
-SECRET_RE = re.compile(r'(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|'
+# An installation token is ghs_ and 36 characters, or (since 2026) ghs_APPID_JWT: about 520 characters with two dots,
+# and GitHub says the length varies. So the limit is far above both; it only stops an answer that is no token.
+TOKEN_MAX = 4096
+TOKEN_RE = re.compile(r'^[A-Za-z0-9_.-]{20,%d}\Z' % TOKEN_MAX)
+# The JWT form comes first and takes the JWT's three parts, so a full stop or a URL's next part after it stays.
+SECRET_RE = re.compile(r'(?:gh[pousr]_(?:[A-Za-z0-9]+_)?eyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){0,2}|'
+                       r'gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|'
                        r'eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|v1\.[0-9a-f]{20,}|'
                        r'-----BEGIN[A-Z ]*PRIVATE KEY-----)')
 

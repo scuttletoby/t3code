@@ -104,6 +104,12 @@ class Calls(unittest.TestCase):
             self.assertNotIn('ghs_', err)
             self.assertNotIn('nnnn', err)
             self.assertIn('[red', err)
+        os.environ['GH_REPO'] = kf.LONG_TOKEN + '/x'
+        code, _, err = self.call('--app', 'demo', 'gh', 'pr', 'list')
+        self.assertEqual((code, self.launched), (1, []))
+        self.assertIn('[redacted]/x', err)
+        for part in kf.LONG_PARTS:
+            self.assertNotIn(part[:12], err)
 
     def test_gh_host_other_than_github_com_is_refused(self):
         for host in ('ghe.example', 'api.github.com', 'github.com.evil', ' github.com', 'x' * 116 + NEW):
