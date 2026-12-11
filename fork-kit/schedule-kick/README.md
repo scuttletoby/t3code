@@ -222,6 +222,19 @@ two passes at once: the second does nothing (its own lock). Stopped after a re-e
 the next pass finds it on. A broken state file reads as empty. A rate limit pauses keep-on until GitHub's reset
 (or `retry-after`); a low budget seen later in the same pass never shortens that pause.
 
+**A passing fault is not an error at once.** GitHub not answering at all (a name that does not resolve for a few
+seconds while the machine's updates restart systemd-resolved, a dropped connection) or answering 5xx is tried again
+inside the call for up to 20 s (2, 4, 8 s apart; the same for every read and enable of the tick too, never for a
+dispatch, which GitHub may have taken: the next tick reads the run list first). A list call that still fails is
+printed on every pass, but the pass fails (exit 1, alert) only when `SHAKY_PASSES` (3) passes within 10 minutes had
+one: `shakyAt` in `keep-on.json` keeps their times, and a missing or broken list is none. A good pass does not set
+it back, so a list call that fails every other time is an error at its third fault too. A refusal (401, 403, 404)
+and a failed enable fail the pass at once, as before. All the GitHub calls of one pass, retries and a gh-as that
+hangs included, share one deadline of 60 s (`PASS_SECONDS`): a call after it is not made and counts as a passing
+fault, so a pass always writes its state well inside the unit's `TimeoutStartSec` (2 min), before it sends an
+alert. A tick (every 5 minutes) has no count of its own: [unit-watch](../unit-watch/README.md) holds a unit's first
+failure until its next run.
+
 **Cheap while nothing changes.** Each list call sends the ETag of the last answer (`If-None-Match`). GitHub answers
 `304 Not Modified` when the list is the same, and a 304 does not count against the rate limit; keep-on then reuses the
 rows of that last answer. When an entry's list came back unchanged (a 304, or with `ghAs`, whose `gh workflow list`

@@ -52,6 +52,10 @@ class FakeWorld:
     def heal(self, name, scope='user'):
         self.units[scope].pop(name, None)
 
+    def start(self, name, scope='user'):
+        """The unit runs again: activating, not failed, and no run has ended well yet (a run that may hang)."""
+        self.units[scope][name] = {'Id': name, 'ActiveState': 'activating', 'Result': 'success'}
+
     def ran_ok_since(self, scope, unit, since):
         return any(t >= since for t in self.ok_runs.get(unit, []))
 
@@ -63,10 +67,11 @@ class FakeWorld:
             raise cli.Broken(f'systemctl --{scope} {args[0]} exited 1: Failed to connect to bus')
         units = self.units[scope]
         if args[0] == 'list-units':
-            return ''.join(f'{n} loaded failed failed {n}\n' for n in units)
-        if args[0] == 'show':
+            return ''.join(f'{n} loaded failed failed {n}\n' for n, p in units.items() if p['ActiveState'] == 'failed')
+        if args[0] == 'show':           # a unit not listed is one that ended well (systemd: inactive, success)
             names = args[args.index('--') + 1:]
-            return '\n\n'.join('\n'.join(f'{k}={v}' for k, v in units[n].items()) for n in names) + '\n'
+            return '\n\n'.join('\n'.join(f'{k}={v}' for k, v in units.get(
+                n, {'Id': n, 'ActiveState': 'inactive', 'Result': 'success'}).items()) for n in names) + '\n'
         if args[0] == 'reset-failed':
             names = args[args.index('--') + 1:]
             self.resets.append(list(names))
@@ -86,7 +91,8 @@ class Scan(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.cfg = machine_file.fields({'threadId': 'thread-orch', 'stateDir': os.path.join(self.dir, 'state')},
                                        cli.SPEC, 'test')
-        self.cfg.update(machineName='box-a', stateDir=os.path.join(self.dir, 'state'))
+        # holdMinutes 0: the tests below see every failure at once; test_a_one_off_failure_... holds them
+        self.cfg.update(machineName='box-a', stateDir=os.path.join(self.dir, 'state'), holdMinutes=0)
         self.w, self.out = FakeWorld(), []
 
     def scan(self, **cfg):
@@ -166,6 +172,135 @@ class Scan(unittest.TestCase):
         self.scan()
         self.assertEqual(len(self.w.api.sent), 3)
         self.assertIn('FAILED', self.texts()[2])
+
+    def test_a_one_off_failure_is_held_and_only_one_that_fails_again_or_stays_failed_is_alerted(self):
+        # a unit failed once while updates restarted the resolver, and its next run ended well: journal only
+        self.w.fail('mirror.service', at='Thu 2026-12-10 06:16:00 UTC')
+        self.assertEqual(self.scan(holdMinutes=15), 0)
+        self.assertEqual(self.w.api.sent, [])
+        self.assertIn('held up to 15 min', '\n'.join(self.out))
+        self.w.t += 60
+        self.w.heal('mirror.service')
+        self.assertEqual(self.scan(holdMinutes=15), 0)
+        self.assertIn('a one-off, not alerted', '\n'.join(self.out))
+        self.assertEqual((self.w.api.sent, self.state()['held'], self.state()['units']), ([], {}, {}))
+        # hours later (past ONE_OFF_WINDOW) it fails, and on its next run too: alerted at once
+        self.w.t += cli.ONE_OFF_WINDOW
+        self.w.fail('mirror.service', at='Thu 2026-12-10 07:00:00 UTC')
+        self.scan(holdMinutes=15)
+        self.w.t += 60
+        self.w.fail('mirror.service', at='Thu 2026-12-10 07:01:00 UTC')
+        self.scan(holdMinutes=15)
+        self.assertEqual(len(self.texts()), 1)
+        self.assertIn('mirror.service FAILED on its next run too (first at Thu 2026-12-10 07:00:00 UTC)',
+                      self.texts()[0])
+        # a unit that runs rarely and stays failed: alerted when the hold is over, from state without `held` too
+        state = self.state()
+        del state['held']
+        cli.save(os.path.join(self.cfg['stateDir'], 'state.json'), state)
+        self.w.fail('daily.service', scope='user')
+        self.scan(holdMinutes=15)
+        self.w.t += 14 * 60
+        self.scan(holdMinutes=15)
+        self.assertEqual(len(self.texts()), 1)
+        self.w.t += 60
+        self.scan(holdMinutes=15)
+        self.assertEqual(len(self.texts()), 2)
+        self.assertIn('daily.service FAILED and stayed failed', self.texts()[1])
+        self.assertEqual(self.state()['held'], {})
+
+    def test_a_unit_running_again_between_two_failures_stays_held_and_is_alerted(self):
+        # a timer unit whose runs hang until TimeoutStartSec and fail every time: between two failures it is
+        # activating, not in the failed list. That is no proof of a good run: it stays held, then is alerted
+        self.w.fail('mirror.service', at='Thu 2026-12-10 06:00:00 UTC')
+        self.scan(holdMinutes=15)
+        self.w.t += 150
+        self.w.start('mirror.service')
+        self.assertEqual(self.scan(holdMinutes=15), 0)
+        self.assertIn('still held', '\n'.join(self.out))
+        self.assertEqual((self.texts(), list(self.state()['held'])), ([], ['user:mirror.service']))
+        self.w.t += 150
+        self.w.fail('mirror.service', at='Thu 2026-12-10 06:05:00 UTC')
+        self.scan(holdMinutes=15)
+        self.assertEqual(len(self.texts()), 1)
+        self.assertIn('mirror.service FAILED on its next run too (first at Thu 2026-12-10 06:00:00 UTC)',
+                      self.texts()[0])
+        # running again is not "recovered" either: one streak, no line each run
+        self.w.t += 60
+        self.w.start('mirror.service')
+        self.scan(holdMinutes=15)
+        self.w.t += 150
+        self.w.fail('mirror.service', at='Thu 2026-12-10 06:10:00 UTC')
+        self.scan(holdMinutes=15)
+        self.assertEqual((len(self.texts()), list(self.state()['units'])), (1, ['user:mirror.service']))
+        # a run that ends well: recovered
+        self.w.t += 60
+        self.w.ok_runs['mirror.service'] = [self.w.t]
+        self.w.heal('mirror.service')
+        self.scan(holdMinutes=15)
+        self.assertEqual(len(self.texts()), 2)
+        self.assertIn('recovered', self.texts()[1])
+
+    def test_a_unit_running_again_until_the_hold_is_over_is_alerted(self):
+        self.w.fail('slow.service', at='Thu 2026-12-10 06:00:00 UTC')
+        self.scan(holdMinutes=15)
+        self.w.t += 60
+        self.w.start('slow.service')
+        self.scan(holdMinutes=15)
+        self.w.t += 13 * 60
+        self.scan(holdMinutes=15)
+        self.assertEqual(self.texts(), [])
+        self.w.t += 60
+        self.scan(holdMinutes=15)
+        self.assertEqual(len(self.texts()), 1)
+        self.assertIn('slow.service FAILED and no run of it has ended well since', self.texts()[0])
+        self.assertEqual((self.state()['held'], list(self.state()['units'])), ({}, ['user:slow.service']))
+        self.w.t += 60
+        self.scan(holdMinutes=15)                       # still running: no "recovered" line
+        self.assertEqual(len(self.texts()), 1)
+
+    def test_a_unit_that_fails_every_other_run_is_alerted_at_its_second_failure(self):
+        # fail, a run that ends well, fail: each failure alone looks like a one-off; the second within the window
+        # is alerted at once
+        self.w.fail('flappy.service', at='Thu 2026-12-10 06:00:00 UTC')
+        self.scan(holdMinutes=15)
+        self.w.t += 60
+        self.w.heal('flappy.service')
+        self.scan(holdMinutes=15)
+        self.assertIn('a one-off, not alerted', '\n'.join(self.out))
+        self.w.t += HOUR
+        self.w.fail('flappy.service', at='Thu 2026-12-10 07:01:00 UTC')
+        self.scan(holdMinutes=15)
+        self.assertEqual(len(self.texts()), 1)
+        self.assertIn('flappy.service FAILED again, after a one-off at', self.texts()[0])
+        self.assertIn('(it fails on and off)', self.texts()[0])
+        # a one-off older than the window is forgotten: the next failure is held again
+        self.w.fail('rare.service', at='Thu 2026-12-10 06:00:00 UTC')
+        self.scan(holdMinutes=15)
+        self.w.t += 60
+        self.w.heal('rare.service')
+        self.scan(holdMinutes=15)
+        self.w.t += cli.ONE_OFF_WINDOW
+        self.w.fail('rare.service', at='Thu 2026-12-10 12:02:00 UTC')
+        self.scan(holdMinutes=15)
+        self.assertFalse(any('rare.service' in t for t in self.texts()))
+        self.assertIn('user:rare.service', self.state()['held'])
+
+    def test_hold_minutes_0_or_a_scope_no_longer_watched_clears_what_is_held(self):
+        self.w.fail('a.service')
+        self.w.fail('b.service')
+        self.w.fail('c.service', scope='system')
+        self.scan(holdMinutes=15, scopes=['user', 'system'])
+        self.assertEqual(sorted(self.state()['held']), ['system:c.service', 'user:a.service', 'user:b.service'])
+        self.w.t += 60
+        self.w.heal('a.service')                        # ran well; b is still failed
+        self.scan(holdMinutes=0, scopes=['user'])
+        self.assertNotIn('one-off', '\n'.join(self.out))
+        self.assertEqual((self.state()['held'], self.state()['oneOffs']), ({}, {}))
+        self.assertEqual(len(self.texts()), 1)          # b, failed now: alerted as with no hold
+        self.assertIn('b.service FAILED', self.texts()[0])
+        self.assertNotIn('a.service', self.texts()[0])
+        self.assertNotIn('c.service', self.texts()[0])
 
     def test_allowlisted_units_are_never_alerted_and_a_kept_one_is_dropped_quietly(self):
         self.w.fail('xdg-desktop-portal-gnome.service')
