@@ -10,6 +10,10 @@ Status: the settings, this contract, the session store, the worker (renew, the l
 gone threads) and the agent's `playtest` tool exist. The thread controls come in a later pull
 request and follow this page.
 
+Adapters: [fork-kit/playtest-web](../../fork-kit/playtest-web/README.md) is a general one for web projects
+(a hot-reload dev server on the session's worktree, opened through T3's browser); a project names its facts in a
+file on the host and the kit holds nothing of its own.
+
 ## The steps
 
 An adapter is four kinds of step, set in the settings by the person:
