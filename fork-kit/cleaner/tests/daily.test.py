@@ -119,6 +119,11 @@ class Case(fx.Case):
     def today(self):
         return time.strftime('%Y-%m-%d', time.gmtime(self.now))
 
+    def at_hour(self, hour):
+        """Half past `hour` of today (UTC). Starts that must fall on one day use this, not `self.now` + some hours:
+        that is tomorrow when the tests run late in the day."""
+        return self.now // fx.DAY * fx.DAY + (hour + 0.5) * fx.HOUR
+
 
 class Daily(Case):
     def test_compare_mode_plans_reports_and_compares_and_deletes_nothing(self):
@@ -298,7 +303,7 @@ class Daily(Case):
         first, second = self.old_dir('job-1'), self.old_dir('job-2')
         self.set_units(OFF)
         cfg = self.daily_cfg('run', ['old-retention.timer'])
-        code, lines = self.daily(cfg, hourly=True, budget=self.budget(1))
+        code, lines = self.daily(cfg, at=self.at_hour(0), hourly=True, budget=self.budget(1))
         self.assertEqual(code, 0, lines)
         self.assertFalse(os.path.lexists(first))
         self.assertTrue(os.path.isdir(second))                              # never started: whole
@@ -310,12 +315,12 @@ class Daily(Case):
         self.assertEqual(self.status()['stoppedEarly'], {'left': 1, 'deleted': 1})
         self.assertIn('stopped early (1 left for the next start, 1 deleted)', self.status()['summary'])
         # The next hourly start goes on, though the disk is not low, and finishes the day.
-        code, lines = self.daily(cfg, at=self.now + 3600, hourly=True)
+        code, lines = self.daily(cfg, at=self.at_hour(1), hourly=True)
         self.assertEqual(code, 0, lines)
         self.assertIn('the last run today stopped early (1 left): goes on', lines[0])
         self.assertFalse(os.path.lexists(second))
         self.assertNotIn('stoppedEarly', self.status())
-        code, lines = self.daily(cfg, at=self.now + 7200, hourly=True)
+        code, lines = self.daily(cfg, at=self.at_hour(2), hourly=True)
         self.assertIn('nothing to do', lines[-1])
 
     def test_a_run_out_of_time_with_nothing_deleted_fails(self):
@@ -324,12 +329,12 @@ class Daily(Case):
         job = self.old_dir('job-1')
         self.set_units(OFF)
         cfg = self.daily_cfg('run', ['old-retention.timer'])
-        code, lines = self.daily(cfg, hourly=True, budget=self.budget(0))
+        code, lines = self.daily(cfg, at=self.at_hour(0), hourly=True, budget=self.budget(0))
         self.assertEqual(code, 1, lines)
         self.assertTrue(os.path.isdir(job))
         self.assertIn('nothing deleted before the time ran out', lines[-1])
         self.assertEqual(self.status()['stoppedEarly'], {'left': 1, 'deleted': 0})
-        self.assertEqual(self.daily(cfg, at=self.now + 3600, hourly=True)[0], 0)
+        self.assertEqual(self.daily(cfg, at=self.at_hour(1), hourly=True)[0], 0)
         self.assertFalse(os.path.lexists(job))
 
     def test_an_old_or_missing_status_file_reads_as_before(self):
@@ -337,7 +342,7 @@ class Daily(Case):
         stopped early: today's run file decides, as before."""
         self.set_units(OFF)
         cfg = self.daily_cfg('run', ['old-retention.timer'])
-        self.assertEqual(self.daily(cfg, hourly=True)[0], 0)
+        self.assertEqual(self.daily(cfg, at=self.at_hour(0), hourly=True)[0], 0)
         status = self.status()
         yesterday = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.now - 86400))
         for name, text in (('old', json.dumps({k: v for k, v in status.items() if k != 'stoppedEarly'})),
@@ -350,7 +355,7 @@ class Daily(Case):
                 else:
                     self.file(self.path('state', 'daily', 'last.json'), text)
                 job = self.old_dir('job-1')
-                code, lines = self.daily(cfg, at=self.now + 3600, hourly=True)
+                code, lines = self.daily(cfg, at=self.at_hour(1), hourly=True)
                 self.assertEqual(code, 0, lines)
                 self.assertIn('nothing to do', lines[-1])
                 self.assertTrue(os.path.isdir(job))
@@ -608,10 +613,10 @@ class Alert(Case):
                 self.assertEqual(lines, ['step one', 'last line'])
 
     def hourly(self, cfg, hour, sent, free=1000, by_hand=False):
-        """(exit code, lines) of the timer's start `hour` hours from now, inside `alerting` as the command runs it;
+        """(exit code, lines) of the timer's start `at_hour(hour)`, inside `alerting` as the command runs it;
         what it sends goes to `sent`."""
         lines, memory = [], self.c.daily.Memory()
-        at = self.now // fx.DAY * fx.DAY + (hour + 0.5) * fx.HOUR         # hour 0: half past midnight of today
+        at = self.at_hour(hour)
 
         def job(tell):
             code, said = self.daily(cfg, at=at, free=free, hourly=not by_hand, memory=memory)
