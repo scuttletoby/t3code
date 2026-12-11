@@ -435,6 +435,56 @@ class CatchUp(Base):
         rec = self.read_state()['prs']['1']
         self.assertEqual((rec['result'], rec['head']), ('pushed', head))
 
+    def test_stale_pull_ref_and_branch_gone_is_a_clean_skip(self):
+        """The PR's branch was deleted on GitHub (refs/pull/1/head stale, so its branch is fetched): nothing to push
+        to. Not an error record and not tried again: the catch-up is done, and a run again does nothing."""
+        r = self.repo
+        r.catch_up()
+        self.mergeable = {1: 'CONFLICTING'}
+        head = r.commit({'app.txt': lines('a1', 'a2 by A', 'a3 later', *APP[3:])}, 'A later', parent=r.pr_heads[1])
+        r.g('push', '-q', 'origin', ':refs/heads/pr1')   # refs/pull/1/head stays on pr_heads[1]
+        out = self.run_tool(heads={1: head})
+        self.assertEqual(self.code, 0, out)
+        self.assertTrue(any('branch pr1 is gone' in line for line in out), out)
+        st = self.read_state()
+        self.assertEqual(st.get('errors') or {}, {}, out)
+        self.assertNotIn('1', st['prs'])
+        self.assertEqual(st['tags'][TAG]['state'], 'done', out)
+        self.assertEqual((self.items(), self.comments(), self.notes), ([], [], []))
+        calls = len(self.calls())
+        self.run_tool(heads={1: head})
+        self.assertEqual(len(self.calls()), calls)
+
+    def test_branch_refs_of_closed_prs_are_pruned(self):
+        """The clone's refs/pr-branch/<n> (the stale pull ref fallback) of a PR merged or closed goes on the next run
+        that reads the PR list; an open PR's stays. A run again, or one with none left, changes nothing."""
+        r = self.repo
+        r.catch_up()
+        self.mergeable = {1: 'CONFLICTING'}
+        head = r.commit({'app.txt': lines('a1', 'a2 by A', 'a3 later', *APP[3:])}, 'A later', parent=r.pr_heads[1])
+        r.g('push', '-q', '-f', 'origin', f'{head}:refs/heads/pr1')   # refs/pull/1/head stays on pr_heads[1]
+        self.run_tool(heads={1: head})
+        clone = os.path.join(self.state, 'catch-up.git')
+
+        def refs():
+            return subprocess.run(['git', '--git-dir', clone, 'for-each-ref', '--format=%(refname)',
+                                   'refs/pr-branch/'], capture_output=True, text=True, check=True).stdout.split()
+        self.assertEqual(refs(), ['refs/pr-branch/1'])
+        # From an older run: a PR closed since (7) and an open one (2).
+        for n in (2, 7):
+            subprocess.run(['git', '--git-dir', clone, 'update-ref', f'refs/pr-branch/{n}', r.new_main], check=True)
+        self.mergeable = {2: 'CONFLICTING'}   # 1 merged, 7 closed
+        r.catch_up_again()
+        out = self.run_tool()
+        self.assertEqual(refs(), ['refs/pr-branch/2'], out)
+        self.mergeable = {}
+        r.catch_up_again(tag='fork-follow/pre-v11-old')
+        self.run_tool()
+        self.assertEqual(refs(), [])
+        r.catch_up_again(tag='fork-follow/pre-v12-old')
+        self.run_tool()
+        self.assertEqual(refs(), [])
+
     def test_unknown_keeps_the_catch_up_pending_until_pending_hours(self):
         self.repo.catch_up()
         self.mergeable[1] = 'UNKNOWN'
@@ -771,7 +821,7 @@ class CatchUp(Base):
         test = self
 
         class Race(cu.Tool):
-            def fetch(self, refspecs):
+            def fetch(self, refspecs, **kw):
                 if any('refs/pull/' in r for r in refspecs):   # the filler starts our older item meanwhile
                     src = os.path.join(test.queue, old[0])
                     with open(src) as f:
@@ -780,7 +830,7 @@ class CatchUp(Base):
                         json.dump(dict(item, taskId='T1', parentThreadId='P'), f)
                     os.remove(src)
                     test.live['P'] = {'T1'}
-                return super().fetch(refspecs)
+                return super().fetch(refspecs, **kw)
         out = self.run_tool(tool_cls=Race)
         both = self.ours(2) + [n for n in os.listdir(os.path.join(self.queue, 'started')) if n.startswith('rebase-2-')]
         self.assertEqual(len(both), 1, both)
