@@ -3063,8 +3063,14 @@ class Autostep(Base):
         self.run_filler()
         self.assertEqual([i for i in self.ids() if i.startswith('auto-')], [f'auto-7-{H7}-fix', f'auto-9-{H7}-fix'])
 
+    def lib_autostep(self):
+        """autostep sweeps example/lib, and its children report to a parent thread of example/lib's project."""
+        self.cfg['autostep'].update(repository='example/lib', parentThreadId='thread-lib')
+        self.cfg['parents'] = [{'id': 'thread-lib', 'name': 'lib', 'repo': 'example/lib'}]
+        self.w.api.own = {'thread-lib': []}
+
     def test_an_item_reads_its_pull_request_again_in_autosteps_repository(self):
-        self.cfg['autostep']['repository'] = 'example/lib'
+        self.lib_autostep()
         self.w.repos['example/lib'] = {7: green()}
         del self.w.prs[7]                                        # example/app has no #7
         self.w.api.steps = [row(7, LENS1)]
@@ -3082,7 +3088,7 @@ class Autostep(Base):
         self.assertEqual(self.record(f'auto-8-{H7}-fix').get('repo'), 'example/lib')
 
     def test_an_item_of_another_repository_reads_it_after_autostep_is_turned_off(self):
-        self.cfg['autostep']['repository'] = 'example/lib'
+        self.lib_autostep()
         self.cfg['machines']['local']['maxAgents'] = 0
         self.cfg['machines']['north']['maxAgents'] = 0
         self.w.repos['example/lib'] = {7: green()}
@@ -4554,7 +4560,7 @@ MUTATIONS = {
         "        if True:\n            return again, None",
         'Autostep.test_a_reviewer_that_never_reports_is_asked_once_more_then_the_filler_stops'),
     'autostep: an item checks its pull request when it starts': (
-        "            why = self.still_wanted(mark)\n", "            why = None\n",
+        "            why = self.still_wanted(mark, it)\n", "            why = None\n",
         'Autostep.test_an_item_does_not_start_when_its_pull_request_moved_since_the_sweep'),
     'autostep: hand work holds by every number it names': (
         "            got.update(int(m) for m in ID_NUM_RE.findall(str(iid or it.get('id') or '')))",
