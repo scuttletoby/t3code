@@ -51,20 +51,26 @@ also accepts exit 2 with stderr directly. Stop uses `decision: "block"` and
 `hookSpecificOutput.additionalContext`. PreCompact displays the facts as a
 `systemMessage` since Codex does not add their text to the summary prompt.
 
-| Guard                      | Codex event and coverage                                                                                                                   |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| actions-disable-guard      | PreToolUse for Bash. Existing nested Codex launch restrictions remain in the guard.                                                        |
-| capacity-pipe-guard        | PreToolUse for Bash.                                                                                                                       |
-| poll-loop-guard            | PreToolUse for Bash. Claude-specific Monitor, background flags and transcript-based exemptions do not carry over.                          |
-| leak-guard                 | PreToolUse for Bash and the existing GitHub write MCP matcher. T3 tools injected outside Codex hook dispatch remain outside this coverage. |
-| rule-guard                 | PreToolUse for Bash.                                                                                                                       |
-| agent-slots                | UserPromptSubmit and Stop. The configured session list must include the Codex session IDs.                                                 |
-| facts-hook                 | SessionStart puts facts in context. PreCompact shows a warning with the facts.                                                             |
-| memory-index-guard         | Gap. Codex has a different memory layout and apply_patch payload.                                                                          |
-| read-size-guard            | Gap. Codex shell reads do not emit Claude's structured Read event.                                                                         |
-| batch-nudge                | Gap. Codex rollouts do not use Claude's tool-message format.                                                                               |
-| bg-guard                   | Gap. Codex background jobs do not use Claude's process and shell snapshot layout.                                                          |
-| WriteStdin (`write_stdin`) | Gap. Interactive terminal input written to an existing exec/PTY session does not emit `PreToolUse` (`Bash`) in Codex 0.172.0.              |
+The Codex entries are made from Claude Code's (`wiring.ENTRIES`): the same
+timeouts, on `Bash` for an entry that names it, and the same MCP matchers, so a
+timeout or matcher changed there reaches Codex too. A guard Claude Code runs is
+either run in Codex or listed as a gap below (`codex.NOT_IN_CODEX`);
+`codex.test.py` fails otherwise.
+
+| Guard                      | Codex event and coverage                                                                                                                                           |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| actions-disable-guard      | PreToolUse for Bash. Existing nested Codex launch restrictions remain in the guard.                                                                                |
+| capacity-pipe-guard        | PreToolUse for Bash.                                                                                                                                               |
+| poll-loop-guard            | PreToolUse for Bash. Claude-specific Monitor, background flags and transcript-based exemptions do not carry over.                                                  |
+| leak-guard                 | PreToolUse for Bash (60 s: a big push is read whole) and the GitHub write MCP matcher. T3 tools injected outside Codex hook dispatch remain outside this coverage. |
+| rule-guard                 | PreToolUse for Bash and the MCP `create_issue` tool (`ruleGuard.issueDuplicates`).                                                                                 |
+| agent-slots                | UserPromptSubmit and Stop. The configured session list must include the Codex session IDs.                                                                         |
+| facts-hook                 | SessionStart puts facts in context. PreCompact shows a warning with the facts.                                                                                     |
+| memory-index-guard         | Gap. Codex has a different memory layout and apply_patch payload.                                                                                                  |
+| read-size-guard            | Gap. Codex shell reads do not emit Claude's structured Read event.                                                                                                 |
+| batch-nudge                | Gap. Codex rollouts do not use Claude's tool-message format.                                                                                                       |
+| bg-guard                   | Gap. Codex background jobs do not use Claude's process and shell snapshot layout.                                                                                  |
+| WriteStdin (`write_stdin`) | Gap. Interactive terminal input written to an existing exec/PTY session does not emit `PreToolUse` (`Bash`) in Codex 0.172.0.                                      |
 
 ## Deployment requirements and failure boundaries
 

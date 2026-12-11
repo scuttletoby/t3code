@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import shlex
 import signal
 import stat
@@ -43,20 +44,41 @@ def launch_shell_problems(shells, sh_bin='/bin/sh'):
                             'treats outer shell errors as non-blocking')
     return problems
 
+# The guards Codex runs, with the matchers and timeouts of Claude Code's own entries (wiring.ENTRIES): one list, so
+# a timeout or a matcher added there reaches Codex too. Codex calls its shell tool `Bash` and has no Monitor, Read,
+# Grep or Write tool; an MCP matcher (a regular expression of mcp__ names) is the same in both.
+CODEX_HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'poll-loop-guard', 'leak-guard', 'rule-guard',
+               'agent-slots', 'facts-hook')
 # Claude's Read/Edit, compact instructions, rollout readers and background process
 # detector need different inputs in Codex. See CODEX.md.
-ENTRIES = (
-    ('PreToolUse', '^Bash$', 'actions-disable-guard', 10),
-    ('PreToolUse', '^Bash$', 'capacity-pipe-guard', 10),
-    ('PreToolUse', '^Bash$', 'poll-loop-guard', 5),
-    ('PreToolUse', '^Bash$', 'leak-guard', 10),
-    ('PreToolUse', wiring.POST_TOOLS_MATCHER, 'leak-guard', 10),
-    ('PreToolUse', '^Bash$', 'rule-guard', 10),
-    ('UserPromptSubmit', None, 'agent-slots', 5),
-    ('Stop', None, 'agent-slots', 5),
-    ('SessionStart', None, 'facts-hook', 5),
-    ('PreCompact', None, 'facts-hook', 5),
-)
+NOT_IN_CODEX = ('memory-index-guard', 'read-size-guard', 'batch-nudge', 'bg-guard')
+CODEX_TOOLS = ('Bash',)
+_TOOL_NAMES = re.compile(r'[A-Za-z]+(?:\|[A-Za-z]+)*')
+
+
+def codex_matcher(matcher):
+    """Codex's matcher for one of Claude Code's: None for every tool, '^Bash$' for a list of tool names that holds
+    Bash, the same regular expression for MCP tools, or False when Codex has none of the tools."""
+    if matcher is None:
+        return None
+    if _TOOL_NAMES.fullmatch(matcher):
+        tools = [t for t in matcher.split('|') if t in CODEX_TOOLS]
+        return '^' + '|'.join(tools) + '$' if tools else False
+    return matcher
+
+
+def entries(wired=wiring.ENTRIES):
+    """(event, Codex matcher or None, hook, timeout) for every Claude Code entry of a hook Codex runs."""
+    out = []
+    for event, matcher, hooks in wired:
+        m = codex_matcher(matcher)
+        if m is False:
+            continue
+        out.extend((event, m, hook, timeout) for hook, timeout in hooks if hook in CODEX_HOOKS)
+    return tuple(out)
+
+
+ENTRIES = entries()
 
 ALLOWED_EVENTS = frozenset(event for event, _matcher, _hook, _timeout in ENTRIES)
 ALLOWED_HOOKS = frozenset(hook for _event, _matcher, hook, _timeout in ENTRIES)

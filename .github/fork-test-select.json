@@ -95,6 +95,8 @@
     "fork-kit/agent-guards/tests/batch-nudge.test.py",
     "fork-kit/agent-guards/tests/bg-guard.test.py",
     "fork-kit/agent-guards/tests/capacity-pipe.test.py",
+    "fork-kit/agent-guards/tests/codex.test.py",
+    "fork-kit/agent-guards/tests/codex-root.test.py",
     "fork-kit/agent-guards/tests/config.test.py",
     "fork-kit/agent-guards/tests/facts.test.py",
     "fork-kit/agent-guards/tests/fast.test.py",

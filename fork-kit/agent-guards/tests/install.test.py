@@ -241,7 +241,8 @@ class Install(fx.FakeHost):
             shutil.rmtree(os.path.join(self.m.PROC, pid))
         self.assertEqual(self.install('--settings')[0], 0)
 
-        # Foreign Codex configs (system, user, project, and symlink) refuse uninstall
+        # Foreign Codex configs (system, user, project, and symlink) refuse uninstall before it changes anything, so
+        # the one install above serves every case (a full install per case made this test the kit's slowest).
         proj = os.path.join(self.host, 'proj')
         os.makedirs(os.path.join(proj, 'sub'), exist_ok=True)
         for where, need_session in (
@@ -250,29 +251,27 @@ class Install(fx.FakeHost):
             (os.path.join(proj, '.codex', 'config.toml'), True),
         ):
             with self.subTest(where=where):
-                self.fresh()
-                self.assertEqual(self.install('--settings')[0], 0)
                 os.makedirs(os.path.dirname(where), exist_ok=True)
                 with open(where, 'w') as f:
                     f.write(f'command = "/usr/local/libexec/agent-guards/current/bin/{codex.ADAPTER}"\n')
                 d = self.session(4242, ('codex',), started=time.time() + 5, cwd=os.path.join(proj, 'sub')) if need_session else None
                 self.assert_uninstall_refused('names the Codex guard adapter')
+                self.assertTrue(os.path.lexists(self.path(codex.REQUIREMENTS)), 'a refusal changes nothing')
                 os.unlink(where)
                 if d:
                     shutil.rmtree(d)
-                self.assertEqual(self.run_main('uninstall')[0], 0)
 
         # Symlink at /etc/codex/hooks.json refuses cleanly instead of crashing
-        self.fresh()
-        self.assertEqual(self.install('--settings')[0], 0)
         target = self.make('other.json', '{}')
         os.symlink(target, self.path('/etc/codex/hooks.json'))
         self.assert_uninstall_refused('cannot be read')
+        self.assertTrue(os.path.lexists(self.path(codex.REQUIREMENTS)), 'a refusal changes nothing')
         os.unlink(self.path('/etc/codex/hooks.json'))
         self.assertEqual(self.run_main('uninstall')[0], 0)
 
         # Concurrent start race: a Codex session starts after the initial foreign-settings scan and before
-        # settings_off() unlinks requirements.toml. Rescanning after policy removal must catch it.
+        # settings_off() unlinks requirements.toml. Rescanning after policy removal must catch it. A fresh host:
+        # the refusals above leave their note that a foreign config was seen.
         self.fresh()
         self.assertEqual(self.install('--settings')[0], 0)
         real_settings_off = self.m.settings_off

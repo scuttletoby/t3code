@@ -9,7 +9,7 @@
 #     One file per test, so pull requests that add tests never edit the same lines; a line here without `run by`
 #     fails every part. A test listed here is added together with the workflow step that runs it.
 # This file stays where it was: the kit root job's sparse checkout (fork-tests.yml) holds this file and fork-kit/,
-# and its two tests are listed here. The formats, the `fork-ci:` lines and how each run is counted:
+# and its three tests are listed here. The formats, the `fork-ci:` lines and how each run is counted:
 # docs/fork/ci-tests/README.md.
 
 .github/scripts/fork-owned-reads.test.py run by .github/workflows/fork-tests.yml ok lines
@@ -17,6 +17,9 @@
 
 # Real users and sudo on the throw-away runner, as root (it refuses anywhere else).
 fork-kit/gh-apps/tests/root.test.py run by .github/workflows/fork-tests.yml unittest
+
+# The real Codex CLI loading /etc/codex/requirements.toml, as root (it refuses a host that has one).
+fork-kit/agent-guards/tests/codex-root.test.py run by .github/workflows/fork-tests.yml unittest
 
 # A real systemd user manager (the step starts one for the runner user).
 fork-kit/heavy/tests/heavy.test.py run by .github/workflows/fork-tests.yml unittest

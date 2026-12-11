@@ -59,7 +59,7 @@
       "job": "kit_root_tests",
       "check": "Fork kit tests as root",
       "step": "agent-guards managed Codex policy contract",
-      "args": ["--run", "fork-kit/agent-guards/tests/codex.test.py"],
+      "args": ["--run", "fork-kit/agent-guards/tests/codex-root.test.py"],
       "lane": false,
       "why": "runs as root with pinned Codex CLI to load /etc/codex/requirements.toml"
     },

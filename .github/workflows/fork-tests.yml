@@ -957,7 +957,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      # Both tests read only their kits, and the heavy kit the capacity rule it shares with the app (#866: without
+      # The tests read only their kits, and the heavy kit the capacity rule it shares with the app (#866: without
       # it every job without --kind refuses, as heavy-install's copy would); the runner reads the list (and the
       # tests' `fork-ci:` lines) and runs each Python test through fork-ci-unittest.py (a node test with
       # fork-ci-node-counts.cjs).
@@ -969,7 +969,6 @@ jobs:
             /fork-kit/
             /packages/shared/src/capacity/
             /.github/fork-ci-tests.txt
-            /docs/fork/ci-tests/fork-kit/agent-guards/tests/codex.test.py.txt
             /.github/scripts/fork-ci-tests.cjs
             /.github/scripts/fork-ci-unittest.py
             /.github/scripts/fork-ci-node-counts.cjs
@@ -1027,7 +1026,7 @@ jobs:
         env:
           FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
           FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}
-        run: node .github/scripts/fork-ci-tests.cjs --run fork-kit/agent-guards/tests/codex.test.py
+        run: node .github/scripts/fork-ci-tests.cjs --run fork-kit/agent-guards/tests/codex-root.test.py
       # What each fork test of this job ran (fork-ci-tests.cjs's records), for fork-ci-result, keyed by job, leg and
       # attempt so no other job's, leg's or attempt's records can stand in; none fails the job (fork-contracts.test.py).
       - name: Upload the fork test records
