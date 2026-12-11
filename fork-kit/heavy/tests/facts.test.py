@@ -214,6 +214,19 @@ class Ledger(Case):
         self.assertLess(d['fits'][WRITER], idle['fits'][WRITER])
         self.assertLess(d['memory']['freeMb'], idle['memory']['freeMb'])
 
+    def test_idle_agents_leave_room_for_one_more_only_once_they_settled(self):
+        # Six agents at 100 MB owe 6 x 668 = 4008: just started they keep it all (5500 - 1639 - 4008 < 384). Run an
+        # hour, only their usual use (6 x 284) and two growths (2 x 384) stay: 5500 - 1639 - 2472 = 1389.
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 5500))
+        for i in range(6):
+            self.m.agent(f'a{i}', 100)
+        self.assertEqual(self.facts('--kind', 'agent-light', '--fresh')[0], 75)
+        then = time.time() - 3600
+        for i in range(6):
+            os.utime(f'{self.m.root}{AGENTS}/t3code-a{i}-0a1b2c3d.scope', (then, then))
+        code, d = self.facts('--kind', 'agent-light', '--fresh')
+        self.assertEqual((code, d['free']), (0, True), d)
+
     def test_agent_scopes_with_an_escaped_label_or_outside_the_agents_slice_count(self):
         # #800: an escaped label (systemd's \x2d) or T3 under a slice of another name never gives 0 agents
         self.m.write(AGENTS + '/t3code-my\\x2dthread-0a1b2c3d.scope/memory.stat', f'anon {100 * MB}\nshmem 0\n')
