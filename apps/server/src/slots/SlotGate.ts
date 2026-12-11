@@ -51,6 +51,7 @@ import {
   learnedAgentMb,
   recordAgentPeak,
   runningKind,
+  shortAgentRunCounts,
   slotRuleObservation,
   unreadFixed,
   WRITER_KIND,
@@ -786,8 +787,8 @@ const make = Effect.gen(function* () {
 
   /**
    * A child the gate started is no longer running or starting: its run's peak teaches its kind. A
-   * run whose readings span less than `ENFORCE_SAMPLE_INTERVAL` (a failed start) may only raise the
-   * cost, so failed starts never lower it. A span, not a count: every ask reads all running
+   * run whose readings span less than `ENFORCE_SAMPLE_INTERVAL` (a failed start) counts only when it
+   * used more than its kind's cost, so failed starts never lower it. A span, not a count: every ask reads all running
    * children, so asks a moment apart (a retrying slot filler) read a failed start twice.
    */
   const runEnded = Effect.fn("SlotGate.runEnded")(function* (threadId: string, kind: string) {
@@ -796,12 +797,9 @@ const make = Effect.gen(function* () {
     if (run === undefined || CAPACITY_RULE.kinds[kind]?.group !== "agent") return;
     const peakMb = run.mb;
     const beforeMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind);
-    const next = recordAgentPeak(agentPeaks, kind, peakMb);
     const lasted = run.lastMs - run.firstMs >= Duration.toMillis(ENFORCE_SAMPLE_INTERVAL);
-    if (!lasted && !(learnedAgentMb(CAPACITY_RULE, next, kind) > beforeMb)) {
-      return;
-    }
-    agentPeaks = next;
+    if (!lasted && !shortAgentRunCounts(CAPACITY_RULE, agentPeaks, kind, peakMb)) return;
+    agentPeaks = recordAgentPeak(agentPeaks, kind, peakMb);
     if (Option.isSome(peaksFile)) yield* Queue.offer(wakeWriter, undefined);
     const afterMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind);
     if (afterMb !== beforeMb) {
@@ -908,10 +906,14 @@ const make = Effect.gen(function* () {
     const capacity =
       (record: boolean) =>
       (ask: CapacityAsk): CapacityRefusal | null => {
-        const running = ask.running.map((agent) => ({
-          kind: kinds.get(agent.threadId) ?? WRITER_KIND,
-          demandMb: facts?.demand.get(agent.threadId) ?? null,
-        }));
+        const running = ask.running.map((agent) => {
+          const kind = kinds.get(agent.threadId) ?? WRITER_KIND;
+          const demandMb = facts?.demand.get(agent.threadId) ?? null;
+          const run = runPeaks.get(agent.threadId);
+          return demandMb === null || run === undefined
+            ? { kind, demandMb }
+            : { kind, demandMb, runSeconds: Math.max(0, Math.floor((nowMs - run.firstMs) / 1000)) };
+        });
         const starting = [
           ...ask.starting.map((entry) => entry.kind ?? WRITER_KIND),
           // A held slot is for a slot wait, which names no kind: it owes a writer's cost.

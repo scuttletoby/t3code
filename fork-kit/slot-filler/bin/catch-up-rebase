@@ -27,9 +27,15 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
       delegate an orchestrator started directly, a person) cannot be seen; the push lease below still refuses
       to overwrite anything it pushed. This check runs first and again under the slot filler's lock
       (`<stateDir>/filler.lock`, held across the check, moving our older item aside and the push or the queue
-      item, so the filler starts nothing for the PR in between; the filler running = try next run). Our own
-      older `rebase-<n>-*` still in the queue is replaced: moved to `<cancelledDir>`, never a second (one being
-      started, with an `inflight/` marker, is left alone: next run);
+      item, so the filler starts nothing for the PR in between; waited for up to FILLER_LOCK_WAIT_S, then try next
+      run). Our own older `rebase-<n>-*` still in the queue is replaced: moved to `<cancelledDir>`, never a
+      second (one being started, with an `inflight/` marker, is left alone: next run);
+    - its head is read again: `refs/pull/<n>/head`, or its branch when GitHub left that ref stale (it can for hours
+      on a conflicting PR); neither equal to the PR list's head = try next run; that branch not on GitHub =
+      "branch gone": left alone, not an error, tried again next run (a deleted branch closes the PR, so the next
+      PR list drops it; a branch renamed after the list was read is found under its new name). The branch read
+      leaves `refs/pr-branch/<n>` in the clone: each run that reads a full PR list drops those of PRs no longer
+      open (a dry run only says how many it would);
     - its base for the replay is the candidate that leaves the fewest commits of its own: its merge base with
       main, or with any old series tip (a `<tagPrefix>*` or `<landingTagPrefix>*` tag; without the backup tag,
       a PR on the old main of a landing counted the whole old series as its own: 12-06). Then `git merge-tree
@@ -126,10 +132,12 @@ state):
   A file without `prefixes` (from before the landing prefix) counts as watching `tagPrefix` only. Fork points
   older than every tag (catch-ups before tags existed) are refused, not replayed (step 2). Queue
   and started items of any age are read; a started record T3 no longer lists as live counts as finished.
+  `refs/pr-branch/<n>` refs of any age (or none) in the clone: those of PRs no longer open go on the next run that
+  reads the PR list (a run stopped before that, or a failed prune, leaves them for the next one).
 Config: the `catchUp` block of the slot filler's config (README.md). Tests: tests/catch-up.test.py.
 """
 import argparse, contextlib, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shutil, subprocess
-import sys, tempfile
+import sys, tempfile, time
 
 NO_TOKEN = ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN']
 # Git ignores the host's global and system config (hooks, url rewrites, signing, log.showSignature) and replace refs;
@@ -146,6 +154,7 @@ CATCH_UP_MARK = 'catch-up-rebase (fork-kit/slot-filler)'
 SKIPPED = 3   # --pr: nothing done for the PR (left alone, not conflicting, busy, retry, lock held, already handled)
 COMMENT_TRIES = 5   # a "## Rebase" comment that fails this many times is given up (logged)
 LIST_LIMIT = 300    # gh pr list --limit: a full page may miss open PRs, so none counts as closed then
+FILLER_LOCK_WAIT_S = 30   # the filler holds filler.lock for most of a busy minute: wait this long for it
 DEFAULTS = {'tagPrefix': 'fork-follow/pre-', 'landingTagPrefix': 'backup/main-pre-', 'branch': 'main',
             'maxAgeHours': 24, 'pendingHours': 6, 'skipLabels': ['do-not-touch'], 'comment': True, 'priority': 6,
             'protectedBranches': ['main']}
@@ -319,9 +328,9 @@ class Tool:
         return NO_TOKEN + unset_inherited() + GIT_ENV + self.ident_env() + list(env) + ['git'] + \
             [a for c in list(self.user_cfg()) + list(cfg) for a in ('-c', c)]
 
-    def git(self, *args, check=True, cfg=(), timeout=600, env=()):
+    def git(self, *args, check=True, cfg=(), timeout=600, env=(), input=None):
         cmd = self.git_cmd(cfg, env) + ['--git-dir', self.git_dir] + list(args)
-        r = run_limited(cmd, timeout, what=f'git {" ".join(args[:3])}')
+        r = run_limited(cmd, timeout, what=f'git {" ".join(args[:3])}', input=input)
         if check and r.returncode != 0:
             raise RuntimeError(f'git {" ".join(args[:3])}: {(r.stderr or r.stdout).strip()[:300]}')
         return r
@@ -352,7 +361,7 @@ class Tool:
             write_json(self.state_path, st)
 
     # --- the clone -----------------------------------------------------------------------------------
-    def fetch(self, refspecs):
+    def fetch(self, refspecs, check=True):
         if os.path.isdir(self.git_dir) and self.git('rev-parse', '--git-dir', check=False).returncode != 0:
             aside = f'{self.git_dir}.broken-{self.now.strftime("%Y%m%dT%H%M%SZ")}'
             os.replace(self.git_dir, aside)
@@ -363,7 +372,7 @@ class Tool:
             if r.returncode != 0:
                 shutil.rmtree(self.git_dir, ignore_errors=True)
                 raise RuntimeError(f'clone failed: {r.stderr.strip()[:300]}')
-        self.git('fetch', '-q', '--prune', 'origin', *refspecs)
+        return self.git('fetch', '-q', '--prune', 'origin', *refspecs, check=check)
 
     def prefixes(self):
         """The tag prefixes that mark an old series tip: fork-follow's catch-up tags and the backup tags a landing
@@ -718,19 +727,24 @@ class Tool:
     @contextlib.contextmanager
     def filler_lock(self, what):
         """Holds the slot filler's own lock (`<stateDir>/filler.lock`, as bin/slot-filler takes it), so the filler
-        starts no queue item meanwhile. Yields False when the filler holds it (try next run). A dry run takes no
-        lock."""
+        starts no queue item meanwhile. Waits up to FILLER_LOCK_WAIT_S for it; yields False when the filler still
+        holds it then (try next run). A dry run takes no lock."""
         if self.dry:
             yield True
             return
         fd = os.open(os.path.join(self.state_dir, 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                self.log(f'{what}: the slot filler is running; next run')
-                yield False
-                return
+            end = time.monotonic() + FILLER_LOCK_WAIT_S
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= end:
+                        self.log(f'{what}: the slot filler held its lock for {FILLER_LOCK_WAIT_S:g} s; next run')
+                        yield False
+                        return
+                    time.sleep(0.2)
             yield True
         finally:
             os.close(fd)
@@ -756,7 +770,7 @@ class Tool:
     def handle(self, pr, st, tags, why, conflicting=True):
         """The record written; 'same' when it was handled already for this head and this main (nothing done now);
         'nothing' (conflicting=False, a `--pr` look at a PR GitHub calls MERGEABLE: its head carries no old series);
-        None in a dry run; 'retry' (busy, head moved, filler running, push refused)."""
+        None in a dry run; 'retry' (busy, head moved, its branch gone, filler running, push refused)."""
         n, head, branch = pr['number'], pr['headRefOid'], pr['headRefName']
         main = self.main_sha()
         rec = st['prs'].get(str(n))
@@ -771,6 +785,26 @@ class Tool:
             return 'retry'
         self.fetch([f'+refs/pull/{n}/head:refs/pr/{n}'])
         got = self.git('rev-parse', f'refs/pr/{n}').stdout.strip()
+        if got != head and pr.get('isCrossRepository') is False:
+            # GitHub can leave refs/pull/<n>/head on an old commit for hours on a conflicting PR (#1695, 12-05):
+            # the branch itself decides. The push's lease is on the branch, so it still refuses a branch that moves.
+            if self.fetch([f'+refs/heads/{branch}:refs/pr-branch/{n}'], check=False).returncode != 0:
+                # Exit 2: origin has no such branch: nothing to push to now, and not an error. Tried again next
+                # run, never marked done: a deleted branch closes the PR (the next PR list drops it), and a branch
+                # renamed since the PR list was read is listed under its new name. Anything else (a network error)
+                # is the fetch's own error.
+                if self.git('ls-remote', '--exit-code', 'origin', f'refs/heads/{branch}',
+                            check=False).returncode == 2:
+                    if not self.dry:
+                        self.git('update-ref', '-d', f'refs/pr-branch/{n}', check=False)
+                    self.log(f'#{n}: its branch {branch} is gone (deleted or renamed on GitHub): left alone, '
+                             f'next run')
+                    return 'retry'
+                self.fetch([f'+refs/heads/{branch}:refs/pr-branch/{n}'])
+            tip = self.git('rev-parse', f'refs/pr-branch/{n}').stdout.strip()
+            if tip == head:
+                self.log(f'#{n}: refs/pull/{n}/head is stale ({got[:12]}); its branch {branch} is at {head[:12]}')
+                got = tip
         if got != head:
             self.log(f'#{n}: head moved ({head[:12]} -> {got[:12]}) since the PR list; next run')
             return 'retry'
@@ -1279,6 +1313,31 @@ class Tool:
         if dropped:
             self.save(st)
 
+    def prune_branch_refs(self, prs):
+        """Drops the clone's `refs/pr-branch/<n>` (the stale pull ref fallback in handle) of a PR no longer open on
+        main, so they do not pile up. Only with a full PR list (a full page may miss open PRs); one transaction, and
+        a failure is only logged (the next listing run tries again; a ref of an open PR is fetched again anyway)."""
+        if len(prs) >= LIST_LIMIT or not os.path.isdir(self.git_dir):
+            return
+        r = self.git('for-each-ref', '--format=%(objectname) %(refname)', 'refs/pr-branch/', check=False)
+        if r.returncode != 0:
+            self.log(f'pruning refs/pr-branch/: {(r.stderr or "").strip()[:300]}; next run')
+            return
+        open_n = {str(p['number']) for p in prs}
+        gone = [line.split(' ', 1) for line in r.stdout.splitlines() if ' ' in line]
+        gone = [(oid, ref) for oid, ref in gone if ref[len('refs/pr-branch/'):] not in open_n]
+        if not gone:
+            return
+        if self.dry:
+            self.log(f'would prune {len(gone)} refs/pr-branch/ ref(s) of PRs no longer open')
+            return
+        r = self.git('update-ref', '--stdin', check=False,
+                     input=''.join(f'delete {ref} {oid}\n' for oid, ref in gone))
+        if r.returncode != 0:
+            self.log(f'pruning refs/pr-branch/: {(r.stderr or r.stdout).strip()[:300]}; next run')
+            return
+        self.log(f'pruned {len(gone)} refs/pr-branch/ ref(s) of PRs no longer open')
+
     def list_prs(self):
         rows = self.gh(['pr', 'list', '-R', self.repo, '--state', 'open', '--base', self.branch, '--limit',
                         str(LIST_LIMIT),
@@ -1339,6 +1398,7 @@ class Tool:
         prs = self.list_prs()
         self.drop_stale_items(st, prs, only_pr)
         self.drop_stale_errors(st, prs)
+        self.prune_branch_refs(prs)
         for n in due:
             if n in (st.get('errors') or {}):
                 self.report_error(st, int(n))
@@ -1435,11 +1495,13 @@ def main(argv=None):
         try:
             return tool.run(only_pr=a.pr)
         except Refused as e:
-            tool.log(f'refused: {e}')
-            return 1
+            why = f'refused: {e}'
         except (RuntimeError, subprocess.SubprocessError, OSError) as e:
-            tool.log(f'stopped: {e}')
-            return 1
+            why = f'stopped: {e}'
+        # The log is the filler's file; a unit's own alert shows only its output, so the reason goes there too.
+        tool.log(why)
+        print(f'catch-up-rebase: {why}', file=sys.stderr)
+        return 1
 
 
 if __name__ == '__main__':

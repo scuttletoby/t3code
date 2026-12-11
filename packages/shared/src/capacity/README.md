@@ -37,15 +37,26 @@ A piece is admitted, in this order:
    `available - owed - min(cost, start cost) >= severe line` (`margin x severe.availableBelowMarginPercent`).
    The floor passes the budget, the elevated brake, reservations and a bad learned cost; never a ceiling,
    `severe` or the severe line, so on a machine smaller than the floor physical memory wins.
-   A job under the floor also starts (`floor`) at level `ok` when
-   `cost <= free + what waiting agents owe - the largest of those debts` (#1762). `waiting: true` proves only that
-   one process of the agent waits in the host kit's job queue, not that the rest of the agent is idle. Such an agent
-   often cannot end before a job runs, so several of them could owe more than the machine has free and no job ever
-   started. The largest debt stays because one of them may still grow in full; if two or more do, they grow into
-   the margin. The job's whole cost, the margin, reservations and every other piece's debt still count, and once the
-   job runs the next one needs the real budget. A reservation holds `mb - use`, and the host kit counts what an agent
-   working in its folder owes as use, so for a waiting agent there that part of the hold is open to the job too.
-4. **Else refused** with the first failed check: `elevated`, `writers`, `cores`, `budget`.
+4. **Else a piece refused only by `budget` is admitted** when
+   `cost <= available - margin - unused reservations - kept` (#1762 for jobs, #1811 for agents). `owed` is every
+   agent at its kind's cost at the same moment; several agents could owe more than the machine has free, and then no
+   job or agent started (six idle writers at a learned 2 GB peak owed 10 GB on a 16 GB machine). So a piece leaves
+   room for what is likely:
+   - for a job while no other job runs and `floors.job` is above 0, `kept` is the two largest debts (reason `floor`);
+   - else (reason `fits`), `kept` is what the running jobs owe, what each agent lacks to its usual use
+     (`minPercent` of its kind's start cost, the lowest cost it can learn), and the `growthRoom.keptGrowths`
+     largest rests of the debts.
+   - An agent start keeps `max(growthRoom.keptGrowths, ceil(n / growthRoom.agentsPerKeptGrowth))` rests, `n` the
+     live agents, so the room does not grow with the agent count. Beside it an agent keeps its whole debt unless it
+     is settled: its demand is a trusted reading and its `runSeconds` is at least `growthRoom.agentSettledSeconds`.
+     A fan-out read seconds after its start sits at boot memory and still grows; a reading without a run time (the
+     server's unread agents, another user's) is never settled.
+
+   Unused is `mb - useMb`, without `owedMb` taken off: this piece does not pay most debts, so they free no
+   reservation. If more agents do grow in full, they grow into the margin and then into swap; the pressure level
+   (step 1 and `elevated`) then refuses, and the agents' ceiling and the writers cap still hold.
+
+5. **Else refused** with the first failed check: `elevated`, `writers`, `cores`, `budget`.
 
 Writers cap: `max(writers.min, writers.perBuildThatFits x builds that fit the idle machine)`, where the idle
 machine is `available + demand of live pieces - margin - reserved`, and builds are also limited by job cores.
@@ -102,16 +113,16 @@ numbers. A rule without it has no brake.
 
 ## Facts (the evaluator's input)
 
-| Key                                  | Value                                                                                         | Missing or broken                              |
-| ------------------------------------ | --------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `totalMb`, `availableMb`, `cpuCores` | numbers                                                                                       | unreadable: nothing admitted                   |
-| `pieceCaps`                          | each piece runs under its own memory cap                                                      | `false`: wider margin                          |
-| `pieces`                             | `[{kind, demandMb, declaredMb?, unlearned?, waiting?}]`, `demandMb` `null` while not measured | unreadable                                     |
-| `reservations`                       | `[{mb, useMb}]`                                                                               | absent or `null`: none; not a list: unreadable |
-| `swap`                               | `{totalMb, freeMb}`; `null` or `totalMb` 0: no swap                                           | `"unreadable"`: elevated + wider margin        |
-| `psi`                                | the machine's memory PSI `{someAvg10Pct, fullAvg10Pct}` (0-100); `null`: the OS has none      | `"unreadable"`: elevated                       |
-| `boxPsi`                             | the same for the box (cgroup, slice) the asked piece goes into; absent or `null`: no box      | `"unreadable"`: elevated                       |
-| `osLevel`                            | `ok`, `elevated`, `severe`; `null`: none                                                      | anything else: elevated                        |
+| Key                                  | Value                                                                                        | Missing or broken                              |
+| ------------------------------------ | -------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `totalMb`, `availableMb`, `cpuCores` | numbers                                                                                      | unreadable: nothing admitted                   |
+| `pieceCaps`                          | each piece runs under its own memory cap                                                     | `false`: wider margin                          |
+| `pieces`                             | `[{kind, demandMb, declaredMb?, unlearned?, runSeconds?}]`, `demandMb` `null`: not measured  | unreadable                                     |
+| `reservations`                       | `[{mb, useMb, owedMb?}]`, `owedMb`: what live pieces working in it still owe, not held twice | absent or `null`: none; not a list: unreadable |
+| `swap`                               | `{totalMb, freeMb}`; `null` or `totalMb` 0: no swap                                          | `"unreadable"`: elevated + wider margin        |
+| `psi`                                | the machine's memory PSI `{someAvg10Pct, fullAvg10Pct}` (0-100); `null`: the OS has none     | `"unreadable"`: elevated                       |
+| `boxPsi`                             | the same for the box (cgroup, slice) the asked piece goes into; absent or `null`: no box     | `"unreadable"`: elevated                       |
+| `osLevel`                            | `ok`, `elevated`, `severe`; `null`: none                                                     | anything else: elevated                        |
 
 ## Readings (where the facts come from)
 

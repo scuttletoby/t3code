@@ -71,6 +71,8 @@ TICKET_RE = re.compile(r'^t-([0-9]{1,15})-([0-9]{1,10})\.json\Z')
 EXIT_GAVE_UP = 76
 STALL_ROOM_MB = 64          # roomMb must grow by at least this over the best seen to count as progress for --stall
 PRINT_EVERY = 60
+YIELD_SECONDS = 30          # longer than heavy_facts.HOLD_SECONDS: a held job that fits is let in within that
+HELD = 'the capacity check says not now (held: '    # ask_capacity's words for heavy_facts.hold()'s answer
 LEARN_KEEP = 20
 LEARN_MARGIN = 1.15
 LEARN_ROUND_MB = 128
@@ -376,6 +378,7 @@ class Queue:
         self.hook = hook or run_hook
         # (kind, mb) -> (free?, why): the machine's capacity rule (`heavy facts`, read fresh); None: not asked
         self.capacity = capacity if cfg.get('capacityCheck', True) else None
+        self.yielding = {}          # (my ticket, one ahead of it): since when mine lets it go first (yields)
         self.lock_fd = None
         self.sigs = None            # the stop signals, while enter() keeps them blocked
 
@@ -599,6 +602,9 @@ class Queue:
             # a waiter the admit command refused on its last look does not take its room on its next one either:
             # it gets no share and holds the queue only by the pass limit, as any waiter that does not fit
             refused = t.data.get('hookNo') is True
+            fits = alone_fits(t, shares) if t.mb * MB > budget else need(t) <= room - shares
+            if refused and not admitted and fits and self.yields(me, t):
+                return False, f'{t.kind} ({t.mb} MB) goes first: no job runs', fig
             if t.mb * MB > budget:
                 if not refused and alone_fits(t, shares):
                     return False, f'{t.kind} ({t.mb} MB, larger than the budget) is first and runs alone', fig
@@ -624,6 +630,16 @@ class Queue:
             return True, 'fits', fig
         why = f'needs {me.mb} MB, room {max(0, fig["roomMb"])} MB'
         return False, why, fig
+
+    def yields(self, me, t):
+        """No job runs and t, ahead of me, was refused: does me let it go first? t was refused beside a job that has
+        ended, or is only held after that (heavy_facts.hold), while me may not have been asked at all and would pass
+        it each time. Not once t was refused with no job running (idleNo: it does not fit now), and at most
+        YIELD_SECONDS (its process may be stopped)."""
+        if t.data.get('idleNo') is True:
+            return False
+        now = self.monotonic()
+        return now - self.yielding.setdefault((me.name, t.name), now) < YIELD_SECONDS
 
     def ask_hook(self, mb):
         """(admit?, reason) from the machine's admit command; no command means yes."""
@@ -654,16 +670,21 @@ class Queue:
     def look(self, t):
         """One look for waiting ticket t (under the lock): the queue's rule, the machine's capacity rule, then the
         admit command. Whether one of the last two refused it goes into its ticket (hookNo), so the jobs behind it do
-        not keep its room for it."""
-        ok, why, fig = self.decide(t, self.tickets(), self.box.facts(self.cfg))
+        not keep its room for it; whether that was with no job running and no mere hold, too (idleNo: yields)."""
+        live = self.tickets()
+        idle = all(o.state == 'waiting' for o in live)
+        if not idle:
+            self.yielding.clear()
+        ok, why, fig = self.decide(t, live, self.box.facts(self.cfg))
         refused = False
         if ok:
             ok, why = self.ask_capacity(t.kind, t.mb)
             if ok:
                 ok, why = self.ask_hook(t.mb)
             refused = not ok
-        if t.data.get('hookNo', False) != refused:
-            t.data['hookNo'] = refused
+        marks = {'hookNo': refused, 'idleNo': refused and idle and HELD not in why}
+        if any(t.data.get(k, False) != v for k, v in marks.items()):
+            t.data.update(marks)
             self.write(t)
         return ok, why, fig
 

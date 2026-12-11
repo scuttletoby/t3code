@@ -44,15 +44,18 @@ KEYS = ('version', 'mode', 'rules', 'lenses', 'min_lenses', 'rounds', 'findings'
 # (workflow files: critical). The lenses are checked as a rule's are, but the class has no weight and min_lenses does
 # not apply: taking fewer lenses than critical for a pin move is the consumer's own decision, made by writing the key.
 # They replace only what the catch-all rule and the protected paths add: a rule of the consumer's own that matches the
-# files keeps its lenses (review_judge.own_rules).
+# files keeps its lenses (review_judge.own_rules), unless pin_only.replaces names it.
 # pin_only.links (optional, issue #1714 follow-up): globs of the consumer's files that link to the review kit at the
 # pinned tag (its lens prompts, its review skill, a comment that names the tag), which its own pin PR moves with the
 # pin. A changed file one of them matches may stay in the class when every changed line of it only swaps the pin's old
 # tag and sha (or a prefix of the sha) for the new ones (review_judge.link_line); any other change in it leaves the path
 # judgement. The pin files themselves are always judged as pin files, never as links, and the queue config never
 # changes in a pin-only change. Left out: no link file (a pin PR that moves the links is judged by its paths).
+# pin_only.replaces (optional, issue #1776): names of the consumer's own rules (a `.github/**` rule) whose lenses the
+# pin_only lenses replace too, only in a change already proven pin-only. Every other change, the weight and what counts
+# as pin-only stay as they are. Left out or []: every rule of the consumer's own keeps its lenses.
 OPTIONAL = ('override_authors', 'pin_only')
-PIN_ONLY_KEYS = ('lenses', 'links')
+PIN_ONLY_KEYS = ('lenses', 'links', 'replaces')
 MAX_PIN_LINKS = 20   # globs in pin_only.links
 LOGIN_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}')
 MAX_OVERRIDE_AUTHORS = 20
@@ -116,6 +119,7 @@ class ReviewRules:
     override_authors: tuple = ()   # GitHub logins as written, each once (case-insensitive); empty: no person's override
     pin_only: 'tuple | None' = None   # the pin-only class's lens names; None: no such class (the key is left out)
     pin_links: tuple = ()   # pin_only.links: globs of the files whose review-kit links move with the pin
+    pin_replaces: tuple = ()   # pin_only.replaces: names of the rules whose lenses a pin-only change does not keep
 
     def lens(self, name):
         return next((x for x in self.lenses if x.name == name), None)
@@ -498,7 +502,11 @@ def parse_review(obj, where='review'):
     rules = _rules(obj['rules'], declared, mins, problems) if 'rules' in obj else ()
     rounds = _rounds(obj['rounds'], declared, problems) if 'rounds' in obj else None
     authors = _override_authors(obj.get('override_authors', []), problems)
-    pin_only, pin_links = _pin_only(obj['pin_only'], declared, problems) if 'pin_only' in obj else (None, ())
+    pin_only, pin_links, pin_replaces = None, (), ()
+    if 'pin_only' in obj:
+        pin_only, pin_links = _pin_only(obj['pin_only'], declared, problems)
+        if isinstance(obj['pin_only'], dict):
+            pin_replaces = _pin_replaces(obj['pin_only'].get('replaces', []), obj.get('rules'), rules, problems)
     # Rule order: refused in enforce (the rules decide), a warning in shadow (they only say what they would have said).
     order = _shadowed(rules)
     warnings = tuple(f'{w}; {SWITCH}' for w in order) if obj.get('mode') == 'shadow' else ()
@@ -508,14 +516,14 @@ def parse_review(obj, where='review'):
         raise ConfigError(f'{where}: ' + '; '.join(problems))
     return ReviewRules(obj['version'], obj['mode'], rules, tuple(Lens(n, p) for n, p in lenses.items()), mins,
                        rounds, obj['findings'], obj['state_line'], warnings, tuple(order), authors, pin_only,
-                       pin_links)
+                       pin_links, pin_replaces)
 
 
 def _pin_only(raw, declared, problems):
     """(lens names, link globs) of the pin_only block. Lenses: at least one, each declared in `lenses`, each lens once
     as the gate reads names (lens.lens_key). Links (optional): globs of the dialect, each once, at most MAX_PIN_LINKS,
-    none that matches every path (every file of the repository would then be a link file)."""
-    if not _keys(raw, PIN_ONLY_KEYS, 'pin_only', problems, optional=('links',)):
+    none that matches every path (every file of the repository would then be a link file). Replaces: _pin_replaces."""
+    if not _keys(raw, PIN_ONLY_KEYS, 'pin_only', problems, optional=('links', 'replaces')):
         return None, ()
     names = raw.get('lenses')
     links = _pin_links(raw.get('links', []), problems)
@@ -562,6 +570,33 @@ def _pin_links(raw, problems):
             good.append(g)
     if len(set(map(json.dumps, raw))) != len(raw):
         problems.append('pin_only.links has a glob written twice')
+    return tuple(good)
+
+
+def _pin_replaces(raw, raw_rules, rules, problems):
+    """The rule names of pin_only.replaces: a list, each name once and the name of a rule. The catch-all rule (every
+    glob of it matches every path) is refused: it already gives way in a pin-only change, so naming it does nothing. A
+    rule that lists `**` beside other globs keeps its lenses there (review_judge.own_rules), so it may be named."""
+    if not isinstance(raw, list):
+        problems.append(f'pin_only.replaces is {_show(raw)}: must be a list of rule names ([] = no rule)')
+        return ()
+    # Every name written in `rules`, even of a wrong rule: that rule's own problem is named once, not again here.
+    written = {r['name'] for r in raw_rules if isinstance(r, dict) and _text(r.get('name'))} \
+        if isinstance(raw_rules, list) else set()
+    every = {r.name for r in rules if all(matches_every_path(g) for g in r.paths)}
+    good = []
+    for n in raw:
+        if not _text(n):
+            problems.append(f'pin_only.replaces: {_show(n)} must be a rule name (a non-empty line)')
+        elif n not in written:
+            problems.append(f'pin_only.replaces: {n!r} is no rule in rules')
+        elif n in every:
+            problems.append(f'pin_only.replaces: {n!r} is the catch-all rule, which already gives way in a pin-only '
+                            'change: leave it out')
+        elif n in good:
+            problems.append(f'pin_only.replaces: {n!r} is written twice')
+        else:
+            good.append(n)
     return tuple(good)
 
 

@@ -22,19 +22,26 @@ import { isActiveRun } from "../../orchestration-v2/CommandPolicy.ts";
 import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import { queuedRunsInDeliveryOrder } from "../../orchestration-v2/QueuedRunOrder.ts";
 import * as SlotGate from "../../slots/SlotGate.ts";
 import { admitSend, leaveLine, reasonHere } from "../agentSlotRoutes.ts";
+import { handoffWriteStopped, handoffWriteTakenBack } from "./handoffAgent.ts";
 import type { HandoffBlocker } from "./handoffDecision.ts";
 import type { EndBackgroundWork } from "./handoffEndWork.ts";
 import {
   type HandoffRecords,
+  handoffBehindWrite,
   handoffBlockers,
   handoffDispatchDropped,
+  handoffWriteChain,
+  handoffWriteItems,
   latestStartedRun,
   parseHandoffMessageId,
+  recordsAtRunEnd,
   sameHandoffMessage,
   sessionStartRun,
   threadAvailable,
+  withoutQueued,
 } from "./handoffFacts.ts";
 
 export type HandoffDispatchCommand = Extract<
@@ -95,6 +102,66 @@ export const readHandoffRecords = Effect.fn("HandoffDispatch.readRecords")(funct
     thread,
     messages,
   } satisfies HandoffRecords;
+});
+
+/** What `handoffWriteTakenBack` asks about: the messages and the stops of a write turn's chain. */
+export const readWriteItems = Effect.fn("HandoffDispatch.readWriteItems")(function* (
+  threadId: ThreadId,
+  chain: ReadonlyArray<OrchestrationV2Run>,
+) {
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const { turnItems } = yield* projections.getThreadRecords(threadId, ["turnItems"], {
+    turnItemRunIds: chain.map((member) => member.id),
+    turnItemTypes: ["user_message", "run_interrupt_request"],
+  });
+  return handoffWriteItems(chain, turnItems);
+});
+
+/**
+ * Nobody wants this handoff any more: its write turn was taken back (`handoffWriteTakenBack`), or the
+ * handoff itself was stopped. A person can stop the thread after the write turn ended too, while the
+ * send waits; upstream stores that on the turn. Read from the store at each call.
+ */
+export const handoffTakenBack = Effect.fn("HandoffDispatch.takenBack")(function* (
+  threadId: ThreadId,
+  messageId: string,
+) {
+  const source = parseHandoffMessageId(threadId, messageId)?.runId;
+  if (source === undefined) return false;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {});
+  const started = withoutQueued({ runs }).runs;
+  const write = latestStartedRun(
+    started.filter((run) => handoffWriteChain(threadId, run, runs)?.write.runId === source),
+  );
+  const chain = write === undefined ? undefined : handoffWriteChain(threadId, write, runs)?.chain;
+  if (
+    chain !== undefined &&
+    handoffWriteTakenBack(chain[0]!, yield* readWriteItems(threadId, chain))
+  ) {
+    return true;
+  }
+  const own = latestStartedRun(
+    started.filter((run) => parseHandoffMessageId(threadId, run.userMessageId)?.runId === source),
+  );
+  return own !== undefined && handoffWriteStopped(yield* readWriteItems(threadId, [own]));
+});
+
+/**
+ * Every send, edit and resume of a handoff goes out here, right after the look whether it was taken
+ * back. False: it was, and nothing went out.
+ */
+const dispatchUnlessTakenBack = Effect.fn("HandoffDispatch.unlessTakenBack")(function* (
+  messageId: string,
+  command: Extract<
+    OrchestrationV2Command,
+    { readonly type: "message.dispatch" | "queued-run.edit" | "queue.resume" }
+  >,
+) {
+  if (yield* handoffTakenBack(command.threadId, messageId)) return false;
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  yield* orchestrator.dispatch(command);
+  return true;
 });
 
 /** Nothing was sent: the gate refused the run the handoff would start (`detail` says why). */
@@ -195,8 +262,9 @@ export const handoffPlace = (commandId: string): SlotGate.SlotPlace => ({
 });
 
 /** Why the orchestrator refused, in its own words for a person where it has them. */
-const refusalDetail = (error: Orchestrator.OrchestratorV2Error) =>
-  "cause" in error && typeof error.cause === "string" ? error.cause : error.message;
+const refusalDetail = (
+  error: Orchestrator.OrchestratorV2Error | ProjectionStore.ProjectionStoreV2Error,
+) => ("cause" in error && typeof error.cause === "string" ? error.cause : error.message);
 
 const sending = new Map<ThreadId, { readonly lock: Semaphore.Semaphore; users: number }>();
 
@@ -224,15 +292,325 @@ type HandoffSend<E, R> = Omit<HandoffDispatchCommand, "text"> & {
   readonly text: string | Effect.Effect<string, E, R>;
 };
 
+const OLD_SESSION_AT_WORK: HandoffRefused = {
+  type: "refused",
+  detail: "The old session is at work again.",
+  endedWork: false,
+};
+
+/**
+ * Ends the old session's background work, where `endWork` is given, the thread has not moved on and
+ * the handoff was not taken back.
+ */
+const endOldWork = Effect.fn("HandoffDispatch.endOldWork")(function* (
+  { threadId, messageId }: Pick<HandoffDispatchCommand, "threadId" | "messageId">,
+  throughRunOrdinal: number,
+  movedOn: (records: HandoffRecords) => boolean,
+  endWork: EndBackgroundWork | undefined,
+) {
+  if (endWork === undefined) return "none" as const;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  return yield* endWork(
+    threadId,
+    throughRunOrdinal,
+    readHandoffRecords(threadId).pipe(
+      Effect.flatMap((records) =>
+        movedOn(records) ? Effect.succeed(true) : handoffTakenBack(threadId, messageId),
+      ),
+      // Unread: the thread may have moved on, so the session stays.
+      Effect.orElseSucceed(() => true),
+      Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),
+    ),
+  ).pipe(
+    Effect.catch((cause) =>
+      Effect.logWarning("handoff could not end the old session", { threadId, cause }).pipe(
+        Effect.as("none" as const),
+      ),
+    ),
+  );
+});
+
+/** A command id of its own per try: upstream answers a repeated one with its first receipt. */
+const freshCommandId = (what: string, messageId: string) =>
+  Effect.map(DateTime.now, (now) =>
+    CommandId.make(`server:${what}:${messageId}:${DateTime.toEpochMillis(now)}`),
+  );
+
+/** False: the handoff was taken back, and the queue stays as it was held. */
+const resumeQueue = Effect.fn("HandoffDispatch.resumeQueue")(function* (
+  threadId: ThreadId,
+  messageId: string,
+) {
+  return yield* dispatchUnlessTakenBack(messageId, {
+    type: "queue.resume",
+    commandId: yield* freshCommandId("handoff-resume", messageId),
+    threadId,
+  });
+});
+
+/**
+ * After a restart upstream holds the queue, and lets go of the handoff alone when the write turn
+ * completes: a person's message behind it stays held. Where the handoff started that way, before the
+ * send could resume the queue, this resumes it. A stopped or failed handoff keeps its hold.
+ */
+export const resumeBehindStarted = Effect.fn("HandoffDispatch.resumeBehindStarted")(function* (
+  handoff: OrchestrationV2Run,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+) {
+  const { threadId } = handoff;
+  if (
+    (handoff.status !== "completed" && !isActiveRun(handoff)) ||
+    latestStartedRun(withoutQueued({ runs }).runs)?.id !== handoff.id ||
+    !runs.some((run) => run.status === "queued" && run.queueHeld === true)
+  ) {
+    return;
+  }
+  yield* resumeQueue(threadId, handoff.userMessageId).pipe(
+    Effect.catch((cause) =>
+      Effect.logWarning("handoff started; the messages behind it stay held", { threadId, cause }),
+    ),
+  );
+});
+
+/**
+ * The send of a handoff that waits queued behind its write turn: its run gets the text with the
+ * notes and the model decided now. Upstream starts it when the turn's capture commits; a queue held
+ * since (T3 stopped the write turn, it failed, or a restart) is resumed. The messages behind it stay
+ * the runs they are and follow in the new session.
+ */
+const fillQueued = Effect.fn("HandoffDispatch.fillQueued")(function* <E = never, R = never>(
+  command: HandoffSend<E, R>,
+  records: HandoffRecords,
+  queued: OrchestrationV2Run,
+  holds: ((blocker: HandoffBlocker) => boolean) | undefined,
+  endWork: EndBackgroundWork | undefined,
+) {
+  const { threadId } = command;
+  // The queued run's own ids, whatever `:loud` this try has.
+  const own = { threadId, messageId: queued.userMessageId };
+  const started = withoutQueued(records);
+  const latest = latestStartedRun(started.runs);
+  const movedOn = (now: HandoffRecords) => handoffDispatchDropped(own, withoutQueued(now), holds);
+  if (movedOn(records)) {
+    const blockers = handoffBlockers(started).map((blocker) => blocker.kind);
+    return yield* cancelQueued(
+      own,
+      queued,
+      latest === undefined
+        ? "its thread has no run"
+        : `the thread moved on (${blockers.length > 0 ? blockers.join(", ") : `run ${latest.id}`})`,
+    );
+  }
+  const first = queuedRunsInDeliveryOrder(records)[0];
+  if (first !== undefined && first.id !== queued.id) {
+    return yield* cancelQueued(own, queued, `queued run ${first.id} goes first`);
+  }
+  const text = typeof command.text === "string" ? command.text : yield* command.text;
+  const work = yield* endOldWork(own, latest?.ordinal ?? 0, movedOn, endWork);
+  // "kept" is also what a handoff that started meanwhile reads as: looked at below.
+  const fill = Effect.gen(function* () {
+    const edited = yield* dispatchUnlessTakenBack(queued.userMessageId, {
+      type: "queued-run.edit",
+      commandId: yield* freshCommandId("handoff-notes", queued.userMessageId),
+      threadId,
+      runId: queued.id,
+      text,
+      ...(command.modelSelection === undefined ? {} : { modelSelection: command.modelSelection }),
+    });
+    const resumes = latest?.status !== "completed" || queued.queueHeld === true;
+    return edited && (!resumes || (yield* resumeQueue(threadId, queued.userMessageId)))
+      ? null
+      : ("takenBack" as const);
+  }).pipe(
+    Effect.catch((error) =>
+      Effect.succeed<HandoffRefused>({
+        type: "refused",
+        detail: refusalDetail(error),
+        endedWork: work === "ended",
+      }),
+    ),
+  );
+  const refusal = work === "kept" ? OLD_SESSION_AT_WORK : yield* fill;
+  if (refusal === null) return "sent" as const;
+  if (refusal === "takenBack") return yield* dropTakenBack(own);
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {});
+  const now = runs.find((run) => run.id === queued.id);
+  if (now?.status === "queued") return refusal;
+  if (now === undefined || (now.status === "cancelled" && now.startedAt === null)) {
+    yield* Effect.logInfo("handoff removed from the queue; not sent", { threadId });
+    return "dropped" as const;
+  }
+  // Its first text names the notes as the thread's last reply, so nothing is lost.
+  yield* Effect.logInfo("handoff started before its notes were put in; it reads them itself", {
+    threadId,
+    runId: queued.id,
+  });
+  yield* resumeBehindStarted(now, runs);
+  return "sent" as const;
+});
+
+/**
+ * Queues a handoff behind its running write turn, so what queues later runs in the new session. A
+ * run queued before it is passed by a reorder; where upstream refuses that (a child result), the
+ * handoff gives way. Anything but "sent" leaves the send after the write turn as it was.
+ */
+const dispatchBehindWrite = Effect.fn("HandoffDispatch.behindWrite")(function* <
+  E = never,
+  R = never,
+>(command: HandoffSend<E, R>, holds?: (blocker: HandoffBlocker) => boolean) {
+  const { threadId } = command;
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  /** The thread while its write turn still runs; else null. */
+  const writing = Effect.gen(function* () {
+    const records = yield* readHandoffRecords(threadId);
+    const started = withoutQueued(records);
+    const write = latestStartedRun(started.runs);
+    if (
+      write === undefined ||
+      !isActiveRun(write) ||
+      records.runs.some((run) =>
+        sameHandoffMessage(threadId, command.messageId, run.userMessageId),
+      ) ||
+      handoffDispatchDropped(command, recordsAtRunEnd(started, write.id), holds) ||
+      handoffWriteChain(threadId, write, records.runs) === null
+    ) {
+      return null;
+    }
+    return records;
+  });
+  const records = yield* writing;
+  if (records === null) return "dropped" as const;
+  const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
+  const place = handoffPlace(command.commandId);
+  const slot = yield* admitSend(gate, {
+    callerThreadId: threadId,
+    threadId,
+    instanceId: (command.modelSelection ?? records.thread.modelSelection).instanceId,
+    keepsHeld: true,
+    place,
+  });
+  if (slot.type === "refuse") {
+    // The send after the write turn asks again, and waits in the line then.
+    yield* leaveLine(gate, [place.key]);
+    return "dropped" as const;
+  }
+  const text = typeof command.text === "string" ? command.text : yield* command.text;
+  // The text takes up to seconds. With no turn left to wait behind, upstream would start the handoff
+  // at once, without notes.
+  if ((yield* writing) === null) return "dropped" as const;
+  const refusal = yield* dispatchUnlessTakenBack(command.messageId, { ...command, text }).pipe(
+    Effect.map((went) => (went ? null : ("takenBack" as const))),
+    Effect.catch((error) => Effect.succeed(error)),
+  );
+  if (refusal === "takenBack") return "dropped" as const;
+  if (refusal !== null) {
+    yield* Effect.logInfo("handoff not queued behind its write turn; it is sent after it", {
+      threadId,
+      detail: refusalDetail(refusal),
+    });
+    return "dropped" as const;
+  }
+  const order = Effect.map(readHandoffRecords(threadId), (now) => {
+    const queue = queuedRunsInDeliveryOrder(now);
+    return { first: queue[0], own: queue.find((run) => run.userMessageId === command.messageId) };
+  });
+  const { first, own } = yield* order;
+  // Not queued: the write turn ended meanwhile, and the handoff runs.
+  if (own === undefined || first === undefined || first.id === own.id) return "sent" as const;
+  yield* orchestrator
+    .dispatch({
+      type: "queued-run.reorder",
+      commandId: yield* freshCommandId("handoff-first", command.messageId),
+      threadId,
+      runId: own.id,
+      beforeRunId: first.id,
+    })
+    .pipe(
+      Effect.catch((cause) =>
+        Effect.logInfo("handoff could not go before a queued run", { threadId, cause }),
+      ),
+    );
+  const after = yield* order;
+  return after.own === undefined || after.first?.id === after.own.id
+    ? ("sent" as const)
+    : yield* cancelQueued(command, after.own, `queued run ${after.first?.id} goes first`);
+}, Effect.uninterruptible);
+
+/**
+ * Takes a handoff that waits behind its write turn out of the queue: the old session carries on.
+ * `sourceRunId`: only that run's.
+ */
+export const dropBehindWrite = Effect.fn("HandoffDispatch.dropBehindWrite")(function* (
+  threadId: ThreadId,
+  sourceRunId?: string,
+) {
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  // The queue alone first: threads with handoff off ask this too, at each turn end.
+  const waiting = yield* projections.getThreadRecords(threadId, ["runs"], {
+    runStatuses: ["queued"],
+  });
+  if (!waiting.runs.some((run) => parseHandoffMessageId(threadId, run.userMessageId) !== null)) {
+    return;
+  }
+  const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {});
+  const queued = handoffBehindWrite(threadId, runs, sourceRunId);
+  if (queued === undefined) return;
+  yield* orchestrator
+    .dispatch({
+      type: "queued-run.cancel",
+      commandId: CommandId.make(`server:handoff-cancel:${queued.userMessageId}`),
+      threadId,
+      runId: queued.id,
+    })
+    .pipe(
+      Effect.andThen(
+        Effect.logInfo("handoff taken out of the queue; the old session carries on", {
+          threadId,
+          runId: queued.id,
+        }),
+      ),
+      Effect.catch((cause) =>
+        Effect.logWarning("handoff started before its cancel", { threadId, cause }),
+      ),
+    );
+});
+
+/** The old session stays: the handoff leaves the queue, if it waits there, and the line for a slot. */
+const dropTakenBack = Effect.fn("HandoffDispatch.dropTakenBack")(function* (
+  { threadId, messageId }: Pick<HandoffDispatchCommand, "threadId" | "messageId">,
+  placeKey?: string,
+) {
+  const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
+  if (placeKey !== undefined) yield* leaveLine(gate, [placeKey]);
+  yield* Effect.logInfo("handoff not sent: its write turn was taken back", { threadId, messageId });
+  yield* dropBehindWrite(threadId, parseHandoffMessageId(threadId, messageId)?.runId);
+  return "dropped" as const;
+});
+
 const dispatchOne = Effect.fn("HandoffDispatch.dispatch")(function* <E = never, R = never>(
   command: HandoffSend<E, R>,
   holds?: (blocker: HandoffBlocker) => boolean,
   endWork?: EndBackgroundWork,
 ) {
-  const orchestrator = yield* Orchestrator.OrchestratorV2;
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
   const place = handoffPlace(command.commandId);
-  const records = yield* readHandoffRecords(command.threadId);
+  // Before the slot too: a handoff taken back leaves the line at once.
+  if (yield* handoffTakenBack(command.threadId, command.messageId)) {
+    return yield* dropTakenBack(command, place.key);
+  }
+  const read = yield* readHandoffRecords(command.threadId);
+  // Queued while its write turn ran: the send gives that run its notes instead of a second run. What
+  // queued behind it since runs after it, so only what started counts as the thread moving on.
+  const handoff = parseHandoffMessageId(command.threadId, command.messageId);
+  const queued =
+    handoff === null || handoff.retry
+      ? undefined
+      : handoffBehindWrite(command.threadId, read.runs, handoff.runId);
+  if (queued !== undefined) return yield* fillQueued(command, read, queued, holds, endWork);
+  // The retry starts at once, before the messages that wait behind the failed first send.
+  const records = handoff?.retry === true ? withoutQueued(read) : read;
   const isThisSend = (run: OrchestrationV2Run) =>
     sameHandoffMessage(command.threadId, command.messageId, run.userMessageId);
   if (handoffDispatchDropped(command, records, holds)) {
@@ -287,50 +665,31 @@ const dispatchOne = Effect.fn("HandoffDispatch.dispatch")(function* <E = never, 
   if (slot.type === "refuse")
     return { type: "waitsForSlot", detail: reasonHere(slot.refusal) } satisfies HandoffWaitsForSlot;
   const text = typeof command.text === "string" ? command.text : yield* command.text;
-  const projections = yield* ProjectionStore.ProjectionStoreV2;
-  const work = endWork
-    ? yield* endWork(
-        command.threadId,
-        latestStartedRun(records.runs)?.ordinal ?? 0,
-        readHandoffRecords(command.threadId).pipe(
-          Effect.map((now) => handoffDispatchDropped(command, now, holds)),
-          // Unread: the thread may have moved on, so the session stays.
-          Effect.orElseSucceed(() => true),
-          Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),
-        ),
-      ).pipe(
-        Effect.catch((cause) =>
-          Effect.logWarning("handoff could not end the old session", {
-            threadId: command.threadId,
-            cause,
-          }).pipe(Effect.as("none" as const)),
-        ),
-      )
-    : ("none" as const);
-  if (work === "kept") {
-    return {
-      type: "refused",
-      detail: "The old session is at work again.",
-      endedWork: false,
-    } satisfies HandoffRefused;
-  }
-  const refusal = yield* orchestrator.dispatch({ ...command, text }).pipe(
+  const work = yield* endOldWork(
+    command,
+    latestStartedRun(records.runs)?.ordinal ?? 0,
+    (now) => handoffDispatchDropped(command, now, holds),
+    endWork,
+  );
+  if (work === "kept") return OLD_SESSION_AT_WORK;
+  const refusal = yield* dispatchUnlessTakenBack(command.messageId, { ...command, text }).pipe(
     // Upstream keeps a refusal under its command id and answers every repeat with it. A refused
     // command made nothing, so a later try goes under an id of its own; the check above still
     // allows one handoff for the source run.
     Effect.catchTags({
       OrchestratorCommandPreviouslyRejectedError: () =>
         Effect.flatMap(DateTime.now, (now) =>
-          orchestrator.dispatch({
+          dispatchUnlessTakenBack(command.messageId, {
             ...command,
             text,
             commandId: CommandId.make(`${command.commandId}:${DateTime.toEpochMillis(now)}`),
           }),
         ),
     }),
-    Effect.as(null),
+    Effect.map((went) => (went ? null : ("takenBack" as const))),
     Effect.catch((error) => Effect.succeed(error)),
   );
+  if (refusal === "takenBack") return yield* dropTakenBack(command, place.key);
   if (refusal !== null) {
     return {
       type: "refused",
@@ -346,8 +705,23 @@ const dispatchOne = Effect.fn("HandoffDispatch.dispatch")(function* <E = never, 
         .latestSequence({ threadId: command.threadId })
         .pipe(Effect.orElseSucceed(() => undefined));
   const check = yield* checkQueued(command);
-  if (check.type === "notQueued") return "sent" as const;
-  if (check.type === "ahead") return yield* cancelQueued(command, check);
+  if (check.type === "notQueued") {
+    // Upstream held them when the first send failed; they follow the retry.
+    if (records.runs.length < read.runs.length) {
+      yield* resumeQueue(command.threadId, command.messageId).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("handoff sent again; the messages behind it stay held", {
+            threadId: command.threadId,
+            cause,
+          }),
+        ),
+      );
+    }
+    return "sent" as const;
+  }
+  if (check.type === "ahead") {
+    return yield* cancelQueued(command, check.queued, othersHold(check.others));
+  }
   // Upstream queues a send also behind a run that completed but whose turn-end checkpoint capture
   // has not committed (`holdRunAwaitingCapture`), and starts it when the capture commits. Only a
   // run that really holds the thread makes the handoff give way: one that queues before it starts
@@ -370,16 +744,21 @@ const dispatchOne = Effect.fn("HandoffDispatch.dispatch")(function* <E = never, 
 }, Effect.uninterruptible);
 
 /**
- * Sends a handoff message only to a quiet thread at its source run, with an agent slot when the
- * server has a gate; uninterruptible between the send and the cancel. A text given as an effect is
- * built only once the gate gave a slot. `holds`: the blockers that drop it (`handoffDispatchDropped`).
- * `endWork`: ends the background work the old session still runs, before the send.
+ * Sends a handoff message only to a quiet thread at its source run; uninterruptible between the send
+ * and the cancel. A text given as an effect is built only once the gate gave a slot. `holds`: the
+ * blockers that drop it. `endWork`: ends the old session's background work before the send.
+ * `behindWrite`: queues it while its write turn runs; the send after that turn puts the notes in.
  */
 export const dispatchHandoff = <E = never, R = never>(
   command: HandoffSend<E, R>,
   holds?: (blocker: HandoffBlocker) => boolean,
   endWork?: EndBackgroundWork,
-) => oneSendAtATime(command.threadId, dispatchOne(command, holds, endWork));
+  when: "now" | "behindWrite" = "now",
+) =>
+  oneSendAtATime(
+    command.threadId,
+    when === "now" ? dispatchOne(command, holds, endWork) : dispatchBehindWrite(command, holds),
+  );
 
 /** A handoff queued behind a capture is watched this long at most; then upstream's queue decides. */
 const HANDOFF_QUEUED_WATCH_LIMIT = Duration.hours(1);
@@ -405,7 +784,7 @@ const watchQueuedHandoff = (
     // Decided off the stream: the cancel's own events must not wait on this subscription.
     Effect.flatMap((decided) =>
       Option.isSome(decided) && decided.value.type === "ahead"
-        ? cancelQueued(command, decided.value)
+        ? cancelQueued(command, decided.value.queued, othersHold(decided.value.others))
         : Effect.void,
     ),
     Effect.timeoutOrElse({
@@ -451,29 +830,29 @@ const checkQueued = Effect.fn("HandoffDispatch.checkQueued")(function* (
   ) satisfies QueuedCheck;
 });
 
-/** Cancels the queued handoff for the other runs on its thread; upstream refuses once it started. */
+const othersHold = (others: ReadonlyArray<OrchestrationV2Run>) =>
+  `run ${others.map((run) => run.id).join(", ")} is queued or running on the thread`;
+
+/** Cancels the queued handoff, with the notice why; upstream refuses once it started. */
 const cancelQueued = (
   command: Pick<HandoffDispatchCommand, "threadId" | "messageId">,
-  check: Extract<QueuedCheck, { readonly type: "ahead" }>,
+  queued: OrchestrationV2Run,
+  why: string,
 ) =>
   Orchestrator.OrchestratorV2.use((orchestrator) =>
     orchestrator.dispatch({
       type: "queued-run.cancel",
       commandId: CommandId.make(`server:handoff-cancel:${command.messageId}`),
       threadId: command.threadId,
-      runId: check.queued.id,
+      runId: queued.id,
     }),
   ).pipe(
     Effect.tap(() =>
       noticeHandoffNotSent({
         threadId: command.threadId,
         messageId: command.messageId,
-        runId: check.queued.id,
-        message: `${whatGoes(command.threadId, command.messageId)} not started: run ${check.others
-          .map((run) => run.id)
-          .join(
-            ", ",
-          )} is queued or running on the thread. This session carries on; that run's turn end decides again.`,
+        runId: queued.id,
+        message: `${whatGoes(command.threadId, command.messageId)} not started: ${why}. This session carries on; the next turn end decides again.`,
       }),
     ),
     Effect.as("cancelled" as const),

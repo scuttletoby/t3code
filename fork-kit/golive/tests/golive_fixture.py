@@ -4,7 +4,8 @@ copy of `sleep` placed at the home's runtime path, so /proc shows it like the re
 SHA256SUMS, an archive and its extracted runtime (a stub `t3` that prints a report and records how it was run),
 and a machine file. Nothing here touches a real T3 home, a real unit or ~/.t3; PATH holds only the stubs.
 """
-import fcntl, hashlib, io, json, os, shutil, signal, subprocess, sys, tarfile, tempfile
+import fcntl, hashlib, http.server, io, json, os, shutil, signal, socket, socketserver, subprocess, sys, tarfile, \
+    tempfile, threading
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COMMON = os.path.join(os.path.dirname(KIT), 'common')
@@ -95,7 +96,8 @@ class Machine:
         self.state = self.path('kit-state')
         self.backups = self.path('backups')
         self.bin = self.path('bin')
-        self.server = None
+        self.server, self.http = None, None
+        self.listen()
         self.strays = []  # stray servers a test started (spawn_stray)
         self.serving = None  # the fd by which the fake launcher holds the serving lock (LAUNCHER_SERVES)
         self._saved = (config.MACHINE_FILE, config.MACHINE_OWNER, osadapter.SYSTEMCTL, osadapter.SYSTEMD_RUN,
@@ -167,7 +169,19 @@ class Machine:
         (config.MACHINE_FILE, config.MACHINE_OWNER, osadapter.SYSTEMCTL, osadapter.SYSTEMD_RUN,
          osadapter.CGROUP_FILE, path, handoff.CGROUP_OF, strays.NET_TCP, live.fork_report) = self._saved
         os.environ['PATH'] = path or ''
+        self.http.shutdown()
+        self.http.server_close()
         shutil.rmtree(self.root, ignore_errors=True)
+
+    def listen(self, host=None, says=None):
+        """The HTTP listener of the fake servers spawned from now on, on a free port of `host` (None: 127.0.0.1, and
+        the runtime record names no host). This process answers; a fake server inherits the socket, so it is that
+        server's own listener as /proc shows it."""
+        if self.http is not None:
+            self.http.shutdown()
+            self.http.server_close()
+        self.http, self.host = listener(host or '127.0.0.1', says), host
+        self.port = self.http.server_address[1]
 
     # --- the pieces; each test changes what it needs afterwards ---
     def standard(self, version=LIVE, target=TARGET):
@@ -203,7 +217,8 @@ class Machine:
         if self.server is not None:
             kill(self.server)  # reap the one the fake stop killed
         self.server = subprocess.Popen([runtime, '600'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL, start_new_session=True)
+                                       stderr=subprocess.DEVNULL, start_new_session=True,
+                                       pass_fds=(self.http.fileno(),))
         self.runtime_file(pid=self.server.pid, serverVersion=version)
         self.launcher_stopped()
         if LAUNCHER_SERVES and handoff.takes_serving_lock(version):  # its launcher claimed the lock first
@@ -230,8 +245,8 @@ class Machine:
 
     def runtime_file(self, **fields):
         self.write('home/userdata/server-runtime.json', json.dumps({
-            'version': 1, 'port': 3773, 'origin': 'http://127.0.0.1:3773', 'startedAt': '2026-01-01T00:00:00Z',
-            'ownerId': 'x', **fields}))
+            'version': 1, 'port': self.port, 'origin': f'http://127.0.0.1:{self.port}', 'ownerId': 'x',
+            'startedAt': '2026-01-01T00:00:00Z', **({'host': self.host} if self.host else {}), **fields}))
 
     def unit(self, home=None, **props):
         unit_path = self.write('units/t3code.service',
@@ -365,6 +380,30 @@ class FakeAdapter(osadapter.SystemdUser):
         if unit.startswith('t3-golive-hold-'):
             return any(u == unit and p.poll() is None for u, p in HOLDERS)
         return self.guard_alive
+
+
+class Answers(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        said = self.server.says  # None: any HTTP answer counts (T3 asks for a login first)
+        self.send_response(401 if said is None else 200)
+        self.end_headers()
+        self.wfile.write(b'' if said is None else json.dumps(said).encode())
+
+    def log_message(self, *args):
+        pass
+
+
+class Listener(socketserver.TCPServer):
+    allow_reuse_address = True
+
+
+def listener(host, says=None, port=0):
+    """An HTTP listener of this test process; says: the JSON it answers with."""
+    cls = type('Listener6', (Listener,), {'address_family': socket.AF_INET6}) if ':' in host else Listener
+    found = cls((host, port), Answers)
+    found.says = says
+    threading.Thread(target=found.serve_forever, args=(0.02,), daemon=True).start()
+    return found
 
 
 def kill(proc):

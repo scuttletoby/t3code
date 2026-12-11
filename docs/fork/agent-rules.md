@@ -52,16 +52,17 @@ enforces a rule, the tool is the authority.
 - Small, focused pull requests; one push per fix round, once `fork-kit/agent-guards/bin/fork-precheck --push` passes.
   _Why: each push restarts CI._
 - A test that fails the same way twice is known-failing: its fix goes first, no reruns. _Why: reruns waste CI._
-- "Fixes #N" only when the fix is proven; else "Part of #N". _Why: merging closes the issue._
+- A body has the exact line "Fixes #N" (if proven), "Part of #N: done S1" or "No issue: why";
+  [issue-state](../../fork-ci/actions/issue-state/README.md) checks; merging updates issues.
+  _Why: stale issues mislead._
 - A bug-fix body names **Cause:** (`file:line`) and **Regression test:** (red on the old code);
   [root-cause](../../fork-ci/actions/root-cause/README.md) checks. _Why: a one-case patch leaves the cause._
-- Update a PR behind main once, just before merging (`gh pr update-branch`), and wait for its CI; never while it
-  only waits or on each base move. On a conflict, merge main in locally: a new fix round the lenses read again.
-  _Why: it tests against current main; each update is a full CI run._
-- Reports, handoffs and review notes go in the pull request or an issue. _Why: the repository holds current text._
+- Update a PR behind main once, just before merging (`gh pr update-branch`), and wait for its CI; not on each base
+  move. On a conflict, merge main in locally: a new fix round. _Why: each update is a full CI run._
+- Reports and handoffs go in the PR or an issue. _Why: the repository holds current text._
 - Reviews follow the [review skill](../../fork-kit/review/SKILL.md) (weights, the state question, round limit);
-  never restate it; its `plan` and `check` take `--settings .github/fork-review-kit.json` here. _Why: one source;
-  without it the kit plans one lens._
+  never restate it; its `plan` and `check` take `--settings .github/fork-review-kit.json` here. _Why: else the
+  kit plans one lens._
 - No `git stash`; edit tracked files in place. _Why: worktrees share the stash; a move drops `+x`._
 - In a fork: build on upstream's mechanisms, check upstream first, never push, comment or open anything upstream.
   _Why: thin forks rebase cleanly; upstream is the owner's._

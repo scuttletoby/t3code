@@ -92,6 +92,8 @@ found in `PATH`. It writes only the kit's own lock file. It refuses, with every 
 
 - the boot service (`t3code.service`) is installed, enabled, running and serves this home;
 - the running server is this home's own runtime (`runtime/versions/<v>/t3`), started by that service;
+- that server answers HTTP, asked as the switch's verify asks it (see "Which address is asked" below): where it does
+  not, verify could never pass, so the refusal comes here, naming each address asked, before anything stops;
 - no stray server: no `serve` on this home (by `--base-dir`, else, for `t3 serve` itself, `T3CODE_HOME` or
   `~/.t3`) of this user runs outside the boot service's cgroup (a T3 desktop app connected over SSH starts one
   whenever the T3 port is down; the refusal names its pid, parent and command without its values, and says how
@@ -358,9 +360,9 @@ migrate plus ready, rounded up. Then, each a journalled step:
    default `~/.local/bin/t3`) are pointed at the target.
 9. `verify` (design 4.5), until it holds or the time limit (3 x the rehearsal's time, at least 10 minutes): the
    service active; the server is the target, from this home's runtime; service state names the target with no
-   update pending; no markers; something answers HTTP on its port; the links point at the target; the target's
-   report says no migration is pending, counts are not lower than in step 5, provider instances are the same
-   (compared by SHA256 only), the fork features are those of step 7 and it is ok; and the runtime the server runs
+   update pending; no markers; that server answers HTTP (see "Which address is asked" below); the links point at the
+   target; the target's report says no migration is pending, counts are not lower than in step 5, provider instances
+   are the same (compared by SHA256 only), the fork features are those of step 7 and it is ok; and the runtime the server runs
    is still byte for byte what step 6 recorded (checked first and when all else holds: a mismatch fails at once, it
    cannot heal; a restaged archive does not matter any more).
 10. `post-hooks`. Exit 0: verified.
@@ -903,9 +905,9 @@ journal (no run left half-way: a back or switch that stopped or failed is named,
 next back does: a W1 past its verify has only its post hooks left; one past its stop keeps T3 stopped and the jobs
 paused; a switch with no way back begun says to take one);
 the service state (the version the last golive run verified, no update pending); no marker; the live server
-(`server-runtime.json`, a live pid of that version, started by the service); HTTP answers on `127.0.0.1` at the port
-the server recorded (never another host its `origin` may name); the t3 launcher links upstream recorded
-(`runtime/launchers`) lead to that version; and the live fork build's report: read cleanly, no pending or unknown
+(`server-runtime.json`, a live pid of that version, started by the service); that server answers HTTP (see
+"Which address is asked" below); the t3 launcher links upstream recorded (`runtime/launchers`)
+lead to that version; and the live fork build's report: read cleanly, no pending or unknown
 migration, project and thread counts not below the newest `reportCounts` in the journal (the newest run that
 journalled any: a copy after the switch replaces the switch's). It lists the fork features that are on (each with where: server, policy, project or thread), the provider
 instances, the copies on disk with their sizes (complete, incomplete, a removal stopped half-way, kept files) and the
@@ -996,6 +998,24 @@ so is a missing `stateDir` the T3 user may not make (under a folder of root's: `
 server's own runtime record (`userdata/server-runtime.json` naming the new pid), which T3 writes once it has
 started (after its HTTP listener and its start-up work), never for the port alone: a request sent between
 "Listening" and "T3 Code server is ready." can wait minutes. Only then is HTTP asked.
+
+**Which address is asked.** `check`, the switch (once more just before its stop, and in verify), `status` and
+`settle` ask the live server the same way (`live.http_answers`): first the `host` in its runtime record, when that is
+an address of this machine now, then `127.0.0.1`, both at the recorded `port`; never through a proxy, never another
+machine, and never the `origin`. A server on all addresses (`0.0.0.0`, `::`) is asked on `127.0.0.1`. An answer counts
+only from the live server itself: the socket that listens there must belong to its pid (`/proc/net/tcp`,
+`/proc/<pid>/fd`), and the version that `/.well-known/t3/environment` gives without a login must be its version. Any
+HTTP status counts, and so does an answer without a version (an older build): the pid decides then.
+
+| Case                                                      | What happens                                                                                                                   |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| The record names no `host` (an older build)               | `127.0.0.1` is asked; a server on one other address only does not answer: `check` refuses                                      |
+| The record was left by a dead server                      | No live server: nothing is asked, and verify waits for the new record                                                          |
+| The recorded address is gone (the VPN is down)            | Does not answer: refused before the stop. In verify it is asked again until the time limit; still gone then, it goes back      |
+| Another T3 listens on `127.0.0.1` at that port            | Not counted, even with the same version: its socket is not the live server's                                                   |
+| The host is an IPv6 address                               | Asked there (`http://[...]`). A link-local one (`fe80::`) needs its interface, which is not kept: `check` refuses              |
+| `/proc` does not show whose socket it is                  | Does not answer: `check` refuses                                                                                               |
+| The kernel lets any address be bound (`ip_nonlocal_bind`) | An address that moved to another machine still reads as this machine's: its answer counts if the live server listens on it too |
 
 **Moving T3 to another machine.** On btrfs, turn compression off for the userdata folder before the database lands
 there (`chattr +m <home>/userdata`, or `btrfs property set <home>/userdata compression none`, while it is empty:

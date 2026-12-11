@@ -1,0 +1,54 @@
+name: Fork issue check
+
+# Fork only. Each pull request body says what it does to issues: `Fixes #N`, `Part of #N: done S1, S3` or `No issue: why`
+# (fork-ci/actions/issue-state/README.md). How strict it is, and from which pull request on: the `state` section of
+# .github/fork-issue-state.json. A workflow of its own, so an edited body runs these few seconds again and not the whole
+# CI. It only reads. fork-issue-state.yml, which writes to issues, never starts on a pull request.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+# The newest body is the one that counts.
+concurrency:
+  group: fork-issue-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  issues:
+    name: Issues named
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: |
+            /.github/fork-issue-state.json
+            /fork-ci/actions/issue-state/
+            /fork-ci/actions/root-cause/
+          sparse-checkout-cone-mode: false
+
+      - name: The body says what this does to issues
+        uses: ./fork-ci/actions/issue-state
+        with:
+          command: check
+          config: .github/fork-issue-state.json
+
+  outside_pr:
+    name: Outside pull request (issues)
+    if: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Refuse an outside pull request
+        run: |
+          echo "::error::outside PR: not tested here; a maintainer must review"
+          exit 1

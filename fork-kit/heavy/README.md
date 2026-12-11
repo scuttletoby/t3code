@@ -198,7 +198,9 @@ its scope as a job).
 - **Order:** first come, first served. A job that does not fit lets later jobs that do fit pass until it has waited
   `passLimitSeconds` (10 min, on the monotonic clock); after that nothing passes it while that helps it: while queued
   jobs run (or are about to) whose end would make room for it. A job that would not fit even with every queued job
-  ended (other programs use the memory) does not hold the queue; later jobs keep passing it.
+  ended (other programs use the memory) does not hold the queue; later jobs keep passing it. While no queued job runs,
+  later jobs let a job go first that the capacity check or the admit command refused beside the last one, until it is
+  refused with none running (a 20 s hold of that check is no such refusal), for 30 s at most.
 - **Larger than the budget:** such a job runs alone: once it is first, nothing else of the queue runs, the slice
   uses no more than the headroom, and the machine has the whole budget free (MemAvailable - `vmReserveMb`). The
   other checks (pressure, swap, admit command) hold for it too.
@@ -666,28 +668,18 @@ after another, up to the group's ceiling), the memory budget, the queue and note
 
 - **--kind K:** does the rule admit one piece of K (`agent-writer`, `job-build`, heavy's own `build`, or a dotted
   job sub-kind like `test.unit`, which maps to `job-test` and uses its own `peaks.json` entry). **--mb
-  MB** alone: do MB fit the free budget at level "ok"; with --kind, the piece declares MB (a floor of its cost) and
-  the rule alone decides, its job floor too (one job may start above the free budget while no other job runs and
-  the level is not severe, as long as the machine stays above the severe line with every debt paid).
-- **Agents that wait in the queue (#1762):** an agent is marked as waiting when a `heavy --kind` of its scope waits in
-  this user's queue (a live waiting ticket whose process is in the scope). Such an agent often cannot end before a job
-  runs. So while no job runs and the level is ok, what marked agents still owe, but for the largest of those debts,
-  does not keep a job out: it starts when its whole cost fits above the margin, the reservations, that largest debt
-  and the other pieces' debts. Once it runs it owes its own cost, and the next job needs the real free budget
-  (`freeMb`, which always counts every debt, so it can be below 0 in a free answer).
-  - The mark proves that one process of the scope waits, not that the agent cannot grow. The largest debt stays for
-    one marked agent that does; two or more that grow go into the margin.
-  - A scope is not marked while other work visibly runs beside the `heavy`: a process that started no earlier than
-    it and is not its parent, its child or a reader of its output (`heavy ... | tail`). A process that cannot be read
-    also means no mark. Work the agent does in its own process, or a command it started before the `heavy`, does not
-    show.
-  - Only an agent's own scope counts (`t3code-<agent>-<kind>-<8 hex>.scope`): a terminal, a scope several threads
-    share, another user's agent, an agent waiting in a `heavy` without `--kind` (no ticket) and a ticket whose `heavy`
-    is gone change nothing. MB alone, an agent kind and an ask from inside a running heavy job get no such room.
-  - A reservation holds less by what an agent working in its folder still owes (that debt is counted once, as the
-    agent's). For a marked agent that part of the hold is open to the one job too.
-  - Limits: the queue is per user, and another user's job counts once its scope exists. So two users who each have
-    marked agents can both get a job in before the first one's scope is there.
+  MB** alone: does the rule admit one job that costs exactly MB, without the job floor (below); with --kind, the piece
+  declares MB (a floor of its cost) and the rule alone decides, its job floor too: while no other job runs, one job may start above the free budget when
+  the machine stays above the severe line with every debt paid, or, at level ok, when its whole cost fits above the
+  margin, all that is reserved and not used, and the two largest agent debts (#1762). A job beside running ones may
+  also start above the free budget at level ok: it leaves the same, what those jobs owe, and each agent's usual use
+  (half its kind's start cost) too. MB alone gets the room of a job beside running ones, with the same ceiling and
+  cores, so beside a running job it answers as `--kind job-default --mb MB` and heavy do for a job of that cost. Two
+  differences: a kind's own cost is a floor (a `job-default` never asks for less than its 3072 MB or its learned peak),
+  and MB alone never gets the job floor: not at level elevated, not down to the severe line, and not the first job's
+  room, so while no job runs it still leaves each agent's usual use. That floor lets one job in because it then counts as the running job; what asks with MB alone
+  (an agent start, a plain command) does not, so every asker would get it. `freeMb` always counts every debt, so it can be below 0 in a free answer. The queue is per user and another
+  user's job counts once its scope exists, so two users who ask at the same moment can both get their first job in.
 - **Asked from inside its own heavy job** (a command heavy runs asks `t3-capacity 3072` before it starts a test
   server, say): the caller's cgroup (`/proc/self/cgroup`; never `$HEAVY_SCOPE`, which a process that left the scope
   still has) is a scope heavy made in this user's heavy slice, the scope itself: the same test heavy uses for a
@@ -700,13 +692,15 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   that memory above the margin and the reservations' holds (#1683): heavy admitted the job with that room and its
   command could use it without asking, so when other pieces overdraw the free budget (agents a floor let in, say),
   the job is never told to wait for its own room while its unused debt refuses everyone else (`freeMb` is then that
-  room). One past it needs only the difference from the free room. A `job-*` kind asks the rule, its
+  room). One past it needs only the difference from the room the rule
+  gives a job. A `job-*` kind asks the rule, its
   job floor too, which counts the other jobs only: from inside the only running job such an ask may start above the
-  free budget (never past the severe line), as one from outside may while no job runs. The object adds `ownJob`
+  free budget, as one from outside may while no job runs (by the two largest debts too, so not always above the severe
+  line with every debt paid). A cached reading that does not count its job yet is read again. The object adds `ownJob`
   (`scope`, `heldMb`; `heldMb` null when the machine could not be read) and a note; t3-capacity's 20 s hold keys it
   on that scope, and t3-capacity says on stderr `t3-capacity: already admitted by heavy as <scope>: run the command
   directly (...)`: the gate inside the job is not needed, heavy waited for capacity before the job started. Not for an agent kind (a new agent never runs in the job's scope), not for a scope the readings do
-  not count (ended, another tool's cgroup), not from readings of an older kit (no scopes in its cache: as before).
+  not count (ended, another tool's cgroup).
   Two processes in one scope each see the same held room, as two callers outside see the same free room: the check
   is not a booking. A job that starts two servers starts them one after another (each asks once its first one is
   running), or asks once for the sum.
@@ -749,8 +743,9 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   both read. A live tagged scope owes its own kind's cost whatever is asked (a light agent the learned light cost); a terminal, the
   preview browser, a shared (Codex) or untagged agent scope owes as a writer but is never a run. A scope that is surely gone becomes one finished run of its kind, and writers and light agents
   are learned apart, so light runs never lower the writer cost. As in T3's gate, a run whose readings span less
-  than 30 s (read once, a failed start) counts only when it raises its kind's cost. Each kind costs what T3's own agent learning
-  gives for its runs (the highest of the last 20 runs x 1.15, rounded up to 128 MB; the start cost until 10 runs,
+  than 30 s (read once, a failed start) counts only when it used more than its kind's cost, and never lowers it. Each kind costs what T3's own agent learning
+  gives for its runs (the highest of the last 20 runs without the top 15 %, at least one run, x 1.15, rounded up to 128 MB; so
+  one huge run never sets a cost; the start cost until 10 runs,
   then never below half of it, never above 4x it; one shared case file, `agent-learning.json`, checks both). Two
   readers at once record a run once: under the file lock a scope that is no longer followed is followed again
   only while its cgroup is still there. Growth between two readings, or after a scope's last one, is not seen; a
