@@ -1,0 +1,5 @@
+- Change: Host kit `fork-kit/playtest-web`: a general playtest adapter for web projects (claim starts the project's hot-reload dev server on the session's worktree on a free port, push checks it, release stops it).
+- Why: Web projects get the playtest loop with no project code in the fork; project facts live in a root-owned file on the host.
+- Setting: none
+- Default: only when installed
+- PR: [#1676](https://github.com/scuttletoby/t3code/pull/1676)
