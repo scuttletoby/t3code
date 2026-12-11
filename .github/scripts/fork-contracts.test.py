@@ -44,7 +44,9 @@ copies that must fail (so a check that stops seeing its problem goes red too):
   result       fork-tests.yml's fork_ci_result, the one check a ruleset requires, needs every other job
                of that workflow except the ones in RESULT_OPTIONAL (none today), so no job's failure
                can merge.
-  quiet        nothing in fork-tests.yml may fail quietly: no continue-on-error on a job or a step. A step whose
+  required     every check in .github/fork-pr-queue.json's required_checks (the ruleset's list) but the
+               gate App's head_check is the name of a job a pull request starts in a fork workflow (#1769).
+  quiet       nothing in fork-tests.yml may fail quietly: no continue-on-error on a job or a step. A step whose
                run's code lines (not its comment lines) name a fork test, fork-kit, fork-ci or a test file is a
                test step, held to an allowlist, so its exit status is its tests': its run is only lines of the
                allowed test forms (the runner with path prefixes, or `--run <listed fork test>` for the runs the
@@ -3734,6 +3736,37 @@ for label, mutate in {
     "no fork_ci_result job": lambda jobs: jobs.pop("fork_ci_result"),
 }.items():
     check(f"result: {label} fails", bool(result_mutant(mutate)))
+
+# --- required (#1769) ----------------------------------------------------------------------------
+# .github/fork-pr-queue.json's required_checks is exactly what the branch ruleset requires. Each of them but the gate
+# App's head_check must be the name of a job that a pull request starts in a fork workflow: a renamed job, or one
+# moved off the pull request triggers, would leave the ruleset waiting for a check that never reports.
+PR_TRIGGERS = {"pull_request", "pull_request_target"}
+queue_config = json.loads((root / ".github/fork-pr-queue.json").read_text())
+
+
+def required_problems(wfs, config):
+    names = {job.get("name", job_id) for wf in wfs.values() if triggers(wf) & PR_TRIGGERS
+             for job_id, job in (wf.get("jobs") or {}).items()}
+    return [f"{name}: no job a pull request starts in a fork workflow has this name"
+            for name in config["required_checks"] if name != config["head_check"] and name not in names]
+
+
+check("required: every required check but head_check is a job a pull request starts",
+      not required_problems(real, queue_config), "; ".join(required_problems(real, queue_config)))
+
+
+def required_mutant(mutate):
+    wfs = copy.deepcopy(real)
+    mutate(wfs)
+    return required_problems(wfs, queue_config)
+
+
+for label, mutate in {
+    "the Issues named job renamed": lambda wfs: wfs["fork-issue-check.yml"]["jobs"]["issues"].update(name="Issues"),
+    "the issue check on push only": lambda wfs: wfs["fork-issue-check.yml"].update({True: {"push": None}}),
+}.items():
+    check(f"required: {label} fails", bool(required_mutant(mutate)))
 
 # --- quiet ---------------------------------------------------------------------------------------
 # fork_ci_result trusts each job's result, so nothing in fork-tests.yml may fail quietly: no continue-on-error on a
