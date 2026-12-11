@@ -73,6 +73,12 @@ export interface CapacityRule {
   readonly floors: CapacityPerGroup;
   readonly ceilings: CapacityPerGroup;
   readonly pressure: PressureRule;
+  /** Room a budget-refused ask leaves for live pieces that grow (README.md "The rule", step 4). */
+  readonly growthRoom: {
+    readonly keptGrowths: number;
+    readonly agentsPerKeptGrowth: number;
+    readonly agentSettledSeconds: number;
+  };
   /** The CPU brake for one more job; read by the host kit's evaluator only (README.md "CPU brake"), not by this one. */
   readonly cpu?: { readonly pressureSomeAvg10Pct: number; readonly loadPerCorePercent: number };
 }
@@ -110,6 +116,9 @@ export function parseCapacityRule(
   if (rule.readingBounds.minTotalMb > rule.readingBounds.maxTotalMb) {
     errors.push("rule.readingBounds: minTotalMb is above maxTotalMb");
   }
+  if (rule.growthRoom.agentsPerKeptGrowth < 1) {
+    errors.push("rule.growthRoom.agentsPerKeptGrowth: must be at least 1");
+  }
   return errors.length > 0 ? { ok: false, errors } : { ok: true, rule };
 }
 
@@ -128,6 +137,8 @@ export interface CapacityPiece {
   readonly demandMb: number | null;
   readonly declaredMb?: number;
   readonly unlearned?: boolean;
+  /** Seconds it has run (absent: just started, or the age is not known). */
+  readonly runSeconds?: number;
 }
 
 /**
@@ -172,8 +183,8 @@ interface Readings extends PressureReadings {
   readonly pieces: ReadonlyArray<{
     readonly kind: string;
     readonly demandMb: number;
-    /** `demandMb` was read; a piece not measured (or not trusted) owes its whole cost. */
-    readonly measured: boolean;
+    /** `demandMb` is a trusted reading taken after the piece ran `agentSettledSeconds`. */
+    readonly settled: boolean;
     readonly declaredMb: unknown;
     readonly unlearned: boolean;
   }>;
@@ -205,11 +216,12 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
     const record = isPlainObject(piece) ? piece : {};
     const demand = record.demandMb;
     const measured = isFiniteNumber(demand) && demand >= 0 && demand <= totalMb;
+    const run = record.runSeconds;
     return {
       kind: typeof record.kind === "string" ? record.kind : "",
       // An impossible demand (negative, larger than the machine) is not trusted: it owes in full.
       demandMb: measured ? floorMb(demand) : 0,
-      measured,
+      settled: measured && isFiniteNumber(run) && run >= rule.growthRoom.agentSettledSeconds,
       declaredMb: record.declaredMb,
       unlearned: record.unlearned === true,
     };
@@ -430,7 +442,7 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
       group: rule.kinds[pieceKind]!.group,
       cost: pieceCost,
       demandMb: piece.demandMb,
-      measured: piece.measured,
+      settled: piece.settled,
     };
   });
   const debts = live.map((piece) => Math.max(0, piece.cost.mb - piece.demandMb));
@@ -492,19 +504,20 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
   const afterMb = readings.availableMb - owedMb - floorCostMb;
   const aboveSevere = afterMb * 100 >= marginMb * rule.pressure.severe.availableBelowMarginPercent;
   if (groupLive < rule.floors[spec.group] && aboveSevere) return result(true, "floor");
-  // A job leaves room for what other jobs owe, each agent's usual use (the lowest cost its kind can
-  // learn) and two agents that grow in full, not all. Only the one job the floor lets in skips the usual
-  // use: it then counts as running; without a job floor every asker would get that room. Debts it does
-  // not pay come off no reservation. An agent start gets the same room (never the first job's): six idle
-  // agents at a 2 GB learned peak each owed 10 GB and refused every next agent.
+  // A job leaves room for what other jobs owe, each agent's usual use (the lowest cost its kind
+  // can learn) and the largest growths; the one job the floor lets in counts as running. An agent
+  // start leaves it only beside settled agents (others keep their whole debt), keeping more growths
+  // as agents add up. Debts it does not pay come off no reservation.
   if (fail === "budget") {
-    const firstJob = spec.group === "job" && groupLive === 0 && rule.floors.job > 0;
+    const room = rule.growthRoom;
+    const agentAsk = spec.group === "agent";
+    const firstJob = !agentAsk && groupLive === 0 && rule.floors.job > 0;
+    const growths = agentAsk
+      ? Math.max(room.keptGrowths, ceilDiv(groupLive, room.agentsPerKeptGrowth))
+      : room.keptGrowths;
     const usual = live.map((piece, index) => {
       if (firstJob) return 0;
-      if (piece.group === "job") return debts[index]!;
-      // Beside an agent start, an agent not measured yet (a fan-out just starting: it grows)
-      // keeps its whole debt.
-      if (spec.group !== "job" && !piece.measured) return debts[index]!;
+      if (piece.group === "job" || (agentAsk && !piece.settled)) return debts[index]!;
       const lowestMb = ceilDiv(
         rule.kinds[piece.kind]!.startMb * rule.learnedBounds.minPercent,
         100,
@@ -512,7 +525,7 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
       return Math.min(debts[index]!, Math.max(0, lowestMb - piece.demandMb));
     });
     const spikes = debts.map((mb, index) => mb - usual[index]!).sort((a, b) => b - a);
-    const keptMb = sumOf(usual) + sumOf(spikes.slice(0, 2));
+    const keptMb = sumOf(usual) + sumOf(spikes.slice(0, growths));
     if (cost.mb <= readings.availableMb - marginMb - readings.unusedReservedMb - keptMb) {
       return result(true, groupLive < rule.floors[spec.group] ? "floor" : "fits");
     }
