@@ -172,6 +172,8 @@ class FakeWorld:
         self.local_memory = {'availableMb': 64000, 'totalMb': 65536, 'swapFreeMb': 8000, 'swapTotalMb': 8192,
                              'pressure': 'none'}
         self.memory_reads = 0
+        self.learned = {}       # this machine's learned cost per start class (read_learned_costs's answer)
+        self.learned_reads = 0
         self.token_scopes = ['repo']
         self.scope_reads = 0
         self.token_fp = 'sha256:aaaaaaaaaaaa'   # this machine's token fingerprint (None: gh has no token)
@@ -181,6 +183,10 @@ class FakeWorld:
 
     def fingerprint(self):
         return self.token_fp
+
+    def learned_costs(self):
+        self.learned_reads += 1
+        return dict(self.learned)
 
     def push_probe(self, machine):
         self.probes.append(machine)
@@ -4877,6 +4883,16 @@ class Memory(Base):
                             and 'north low on memory' in l for l in self.log_lines()))
         self.assertEqual(self.w.memory_reads, 5)          # once, then again after each of the 4 local starts
         self.assertEqual(self.w.api.mem_asked, [['env-north']])     # one call for the linked machines per pass
+
+    def test_this_machines_learned_cost_places_its_writers_and_linked_ones_keep_the_cold_cost(self):
+        self.w.learned = {'writer': 2048}
+        for i in range(1, 9):
+            self.item(f'w{i}')
+        self.run_filler()
+        # local: 8000 - 1024 kept free fits 3 x 2048 (learned); north: 6000 - 1024 fits 3 x 1536 (cold)
+        self.assertEqual(sorted(self.machine_of(i) for i in self.started_ids()), ['local'] * 3 + ['north'] * 3)
+        self.assertTrue(any('waiting w7:' in l and '2048 MB needed' in l for l in self.log_lines()))
+        self.assertEqual(self.w.learned_reads, 1)         # once per run
 
     def test_no_count_cap_without_max_agents(self):
         self.w.local_memory['availableMb'] = 64000

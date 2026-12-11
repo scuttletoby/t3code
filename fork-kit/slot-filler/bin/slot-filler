@@ -94,10 +94,17 @@ TMP_STALE_S = 300       # a half-written <file>.tmp-<pid> older than this is fro
 BACKOFF_FIRST_S = 60
 BACKOFF_MAX_S = 15 * 60
 KEEP_RUNS = 5          # started/ records kept per repeating backlog item (its newest runs)
-# Placement by memory (#882): what one start costs until the learned per-kind costs (#882 D5) are read here. Measured
-# 2026-11-15 and 2026-11-29: a light agent (lens, relay, status) 209-322 MB, a writer about 1.5 GB with its tests.
-# One place for both numbers; config "memory.costMb" may set them, and an item's capacityMb asks more, never less.
+# Placement by memory (#882): what one start costs where no learned cost is read (a linked machine, or no host kit
+# here). Measured 2026-11-15 and 2026-11-29: a light agent (lens, relay, status) 209-322 MB, a writer about 1.5 GB
+# with its tests. One place for both numbers; config "memory.costMb" may set them, and an item's capacityMb asks
+# more, never less.
 COLD_COST_MB = {'writer': 1536, 'light': 322}
+# This machine's learned cost per start (#882 D5): the host kit's `heavy facts --kind K` memory.costMb, what that
+# kind's last runs used (the start cost until it has runs, never more than 4x it). The kit's own path, as the server
+# slot gate asks it; 5 s at most per kind.
+HEAVY_PATH = '/usr/local/libexec/heavy/current/bin/heavy'
+HEAVY_KINDS = {'writer': 'agent-writer', 'light': 'agent-light'}
+HEAVY_TIMEOUT_S = 5
 FLOOR_MB = 1024        # free memory (and swap, where the machine has swap) that every start leaves on its machine
 SETTLE_S = 120         # a start's cost counts as pending this long: then its own memory shows in the reading
 FUTURE_SKEW_S = 60     # a start time further ahead than this is unreadable (a wrong clock): never pending
@@ -970,6 +977,24 @@ def run_cmd(args):
         return 127, str(e)
 
 
+def read_learned_costs(path=HEAVY_PATH, timeout=HEAVY_TIMEOUT_S):
+    """This machine's learned cost per start class from the host kit, e.g. {'writer': 2048, 'light': 384}. A class
+    is left out when the kit is missing, slow, broken or too old to say (no whole costMb above 0): its cost then
+    stays the fallback. heavy exits 75 when the kind does not fit now; its answer still holds the cost."""
+    out = {}
+    if not os.access(path, os.X_OK):
+        return out
+    for cls, kind in HEAVY_KINDS.items():
+        try:
+            r = subprocess.run([path, 'facts', '--kind', kind], capture_output=True, text=True, timeout=timeout)
+            mb = (json.loads(r.stdout).get('memory') or {}).get('costMb')
+        except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+            continue
+        if type(mb) is int and mb > 0:
+            out[cls] = mb
+    return out
+
+
 def read_local_memory(meminfo='/proc/meminfo', psi='/proc/pressure/memory'):
     """This machine's memory now, read in-process (no subprocess): {'availableMb', 'totalMb', 'swapFreeMb',
     'swapTotalMb', 'pressure'}. pressure is 'none' | 'elevated' | 'severe' from memory PSI avg10 (some >= PSI_SOME or
@@ -1239,6 +1264,7 @@ class World:
         self.gh_text = lambda args: gh_text(cfg, args)
         self.run = run_cmd
         self.memory = read_local_memory
+        self.learned_costs = read_learned_costs
         self.scopes = lambda: token_scopes(cfg)
         self.fingerprint = lambda: token_fingerprint(cfg)
         gh = shlex.join(cfg.get('gh') or ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN', 'gh'])
@@ -1285,6 +1311,7 @@ class Filler:
         self.full_why = {}      # machine -> why not even a light start fits there this pass
         self.pending = []       # (machine, MB, item id): starts whose own memory may not show in a reading yet
         self.recs = None        # the started/ records, read once per pass (count)
+        self.learned = None     # this machine's learned cost per start class (heavy facts), read once per run
         self.caps_path = os.path.join(self.state, 'capabilities.json')
         # Folders only this machine has: a file under them cannot be read on another machine. System files (/usr,
         # /bin, ...) are on every machine. '/' alone is never one (it would refuse every path).
@@ -2734,11 +2761,17 @@ class Filler:
         m = self.cfg['machines'][name]
         return int(m['memoryFloorMb']) if 'memoryFloorMb' in m else self.mem_cfg('floorMb', FLOOR_MB)
 
-    def cost_mb(self, it):
-        """What one start of the item costs: its kind's cost (writer, or light for every other kind), or its
-        capacityMb when that is more."""
+    def cost_mb(self, it, name):
+        """What one start of the item on machine `name` costs: its kind's cost (writer, or light for every other
+        kind), or its capacityMb when that is more. The kind's cost is this machine's learned one (heavy facts) when
+        `name` is this machine and the kit says it, else config memory.costMb, else the cold constant."""
         cls = 'writer' if it.get('kind') == 'writer' else 'light'
-        base = int(((self.cfg.get('memory') or {}).get('costMb') or {}).get(cls) or COLD_COST_MB[cls])
+        learned = None
+        if not (self.cfg['machines'].get(name) or {}).get('environmentId'):
+            if self.learned is None:
+                self.learned = self.w.learned_costs()
+            learned = self.learned.get(cls)
+        base = learned or int(((self.cfg.get('memory') or {}).get('costMb') or {}).get(cls) or COLD_COST_MB[cls])
         return max(base, whole_mb(it.get('capacityMb')) or 0)
 
     def reading(self, name):
@@ -2825,7 +2858,7 @@ class Filler:
         for rec in (self.recs if self.recs is not None else self.started_records()).values():
             if (isinstance(rec, dict) and rec.get('taskId') not in ended and rec.get('machine') in self.cfg['machines']
                     and (young(rec.get('startedAt')) or (sane(rec.get('startedAt')) and live(rec)))):
-                out.append((rec['machine'], self.cost_mb(rec), rec.get('id')))
+                out.append((rec['machine'], self.cost_mb(rec, rec['machine']), rec.get('id')))
         for path in self.markers():
             try:
                 intent = read_json(path)
@@ -2833,7 +2866,8 @@ class Filler:
                 continue
             if (isinstance(intent, dict) and not intent.get('stopped') and intent.get('machine') in self.cfg['machines']
                     and isinstance(intent.get('item'), dict) and young(intent.get('at'))):
-                out.append((intent['machine'], self.cost_mb(intent['item']), intent['item'].get('id')))
+                out.append((intent['machine'], self.cost_mb(intent['item'], intent['machine']),
+                            intent['item'].get('id')))
         self.pending = out
 
     def pending_mb(self, name):
@@ -2841,7 +2875,7 @@ class Filler:
 
     def add_pending(self, name, it):
         """After a start: its cost counts there now, and this machine is read again before the next start here."""
-        self.pending.append((name, self.cost_mb(it), it.get('id')))
+        self.pending.append((name, self.cost_mb(it, name), it.get('id')))
         if not self.cfg['machines'][name].get('environmentId'):
             self.readings.pop(name, None)
 
@@ -2857,7 +2891,7 @@ class Filler:
             return None, r
         if r.get('pressure') in ('elevated', 'severe'):
             return None, f'{name} memory pressure {r["pressure"]}'
-        floor, pend, cost = self.floor_mb(name), self.pending_mb(name), self.cost_mb(it)
+        floor, pend, cost = self.floor_mb(name), self.pending_mb(name), self.cost_mb(it, name)
         left = int(r['availableMb']) - pend - cost - floor
         if left < 0:
             return None, (f'{name} low on memory ({r["availableMb"]} MB available, {pend} MB pending, {cost} MB '
@@ -4476,8 +4510,8 @@ class Filler:
         light, _ = self.mem_room(name, {'kind': 'other'})
         writer, _ = self.mem_room(name, {'kind': 'writer'})
         by_mem = isinstance(self.reading(name), dict)
-        fit_a = 0 if light is None else light // self.cost_mb({'kind': 'other'}) + 1
-        fit_w = 0 if writer is None else writer // self.cost_mb({'kind': 'writer'}) + 1
+        fit_a = 0 if light is None else light // self.cost_mb({'kind': 'other'}, name) + 1
+        fit_w = 0 if writer is None else writer // self.cost_mb({'kind': 'writer'}, name) + 1
         if not self.capped(name):
             return fit_a, c['agents'] + fit_a, min(fit_w, fit_a), c['writers'] + fit_w
         max_a = int(m['maxAgents'])
