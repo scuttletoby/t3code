@@ -31,9 +31,11 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
       run). Our own older `rebase-<n>-*` still in the queue is replaced: moved to `<cancelledDir>`, never a
       second (one being started, with an `inflight/` marker, is left alone: next run);
     - its head is read again: `refs/pull/<n>/head`, or its branch when GitHub left that ref stale (it can for hours
-      on a conflicting PR); neither equal to the PR list's head = try next run; that branch deleted on GitHub =
-      "branch gone": left alone, not an error, not tried again. The branch read leaves `refs/pr-branch/<n>` in the
-      clone: each run that reads a full PR list drops those of PRs no longer open;
+      on a conflicting PR); neither equal to the PR list's head = try next run; that branch not on GitHub =
+      "branch gone": left alone, not an error, tried again next run (a deleted branch closes the PR, so the next
+      PR list drops it; a branch renamed after the list was read is found under its new name). The branch read
+      leaves `refs/pr-branch/<n>` in the clone: each run that reads a full PR list drops those of PRs no longer
+      open (a dry run only says how many it would);
     - its base for the replay is the candidate that leaves the fewest commits of its own: its merge base with
       main, or with any old series tip (a `<tagPrefix>*` or `<landingTagPrefix>*` tag; without the backup tag,
       a PR on the old main of a landing counted the whole old series as its own: 12-06). Then `git merge-tree
@@ -768,8 +770,7 @@ class Tool:
     def handle(self, pr, st, tags, why, conflicting=True):
         """The record written; 'same' when it was handled already for this head and this main (nothing done now);
         'nothing' (conflicting=False, a `--pr` look at a PR GitHub calls MERGEABLE: its head carries no old series);
-        'gone' (its branch was deleted on GitHub: nothing to push to, not tried again); None in a dry run; 'retry'
-        (busy, head moved, filler running, push refused)."""
+        None in a dry run; 'retry' (busy, head moved, its branch gone, filler running, push refused)."""
         n, head, branch = pr['number'], pr['headRefOid'], pr['headRefName']
         main = self.main_sha()
         rec = st['prs'].get(str(n))
@@ -788,13 +789,17 @@ class Tool:
             # GitHub can leave refs/pull/<n>/head on an old commit for hours on a conflicting PR (#1695, 12-05):
             # the branch itself decides. The push's lease is on the branch, so it still refuses a branch that moves.
             if self.fetch([f'+refs/heads/{branch}:refs/pr-branch/{n}'], check=False).returncode != 0:
-                # Exit 2: origin has no such branch (deleted on GitHub, which closes the PR): nothing to push to,
-                # so not an error and not tried again. Anything else (a network error) is the fetch's own error.
+                # Exit 2: origin has no such branch: nothing to push to now, and not an error. Tried again next
+                # run, never marked done: a deleted branch closes the PR (the next PR list drops it), and a branch
+                # renamed since the PR list was read is listed under its new name. Anything else (a network error)
+                # is the fetch's own error.
                 if self.git('ls-remote', '--exit-code', 'origin', f'refs/heads/{branch}',
                             check=False).returncode == 2:
-                    self.git('update-ref', '-d', f'refs/pr-branch/{n}', check=False)
-                    self.log(f'#{n}: its branch {branch} is gone (deleted on GitHub): left alone')
-                    return 'gone'
+                    if not self.dry:
+                        self.git('update-ref', '-d', f'refs/pr-branch/{n}', check=False)
+                    self.log(f'#{n}: its branch {branch} is gone (deleted or renamed on GitHub): left alone, '
+                             f'next run')
+                    return 'retry'
                 self.fetch([f'+refs/heads/{branch}:refs/pr-branch/{n}'])
             tip = self.git('rev-parse', f'refs/pr-branch/{n}').stdout.strip()
             if tip == head:
@@ -1323,6 +1328,9 @@ class Tool:
         gone = [(oid, ref) for oid, ref in gone if ref[len('refs/pr-branch/'):] not in open_n]
         if not gone:
             return
+        if self.dry:
+            self.log(f'would prune {len(gone)} refs/pr-branch/ ref(s) of PRs no longer open')
+            return
         r = self.git('update-ref', '--stdin', check=False,
                      input=''.join(f'delete {ref} {oid}\n' for oid, ref in gone))
         if r.returncode != 0:
@@ -1430,7 +1438,7 @@ class Tool:
                 (st.get('errors') or {}).pop(str(pr['number']), None)
             if got == 'retry':
                 unknown.append(pr['number'])
-            elif got in ('nothing', 'gone'):
+            elif got == 'nothing':
                 pass
             elif got == 'same':   # handled for this head and main already: done for the catch-up, nothing now
                 if only_pr is not None:
@@ -1487,11 +1495,13 @@ def main(argv=None):
         try:
             return tool.run(only_pr=a.pr)
         except Refused as e:
-            tool.log(f'refused: {e}')
-            return 1
+            why = f'refused: {e}'
         except (RuntimeError, subprocess.SubprocessError, OSError) as e:
-            tool.log(f'stopped: {e}')
-            return 1
+            why = f'stopped: {e}'
+        # The log is the filler's file; a unit's own alert shows only its output, so the reason goes there too.
+        tool.log(why)
+        print(f'catch-up-rebase: {why}', file=sys.stderr)
+        return 1
 
 
 if __name__ == '__main__':
