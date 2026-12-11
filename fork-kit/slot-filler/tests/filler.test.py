@@ -3069,11 +3069,41 @@ class Autostep(Base):
         self.run_filler()
         self.assertEqual([i for i in self.ids() if i.startswith('auto-')], [f'auto-7-{H7}-fix', f'auto-9-{H7}-fix'])
 
+    def lib_autostep(self):
+        """autostep sweeps example/lib, and its children report to a parent thread of example/lib's project."""
+        self.cfg['autostep'].update(repository='example/lib', parentThreadId='thread-lib')
+        self.cfg['parents'] = [{'id': 'thread-lib', 'name': 'lib', 'repo': 'example/lib'}]
+        self.w.api.own = {'thread-lib': []}
+
     def test_an_item_reads_its_pull_request_again_in_autosteps_repository(self):
-        self.cfg['autostep']['repository'] = 'example/lib'
+        self.lib_autostep()
         self.w.repos['example/lib'] = {7: green()}
         del self.w.prs[7]                                        # example/app has no #7
         self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [f'auto-7-{H7}-lens-r1-code-opus'])
+
+    def test_items_of_another_repository_carry_it_as_their_repo(self):
+        self.cfg['autostep']['repository'] = 'example/lib'
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.w.repos['example/lib'] = {7: green(), 8: green()}
+        self.w.api.steps = [row(7, LENS1), row(8, {'type': 'fix', 'failing': []})]
+        self.run_filler()
+        self.assertEqual(self.record(f'auto-7-{H7}-lens-r1-code-opus').get('repo'), 'example/lib')
+        self.assertEqual(self.record(f'auto-8-{H7}-fix').get('repo'), 'example/lib')
+
+    def test_an_item_of_another_repository_reads_it_after_autostep_is_turned_off(self):
+        self.lib_autostep()
+        self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.w.repos['example/lib'] = {7: green()}
+        del self.w.prs[7]                                        # example/app has no #7
+        self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()                                        # queued, no room yet
+        self.cfg['autostep']['enabled'] = False
+        self.cfg['machines']['local']['maxAgents'] = 3
+        self.at(1)
         self.run_filler()
         self.assertEqual(self.started_ids(), [f'auto-7-{H7}-lens-r1-code-opus'])
 
@@ -3999,11 +4029,19 @@ class FixRed(Base):
                             for l in self.log_lines()))
 
     def test_a_live_child_named_owner_name_n_holds_back_only_that_repos_pr(self):
+        self.cfg['machines']['north']['projects'] = {'example/app': 'project-app', 'example/lib': 'project-lib'}
         self.w.prs[7] = red()
         self.w.api.live.append({'taskId': 'task-lib', 'status': 'running', 'live': True,
                                 'title': 'Fix the red CI of example/lib#7 (abc1234)'})   # not example/app#7
         self.run_filler()
         self.assertIn('fix-red-7-a1b2c3d', self.started_ids())
+
+    def test_only_a_known_other_repos_owner_name_n_is_another_repos(self):
+        known = {'example/app', 'example/lib'}
+        self.assertTrue(sf.title_names_pr('ci/lint#7 tidy', 7, 'example/app', known))     # ours, glued to a path
+        self.assertTrue(sf.title_names_pr('fix x.example/app#7', 7, 'example/app', known))
+        self.assertFalse(sf.title_names_pr('Fix example/lib#7', 7, 'example/app', known))
+        self.assertTrue(sf.title_names_pr('example/lib#7 and #7', 7, 'example/app', known))
 
     def test_two_items_waiting_on_one_pr_get_one_writer_on_their_machines_above_every_lens(self):
         self.w.prs[7] = red()
@@ -4292,15 +4330,24 @@ MUTATIONS = {
         "(m.get('projectId') if config_repo else None)", "m.get('projectId')",
         'OtherRepos.test_the_servers_machine_sends_its_project_id_only_for_the_configs_repo'),
     'repos: a child named owner/name#n holds back only that repo\'s fix-red': (
-        "title_names_pr(title, n, repo):", "title_names_pr(title, n):",
+        "title_names_pr(title, n, repo, known):", "title_names_pr(title, n):",
         'FixRed.test_a_live_child_named_owner_name_n_holds_back_only_that_repos_pr'),
     'repos: a child named owner/name#n holds back only that repo\'s step': (
-        "PR_REF_RE.findall(without_other_repos(it.get('title'), repo))",
+        "PR_REF_RE.findall(without_other_repos(it.get('title'), repo, known))",
         "PR_REF_RE.findall(str(it.get('title') or ''))",
         'Autostep.test_hand_work_of_another_repository_holds_no_step'),
     'autostep: an item reads its pull request in autostep\'s repository': (
-        "p = self.pr(n, (self.autostep_cfg()[0] or {}).get('repository'))", "p = self.pr(n)",
-        'Autostep.test_an_item_reads_its_pull_request_again_in_autosteps_repository'),
+        "repo = self.item_repo(it) if it.get('repo') else (self.autostep_cfg()[0] or {}).get('repository')",
+        "repo = None", 'Autostep.test_an_item_reads_its_pull_request_again_in_autosteps_repository'),
+    'autostep: an item it wrote carries autostep\'s repository as its repo': (
+        "it['repo'] = a['repository']", "pass", 'Autostep.test_items_of_another_repository_carry_it_as_their_repo'),
+    'autostep: an item reads its own repo when autostep is off': (
+        "repo = self.item_repo(it) if it.get('repo') else (self.autostep_cfg()[0] or {}).get('repository')",
+        "repo = (self.autostep_cfg()[0] or {}).get('repository')",
+        'Autostep.test_an_item_of_another_repository_reads_it_after_autostep_is_turned_off'),
+    'repos: only a known other repo\'s owner/name#n is dropped': (
+        "' ' if m.group(1).lower() in other else m.group(0)", "m.group(0) if same_repo(m.group(1), repo) else ' '",
+        'FixRed.test_only_a_known_other_repos_owner_name_n_is_another_repos'),
     'repos: a writer holds back only the fix-red of its own repo': (
         "if self.item_repo(it) != repo or it.get('kind') == 'lens' or (", "if it.get('kind') == 'lens' or (",
         'FixRed.test_a_red_pr_of_another_repo_gets_its_own_fix_red_writer_never_confused_with_ours'),
@@ -4534,7 +4581,7 @@ MUTATIONS = {
         "        if True:\n            return again, None",
         'Autostep.test_a_reviewer_that_never_reports_is_asked_once_more_then_the_filler_stops'),
     'autostep: an item checks its pull request when it starts': (
-        "            why = self.still_wanted(mark)\n", "            why = None\n",
+        "            why = self.still_wanted(mark, it)\n", "            why = None\n",
         'Autostep.test_an_item_does_not_start_when_its_pull_request_moved_since_the_sweep'),
     'autostep: hand work holds by every number it names': (
         "            got.update(int(m) for m in ID_NUM_RE.findall(str(iid or it.get('id') or '')))",
