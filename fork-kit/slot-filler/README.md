@@ -310,11 +310,17 @@ go on. Each brief (`<queueDir>/briefs/<id>.md`) inlines the rules file (`writerR
 lenses), so a child on another machine gets the whole text; a lens brief names the exact header line, with the
 reviewer's tag. The items have no `readyWhen`, but each checks its pull request again when it starts: one that
 moved, closed, became a draft or got a hands-off label since the sweep does not start (the next sweep cancels it).
+When `autostep.repository` is not the config's `repo`, each item also gets `"repo": "<autostep.repository>"`: it is
+placed, checked and started as an item of that repository (its parent, `autostep.parentThreadId`, should be a
+`parents` entry with that `repo`), and it keeps reading that repository if autostep is turned off later.
 
 - **Work by hand still goes first:** a pull request with other work in flight waits: a queue or backlog item, a
   start without a clear answer, or a live child naming it by its `pr`/`prs`, `readyWhen` (not `pr-merged`) or
   `autostep` field, any `#<n>`, `PR <n>` or `pull/<n>` in its title, or a number segment of its id (`w-fix-<n>`,
-  `rebase-<n>-<head7>`); a `lens-watch` file holds that pull request's lens steps. A later step of the same head
+  `rebase-<n>-<head7>`); a `lens-watch` file holds that pull request's lens steps. A title's `owner/name#<n>` is
+  another repository's (and names none of these) only when the filler knows that repository: the config's or
+  autostep's, a `parents` or machine `projects` repository, or an item's `repo`; any other `word/word#<n>` still
+  names `#<n>`. A later step of the same head
   waits while an earlier one runs.
 - **A reviewer that never reports:** a lens item whose child finished, failed or was dropped, and whose pair T3
   still asks for a whole sweep later, is queued once more as `<id>-again`; after that the filler stops for that
