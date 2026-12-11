@@ -481,6 +481,12 @@ class ByOwner:
                 self.logins[(kind, path)] = login(kind, path)
         self.last = self.logins[cfg.auth]
 
+    def deadline(self, seconds):
+        """One end for every login's calls (github.py's deadline())."""
+        for login in self.logins.values():
+            if hasattr(login, 'deadline'):
+                login.deadline(seconds)
+
 
 def make_api(cfg):
     """The default login alone (as before authByOwner), or one login per owner."""
