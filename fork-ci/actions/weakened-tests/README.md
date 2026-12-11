@@ -107,9 +107,11 @@ for js, jsx, ts, tsx, mjs, cjs, mts, cts; `it(` and `test(` with a string name).
   `comment-author` and never another login's. A re-run with the same result edits nothing; a new push or a body edit
   that changes the result edits the same comment.
 - Only a run whose `head` is the pull request's current head writes the comment. A run for an older head (a manual
-  re-run of an old run, a run whose head a push replaced while it ran) writes only its job summary and logs "comment
+  re-run of an old run, a run whose head a push replaced while it ran) writes only its job summary and warns "comment
   left alone"; the newer head's run, which the concurrency group starts after it, writes the comment. A pull request
-  that cannot be read leaves the comment alone too, with a warning.
+  that cannot be read, or an empty head on either side, leaves the comment alone too, with a warning. A `head` input
+  that is not the head's full SHA (a short SHA, or `github.sha`, the merge commit, on `pull_request`) never gets a
+  comment; its warning names why.
 - The change is computed afresh on every run from the base and the head, so a force push is compared with the base
   again; a test that a later push restores drops off the list and the comment says none are left.
 - Nothing to list and no comment yet: no comment (the job summary still says none). A run that stops before it
