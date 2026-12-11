@@ -2,7 +2,7 @@
  * Fork: a remote `delegate_task` goes under the parent's settled latest run while a live
  * background subagent of the caller's provider instance still acts, as a local one does, and is
  * refused `parent_not_active` otherwise. The slot filler calls as the parent between its turns. A
- * record refused after the launch is `parent_not_active` too once that run is no longer active.
+ * record refused after the launch is `parent_not_active` too once that run no longer qualifies.
  */
 import { assert, it } from "@effect/vitest";
 import {
@@ -85,6 +85,8 @@ interface Parent {
   readonly shellFails?: boolean;
   /** The record here is refused after the launch, as when the parent moved on meanwhile. */
   readonly recordRefused?: boolean;
+  /** The background subagent ends while the task launches there. */
+  readonly backgroundEndsAtLaunch?: boolean;
 }
 
 const run = (id: RunId, ordinal: number, status: string, owner: ProviderInstanceId) => ({
@@ -118,6 +120,7 @@ const makeHarness = (parent: Parent) =>
           ? []
           : [{ taskId: "native-agent", kind: "subagent", providerInstanceId: parent.backgroundOf }],
     };
+    let backgroundEnded = false;
 
     const forwarding = Layer.mock(PeerForwarding.PeerForwarding)({
       call: ((_scope: unknown, tool: { readonly name: string }, _env: unknown, params: never) => {
@@ -136,6 +139,7 @@ const makeHarness = (parent: Parent) =>
         if (tool.name === "t3_thread_launch") {
           return Effect.sync(() => {
             launches.push((params as { readonly clientRequestId: string }).clientRequestId);
+            backgroundEnded = parent.backgroundEndsAtLaunch === true;
           }).pipe(Effect.as({ threadId: childThreadId, runId: null, modelSelection }));
         }
         return Effect.die(`unexpected call ${tool.name}`);
@@ -149,7 +153,9 @@ const makeHarness = (parent: Parent) =>
       getThreadShell: (() =>
         parent.shellFails
           ? Effect.fail(new OrchestratorProjectionError({ threadId: parentThreadId }))
-          : Effect.succeed(shell)) as never,
+          : Effect.succeed(
+              backgroundEnded ? { ...shell, pendingBackgroundTasks: [] } : shell,
+            )) as never,
       getThreadRecords: ((
         threadId: ThreadId,
         _parts: unknown,
@@ -312,21 +318,24 @@ it.effect.each([
     ),
 );
 
-// Lens round 2: a refusal after the launch (the task is stopped there) under a run that is no longer
-// active is parent_not_active, so the caller retries once woken; under a still-active run it stays
-// orchestration_error.
+// Lens round 2: a refusal after the launch (the task is stopped there) under a settled run that no
+// longer qualifies (its subagent ended meanwhile) is parent_not_active, so the caller retries once
+// woken. Any other failure stays orchestration_error: under a still-active run, and under a settled
+// run that still qualifies, where the refusal has nothing to do with the run.
 it.effect.each([
-  ["no longer active", "parent_not_active", "completed"],
-  ["still active", "orchestration_error", "running"],
+  ["no longer qualifying", "parent_not_active", "completed", true],
+  ["still active", "orchestration_error", "running", false],
+  ["settled but still qualifying", "orchestration_error", "completed", false],
 ] as const)(
   "a record refused after the launch under a run %s is stopped there and fails %s",
-  ([, code, latestStatus]) =>
+  ([, code, latestStatus, backgroundEndsAtLaunch]) =>
     Effect.scoped(
       Effect.gen(function* () {
         const harness = yield* makeHarness({
           latestStatus,
           backgroundOf: instanceId,
           recordRefused: true,
+          backgroundEndsAtLaunch,
         });
         const exit = yield* Effect.exit(harness.delegate());
         assert.isTrue(Exit.isFailure(exit));
