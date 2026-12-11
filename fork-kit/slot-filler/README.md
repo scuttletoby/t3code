@@ -973,8 +973,13 @@ ones in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s eac
 
 `available - pending - cost - floor >= 0`
 
-- `cost`: the item kind's cost, `memory.costMb.writer` (default 1536) for a writer, `memory.costMb.light` (default 322) for any other kind, or the item's `capacityMb` when that is more. The defaults are the measured cold costs
-  (one constant in the code) until the learned per-kind costs (#882 D5) are read.
+- `cost`: the item kind's cost (writer, or light for any other kind), or the item's `capacityMb` when that is more.
+  The kind's cost is `memory.costMb.writer` (default 1536) or `memory.costMb.light` (default 322); the defaults are
+  the measured cold costs (one constant in the code). On this machine the host kit's learned cost (`heavy facts
+  --kind agent-writer` or `agent-light`, its `memory.costMb`: what that kind's last runs used, #882 D5) raises it
+  when it is more, never lowers it: the kit's writer cost is the agent alone (its tests are separate heavy jobs),
+  while 1536 MB is a writer with its tests. The kit is read once per run, 5 s at most per kind; where it is
+  missing, slow or does not say, and on linked machines, the config or default cost stands.
 - `pending`: the cost of each start on that machine whose task is still live, until that task ends (a task that
   runs on under the old parent after a handover too). A writer's memory comes late (its tests run minutes after it
   starts) and the reading cannot tell which task uses what, so its early use counts twice, the safe side. A live child counts twice on purpose: its cost stays pending and its
