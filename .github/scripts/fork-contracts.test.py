@@ -5993,11 +5993,34 @@ def vitest_calls(job, scripts, changed):
         return [line.split() for line in calls.read_text().splitlines()]
 
 
+def vitest_changed(test, packages):
+    """What the `vitest` step of `changes` answers on a pull request, run as Actions runs it."""
+    step = next(st for st in fork_tests["jobs"]["changes"]["steps"] if st.get("id") == "vitest")
+    with tempfile.TemporaryDirectory(prefix="fork-contracts-vitest-") as tmp:
+        out = pathlib.Path(tmp) / "out"
+        subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", step["run"]], check=True, capture_output=True,
+                       env={"PATH": os.environ["PATH"], "TEST": test, "PACKAGES": packages, "GITHUB_OUTPUT": str(out)})
+        return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+
+# A lockfile, catalog or patch change reaches no test file through imports, so vitest --changed would run none: when
+# the detector runs every package (test on, no package list), a pull request runs every file.
+vitest_step = next((st for st in fork_tests["jobs"]["changes"]["steps"] if st.get("id") == "vitest"), {})
+check("changed tests: the vitest step runs on pull requests only, and its answer is the changes job's vitest_changed",
+      vitest_step.get("if") == "inputs.ref == '' && github.event_name == 'pull_request'"
+      and fork_tests["jobs"]["changes"]["outputs"].get("vitest_changed") == "${{ steps.vitest.outputs.changed }}",
+      json.dumps(vitest_step))
+check("changed tests: a change the detector runs every package for (a lockfile, catalog or patch) runs every file",
+      vitest_changed("true", "") == {"changed": ""} and vitest_changed("true", "apps/web") == {"changed": "--changed=HEAD^1"}
+      and vitest_changed("false", "") == {"changed": "--changed=HEAD^1"})
+
+
 def changed_env(job):
+    """The vitest option a narrowed pull request's Test step gets, when the step takes it from `changes`."""
     step = next(st for st in fork_tests["jobs"][job]["steps"] if st.get("name") == "Test")
-    m = re.fullmatch(r"\$\{\{ github\.event_name == 'pull_request' && inputs\.ref == '' && '([^']*)' \|\| '' \}\}",
-                     step["env"]["CHANGED"])
-    return m.group(1) if m else None
+    if step["env"]["CHANGED"] != "${{ needs.changes.outputs.vitest_changed }}":
+        return None
+    return vitest_changed("true", "apps/web").get("changed")
 
 
 WITH_FLAG, WITHOUT_FLAG = "vp test run --passWithNoTests", "vp test run"

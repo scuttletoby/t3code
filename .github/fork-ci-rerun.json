@@ -38,7 +38,7 @@
   "workflow": "fork-tests.yml",
   "followers": ["fork-ci-result"],
   "list_hours": 6,
-  "catch_up_minutes": 75,
+  "catch_up_minutes": 300,
   "window_hours": 24,
   "skip_when": { "variable": "CI_RUNNERS", "is": ["fleet"] },
   "hosted_runner_groups": ["GitHub Actions"],

@@ -142,6 +142,8 @@ jobs:
       desktop_launch: ${{ steps.release.outputs.desktop_launch || steps.fork_only.outputs.desktop_launch || steps.detect.outputs.desktop_launch }}
       test: ${{ steps.release.outputs.test || steps.fork_only.outputs.test || steps.detect.outputs.test }}
       test_packages: ${{ steps.release.outputs.test_packages || steps.fork_only.outputs.test_packages || steps.detect.outputs.test_packages }}
+      # The vitest option the Test and Test Web jobs add: --changed=HEAD^1 or nothing (every file). The `vitest` step.
+      vitest_changed: ${{ steps.vitest.outputs.changed }}
       test_web: ${{ steps.release.outputs.test_web || steps.fork_only.outputs.test_web || steps.detect.outputs.test_web }}
       test_server: ${{ steps.release.outputs.test_server || steps.fork_only.outputs.test_server || steps.detect.outputs.test_server }}
       rust: ${{ steps.release.outputs.rust || steps.fork_only.outputs.rust || steps.detect.outputs.rust }}
@@ -227,6 +229,21 @@ jobs:
         env:
           DETECTED: ${{ steps.fork_only.outputs.mobile_native || steps.detect.outputs.mobile_native }}
         run: echo "mobile_native=$DETECTED" >> "$GITHUB_OUTPUT"
+
+      # vitest's --changed follows imports only, so a change to the lockfile, a catalog (pnpm-workspace.yaml) or a
+      # patch reaches no test file and would run none. When the detector runs every package for a change (test on and
+      # no package list: a root file no package owns), the Test and Test Web jobs run every file; otherwise a pull
+      # request runs only the files its change can reach. Release runs skip this step: every file.
+      - name: Vitest runs changed files only
+        id: vitest
+        if: inputs.ref == '' && github.event_name == 'pull_request'
+        env:
+          TEST: ${{ steps.fork_only.outputs.test || steps.detect.outputs.test }}
+          PACKAGES: ${{ steps.fork_only.outputs.test_packages || steps.detect.outputs.test_packages }}
+        run: |
+          if [[ "$TEST" == true && -z "$PACKAGES" ]]; then changed=""; else changed="--changed=HEAD^1"; fi
+          echo "Vitest: ${changed:-every file}."
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
       # Which fork tooling tests this run runs (#1390 tier 1; .github/scripts/fork-tooling-select.py). A pull request
       # into the default branch runs only the ones its change can affect, by the declared map
@@ -362,7 +379,7 @@ jobs:
             fi
           elif [[ "$HEAD_RUN" == true && "$on_main" == false ]]; then
             [[ "$PR_BASE" == "$DEFAULT_BRANCH" ]] && merge_base "$RUN_SHA"
-          elif [[ ("$HEAD_RUN" == true || "$REF" == "$DEFAULT_BRANCH") && "$on_main" == true && "$tested" == "$RUN_SHA" ]]; then
+          elif [[ ("$HEAD_RUN" == true || "$REF" == "$DEFAULT_BRANCH" || "$REF" == "$RUN_SHA") && "$on_main" == true && "$tested" == "$RUN_SHA" ]]; then
             base=$tested
           fi
           echo "Tested main: ${base:-none} (tested ${tested:-unknown})."
@@ -1508,9 +1525,10 @@ jobs:
           SPLIT: ${{ steps.shard.outputs.split }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           # A pull request runs only the test files its change can reach (vitest --changed against the merge commit's
-          # first parent; a changed package.json or vitest/vite config runs them all). Others run every file. The
+          # first parent; a changed package.json or vitest/vite config runs them all), unless the detector runs every
+          # package (a lockfile, catalog or patch change: the `vitest` step of `changes`). Others run every file. The
           # loop adds --passWithNoTests to a script that lacks it: vitest refuses the option twice.
-          CHANGED: ${{ github.event_name == 'pull_request' && inputs.ref == '' && '--changed=HEAD^1' || '' }}
+          CHANGED: ${{ needs.changes.outputs.vitest_changed }}
           T3CODE_CLIENT_WIRE_BENCHMARK_REPORT_PATH: ${{ runner.temp }}/t3code-client-wire-benchmark.md
           T3CODE_CLIENT_WIRE_BENCHMARK_RESULT_PATH: ${{ runner.temp }}/client-wire-benchmark.json
         run: |
@@ -1687,9 +1705,9 @@ jobs:
       - name: Test
         env:
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-          # As the Test job: a pull request runs only the files its change can reach, with --passWithNoTests added
-          # only when the script lacks it (vitest refuses the option twice).
-          CHANGED: ${{ github.event_name == 'pull_request' && inputs.ref == '' && '--changed=HEAD^1' || '' }}
+          # As the Test job: a pull request runs only the files its change can reach (unless the detector runs every
+          # package), with --passWithNoTests added only when the script lacks it (vitest refuses the option twice).
+          CHANGED: ${{ needs.changes.outputs.vitest_changed }}
           VITEST_CHROMIUM_GC_DISK_THRESHOLD_GB: "1000000"
         working-directory: apps/web
         run: |
@@ -2443,7 +2461,7 @@ jobs:
 
           # `changes` outputs that say which jobs run and how much: a full suite has each exactly so.
           FULL = {'typecheck': 'true', 'build': 'true', 'desktop_launch': 'true', 'test': 'true', 'test_web': 'true',
-                  'test_server': 'true', 'rust': 'true', 'release_smoke': 'true', 'test_packages': '',
+                  'test_server': 'true', 'rust': 'true', 'release_smoke': 'true', 'test_packages': '', 'vitest_changed': '',
                   'tooling': 'all', 'action_tests': 'true', 'kit_tests': 'true', 'kit_root_tests': 'true',
                   'secret_tests': 'true'}
           # `changes` outputs that do not narrow the suite (the macOS lint is judged by its job's result).
