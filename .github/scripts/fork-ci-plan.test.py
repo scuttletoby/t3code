@@ -152,14 +152,21 @@ class RedCheck(unittest.TestCase):
         self.assertDiffers(self.plan, self.text.replace(at, 'fork-ci-tests.cjs fork-ci/'))
 
     def test_another_shard_count(self):
-        at = '        shard: [1, 2, 3]\n    steps:\n      # The same files as in `workflows`'
-        self.assertEqual(self.text.count(at), 1)
-        self.assertDiffers(self.plan, self.text.replace(at, at.replace('3]', '3, 4]')))
+        # The kit job sharded in the workflow alone: its name, matrix and shard env, but not the plan.
+        sharded = (self.text
+                   .replace('    name: Fork kit tests\n', '    name: Fork kit tests ${{ matrix.shard }}\n')
+                   .replace('    timeout-minutes: 20\n    steps:\n      # The same files as in `workflows`',
+                            '    timeout-minutes: 20\n    strategy:\n      matrix:\n        shard: [1, 2]\n'
+                            '    steps:\n      # The same files as in `workflows`')
+                   .replace('      - name: Fork kit tests\n        env:\n',
+                            '      - name: Fork kit tests\n        env:\n'
+                            '          FORK_CI_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}\n'))
+        self.assertEqual(len(workflow_calls(sharded)), len(workflow_calls(self.text)))
+        self.assertDiffers(self.plan, sharded)
 
     def test_a_renamed_step_or_job(self):
         self.assertDiffers(self.plan, self.text.replace('- name: Fork kit tests\n', '- name: Kit tests\n'))
-        self.assertDiffers(self.plan, self.text.replace('name: Fork kit tests ${{ matrix.shard }}',
-                                                        'name: Kit ${{ matrix.shard }}'))
+        self.assertDiffers(self.plan, self.text.replace('    name: Fork kit tests\n', '    name: Kit\n'))
 
     def test_a_part_only_in_the_plan(self):
         plan = copy.deepcopy(self.plan)
@@ -205,7 +212,7 @@ class RedCheck(unittest.TestCase):
         self.assertEqual(len(workflow_calls(self.text.replace(rec + sel + call, rec + call))), len(workflow_calls(self.text)))
 
     def test_env_or_defaults_of_the_job_or_the_workflow_is_an_error(self):
-        at = "    name: Fork kit tests ${{ matrix.shard }}\n"
+        at = "    name: Fork kit tests\n"
         self.assertEqual(self.text.count(at), 1)
         for extra in ("    env:\n      CI: x\n", "    defaults:\n      run:\n        shell: sh\n",
                       "    container: node:24\n", "    services:\n      db:\n        image: x\n"):

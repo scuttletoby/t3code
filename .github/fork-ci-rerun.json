@@ -1,7 +1,7 @@
 {
   "_doc": [
     "Fork only: when a failed Fork tests run gets its one automatic re-run. Read by .github/scripts/fork-ci-rerun.py",
-    "(.github/workflows/fork-ci-rerun.yml every 10 minutes); the script has no fact about this repository, these are",
+    "(.github/workflows/fork-ci-rerun.yml hourly); the script has no fact about this repository, these are",
     "all of them. Runbook: .github/fork-ci-rerun.md.",
     "trust: the fleet config beside this one; its repository, trusted workflows, actors and branches, and its rule",
     "  (fork-fleet.py run_refused), decide which runs are trusted. workflow must be one of its trusted workflows.",
@@ -38,7 +38,7 @@
   "workflow": "fork-tests.yml",
   "followers": ["fork-ci-result"],
   "list_hours": 6,
-  "catch_up_minutes": 60,
+  "catch_up_minutes": 75,
   "window_hours": 24,
   "skip_when": { "variable": "CI_RUNNERS", "is": ["fleet"] },
   "hosted_runner_groups": ["GitHub Actions"],

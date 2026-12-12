@@ -86,8 +86,8 @@ class Heads(unittest.TestCase):
         self.assertEqual(self.sent(), [])                                   # inside the grace
         code, out = self.tick(NOW + datetime.timedelta(minutes=10))
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.sent(), [('main', MAIN), ('feature-7', A)])  # the default branch first
-        self.assertEqual(self.api.dispatches()[0][4], {'ref': MAIN, 'head': 'true'})
+        self.assertEqual(self.sent(), [('feature-7', A)])                   # never the default branch (#1858)
+        self.assertEqual(self.api.dispatches()[0][4], {'ref': A, 'head': 'true'})
         self.assertEqual(self.status()['result'], 'dispatched')
 
     def test_a_head_with_a_run_of_the_workflow_needs_nothing(self):
@@ -280,12 +280,12 @@ class Heads(unittest.TestCase):
         self.assertIn('pauseUntil', self.state())
 
     def test_a_rest_answer_after_the_graphql_call_does_not_hide_a_low_graphql_budget(self):
-        self.api.answer = answer(main_runs=())
+        self.api.answer = answer(prs=[pr(7, A)])
         self.tick(NOW)
-        self.api.answer = answer(main_runs=(), remaining=50)
+        self.api.answer = answer(prs=[pr(7, A)], remaining=50)
         self.api.after_dispatch = lambda: setattr(self.api, 'remaining', 4999)    # the dispatch's REST headers
         self.tick(NOW + datetime.timedelta(minutes=10))
-        self.assertEqual(self.sent(), [('main', MAIN)])
+        self.assertEqual(self.sent(), [('feature-7', A)])
         self.assertIn('pauseUntil', self.state())
         self.assertIn('GraphQL API calls left', self.status()['message'])
 
@@ -379,11 +379,11 @@ class Heads(unittest.TestCase):
         self.assertEqual(len(self.api.dispatches()), 3)
 
     def test_a_low_rest_budget_stops_the_dispatches_of_a_pass(self):
-        self.api.answer = answer(main_runs=(), prs=[pr(7, A)])
+        self.api.answer = answer(prs=[pr(7, A), pr(8, B)])
         self.tick(NOW)
         self.api.after_dispatch = lambda: setattr(self.api, 'remaining', 50)
         self.tick(NOW + datetime.timedelta(minutes=10))
-        self.assertEqual(self.sent(), [('main', MAIN)])                     # #7 waits for the budget
+        self.assertEqual(self.sent(), [('feature-7', A)])                   # #8 waits for the budget
         self.assertIn('pauseUntil', self.state())
 
 

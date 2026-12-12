@@ -323,9 +323,10 @@ PUSH, DISPATCH = 501, 502  # check suite ids of a push run and a workflow_dispat
 wf_runs = [{"id": 1, "event": "push", "check_suite_id": PUSH},
            {"id": 2, "event": "workflow_dispatch", "check_suite_id": DISPATCH},
            {"id": 3, "event": "pull_request", "check_suite_id": 503},
-           {"id": 4, "event": "merge_group", "check_suite_id": 504}]
-check("trusted suites: only push and merge_group workflow runs", rel.trusted_suites(wf_runs) == {PUSH, 504},
-      str(rel.trusted_suites(wf_runs)))
+           {"id": 4, "event": "merge_group", "check_suite_id": 504},
+           {"id": 5, "event": "schedule", "check_suite_id": 505}]
+check("trusted suites: only push, merge_group and schedule workflow runs",
+      rel.trusted_suites(wf_runs) == {PUSH, 504, 505}, str(rel.trusted_suites(wf_runs)))
 run = lambda i, status, conclusion, slug="github-actions", suite=PUSH, t="2026-11-14T00:00:0": {  # noqa: E731
     "id": i, "name": "fork-ci-result", "status": status, "conclusion": conclusion, "started_at": f"{t}{i}Z",
     "app": {"slug": slug}, "check_suite": {"id": suite}}

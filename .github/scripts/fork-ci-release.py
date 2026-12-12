@@ -25,7 +25,7 @@ reason on stderr and in $GITHUB_STEP_SUMMARY) on:
   - a release tree that would hold a symlink, a submodule, anything but a plain file, a missing
     path, or a workflow that starts on anything but workflow_call;
   - a source whose required check (fork-ci-result) failed in any push run of it (--require-check;
-    only runs a push or merge queue started count, never a workflow_dispatch);
+    only runs a push, merge queue or schedule started count, never a workflow_dispatch);
   - a push the remote refused (nothing is half-written: the push is atomic).
 They do nothing and exit 0 when the source branch has moved past --source (the run for the newer
 commit releases it), when the required check has not finished yet, and when the release tree is the
@@ -217,11 +217,13 @@ def write_tree(repo, entries):
 
 
 # --- the required check ------------------------------------------------------------------------
-# Only check runs of workflow runs that a push to the source branch (or a merge queue) started count.
+# Only check runs of workflow runs that a push to the source branch, a merge queue or a schedule started count. A
+# schedule runs only on the default branch: Fork tests daily (fork-tests-daily.yml), main's only full run since the
+# fork CI cleanup (#1858) took the push trigger off fork-tests.yml.
 # A workflow_dispatch of fork-tests.yml with `ref=<other commit>` runs on the source tip's SHA (GitHub
 # records the dispatching branch's head) but tests another commit, so its fork-ci-result says nothing
 # about the tip; pull_request runs test a merge commit. Those are matched by check suite and ignored.
-TRUSTED_EVENTS = ("push", "merge_group")
+TRUSTED_EVENTS = ("push", "merge_group", "schedule")
 
 
 def check_verdict(runs, name, suites):

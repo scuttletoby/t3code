@@ -21,10 +21,9 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                Environment, the App key is named only by the guard's presence test and the one token
                step, and that token reaches only the start step right after it and the finish step
                (the last). No other fork workflow names the key.
-  secret-scan  fork-secret-scan.yml runs on every push (no branch, tag or path filter) on its own,
-               with no concurrency group (workflow or job), so a newer push never cancels the scan of
-               an older head (a pull request's head is a pushed branch: its push run stands in for a
-               pull_request run of its own, #1090); fork-tests.yml's `secrets` job calls it (the
+  secret-scan  fork-secret-scan.yml has no concurrency group (workflow or job), so no run cancels
+               another's scan (no push trigger since #1858: a pull request's run reads every earlier
+               head of its branch, the daily sweep the rest); fork-tests.yml's `secrets` job calls it (the
                check a ruleset requires), and no other fork workflow runs the scan script. Its scan
                step runs the script read from the default branch's tip (CONFIG_BRANCH), never the
                checkout's copy. In the job that scans, no step runs the checkout's code (only the
@@ -89,8 +88,8 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                title or body edit its check job runs only its first step, which copies the newest real
                check of the head (fork-checks-ran.py --copy), so a red check from a base change stays red
                (a skipped job would read as passed, #1134); outside_pr runs on every event (#1090).
-  windows      fork-windows-tests.yml (a nightly report, never in the merge path) runs on schedule and by
-               hand only, reads only, cancels an older run, hides no red result, keeps the recorded steps of
+  windows      fork-windows-tests.yml (a report, never in the merge path) runs by hand only (#1858),
+               reads only, cancels an older run, hides no red result, keeps the recorded steps of
                upstream's windows-tests.yml and its 45-minute limit on hosted Windows, and runs the Windows
                drift check itself; fork-tests.yml and its record never read or name windows-tests.yml.
 
@@ -1796,12 +1795,6 @@ def secret_scan_problems(wfs):
     scan = wfs.get(SCAN_FILE)
     if scan is None:
         return [f"{SCAN_FILE} is missing"]
-    on = scan.get(True, scan.get("on"))
-    if "push" not in triggers(scan):
-        problems.append(f"{SCAN_FILE}: no push trigger (a branch is public from its first push)")
-    elif isinstance(on, dict) and set(on.get("push") or {}) & {
-            "branches", "branches-ignore", "tags", "tags-ignore", "paths", "paths-ignore"}:
-        problems.append(f"{SCAN_FILE}: the push trigger is filtered (every push to any branch is scanned)")
     runs = [(j, step) for j, step in steps(scan) if "fork-secret-scan.sh" in str(step.get("run", ""))]
     if not runs:
         problems.append(f"{SCAN_FILE}: no step runs the scan script")
@@ -1836,7 +1829,7 @@ def secret_scan_problems(wfs):
     return problems
 
 
-check("secret-scan: fork-secret-scan.yml runs on every push, uncancelled, with the default "
+check("secret-scan: fork-secret-scan.yml runs uncancelled, with the default "
       "branch's script in a job that runs no checkout code; fork-tests.yml calls it with its tests, which "
       "cannot fail quietly; fork-secret-sweep.yml calls it daily and alerts by issue",
       not secret_scan_problems(real), "; ".join(secret_scan_problems(real)))
@@ -1900,9 +1893,6 @@ for label, mutate in {
     "a job concurrency group": lambda w: w[SCAN_FILE]["jobs"]["scan"].__setitem__("concurrency", GROUP),
     "a concurrency group that does not cancel": lambda w: w[SCAN_FILE].__setitem__(
         "concurrency", {"group": "scan", "cancel-in-progress": False}),
-    "no push trigger": lambda w: w[SCAN_FILE][True].pop("push"),
-    "a push trigger for main only": lambda w: w[SCAN_FILE][True].__setitem__("push", {"branches": ["main"]}),
-    "a push trigger without tags": lambda w: w[SCAN_FILE][True].__setitem__("push", {"branches": ["**"]}),
     "the scan step running the checkout's script": lambda w: scan_step(w).__setitem__(
         "run", re.sub(r'bash "[^"]*"\s*$', "bash .github/scripts/fork-secret-scan.sh\n", scan_step(w)["run"])),
     "the scan step copying the checkout's script": lambda w: scan_step(w).__setitem__(
@@ -4504,10 +4494,10 @@ QUIET_REFUSED = {
         jobs, "kit_tests", lambda lines: lines + ["!/.github/scripts/"]),
     "the lint checkout that drops the shim": lambda jobs: sparse_edit(
         jobs, "lint", lambda lines: lines + ["!/.github/scripts/fork-ci-unittest.py"]),
-    "a kit shard matrix with another key": lambda jobs: jobs["kit_tests"]["strategy"]["matrix"].__setitem__(
-        "os", ["a", "b"]),
-    "a fourth kit shard RECORD_JOBS does not know": lambda jobs: jobs["kit_tests"]["strategy"]["matrix"]["shard"]
-        .append(4),
+    "a kit matrix with another key": lambda jobs: jobs["kit_tests"].__setitem__(
+        "strategy", {"matrix": {"os": ["a", "b"]}}),
+    "kit shards RECORD_JOBS does not know": lambda jobs: jobs["kit_tests"].__setitem__(
+        "strategy", {"matrix": {"shard": [1, 2]}}),
     # and fork-ci-result not checking them.
     "fork_ci_result without the records download": lambda jobs: jobs["fork_ci_result"]["steps"].remove(
         result_step(jobs, "Download the fork test records")),
@@ -5417,7 +5407,7 @@ for label, change in {
     check(f"policies: {label} fails", *policy_mutant(lambda p, w, t: None, {**POLICY_LIMITS, **change}))
 
 # --- windows -------------------------------------------------------------------------------------
-# fork-windows-tests.yml: a nightly report of upstream's windows-tests.yml on GitHub-hosted Windows. Its own `drift`
+# fork-windows-tests.yml: a report (by hand) of upstream's windows-tests.yml on GitHub-hosted Windows. Its own `drift`
 # job follows upstream's file (fork-tests-drift.cjs --windows); this contract reads only fork files, so an upstream
 # change or removal of windows-tests.yml never turns Fork tests (the merge path and the release) red.
 WINDOWS_FILE = "fork-windows-tests.yml"
@@ -5429,8 +5419,8 @@ WINDOWS_DRIFT = "node .github/scripts/fork-tests-drift.cjs --windows"
 
 def windows_problems(wf, recorded, tests_wf, tests_text, tests_record):
     problems = []
-    if triggers(wf) != {"schedule", "workflow_dispatch"}:
-        problems.append(f"{WINDOWS_FILE}: triggers are not exactly schedule and workflow_dispatch")
+    if triggers(wf) != {"workflow_dispatch"}:
+        problems.append(f"{WINDOWS_FILE}: triggers are not exactly workflow_dispatch (by hand only since #1858)")
     if wf.get("permissions") != {"contents": "read"}:
         problems.append(f"{WINDOWS_FILE}: permissions are not exactly contents: read")
     if (wf.get("concurrency") or {}).get("cancel-in-progress") is not True:
@@ -5475,7 +5465,7 @@ windows_inputs = (
     json.loads((root / ".github/fork-tests-upstream.json").read_text()),
 )
 problems = windows_problems(*windows_inputs)
-check("windows: fork-windows-tests.yml runs nightly and by hand only, cancels an older run, keeps the recorded "
+check("windows: fork-windows-tests.yml runs by hand only, cancels an older run, keeps the recorded "
       "upstream steps and 45-minute limit on hosted Windows, runs its own drift check; Fork tests never read "
       "windows-tests.yml", not problems, "; ".join(problems))
 for label, mutate in {

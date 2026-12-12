@@ -57,11 +57,11 @@ name: Fork tests
 #   fork lines in upstream files on that merge commit, and fork_checks_ran
 #   judges it as that pull request's run (fork-checks-ran.py).
 #   Test: fork-contracts.test.py (head-run).
+# No push trigger since the fork CI cleanup (#1858, owner 12-12): a push to main runs nothing here; Fork tests daily
+# (fork-tests-daily.yml) runs the full suite on main once a day and saves the caches. The `already` step below and the
+# push conditions stay for a push run started by hand or a later return of the trigger.
 on:
   pull_request:
-  push:
-    branches:
-      - main
   workflow_call:
     inputs:
       ref:
@@ -219,26 +219,21 @@ jobs:
         if: inputs.ref == '' && github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch
         run: node .github/scripts/fork-owned-paths.cjs >> "$GITHUB_OUTPUT"
 
-      # ci-changes.cjs runs the macOS lint when upstream's ci.yml changes; the
-      # fork's copy of it counts the same. Starts from the fork_only step's answer when it gave one.
+      # The macOS lint (a macOS runner, the dearest kind) runs only when the detector says native mobile source changed;
+      # a change to this workflow no longer starts it (fork CI cleanup, #1858). Starts from the fork_only step's answer.
       - name: Fork workflow changes run the macOS lint
         id: fork
         if: inputs.ref == ''
         env:
           DETECTED: ${{ steps.fork_only.outputs.mobile_native || steps.detect.outputs.mobile_native }}
-        run: |
-          value="$DETECTED"
-          if grep -qxE '\.github/workflows/fork-tests\.yml' "$RUNNER_TEMP/changed-paths" 2>/dev/null; then
-            value=true
-          fi
-          echo "mobile_native=$value" >> "$GITHUB_OUTPUT"
+        run: echo "mobile_native=$DETECTED" >> "$GITHUB_OUTPUT"
 
       # Which fork tooling tests this run runs (#1390 tier 1; .github/scripts/fork-tooling-select.py). A pull request
       # into the default branch runs only the ones its change can affect, by the declared map
       # .github/fork-test-select.json; everything else runs every one, and so does a pull request that changes a CI
       # file, the map, a ledger or shared code, or a path only the whole-tree (`**`) tests read that a tooling-only
       # job checks out (its sparse checkout below: why this job checks out this workflow), has fork:merge-ready when
-      # the run starts (adding the label starts no run: the merge conveyor starts its own full head run), has auto-merge
+      # the run starts (adding the label starts no run), has auto-merge
       # on when the run starts (GitHub keeps it on after a push and merges on this run's green), or when the
       # repository variable FORK_CI_TOOLING_SELECT is `off`. A tooling test the map does not name runs on every pull
       # request. Never fails: any error means every test. Release runs skip it (every test).
@@ -560,7 +555,7 @@ jobs:
     steps:
       # scripts/: some tests are run by a script there (.github/fork-ci-tests.txt).
       # fork-ci/: the composite actions and their tests. fork-kit/: host kits and their tests.
-      # docs/fork/: the fork's pages whose commands and links a test runs (fork-gate-trust-docs.test.py).
+      # docs/fork/: the fork's pages, which some tests read.
       # .t3code/issues.json: the fork's own issues config, whose labels section the labels kit's test loads.
       # apps/, packages/: only the T3 source files the kits' contract tests pin
       # (fork-kit/golive/tests/contract.test.py; UsagePacingGate.ts: the effort option ids and
@@ -853,15 +848,12 @@ jobs:
   # a warning with the one to write). One job of them reached 8 to 9 minutes of its 10. More shards:
   # add a number here; nothing else names them.
   kit_tests:
-    name: Fork kit tests ${{ matrix.shard }}
+    name: Fork kit tests
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.kit_tests != 'false' && !needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
+    # One job, no shards, since the fork CI cleanup (#1858): the three shards each paid setup for a few minutes of tests.
+    timeout-minutes: 20
     steps:
       # The same files as in `workflows` (its comment says why each); the kits' tests read some.
       - name: Checkout
@@ -931,11 +923,9 @@ jobs:
             /packages/ssh/src/tunnel.ts
           sparse-checkout-cone-mode: false
 
-      # This shard's share of the tests under fork-kit, checked against .github/fork-ci-tests.txt
-      # as in `workflows`.
+      # The tests under fork-kit, checked against .github/fork-ci-tests.txt as in `workflows`.
       - name: Fork kit tests
         env:
-          FORK_CI_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
           FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}
         run: node .github/scripts/fork-ci-tests.cjs fork-kit/
@@ -1099,36 +1089,45 @@ jobs:
 
       # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
       # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
+      # A fork-only pull request (`changes`, step fork_only) skips the app checks below up to `vp check`: none of
+      # them reads a fork-owned path (the step above checks that).
       - name: Cache Electron download
         id: electron_cache
+        if: needs.changes.outputs.fork_only != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/electron
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/.pnpm/electron@*/node_modules/electron/package.json') }}
 
       - name: Ensure Electron runtime is installed
+        if: needs.changes.outputs.fork_only != 'true'
         run: vp run --filter @t3tools/desktop ensure:electron
 
       - name: Save Electron download
-        if: steps.electron_cache.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        if: needs.changes.outputs.fork_only != 'true' && steps.electron_cache.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/electron
           key: ${{ steps.electron_cache.outputs.cache-primary-key }}
 
       - name: Check unused code
+        if: needs.changes.outputs.fork_only != 'true'
         run: vp run knip:check
 
       - name: Check generated GitHub GraphQL operations
+        if: needs.changes.outputs.fork_only != 'true'
         run: vp run --filter @t3tools/source-control-github generate --check
 
       - name: Check generated Expo GraphQL operations
+        if: needs.changes.outputs.fork_only != 'true'
         run: vp run --filter t3 generate --check
 
       - name: Check generated Linear GraphQL operations
+        if: needs.changes.outputs.fork_only != 'true'
         run: vp run --filter @t3tools/issue-tracker-linear generate --check
 
       - name: Check i18n catalogs
+        if: needs.changes.outputs.fork_only != 'true'
         run: vp run i18n:check
 
       - name: Check
@@ -1444,16 +1443,21 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        # One shard since the fork CI cleanup (owner 12-12: compute over wall time): each shard paid
+        # its own setup (dependencies, Electron, apt) for about five minutes of tests.
+        # .github/fork-fleet.json's test shards must match.
+        shard: [1]
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.changes.outputs.sha }}
+          # The merge commit's first parent, for --changed on a pull request (the Test step).
+          fetch-depth: 2
           sparse-checkout: |
             /*
             !/.repos/
@@ -1588,6 +1592,9 @@ jobs:
           WHOLE: ${{ steps.shard.outputs.whole }}
           SPLIT: ${{ steps.shard.outputs.split }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          # A pull request runs only the test files its change can reach (vitest --changed against the merge commit's
+          # first parent; a changed package.json or vitest/vite config runs them all). Others run every file.
+          CHANGED: ${{ github.event_name == 'pull_request' && inputs.ref == '' && '--changed=HEAD^1 --passWithNoTests' || '' }}
           T3CODE_CLIENT_WIRE_BENCHMARK_REPORT_PATH: ${{ runner.temp }}/t3code-client-wire-benchmark.md
           T3CODE_CLIENT_WIRE_BENCHMARK_RESULT_PATH: ${{ runner.temp }}/client-wire-benchmark.json
         run: |
@@ -1609,7 +1616,7 @@ jobs:
           for dir in $SPLIT; do
             echo "::group::$dir slice $SHARD"
             script=$(jq -r .scripts.test "$dir/package.json")
-            (cd "$dir" && eval "$script --shard=$SHARD") 2>&1 | ascii || status=1
+            (cd "$dir" && eval "$script --shard=$SHARD $CHANGED") 2>&1 | ascii || status=1
             echo "::endgroup::"
           done
           exit "$status"
@@ -1669,19 +1676,20 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test_web != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # Three shards, not upstream's two: with a garbage collection after every file (below) one
-        # shard of two took up to 7 minutes; three keep each near the time of two without it.
-        # .github/fork-fleet.json's test_web shards must match.
-        shard: [1, 2, 3]
+        # One shard since the fork CI cleanup (owner 12-12: compute over wall time; about 13 minutes
+        # for the full suite). .github/fork-fleet.json's test_web shards must match.
+        shard: [1]
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.changes.outputs.sha }}
+          # The merge commit's first parent, for --changed on a pull request (the Test step).
+          fetch-depth: 2
           sparse-checkout: |
             /*
             !/.repos/
@@ -1759,9 +1767,11 @@ jobs:
       - name: Test
         env:
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          # As the Test job: a pull request runs only the files its change can reach.
+          CHANGED: ${{ github.event_name == 'pull_request' && inputs.ref == '' && '--changed=HEAD^1 --passWithNoTests' || '' }}
           VITEST_CHROMIUM_GC_DISK_THRESHOLD_GB: "1000000"
         working-directory: apps/web
-        run: eval "$(jq -r .scripts.test package.json) --shard=$SHARD"
+        run: eval "$(jq -r .scripts.test package.json) --shard=$SHARD $CHANGED"
 
       # A push to main or Fork tests daily saves (as the test job's step says).
       - name: Save Vitest module cache
@@ -1791,13 +1801,15 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test_server != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         # Fork: 6, not upstream's 8. Balanced by measured seconds (the Test step) each runs ~240 s of tests,
         # under the Test jobs, and two fewer runners pay the ~70 s setup (fork issue 1090).
-        shard: [1, 2, 3, 4, 5, 6]
+        # One shard since the fork CI cleanup (owner 12-12): the six each paid setup for about a minute of
+        # tests; test:cached skips files whose inputs a cached run already passed.
+        shard: [1]
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -2143,7 +2155,7 @@ jobs:
           # The commit every job's checkout tests: a release run's resolved one, else the run's own.
           SHA: ${{ needs.changes.outputs.sha || github.sha }}
           # Each job that runs listed fork tests, with its number of legs (fork-contracts.test.py keeps it so).
-          RECORD_JOBS: '{"workflows": 1, "action_tests": 1, "kit_tests": 3, "kit_root_tests": 1, "lint": 1}'
+          RECORD_JOBS: '{"workflows": 1, "action_tests": 1, "kit_tests": 1, "kit_root_tests": 1, "lint": 1}'
           # The tooling tests this run ran (`all`, or a pull request's affected ones: the `tooling` step of `changes`,
           # #1390), and each job's result: a job that ran only tooling tests skips when its gate says it has none.
           TOOLING: ${{ needs.changes.outputs.tooling }}
@@ -2323,6 +2335,7 @@ jobs:
         if: >-
           needs.test.result == 'success' &&
           needs.changes.outputs.test != 'false' &&
+          (github.event_name != 'pull_request' || inputs.ref != '') &&
           (needs.changes.outputs.test_packages == '' || contains(needs.changes.outputs.test_packages, '@t3tools/client-runtime'))
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
