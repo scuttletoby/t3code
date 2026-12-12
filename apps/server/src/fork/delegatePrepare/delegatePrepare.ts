@@ -222,9 +222,17 @@ const gitPaths = (cwd: string, args: ReadonlyArray<string>): Array<string> => {
 const lastLines = (text: string): string =>
   text.trimEnd().split("\n").slice(-TAIL_LINES).join("\n");
 
-/** POSIX shell quoting, for the `{files}` list. */
-export const shellQuote = (value: string): string =>
-  /^[\w./@%+=:,-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+// oxlint-disable-next-line t3code/no-global-process-runtime -- A plain node script, no Effect runtime.
+const WINDOWS = NodeOS.platform() === "win32";
+
+/**
+ * Quoting for the shell the commands run in, for the `{files}` list: `sh`, or `cmd.exe` on Windows,
+ * which knows only double quotes (no file name there holds one).
+ */
+export const shellQuote = (value: string, windows = WINDOWS): string => {
+  if (/^[\w./@%+=:,-]+$/.test(value)) return value;
+  return windows ? `"${value}"` : `'${value.replaceAll("'", "'\\''")}'`;
+};
 
 /** A touched file as the baseline command gets it: never read as an option (`-x` -> `./-x`). */
 const fileArgument = (path: string) => shellQuote(path.startsWith("-") ? `./${path}` : path);
@@ -239,9 +247,9 @@ const isAlive = (pid: number) => {
 };
 
 /**
- * Runs one shell command in its own process group (POSIX), so a timeout or a stopped prepare
- * stops what it started. Output goes to `log` as it comes; its tail is kept. `track` gets the
- * group's stop function while the command runs.
+ * Runs one shell command in its own process group (on Windows: process tree), so a timeout or a
+ * stopped prepare stops what it started. Output goes to `log` as it comes; its tail is kept.
+ * `track` gets the group's stop function while the command runs.
  */
 function runCommand(
   command: string,
@@ -250,8 +258,6 @@ function runCommand(
   log: (text: string) => void,
   track: (stop: (() => void) | null) => void,
 ): Promise<CommandRun> {
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- A plain node script, no Effect runtime.
-  const windows = NodeOS.platform() === "win32";
   return new Promise((resolve) => {
     let kept = "";
     let timedOut = false;
@@ -266,13 +272,22 @@ function runCommand(
       cwd,
       shell: true,
       stdio: ["ignore", "pipe", "pipe"],
-      detached: !windows,
+      detached: !WINDOWS,
     });
     const stop = () => {
       if (child.pid === undefined) return;
       try {
-        if (windows) child.kill("SIGKILL");
-        else process.kill(-child.pid, "SIGKILL");
+        if (WINDOWS) {
+          // Once it has exited its id may be another program's.
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          // Killing cmd.exe alone leaves what it started running: /T ends those too.
+          const system = NodePath.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+          NodeChildProcess.spawnSync(
+            NodePath.join(system, "taskkill.exe"),
+            ["/pid", String(child.pid), "/T", "/F"],
+            { stdio: "ignore", windowsHide: true },
+          );
+        } else process.kill(-child.pid, "SIGKILL");
       } catch {
         // Already gone.
       }
@@ -745,12 +760,12 @@ function touchedFiles(top: string, base: string, extra: ReadonlyArray<string>): 
   const changed = resolves(top, base)
     ? gitPaths(top, ["diff", "--name-only", "-z", "--no-renames", `${base}...HEAD`])
     : [];
-  const asked = extra.map((path) => NodePath.relative(top, NodePath.resolve(top, path)));
+  // As git names them, so that a file both asked for and changed is one, also on Windows.
+  const asked = extra.map((path) =>
+    NodePath.relative(top, NodePath.resolve(top, path)).replaceAll(NodePath.sep, "/"),
+  );
   const inside = (path: string) =>
-    path.length > 0 &&
-    path !== ".." &&
-    !path.startsWith(`..${NodePath.sep}`) &&
-    !NodePath.isAbsolute(path);
+    path.length > 0 && path !== ".." && !path.startsWith("../") && !NodePath.isAbsolute(path);
   return [...new Set([...changed, ...asked])]
     .filter((path) => inside(path) && NodeFS.existsSync(NodePath.join(top, path)))
     .sort();
