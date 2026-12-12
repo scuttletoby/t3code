@@ -139,39 +139,89 @@ class Scan(unittest.TestCase):
         self.assertEqual(self.state()['units']['user:records-sync.service']['failedAt'],
                          'Mon 2027-01-11 05:00:00 UTC')
 
-    def test_a_reminder_every_six_hours_while_it_stays_failed(self):
+    def test_a_reminder_every_24_hours_while_it_stays_failed(self):
         self.w.fail('records-sync.service')
         self.assertEqual(self.scan(), 0)
-        self.w.t += 6 * HOUR
+        self.w.t += 23 * HOUR
+        self.assertEqual(self.scan(), 0)
+        self.assertEqual(len(self.w.api.sent), 1)
+        self.w.t += 1 * HOUR
         self.assertEqual(self.scan(), 0)
         self.w.t += 1 * HOUR
         self.assertEqual(self.scan(), 0)
         self.assertEqual(len(self.w.api.sent), 2)
         self.assertIn('records-sync.service STILL FAILED (exit-code, exit status 1), failing since', self.texts()[1])
-        self.assertIn('(6 h 0 min)', self.texts()[1])
-        self.w.t += 5 * HOUR
+        self.assertIn('(24 h 0 min)', self.texts()[1])
+        self.w.t += 23 * HOUR
         self.assertEqual(self.scan(), 0)
         self.assertEqual(len(self.w.api.sent), 3)
         self.assertEqual(self.state()['units']['user:records-sync.service']['alerts'], 3)
 
-    def test_a_recovered_unit_gets_one_line_and_a_new_failure_is_a_new_streak(self):
+    def test_a_recovery_alone_is_journal_only_and_goes_along_with_another_units_failure(self):
         self.w.fail('records-sync.service')
         self.scan()
         self.w.t += 2 * HOUR
         self.w.heal('records-sync.service')
         self.assertEqual(self.scan(), 0)
-        self.assertEqual(len(self.w.api.sent), 2)
-        self.assertIn('[unit-watch] box-a: units recovered.', self.texts()[1])
-        self.assertIn('user unit records-sync.service recovered: no longer failed', self.texts()[1])
-        self.assertIn('2 h 0 min', self.texts()[1])
-        self.assertEqual(self.state()['units'], {})
-        self.scan()
-        self.assertEqual(len(self.w.api.sent), 2)                          # green stays quiet
+        self.assertEqual(len(self.w.api.sent), 1)
+        self.assertIn('user unit records-sync.service recovered: no longer failed', '\n'.join(self.out))
+        self.assertIn('2 h 0 min', '\n'.join(self.out))
+        self.assertEqual((self.state()['units'], self.state()['outbox']), ({}, []))
         self.w.t += 60
-        self.w.fail('records-sync.service')
+        self.w.fail('records-sync.service')                                # a new streak: a new alert
+        self.scan()
+        self.assertEqual(len(self.w.api.sent), 2)
+        self.assertIn('FAILED', self.texts()[1])
+        self.w.t += 60
+        self.w.heal('records-sync.service')
+        self.w.fail('other.service')
         self.scan()
         self.assertEqual(len(self.w.api.sent), 3)
-        self.assertIn('FAILED', self.texts()[2])
+        self.assertIn('other.service FAILED', self.texts()[2])
+        self.assertIn('user unit records-sync.service recovered', self.texts()[2])
+
+    def test_the_fold_drops_a_unit_that_failed_and_recovered_while_t3_was_down(self):
+        self.w.api.mode = 'down'
+        self.w.fail('first.service')                                       # the oldest message: T3 was asked once
+        self.scan()
+        self.w.t += 120
+        self.w.fail('blip.service')
+        self.scan()
+        self.w.t += 120
+        self.w.heal('blip.service')
+        self.w.fail('later.service')
+        self.scan()
+        self.assertEqual([e[:2] for e in self.state()['outbox'][1]['events']], [['failed', 'user:later.service']])
+        self.w.api.mode = 'up'
+        self.assertEqual(self.scan(), 0)
+        self.assertEqual(len(self.texts()), 2)
+        self.assertNotIn('blip.service', '\n'.join(self.texts()))
+        # failed, recovered and failed again: still failed, so it is named
+        ev = lambda kind: [kind, 'user:a.service', {}, {'since': 1.0}]
+        self.assertEqual(cli._merge([ev('failed'), ev('recovered'), ev('failed')]), [ev('failed')])
+
+    def test_a_queued_failure_never_sent_is_dropped_once_its_unit_ended_well(self):
+        self.w.api.mode = 'down'
+        self.w.fail('first.service')
+        self.scan()
+        self.w.t += 120
+        self.w.fail('a.service')
+        self.w.fail('b.service')
+        self.scan()
+        self.w.t += 120
+        self.w.heal('a.service')
+        self.scan()                                                        # written again without a
+        self.assertEqual([e[1] for e in self.state()['outbox'][1]['events']], ['user:b.service'])
+        self.assertNotIn('a.service', self.state()['outbox'][1]['text'])
+        self.w.start('b.service')                                          # running again is not ended well
+        self.scan()
+        self.assertEqual(len(self.state()['outbox']), 2)
+        self.w.heal('b.service')
+        self.w.heal('first.service')
+        self.w.api.mode = 'up'
+        self.assertEqual(self.scan(), 0)
+        self.assertEqual(len(self.texts()), 1)                             # the one T3 may have taken is sent again
+        self.assertIn('first.service FAILED', self.texts()[0])
 
     def test_a_one_off_failure_is_held_and_only_one_that_fails_again_or_stays_failed_is_alerted(self):
         # a unit failed once while updates restarted the resolver, and its next run ended well: journal only
@@ -238,8 +288,8 @@ class Scan(unittest.TestCase):
         self.w.ok_runs['mirror.service'] = [self.w.t]
         self.w.heal('mirror.service')
         self.scan(holdMinutes=15)
-        self.assertEqual(len(self.texts()), 2)
-        self.assertIn('recovered', self.texts()[1])
+        self.assertEqual((len(self.texts()), self.state()['units']), (1, {}))
+        self.assertIn('mirror.service recovered', '\n'.join(self.out))
 
     def test_a_unit_running_again_until_the_hold_is_over_is_alerted(self):
         self.w.fail('slow.service', at='Thu 2026-12-10 06:00:00 UTC')
@@ -373,8 +423,8 @@ class Scan(unittest.TestCase):
         for i in range(40):
             self.assertRegex(text, rf'\bjob-{i:02}\.service\b')
         self.assertEqual(len(self.state()['units']), 40)
-        # six hours on, twenty more fail: the new ones come first, and every reminder still names its unit
-        self.w.t += 6 * HOUR
+        # a day on, twenty more fail: the new ones come first, and every reminder still names its unit
+        self.w.t += 24 * HOUR
         for i in range(40, 60):
             self.w.fail(f'job-{i:02}.service')
         self.assertEqual(self.scan(), 0)
