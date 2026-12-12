@@ -29,5 +29,11 @@ as "Unknown thread" with its id, and can still be removed). **Add thread** offer
 threads that have no rule, newest first, without sub-agents, side chats, workflow steps or
 archived threads; pick **Pin to its account** or **Pause instead of moving** and **Save rule**.
 **Remove** gives the thread back to the order. Each save writes that one thread's entry, so two
-people saving rules for different threads keep both. A pick from the thread's own menu is a later
-part.
+people saving rules for different threads keep both.
+
+Or from the thread itself: its menu (in the sidebar, or on the thread's title) has **Account rule**
+with **Follow the order**, **Pin to its account** and **Pause instead of moving**, the thread's rule
+checked. A pick saves that one thread's entry as the Settings list does (**Follow the order** removes
+it). The entry shows for the threads the list offers, and for an archived thread only while it has
+a rule. When the server already keeps 500 rules, Pin and Pause are greyed out for a thread without
+one.

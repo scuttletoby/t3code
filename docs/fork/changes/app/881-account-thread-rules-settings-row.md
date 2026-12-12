@@ -1,5 +1,5 @@
-- Change: Settings → Fork → Plan usage pacing has a "Per-thread account rules" row: it lists the pinned and paused threads, changes or removes a rule, and adds one for a thread of the server that has none. Each save writes that one thread's entry.
+- Change: Settings → Fork → Plan usage pacing has a "Per-thread account rules" row: it lists the pinned and paused threads, changes or removes a rule, and adds one for a thread of the server that has none. Each save writes that one thread's entry. Each thread's own menu has "Account rule" too, the thread's rule checked.
 - Why: The person sets which threads stay on their account without editing `settings.json`.
 - Setting: `server.accountThreadRules`
 - Default: off (no rules: every thread follows the order)
-- PR: [#1444](https://github.com/scuttletoby/t3code/pull/1444)
+- PR: [#1444](https://github.com/scuttletoby/t3code/pull/1444), [#1897](https://github.com/scuttletoby/t3code/pull/1897)
