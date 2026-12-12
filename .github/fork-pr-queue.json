@@ -60,6 +60,21 @@
         "paths": ["apps/server/src/fork/childPromptAnswer.ts"],
         "lenses": ["code", "merge-path", "state"]
       },
+      {
+        "name": "tests-and-docs",
+        "weight": "light",
+        "paths": [
+          "**/*.test.*",
+          "**/*.spec.*",
+          "**/test/**",
+          "**/tests/**",
+          "**/__tests__/**",
+          "fork-kit/**/test*",
+          "**/*.md",
+          "docs/**"
+        ],
+        "lenses": []
+      },
       { "name": "code", "weight": "normal", "paths": ["**"], "lenses": ["code"] }
     ],
     "lenses": {

@@ -207,10 +207,9 @@ separate seam announcement on `packages/contracts/src/settings.ts`).
 A pull request is judged by main's list, so a change that adds a line to an upstream file and its
 seam entry together is refused. It takes two pull requests, each green:
 
-1. **Announce** (list only, reviewed by the code lens: the list falls to the
-   `code` rule of [`.github/fork-pr-queue.json`](../../.github/fork-pr-queue.json), as the review
-   policy has it for a list-only change; a change that also touches a `gate` path needs the
-   merge-path and state lenses too): add the lines under `announced` in the file's entry,
+1. **Announce** (entry files only: no lens, by the `tests-and-docs` rule of
+   [`.github/fork-pr-queue.json`](../../.github/fork-pr-queue.json); a change that also touches a
+   `gate` path needs the merge-path and state lenses): add the lines under `announced` in the file's entry,
    `docs/fork/seams/<upstream path>.json` ([seams/](seams/README.md)), with the day:
    `{"since": "YYYY-MM-DD", "added": [lines]}`. Set `since` to the day this pull request merges
    (refresh it if the reviews took days): its run warns when the announcement it adds would be

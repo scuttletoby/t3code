@@ -12,7 +12,8 @@ map: `why`, `added` and, while lines wait to be added, `announced`. The rest of 
 One file per entry, so two pull requests that announce or add lines in different upstream files never
 edit the same lines ([#1390](https://github.com/scuttletoby/t3code/issues/1390)). The folder is here,
 not under `.github`, because a path under `.github/<folder>/` is a gate path
-(`.github/fork-pr-queue.json`), and a seam entry is reviewed like the list was: by the code lens.
+(`.github/fork-pr-queue.json`). An entry changed alone needs no lens, like all of `docs/`; with the
+upstream file it names it needs that file's lens.
 
 Only entry files (`*.json`) and this page belong here. The check refuses any other file, an entry that
 is not JSON or holds a key twice, and a `files` map in `.github/fork-seams.json` next to entry files.
