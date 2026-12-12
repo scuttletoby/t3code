@@ -20,6 +20,7 @@ import {
 
 import * as DateTime from "effect/DateTime";
 
+import { forkAccountOrderSelection } from "./fork/accountOrderSelection.ts"; // Fork (account order)
 import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
 
 const MINUTE = 60_000;
@@ -160,6 +161,8 @@ export function resolveNewThreadModelSelection(input: {
 }) {
   const selection = input.explicitSelection ?? input.defaultSelection;
   const unchanged = { selection, fallback: null };
+  const forkOrdered = forkAccountOrderSelection(input, providerAccountIdentity); // Fork (account order)
+  if (forkOrdered !== null) return forkOrdered; // Fork (account order)
   if (input.explicitSelection || !selection || !input.fallbackSelection) return unchanged;
   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
   const window = exhaustedUsageWindow(provider, input.now, selection.model);
