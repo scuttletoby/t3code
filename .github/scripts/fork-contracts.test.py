@@ -2524,7 +2524,7 @@ def failed_read_time_case(code):
     n = next(e2e_runs)
     s = sweep_lookup(sweep_clone(f"failedtime{n}"), budget_heads, f"failedtime{n}", "SECONDS=100000\n" + code,
                      sweep_temp(f"failedtime{n}"), RECORD_READ="failed", **budget_env)
-    return (s.r.returncode == 2 and "passed 20 minutes" in s.r.stderr and "actions/runs" not in s.calls
+    return (s.r.returncode == 2 and "passed 100 minutes" in s.r.stderr and "actions/runs" not in s.calls
             and s.record is None and s.output == ""), [s]
 
 
@@ -2556,7 +2556,7 @@ def unserved_case(code):
             and s.record == RECORD_HEAD + f"{late_tip} scanned\n" and s.output == "record=written\n"), [s]
 
 
-# #703: a time limit inside the lookups, well before the job's: past 20 minutes of the step, the
+# #703: a time limit inside the lookups, well before the job's: past 100 minutes of the step, the
 # lookups stop and the record keeps what they proved. The clock is set ahead (SECONDS) for the first
 # case; the second stops after the first tip's lookups (the limit's test swapped for "a tip's runs
 # were listed already").
@@ -2564,7 +2564,7 @@ def time_limit_case(code):
     n = next(e2e_runs)
     s = sweep_lookup(sweep_clone(f"late{n}"), budget_heads, f"late{n}", "SECONDS=100000\n" + code,
                      sweep_temp(f"late{n}", RECORD_HEAD + f"{budget_tips[2]} scanned\n"), **budget_env)
-    return (s.r.returncode == 2 and "passed 20 minutes" in s.r.stderr and "actions/runs" not in s.calls
+    return (s.r.returncode == 2 and "passed 100 minutes" in s.r.stderr and "actions/runs" not in s.calls
             and RERUN_ADVICE in s.r.stderr
             and s.record == RECORD_HEAD + f"{budget_tips[2]} scanned\n" and s.output == "record=written\n"), [s]
 
@@ -2574,14 +2574,14 @@ def time_limit_midway_case(code):
     code = code.replace("((SECONDS > 6000))", '(($(grep -c head_sha= "$GH_LOG") >= 1))')
     s = sweep_lookup(sweep_clone(f"midway{n}"), budget_heads, f"midway{n}", code, sweep_temp(f"midway{n}"),
                      **budget_env)
-    return (s.r.returncode == 2 and "passed 20 minutes" in s.r.stderr and s.calls.count("actions/runs") == 2
+    return (s.r.returncode == 2 and "passed 100 minutes" in s.r.stderr and s.calls.count("actions/runs") == 2
             and s.record == RECORD_HEAD + f"{budget_tips[0]} scanned\n" and s.output == "record=written\n"), [s]
 
 
 # #950: what each half-way stop (the time limit, a failed runs lookup, a failed jobs lookup) tells to do,
 # in its own error line: a run that is not a reset run may be re-run ("Re-run failed jobs") or followed by a
 # new run; a reset run only by a new run, and no "Re-run" is named at all. Each keeps its partial record.
-STOPS = {"time": ("SECONDS=100000\n", {}, "passed 20 minutes"),
+STOPS = {"time": ("SECONDS=100000\n", {}, "passed 100 minutes"),
          "runs": ("", {"FAKE_RUNS_FAIL": "1"}, "cannot list the runs of deleted tip"),
          "jobs": ("", {"FAKE_BUDGET": "3"}, "cannot list the jobs of run")}
 
@@ -2626,7 +2626,7 @@ E2E_CASES = {
               "record replaced", reset_case),
     "unserved": ("(#703): a recorded tip GitHub showed at first and deleted meanwhile comes last in the list, after a "
                  "new deleted tip whose lookup fails: still kept by the partial record", unserved_case),
-    "timelimit": ("(#703): the step is past 20 minutes at the first lookup: the lookups stop, the job fails, the "
+    "timelimit": ("(#703): the step is past 100 minutes at the first lookup: the lookups stop, the job fails, the "
                   "recorded tip kept", time_limit_case),
     "midway": ("(#703): the time limit reached after the first tip's lookups: it is kept, the rest not looked up",
                time_limit_midway_case),
@@ -5456,8 +5456,8 @@ check("policies: a crash in the check on the real files is a named problem, not 
       len(crash) == 1 and crash[0].startswith("the policy check crashed: AttributeError"), repr(crash))
 # The script's limits, as if it changed them: the budget must still fit (#433 fix round 1, nit of both lenses).
 for label, change in {
-    "git calls that outlast the job": {"GIT_TIMEOUT": 300},
-    "more git calls than the budget holds": {"GIT_CALLS": 20},
+    "git calls that outlast the job": {"GIT_TIMEOUT": 1500},
+    "more git calls than the budget holds": {"GIT_CALLS": 80},
     "a slower last poll than the budget holds": {"API_TIMEOUT": 200},
 }.items():
     check(f"policies: {label} fails", *policy_mutant(lambda p, w, t: None, {**POLICY_LIMITS, **change}))

@@ -595,6 +595,7 @@ class QueueTests(unittest.TestCase):
 
     def test_without_a_limit_a_wait_ends_only_by_a_free_answer_or_a_stuck_lock(self):
         hq, start = self.hq(), self.clock.t                     # #1891: two hours of "busy" refused the job before
+        self.clock.start = math.inf                             # this wait is longer than the clock's own stop
         hq.capacity_wait(lambda: (self.clock.t - start > 5 * 3600, 'busy'), math.inf, 60, out=self.lines.append,
                          monotonic=self.clock.monotonic, sleep=self.clock.sleep, lock=self.q)
         self.q.drop()
@@ -1790,7 +1791,7 @@ MUTATIONS = {
     'the queue folder is checked': ('or st.st_mode & 0o022:', 'or False:',
                                     'test_a_queue_folder_others_can_change_is_refused'),
     # #866: two plain waiters are admitted one at a time
-    'a plain ask is made under the queue lock': ('                    lock.take(start + max(limit, LOCK_MIN))\n',
+    'a plain ask is made under the queue lock': ('                    lock.take(max(min(start + limit, monotonic() + LOCK_STUCK), start + LOCK_MIN))\n',
                                                  '                    pass\n',
                                                  'test_a_job_without_kind_asks_under_the_queue_lock_and_keeps_it_once_free'),
     'a free plain ask keeps the queue lock': ('                held = True\n', '                pass\n',
@@ -1800,7 +1801,7 @@ MUTATIONS = {
                                               '            if waited >= limit:',
                                               'test_a_job_without_kind_asks_under_the_queue_lock_and_keeps_it_once_free'),
     'a plain waiter tries the lock LOCK_MIN even with --wait 0': (
-        'start + max(limit, LOCK_MIN)', 'start + limit',
+        'max(min(start + limit, monotonic() + LOCK_STUCK), start + LOCK_MIN)', 'start + limit',
         'test_a_queue_lock_that_stays_taken_gives_up_on_time_without_asking'),
 }
 
