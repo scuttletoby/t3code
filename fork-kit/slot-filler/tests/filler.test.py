@@ -1602,6 +1602,19 @@ class Quiet(Base):
 
 
 class BrokenQueueFiles(Base):
+    def test_a_cancelled_id_left_in_the_queue_is_moved_not_started(self):
+        path = self.item('gone')
+        self.item('kept')
+        cancelled = os.path.join(self.tmp, 'cancelled', 'gone.json')
+        os.makedirs(os.path.dirname(cancelled))
+        shutil.copy(path, cancelled)
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['kept'])
+        self.assertFalse(os.path.exists(path))
+        self.assertTrue(os.path.exists(cancelled))
+        self.assertEqual(sum('not starting gone: it was cancelled' in x for x in self.log_lines()), 1)
+
     def test_empty_broken_and_incomplete_files_are_refused_and_kept(self):
         self.cfg['machines']['north']['maxAgents'] = 0
         self.cfg['machines']['local']['maxAgents'] = 1
@@ -3128,6 +3141,21 @@ class Autostep(Base):
         self.assertEqual(self.started_ids(), [])
         self.assertEqual(len(said()), 1, self.log_lines())
 
+    def test_a_malformed_item_is_skipped_by_the_in_thread_check_with_a_line_and_the_rest_are_read(self):
+        """The item check refuses `"machines": 5`; one that gets past it all the same (a field the check does not
+        know yet) costs its own line, never the sweep: the next item is read as before."""
+        self.cfg['autostep']['repository'] = 'example/lib'
+        mark = {'pr': 7, 'head': HEAD, 'key': 'lens'}
+        bad = {'id': 'auto-bad', 'autostep': mark, 'repo': 'example/lib', 'machines': 5}
+        good = {'id': 'auto-good', 'autostep': mark, 'repo': 'example/lib'}
+        f = sf.Filler(self.cfg, self.w)
+        f.warn_in_thread([(bad, 0, 'item/auto-bad.json', None, False), (good, 0, 'item/auto-good.json', None, False)])
+        lines = self.log_lines()
+        self.assertEqual(len([ln for ln in lines if 'in-thread check skipped item/auto-bad.json' in ln]), 1, lines)
+        self.assertTrue(any('TypeError' in ln for ln in lines), lines)
+        self.assertEqual(len([ln for ln in lines if 'autostep: local starts none of the example/lib items' in ln]),
+                         1, lines)
+
     def test_an_item_of_another_repository_a_linked_machine_takes_says_nothing_of_the_in_thread_one(self):
         """local refuses it by its parent, but north has a project for example/lib and takes it in the same pass."""
         self.cfg['autostep']['repository'] = 'example/lib'
@@ -4413,13 +4441,17 @@ MUTATIONS = {
         '        self.warn_in_thread(queue + backlog)\n', '',
         'Autostep.test_an_item_of_another_repository_an_in_thread_machine_refuses_by_its_parent_says_so_once'),
     'autostep: the in-thread line is read whatever holds the machine': (
-        "                if not self.cfg['machines'][name].get('environmentId'):\n",
-        "                if not self.cfg['machines'][name].get('environmentId') and name not in self.offline:\n",
+        "            if not self.cfg['machines'][name].get('environmentId'):\n",
+        "            if not self.cfg['machines'][name].get('environmentId') and name not in self.offline:\n",
         'Autostep.test_the_in_thread_line_lasts_through_a_sweep_the_machine_is_offline'),
     'autostep: no in-thread line when a linked machine has a project for the repository': (
-        "            if any(self.cfg['machines'][n].get('environmentId') and not self.project_on(n, it)[1] for n in allowed):\n",
-        '            if False:\n',
+        "        if any(self.cfg['machines'][n].get('environmentId') and not self.project_on(n, it)[1] for n in allowed):\n",
+        '        if False:\n',
         'Autostep.test_an_item_of_another_repository_a_linked_machine_takes_says_nothing_of_the_in_thread_one'),
+    'autostep: a malformed item is skipped by the in-thread check, the sweep goes on': (
+        '            except Exception as e:  # noqa: BLE001 - a malformed item: skipped, the sweep goes on\n',
+        '            except OSError as e:\n',
+        'Autostep.test_a_malformed_item_is_skipped_by_the_in_thread_check_with_a_line_and_the_rest_are_read'),
     'repos: only a known other repo\'s owner/name#n is dropped': (
         "' ' if m.group(1).lower() in other else m.group(0)", "m.group(0) if same_repo(m.group(1), repo) else ' '",
         'FixRed.test_only_a_known_other_repos_owner_name_n_is_another_repos'),
@@ -5021,14 +5053,17 @@ class Memory(Base):
         self.assertEqual(self.w.memory_reads, 5)          # once, then again after each of the 4 local starts
         self.assertEqual(self.w.api.mem_asked, [['env-north']])     # one call for the linked machines per pass
 
-    def test_this_machines_learned_cost_places_its_writers_and_linked_ones_keep_the_cold_cost(self):
+    def test_each_machines_learned_cost_places_its_writers_this_ones_from_its_kit_a_linked_ones_from_its_reading(self):
         self.w.learned = {'writer': 2048}
+        self.w.api.mem['env-north']['learnedCostMb'] = {'agent-writer': 2400}
         for i in range(1, 9):
             self.item(f'w{i}')
         self.run_filler()
-        # local: 8000 - 1024 kept free fits 3 x 2048 (learned); north: 6000 - 1024 fits 3 x 1536 (cold)
-        self.assertEqual(sorted(self.machine_of(i) for i in self.started_ids()), ['local'] * 3 + ['north'] * 3)
-        self.assertTrue(any('waiting w7:' in l and '2048 MB needed' in l for l in self.log_lines()))
+        # local: 8000 - 1024 kept free fits 3 x 2048 (its kit); north: 6000 - 1024 fits 2 x 2400 (its reading),
+        # its first start pending at 2400 too, not at the cold 1536
+        self.assertEqual(sorted(self.machine_of(i) for i in self.started_ids()), ['local'] * 3 + ['north'] * 2)
+        self.assertTrue(any('waiting w6:' in l and '2048 MB needed' in l and '2400 MB needed' in l
+                            for l in self.log_lines()))
         self.assertEqual(self.w.learned_reads, 1)         # once per pass (the World keeps it for the run)
 
     def test_a_learned_cost_below_the_cold_one_never_lowers_it(self):
@@ -5052,7 +5087,13 @@ class Memory(Base):
         self.w.learned = {'writer': 2500}
         f = sf.Filler(self.cfg, self.w)
         self.assertEqual(f.cost_mb({'kind': 'writer'}, 'local'), 2500)     # a higher learned cost raises it
-        self.assertEqual(f.cost_mb({'kind': 'writer'}, 'north'), 2000)     # a linked machine keeps the config
+        self.assertEqual(f.cost_mb({'kind': 'writer'}, 'north'), 2000)     # no reading there yet: the config
+        # a linked machine's learned cost, from its reading: the same rule, and only a whole number above 0 counts
+        for sent, cost in ((2500, 2500), (1024, 2000), (True, 2000), ('2600', 2000), (2600.5, 2000), (-1, 2000)):
+            f.readings['north'] = {'availableMb': 6000, 'learnedCostMb': {'agent-writer': sent}}
+            self.assertEqual(f.cost_mb({'kind': 'writer'}, 'north'), cost, sent)
+        f.readings['north'] = {'availableMb': 6000, 'learnedCostMb': ['agent-writer', 2500]}
+        self.assertEqual(f.cost_mb({'kind': 'writer'}, 'north'), 2000)
 
     def test_the_kit_is_read_once_per_run_however_many_passes(self):
         reads = []

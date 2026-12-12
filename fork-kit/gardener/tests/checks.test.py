@@ -45,6 +45,16 @@ class Check(gf.Temp):
         return subprocess.run(['git', '-C', repo, *args], check=True, capture_output=True, text=True,
                               env=GIT_ENV).stdout.strip()
 
+    def fake_git(self, sub, body):
+        """git on the check's PATH: for the subcommand sub it runs body (a sh script), else it is the real git."""
+        real, folder = shutil.which('git'), os.path.join(self.tmp, 'fakebin')
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, 'git'), 'w') as f:
+            f.write(f'#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = {sub} ]; then\n{body}\n  fi\ndone\n'
+                    f'exec {real} "$@"\n')
+        os.chmod(os.path.join(folder, 'git'), 0o755)
+        self.env = dict(self.env, PATH=folder + os.pathsep + os.environ['PATH'])
+
 
 class ContextBudget(Check):
 
@@ -1081,6 +1091,43 @@ class ReviewTiers(Check):
         os.makedirs(self.root)
         self.assertEqual(self.ids(self.check(gh, {})), ['review-tiers.fetch-failed'])
 
+    def test_origin_head_follows_the_remotes_default_branch(self):
+        """The remote moved its default branch (main -> trunk, where x.json is critical again): set-head moves
+        origin/HEAD, so the rules are read there; a fetch alone never moves an existing origin/HEAD."""
+        self.lagging_root()
+        origin, work = os.path.join(self.tmp, 'origin.git'), os.path.join(self.tmp, 'work')
+        self.git(work, 'checkout', '-q', '-b', 'trunk')
+        crit = dict(REVIEW, rules=[dict(REVIEW['rules'][0], paths=['ci/**', 'x.json'])] + REVIEW['rules'][1:])
+        with open(os.path.join(work, '.github', 'pr-queue.json'), 'w') as f:
+            json.dump(dict(QUEUE, review=crit), f)
+        self.git(work, 'commit', '-q', '-am', 'trunk rules')
+        self.git(work, 'push', '-q', origin, 'trunk')
+        self.git(origin, 'symbolic-ref', 'HEAD', 'refs/heads/trunk')
+        trunk = self.git(work, 'rev-parse', '--short=10', 'HEAD')
+        for _ in range(2):                                            # runs again: the same
+            found = self.check(self.fake_gh([[pr(1, ['x.json'], [lens_post('code')]), pr(2, ['src/a.ts'])]]), {})
+            self.assertEqual(sorted(self.by_pr(found)), ['#1', '#2'])
+            self.assertIn(f'origin/HEAD {trunk} (', [f['text'] for f in found if f['id'] == 'review-tiers.rules'][0])
+
+    def test_a_stuck_fetch_is_stopped_and_a_lock_it_left_is_named(self):
+        """At the deadline git gets TERM (and removes its locks: nothing to name); a git that ignores TERM gets KILL,
+        and the lock file it left is named in the fix, since the next fetch fails on it."""
+        self.lagging_root()
+        lock = os.path.join(self.root, '.git', 'refs', 'remotes', 'origin', 'main.lock')
+        gh = self.fake_gh([[pr(2, ['src/a.ts'])]])
+        honours = (f"trap 'rm -f {lock}; kill $! 2>/dev/null; exit 143' TERM\n"
+                   'sleep 30 </dev/null >/dev/null 2>&1 &\nwait $!')
+        ignores = "trap '' TERM\nexec sleep 30 </dev/null >/dev/null 2>&1"
+        for body, named in ((honours, False), (ignores, True)):
+            self.fake_git('fetch', f': > {lock}\n{body}')
+            started = time.monotonic()
+            found = self.check(gh, {'tiersFile': TIERS_PATH, 'fetchTimeoutSeconds': 1})
+            self.assertLess(time.monotonic() - started, 20)
+            self.assertEqual(self.ids(found), ['review-tiers.fetch-failed'])
+            self.assertIn('git fetch did not finish within the 1 s', found[0]['text'])
+            self.assertEqual('.git/refs/remotes/origin/main.lock' in found[0]['fix'], named, found[0]['fix'])
+            self.assertEqual(os.path.exists(lock), named)
+
     def test_lens_names_are_topics_when_lens_names_is_topics(self):
         """Gardener #1265: a project whose lens names are topics (its rule counts reviewers, not names) sets lensNames
         "topics": no name is required, and min_lenses counts distinct reviews, a lens and its reviewer. Two reviewers
@@ -1930,16 +1977,6 @@ class Checkouts(Check):
             with self.subTest(bad=bad):
                 self.run_check('checkouts', bad, code=1)
 
-    def fake_git(self, sub, body):
-        """git on the check's PATH: for the subcommand sub it runs body (a sh script), else it is the real git."""
-        real, folder = shutil.which('git'), os.path.join(self.tmp, 'fakebin')
-        os.makedirs(folder, exist_ok=True)
-        with open(os.path.join(folder, 'git'), 'w') as f:
-            f.write(f'#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = {sub} ]; then\n{body}\n  fi\ndone\n'
-                    f'exec {real} "$@"\n')
-        os.chmod(os.path.join(folder, 'git'), 0o755)
-        self.env = dict(self.env, PATH=folder + os.pathsep + os.environ['PATH'])
-
     def hang(self, mark):
         """A sh body that hangs until stopped and writes "term" to mark when the stop is a TERM."""
         return (f"trap 'echo term >> {mark}; kill $! 2>/dev/null; exit 143' TERM\n"
@@ -2134,6 +2171,161 @@ class Checkouts(Check):
         self.assertIn('bad object', found[0]['text'])
         self.assertEqual(self.head(), before)
 
+    def ignore_locally(self, *patterns):
+        with open(os.path.join(self.co, '.git', 'info', 'exclude'), 'a') as f:
+            f.write(''.join(p + '\n' for p in patterns))
+
+    def test_an_ignored_gitattributes_the_checkout_would_read_counts_every_filter(self):
+        """A .gitattributes in .git/info/exclude: status does not show it, check-attr --source and --cached do not
+        read it, but the checkout does where the new index has none, and its filter would run."""
+        ran = os.path.join(self.tmp, 'ran')
+        self.git(self.co, 'config', 'filter.evil.smudge', self.script('evil', f'echo evil >> {ran}\ncat\n'))
+        self.ignore_locally('.gitattributes')
+        with open(os.path.join(self.co, '.gitattributes'), 'w') as f:
+            f.write('*.bin filter=evil\n')
+        self.commit(self.seed, 'x.bin')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        self.assertEqual(self.git(self.co, 'status', '--porcelain'), '')
+        before = self.head()
+        for older in (False, True):
+            with self.subTest(older_git=older):
+                if older:
+                    self.no_attr_source()
+                found = self.check(fix=True, maxBehindCommits=0)
+                self.assertEqual(self.ids(found), ['checkouts.behind'])
+                self.assertIn('filter evil', found[0]['fix'])
+                self.assertEqual(self.head(), before)
+                self.assertFalse(os.path.exists(ran))
+
+    def test_an_ignored_gitattributes_in_a_folder_above_a_written_file_counts_every_filter(self):
+        ran = os.path.join(self.tmp, 'ran')
+        self.git(self.co, 'config', 'filter.evil.smudge', self.script('evil', f'echo evil >> {ran}\ncat\n'))
+        self.ignore_locally('build/')
+        os.makedirs(os.path.join(self.co, 'build', 'out'))
+        with open(os.path.join(self.co, 'build', '.gitattributes'), 'w') as f:
+            f.write('*.bin filter=evil\n')
+        os.makedirs(os.path.join(self.seed, 'build', 'out'))
+        self.commit(self.seed, 'build/out/x.bin')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        before = self.head()
+        found = self.check(fix=True, maxBehindCommits=0)
+        self.assertEqual(self.ids(found), ['checkouts.behind'])
+        self.assertIn('filter evil', found[0]['fix'])
+        self.assertEqual(self.head(), before)
+        self.assertFalse(os.path.exists(ran))
+
+    def test_an_ignored_gitattributes_counts_for_a_written_file_whose_folder_differs_only_in_case(self):
+        """On a case-insensitive file system build/.gitattributes bears on Build/x.bin: folder names are matched
+        without case, here too (matching too much only holds more back). Listed by a folder inside the checkout too:
+        ls-files runs from the top folder, as from sub/ it would print ../build/.gitattributes."""
+        ran = os.path.join(self.tmp, 'ran')
+        self.git(self.co, 'config', 'filter.evil.smudge', self.script('evil', f'echo evil >> {ran}\ncat\n'))
+        self.ignore_locally('build/', 'sub/')
+        os.makedirs(os.path.join(self.co, 'build'))
+        os.makedirs(os.path.join(self.co, 'sub'))
+        with open(os.path.join(self.co, 'build', '.gitattributes'), 'w') as f:
+            f.write('*.bin filter=evil\n')
+        os.makedirs(os.path.join(self.seed, 'Build'))
+        self.commit(self.seed, 'Build/x.bin')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        before = self.head()
+        for listed in ('top', 'sub'):
+            with self.subTest(listed_by=listed):
+                path = self.co if listed == 'top' else os.path.join(self.co, 'sub')
+                found = self.check(fix=True, maxBehindCommits=0, entry={'path': path, 'fix': True})
+                self.assertEqual(self.ids(found), ['checkouts.behind'])
+                self.assertIn('filter evil', found[0]['fix'])
+                self.assertEqual(self.head(), before)
+                self.assertFalse(os.path.exists(ran))
+
+    def test_an_ignored_nested_repository_with_a_gitattributes_counts_every_filter(self):
+        """ls-files does not go into an ignored nested repository: it lists vendor/ (its trailing slash makes vendor
+        the folder), and vendor/.gitattributes bears on vendor/x.bin."""
+        ran = os.path.join(self.tmp, 'ran')
+        self.git(self.co, 'config', 'filter.evil.smudge', self.script('evil', f'echo evil >> {ran}\ncat\n'))
+        self.ignore_locally('vendor/')
+        vendor = os.path.join(self.co, 'vendor')
+        os.makedirs(vendor)
+        self.git(vendor, 'init', '-q')
+        with open(os.path.join(vendor, '.gitattributes'), 'w') as f:
+            f.write('*.bin filter=evil\n')
+        os.makedirs(os.path.join(self.seed, 'vendor'))
+        self.commit(self.seed, 'vendor/x.bin')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        before = self.head()
+        found = self.check(fix=True, maxBehindCommits=0)
+        self.assertEqual(self.ids(found), ['checkouts.behind'])
+        self.assertIn('filter evil', found[0]['fix'])
+        self.assertEqual(self.head(), before)
+        self.assertFalse(os.path.exists(ran))
+
+    def test_an_ignored_gitattributes_above_no_written_file_holds_nothing_back(self):
+        """One in an ignored package folder (node_modules) bears on no file the fast-forward writes."""
+        ran = os.path.join(self.tmp, 'ran')
+        self.git(self.co, 'config', 'filter.evil.smudge', self.script('evil', f'echo evil >> {ran}\ncat\n'))
+        self.ignore_locally('node_modules/')
+        os.makedirs(os.path.join(self.co, 'node_modules', 'pkg'))
+        with open(os.path.join(self.co, 'node_modules', 'pkg', '.gitattributes'), 'w') as f:
+            f.write('*.bin filter=evil\n')
+        self.commit(self.seed, 'x.bin')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        self.assertEqual(self.ids(self.check(fix=True, maxBehindCommits=0)), ['checkouts.fast-forwarded'])
+        self.assertFalse(os.path.exists(ran))
+
+    def test_the_fast_forward_goes_to_the_commit_the_filters_were_checked_for(self):
+        """The remote-tracking ref moves while the filters are checked (another process fetches): the merge still
+        goes to the commit that was checked, never to the ref's new commit, whose filter nobody checked."""
+        ran = os.path.join(self.tmp, 'ran')
+        self.git(self.co, 'config', 'filter.demo.smudge', self.script('smudge', f'echo smudge >> {ran}\ncat\n'))
+        self.upstream(1)
+        checked = self.git(self.seed, 'rev-parse', 'HEAD')
+        self.git(self.seed, 'checkout', '-q', '-b', 'evil')
+        self.attributes(self.seed, top='*.dat filter=demo\n')
+        self.commit(self.seed, 'x.dat')
+        self.git(self.seed, 'push', '-q', 'origin', 'evil')
+        self.fake_git('check-attr', f'    {shutil.which("git")} -C {self.co} update-ref refs/remotes/origin/main '
+                                    'refs/remotes/origin/evil')
+        self.assertEqual(self.ids(self.check(fix=True)), ['checkouts.fast-forwarded'])
+        self.assertEqual(self.head(), checked)
+        self.assertFalse(os.path.exists(ran))
+
+    def test_a_configured_attr_tree_is_not_read_by_the_merge(self):
+        """attr.tree (git 2.46+) gives the merge's checkout other attributes than check-attr --source reads."""
+        version = tuple(int(x) for x in self.git(self.co, 'version').split()[2].split('.')[:2])
+        if version < (2, 46):
+            self.skipTest('attr.tree is git 2.46+')
+        ran = os.path.join(self.tmp, 'ran')
+        self.git(self.co, 'config', 'filter.evil.smudge', self.script('evil', f'echo evil >> {ran}\ncat\n'))
+        blob = subprocess.run(['git', '-C', self.co, 'hash-object', '-w', '--stdin'], input='*.bin filter=evil\n',
+                              check=True, capture_output=True, text=True, env=GIT_ENV).stdout.strip()
+        tree = subprocess.run(['git', '-C', self.co, 'mktree'], input=f'100644 blob {blob}\t.gitattributes\n',
+                              check=True, capture_output=True, text=True, env=GIT_ENV).stdout.strip()
+        self.git(self.co, 'config', 'attr.tree', tree)
+        self.commit(self.seed, 'x.bin')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        self.assertEqual(self.ids(self.check(fix=True)), ['checkouts.fast-forwarded'])
+        self.assertFalse(os.path.exists(ran))
+
+    def test_a_checkout_listed_by_a_folder_inside_it_reads_the_attributes_from_the_top(self):
+        """check-attr takes its paths from where it runs: from sub/, data/x.dat would be sub/data/x.dat, which the
+        top .gitattributes' `data/*.dat` does not name."""
+        ran = os.path.join(self.tmp, 'ran')
+        self.attributes(self.seed, top='data/*.dat filter=demo\n')
+        os.makedirs(os.path.join(self.seed, 'sub'))
+        self.commit(self.seed, 'sub/keep')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        self.git(self.co, 'pull', '-q', '--ff-only')                 # before the checkout has the filter
+        self.git(self.co, 'config', 'filter.demo.smudge', self.script('smudge', f'echo smudge >> {ran}\ncat\n'))
+        os.makedirs(os.path.join(self.seed, 'data'))
+        self.commit(self.seed, 'data/x.dat')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        before = self.head()
+        found = self.check(fix=True, maxBehindCommits=0, entry={'path': os.path.join(self.co, 'sub'), 'fix': True})
+        self.assertEqual(self.ids(found), ['checkouts.behind'])
+        self.assertIn('filter demo', found[0]['fix'])
+        self.assertEqual(self.head(), before)
+        self.assertFalse(os.path.exists(ran))
+
     def test_a_callers_protocol_list_never_allows_ext(self):
         """GIT_ALLOW_PROTOCOL replaces git's own rules: kept as a limit, but its ext (a remote URL that runs a
         command, which git refuses by default) is dropped."""
@@ -2320,7 +2512,8 @@ MUTATIONS = {
         'checks/review-tiers', "    return review.counts(post) and not review.is_bot(post)",
         "    return not review.is_bot(post)", 'ReviewTiers.test_override_waiver_and_exemptions_settle_a_pull_request'),
     'review-tiers: the root is fetched before the rules are read': (
-        'checks/review-tiers', "        done, why = refresh(root, fetch_timeout)", "        done, why = False, ''",
+        'checks/review-tiers', "        done, why, locks = refresh(root, fetch_timeout)",
+        "        done, why, locks = False, '', []",
         'ReviewTiers.test_the_rules_are_fetched_before_they_are_read'),
     'review-tiers: a failed fetch judges nothing': (
         'checks/review-tiers', "        if done is None:   #", "        if False:   #",
@@ -2528,11 +2721,11 @@ MUTATIONS = {
         'checks/checkouts', "helper = [] if login else ['-c', 'credential.helper=']", 'helper = []',
         'Checkouts.test_no_credential_helper_nor_submodule_recursion_and_the_callers_tls_and_lazy_fetch_kept'),
     "checkouts: no submodule recursion": (
-        'checks/checkouts', "'-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false']",
-        "'-c', 'core.fsmonitor=false']",
+        'checks/checkouts', "'-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false', ",
+        "'-c', 'core.fsmonitor=false', ",
         'Checkouts.test_no_credential_helper_nor_submodule_recursion_and_the_callers_tls_and_lazy_fetch_kept'),
     "checkouts: an older git reads the checkout's own attributes": (
-        'checks/checkouts', "        _, out = git(folder, 'check-attr', '-z', '--stdin', '--cached', 'filter', input=paths)\n",
+        'checks/checkouts', "        _, out = git(top, 'check-attr', '-z', '--stdin', '--cached', 'filter', input=paths)\n",
         '        return sorted(drivers)\n',
         'Checkouts.test_a_git_without_check_attr_source_judges_by_the_checkouts_own_attributes'),
     "checkouts: an older git counts every filter when a .gitattributes changes": (
@@ -2547,6 +2740,31 @@ MUTATIONS = {
     "checkouts: only an unknown --source falls back": (
         'checks/checkouts', "if not (e.code == 129 and 'unknown option' in str(e) and 'source' in str(e)):",
         'if False:', 'Checkouts.test_check_attr_failing_for_another_reason_is_no_fast_forward'),
+    "checkouts: an ignored .gitattributes counts every filter": (
+        'checks/checkouts', "    if ignored_attributes(top, written):\n        return sorted(drivers)\n", '',
+        'Checkouts.test_an_ignored_gitattributes_the_checkout_would_read_counts_every_filter'),
+    "checkouts: ignored .gitattributes files below the top folder are listed": (
+        'checks/checkouts', ", ':(glob,icase,top)**/.gitattributes')", ')',
+        'Checkouts.test_an_ignored_gitattributes_in_a_folder_above_a_written_file_counts_every_filter'),
+    "checkouts: every folder above a written file counts": (
+        'checks/checkouts', '        while d and d not in folders:', '        while False:',
+        'Checkouts.test_an_ignored_gitattributes_in_a_folder_above_a_written_file_counts_every_filter'),
+    "checkouts: an ignored .gitattributes above no written file does not count": (
+        'checks/checkouts', 'if p and os.path.dirname(p).casefold() in folders}', 'if p}',
+        'Checkouts.test_an_ignored_gitattributes_above_no_written_file_holds_nothing_back'),
+    "checkouts: folders above a written file are matched without case": (
+        'checks/checkouts', '        d = os.path.dirname(p).casefold()\n', '        d = os.path.dirname(p)\n',
+        'Checkouts.test_an_ignored_gitattributes_counts_for_a_written_file_whose_folder_differs_only_in_case'),
+    "checkouts: ignored .gitattributes files are listed from the top folder": (
+        'checks/checkouts', "    if ignored_attributes(top, written):", "    if ignored_attributes(folder, written):",
+        'Checkouts.test_an_ignored_gitattributes_counts_for_a_written_file_whose_folder_differs_only_in_case'),
+    "checkouts: the merge goes to the commit that was checked": (
+        'checks/checkouts', "'--quiet', target, timeout=RUN_TIMEOUT)", "'--quiet', ref, timeout=RUN_TIMEOUT)",
+        'Checkouts.test_the_fast_forward_goes_to_the_commit_the_filters_were_checked_for'),
+    "checkouts: the attributes are read from the top folder": (
+        'checks/checkouts', "_, out = git(top, 'check-attr', '-z', '--stdin', '--source',",
+        "_, out = git(folder, 'check-attr', '-z', '--stdin', '--source',",
+        'Checkouts.test_a_checkout_listed_by_a_folder_inside_it_reads_the_attributes_from_the_top'),
     "checkouts: fix-stopped names the index.lock of the checkout's own git folder": (
         'checks/checkouts', 'f\'{q(os.path.join(gitdir, "index.lock"))})\')', "'.git/index.lock)')",
         'Checkouts.test_a_fast_forward_cut_by_the_run_time_says_it_was_stopped_half_way'),

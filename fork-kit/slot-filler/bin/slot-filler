@@ -57,7 +57,7 @@ new writes nothing. A broken, empty or incomplete queue file is refused (logged)
 The state question (what happens when it runs again, stops half-way, or meets old, empty or missing state) is
 answered in README.md. Config: README.md. Tests: tests/filler.test.py.
 """
-import argparse, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.request
+import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
@@ -99,10 +99,10 @@ KEEP_RUNS = 5          # started/ records kept per repeating backlog item (its n
 # with its tests. One place for both numbers; config "memory.costMb" may set them, and an item's capacityMb asks
 # more, never less.
 COLD_COST_MB = {'writer': 1536, 'light': 322}
-# This machine's learned cost per start (#882 D5): the host kit's `heavy facts --kind K` memory.costMb, what that
-# kind's last runs used (the start cost until it has runs, never more than 4x it). It may only raise the cost above
-# the fallback, never lower it: the kit's agent-writer cost is the agent alone (its tests are separate heavy jobs),
-# while the 1536 MB here is a writer with its tests. The kit's own path, as the server slot gate asks it; 5 s at most
+# A machine's learned cost per start (#882 D5; a linked machine's comes in its memory reading, S8): the host kit's
+# `heavy facts --kind K` memory.costMb, what that kind's last runs used (the start cost until it has runs, never more
+# than 4x it). It may only raise the cost above the fallback, never lower it: the kit's agent-writer cost is the agent
+# alone (its tests are separate heavy jobs), while the 1536 MB here is a writer with its tests. The kit's own path, as the server slot gate asks it; 5 s at most
 # per kind, read once per run.
 HEAVY_PATH = '/usr/local/libexec/heavy/current/bin/heavy'
 HEAVY_KINDS = {'writer': 'agent-writer', 'light': 'agent-light'}
@@ -1321,7 +1321,7 @@ class Filler:
         self.offline_path = os.path.join(self.state, 'offline.json')
         self.readings = {}      # machine -> its memory this pass: a dict, None (no reading there) or why it failed
         self.full_why = {}      # machine -> why not even a light start fits there this pass
-        self.pending = []       # (machine, MB, item id): starts whose own memory may not show in a reading yet
+        self.pending = []       # (machine, item, item id): starts whose own memory may not show in a reading yet
         self.recs = None        # the started/ records, read once per pass (count)
         self.learned = None     # this machine's learned cost per start class (heavy facts; the World reads it once)
         self.caps_path = os.path.join(self.state, 'capabilities.json')
@@ -2307,6 +2307,8 @@ class Filler:
                         f.write(text)
                     os.replace(path + '.tmp', path)
                     it['brief'] = path
+                    with contextlib.suppress(FileNotFoundError):   # wanted again: no longer cancelled
+                        os.remove(os.path.join(a['cancelledDir'], it['id'] + '.json'))
                     write_json(os.path.join(self.q, it['id'] + '.json'), it)
                 self.log(f'autostep #{n}: queued {", ".join(it["id"] for it, _ in missing)} '
                          f'({t} on {head[:7]})')
@@ -2813,14 +2815,20 @@ class Filler:
     def cost_mb(self, it, name):
         """What one start of the item on machine `name` costs: its kind's cost (writer, or light for every other
         kind), or its capacityMb when that is more. The kind's cost is config memory.costMb, else the cold constant;
-        on this machine the kit's learned one (heavy facts) when that is more. A learned cost only raises it: the
-        kit's agent-writer cost leaves out the writer's tests, which the 1536 MB counts."""
+        or that machine's learned one when that is more: this machine's kit (heavy facts), a linked machine's from
+        its memory reading (its kit's, sent by its T3). A learned cost only raises it: the kit's agent-writer cost
+        leaves out the writer's tests, which the 1536 MB counts."""
         cls = 'writer' if it.get('kind') == 'writer' else 'light'
         learned = None
         if not (self.cfg['machines'].get(name) or {}).get('environmentId'):
             if self.learned is None:
                 self.learned = self.w.learned_costs()
             learned = self.learned.get(cls)
+        else:
+            r = self.readings.get(name)
+            costs = r.get('learnedCostMb') if isinstance(r, dict) else None
+            mb = costs.get(HEAVY_KINDS[cls]) if isinstance(costs, dict) else None
+            learned = mb if type(mb) is int and mb > 0 else None
         base = max(learned or 0,
                    int(((self.cfg.get('memory') or {}).get('costMb') or {}).get(cls) or COLD_COST_MB[cls]))
         return max(base, whole_mb(it.get('capacityMb')) or 0)
@@ -2909,7 +2917,7 @@ class Filler:
         for rec in (self.recs if self.recs is not None else self.started_records()).values():
             if (isinstance(rec, dict) and rec.get('taskId') not in ended and rec.get('machine') in self.cfg['machines']
                     and (young(rec.get('startedAt')) or (sane(rec.get('startedAt')) and live(rec)))):
-                out.append((rec['machine'], self.cost_mb(rec, rec['machine']), rec.get('id')))
+                out.append((rec['machine'], rec, rec.get('id')))
         for path in self.markers():
             try:
                 intent = read_json(path)
@@ -2917,16 +2925,17 @@ class Filler:
                 continue
             if (isinstance(intent, dict) and not intent.get('stopped') and intent.get('machine') in self.cfg['machines']
                     and isinstance(intent.get('item'), dict) and young(intent.get('at'))):
-                out.append((intent['machine'], self.cost_mb(intent['item'], intent['machine']),
-                            intent['item'].get('id')))
+                out.append((intent['machine'], intent['item'], intent['item'].get('id')))
         self.pending = out
 
     def pending_mb(self, name):
-        return sum(mb for m, mb, _ in self.pending if m == name)
+        """The pending starts' cost there, priced when asked: after the machine's reading, which may carry its
+        learned costs."""
+        return sum(self.cost_mb(it, m) for m, it, _ in self.pending if m == name)
 
     def add_pending(self, name, it):
         """After a start: its cost counts there now, and this machine is read again before the next start here."""
-        self.pending.append((name, self.cost_mb(it, name), it.get('id')))
+        self.pending.append((name, it, it.get('id')))
         if not self.cfg['machines'][name].get('environmentId'):
             self.readings.pop(name, None)
 
@@ -3079,24 +3088,33 @@ class Filler:
         parent's project), and no allowed linked machine has a project for it. Said on a line of its own per
         repository, parent and machine, once while it lasts, not only inside each item's "no machine has room".
         Read from the config for every queued item each sweep, whatever else holds the item or the machine (offline,
-        full, not ready), so the line is not logged again when it did not change."""
-        for it, *_ in items:
-            if not isinstance(it.get('autostep'), dict):
-                continue
-            parent, repo = self.parent_of(it), self.item_repo(it)
-            own = self.parent_repo(parent)
-            if same_repo(repo, own):
-                continue
-            allowed = [n for n in it.get('machines') or self.cfg['machines'] if n in self.cfg['machines']]
-            if any(self.cfg['machines'][n].get('environmentId') and not self.project_on(n, it)[1] for n in allowed):
-                continue     # a linked machine with a project for the repo takes it
-            for name in allowed:
-                if not self.cfg['machines'][name].get('environmentId'):
-                    self.note(f'autostep/in-thread/{repo}/{parent}/{name}',
-                              f'autostep: {name} starts none of the {repo} items: their parent thread {parent} is in '
-                              f'the {own} project, and a child on {name} runs in its parent\'s project; set '
-                              f'"autostep.parentThreadId" to a "parents" entry with "repo": "{repo}", or give a '
-                              f'linked machine a project for {repo}')
+        full, not ready), so the line is not logged again when it did not change. An item it cannot read (a field of
+        a type the item check let through) is skipped with a line of its own: the sweep goes on."""
+        for it, _, key, *_ in items:
+            try:
+                self.warn_in_thread_item(it)
+            except Exception as e:  # noqa: BLE001 - a malformed item: skipped, the sweep goes on
+                self.note(f'autostep/in-thread-unread/{key}',
+                          f'autostep: the in-thread check skipped {key}: it could not be read '
+                          f'({type(e).__name__}: {str(e)[:120]})')
+
+    def warn_in_thread_item(self, it):
+        if not isinstance(it.get('autostep'), dict):
+            return
+        parent, repo = self.parent_of(it), self.item_repo(it)
+        own = self.parent_repo(parent)
+        if same_repo(repo, own):
+            return
+        allowed = [n for n in it.get('machines') or self.cfg['machines'] if n in self.cfg['machines']]
+        if any(self.cfg['machines'][n].get('environmentId') and not self.project_on(n, it)[1] for n in allowed):
+            return     # a linked machine with a project for the repo takes it
+        for name in allowed:
+            if not self.cfg['machines'][name].get('environmentId'):
+                self.note(f'autostep/in-thread/{repo}/{parent}/{name}',
+                          f'autostep: {name} starts none of the {repo} items: their parent thread {parent} is in '
+                          f'the {own} project, and a child on {name} runs in its parent\'s project; set '
+                          f'"autostep.parentThreadId" to a "parents" entry with "repo": "{repo}", or give a '
+                          f'linked machine a project for {repo}')
 
     def lacks(self, name, it):
         """Why the machine cannot finish the item (what it needs of the machine), or None. A workflow push: the
@@ -4258,6 +4276,13 @@ class Filler:
                 continue
             if os.path.exists(os.path.join(self.started_dir, name)):
                 self.note(f'item/{name}', f'refused {name}: started/{name} exists (already started); use a new id; kept')
+                continue
+            # Never one being started; the filler's own marked fix-red cancels may be queued again.
+            cancelled = None if os.path.exists(os.path.join(self.inflight_dir, name)) else \
+                self.dropped_by_hand(name[:-5])
+            if cancelled:
+                shutil.move(path, cancelled)
+                self.log(f'not starting {name[:-5]}: it was cancelled; moved to {cancelled}')
                 continue
             try:
                 mtime = os.path.getmtime(path)
