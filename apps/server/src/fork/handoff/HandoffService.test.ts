@@ -26,6 +26,7 @@ import {
   type ServerProvider,
   type ScheduledTaskListResult,
   type ServerSettings as ServerSettingsValue,
+  TurnId,
 } from "@t3tools/contracts";
 import type { WaitListResult } from "@t3tools/contracts/waitFor";
 import * as DateTime from "effect/DateTime";
@@ -56,6 +57,8 @@ import * as UsagePacer from "../../usage/UsagePacer.ts";
 import * as HandoffService from "./HandoffService.ts";
 import type { AccountMove } from "./handoffAccount.ts";
 import * as HandoffAccountMoves from "./handoffAccountMoves.ts";
+import * as CleanPauseWaits from "./cleanPauseWaits.ts";
+import type { CleanPauseHold } from "../cleanPause.ts";
 import * as HandoffCommand from "./handoffCommand.ts";
 import { HANDOFF_COMMAND_MAX_BYTES } from "./handoffCommand.ts";
 import {
@@ -221,6 +224,8 @@ const harness = (state: {
   moves?: Map<string, AccountMove>;
   /** The store cannot write: each keep fails. */
   movesUnwritable?: boolean;
+  /** The clean pause's kept `pause` waits by thread id, as the store keeps them (read at start). */
+  pauseWaits?: Map<string, CleanPauseHold>;
   /**
    * Upstream's effect outbox rows by id (the restart continuation's rows, by
    * `HandoffService.continuationEffectId`); read at each lookup. None: no row.
@@ -260,6 +265,7 @@ const harness = (state: {
     /** `text`: the reads that build a handoff's text (its transcript part); `thread`: `getThread`. */
     const reads = { count: 0, text: 0, thread: 0 };
     const moves = state.moves ?? new Map<string, AccountMove>();
+    const pauseWaits = state.pauseWaits ?? new Map<string, CleanPauseHold>();
     const ended = new Map<string, number>();
     const milestones: Array<{
       readonly name: string;
@@ -627,6 +633,14 @@ const harness = (state: {
             ? Effect.fail("the state folder is read-only")
             : Effect.sync(() => void moves.set(id, move)),
       }),
+      Layer.mock(CleanPauseWaits.CleanPauseWaits)({
+        all: Effect.sync(() => [...pauseWaits.values()]),
+        keep: (hold) => Effect.sync(() => void pauseWaits.set(hold.threadId, hold)),
+        drop: (id, holdId) =>
+          Effect.sync(() => {
+            if (pauseWaits.get(id)?.id === holdId) pauseWaits.delete(id);
+          }),
+      }),
       state.lists === undefined
         ? Layer.empty
         : Layer.merge(
@@ -669,6 +683,7 @@ const harness = (state: {
       request,
       threadState,
       moves,
+      pauseWaits,
       /** The clean pause's answer for a Claude call of the thread, as its hook asks. */
       cleanPause: (tool: { readonly id: string; readonly name: string }) =>
         service.cleanPause(threadId, tool).pipe(Effect.withTracer(tracer)),
@@ -1200,6 +1215,111 @@ describe("HandoffService", () => {
           }),
       );
 
+      describe("the thread's rule is pause", () => {
+        const paused = {
+          ...spentThread,
+          // Under the handoff's smallest size: a pause needs no handoff.
+          data: projection({ usedTokens: 5_000 }),
+          accountThreadRules: { [threadId]: "pause" as const },
+        };
+        const why = `${thread} is at its limit (Weekly 100% used) and the thread's rule is pause (accountThreadRules)`;
+        const resumeId = `clean-pause-resume:${threadId}:${runId}`;
+        const look = TestClock.adjust(HandoffService.CLEAN_PAUSE_WAIT_CHECK);
+
+        it.effect(
+          "held with no handoff; its turn end waits on the account and resumes there once it has room",
+          () =>
+            Effect.gen(function* () {
+              const state = { ...paused, accounts: { ...paused.accounts } };
+              const { sent, emit, cleanPause, pauseWaits } = yield* harness(state);
+              const held = yield* cleanPause(bash);
+              expect(held.kind === "hold" ? held.refusal : held.kind).toContain(
+                `(clean pause): ${why}. It did not run. The thread waits until ${thread} has room`,
+              );
+              yield* emit(runUpdated(run()), "resumeIfDue", 1);
+              expect(pauseWaits.get(threadId)?.tool).toEqual(bash);
+              // Still at its limit at the next look: it waits on.
+              yield* look;
+              yield* emit(null, "resumeIfDue", 2);
+              expect(messages(sent)).toEqual([]);
+              state.accounts[thread] = 10;
+              yield* look;
+              yield* emit(null, "resumeIfDue", 3);
+              const [message, ...rest] = messages(sent);
+              expect(rest).toEqual([]);
+              expect(message).toMatchObject({ messageId: resumeId, threadId });
+              expect(message?.modelSelection).toBeUndefined();
+              expect(message?.text).toBe(
+                `Paused before tool Bash; it did not run. Why: ${why}. The thread waited, and runs on ${thread} again now that it has room. Check where the work stands and run the call again if it is still needed.`,
+              );
+              expect(pauseWaits.size).toBe(0);
+            }),
+        );
+
+        it.effect("a newer turn ends the wait with no resume, and its own calls are held", () =>
+          Effect.gen(function* () {
+            const state: Parameters<typeof harness>[0] = {
+              ...paused,
+              accounts: { ...paused.accounts },
+            };
+            const { sent, emit, cleanPause, pauseWaits } = yield* harness(state);
+            expect((yield* cleanPause(bash)).kind).toBe("hold");
+            yield* emit(runUpdated(run()), "resumeIfDue", 1);
+            state.data = {
+              ...state.data,
+              runs: [
+                ...state.data.runs,
+                run({ id: RunId.make("run-2"), ordinal: 2, status: "running", completedAt: null }),
+              ],
+            };
+            expect((yield* cleanPause(read)).kind).toBe("hold");
+            expect(pauseWaits.size).toBe(0);
+            state.accounts![thread] = 10;
+            yield* look;
+            expect(messages(sent)).toEqual([]);
+          }),
+        );
+
+        it.effect.each([
+          { name: "with room now: the thread resumes", runs: [run()], resumes: true },
+          {
+            name: "a newer turn ran since: it ends with no resume",
+            runs: [run(), run({ id: RunId.make("run-2"), ordinal: 2 })],
+            resumes: false,
+          },
+        ])(
+          "a wait kept over a restart, $name",
+          ({ runs, resumes }) =>
+            Effect.gen(function* () {
+              const kept: CleanPauseHold = {
+                id: `clean-pause:${threadId}:${runId}`,
+                threadId,
+                turnId: TurnId.make(runId),
+                instanceId: thread,
+                tool: bash,
+                alsoHeld: [],
+                heldAt: DateTime.formatIso(at(-MINUTE_MS)),
+                next: "wait",
+                to: null,
+                until: null,
+                reason: why,
+              };
+              const { sent, emit, pauseWaits } = yield* harness({
+                ...paused,
+                data: { ...paused.data, runs },
+                accounts: { [thread]: 10, [otherInstanceId]: 10 },
+                pauseWaits: new Map([[threadId, kept]]),
+              });
+              yield* emit(null, "resumeIfDue", 1);
+              expect(messages(sent).map((message) => message.messageId)).toEqual(
+                resumes ? [resumeId] : [],
+              );
+              expect(pauseWaits.size).toBe(0);
+            }),
+          SHORT_TIMEOUT_MS,
+        );
+      });
+
       it.effect("handoff off for the thread: a call reads no runs, the order set or not", () =>
         Effect.gen(function* () {
           const { cleanPause, reads } = yield* harness({ ...spentThread, settings: {} });
@@ -1223,6 +1343,10 @@ describe("HandoffService", () => {
         },
         { name: "no account order", patch: { accountOrder: [] } },
         { name: "handoff is off for the thread", patch: { settings: {} } },
+        {
+          name: "the thread is pinned to its account",
+          patch: { accountThreadRules: { [threadId]: "pin" } },
+        },
         {
           name: "the order's other account is spent too",
           patch: { accounts: { [thread]: 100, [otherInstanceId]: 100 } },
