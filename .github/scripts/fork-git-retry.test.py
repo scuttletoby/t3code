@@ -321,7 +321,7 @@ exec {REAL_GIT} -c "url.$to.insteadOf=https://github.example/" "$@"
         (bin_dir / "git").chmod(0o755)
         cls.env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
         tests = yaml.safe_load((WORKFLOWS / "fork-tests.yml").read_text())
-        cls.checkout = next(s for s in tests["jobs"]["fork_checks_ran"]["steps"] if s.get("name") == "Checkout")
+        cls.checkout = next(s for s in tests["jobs"]["fork_ci_result"]["steps"] if s.get("name") == "Checkout")
 
     @classmethod
     def tearDownClass(cls):

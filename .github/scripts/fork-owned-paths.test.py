@@ -388,9 +388,9 @@ check("workflow: the macOS lint rule still adds fork-tests.yml on top of the scr
       and fork_step({}, {}, "") == "", "fork step")
 
 # Jobs that run on a fork-only pull request: they test the fork's own files (Lint too: `vp check` formats and lints
-# every file, the fork's included, and knip reads .github/**/*.cjs; fork_checks_ran checks that fork-checks.yml ran).
+# every file, the fork's included, and knip reads .github/**/*.cjs; fork_ci_result also checks that fork-checks.yml ran).
 # Every other job is an app job.
-RUNS = {"outside_pr", "changes", "fleet_watch", "fork_checks_ran", "workflows", "action_tests", "kit_tests",
+RUNS = {"outside_pr", "changes", "fleet_watch", "workflows", "action_tests", "kit_tests",
         "kit_root_tests", "secrets",
         "lint",
         "fork_ci_result"}
