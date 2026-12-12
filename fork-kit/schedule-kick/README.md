@@ -223,10 +223,10 @@ two passes at once: the second does nothing (its own lock). Stopped after a re-e
 the next pass finds it on. A broken state file reads as empty.
 
 **The API budget.** Every token of one GitHub user shares one budget of 5000 calls an hour, so something else can use
-it up. Fewer than 100 calls left is a *low-budget pause* until GitHub's reset: the owner hears of it once (event
+it up. Fewer than 100 calls left is a _low-budget pause_ until GitHub's reset: the owner hears of it once (event
 `api-budget`, at most once an hour), the status shows it as a warning, and keep-on goes on as before, since an
 unchanged answer is a free 304 and turning things back on is its job; a re-enable in the pause says the budget was
-low. A rate-limit refusal (HTTP 403 or 429) is a *hard pause*: no call at all until GitHub's reset (or
+low. A rate-limit refusal (HTTP 403 or 429) is a _hard pause_: no call at all until GitHub's reset (or
 `retry-after`), and the refusal is an error and an alert. A low budget seen later never shortens a hard pause. A
 token of its own budget (a GitHub App installation, or a machine account) would keep keep-on apart from the rest;
 that is not built.

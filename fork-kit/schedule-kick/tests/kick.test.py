@@ -1284,8 +1284,9 @@ MUTATIONS = {
         'kick', 'lambda self, value: setattr(self.last, name, value))', 'lambda self, value: None)',
         'AuthByOwner.test_two_owners_with_one_token_file_share_one_login_and_its_budget'),
     'the keep-on status names each login': (
-        'keepon', "'warnings': warnings, 'auth': {e.repo: cfg.auth_for(e.repo)[2] for e in cfg.keep_on}})",
-        "'warnings': warnings})", 'AuthByOwner.test_keep_on_uses_each_owners_login_and_its_status_names_it'),
+        'keepon', "'warnings': warnings + extra,\n                        'auth': {e.repo: cfg.auth_for(e.repo)[2] "
+        "for e in cfg.keep_on}})", "'warnings': warnings + extra})",
+        'AuthByOwner.test_keep_on_uses_each_owners_login_and_its_status_names_it'),
     'a 401 budget is no login\'s': ('github', '            if e.code != 401:', '            if True:',
                                    'AuthByOwner.test_a_token_github_does_not_take_never_pauses_the_other_owners'),
     'no routed runner': ('kick', "    runs_since, dispatch = _routed('runs_since'), _routed('dispatch')",

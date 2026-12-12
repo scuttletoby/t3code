@@ -877,6 +877,7 @@ class Heard(unittest.TestCase):
     it cannot write (a full disk) and a pass that breaks; and of each new problem at once."""
 
     setUp, send, enables, status = Every.setUp, Every.send, KeepOn.enables, KeepOn.status
+    OFF = {}
 
     def keep_on(self, now=NOW, write=kick.write_json):
         self.cfg.keep_on = [kick.KeepOnEntry(REPO, ['fork-tests.yml', 'fork-follow.yml'])]
