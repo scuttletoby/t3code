@@ -817,8 +817,8 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   the item waits with a note to check that thread's children and then delete the marker. When that old thread is
   gone or archived and the lookup finds no task, the marker is dropped and the item starts under the current one. If the started record was written before the stop, it only finishes the
   move. The queue file moves only after T3 returned a task id. Every file it writes is written atomically.
-- **T3 down or the token bad:** the run stops at its first call, logs it once, and keeps everything. One such run is a
-  skipped tick (exit 0); the second in a row exits 1. When T3 answers
+- **T3 down or the token bad:** the run stops at its first call, logs why, and keeps everything. One such run is a
+  skipped tick (exit 0); from the second in a row on it exits 1. When T3 answers
   again it logs that and carries on.
 - **Machine offline or environment unlinked:** T3 refuses the start (`environment_*`, `slots_full`, ...). The filler
   logs the refusal once, removes the marker (nothing was started), keeps the item, and tries the next allowed machine

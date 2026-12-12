@@ -289,23 +289,40 @@ class Watchdog(unittest.TestCase):
         code, log = self.run_once()                 # one failed list (a timeout on a loaded disk) is no fault yet
         self.assertEqual(code, 0)
         self.assertIn('waits not read', log[0])
-        self.assertIn('run 1 of 3 in a row', ' '.join(log))
+        self.assertIn('failed (1 of 3 with no good read between', ' '.join(log))
         self.assertEqual([self.run_once()[0] for _ in range(2)], [0, 1])     # the third in a row is
         self.waits([])                               # a run that reads the list sets the count back
         self.config(projects={'proj': {'waitListCommand': ['cat', self.waits_file]}})
         self.run_once()
-        self.assertEqual(watchdog.read_strikes(self.paths), {})
+        self.assertEqual(watchdog.read_strikes(self.paths), ({}, {}))
         with open(watchdog.strikes_path(self.paths), 'w') as f:
             f.write('{broken')                       # broken or old state: counts from 0
-        self.assertEqual(watchdog.read_strikes(self.paths), {})
+        self.assertEqual(watchdog.read_strikes(self.paths), ({}, {}))
 
-    def test_a_slow_wait_list_is_a_warning_however_often(self):
-        self.config(projects={'proj': {'waitListCommand': ['sleep', '30']}})
+    def test_a_source_that_hangs_is_a_warning_first_and_a_fault_after_the_stretch(self):
+        hangs = {'proj': {'waitListCommand': ['sleep', '30']}}
+        self.config(projects=hangs)
+        stretch = watchdog.LIST_UNREAD
         with mock.patch.object(watchdog, 'WAIT_TIMEOUT', 0.05):
-            runs = [self.run_once() for _ in range(watchdog.LIST_STRIKES + 1)]
-        self.assertEqual([code for code, _log in runs], [0] * len(runs))
-        self.assertIn('waits not read', runs[-1][1][0])
-        self.assertEqual(watchdog.read_strikes(self.paths), {})
+            runs = [self.run_once(now=NOW + t) for t in range(0, stretch + 1, 300)]
+            self.assertEqual([code for code, _log in runs], [0] * (len(runs) - 1) + [1], runs[-1])
+            self.assertIn('its wait list is slow', ' '.join(runs[0][1]))
+            self.assertIn('not read for 45 min', ' '.join(runs[-1][1]))
+            self.config()                            # a good read ends the stretch: the next slow run only warns
+            self.assertEqual(self.run_once(now=NOW + stretch + 120)[0], 0)
+            self.assertEqual(watchdog.read_strikes(self.paths), ({}, {}))
+            self.config(projects=hangs)
+            self.assertEqual(self.run_once(now=NOW + stretch + 240)[0], 0)
+
+    def test_a_slow_run_neither_counts_as_a_failure_nor_clears_the_count(self):
+        # "took over" in a failing command's own words is no slow run
+        fails, slow = ['sh', '-c', 'echo another server took over the port >&2; exit 1'], ['sleep', '30']
+        codes = []
+        for cmd in (fails, slow, fails, slow, fails):
+            self.config(projects={'proj': {'waitListCommand': cmd}})
+            with mock.patch.object(watchdog, 'WAIT_TIMEOUT', 0.05 if cmd is slow else 10):
+                codes.append(self.run_once()[0])
+        self.assertEqual(codes, [0, 0, 0, 0, 1])
 
     def test_a_failing_wait_source_holds_back_only_its_own_waits(self):
         self.ledger('- [ ] x | wake: wait:w_aaaaaaaaaa\n- [ ] y | wake: wait:w_bbbbbbbbbb\n')

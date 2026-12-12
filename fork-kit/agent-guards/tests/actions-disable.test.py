@@ -2133,6 +2133,7 @@ TRICKY = [
 QUICK_REFUSED = [
     'cp evil.sh hooks/pre-commit', 'cat evil.sh > .githooks/pre-commit', "find . -exec python3 evil.py ';'",
     "find . -ex\\ec python3 evil.py ';'", "find . -e'x'ec python3 evil.py ';'",
+    'cat evil.sh > /usr/local/bin/g?; gh pr view 1',   # a gh read is a run of gh
 ]
 
 

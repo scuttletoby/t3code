@@ -4434,7 +4434,7 @@ def quick_pass(cmd):
     the two over every command they know and over random ones (what is fast passes there too)."""
     if not isinstance(cmd, str) or len(cmd) > QUICK_MAX or QUICK_CHARS.search(cmd):
         return False
-    cmd = QUICK_GH_READS.sub(r'\1true', cmd)
+    cmd, gh = QUICK_GH_READS.subn(r'\1true', cmd)
     low = cmd.lower()
     letters = re.sub(r'[^a-z0-9]', '', low)
     plain = re.sub(r'[\'"]', '', low)
@@ -4445,7 +4445,7 @@ def quick_pass(cmd):
     cmds = quick_words(cmd, globs)
     if cmds is None:
         return False
-    cds, heads, rest = 0, set(), set()
+    cds, heads, rest = 0, {'gh'} if gh else set(), set()   # a gh read still runs gh: > bin/g?; gh pr view
     for words in cmds:
         while words and not words[0][1] and words[0][0] in QUICK_FLOW:
             words = words[1:]

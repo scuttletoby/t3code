@@ -4803,7 +4803,10 @@ def run_once(cfg, world=None):
             except ApiError as e:
                 again = 'api' in f.notes       # the run before stopped the same way
                 f.notes_seen.update(f.notes)   # nothing was looked at: keep every note, log only the stop
-                f.note('api', f'stopped this run: {e}')
+                if again:
+                    f.log(f'stopped this run too, it exits 1: {e}')   # each failed run says why itself
+                else:
+                    f.note('api', f'stopped this run: {e}')
                 f.save_notes()
                 return 1 if again else 0
             if 'api' in f.notes:
