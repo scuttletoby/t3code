@@ -64,6 +64,14 @@ same model, options and runtime mode, and the reply says so in one line. Empty: 
   the server log. The call names no folder, so a model only the folder's own provider config adds
   is not looked for there, and such a thread stays where it is. A retry of an accepted creation
   keeps the account it was created on.
+- A new thread draft in the app (web and phone) whose default model is on a spent account starts on
+  the first account in the order (the project's own, else this one) with room that lists the same
+  model, is signed in, available and not turned off for the project; the composer's fallback banner
+  names the account it left and when that resets ("Use default" goes back to it). The app reads
+  the usage it already holds: a reading older than 30 minutes, or none, is not room, and the whole
+  `usagePacing` reserve counts (the app has no pacer to release it near the reset). A model the
+  person picked is never moved; with no account in the order able to take it, upstream's single
+  `fallbackModelSelection` runs as before (`packages/shared/src/fork/accountOrderSelection.ts`).
 - Remote handoffs read no account order yet, neither a project's nor the
   server's.
 
