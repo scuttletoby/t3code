@@ -1,7 +1,9 @@
 // Fork (assistant look): flipping the switch, or the assistant role moving, redraws the rows the
-// feed has already drawn (the look is part of the list's extraData), not only the rows drawn later.
+// feed has already drawn (the look is part of the list's extraData), not only the rows drawn later;
+// a visual in the assistant's column is drawn and sized at the column's width.
 import type { ThreadFeedEntry } from "@t3tools/client-runtime/work-log/thread-feed";
 import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
+import { htmlRenderFrameHeight } from "@t3tools/shared/htmlRender";
 import { act, createElement, Fragment, useEffect, useMemo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -247,6 +249,7 @@ vi.mock("../../features/read-aloud/ReadAloudMarkdownText", async () => ({
 }));
 // As LegendList: a row already drawn is drawn again only when its item or the list's extraData
 // changes (React Compiler keeps extraData's object while none of its fields change).
+const list = vi.hoisted(() => ({ fixedSize: (_item: ThreadFeedEntry): number | undefined => 0 }));
 vi.mock("@legendapp/list/keyboard", async () => {
   const { memo } = await import("react");
   const sameFields = (a: object, b: object) =>
@@ -264,8 +267,10 @@ vi.mock("@legendapp/list/keyboard", async () => {
       data: ThreadFeedEntry[];
       extraData: object;
       renderItem: DrawRow;
-    }) =>
-      props.data.map((item, index) =>
+      getFixedItemSize: (item: ThreadFeedEntry) => number | undefined;
+    }) => {
+      list.fixedSize = props.getFixedItemSize;
+      return props.data.map((item, index) =>
         createElement(Row, {
           key: item.id,
           item,
@@ -273,7 +278,8 @@ vi.mock("@legendapp/list/keyboard", async () => {
           extraData: props.extraData,
           draw: props.renderItem,
         }),
-      ),
+      );
+    },
   };
 });
 vi.mock("@legendapp/list/react-native", () => ({
@@ -364,7 +370,11 @@ vi.mock("../../features/threads/thread-work-log", () => ({ THREAD_DISCLOSURE_TRA
 vi.mock("../../features/threads/CollapsibleUserMessageBody", () => ({
   CollapsibleUserMessageBody: (props: { children: ReactNode }) => props.children,
 }));
-vi.mock("../../features/threads/HtmlRenderWebView", () => ({}));
+vi.mock("../../features/threads/HtmlRenderWebView", () => ({
+  htmlRenderRowHeight: (frameHeight: number) => frameHeight + 40,
+  ThreadHtmlRender: (props: { frameWidth: number }) =>
+    createElement("span", { "data-frame-width": props.frameWidth }),
+}));
 vi.mock("../../features/threads/McpAppWebView", () => ({}));
 vi.mock("../../features/layout/AdaptiveWorkspaceLayout", () => ({
   useWorkspacePaneState: () => ({ fileInspector: { supported: false } }),
@@ -428,7 +438,11 @@ describe("assistant look on rows already drawn", () => {
     look.listeners.clear();
   });
 
-  async function drawFeed(on: boolean) {
+  async function drawFeed(
+    on: boolean,
+    rows: ThreadFeedEntry[] = feed,
+    listRef: { current: unknown } = { current: null },
+  ) {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     look.on = on;
     const container = document.createElement("div");
@@ -441,14 +455,14 @@ describe("assistant look on rows already drawn", () => {
           detailRef: null,
           threadTitle: "assistant",
           workspaceRoot: "/repo",
-          feed,
+          feed: rows,
           queuedMessages: [],
           dispatchingMessageId: null,
           onEditPendingMessage: null,
           contentPresentation: { kind: "ready" },
           latestRun: null,
           activeWorkStartedAt: null,
-          listRef: { current: null },
+          listRef: listRef as Parameters<typeof ThreadFeed>[0]["listRef"],
           freeze: { value: false } as Parameters<typeof ThreadFeed>[0]["freeze"],
           contentInsetEndAdjustment: { value: 0 } as Parameters<
             typeof ThreadFeed
@@ -458,21 +472,72 @@ describe("assistant look on rows already drawn", () => {
         }),
       ),
     );
-    // The face's backdrop is the bubble's only element with this class.
-    return () => container.querySelectorAll(".bg-user-bubble").length;
+    return {
+      // The face's backdrop is the bubble's only element with this class.
+      bubbles: () => container.querySelectorAll(".bg-user-bubble").length,
+      faces: () => container.querySelectorAll(".bg-primary").length,
+      frameWidth: () =>
+        Number(container.querySelector("[data-frame-width]")?.getAttribute("data-frame-width")),
+    };
   }
 
   it("draws the drawn reply as a bubble once the look turns on", async () => {
-    const bubbles = await drawFeed(false);
+    const { bubbles } = await drawFeed(false);
     expect(bubbles()).toBe(0);
     await act(async () => look.set(true));
     expect(bubbles()).toBe(1);
   });
 
   it("draws the drawn bubble as upstream's row once the look turns off", async () => {
-    const bubbles = await drawFeed(true);
+    const { bubbles } = await drawFeed(true);
     expect(bubbles()).toBe(1);
     await act(async () => look.set(false));
     expect(bubbles()).toBe(0);
+  });
+
+  const visual: ThreadFeedEntry = {
+    type: "html-render",
+    id: "visual-1",
+    createdAt: timestamp,
+    runId: null,
+    render: {
+      attachmentId: "visual",
+      title: "Weekly chart",
+      height: 600,
+      heights: [
+        [200, 900],
+        [260, 700],
+        [320, 500],
+        [380, 300],
+      ],
+    },
+  };
+
+  it("draws a visual beside the face, framed and sized at the column's width", async () => {
+    const { faces, frameWidth } = await drawFeed(false, [...feed, visual]);
+    const upstreamWidth = frameWidth();
+    const height = (width: number) => htmlRenderFrameHeight(visual.render, width) + 40;
+    expect(faces()).toBe(0);
+    expect(list.fixedSize(visual)).toBe(height(upstreamWidth));
+
+    await act(async () => look.set(true));
+    // The reply's face and the visual's face; the visual is the face and its gap narrower.
+    expect(faces()).toBe(2);
+    expect(frameWidth()).toBe(upstreamWidth - 40);
+    expect(list.fixedSize(visual)).toBe(height(upstreamWidth - 40));
+    expect(height(upstreamWidth - 40)).not.toBe(height(upstreamWidth));
+  });
+
+  it.each([
+    ["holds a visual", [...feed, visual], 1],
+    ["holds no visual", feed, 0],
+  ] as const)("clears the list's sizes on a flip only when the feed %s", async (_n, rows, n) => {
+    const clearCaches = vi.fn();
+    // A list that has not laid out yet (no state), as upstream's own effects find it at first.
+    await drawFeed(false, [...rows], { current: { clearCaches, getState: () => undefined } });
+    expect(clearCaches).not.toHaveBeenCalled();
+    await act(async () => look.set(true));
+    expect(clearCaches).toHaveBeenCalledTimes(n);
+    if (n > 0) expect(clearCaches).toHaveBeenCalledWith({ mode: "sizes" });
   });
 });
