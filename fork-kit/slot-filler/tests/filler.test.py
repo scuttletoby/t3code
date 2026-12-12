@@ -1601,6 +1601,19 @@ class Quiet(Base):
 
 
 class BrokenQueueFiles(Base):
+    def test_a_cancelled_id_left_in_the_queue_is_moved_not_started(self):
+        path = self.item('gone')
+        self.item('kept')
+        cancelled = os.path.join(self.tmp, 'cancelled', 'gone.json')
+        os.makedirs(os.path.dirname(cancelled))
+        shutil.copy(path, cancelled)
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['kept'])
+        self.assertFalse(os.path.exists(path))
+        self.assertTrue(os.path.exists(cancelled))
+        self.assertEqual(sum('not starting gone: it was cancelled' in x for x in self.log_lines()), 1)
+
     def test_empty_broken_and_incomplete_files_are_refused_and_kept(self):
         self.cfg['machines']['north']['maxAgents'] = 0
         self.cfg['machines']['local']['maxAgents'] = 1
