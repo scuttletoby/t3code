@@ -917,7 +917,7 @@ anything that account owns. Nothing that must hold is enforced only by the T3 se
    - Per project, on the agent machine: **host tools for this project** on or off (a project setting, **default off
      for new projects**, owner decision 2026-11-13; one toggle each). Your own machines and projects are trusted; this keeps them away from projects
      that mostly read outside text.
-   - Per thread: a thread marked **outside input** (set by you, or by a launcher for work on outside contributions,
+   - Per thread: a thread marked **outside input** (set by you in the thread menu, or by a launcher for work on outside contributions,
      public issues or web research) gets the read tools at most.
    - The agent machine forwards the calling project and thread id with each call; the computer logs it and the tray
      shows it while acting.
