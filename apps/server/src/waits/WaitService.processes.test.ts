@@ -77,8 +77,8 @@ const delivery: WaitDelivery = {
 };
 
 it.live("a running check process is stopped when the wait service stops (server shutdown)", () => {
-  // A program every host has: `sleep` is none of Windows' own.
-  const mark = "setTimeout(String,41731)";
+  // Plain letters and digits: pgrep reads the mark as a regular expression.
+  const mark = "t3-slow-check-41731";
   return Effect.gen(function* () {
     const fs = memoryFileSystem();
     yield* Effect.scoped(
@@ -114,7 +114,11 @@ it.live("a running check process is stopped when the wait service stops (server 
         ServerSettingsService.layerTest({
           waitFor: { enabled: true },
           waitChecks: {
-            slow: check({ argv: [process.execPath, "-e", mark], timeoutSeconds: 300 }),
+            // A program every host has: `sleep` is none of Windows' own.
+            slow: check({
+              argv: [process.execPath, "-e", "setTimeout(String, 300_000)", mark],
+              timeoutSeconds: 300,
+            }),
           },
         }),
       ),
