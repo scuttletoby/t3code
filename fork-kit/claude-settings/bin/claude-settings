@@ -137,9 +137,11 @@ def sync_folder(folder):
 
 
 def apply_file(path, wanted, out):
+    """`wanted`: the keys to merge in, or a function that makes them from the file's current settings (another kit
+    that adds to a list, which merge would replace)."""
     real = os.path.realpath(path)  # a linked settings.json stays a link: write the file it points to
     raw, current = read_settings(real)
-    merged, changed = merge(current, wanted)
+    merged, changed = merge(current, wanted(current) if callable(wanted) else wanted)
     if not changed:
         print(f'{path}: in step', file=out)
         return

@@ -1,0 +1,5 @@
+- Change: agent-guards kit: `speed-hooks-user-install` installs `poll-loop-guard`, `read-size-guard` and `batch-nudge` for one user on macOS and Windows, in the user's own Claude Code settings, without root. Linux keeps the managed install.
+- Why: the installer is Linux only, so agents on macOS and Windows ran without the hooks that save turns and context.
+- Setting: none; `--uninstall` takes the entries out
+- Default: off until the command is run
+- PR: [#1902](https://github.com/scuttletoby/t3code/issues/1902)
