@@ -11,3 +11,6 @@ ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/turn-end-guard/current/bin/t
 TimeoutStartSec=5min
 # files it makes are this user's only
 UMask=0077
+# its lines carry this name, set when the stream opens: under load journald reads a short run's last lines after
+# the process ended and cannot tell its unit then, so `journalctl --user -u` misses them; `-t` still finds them
+SyslogIdentifier=turn-end-guard-watchdog
