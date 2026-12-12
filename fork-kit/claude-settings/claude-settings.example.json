@@ -3,6 +3,9 @@
   "version": 1,
   "settings": {
     "disableClaudeAiConnectors": true,
+    "enableArtifact": false,
+    "subagentPromptCacheTtl": "5m",
+    "bashOutputMaxChars": 12000,
     "skillOverrides": {
       "claude-approvals": "user-invocable-only",
       "keybindings-help": "user-invocable-only",
