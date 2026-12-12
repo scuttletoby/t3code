@@ -62,6 +62,9 @@ CMD = {k: [k] for k in ('useradd', 'userdel', 'loginctl', 'systemctl', 'sysctl',
                         'id', 'getent')}
 NOLOGIN = ('/usr/sbin/nologin', '/sbin/nologin', '/bin/false', '/usr/bin/false')
 CMD['python3'] = ['/usr/bin/python3']
+# The jobs' own Python reads workflows with PyYAML (fork-ci's job-changed and the fork's tests); without it
+# job-changed fails closed and every workflow edit reruns every heavy job (issue #929 item 7).
+CMD['pyyaml'] = ['/usr/bin/python3', '-I', '-B', '-c', 'import yaml']
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C.UTF-8'}
 SHA = re.compile(r'[0-9a-f]{40}')
 SHAPES = {'pool': r'[a-z0-9][a-z0-9_-]{0,39}', 'host': r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}',
@@ -757,6 +760,9 @@ def check():
     except OSError:
         forward = False
     row(forward, 'ip-forward', 'IPv4 forwarding is on (the runners\' namespaces need it)')
+    yaml = run('pyyaml', check=False).returncode == 0
+    row(yaml, 'pyyaml', 'PyYAML is installed (jobs read workflows with it)' if yaml else
+        'PyYAML is missing: apt-get install python3-yaml (without it job-changed reruns every heavy job)')
     fails = rows.count(False)
     print('ALL PASS' if not fails else f'{fails} FAIL')
     return 0 if not fails else 1
