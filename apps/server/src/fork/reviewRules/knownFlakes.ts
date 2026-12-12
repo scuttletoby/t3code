@@ -197,7 +197,7 @@ export interface RedCheck {
 }
 
 /** GitHub keeps at most this many error annotations of one step: as many may mean some were dropped. */
-export const STEP_ERRORS_KEPT = 10;
+const STEP_ERRORS_KEPT = 10;
 
 /** The runner's own line for each failed step: names no test. */
 const STEP_EXIT = /^Process completed with exit code \d+\.$/u;
