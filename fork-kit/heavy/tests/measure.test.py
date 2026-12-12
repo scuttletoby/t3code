@@ -643,7 +643,7 @@ class Recording(Base):
     def test_heavy_takes_measure_alone_or_with_kind(self):
         heavy = load('heavy_bin', HEAVY)
         self.assertEqual(heavy.job_options(['--measure', 'node-tests', 'npm', 'test']),
-                         ({'kind': None, 'mb': 3072, 'wait': 7200.0, 'measure': 'node-tests'}, ['npm', 'test']))
+                         ({'kind': None, 'mb': None, 'wait': 7200.0, 'measure': 'node-tests'}, ['npm', 'test']))
         self.assertEqual(heavy.job_options(['--kind', 'gradle-build', '--measure=gb', '--', 'x'])[0]['measure'], 'gb')
         self.assertEqual(heavy.job_options(['--measure', 'k', '--mb', '512', 'x'])[0], 'usage')    # --mb needs --kind
         self.assertEqual(heavy.job_options(['--measure', 'k'])[0], 'usage')

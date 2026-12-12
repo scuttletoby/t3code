@@ -1526,13 +1526,27 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(jo(['ls']), (None, ['ls']))
         self.assertEqual(jo(['--kind', 'gradle', '--mb', '2048', '--', 'gw']),
                          ({'kind': 'gradle', 'mb': 2048, 'wait': 7200.0}, ['--', 'gw']))
-        self.assertEqual(jo(['--kind=tsc', '--wait=60', 'tsc'])[0], {'kind': 'tsc', 'mb': 3072, 'wait': 60.0})
+        self.assertEqual(jo(['--kind=tsc', '--wait=60', 'tsc'])[0], {'kind': 'tsc', 'mb': None, 'wait': 60.0})
         # #866: --wait alone is how long a job without --kind waits for capacity
-        self.assertEqual(jo(['--wait', '30', 'ls'])[0], {'kind': None, 'mb': 3072, 'wait': 30.0})
+        self.assertEqual(jo(['--wait', '30', 'ls'])[0], {'kind': None, 'mb': None, 'wait': 30.0})
         self.assertEqual(jo(['--kind', 'ci-light', '--step', 'engine', 'node'])[0],
-                         {'kind': 'ci-light', 'mb': 3072, 'wait': 7200.0, 'step': 'engine'})
+                         {'kind': 'ci-light', 'mb': None, 'wait': 7200.0, 'step': 'engine'})
         self.assertEqual(jo(['--kind', 'test.light', '--stall', '300', 'pytest'])[0],
-                         {'kind': 'test.light', 'mb': 3072, 'wait': 7200.0, 'stall': 300.0})
+                         {'kind': 'test.light', 'mb': None, 'wait': 7200.0, 'stall': 300.0})
+        # no --mb: the kind's start cost in the capacity rule (a light test job no longer holds a flat 3072 MB);
+        # --mb as given; an unknown kind, a kind that adds a declared size or a broken rule: 3072, as before
+        hq, hf = load_module('heavy_queue_start', QUEUE), self.heavy.kit_module('heavy_facts')
+        for kind, mb, want in (('test', None, 768), ('test.unit', None, 768), ('build', None, 2048),
+                               ('typecheck', None, 3072), ('nosuch', None, 3072), ('server', None, 3072),
+                               ('test', 512, 512), ('nosuch', 1024, 1024)):
+            with self.subTest(kind=kind, mb=mb):
+                self.assertEqual(self.heavy.start_mb({'kind': kind, 'mb': mb}, hq), want)
+        self.assertEqual(hf.job_start_mb('test', 3072, rule={'kinds': {}})[0], 3072)
+        with mock.patch.object(hf.cr, 'shipped_rule', side_effect=ValueError('capacity-rule.json: broken')), \
+                mock.patch.object(self.heavy, 'kit_module', lambda name: hf):
+            self.assertEqual(self.heavy.start_mb({'kind': 'test', 'mb': None}, hq), 3072)
+        with mock.patch.object(self.heavy, 'kit_module', side_effect=ImportError('no heavy_facts')):
+            self.assertEqual(self.heavy.start_mb({'kind': 'test', 'mb': None}, hq), 3072)
         for bad in (['--kind', 'x'], ['--mb', '10', 'ls'], ['--kind', 'x', '--kind', 'y', 'ls'],
                     ['--kind', 'x', '--mb', 'lots', 'ls'], ['--kind', 'x', '--mb', '1', 'ls'], ['--kind'],
                     ['--step', 'engine', 'ls'], ['--measure', 'k', '--step', 'e', 'ls'],     # --step needs --kind
@@ -1659,6 +1673,10 @@ class CommandLine(unittest.TestCase):
         with self.assertRaises(Stop):
             self.started(['node', 'engine.js'], job={'kind': 'ci-light', 'mb': 1536, 'wait': 10, 'step': 'engine'})
         self.assertEqual([g[3] for g in got], ['engine', 'engine'])
+        got.clear()
+        with self.assertRaises(Stop):
+            self.started(['pytest'], job={'kind': 'test.unit', 'mb': None, 'wait': 10, 'step': 'unit'})
+        self.assertEqual(got[0], ('reservation', 'test.unit', 768, 'unit'), 'no --mb: the kind start cost')
         with self.assertRaises(self.heavy.Refused):
             self.started(['node'], job={'kind': 'ci-light', 'mb': 1536, 'wait': 10, 'step': 'a b'})
 
