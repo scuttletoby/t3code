@@ -18,9 +18,9 @@ name: Fork fleet sweep
 # cancels, with an error, a trusted run whose fleet job waited 2 hours
 # (fleet_stuck_seconds; a re-run of failed jobs has no fleet_watch of its own).
 # .github/scripts/fork-fleet.py sweep; runbook .github/fork-fleet.md.
+# By hand only since the fork CI cleanup: CI_RUNNERS is github, so no job goes to the fleet
+# and a sweep has nothing to do; put the schedule back with the fleet.
 on:
-  schedule:
-    - cron: "*/10 * * * *"
   workflow_dispatch:
 
 permissions:
