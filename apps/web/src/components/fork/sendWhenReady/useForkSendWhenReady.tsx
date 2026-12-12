@@ -13,6 +13,7 @@ import {
 import { composerDraftContentChanged } from "../../chat/composerSend.logic";
 import type { ChatComposerProps } from "../../chat/ChatComposer";
 import { stackedThreadToast, toastManager } from "../../ui/toast";
+import { useForkQuickReplySend } from "../assistantLook/quickReplies";
 import { disconnectedChip, heldSendChip } from "./heldSendChip";
 import {
   cancelForkHeldSend,
@@ -137,6 +138,8 @@ export function useForkSendWhenReady(input: {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a hold belongs to the thread on screen: a new key (another thread, a draft that got its thread) drops it
   useEffect(() => () => cancelForkHeldSend(targetKey), [targetKey]);
+  // The assistant look's quick-reply buttons send through this composer's send (quickReplies.ts).
+  useForkQuickReplySend(targetKey, send);
 
   const waitText = wait === null ? null : sendWaitText(wait, input.environmentLabel);
   const props = forkSendWhenReadyProps({

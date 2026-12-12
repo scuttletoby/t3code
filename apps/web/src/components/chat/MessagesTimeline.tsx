@@ -162,6 +162,7 @@ import { ThreadActivityAnnouncer } from "./ThreadActivityAnnouncer";
 import { useStableHandoffRuns, useIncrementalTimelineRows, useStableRows } from "./useTimelineRows";
 import { useClientSettings } from "../../hooks/useSettings";
 import { useForkAssistantLook } from "../fork/assistantLook/useForkAssistantLook"; // Fork (assistant look)
+import { ForkQuickReplies } from "../fork/assistantLook/ForkQuickReplies"; // Fork (quick replies)
 
 function timelineListStateFor(identity: string): {
   readonly identity: string;
@@ -2022,6 +2023,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       {row.kind === "working" ? <WorkingTimelineRow row={row} /> : null}
       {row.kind === "worktree-setup" ? <WorktreeSetupTimelineRow row={row} /> : null}
       {row.kind === "event" ? <V2EventTimelineRow row={row} /> : null}
+      {row.kind === "message" ? <ForkQuickReplies message={row.message} /> : null}
     </div>
   );
 });

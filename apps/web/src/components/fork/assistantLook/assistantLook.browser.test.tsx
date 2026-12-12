@@ -18,7 +18,7 @@ import {
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type { LegendListRef } from "@legendapp/list/react";
 import * as DateTime from "effect/DateTime";
-import { createRef, useEffect, type ComponentProps } from "react";
+import { createRef, useEffect, type ComponentProps, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
@@ -68,6 +68,8 @@ vi.mock(import("../../../state/threads"), async (original) => {
 import { __setClientSettingsForTests } from "../../../hooks/useSettings";
 import { MessagesTimeline } from "../../chat/MessagesTimeline";
 import { forkThreadRolesAtom } from "../calmSidebar/threadRolesAtom";
+import { ComposerHandleContext } from "../../../composerHandleContext";
+import { useForkQuickReplySend } from "./quickReplies";
 
 type TimelineProps = ComponentProps<typeof MessagesTimeline>;
 type Entry = TimelineProps["timelineEntries"][number];
@@ -154,6 +156,12 @@ function feedbackPreview(subject: string) {
 const ENTRIES: ReadonlyArray<Entry> = [
   message("question", "user", "Can you book the table?"),
   message("answer", "assistant", "Booked for seven."),
+  // A reply that offers quick replies: its closing fence becomes buttons in the look.
+  message(
+    "offer",
+    "assistant",
+    "Shall I book the train too?\n\n```replies\nYes, book it\nNot yet\n```",
+  ),
   {
     id: "sent",
     kind: "sent-message",
@@ -233,6 +241,42 @@ const ENTRIES: ReadonlyArray<Entry> = [
 ];
 
 let setRoles: ((value: ReturnType<typeof roles>) => void) | null = null;
+
+/** What a quick-reply press did to the fake composer (its draft is empty) and to the send. */
+const pressed = { inserted: [] as string[], sends: 0 };
+const EMPTY_DRAFT = {
+  prompt: "",
+  images: [],
+  files: [],
+  terminalContexts: [],
+  previewAnnotations: [],
+  reviewComments: [],
+  threadContexts: [],
+  environmentContexts: [],
+};
+const composerFor = (threadKey: string) => ({
+  current: {
+    getAttachmentTargetKey: () => threadKey,
+    getSendContext: () => EMPTY_DRAFT,
+    insertTextAtEnd: (text: string) => {
+      pressed.inserted.push(text);
+      return true;
+    },
+  },
+});
+const countSend = () => {
+  pressed.sends += 1;
+};
+
+/** The app's composer handle (CommandPalette's provider) and ChatView's send, as the app has them. */
+function QuickReplyHost(props: { readonly threadKey: string; readonly children: ReactNode }) {
+  useForkQuickReplySend(props.threadKey, countSend);
+  return (
+    <ComposerHandleContext value={composerFor(props.threadKey) as never}>
+      {props.children}
+    </ComposerHandleContext>
+  );
+}
 function RolesHandle() {
   const set = useAtomSet(forkThreadRolesAtom as never) as never;
   useEffect(() => {
@@ -290,7 +334,9 @@ async function renderTimeline(
   const screen = await render(
     <>
       <RolesHandle />
-      <MessagesTimeline {...props} timelineEntries={ENTRIES as Entry[]} />
+      <QuickReplyHost threadKey={props.routeThreadKey}>
+        <MessagesTimeline {...props} timelineEntries={ENTRIES as Entry[]} />
+      </QuickReplyHost>
     </>,
     { container },
   );
@@ -523,10 +569,29 @@ describe("assistant texting look", () => {
     expect(getComputedStyle(bubble(screen.container, USER_ROW), "::before").content).toBe("none");
   });
 
+  it("offers a reply's closing replies fence as buttons that send through the composer, not as a code block", async () => {
+    const id = thread("assistant");
+    await using screen = await renderTimeline(id, id, true);
+    const yes = screen.getByRole("button", { name: "Yes, book it" });
+    await expect.element(yes).toBeVisible();
+    await expect.element(screen.getByRole("button", { name: "Not yet" })).toBeVisible();
+    const fence = screen.container.querySelector<HTMLElement>('[data-language="replies"]');
+    expect(fence === null || getComputedStyle(fence).display === "none").toBe(true);
+    pressed.inserted.length = 0;
+    pressed.sends = 0;
+    await yes.click();
+    expect(pressed).toEqual({ inserted: ["Yes, book it"], sends: 1 });
+  });
+
   it("with the setting off, the assistant's thread is upstream's timeline", async () => {
     const id = thread("assistant");
     await using screen = await renderTimeline(id, id, false);
     expect(lookRoot(screen.container)).toBeNull();
+    // Quick replies: no buttons, and the fence is upstream's code block.
+    await vi.waitFor(() =>
+      expect(screen.container.querySelector('[data-language="replies"]')).not.toBeNull(),
+    );
+    expect(screen.container.querySelector("[data-fork-quick-replies]")).toBeNull();
     expect(looksLikeBubble(bubble(screen.container, ASSISTANT_ROW))).toBe(false);
     expect(looksLikeBubble(bubble(screen.container, SENT_ROW))).toBe(false);
     await expectNoCardLook(screen.container);
