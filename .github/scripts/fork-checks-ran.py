@@ -60,7 +60,7 @@ GIT_TIMEOUT, GIT_CALLS = 60, 3            # seconds per git call; at most cat-fi
 API_TIMEOUT, API_CALLS_PER_POLL = 30, 2   # seconds per API call; one poll: the run list, then one run's jobs
 # --copy (fork-checks.yml on a title or body edit): its first step's name, and how long it waits for the real check.
 COPY_STEP = 'Copy the newest real check (a title or body edit)'
-COPY_WAIT_SECONDS = 3600
+COPY_WAIT_SECONDS = 480
 # A check that runs is waited for up to wait_seconds, however slow its runner (#1891). One that is not there at all after
 # this long is not slow, it did not start (a blocked event, #401): nothing more to wait for.
 MISSING_SECONDS = 600
