@@ -1,7 +1,7 @@
 // Fork only: runs one leg of fork-windows-tests.yml to its end and lists the test files that failed, in the log and the
 // job summary (`vp run` stops at the first package that fails). `node <this> "<leg>" [--list]`: "fork 1/3" is a third of
 // the fork's own test files, which must pass; "packages" every package but apps/server and apps/web; "web 1/2" and
-// "server 1/6" a vitest shard of that package. --list only prints the vp commands.
+// "server 1/8" a vitest shard of that package. --list only prints the vp commands.
 const { execFileSync, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
