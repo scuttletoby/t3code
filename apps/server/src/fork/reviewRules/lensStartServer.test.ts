@@ -1270,31 +1270,72 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
       });
 
       it.effect(
-        "a clean head on green CI: the orchestrator is told to call lens_arm; nothing armed",
+        "a clean head on green CI: T3 arms it for a full-access orchestrator, else tells it why to call lens_arm",
         () =>
           Effect.gen(function* () {
-            const gh = github(HEAD);
-            gh.checkRuns.push({
-              id: 801,
-              name: "head_check",
-              status: "completed",
-              conclusion: "success",
-              app: { slug: "github-actions" },
-              check_suite: { id: 4 },
-              details_url: "https://github.com/owner/repo/actions/runs/4/job/801",
+            const modes = (runtimeMode: string, linkOrigin?: object) => ({
+              runtimeMode,
+              interactionMode: "default",
+              deletedAt: null,
+              archivedAt: null,
+              ...(linkOrigin === undefined ? {} : { linkOrigin }),
             });
-            const { sent, first, rounds } = yield* roundsOf;
-            const built = yield* make(gh.script, orchestrator(), rounds).server;
-            yield* (yield* worldOf(built)).children.add(lensChild);
-            const answer = yield* report(built, "state: fine\nblocker: none\nmajor: none");
-            assert.strictEqual(answer.type, "posted");
-            yield* Deferred.await(first);
-            assert.deepStrictEqual(
-              sent.map((message) => [message.threadId, message.messageId]),
-              [[THREAD, `review-round-arm:7:${HEAD}:${THREAD}`]],
-            );
-            assert.include(sent[0]?.text, `Call lens_arm for #7 with head ${HEAD}`);
-            assert.deepStrictEqual(gh.merges, []);
+            const cases: ReadonlyArray<[object, string | null]> = [
+              [modes("full-access"), null],
+              [
+                modes("approval-required"),
+                "runs in approval-required/default, and lens_arm needs full-access/default",
+              ],
+              [
+                modes("full-access", {
+                  sessionId: "s-1",
+                  label: "the laptop",
+                  access: "read-only",
+                }),
+                "was started through the laptop, a link below full access",
+              ],
+            ];
+            for (const [own, why] of cases) {
+              const gh = github(HEAD);
+              gh.checkRuns.push({
+                id: 801,
+                name: "head_check",
+                status: "completed",
+                conclusion: "success",
+                app: { slug: "github-actions" },
+                check_suite: { id: 4 },
+                details_url: "https://github.com/owner/repo/actions/runs/4/job/801",
+              });
+              const shells = orchestrator();
+              shells.set(THREAD, { ...(shells.get(THREAD) as object), ...own });
+              const { sent, first, rounds } = yield* roundsOf;
+              // The step runs after the report's answer; an arm sends nothing, so its merge call is the milestone.
+              const merged = yield* Deferred.make<void>();
+              const script: Script = (command, args, stdin) => {
+                const out = gh.script(command, args, stdin);
+                if (args[0] === "pr" && args[1] === "merge")
+                  Deferred.doneUnsafe(merged, Effect.void);
+                return out;
+              };
+              const built = yield* make(script, shells, rounds).server;
+              yield* (yield* worldOf(built)).children.add(lensChild);
+              const answer = yield* report(built, "state: fine\nblocker: none\nmajor: none");
+              assert.strictEqual(answer.type, "posted");
+              if (why === null) {
+                yield* Deferred.await(merged);
+                assert.deepStrictEqual(gh.merges, [[...MERGE, "--match-head-commit", HEAD]]);
+                assert.deepStrictEqual(sent, []);
+                continue;
+              }
+              yield* Deferred.await(first);
+              assert.deepStrictEqual(
+                sent.map((message) => [message.threadId, message.messageId]),
+                [[THREAD, `review-round-arm:7:${HEAD}:${THREAD}`]],
+              );
+              assert.include(sent[0]?.text, why);
+              assert.include(sent[0]?.text, "so T3 did not run lens_arm; call it yourself to arm.");
+              assert.deepStrictEqual(gh.merges, []);
+            }
           }),
       );
 
