@@ -75,12 +75,9 @@ pull request is held and the held line names the file to pass.
   - a required lens has not read the head, or a finding or round is open;
   - the config at the base tip is missing, has no `review` block or is refused;
   - the running code is not the base tip's;
-  - the base config requires `fork-ci-result` and no green run of it on the head had every tooling test. A pull request's
-    own run may test only the tooling its change reaches, and is green all the same. The check's `tooling tests` notice
-    says `all` only when the run tested the head with every tooling test; nothing else merges. A green check without the
-    notice is held too. The held line has the command that starts a full run. A newer red run holds, whatever an older
-    one said. So does a newer run that is still going, but only once its `fork-ci-result` exists, at the end of the run:
-    until then an older full green run counts;
+  - the base config requires `fork-ci-result` and the newest run of it on the head is not green (red, still going, none
+    yet, or not by GitHub Actions). GitHub's required check holds such a head too, but a login the ruleset lets bypass
+    merges past it, so the conveyor reads the check itself;
   - GitHub or git cannot be read (every gh call times out after 120 s);
   - the pull request is a draft, closed, into another branch, or at another head than `--head`;
   - the head or the base tip moved between the judgement and the merge call (both are read again right before it);
@@ -97,8 +94,8 @@ pull request is held and the held line names the file to pass.
   cannot be used, the run says why in one line and fetches into a new repository. Deleting the folder is safe while no
   run is going. It belongs to the user who merges: git does not hash the stored objects again, so never put it where a
   pull request's job can write.
-- `--dry-run` judges the review and says `would merge`, exit 0, and merges nothing. It reads no CI result: a merge queue
-  asks it before it starts the full run. Exit 2 is a bad call.
+- `--dry-run` judges the review and says `would merge`, exit 0, and merges nothing. It reads no CI result. Exit 2 is a
+  bad call.
 
 It does not replace the required check: a `gh pr merge` that skips it is not stopped. That wall is the gate App's check
 required by the ruleset ([gate trust](../../docs/fork/gate-trust.md), the owner's steps).
