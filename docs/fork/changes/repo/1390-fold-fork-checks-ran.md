@@ -1,0 +1,5 @@
+- Change: Fork tests no longer has a `Fork checks ran` job: its two steps (the sparse checkout of the scripts and `fork-checks-ran.py`) run inside `fork-ci-result`, before `Tested main`, skipped only on an outside pull request (which fails at the job's first step anyway).
+- Why: the job took a runner slot and about a minute on every run, and by the time `fork-ci-result` runs, fork-checks has almost always finished (#1390 option D).
+- Setting: none.
+- Default: always.
+- PR: [#1390](https://github.com/scuttletoby/t3code/issues/1390)
