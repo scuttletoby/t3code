@@ -4,7 +4,7 @@ Eleven Claude Code hooks, a lookup command, a scan and ready-made commands for a
 the moment they make it. A line in the agents' instructions did not stop any of them. The hooks are general: a project gives only its facts
 (file paths, a command name, a budget) in the machine file's `"agent-guards"` section.
 
-Linux, Python 3 standard library only. One file per hook in [bin/](bin/), the shared parts in
+Linux (the three speed hooks also on [macOS and Windows](#install-on-macos-and-windows)), Python 3 standard library only. One file per hook in [bin/](bin/), the shared parts in
 [lib/agent_guards/](lib/agent_guards/).
 
 ## Usage guard
@@ -415,6 +415,31 @@ rollback).
 Without `--settings`, put the entries in a settings file by hand: `agent-guards hooks` prints the `"hooks"` object.
 A hook that is in both the drop-in and a user's settings runs twice. That is harmless for the refusing hooks, but
 `bg-guard` then counts two blocks per stop, so remove the old entries soon after.
+
+## Install on macOS and Windows
+
+Only the three speed hooks (`poll-loop-guard`, `read-size-guard`, `batch-nudge`), for one user, without root. The
+other guards need root by design and stay on Linux. From a checkout of the fork, as the user whose sessions get them
+(Python 3.9 or later; macOS's own `python3` will do):
+
+```sh
+python3 fork-kit/agent-guards/sbin/speed-hooks-user-install        # macOS
+py -3 fork-kit\agent-guards\sbin\speed-hooks-user-install         # Windows
+```
+
+It copies the hooks to `~/.local/share/fork-kit/agent-guards` and adds their entries to the user's Claude Code
+settings file with the [claude-settings](../claude-settings/README.md) kit (a backup first; hooks already in the file
+stay). `--file SETTINGS`, once per settings folder, for a machine with more than one. Run it again after an update of
+the checkout; with nothing new it changes nothing. `--uninstall` takes the entries out. Sessions started afterwards see
+the change.
+
+- The entries start Python directly (`args`, no shell), so they do not depend on Git Bash. A missing hook file lets
+  the call run, with a line saying so.
+- This is a user's own settings file: an agent can change it. These hooks save time; they protect nothing.
+- Settings: the defaults, or on macOS the [machine file](../common/README.md#the-machine-file). On Windows a machine
+  file cannot be checked yet, so one that is there turns the three hooks off, and they say so.
+- Without `/proc` the guard cannot tell whose process a PID is: `while kill -0 <pid>` with a written-out PID passes. On
+  macOS a `pkill -f` that matches its own command passes too: `pkill` there leaves out its own ancestors.
 
 ## Check
 
