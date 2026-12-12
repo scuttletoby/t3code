@@ -68,7 +68,10 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
       depends on where the tool was started) or GIT_COMMITTER_NAME/EMAIL, passed to git explicitly, never
       guessed: with no email, nothing is committed (an error, below). None of the caller's GIT_* variables reaches
       git (every one is unset; git sees only the ones the tool sets; the push authenticates with the credential
-      helpers of the host's config). CI runs again on the push. Its replay is never
+      helpers of the host's config). CI runs again on the push, so the run cap (RUN_CAP, #1858) comes first: while
+      the repository started `runCap.maxRunsPer10Minutes` (5) or more Actions runs in the last 10 minutes, or
+      `runCap.maxRunsPerHour` (40) in the last hour (one runs-list call a run; each push of the run adds one), or
+      the count failed, the PR is tried again next run (logged "the run cap holds its push"). Its replay is never
       used (not pushed, and a writer item gets the "do not replay" brief, also when it does not merge cleanly):
       no tag covers the PR's fork point (the base from main is an old upstream point under some tag's series,
       or there is no tag at all; the base from a tag is on main too), or one of the PR's own commits (on its
@@ -137,7 +140,7 @@ state):
 Config: the `catchUp` block of the slot filler's config (README.md). Tests: tests/catch-up.test.py.
 """
 import argparse, contextlib, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shutil, subprocess
-import sys, tempfile, time
+import sys, tempfile, time, urllib.parse
 
 NO_TOKEN = ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN']
 # Git ignores the host's global and system config (hooks, url rewrites, signing, log.showSignature) and replace refs;
@@ -155,6 +158,11 @@ SKIPPED = 3   # --pr: nothing done for the PR (left alone, not conflicting, busy
 COMMENT_TRIES = 5   # a "## Rebase" comment that fails this many times is given up (logged)
 LIST_LIMIT = 300    # gh pr list --limit: a full page may miss open PRs, so none counts as closed then
 FILLER_LOCK_WAIT_S = 30   # the filler holds filler.lock for most of a busy minute: wait this long for it
+# The run cap (#1858): each push starts CI runs, and GitHub blocks a repository's Actions when it starts too many. A
+# push waits while the repository started this many Actions runs (every workflow and event) in the last 10 minutes or
+# the last hour. The slot filler's `runCap` (same config file, same defaults: bin/slot-filler).
+RUN_CAP = {'maxRunsPer10Minutes': 5, 'maxRunsPerHour': 40}
+RUN_CAP_MOST = 100   # the most one runs-list page holds: a larger cap could not be read
 DEFAULTS = {'tagPrefix': 'fork-follow/pre-', 'landingTagPrefix': 'backup/main-pre-', 'branch': 'main',
             'maxAgeHours': 24, 'pendingHours': 6, 'skipLabels': ['do-not-touch'], 'comment': True, 'priority': 6,
             'protectedBranches': ['main']}
@@ -219,6 +227,11 @@ def load_config(path):
         return cfg, None
     if not isinstance(cu, dict):
         raise Refused('config: catchUp is not an object')
+    rc = cfg.get('runCap')
+    if rc is not None and not (isinstance(rc, dict) and all(
+            k in RUN_CAP and type(v) is int and 1 <= v <= RUN_CAP_MOST for k, v in rc.items())):
+        raise Refused(f'config: "runCap" must map "maxRunsPer10Minutes" and/or "maxRunsPerHour" to a whole number '
+                      f'from 1 to {RUN_CAP_MOST}')
     cu = {**DEFAULTS, **cu}
     for key in ('stateDir', 'queueDir', 'repo'):
         if not isinstance(cfg.get(key), str) or not cfg[key]:
@@ -269,6 +282,7 @@ class Tool:
         self._live = {}
         self._briefs = {}
         self._user_cfg = None
+        self._runs = None   # [runs in the last 10 minutes, in the last hour] (this run's pushes added), or why not
 
     # --- small helpers -------------------------------------------------------------------------------
     def log(self, msg):
@@ -888,8 +902,39 @@ class Tool:
                     return 'retry'
             return act()
 
+    def run_cap_hold(self):
+        """Why a push waits for the run cap (RUN_CAP, the config's `runCap`), else None. The repository's runs are
+        counted once a run, at its first push (one runs-list call); each push of this run adds one. A count that
+        fails holds every push of this run (fail closed)."""
+        if self._runs is None:
+            query = urllib.parse.urlencode({'created': f'>={iso(self.now - datetime.timedelta(hours=1))}',
+                                            'per_page': RUN_CAP_MOST})
+            try:
+                got = self.gh(['api', f'repos/{self.repo}/actions/runs?{query}', '--jq',
+                               '{total: .total_count, created: [.workflow_runs[].created_at]}'])
+                created = got['created']
+                times = [datetime.datetime.strptime(t, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
+                         for t in created]
+                total = got.get('total')
+                self._runs = [sum(t >= self.now - datetime.timedelta(minutes=10) for t in times),
+                              total if type(total) is int and total >= len(times) else len(times)]
+            except (RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError, OSError) as e:
+                self._runs = f'{self.repo}: could not count its runs ({str(e)[:160]})'
+        if isinstance(self._runs, str):
+            return self._runs
+        cap = {**RUN_CAP, **(self.cfg.get('runCap') or {})}
+        for got, most, when in zip(self._runs, (cap['maxRunsPer10Minutes'], cap['maxRunsPerHour']),
+                                   ('10 minutes', 'hour')):
+            if got >= most:
+                return f'{self.repo} has {got} runs from the last {when} (at most {most}; this run\'s pushes counted)'
+        return None
+
     def locked_push(self, st, pr, main, base, tree, why, own_id, tags, one):
         n = pr['number']
+        hold = self.run_cap_hold()   # before the slow content check: a held PR is judged again on a later run
+        if hold:
+            self.log(f'#{n}: the run cap holds its push: {hold}; next run')
+            return 'retry'
         # The content check's paths (its rename diff fetches blobs) before the lock: the filler waits for nothing.
         # Not for a PR push() refuses as "no own change" first, nor in a dry run (push() stops before the check).
         stray = [] if self.dry or self.no_own_change(pr['headRefOid'], main, tree, tags, one) else \
@@ -979,6 +1024,7 @@ class Tool:
         if r.returncode != 0:
             self.log(f'#{n}: push refused ({(r.stderr or r.stdout).strip()[:200]}); next run reads its head again')
             return 'retry'
+        self._runs = [x + 1 for x in self._runs]   # the push starts runs: the run cap counts it (run_cap_hold)
         return self.record(st, n, {'head': head, 'against': main, 'result': 'pushed', 'commit': commit,
                                    'base': base, 'main': main, 'one': one, 'commented': False, 'at': iso(self.now)},
                            f'#{n}: pushed {commit[:12]} onto {branch} ({what} main {main[:12]}, own changes from '

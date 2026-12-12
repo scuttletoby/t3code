@@ -1137,6 +1137,12 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   head, not on main or any tag) is in a tag's old series by patch-id or by author, date and subject (fork #43: a
   PR from a series older than every tag). A series' patch-ids are kept in `<stateDir>/catch-up-series/<tip>.json`
   (the first time fetches its blobs: a minute or two per tag).
+- **Run cap (#1858):** each push starts CI runs, and a catch-up can push most open PRs at once. So before a push
+  it counts the repository's Actions runs (every workflow and event, one runs-list call a run, at its first push;
+  each push of the run adds one). While there are `runCap.maxRunsPer10Minutes` (default 5) or more from the last
+  10 minutes, or `runCap.maxRunsPerHour` (default 40) or more from the last hour, or the count fails, the PR is
+  tried again next run (logged "the run cap holds its push"; `--pr` exits 3). `runCap` (whole numbers from 1 to 100) is a
+  top-level key of this config, the one the slot filler's run cap for writer starts reads (#1913).
 - **One PR now:** `catch-up-rebase --pr <n>` (no catch-up needed; e.g. a PR the conveyor blocked for a conflict).
   On a MERGEABLE PR it acts only when the head carries an old series (a writer merged the rewritten main into the
   old branch): with the current main in it, one commit on main with the same tree; after an older main (main moved

@@ -20,7 +20,7 @@ UTC = datetime.timezone.utc
 TAG = 'fork-follow/pre-v9-old'
 
 FAKE_GH = r'''
-import json, os, sys
+import json, os, sys, urllib.parse
 d = os.environ["FAKE_GH_DIR"]
 args = sys.argv[1:]
 with open(os.path.join(d, "calls.jsonl"), "a") as f:
@@ -31,6 +31,14 @@ elif args[:2] == ["pr", "view"]:
     p = os.path.join(d, "comments.jsonl")
     rows = [json.loads(x) for x in open(p)] if os.path.exists(p) else []
     print(json.dumps({"comments": [{"body": r["body"]} for r in rows if r["pr"] == args[2]]}))
+elif args[:1] == ["api"] and "/actions/runs?" in args[1]:   # the run cap's count: runs.json holds created times
+    if os.path.exists(os.path.join(d, "runs-down")):
+        sys.stderr.write("HTTP 502\n")
+        sys.exit(1)
+    p = os.path.join(d, "runs.json")
+    since = urllib.parse.parse_qs(args[1].split("?", 1)[1])["created"][0].removeprefix(">=")
+    got = sorted((t for t in (json.load(open(p)) if os.path.exists(p) else []) if t >= since), reverse=True)
+    print(json.dumps({"total": len(got), "created": got[:100]}))
 elif args[:2] == ["pr", "comment"]:
     fail = os.path.join(d, "comment-fails")   # holds how many posts fail (empty: one)
     if os.path.exists(fail):
@@ -310,6 +318,52 @@ class CatchUp(Base):
         st = self.read_state()
         self.assertEqual(st['prs']['1']['result'], 'pushed')
         self.assertEqual(st['tags'][TAG]['state'], 'done')
+
+    def test_the_run_cap_holds_pushes_while_the_repository_started_enough_runs(self):
+        # #1858: a catch-up pushes most open PRs at once, and each push starts CI runs
+        def ago(minutes):
+            return cu.iso(datetime.datetime.now(UTC) - datetime.timedelta(minutes=minutes))
+        for runs, cap, pushed, why in (
+                ([ago(1)] * 4 + [ago(30)] * 30, None, [1], 'o/r has 5 runs from the last 10 minutes (at most 5; '
+                                                           "this run's pushes counted)"),
+                ([ago(9)] * 5, None, [], 'o/r has 5 runs from the last 10 minutes'),
+                ([ago(30)] * 40 + [ago(61)] * 9, None, [], 'o/r has 40 runs from the last hour'),
+                ([ago(1)] * 5, {'maxRunsPer10Minutes': 7}, [1, 3], None),
+                (None, None, [], 'o/r: could not count its runs (gh api repos/o/r/actions/runs?')):
+            with self.subTest(runs=runs and len(runs), cap=cap):
+                self.setUp()
+                r = self.repo
+                r.catch_up()
+                r.push_pr(3, r.commit({'c.txt': 'by C\n'}, 'C', parent=r.old_main))   # replays cleanly, as 1 does
+                self.mergeable = {1: 'CONFLICTING', 3: 'CONFLICTING'}
+                if runs is None:
+                    open(os.path.join(self.gh_dir, 'runs-down'), 'w').close()
+                with open(os.path.join(self.gh_dir, 'runs.json'), 'w') as f:
+                    json.dump(runs or [], f)
+                with open(self.cfg_path) as f:
+                    cfg = json.load(f)
+                with open(self.cfg_path, 'w') as f:
+                    json.dump({**cfg, **({'runCap': cap} if cap else {})}, f)
+                heads = {n: r.branch(f'pr{n}') for n in (1, 3)}
+                out = self.run_tool()
+                self.assertEqual([n for n in (1, 3) if r.branch(f'pr{n}') != heads[n]], pushed, out)
+                held = [line for line in out if 'the run cap holds its push' in line]
+                self.assertEqual(len(held), 2 - len(pushed), out)
+                if why:
+                    self.assertIn(why, held[-1])
+                    self.assertEqual(self.read_state()['tags'][TAG]['state'], 'pending')   # held PRs: next run
+                self.assertEqual(len([c for c in self.calls() if c[0] == 'api']), 1)   # one count a run
+        os.remove(os.path.join(self.gh_dir, 'runs-down'))
+        self.run_tool()   # the count works again: the held PRs are pushed
+        self.assertEqual(sorted(self.read_state()['prs']), ['1', '3'])
+        self.assertEqual(self.read_state()['tags'][TAG]['state'], 'done')
+        for bad in (5, {'maxRunsPerHour': 0}, {'maxRunsPer10Minutes': 101}, {'maxRunsPerHour': '40'}, {'perHour': 40}):
+            with open(self.cfg_path) as f:
+                cfg = json.load(f)
+            with open(self.cfg_path, 'w') as f:
+                json.dump({**cfg, 'runCap': bad}, f)
+            with self.subTest(bad=bad), self.assertRaises(cu.Refused):
+                cu.load_config(self.cfg_path)
 
     def test_real_conflict_queues_one_writer_with_the_files(self):
         self.repo.catch_up()
