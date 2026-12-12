@@ -1177,6 +1177,8 @@ class Tool:
                       'parentEnvironmentId'):
                 if k in w:
                     item[k] = w[k]
+            with contextlib.suppress(FileNotFoundError):   # wanted again: the filler never starts a cancelled id
+                os.remove(os.path.join(self.cu['cancelledDir'], f'{item_id}.json'))
             write_json(item_path, item)
         rec = {'head': head, 'against': main, 'result': 'queued', 'item': item_id, 'base': base, 'files': files,
                'one': one, 'at': iso(self.now)}

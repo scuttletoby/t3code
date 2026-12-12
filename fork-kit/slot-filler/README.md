@@ -71,6 +71,9 @@ without printing it).
 ```
 
 - `id` equals the file name; letters, digits, `.`, `_`, `-`. `kind`: `writer`, `lens` or `other`.
+- To cancel a queued item, move its file from the queue folder to the cancelled folder (`fixRed.cancelledDir`, default
+  `cancelled/` next to the queue folder). An id in there never starts: a queue file with the same id is moved there too
+  and logged. To queue it again, delete the cancelled file first or use a new id.
 - `readyWhen`: `{"type": "none"}` (the default), `{"type": "pr-green", "pr": n}` (the newest run of the CI check
   `ciCheck` on the PR's current head succeeded; the PR is open), or `{"type": "pr-merged", "pr": n}`. A `head`
   field pins `pr-green` to one head. `{"type": "pr-red", "pr": n, "head": "<sha>"}` (the filler's own fix-red
