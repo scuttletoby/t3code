@@ -91,7 +91,12 @@ pull request is held and the held line names the file to pass.
   refused by GitHub. It is no auto-merge, so GitHub's required checks must already pass, or the merge is refused and
   the pull request is held. When the merge call fails or times out, the pull request is read again: one GitHub merged
   at the judged head is reported `merged`, exit 0. A run again on a merged pull request says `merged` too (held when
-  `--head` names another head). Every run judges from scratch and keeps no state.
+  `--head` names another head). Every run judges from scratch and keeps no verdict.
+- Git objects stay between runs in one cache per repository, `$XDG_CACHE_HOME/fork-review-merge/OWNER--NAME.git`
+  (`~/.cache` without the variable), so a run fetches only what is new. Runs at the same time may share it. When it
+  cannot be used, the run says why in one line and fetches into a new repository. Deleting the folder is safe while no
+  run is going. It belongs to the user who merges: git does not hash the stored objects again, so never put it where a
+  pull request's job can write.
 - `--dry-run` judges the review and says `would merge`, exit 0, and merges nothing. It reads no CI result: a merge queue
   asks it before it starts the full run. Exit 2 is a bad call.
 
