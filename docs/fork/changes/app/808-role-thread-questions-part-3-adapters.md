@@ -1,0 +1,5 @@
+- Change: Role-thread questions, part 3: Claude's `AskUserQuestion` and Codex's `requestUserInput` go through one fork seat (`fork/roleQuestionSeat.ts`). With `roleQuestionsWait` off, a question from the assistant's or an orchestrator's thread is kept as an open owner question and answered at once with "not answered yet" (Claude: the call is refused with that note; Codex: each question gets it as its answer), so the thread does not wait. The adapters and any later route share one owner-question store per state folder. The answer card is left for the next part.
+- Why: One blocking question froze an orchestrator for a night and its queue ran dry.
+- Setting: `server.roleQuestionsWait`
+- Default: off (`true`: questions wait)
+- PR: [#808](https://github.com/scuttletoby/t3code/issues/808)
