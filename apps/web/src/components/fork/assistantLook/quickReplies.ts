@@ -8,9 +8,9 @@ import { useEffect } from "react";
 import type { ChatComposerHandle } from "../../chat/ChatComposer";
 
 /** At most this many buttons; the lines after them are left out. */
-export const MAX_QUICK_REPLIES = 6;
+const MAX_QUICK_REPLIES = 6;
 /** A longer line is not a short reply: it gets no button. */
-export const MAX_QUICK_REPLY_CHARS = 120;
+const MAX_QUICK_REPLY_CHARS = 120;
 
 // The closing fence: ``` (or more) with the info string `replies`, its lines, and the same fence,
 // with nothing but white space after it.
