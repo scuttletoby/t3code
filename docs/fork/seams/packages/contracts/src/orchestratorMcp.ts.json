@@ -1,5 +1,5 @@
 {
-  "why": "Usage pacing's note on a delegate_task result and the two refusal codes of the fork's delegation gates (usage pacing, agent slots), from before every upstream file was counted. The linked-child prompt fields (#817, design in #808) come in as one spread of the fork's own struct fields (forkOrchestratorMcp.ts), so later fork fields on this result need no new line here. MCP profiles PR 6 (#875, owner decision #102): delegate_task takes the fork's own input fields with one spread of forkOrchestratorMcp.ts's ForkDelegateTaskInputFields (first `mcpProfile`, a narrower profile for the sub-agent), so later fork fields on this input need no new line here. Placement P7 (#883): the refusal code of a worktree child for a linked machine whose parent commit is not on its remote.",
+  "why": "Usage pacing's note on a delegate_task result and the two refusal codes of the fork's delegation gates (usage pacing, agent slots), from before every upstream file was counted. The linked-child prompt fields (#817, design in #808) come in as one spread of the fork's own struct fields (forkOrchestratorMcp.ts), so later fork fields on this result need no new line here. MCP profiles PR 6 (#875, owner decision #102): delegate_task takes the fork's own input fields with one spread of forkOrchestratorMcp.ts's ForkDelegateTaskInputFields (first `mcpProfile`, a narrower profile for the sub-agent), so later fork fields on this input need no new line here. Placement P7 (#883): the refusal code of a worktree child for a linked machine whose parent commit is not on its remote. Host tools (#885): each create_threads request takes the fork's own fields with one spread of forkOrchestratorMcp.ts's ForkCreateThreadRequestFields (first `outsideInput`: the launcher marks the new thread outside input before it is made, so it gets the read host tools at most), so later fork fields on a request need no new line here.",
   "added": [
     "// Fork: set only on the delegate_task call the usage pacing gate acted on or could not judge.",
     "usagePacingNote: Schema.optional(Schema.String).annotate({",
@@ -14,5 +14,11 @@
     "...ForkOrchestratorMcp.ForkDelegateTaskInputFields, // Fork: the sub-agent's MCP profile",
     "// Fork: a worktree child for a linked machine whose parent commit is not on its remote.",
     "\"parent_not_pushed\","
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-12",
+    "added": [
+      "...ForkOrchestratorMcp.ForkCreateThreadRequestFields, // Fork: the fork's create_threads request fields"
+    ]
+  }
 }
