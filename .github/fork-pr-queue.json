@@ -61,6 +61,21 @@
         "lenses": ["code", "merge-path", "state"]
       },
       {
+        "name": "agent-instructions",
+        "weight": "normal",
+        "paths": [
+          "**/AGENTS.md",
+          "**/CLAUDE.md",
+          "**/SKILL.md",
+          ".agents/**",
+          ".macroscope/**",
+          "skills/**",
+          "docs/fork/**",
+          "fork-kit/agent-guards/COMMANDS.md"
+        ],
+        "lenses": ["code"]
+      },
+      {
         "name": "tests-and-docs",
         "weight": "light",
         "paths": [
@@ -69,9 +84,12 @@
           "**/test/**",
           "**/tests/**",
           "**/__tests__/**",
-          "fork-kit/**/test*",
+          "fork-kit/**/test_*.py",
           "**/*.md",
-          "docs/**"
+          "docs/**/*.mdx",
+          "docs/**/*.png",
+          "docs/**/*.svg",
+          "docs/**/*.webp"
         ],
         "lenses": []
       },
