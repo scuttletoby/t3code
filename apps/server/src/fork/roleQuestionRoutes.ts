@@ -28,6 +28,7 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { OwnerQuestionStore } from "./ownerQuestionStore.ts";
 import {
@@ -280,4 +281,9 @@ export const layer = Layer.unwrap(
       HttpRouter.add("POST", ROLE_QUESTION_DISMISS_PATH, handleDismiss(auth, store, lock, engine)),
     );
   }),
-).pipe(Layer.provide(CommandReceiptStore.layerFromApplicationReceipts));
+).pipe(
+  Layer.provide(
+    // The runtime's own event sink: layers memoize by reference.
+    Layer.merge(CommandReceiptStore.layerFromApplicationReceipts, RuntimeLayer.layerEventSink),
+  ),
+);
