@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -IB
+"""t3-golive-quiet: `t3-golive quiet` with no arguments, for golive.quietCommand (and the fork setting
+automaticUpdatesQuietCommand), whose contract is an absolute path run with no arguments. Exit 0 quiet, 1 busy,
+2 cannot tell. Loaded as bin/t3-golive is: only from this file's real folder and common/ beside the kit."""
+import os, sys
+kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+common = os.path.join(kit, 'common')
+sys.path[:0] = [os.path.join(kit, 'lib'), common if os.path.isdir(common) else os.path.join(os.path.dirname(kit), 'common')]
+from golive import check  # noqa: E402
+sys.exit(check.main(['quiet']))
