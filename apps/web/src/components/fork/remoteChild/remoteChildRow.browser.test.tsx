@@ -42,7 +42,9 @@ vi.mock(import("../../../state/environments"), () => ({
   usePrimaryEnvironment: (() => null) as never,
   useEnvironment: ((id: string | null) => {
     const phase = id === null ? undefined : state.phases.get(id);
-    return phase === undefined ? null : { label: "Linked machine", connection: { phase } };
+    return phase === undefined
+      ? null
+      : { label: "Linked machine", entry: { enabled: true }, connection: { phase } };
   }) as never,
   useEnvironmentProviders: (() => state.providers) as never,
 }));

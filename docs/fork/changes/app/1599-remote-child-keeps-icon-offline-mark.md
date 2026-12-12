@@ -1,4 +1,4 @@
-- Change: A lineage row for a task delegated to a linked machine keeps its provider icon while that machine cannot be reached (from the task record: the instance's own driver name for a default instance, else the plain robot; an instance with the same id on the parent's machine is never used, as it can run another driver) and shows "offline" while the machine is known unreachable (not while it first connects).
+- Change: A lineage row for a task delegated to a linked machine keeps its provider icon while that machine cannot be reached (from the task record: the instance's own driver name for a default instance, else the plain robot; an instance with the same id on the parent's machine is never used, as it can run another driver) and shows "offline" while the machine is switched off on this device or known unreachable (not while a switched-on one first connects).
 - Why: A stuck child on an offline machine looked like a normal running row with a plain robot icon.
 - Setting: none
 - Default: always
