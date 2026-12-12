@@ -471,7 +471,7 @@ class Own:
         if roots is None:
             roots = ['/tmp'] + [os.environ.get(k, '') for k in ('TMPDIR', 'CLAUDE_CODE_TMPDIR')]
         self.roots = sorted({os.path.normpath(r) for r in roots if r and r.startswith('/')})
-        self.uid = os.getuid() if uid is None else uid
+        self.uid = getattr(os, 'getuid', lambda: -1)() if uid is None else uid   # Windows has none
         self._root = None
 
     def _tree(self, pid):
@@ -517,8 +517,8 @@ class Own:
             if not folder.startswith(root + '/'):
                 continue
             try:
-                real_root = os.path.realpath(root, strict=True)
-                real = os.path.realpath(folder, strict=True)
+                os.stat(folder)        # raises when it is not there (realpath's strict=True needs Python 3.10)
+                real_root, real = os.path.realpath(root), os.path.realpath(folder)
                 if real != os.path.normpath(os.path.join(real_root, os.path.relpath(folder, root))) or \
                         os.path.islink(os.path.join(real, name)):
                     continue
@@ -977,7 +977,7 @@ def verdict(command, settings, background=False, own=None, monitor=False):
     job are no wait. `monitor`: the command is a Monitor's, where only a wait on CI counts."""
     r = Reading(settings, command, own, monitor)
     r.read(command)
-    if r.kills:
+    if r.kills and sys.platform != 'darwin':   # macOS's pkill and pgrep leave out their own ancestors
         return r.kills[0][0], r.kills[0][1], 'kill'
     if background:
         return None
