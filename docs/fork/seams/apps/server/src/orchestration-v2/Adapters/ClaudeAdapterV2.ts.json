@@ -26,7 +26,7 @@
     "input = { ...input, message: yield* overloads.hold(input) }; // Fork: continue after a 529",
     "import * as RoleQuestionSeat from \"../../fork/roleQuestionSeat.ts\"; // Fork: role-thread questions",
     "const roleQuestions = yield* RoleQuestionSeat.make; // Fork: role-thread questions",
-    "const kept = yield* roleQuestions.claude(context, callbackOptions, toolInput); // Fork: role-thread questions",
+    "const kept = yield* roleQuestions.claude(context, callbackOptions, toolInput, options); // Fork: role-thread questions",
     "if (kept !== null) return kept; // Fork: role-thread questions"
   ],
   "announced": {

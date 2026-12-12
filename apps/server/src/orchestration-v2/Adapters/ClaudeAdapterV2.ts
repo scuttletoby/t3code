@@ -14049,7 +14049,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           if (toolName === "AskUserQuestion") {
-            const kept = yield* roleQuestions.claude(context, callbackOptions, toolInput); // Fork: role-thread questions
+            const kept = yield* roleQuestions.claude(context, callbackOptions, toolInput, options); // Fork: role-thread questions
             if (kept !== null) return kept; // Fork: role-thread questions
             const questions = claudeUserInputQuestions(nativeToolInput);
             const artifacts = yield* buildApprovalRequestArtifacts({

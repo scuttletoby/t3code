@@ -19,9 +19,18 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import * as OwnerQuestionStore from "./ownerQuestionStore.ts";
 import { keepRoleQuestion } from "./roleQuestionKeep.ts";
 
-/** What the seat reads of a provider's active turn. */
-export interface RoleQuestionTurn {
+/** What the seat reads of a Claude turn: its thread is the one the turn started with. */
+export interface ClaudeRoleQuestionTurn {
   readonly input: { readonly appThread: OrchestrationV2AppThread };
+}
+
+/**
+ * What the seat reads of a Codex turn. A sub-agent's turn keeps its parent's `input`; the thread it
+ * belongs to (and the adapter's own card lands on) is `projectionAppThread`, for a root turn the same
+ * thread as `input.appThread`.
+ */
+export interface CodexRoleQuestionTurn {
+  readonly projectionAppThread: OrchestrationV2AppThread;
 }
 
 const text = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
@@ -46,7 +55,14 @@ function claudeQuestions(
         const label = text((option as Record<string, unknown>).label);
         if (label.length === 0) return [];
         const description = text((option as Record<string, unknown>).description);
-        return [{ label, description: description || label }];
+        const preview = (option as Record<string, unknown>).preview;
+        return [
+          {
+            label,
+            description: description || label,
+            ...(typeof preview === "string" ? { preview } : {}),
+          },
+        ];
       },
     );
     return [
@@ -84,7 +100,7 @@ export const make = Effect.gen(function* () {
 
   /** The reply the call returns at once, or null: it waits. */
   const replyFor = Effect.fn("RoleQuestionSeat.replyFor")(function* (
-    turn: RoleQuestionTurn,
+    thread: OrchestrationV2AppThread,
     toolCallId: string,
     questions: ReadonlyArray<OrchestrationV2UserInputQuestion>,
   ) {
@@ -98,7 +114,7 @@ export const make = Effect.gen(function* () {
     }
     const plan = yield* Effect.gen(function* () {
       const store = yield* OwnerQuestionStore.forStateDir(config.value.stateDir);
-      return yield* keepRoleQuestion({ thread: turn.input.appThread, toolCallId, questions }).pipe(
+      return yield* keepRoleQuestion({ thread, toolCallId, questions }).pipe(
         Effect.provideService(OwnerQuestionStore.OwnerQuestionStore, store),
       );
     }).pipe(
@@ -110,13 +126,23 @@ export const make = Effect.gen(function* () {
   });
 
   return {
-    /** First in the adapter's AskUserQuestion branch: the call's result, or null to wait. */
+    /**
+     * First in the adapter's AskUserQuestion branch: the call's result, or null to wait. A call with
+     * `startToolCall: false` is T3's own prompt (the "Resume session" dialog), not the agent's
+     * question: it always waits for the owner, as upstream's does.
+     */
     claude: Effect.fn("RoleQuestionSeat.claude")(function* (
-      turn: RoleQuestionTurn,
+      turn: ClaudeRoleQuestionTurn,
       callbackOptions: { readonly toolUseID: string },
       toolInput: Record<string, unknown>,
+      options?: { readonly startToolCall?: boolean },
     ) {
-      const reply = yield* replyFor(turn, callbackOptions.toolUseID, claudeQuestions(toolInput));
+      if (options?.startToolCall === false) return null;
+      const reply = yield* replyFor(
+        turn.input.appThread,
+        callbackOptions.toolUseID,
+        claudeQuestions(toolInput),
+      );
       // The agent reads a denied call's message as the tool's result: nobody answered it.
       return reply === null
         ? null
@@ -128,10 +154,14 @@ export const make = Effect.gen(function* () {
     }),
     /** First in the adapter's requestUserInput handler: the response, or null to wait. */
     codex: Effect.fn("RoleQuestionSeat.codex")(function* (
-      turn: RoleQuestionTurn,
+      turn: CodexRoleQuestionTurn,
       payload: Pick<CodexSchema.ToolRequestUserInputParams, "itemId" | "questions">,
     ) {
-      const reply = yield* replyFor(turn, payload.itemId, codexQuestions(payload.questions));
+      const reply = yield* replyFor(
+        turn.projectionAppThread,
+        payload.itemId,
+        codexQuestions(payload.questions),
+      );
       // Codex has no refusal here: each question's answer is the note that it is kept.
       return reply === null
         ? null
