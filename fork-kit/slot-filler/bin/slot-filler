@@ -249,6 +249,8 @@ DEFAULT_FAMILY_BY_PROVIDER = {'claude': 'claude', 'codex': 'openai'}
 SINGLE_FAMILY_PROVIDERS = DEFAULT_FAMILY_BY_PROVIDER
 DEFAULT_EFFORT_OPTION_IDS = {'claude': 'effort', 'codex': 'reasoningEffort', 'antigravity': 'thought_level'}
 LEDGER_FILE = 'tier-runs.jsonl'
+LINK_LATENCY_FILE = 'link-latency.jsonl'
+LINK_LATENCY_MAX_BYTES = 512 * 1024   # about 8,000 passes that read a link; past it the older half goes
 # General default model-tier table (fork issue #1555): job kind -> ordered allowed models (best first).
 # Matches existing default rules until a project overrides `modelTiers` in its config or queues items with `jobKind`.
 DEFAULT_MODEL_TIERS = {
@@ -1319,6 +1321,8 @@ class Filler:
         self.model_tiers, self.tier_errors, self.model_tiers_error = parse_model_tiers(cfg.get('modelTiers'))
         self.offline = {}       # machine -> why it is skipped this run (see read_offline)
         self.offline_path = os.path.join(self.state, 'offline.json')
+        self.latency_file = os.path.join(self.state, LINK_LATENCY_FILE)
+        self.keep_latency = False   # a run sets it: each pass's linked read times go to latency_file (status reads)
         self.readings = {}      # machine -> its memory this pass: a dict, None (no reading there) or why it failed
         self.full_why = {}      # machine -> why not even a light start fits there this pass
         self.pending = []       # (machine, item, item id): starts whose own memory may not show in a reading yet
@@ -2878,6 +2882,25 @@ class Filler:
                                       'skipped this pass'
             else:
                 self.readings[name] = a
+        if got is not None and self.keep_latency:
+            self.keep_link_latency({name: got[env].get('readMs') for env, name in envs.items()
+                                    if isinstance(got.get(env), dict)})
+
+    def keep_link_latency(self, read_ms):
+        """This pass's read time of each linked machine (T3's readMs: the read over its link, a failed or timed-out
+        one too), one line in latency_file, so `status` can sum up real links. An older T3 gives none: no line."""
+        ms = {name: v for name, v in ((n, whole_mb(x)) for n, x in read_ms.items()) if v is not None and v >= 0}
+        if not ms:
+            return
+        failed = sorted(n for n in ms if isinstance(self.readings.get(n), str))
+        try:
+            append_link_latency(self.latency_file, dict({'at': iso(self.w.now()), 'ms': ms},
+                                                        **({'failed': failed} if failed else {})))
+        except OSError as e:
+            self.note('latency', f'link read times not kept ({e})')
+        else:
+            self.notes_seen.add('latency')
+            self.notes.pop('latency', None)
 
     def read_pending(self, children):
         """The starts whose cost still counts on their machine:
@@ -4813,6 +4836,7 @@ def run_once(cfg, world=None):
         world = world or World(cfg)
         for n in range(RERUNS + 1):
             f = Filler(cfg, world)
+            f.keep_latency = True
             try:
                 f.run()
             except ApiError as e:
@@ -4858,6 +4882,10 @@ def status(cfg, world=None, out=None):
             mem = (f'; memory {r["availableMb"]} MB available, {f.pending_mb(name)} MB pending, '
                    f'{f.floor_mb(name)} MB kept free, pressure {r.get("pressure") or "unknown"}' if isinstance(r, dict)
                    else f'; {r}' if r else '; no memory reading (count only)')
+            if cfg['machines'][name].get('environmentId'):
+                lat = latency_line(*link_latency(f.latency_file, name),
+                                   whole_mb(r.get('readMs')) if isinstance(r, dict) else None)
+                mem += f'; {lat}' if lat else ''
             if not cfg['machines'][name].get('environmentId'):
                 mem += '; ' + workflow_line(*workflow_record(f.caps_path, name, f.w, ask=False))
             elif isinstance(r, dict):
@@ -4924,6 +4952,53 @@ def append_ledger(path, entry):
         f.write(prefix + line)
         f.flush()
         os.fsync(f.fileno())
+
+
+def append_link_latency(path, entry, max_bytes=LINK_LATENCY_MAX_BYTES):
+    """One pass's linked read times as a JSONL line. Past max_bytes the file keeps its newer half: it never grows
+    without end, and still holds days of passes."""
+    append_ledger(path, entry)
+    if os.path.getsize(path) <= max_bytes:
+        return
+    with open(path, 'rb') as f:
+        lines = f.read().splitlines(keepends=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or '.', prefix='.link-latency.')
+    with os.fdopen(fd, 'wb') as f:
+        f.writelines(lines[len(lines) // 2:])
+    os.replace(tmp, path)
+
+
+def link_latency(path, name):
+    """(read times in ms, how many of them failed) of linked machine `name` over the kept passes."""
+    ms, failed = [], 0
+    try:
+        with open(path, errors='replace') as f:
+            rows = f.read().splitlines()
+    except OSError:
+        return ms, failed
+    for line in rows:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        v = whole_mb(e['ms'].get(name)) if isinstance(e, dict) and isinstance(e.get('ms'), dict) else None
+        if v is not None and v >= 0:
+            ms.append(v)
+            failed += isinstance(e.get('failed'), list) and name in e['failed']
+    return ms, failed
+
+
+def latency_line(ms, failed, now_ms):
+    """`status`'s link part: this read's time, then median / p95 / max (nearest rank) over the kept passes."""
+    parts = [] if now_ms is None else [f'link read {now_ms} ms now']
+    if ms:
+        v = sorted(ms)
+
+        def rank(q):
+            return v[max(0, math.ceil(q * len(v)) - 1)]
+        parts.append(f'median {rank(0.5)} / p95 {rank(0.95)} / max {v[-1]} ms over {len(v)} passes '
+                     f'({failed} failed)')
+    return ', '.join(parts)
 
 
 def build_run_ledger_entry(rec):

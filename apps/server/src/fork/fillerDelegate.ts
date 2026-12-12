@@ -694,6 +694,8 @@ export interface MachineMemory {
    */
   readonly learnedCostMb?: Readonly<Record<string, number>>;
   readonly error?: string;
+  /** How long this read over its link took, in whole ms (a failed or timed-out read too): real-link latency. */
+  readonly readMs?: number;
   /** Set with `error` when that machine answered but its read carries no memory (an older T3 there): the filler places
    * it by its count cap, if it keeps one, instead of skipping it. */
   readonly noMemory?: true;
@@ -778,7 +780,7 @@ const handleMemory = Effect.fn("FillerDelegate.handleMemory")(function* (
   }
   const parent = yield* world.parent(threadId.value);
   if (parent === null) return json(404, { state: "refused", code: "parent_missing" });
-  const read = (environment: string) => readMemory(parent, environment);
+  const read = (environment: string) => timedMemoryRead(readMemory)(parent, environment);
   const machines = yield* Effect.forEach(environments, read, { concurrency: "unbounded" });
   return json(200, { machines });
 });
@@ -1094,6 +1096,18 @@ const makeWorld = (
 });
 
 type MemoryReader = (parent: FillerParent, environment: string) => Effect.Effect<MachineMemory>;
+
+/** A reader whose answer carries how long it took (`readMs`), so the filler can measure its links. */
+export const timedMemoryRead =
+  (read: MemoryReader): MemoryReader =>
+  (parent, environment) =>
+    read(parent, environment).pipe(
+      Effect.timed,
+      Effect.map(([took, machine]) => ({
+        ...machine,
+        readMs: Math.round(Duration.toMillis(took)),
+      })),
+    );
 
 /** A linked machine's memory through this server's own `t3_environment_read`, which forwards over the link. */
 const readMemory: MemoryReader = Effect.fn("readMemory")(function* (
