@@ -603,9 +603,10 @@ HARD_FILE = 64_000_000   # a bigger file that a shell or interpreter is about to
 TOO_BIG, NO_OPEN = f'a file over {HARD_FILE // 1_000_000} MB', 'a file the guard cannot open'
 # Claude Code ends a hook at its settings entry's timeout, and a hook that is not done by then may not stop the command.
 # So the guard stops itself earlier and refuses: a command it could not read to the end is one it cannot let through.
-# BUDGET is for an entry that does not say its timeout (one from before #1891, 60 s). An entry that says it
-# (wiring.SECONDS_ENV, 600 s) gives half of it, so a slow machine alone never gets a command refused.
-BUDGET = 30.0
+# BUDGET is for an entry that does not say its timeout: main's entry from before #1891 has 10 s, so the guard answers
+# with its own reason 5 s before Claude Code cuts it off. An entry that says it (wiring.SECONDS_ENV, 600 s) gives half
+# of it, so a slow machine alone never gets a command refused.
+BUDGET = 5.0
 
 
 def hook_budget(default):

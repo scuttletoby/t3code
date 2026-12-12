@@ -41,7 +41,10 @@ jobs:
   sweep:
     name: Sweep
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # A retry, not a refusal (#1892): a pass keeps nothing and every GitHub call has its own 30 s limit, so a pass
+    # this long is stuck; it ends red and the next tick (10 min) does the whole pass again. A longer limit would
+    # only hold the queued passes, and with them the recovery of stuck runs, behind a hung one.
+    timeout-minutes: 30
     permissions:
       actions: write
       checks: read

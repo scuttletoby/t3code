@@ -93,7 +93,8 @@ scope outlives heavy on purpose) or a nested heavy (the outer one has a guard). 
 --fresh`, below: the same answer as `t3-capacity`), so a job started right after a NOT OK (`check ; test`, or a
 check whose exit code nobody read) still waits. A job without `--kind` waits until the rule says free for one job
 of the rule's `unknownKinds.job`; heavy says why every time that changes and once a minute (`heavy: waiting for
-capacity: ...`) and waits until it fits. With `--wait S` it gives up after S seconds with exit 76 and `heavy: gave up after waiting
+capacity: ...`) and waits until it fits; a wait that has not fitted after 2 h is sent once to the machine's alert
+channel (`fork-kit/common/alert.py`, kit `heavy`, event `wait-stuck`; queued jobs too) and goes on. With `--wait S` it gives up after S seconds with exit 76 and `heavy: gave up after waiting
 ... for capacity`, without running the command. A queued job (`--kind`) asks it in the queue (below). Not asked: a
 nested heavy (the outer one holds the room). Anything but a clear "free" (busy, no answer within 5 s, a broken
 answer) is not free. It is one check with `t3-capacity`'s (`lib/heavy_facts.py` `checked`), so a NOT OK holds 20 s

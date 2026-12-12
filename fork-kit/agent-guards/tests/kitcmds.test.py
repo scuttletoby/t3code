@@ -5,7 +5,7 @@ No network, no root.
 
   python3 -I -B fork-kit/agent-guards/tests/kitcmds.test.py
 """
-import json, os, shutil, socket, subprocess, sys, tempfile, unittest, unittest.mock
+import contextlib, io, json, os, shutil, socket, subprocess, sys, tempfile, unittest, unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
@@ -663,6 +663,18 @@ class Precheck(Base):
         self.assertEqual([c[0] for c in self.calls() if c[0].endswith('.cjs')],
                          ['fork-schema-check.cjs', 'fork-upstream-files-check.cjs', 'fork-seam-check.cjs'])
         self.assertTrue(all(c[1] == self.repo for c in self.calls() if c[0].endswith('.cjs')))
+
+    def test_a_slow_fork_check_is_never_silent_and_never_cut_off(self):
+        # #1892: no time limit (#1891), so a check that hangs must say so: named at its start, still running every
+        # `every` seconds, a warning once past `stuck`; it still ends with its own exit code and output
+        out, err = io.StringIO(), io.StringIO()
+        cmd = [sys.executable, '-c', 'import sys, time; time.sleep(1.2); print("done"); sys.exit(3)']
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code, stdout, _ = kitcmds._run_check('fork-precheck', 'seam', cmd, self.repo, every=0.3, stuck=0.5)
+        self.assertEqual((code, stdout), (3, 'done\n'))
+        self.assertIn('fork-precheck: running the seam check', out.getvalue())
+        self.assertIn('the seam check is still running', out.getvalue())
+        self.assertEqual(err.getvalue().count('it may be stuck'), 1, err.getvalue())
 
     def test_a_missing_check_script_or_workflow_fails_never_passes(self):
         self.on_main(lambda: git('rm', '-q', '.github/scripts/fork-seam-check.cjs', cwd=self.repo) or

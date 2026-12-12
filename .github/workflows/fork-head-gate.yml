@@ -224,9 +224,13 @@ jobs:
           SHA: ${{ matrix.sha }}
           CHECK_NAME: ${{ inputs.check-name }}
         run: python3 -I -B toolkit/fork-ci/actions/head-check/head_gate.py start --repo "$REPO" --sha "$SHA" --check-name "$CHECK_NAME"
+      # The judge's own reads have limits (head_check.py: 3 x 15 min fetches and a 30 min merge check, about 75 min).
+      # This step limit ends only a judge that is truly stuck, well inside the job's 120 min, so the finish below
+      # always runs and turns the check red with the reason: never a check left in progress (#1892).
       - name: Judge the head
         id: judge
         if: steps.start.outputs.id != ''
+        timeout-minutes: 105
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -247,12 +251,25 @@ jobs:
             --caller-sha "$CALLER_SHA" --gate-repo "$GATE_REPO" --gate-sha "$GATE_SHA" --run-attempt "$RUN_ATTEMPT" \
             --guard "$GUARD" --environment-guard "$ENVIRONMENT_GUARD" \
             --work "$RUNNER_TEMP" --verdict "$RUNNER_TEMP/head-gate-verdict.json"
+      # A fresh token for the finish: an App installation token lasts one hour, and the judge may take longer, so the
+      # token made before it may be dead by now (#1892). When no fresh one can be made the job fails visibly, and the
+      # finish still runs (always()) and tries the first token.
+      - name: Make a fresh gate App token for the finish (checks write, this repository)
+        id: finishtoken
+        if: always() && steps.start.outputs.id != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.HEAD_GATE_APP_ID }}
+          private-key: ${{ secrets.HEAD_GATE_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-checks: write
       - name: Complete the check run with the verdict (a failure when there is none)
         id: finish
         if: always() && steps.start.outputs.id != ''
         shell: bash
         env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
+          GH_TOKEN: ${{ steps.finishtoken.outputs.token || steps.token.outputs.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ matrix.sha }}
           CHECK_RUN: ${{ steps.start.outputs.id }}

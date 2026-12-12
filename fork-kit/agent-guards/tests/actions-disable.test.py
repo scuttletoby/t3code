@@ -1622,9 +1622,9 @@ class GuardTest(Case):
         self.assertGreaterEqual(self.g.since_start(), since - 0.05)
         self.assertEqual(self.g.process_age(), 0.0)   # loaded as a module (tests, gh-as): no hook clock
         limit = fx.wiring.seconds('actions-disable-guard')   # #1752: well under Claude Code's limit for the hook
-        for said, want in ((str(limit), limit / 2), ('', 30.0), ('60', 30.0), ('nan', 30.0), ('1e9', 30.0), ('x', 30.0)):
+        for said, want in ((str(limit), limit / 2), ('', 5.0), ('10', 5.0), ('nan', 5.0), ('1e9', 5.0), ('x', 5.0)):
             with self.subTest(said=said), mock.patch.dict(os.environ, {fx.wiring.SECONDS_ENV: said}):
-                self.assertEqual(self.g.hook_budget(30.0), want)
+                self.assertEqual(self.g.hook_budget(5.0), want)
 
     def test_a_slow_start_of_the_hook_eats_the_budget(self):
         # The real hook as a process that is slow before it checks anything (a loaded machine, slow imports, a slow
@@ -1633,9 +1633,9 @@ class GuardTest(Case):
         with open(HOOK, encoding='utf-8') as f:
             text = f.read()
         last = "\nif __name__ == '__main__':"
-        self.assertIn('\nBUDGET = 30.0\n', text)
+        self.assertIn('\nBUDGET = 5.0\n', text)
         self.assertIn(last, text)
-        body, _, tail = text.replace('\nBUDGET = 30.0\n', '\nBUDGET = 1.0\n', 1).rpartition(last)
+        body, _, tail = text.replace('\nBUDGET = 5.0\n', '\nBUDGET = 1.0\n', 1).rpartition(last)
         self.write('slow-hook', body + '\ntime.sleep(1.3)' + last + tail)
         for cmd in ('bash x.sh', 'ls -la'):
             r = subprocess.run([sys.executable, '-I', os.path.join(self.dir, 'slow-hook')], input=self.event(cmd),
@@ -2835,12 +2835,10 @@ class CacheTest(CacheCase):
 
 def slow_copy(case, read=0.0, gh=0.0, racy=None):
     """The real hook, with every whole-file read (read_text) and every gh config read taking `read` / `gh` seconds
-    more: a loaded machine, a slow disk; its budget is 5 s, so a test does not wait 30. Each call adds a line ('read' or 'gh') to slow_calls(case) before it waits:
+    more: a loaded machine, a slow disk. Each call adds a line ('read' or 'gh') to slow_calls(case) before it waits:
     a test counts work, which load cannot change, instead of timing it (#1523)."""
     with open(HOOK, encoding='utf-8') as f:
         text = f.read()
-    case.assertIn('\nBUDGET = 30.0\n', text)
-    text = text.replace('\nBUDGET = 30.0\n', '\nBUDGET = 5.0\n', 1)
     calls = os.path.join(case.dir, 'slow-calls.log')
     for head, delay, name in (('def read_text(path):\n', read, 'read'), ('def gh_config_now(dirs):\n', gh, 'gh')):
         case.assertIn(head, text)

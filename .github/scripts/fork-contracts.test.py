@@ -19,9 +19,10 @@ copies that must fail (so a check that stops seeing its problem goes red too):
   head-gate    fork-head-gate.yml is only a reusable workflow; it checks out only its own toolkit (never
                the caller's tree or a pull request), puts no expression in a run script, every job only
                reads, every action is pinned by commit, only the gate job (after the guard job) names an
-               Environment, the App key is named only by the guard's presence test and the one token
-               step, and that token reaches only the start step right after it and the finish step
-               (the last). No other fork workflow names the key.
+               Environment, the App key is named only by the guard's presence test and the two token
+               steps (one right before start, a fresh one right before finish: a token lasts an hour),
+               and the tokens reach only the start step and the finish step (the last). No other fork
+               workflow names the key.
   secret-scan  fork-secret-scan.yml runs on every push (no branch, tag or path filter) on its own,
                with no concurrency group (workflow or job), so a newer push never cancels the scan of
                an older head (a pull request's head is a pushed branch: its push run stands in for a
@@ -938,7 +939,7 @@ def head_gate_problems(wfs):
         if uses.startswith("actions/create-github-app-token@"):
             if "continue-on-error" in step:
                 problems.append(f"{label}: no token must fail the job visibly")
-            if job_id != "gate" or step.get("id") != "token" \
+            if job_id != "gate" or step.get("id") not in ("token", "finishtoken") \
                     or {k for k in (step.get("with") or {}) if k.startswith("permission-")} != {"permission-checks"} \
                     or (step.get("with") or {}).get("permission-checks") != "write":
                 problems.append(f"{label}: the App token is not the gate's checks-write token")
@@ -946,13 +947,16 @@ def head_gate_problems(wfs):
     makers = [s for s in gate_steps if str(s.get("uses", "")).startswith("actions/create-github-app-token@")]
     at = next((i for i, s in enumerate(gate_steps) if s in makers), -1)
     after = gate_steps[at + 1] if 0 <= at < len(gate_steps) - 1 else {}
-    if len(makers) != 1 or after.get("id") != "start":
-        problems.append("gate: not exactly one token step, right before the start step")
+    # #1892: an App token lasts one hour and the judge may take longer, so the finish gets a fresh one
+    if len(makers) != 2 or after.get("id") != "start" or len(gate_steps) < 2 or gate_steps[-2] is not makers[1]:
+        problems.append("gate: not exactly two token steps, one right before the start step and one right before "
+                        "the finish step")
     if not gate_steps or tokens != [f"gate/{after.get('name')}", f"gate/{gate_steps[-1].get('name')}"] \
             or gate_steps[-1].get("id") != "finish":
         problems.append(f"the App token reaches {tokens}, not only the start step and the finish step (the last)")
     text = yaml.safe_dump(wf)
-    if text.count("secrets.") != 2 or text.count(GATE_KEY) != 2 or (makers and GATE_KEY not in str(makers[0])):
+    if text.count("secrets.") != 3 or text.count(GATE_KEY) != 3 \
+            or not all(GATE_KEY in str(m.get("with")) for m in makers):
         problems.append(f"the key is named {text.count(GATE_KEY)} times, other secrets {text.count('secrets.')}")
     for name, other in wfs.items():
         if name != GATE_FILE and ("HEAD_GATE_APP_KEY" in yaml.safe_dump(other)):
@@ -1005,6 +1009,8 @@ gate_mutants = {
     "a token step that hides its failure": lambda wf, _: gate_step(wf, "gate", "token").__setitem__(
         "continue-on-error", True),
     "a step after finish": lambda wf, _: wf["jobs"]["gate"]["steps"].append({"name": "x", "run": "true"}),
+    # #1892: a token made before an hour-long judge may be dead at the finish
+    "no fresh token before finish": lambda wf, _: wf["jobs"]["gate"]["steps"].remove(gate_step(wf, "gate", "fresh")),
     "finish without the token": lambda wf, _: gate_step(wf, "gate", "Complete")["env"].pop("GH_TOKEN"),
     "the key in the judge step": lambda wf, _: gate_step(wf, "gate", "Judge")["env"].__setitem__(
         "KEY", "${{ secrets.HEAD_GATE_APP_KEY }}"),

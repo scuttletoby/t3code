@@ -596,11 +596,15 @@ class QueueTests(unittest.TestCase):
     def test_without_a_limit_a_wait_ends_only_by_a_free_answer_or_a_stuck_lock(self):
         hq, start = self.hq(), self.clock.t                     # #1891: two hours of "busy" refused the job before
         self.clock.start = math.inf                             # this wait is longer than the clock's own stop
+        sent = []                                               # #1892: but it is never unseen: one alert at 2 h
         hq.capacity_wait(lambda: (self.clock.t - start > 5 * 3600, 'busy'), math.inf, 60, out=self.lines.append,
-                         monotonic=self.clock.monotonic, sleep=self.clock.sleep, lock=self.q)
+                         monotonic=self.clock.monotonic, sleep=self.clock.sleep, lock=self.q,
+                         alert=lambda text: (sent.append((self.clock.t - start, text)), (True, ''))[1])
         self.q.drop()
         self.assertGreater(self.clock.t - start, 5 * 3600)
         self.assertFalse([x for x in self.lines if 'then exit' in x], self.lines[:2])
+        self.assertEqual(len(sent), 1, sent)
+        self.assertTrue(hq.STUCK_ALERT <= sent[0][0] < hq.STUCK_ALERT + 120 and 'busy' in sent[0][1], sent)
         fd = os.open(os.path.join(self.host.box.queue_dir, 'lock'), os.O_RDWR)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)
