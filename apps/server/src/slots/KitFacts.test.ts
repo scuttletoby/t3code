@@ -43,9 +43,38 @@ describe("KitFacts: the host kit's heavy facts", () => {
   it.live("no kit installed: absent, nothing run", () =>
     Effect.gen(function* () {
       const dir = scratch();
-      const answer = yield* askReal(NodePath.join(dir, "current", "bin", "heavy"));
+      const path = NodePath.join(dir, "current", "bin", "heavy");
+      const answer = yield* askReal(path);
       assert.deepStrictEqual(answer, { type: "absent" });
+      const costs = yield* KitFacts.readKitCosts(path, UID, ["agent-writer"]).pipe(
+        Effect.provide(realRunner),
+      );
+      assert.deepStrictEqual(costs, {});
     }),
+  );
+
+  it.live(
+    "learned costs: each kind's memory.costMb, busy or free; a bad or missing one left out",
+    () =>
+      Effect.gen(function* () {
+        const dir = scratch();
+        const path = kitIn(
+          dir,
+          [
+            `case "$3" in`,
+            `  agent-writer) printf '{"v":1,"free":false,"at":"%s","memory":{"costMb":2048}}' "$now"; exit 75 ;;`,
+            `  agent-light) printf '{"v":1,"free":true,"at":"%s","memory":{"costMb":384.5}}' "$now" ;;`,
+            `  *) printf '{"v":1,"free":true,"at":"%s"}' "$now" ;;`,
+            `esac`,
+          ].join("\n"),
+        );
+        const costs = yield* KitFacts.readKitCosts(path, UID, [
+          "agent-writer",
+          "agent-light",
+          "agent-other",
+        ]).pipe(Effect.provide(realRunner));
+        assert.deepStrictEqual(costs, { "agent-writer": 2048 });
+      }),
   );
 
   it.live("asks for the start's kind and size, from /, and a free answer is free", () =>

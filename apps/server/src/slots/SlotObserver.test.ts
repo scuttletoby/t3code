@@ -2530,6 +2530,8 @@ describe("SlotGate enforce mode", () => {
     /** A kit that answers `answers` in turn (the last one again after), noting each ask. */
     const kitSaying = (...answers: ReadonlyArray<KitFacts.KitAnswer>) => {
       const asked: Array<KitFacts.KitAsk> = [];
+      /** Each read of its learned agent costs: the kinds it was asked for. */
+      const costsAsked: Array<ReadonlyArray<string>> = [];
       const layer = Layer.succeed(
         KitFacts.KitFacts,
         KitFacts.KitFacts.of({
@@ -2539,9 +2541,14 @@ describe("SlotGate enforce mode", () => {
               return answers[Math.min(asked.length, answers.length) - 1]!;
             }),
           locate: Effect.succeed({ type: "present", path: KIT_PATH }),
+          costs: (kinds) =>
+            Effect.sync(() => {
+              costsAsked.push(kinds);
+              return { [WRITER_KIND]: 2048 + costsAsked.length };
+            }),
         }),
       );
-      return { asked, layer };
+      return { asked, costsAsked, layer };
     };
     const BUSY = {
       type: "busy",
@@ -2726,6 +2733,51 @@ describe("SlotGate enforce mode", () => {
         );
         assert.deepStrictEqual(status, { kit: "absent", path: null, asks: false, last: null });
       }),
+    );
+
+    it.effect(
+      "the kit's learned agent costs: never waited on, read in the background at most once a minute",
+      () =>
+        Effect.gen(function* () {
+          const kit = kitSaying(BUSY);
+          const [first, read, fresh, stale, again] = yield* run(
+            enforceWorld(12_000),
+            {},
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              const first = yield* gate.kitCosts; // none read yet: the read starts behind it
+              yield* settle;
+              const read = yield* gate.kitCosts;
+              yield* TestClock.adjust(Duration.seconds(30));
+              const fresh = yield* gate.kitCosts; // fresh: the kit is not asked again
+              yield* settle;
+              yield* TestClock.adjust(SlotGate.KIT_COSTS_FRESH);
+              const stale = yield* gate.kitCosts; // stale: the last answer, a new read behind it
+              yield* settle;
+              return [first, read, fresh, stale, yield* gate.kitCosts] as const;
+            }),
+            null,
+            kit.layer,
+          );
+          assert.deepStrictEqual(first, {});
+          assert.deepStrictEqual(
+            [read, fresh, stale],
+            Array.from({ length: 3 }, () => ({ [WRITER_KIND]: 2049 })),
+          );
+          assert.deepStrictEqual(again, { [WRITER_KIND]: 2050 });
+          // Every agent kind of the rule, nothing else.
+          assert.deepStrictEqual(
+            kit.costsAsked.map((kinds) => [...kinds].toSorted()),
+            Array.from({ length: 2 }, () => [LIGHT_KIND, WRITER_KIND].toSorted()),
+          );
+          // No kit here: none, and nothing waits.
+          const none = yield* run(
+            enforceWorld(12_000),
+            {},
+            SlotGate.SlotGate.pipe(Effect.flatMap((gate) => gate.kitCosts)),
+          );
+          assert.deepStrictEqual(none, {});
+        }),
     );
 
     it.effect(

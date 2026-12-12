@@ -640,6 +640,16 @@ describe("a machine's memory from its t3_environment_read answer", () => {
       totalMb: 4000,
       pressure: "severe",
     });
+    // Its learned agent costs: whole numbers above 0 only; none left: the field is left out.
+    const costs = { "agent-writer": 2048, "agent-light": 0, other: 1.5, odd: "384" };
+    expect(FillerDelegate.memoryOf("e", answer({ ...bytes, agentCostMb: costs }))).toEqual({
+      environmentId: "e",
+      availableMb: 2048,
+      learnedCostMb: { "agent-writer": 2048 },
+    });
+    expect(
+      FillerDelegate.memoryOf("e", answer({ ...bytes, agentCostMb: { "agent-light": -1 } })),
+    ).toEqual({ environmentId: "e", availableMb: 2048 });
     expect(FillerDelegate.memoryOf("e", answer({ placement: { labels: [] } }))).toEqual({
       environmentId: "e",
       error: "no memory in its answer",
