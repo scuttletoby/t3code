@@ -3127,6 +3127,21 @@ class Autostep(Base):
         self.assertEqual(self.started_ids(), [])
         self.assertEqual(len(said()), 1, self.log_lines())
 
+    def test_a_malformed_item_is_skipped_by_the_in_thread_check_with_a_line_and_the_rest_are_read(self):
+        """The item check refuses `"machines": 5`; one that gets past it all the same (a field the check does not
+        know yet) costs its own line, never the sweep: the next item is read as before."""
+        self.cfg['autostep']['repository'] = 'example/lib'
+        mark = {'pr': 7, 'head': HEAD, 'key': 'lens'}
+        bad = {'id': 'auto-bad', 'autostep': mark, 'repo': 'example/lib', 'machines': 5}
+        good = {'id': 'auto-good', 'autostep': mark, 'repo': 'example/lib'}
+        f = sf.Filler(self.cfg, self.w)
+        f.warn_in_thread([(bad, 0, 'item/auto-bad.json', None, False), (good, 0, 'item/auto-good.json', None, False)])
+        lines = self.log_lines()
+        self.assertEqual(len([ln for ln in lines if 'in-thread check skipped item/auto-bad.json' in ln]), 1, lines)
+        self.assertTrue(any('TypeError' in ln for ln in lines), lines)
+        self.assertEqual(len([ln for ln in lines if 'autostep: local starts none of the example/lib items' in ln]),
+                         1, lines)
+
     def test_an_item_of_another_repository_a_linked_machine_takes_says_nothing_of_the_in_thread_one(self):
         """local refuses it by its parent, but north has a project for example/lib and takes it in the same pass."""
         self.cfg['autostep']['repository'] = 'example/lib'
@@ -4412,13 +4427,17 @@ MUTATIONS = {
         '        self.warn_in_thread(queue + backlog)\n', '',
         'Autostep.test_an_item_of_another_repository_an_in_thread_machine_refuses_by_its_parent_says_so_once'),
     'autostep: the in-thread line is read whatever holds the machine': (
-        "                if not self.cfg['machines'][name].get('environmentId'):\n",
-        "                if not self.cfg['machines'][name].get('environmentId') and name not in self.offline:\n",
+        "            if not self.cfg['machines'][name].get('environmentId'):\n",
+        "            if not self.cfg['machines'][name].get('environmentId') and name not in self.offline:\n",
         'Autostep.test_the_in_thread_line_lasts_through_a_sweep_the_machine_is_offline'),
     'autostep: no in-thread line when a linked machine has a project for the repository': (
-        "            if any(self.cfg['machines'][n].get('environmentId') and not self.project_on(n, it)[1] for n in allowed):\n",
-        '            if False:\n',
+        "        if any(self.cfg['machines'][n].get('environmentId') and not self.project_on(n, it)[1] for n in allowed):\n",
+        '        if False:\n',
         'Autostep.test_an_item_of_another_repository_a_linked_machine_takes_says_nothing_of_the_in_thread_one'),
+    'autostep: a malformed item is skipped by the in-thread check, the sweep goes on': (
+        '            except Exception as e:  # noqa: BLE001 - a malformed item: skipped, the sweep goes on\n',
+        '            except OSError as e:\n',
+        'Autostep.test_a_malformed_item_is_skipped_by_the_in_thread_check_with_a_line_and_the_rest_are_read'),
     'repos: only a known other repo\'s owner/name#n is dropped': (
         "' ' if m.group(1).lower() in other else m.group(0)", "m.group(0) if same_repo(m.group(1), repo) else ' '",
         'FixRed.test_only_a_known_other_repos_owner_name_n_is_another_repos'),
