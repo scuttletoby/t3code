@@ -5,9 +5,12 @@ import * as Effect from "effect/Effect";
 
 import type { ClaudeMcpProfilePlan, LineageThread } from "./claudeMcpProfile.ts";
 import {
+  keepOpenedRole,
   overseerSessionNote,
   type OverseerSettings,
   overseerWaitRefusal,
+  THREAD_ROLE_ENV,
+  threadRoleEnv,
   withOverseerThreads,
 } from "./overseerThreads.ts";
 
@@ -309,8 +312,9 @@ const rows: ReadonlyArray<Row> = [
 ];
 
 describe("withOverseerThreads", () => {
-  // Does the session's role follow threadRoles at open (or the role last read, when the roles cannot
-  // be read then), and are T3's blocking waits refused at once while the thread holds a role now?
+  // Do the session's note and env marker follow threadRoles at open (or the role last read, when
+  // the roles cannot be read then), and are T3's blocking waits refused at once while the thread
+  // holds a role now?
   it.effect.each(rows)("$name", (row) =>
     Effect.gen(function* () {
       const me = ThreadId.make(`thread:${row.name}`);
@@ -344,6 +348,11 @@ describe("withOverseerThreads", () => {
       kind = row.now ?? row.opened;
       const added = yield* Effect.promise(() => firstPromptContext(plan.options));
       assert.deepStrictEqual(added, row.note === null ? [] : [overseerSessionNote(row.note)]);
+      // The process opens with the plan: its env marker is the role at open, never a later one.
+      keepOpenedRole(me, plan.overseer);
+      assert.deepStrictEqual(threadRoleEnv(me), {
+        [THREAD_ROLE_ENV]: row.note === null ? undefined : "overseer",
+      });
       const found = yield* Effect.promise(() =>
         decisions(plan.options, row.tool, row.input, row.native === true),
       );
