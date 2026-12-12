@@ -7,6 +7,8 @@ import {
   effectiveReviewRules,
   OrchestratorMcpDelegateTaskInput,
   type EnvironmentId,
+  linkOriginIsFenced,
+  type OrchestrationV2ThreadShell,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -58,7 +60,12 @@ import {
   noLensRepoMessage,
   noLensRepoOf,
 } from "./lensRepo.ts";
-import { makeRoundRunner, type RoundPullWorld } from "./roundRun.ts";
+import {
+  makeRoundRunner,
+  type RoundArmAnswer,
+  type RoundArmRequest,
+  type RoundPullWorld,
+} from "./roundRun.ts";
 import * as RoundSends from "./roundSends.ts";
 import type { LensStartChild } from "./lensStart.ts";
 import * as LensChildren from "./lensStartChildren.ts";
@@ -243,6 +250,28 @@ export interface LensStartRounds {
 const ROUND_SEND_PAUSE = Duration.seconds(5);
 /** How often a waiting round message reads its pull request's head from GitHub (the shared 5000-an-hour budget). */
 const ROUND_HEAD_READ_GAP = Duration.minutes(1);
+
+/**
+ * Why T3 may not run lens_arm for this orchestrator thread by itself (the tool's own rules: full access and default
+ * mode, not fenced by a link); null: it may.
+ */
+function parentArmProblem(
+  shell: Pick<
+    OrchestrationV2ThreadShell,
+    "runtimeMode" | "interactionMode" | "linkOrigin" | "deletedAt" | "archivedAt"
+  > | null,
+): string | null {
+  if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) {
+    return "the orchestrator's thread cannot be read, or is archived or deleted";
+  }
+  if (shell.linkOrigin !== undefined && linkOriginIsFenced(shell.linkOrigin)) {
+    return `the orchestrator's thread was started through ${shell.linkOrigin.label}, a link below full access`;
+  }
+  if (shell.runtimeMode !== "full-access" || shell.interactionMode !== "default") {
+    return `the orchestrator's thread runs in ${shell.runtimeMode}/${shell.interactionMode}, and lens_arm needs full-access/default`;
+  }
+  return null;
+}
 
 /** `rounds` absent: a lens report takes no round step (lens_arm and lens_start as before). */
 export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
@@ -1125,6 +1154,37 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
     });
   });
 
+  /**
+   * An `arm` step's lens_arm, run by T3 for the parent as if it called it, under the same rules as the tool
+   * (lensArmTool.ts): the parent's thread is in full access and default mode, and no link below full access started it.
+   * Otherwise nothing runs, and the parent is told why (and to call lens_arm itself).
+   */
+  const armForParent = Effect.fn("LensStartServer.armForParent")(function* (
+    request: RoundArmRequest,
+  ) {
+    const shell = yield* threads
+      .getThreadShell(request.parent)
+      .pipe(Effect.orElseSucceed((): OrchestrationV2ThreadShell | null => null));
+    const problem = parentArmProblem(shell);
+    if (problem !== null) {
+      return {
+        armed: false,
+        why: `${problem}, so T3 did not run lens_arm; call it yourself to arm.`,
+      } satisfies RoundArmAnswer;
+    }
+    const result = yield* arm({
+      threadId: request.parent,
+      projectId: ProjectId.make(request.projectId),
+      pr: request.pr,
+      head: request.head,
+    });
+    const said = `${result.state}${result.code === null ? "" : ` (${result.code})`}: ${result.next}`;
+    return {
+      armed: result.state === "armed",
+      why: `lens_arm answered ${said}`,
+    } satisfies RoundArmAnswer;
+  });
+
   /** The round runner (roundRun.ts) with its sends kept in the state folder; none without `rounds`. */
   const roundRunner =
     rounds === undefined
@@ -1132,6 +1192,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       : makeRoundRunner({
           store: yield* RoundSends.make(config.stateDir),
           deliver: rounds.deliver,
+          arm: armForParent,
           pause: Effect.sleep(ROUND_SEND_PAUSE),
           headEvery: Math.round(
             Duration.toMillis(ROUND_HEAD_READ_GAP) / Duration.toMillis(ROUND_SEND_PAUSE),

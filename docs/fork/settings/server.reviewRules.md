@@ -118,6 +118,14 @@ server per state folder: this file and `lens-children.json` are each written by 
 servers on one folder would lose each other's records (each write is atomic, so a file is never
 torn, and the message ids keep a receiver from hearing one message twice).
 
+When the step is to arm (every lens read the head, nothing open, CI green or not named), T3 runs
+`lens_arm` for that head itself, as the orchestrator, under the tool's own rules: the orchestrator's
+thread must be in full access and default mode, and not started through a link below full access.
+When it arms, the orchestrator is told nothing (the record says `armed`). Otherwise the orchestrator
+gets one message with why (lens_arm's answer, or which rule kept T3 from running it) and decides.
+A restart during the arm leaves the step to send, and the orchestrator is then told to call
+`lens_arm` itself.
+
 **`lens_arm {pr, head?, why?}`** (T3 tool, in the same group, hidden and refused while review rules
 are off) turns on auto-merge for a pull request only if the gate would pass its head. It reads what
 lens_start reads (the pull request, its draft flag, the config at the base, the changed paths) and
