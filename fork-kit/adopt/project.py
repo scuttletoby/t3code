@@ -214,7 +214,7 @@ jobs:
     name: {SCAN_CHECK}
     if: ${{{{ !github.event.deleted }}}}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 30
     steps:
       - uses: {CHECKOUT}
         with:
