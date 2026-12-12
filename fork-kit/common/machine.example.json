@@ -200,6 +200,92 @@
         }
       ]
     },
+    "budgetedFiles": {
+      "stateDir": "~/.local/state/budgeted-files",
+      "minIntervalSeconds": 120,
+      "files": [
+        {
+          "name": "orch-state",
+          "kind": "generated",
+          "path": "~/orch/STATE.md",
+          "maxBytes": 15000,
+          "parts": [
+            {
+              "name": "running",
+              "heading": "## Running now",
+              "maxLines": 30,
+              "sources": [
+                {
+                  "type": "dir",
+                  "path": "~/slot-filler/queue/started",
+                  "line": "- {id}: {title} ({machine})",
+                  "sort": "id",
+                  "freshFile": "~/slot-filler/state/last-run",
+                  "staleAfterMinutes": 10
+                }
+              ]
+            },
+            {
+              "name": "waiting",
+              "heading": "## Waiting on",
+              "sources": [
+                {
+                  "type": "dir",
+                  "path": "~/slot-filler/queue",
+                  "line": "- {id}: waits for {readyWhen.type} of #{readyWhen.pr}",
+                  "where": { "readyWhen.type": ["pr-green", "pr-merged"] },
+                  "sort": "-priority"
+                },
+                {
+                  "type": "prs",
+                  "repo": "example-owner/example-repo",
+                  "label": "ready-for-review",
+                  "check": "CI",
+                  "line": "- PR #{number} {title}: {checks}"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "queue",
+          "kind": "generated",
+          "path": "~/orch/QUEUE.md",
+          "maxBytes": 8000,
+          "parts": [
+            {
+              "name": "ready",
+              "heading": "## Ready",
+              "sources": [
+                {
+                  "type": "issues",
+                  "repo": "example-owner/example-repo",
+                  "label": "ready",
+                  "limit": 50,
+                  "line": "- #{number} {title}",
+                  "sort": "number"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "decisions",
+          "kind": "capped-notes",
+          "path": "~/orch/DECISIONS.md",
+          "maxBytes": 12000,
+          "noteStart": "^## ",
+          "newest": "last",
+          "keepBytes": 9000,
+          "archiveDir": "~/orch/archive"
+        },
+        {
+          "name": "memory-index",
+          "kind": "memory-index",
+          "paths": ["~/.claude/projects/*/memory/MEMORY.md"]
+        }
+      ]
+    },
     "pollLoop": { "enabled": true, "maxSleepSeconds": 120, "loopSleepSeconds": 5 },
     "readSize": { "enabled": true, "maxChars": 20000 },
     "batchNudge": {

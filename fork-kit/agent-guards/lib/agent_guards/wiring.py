@@ -15,7 +15,8 @@ first checks that the hook file is there, so a missing hook fails the way its ki
   bg-guard, agent-slots, work on the machine.
   facts-hook, poll-loop-guard,
   read-size-guard,
-  batch-nudge, rule-guard
+  batch-nudge, rule-guard,
+  budgeted-files-guard
 
 actions-disable-guard, capacity-pipe-guard, leak-guard, memory-index-guard and rule-guard run on every Bash call, so their entries start
 the hook through agent-guards-fast (FAST) when that file is there: it passes what the hook surely passes and runs the
@@ -43,7 +44,7 @@ DROP_IN = f'{MANAGED_DIR}/managed-settings.d/{DROP_IN_NAME}'
 
 HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'memory-index-guard', 'bg-guard', 'agent-slots',
          'facts-hook', 'poll-loop-guard', 'read-size-guard', 'batch-nudge',
-         'leak-guard', 'rule-guard')
+         'leak-guard', 'rule-guard', 'budgeted-files-guard')
 CLOSED = {'actions-disable-guard', 'leak-guard'}   # a missing or failed hook refuses
 FAST = 'agent-guards-fast'                       # the fast path (bin/agent-guards-fast), linked beside the hooks
 FAST_HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'leak-guard', 'memory-index-guard',
@@ -60,10 +61,12 @@ WHAT_IS_LOST = {
     'batch-nudge': 'hook skipped, no batching hint',
     'leak-guard': 'every Bash and Monitor command and GitHub post tool call is refused until it is back',
     'rule-guard': 'hook skipped, the written-rule patterns are NOT checked',
+    'budgeted-files-guard': 'hook skipped, the budgeted files are NOT checked',
 }
 # (event, matcher or None, [(hook, timeout)]): one settings entry each, in this order
 ENTRIES = (
     ('PreToolUse', 'Write|Edit|MultiEdit', [('memory-index-guard', 5)]),
+    ('PreToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('budgeted-files-guard', 5)]),
     ('PreToolUse', 'Bash|Monitor', [('actions-disable-guard', 10)]),
     ('PreToolUse', 'Bash|Monitor', [('capacity-pipe-guard', 10)]),
     ('PreToolUse', 'Bash', [('poll-loop-guard', 5)]),
@@ -74,9 +77,10 @@ ENTRIES = (
     ('PreToolUse', CREATE_ISSUE_MATCHER, [('rule-guard', 10)]),   # issueDuplicates (#1769)
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('memory-index-guard', 5)]),
     ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [('batch-nudge', 5)]),
+    ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('budgeted-files-guard', 5)]),
     ('UserPromptSubmit', None, [('agent-slots', 5)]),
     ('Stop', None, [('agent-slots', 5), ('bg-guard', 5)]),
-    ('SessionStart', None, [('facts-hook', 5)]),
+    ('SessionStart', None, [('facts-hook', 5), ('budgeted-files-guard', 5)]),
     ('PreCompact', None, [('facts-hook', 5)]),
 )
 

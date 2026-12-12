@@ -1,0 +1,271 @@
+#!/usr/bin/python3 -IB
+"""Claude Code hook: keep the budgeted files (README.md, Budgeted files) inside their caps and their generated parts
+generated. Part of fork-kit/agent-guards; the files are the machine file's "agent-guards" section, part
+"budgetedFiles".
+
+- PreToolUse (Write/Edit/MultiEdit on a listed file): works out the new text and refuses the call when it changes a
+  part the config lists and the file has (it names the part's sources: change those instead), breaks the marker
+  lines, or would put the file over its cap without making it smaller (a capped-notes file: run
+  `budgeted-files roll NAME` first). A write to a rolled-notes archive is refused: archives are never edited or
+  deleted. A part the config no longer lists may be removed, and a file put back from a backup may be written.
+  For every call it lets through (Bash and Monitor too) it records the listed files' signatures:
+  <stateDir>/calls/<session>.<call>.json (taken by PostToolUse; one a cut-off call left goes after a day).
+- PostToolUse (Write/Edit/MultiEdit/Bash/Monitor): for each listed file THIS call changed (its signature differs
+  from the record), blocks with the reason if a generated part is not what the generator wrote, or the file is over
+  its cap, for a part this call changed (one the file had before it). A change made before the call, or after it, is
+  never blamed on it; one another session (or the generator, on a file over its cap) makes while this call runs is.
+  A change made after a call returns (a background command) or by a call that failed is reported by `check` only.
+- SessionStart: starts `budgeted-files generate --if-older <minIntervalSeconds>` in the background, so a session
+  reads parts at most that old (the timer keeps them fresh too); it adds nothing to the context.
+
+Memory indexes are memory-index-guard's. Never fails a tool call because of its own error (exit 0 on anything
+unexpected). Tests: fork-kit/agent-guards/tests/budgeted-files.test.py
+"""
+import fnmatch, json, os, subprocess, sys, time
+
+NAME = 'budgeted-files-guard'
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'lib'))
+
+
+def deny(reason):
+    return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                   'permissionDecisionReason': reason}}
+
+
+def target(b, files, path, cwd):
+    """(entry, 'file' | 'archive') for a path of a listed file or of a rolled-notes archive, or None."""
+    if not path:
+        return None
+    rp = os.path.realpath(os.path.join(cwd or '/', os.path.expanduser(path)))
+    for f in files:
+        if f['kind'] == 'memory-index':
+            continue
+        if b.resolve(f['path']) == rp:
+            return f, 'file'
+        if f['kind'] == 'capped-notes' and fnmatch.fnmatchcase(rp, os.path.join(
+                os.path.realpath(b.archive_dir(f)), os.path.basename(b.archive_glob(f)))):
+            return f, 'archive'
+    return None
+
+
+def sources(f, names):
+    from agent_guards.budgeted import describe
+    return '; '.join(describe(s) for p in f['parts'] if p['name'] in names for s in p['sources'])
+
+
+def generated_msg(f, names):
+    return (f'{f["path"]}: part(s) {", ".join(sorted(names))} are written by `budgeted-files generate` from their '
+            f'sources ({sources(f, names)}); an edit there is lost at its next run. Change the source instead (the '
+            f'queue file, the label), then run `budgeted-files generate {f["name"]}`.')
+
+
+def over_msg(f, n):
+    how = (f'Run `budgeted-files roll {f["name"]}` (it moves the oldest notes to a dated archive that is never '
+           'loaded), then write again, or say it shorter.' if f['kind'] == 'capped-notes' else
+           'Cut the hand-written text outside the generated parts.')
+    return f'{f["path"]} would be {n} bytes, over its cap of {f["maxBytes"]}. {how}'
+
+
+def new_text(tool, ti, old):
+    if tool == 'Write':
+        return ti.get('content') or ''
+    new = old
+    for e in (ti.get('edits') or [ti]):
+        o, n = e.get('old_string') or '', e.get('new_string') or ''
+        if not o or o not in new:
+            return None   # the tool itself refuses it
+        new = new.replace(o, n) if e.get('replace_all') else new.replace(o, n, 1)
+    return new
+
+
+WRITE_TOOLS = ('Write', 'Edit', 'MultiEdit')
+WATCHED = WRITE_TOOLS + ('Bash', 'Monitor')
+CALL_DAYS = 1      # a call record a PostToolUse never took (the call was cut off) goes after this long
+
+
+def call_file(c, data):
+    """The record of one tool call (its files' signatures before it), or None without a session or call id."""
+    sid = ''.join(ch for ch in str(data.get('session_id') or '') if ch.isalnum() or ch == '-')[:64]
+    tid = ''.join(ch for ch in str(data.get('tool_use_id') or '') if ch.isalnum() or ch in '-_')[:80]
+    return os.path.join(c['stateDir'], 'calls', f'{sid}.{tid}.json') if sid and tid else None
+
+
+def record(b, c, data):
+    """Before a call: the signature of every listed file, so the check after it sees what this call changed and
+    never blames this session for another session's change or the generator's run."""
+    files = [f for f in c['files'] if f['kind'] != 'memory-index']
+    cf = call_file(c, data) if files else None
+    if not cf:
+        return
+    sigs = {}
+    for f in files:
+        path = b.resolve(f['path'])
+        sig = b.signature(path)
+        sigs[f['name']] = {'sig': list(sig or [])}
+        if sig and f['kind'] == 'generated':   # the parts as they are before the call: only a part this call
+            try:                               # changed is blamed on it (a file put back from a backup is not)
+                parts = b.parts_of(b.read(path)[0])[0] or {}
+            except OSError:
+                parts = {}
+            sigs[f['name']]['parts'] = {p: b.digest(body) for p, body in parts.items()}
+    try:
+        b.write(cf, json.dumps(sigs) + '\n', mode=0o600, sync=False)   # lives for one call: no fsync
+        old = time.time() - CALL_DAYS * 86400
+        for e in os.scandir(os.path.dirname(cf)):
+            if e.is_file(follow_symlinks=False) and e.stat(follow_symlinks=False).st_mtime < old:
+                os.unlink(e.path)
+    except OSError:
+        pass
+
+
+def pre(b, c, data):
+    tool, ti = data.get('tool_name'), data.get('tool_input') or {}
+    if tool not in WATCHED:
+        return None
+    out = check_write(b, c, tool, ti, data.get('cwd')) if tool in WRITE_TOOLS else None
+    if out is None:
+        record(b, c, data)
+    return out
+
+
+def check_write(b, c, tool, ti, cwd):
+    hit = target(b, c['files'], ti.get('file_path') or '', cwd)
+    if not hit:
+        return None
+    f, what = hit
+    if what == 'archive':
+        return deny(f'{ti.get("file_path")} is an archive of notes rolled out of {f["path"]}: it is never edited or '
+                    f'deleted. Write new notes in {f["path"]}.')
+    try:
+        old = b.read(b.resolve(f['path']))[0]
+    except OSError:
+        return None
+    new = new_text(tool, ti, old)
+    if new is None:
+        return None   # the tool refuses it, or applies it another way: the check after the call sees it
+    if f['kind'] == 'generated':
+        before, broken_before = b.parts_of(old)
+        after, broken = b.parts_of(new)
+        if broken and not broken_before:
+            return deny(f'{f["path"]}: this edit breaks the marker lines of its generated parts ({broken}). Leave '
+                        'the lines `<!-- budgeted-files:... -->` and the text between them as they are.')
+        if before is not None and after is not None:
+            # only a part the config lists now, and only one the file has now: a part the config dropped may go,
+            # and a file put back from a backup (its parts not there now) is written as it is (the next run of
+            # the generator writes its parts again)
+            configured = {p['name'] for p in f['parts']}
+            changed = {p for p in configured & set(before) if before.get(p) != after.get(p)}
+            if changed:
+                return deny(generated_msg(f, changed))
+    n = b.size(new)
+    if n > f['maxBytes'] and n >= b.size(old):
+        return deny(over_msg(f, n))
+    return None
+
+
+def post(b, c, data):
+    """After a call: for each listed file this call changed (its signature differs from the record made before
+    it), block with the reason when a generated part is not what the generator wrote or the file is over its
+    cap. No record (no call id, or the PreToolUse entry missing): nothing, rather than blame the wrong session."""
+    if data.get('tool_name') not in WATCHED:
+        return None
+    cf = call_file(c, data)
+    if not cf:
+        return None
+    try:
+        with open(cf) as fh:
+            before = json.load(fh)
+        os.unlink(cf)
+    except (OSError, ValueError):
+        return None
+    msgs = []
+    for f in c['files']:
+        if f['kind'] == 'memory-index' or f['name'] not in before:
+            continue
+        path = b.resolve(f['path'])
+        sig = b.signature(path)
+        was = before[f['name']] if isinstance(before[f['name']], dict) else {}
+        if sig is None or list(sig) == was.get('sig'):
+            continue
+        try:
+            text = b.read(path)[0]
+        except OSError:
+            continue
+        if f['kind'] == 'generated':
+            st = b.load_state(c['stateDir'], f['name'])
+            last, prev = st.get('parts') or {}, st.get('prevParts') or {}
+            parts, broken = b.parts_of(text)
+            if broken:
+                msgs.append(f'{f["path"]}: the marker lines of its generated parts are broken ({broken}); the '
+                            'generator leaves the file alone until they are put back.')
+            else:
+                configured = {p['name'] for p in f['parts']}
+                had = was.get('parts') or {}
+                hand = {p for p, body in parts.items() if p in configured and p in had
+                        and b.digest(body) not in (had[p], last.get(p), prev.get(p))}
+                if hand:
+                    msgs.append(generated_msg(f, hand))
+        if b.size(text) > f['maxBytes']:
+            msgs.append(over_msg(f, b.size(text)).replace(' would be ', ' is '))
+    return {'decision': 'block', 'reason': 'This call changed a budgeted file: ' + ' '.join(msgs)} if msgs else None
+
+
+TEST_RUN = '''import runpy, sys
+lib, machine, uid, script = sys.argv[1:5]
+sys.path.insert(0, lib)
+from agent_guards import config
+config.MACHINE_PATH, config.OWNER_UID = machine, int(uid)
+sys.argv = [script] + sys.argv[5:]
+runpy.run_path(script, run_name='__main__')
+'''
+
+
+def start(b, c, data):
+    if not any(f['kind'] == 'generated' for f in c['files']):
+        return None
+    argv = [os.path.join(HERE, 'budgeted-files'), 'generate', '--if-older', str(c['minIntervalSeconds'])]
+    if b.config.MACHINE_PATH is not None:   # tests only: the child reads the test's machine file too
+        argv = ['-c', TEST_RUN, os.path.join(os.path.dirname(HERE), 'lib'), b.config.MACHINE_PATH,
+                str(b.config.OWNER_UID)] + argv
+    try:
+        subprocess.Popen([sys.executable, '-IB'] + argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+    return None
+
+
+def main():
+    if sys.argv[1:]:
+        sys.stderr.write('usage: budgeted-files-guard (hook: PreToolUse, PostToolUse or SessionStart JSON on stdin)\n')
+        return 1
+    out, data, problem = None, None, None
+    try:
+        from agent_guards import budgeted as b
+        c, problem = b.settings()
+    except BaseException as e:   # noqa: BLE001 - a copy without its lib checks nothing, and says so
+        b, problem = None, f'cannot load the kit\'s config code ({type(e).__name__}: {e})'
+    try:
+        data = json.load(sys.stdin)
+        ev = data.get('hook_event_name')
+        if b is not None:
+            out = {'PreToolUse': pre, 'PostToolUse': post, 'SessionStart': start}.get(ev, lambda *_: None)(b, c, data)
+    except Exception:  # noqa: BLE001 - never break a tool call because of this guard
+        out = None
+    if problem:
+        try:
+            from agent_guards import config
+            config.warn(NAME, problem)
+            out = config.notice(NAME, problem, data, out)
+        except BaseException:   # noqa: BLE001 - no lib: say it plainly
+            text = f'{NAME}: {problem}; the budgeted files are NOT checked. Tell the owner.'
+            sys.stderr.write(text + '\n')
+            out = dict(out or {}, systemMessage=text)
+    if out:
+        print(json.dumps(out))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
