@@ -33,6 +33,7 @@ const CONFIG = {
   maxMergesOld: 2,
   maxFiles: 3,
   rules: parseList("ci/"),
+  ledgers: [["led/", ".json"]],
   critical: ["gate/**"],
   ran: new Set(["tools/run.mjs"]),
 };
@@ -55,6 +56,12 @@ test("row 4: tested main at most max_merges_old merges old and no file on both s
     assert.equal(d.k, k);
     assert.equal(d.mode, "log");
   }
+  // Ledger entries for different files on the two sides skip too.
+  const entries = decide(
+    facts({ prFiles: ["src/a.ts", "led/src/a.ts.json"], mainFiles: ["led/src/b.ts.json"] }),
+    CONFIG,
+  );
+  assert.deepEqual([entries.row, entries.verdict], [4, "skip"]);
 });
 
 test("row 1: k = 0 merges without a rerun, even with a CI file or a shared file", () => {
@@ -133,6 +140,16 @@ test("row 7: a file changed on both sides, or main too many merges ahead, reruns
     CONFIG,
   );
   assert.deepEqual([shared.row, shared.verdict, shared.overlap], [7, "rerun", ["src/c.ts"]]);
+  // A ledger entry counts as itself and the file it describes: the same entry, or an entry and its file, on the
+  // two sides is a file changed on both sides.
+  for (const [prFiles, mainFiles, overlap] of [
+    [["led/src/c.ts.json"], ["led/src/c.ts.json"], ["led/src/c.ts.json", "src/c.ts"]],
+    [["led/src/c.ts.json"], ["src/c.ts"], ["src/c.ts"]],
+    [["src/c.ts"], ["led/src/c.ts.json"], ["src/c.ts"]],
+  ]) {
+    const d = decide(facts({ prFiles, mainFiles }), CONFIG);
+    assert.deepEqual([d.row, d.overlap], [7, overlap], JSON.stringify([prFiles, mainFiles]));
+  }
   const old = decide(facts({ k: 3 }), CONFIG);
   assert.deepEqual([old.row, old.verdict, old.would_skip], [7, "rerun", false]);
   assert.match(old.reason, /3 merges old/);
@@ -178,11 +195,11 @@ test("always-rerun paths: all of .github/, root files, NEVER, critical review pa
     ".github/scripts/fork-typecheck-failures.py",
     ".github/scripts/fork-fleet-desk-agent.py",
     ".github/fork-ci-tests.txt",
-    // The test list's entry files, outside .github.
-    "docs/fork/ci-tests/fork-kit/heavy/tests/facts.test.py.txt",
     ".github/fork-seams.json",
-    // The seam list's entry files, outside .github.
-    "docs/fork/seams/apps/web/src/main.tsx.json",
+    // A split ledger's folder: any file that is no entry.
+    "docs/fork/ci-tests/README.md",
+    "docs/fork/seams/README.md",
+    "docs/fork/seams/apps/web/src/main.tsx.txt",
     ".github/a-file-added-tomorrow.json",
     "native/resource-monitor/Cargo.toml",
     "native/resource-monitor/Cargo.lock",
@@ -202,6 +219,9 @@ test("always-rerun paths: all of .github/, root files, NEVER, critical review pa
     "apps/web/src/a.ts",
     "fork-kit/x/y.py",
     "docs/a.md",
+    // The split ledgers' entry files: see row 7 for when they rerun.
+    "docs/fork/ci-tests/fork-kit/heavy/tests/facts.test.py.txt",
+    "docs/fork/seams/apps/web/src/main.tsx.json",
   ]) {
     assert.equal(alwaysRerun(file, config), false, file);
   }
@@ -313,6 +333,13 @@ test("the real settings: log mode only, and every always-rerun pattern still nam
       `${pattern} names no file: renamed or deleted?`,
     );
   }
+  assert.ok(config.ledgers.length > 0);
+  for (const [folder, suffix] of config.ledgers) {
+    assert.ok(
+      tracked.some((file) => file.startsWith(folder) && file.endsWith(suffix)),
+      `ledger ${folder} holds no ${suffix} entry: renamed or deleted?`,
+    );
+  }
 });
 
 test("settings that are not log mode or not whole numbers are refused", () => {
@@ -326,6 +353,13 @@ test("settings that are not log mode or not whole numbers are refused", () => {
       { always_rerun: "x" },
       { always_rerun: ["/abs"] },
       { always_rerun: ["scripts/", "!scripts/x.ts"] },
+      { ledgers: null },
+      { ledgers: ["docs/x/"] },
+      { ledgers: { "docs/x": ".json" } },
+      { ledgers: { "/docs/x/": ".json" } },
+      { ledgers: { "docs/../x/": ".json" } },
+      { ledgers: { "docs/x/": "json" } },
+      { ledgers: { "docs/x/": "" } },
     ]) {
       const file = path.join(dir, "c.json");
       fs.writeFileSync(file, JSON.stringify({ ...good, ...bad }));
