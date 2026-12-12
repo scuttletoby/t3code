@@ -853,9 +853,9 @@ jobs:
     needs: changes
     runs-on: ubuntu-24.04
     # One job, no shards, since the fork CI cleanup (#1858): the three shards each paid setup for a few minutes of tests.
-    # 30 minutes: the whole kit took 13 on a pull request's run, and fork-ci-tests.test.cjs wants twice the weights'
-    # estimate (about 10) under the limit.
-    timeout-minutes: 30
+    # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out): the whole
+    # kit took 13 on a pull request's run, and fork-ci-tests.test.cjs wants twice the weights' estimate under it.
+    timeout-minutes: 120
     steps:
       # The same files as in `workflows` (its comment says why each); the kits' tests read some.
       - name: Checkout
@@ -1445,7 +1445,9 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
-    timeout-minutes: 30
+    # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out). One job, no
+    # shards (#1858): a full run with no cache hits took over 30 minutes for the server tests (#1873).
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -1681,7 +1683,9 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test_web != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
-    timeout-minutes: 30
+    # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out). One job, no
+    # shards (#1858): a full run with no cache hits took over 30 minutes for the server tests (#1873).
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -1811,7 +1815,9 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test_server != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
-    timeout-minutes: 30
+    # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out). One job, no
+    # shards (#1858): a full run with no cache hits took over 30 minutes for the server tests (#1873).
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
