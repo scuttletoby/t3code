@@ -9,7 +9,9 @@ show; a lost state file with the run showing sends nothing), stops half-way (the
 call; a stop after the call, before the state is written, sends nothing again), old, broken or empty state (no runs
 at all, an empty repository, a broken heads part), a head force-pushed mid-pass (skipped this pass, the old head
 dropped from the state), and API errors (wait and retry; a rate limit or a low budget pauses; a refusal of the
-inputs is recorded and not sent again). Trust: a pull request from another fork is never dispatched.
+inputs is recorded and not sent again; GitHub's block of Actions on the repository pauses the entry, alerts once and
+gives up no head; heads waiting with no new run on the repository alert once a stretch). Old state has no `blocked` or
+`quiet` mark: read as none. Trust: a pull request from another fork is never dispatched.
 RedCheck breaks each rule in a copy of lib/schedulekick/ and shows its test then fails.
 """
 import datetime, io, json, os, shutil, sys, tempfile, unittest
@@ -315,6 +317,51 @@ class Heads(unittest.TestCase):
         self.assertEqual(self.sent(), [('feature-7', A), ('feature-7', A)])
         self.assertEqual(self.alerts, [])
 
+    def test_a_github_block_pauses_the_entry_alerts_once_and_gives_up_no_head(self):
+        # 12-12: GitHub refused every dispatch ("Actions has been disabled for this repository") for hours while the
+        # setting read enabled. The entry waits (a try every 15 minutes), one alert; no head uses up its tries
+        self.api.answer = answer(prs=[pr(7, A), pr(8, B)])
+        self.tick(NOW)
+        self.api.blocked = True
+        code, out = self.tick(NOW + datetime.timedelta(minutes=10))
+        self.assertEqual(code, 1)
+        self.assertIn('GitHub blocks Actions', out)
+        for minutes in range(15, 125, 5):           # 2 hours blocked: one dispatch (the probe) each 15 minutes
+            self.tick(NOW + datetime.timedelta(minutes=minutes))
+        self.assertEqual(len(self.api.dispatches()), 8)                     # at 10, 25, 40, ... 115
+        self.assertEqual(set(self.sent()), {('feature-7', A)})              # one head is the probe, #8 not tried
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn('Actions has been disabled', self.alerts[0])
+        self.assertNotIn('quiet', self.state()['heads'][f'heads {REPO} {WF}'])  # the block's alert, not a second
+        self.api.blocked = False
+        code, out = self.tick(NOW + datetime.timedelta(minutes=130))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.sent()[-2:], [('feature-7', A), ('feature-8', B)])   # both go on, none given up
+        bucket = self.state()['heads'][f'heads {REPO} {WF}']
+        self.assertNotIn('blocked', bucket)
+        self.assertEqual({m['result'] for m in bucket['sent'].values()}, {'dispatched'})
+        self.assertEqual(len(self.alerts), 1)
+
+    def test_heads_waiting_with_no_new_run_on_the_repository_alert_once(self):
+        # any stall (here GitHub's 5xx on every dispatch): a head waits quietMinutes (30) and the repository's newest
+        # run is as old: one alert for the stretch; a new run ends it
+        self.api.answer = answer(prs=[pr(7, A)])
+        self.api.add_run(REPO, 'other.yml', '2026-11-28T01:00:00Z')
+        self.tick(NOW)
+        self.api.fail['dispatch'] = github.ApiError('HTTP 502', status=502)
+        for minutes in range(10, 30, 5):
+            self.tick(NOW + datetime.timedelta(minutes=minutes))
+        self.assertNotIn('latest', [c[0] for c in self.api.calls])          # read only once a head waited 30 min
+        for minutes in range(30, 65, 5):
+            code, out = self.tick(NOW + datetime.timedelta(minutes=minutes))
+        self.assertEqual(code, 1)
+        self.assertIn('no run of any workflow was created on the repository since 2026-11-28T01:00:00Z', out)
+        self.assertEqual(len(self.alerts), 1)
+        self.api.add_run(REPO, 'other.yml', github.iso(NOW + datetime.timedelta(minutes=62)))
+        self.tick(NOW + datetime.timedelta(minutes=65))
+        self.assertNotIn('quiet', self.state()['heads'][f'heads {REPO} {WF}'])
+        self.assertEqual(len(self.alerts), 1)
+
     def test_refusals_count_toward_max_per_pass(self):
         self.api.answer = answer(prs=[pr(n, f'{n:040x}') for n in range(1, 11)])
         self.tick(NOW)
@@ -441,6 +488,7 @@ class Config(unittest.TestCase):
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'inputs': {}}]}, "unknown key 'inputs'"),
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'maxPerPass': 0}]}, 'maxPerPass'),
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'graceMinutes': True}]}, 'graceMinutes'),
+                ({'heads': [{'repo': REPO, 'workflow': WF, 'quietMinutes': 10}]}, 'quietMinutes'),   # not above grace
                 ({'heads': [{'repo': REPO, 'workflow': WF}] * 2}, 'listed twice'),
                 ({'heads': [{'repo': 'nope', 'workflow': WF}]}, 'OWNER/NAME'),
                 ({'keepOn': [{'repo': REPO, 'workflows': []}]}, 'workflows must be a list'),
@@ -496,6 +544,17 @@ class RedCheck(unittest.TestCase):
                                                  'Heads.test_a_low_rest_budget_stops_the_dispatches_of_a_pass'),
             'GraphQL headers kept apart': ('github', "dict(variables)}, GRAPHQL_BUDGET)", "dict(variables)})",
                                            'Heads.test_token_api_keeps_the_graphql_budget_out_of_the_rest_one'),
+            'a GitHub block is entry-wide': ('heads', "              re.compile(r'\\bActions has been disabled",
+                                             "              re.compile(r'\\bnever matches",
+                                             'Heads.test_a_github_block_pauses_the_entry_alerts_once_and_gives_up_no_head'),
+            'one block alert': ('heads', "if blocked(b) is None:\n                    b['blocked']",
+                                "if True:\n                    b['blocked']",
+                                'Heads.test_a_github_block_pauses_the_entry_alerts_once_and_gives_up_no_head'),
+            'block recheck every 15 min': ('heads', "b['retryAfter'] = iso(now + BLOCKED_RECHECK)", 'pass',
+                                           'Heads.test_a_github_block_pauses_the_entry_alerts_once_and_gives_up_no_head'),
+            'quiet alert once a stretch': ('heads', "    if not isinstance(mark, dict) or mark.get('last') != last:",
+                                           '    if True:',
+                                           'Heads.test_heads_waiting_with_no_new_run_on_the_repository_alert_once'),
             'graphql errors': ('github', '    if errors:\n        text', '    if False:\n        text',
                                'Heads.test_a_graphql_error_answer_is_an_error_not_an_empty_list'),
         })

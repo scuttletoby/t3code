@@ -32,6 +32,7 @@ class FakeApi:
         self.remaining = None
         self.reset = None           # x-ratelimit-reset of the last answer (epoch seconds)
         self.after_dispatch = None  # called after a dispatch is made (a stop half-way)
+        self.blocked = False        # GitHub blocks Actions on every repository: each dispatch gets the 422
 
     def add_run(self, repo, workflow, created, event='schedule', branch='main'):
         self.runs.setdefault((repo, workflow), []).append((created, event, branch))
@@ -47,6 +48,12 @@ class FakeApi:
 
     def dispatch(self, repo, workflow, ref, inputs):
         self.calls.append(('dispatch', repo, workflow, ref, dict(inputs)))
+        if self.blocked:
+            raise github.ApiError(f'POST /repos/{repo}/actions/workflows/{workflow}/dispatches: HTTP 422 Actions has '
+                                  'been disabled for this repository.', status=422)
+        if ref == keepon.PROBE_REF:     # keep-on's probe: a branch that does not exist starts no run
+            raise github.ApiError(f'POST /repos/{repo}/actions/workflows/{workflow}/dispatches: HTTP 422 No ref '
+                                  f'found for: {ref}', status=422)
         if 'dispatch' in self.fail:
             raise self.fail['dispatch']
         if ref in self.fail_ref:
@@ -83,6 +90,14 @@ class FakeApi:
         for r in (self.workflow_rows or {}).get(repo, []):
             if r['id'] == workflow_id:
                 r['state'] = 'active'
+
+    def latest_run(self, repo):
+        """The created time of the repository's newest run of any workflow, or None."""
+        self.calls.append(('latest', repo))
+        if 'latest' in self.fail:
+            raise self.fail['latest']
+        found = [c for (r, _), rows in self.runs.items() if r == repo for c, _, _ in rows]
+        return max(found) if found else None
 
     def dispatches(self):
         return [c for c in self.calls if c[0] == 'dispatch']

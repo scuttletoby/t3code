@@ -51,7 +51,7 @@ WORKFLOW_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.ya?ml\Z')
 REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z')
 INPUT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_-]{0,99}\Z')
 ENTRY_KEYS = {'repo', 'workflow', 'cron', 'ref', 'inputs', 'graceMinutes'}
-HEADS_KEYS = {'repo', 'workflow', 'graceMinutes', 'maxPerPass'}
+HEADS_KEYS = {'repo', 'workflow', 'graceMinutes', 'maxPerPass', 'quietMinutes'}
 KEEP_ON_KEYS = {'repo', 'workflows', 'every', 'off', 'maxPerPass', 'maxBackoffSeconds'}
 MAX_HEADS = 10
 MAX_KEEP_ON = 10
@@ -103,9 +103,10 @@ class Entry:
 
 
 class HeadsEntry:
-    def __init__(self, repo, workflow, grace, per_pass):
+    def __init__(self, repo, workflow, grace, per_pass, quiet=headsmod.QUIET_MINUTES):
         self.repo, self.workflow, self.per_pass = repo, workflow, per_pass
         self.grace = datetime.timedelta(minutes=grace)
+        self.quiet = datetime.timedelta(minutes=quiet) if quiet else None     # 0: no quiet check
         self.key = f'heads {repo.lower()} {workflow}'
 
 
@@ -338,7 +339,12 @@ def _heads_entry(raw, n):
     per_pass = raw.get('maxPerPass', headsmod.PER_PASS)
     if type(per_pass) is not int or not 1 <= per_pass <= headsmod.MAX_PER_PASS:
         raise ConfigError(f'{where}.maxPerPass must be a whole number, 1 to {headsmod.MAX_PER_PASS}')
-    return HeadsEntry(repo, workflow, wait, per_pass)
+    # by default above the grace (a config from before quietMinutes with a long grace still loads)
+    quiet = raw.get('quietMinutes', headsmod.QUIET_MINUTES if headsmod.QUIET_MINUTES > wait else 2 * wait)
+    if type(quiet) is not int or not (quiet == 0 or wait < quiet <= headsmod.MAX_QUIET_MINUTES):
+        raise ConfigError(f'{where}.quietMinutes must be 0 (off) or a whole number of minutes above graceMinutes '
+                          f'({wait}), at most {headsmod.MAX_QUIET_MINUTES}')
+    return HeadsEntry(repo, workflow, wait, per_pass, quiet)
 
 
 def _keep_on_entry(raw, n):
@@ -821,7 +827,9 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
                   f'slot to handle now {iso(e.slot(now))}{login(e.repo)}', file=out)
         for h in cfg.heads:
             print(f'{h.repo} {h.workflow}: heads without a run get one dispatch after {h.grace.seconds // 60} min, '
-                  f'at most {h.per_pass} a pass{login(h.repo)}', file=out)
+                  f'at most {h.per_pass} a pass; '
+                  + (f'alert when one waits {int(h.quiet.total_seconds()) // 60} min and the repository has no new run'
+                     if h.quiet else 'no quiet alert') + login(h.repo), file=out)
         for k in cfg.keep_on:
             if k.every:
                 off = f'{len(k.off)} meant to be off: {", ".join(sorted(k.off))}' if k.off else 'none meant to be off'

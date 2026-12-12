@@ -14,6 +14,9 @@ alert at most once an hour), and API errors (error and alert; a rate limit pause
 each workflow but the ones `off` names (without case; a stale name is a warning), a first pass that only reports,
 `--accept`, at most maxPerPass a pass, the owner told of a first re-enable (a failed send or a stop half-way tells
 next pass; broken state is a first pass again), a full page refused, and the config's reasons.
+A block of Actions on GitHub's side (every workflow on, every dispatch refused) is found by a probe dispatch every 15
+minutes: an error each pass while it lasts, one message, cleared by GitHub's usual answer; state without `probes`
+probes at once.
 RedCheck breaks each rule in a copy of lib/schedulekick/ and shows
 its test then fails.
 """
@@ -58,6 +61,10 @@ class KeepOn(unittest.TestCase):
 
     def enables(self):
         return [c[2] for c in self.api.calls if c[0] == 'enable']
+
+    def list_calls(self):
+        """The calls but the Actions probe (a dispatch every 15 minutes)."""
+        return [c for c in self.api.calls if c[0] != 'dispatch']
 
     def test_a_switched_off_target_is_turned_back_on_with_an_alert_line(self):
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually', 'fork-follow': 'active'})}
@@ -104,12 +111,36 @@ class KeepOn(unittest.TestCase):
                 code = f.read()
             self.assertIsNone(re.search(r"/disable\b|'disable'|workflow\s+disable", code), name)
 
+    def test_a_github_block_reads_as_actions_off_and_alerts_once(self):
+        # 12-12: every workflow active, the setting on, yet each dispatch refused. A probe every 15 minutes (a dispatch
+        # on a branch that does not exist: no run) tells it; one message; GitHub's usual answer ends it
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
+        probes = lambda: [c for c in self.api.dispatches() if c[3] == keepon.PROBE_REF]      # noqa: E731
+        self.assertEqual(self.keep_on()[0], 0)
+        self.assertEqual(len(probes()), 1)
+        self.assertEqual(self.status()['targets'][f'{REPO}#actions']['result'], 'on')
+        self.api.blocked = True
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15))[0], 0)    # no probe due yet
+        for seconds in range(15 * 60, 31 * 60, 15):
+            code, out = self.keep_on(NOW + datetime.timedelta(seconds=seconds))
+            self.assertEqual(code, 1, out)
+        self.assertEqual(len(probes()), 3)                                  # at 0, 15 and 30 minutes
+        self.assertIn('Actions off (blocked by GitHub)', self.status()['targets'][f'{REPO}#actions']['message'])
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn('Actions off (blocked by GitHub)', self.alerts[0])
+        self.assertEqual(self.enables(), [])
+        self.api.blocked = False
+        code, out = self.keep_on(NOW + datetime.timedelta(minutes=45))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.status()['targets'][f'{REPO}#actions']['result'], 'on')
+        self.assertEqual(len(self.alerts), 1)
+
     def test_one_list_call_per_entry_a_pass_and_nothing_when_all_are_on(self):
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
         for n in range(2):
             self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15 * n))[0], 0)
-        self.assertEqual([c[0] for c in self.api.calls], ['workflows'] * 2)
-        self.assertEqual([c[2] is None for c in self.api.calls], [True, False])    # the second asks with the ETag
+        self.assertEqual([c[0] for c in self.list_calls()], ['workflows'] * 2)
+        self.assertEqual([c[2] is None for c in self.list_calls()], [True, False])    # the second asks with the ETag
         self.assertEqual(self.status()['targets'][f'{REPO} fork-tests.yml']['result'], 'on')    # the 304's rows
 
     def test_an_unchanged_list_waits_longer_and_any_change_calls_every_pass_again(self):
@@ -192,7 +223,7 @@ class KeepOn(unittest.TestCase):
             with open(os.path.join(self.folder, 'keep-on.json'), 'w') as f:
                 json.dump({'version': 1, 'targets': {}, 'lists': {REPO: record}}, f)
             self.assertEqual(self.keep_on()[0], 0)
-            self.assertEqual(self.api.calls[-1], ('workflows', REPO, None))
+            self.assertEqual(self.list_calls()[-1], ('workflows', REPO, None))
         # a record whose cached status names another repository's target is no record: no stray status row
         stray = {'other-owner/x fork-tests.yml': {'result': 'on', 'message': 'on'}}
         record = {'etag': 'W/"1"', 'rows': [], 'wait': 60, 'next': github.iso(NOW + datetime.timedelta(seconds=30)),
@@ -201,7 +232,7 @@ class KeepOn(unittest.TestCase):
         with open(os.path.join(self.folder, 'keep-on.json'), 'w') as f:
             json.dump({'version': 1, 'targets': {}, 'lists': {REPO: record}}, f)
         self.assertEqual(self.keep_on()[0], 0)
-        self.assertEqual(self.api.calls[-1], ('workflows', REPO, None))
+        self.assertEqual(self.list_calls()[-1], ('workflows', REPO, None))
         self.assertNotIn('other-owner/x fork-tests.yml', self.status()['targets'])
 
     def test_a_missing_target_is_an_error_with_one_alert_an_hour(self):
@@ -857,6 +888,11 @@ class Clients(unittest.TestCase):
 class RedCheck(unittest.TestCase):
     def test_each_rule_has_a_test_that_fails_without_it(self):
         red_check(self, THIS, {
+            'the probe sees the block': ('keepon', 'if actions_blocked(e):\n                    p.setdefault',
+                                         'if False:\n                    p.setdefault',
+                                         'KeepOn.test_a_github_block_reads_as_actions_off_and_alerts_once'),
+            'the block told once': ('keepon', "if p.get('told') is not True:", 'if True:',
+                                    'KeepOn.test_a_github_block_reads_as_actions_off_and_alerts_once'),
             'named only': ('keepon', '            r = by_file.get(workflow)\n',
                            "            r = by_file.get(workflow) or next(iter(by_file.values()))\n",
                            'KeepOn.test_a_missing_target_is_an_error_with_one_alert_an_hour'),

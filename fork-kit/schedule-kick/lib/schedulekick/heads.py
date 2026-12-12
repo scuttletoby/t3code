@@ -27,13 +27,26 @@ GraphQL read works, and ends only with a pass that has no such error) and tries 
 maxPerPass. Marks of a head missing from one snapshot (moved while GitHub answered, off the first page) are kept
 for MARK_DAYS, so it is not sent again when it comes back.
 
+GitHub's 422 "Actions has been disabled for this repository" (github.actions_blocked: GitHub blocks Actions on the
+whole repository, while its Actions setting may still read enabled) is about the repository, not the commit: the
+entry pauses with the `blocked` mark, the head keeps its tries (its mark is undone as for any entry-wide error), ONE
+alert says so, and the entry tries again every BLOCKED_RECHECK (one GraphQL read and one dispatch: the next head due
+is the probe). The first dispatch GitHub answers otherwise ends the block and the heads go on, none given up. A pass
+in which no head is without a run ends it too (nothing waits; a later block is a new one, alerted again).
+
+A second net for a stall of any other kind: when a head has waited for a run (first seen, or tried again) at least
+quietMinutes (QUIET_MINUTES by default, 0 = off) and the repository's newest run of any workflow is that old too (or
+there is none), one alert says so (the `quiet` mark keeps the newest run's time: a new run ends it, the next stretch
+is alerted again). It reads the newest run (one REST call) only while such a head waits, also on a pass the entry
+waits after errors (then from the heads first seen without a run at the last read); not while GitHub blocks Actions.
+
 A head that has a run in any state counts as done: a run cancelled by hand, lost with its runner or stuck queued is
 never sent again here (fork-ci-rerun and the watch and sweep handle those), and a head run whose fork-checks run is
 also missing fails in fork_checks_ran and is not sent again either. Every head gets a run, not a result.
 """
 import datetime, re
 
-from .github import ApiError, iso
+from .github import ApiError, actions_blocked, iso
 
 ACTIONS_APP_ID = 15368          # GitHub Actions' App id on github.com: its check suites are workflow runs
 PR_LIMIT = 100                  # the most one GraphQL page holds
@@ -44,13 +57,18 @@ MAX_GRACE_MINUTES = 60
 PER_PASS = 3
 MAX_PER_PASS = 20
 MARK_DAYS = 7                   # a sent, lost or refused mark outlives its head's absence from a snapshot this long
+BLOCKED_RECHECK = datetime.timedelta(minutes=15)    # a repository GitHub blocks: the next try (one read, one dispatch)
+QUIET_MINUTES = 30              # a head waits this long and no run of any kind was created: one alert (0 = off)
+MAX_QUIET_MINUTES = 24 * 60
 HEAD_TRIES = 3                  # a 422 about one commit (not PERMANENT, not ENTRY_WIDE): tries before it is refused
 # The dispatch refusals that cannot change for that commit: its workflow file has no `head` input, or no
 # workflow_dispatch. Any other refusal (a 422 "Cannot trigger a 'workflow_dispatch' on a disabled workflow" while
 # the workflow is switched off, #517) waits and tries again.
 PERMANENT = (re.compile(r'\bUnexpected inputs\b', re.I), re.compile(r"does not have 'workflow_dispatch' trigger", re.I))
 # The 422 that is about the workflow, not the commit: every head of the entry would get it, so the entry waits.
-ENTRY_WIDE = (re.compile(r'\bdisabled workflow\b', re.I),)
+# GitHub's block of Actions on the whole repository (github.ACTIONS_BLOCKED) is entry-wide too, with its own wait.
+ENTRY_WIDE = (re.compile(r'\bdisabled workflow\b', re.I),
+              re.compile(r'\bActions has been disabled for this repository\b', re.I))
 
 QUERY = '''query($owner: String!, $name: String!) {
   rateLimit { remaining resetAt }
@@ -148,6 +166,20 @@ def _bucket(state, key):
     return old
 
 
+def blocked(b):
+    """The entry's `blocked` mark ({'since', 'error'}), or None (none, or one of another shape: old state)."""
+    mark = b.get('blocked')
+    return mark if isinstance(mark, dict) and isinstance(mark.get('since'), str) else None
+
+
+def _waiting_since(b, h, parse_time):
+    """Since when a head without a run waits for one: first seen, or its last try; None for one given up."""
+    mark = b['sent'].get(h.sha)
+    if mark is None:
+        return parse_time(b['seen'].get(h.sha))
+    return parse_time(mark.get('at')) if mark.get('result') in ('dispatched', 'retry') else None
+
+
 def fail(state, key, now, message, backoff, most):
     b = _bucket(state, key)
     failures = int(b.get('failures', 0)) + 1 if type(b.get('failures', 0)) is int else 1
@@ -174,7 +206,15 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
     b = _bucket(state, entry.key)
     wait = waiting_until(b.get('retryAfter'), now)
     if wait is not None:
-        return 'waiting', f'after {b.get("failures", 1)} error(s), next try after {iso(wait)}'
+        if blocked(b) is not None:
+            return 'waiting', (f'GitHub blocks Actions on {entry.repo} since {blocked(b)["since"]} '
+                               f'(no head uses a try): next try after {iso(wait)}')
+        message = f'after {b.get("failures", 1)} error(s), next try after {iso(wait)}'
+        # the quiet check goes on while the entry waits: the heads first seen without a run, as last read
+        notes = []
+        quiet_alert = _quiet(entry, api, b, now, parse_time, [t for t in map(parse_time, b['seen'].values()) if t],
+                             save, limited, alert, notes)
+        return ('error', f'{quiet_alert}; {message}') if quiet_alert else ('waiting', '; '.join([message] + notes))
     owner, name = entry.repo.split('/')
     try:
         data = api.graphql(entry.repo, QUERY, {'owner': owner, 'name': name})
@@ -196,6 +236,7 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
     b['sent'] = {k: v for k, v in b['sent'].items()
                  if k in current or (parse_time(v.get('at')) or keep_after) > keep_after}
     sent, lost, waiting, errors, tried, entry_error = [], [], 0, [], 0, False
+    answered = False    # a dispatch GitHub answered with anything but the block: the block (if any) is over
     for h in heads:
         if h.has_run:
             b['seen'].pop(h.sha, None)
@@ -232,6 +273,9 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
         try:
             api.dispatch(entry.repo, entry.workflow, h.branch, {'ref': h.sha, 'head': 'true'})
         except ApiError as e:
+            # GitHub's own answer about this dispatch (not a 5xx, no answer or a limit), other than the block
+            answered = answered or (e.status is not None and not e.transient and not e.rate_limited
+                                    and not actions_blocked(e))
             if permanent(e):
                 b['sent'][h.sha] = {'at': iso(now), 'branch': h.branch, 'result': 'refused', 'error': str(e)[:300]}
                 errors.append(f'{h.what} {h.sha[:12]} refused (not sent again): {e}')
@@ -257,12 +301,34 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
                 del b['sent'][h.sha]
             entry_error = True
             fail(state, entry.key, now, str(e), backoff, most)
+            if actions_blocked(e):
+                b['retryAfter'] = iso(now + BLOCKED_RECHECK)       # a steady, cheap recheck, not the doubling wait
+                errors.append(f'GitHub blocks Actions on {entry.repo}: {h.what} {h.sha[:12]} keeps its tries, next try '
+                              f'after {b["retryAfter"]}: {e}')
+                if blocked(b) is None:
+                    b['blocked'] = {'since': iso(now), 'error': str(e)[:300]}
+                    save()              # the mark before the message: a pass run again never sends it twice
+                    alert(f'{entry.repo}: GitHub refuses every workflow_dispatch: "Actions has been disabled for this '
+                          'repository", while its Actions setting may still read enabled (a block on GitHub\'s side: '
+                          'see the Actions tab and the account\'s mail). schedule-kick heads waits and tries again '
+                          f'every {int(BLOCKED_RECHECK.total_seconds()) // 60} minutes; no head is given up. Heads '
+                          'without a run need a new push or a rerun only if this lasts past their pull request.')
+                break
             errors.append(f'{h.what} {h.sha[:12]}: {e}')
             if e.rate_limited:
                 limited(e)
             break
+        answered = True
         sent.append(f'{h.what} {h.sha[:12]} ({h.branch})')
         b['seen'].pop(h.sha, None)
+    waits = [t for t in (_waiting_since(b, h, parse_time) for h in heads if not h.has_run) if t is not None]
+    was = blocked(b)
+    if was is not None and (answered or not waits):
+        b.pop('blocked', None)
+        notes.append(f'GitHub no longer blocks Actions on {entry.repo} (since {was["since"]})' if answered
+                     else f'no head waits for a run: the block noted since {was["since"]} is let go')
+    quiet_alert = _quiet(entry, api, b, now, parse_time, waits, save, limited, alert, notes) \
+        if blocked(b) is None else None
     if not entry_error:
         # a pass with no error about the whole entry ends its wait; one with an error kept counting (fail)
         for k in ('failures', 'retryAfter', 'error'):
@@ -275,6 +341,37 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
     if lost:
         parts.append('ALERT: dispatched but no run after '
                      f'{LOST_MINUTES} minutes (not sent again): ' + ', '.join(lost))
+    if quiet_alert:
+        parts.append(quiet_alert)
     parts += errors + notes
-    result = 'error' if errors or lost else ('dispatched' if sent else 'ran')
+    result = 'error' if errors or lost or quiet_alert else ('dispatched' if sent else 'ran')
     return result, '; '.join(parts)
+
+
+def _quiet(entry, api, b, now, parse_time, waits, save, limited, alert, notes):
+    """The quiet check: the ALERT text when a head waited quietMinutes and no run of any workflow was created on the
+    repository for as long (alerted once per stretch: the `quiet` mark keeps the newest run's time), else None."""
+    if entry.quiet is None or not waits or now - min(waits) < entry.quiet:
+        b.pop('quiet', None)
+        return None
+    try:
+        last = api.latest_run(entry.repo)
+    except ApiError as e:
+        notes.append(f'cannot read the newest run of {entry.repo} (the quiet check): {e}')
+        if e.rate_limited:
+            limited(e)
+        return None
+    at = parse_time(last) if last is not None else None
+    if at is not None and now - at < entry.quiet:
+        b.pop('quiet', None)
+        return None
+    minutes = int(entry.quiet.total_seconds()) // 60
+    text = (f'{entry.repo}: heads wait for a run for {minutes}+ minutes and no run of any workflow was created on the '
+            f'repository since {last or "ever (no run at all)"}: GitHub may not be running Actions there (see the '
+            'Actions tab and the account\'s mail)')
+    mark = b.get('quiet')
+    if not isinstance(mark, dict) or mark.get('last') != last:
+        b['quiet'] = {'since': iso(now), 'last': last}
+        save()                  # the mark before the message: a pass run again never sends it twice
+        alert(text)
+    return 'ALERT: ' + text

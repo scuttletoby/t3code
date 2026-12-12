@@ -8,8 +8,14 @@ Neither reads GH_TOKEN, GITHUB_TOKEN or gh's own login: a person's login is neve
 Each has runs_since(repo, workflow, ref, since) -> [{'created', 'event', 'branch'}, ...] (runs of that workflow
 created at or after `since`; the caller picks the ones that count), dispatch(repo, workflow, ref, inputs),
 graphql(repo, query, variables) -> the answer's data (heads.py: one call a pass), workflows(repo, etag=None) ->
-(rows [{'id', 'path', 'state'}, ...] or None, etag) and enable(repo, workflow_id) (keepon.py). There is no call that
-switches a workflow off: keep-on only ever turns the workflows it names back on.
+(rows [{'id', 'path', 'state'}, ...] or None, etag) and enable(repo, workflow_id) (keepon.py), and
+latest_run(repo) -> the created time of the newest run of any workflow in the repository, or None (heads.py: the "no
+run for N minutes" alert).
+There is no call that switches a workflow off: keep-on only ever turns the workflows it names back on.
+
+actions_blocked(e) tells a dispatch refusal that is about the whole repository: GitHub's HTTP 422 "Actions has been
+disabled for this repository", which GitHub can answer while the repository's Actions setting still reads enabled (a
+block on GitHub's side). Every dispatch of that repository gets it, whatever the workflow, commit or ref.
 
 workflows() is a conditional request when given the ETag of an earlier answer (TokenApi only: `gh workflow list`
 cannot send one): GitHub's `304 Not Modified` does not count against the rate limit and gives (None, etag), meaning
@@ -120,6 +126,26 @@ def etag_text(value):
     if isinstance(value, str) and 0 < len(value) <= MAX_ETAG and value.isascii() and value.isprintable():
         return value
     return None
+
+
+# GitHub's words for a block of Actions on the whole repository (12-12: hours long, the setting still read enabled)
+ACTIONS_BLOCKED = re.compile(r'\bActions has been disabled for this repository\b', re.I)
+
+
+def actions_blocked(e):
+    """True for a refusal that says GitHub blocks Actions on the whole repository (any dispatch gets it)."""
+    return isinstance(e, ApiError) and e.status == 422 and bool(ACTIONS_BLOCKED.search(str(e)))
+
+
+def _created(got, what):
+    """The created time of the newest run in a list answer (the first row), or None when there is no run."""
+    if not got:
+        return None
+    first = got[0] if isinstance(got[0], dict) else {}
+    created = first.get('created_at', first.get('createdAt'))
+    if not isinstance(created, str):
+        raise ApiError(f'{what}: a run without a created time')
+    return created
 
 
 def iso(when):
@@ -260,6 +286,12 @@ class TokenApi(_Deadline):
     def enable(self, repo, workflow_id):
         self._call('PUT', f'/repos/{repo}/actions/workflows/{int(workflow_id)}/enable')
 
+    def latest_run(self, repo):
+        got = self._call('GET', f'/repos/{repo}/actions/runs?per_page=1')
+        if not isinstance(got, dict) or not isinstance(got.get('workflow_runs'), list):
+            raise ApiError(f'runs of {repo}: an answer without workflow_runs')
+        return _created(got['workflow_runs'], f'runs of {repo}')
+
 
 class GhAsApi(_Deadline):
     def __init__(self, path, home, run=subprocess.run, timeout=120, sleep=time.sleep, clock=time.monotonic):
@@ -333,3 +365,13 @@ class GhAsApi(_Deadline):
 
     def enable(self, repo, workflow_id):
         self._gh(repo, ['workflow', 'enable', str(int(workflow_id))])
+
+    def latest_run(self, repo):
+        out = self._gh(repo, ['run', 'list', '--limit', '1', '--json', 'createdAt'])
+        try:
+            got = json.loads(out)
+        except ValueError:
+            raise ApiError(f'runs of {repo}: gh run list did not print JSON') from None
+        if not isinstance(got, list):
+            raise ApiError(f'runs of {repo}: gh run list did not print a list')
+        return _created(got, f'runs of {repo}')
