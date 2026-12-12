@@ -70,12 +70,16 @@ const reply = (state: State) =>
   HttpServerResponse.jsonUnsafe({ state } satisfies RoleQuestionActionAnswer, noStore);
 
 /** A store step that fails is `unreadable`: logged, nothing changed by this call. */
-const orUnreadable = <A>(what: string) =>
-  Effect.catch((reason: unknown) =>
-    Effect.logWarning(`role question: ${what}`, { reason }).pipe(
-      Effect.as<A | "unreadable">("unreadable"),
-    ),
-  );
+const orUnreadable =
+  (what: string) =>
+  <A, E>(step: Effect.Effect<A, E>): Effect.Effect<A | "unreadable"> =>
+    step.pipe(
+      Effect.catch((reason) =>
+        Effect.logWarning(`role question: ${what}`, { reason }).pipe(
+          Effect.as("unreadable" as const),
+        ),
+      ),
+    );
 
 export const handleList = Effect.fn("fork.roleQuestions.list")(function* (
   auth: Auth,

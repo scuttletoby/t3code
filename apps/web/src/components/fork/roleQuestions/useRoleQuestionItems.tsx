@@ -14,7 +14,7 @@ import { RoleQuestionAnswerCard } from "./RoleQuestionAnswerCard";
 import { readRoleQuestions } from "./roleQuestionsApi";
 
 /** Between two reads while the thread is open: a question may be kept without a shell change. */
-export const ROLE_QUESTIONS_POLL_MS = 30_000;
+const ROLE_QUESTIONS_POLL_MS = 30_000;
 
 const NONE: ReadonlyArray<ComposerBannerStackItem> = [];
 

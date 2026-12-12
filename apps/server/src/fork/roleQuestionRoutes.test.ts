@@ -86,6 +86,15 @@ interface Sent {
   readonly createdBy: unknown;
 }
 
+/** JSON, or the text itself for a plain-text refusal. */
+const parseBody = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+};
+
 /** A real store in a temp folder, a thread send that records each command (or fails on demand). */
 const harness = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
@@ -110,7 +119,7 @@ const harness = Effect.gen(function* () {
   const threads = {
     dispatch: (command: Sent) =>
       failing.send
-        ? Effect.fail(new Error("engine down"))
+        ? Effect.fail("engine down")
         : Effect.sync(() => {
             sent.push(command);
             return {};
@@ -144,13 +153,7 @@ const harness = Effect.gen(function* () {
     );
     const web = HttpServerResponse.toWeb(response);
     const text = yield* Effect.promise(() => web.text());
-    let body: unknown = text;
-    try {
-      body = JSON.parse(text);
-    } catch {
-      // A plain-text refusal stays text.
-    }
-    return { status: web.status, body };
+    return { status: web.status, body: parseBody(text) };
   });
   return { real, failing, sent, call };
 });

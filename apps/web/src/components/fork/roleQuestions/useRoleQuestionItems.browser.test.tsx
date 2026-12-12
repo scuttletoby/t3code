@@ -90,7 +90,7 @@ describe("a role thread's kept question card", () => {
     await using screen = await render(<Banners />, { router: false });
     await screen.getByRole("button", { name: "main" }).click();
     await screen.getByRole("button", { name: "Answer" }).click();
-    await expect.element(screen.getByRole("alert")).toHaveTextContent(/could not be sent/);
+    await expect.element(screen.getByRole("alert")).toHaveTextContent("could not be sent");
     await screen.getByRole("button", { name: "Dismiss" }).click();
     await vi.waitFor(() => expect(state.dismiss).toHaveBeenCalledWith(card.id));
     await expect.element(screen.getByText("The orchestrator asked you")).not.toBeInTheDocument();
