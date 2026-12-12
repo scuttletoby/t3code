@@ -7,7 +7,8 @@ ConditionPathExists=/usr/local/libexec/turn-end-guard/current/bin/turn-end-guard
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/turn-end-guard/current/bin/turn-end-guard watchdog
-# the wait list command of each project (10 s at most) and one T3 call per thread to wake (120 s at most)
+# each wait list command, one after the other (30 s at most per command, under this 5-minute limit), and one T3 call
+# per thread to wake (120 s at most)
 TimeoutStartSec=5min
 # files it makes are this user's only
 UMask=0077
