@@ -10,6 +10,10 @@ first checks that the hook file is there, so a missing hook fails the way its ki
                          "onFailure": "block" refuses the call (without it a timed-out hook lets the call run).
   leak-guard             fails CLOSED the same way: a personal detail posted to a public repo cannot be taken
                          back (an edit keeps its history).
+  overseer-guard         runs only in a session T3 marked an overseer (GATES: every other session exits at once);
+                         there it fails OPEN like the hooks below: it limits an overseer's turn, it is not a
+                         security guard, and refusing every call (replies and delegate_task too) because python3 is
+                         gone, the guard crashed or it timed out would stop the overseer altogether.
   capacity-pipe-guard,   fail OPEN: exit 1, which Claude Code shows as a hook error and then runs the call. These
   memory-index-guard,    guard mistakes, not attacks; refusing every call because a helper is gone would stop all
   bg-guard, agent-slots, work on the machine.
@@ -43,8 +47,11 @@ DROP_IN = f'{MANAGED_DIR}/managed-settings.d/{DROP_IN_NAME}'
 
 HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'memory-index-guard', 'bg-guard', 'agent-slots',
          'facts-hook', 'poll-loop-guard', 'read-size-guard', 'batch-nudge',
-         'leak-guard', 'rule-guard')
+         'leak-guard', 'rule-guard', 'overseer-guard')
 CLOSED = {'actions-disable-guard', 'leak-guard'}   # a missing or failed hook refuses
+# overseer-guard runs only in a session marked an overseer (T3's server sets the variable); its entries fail open. The
+# third item is the event a gated CLOSED hook would fail closed on (closed()); none does today
+GATES = {'overseer-guard': ('T3CODE_THREAD_ROLE', 'overseer', 'PreToolUse')}
 FAST = 'agent-guards-fast'                       # the fast path (bin/agent-guards-fast), linked beside the hooks
 FAST_HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'leak-guard', 'memory-index-guard',
               'rule-guard')   # run on every Bash call
@@ -60,6 +67,7 @@ WHAT_IS_LOST = {
     'batch-nudge': 'hook skipped, no batching hint',
     'leak-guard': 'every Bash and Monitor command and GitHub post tool call is refused until it is back',
     'rule-guard': 'hook skipped, the written-rule patterns are NOT checked',
+    'overseer-guard': 'hook skipped, an overseer\'s turn is NOT limited',
 }
 # (event, matcher or None, [(hook, timeout)]): one settings entry each, in this order
 ENTRIES = (
@@ -72,26 +80,38 @@ ENTRIES = (
     ('PreToolUse', POST_TOOLS_MATCHER, [('leak-guard', 10)]),   # the fork's GitHub post tools (MCP)
     ('PreToolUse', 'Bash|Monitor|Read|Grep', [('rule-guard', 10)]),   # Read, Grep: secretRead (#870)
     ('PreToolUse', CREATE_ISSUE_MATCHER, [('rule-guard', 10)]),   # issueDuplicates (#1769)
+    ('PreToolUse', None, [('overseer-guard', 10)]),   # open: a failure or timeout lets the call run
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('memory-index-guard', 5)]),
     ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [('batch-nudge', 5)]),
-    ('UserPromptSubmit', None, [('agent-slots', 5)]),
-    ('Stop', None, [('agent-slots', 5), ('bg-guard', 5)]),
+    ('PostToolUse', None, [('overseer-guard', 5)]),
+    ('PostToolUseFailure', None, [('overseer-guard', 5)]),
+    ('UserPromptSubmit', None, [('agent-slots', 5), ('overseer-guard', 5)]),
+    ('Stop', None, [('agent-slots', 5), ('bg-guard', 5), ('overseer-guard', 5)]),
     ('SessionStart', None, [('facts-hook', 5)]),
     ('PreCompact', None, [('facts-hook', 5)]),
 )
 
 
-def command(hook, bin_dir=BIN, python='/usr/bin/python3'):
-    """The shell command of one hook's settings entry."""
+def closed(hook, event=None):
+    """True when this hook's entry for `event` refuses on a missing or failed hook (None: its strictest entry)."""
+    gate = GATES.get(hook)
+    return hook in CLOSED and (gate is None or event in (None, gate[2]))
+
+
+def command(hook, bin_dir=BIN, python='/usr/bin/python3', event=None):
+    """The shell command of one hook's settings entry (for `event`; None: its strictest entry)."""
     path = f'{bin_dir}/{hook}'
+    gate = GATES.get(hook)
+    # a gated hook: nothing to do (exit 0, no Python) unless the session carries its marker
+    only = f'[ "${gate[0]}" = {gate[1]} ] || exit 0; ' if gate else ''
     # f: the fast path when it is there and not empty (an older install, a missing or empty file: the hook as before)
     fast, run = ((f'f={bin_dir}/{FAST}; [ -r "$f" ] && [ -s "$f" ] || f=; ', f'{python} -IBS ${{f:+"$f"}} "$g"')
                  if hook in FAST_HOOKS else ('', f'{python} -IB "$g"'))
-    if hook in CLOSED:
-        return (f'g={path}; [ -r "$g" ] && [ -s "$g" ] || {{ echo "{hook}: $g is missing or empty: {WHAT_IS_LOST[hook]}" >&2; exit 2; }}; '
+    if closed(hook, event):
+        return (f'g={path}; {only}[ -r "$g" ] && [ -s "$g" ] || {{ echo "{hook}: $g is missing or empty: {WHAT_IS_LOST[hook]}" >&2; exit 2; }}; '
                 f'{fast}{run} || {{ echo "{hook}: the guard failed (exit $?): the command is refused" >&2; '
                 'exit 2; }')
-    return (f'g={path}; [ -r "$g" ] || {{ echo "{hook}: $g is missing: {WHAT_IS_LOST[hook]}" >&2; exit 1; }}; '
+    return (f'g={path}; {only}[ -r "$g" ] || {{ echo "{hook}: $g is missing: {WHAT_IS_LOST[hook]}" >&2; exit 1; }}; '
             f'{fast}exec {run}')
 
 
@@ -100,8 +120,8 @@ def hooks(bin_dir=BIN, python='/usr/bin/python3'):
     out = {}
     for event, matcher, items in ENTRIES:
         entry = {'matcher': matcher} if matcher else {}
-        entry['hooks'] = [dict({'type': 'command', 'command': command(h, bin_dir, python), 'timeout': t},
-                               **({'onFailure': 'block'} if h in CLOSED else {})) for h, t in items]
+        entry['hooks'] = [dict({'type': 'command', 'command': command(h, bin_dir, python, event), 'timeout': t},
+                               **({'onFailure': 'block'} if closed(h, event) else {})) for h, t in items]
         out.setdefault(event, []).append(entry)
     return out
 

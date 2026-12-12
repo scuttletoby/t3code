@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Tests of fork-kit/agent-guards/bin/overseer-guard (the Claude Code hook that keeps T3's overseer sessions, the
+assistant and project orchestrators, from running long work). Its settings entry (the marker gate, closed only
+before a tool call) is tested in wiring.test.py.
+
+  python3 -I -B fork-kit/agent-guards/tests/overseer.test.py
+"""
+import fcntl, json, os, runpy, shutil, subprocess, sys, tempfile, time, unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import guards_fixture as fx  # noqa: E402
+from agent_guards import config  # noqa: E402
+
+SID, PROMPT = 'overseer-session', 'prompt-1'
+
+
+def pre(tool, mode='bypassPermissions', prompt=PROMPT, **tool_input):
+    return {'hook_event_name': 'PreToolUse', 'session_id': SID, 'prompt_id': prompt, 'permission_mode': mode,
+            'tool_name': tool, 'tool_input': tool_input, 'cwd': '{repo}'}
+
+
+def bash(command, **more):
+    return pre('Bash', command=command, **more)
+
+
+def post(ms, prompt=PROMPT, tool='Read', **tool_input):
+    return {'hook_event_name': 'PostToolUse', 'session_id': SID, 'prompt_id': prompt, 'tool_name': tool,
+            'tool_input': tool_input, 'tool_response': {}, 'duration_ms': ms}
+
+
+SHORT = {'timeout': 1000}
+DROP, DIR = object(), object()                          # settings: leave this key out of the machine file
+NO_SESSION = {'session_id': None}
+BUDGET_SPENT = [post(130_000)]          # 130 s of the 120 s budget
+STOP = {'hook_event_name': 'Stop', 'session_id': SID, 'prompt_id': PROMPT}
+# many quick calls: 1 s of tool time, and the turn began 700 s ago
+LONG_TURN = {'state': json.dumps({'prompt': PROMPT, 'spentMs': 1000, 'at': time.time(),
+                                  'startedAt': time.time() - 700})}
+PY_EDIT = "python3 - <<'EOF'\np = 'src/a.ts'\ns = open(p).read()\nopen(p, 'w').write(s.replace('a', 'b'))\nEOF"
+HEREDOC = "cat > {own}/STATE.md <<'EOF'\nwait for the merge\nsu note: vp test run\nEOF"
+# (name, events before, the call, its answer: passed | refused | rewritten, what the answer says, options)
+#   options: marker (default True), machine ('garbled': a file that does not parse), nolib (a copy without the kit's
+#   lib), state (the turn file's text, or DIR: a folder), stateDir ('file': a path that is a file), settings (more
+#   overseerGuard keys; logOnly is false unless a row sets it, DROP leaves it out), held (the turn state's lock is held
+#   by another process during the call), logged (what the last line of the guard's log says it did), logged_once (and
+#   no other line of the log says that)
+# {repo} is a checkout with src/a.ts, {own} (editDirs) a folder of another one, {out} a folder in none
+ROWS = [
+    ('no marker: not an overseer', [], bash('vp run build'), 'passed', '', {'marker': False}),
+    ('a sub-agent of an overseer', [], dict(bash('vp run build'), agent_id='a1'), 'passed', '', {}),
+    ('a foreground sub-agent', [], pre('Agent', prompt_text='x'), 'refused', 'foreground sub-agent', {}),
+    ('a background sub-agent', [], pre('Agent', run_in_background=True), 'passed', '', {}),
+    ('a tool that waits', [], pre('WaitForMcpServers'), 'refused', 'waits on other work', {}),
+    ('root, by its path after a shell keyword', [], bash('if true; then /usr/bin/sudo id; fi', **SHORT), 'refused',
+     'runs as root', {}),
+    ('a runner with flags before its script', [], bash('pnpm -C apps/server test', **SHORT), 'refused',
+     'builds or tests', {}),
+    ('wrappers and their options', [], bash('timeout 25 nice -n 10 make all', **SHORT), 'refused', 'builds or tests',
+     {}),
+    ('a build after an assignment that holds a path', [], bash('OUT=/a/b make all', **SHORT), 'refused',
+     'builds or tests', {}),
+    ('a test module', [], bash('python3 -m pytest tests/', **SHORT), 'refused', 'builds or tests', {}),
+    ('an install inside sh -c', [], bash("bash -c 'pnpm install'", **SHORT), 'refused', 'installs', {}),
+    ('a command substitution inside quotes runs', [], bash('echo "built at $(vp run build)"', **SHORT), 'refused',
+     'builds or tests', {}),
+    ('a heredoc fed to a shell runs', [], bash('bash <<EOF\nvp test run a.test.ts\nEOF', **SHORT), 'refused',
+     'builds or tests', {}),
+    ('a dev server', [], bash('vp run dev', **SHORT), 'refused', 'starts a server', {}),
+    ('background work with &', [], bash('node server.js & echo started', **SHORT), 'refused',
+     'starts work in the background', {}),
+    ('a long sleep', [], bash('sleep 300', **SHORT), 'refused', 'waits on other work', {}),
+    ('a CI watch', [], bash('gh run watch 12 -R o/r', **SHORT), 'refused', 'waits on other work', {}),
+    ('a transcript folder search', [], bash('grep -r needle ~/.claude/projects/', **SHORT), 'refused',
+     'agent transcripts', {}),
+    ('a transcript Read', [], pre('Read', file_path='/home/u/.claude-two/projects/p/s.jsonl'), 'refused',
+     'agent transcripts', {}),
+    ('a Grep of transcripts by glob', [], pre('Grep', pattern='x', path='/home/u/.claude/projects/p', glob='*.jsonl'),
+     'refused', 'agent transcripts', {}),
+    ("an overseer's own memory file", [], pre('Read', file_path='/home/u/.claude/projects/p/memory/MEMORY.md'),
+     'passed', '', {}),
+    ('a project row from the config', [], bash('guest-run update', **SHORT), 'refused', 'runs a VM guest script', {}),
+    ('words in quotes are not commands', [], bash('git commit -m "docs; su note" && gh issue comment 1 --body '
+                                                  "'Ran (vp test run a.test.ts): pass'", **SHORT), 'passed', '', {}),
+    ('a heredoc body into a file is not commands', [], bash(HEREDOC, **SHORT), 'passed', '', {}),
+    ('read-only commands near the rows', [], bash('apt list --installed; python3 scripts/latest.py; pnpm ls',
+                                                  **SHORT), 'passed', '', {}),
+    ('a short command', [], bash('git status', **SHORT), 'passed', '', {}),
+    ('no timeout, bypassPermissions: cut', [], bash('git log'), 'rewritten', '30000', {}),
+    ('no timeout, approvals on: refused', [], dict(bash('git log'), permission_mode='default'), 'refused',
+     'timeout: 30000', {}),
+    ('a background command', [], bash('git log', run_in_background=True), 'refused', 'background command', {}),
+    ('an edit in its own folder', [], pre('Edit', file_path='{own}/STATE.md'), 'passed', '', {}),
+    ('an edit of the repo', [], pre('Edit', file_path='/repo/src/a.ts'), 'refused', 'edits only its own folders', {}),
+    ('past the budget: a read', BUDGET_SPENT, pre('Read', file_path='/repo/a.ts'), 'refused',
+     'over the overseer budget of 120 s', {}),
+    ('past the budget: delegate', BUDGET_SPENT, pre('mcp__t3-code__delegate_task', task='x'), 'passed', '', {}),
+    ('past the budget: ToolSearch loads the pass tools', BUDGET_SPENT, pre('ToolSearch', query='select:x'), 'passed',
+     '', {}),
+    ('the budget of an earlier prompt', BUDGET_SPENT, pre('Read', prompt='prompt-2', file_path='/repo/a.ts'),
+     'passed', '', {}),
+    ('a new message resets it (no prompt ids)', [post(130_000, None), {'hook_event_name': 'UserPromptSubmit',
+     'session_id': SID, 'prompt': 'hi'}], pre('Read', prompt=None, file_path='/repo/a.ts'), 'passed', '', {}),
+    ('half the budget is not past it', [post(60_000)], pre('Read', file_path='/repo/a.ts'), 'passed', '', {}),
+    ('parallel calls count once', [post(70_000), post(70_000)], pre('Read', file_path='/repo/a.ts'), 'passed', '',
+     {}),
+    ('a turn idle for 10 minutes starts afresh', [], pre('Read', file_path='/repo/a.ts'), 'passed', '',
+     {'state': json.dumps({'prompt': PROMPT, 'spentMs': 999_000, 'at': 1})}),
+    # 5: a garbled, empty or older state starts a fresh turn (fail open), and says so in the log
+    ('an empty turn state: a fresh turn', [], pre('Read', file_path='/repo/a.ts'), 'passed', '',
+     {'state': '', 'logged': 'reset'}),
+    ('a turn state that is not JSON: a fresh turn', [], pre('Read', file_path='/repo/a.ts'), 'passed', '',
+     {'state': '{"prompt": "prompt-1", "spe', 'logged': 'reset'}),
+    ('a turn state without spentMs: a fresh turn', [], pre('Read', file_path='/repo/a.ts'), 'passed', '',
+     {'state': json.dumps({'prompt': PROMPT, 'at': time.time()}), 'logged': 'reset'}),
+    ("an older kit's locked state: its turn is not locked", [], pre('Read', file_path='/repo/a.ts'), 'passed', '',
+     {'state': json.dumps({'prompt': PROMPT, 'spentMs': 0, 'locked': True, 'at': time.time()})}),
+    ('a garbled turn state still counts the calls after it', [post(130_000)], pre('Read', file_path='/repo/a.ts'),
+     'refused', 'over the overseer budget of 120 s', {'state': ''}),
+    # 6: a turn state that is a folder: no turn limits, logged once in the turn
+    ('a turn state that is a folder: no limits, logged once', [pre('Read', file_path='/repo/a.ts')],
+     pre('Read', file_path='/repo/a.ts'), 'passed', '', {'state': DIR, 'logged_once': 'no-limit'}),
+    # 3: the state lock is waited on LOCK_WAIT_SECONDS at most, well under the entry's 10 s timeout
+    ('a turn state lock held by another call: no limits, no hang', [], pre('Read', file_path='/repo/a.ts'), 'passed',
+     '', {'held': True, 'logged': 'no-limit'}),
+    # 3: the guard's own error lets the call run, and is logged
+    ("the guard's own error: the call runs", [], pre('Edit', file_path='{own}/a\u0000b'), 'passed', '',
+     {'logged': 'error'}),
+    # 7: events without a session id do not share one turn state
+    ('no session id: no shared turn', [dict(post(130_000), **NO_SESSION)],
+     dict(pre('Read', file_path='/repo/a.ts'), **NO_SESSION), 'passed', '', {}),
+    ('no session id: the other rules stand', [], dict(bash('vp run build', **SHORT), **NO_SESSION), 'refused',
+     'builds or tests', {}),
+    ('an empty turn state, then a new prompt', [pre('Read', file_path='/repo/a.ts')],
+     pre('Read', prompt='prompt-2', file_path='/repo/a.ts'), 'passed', '', {'state': ''}),
+    ('a state folder it cannot use does not lock it', [], pre('Read', file_path='/repo/a.ts'), 'passed', '',
+     {'stateDir': 'file'}),
+    ('a state folder it cannot use: the other rules stand', [], bash('vp run build', **SHORT), 'refused',
+     'builds or tests', {'stateDir': 'file'}),
+    ('a garbled machine file: built-in defaults, not locked', [], pre('Read', file_path='/repo/a.ts'), 'passed', '',
+     {'machine': 'garbled'}),
+    # 1: every fallback is log-only; only an explicit "logOnly": false refuses
+    ('a garbled machine file: log-only, a build runs and is logged', [], bash('vp run build', **SHORT), 'passed', '',
+     {'machine': 'garbled', 'logged': 'refuse'}),
+    ('a lib that cannot load: log-only, a build runs and is logged', [], bash('vp run build', **SHORT), 'passed', '',
+     {'nolib': True, 'logged': 'refuse'}),
+    ('a lib that cannot load: a read', [], pre('Read', file_path='/repo/a.ts'), 'passed', '', {'nolib': True}),
+    ('no logOnly key: log-only, a build runs and is logged', [], bash('vp run build', **SHORT), 'passed', '',
+     {'settings': {'logOnly': DROP}, 'logged': 'refuse'}),
+    ('logOnly "false" as text: a bad key, log-only', [], bash('vp run build', **SHORT), 'passed', '',
+     {'settings': {'logOnly': 'false'}, 'logged': 'refuse'}),
+    ('logOnly false: a build is refused', [], bash('vp run build', **SHORT), 'refused', 'builds or tests',
+     {'settings': {'logOnly': False}}),
+    ('a lib that cannot load: delegate', [], pre('mcp__t3-code__delegate_task', task='x'), 'passed', '',
+     {'nolib': True}),
+    ('a bad pass list: the built-in one stands', BUDGET_SPENT, pre('mcp__t3-code__send_to_user', message='x'),
+     'passed', '', {'settings': {'passTools': 'none'}}),
+    # an orchestrator that worked in a checkout for half an hour while its owner's messages waited
+    ('a test under heavy in the foreground', [], bash('cd {repo} && heavy --wait 250 -- vp test run src/a.test.ts',
+                                                      timeout=600_000), 'refused', 'runs a heavy job', {}),
+    ('heavy by its path, any job', [], bash('~/bin/heavy --mb 900 node x.mjs', **SHORT), 'refused', 'runs a heavy job',
+     {}),
+    ('what heavy runs now', [], bash('heavy queue', **SHORT), 'passed', '', {}),
+    ('a linter', [], bash('npx oxlint src', **SHORT), 'refused', 'builds or tests', {}),
+    ('sed -i in a checkout', [], bash("cd {repo}/src && sed -i 's/a/b/' a.ts", **SHORT), 'refused', 'writes a.ts', {}),
+    ('sed without -i', [], bash("sed -n '1,9p' src/a.ts 2>/dev/null", **SHORT), 'passed', '', {}),
+    ('a Python heredoc that writes a checkout', [], bash(PY_EDIT, **SHORT), 'refused', 'writes src/a.ts', {}),
+    ('a Python heredoc that only reads', [], bash(PY_EDIT.replace("open(p, 'w').write", 'print'), **SHORT), 'passed',
+     '', {}),
+    ('Python that reads a checkout and writes outside it', [], bash(
+        "python3 -c \"s = open('src/a.ts', 'r').read(); open('{out}/n.txt', 'w').write(s)\"", **SHORT), 'passed', '',
+     {}),
+    ('a redirect into a checkout, by a variable', [], bash('R={repo}; export W=$R/src; echo x >> "$W/a.ts"',
+                                                           **SHORT), 'refused',
+     'in a git checkout', {}),
+    ('find -exec sed -i', [], bash("find src -name '*.ts' -exec sed -i s/a/b/ {} +", **SHORT), 'refused',
+     'in a git checkout', {}),
+    ('a brief outside any checkout', [], bash("cat > {out}/brief.md 2>&1 <<'EOF'\nsed -i x src/a.ts\nEOF", **SHORT),
+     'passed', '', {}),
+    ('a file made at run time', [], bash('F=$(mktemp); git diff > "$F"; git log > "$(mktemp)"', **SHORT), 'passed',
+     '', {}),
+    ('a long turn of quick calls', [], bash('git status', **SHORT), 'refused', 'over the overseer limit of 600 s',
+     LONG_TURN),
+    ('a long turn: reply', [], pre('mcp__t3-code__send_to_user', message='x'), 'passed', '', LONG_TURN),
+    ('a turn that ended, woken with the same prompt id', [*BUDGET_SPENT, STOP], pre('Read', file_path='/repo/a.ts'),
+     'passed', '', {}),
+    ("the time a question waits for its answer", [post(900_000, tool='AskUserQuestion')],
+     pre('Read', file_path='/repo/a.ts'), 'passed', '', {}),
+    ('log-only: a build runs and is logged', [], bash('vp run build', **SHORT), 'passed', '',
+     {'settings': {'logOnly': True}, 'logged': 'refuse'}),
+    ('log-only: past the budget', BUDGET_SPENT, pre('Read', file_path='/repo/a.ts'), 'passed', '',
+     {'settings': {'logOnly': True}, 'logged': 'refuse'}),
+    ('log-only: nothing is cut, a call that ran over is logged', [post(40_000, tool='Bash', command='git log')],
+     bash('git log'), 'passed', '', {'settings': {'logOnly': True}, 'logged': 'cut'}),
+    ('a refusal is logged too', [], bash('vp run build', **SHORT), 'refused', 'builds or tests', {'logged': 'refuse'}),
+    # 2: a locked overseer still writes its own notes, briefs and queue files, so it can hand the work on
+    ('past the budget: a Write into editDirs', BUDGET_SPENT, pre('Write', file_path='{own}/notes.md', content='x'),
+     'passed', '', {}),
+    ('past the budget: an Edit of a queue file in editDirs', BUDGET_SPENT,
+     pre('Edit', file_path='{own}/queue/w-1.json', old_string='a', new_string='b'), 'passed', '', {}),
+    ('past the budget: a Write outside editDirs', BUDGET_SPENT, pre('Write', file_path='{out}/notes.md', content='x'),
+     'refused', 'over the overseer budget of 120 s', {}),
+    # 4: pass tools by their exact names: another MCP server's tool of the same name does not pass a locked turn
+    *((f"past the budget: another server's {t}", BUDGET_SPENT, pre(f'mcp__other__{t}', run_in_background=True),
+       'refused', 'over the overseer budget of 120 s', {}) for t in ('send_to_user', 'delegate_task', 'Agent', 'Task',
+                                                                     'ToolSearch', 'wait_for')),
+    ("another server's Task is not a sub-agent", [], pre('mcp__other__Task'), 'passed', '', {}),
+]
+# what a locked overseer needs to reply, hand work on and end its turn
+ROWS += [(f'past the budget: {tool}', BUDGET_SPENT, pre(tool, **more), 'passed', '', {}) for tool, more in (
+    ('Agent', {'run_in_background': True}), *((f'mcp__t3-code__{t}', {}) for t in (
+        'send_to_user', 't3_queue', 't3_thread_send', 'wait_for', 'watch_pull_request', 'schedule_task',
+        'lens_start', 'task_cancel', 'needs_you_step', 'handoff_now')))]
+
+
+class Table(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='overseer-guard-')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def run_row(self, before, call, opts):  # noqa: C901 - one row's whole set-up
+        tmp = tempfile.mkdtemp(dir=self.tmp)
+        own, state, home, repo, out = (os.path.join(tmp, d) for d in ('ops/own', 'state', 'home', 'repo', 'out'))
+        for d in (own, home, out, os.path.join(tmp, 'ops', '.git'), os.path.join(repo, 'src')):
+            os.makedirs(d)
+        for name in ('.git', 'src/a.ts'):          # .git is a file in a worktree
+            open(os.path.join(repo, name), 'w').close()
+        if opts.get('stateDir') == 'file':
+            open(state, 'w').close()
+        else:
+            os.makedirs(state)
+        logs = state
+        if opts.get('machine') == 'garbled' or opts.get('nolib'):    # the built-in stateDir, under HOME
+            logs = os.path.join(home, '.local', 'state', 'overseer-guard')
+        if opts.get('machine') == 'garbled':
+            machine = fx.machine_file(tmp, text='{"version": 1, "agent-guards": ')
+        else:
+            section = {'logOnly': False, 'stateDir': state, 'editDirs': [own],
+                       'refuseCommands': [{'match': r'guest-run\b', 'why': 'runs a VM guest script'}],
+                       **opts.get('settings', {})}
+            machine = fx.own_machine(tmp, {'overseerGuard': {k: v for k, v in section.items() if v is not DROP}})
+        if opts.get('state') is DIR:
+            os.makedirs(os.path.join(state, SID + '.json'))
+        elif 'state' in opts:
+            with open(os.path.join(state, SID + '.json'), 'w') as f:
+                f.write(opts['state'])
+        hook = None
+        if opts.get('nolib'):
+            os.makedirs(os.path.join(tmp, 'bare', 'bin'))
+            hook = shutil.copy(os.path.join(fx.BIN, 'overseer-guard'), os.path.join(tmp, 'bare', 'bin'))
+        env = dict(os.environ, HOME=home)
+        env.pop('T3CODE_THREAD_ROLE', None)
+        if opts.get('marker', True):
+            env['T3CODE_THREAD_ROLE'] = 'overseer'
+        def run(event):
+            # 8 s: under the settings entry's 10 s timeout, past which Claude Code would let the call run unchecked
+            if hook:     # as installed without its lib: the test runner would put the kit's lib on the path
+                return subprocess.run([sys.executable, '-I', '-B', hook], input=json.dumps(event), capture_output=True,
+                                      text=True, timeout=8, env=env)
+            return fx.run_hook('overseer-guard', event, machine, env=env, timeout=8)
+
+        def real(event):
+            text = json.dumps(event)
+            for name, path in (('{own}', own), ('{repo}', repo), ('{out}', out)):
+                text = text.replace(name, path)
+            return json.loads(text)
+
+        for event in before:
+            r = run(real(event))
+            if event['hook_event_name'] != 'PreToolUse':
+                self.assertEqual(r.returncode, 0, r.stderr)
+        call = real(call)
+        if opts.get('held'):     # another call of the session holds the turn state's lock (and never lets go)
+            lock = open(os.path.join(state, SID + '.json.lock'), 'a')
+            self.addCleanup(lock.close)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        r = run(call)
+        if 'logged' in opts or 'logged_once' in opts:
+            with open(os.path.join(logs, 'log.jsonl')) as f:
+                lines = [json.loads(x) for x in f]
+            want = opts.get('logged') or opts['logged_once']
+            self.assertEqual((lines[-1]['what'], lines[-1]['session']), (want, call.get('session_id')), lines)
+            if 'logged_once' in opts:
+                self.assertEqual([x['what'] for x in lines].count(want), 1, lines)
+        return r, call
+
+    def test_rows(self):
+        """Each row: what an overseer's call gets, and every refusal says to delegate instead."""
+        for name, before, call, want, says, opts in ROWS:
+            with self.subTest(name):
+                r, call = self.run_row(before, call, opts)
+                out = json.loads(r.stdout) if r.stdout.strip() else {}
+                spec = out.get('hookSpecificOutput') or {}
+                got = 'refused' if r.returncode == 2 else 'rewritten' if 'updatedInput' in spec else \
+                    'passed' if r.returncode == 0 and 'permissionDecision' not in spec else f'exit {r.returncode}'
+                self.assertEqual(got, want, r.stderr)
+                if want == 'refused':
+                    self.assertTrue(r.stderr.startswith('Refused by overseer-guard: '), r.stderr)
+                    self.assertIn('Delegate this to a child or a sub-orchestrator', r.stderr)
+                    self.assertIn(says, r.stderr)
+                if want == 'rewritten':
+                    self.assertEqual(spec['permissionDecision'], 'allow')
+                    self.assertEqual(spec['updatedInput'], dict(call['tool_input'], timeout=int(says)))
+
+    def test_same_defaults(self):
+        """The hook's own defaults (for a lib that cannot load) are the config's."""
+        spec = {k: v[1] for k, v in config.SPEC['overseerGuard'].items()}
+        self.assertEqual(runpy.run_path(os.path.join(fx.BIN, 'overseer-guard'))['DEFAULTS'], spec)
+
+
+if __name__ == '__main__':
+    unittest.main()

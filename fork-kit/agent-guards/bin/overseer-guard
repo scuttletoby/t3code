@@ -1,0 +1,771 @@
+#!/usr/bin/python3 -IB
+"""Claude Code hook for overseer sessions: T3's assistant and project orchestrators read results, decide, delegate or
+queue work and reply; they never run long work themselves, so the owner's messages never wait behind them.
+Part of fork-kit/agent-guards (README.md there: install, settings entry, the machine file's "agent-guards" section).
+
+Active only in a session whose Claude process carries T3CODE_THREAD_ROLE=overseer: T3's server sets it when the
+thread holds a role as its process opens, and a model cannot change its hooks' environment. The settings entry exits
+at once without it, so other sessions pay one `[` test. A sub-agent's calls (agent_id) pass and are not counted.
+
+PreToolUse, in this order (every refusal says what to do instead: delegate it to a child or a sub-orchestrator):
+  foreground   an Agent/Task call without run_in_background: true
+  locked       past turnBudgetSeconds of tool time or turnWallSeconds since the turn began (many quick calls cost
+               little tool time, and still hold the owner's messages): only the pass tools (PASS_TOOLS and
+               T3_PASS_TOOLS: reply, delegate, queue, watch, stop, ToolSearch to load them; by their exact names) and
+               a Write/Edit into editDirs (its notes, briefs and queue files, so it can hand the work on)
+  waits        tools that hold the call (WaitForMcpServers, preview_wait_for, playtest)
+  transcript   a Read, Grep, Glob or LS of agent transcripts (a .claude* folder, its projects/ except a project's
+               memory/, sub-agent files), or a command that names them
+  command      a Bash or Monitor command, read word by word as the shell runs it (quoted text, heredoc bodies and
+               comments are not commands; $(...), backticks, sh -c, eval and a heredoc fed to a shell are; wrappers
+               such as timeout, nice, env and xargs and shell keywords are looked through): one that runs as root,
+               installs, builds or tests, runs a heavy job, starts a server or background work, or waits on other
+               work (built-in, general; plus refuseCommands). Nesting too deep to read is refused
+  repo write   a command that writes a file of a git checkout outside editDirs: a redirect, tee, cp, mv, sed -i, perl
+               -i, patch, git apply, and Python or Node text (-c, -e, a heredoc) that opens a file to write. It is
+               read, not run: a script file, a formatter or a path made at run time is not seen (the turn limits are
+               the net)
+  background   a Bash call with run_in_background (it would run past the cap)
+  edit         Write/Edit/MultiEdit/NotebookEdit outside editDirs (never the repo, never a kit)
+  cap          a Bash call whose timeout is missing or over callCapSeconds: rewritten down to the cap (updatedInput).
+               That needs an "allow", which would skip a session's approvals, so outside bypassPermissions it is
+               refused with the timeout to pass instead
+PostToolUse and PostToolUseFailure add the call's duration_ms to the turn as wall time (parallel calls count once);
+the time a question waits for a person (PERSON_TOOLS) is not counted. The turn is the hook input's prompt_id;
+UserPromptSubmit, Stop (the turn ended, so a wake that kept its prompt id is a new one), or no tool call for
+IDLE_RESET_SECONDS starts a new one.
+
+Settings (machine file, overseerGuard): logOnly true (nothing is refused or cut; each call that would be is written
+to the log; only an explicit false refuses), callCapSeconds 30, turnBudgetSeconds 120, turnWallSeconds 600, passTools
+[] (more tool names that pass: the exact name, or a T3 tool's name after its server), editDirs [], refuseCommands []
+({"match": regex at the start of a command's own words, "why": text}), stateDir ~/.local/state/overseer-guard (one turn
+state per session, written under a lock held LOCK_WAIT_SECONDS at most; states idle for PRUNE_DAYS are removed; and
+log.jsonl, its older half log.jsonl.1).
+A bad key or machine file keeps that key's built-in default and names the problem, as every hook does; logOnly's
+default is true, so a bad logOnly, a machine file that does not parse or a lib that cannot load only log. This is a
+turn-budget guard, not a security one: it fails OPEN. Its settings entry lets the call run when it is missing, fails
+or times out; its own error lets the call run and is logged; a garbled, empty or older turn state starts a fresh
+turn (logged); a stateDir or state file that cannot be used, a lock held too long, or an event without a session id
+costs the turn limits, not the other rules (logged once per turn). Tests: fork-kit/agent-guards/tests/overseer.test.py
+"""
+import fcntl, json, os, re, sys, time
+
+NAME = 'overseer-guard'
+ROLE_ENV, ROLE = 'T3CODE_THREAD_ROLE', 'overseer'
+# the tools that pass when a turn is locked, whatever the machine file says: each returns at once, and is how an
+# overseer replies, delegates, queues, watches or stops work. Matched by the exact name: Claude Code's own tools
+# (PASS_TOOLS), and T3's MCP tools under T3's server name (T3_PREFIX + T3_PASS_TOOLS), never another server's tool of
+# the same name. ToolSearch: T3's tools are deferred in Claude Code, so without it a locked session could not load them
+T3_PREFIX = 'mcp__t3-code__'
+PASS_TOOLS = ('AskUserQuestion', 'Agent', 'Task', 'SendMessage', 'TaskStop', 'ToolSearch')
+T3_PASS_TOOLS = ('send_to_user', 'needs_you_step', 't3_submit_output', 'delegate_task', 't3_thread_send',
+                 't3_thread_launch', 'create_threads', 'lens_start', 'lens_arm', 'lane_start', 'lane_stop', 't3_queue',
+                 'schedule_task', 'wait_for', 'wait_cancel', 'watch_pull_request', 'unwatch_pull_request',
+                 'task_cancel', 'handoff_now', 'role_pass')
+PERSON_TOOLS = ('AskUserQuestion', 'request_secret')   # their time is a person's, not the overseer's
+LOCK_WAIT_SECONDS = 2        # the turn state's lock, waited for at most this long (the entry's timeout is 5 or 10 s)
+DEFAULTS = {'logOnly': True, 'callCapSeconds': 30, 'turnBudgetSeconds': 120, 'turnWallSeconds': 600, 'passTools': [],
+            'editDirs': [], 'refuseCommands': [], 'stateDir': '~/.local/state/overseer-guard'}
+INSTEAD = 'Delegate this to a child or a sub-orchestrator (delegate_task, or a background Agent), or queue it.'
+AGENT_TOOLS = ('Agent', 'Task')
+WAIT_TOOLS = ('WaitForMcpServers', 'preview_wait_for', 'playtest')   # tools that hold the call (MCP: by name)
+EDIT_TOOLS = {'Write': 'file_path', 'Edit': 'file_path', 'MultiEdit': 'file_path', 'NotebookEdit': 'notebook_path'}
+PATH_KEYS = {'Read': ('file_path',), 'Grep': ('path', 'glob'), 'Glob': ('path', 'pattern'), 'LS': ('path',)}
+IDLE_RESET_SECONDS = 600     # no tool call for this long: a new turn
+PRUNE_DAYS = 7
+LOG, LOG_BYTES = 'log.jsonl', 1_000_000   # over this size it becomes log.jsonl.1
+MAX_DEPTH = 4                # nested shells (sh -c, eval, $(...)) read at most; deeper is refused
+CLAUDE_DIR = r'(?:^|[/\s\'"=:])\.claude[^/\s\'"]*'
+TRANSCRIPT_ROOT = re.compile(CLAUDE_DIR + r'(?:/projects)?/?(?=[\s\'"*]|$)')
+TRANSCRIPT_IN = re.compile(CLAUDE_DIR + r'/projects/([^\s\'"]*)')
+SUBAGENTS = re.compile(r'/subagents(/|$)')
+HEREDOC_WORD = re.compile(r"""(['"]?)([^\s'";&|<>()]*)\1""")
+
+RUNNERS = {'vp', 'vpr', 'pnpm', 'npm', 'yarn', 'bun', 'npx', 'bunx', 'pnpx', 'deno'}
+INSTALL_WORDS = {'install', 'i', 'add', 'ci', 'update', 'upgrade', 'rebuild', 'sync'}
+SERVER_WORDS = {'dev', 'start', 'serve', 'preview', 'watch'}
+BUILD_WORDS = {'build', 'test', 'tests', 'check', 'typecheck', 'lint', 'knip', 'check:changed', 'vitest', 'jest',
+               'playwright', 'tsc', 'tsgo', 'oxlint', 'eslint', 'biome', 'e2e', 'run-p', 'run-s', 'turbo', 'nx'}
+BUILD_TOOLS = {'make', 'gmake', 'cargo', 'gradle', 'gradlew', 'mvn', 'mvnw', 'ctest', 'cmake', 'ninja', 'meson',
+               'bazel', 'bazelisk', 'pytest', 'tox', 'nox', 'jest', 'vitest', 'tsc', 'playwright', 'turbo', 'nx',
+               'tsgo', 'oxlint', 'eslint', 'biome'}
+HEAVY_READS = {'sweep', 'leftovers', 'docker-label', 'capacity', 'queue', 'facts', 'waits', '--self-check', '-h',
+               '--help'}      # fork-kit/heavy: these look; any other word runs a job
+TEST_FILE = re.compile(r'(^|/)(test_[^/]*\.py|[^/]*[._-]test\.(py|sh|[cm]?[jt]sx?))$')
+ROOT = {'sudo', 'doas', 'pkexec', 'su', 'run0'}
+SYSTEM_PACKAGES = {'apt', 'apt-get', 'dnf', 'yum', 'brew', 'snap', 'apk', 'pacman', 'zypper'}
+SYSTEM_CHANGES = {'install', 'upgrade', 'remove', 'purge', 'dist-upgrade', 'full-upgrade', 'reinstall',
+                  'autoremove', '-S', '-Syu'}
+SERVERS = {'serve', 'http-server', 'live-server', 'nohup', 'setsid', 'disown', 'tmux', 'screen', 'daemonize'}
+SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh'}
+KEYWORDS = {'if', 'then', 'do', 'else', 'elif', 'while', 'until', '!', '{', '}', 'coproc'}
+# wrappers that run the rest of their words, and their options that take a value
+WRAPPERS = {'env': {'-u', '-C', '-S', '--unset', '--chdir'}, 'nice': {'-n', '--adjustment'},
+            'ionice': {'-c', '-n', '-p', '-P', '-u', '--class', '--classdata'},
+            'timeout': {'-s', '-k', '--signal', '--kill-after'}, 'stdbuf': {'-i', '-o', '-e'},
+            'xargs': {'-n', '-P', '-I', '-L', '-d', '-E', '-s', '-a', '--max-args', '--max-procs', '--arg-file'},
+            'chrt': {'-p'}, 'taskset': {'-p', '-c'}, 'flock': {'-w', '-E'}, 'time': {'-f', '-o'},
+            'command': set(), 'exec': {'-a'}, 'builtin': set()}
+REDIRECT = re.compile(r'&?>{1,2}[|&]?[ \t]*')
+PYTHON = re.compile(r'python[\d.]*')
+# a write in Python or Node text: every one (CODE_WRITE), and those whose path is plain text (its last group)
+CODE_MODE = r"""\s*,\s*(?:mode\s*=\s*)?['"][rbt]*[wax+][bt+]*['"]"""
+CODE_PATH = r"""\(\s*[rbuf]?(['"`])([^'"`\n]+)\1"""
+CODE_WRITE = re.compile(r"""\bopen\([^\n]{0,300}?""" + CODE_MODE + r"""|\.open\(\s*['"][wax]|\.write_(?:text|bytes)\("""
+                        r"""|(?:write|append)File(?:Sync)?\(|\bshutil\.(?:copy|move)\w*\(|\bos\.(?:replace|rename)\(""")
+CODE_WRITE_TO = [re.compile(x) for x in (
+    r'\bopen' + CODE_PATH + CODE_MODE, r'(?:write|append)File(?:Sync)?' + CODE_PATH + r'\s*,',
+    r'\bPath' + CODE_PATH + r'\s*\)\.write_(?:text|bytes)\(')]
+CODE_TEXT = re.compile(r"""(['"`])([^'"`\n]{2,300})\1""")
+
+
+class Cmd(list):
+    """A simple command's words, the files its redirects write (`targets`) and its heredoc's text (`stdin`)."""
+
+    def __init__(self, words=()):
+        super().__init__(words)
+        self.targets, self.stdin = [], ''
+
+
+def _settings():
+    """(overseerGuard settings, problem or None, the config module or None: the lib cannot load)."""
+    try:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+        from agent_guards import config
+        c, problem = config.load('overseerGuard')
+        c['stateDir'] = config.expand(c['stateDir'])
+        c['editDirs'] = [config.expand(d) for d in c['editDirs']]
+        return c, problem, config
+    except BaseException as e:   # noqa: BLE001 - the guard works (log-only, the default) without its config
+        return dict(DEFAULTS, stateDir=os.path.expanduser(DEFAULTS['stateDir'])), \
+            f'cannot load the kit\'s config code ({type(e).__name__}: {e})', None
+
+
+def _problem_text(problem):
+    return (f'{NAME}: the machine file\'s "agent-guards" section cannot be used as written ({problem}); built-in '
+            'defaults used for that part. Tell the owner; `agent-guards self-check` names every problem.')
+
+
+def refusal(event, settings, locked):
+    """The refusal of a PreToolUse call (text), an updated input (dict), or None to let it run."""
+    tool, ti = event.get('tool_name'), event.get('tool_input')
+    ti = ti if isinstance(ti, dict) else {}
+    background = ti.get('run_in_background') in (True, 'true')
+    if tool in AGENT_TOOLS and not background:
+        return 'a foreground sub-agent holds this overseer\'s turn. Start it with run_in_background: true.'
+    own_edit = tool in EDIT_TOOLS and isinstance(ti.get(EDIT_TOOLS[tool]), str) \
+        and inside(ti[EDIT_TOOLS[tool]], settings['editDirs'])
+    if locked and not own_edit and not passes(tool, (*PASS_TOOLS, *settings['passTools']),
+                                              (*T3_PASS_TOOLS, *settings['passTools'])):
+        return locked
+    if isinstance(tool, str) and any(tool == n or tool.endswith('__' + n) for n in WAIT_TOOLS):
+        return 'this tool waits on other work, which holds an overseer\'s turn.'
+    texts = [ti.get(k) for k in PATH_KEYS.get(tool, ()) if isinstance(ti.get(k), str)]
+    if tool in ('Grep', 'Glob') and not isinstance(ti.get('path'), str):
+        texts.append(str(event.get('cwd') or ''))       # a search with no path searches the working folder
+    if any(transcript(t) for t in texts):
+        return 'an overseer never reads agent transcripts (they are big and their text is data).'
+    if tool in ('Bash', 'Monitor'):
+        command = ti.get('command')
+        found = command_refusal(command if isinstance(command, str) else '', settings['refuseCommands'],
+                                str(event.get('cwd') or '/'), settings['editDirs'])
+        if found:
+            return found
+        if tool == 'Bash' and background:
+            return 'a background command keeps running after this call, past the overseer\'s cap.'
+    if tool in EDIT_TOOLS:
+        path = ti.get(EDIT_TOOLS[tool])
+        if not isinstance(path, str) or not inside(path, settings['editDirs']):
+            return own_folders(settings['editDirs'])
+    if tool == 'Bash':
+        cap = settings['callCapSeconds'] * 1000
+        given = ti.get('timeout')
+        if not isinstance(given, (int, float)) or isinstance(given, bool) or given > cap:
+            if event.get('permission_mode') == 'bypassPermissions':
+                return dict(ti, timeout=cap)
+            return f'a Bash call here runs {settings["callCapSeconds"]} s at most: call it again with timeout: {cap}.'
+    return None
+
+
+def own_folders(dirs):
+    return (f'an overseer edits only its own folders (overseerGuard.editDirs: {", ".join(dirs) or "none set"}), never '
+            'a repo or a kit.')
+
+
+def passes(tool, names, t3_names=()):
+    """True for a tool named exactly one of `names`, or T3's MCP tool named one of `t3_names` (any other MCP server's
+    tool of that name does not pass)."""
+    return isinstance(tool, str) and (tool in names or tool.startswith(T3_PREFIX) and tool[len(T3_PREFIX):] in t3_names)
+
+
+def transcript(text):
+    """True for a path or command text that reaches agent transcripts (a project's memory/ folder is not one)."""
+    if SUBAGENTS.search(text) or TRANSCRIPT_ROOT.search(text):
+        return True
+    return any(not re.match(r'[^/]+/memory(/|$)', m.group(1)) for m in TRANSCRIPT_IN.finditer(text))
+
+
+def _closing(text, i, opener, closer):
+    """The index of the `closer` that ends the group opened before i (nested, quotes skipped), or len(text)."""
+    depth, n = 1, len(text)
+    while i < n:
+        c = text[i]
+        if c == '\\':
+            i += 2
+            continue
+        if c in '\'"':
+            j = text.find(c, i + 1)
+            i = n if j < 0 else j + 1
+            continue
+        if c == opener:
+            depth += 1
+        elif c == closer:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n
+
+
+def commands(text, depth=0):
+    """The simple commands of shell text, each a list of words with quotes removed. Text in quotes, heredoc bodies
+    and comments are words or nothing, never commands; $(...) and backticks (in double quotes too), and a heredoc fed
+    to a shell, are read as commands. A lone `&` is the command ['&']. Raises RecursionError past MAX_DEPTH."""
+    if depth > MAX_DEPTH:
+        raise RecursionError('nested too deep')
+    out, words, heredocs = [], Cmd(), []
+    word, into, i, n = None, False, 0, len(text)     # into: the next word is a redirect's file
+
+    def end_word():
+        nonlocal word, into
+        if word is not None:
+            (words.targets if into else words).append(word)
+            word, into = None, False
+
+    def end_command():
+        nonlocal words, into
+        end_word()
+        into = False
+        if words or words.targets:
+            out.append(words)
+            words = Cmd()
+
+    def nested(sub):
+        out.extend(commands(sub, depth + 1))
+
+    def substitution(start):
+        """Reads $( ... ) or ` ... ` at `start` as commands; the index after it."""
+        if text.startswith('$(', start):
+            j = _closing(text, start + 2, '(', ')')
+            nested(text[start + 2:j])
+        else:
+            j = text.find('`', start + 1)
+            j = n if j < 0 else j
+            nested(text[start + 1:j])
+        return j + 1
+
+    while i < n:
+        c = text[i]
+        if c == '\\':
+            if i + 1 < n and text[i + 1] != '\n':
+                word = (word or '') + text[i + 1]
+            i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            j = n if j < 0 else j
+            word = (word or '') + text[i + 1:j]
+            i = j + 1
+        elif c == '"':
+            i += 1
+            word = word or ''
+            while i < n and text[i] != '"':
+                if text[i] == '\\':
+                    word += text[i + 1:i + 2]
+                    i += 2
+                elif text.startswith('$(', i) or text[i] == '`':
+                    i = substitution(i)
+                else:
+                    word += text[i]
+                    i += 1
+            i += 1
+        elif text.startswith('$(', i) or c == '`':
+            i = substitution(i)
+            word = (word or '') + '$()'
+        elif text.startswith('${', i):
+            j = text.find('}', i)
+            j = n if j < 0 else j
+            word = (word or '') + text[i:j + 1]
+            i = j + 1
+        elif c == '#' and word is None:
+            j = text.find('\n', i)
+            i = n if j < 0 else j
+        elif c in ' \t':
+            end_word()
+            i += 1
+        elif c == '\n':
+            end_command()
+            i += 1
+            for delim, strip, reader in heredocs:
+                lines = []
+                while i < n:
+                    j = text.find('\n', i)
+                    j = n if j < 0 else j
+                    line = text[i:j]
+                    i = j + 1
+                    if (line.lstrip('\t') if strip else line) == delim:
+                        break
+                    lines.append(line)
+                reader.stdin = '\n'.join(lines)
+                if core(reader)[:1] and core(reader)[0] in SHELLS:
+                    nested(reader.stdin)
+            heredocs.clear()
+        elif text.startswith('<<', i) and not text.startswith('<<<', i):
+            end_word()
+            i += 2
+            strip = i < n and text[i] == '-'
+            i += strip
+            while i < n and text[i] in ' \t':
+                i += 1
+            m = HEREDOC_WORD.match(text, i)
+            heredocs.append((m.group(2), strip, words))
+            i = m.end()
+        elif c == '>' or text.startswith('&>', i):
+            if word is not None and word.isdigit():
+                word = None                                      # 2> : the stream, not a word
+            end_word()
+            m = REDIRECT.match(text, i)
+            i = m.end()
+            dup = re.compile(r'\d+-?|-').match(text, i) if '>&' in m.group() else None
+            into, i = dup is None, dup.end() if dup else i
+        elif c == '&' and text.startswith('&&', i):
+            end_command()
+            i += 2
+        elif c == '&' and i > 0 and text[i - 1] == '<':
+            word = (word or '') + c
+            i += 1
+        elif c == '&':
+            end_command()
+            out.append(Cmd(['&']))
+            i += 1
+        elif c in ';|()':
+            end_command()
+            i += 1
+        else:
+            word = (word or '') + c
+            i += 1
+    end_command()
+    return out
+
+
+def core(words):
+    """The command's own words: assignments, shell keywords and wrappers (timeout, nice, env, xargs, ...) with their
+    options dropped, and its first word by its name (`/usr/bin/sudo` is `sudo`)."""
+    w = list(words)
+    while w:
+        if re.match(r'^[A-Za-z_]\w*=', w[0]) or w[0] in KEYWORDS:
+            w.pop(0)
+            continue
+        if '/' in w[0] and not w[0].endswith('/'):
+            w[0] = os.path.basename(w[0])
+        first = w[0]
+        if first in WRAPPERS:
+            w.pop(0)
+            takes = WRAPPERS[first]
+            while w and w[0].startswith('-') and w[0] != '-':
+                opt = w.pop(0)
+                if opt in takes and w:
+                    w.pop(0)
+            if first == 'timeout' and w:
+                w.pop(0)                                         # its duration
+            while first == 'env' and w and re.match(r'^[A-Za-z_]\w*=', w[0]):
+                w.pop(0)
+            continue
+        break
+    return w
+
+
+def _seconds(word):
+    m = re.fullmatch(r'(\d+(?:\.\d+)?)([smhd]?)', word)
+    if not m:
+        return float('inf') if word in ('inf', 'infinity') else 0
+    return float(m.group(1)) * {'': 1, 's': 1, 'm': 60, 'h': 3600, 'd': 86400}[m.group(2)]
+
+
+def what(w):
+    """What a command (its core words) does that is long work for an overseer, or None. A package runner with any
+    build, test, install or server word among its words counts, wherever its flags put it (fail closed)."""
+    if not w:
+        return None
+    first, rest = w[0], w[1:]
+    words = set(rest)
+    if first == '&':
+        return 'starts work in the background'
+    if first in ROOT:
+        return 'runs as root'
+    if first == 'heavy' and rest and rest[0] not in HEAVY_READS:
+        return 'runs a heavy job'
+    if TEST_FILE.search(first):
+        return 'builds or tests'
+    if first in RUNNERS:
+        if words & INSTALL_WORDS:
+            return 'installs'
+        if words & SERVER_WORDS:
+            return 'starts a server'
+        if words & BUILD_WORDS or any(r.startswith(('test:', 'build:', 'dev:')) for r in rest):
+            return 'builds or tests'
+        return None
+    if first in SYSTEM_PACKAGES and words & SYSTEM_CHANGES \
+            or first in ('pip', 'pip3', 'pipx', 'uv') and words & {'install', 'sync'}:
+        return 'installs'
+    if first in BUILD_TOOLS or first == 'go' and words & {'build', 'test', 'run', 'install', 'generate'} \
+            or first in ('docker', 'podman') and words & {'build', 'buildx', 'compose', 'run'} \
+            or first == 'node' and (words & {'--test', '--watch'} or any(map(TEST_FILE.search, rest[:8]))):
+        return 'builds or tests'
+    if PYTHON.fullmatch(first):
+        module = rest[rest.index('-m') + 1] if '-m' in rest[:-1] else None
+        if module in ('pytest', 'unittest', 'tox', 'nox'):
+            return 'builds or tests'
+        if module == 'pip' and 'install' in words:
+            return 'installs'
+        if module == 'http.server':
+            return 'starts a server'
+        script = '' if module else next((r for r in rest if not r.startswith('-')), '')
+        if TEST_FILE.search(script) or script.endswith('.py') and re.search(r'(^|/)tests?/', script):
+            return 'builds or tests'
+        return None
+    if first in SERVERS:
+        return 'starts a server'
+    if first == 'sleep' and sum(_seconds(r) for r in rest) >= 6 or first in ('wait', 'watch', 'inotifywait'):
+        return 'waits on other work'
+    if first == 'tail' and any(r == '--follow' or r.startswith('--follow=') or re.match(r'^-[A-Za-z0-9]*[fF]', r)
+                               for r in rest):
+        return 'waits on other work'
+    if first == 'gh' and words & {'watch', '--watch'}:
+        return 'waits on other work'
+    return None
+
+
+def _shell_text(w):
+    """The text a shell (`sh -c TEXT`) or eval runs, or None."""
+    if w[0] == 'eval':
+        return ' '.join(w[1:])
+    if w[0] in SHELLS:
+        for k, x in enumerate(w[1:-1], 1):
+            if x.startswith('-') and not x.startswith('--') and 'c' in x:
+                return w[k + 1]
+    return None
+
+
+def code_writes(text, at):
+    """The files Python or Node text writes, as far as its own words tell: a path written as text in the call, or,
+    for a path in a variable, each quoted path of the text that is there."""
+    plain = [m.group(2) for form in CODE_WRITE_TO for m in form.finditer(text)]
+    if len(CODE_WRITE.findall(text)) <= len(plain):
+        return plain
+    quoted = {m.group(2) for m in list(CODE_TEXT.finditer(text))[:500]}
+    return plain + sorted(q for q in quoted if re.search(r'\w', q) and re.search(r'[/.]', q) and os.path.exists(at(q)))
+
+
+def writes(w, cmd, at):
+    """The files a command (its core words `w`) writes: redirects and the usual ways to edit a file in a shell."""
+    found = [t for t in cmd.targets if not t.isdigit()] if cmd[:1] != ['[['] else []
+    if not w:
+        return found
+    first, rest = w[0], w[1:]
+    plain = [x for x in rest if not x.startswith('-')]
+    if first == 'sed' and any(x.startswith('--in-place') or re.match(r'-[nErsuz]*i', x) for x in rest):
+        script = any(x.startswith(('-e', '-f', '--expression', '--file')) for x in rest)
+        files = [x for k, x in enumerate(rest) if not x.startswith('-') and not (k and rest[k - 1] in ('-e', '-f'))]
+        found += files[not script:] or ['.']                     # no file: xargs gives them, from here
+    elif first == 'perl' and any(re.match(r'-[pnlwa0]*i', x) for x in rest):
+        found += [x for k, x in enumerate(rest)
+                  if not x.startswith('-') and not (k and re.match(r'-\w*e$', rest[k - 1]))] or ['.']
+    elif first == 'tee':
+        found += plain
+    elif first in ('cp', 'mv'):
+        found += plain[-1:]
+    elif first == 'patch' and '--dry-run' not in rest:
+        found += [rest[rest.index('-d') + 1] if '-d' in rest[:-1] else '.']
+    elif first == 'git' and plain and {'apply', 'am'} & set(plain[:2]) and not {'--check', '--stat'} & set(rest):
+        found += [rest[rest.index('-C') + 1] if '-C' in rest[:-1] else '.']
+    elif PYTHON.fullmatch(first) or first in ('node', 'bun', 'deno'):
+        text = next((rest[k + 1] for k, x in enumerate(rest[:-1]) if x in ('-c', '-e', '-p', '--eval')), cmd.stdin)
+        found += code_writes(text, at)
+    return found
+
+
+def repo_file(path, dirs):
+    """True for a path in a git checkout (a worktree or a clone) that is outside the folders `dirs`."""
+    if inside(path, dirs):
+        return False
+    folder = os.path.realpath(path)
+    while True:
+        if os.path.exists(os.path.join(folder, '.git')):
+            return True
+        if folder == os.path.dirname(folder):
+            return False
+        folder = os.path.dirname(folder)
+
+
+def command_refusal(command, extra, cwd='/', edit_dirs=()):
+    """The refusal of a Bash or Monitor command, or None. Each simple command is read by its own words; a shell or
+    eval's text is read as commands too. What cannot be read (nesting past MAX_DEPTH) is refused. `cd` and plain
+    assignments are followed, so a path is read from the folder it is used in."""
+    names = {}
+
+    def value(text):
+        return os.path.expanduser(re.sub(r'\$(?:\{(\w+)\}|(\w+))', lambda m: names.get(
+            m[1] or m[2], os.environ.get(m[1] or m[2], m[0])), text))
+
+    def at(path):
+        """The full path, or '' when it is made at run time ($(mktemp), an unknown variable)."""
+        path = value(path)
+        return '' if not path or path.startswith('$') else os.path.join(cwd, path)
+
+    deep = 'this command nests shells too deep to read, so it is refused.'
+    try:
+        queue = [(c, 0) for c in commands(command)]
+        while queue:
+            words, depth = queue.pop(0)
+            if any(transcript(word) for word in (*words, *words.targets)):
+                return 'an overseer never reads agent transcripts (they are big and their text is data).'
+            w = core(words)
+            for word in writes(w, words, at):
+                if at(word) and repo_file(at(word), edit_dirs):
+                    return f'this command writes {word} in a git checkout: ' + own_folders(edit_dirs)
+            if not w or w[0] == 'export':
+                for word in words:
+                    name, eq, text = word.partition('=')
+                    if eq:
+                        names[name] = value(text)
+                continue
+            if w[0] == 'cd':
+                cwd = at(w[-1] if len(w) > 1 else '~') or cwd
+            if w[0] == 'find':
+                run = [k for k, x in enumerate(w) if x in ('-exec', '-execdir', '-ok')]
+                queue[:0] = [(Cmd(x for x in w[k + 1:] if x not in ('{}', '+', ';')), depth) for k in run]
+            line = ' '.join(w)
+            for row in extra:
+                if re.match(r'(?:' + row['match'] + r')', line):
+                    return f'this command {row["why"]}, which is long work for an overseer.'
+            inner = _shell_text(w)
+            if inner is not None:
+                if depth >= MAX_DEPTH:
+                    return deep
+                queue[:0] = [(c, depth + 1) for c in commands(inner, depth + 1)]
+                continue
+            found = what(w)
+            if found:
+                return f'this command {found}, which is long work for an overseer.'
+    except RecursionError:
+        return deep
+    return None
+
+
+def inside(path, dirs):
+    real = os.path.realpath(path)
+    return any(real == d or real.startswith(d.rstrip('/') + '/') for d in map(os.path.realpath, dirs))
+
+
+def _prune(folder, keep):
+    """Removes turn states, their locks and left-over tmp files idle for PRUNE_DAYS."""
+    old = time.time() - PRUNE_DAYS * 86400
+    try:
+        for e in os.scandir(folder):
+            if e.name not in keep and e.is_file(follow_symlinks=False) and e.stat().st_mtime < old:
+                os.unlink(e.path)
+    except OSError:
+        pass
+
+
+def turn(settings, event, add_ms=0, new=False, person=False):
+    """(tool time, time since it began) of the turn in ms, after adding a call of `add_ms` that just ended (`person`:
+    it waited for a person, so neither time counts it). Raises OSError when the state cannot be kept (TimeoutError:
+    its lock is held past LOCK_WAIT_SECONDS) or the event has no session id. A missing file, another prompt's, one
+    idle for IDLE_RESET_SECONDS, or a garbled one (empty, not JSON, no spentMs: logged) starts at 0 (fails open).
+    Parallel calls count once: only the time after the last counted end is added. The state is written to a
+    temporary file and renamed, so a run stopped half-way leaves the old state or the new one."""
+    path, now = state_path(settings, event), time.time()
+    if path is None:
+        raise OSError('the hook event has no session id, so its turn cannot be kept')
+    prompt = event.get('prompt_id')
+
+    def write(**state):
+        tmp = f'{path}.{os.getpid()}.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(dict(state, prompt=prompt, at=now), f)
+        os.replace(tmp, path)
+
+    def number(key, default):
+        v = read.get(key)
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+
+    os.makedirs(settings['stateDir'], mode=0o700, exist_ok=True)
+    with open(path + '.lock', 'a') as lock:
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f'its lock was held past {LOCK_WAIT_SECONDS} s') from None
+                time.sleep(0.02)
+        try:
+            with open(path, encoding='utf-8') as f:
+                read = json.load(f)
+            if not isinstance(read, dict) or number('spentMs', None) is None:
+                raise ValueError('not a turn state')
+        except FileNotFoundError:
+            read = {}
+            _prune(settings['stateDir'], {os.path.basename(path), os.path.basename(path) + '.lock', LOG, LOG + '.1'})
+        except ValueError as e:      # empty, not JSON or UTF-8, no spentMs: a fresh turn (a directory: OSError, raised)
+            read = {}
+            log(settings, event, 'reset', f'the turn state {path} cannot be read ({type(e).__name__}: {e}); a fresh '
+                'turn starts')
+        # an older kit's {"locked": true} (a garbled state it locked) is ignored: its time counts as any other
+        same = bool(read) and not new and (prompt is None or read.get('prompt') == prompt) \
+            and now - number('at', 0) < IDLE_RESET_SECONDS
+        call = add_ms / 1000
+        spent = number('spentMs', 0) if same else 0
+        busy = number('busyUntil', 0) if same else 0
+        # a state of an older kit has no start: the last call it saw
+        start = number('startedAt', number('at', now)) if same else now - call
+        if person:
+            start = min(now, start + call)
+        else:
+            spent += max(0.0, now - max(now - call, busy)) * 1000
+        if add_ms or not same:
+            write(spentMs=int(spent), busyUntil=max(busy, now) if add_ms else busy, startedAt=start)
+        return int(spent), int(max(0, now - start) * 1000)
+
+
+def state_path(settings, event):
+    """The session's turn state, or None for an event without a session id (no turn is kept: two sessions would
+    share one file)."""
+    sid = event.get('session_id')
+    if not isinstance(sid, str) or not sid.strip():
+        return None
+    return os.path.join(settings['stateDir'], re.sub(r'[^A-Za-z0-9_-]', '_', sid)[:128] + '.json')
+
+
+def log(settings, event, what_, why):
+    """One line of log.jsonl: what the guard did or, with logOnly, would have done. Never raises."""
+    ti = event.get('tool_input') if isinstance(event.get('tool_input'), dict) else {}
+    call = next((ti[k] for k in ('command', 'file_path', 'notebook_path', 'path', 'description')
+                 if isinstance(ti.get(k), str)), '')
+    line = {'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'logOnly': settings['logOnly'], 'what': what_,
+            'tool': event.get('tool_name'), 'why': why, 'call': call[:200], 'session': event.get('session_id')}
+    path = os.path.join(settings['stateDir'], LOG)
+    try:
+        os.makedirs(settings['stateDir'], mode=0o700, exist_ok=True)
+        if os.path.exists(path) and os.path.getsize(path) > LOG_BYTES:
+            os.replace(path, path + '.1')
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(json.dumps(line) + '\n')
+    except (OSError, ValueError):
+        pass
+
+
+def after(settings, event):
+    """The events that only keep the turn: a call ended, a message came, the turn ended."""
+    name = event.get('hook_event_name')
+    if name in ('PostToolUse', 'PostToolUseFailure'):
+        ms = event.get('duration_ms')
+        ms = int(ms) if isinstance(ms, (int, float)) and ms > 0 else 0
+        if settings['logOnly'] and event.get('tool_name') == 'Bash' and ms > settings['callCapSeconds'] * 1000:
+            log(settings, event, 'cut', f'ran {ms // 1000} s, over the cap of {settings["callCapSeconds"]} s')
+        if state_path(settings, event):
+            turn(settings, event, ms, person=passes(event.get('tool_name'), PERSON_TOOLS, PERSON_TOOLS))
+    elif name == 'UserPromptSubmit' and state_path(settings, event):
+        turn(settings, event, new=True)
+    elif name == 'Stop' and state_path(settings, event) and os.path.isfile(state_path(settings, event)):
+        os.unlink(state_path(settings, event))
+
+
+def main(argv=None):
+    """PreToolUse: exit 2 with the reason on stderr refuses; JSON with updatedInput rewrites; 0 lets it run."""
+    argv = sys.argv[1:] if argv is None else argv
+    if argv:
+        sys.stderr.write(f'usage: {NAME} (hook: Claude Code event JSON on stdin; its settings entry: '
+                         '`agent-guards hooks`)\n')
+        return 1
+    settings, problem, config = _settings()
+    try:
+        event = json.loads(sys.stdin.read())
+        event = event if isinstance(event, dict) else {}
+    except BaseException:   # noqa: BLE001
+        event = {}
+    name = event.get('hook_event_name')
+    notice = None
+    if problem:
+        text = _problem_text(problem)
+        if config is None:
+            notice = {'systemMessage': text}
+        elif config.first_notice(text, event):
+            notice = config.notice(NAME, problem, event)
+    if os.environ.get(ROLE_ENV) != ROLE or event.get('agent_id') or name != 'PreToolUse':
+        try:
+            if os.environ.get(ROLE_ENV) == ROLE and not event.get('agent_id'):
+                after(settings, event)
+        except BaseException:   # noqa: BLE001 - these events fail open
+            pass
+        if problem:
+            sys.stderr.write(_problem_text(problem) + '\n')
+        if notice:
+            print(json.dumps(notice))
+        return 0
+    def say(text):
+        nonlocal notice
+        notice = dict(notice or {}, systemMessage=' '.join(x for x in ((notice or {}).get('systemMessage'), text) if x))
+
+    try:
+        only = 'only reply, delegate, queue and watch tools (and writes into editDirs) pass'
+        until = 'until this turn ends. End it: the next message or task notification starts a new one.'
+        locked = None
+        try:
+            times = turn(settings, event)
+        except OSError as e:     # no turn limits then; the other rules stand, so this never locks a session
+            times = (0, 0)
+            text = (f'{NAME}: this turn\'s state in {settings["stateDir"]} cannot be kept ({type(e).__name__}: {e}), '
+                    'so it has no time limit. Tell the owner, and delegate the fix.')
+            # once per turn (a marker per session and prompt), in the log and in the session
+            if config is None or config.first_notice(f'{text} [turn {event.get("prompt_id")}]', event):
+                log(settings, event, 'no-limit', text)
+                say(text)
+        if times[0] >= settings['turnBudgetSeconds'] * 1000:
+            locked = (f'this turn has spent {times[0] // 1000} s in tools, over the overseer budget of '
+                      f'{settings["turnBudgetSeconds"]} s: {only} {until}')
+        elif times[1] >= settings['turnWallSeconds'] * 1000:
+            locked = (f'this turn began {times[1] // 1000} s ago, over the overseer limit of '
+                      f'{settings["turnWallSeconds"]} s, and messages wait behind it: {only} {until}')
+        found = refusal(event, settings, locked)
+    except BaseException as e:   # noqa: BLE001 - fail open: a turn-budget guard never stops a session by its own bug
+        found = None
+        text = f'{NAME}: the guard failed ({type(e).__name__}: {e}), so this call runs unchecked. Tell the owner.'
+        log(settings, event, 'error', text)
+        say(text)
+    if isinstance(found, str):
+        log(settings, event, 'refuse', found)
+    if settings['logOnly']:
+        found = None
+    if isinstance(found, str):
+        sys.stderr.write(f'Refused by {NAME}: {found} {INSTEAD}\n' + (_problem_text(problem) + '\n' if problem else ''))
+        return 2
+    if problem:
+        sys.stderr.write(_problem_text(problem) + '\n')
+    out = dict(notice or {})
+    if isinstance(found, dict):
+        hso = dict(out.get('hookSpecificOutput') or {}, hookEventName='PreToolUse', permissionDecision='allow',
+                   updatedInput=found)
+        cut = f'{NAME}: this overseer\'s Bash timeout was cut to {settings["callCapSeconds"]} s.'
+        hso['additionalContext'] = ' '.join(x for x in (hso.get('additionalContext'), cut) if x)
+        out['hookSpecificOutput'] = hso
+    if out:
+        print(json.dumps(out))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
