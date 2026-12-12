@@ -64,8 +64,8 @@
 #                its IPAddressDeny, so the nft table alone must refuse them). Exit 0 only when URL (public) answers,
 #                every HOST:PORT (services this host reaches: its loopback, its LAN address, Tailscale) is closed from
 #                inside, this host's own public address is refused by the table alone and closed in the job's own
-#                sandbox, no AF_VSOCK socket, io_uring ring, 32-bit system call or user namespace works inside, only
-#                the pseudo devices and no socket are there, the unit sees no mount but the ones job_fs allows, each of them
+#                sandbox, no AF_VSOCK socket, io_uring ring, kernel keyring, 32-bit system call or user namespace works
+#                inside, only the pseudo devices and no socket are there, the unit sees no mount but the ones job_fs allows, each of them
 #                comes from the host path job_fs resolved (no link swapped in between), and none of them receives a
 #                mount the host makes later.
 #   paths        reads only, for the per-OS walls (fork-fleet-walls/<os>, `mounts`): a line `DEST SOURCE` for every
@@ -80,7 +80,7 @@
 # and this host's own public IPv4 addresses (own_address, before every start and in refresh-net), and the unit's
 # IPAddressDeny refuses the same again, in the kernel, should the table ever go. Every start (re)makes the namespace
 # and the table under the launch lock and fails closed: no runner starts when either fails. The walls (sandbox): no
-# AF_VSOCK, io_uring, 32-bit system calls or user namespaces, only the pseudo devices, and of this host's files only what job_fs
+# AF_VSOCK, io_uring, kernel keyrings, 32-bit system calls or user namespaces, only the pseudo devices, and of this host's files only what job_fs
 # allows (an allow list: a disk or share mounted anywhere else is not in the unit).
 #
 # Settings: /etc/fork-fleet/launch.conf (or $FORK_FLEET_LAUNCH_CONF), KEY=value lines, owned by this user and
@@ -233,7 +233,7 @@ active() {
 # dispatchers, one per pool, may drive one host). WORK_ROOT: each runner user passes through it to its own copy
 # (0711: it cannot list the others). RUN_DIR: root only.
 setup() {
-  local real
+  local real fs
   # Never under a root that holds data (no_data), as written or as resolved: checked before anything is made there.
   bound_real "$WORK_ROOT"
   (umask 022 && mkdir -p -- "$WORK_ROOT")
@@ -243,6 +243,12 @@ setup() {
   # From here on its real path (a link in a folder above it resolved): the copies are made, bound and pruned there.
   bound_real "$WORK_ROOT"
   WORK_ROOT=$real
+  # Never on btrfs: any user may make a subvolume there, so a job could in its copy, and prune's rm never enters one
+  # (--one-file-system). That one copy would then close every pool of this host until a person deletes it.
+  fs=$(stat -f -c %T -- "$WORK_ROOT")
+  [[ $fs != btrfs ]] ||
+    die "WORK_ROOT $WORK_ROOT is on btrfs: refused (a job can make a subvolume there, which prune cannot remove):" \
+      "put it, and TEMPLATE, on another file system (.github/fork-fleet.md, host step 4)"
   chmod 0711 -- "$WORK_ROOT"
   chmod 0700 -- "$RUN_DIR"
   launch_lock
@@ -1319,6 +1325,9 @@ paths() {
 # host's user.max_user_namespaces: on WSL2 every distro shares one kernel, and other distros need them (browsers'
 # sandboxes). Jobs need none: systemd makes the unit's own namespaces before the filter, and the browsers CI starts
 # run with --no-sandbox. The walls read this line (wsl2's userns wall), check-net's probe proves it in a real unit.
+# No kernel keyring (add_key, request_key and keyctl fail with EPERM): the kernel keeps a user's own keyring, and its
+# persistent one, when the user's last process ends, so a key one job left there the next job of that runner user,
+# maybe another repository's, would read. systemd's KeyringMode=private gives a unit only its own session keyring.
 sandbox() {
   local user=$1 resolv=$2 own=$3 resolv_bind
   local -a props_fs
@@ -1332,7 +1341,7 @@ sandbox() {
     -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes -p ProtectProc=invisible -p PrivateIPC=yes
     -p RemoveIPC=yes -p PrivateDevices=yes
     -p RestrictAddressFamilies=~AF_VSOCK
-    -p "SystemCallFilter=~io_uring_setup:ENOSYS io_uring_enter:ENOSYS io_uring_register:ENOSYS"
+    -p "SystemCallFilter=~io_uring_setup:ENOSYS io_uring_enter:ENOSYS io_uring_register:ENOSYS add_key:EPERM request_key:EPERM keyctl:EPERM"
     -p RestrictNamespaces=~user
     -p SystemCallArchitectures=native
   )
@@ -1887,6 +1896,14 @@ ring = libc.syscall(425, 1, ctypes.create_string_buffer(120))
 uring = 'open' if ring >= 0 else errno.errorcode.get(ctypes.get_errno(), '?')
 # A user namespace, tried in a child (the probe's own namespaces stay as they are): CLONE_NEWUSER.
 userns = alone(lambda: libc.unshare(0x10000000))
+# The kernel's keyrings: each call with arguments no kernel takes (no type, no such operation), so nothing is made. EPERM
+# is the unit's filter; any other error is the kernel's own answer, so the call got through.
+keys = {}
+for name, nr, args in (('add_key', (248, 217), (None, None, None, 0, 0)), ('request_key', (249, 218), (None,) * 3 + (0,)),
+                       ('keyctl', (250, 219), (9999, 0, 0, 0, 0))):
+    got = libc.syscall(nr[os.uname().machine != 'x86_64'], *args)
+    keys[name] = 'open' if got >= 0 else errno.errorcode.get(ctypes.get_errno(), '?')
+keys_open = ', '.join(f'{k} {v}' for k, v in keys.items() if v != 'EPERM')
 calls = {}
 if os.uname().machine == 'x86_64':
     calls = {'i386': alone(i386), 'x32': alone(lambda: libc.syscall(0x40000027))}
@@ -2024,6 +2041,8 @@ if sys.argv[1] == 'host':
                                f'does not open here either ({vsock}): the refusal inside shows nothing on this host'))
     print('host: io_uring ' + ('gives a ring here: the wall matters' if uring == 'open' else
                                f'gives no ring here either ({uring})'))
+    print('host: kernel keyrings ' + (f'open here ({keys_open}): the wall matters' if keys_open else
+                                      'do not open here either: the refusal inside shows nothing'))
     for k, v in calls.items():
         print(f'host: {k} system calls ' + ('work here: the wall matters' if v == 'open' else 'do not work here'))
     print('host: user namespaces ' + ('open here: the wall matters' if userns == 'open' else
@@ -2048,6 +2067,8 @@ line(vsock != 'open', 'AF_VSOCK ' + ('opens inside' if vsock == 'open' else f'is
 line(uring == 'ENOSYS', 'io_uring ' + ('gives a ring inside' if uring == 'open' else
                                        f'is refused ({uring})' if uring == 'ENOSYS' else
                                        f'is not refused by the unit\'s filter ({uring})'))
+line(not keys_open, 'kernel keyrings ' + (f'are not refused by the unit\'s filter ({keys_open})' if keys_open else
+                                          'are refused (EPERM)'))
 for k, v in calls.items():
     line(v in ('killed', 'none'), f'{k} system calls ' + {
         'killed': 'end the process (SIGSYS)', 'none': 'do not work on this kernel', 'open': 'work inside',
@@ -2156,7 +2177,7 @@ check_net() {
     shown_lines || rc=$((rc | 2))
   ((rc == 0)) || die "check-net: the runners' network or walls are NOT as they must be (see above): do not use this pool"
   echo "check-net: the runners reach $url and none of the $((${#pairs[@]} / 2)) services named nor this host's own" \
-    "public address; AF_VSOCK, io_uring, 32-bit system calls and user namespaces are closed; no host device, socket or mount but the" \
+    "public address; AF_VSOCK, io_uring, kernel keyrings, 32-bit system calls and user namespaces are closed; no host device, socket or mount but the" \
     "allowed ones is there, and no mount of the host's reaches it later"
 }
 
@@ -2406,8 +2427,14 @@ prune() {
 # it removes a copy, or an env file or unit root (job_fs) in root's 0700 RUN_DIR, only once no unit of that name is
 # loaded. The unit's processes went with its cgroup, a runner user has no other way to run anything (no login,
 # lingering, cron or at), and no other unit, of that user too, has the copy in its file system (job_fs).
+# Issue #929 item 1: rm walks a tree of any depth (no call and no open folder per level; a path past PATH_MAX too), so
+# a deep tree a job made in its copy is no reason to stop. An entry rm cannot remove (another file system in a copy,
+# which --one-file-system never enters: a mount, which no job can make; setup refuses btrfs, where a job could make a
+# subvolume) does not keep the others: every other entry is removed first, then prune fails naming each one left, on
+# every pass until a person removes it (every pool of this host is closed meanwhile: .github/fork-fleet.md, Failure table).
 prune_now() {
   local live entry name
+  local -a left=()
   live=$(active)
   for entry in "$WORK_ROOT"/* "$RUN_DIR"/*.env "$RUN_DIR"/*.root; do
     [[ -e $entry && ! -L $entry ]] || continue
@@ -2416,11 +2443,13 @@ prune_now() {
     name=${name%.root}
     [[ $name =~ $NAME ]] || continue
     if grep -qxF -- "$name" <<<"$live"; then continue; fi
-    rm -rf --one-file-system -- "$entry"
+    rm -rf --one-file-system -- "$entry" || left+=("$entry")
   done
   # lane-result's kept answers, a day after it gave them (its unit and copy are long gone by then), and any half one
   # a lane-result stopped half-way left behind (the next one for that NAME replaces it anyway).
   find "$RUN_DIR" -maxdepth 1 -type f \( -name 'lane-*.result' -o -name 'lane-*.result.new' \) -mmin +1440 -delete
+  ((${#left[@]} == 0)) || die "prune: could not remove ${left[*]} (its unit is gone; another file system" \
+    "mounted in it?): remove it by hand (.github/fork-fleet.md, Failure table)"
 }
 
 case "${1-}:$#" in

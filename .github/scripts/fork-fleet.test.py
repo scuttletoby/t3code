@@ -1739,7 +1739,8 @@ class Launcher(unittest.TestCase):
     OWN = '198.51.100.20'          # this host's own public address, as the fake lookups answer
     OWN_URLS = 'https://own-a.test/,https://own-b.test/'
     WALL_PROPS = ('RestrictAddressFamilies=~AF_VSOCK',
-                  'SystemCallFilter=~io_uring_setup:ENOSYS io_uring_enter:ENOSYS io_uring_register:ENOSYS',
+                  'SystemCallFilter=~io_uring_setup:ENOSYS io_uring_enter:ENOSYS io_uring_register:ENOSYS '
+                  'add_key:EPERM request_key:EPERM keyctl:EPERM',
                   'RestrictNamespaces=~user', 'SystemCallArchitectures=native')
     USERS = ('nobody', 'daemon')   # two slots: two users of their own (in CI and here, each in its own group only)
     # A job unit's own limits with no JOB_* settings: (16000 MB MemTotal - 2048 RESERVE_MB) / 2 RUNNER_USERS.
@@ -1836,7 +1837,7 @@ class Launcher(unittest.TestCase):
         too, of this host's files only the allow list (job_fs: its own root, the system paths read-only
         and one mount each, its copy, no mount of the host's later), its own /run, /dev/shm, /tmp and /var/tmp (so
         root never cleans a shared one), no /home, no other user's processes, its own IPC, only the pseudo devices,
-        and the walls (no AF_VSOCK, io_uring, 32-bit system calls or user namespaces)."""
+        and the walls (no AF_VSOCK, io_uring, kernel keyrings, 32-bit system calls or user namespaces)."""
         deny = f'{self.PRIVATE4} {self.OWN} ::/0' if own else f'{self.PRIVATE4} ::/0'
         props = (f'NetworkNamespacePath=/run/netns/fork-fleet-{user}', f'IPAddressDeny={deny}',
                  'IPAddressAllow=localhost', f'RootDirectory={root}', 'MountAPIVFS=yes', 'MountFlags=private',
@@ -1888,6 +1889,7 @@ class Launcher(unittest.TestCase):
                                 '-p', f'ReadWritePaths={dest}', *self.LIMITS,
                                 '-p', 'RuntimeMaxSec=3600', '-p', 'TimeoutStopSec=90',
                                 '-p', 'TimeoutAbortSec=90', *self.job(f'{dest}/run.sh')])
+        self.assertIn('fork-fleet-nobody', self.rec_text('netns').splitlines())   # the namespace it joins: root's own
         # HOME and TMPDIR inside the copy, which goes once its unit is gone: nothing of a job reaches the next one.
         self.assertEqual(self.rec_text('env'), self.INPUT + f'HOME={dest}/home\nTMPDIR={dest}/tmp\n'
                                                             f'ACTIONS_RUNNER_HOOK_JOB_STARTED={self.hook}\n')
@@ -3106,6 +3108,48 @@ class Launcher(unittest.TestCase):
         self.assertEqual(os.listdir(run), ['launch.lock'])
         self.assertTrue(os.path.isdir(self.path('elsewhere')))
 
+    def test_prune_removes_a_deep_tree_and_names_a_copy_it_cannot(self):
+        """Issue #929 item 1: a job's copy that holds a tree 1500 folders deep (a path past PATH_MAX, 4096 bytes) is
+        removed like any other (rm walks it with no call and no open folder per level). A copy rm cannot remove (here
+        a folder this user may not write; for root, a mount or another file system in it) keeps none of the others:
+        they go, and prune fails naming it, on every pass until it is gone; then prune passes again."""
+        root = self.path('var/runners')
+        os.makedirs(root)
+        for name in ('fleet-vm-t3code-11', 'fleet-vm-t3code-12', 'fleet-vm-t3code-13'):
+            os.makedirs(f'{root}/{name}/home')
+        deep_tree(f'{root}/fleet-vm-t3code-11/home')
+        self.write('rec/units', '', 0o644)
+        self.assertEqual(self.launch('prune').returncode, 0)
+        self.assertEqual(os.listdir(root), [])
+        for name in ('fleet-vm-t3code-11', 'fleet-vm-t3code-12', 'fleet-vm-t3code-13'):
+            os.makedirs(f'{root}/{name}/home')
+        stuck = f'{root}/fleet-vm-t3code-12/home'
+        open(f'{stuck}/f', 'w').close()
+        os.chmod(stuck, 0o555)
+        self.addCleanup(lambda: os.path.isdir(stuck) and os.chmod(stuck, 0o755))   # rmtree can then remove it
+        for _ in range(2):   # the next pass the same
+            got = self.launch('prune')
+            self.assertNotEqual(got.returncode, 0)
+            self.assertIn(f'prune: could not remove {root}/fleet-vm-t3code-12 ', got.stderr)
+            self.assertEqual(os.listdir(root), ['fleet-vm-t3code-12'])
+        os.chmod(stuck, 0o755)   # removed by hand
+        got = self.launch('prune')
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual(os.listdir(root), [])
+
+    def test_a_work_root_on_btrfs_is_refused(self):
+        """A job can make a btrfs subvolume in its copy, which prune's rm never enters, and one copy that stays closes
+        every pool of the host: so no verb that uses WORK_ROOT runs on btrfs, and nothing is started. (stat's answer is
+        faked: a btrfs mount needs root.)"""
+        self.write('bin/stat', '#!/bin/sh\ncase "$*" in "-f -c %T -- "*) echo btrfs; exit 0 ;; esac\n'
+                               'exec /usr/bin/stat "$@"\n', 0o755)
+        for args in (('prune',), ('start', self.NAME)):
+            with self.subTest(args[0]):
+                got = self.launch(*args, stdin=self.INPUT)
+                self.assertNotEqual(got.returncode, 0)
+                self.assertIn(f'WORK_ROOT {os.path.realpath(self.path("var/runners"))} is on btrfs: refused', got.stderr)
+                self.assertIsNone(self.rec_text('systemd-run'))
+
     # Issue #1157 phase 2b: the own CI lane's verbs (fork-kit/ci-lane/README.md, The launcher's side).
     LANE_SHA = 'ab' * 20
     LANE_NAME = f'lane-{"ab" * 6}-kit-2-1'
@@ -3993,7 +4037,7 @@ class Launcher(unittest.TestCase):
         got = self.check_net(f'127.0.0.1:{port}')
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertIn('the runners reach https://example.com/ and none of the 1 services named nor this host\'s own '
-                      'public address; AF_VSOCK, io_uring, 32-bit system calls and user namespaces are closed',
+                      'public address; AF_VSOCK, io_uring, kernel keyrings, 32-bit system calls and user namespaces are closed',
                       got.stdout)
         self.assertIn('host: io_uring ', got.stdout)   # the control, outside: what this host has
         args = self.waited('fork-fleet-check-net')
@@ -4618,7 +4662,7 @@ class Launcher(unittest.TestCase):
 
     def test_the_walls_hold_in_a_real_systemd_unit(self):
         """The walls' probe in a real unit of this user's systemd, with the walls check-net gives it: AF_VSOCK,
-        io_uring, 32-bit system calls and user namespaces are closed. Without them (the red check) the probe fails on
+        io_uring, kernel keyrings, 32-bit system calls and user namespaces are closed. Without them (the red check) the probe fails on
         this host."""
         port = self.server()
         self.write('rec/probe-exit', '0', 0o644)
@@ -4641,7 +4685,7 @@ def real_walls(test, args, systemd_run, *more, full=False):
     mount the host makes after the unit started does not reach it (the red check: without MountFlags=private it does).
     With full, the canaries are the launcher's own (make_canaries for the unit's user), and canaries_read proves on
     the host that this user reads both, the second through its group alone, before the probe finds neither inside.
-    Then without the walls: where this host has io_uring or user namespaces, the probe fails."""
+    Then without the walls: where this host has io_uring, keyrings or user namespaces, the probe fails."""
     if subprocess.run([*systemd_run, '--wait', '--quiet', '--collect', '--', '/bin/true'], capture_output=True,
                       timeout=60).returncode != 0:
         test.skipTest(f'no systemd to run a unit with: {" ".join(systemd_run)}')
@@ -4665,11 +4709,12 @@ def real_walls(test, args, systemd_run, *more, full=False):
     got = subprocess.run([*unit, '--', *probe], capture_output=True, text=True, timeout=120)
     test.assertRegex(got.stdout, r'ok    AF_VSOCK is refused')
     test.assertIn('ok    io_uring is refused (ENOSYS)', got.stdout)
+    test.assertIn('ok    kernel keyrings are refused (EPERM)', got.stdout)
     test.assertIn('ok    user namespaces are refused', got.stdout)
     if os.uname().machine == 'x86_64':
         test.assertRegex(got.stdout, r'ok    i386 system calls (end the process \(SIGSYS\)|do not work on this kernel)')
         test.assertRegex(got.stdout, r'ok    x32 system calls (end the process \(SIGSYS\)|do not work on this kernel)')
-    test.assertNotRegex(got.stdout, r'FAIL  (AF_VSOCK|io_uring|i386|x32|user namespaces)')
+    test.assertNotRegex(got.stdout, r'FAIL  (AF_VSOCK|io_uring|kernel keyrings|i386|x32|user namespaces)')
     if full:
         test.assertEqual(got.returncode, 0, got.stdout + got.stderr)
         test.assertNotIn('FAIL', got.stdout)
@@ -4692,6 +4737,8 @@ def real_walls(test, args, systemd_run, *more, full=False):
     if 'io_uring gives a ring' in outside:
         test.assertEqual(bare.returncode, 1, bare.stdout + bare.stderr)
         test.assertIn('FAIL  io_uring gives a ring inside', bare.stdout)
+    if 'FAIL  kernel keyrings' in outside:
+        test.assertIn('FAIL  kernel keyrings are not refused', bare.stdout)
     if 'FAIL  user namespaces open inside' in outside:   # this host allows them: without the wall, so does the unit
         test.assertIn('FAIL  user namespaces open inside', bare.stdout)
 
@@ -5230,6 +5277,9 @@ class LauncherAsRoot(unittest.TestCase):
         plant = (f'mkdir -p {a}/home/.vite-plus && echo x > {a}/home/.vite-plus/planted && '
                  f'ln -s /etc/passwd {a}/home/link && echo x > {a}/tmp/planted')
         self.assertEqual(self.as_user(user, 'sh', '-c', plant).returncode, 0)
+        # Issue #929 item 1: and a tree 1500 folders deep, a path past PATH_MAX, made by the job's own user.
+        got = self.as_user(user, '/usr/bin/python3', '-I', '-c', DEEP_TREE, f'{a}/home')
+        self.assertEqual(got.returncode, 0, got.stderr)
         pw = pwd.getpwnam(user)
         left = subprocess.Popen(['setpriv', f'--reuid={pw.pw_uid}', f'--regid={pw.pw_gid}', '--clear-groups', '--',
                                  'sh', '-c', 'sleep 300 & exec sleep 300'], start_new_session=True,
@@ -5473,15 +5523,29 @@ class LauncherAsRoot(unittest.TestCase):
         """Issue #204 item 1: start's own unit, in the system's systemd (CI: the hosted runner's) as a real runner
         user, with every property start gives it but its network (a namespace: test_check_net_proves_a_runners_network):
         a trivial job writes its copy, HOME, TMPDIR and its own memory file systems; not the template's files its copy
-        links, nor anything else (every other mount it sees is read-only). Issue #217: the unit has the launcher's own
+        links, nor any other file (every other mount it sees is read-only), nor its user's kernel keyring (@u), which
+        would outlive the unit: the next job of that user could read it. Issue #217: the unit has the launcher's own
         stop timeouts, so systemd's defaults decide nothing for it, and `stop` ends it. The red check: without
         ProtectSystem=strict its root is writable."""
         if subprocess.run(['systemd-run', '--wait', '--quiet', '--collect', '--', '/bin/true'], capture_output=True,
                           timeout=60).returncode != 0:
             self.skipTest('no system systemd to run a unit with')
         Launcher.write(self, 'bin/systemd-run', REAL_SYSTEMD_RUN.replace('$REC', self.rec), 0o755)
-        self.conf(SYSTEMCTL=shutil.which('systemctl', path='/usr/bin:/bin'))
-        Launcher.write(self, 'template/run.sh', JOB_WRITES, 0o755)
+        # Issue #929 item 2: a root file outside its copy that anyone may write, or the job user's group (an ACL the
+        # same), in a folder the job sees: the job sees it read-only, as every mount but its copy and its own memory
+        # file systems, so it can change no regular file or folder there, whatever its mode or ACL. (A read-only mount
+        # does not stop a write to a FIFO or a connect to a socket: neither keeps anything once no process has it open.)
+        shared = tempfile.mkdtemp(prefix='fork-fleet-allowed-', dir='/var/lib')
+        self.addCleanup(shutil.rmtree, shared, True)
+        os.chmod(shared, 0o755)
+        open_to = {f'{shared}/anyone': (-1, 0o666), f'{shared}/group': (grp.getgrnam(self.USERS[0]).gr_gid, 0o664)}
+        for f, (gid, mode) in open_to.items():
+            open(f, 'w').close()
+            os.chown(f, 0, gid)
+            os.chmod(f, mode)
+        self.conf(SYSTEMCTL=shutil.which('systemctl', path='/usr/bin:/bin'), ALLOW_PATHS=shared)
+        job_writes = JOB_WRITES.replace(' /var/lib/written; do', f' /var/lib/written {" ".join(open_to)}; do')
+        Launcher.write(self, 'template/run.sh', job_writes, 0o755)
 
         def run(name, drop=''):
             Launcher.write(self, 'rec/drop', drop, 0o644)
@@ -5498,7 +5562,10 @@ class LauncherAsRoot(unittest.TestCase):
         self.assertEqual([x for x in said if x.startswith('wrote ')], [f'wrote {p}' for p in own], said)
         self.assertEqual([x for x in said if x.startswith('refused ')],
                          [f'refused {p}' for p in (dest + '/run.sh', os.path.dirname(dest) + '/written', '/written',
-                                                   '/etc/written', '/usr/written', '/var/lib/written')], said)
+                                                   '/etc/written', '/usr/written', '/var/lib/written', *open_to, '@u')],
+                         said)
+        for f in open_to:
+            self.assertEqual(os.path.getsize(f), 0, f)
         rw = rw_mounts(said)
         self.assertIn(dest, rw)
         own_fs = {dest, '/tmp', '/var/tmp', '/run'}   # its copy and its own memory file systems; and the kernel's
@@ -5514,7 +5581,7 @@ class LauncherAsRoot(unittest.TestCase):
         with open(f'{dest}/written') as f:
             self.assertEqual(f.read(), 'x\n')
         with open(f'{self.template}/run.sh') as f:
-            self.assertEqual(f.read(), JOB_WRITES)
+            self.assertEqual(f.read(), job_writes)
         unit = f'fork-fleet-{name}.service'
         shown = subprocess.run(['systemctl', 'show', '-p', 'TimeoutStopUSec', '-p', 'TimeoutAbortUSec', unit],
                                capture_output=True, text=True, timeout=60).stdout.splitlines()
@@ -5593,6 +5660,24 @@ class LauncherAsRoot(unittest.TestCase):
             self.assertEqual(subprocess.run(['pgrep', '-u', ','.join(self.USERS)], timeout=60).returncode, 1, name)
 
 
+# A tree 1500 folders deep at argv[1], each named dd (a path of 4500 bytes, past PATH_MAX), made one folder open at a
+# time, with a file at the bottom (issue #929 item 1). Run with python3 -I -c, as any user.
+DEEP_TREE = """import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+for _ in range(1500):
+    os.mkdir('dd', dir_fd=fd)
+    down = os.open('dd', os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+    os.close(fd)
+    fd = down
+os.close(os.open('f', os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd))
+os.close(fd)
+"""
+
+
+def deep_tree(top):
+    subprocess.run([sys.executable, '-I', '-c', DEEP_TREE, top], check=True, timeout=120)
+
+
 def rw_mounts(said):
     """{point: (fstype, major:minor)} of JOB_WRITES's `rw` lines (the last one of a point: the one on top)."""
     return {x.split(' ')[1]: tuple(x.split(' ')[2:4]) for x in said if x.startswith('rw ')}
@@ -5615,7 +5700,7 @@ done
 mkfifo -m 0600 -- "$dir/out" && chown --reference="$dir" -- "$dir/out" || exit 99
 exec /usr/bin/systemd-run "${args[@]}"
 """
-# The trivial job: tries to write each path, says which mounts it sees read-write (rw POINT FSTYPE MAJOR:MINOR), then
+# The trivial job: tries to write each path, then its user's kernel keyring (@u), says which mounts it sees read-write (rw POINT FSTYPE MAJOR:MINOR), then
 # waits for its stop.
 JOB_WRITES = """#!/bin/bash
 exec >"$PWD/out" 2>&1
@@ -5623,6 +5708,12 @@ for p in "$PWD/written" "$HOME/written" "$TMPDIR/written" /tmp/written /var/tmp/
   "$PWD/run.sh" "${PWD%/*}/written" /written /etc/written /usr/written /var/lib/written; do
   if (echo x >"$p") 2>/dev/null; then echo "wrote $p"; else echo "refused $p"; fi
 done
+/usr/bin/python3 -I - <<'EOF'
+import ctypes, errno, os
+c = ctypes.CDLL(None, use_errno=True)
+got = c.syscall(248 if os.uname().machine == 'x86_64' else 217, b'user', b'fork-fleet-test', b'x', 1, -4)   # add_key
+print('wrote @u' if got >= 0 else 'refused @u' if ctypes.get_errno() == errno.EPERM else f'@u: errno {ctypes.get_errno()}')
+EOF
 while IFS= read -r line; do
   read -r _ _ dev _ point opts _ <<<"$line"
   fs=${line#* - }
