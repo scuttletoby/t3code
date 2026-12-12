@@ -13,6 +13,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as CodexSchema from "effect-codex-app-server/schema";
+import { isClaudeResumeCompactionQuestion } from "@t3tools/shared/claudeCompaction";
 
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -127,22 +128,20 @@ export const make = Effect.gen(function* () {
 
   return {
     /**
-     * First in the adapter's AskUserQuestion branch: the call's result, or null to wait. A call with
-     * `startToolCall: false` is T3's own prompt (the "Resume session" dialog), not the agent's
-     * question: it always waits for the owner, as upstream's does.
+     * First in the adapter's AskUserQuestion branch: the call's result, or null to wait. T3's own
+     * "Resume session" dialog goes through the same branch; it is not the agent's question, so it
+     * always waits for the owner, as upstream's does.
      */
     claude: Effect.fn("RoleQuestionSeat.claude")(function* (
       turn: ClaudeRoleQuestionTurn,
       callbackOptions: { readonly toolUseID: string },
       toolInput: Record<string, unknown>,
-      options?: { readonly startToolCall?: boolean },
     ) {
-      if (options?.startToolCall === false) return null;
-      const reply = yield* replyFor(
-        turn.input.appThread,
-        callbackOptions.toolUseID,
-        claudeQuestions(toolInput),
-      );
+      const questions = claudeQuestions(toolInput);
+      if (questions.some((question) => isClaudeResumeCompactionQuestion(question.question))) {
+        return null;
+      }
+      const reply = yield* replyFor(turn.input.appThread, callbackOptions.toolUseID, questions);
       // The agent reads a denied call's message as the tool's result: nobody answered it.
       return reply === null
         ? null

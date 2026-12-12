@@ -168,13 +168,16 @@ it.layer(NodeServices.layer)("RoleQuestionSeat", (it) => {
     }).pipe(Effect.provide(Layer.merge(settingsLayer(false), configLayer))),
   );
 
-  it.effect("T3's own Claude prompt (startToolCall false) waits and keeps nothing", () =>
+  it.effect("T3's own Claude prompt (the resume dialog) waits and keeps nothing", () =>
     Effect.gen(function* () {
       const seat = yield* RoleQuestionSeat.make;
       const config = yield* ServerConfig;
-      const options = { startToolCall: false };
-      const dialog = { toolUseID: "dialog-1" };
-      assert.isNull(yield* seat.claude(turn(ORCHESTRATOR), dialog, claudeInput, options));
+      const question = formatClaudeResumeCompactionQuestion({
+        ageMinutes: 75,
+        estimatedTokens: 230000,
+      });
+      const dialog = { questions: [{ question, header: "Resume session", options: [] }] };
+      assert.isNull(yield* seat.claude(turn(ORCHESTRATOR), { toolUseID: "dialog-1" }, dialog));
       const store = yield* OwnerQuestionStore.forStateDir(config.stateDir);
       assert.lengthOf(yield* store.listOpen, 0);
     }).pipe(Effect.provide(Layer.merge(settingsLayer(false), configLayer))),
