@@ -2,4 +2,4 @@
 - Why: A thread leaves a spent account between tool calls, so no call runs twice or half-way because of the move.
 - Setting: `server.accountOrder`, `projectOverride.accountOrder`, `server.accountThreadRules`
 - Default: off (empty order)
-- PR: [#1446](https://github.com/scuttletoby/t3code/pull/1446)
+- PR: [#1446](https://github.com/scuttletoby/t3code/pull/1446), [#1901](https://github.com/scuttletoby/t3code/pull/1901)
