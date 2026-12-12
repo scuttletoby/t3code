@@ -329,6 +329,7 @@ class Config(Case):
 
     def test_example_config_loads(self):
         self.assertTrue(cs.load_config(os.path.join(KIT, 'claude-settings.example.json')))
+        self.assertTrue(cs.load_config(os.path.join(KIT, 'claude-settings.delegates.example.json')))
 
 
 class Command(Case):

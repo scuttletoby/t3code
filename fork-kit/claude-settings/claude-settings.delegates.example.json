@@ -1,0 +1,10 @@
+{
+  "_comment": "For a machine that only runs tasks other machines delegate (no orchestrator threads): tools and system prompt stay cached for 1h, which every agent on the machine shares; each agent's own messages cache for 5 minutes, since its calls come seconds apart. README.md, Prompt cache. Copy this file, keep it outside the fork.",
+  "version": 1,
+  "settings": {
+    "env": {
+      "CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL": "5m"
+    },
+    "disableClaudeAiConnectors": true
+  }
+}
