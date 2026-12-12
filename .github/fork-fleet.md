@@ -81,7 +81,11 @@ follows has the owner as actor and would pass every check above. So
 for the commit it moves `main` to, and moves `main` only when that push
 worked. The rule asks this repository, anonymously
 (`git ls-remote --exit-code`), whether the pushed commit has that tag: if it
-has, or if the answer cannot be read, the run is untrusted. An upstream commit
+has, or if the answer cannot be read, the run is untrusted. Only the
+dispatcher asks again: it reads each run's trust anew on every pass. When
+`route` cannot read the answer, the whole run goes GitHub-hosted, and when the
+gate cannot, it kills the job; neither is tried again.
+An upstream commit
 cannot fake its way past this: only a holder of push rights here (the owner,
 the sync's token) can make a tag in this repository, and nothing in a commit
 (its message, author, files) or upstream (its branches, tags, pull requests)
@@ -275,7 +279,10 @@ Two more things limit what a job can do:
   drop-in, or as systemd's own default (`system.conf`: the first of `/etc`,
   `/run`, `/usr/local/lib` and `/usr/lib`, and every `system.conf.d`) while a
   job unit an older launcher started is still loaded (an endless one of a
-  unit's own fails too). The launcher checks the outcome as well (issues #365,
+  unit's own fails too); and a `DefaultOOMScoreAdjust=` below 0 in those
+  files (a job unit sets no score of its own, and one root sets is also the
+  lowest the job may set, so a job could go below the host's own processes).
+  The launcher checks the outcome as well (issues #365,
   #636): right after `systemd-run` it reads what systemd applies to the unit
   (`systemctl show`): `TimeoutStopUSec` and `TimeoutAbortUSec` at most 5
   minutes, `RuntimeMaxUSec` at most `MAX_SECONDS`, `RuntimeRandomizedExtraUSec`

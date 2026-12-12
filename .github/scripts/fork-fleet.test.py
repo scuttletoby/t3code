@@ -418,6 +418,15 @@ class Gate(unittest.TestCase):
         self.assertIn('not started by the dispatcher', ff.made_for(env()))
         self.assertIn('attempt 1, not run 5 attempt 2', ff.made_for(env(GITHUB_RUN_ATTEMPT='2', **self.MADE)))
 
+    def test_stop_job_escapes_what_the_runner_would_read_in_its_error_line(self):
+        """Issue #1660 item 3: the runner reads %0A in a ::error:: message as a line break (and %25 as %), so a reason
+        that holds a % (git's stderr in made_by_the_sync's) says it as it is, on one line."""
+        _, log = quiet(ff.stop_job, "cannot be told (git ls-remote exit 128: fatal: 'a%0Ab%25c')",
+                       kill=lambda pid, sig: None, find=lambda: 1, pause=lambda s: None)
+        line, = [x for x in log.splitlines() if x.startswith('::error::')]
+        self.assertIn("fatal: 'a%250Ab%2525c') (.github/fork-fleet.md)", line)
+        self.assertEqual(ff.command_text('100%\r\nx'), '100%25%0D%0Ax')
+
     def test_stop_job_kills_the_worker(self):
         kills = []
         got, log = quiet(ff.stop_job, 'why', kill=lambda pid, sig: kills.append((pid, sig)), find=lambda: 4321,
@@ -582,6 +591,18 @@ class UpstreamSync(unittest.TestCase):
             with self.subTest(name):
                 self.assertIn(words, self.call(sha, code, error, stderr)[0])
         self.assertLessEqual(len(self.call(SHA, 128, stderr='x' * 1000)[0]), 300)   # one short line, whatever git says
+
+    def test_the_reason_is_gits_fatal_or_error_line_not_a_warning_before_it(self):
+        """Issue #1660 item 1: real git can say a `warning:` line before the `fatal:` one that tells why it failed."""
+        cases = {'warning, then fatal': ('warning: redirecting to x\nfatal: unable to access x: 401\n',
+                                         'exit 128: fatal: unable to access x: 401)'),
+                 'warning, then error': ('\nwarning: a\n  error: RPC failed\nfatal: later\n',
+                                         'exit 128: error: RPC failed)'),
+                 'only a warning': ('warning: just this\n', 'exit 128: warning: just this)'),
+                 'neither word': ('remote: hello\nsecond\n', 'exit 128: remote: hello)')}
+        for name, (stderr, words) in cases.items():
+            with self.subTest(name):
+                self.assertTrue(self.call(SHA, 128, stderr=stderr)[0].endswith(words))
         for sha in (None, '', SHA[:12], SHA.upper(), SHA + '0', '-' + SHA[1:], f'{SHA[:39]}\n'):
             with self.subTest(sha=sha):
                 why, calls = self.call(sha)
@@ -695,6 +716,13 @@ class Route(unittest.TestCase):
                 self.assertEqual(set(out.values()), {HOSTED})
                 self.assertIn(f'::notice::fork-fleet: GitHub-hosted for every job: commit {SYNCED[:12]} was pushed '
                               'by the upstream sync', log)
+
+    def test_an_untrusted_runs_notice_escapes_its_reason(self):
+        """Issue #1660 item 3: the reason goes inside ::notice::, where the runner reads %0A as a line break."""
+        with unittest.mock.patch.object(ff, 'refused', return_value='git said 50%0A done'):
+            _, out, log = self.route('auto', beacons={FIRST: beacon(5)})
+        self.assertEqual(set(out.values()), {HOSTED})
+        self.assertIn('for every job: git said 50%250A done (only trusted runs', log)
 
     def test_each_run_gets_labels_of_its_own_that_the_dispatcher_reads_back(self):
         _, a, _ = self.route('fleet', nonce=None)
@@ -1981,6 +2009,24 @@ class Launcher(unittest.TestCase):
                     self.assertEqual((int(now), err), (500, ''))
                 # The minimum stays where it was: the job sets its starting score again (an agent's lower one, #1635).
                 self.assertEqual(int(back), start)
+
+    @staticmethod
+    def systemd_would_change(word):
+        """What in an ExecStart word systemd itself expands before the job's bash reads it: ${NAME} (and $NAME as a
+        word of its own), $$ (one $) and % specifiers (%n, %%, ...)."""
+        return re.findall(r'\$\{|\$\$|%|^\$[A-Za-z_][A-Za-z0-9_]*$', word)
+
+    def test_systemd_leaves_the_job_wrapper_as_written(self):
+        """Issue #1665 item 3: the test above runs OOM_RAISE straight in bash, not through systemd-run. systemd expands
+        ${NAME}, $$ and % specifiers in a unit's command words, so a later edit of the wrapper that adds one of them
+        would run something else in a real unit than in that test. Every word start() hands systemd-run after -- that
+        is the launcher's own text holds none."""
+        self.assertEqual(self.systemd_would_change(OOM_RAISE), [])
+        self.assertEqual(self.systemd_would_change('fork-fleet-job'), [])
+        for bad in ('echo "${1}" >/proc/self/oom_score_adj', 'kill -0 $$', 'echo 50%', '$HOME'):
+            with self.subTest(bad):
+                self.assertNotEqual(self.systemd_would_change(bad), [])   # the check sees each kind
+
     def test_start_kills_a_unit_whose_applied_stop_timeouts_are_over_stop_max(self):
         """Issues #365 item 1, #636: start reads what systemd really applies to the unit it just started (a drop-in or a
         default can change what it asked for) and kills the unit, stops it and refuses the start when either stop
