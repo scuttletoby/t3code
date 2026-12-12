@@ -113,6 +113,7 @@ import { pruneNewTaskFlowStates } from "./features/threads/new-task-flow-state";
 import { pruneNewTaskBranchCheckouts } from "./features/threads/NewTaskDraftRouteScreen";
 import { installAppUpdateChecks } from "./features/updates/app-updates";
 import { perfProbe } from "./features/development/perf-probe-hooks";
+import { installForkAssistantIconBadge } from "./fork/assistantIconBadge/installForkAssistantIconBadge"; // Fork (assistant icon badge)
 
 import "../global.css";
 
@@ -242,6 +243,7 @@ const appServiceDisposers = [
   installAppShortcuts(linkToAppPath),
   installAppUpdateChecks(),
   installShowcaseCapture(rootPathnameFromState),
+  installForkAssistantIconBadge(appAtomRegistry), // Fork (assistant icon badge): fork/assistantIconBadge
 ];
 disposeOnFoundationReplace(typeof module === "undefined" ? undefined : module.hot, () => {
   for (const dispose of appServiceDisposers) dispose();
