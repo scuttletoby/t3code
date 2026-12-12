@@ -837,6 +837,176 @@ class Precheck(Base):
 
 # The kit's table: each command lists itself where facts finds it -----------------------------------------------
 
+# fork-quickfix --------------------------------------------------------------------------------------------------
+
+# vp: `fmt PATHS` turns "ugly" into "pretty" in each file it is given (FAKE_FMT_FAIL: it edits, then fails, as a run
+# killed half-way leaves it); `install` as INSTALL.
+QUICKFIX_VP = INSTALL.replace("\nos.makedirs", "\nif sys.argv[1] == 'fmt':\n"
+                              "    for f in [a for a in sys.argv[2:] if not a.startswith('-')]:\n"
+                              "        t = open(f).read(); open(f, 'w').write(t.replace('ugly', 'pretty'))\n"
+                              "    sys.exit(1 if os.environ.get('FAKE_FMT_FAIL') else 0)\nos.makedirs", 1)
+
+
+class Quickfix(Base):
+    def setUp(self):
+        super().setUp()
+        self.bare = os.path.join(self.tmp, 'origin.git')
+        git('init', '-q', '--bare', '-b', 'main', self.bare, cwd=self.tmp)
+        git('config', 'uploadpack.allowFilter', 'true', cwd=self.bare)
+        self.dev = os.path.join(self.tmp, 'dev')    # another person's checkout, pushing to the PR
+        git('clone', '-q', self.bare, self.dev, cwd=self.tmp)
+        for f, text in {'pnpm-lock.yaml': 'lockfileVersion: 9\n', '.gitignore': 'node_modules\n',
+                        'src/a.ts': 'a\n', 'src/b.ts': 'ugly b, not in the PR\n'}.items():
+            write(os.path.join(self.dev, f), text)
+        git('add', '-A', cwd=self.dev)
+        git('commit', '-q', '-m', 'base', cwd=self.dev)
+        git('push', '-q', 'origin', 'main', cwd=self.dev)
+        git('checkout', '-q', '-b', 'feat', cwd=self.dev)
+        write(os.path.join(self.dev, 'src/a.ts'), 'ugly a\n')
+        write(os.path.join(self.dev, 'src/c.ts'), 'ugly c\n')
+        git('add', '-A', cwd=self.dev)
+        git('commit', '-q', '-m', 'the change', cwd=self.dev)
+        git('push', '-q', 'origin', 'feat', cwd=self.dev)
+        self.work = os.path.join(self.tmp, 'work')
+        self.dest = os.path.join(self.work, 'quickfix-o-r-7')
+        self.fake('vp', QUICKFIX_VP)
+        self.gh()
+
+    def head(self, branch='feat'):
+        return git('rev-parse', f'refs/heads/{branch}', cwd=self.bare)
+
+    def gh(self, state='OPEN', cross=False, oid=None):
+        view = {'url': 'https://github.com/o/r/pull/7', 'number': 7, 'state': state, 'headRefName': 'feat',
+                'headRefOid': oid or self.head(), 'baseRefName': 'main', 'isCrossRepository': cross}
+        write(os.path.join(self.tmp, 'view.json'), json.dumps(view))
+        self.fake('gh', f'''
+if sys.argv[1:3] == ['pr', 'view']:
+    print(open({os.path.join(self.tmp, 'view.json')!r}).read()); sys.exit(0)
+sys.stderr.write('HTTP 404: Not Found\\n'); sys.exit(1)''')
+
+    def quickfix(self, *args, env=None):
+        return self.run_cmd('fork-quickfix', '7', 'fmt', '-R', 'o/r', '--repo', f'file://{self.bare}',
+                            '--into', self.work, *args, env=env)
+
+    def pushed(self, path):
+        return git('show', f'refs/heads/feat:{path}', cwd=self.bare)
+
+    def fmt_calls(self):
+        return [c[2:] for c in self.calls('vp') if c[2] == 'fmt']
+
+    def test_formats_only_the_pr_s_changed_files_then_commits_and_pushes_them(self):
+        before = self.head()
+        r = self.quickfix('--trailer', 'Co-Authored-By: A Bot <bot@example.invalid>')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.fmt_calls(), [['fmt', '--no-error-on-unmatched-pattern', 'src/a.ts', 'src/c.ts']])
+        self.assertEqual((self.pushed('src/a.ts'), self.pushed('src/c.ts')), ('pretty a', 'pretty c'))
+        self.assertEqual(self.pushed('src/b.ts'), 'ugly b, not in the PR', 'a file the PR does not change')
+        self.assertEqual(git('rev-parse', 'feat^', cwd=self.bare), before, 'a plain fast-forward on the PR head')
+        msg = git('log', '-1', '--format=%B', 'feat', cwd=self.bare)
+        self.assertTrue(msg.startswith(kitcmds.QUICKFIX_SUBJECT), msg)
+        self.assertTrue(msg.endswith('Co-Authored-By: A Bot <bot@example.invalid>'), msg)
+        self.assertIn(f'pushed {self.head()[:9]} to feat (2 file(s) formatted): https://github.com/o/r/pull/7',
+                      r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.dest, '.git', kitcmds.QUICKFIX_PENDING)))
+
+    def test_run_again_finds_nothing_to_format_and_pushes_nothing(self):
+        self.assertEqual(self.quickfix().returncode, 0)
+        head = self.head()
+        self.gh()
+        r = self.quickfix()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('nothing to format', r.stdout)
+        self.assertEqual(self.head(), head)
+        self.assertEqual(len([c for c in self.calls('vp') if c[2] == 'install']), 1, 'the clone is reused')
+
+    def test_a_run_stopped_after_fmt_is_done_again_from_the_pr_head(self):
+        r = self.quickfix(env={'FAKE_FMT_FAIL': '1'})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.pushed('src/a.ts'), 'ugly a', 'nothing pushed')
+        self.assertTrue(os.path.exists(os.path.join(self.dest, '.git', kitcmds.QUICKFIX_PENDING)))
+        r = self.quickfix()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('a run stopped half-way', r.stdout)
+        self.assertEqual(self.pushed('src/a.ts'), 'pretty a')
+
+    def test_an_unpushed_commit_of_its_own_is_dropped_and_a_moved_head_is_formatted_again(self):
+        r = self.quickfix('--no-push')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('not pushed (--no-push)', r.stdout)
+        self.assertEqual(self.pushed('src/a.ts'), 'ugly a')
+        write(os.path.join(self.dev, 'src/d.ts'), 'ugly d\n')     # the PR's author pushes again meanwhile
+        git('add', '-A', cwd=self.dev)
+        git('commit', '-q', '-m', 'more', cwd=self.dev)
+        git('push', '-q', 'origin', 'feat', cwd=self.dev)
+        moved = self.head()
+        self.gh()
+        r = self.quickfix()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(git('rev-parse', 'feat^', cwd=self.bare), moved)
+        self.assertEqual([self.pushed(f) for f in ('src/a.ts', 'src/c.ts', 'src/d.ts')],
+                         ['pretty a', 'pretty c', 'pretty d'])
+
+    def test_a_rebased_or_force_pushed_pr_is_formatted_again_on_its_new_head(self):
+        self.assertEqual(self.quickfix().returncode, 0)
+        git('reset', '-q', '--hard', 'origin/main', cwd=self.dev)     # the author rebases and force-pushes
+        write(os.path.join(self.dev, 'src/a.ts'), 'ugly rebased a\n')
+        git('commit', '-q', '-am', 'rebased change', cwd=self.dev)
+        git('push', '-q', '-f', 'origin', 'feat', cwd=self.dev)
+        rebased = self.head()
+        self.gh()
+        r = self.quickfix()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(git('rev-parse', 'feat^', cwd=self.bare), rebased, 'a fast-forward on the new head')
+        self.assertEqual(self.pushed('src/a.ts'), 'pretty rebased a')
+
+    def test_a_head_that_moved_since_gh_read_it_is_not_pushed_over(self):
+        old = self.head()
+        write(os.path.join(self.dev, 'src/d.ts'), 'd\n')
+        git('add', '-A', cwd=self.dev)
+        git('commit', '-q', '-m', 'more', cwd=self.dev)
+        git('push', '-q', 'origin', 'feat', cwd=self.dev)
+        newer = self.head()
+        self.gh(oid=old)
+        r = self.quickfix()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('moved', r.stderr)
+        self.assertEqual(self.head(), newer)
+        self.assertEqual(self.fmt_calls(), [])
+
+    def test_changes_and_commits_it_did_not_make_are_left_alone(self):
+        self.assertEqual(self.quickfix('--no-push').returncode, 0)
+        git('reset', '-q', '--hard', 'HEAD^', cwd=self.dest)
+        write(os.path.join(self.dest, 'src/a.ts'), 'someone\'s work\n')
+        r = self.quickfix()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('uncommitted changes', r.stderr)
+        with open(os.path.join(self.dest, 'src/a.ts')) as f:
+            self.assertEqual(f.read(), 'someone\'s work\n')
+        git('commit', '-q', '-am', 'mine', cwd=self.dest)
+        r = self.quickfix()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('commits of its own', r.stderr)
+        self.assertEqual(git('log', '-1', '--format=%s', cwd=self.dest), 'mine')
+        self.assertEqual(self.pushed('src/a.ts'), 'ugly a')
+
+    def test_a_closed_or_outside_pr_and_a_wrong_call_are_refused_before_any_clone(self):
+        for kw, why in (({'state': 'MERGED'}, 'MERGED'), ({'cross': True}, 'another repository')):
+            self.gh(**kw)
+            r = self.quickfix()
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(why, r.stderr)
+        self.assertFalse(os.path.exists(self.dest))
+        self.gh()
+        r = self.run_cmd('fork-quickfix', '7', 'fmt', '-R', 'o/r', '--repo', 'https://github.com/x/y',
+                         '--into', self.work)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('is not o/r', r.stderr)
+        self.assertFalse(os.path.exists(self.dest))
+        r = self.run_cmd('fork-quickfix', '7', 'lint')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('usage: fork-quickfix', r.stderr)
+
+
 class KitTable(Base):
     def setUp(self):
         super().setUp()
@@ -850,7 +1020,7 @@ class KitTable(Base):
     def test_every_fork_command_has_a_bin_and_a_row_named_after_it(self):
         with open(os.path.join(KIT, 'sbin', 'agent-guards-install')) as f:
             installer = f.read()
-        commands = ('fork-ci-why', 'fork-clone', 'fork-precheck')
+        commands = ('fork-ci-why', 'fork-clone', 'fork-precheck', 'fork-quickfix')
         place = facts.read_place(os.path.join(KIT, 'COMMANDS.md'), 'kit')
         self.assertEqual(place.notes, [])
         self.assertEqual([r.thing.split(':')[0] for r in place.rows()], list(commands))
@@ -864,7 +1034,7 @@ class KitTable(Base):
     def test_with_nothing_configured_facts_lists_and_finds_the_commands(self):
         r = self.facts('--index')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(os.path.join(KIT, 'COMMANDS.md') + ' (3 rows):', r.stdout)
+        self.assertIn(os.path.join(KIT, 'COMMANDS.md') + ' (4 rows):', r.stdout)
         self.assertIn('  - fork-ci-why: why are a PR', r.stdout)
         r = self.facts('clone')
         self.assertIn('| fork-clone: a new clone with its install |', r.stdout)
@@ -877,7 +1047,7 @@ class KitTable(Base):
                         self.machine, env=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
         text = json.loads(r.stdout)['hookSpecificOutput']['additionalContext']
-        for c in ('fork-ci-why', 'fork-clone', 'fork-precheck'):
+        for c in ('fork-ci-why', 'fork-clone', 'fork-precheck', 'fork-quickfix'):
             self.assertIn(f'  - {c}:', text)
 
     def test_check_skips_it_and_facts_dirs_or_an_older_kit_without_it_leave_it_out(self):
