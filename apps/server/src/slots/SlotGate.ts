@@ -813,7 +813,7 @@ const make = Effect.gen(function* () {
         return;
       const costs = yield* kit.costs(agentKinds);
       kitCostsLast = { atMs: yield* Clock.currentTimeMillis, costs };
-    }).pipe(Effect.catchCause(() => Effect.void));
+    }).pipe(Effect.ignoreCause);
     yield* Queue.take(wakeKitCosts).pipe(
       Effect.andThen(readKitCosts),
       Effect.forever,

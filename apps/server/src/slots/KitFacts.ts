@@ -202,7 +202,7 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
  * last runs used, its start cost until it has runs), when it is a whole number above 0; else none.
  * Its exit code does not matter: heavy exits 75 when the kind does not fit now, with the same answer.
  */
-export const costOf = (stdout: string): number | undefined => {
+const costOf = (stdout: string): number | undefined => {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
@@ -287,10 +287,11 @@ const layerAt = (heavyPath: string, uid: number) =>
           );
         }),
         locate: Effect.suspend(() => locateKit(heavyPath, uid)),
-        costs: (kinds) =>
-          readKitCosts(heavyPath, uid, kinds).pipe(
+        costs: Effect.fn("KitFacts.costs")(function* (kinds: ReadonlyArray<string>) {
+          return yield* readKitCosts(heavyPath, uid, kinds).pipe(
             Effect.provideService(ProcessRunner.ProcessRunner, runner),
-          ),
+          );
+        }),
       });
     }),
   );
@@ -309,7 +310,9 @@ export const layer = Layer.unwrap(
               return yield* Effect.succeed({ type: "absent" } satisfies KitAnswer);
             }),
             locate: Effect.succeed({ type: "absent", path: null } satisfies KitLocation),
-            costs: () => Effect.succeed({}),
+            costs: Effect.fn("KitFacts.noCosts")(function* () {
+              return yield* Effect.succeed({});
+            }),
           }),
         );
   }),
