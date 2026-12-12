@@ -4784,7 +4784,8 @@ class Filler:
 
 
 def run_once(cfg, world=None):
-    """One locked run: 0 done (or another run holds the lock), 1 stopped because T3 did not answer. A queue or
+    """One locked run: 0 done (or another run holds the lock, or T3 did not answer once: a skipped
+    tick), 1 stopped because T3 did not answer on two runs in a row. A queue or
     backlog item written while it runs (a trigger then finds the lock taken) gets one more pass at once, at most
     RERUNS more."""
     os.makedirs(cfg['stateDir'], exist_ok=True)
@@ -4800,10 +4801,11 @@ def run_once(cfg, world=None):
             try:
                 f.run()
             except ApiError as e:
+                again = 'api' in f.notes       # the run before stopped the same way
                 f.notes_seen.update(f.notes)   # nothing was looked at: keep every note, log only the stop
                 f.note('api', f'stopped this run: {e}')
                 f.save_notes()
-                return 1
+                return 1 if again else 0
             if 'api' in f.notes:
                 f.log('T3 answers again')
             f.save_notes()

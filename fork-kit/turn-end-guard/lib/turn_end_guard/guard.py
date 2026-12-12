@@ -28,6 +28,7 @@ LOOP_STALE = 3600           # a block streak older than this starts again at one
 HOOK_BUDGET = 4.0           # seconds for every wait of one run together (the settings entry's timeout is 5 s);
                             # each limit below is also cut to what is left of it, so they never add up past it
 GH_TIMEOUT = 1.2
+SLOW = 'took over'          # run_json's words for a command out of time (the watchdog only warns on them)
 WAIT_LIST_TIMEOUT = 1.0
 LOCK_WAIT = 1.3             # longest wait for a state lock; then the stale cache (or no lock) and a warning
 PR_CACHE_MIN = 30           # prCacheSeconds floor: one gh call per 30 s at most, whatever the config says
@@ -268,7 +269,7 @@ def run_json(argv, timeout):
     except FileNotFoundError:
         return None, f'{argv[0]} not found'
     except subprocess.TimeoutExpired:
-        return None, f'{argv[0]} took over {timeout:.1f} s'
+        return None, f'{argv[0]} {SLOW} {timeout:.1f} s'
     except OSError as e:
         return None, f'{argv[0]}: {e}'
     if r.returncode != 0:

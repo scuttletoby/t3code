@@ -205,8 +205,8 @@ the user timer `turn-end-guard-watchdog.timer` every 2 minutes, closes that gap 
 Exit codes (the journal holds every line): 0 nothing due, everything due sent, or only "no agent slot free" (for
 less than 45 minutes) or "no wait store yet" (a wait list command that fails while a file it names does not exist, as `cat` on a fresh T3
 without `waits.json`: no waits), logged and tried again next run; 1 a wake not sent yet (T3 down, its token
-unusable, a wait list that could not be read on 3 runs in a row: one that times out once on a loaded disk is a log
-line only, counted per project in `watchdog-lists.json` and set back to 0 by a run that reads it; a missing or
+unusable, a wait list that failed on 3 runs in a row: one that is only slow, no answer in 30 s, is a log line
+however often, and so is a first failure, counted per project in `watchdog-lists.json` and set back to 0 by a run that reads it; a missing or
 broken count is 0. For those first two runs, 2 to 4 minutes, a wait of that source that comes due is not woken for
 and nothing but the log line says so: it is woken by the first run that reads the list again), or a wake kept as `sending` for over 45 minutes (no slot all that
 time, which T3 also answers for any dispatch error, or T3 down): tried again next run, and that one is written once

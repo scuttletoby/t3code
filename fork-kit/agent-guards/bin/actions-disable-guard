@@ -94,10 +94,10 @@ How it reads a command (by parsing, not by pattern):
      while that program names none of the copies (F.bak, the copy in a folder): the copy gives it no text it could
      not open already. It holds only because inline code that runs a file it names is Not covered (`python3 -c
      'import os; os.system("sh off.sh")'`, below); closing that hole narrows this rule with it.
-  6. It answers in time: the hook has a 10 s limit and a hook that is not done by then does not stop the
-     command, so 5 s after the hook process started the guard refuses the command itself. Before that:
+  6. It answers in time: the hook has a 60 s limit and a hook that is not done by then does not stop the
+     command, so 30 s after the hook process started the guard refuses the command itself. Before that:
        - fast exit: a command of plain words that cannot name or run anything guarded (ls, git status, cat a > b,
-         grep ..: quick_pass() below) passes before any file is read and whatever the clock says;
+         grep .., gh pr view: quick_pass() below) passes before any file is read and whatever the clock says;
        - cache: what it learns from files (a code file names a token or not, a `#!` line, the gh aliases) is kept
          60 s in <stateDir>/cache-v1.json (default ~/.local/state/actions-disable-guard), per file name + inode + size + change times.
          A file changed within the last 2 s is not cached; a missing, broken, old, foreign or odd cache is ignored
@@ -601,9 +601,10 @@ NO_FLAGS = (set(), set(), set(), '', '', '', False)
 MAX_FILE, MAX_DEPTH, MAX_NEST, MAX_READINGS = 2_000_000, 2, 8, 64
 HARD_FILE = 64_000_000   # a bigger file that a shell or interpreter is about to run is refused unread
 TOO_BIG, NO_OPEN = f'a file over {HARD_FILE // 1_000_000} MB', 'a file the guard cannot open'
-# The hook is registered with a 10 s limit, and a hook that is not done by then does not stop the command. So the
+# The hook is registered with a 60 s limit, and a hook that is not done by then does not stop the command. So the
 # guard stops itself earlier and refuses: a command it could not read to the end is one it cannot let through.
-BUDGET = 5.0
+# Both are generous: on a loaded machine everything is slow, and a refusal stops real work.
+BUDGET = 30.0
 START = time.monotonic()
 QUICK = True   # the fast exit (quick_pass); a switch for the tests that compare it with the full reading
 CACHE_VERSION, CACHE_LIFE, CACHE_MAX, CACHE_BYTES = 1, 60.0, 512, 1_000_000
@@ -656,7 +657,7 @@ SLOW = reason(f'the guard could not finish reading this command and the scripts 
 
 
 def process_age():
-    """Seconds the hook process has used of its limit. The 10 s limit counts from the start of the process, so
+    """Seconds the hook process has used of its limit. The 60 s limit counts from the start of the process, so
     Python's own start and the reading of the event count too. Loaded as a module (tests, gh-as) there is no hook
     clock: 0."""
     return since_start() if __name__ == '__main__' else 0.0
@@ -4349,6 +4350,10 @@ QUICK_KEYS = ('disable', 'permission', 'protection', 'ruleset', 'workflow', 'gra
               'wget', 'http', 'aria2') \
     + tuple(re.sub(r'[^a-z0-9]', '', os.path.splitext(r['name'])[0].lower()) for r in REFUSE_SCRIPTS)   # garden.py: garden
 QUICK_NAMES = frozenset({'gh', 'xh', 'xhs', 'curlie', 'httpie'})   # as a word anywhere (/usr/bin/gh, ln -s .. gh)
+# A gh call that only reads, at the start of a command: to the fast exit it is a word that does nothing (its other words
+# are still checked). gh lets no alias take these names.
+QUICK_GH_READS = re.compile(r'(^|(?:[;|\n]|&&)[ \t]*)gh (?:(?:pr|issue|run|release) (?:view|list)|pr (?:checks|diff|status)|'
+                            r'issue status)(?=[ \t\n;|&]|$)')
 QUICK_SED = frozenset({'-n', '-E', '-r', '-e', '-i', '-s', '-u', '-z', '--quiet', '--silent', '--regexp-extended',
                        '--null-data', '--expression'})
 QUICK_CHARS = re.compile(r'[^\x20-\x7e\t\n]|[$`\\%!]|<<')
@@ -4429,6 +4434,7 @@ def quick_pass(cmd):
     the two over every command they know and over random ones (what is fast passes there too)."""
     if not isinstance(cmd, str) or len(cmd) > QUICK_MAX or QUICK_CHARS.search(cmd):
         return False
+    cmd = QUICK_GH_READS.sub(r'\1true', cmd)
     low = cmd.lower()
     letters = re.sub(r'[^a-z0-9]', '', low)
     plain = re.sub(r'[\'"]', '', low)
@@ -10772,7 +10778,7 @@ def answer():
     raw, env = '', dict(os.environ)
     try:
         # The limit counts from the start of the hook process (Python's start-up and a slow machine use it up too),
-        # so the guard answers BUDGET seconds after that start at the latest: 5 s before the hook's 10 s limit.
+        # so the guard answers BUDGET seconds after that start at the latest: well before the hook's 60 s limit.
         # A command the fast exit passes needs no time, so the clock is looked at only after that.
         left = BUDGET - process_age()
         if hasattr(signal, 'SIGALRM'):   # also when one long step never comes back to the clock check

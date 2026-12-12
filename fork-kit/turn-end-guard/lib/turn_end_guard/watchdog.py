@@ -24,8 +24,9 @@ window's edge can arrive twice: at least once), and an end that came due since g
 folded into the resend under a new request id. A state that cannot be
 written sends nothing.
 
-A wait list that fails (a command that times out after WAIT_TIMEOUT on a loaded disk, a server restarting) is said
-on every run, but fails the run only when it failed LIST_STRIKES runs in a row: `watchdog-lists.json` beside the
+A wait list command that is slow (no answer in WAIT_TIMEOUT: a loaded machine) is a warning in the log, never a failed
+run. One that fails (a server restarting) is said on every run, but fails the run only when it failed LIST_STRIKES
+runs in a row: `watchdog-lists.json` beside the
 state counts them per project, and a run that reads the list sets it back to 0 (a missing, broken or old file: 0).
 
   run(paths, client=None, now=None, dry_run=False) -> (exit code, [log line])
@@ -35,7 +36,7 @@ import datetime, fcntl, hashlib, json, os, sys, time
 from . import guard
 
 STATE_VERSION = 1
-WAIT_TIMEOUT = 10           # seconds for the wait list command (no hook budget here)
+WAIT_TIMEOUT = 30           # seconds for the wait list command (no hook budget here)
 IDLE_SLACK = 10             # seconds: transcript writes this soon after the stop record are that stop's own
 KEEP_DAYS = 31              # woken ends are kept this long (silentEndHours is at most 30 days)
 LIST_MAX = 8                # waits named in one message; the rest are counted
@@ -353,7 +354,8 @@ def _run(paths, cfg, woken, client, now, dry_run, log):
 def list_strikes(paths, wait_lists, dry_run, log):
     """1 when a project's wait list failed LIST_STRIKES runs in a row (or its count cannot be kept), else 0."""
     old = read_strikes(paths)
-    new = {name: old.get(name, 0) + 1 for name, (_waits, errs) in wait_lists.items() if errs}
+    new = {name: old.get(name, 0) + 1 for name, (_waits, errs) in wait_lists.items()
+           if any(guard.SLOW not in e for e in errs)}      # a slow one is only a warning
     code = 0
     for name, n in sorted(new.items()):
         if n >= LIST_STRIKES:

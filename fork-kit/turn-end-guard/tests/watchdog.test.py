@@ -4,6 +4,7 @@ is common/t3_api.py's, tested in fork-kit/common/tests/t3_api.test.py). No netwo
   python3 -I -B fork-kit/turn-end-guard/tests/watchdog.test.py
 """
 import fcntl, json, os, shutil, subprocess, sys, tempfile, time, unittest
+from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOOK = os.path.join(KIT, 'bin', 'turn-end-guard')
@@ -296,6 +297,14 @@ class Watchdog(unittest.TestCase):
         self.assertEqual(watchdog.read_strikes(self.paths), {})
         with open(watchdog.strikes_path(self.paths), 'w') as f:
             f.write('{broken')                       # broken or old state: counts from 0
+        self.assertEqual(watchdog.read_strikes(self.paths), {})
+
+    def test_a_slow_wait_list_is_a_warning_however_often(self):
+        self.config(projects={'proj': {'waitListCommand': ['sleep', '30']}})
+        with mock.patch.object(watchdog, 'WAIT_TIMEOUT', 0.05):
+            runs = [self.run_once() for _ in range(watchdog.LIST_STRIKES + 1)]
+        self.assertEqual([code for code, _log in runs], [0] * len(runs))
+        self.assertIn('waits not read', runs[-1][1][0])
         self.assertEqual(watchdog.read_strikes(self.paths), {})
 
     def test_a_failing_wait_source_holds_back_only_its_own_waits(self):

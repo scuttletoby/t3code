@@ -1440,8 +1440,8 @@ class StopsHalfWay(Base):
         with self.assertRaises(Crash):
             self.run_filler()
         self.w.api.down = True
-        self.assertEqual(self.run_filler(), 1)
-        self.assertEqual(self.run_filler(), 1)
+        self.assertEqual(self.run_filler(), 0)   # one missed answer is a skipped tick
+        self.assertEqual(self.run_filler(), 1)   # the second in a row fails the run
         self.assertEqual(len(os.listdir(os.path.join(self.state, 'inflight'))), 1)
         self.assertEqual(sum('stopped this run' in l for l in self.log_lines()), 1)
         self.assertEqual(sum('asking again for w1' in l for l in self.log_lines()), 0)   # the parent check comes first
