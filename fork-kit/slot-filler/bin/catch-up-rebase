@@ -79,9 +79,14 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
       some of them through another merge (a criss-cross; an untagged old series is the old-series check above):
       refused and reported as above, never replayed as a merge nor queued with the "merge main" brief;
     - no network (git or gh could not reach GitHub: a name not resolved, a connection refused, reset or timed
-      out, an HTTP 5xx; `network_error`): the run stops there and exits 0 (one log line, "next run tries again"),
-      so a short DNS or GitHub outage is no failed unit; `--pr` exits 3. A refusal (HTTP 4xx, authentication) is
-      not one: it stays an error;
+      out, an HTTP 5xx; `network_error`): one log line, "next run tries again", so a short DNS or GitHub outage is
+      no failed unit. In one PR's handling: that PR is skipped this run (it keeps the catch-up pending, its error
+      entry is kept as it is) and the other PRs still run; anywhere else the run stops there and exits 0 (`--pr`:
+      3). Timer runs in a row with such a blip are counted (`network` in the state, dropped by the first run with
+      none); from the `networkRuns`-th on (6) it is reported: one note to the parent thread, a run that stopped on
+      it exits 1 with the reason on stderr, and a PR skipped for it gets an error entry reported at once (note and
+      "## Rebase" comment, as below). It is tried again every run all the same: a count of runs, never a clock. A
+      refusal (HTTP 4xx, authentication) is not one: it stays an error;
     - an error (git or gh, a timeout, no committer email; a merge-base error is never read as "no merge base"):
       that PR is tried again next run, the other PRs still run; one that lasts `pendingHours` for the same head
       gets one note to the parent thread (with the error text) and one "## Rebase" comment in fixed words (git
@@ -125,9 +130,11 @@ state):
   item and before the state write, the next run finds the item and records it; killed after cancelling an older
   item and before queueing the new one, the next run queues it. A killed clone or fetch is fetched again; a
   clone that git cannot read is moved aside and cloned again; a series cache file is written atomically. No
-  network at the first fetch: nothing is written; later in the run: the PRs handled before it are saved, the
-  one it stopped on gets no record (nor an error entry) and the catch-up stays pending, so the next run takes
-  that PR and the rest from the start.
+  network at the first fetch: only the blip count is written (a state holding nothing else still counts as a
+  first run); in a PR's handling: the PR is skipped, the others run, the catch-up stays pending. Killed before the
+  count is saved: that run is not counted (one run later to the report). Killed after the note and before
+  `reported` is saved: the note is sent again with the same request id. A state from before the count has none:
+  its first blip is run 1. A state that cannot be read is left as it is (the run with the network back says so).
 - A PR that already merged main: its head has main. Ours (a run stopped after the push) is recorded; one that
   carries an old series is replaced by one commit on main with its own tree (when CONFLICTING, or by `--pr`);
   otherwise "has main", nothing done. A PR on an older backup or fork-follow tip than the newest: every tag is a
@@ -164,7 +171,8 @@ LIST_LIMIT = 300    # gh pr list --limit: a full page may miss open PRs, so none
 FILLER_LOCK_WAIT_S = 30   # the filler holds filler.lock for most of a busy minute: wait this long for it
 DEFAULTS = {'tagPrefix': 'fork-follow/pre-', 'landingTagPrefix': 'backup/main-pre-', 'branch': 'main',
             'maxAgeHours': 24, 'pendingHours': 6, 'skipLabels': ['do-not-touch'], 'comment': True, 'priority': 6,
-            'protectedBranches': ['main']}
+            'protectedBranches': ['main'], 'networkRuns': 6}
+NET_KEYS = {'network'}   # state keys a run that only met a network blip writes: a state of only these is still fresh
 
 
 
@@ -220,7 +228,8 @@ def failed(what, r):
 
 # The only words a per-PR error puts in a public "## Rebase" comment: git and gh messages can hold absolute local
 # paths (with the login name), remote and credential-helper text. The detail goes to the log and the parent thread.
-PUBLIC_ERROR = {'NoCommitter': 'no committer email set up on the host', 'TimedOut': 'a git command that took too long'}
+PUBLIC_ERROR = {'NoCommitter': 'no committer email set up on the host', 'TimedOut': 'a git command that took too long',
+                'NetworkError': 'no answer from GitHub (a network error)'}
 PUBLIC_ERROR_DEFAULT = 'a git or GitHub error'
 
 
@@ -1092,18 +1101,19 @@ class Tool:
             return f'comment failed ({e})'
         return None
 
-    def error(self, st, pr, e):
+    def error(self, st, pr, e, report=False, since=None):
         """A per-PR error (git, the identity check): kept per head. One that lasts pendingHours is reported once
         (report_error); otherwise the PR would stay stale with only log lines once its catch-up is done."""
         n, head = str(pr['number']), pr['headRefOid']
         errs = st.setdefault('errors', {})
         rec = errs.get(n)
         if not isinstance(rec, dict) or rec.get('head') != head:
-            rec = errs[n] = {'head': head, 'since': iso(self.now), 'reported': False}
+            rec = errs[n] = {'head': head, 'since': since or iso(self.now), 'reported': False}
         rec['error'], rec['last'] = str(e)[:300], iso(self.now)
         rec['public'] = PUBLIC_ERROR.get(type(e).__name__, PUBLIC_ERROR_DEFAULT)
         since = datetime.datetime.strptime(rec['since'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
-        if rec.get('reported') is False and (self.now - since).total_seconds() / 3600 > self.cu['pendingHours']:
+        if rec.get('reported') is False and (report or
+                                             (self.now - since).total_seconds() / 3600 > self.cu['pendingHours']):
             self.report_error(st, int(n))
         else:
             self.save(st)
@@ -1141,8 +1151,55 @@ class Tool:
         if (rec.get('notified') is True or rec.get('notifyTries', 0) >= COMMENT_TRIES) and \
                 (rec.get('commented') is True or rec.get('commentTries', 0) >= COMMENT_TRIES):
             rec['reported'] = True
-            self.log(f'#{n}: reported: it kept failing for {self.cu["pendingHours"]} h ({rec.get("error")})')
+            self.log(f'#{n}: reported: it kept failing since {rec["since"]} ({rec.get("error")})')
         self.save(st)
+
+    def net_blip(self, st, e):
+        """Counts a timer run that met a network error (st['network']: runs in a row, since, the last error) and,
+        from the networkRuns-th, sends the parent thread one note (tried up to COMMENT_TRIES runs). Saves st."""
+        net = st.get('network')
+        if not isinstance(net, dict) or not isinstance(net.get('runs'), int):
+            net = st['network'] = {'runs': 0, 'since': iso(self.now), 'reported': False}
+        net['runs'] += 1
+        net['error'], net['last'] = str(e)[:300], iso(self.now)
+        if net['runs'] >= self.cu['networkRuns'] and net.get('reported') is False and not self.dry:
+            self.log(f'no network for {net["runs"]} runs in a row (since {net["since"]}): reported')
+            if self.notify(f'[catch-up-rebase] {net["runs"]} runs in a row since {net["since"]} could not reach '
+                           f'GitHub: {net["error"]}. Each run tries again; a person looks (proxy, DNS, git config).',
+                           f'catch-up-network:{net["since"]}'):
+                net['reported'] = True
+            else:
+                net['notifyTries'] = net.get('notifyTries', 0) + 1
+                if net['notifyTries'] >= COMMENT_TRIES:
+                    net['reported'] = 'gave up'
+        self.save(st)
+        return net
+
+    def net_ok(self, st):
+        """A timer run with no network error: the count starts again. True when st changed (the caller saves)."""
+        net = st.pop('network', None)
+        if isinstance(net, dict) and net.get('runs'):
+            self.log(f'network back after {net["runs"]} run(s) without it')
+        return net is not None
+
+    def network_down(self, e, only_pr):
+        """A run stopped by a NetworkError outside a PR's handling: the exit code. --pr is a person's run: not
+        counted, exit 3. A timer run is counted (net_blip): exit 0, from the networkRuns-th run in a row on 1."""
+        self.log(f'no network ({e}); next run tries again')
+        if only_pr is not None:
+            return SKIPPED
+        if self.dry:
+            return 0
+        try:
+            st = self.read_state()
+        except Refused:   # kept as it is: the run with the network back refuses it (exit 1)
+            return 0
+        net = self.net_blip(st or {}, e)
+        if net['runs'] < self.cu['networkRuns']:
+            return 0
+        print(f'catch-up-rebase: no network for {net["runs"]} runs in a row (since {net["since"]}): {e}',
+              file=sys.stderr)
+        return 1
 
     def comment(self, st, n):
         rec = st['prs'].get(str(n)) or {}
@@ -1401,7 +1458,7 @@ class Tool:
 
     def run(self, only_pr=None):
         st = self.read_state()
-        fresh = st is None
+        fresh = st is None or not set(st) - NET_KEYS   # a state that only counted network blips: a first run
         st = st or {}
         st.setdefault('tags', {})
         st.setdefault('prs', {})
@@ -1432,7 +1489,7 @@ class Tool:
                if isinstance(rec, dict) and rec.get('due') and rec.get('reported') is False]
         pending = sorted(n for n, t in st['tags'].items() if t.get('state') == 'pending')
         if only_pr is None and not pending and not self.own_queued() and not due:
-            if changed:
+            if self.net_ok(st) or changed:
                 self.save(st)
             return 0
         if changed:
@@ -1445,10 +1502,12 @@ class Tool:
             if n in (st.get('errors') or {}):
                 self.report_error(st, int(n))
         if only_pr is None and not pending:
+            self.net_ok(st)
             self.save(st)
             return 0
         unknown = []   # still to try: GitHub says UNKNOWN, a writer works on it, its head moved, a push refused
         errored = set()   # of those: stopped by an error this run
+        blipped = {}   # of those: skipped for a network error this run (number: the error)
         handled = False
         why = (f'{self.branch} was rewritten onto a new base (catch-up {", ".join(pending)})' if pending else
                f'{self.branch} moved')
@@ -1471,18 +1530,18 @@ class Tool:
             try:
                 # --pr on a MERGEABLE PR: only a head that has main but carries an old series is put right.
                 got = self.handle(pr, st, tags, why, conflicting=m == 'CONFLICTING')
-            except NetworkError:
-                # The network, not this PR: the PRs after it would fail the same way, so the run stops here. Each
-                # PR before it was saved as it was handled; this one has no record of it (no error entry either:
-                # it is not the PR's), so the next run takes it from the start, and its catch-up stays pending.
-                self.save(st)
-                raise
+            except NetworkError as e:
+                # Most likely a blip: this PR is skipped this run (no error entry: it is not the PR's yet) and the
+                # others still run. Counted per run (net_blip); after networkRuns runs in a row it is reported.
+                self.log(f'#{pr["number"]}: no network ({e}); skipped this run, next run tries again')
+                blipped[pr['number']] = e
+                got = 'retry'
             except (RuntimeError, subprocess.SubprocessError, OSError) as e:   # one PR's error: the next PRs still run
                 self.log(f'#{pr["number"]}: {e}; next run tries again')
                 self.error(st, pr, e)
                 errored.add(pr['number'])
                 got = 'retry'
-            if pr['number'] not in errored:
+            if pr['number'] not in errored and pr['number'] not in blipped:
                 (st.get('errors') or {}).pop(str(pr['number']), None)
             if got == 'retry':
                 unknown.append(pr['number'])
@@ -1495,6 +1554,15 @@ class Tool:
                              f'{self.branch} {r["against"][:12]} ({r.get("result")})')
             else:
                 handled = True
+        if only_pr is None and blipped:
+            net = self.net_blip(st, next(iter(blipped.values())))
+            if net['runs'] >= self.cu['networkRuns']:
+                for pr in prs:   # reported as that PR's error now: a count of runs, not pendingHours
+                    if pr['number'] in blipped:
+                        self.error(st, pr, blipped[pr['number']], report=True, since=net['since'])
+                        errored.add(pr['number'])
+        elif only_pr is None:
+            self.net_ok(st)
         if only_pr is not None and not any(p['number'] == only_pr for p in prs):
             self.log(f'#{only_pr}: not an open PR on {self.branch}')
         for name in pending if only_pr is None else []:   # one PR by hand says nothing about the others
@@ -1543,9 +1611,9 @@ def main(argv=None):
         try:
             return tool.run(only_pr=a.pr)
         except NetworkError as e:
-            # A short DNS or GitHub outage: the next timer run works, so no failed unit and no alert.
-            tool.log(f'no network ({e}); next run tries again')
-            return SKIPPED if a.pr is not None else 0
+            # A short DNS or GitHub outage: the next timer run works, so no failed unit and no alert (until it has
+            # lasted networkRuns runs in a row: network_down).
+            return tool.network_down(e, a.pr)
         except Refused as e:
             why = f'refused: {e}'
         except (RuntimeError, subprocess.SubprocessError, OSError) as e:
