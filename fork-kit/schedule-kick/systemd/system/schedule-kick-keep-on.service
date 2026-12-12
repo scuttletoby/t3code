@@ -1,0 +1,26 @@
+# schedule-kick kit: written by schedule-kick-install. Do not edit: run the installer again.
+[Unit]
+Description=schedule-kick keep-on as its own user, with a token only root can read (fork-kit/schedule-kick)
+# runs the release in use; without one (an uninstall half-way) it does nothing
+ConditionPathExists=/usr/local/libexec/schedule-kick/current/bin/schedule-kick
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# "!": started as root, with the sandbox below. It reads the config and the token files, then becomes User= for good
+# (--run-as) before its first network call. A token that is missing is then an alert, not a unit that cannot start.
+User=schedule-kick
+ExecStart=!/usr/bin/python3 -I -B /usr/local/libexec/schedule-kick/current/bin/schedule-kick keep-on --config /etc/schedule-kick/keep-on.json --state-dir /var/lib/schedule-kick --run-as schedule-kick
+StateDirectory=schedule-kick
+# the status file in it is for every user (the gardener's daily report); the rest is mode 600
+StateDirectoryMode=0755
+UMask=0077
+# all root needs here is to become User=
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+Nice=5
+TimeoutStartSec=2min
