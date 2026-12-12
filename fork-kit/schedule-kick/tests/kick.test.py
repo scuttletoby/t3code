@@ -1008,18 +1008,20 @@ class AuthByOwner(Temp):
 
     def test_keep_on_uses_each_owners_login_and_its_status_names_it(self):
         cfg = kick.load_config(self.two_owners(keepOn=[{'repo': R1, 'workflows': ['a.yml']},
-                                                        {'repo': R3, 'workflows': ['b.yml']}]))
+                                                        {'repo': R3, 'workflows': ['b.yml'], 'actionsSwitch': True}]))
         api, fakes = self.logins(cfg)
+        fakes['tokenFile'].actions_on = {R3: False}
         for kind, repo, name in (('ghAs', R1, 'a.yml'), ('tokenFile', R3, 'b.yml')):
             fakes[kind].workflow_rows = {repo: [{'id': 1, 'path': f'.github/workflows/{name}',
                                                  'state': 'disabled_manually'}]}
         folder = kick.state_folder(self.state_dir)
         code = keepon.run(cfg, folder, api, NOW, io.StringIO(), io.StringIO(), kick.write_json,
                                kick.waiting_until, kick.pause, kick.epoch, kick.MIN_REMAINING,
-                               send=lambda text: (True, ''))
+                               send=lambda text, event: (True, ''))
         self.assertEqual(code, 0)
         self.assertEqual([c[:2] for c in fakes['ghAs'].calls], [('workflows', R1), ('enable', R1)])
-        self.assertEqual([c[:2] for c in fakes['tokenFile'].calls], [('workflows', R3), ('enable', R3)])
+        self.assertEqual([c[:2] for c in fakes['tokenFile'].calls], [('actions_enabled', R3), ('turn_actions_on', R3),
+                                                                     ('workflows', R3), ('enable', R3)])
         with open(os.path.join(folder, 'keep-on-status.json')) as f:
             self.assertEqual(json.load(f)['auth'], {R1: 'ghAs (auth)', R3: f'tokenFile (authByOwner {OTHER})'})
 

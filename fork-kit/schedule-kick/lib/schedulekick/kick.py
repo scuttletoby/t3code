@@ -85,7 +85,8 @@ late-check  in a GitHub Actions job of a listed workflow: skip=true in $GITHUB_O
 
 FILE defaults to $XDG_CONFIG_HOME/schedule-kick/config.json (~/.config/...), DIR to
 $XDG_STATE_HOME/schedule-kick (~/.local/state/...). --run-as, started as root: the config and the token files are
-root's and read as root, then everything else runs as USER (README, Keep-on as its own user). See fork-kit/schedule-kick/README.md.
+root's and read as root, then everything else runs as USER (README, Keep-on as its own user).
+See fork-kit/schedule-kick/README.md.
 Exit: 0 fine, 1 an entry failed or the tick broke (the next tick tries again), 2 the config was refused
 (nothing sent)."""
 
@@ -489,6 +490,7 @@ class ByOwner:
     runs_since, dispatch = _routed('runs_since'), _routed('dispatch')     # no `run`: nothing calls it here, and
     # routed to a gh-as login it would reach GhAsApi.run, the subprocess runner, with the repository as the program
     graphql, workflows, enable = _routed('graphql'), _routed('workflows'), _routed('enable')
+    actions_enabled, turn_actions_on = _routed('actions_enabled'), _routed('turn_actions_on')
 
     def __init__(self, cfg, login=_login):
         self.cfg = cfg

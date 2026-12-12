@@ -211,16 +211,41 @@ Budget: one GraphQL call a tick per entry (a few points of the 5,000 an hour) pl
 
 `schedule-kick keep-on` (its own timer, every 15 seconds) makes one workflow-list call per `keepOn` entry and turns
 back on (`PUT .../enable`) each workflow the entry names that is `disabled_manually` or `disabled_inactivity`. Each
-re-enable is one `ALERT` line in the journal (`journalctl --user -u schedule-kick-keep-on`) and counts in
-`keep-on.json`. A named workflow that is missing, in another state (`disabled_fork`), or that cannot be turned on
+re-enable is one `ALERT` line in the journal (`journalctl --user -u schedule-kick-keep-on`), counts in
+`keep-on.json` and is told to the owner (below). A named workflow that is missing, in another state (`disabled_fork`), or that cannot be turned on
 (an API refusal) is an error line, exit 1, and a message through the machine's [alert
 channel](../common/README.md#the-alert-channel) (event `workflow-off`), at most once an hour for each workflow. It
 never switches a workflow off (the GitHub client has no call that could), and it never touches a workflow the entry
-does not name. The token needs Actions write. Budget: at most one list call per entry every 15 seconds plus one per
+does not name. A config or token file that is refused (missing, readable by others) keeps nothing on: exit 2, and an
+alert at most once an hour. The token needs Actions write. Budget: at most one list call per entry every 15 seconds plus one per
 re-enable, and far fewer while nothing changes (below). `schedule-kick status --keep-on` prints the last pass. Runs again: an `active` workflow needs no call;
 two passes at once: the second does nothing (its own lock). Stopped after a re-enable, before the state is written:
 the next pass finds it on. A broken state file reads as empty. A rate limit pauses keep-on until GitHub's reset
 (or `retry-after`); a low budget seen later in the same pass never shortens that pause.
+
+**The owner hears of every re-enable**, by a message through the alert channel (event `workflow-off`, or `actions-off`
+for the setting below), at most one an hour for each workflow. The ones within that hour are counted and told together
+after it ("turned it back on 3 times since the last message"). `keep-on.json` marks the workflow `pending` before the
+call, and the mark goes only once a message went out, so a failed send, or a pass that stops after the call, is told by
+a later pass.
+
+**Actions itself, for the whole repository.** With `"actionsSwitch": true` in an entry, keep-on also reads the
+repository's Actions setting and turns it on when it is off (`enabled: true` and nothing else), at the first pass too:
+the key is the owner's word that Actions is meant to be on. Take the key out before switching Actions off on purpose.
+After a re-enable, check that the allowed actions in the repository's settings are still the ones you chose; the message
+says so. It needs a `tokenFile` login whose token has **Administration: read and write** beside Actions. Whoever has
+that token can change the repository's settings, so only root should be able to read it
+([Keep-on as its own user](#keep-on-as-its-own-user)).
+
+- **How often, and what it costs.** Such an entry makes both calls every pass, 15 seconds apart (`maxBackoffSeconds`
+  defaults to 15 here, not 60). An unchanged answer is a 304 and free, so a quiet repository costs about 12 counted
+  calls an hour: both answers are read in full every 10 minutes.
+- **A token that may not.** Without Administration the read is refused (HTTP 403 or 404); with read only, turning it on
+  is. Both are an error and an alert (at most once an hour), and the setting is asked for again after 5 minutes, since a
+  refusal counts against the budget. The entry's workflows are kept on meanwhile.
+- **An expired or revoked token** (HTTP 401) fails both calls of the entry: errors and alerts for each.
+- **State.** Broken or missing state is a full read. The rest is as for a workflow: passing faults, a rate limit, a stop
+  half-way.
 
 **A passing fault is not an error at once.** GitHub not answering at all (a name that does not resolve for a few
 seconds while the machine's updates restart systemd-resolved, a dropped connection) or answering 5xx is tried again
@@ -239,8 +264,8 @@ failure until its next run.
 `304 Not Modified` when the list is the same, and a 304 does not count against the rate limit; keep-on then reuses the
 rows of that last answer. When an entry's list came back unchanged (a 304, or with `ghAs`, whose `gh workflow list`
 cannot send an ETag, the same rows) and nothing was turned on and nothing failed, the entry waits longer before its next
-call: 30 seconds, then 60, doubling up to `maxBackoffSeconds` (an entry key, 0 to 3600, default 60; 0 is a call every
-pass). Meanwhile the status shows the last call's results for that entry. Any change in the list, a re-enable, an
+call: 30 seconds, then 60, doubling up to `maxBackoffSeconds` (an entry key, 0 to 3600, default 60, or 15 with
+`actionsSwitch`; 15 or less is a call every pass). Meanwhile the status shows the last call's results for that entry. Any change in the list, a re-enable, an
 error, a config change of the entry or of the login its repository uses, or `--accept` goes back to a call every
 pass. The cost: a workflow switched off during a wait is seen up to about `maxBackoffSeconds` plus one timer period
 (15 s) later, and GitHub drops its events until then; keep it short for workflows whose events matter. The 304 relies
@@ -279,12 +304,7 @@ them all. The status names a list error as `OWNER/REPO (every workflow)`.
   hour while it lasts). Put the ones meant to be off in `off`, or raise `maxPerPass` for a pass. More than 20 (say,
   after `--accept` of a long held list) cannot pass in one: turn them on by hand (`gh workflow enable`), or put some in
   `off` for now and take them out a few at a time; `--accept` says so.
-- **The owner hears of each first re-enable.** The first re-enable of each workflow also sends an alert-channel
-  message ("if it is meant to be off, add it to off with the reason"). Later ones are journal lines, as for named
-  entries. `keep-on.json` marks the workflow `pending` before the enable call and `told` only once a message went
-  out. A failed send, or a pass that stops after the enable, is told by a later pass. A workflow with re-enables
-  from a named entry (no `told` field) counts as told, since it was named to be kept on.
-- **Alerts never hold up the enables.** A pass sends its alert-channel messages (errors, the held list, first
+- **Alerts never hold up the enables.** A pass sends its alert-channel messages (errors, the held list,
   re-enables) only after every entry's enables are done and written. Each target tries a message at most once an
   hour, sent or not, so a machine without an alert channel logs one line an hour, not one a pass. A pass stops
   sending at its first failed send; the rest wait for the next pass. An alert command that hangs until systemd stops
@@ -297,11 +317,56 @@ them all. The status names a list error as `OWNER/REPO (every workflow)`.
   failed as a whole (with its error), each entry's errors, pauses
   and warnings, a repository with no entry, and the workflows off on purpose (with their reason) all go to the
   project's report issue.
-- **State.** Runs again: the held list and the `told` marks are in `keep-on.json`, so nothing is announced twice.
+- **State.** Runs again: the held list and the `pending` marks are in `keep-on.json`, so nothing is announced twice.
   Stops half-way: the `pending` mark was written before the enable, so the next pass tells the owner. A held
   list that was not written yet means the next pass is a first pass again and only reports. Old, broken or missing
   state: read as empty, so the next pass is a first pass. It turns nothing on and lists what is off, the safe side
   of a lost held list.
+
+### Keep-on as its own user
+
+Run by a user's own timer, keep-on's token is in a file of that user, and so in reach of everything that runs as that
+user, agents too. `--system-keep-on` (an install option) runs keep-on as the system user `schedule-kick` from a system
+timer instead, with a config and token files only root can read. The unit starts as root in a sandbox, reads the config
+and the tokens, becomes `schedule-kick` for good (`--run-as`), and only then makes a call, writes a file or sends an
+alert. It is a guard against mistakes and against agents without root; whoever can become root can read the token.
+
+1. Write the config (the same format as above, with `keepOn` only) and the token, as root. The token file is any path,
+   named in the config; it must be root's with mode 600, and the config root's and not writable by others:
+
+   ```
+   install -d -m 755 /etc/schedule-kick
+   install -m 644 /dev/stdin /etc/schedule-kick/keep-on.json <<'EOF'
+   {
+     "version": 1,
+     "auth": { "tokenFile": "/etc/schedule-kick/keep-on.token" },
+     "keepOn": [{ "repo": "OWNER/REPO", "every": true, "off": {}, "actionsSwitch": true }]
+   }
+   EOF
+   ( umask 077; IFS= read -rsp 'token: ' t && printf '%s\n' "$t" > /etc/schedule-kick/keep-on.token )
+   ```
+
+2. Install with `--system-keep-on` (see [Install](#install)). It refuses without the config, makes the user, writes
+   `schedule-kick-keep-on.service` and `.timer` to `/etc/systemd/system/` and starts the timer. A later run without the
+   option keeps the choice; `--no-system-keep-on` stops the timer and removes both. The user and its state in
+   `/var/lib/schedule-kick/` stay.
+3. The alert command runs as `schedule-kick`: the file it reads its secret from must be readable by that user (owned by
+   root, mode 640, with a group `schedule-kick` is in), and the sandbox lets it write only to `/tmp` and
+   `/var/lib/schedule-kick`. This prints what that user cannot run or read, and sends nothing:
+
+   ```
+   schedule-kick check --config /etc/schedule-kick/keep-on.json --state-dir /var/lib/schedule-kick --run-as schedule-kick
+   ```
+
+4. Only then stop the user's own keep-on (`systemctl --user disable --now schedule-kick-keep-on.timer`, and take
+   `keepOn` out of that user's config). Both at once do no harm: the second finds everything on.
+
+The state starts empty, so the first pass of an `every` entry only reports what is off; `keep-on --accept OWNER/REPO`
+takes the three options of the command above. Look: `journalctl -u schedule-kick-keep-on` and `schedule-kick status
+--keep-on --state-dir /var/lib/schedule-kick`. Every user can read the status file (no secret is in it): give its path,
+`/var/lib/schedule-kick/keep-on-status.json`, to the gardener's `keepOnStatus`. The gardener's hints name the user
+timer; leave `--user` out of them. `uninstall` removes `/etc/schedule-kick/` whole, a token in it too: revoke the token
+at GitHub.
 
 ## Late schedule runs
 
@@ -391,9 +456,11 @@ systemctl --user daemon-reload && systemctl --user enable --now schedule-kick.ti
 loginctl enable-linger "$USER"     # as root, if the user is not always logged in: user timers need it
 ```
 
+`--system-keep-on` after `--timer`, or in its place, is [Keep-on as its own user](#keep-on-as-its-own-user).
+
 Files: `/usr/local/libexec/schedule-kick/versions/<sha>/` (code, with `MANIFEST.sha256`), the link `current`,
 `/usr/local/bin/schedule-kick`, `/usr/local/sbin/schedule-kick-install`, `/etc/schedule-kick/config.json` (only
-whether the timer is on) and `installed.tsv`, and with `--timer` the user units `schedule-kick.service`,
+whether the timers are on) and `installed.tsv`, and with `--timer` the user units `schedule-kick.service`,
 `schedule-kick.timer`, `schedule-kick-keep-on.service` and `schedule-kick-keep-on.timer` in `/etc/systemd/user/`
 (a user with `keepOn` also runs `systemctl --user enable --now schedule-kick-keep-on.timer`). `schedule-kick-install self-check` reports drift. Upgrade: the
 bootstrap with the new sha. Remove: each user runs `systemctl --user disable --now schedule-kick.timer schedule-kick-keep-on.timer`, then
