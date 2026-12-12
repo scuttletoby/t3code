@@ -2465,6 +2465,51 @@ class Contract(unittest.TestCase):
 
 
 
+class ToolTurns(Check):
+
+    def test_weeks_of_a_transcript_and_the_advice_when_single_read_runs_did_not_drop(self):
+        hook = os.path.join(os.path.dirname(gf.KIT), 'agent-guards', 'bin', 'batch-nudge')
+        self.write('kit/lib/agent_guards/__init__.py', '')
+        os.makedirs(os.path.join(self.root, 'kit', 'bin'))
+        shutil.copy(hook, os.path.join(self.root, 'kit', 'bin'))
+        ids = iter(range(100))
+
+        def turn(day, *tools):
+            """One assistant message, a transcript line per tool call, as Claude Code writes it."""
+            mid = f'msg_{next(ids)}'
+            return [{'type': 'assistant', 'timestamp': f'{day}T10:00:00.000Z', 'message': {'id': mid, 'content': [
+                {'type': 'tool_use', 'name': t, 'input': {}}]}} for t in tools]
+
+        prompt = [{'type': 'user', 'message': {'content': 'go on'}}]
+        # W45: a run of 2 in 4 tool turns. W46: a run of 3 in 4, with 5 calls. W47 (this week): one turn, no run.
+        lines = [*turn('2026-11-03', 'Read'), *turn('2026-11-03', 'Grep'), *turn('2026-11-04', 'Edit'),
+                 *turn('2026-11-04', 'Read'), *prompt,
+                 *turn('2026-11-10', 'Read'), *turn('2026-11-10', 'Read'), *turn('2026-11-15', 'Glob'),
+                 *turn('2026-11-15', 'Read', 'Read'), *prompt, *turn('2026-11-16', 'Read')]
+        text = ''.join(json.dumps(ln) + '\n' for ln in lines)
+        self.write('transcripts/project/a.jsonl', text)
+        self.write('transcripts/project/resumed.jsonl', text)      # the same turns again: counted once
+        options = {'transcripts': [os.path.join(self.root, 'transcripts')],
+                   'agentGuardsKit': os.path.join(self.root, 'kit')}
+
+        def run(after):
+            self.write('kit/lib/agent_guards/config.py', f"""
+def load(part):
+    return {{'afterTurns': {after}, 'readOnlyTools': ['Read', 'Grep', 'Glob'], 'readOnlyCommands': []}}, None
+""")
+            return self.run_check('tool-turns', options, today='2026-11-18')
+
+        found = run(3)
+        self.assertEqual([f['text'] for f in found], [
+            '2026-W45: 4 tool turns, 1.00 calls per tool turn, 1 runs of single-read turns (50.0 of 100 tool turns)',
+            '2026-W46: 4 tool turns, 1.25 calls per tool turn, 1 runs of single-read turns (75.0 of 100 tool turns)',
+            '2026-W47 so far: 1 tool turns, 1.00 calls per tool turn, 0 runs of single-read turns (0.0 of 100 tool '
+            'turns)',
+            'single-read runs did not drop week over week (50.0 to 75.0 of 100 tool turns)'])
+        self.assertEqual(found[-1]['fix'], 'lower batchNudge.afterTurns to 2')
+        self.assertEqual(self.ids(run(2)), ['tool-turns.week'] * 3)      # already 2: no advice
+
+
 MUTATIONS = {
     'units: a failed result counts outside the failed state too': (
         'checks/units', "    if p.get('ActiveState') == 'failed' or p.get('Result', 'success') != 'success':",
