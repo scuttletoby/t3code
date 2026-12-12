@@ -1,0 +1,215 @@
+#!/usr/bin/python3 -IB
+"""queue-wait: how long pull requests waited in the merge queue, the ones merged in the last days and the open ones
+waiting now. Report only, even with "fix": it reads, never changes a pull request.
+
+A pull request waits in the queue while it carries the queue's label (`label`, default `fork:merge-ready`: the merge
+conveyor merges a pull request with it when it is green). Its wait is the time it carried the label, added up over
+every time it was put on and taken off, until its merge (an open one: until now). A merged pull request that never
+carried the label went around the queue: it is counted, not timed.
+
+Options (the repository is always the project's own "repo": the report masks and links `#N` against it):
+  days           merged in the last N days, from today's date in UTC (default 7, at most 90)
+  branch         only pull requests into this base branch (default: any)
+  label          the queue's label (default fork:merge-ready)
+  maxMinutes     a pull request that waited (merged) or has waited (open) longer than this is a warning (default 0:
+                 none is)
+  minRemaining   the GraphQL budget left this hour below which the check makes no call (default 200)
+
+GitHub: one `gh api rate_limit` (free), then GraphQL searches, 100 pull requests a call, each with its label events:
+the pull requests merged since the window's start, then the open ones with the label. A week of the fork's merges is
+a few calls. Nothing is kept between runs, so a run stopped half-way leaves nothing behind and the next one reads
+again. A GitHub error fails the check. What GitHub does not give (more than 1000 search results, or more than 100
+label events on one pull request) is left out and makes the report `queue-wait.partial`.
+
+Findings: `queue-wait.summary` (info): the merged pull requests that waited (median, longest), the ones merged around
+the queue, the open ones waiting now (longest); `queue-wait.pr-over` (warn, `#N`): a merged one over maxMinutes;
+`queue-wait.waiting` (warn, `#N`): an open one over maxMinutes; `queue-wait.partial` (warn); `queue-wait.no-repo`
+(info).
+"""
+import datetime, json, os, re, shlex, statistics, subprocess, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+from gardener.contract import emit, read_context  # noqa: E402
+
+OPTIONS = ('days', 'branch', 'label', 'maxMinutes', 'minRemaining')
+STAMP = '%Y-%m-%dT%H:%M:%SZ'
+STAMP_RE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
+SEARCH_CAP = 1000       # GitHub's search gives at most this many results
+QUERY = '''query($q: String!, $after: String) {
+  search(query: $q, type: ISSUE, first: 100, after: $after) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest { number mergedAt
+      timelineItems(first: 100, itemTypes: [LABELED_EVENT, UNLABELED_EVENT]) {
+        pageInfo { hasNextPage }
+        nodes { __typename ... on LabeledEvent { createdAt label { name } }
+                ... on UnlabeledEvent { createdAt label { name } } } } } }
+  }
+}'''
+
+
+def fail(msg):
+    sys.exit(f'queue-wait: {msg}')
+
+
+def number(v, lo, hi, what, whole=False):
+    ok = isinstance(v, int) if whole else isinstance(v, (int, float))
+    if not ok or isinstance(v, bool) or not lo <= v <= hi:
+        fail(f'"{what}" must be a{" whole" if whole else ""} number from {lo} to {hi}')
+    return v
+
+
+def stamp(v):
+    """A GitHub time (YYYY-MM-DDTHH:MM:SSZ) as a datetime, or None."""
+    if not isinstance(v, str) or not STAMP_RE.fullmatch(v):
+        return None
+    try:
+        return datetime.datetime.strptime(v, STAMP).replace(tzinfo=datetime.timezone.utc)
+    except ValueError:      # the right shape, not a time (month 13)
+        return None
+
+
+def gh(ctx, *args):
+    try:
+        p = subprocess.run([ctx['gh'], 'api', *args], capture_output=True, text=True, timeout=120,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        fail(f'gh api {args[0]}: {type(e).__name__}')
+    if p.returncode != 0:
+        fail(f'gh api {args[0]}: {(p.stderr or p.stdout).strip()[-200:]}')
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        fail(f'gh api {args[0]}: the answer is not JSON')
+
+
+def search(ctx, q):
+    """(pull requests, results GitHub would not give, pull requests with label events left out) of one search."""
+    out, after, total, cut = [], None, 0, []
+    while True:
+        got = gh(ctx, 'graphql', '-f', f'query={QUERY}', '-f', f'q={q}', *(['-f', f'after={after}'] if after else []))
+        s = ((got.get('data') or {}).get('search') if isinstance(got, dict) else None) or {}
+        nodes, page = s.get('nodes'), s.get('pageInfo') or {}
+        if not isinstance(nodes, list) or not isinstance(s.get('issueCount'), int):
+            errs = got.get('errors') if isinstance(got, dict) else None
+            why = errs[0].get('message') if isinstance(errs, list) and errs and isinstance(errs[0], dict) else ''
+            fail(f'gh api graphql: no search in the answer{f": {why}" if why else ""}')
+        total = s['issueCount']
+        for n in nodes:
+            if isinstance(n, dict) and isinstance(n.get('number'), int):
+                t = n.get('timelineItems') or {}
+                if (t.get('pageInfo') or {}).get('hasNextPage'):
+                    cut.append(n['number'])
+                out.append(n)
+        if not page.get('hasNextPage') or not page.get('endCursor') or len(out) >= SEARCH_CAP:
+            return out, max(0, total - len(out)), cut
+        after = page['endCursor']
+
+
+def waited(pr, label, end):
+    """Seconds pr carried label until end, or None when it never carried it before end."""
+    events = []
+    for e in (pr.get('timelineItems') or {}).get('nodes') or []:
+        at = stamp(e.get('createdAt')) if isinstance(e, dict) else None
+        if at is not None and at <= end and ((e.get('label') or {}).get('name')) == label \
+                and e.get('__typename') in ('LabeledEvent', 'UnlabeledEvent'):
+            events.append((at, e['__typename'] == 'LabeledEvent'))
+    since, total, seen = None, 0, False
+    for at, on in sorted(events, key=lambda x: x[0]):
+        if on and since is None:
+            since, seen = at, True
+        elif not on and since is not None:
+            total += (at - since).total_seconds()
+            since = None
+    if since is not None:
+        total += (end - since).total_seconds()
+    return int(total) if seen else None
+
+
+def span(seconds):
+    m = seconds // 60
+    return f'{m} min' if m < 60 else f'{m // 60} h {m % 60:02d} min'
+
+
+def main():
+    ctx = read_context()
+    opt = ctx['options']
+    unknown = sorted(set(opt) - set(OPTIONS))
+    if unknown:
+        fail(f'unknown option "{unknown[0]}" (known: {", ".join(OPTIONS)})')
+    days = number(opt.get('days', 7), 1, 90, 'days', whole=True)
+    branch, label = opt.get('branch', ''), opt.get('label', 'fork:merge-ready')
+    if not isinstance(branch, str) or '"' in branch:
+        fail('"branch" must be a branch name')
+    if not isinstance(label, str) or not label or '"' in label:
+        fail('"label" must be a label name')
+    max_min = number(opt.get('maxMinutes', 0), 0, 100000, 'maxMinutes')
+    min_left = number(opt.get('minRemaining', 200), 0, 5000, 'minRemaining', whole=True)
+    repo = ctx['project']['repo']
+    if not repo:
+        emit('queue-wait.no-repo', 'info', 'no repository to read: the project has no "repo"')
+        return
+    try:
+        today = datetime.date.fromisoformat(ctx['today'])
+    except (TypeError, ValueError):
+        fail('the context has no "today" date')
+    start = today - datetime.timedelta(days=days)
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    rate = gh(ctx, 'rate_limit')
+    left = ((rate.get('resources') or {}).get('graphql') or {}).get('remaining') if isinstance(rate, dict) else None
+    if not isinstance(left, int):
+        fail('gh api rate_limit: no GraphQL budget in the answer')
+    if left < min_left:
+        emit('queue-wait.partial', 'warn', f'the GraphQL budget is {left} (under minRemaining {min_left}): no call '
+             'made, nothing read', '', 'nothing to do: the next run reads again')
+        return
+    base = f' base:"{branch}"' if branch else ''
+    merged, gone, cut = search(ctx, f'repo:{repo} is:pr is:merged merged:>={start.isoformat()}{base}')
+    waiting, gone_open, cut_open = search(ctx, f'repo:{repo} is:pr is:open label:"{label}"{base}')
+
+    rows, around = [], []
+    for pr in merged:
+        at = stamp(pr.get('mergedAt'))
+        if at is None or at.date() < start:
+            continue
+        w = waited(pr, label, at)
+        (around.append(pr['number']) if w is None else rows.append((w, pr['number'])))
+    now_rows = sorted((w, pr['number']) for pr in waiting if (w := waited(pr, label, now)) is not None)
+    rows.sort()
+
+    scope = f'in the last {days} days' + (f' into {branch}' if branch else '')
+    if rows:
+        mid = span(int(statistics.median(w for w, _ in rows)))
+        text = (f'{len(rows)} pull request{"" if len(rows) == 1 else "s"} merged {scope} waited in the queue '
+                f'(label {label}): median {mid}, longest {span(rows[-1][0])} on #{rows[-1][1]}')
+    else:
+        text = f'no pull request merged {scope} waited in the queue (label {label})'
+    if around:
+        text += f'; {len(around)} merged without the label'
+    text += (f'; {len(now_rows)} open {"one waits" if len(now_rows) == 1 else "ones wait"} now, longest '
+             f'{span(now_rows[-1][0])} on #{now_rows[-1][1]}' if now_rows else '; none waits now')
+    emit('queue-wait.summary', 'info', text)
+    if max_min:
+        for w, n in sorted(rows, key=lambda r: r[1]):
+            if w > max_min * 60:
+                emit('queue-wait.pr-over', 'warn', f'waited {span(w)} in the queue before its merge (over maxMinutes '
+                     f'{max_min:g})', f'#{n}', 'look at what held it: its red or re-run checks, a conflict, the '
+                     f'pull requests ahead of it: gh pr view {n} -R {shlex.quote(repo)} --comments')
+        for w, n in sorted(now_rows, key=lambda r: r[1]):
+            if w > max_min * 60:
+                emit('queue-wait.waiting', 'warn', f'has waited {span(w)} in the queue (over maxMinutes {max_min:g})',
+                     f'#{n}', 'the conveyor says on the pull request why it passes it over (a conflict, a red, '
+                     f'cancelled or missing check): gh pr view {n} -R {shlex.quote(repo)} --comments')
+    parts = []
+    if gone or gone_open:
+        parts.append(f'GitHub gave {SEARCH_CAP} search results at most: {gone + gone_open} pull requests not read')
+    if cut or cut_open:
+        parts.append('more than 100 label events, the later ones not read: '
+                     + ', '.join(f'#{n}' for n in sorted(set(cut + cut_open))))
+    if parts:
+        emit('queue-wait.partial', 'warn', '; '.join(parts), '',
+             'use fewer "days" if the search is cut off' if gone or gone_open else 'nothing to do')
+
+
+if __name__ == '__main__':
+    main()
