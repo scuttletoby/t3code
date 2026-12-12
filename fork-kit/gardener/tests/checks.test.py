@@ -45,6 +45,16 @@ class Check(gf.Temp):
         return subprocess.run(['git', '-C', repo, *args], check=True, capture_output=True, text=True,
                               env=GIT_ENV).stdout.strip()
 
+    def fake_git(self, sub, body):
+        """git on the check's PATH: for the subcommand sub it runs body (a sh script), else it is the real git."""
+        real, folder = shutil.which('git'), os.path.join(self.tmp, 'fakebin')
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, 'git'), 'w') as f:
+            f.write(f'#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = {sub} ]; then\n{body}\n  fi\ndone\n'
+                    f'exec {real} "$@"\n')
+        os.chmod(os.path.join(folder, 'git'), 0o755)
+        self.env = dict(self.env, PATH=folder + os.pathsep + os.environ['PATH'])
+
 
 class ContextBudget(Check):
 
@@ -1081,6 +1091,43 @@ class ReviewTiers(Check):
         os.makedirs(self.root)
         self.assertEqual(self.ids(self.check(gh, {})), ['review-tiers.fetch-failed'])
 
+    def test_origin_head_follows_the_remotes_default_branch(self):
+        """The remote moved its default branch (main -> trunk, where x.json is critical again): set-head moves
+        origin/HEAD, so the rules are read there; a fetch alone never moves an existing origin/HEAD."""
+        self.lagging_root()
+        origin, work = os.path.join(self.tmp, 'origin.git'), os.path.join(self.tmp, 'work')
+        self.git(work, 'checkout', '-q', '-b', 'trunk')
+        crit = dict(REVIEW, rules=[dict(REVIEW['rules'][0], paths=['ci/**', 'x.json'])] + REVIEW['rules'][1:])
+        with open(os.path.join(work, '.github', 'pr-queue.json'), 'w') as f:
+            json.dump(dict(QUEUE, review=crit), f)
+        self.git(work, 'commit', '-q', '-am', 'trunk rules')
+        self.git(work, 'push', '-q', origin, 'trunk')
+        self.git(origin, 'symbolic-ref', 'HEAD', 'refs/heads/trunk')
+        trunk = self.git(work, 'rev-parse', '--short=10', 'HEAD')
+        for _ in range(2):                                            # runs again: the same
+            found = self.check(self.fake_gh([[pr(1, ['x.json'], [lens_post('code')]), pr(2, ['src/a.ts'])]]), {})
+            self.assertEqual(sorted(self.by_pr(found)), ['#1', '#2'])
+            self.assertIn(f'origin/HEAD {trunk} (', [f['text'] for f in found if f['id'] == 'review-tiers.rules'][0])
+
+    def test_a_stuck_fetch_is_stopped_and_a_lock_it_left_is_named(self):
+        """At the deadline git gets TERM (and removes its locks: nothing to name); a git that ignores TERM gets KILL,
+        and the lock file it left is named in the fix, since the next fetch fails on it."""
+        self.lagging_root()
+        lock = os.path.join(self.root, '.git', 'refs', 'remotes', 'origin', 'main.lock')
+        gh = self.fake_gh([[pr(2, ['src/a.ts'])]])
+        honours = (f"trap 'rm -f {lock}; kill $! 2>/dev/null; exit 143' TERM\n"
+                   'sleep 30 </dev/null >/dev/null 2>&1 &\nwait $!')
+        ignores = "trap '' TERM\nexec sleep 30 </dev/null >/dev/null 2>&1"
+        for body, named in ((honours, False), (ignores, True)):
+            self.fake_git('fetch', f': > {lock}\n{body}')
+            started = time.monotonic()
+            found = self.check(gh, {'tiersFile': TIERS_PATH, 'fetchTimeoutSeconds': 1})
+            self.assertLess(time.monotonic() - started, 20)
+            self.assertEqual(self.ids(found), ['review-tiers.fetch-failed'])
+            self.assertIn('git fetch did not finish within the 1 s', found[0]['text'])
+            self.assertEqual('.git/refs/remotes/origin/main.lock' in found[0]['fix'], named, found[0]['fix'])
+            self.assertEqual(os.path.exists(lock), named)
+
     def test_lens_names_are_topics_when_lens_names_is_topics(self):
         """Gardener #1265: a project whose lens names are topics (its rule counts reviewers, not names) sets lensNames
         "topics": no name is required, and min_lenses counts distinct reviews, a lens and its reviewer. Two reviewers
@@ -1930,16 +1977,6 @@ class Checkouts(Check):
             with self.subTest(bad=bad):
                 self.run_check('checkouts', bad, code=1)
 
-    def fake_git(self, sub, body):
-        """git on the check's PATH: for the subcommand sub it runs body (a sh script), else it is the real git."""
-        real, folder = shutil.which('git'), os.path.join(self.tmp, 'fakebin')
-        os.makedirs(folder, exist_ok=True)
-        with open(os.path.join(folder, 'git'), 'w') as f:
-            f.write(f'#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = {sub} ]; then\n{body}\n  fi\ndone\n'
-                    f'exec {real} "$@"\n')
-        os.chmod(os.path.join(folder, 'git'), 0o755)
-        self.env = dict(self.env, PATH=folder + os.pathsep + os.environ['PATH'])
-
     def hang(self, mark):
         """A sh body that hangs until stopped and writes "term" to mark when the stop is a TERM."""
         return (f"trap 'echo term >> {mark}; kill $! 2>/dev/null; exit 143' TERM\n"
@@ -2475,7 +2512,8 @@ MUTATIONS = {
         'checks/review-tiers', "    return review.counts(post) and not review.is_bot(post)",
         "    return not review.is_bot(post)", 'ReviewTiers.test_override_waiver_and_exemptions_settle_a_pull_request'),
     'review-tiers: the root is fetched before the rules are read': (
-        'checks/review-tiers', "        done, why = refresh(root, fetch_timeout)", "        done, why = False, ''",
+        'checks/review-tiers', "        done, why, locks = refresh(root, fetch_timeout)",
+        "        done, why, locks = False, '', []",
         'ReviewTiers.test_the_rules_are_fetched_before_they_are_read'),
     'review-tiers: a failed fetch judges nothing': (
         'checks/review-tiers', "        if done is None:   #", "        if False:   #",

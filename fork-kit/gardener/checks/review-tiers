@@ -14,7 +14,8 @@ Options (the repository is always the project's own "repo": the report masks and
   base          the git ref the project files below are read from (default origin/HEAD, else origin/main, else main)
   fetch         true (default): fetch the root's origin and resolve origin/HEAD before reading them; false: read them
                 as last fetched (a root kept up to date by something else)
-  fetchTimeoutSeconds  60 (1 to 600): then the fetch is stopped (fetch-failed); add it to the check's timeoutSeconds
+  fetchTimeoutSeconds  60 (1 to 600): one deadline for the fetch and the origin/HEAD update together; then git is
+                stopped (fetch-failed); add it to the check's timeoutSeconds
   queueConfig   the gate's queue config, a path in the repository (default .github/pr-queue.json): its bot_logins,
                 lens_author_associations and override decide whose comments count; without the file: OWNER, MEMBER and
                 COLLABORATOR, no bots, no override
@@ -87,11 +88,13 @@ origin --auto` (origin/HEAD follows the remote's default branch), each run: noth
 the gardener, so without it every run judged by the rules of the day it was cloned. A fetch that fails (network down,
 a login, a root that is not a git repository) is one `review-tiers.fetch-failed` error and nothing is judged or
 written: a verdict by stale rules is worse than none. A fetch stopped half-way leaves what git leaves (each ref moves
-or not), and the next run fetches again. A root without an `origin` remote is read as it is; a dry run does not fetch
+or not), and the next run fetches again. At the deadline git gets TERM (it removes its lock files), then KILL after
+TERM_GRACE; a lock file still there (KILL leaves it, and the next fetch fails on it) is named in the finding's fix.
+A root without an `origin` remote is read as it is; a dry run does not fetch
 (it writes nothing). When there are verdicts, `review-tiers.rules` (info) names the commit they were judged at and
 whether it was fetched this run.
 """
-import datetime, hashlib, json, os, re, subprocess, sys, urllib.parse
+import datetime, hashlib, json, os, re, subprocess, sys, time, urllib.parse
 
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(KIT, 'lib'))
@@ -180,30 +183,73 @@ def git_said(err):
     return next((ln for ln in lines if ln.startswith(('fatal:', 'error:'))), lines[-1] if lines else '')[:200]
 
 
+TERM_GRACE = 2              # seconds git gets after TERM to remove its locks, before KILL
+
+
+def left_locks(root):
+    """Lock files in the root's git folder now (a git stopped by KILL leaves them; it removes them on TERM), as paths
+    relative to the root, sorted."""
+    out = git(root, 'rev-parse', '--git-common-dir')
+    if out is None:
+        return []
+    common = os.path.join(root, out.decode('utf-8', 'replace').strip())
+    found = [os.path.join(common, n) for n in ('packed-refs.lock', 'config.lock', 'shallow.lock', 'FETCH_HEAD.lock')]
+    for top, _, names in os.walk(os.path.join(common, 'refs')):
+        found += [os.path.join(top, n) for n in names if n.endswith('.lock')]
+    return sorted(os.path.relpath(f, root) for f in found if os.path.lexists(f))
+
+
+def run_git(argv, timeout, env):
+    """(returncode, stderr bytes), or None when it did not finish in time: then TERM (git removes its lock files),
+    KILL after TERM_GRACE when it is still there."""
+    p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=env)
+    try:
+        _, err = p.communicate(timeout=timeout)
+        return p.returncode, err
+    except subprocess.TimeoutExpired:
+        p.terminate()
+        try:
+            p.wait(timeout=TERM_GRACE)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        try:
+            p.communicate(timeout=2)
+        except subprocess.TimeoutExpired:      # what git started still holds its output: it ends with the check
+            p.stdout.close()
+            p.stderr.close()
+            p.wait()
+        return None
+
+
 def refresh(root, timeout):
     """Fetch the root's origin and point origin/HEAD at the remote's default branch, so the project files are read
-    as they are now. (True, '') fetched; (False, '') no origin remote, nothing to fetch; (None, why) failed."""
+    as they are now; both within one deadline of `timeout` seconds. (True, '', []) fetched; (False, '', []) no origin
+    remote, nothing to fetch; (None, why, lock files git left) failed."""
     if not os.path.isdir(root):
-        return None, 'the project root is not a folder'
+        return None, 'the project root is not a folder', []
     if git(root, 'rev-parse', '--git-dir') is None:
-        return None, 'the project root is not a git repository'
+        return None, 'the project root is not a git repository', []
     if git(root, 'remote', 'get-url', 'origin') is None:
-        return False, ''
+        return False, '', []
     env = git_env(root)
+    deadline = time.monotonic() + timeout
     for args in (('fetch', '--quiet', '--prune', '--no-recurse-submodules', 'origin'),
                  ('remote', 'set-head', 'origin', '--auto')):
-        try:
-            p = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'gc.auto=0',
-                                '-c', 'maintenance.auto=false', '-C', root, *args], capture_output=True,
-                               timeout=timeout, stdin=subprocess.DEVNULL, env=env)
-        except subprocess.TimeoutExpired:
-            return None, f'git {args[0]} did not finish within {timeout} s'
-        except OSError as e:
-            return None, f'git could not start ({e.strerror or e})'
-        if p.returncode != 0:
-            return None, f'git {" ".join(args[:2]) if args[0] == "remote" else args[0]}: ' \
-                         f'{git_said(p.stderr) or "exit %d" % p.returncode}'
-    return True, ''
+        what = ' '.join(args[:2]) if args[0] == 'remote' else args[0]
+        left = deadline - time.monotonic()
+        done = None
+        if left > 0:
+            try:
+                done = run_git(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'gc.auto=0',
+                                '-c', 'maintenance.auto=false', '-C', root, *args], left, env)
+            except OSError as e:
+                return None, f'git could not start ({e.strerror or e})', []
+        if done is None:
+            return None, f'git {what} did not finish within the {timeout} s for the fetch', left_locks(root)
+        code, err = done
+        if code != 0:
+            return None, f'git {what}: {git_said(err) or "exit %d" % code}', []
+    return True, '', []
 
 
 def commit_of(root, ref):
@@ -703,12 +749,14 @@ def main():
     elif not opt.get('fetch', True):
         fetched = 'not fetched: "fetch" is false'
     else:
-        done, why = refresh(root, fetch_timeout)
+        done, why, locks = refresh(root, fetch_timeout)
         if done is None:   # never judge by stale rules without saying so: judge nothing
+            gone = (f'first remove the lock file{"s" if len(locks) > 1 else ""} the stopped git left '
+                    f'({", ".join(locks)}; only while no git runs in the root), then ') if locks else ''
             emit('review-tiers.fetch-failed', 'error', f'the project root could not be fetched ({why}): nothing was '
                  'judged, the review rules there may be out of date', '',
-                 'fetch the root by hand (`git fetch origin && git remote set-head origin --auto`) and fix why it '
-                 'fails (network, login, remote); the next run judges again')
+                 f'{gone}fetch the root by hand (`git fetch origin && git remote set-head origin --auto`) and fix '
+                 'why it fails (network, login, remote); the next run judges again')
             return
         fetched = 'fetched this run' if done else 'not fetched: the root has no origin remote'
     ref = base_ref(root, opt.get('base'))
