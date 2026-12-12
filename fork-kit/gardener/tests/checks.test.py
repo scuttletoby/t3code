@@ -585,6 +585,23 @@ class InstallDrift(Check):
         self.env = {'GARDENER_TEST_PREFIX': self.prefix}
         self.assertEqual(self.run_check('install-drift', self.opts(kits=['kit-a'])), [])
 
+    def test_claude_settings_check_runs_when_set(self):
+        """The claude-settings kit has no install record: its own `check` is run, a file not in step is an error."""
+        tool = os.path.join(os.path.dirname(gf.KIT), 'claude-settings', 'bin', 'claude-settings')
+        config = self.write('cs.json', json.dumps({'version': 1, 'settings': {'disableClaudeAiConnectors': True}}))
+        settings = self.write('home/settings.json', json.dumps({'env': {'TOKEN': 'secret-value'}}))
+        opts = self.opts(claudeSettings={'command': tool, 'config': config, 'files': [settings]})
+        found = self.run_check('install-drift', opts)
+        self.assertEqual(self.ids(found), ['install-drift.claude-settings'])
+        self.assertEqual(found[0]['severity'], 'error')
+        self.assertIn('not in step: disableClaudeAiConnectors', found[0]['text'])
+        self.assertNotIn('secret-value', json.dumps(found))
+        self.write('home/settings.json', json.dumps({'disableClaudeAiConnectors': True}))
+        self.assertEqual(self.run_check('install-drift', opts), [])
+        found = self.run_check('install-drift', self.opts(claudeSettings={'command': '/nowhere/claude-settings',
+                                                                          'config': config}))
+        self.assertEqual(self.ids(found), ['install-drift.claude-settings-missing'])
+
     @unittest.skipIf(os.geteuid() == 0, 'root reads everything')
     def test_unreadable_paths_are_a_note_not_drift(self):
         os.makedirs(self.prefix + '/opt/kit-a/private')

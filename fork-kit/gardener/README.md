@@ -236,7 +236,10 @@ All report only, and none needs root. Options as in each script's header.
   overwritten. Never fixes.
 - **install-drift**: each fork kit's install record (`/etc/<kit>/installed.tsv`) against the files and links on
   the machine, as the user that runs it (paths it cannot read are one note, not drift). With `release` (a commit),
-  kits on another release.
+  kits on another release. The claude-settings kit has no installer: with `claudeSettings` (`{config, files,
+  command}`, the same config and `--file`s the machine's `claude-settings apply` uses) it runs `claude-settings
+  check`, and a settings file not in step is an error (`install-drift.claude-settings`, key names only, never
+  values); a missing command or config is a warning.
 - **machine-tools**: the tools the machine needs and the ones it runs without a source. Each of `tools`
   (`{path, source}`, a path absolute or `~/...`) that is not there is an error (`machine-tools.missing`) that names
   where it comes from. A machine that is set up again or moved is told what it still lacks. Each entry of the
