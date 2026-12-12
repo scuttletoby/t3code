@@ -1021,7 +1021,8 @@ class AuthByOwner(Temp):
         self.assertEqual(code, 0)
         self.assertEqual([c[:2] for c in fakes['ghAs'].calls], [('workflows', R1), ('enable', R1)])
         self.assertEqual([c[:2] for c in fakes['tokenFile'].calls], [('actions_enabled', R3), ('turn_actions_on', R3),
-                                                                     ('workflows', R3), ('enable', R3)])
+                                                                     ('actions_enabled', R3), ('workflows', R3),
+                                                                     ('enable', R3)])
         with open(os.path.join(folder, 'keep-on-status.json')) as f:
             self.assertEqual(json.load(f)['auth'], {R1: 'ghAs (auth)', R3: f'tokenFile (authByOwner {OTHER})'})
 

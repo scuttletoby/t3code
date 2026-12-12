@@ -871,6 +871,11 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
                        'error': f'{type(e).__name__}: {e}', 'targets': {}})
             except Exception:       # noqa: BLE001
                 pass
+            try:                    # the owner hears of it (at most once an hour), a full disk too
+                keepon.broken(state_folder(state_dir), f'keep-on: a pass broke, nothing more is kept on until it '
+                              f'is fixed: {type(e).__name__}: {e}', _now(), err)
+            except Exception:       # noqa: BLE001
+                pass
             return 1
     if a.command == 'check':
         now = _now()

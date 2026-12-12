@@ -736,12 +736,16 @@ class ActionsSwitch(unittest.TestCase):
         self.entry()
         self.api.actions_on[REPO] = False
         code, out = self.keep_on()
-        self.assertEqual((code, self.kinds()), (0, ['actions_enabled', 'turn_actions_on', 'workflows']), out)
+        self.assertEqual((code, self.kinds()), (0, ['actions_enabled', 'turn_actions_on', 'actions_enabled',
+                                                    'workflows']), out)
+        self.assertEqual(self.api.calls[1:3], [('turn_actions_on', REPO, None),     # no policy seen while on
+                                               ('actions_enabled', REPO, None)])    # read back in full
         self.assertIn(f'ALERT {REPO} (Actions setting): was off: turned back on', out)
         self.assertEqual((self.target()['result'], self.events), ('re-enabled', ['actions-off']))
         self.assertIn('keep-on turned it back on. It was off', self.alerts[0])
+        self.assertIn('Keep-on never saw the allowed actions while Actions was on', self.alerts[0])
         self.assertEqual(self.later(seconds=15)[0], 0)
-        self.assertEqual(self.api.calls[3], ('actions_enabled', REPO, None))    # a full read after the change
+        self.assertIsNotNone(self.api.calls[4][2])                              # the read back's ETag: a 304
         self.assertEqual((self.target()['result'], len(self.alerts)), ('on', 1))
 
     def test_it_is_asked_every_pass_with_the_etag_and_only_when_the_entry_says_so(self):
@@ -781,7 +785,8 @@ class ActionsSwitch(unittest.TestCase):
         self.assertIn('Actions is off for the whole repository, and turning it on failed: HTTP 403', self.alerts[0])
         del self.api.fail['turn_actions_on']
         self.assertEqual(self.later(minutes=5)[0], 0)           # the same answer (a 304) still says off
-        self.assertEqual((self.api.calls[-2][0], self.api.actions_on[REPO]), ('turn_actions_on', True))
+        self.assertEqual((self.kinds()[-3:], self.api.actions_on[REPO]),
+                         (['turn_actions_on', 'actions_enabled', 'workflows'], True))
         self.assertIn('keep-on turned it back on. It was off', self.alerts[-1])     # the refused try does not count
 
     def test_a_stop_after_turning_it_on_is_told_next_pass(self):
@@ -789,8 +794,8 @@ class ActionsSwitch(unittest.TestCase):
         self.api.actions_on[REPO] = False
         turn = self.api.turn_actions_on
 
-        def turn_then_stop(repo):
-            turn(repo)
+        def turn_then_stop(repo, policy=None):
+            turn(repo, policy)
             raise KeyboardInterrupt('stopped before the state was written')
         self.api.turn_actions_on = turn_then_stop
         with self.assertRaises(KeyboardInterrupt):
@@ -798,6 +803,7 @@ class ActionsSwitch(unittest.TestCase):
         self.assertEqual(self.alerts, [])
         self.assertEqual(self.later(seconds=15)[0], 0)
         self.assertEqual((self.kinds().count('turn_actions_on'), len(self.alerts)), (1, 1))
+        self.assertIn('Keep-on never saw the allowed actions', self.alerts[0])     # compared when it reads it next
 
     def test_broken_state_asks_in_full(self):
         self.entry()
@@ -830,6 +836,135 @@ class ActionsSwitch(unittest.TestCase):
         for n in range(3):
             self.assertEqual(self.later(seconds=15 * n)[0], 0)
         self.assertEqual([c[2] is None for c in self.api.calls if c[0] == 'actions_enabled'], [True, False, False])
+
+    def test_turning_it_on_sends_the_allowed_actions_back_and_reads_them_again(self):
+        # GitHub's PUT may set what it is not sent to its default ("all"): switching Actions off and on must not
+        # widen which actions may run. Sent back, read back; a policy that differs is an error and in the message
+        self.entry()
+        mine = {'allowed_actions': 'local_only', 'sha_pinning_required': True}
+        self.api.policies = {REPO: dict(mine)}
+        self.assertEqual(self.keep_on()[0], 0)
+        self.api.actions_on[REPO] = False
+        code, out = self.later(seconds=15)
+        self.assertEqual(code, 0, out)
+        self.assertIn(('turn_actions_on', REPO, mine), self.api.calls)
+        self.assertEqual(self.api.policies[REPO], mine)
+        self.assertIn('The allowed actions are as before (allowed_actions "local_only", sha_pinning_required true)',
+                      self.alerts[0])
+        turn = self.api.turn_actions_on
+
+        def widened(repo, policy=None):         # a GitHub that drops what it is sent
+            turn(repo, policy)
+            self.api.policies[repo] = {'allowed_actions': 'all', 'sha_pinning_required': False}
+        self.api.turn_actions_on = widened
+        self.api.actions_on[REPO] = False
+        code, out = self.later(minutes=61)
+        self.assertEqual((code, len(self.alerts), self.target()['result']), (1, 2, 'error'), out)
+        self.assertIn('GitHub now has allowed_actions "all", sha_pinning_required false where it had '
+                      'allowed_actions "local_only", sha_pinning_required true', self.alerts[1])
+        self.assertIn('allowed actions changed', self.target()['message'])
+
+    def test_the_policy_github_answers_is_only_what_it_knows(self):
+        self.assertEqual(github.actions_policy({'enabled': True, 'allowed_actions': 'selected',
+                                                'sha_pinning_required': False, 'x': 1}),
+                         {'allowed_actions': 'selected', 'sha_pinning_required': False})
+        for got in ({'enabled': True}, {'allowed_actions': 'every', 'sha_pinning_required': 'yes'}, None, []):
+            self.assertIsNone(github.actions_policy(got))
+
+
+class Heard(unittest.TestCase):
+    """The owner hears of what stops keep-on doing its job: a low API budget, messages that cannot be sent, a state
+    it cannot write (a full disk) and a pass that breaks; and of each new problem at once."""
+
+    setUp, send, enables, status = Every.setUp, Every.send, KeepOn.enables, KeepOn.status
+
+    def keep_on(self, now=NOW, write=kick.write_json):
+        self.cfg.keep_on = [kick.KeepOnEntry(REPO, ['fork-tests.yml', 'fork-follow.yml'])]
+        out, err = io.StringIO(), io.StringIO()
+        code = keepon.run(self.cfg, self.folder, self.api, now, out, err, write, kick.waiting_until, kick.pause,
+                          kick.epoch, kick.MIN_REMAINING, send=self.send)
+        return code, out.getvalue() + err.getvalue()
+
+    def later(self, write=kick.write_json, **kw):
+        return self.keep_on(NOW + datetime.timedelta(**kw), write)
+
+    def test_a_low_budget_is_told_once_and_keep_on_goes_on(self):
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually', 'fork-follow': 'active'})}
+        self.api.remaining, self.api.reset = 50, (NOW + datetime.timedelta(minutes=30)).timestamp()
+        self.assertEqual(self.keep_on()[0], 0)
+        self.assertEqual(self.events, ['workflow-off', 'api-budget'])
+        self.assertIn('the GitHub API budget of its token is low (50 calls left', self.alerts[1])
+        self.assertTrue(any('GitHub API budget paused until' in w for w in self.status()['warnings']))
+        self.api.workflow_rows[REPO][1]['state'] = 'disabled_manually'      # switched off during the pause
+        self.assertEqual(self.later(seconds=15)[0], 0)
+        self.assertEqual(self.enables(), [1, 2])                            # still turned on
+        self.assertEqual(self.events, ['workflow-off', 'api-budget', 'workflow-off'])
+        self.assertIn('Its GitHub API budget was low then', self.alerts[2])
+        self.api.remaining = 4000
+        self.assertEqual(self.later(minutes=31)[0], 0)
+        with open(os.path.join(self.folder, 'keep-on.json')) as f:
+            self.assertNotIn('pauseUntil', json.load(f))
+
+    def test_a_message_that_cannot_be_sent_shows_in_the_status_until_one_goes_out(self):
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually', 'fork-follow': 'active'})}
+        self.sent = False
+        self.assertEqual(self.keep_on()[0], 0)
+        self.assertTrue(any('a message to the owner could not be sent' in w and 'alert command exit 1' in w
+                            for w in self.status()['warnings']), self.status()['warnings'])
+        self.sent = True
+        self.assertEqual(self.later(minutes=61)[0], 0)
+        self.assertEqual(len(self.alerts), 2)
+        self.assertFalse(any('could not be sent' in w for w in self.status()['warnings']))
+
+    def test_another_problem_is_told_at_once_and_the_same_one_once_an_hour(self):
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active'})}
+        self.assertEqual(self.keep_on()[0], 1)                              # fork-follow.yml: no such workflow
+        self.api.workflow_rows[REPO].append({'id': 2, 'path': '.github/workflows/fork-follow.yml', 'state': 'odd'})
+        self.assertEqual(self.later(seconds=15)[0], 1)
+        self.assertEqual(self.later(seconds=30)[0], 1)
+        self.assertEqual(len(self.alerts), 2)
+        self.assertIn('no such workflow', self.alerts[0])
+        self.assertIn('state odd', self.alerts[1])
+
+    def test_a_full_disk_still_turns_things_on_and_says_so_once_an_hour(self):
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually', 'fork-follow': 'active'})}
+        self.assertEqual(self.keep_on()[0], 0)                              # a first pass with room makes the stamp
+
+        def full(path, data):
+            raise OSError(28, 'No space left on device')
+        self.api.workflow_rows[REPO][0]['state'] = 'disabled_manually'
+        code, out = self.later(write=full, minutes=61)
+        self.assertEqual((code, self.enables()), (1, [1, 1]), out)
+        self.assertEqual(self.events[-1], 'keep-on-broken')
+        self.assertIn('keep-on cannot write its state', self.alerts[-1])
+        self.assertIn('fork-tests.yml: keep-on turned it back on', self.alerts[-1])
+        told = len(self.alerts)
+        self.assertEqual(self.later(write=full, minutes=62)[0], 1)
+        self.assertEqual(len(self.alerts), told)                            # once an hour
+        self.assertEqual(self.later(write=full, minutes=122)[0], 1)
+        self.assertEqual(len(self.alerts), told + 1)
+        self.assertEqual(self.later(minutes=123)[0], 0)                     # room again: as before
+
+    def test_a_pass_that_breaks_is_told_once_an_hour(self):
+        path, token = os.path.join(self.tmp, 'config.json'), os.path.join(self.tmp, 'token')
+        with open(token, 'w') as f:
+            f.write('t0ken\n')
+        os.chmod(token, 0o600)
+        with open(path, 'w') as f:
+            json.dump({'version': 1, 'auth': {'tokenFile': token}, 'keepOn': [{'repo': REPO, 'workflows': ['a.yml']}]},
+                      f)
+
+        def boom(*a, **kw):
+            raise RuntimeError('a bug')
+        self.api.workflows = boom
+        sent = []
+        with mock.patch.object(keepon, 'channel_alert', lambda text, event: sent.append((text, event)) or (True, '')):
+            for _ in range(2):
+                self.assertEqual(kick.main(['keep-on', '--config', path, '--state-dir', self.folder],
+                                           api_factory=lambda c: self.api, out=io.StringIO(), err=io.StringIO()), 1)
+        self.assertEqual(len(sent), 1)
+        self.assertIn('a pass broke', sent[0][0])
+        self.assertEqual(sent[0][1], 'keep-on-broken')
 
 
 class RunAs(unittest.TestCase):
@@ -1000,10 +1135,16 @@ class Clients(unittest.TestCase):
     def test_token_api_reads_the_actions_setting_and_only_ever_turns_it_on(self):
         api = github.TokenApi('t')
         api.opener = self.Opener({'enabled': False})
-        self.assertEqual(api.actions_enabled(REPO), (False, 'W/"e1"'))
+        self.assertEqual(api.actions_enabled(REPO), (False, 'W/"e1"', None))
         api.turn_actions_on(REPO)
         url = f'https://api.github.com/repos/{REPO}/actions/permissions'
         self.assertEqual(api.opener.requests, [('GET', url, None), ('PUT', url, b'{"enabled": true}')])
+        api.opener = self.Opener({'enabled': True, 'allowed_actions': 'local_only', 'sha_pinning_required': True})
+        on, _, policy = api.actions_enabled(REPO)
+        self.assertEqual((on, policy), (True, {'allowed_actions': 'local_only', 'sha_pinning_required': True}))
+        api.turn_actions_on(REPO, policy)
+        self.assertEqual(json.loads(api.opener.requests[-1][2]),
+                         {'enabled': True, 'allowed_actions': 'local_only', 'sha_pinning_required': True})
         for body in ({}, {'enabled': 'yes'}, []):
             api.opener = self.Opener(body)
             with self.assertRaises(github.ApiError):
@@ -1145,7 +1286,7 @@ class RedCheck(unittest.TestCase):
             'the lock': ('keepon', 'fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n        except BlockingIOError:\n            print',
                          'None\n        except BlockingIOError:\n            print',
                          'KeepOn.test_two_passes_at_once_the_second_does_nothing'),
-            'the pause': ('keepon', '        if paused is not None:                  # by an', '        if False:  #',
+            'the pause': ('keepon', '        if hard:                                # by an', '        if False:  #',
                           'KeepOn.test_a_list_error_is_an_error_and_a_rate_limit_pauses'),
             'pause stops the pass': ('keepon', '                if e.rate_limited:\n                    limited(e)\n', '',
                                      'KeepOn.test_a_rate_limit_on_turning_on_pauses_and_stops_the_pass'),
@@ -1190,7 +1331,7 @@ class RedCheck(unittest.TestCase):
                                                'ones_on_at_the_first_pass'),
             'every: one failed send a pass': ('keepon', 'break                                   # one failed send',
                                               'pass  #', 'Every.test_a_failed_send_is_tried_again_once_an_hour'),
-            'every: a hung send waits its hour': ('keepon', 'write_json(path, state)                     # a send that',
+            'every: a hung send waits its hour': ('keepon', 'save()                                      # a send that',
                                                   'pass  #', 'Every.test_a_hanging_alert_command_never_holds_up_the_enables'),
             'every: the held list told when sent': ('keepon', 'if sent and done is not None:', 'if done is not None:',
                                                      'Every.test_a_failed_held_list_message_is_tried_again_once_an_hour'),
@@ -1198,8 +1339,8 @@ class RedCheck(unittest.TestCase):
                                   'Every.test_more_than_max_per_pass_turns_none_on_and_alerts_once'),
             'every: told only when sent': ('keepon', 'if sent and done is not None:', 'if done is not None:',
                                            'Every.test_a_failed_send_is_tried_again_once_an_hour'),
-            'every: pending before the enable': ('keepon', "'times': times + 1}\n        write_json(path, state)",
-                                                 "'times': times + 1}",
+            'every: pending before the enable': ('keepon', "'times': times + 1}, **note)\n        save()",
+                                                 "'times': times + 1}, **note)",
                                                  'Every.test_a_pass_that_stops_after_the_enable_still_tells_next_pass'),
             'every: off without case': ('keepon', 'name.lower() not in off and by_file', 'name not in off and by_file',
                                         'Every.test_off_names_match_without_case_and_a_stale_one_is_a_warning'),
@@ -1217,9 +1358,38 @@ class RedCheck(unittest.TestCase):
                 'ActionsSwitch.test_actions_off_with_a_token_that_may_only_read_is_an_alert'),
             'switch: turned on': ('keepon', '            if not on:\n', '            if False:\n',
                                   'ActionsSwitch.test_actions_off_at_the_first_pass_is_turned_on_and_told'),
-            'switch: a full read after the change': (
-                'keepon', "                t.pop('etag', None) ", '                pass  #',
+            'switch: read back after turning it on': (
+                'keepon', 'back, etag, got = api.actions_enabled(entry.repo)',
+                "back, etag, got = True, t.get('etag'), kept",
                 'ActionsSwitch.test_actions_off_at_the_first_pass_is_turned_on_and_told'),
+            'switch: compared after a stop half-way': (
+                'keepon', "if on and isinstance(pending, dict) and not isinstance(pending.get('policy'), str):",
+                'if False:', 'ActionsSwitch.test_a_stop_after_turning_it_on_is_told_next_pass'),
+            'switch: the policy is sent back': (
+                'keepon', 'api.turn_actions_on(entry.repo, kept)', 'api.turn_actions_on(entry.repo)',
+                'ActionsSwitch.test_turning_it_on_sends_the_allowed_actions_back_and_reads_them_again'),
+            'switch: another policy is an error': (
+                'keepon', "if said.startswith('GitHub now has'):", 'if False:',
+                'ActionsSwitch.test_turning_it_on_sends_the_allowed_actions_back_and_reads_them_again'),
+            'a low budget is told': ('keepon', 'if paused_before is None and not hard:', 'if False:',
+                                     'Heard.test_a_low_budget_is_told_once_and_keep_on_goes_on'),
+            'a low budget goes on': ('keepon', "hard = paused is not None and state.get('pauseHard') is True",
+                                     'hard = paused is not None',
+                                     'Heard.test_a_low_budget_is_told_once_and_keep_on_goes_on'),
+            'a failed send is in the status': (
+                'keepon', "state['alertFailed'] = {'at': iso(now), 'why': why, 'label': label}", 'pass',
+                'Heard.test_a_message_that_cannot_be_sent_shows_in_the_status_until_one_goes_out'),
+            'another problem is told at once': (
+                'keepon', 'last = None                             # another problem', 'pass  #',
+                'Heard.test_another_problem_is_told_at_once_and_the_same_one_once_an_hour'),
+            'a full disk is told': ('keepon', '    if unsaved is not None:\n        # a full disk',
+                                    '    if False:\n        # a full disk',
+                                    'Heard.test_a_full_disk_still_turns_things_on_and_says_so_once_an_hour'),
+            'a full disk is told once an hour': (
+                'keepon', 'if at - ALERT_EVERY.total_seconds() < last <= at:', 'if False:',
+                'Heard.test_a_full_disk_still_turns_things_on_and_says_so_once_an_hour'),
+            'a broken pass is told': ('kick', 'keepon.broken(state_folder(state_dir)', 'str(state_folder(state_dir)',
+                                      'Heard.test_a_pass_that_breaks_is_told_once_an_hour'),
             'switch: its own event': ('keepon', 'SWITCH_EVENT if label.endswith(SWITCH) else EVENT', 'EVENT',
                                       'ActionsSwitch.test_actions_off_at_the_first_pass_is_turned_on_and_told'),
             'switch: a refusal is held': (
@@ -1244,15 +1414,15 @@ class RedCheck(unittest.TestCase):
             'run-as: never root': ('kick', 'if user.pw_uid == 0 or user.pw_gid == 0:', 'if False:',
                                    'RunAs.test_become_takes_the_users_groups_then_gid_then_uid_and_never_root'),
             'a refusal is told once an hour': (
-                'keepon', '        if isinstance(last, str) and iso(now - ALERT_EVERY) < last <= iso(now):\n'
-                '            return\n', '', 'RunAs.test_a_missing_token_is_told_once_an_hour_as_that_user'),
+                'keepon', "and state.get('refusedWhat', kind) == kind:\n            return\n",
+                'and False:\n            return\n', 'RunAs.test_a_missing_token_is_told_once_an_hour_as_that_user'),
             'every: reasons': ('kick', 'if not isinstance(why, str) or not why.strip() or', 'if',
                                'Every.test_the_config_needs_the_off_list_and_a_reason_for_each'),
             'a 304 is the answer asked for': ('github', 'if e.code == 304 and etag is not None:', 'if False:',
                                               'Clients.test_token_api_lists_enables_and_asks_graphql'),
             'the ETag is sent': ('keepon', "    return r['etag']", '    return None',
                                  'KeepOn.test_one_list_call_per_entry_a_pass_and_nothing_when_all_are_on'),
-            'unchanged waits longer': ('keepon', 'if paused is None and not _due(old, shape, entry, now):', 'if False:',
+            'unchanged waits longer': ('keepon', 'if not hard and not _due(old, shape, entry, now):', 'if False:',
                                        'KeepOn.test_an_unchanged_list_waits_longer_and_any_change_calls_every_'
                                        'pass_again'),
             'a change calls every pass': ('keepon', "wait * 2 if wait else 2 * STEP) if quiet else 0",

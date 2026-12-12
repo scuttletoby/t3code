@@ -220,8 +220,25 @@ does not name. A config or token file that is refused (missing, readable by othe
 alert at most once an hour. The token needs Actions write. Budget: at most one list call per entry every 15 seconds plus one per
 re-enable, and far fewer while nothing changes (below). `schedule-kick status --keep-on` prints the last pass. Runs again: an `active` workflow needs no call;
 two passes at once: the second does nothing (its own lock). Stopped after a re-enable, before the state is written:
-the next pass finds it on. A broken state file reads as empty. A rate limit pauses keep-on until GitHub's reset
-(or `retry-after`); a low budget seen later in the same pass never shortens that pause.
+the next pass finds it on. A broken state file reads as empty.
+
+**The API budget.** Every token of one GitHub user shares one budget of 5000 calls an hour, so something else can use
+it up. Fewer than 100 calls left is a *low-budget pause* until GitHub's reset: the owner hears of it once (event
+`api-budget`, at most once an hour), the status shows it as a warning, and keep-on goes on as before, since an
+unchanged answer is a free 304 and turning things back on is its job; a re-enable in the pause says the budget was
+low. A rate-limit refusal (HTTP 403 or 429) is a *hard pause*: no call at all until GitHub's reset (or
+`retry-after`), and the refusal is an error and an alert. A low budget seen later never shortens a hard pause. A
+token of its own budget (a GitHub App installation, or a machine account) would keep keep-on apart from the rest;
+that is not built.
+
+**It never goes quiet unseen.** A message that cannot be sent is kept in `keep-on.json` (`alertFailed`: when and
+why) until one goes out, and the status file shows it as a warning of each repository, so the gardener's daily
+report shows a keep-on nobody hears (`schedule-kick check` shows what is wrong with the channel). A problem is told
+at most once an hour while it stays the same; another problem (its text up to the first colon differs) is told at
+once. A pass that cannot write its state (a full disk) still makes its calls and turns things back on, exits 1 and
+sends one message (event `keep-on-broken`) with what it did, at most once an hour: the hour is the time of the file
+`keep-on.alerted`, which the first pass makes, since dating a file needs no free space. A pass that breaks (a bug)
+sends the same kind of message.
 
 **The owner hears of every re-enable**, by a message through the alert channel (event `workflow-off`, or `actions-off`
 for the setting below), at most one an hour for each workflow. The ones within that hour are counted and told together
@@ -230,16 +247,19 @@ call, and the mark goes only once a message went out, so a failed send, or a pas
 a later pass.
 
 **Actions itself, for the whole repository.** With `"actionsSwitch": true` in an entry, keep-on also reads the
-repository's Actions setting and turns it on when it is off (`enabled: true` and nothing else), at the first pass too:
-the key is the owner's word that Actions is meant to be on. Take the key out before switching Actions off on purpose.
-After a re-enable, check that the allowed actions in the repository's settings are still the ones you chose; the message
-says so. It needs a `tokenFile` login whose token has **Administration: read and write** beside Actions. Whoever has
+repository's Actions setting and turns it on when it is off, at the first pass too: the key is the owner's word that
+Actions is meant to be on. Take the key out before switching Actions off on purpose. Turning it on sends back the
+allowed actions (`allowed_actions`, `sha_pinning_required`) of the last answer that said on, since GitHub may set what
+it is not sent to its default, then reads the setting again. The message says whether the allowed actions are as
+before; another policy is also an error of that pass (switching Actions off and on must not widen which actions may
+run), and one keep-on never saw (Actions off at its first pass) asks the owner to check them. It needs a `tokenFile` login whose token has **Administration: read and write** beside Actions. Whoever has
 that token can change the repository's settings, so only root should be able to read it
 ([Keep-on as its own user](#keep-on-as-its-own-user)).
 
 - **How often, and what it costs.** Such an entry makes both calls every pass, 15 seconds apart (`maxBackoffSeconds`
   defaults to 15 here, not 60). An unchanged answer is a 304 and free, so a quiet repository costs about 12 counted
-  calls an hour: both answers are read in full every 10 minutes.
+  calls an hour: both answers are read in full every 10 minutes. A re-enable costs two more: the turning on and the
+  read after it.
 - **A token that may not.** Without Administration the read is refused (HTTP 403 or 404); with read only, turning it on
   is. Both are an error and an alert (at most once an hour), and the setting is asked for again after 5 minutes, since a
   refusal counts against the budget. The entry's workflows are kept on meanwhile.
