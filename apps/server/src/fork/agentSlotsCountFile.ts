@@ -1,8 +1,9 @@
 /**
- * Fork: the slot gate's machine count (`SlotGate.usage`) beside server-runtime.json, for the
- * agent-slots hook instead of a process count (fork issue 849). A reader counts it only for the pid
- * in server-runtime.json and while fresh, so a stopped server's file counts for nothing.
+ * Fork: files beside server-runtime.json for host kits: `agent-slots.json`, the slot gate's machine
+ * count for the agent-slots hook (fork issue 849; fresh and own pid only), and `agent-ended.json`,
+ * written again at each delegated child's end so the slot filler's path unit fills it at once (882).
  */
+import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -11,9 +12,13 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { forkParked } from "../serverActivation.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
+import { isDelegatedTask, isEndedTask } from "./delegatedResults/delegatedResults.ts";
 
 /** The file's name, in the folder of the server's server-runtime.json. */
 export const AGENT_SLOTS_COUNT_FILE = "agent-slots.json";
@@ -77,5 +82,63 @@ export const layer = Layer.effectDiscard(
       Effect.repeat(Schedule.forever),
       Effect.forkScoped,
     );
+  }),
+);
+
+/** The file's name, in the folder of the server's server-runtime.json. */
+export const AGENT_ENDED_FILE = "agent-ended.json";
+
+const EndedContents = Schema.Struct({
+  version: Schema.Literal(1),
+  pid: Schema.Number,
+  endedAt: Schema.String,
+  /** Delegated children this process has seen end; each new end writes the file again. */
+  ends: Schema.Number,
+});
+const encodeEnded = Schema.encodeEffect(Schema.fromJsonString(EndedContents));
+
+/**
+ * Writes `agent-ended.json` once per delegated child's end in `events` (a child here or a thread on
+ * a linked machine). A repeated final update of the same task writes nothing; a task that is live
+ * again and ends again writes again. Runs until `events` ends. A failed write only logs: the filler's
+ * timer still runs it.
+ */
+export const writeOnEnds = Effect.fn("fork.agentEndedFile.writeOnEnds")(function* (
+  events: Stream.Stream<OrchestrationV2DomainEvent>,
+) {
+  const config = yield* ServerConfig.ServerConfig;
+  const path = yield* Path.Path;
+  const filePath = path.join(path.dirname(config.serverRuntimeStatePath), AGENT_ENDED_FILE);
+  // In memory, one id per ended task: the analytics of finished tasks keep the same per process.
+  const ended = new Set<string>();
+  let ends = 0;
+  const write = Effect.gen(function* () {
+    const endedAt = DateTime.formatIso(yield* DateTime.now);
+    yield* encodeEnded({ version: 1, pid: process.pid, endedAt, ends }).pipe(
+      Effect.flatMap((json) => writeFileStringAtomically({ filePath, contents: `${json}\n` })),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("agent ended file: write failed", { filePath, cause }),
+      ),
+    );
+  });
+  yield* Stream.runForEach(events, (event) => {
+    if (event.type !== "subagent.updated" || !isDelegatedTask(event.payload)) return Effect.void;
+    const task = event.payload;
+    if (!isEndedTask(task)) {
+      ended.delete(task.id);
+      return Effect.void;
+    }
+    if (ended.has(task.id)) return Effect.void;
+    ended.add(task.id);
+    ends += 1;
+    return write;
+  });
+});
+
+/** In server.ts's runtime services (fork/forkLayers.ts), started with the server's other workers. */
+export const endedLayer = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    yield* forkParked(writeOnEnds(threads.streamDomainEvents));
   }),
 );

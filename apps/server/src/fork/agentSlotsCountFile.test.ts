@@ -8,12 +8,14 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import type * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
@@ -145,6 +147,55 @@ it.effect("a file that cannot be written fails nothing: the hook then counts pro
   ),
 );
 
+const taskUpdate = (id: string, status: string, fields: Record<string, unknown> = {}) =>
+  ({
+    type: "subagent.updated",
+    threadId: "parent",
+    payload: { id, origin: "app_owned", childThreadId: `child-${id}`, status, ...fields },
+  }) as unknown as OrchestrationV2DomainEvent;
+
+it.effect("each delegated child's end writes agent-ended.json again, which wakes the filler", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const file = NodePath.join(
+        NodePath.dirname(config.serverRuntimeStatePath),
+        AgentSlotsCountFile.AGENT_ENDED_FILE,
+      );
+      assert.strictEqual(NodePath.basename(file), "agent-ended.json");
+      const remote = { childThreadId: null, remoteChild: { environmentId: "linked" } };
+      yield* AgentSlotsCountFile.writeOnEnds(
+        Stream.fromIterable([
+          taskUpdate("a", "running"),
+          taskUpdate("own", "completed", { origin: "provider_owned" }), // a provider's own subagent
+          {
+            type: "run.updated",
+            threadId: "parent",
+            payload: { status: "completed" },
+          } as unknown as OrchestrationV2DomainEvent,
+        ]),
+      );
+      assert.isFalse(NodeFS.existsSync(file), "nothing ended: no file");
+
+      yield* AgentSlotsCountFile.writeOnEnds(
+        Stream.fromIterable([
+          taskUpdate("a", "completed"),
+          taskUpdate("a", "completed"), // the same end reported again
+          taskUpdate("b", "cancelled", remote), // a thread on a linked machine
+          taskUpdate("a", "running"), // continued, then ends again
+          taskUpdate("a", "failed"),
+        ]),
+      );
+      const written = read(file);
+      assert.deepStrictEqual(
+        { ...written, endedAt: undefined },
+        { version: 1, pid: process.pid, endedAt: undefined, ends: 3 },
+      );
+      assert.isFalse(Number.isNaN(Date.parse(written.endedAt)));
+    }),
+  ),
+);
+
 it("the server's runtime services write it, beside the one slot gate", () => {
   const source = NodeFS.readFileSync(NodePath.join(import.meta.dirname, "forkLayers.ts"), "utf8");
   const services = source.slice(source.indexOf("export const layerRuntimeServices"));
@@ -154,4 +205,5 @@ it("the server's runtime services write it, beside the one slot gate", () => {
     /Layer\.mergeAll\(WorkPanel\.layer, AgentSlotsCountFile\.layer\)\.pipe\(\s*Layer\.provideMerge\(SlotGate\.layer\)/,
   );
   assert.strictEqual(source.split("SlotGate.layer").length - 1, 1, "one slot gate only");
+  assert.match(block, /\n  AgentSlotsCountFile\.endedLayer,\n/);
 });

@@ -86,6 +86,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   Layer.mergeAll(WorkPanel.layer, AgentSlotsCountFile.layer).pipe(
     Layer.provideMerge(SlotGate.layer),
   ),
+  // A delegated child's end rewrites agent-ended.json there, which wakes the slot filler (issue 882).
+  AgentSlotsCountFile.endedLayer,
   HeadlessUsageRefresher.layer,
   HandoffService.layer,
   // A thread stopped at its account's limit, its resume armed, resumes now on the next account
