@@ -35,7 +35,7 @@ crashes frees its place, and nothing in the folder can keep the queue stuck. A l
 (garbled, or written by another version) counts as admitted at 3072 MB, with a note.
 
 Waiting polls the real figures every pollSeconds (default 2) and prints the reason and the position when they
-change and once a minute. After --wait seconds (default 7200) heavy gives up with exit 76. The queue lock is never
+change and once a minute. With --wait, heavy gives up after that many seconds with exit 76; without it, it waits. The queue lock is never
 waited for blocking: a waiter gives up on it with the rest of --wait (at least 5 s), the verbs and peaks after 30 s
 (+ admitTimeoutSeconds with an admit command), after a stop signal after 2 s; a finished job needs no lock. INT,
 TERM and HUP are blocked while waiting and taken with sigtimedwait, so a stop never cuts a lock take in half.
@@ -63,6 +63,8 @@ LOCK_RETRY = 0.05           # seconds between two tries of the queue lock
 LOCK_TIMEOUT = 30           # the verbs, logging and peaks wait this long for the queue lock (+ admitTimeoutSeconds)
 STOP_LOCK_WAIT = 2          # after a stop signal: a short try for the lock (the log line, the peak), never 30 s
 HOOK_OUTPUT_GRACE = 1       # seconds an admit command's output may stay open after it exited
+LOCK_STUCK = 7200           # a queue lock nobody lets go of this long is stuck: the wait ends and names it (held for
+                            # seconds in normal use), also where the wait for memory or capacity has no end
 LOCK_MIN = 5                # a waiter waits at least this long for the lock, even with --wait 0
 STOP_SIGS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 DEFAULT_MB = 3072
@@ -708,7 +710,7 @@ class Queue:
         self.sigs = sigs
         start = self.monotonic()
         wait_limit = min(wait_s, stall_s) if stall_s is not None else wait_s
-        lock_deadline = max(start + wait_limit, start + LOCK_MIN)
+        lock_deadline = max(start + min(wait_limit, LOCK_STUCK), start + LOCK_MIN)
         t = None
         admitted = False
         progress_at = start
@@ -719,9 +721,10 @@ class Queue:
             best_pos = best_room = None
             while True:
                 self.box.refresh()                      # may ask systemd: outside the lock
-                step_deadline = max(start + wait_s, start + LOCK_MIN)
+                until = min(start + wait_s, self.monotonic() + LOCK_STUCK)
+                step_deadline = max(until, start + LOCK_MIN)
                 if stall_s is not None:
-                    step_deadline = max(min(start + wait_s, progress_at + stall_s), start + LOCK_MIN)
+                    step_deadline = max(min(until, progress_at + stall_s), start + LOCK_MIN)
                 with _Locked(self, step_deadline):
                     ok, why, fig = self.look(t)
                     now = self.monotonic()
@@ -925,7 +928,7 @@ def capacity_wait(check, limit, poll_s, out=say, monotonic=time.monotonic, sleep
             if lock is not None:
                 lock.sigs = sigs                # a stop while trying for the lock ends the wait (Stopped)
                 try:
-                    lock.take(start + max(limit, LOCK_MIN))
+                    lock.take(max(min(start + limit, monotonic() + LOCK_STUCK), start + LOCK_MIN))
                 except LockBusy as e:
                     raise GaveUp(f'gave up after waiting {_dur(monotonic() - start)} for capacity: {e}') from None
                 finally:
@@ -945,8 +948,8 @@ def capacity_wait(check, limit, poll_s, out=say, monotonic=time.monotonic, sleep
             if waited >= limit:
                 raise GaveUp(f'gave up after waiting {_dur(waited)} for capacity: {why}')
             if why != last or last_print is None or monotonic() - last_print >= PRINT_EVERY:
-                out(f'waiting for capacity: {why}; waited {_dur(waited)} (of {_dur(limit)}, then exit '
-                    f'{EXIT_GAVE_UP})')
+                end = f' (of {_dur(limit)}, then exit {EXIT_GAVE_UP})' if limit < math.inf else ''
+                out(f'waiting for capacity: {why}; waited {_dur(waited)}{end}')
                 last, last_print = why, monotonic()
             seconds = max(0.0, min(poll_s, limit - waited + 0.01))
             if sleep is None:

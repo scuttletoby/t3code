@@ -44,7 +44,7 @@ jobs:
     name: Plan
     if: ${{ !inputs.smoke-only }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 120
     permissions:
       actions: read
       contents: read
@@ -125,7 +125,7 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.action == 'release'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 120
     permissions:
       actions: read
       contents: read
@@ -210,7 +210,7 @@ jobs:
     if: needs.guard.outputs.attempt == github.run_attempt
     environment: fork-push
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 120
     permissions:
       actions: read
       checks: read
@@ -322,7 +322,7 @@ jobs:
       contains(fromJSON('["success", "skipped"]'), needs.guard.result) &&
       contains(fromJSON('["success", "skipped"]'), needs.release.result)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:

@@ -1617,11 +1617,14 @@ class GuardTest(Case):
 
     def test_process_age_is_never_less_than_the_time_since_load(self):
         import time
+        from unittest import mock
         since = time.monotonic() - self.g.START
         self.assertGreaterEqual(self.g.since_start(), since - 0.05)
         self.assertEqual(self.g.process_age(), 0.0)   # loaded as a module (tests, gh-as): no hook clock
-        limit = {h: t for _e, _m, hooks in fx.wiring.ENTRIES for h, t in hooks}['actions-disable-guard']
-        self.assertLessEqual(self.g.BUDGET, limit / 2)   # #1752: well under Claude Code's limit for the hook
+        limit = fx.wiring.seconds('actions-disable-guard')   # #1752: well under Claude Code's limit for the hook
+        for said, want in ((str(limit), limit / 2), ('', 30.0), ('60', 30.0), ('nan', 30.0), ('1e9', 30.0), ('x', 30.0)):
+            with self.subTest(said=said), mock.patch.dict(os.environ, {fx.wiring.SECONDS_ENV: said}):
+                self.assertEqual(self.g.hook_budget(30.0), want)
 
     def test_a_slow_start_of_the_hook_eats_the_budget(self):
         # The real hook as a process that is slow before it checks anything (a loaded machine, slow imports, a slow

@@ -25,7 +25,7 @@ checkout: pull_request_target runs the base branch's copy of fork-checks.yml, so
 or file is judged by the names the base branch's copy produces, and cannot edit the config its own check reads.
 Missing or undecodable there: fail.
 
-It polls every poll_seconds for at most wait_seconds, counted from before the config is read (its git calls count),
+It polls every poll_seconds for at most wait_seconds (MISSING_SECONDS while there is no such run at all), counted from before the config is read (its git calls count),
 then fails. The job's timeout leaves room for the checkout, the cap, one last poll and a minute for the job's
 set-up: fork-contracts.test.py checks it with GIT_TIMEOUT, GIT_CALLS, API_TIMEOUT and API_CALLS_PER_POLL below, so
 the message shows. An API error fails closed: a rate limit or a server error is retried within the same cap (and
@@ -60,7 +60,10 @@ GIT_TIMEOUT, GIT_CALLS = 60, 3            # seconds per git call; at most cat-fi
 API_TIMEOUT, API_CALLS_PER_POLL = 30, 2   # seconds per API call; one poll: the run list, then one run's jobs
 # --copy (fork-checks.yml on a title or body edit): its first step's name, and how long it waits for the real check.
 COPY_STEP = 'Copy the newest real check (a title or body edit)'
-COPY_WAIT_SECONDS = 480
+COPY_WAIT_SECONDS = 3600
+# A check that runs is waited for up to wait_seconds, however slow its runner (#1891). One that is not there at all after
+# this long is not slow, it did not start (a blocked event, #401): nothing more to wait for.
+MISSING_SECONDS = 600
 NOT_RAN = 'fork-checks did not run: check the Actions policy (#401)'
 WAY_OUT = ('Once that is fixed, push again or close and reopen the pull request (a blocked run cannot be re-run), '
            'then this job runs again.')
@@ -324,7 +327,7 @@ def check(env, api, config, now=time.time, sleep=time.sleep, say=print):
         say(f'::error::{CONFIG_PATH} on the base commit {base}: ' + '; '.join(problems))
         return 1
     name, workflow, poll = cfg['check'], cfg['workflow'], cfg['poll_seconds']
-    deadline = start + cfg['wait_seconds']
+    cap = cfg['wait_seconds']
     say(f'Waiting for check run "{name}" of {workflow} on {sha} for pull request #{number} to pass (at most '
         f'{cfg["wait_seconds"]} s; config from the base commit {base}).')
     last_error = None
@@ -359,8 +362,8 @@ def check(env, api, config, now=time.time, sleep=time.sleep, say=print):
             say(f'::error::fork-checks did not pass on {sha}: check run "{name}" of {workflow} ended {state} '
                 f'({url}). {RERUN}')
             return 1
-        left = deadline - now()
-        if wait > left:
+        limit = min(cap, MISSING_SECONDS) if state is None and not last_error else cap
+        if wait > start + limit - now():
             if last_error:
                 say(f'::error::fork-checks could not be confirmed (failing closed) within {cfg["wait_seconds"]} s: '
                     f'the last GitHub API call failed: {last_error}. Re-run the failed jobs of this run.')
@@ -369,7 +372,7 @@ def check(env, api, config, now=time.time, sleep=time.sleep, say=print):
                     f'of {workflow}: {url}). Once it has passed, re-run the failed jobs of this run.')
             else:
                 say(f'::error::{NOT_RAN}: no pull_request_target run of {workflow} for pull request #{number} from '
-                    f'this repository with a check run "{name}" on {sha} after {cfg["wait_seconds"]} s (runs of other '
+                    f'this repository with a check run "{name}" on {sha} after {limit} s (runs of other '
                     f'pull requests on the same commit do not count). {WAY_OUT}')
             return 1
         sleep(wait)

@@ -45,7 +45,7 @@ jobs:
   guard:
     name: Guard
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 120
     permissions:
       contents: read
       pull-requests: read
@@ -121,7 +121,7 @@ jobs:
     needs: guard
     if: needs.guard.result == 'success' && needs.guard.outputs.prs != '[]' && needs.guard.outputs.guard != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 120
     environment: ${{ inputs.environment }}
     permissions:
       contents: read

@@ -5,7 +5,7 @@ No network, no root.
 
   python3 -I -B fork-kit/agent-guards/tests/kitcmds.test.py
 """
-import json, os, shutil, subprocess, sys, tempfile, unittest
+import json, os, shutil, socket, subprocess, sys, tempfile, unittest, unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
@@ -303,6 +303,15 @@ class Clone(Base):
         self.assertIn('new branch mine from origin/main', r.stdout)
         dest = os.path.join(self.work, 'b')
         self.assertEqual(git('rev-parse', 'mine', cwd=dest), git('rev-parse', 'origin/main', cwd=dest))
+
+    def test_git_ends_a_transfer_that_is_stuck_by_itself(self):
+        # #1891: clone and fetch have no time limit of ours, so a server that takes the call and sends nothing must
+        # still end it (git's own low-speed limit)
+        with socket.create_server(('127.0.0.1', 0)) as server, unittest.mock.patch.object(kitcmds, 'STALL_SECONDS', 1):
+            url = f'http://127.0.0.1:{server.getsockname()[1]}/x.git'
+            code, _, err = kitcmds._run([kitcmds.GIT, '-c', 'http.proxy=', 'ls-remote', url], timeout=60)
+        self.assertNotIn(code, (0, 124, 127), err)
+        self.assertIn('too slow', err)
 
     def test_a_clone_stopped_half_way_is_made_again(self):
         write(os.path.join(self.work, '.a.partial', 'junk'), 'half a clone\n')

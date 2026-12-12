@@ -5,7 +5,7 @@ broken queue files. No network, no GitHub, no T3: a fake world (the route, gh, t
 
 RedCheck breaks each rule in a copy of bin/slot-filler and shows its test then fails.
 """
-import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, time
+import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 import unittest
 from unittest.mock import patch
 
@@ -1977,12 +1977,18 @@ class AddItem(Base):
         fd = os.open(os.path.join(self.state, 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)
-        rc, _, err = self.add(self.spec('w1'), wait_s=0.3)
-        self.assertEqual(rc, 4)
-        self.assertIn('held its lock', err)
-        self.assertEqual(self.queue_names(), [])
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        self.assertEqual(self.add(self.spec('w1'), wait_s=0.3)[0], 0)
+        seen = []
+
+        def end_the_run():
+            seen.append(self.queue_names())
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        run = threading.Timer(1.0, end_the_run)
+        run.start()
+        self.addCleanup(run.join)
+        rc, _, err = self.add(self.spec('w1'), say_every_s=0.3)     # #1891: it waits, it never gives the item up
+        self.assertEqual((rc, seen), (0, [[]]))
+        self.assertIn('waiting for the filler run that holds the lock', err)
+        self.assertEqual(self.queue_names(), ['w1.json'])
 
     def test_backlog_items_and_ids_shared_with_the_queue(self):
         rc, out, err = self.add(self.spec('daily', repeat=60, expires='2026-12-01T00:00:00Z'), backlog=True)

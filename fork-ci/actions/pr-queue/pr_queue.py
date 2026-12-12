@@ -125,7 +125,7 @@ GIT_RUN = ('GIT_EXEC_PATH', 'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_PROXY_COMMAND', '
 # puts git's stderr into a public summary (a merge-tree's too). Dropped from every call but a fetch from another
 # remote, which carries no token of ours (remote_problem refuses plain http, where GitHub's redirect would ask for it).
 GIT_TRACE_PREFIXES = ('GIT_TRACE', 'GIT_CURL_VERBOSE')
-GIT_READ_SECONDS = 60   # each git call of the config read
+GIT_READ_SECONDS = 600   # each git call of the config read
 # The cache's HEAD, as the queue writes it (what `git init --template=` writes): a branch that is never made, so HEAD
 # names no commit and no tree. A cache with any other HEAD (a ref or sha an earlier job planted) is rebuilt.
 CACHE_HEAD = 'ref: refs/heads/master\n'
@@ -657,7 +657,7 @@ def repo_page(link, page):
 
 
 NOTIFY_OUTPUT = 4000   # characters of the command's output the run log shows
-NOTIFY_BUDGET = 300    # seconds all notify_command runs of one run may take together: the job stops at 20 minutes
+NOTIFY_BUDGET = 300    # seconds all notify_command runs of one run may take together: so slow notices do not hold the queue
 
 
 def notify_tree(root):

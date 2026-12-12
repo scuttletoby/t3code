@@ -525,7 +525,17 @@ class Guard(unittest.TestCase):
         self.assertEqual(out['decision'], 'block')
         self.assertIn('waits not checked', out['systemMessage'])
         self.assertIn('open pull requests not checked', out['systemMessage'])
-        self.assertLessEqual(budget, 4.5, 'the budget stays under the settings entry\'s 5 s timeout')
+        self.assertLessEqual(budget, 4.5, 'without the entry\'s word, the budget of the old 5 s entry')
+
+    def test_an_entry_that_names_its_timeout_gives_the_checks_time(self):
+        # #1891: a wait list that takes 1.5 s (a loaded machine) is read, not skipped as it is under the old 5 s entry
+        self.config(waitListCommand=[sys.executable, '-I', '-c',
+                                     'import json, time; time.sleep(1.5); print(json.dumps({"waits": []}))'])
+        self.ledger('- [ ] stuck item\n')
+        for seconds, unread in ((None, True), ('60', False)):
+            with self.subTest(seconds=seconds):
+                out = self.stop(env={guard.SECONDS_ENV: seconds} if seconds else {})
+                self.assertEqual('waits not checked' in out.get('systemMessage', ''), unread, out)
 
     def test_a_loop_entry_that_is_no_number_is_dropped(self):
         self.ledger('- [ ] stuck item\n')

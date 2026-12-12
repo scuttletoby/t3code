@@ -142,7 +142,7 @@ class Install(fx.FakeHost):
         self.assertIn('hooks in managed settings', out)
         self.assert_named_hooks_there()
         for hook in wiring.HOOKS:
-            for event in {e for e, _m, items in wiring.ENTRIES if hook in dict(items)}:
+            for event in {e for e, _m, items in wiring.ENTRIES if hook in items}:
                 self.assertIsNotNone(wiring.find(self.drop_in(), hook, event), (hook, event))
         self.assertEqual(self.run_main('self-check')[0], 0)
 
