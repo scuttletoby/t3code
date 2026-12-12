@@ -3,8 +3,9 @@
 `unit-watch scan` finds the failed systemd units of a machine and sends **one message** about them into a T3
 thread (the orchestrator's), the same way the [slot filler](../slot-filler/README.md) sends its "slots idle" alarm:
 T3's `POST /api/fork/delegate/notify` route, through the shared client
-[common/t3_api.py](../common/t3_api.py). The message wakes that thread's agent. One alert per failure streak, a
-reminder every `remindHours` (6) while the unit stays failed, and one line when it recovers.
+[common/t3_api.py](../common/t3_api.py). The message wakes that thread's agent. One alert per failure streak and a
+reminder every `remindHours` (24) while the unit stays failed. A recovery alone sends nothing: it is in the journal,
+and goes along as one line when another unit's alert is sent by the same scan.
 
 **A one-off failure is not alerted.** A unit's first failure is held for up to `holdMinutes` (15): a unit whose
 next run ends well (a name that did not resolve for a minute while the machine's updates restarted
@@ -34,7 +35,7 @@ Two ways, both running the same scan (`unit-watch@.service`, one scan at a time 
   drop-in of the **same name** in `unit-watch@.service.d/` that replaces it (`OnFailure=` empty), so a failed
   scan never starts another (systemd.unit(5), "Top level drop-ins with template units").
 - **Every 2 minutes:** `unit-watch.timer` runs `unit-watch@timer.service`. It is needed anyway: it sends the
-  reminders and the "recovered" lines (nothing fails then), retries messages T3 could not take, reads the
+  reminders and sees the recoveries (nothing fails then), retries messages T3 could not take, reads the
   **system** units (a user's drop-in cannot reach the system manager; reading it needs no rights), and catches
   what the drop-in misses (a unit with its own `OnFailure=` reset, a start merged into a running scan, systemd
   older than 246, which has no top-level drop-ins).
@@ -64,7 +65,7 @@ a failed service's scan is skipped, never failed.
   | 04:00:01 records-sync: fatal: could not read from remote repository
   | ...                                   (the last journalLines lines, each at most 200 characters)
   Look: journalctl --user -u records-sync.service -n 50 --no-pager; systemctl --user status records-sync.service
-(One alert per failure, a reminder every 6 h while it stays failed, a line when it recovers.)
+(One alert per failure, a reminder every 24 h while it stays failed. A recovery alone sends nothing.)
 ```
 
 All units of one scan share one message, at most 1500 characters (T3's limit). New failures come first, then
@@ -111,11 +112,13 @@ taken by T3.
 - **T3 down, its token unusable, or no slot to wake the thread:** the message stays in the outbox (and its text is
   in the journal), the scan exits 1, and every next scan tries again, oldest first. Nothing is dropped: while they
   wait, the messages are **folded into one digest** that names every unit they named, once per kind (failed, still
-  failed, recovered), with the time the first one waited from. A unit that failed and recovered during the outage
-  is in both lists. Only the oldest message keeps its own text and request id, as it is the only one that may have
-  reached T3 already. So an outage ends with two messages (three or more only when the names of well over a
-  hundred units pass the limit), not one per scan. Each message's whole text is in the journal from when it was
-  queued.
+  failed, recovered), with the time the first one waited from. A unit that failed and ended well during the outage
+  is left out: the fold drops the pair, and a waiting message T3 was never asked to take is written again without
+  the units that ended well since, or dropped when none is left (the journal has it). Only the oldest message keeps
+  its own text and request id, as it is the only one that may have reached T3 already: it is sent as it is, also
+  when its unit ended well meanwhile. So an outage ends with two messages (three or more only when the names of well
+  over a hundred units pass the limit), not one per scan. Each message's whole text is in the journal from when it
+  was queued.
 - **Thread id missing or wrong** (none set, or T3 answers `parent_missing`): the message is printed to the
   journal and kept, and the scan **exits 2**, so the scan unit is failed itself: `systemctl --user --failed` and
   the gardener's daily `units` check show it. Once the thread is set, the next scan sends what was kept.
@@ -146,7 +149,7 @@ The machine file's `"unit-watch"` section ([fork-kit/common/README.md](../common
 | `scopes`                  | `["user"]`                         | `"user"` and/or `"system"`                                                                    |
 | `allow`                   | `[]`                               | shell patterns of units never alerted: a unit name, or `scope:name` (`system:snapd.*`)        |
 | `transient`               | `false`                            | also alert systemd-run's `run-u<N>` units                                                     |
-| `remindHours`             | 6                                  | a reminder while a unit stays failed (1 to 168)                                               |
+| `remindHours`             | 24                                 | a reminder while a unit stays failed (1 to 168)                                               |
 | `holdMinutes`             | 15                                 | a first failure waits this long for the unit's next run (0 to 120; 0: alert at once)          |
 | `journalLines`            | 5                                  | journal lines per unit (0 to 20)                                                              |
 | `machineName`             | the host name                      | the name in the message                                                                       |
