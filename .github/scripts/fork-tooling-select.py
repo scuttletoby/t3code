@@ -5,8 +5,7 @@ A pull request into the default branch runs only the fork tooling tests its chan
 action (fork-ci/actions/test-select) in its declared mode, with the map .github/fork-test-select.json (what each test
 reads, cross-folder reads included). Every other run runs every tooling test, and so does a pull request when:
   - it is not into the default branch (a stacked pull request: its diff is against its parent);
-  - it has the label fork:merge-ready when the run starts (adding the label starts no run: the merge conveyor never
-    counts a pull request run, it starts a full run of the head itself, so a run for the label would only be spent);
+  - it has the label fork:merge-ready when the run starts (adding the label starts no run);
   - its auto-merge is on when the run starts (GitHub keeps it on after a push and merges the new head on this run's
     green);
   - the repository variable FORK_CI_TOOLING_SELECT is `off` (the kill switch; anything else is on);

@@ -30,10 +30,9 @@
     {
       "name": "kit",
       "job": "kit_tests",
-      "check": "Fork kit tests {shard}",
+      "check": "Fork kit tests",
       "step": "Fork kit tests",
       "args": ["fork-kit/"],
-      "shards": 3,
       "lane": true
     },
     {
