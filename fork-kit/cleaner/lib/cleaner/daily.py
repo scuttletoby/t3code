@@ -23,6 +23,11 @@ never only in the journal. So does a crash (a bug: an exception), which then goe
 An alert that cannot be sent is one more line and changes no exit code: the run failed already, so the unit stays
 failed. `fork-cleaner plan` checks first that this user can use the channel (`channel_problems`).
 
+A run stops cleanly before the unit's time limit (#1784): after RUN_SECONDS it starts no new delete, ends the one
+in progress and writes its run file, the report and the status file, which says what it left (`stoppedEarly`). Such
+a run is not the day's whole run: the next hourly start goes on (ran_today). Stopping early with deletes done is no
+failure; stopping early with none done ends 1 and alerts, so a run that only ever runs out of time is seen.
+
 One alert per failure: the timer starts it every hour, and a lasting failure (run mode refused while an old timer is
 on, a low disk that keeps ending 1) would else alert every hour. `alerting` keeps the last alert it sent in outDir
 (last-alert.json, written whole) and does not send the same text again until a day (rules.DAY, the timer's own
@@ -45,7 +50,14 @@ REPORT_FILE = 'report.log'
 # The last whole run, for the gardener's cleaner-daily check (fork-kit/gardener/checks/cleaner-daily): when, its
 # exit code, its last line and what it could not read. Replaced whole by each whole run; never trimmed.
 STATUS_FILE = 'last.json'
-STATUS_VERSION = 1
+STATUS_VERSION = 1      # `stoppedEarly` ({left, deleted}) is new and only there when it happened: readers of 1 go on
+# The unit's TimeoutStartSec (systemd/fork-cleaner.service; a test holds the two equal), and the time a run may
+# start deletes: half an hour below it, for the delete in progress, the report and the status file.
+UNIT_TIMEOUT_SECONDS = 2 * 3600
+RUN_SECONDS = UNIT_TIMEOUT_SECONDS - 30 * 60
+# A run that has deleted nothing by RUN_SECONDS (a slow plan) may still start deletes until this, so it deletes
+# something; ten minutes are left for the report and the status file (a delete the limit cuts: the journal).
+FIRST_DELETE_SECONDS = UNIT_TIMEOUT_SECONDS - 10 * 60
 # The last alert `alerting` sent (its text and when): the same text is not sent again within a DAY.
 ALERT_FILE = 'last-alert.json'
 DAY_FILE = re.compile(r'\b((?:plan|run|compare)-)\d{4}-\d\d-\d\d(?:\.\d+)?\.txt\b')  # the same failure, another file
@@ -246,10 +258,14 @@ def trim(cfg, at):
 
 
 def ran_today(cfg, today):
-    """The plan or run file of `today` already in outDir (the day's full run happened), or None."""
+    """The plan or run file of `today` already in outDir (the day's full run happened), or None. None too when the
+    status file says the last whole run started today and stopped early: the next start goes on. A status file
+    from before `stoppedEarly`, or none, or one it cannot read: the files decide, as before."""
     try:
         names = sorted(os.listdir(cfg.daily_dir))
     except FileNotFoundError:
+        return None
+    if stopped_early(cfg, today):
         return None
     for name in names:
         found = DATED.match(name)
@@ -280,18 +296,39 @@ def write_json(folder, name, data):
         raise
 
 
+def stopped_early(cfg, today):
+    """What the last whole run left, from the status file, when it started on `today` and stopped early; else
+    None (it did not, it started another day, or a status file from before `stoppedEarly`, none, or one it cannot
+    read)."""
+    status = read_status(cfg)
+    early = status.get('stoppedEarly')
+    return early if isinstance(early, dict) and str(status.get('at', '')).startswith(today + 'T') else None
+
+
+def read_status(cfg):
+    """The status file as a dict; {} when there is none or it cannot be read."""
+    try:
+        with open(os.path.join(cfg.daily_dir, STATUS_FILE), encoding='utf-8') as f:
+            status = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return status if isinstance(status, dict) else {}
+
+
 def write_status(cfg, status):
     """Writes the status file whole."""
     write_json(cfg.daily_dir, STATUS_FILE, status)
 
 
 def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, report=reporting.report, now=time.time,
-          free=free_gb, hourly=False, memory=None):
+          free=free_gb, hourly=False, memory=None, budget=None):
     """Returns the exit code (the module's text): 0 done (or nothing to do), 1 failed, 2 refused, 3 compare found
     "new only". `hourly` (the timer starts it every hour): the first start of a UTC day runs whole; a later one the
     same day only in run mode and with less than lowFreeGB free (else it says so and does nothing). By hand it
     always runs whole. A whole run writes the status file (a crash too, before it is raised again). The alert of a run
-    that does not end 0 is sent by `alerting`, around this, once per failure: `memory` (alerting's) gets outDir."""
+    that does not end 0 is sent by `alerting`, around this, once per failure: `memory` (alerting's) gets outDir.
+    `budget`: how long it may start deletes (an engine.Budget; RUN_SECONDS from now when not given)."""
+    budget = engine.Budget(RUN_SECONDS, first=FIRST_DELETE_SECONDS) if budget is None else budget
     if memory is not None:
         memory.folder = cfg.daily_dir
     at = now()
@@ -313,6 +350,9 @@ def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, 
                 memory.ran = False      # no success: the last alert stays
             return 0
         say(f'fork-cleaner daily: ran today already ({done_today}); {why}')
+    elif hourly and stopped_early(cfg, today):
+        say(f'fork-cleaner daily: the last run today stopped early ({stopped_early(cfg, today).get("left")} left): '
+            'goes on')
     lines = []
 
     def tell(line):
@@ -321,20 +361,28 @@ def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, 
 
     crash = None
     try:
-        final = _daily(cfg, tell, facts, run, systemctl, report, at, today)
+        final = _daily(cfg, tell, facts, run, systemctl, report, at, today, budget)
     except Exception as ex:         # a bug: the status says "failed" now (not "late" 30 h later); then the journal
         crash, final = ex, 1
         tell(f'fork-cleaner daily: crashed ({type(ex).__name__}): see journalctl --user -u fork-cleaner')
-    final = _finish(cfg, say, at, lines, final)
+    final = _finish(cfg, say, at, lines, final, budget)
     if crash is not None:
         raise crash                 # its traceback goes to the journal, and the unit fails
     return final
 
 
-def _finish(cfg, say, at, lines, final):
-    """Writes the status file of a whole run, for the gardener's cleaner-daily check."""
+def _finish(cfg, say, at, lines, final, budget):
+    """Writes the status file of a whole run, for the gardener's cleaner-daily check. A run mode start that did not
+    get through its list (refused: lock busy, an old timer on; failed or crashed before or while deleting) keeps
+    what today's early stop left (`stoppedEarly`), so the next hourly start still goes on."""
     status = {'version': STATUS_VERSION, 'at': _stamp(at), 'mode': cfg.daily_mode, 'exit': final,
               'summary': lines[-1] if lines else '', 'unread': [l for l in lines if l.startswith('  ')][:40]}
+    if budget.left:
+        status['stoppedEarly'] = {'left': budget.left, 'deleted': budget.deleted}
+    elif not budget.finished and cfg.daily_mode == 'run':
+        before = stopped_early(cfg, time.strftime('%Y-%m-%d', time.gmtime(at)))
+        if before is not None:
+            status['stoppedEarly'] = before
     try:
         os.makedirs(cfg.daily_dir, mode=0o700, exist_ok=True)
         write_status(cfg, status)
@@ -348,7 +396,7 @@ def _stamp(seconds):
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(seconds))
 
 
-def _daily(cfg, say, facts, run, systemctl, report, at, today):
+def _daily(cfg, say, facts, run, systemctl, report, at, today, budget):
     mode = cfg.daily_mode
     if mode == 'run':
         try:
@@ -375,7 +423,7 @@ def _daily(cfg, say, facts, run, systemctl, report, at, today):
     codes, done = [], []
 
     lines = []
-    code = engine.execute(cfg, facts(cfg), mode == 'run', say=lines.append)
+    code = engine.execute(cfg, facts(cfg), mode == 'run', say=lines.append, budget=budget)
     codes.append(code)
     step = 'run' if mode == 'run' else 'plan'
     path = os.path.join(cfg.daily_dir, f'{step}-{today}.txt')
@@ -385,6 +433,12 @@ def _daily(cfg, say, facts, run, systemctl, report, at, today):
     except OSError as ex:
         codes.append(1)
         done.append(f'{step} exit {code} (could not write {path}: {ex.strerror})')
+    if budget.left:
+        # Work done is no failure: the next start goes on (ran_today). None done is: it only ran out of time.
+        done.append(f'stopped early ({budget.left} left for the next start, {budget.deleted} deleted)')
+        if not budget.deleted:
+            codes.append(1)
+            done.append('nothing deleted before the time ran out')
     if code == 2:
         say(f'fork-cleaner daily ({mode}): ' + '; '.join(done))
         for line in lines[-3:]:

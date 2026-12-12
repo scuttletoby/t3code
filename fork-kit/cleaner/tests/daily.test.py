@@ -92,16 +92,23 @@ class Case(fx.Case):
     def source(self, name='old-retention', pattern=OLD_PATTERN):
         return {'name': name, 'command': [self.old, 'plan'], 'pattern': pattern}
 
-    def daily(self, cfg, at=None, free=1000, hourly=False, memory=None):
-        """(exit code, lines) of one start of the timer; `free`: GB free on the disk it reads. No alert: that is
-        `alerting`, around it (class Alert)."""
+    def daily(self, cfg, at=None, free=1000, hourly=False, memory=None, budget=None):
+        """(exit code, lines) of one start of the timer; `free`: GB free on the disk it reads; `budget`: the run's
+        time budget (an engine.Budget; the real one when not given). No alert: that is `alerting`, around it (class
+        Alert)."""
         lines = []
         report = lambda cfg, say, out=None: self.c.report.report(          # noqa: E731
             cfg, say, docker=lambda: {}, host='host-1', mounts=lambda: {'/'}, out=out,
             disk_of=lambda cfg: (1 << 30, 1 << 31, os.stat(cfg.home).st_dev, 1 << 30))
         code = self.c.daily.daily(cfg, lines.append, facts=self.facts, systemctl=self.systemctl, report=report,
-                                  now=lambda: at or self.now, free=lambda path: free, hourly=hourly, memory=memory)
+                                  now=lambda: at or self.now, free=lambda path: free, hourly=hourly, memory=memory,
+                                  budget=budget)
         return code, lines
+
+    def budget(self, deletes):
+        """A time budget that runs out after `deletes` deletes have started."""
+        ticks = iter([0] + [1] * deletes)
+        return self.c.engine.Budget(10, clock=lambda: next(ticks, 10))
 
     def status(self):
         return json.loads(self.out('last.json'))
@@ -111,6 +118,11 @@ class Case(fx.Case):
 
     def today(self):
         return time.strftime('%Y-%m-%d', time.gmtime(self.now))
+
+    def at_hour(self, hour):
+        """Half past `hour` of today (UTC). Starts that must fall on one day use this, not `self.now` + some hours:
+        that is tomorrow when the tests run late in the day."""
+        return self.now // fx.DAY * fx.DAY + (hour + 0.5) * fx.HOUR
 
 
 class Daily(Case):
@@ -284,6 +296,127 @@ class Daily(Case):
         fourth = self.old_dir('job-4')
         self.assertEqual(self.daily(cfg, at=self.now + 86400, free=1000)[0], 0)
         self.assertFalse(os.path.exists(fourth))
+
+    def test_a_run_that_runs_out_of_time_stops_cleanly_and_the_next_start_goes_on(self):
+        """#1784: near the unit's time limit a run starts no new delete, writes its run file, report and status
+        (what it left), and ends 0. It is not the day's whole run: the next hourly start goes on."""
+        first, second = self.old_dir('job-1'), self.old_dir('job-2')
+        self.set_units(OFF)
+        cfg = self.daily_cfg('run', ['old-retention.timer'])
+        code, lines = self.daily(cfg, at=self.at_hour(0), hourly=True, budget=self.budget(1))
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.lexists(first))
+        self.assertTrue(os.path.isdir(second))                              # never started: whole
+        run = self.out(f'run-{self.today()}.txt')
+        self.assertIn('stopped early: the time budget (0 min) ran out; 1 delete not started', run)
+        self.assertIn('total: deleted 1 (', run)
+        self.assertIn(', left 1', run)
+        self.assertIn('freed since', self.out('report.log'))
+        self.assertEqual(self.status()['stoppedEarly'], {'left': 1, 'deleted': 1})
+        self.assertIn('stopped early (1 left for the next start, 1 deleted)', self.status()['summary'])
+        # The next hourly start goes on, though the disk is not low, and finishes the day.
+        code, lines = self.daily(cfg, at=self.at_hour(1), hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertIn('the last run today stopped early (1 left): goes on', lines[0])
+        self.assertFalse(os.path.lexists(second))
+        self.assertNotIn('stoppedEarly', self.status())
+        code, lines = self.daily(cfg, at=self.at_hour(2), hourly=True)
+        self.assertIn('nothing to do', lines[-1])
+
+    def test_a_run_out_of_time_with_nothing_deleted_fails(self):
+        """Stopping early with nothing deleted is a failure (exit 1, so it alerts): a run that only ever runs out of
+        time stays visible. It still goes on at the next start."""
+        job = self.old_dir('job-1')
+        self.set_units(OFF)
+        cfg = self.daily_cfg('run', ['old-retention.timer'])
+        code, lines = self.daily(cfg, at=self.at_hour(0), hourly=True, budget=self.budget(0))
+        self.assertEqual(code, 1, lines)
+        self.assertTrue(os.path.isdir(job))
+        self.assertIn('nothing deleted before the time ran out', lines[-1])
+        self.assertEqual(self.status()['stoppedEarly'], {'left': 1, 'deleted': 0})
+        self.assertEqual(self.daily(cfg, at=self.at_hour(1), hourly=True)[0], 0)
+        self.assertFalse(os.path.lexists(job))
+
+    def test_a_start_that_deletes_nothing_keeps_what_the_early_stop_left(self):
+        """A start after an early stop that is refused (an old timer on) or fails before deleting writes its status,
+        but keeps `stoppedEarly`: the start after it still goes on and deletes the rest today."""
+        first, second = self.old_dir('job-1'), self.old_dir('job-2')
+        self.set_units(OFF)
+        cfg = self.daily_cfg('run', ['old-retention.timer'])
+        self.assertEqual(self.daily(cfg, at=self.at_hour(0), hourly=True, budget=self.budget(1))[0], 0)
+        self.assertFalse(os.path.lexists(first))
+        self.set_units({'old-retention.timer': ['enabled', 'active']})
+        code, lines = self.daily(cfg, at=self.at_hour(1), hourly=True)
+        self.assertEqual(code, 2, lines)
+        self.assertEqual((self.status()['exit'], self.status()['stoppedEarly']), (2, {'left': 1, 'deleted': 1}))
+        self.set_units(OFF)
+        with mock.patch.object(self.c.engine, 'execute', lambda *a, **k: 1):     # fails before any delete
+            self.assertEqual(self.daily(cfg, at=self.at_hour(2), hourly=True)[0], 1)
+        self.assertEqual(self.status()['stoppedEarly'], {'left': 1, 'deleted': 1})
+        code, lines = self.daily(cfg, at=self.at_hour(3), hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.lexists(second))
+        self.assertNotIn('stoppedEarly', self.status())
+
+    def test_a_slow_plan_still_deletes_something(self):
+        """Planning counts in the budget (the unit's limit counts from its start). A run that has deleted nothing
+        when the budget runs out may still start deletes until FIRST_DELETE_SECONDS, so a slow plan deletes
+        something; after that, or once one is deleted, it starts no new one."""
+        self.set_units(OFF)
+        cfg = self.daily_cfg('run', ['old-retention.timer'])
+        for now, gone, code in ((15, 1, 0), (25, 0, 1)):
+            with self.subTest(now=now):
+                jobs = [self.old_dir('job-1'), self.old_dir('job-2')]
+                ticks = iter([0])
+                budget = self.c.engine.Budget(10, clock=lambda: next(ticks, now), first=20)
+                self.assertEqual(self.daily(cfg, budget=budget)[0], code)
+                self.assertEqual(len([j for j in jobs if not os.path.lexists(j)]), gone)
+                self.assertEqual(self.status()['stoppedEarly'], {'left': 2 - gone, 'deleted': gone})
+
+    def test_a_temp_entry_the_budget_left_comes_first_next_time(self):
+        """With more old temp entries than tmp.maxEntries, a run that stops early does not move the queue past the
+        entries it judged but did not delete: the next run starts with them."""
+        self.set_units(OFF)
+        jobs = [self.old_dir(f'job-{n}', 40 - n) for n in range(1, 5)]             # job-1 the oldest
+        cfg = self.cfg(tmp={'root': self.tmp, 'patterns': {'job-*': 7}, 'maxEntries': 2},
+                       daily={'outDir': self.path('state', 'daily'), 'mode': 'run', 'oldTimers': ['old-retention.timer']})
+        self.assertEqual(self.daily(cfg, budget=self.budget(1))[0], 0)
+        self.assertEqual([os.path.lexists(j) for j in jobs], [False, True, True, True])
+        self.assertEqual(self.daily(cfg)[0], 0)
+        self.assertEqual([os.path.lexists(j) for j in jobs], [False, False, False, True])
+
+    def test_an_old_or_missing_status_file_reads_as_before(self):
+        """A status file from before #1784 (no stoppedEarly), none, one it cannot read, or one of another day that
+        stopped early: today's run file decides, as before."""
+        self.set_units(OFF)
+        cfg = self.daily_cfg('run', ['old-retention.timer'])
+        self.assertEqual(self.daily(cfg, at=self.at_hour(0), hourly=True)[0], 0)
+        status = self.status()
+        yesterday = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.now - 86400))
+        for name, text in (('old', json.dumps({k: v for k, v in status.items() if k != 'stoppedEarly'})),
+                           ('broken', '{"version": 1, "stoppedEarly"'),
+                           ('another day', json.dumps({**status, 'at': yesterday, 'stoppedEarly': {'left': 3, 'deleted': 1}})),
+                           ('none', None)):
+            with self.subTest(status=name):
+                if text is None:
+                    os.unlink(self.path('state', 'daily', 'last.json'))
+                else:
+                    self.file(self.path('state', 'daily', 'last.json'), text)
+                job = self.old_dir('job-1')
+                code, lines = self.daily(cfg, at=self.at_hour(1), hourly=True)
+                self.assertEqual(code, 0, lines)
+                self.assertIn('nothing to do', lines[-1])
+                self.assertTrue(os.path.isdir(job))
+
+    def test_the_time_budget_stays_below_the_units_limit(self):
+        """The run's budget is set from the unit's TimeoutStartSec: the two cannot drift apart."""
+        with open(os.path.join(fx.KIT, 'systemd', 'fork-cleaner.service')) as f:
+            limits = [line.split('=', 1)[1].strip() for line in f if line.startswith('TimeoutStartSec=')]
+        self.assertEqual(limits, ['2h'])
+        self.assertEqual(self.c.daily.UNIT_TIMEOUT_SECONDS, 2 * 3600)
+        self.assertLessEqual(self.c.daily.RUN_SECONDS, self.c.daily.UNIT_TIMEOUT_SECONDS - 15 * 60)
+        self.assertLessEqual(self.c.daily.RUN_SECONDS, self.c.daily.FIRST_DELETE_SECONDS)
+        self.assertLessEqual(self.c.daily.FIRST_DELETE_SECONDS, self.c.daily.UNIT_TIMEOUT_SECONDS - 5 * 60)
 
     def test_a_failed_run_writes_its_status_and_says_why(self):
         self.old_dir('job-1')
@@ -530,10 +663,10 @@ class Alert(Case):
                 self.assertEqual(lines, ['step one', 'last line'])
 
     def hourly(self, cfg, hour, sent, free=1000, by_hand=False):
-        """(exit code, lines) of the timer's start `hour` hours from now, inside `alerting` as the command runs it;
+        """(exit code, lines) of the timer's start `at_hour(hour)`, inside `alerting` as the command runs it;
         what it sends goes to `sent`."""
         lines, memory = [], self.c.daily.Memory()
-        at = self.now // fx.DAY * fx.DAY + (hour + 0.5) * fx.HOUR         # hour 0: half past midnight of today
+        at = self.at_hour(hour)
 
         def job(tell):
             code, said = self.daily(cfg, at=at, free=free, hourly=not by_hand, memory=memory)
@@ -739,6 +872,7 @@ class Alert(Case):
         self.assertFalse(os.path.exists(state + '.sent'))            # a check never sends
 
 
+EARLY = 'test_a_run_that_runs_out_of_time_stops_cleanly_and_the_next_start_goes_on'
 MUTATIONS = {
     'daily: a failed run alerts': ('daily', '    if code != 0:\n        alert(', '    if False:\n        alert(',
                                    Alert, 'test_every_exit_but_0_alerts_with_the_last_line'),
@@ -788,8 +922,8 @@ MUTATIONS = {
                                          'test_run_mode_refuses_while_an_old_timer_is_on'),
     'daily: a running service is on': ('daily', '            elif running not in OFF_ACTIVE:', '            elif False:',
                                        Daily, 'test_run_mode_refuses_while_an_old_timer_is_on'),
-    'daily: compare mode never deletes': ('daily', "engine.execute(cfg, facts(cfg), mode == 'run', say=lines.append)",
-                                          'engine.execute(cfg, facts(cfg), True, say=lines.append)', Daily,
+    'daily: compare mode never deletes': ('daily', "engine.execute(cfg, facts(cfg), mode == 'run',",
+                                          'engine.execute(cfg, facts(cfg), True,', Daily,
                                           'test_compare_mode_plans_reports_and_compares_and_deletes_nothing'),
     'daily: trims only its own names': ('daily', r"DATED = re.compile(r'^(?:plan|run|compare)-(\d{4}-\d\d-\d\d)(?:\.\d+)?\.txt$')",
                                         r"DATED = re.compile(r'^\w+-(\d{4}-\d\d-\d\d)')", Daily,
@@ -818,6 +952,28 @@ MUTATIONS = {
                                                  'test_later_the_same_day_it_runs_again_only_on_a_low_disk'),
     'daily: a low disk runs again': ('daily', '(left is not None and left >= cfg.low_free_gb)', 'True', Daily,
                                      'test_later_the_same_day_it_runs_again_only_on_a_low_disk'),
+    'daily: the budget stops new deletes': ('engine', 'if really and budget is not None and (budget.left or budget.over()):',
+                                            'if False:', Daily, EARLY),
+    'daily: the run gets the budget': ('daily', "say=lines.append, budget=budget)", 'say=lines.append)', Daily, EARLY),
+    'daily: an early stop is not the day\'s run': ('daily', '    if stopped_early(cfg, today):\n        return None',
+                                                  '    if False:\n        return None', Daily, EARLY),
+    'daily: the status says it stopped early': ('daily', "    if budget.left:\n        status['stoppedEarly']",
+                                                "    if False:\n        status['stoppedEarly']", Daily, EARLY),
+    'daily: stopped early with nothing deleted fails': ('daily', '        if not budget.deleted:\n', '        if False:\n',
+                                                        Daily, 'test_a_run_out_of_time_with_nothing_deleted_fails'),
+    'daily: a start that deletes nothing keeps the early stop': ('daily', "    elif not budget.finished and cfg.daily_mode == 'run':",
+                                                                 "    elif False:", Daily,
+                                                                 'test_a_start_that_deletes_nothing_keeps_what_the_early_stop_left'),
+    'daily: a whole list finishes the day': ('engine', '        budget.finished = True\n', '        pass\n', Daily, EARLY),
+    'daily: a slow plan still deletes': ('engine', 'and (self.deleted > 0 or now >= self.first_end)', '', Daily,
+                                         'test_a_slow_plan_still_deletes_something'),
+    'daily: the first delete only until its end': ('engine', 'self.deleted > 0 or now >= self.first_end', 'self.deleted > 0',
+                                                   Daily, 'test_a_slow_plan_still_deletes_something'),
+    'tmp: a left delete stays first': ('rules', "            return judged[at - 1][0] if at else start\n",
+                                       "            return after\n", Daily,
+                                       'test_a_temp_entry_the_budget_left_comes_first_next_time'),
+    'daily: an early stop of another day': ('daily', "str(status.get('at', '')).startswith(today + 'T')", 'True', Daily,
+                                            'test_an_old_or_missing_status_file_reads_as_before'),
     'compare: new only has its own code': ('compare', 'else NEW_ONLY if new_only else 0', 'else 0', Compare,
                                            'test_new_only_is_a_bug_until_explained'),
     'compare: a failed source is incomplete': ('compare', 'if done.returncode != 0:', 'if False:', Compare,
