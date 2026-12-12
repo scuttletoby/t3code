@@ -911,7 +911,12 @@ stream and this read together. A file dated more than five minutes in the future
 than `max_age_hours` or above `max_mb` is refused. Both folders and the files are
 root's (or the project's), readable by the desk-link user and writable by no one
 else (the owner itself is not checked, only that no one else may write); never
-put a secret in a seed: every job of the pool reads it. **Make a seed only from
+put a secret in a seed: every job of the pool reads it. The desktop refuses a seed
+that holds a known credential file (`.netrc`, `.git-credentials`, a private ssh
+key, anything in `.ssh/` or `.gnupg/`, `.aws/credentials`, `.docker/config.json`,
+and at the seed's top `gradle.properties`, `.npmrc` or `settings.xml`: the
+script's `SECRET_*` lists) before it writes that file, as a torn seed, so tar a
+cache folder (`caches/modules-2`, `repository`), not the home that holds it. **Make a seed only from
 trusted code (the default branch), never in a job that runs pull request code:**
 every later job of the pool starts from it, so a poisoned seed reaches them all.
 
