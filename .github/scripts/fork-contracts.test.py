@@ -4514,7 +4514,7 @@ QUIET_REFUSED = {
     "the records download of one artifact": lambda jobs: result_step(jobs, "Download the fork test records")[
         "with"].__setitem__("pattern", "fork-test-records-workflows-*"),
     "RECORD_JOBS without lint": lambda jobs: result_step(jobs, RECORD_CHECK)["env"].__setitem__(
-        "RECORD_JOBS", '{"workflows": 1, "action_tests": 1, "kit_tests": 3, "kit_root_tests": 1}'),
+        "RECORD_JOBS", '{"workflows": 1, "action_tests": 1, "kit_tests": 1, "kit_root_tests": 1}'),
     "RECORD_JOBS with two kit shards": lambda jobs: result_step(jobs, RECORD_CHECK)["env"].__setitem__(
         "RECORD_JOBS", '{"workflows": 1, "action_tests": 1, "kit_tests": 2, "kit_root_tests": 1, "lint": 1}'),
     "the records check's SHA from the event alone (a release run tests another)": lambda jobs: result_step(
@@ -4740,6 +4740,10 @@ check("records: each listed test the list says another workflow or script runs i
 CHECK_STEP = result_step(fork_tests["jobs"], RECORD_CHECK)
 CHECK_SCRIPT = check_script(CHECK_STEP["run"])
 REAL_RECORD_JOBS = json.loads(CHECK_STEP["env"]["RECORD_JOBS"])
+# The legs the cases below write and hand the check as its RECORD_JOBS: the real jobs, with kit_tests in three legs.
+# The check reads each job's legs from RECORD_JOBS, so a job of several legs stays covered (a missing, stale or
+# misnamed leg) while the workflow runs each job as one (no shards).
+FIX_RECORD_JOBS = {**REAL_RECORD_JOBS, "kit_tests": 3}
 FIX_RUN, FIX_SHA = "4242", "c0ffee" + "0" * 34
 # A Python test's result as the runner reads it, the list saying "unittest" for each (#702): the lines
 # fork-ci-unittest.py wrote (`unittest`: a plan, then its counts, each test by name, then its end line: the tests the
@@ -4770,9 +4774,9 @@ PLAIN_RUN = {"root": False, "vars": [], "only": None}
 
 
 def good_records():
-    """{artifact: [call]}: every job and leg of the real RECORD_JOBS, attempt 1, each call's results as
+    """{artifact: [call]}: every job and leg of FIX_RECORD_JOBS, attempt 1, each call's results as
     [key, test, own run or None, its result, the tests it may and must skip]."""
-    assert REAL_RECORD_JOBS == {"workflows": 1, "action_tests": 1, "kit_tests": 3, "kit_root_tests": 1, "lint": 1}
+    assert REAL_RECORD_JOBS == {"workflows": 1, "action_tests": 1, "kit_tests": 1, "kit_root_tests": 1, "lint": 1}
     calls = {
         ("workflows", 0): [("part", ["!fork-kit/"], [["fork-a.test.py", "fork-a.test.py", None, PY_SKIP1, ["A.test_net"]],
                                                      ["fork-s.test.sh", "fork-s.test.sh", None, SH_OK, []]]),
@@ -4796,8 +4800,8 @@ def good_records():
             body = {"job": job, "attempt": 1, "run_id": FIX_RUN, "sha": FIX_SHA, "results": rows,
                     "owed": sorted(row[0] for row in rows)}
             if kind == "part":
-                body.update(name=f"part-{index + 1}of{REAL_RECORD_JOBS[job]}-{'_'.join(what)}",
-                            call={"parts": what, "shard": f"{index + 1}/{REAL_RECORD_JOBS[job]}"}, all=every)
+                body.update(name=f"part-{index + 1}of{FIX_RECORD_JOBS[job]}-{'_'.join(what)}",
+                            call={"parts": what, "shard": f"{index + 1}/{FIX_RECORD_JOBS[job]}"}, all=every)
             else:
                 body.update(name=f"run-{what}", call={"run": what}, all=None)
             records.append(body)
@@ -4827,7 +4831,7 @@ def run_check(artifacts, attempt=1, tweak=None, sha=FIX_SHA, tooling="all", resu
         if tweak:
             tweak(folder)
         env = {"PATH": os.environ["PATH"], "RECORDS": str(folder), "RUN_ID": FIX_RUN, "RUN_ATTEMPT": str(attempt),
-               "SHA": sha, "RECORD_JOBS": CHECK_STEP["env"]["RECORD_JOBS"], "TOOLING": tooling,
+               "SHA": sha, "RECORD_JOBS": json.dumps(FIX_RECORD_JOBS), "TOOLING": tooling,
                "RESULTS": json.dumps(results or {}),
                "GITHUB_STEP_SUMMARY": str(pathlib.Path(tmp) / "summary")}
         done = subprocess.run(["python3", "-I", "-"], input=CHECK_SCRIPT, env=env, capture_output=True, text=True,
