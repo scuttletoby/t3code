@@ -2357,7 +2357,8 @@ MUTATIONS = {
         'checks/review-tiers', "    return review.counts(post) and not review.is_bot(post)",
         "    return not review.is_bot(post)", 'ReviewTiers.test_override_waiver_and_exemptions_settle_a_pull_request'),
     'review-tiers: the root is fetched before the rules are read': (
-        'checks/review-tiers', "        done, why = refresh(root, fetch_timeout)", "        done, why = False, ''",
+        'checks/review-tiers', "        done, why, locks = refresh(root, fetch_timeout)",
+        "        done, why, locks = False, '', []",
         'ReviewTiers.test_the_rules_are_fetched_before_they_are_read'),
     'review-tiers: a failed fetch judges nothing': (
         'checks/review-tiers', "        if done is None:   #", "        if False:   #",
