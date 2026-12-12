@@ -78,8 +78,10 @@ class Install(fx.FakeHost):
         self.assertEqual(code, 0, err)
         self.assertIn('systemctl --user enable --now turn-end-guard-watchdog.timer', out)
         with open(self.path(UNITS[0])) as f:
-            self.assertIn('ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/turn-end-guard/current/bin/'
-                          'turn-end-guard watchdog', f.read())
+            unit = f.read()
+        self.assertIn('ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/turn-end-guard/current/bin/'
+                      'turn-end-guard watchdog', unit)
+        self.assertIn('SyslogIdentifier=turn-end-guard-watchdog\n', unit, 'a run\'s lines are found under load')
         self.assertTrue(os.path.isfile(self.path(UNITS[1])))
         self.assertEqual(self.run_main('self-check')[0], 0)
         self.assertEqual(self.install('--no-settings')[0], 0)
