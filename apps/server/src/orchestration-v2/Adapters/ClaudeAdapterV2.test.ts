@@ -9147,6 +9147,52 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
+  it.effect.each(["mcp", "remote"] as const)(
+    "gives a task delegated from a linked environment the subagent cache TTL (%s)",
+    (origin) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          environment: { CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: "5m" },
+        });
+        const base = makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-delegated-cache-ttl"),
+          text: "Add a subtract function.",
+          attachments: [],
+        });
+        yield* harness.runtime.startTurn({
+          ...base,
+          appThread: {
+            ...base.appThread,
+            // MCP-launched root threads carry `delegatedFrom: null` at runtime.
+            delegatedFrom:
+              origin === "mcp"
+                ? (null as unknown as undefined)
+                : {
+                    environmentId: EnvironmentId.make("environment-claude-cache-ttl-parent"),
+                    threadId: ThreadId.make("thread-claude-cache-ttl-parent"),
+                    title: "Parent",
+                  },
+          },
+        });
+        assert.equal(
+          harness.getOpenedOptions()?.env?.CLAUDE_CODE_PROMPT_CACHE_TTL,
+          origin === "remote" ? "5m" : undefined,
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect.each(["root", "mcp", "subagent", "remote"] as const)(
     "asks Claude for suggestions only on threads a person drives (%s)",
     (lineage) =>
