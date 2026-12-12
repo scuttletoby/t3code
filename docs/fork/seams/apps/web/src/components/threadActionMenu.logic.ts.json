@@ -1,5 +1,5 @@
 {
-  "why": "The thread menu gets \"Hand off now\" (handoff, HO5): one optional state field the menu's callers fill, and the item spread into the list; the item, its rules and its menu id (cast, so the menu id type is upstream's) are in fork/handoff/handoffMenu.ts. The thread menu gets the MCP profile entry (MCP profile design PR 3): the thread's effective profile and, for a client that may change settings, the owner's pick or clear. One more menu id type, one optional state field the menu's callers fill, and the entry spread into the list before Copy; the entry and its rules are in fork/mcpProfile/threadMcpProfile.logic.ts. The thread menu gets Role (calm sidebar, #878 CAL4): one more menu id type, one optional state field the callers fill, and the entry spread in before Copy; the entry and its rules are in fork/calmSidebar/threadRoleMenu.logic.ts.",
+  "why": "The thread menu gets \"Hand off now\" (handoff, HO5): one optional state field the menu's callers fill, and the item spread into the list; the item, its rules and its menu id (cast, so the menu id type is upstream's) are in fork/handoff/handoffMenu.ts. The thread menu gets the MCP profile entry (MCP profile design PR 3): the thread's effective profile and, for a client that may change settings, the owner's pick or clear. One more menu id type, one optional state field the menu's callers fill, and the entry spread into the list before Copy; the entry and its rules are in fork/mcpProfile/threadMcpProfile.logic.ts. The thread menu gets Role (calm sidebar, #878 CAL4): one more menu id type, one optional state field the callers fill, and the entry spread in before Copy; the entry and its rules are in fork/calmSidebar/threadRoleMenu.logic.ts. The thread menu gets \"Account rule\" (account order, fork issue 881): one more menu id type, one optional state field the callers fill, and the entry spread in before Copy; the entry and its rules are in fork/accountRule/threadAccountRuleMenu.logic.ts.",
   "added": [
     "import * as ForkRoleMenu from \"./fork/calmSidebar/threadRoleMenu.logic\"; // Fork (calm sidebar)",
     "| ForkRoleMenu.ThreadRoleMenuId // Fork (calm sidebar)",
@@ -11,15 +11,10 @@
     "import * as ForkMcpMenu from \"./fork/mcpProfile/threadMcpProfile.logic\"; // Fork (MCP profile)",
     "| ForkMcpMenu.McpProfileMenuId // Fork (MCP profile)",
     "readonly forkMcpProfile?: ForkMcpMenu.McpProfileMenuState | undefined; // Fork (MCP profile)",
-    "...ForkMcpMenu.mcpProfileMenuItems(state.forkMcpProfile), // Fork (MCP profile)"
-  ],
-  "announced": {
-    "since": "2026-11-30",
-    "added": [
-      "import * as ForkAccountRuleMenu from \"./fork/accountRule/threadAccountRuleMenu.logic\"; // Fork (account order)",
-      "| ForkAccountRuleMenu.AccountRuleMenuId // Fork (account order)",
-      "readonly forkAccountRule?: ForkAccountRuleMenu.AccountRuleMenuState | undefined; // Fork (account order)",
-      "...ForkAccountRuleMenu.accountRuleMenuItems(state.forkAccountRule), // Fork (account order)"
-    ]
-  }
+    "...ForkMcpMenu.mcpProfileMenuItems(state.forkMcpProfile), // Fork (MCP profile)",
+    "import * as ForkAccountRuleMenu from \"./fork/accountRule/threadAccountRuleMenu.logic\"; // Fork (account order)",
+    "| ForkAccountRuleMenu.AccountRuleMenuId // Fork (account order)",
+    "readonly forkAccountRule?: ForkAccountRuleMenu.AccountRuleMenuState | undefined; // Fork (account order)",
+    "...ForkAccountRuleMenu.accountRuleMenuItems(state.forkAccountRule), // Fork (account order)"
+  ]
 }
