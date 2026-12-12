@@ -210,8 +210,8 @@ class Contract(unittest.TestCase):
         cmd = codex.command(BIN, 'actions-disable-guard', 'PreToolUse', 10, python=sys.executable)
         denied = subprocess.run(['/bin/sh', '-c', cmd], input=json.dumps(bash('gh workflow disable ci.yml')),
                                 capture_output=True, text=True, timeout=15)
-        self.assertEqual(denied.returncode, 0, denied.stderr)
-        self.assertEqual(json.loads(denied.stdout)['hookSpecificOutput']['permissionDecision'], 'deny')
+        self.assertEqual((denied.returncode, denied.stdout), (2, ''), denied.stderr)
+        self.assertIn('disable', denied.stderr)
         allowed = subprocess.run(['/bin/sh', '-c', cmd], input=json.dumps(bash('echo ok')),
                                  capture_output=True, text=True, timeout=15)
         self.assertEqual((allowed.returncode, allowed.stdout.strip()), (0, ''), allowed.stderr)
@@ -273,14 +273,34 @@ class Contract(unittest.TestCase):
                     setup(work, hook)
                     cmd = codex.command(str(work), hook, 'PreToolUse', 1, python=sys.executable)
                     r = subprocess.run(['/bin/sh', '-c', cmd], input=event, capture_output=True, text=True, timeout=10)
-                    if hook in wiring.CLOSED:
-                        denied_json = (r.returncode == 0 and r.stdout.strip()
-                                       and json.loads(r.stdout)['hookSpecificOutput']['permissionDecision'] == 'deny')
-                        denied_exit2 = (r.returncode == 2 and bool(r.stderr.strip()))
-                        self.assertTrue(denied_json or denied_exit2, (r.returncode, r.stdout, r.stderr))
+                    if hook in wiring.CLOSED:   # one reason line on stderr, exit 2 (Codex blocks on it)
+                        self.assertEqual(r.returncode, 2, (r.stdout, r.stderr))
+                        self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
                     else:
                         self.assertNotEqual(r.returncode, 2)
                         self.assertFalse(r.stdout.strip(), r.stdout)
+
+        # Codex starts a hook through the session shell: a startup file that prints (here the file BASH_ENV names)
+        # puts text before stdout, so a JSON deny would read as an allow. A refusal is exit 2 + stderr instead.
+        noisy = self.tmp / 'noisy-bash-env'
+        noisy.write_text('echo welcome\n')
+        bash = lambda cmd: json.dumps({'hook_event_name': 'PreToolUse', 'tool_name': 'Bash',
+                                       'tool_input': {'command': cmd}, 'cwd': str(self.tmp)})
+        for kind, hook, setup, payload in (
+            ('guard refuses', 'actions-disable-guard', lambda d: None, bash('gh workflow disable ci.yml')),
+            ('guard crashes', 'actions-disable-guard',
+             lambda d: (d / 'actions-disable-guard').write_text('import sys; sys.exit(3)\n'), event),
+            ('open guard refuses', 'capacity-pipe-guard', lambda d: None, bash('t3-capacity 2048 | tail -1')),
+        ):
+            with self.subTest(startup_prints=kind):
+                work = write_stand_ins(self.tmp / f'noisy-{kind.replace(" ", "-")}', self.machine, hooks=[hook])
+                setup(work)
+                cmd = codex.command(str(work), hook, 'PreToolUse', 5, python=sys.executable)
+                r = subprocess.run(['bash', '-c', cmd], input=payload, capture_output=True, text=True, timeout=15,
+                                   env={**os.environ, 'BASH_ENV': str(noisy)})
+                self.assertEqual(r.stdout, 'welcome\n')
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertTrue(r.stderr.strip())
 
         # CLI argument validation
         buf = io.StringIO()

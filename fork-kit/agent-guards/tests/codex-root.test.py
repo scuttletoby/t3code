@@ -49,7 +49,8 @@ class ManagedCodexContract(unittest.TestCase):
         self.assertIsNotNone(cli, 'pinned codex CLI must be installed on PATH')
         ver = subprocess.run([cli, '--version'], capture_output=True, text=True, timeout=15)
         self.assertEqual(ver.returncode, 0, ver.stderr)
-        self.assertIn('0.172.', ver.stdout)
+        # The CLI CI installs (fork-tests.yml) must be one codex.TESTED_VERSIONS lists: the one list self-check uses.
+        self.assertIn(ver.stdout.split()[-1], codex.TESTED_VERSIONS, ver.stdout)
 
         for path in (codex.REQUIREMENTS, '/etc/agent-guards', wiring.DROP_IN):
             self.assertFalse(os.path.lexists(path), f'{path} already exists: refusing to modify a configured host')

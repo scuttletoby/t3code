@@ -13,6 +13,9 @@ from pathlib import Path
 from agent_guards import wiring
 
 REQUIREMENTS = '/etc/codex/requirements.toml'
+# The Codex CLI versions whose hook contract CI proved: the one list. codex-root.test.py fails unless the CLI CI
+# installs (fork-tests.yml) is one of them, and self-check reports any other installed version.
+TESTED_VERSIONS = ('0.172.0',)
 ADAPTER = 'agent-guards-codex'
 MARKER = '# agent-guards generated policy sha256: '
 POSIX_SHELLS = frozenset({'sh', 'dash', 'bash', 'zsh', 'ash', 'ksh', 'mksh'})
@@ -42,6 +45,63 @@ def launch_shell_problems(shells, sh_bin='/bin/sh'):
             problems.append(f'Codex launch shell: {label} ({shell}) is not a supported POSIX shell '
                             f'({", ".join(sorted(POSIX_SHELLS))}); Codex runs hooks via $SHELL -lc and '
                             'treats outer shell errors as non-blocking')
+    return problems
+
+
+STARTUP_PROBE = 'agent-guards-hook-start-probe'
+STARTUP_FILES = 'the file BASH_ENV or ENV names, ~/.zshenv (or $ZDOTDIR/.zshenv), ~/.bash_profile, ~/.profile'
+
+
+def as_user(name, home, shell):
+    """The command prefix that runs a probe as `name` with a clean login-like environment when this process is root
+    and `name` is not (a user's own files must never run as root); () when it already runs as that user."""
+    if os.geteuid() != 0 or name == 'root':
+        return ()
+    return ('runuser', '-u', name, '--', 'env', '-i', f'HOME={home}', f'USER={name}', f'LOGNAME={name}',
+            f'SHELL={shell}', 'PATH=/usr/local/bin:/usr/bin:/bin')
+
+
+def startup_problems(shells, prefix=()):
+    """Start a probe the way Codex 0.172 starts a hook (`<shell> -c`, and `<shell> -lc` when a turn has no session
+    shell) and return (problems, notes). A startup file that exits or fails stops every hook before it runs; Codex
+    then allows the tool call with no message, so that is a problem. One that only prints is a note: refusals still
+    hold (exit 2), other hooks' JSON replies may be lost."""
+    problems, notes = [], []
+    for label, shell in shells:
+        for flag in ('-c', '-lc'):
+            try:
+                r = _run_subprocess([*prefix, shell, flag, f'printf %s {STARTUP_PROBE}'], '', 15)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                problems.append(f'Codex hook start: {label} ({shell} {flag}) could not run a probe ({e}); Codex '
+                                'then runs no guard and allows the tool call')
+                continue
+            if r.returncode or STARTUP_PROBE not in r.stdout:
+                problems.append(f'Codex hook start: {label} ({shell} {flag}) stops before the command runs (exit '
+                                f'{r.returncode}, no probe output): a shell startup file ({STARTUP_FILES}) exits or '
+                                'fails, so Codex runs no guard and allows every tool call without a message')
+            elif r.stdout != STARTUP_PROBE:
+                notes.append(f'Codex hook start: {label} ({shell} {flag}) prints text from a startup file '
+                             f'({STARTUP_FILES}) before each hook: refusals still hold, but SessionStart, '
+                             'UserPromptSubmit and Stop replies may be lost')
+    return problems, notes
+
+
+def version_problems(bins, prefix=()):
+    """A problem for each Codex CLI in `bins` whose `--version` is not in TESTED_VERSIONS (or cannot be read)."""
+    problems = []
+    for path in bins:
+        try:
+            r = _run_subprocess([*prefix, path, '--version'], '', 15)
+            m = re.search(r'\b(\d+\.\d+\.\d+)\b', r.stdout) if not r.returncode else None
+            found = m.group(1) if m else None
+            why = f'exit {r.returncode}' if r.returncode else 'no version in its output'
+        except (OSError, subprocess.TimeoutExpired) as e:
+            found, why = None, str(e)
+        if found not in TESTED_VERSIONS:
+            problems.append(f'Codex version: {path} is {found or f"unreadable ({why})"}, but the guards\' hook '
+                            f'contract was proved only for {", ".join(TESTED_VERSIONS)}: a newer Codex can rename '
+                            'tools or change the hook format, and then no guard runs (pin a tested version, or '
+                            'prove the new one in CI and add it to codex.TESTED_VERSIONS)')
     return problems
 
 # The guards Codex runs, with the matchers and timeouts of Claude Code's own entries (wiring.ENTRIES): one list, so
@@ -91,9 +151,11 @@ def command(bin_dir, hook, event, timeout, python='/usr/bin/python3'):
     if hook in wiring.CLOSED:
         # Codex runs command hooks through $SHELL -lc. Delegate to /bin/sh so the
         # missing/empty/error handling works under any login shell.
+        # The adapter's own exit 2 (a refusal, reason on stderr) passes through unchanged; any other failure refuses.
         script = (
-            f'a=$1; shift; [ -r "$a" ] && [ -s "$a" ] && {py} -IBS "$a" "$@" '
-            '|| { printf "%s\\n" "$1: Codex guard adapter failed. The tool call was refused." >&2; exit 2; }'
+            f'a=$1; shift; if [ -r "$a" ] && [ -s "$a" ]; then {py} -IBS "$a" "$@"; s=$?; '
+            '[ "$s" -eq 0 ] || [ "$s" -eq 2 ] && exit "$s"; fi; '
+            'printf "%s\\n" "$1: Codex guard adapter failed. The tool call was refused." >&2; exit 2'
         )
         return shlex.join(['/bin/sh', '-c', script, '_', adapter, hook, event, str(timeout)])
     # Open guards must exit 1 (not Python's ENOENT exit 2, which Codex treats as a PreToolUse block) if missing.
@@ -224,10 +286,29 @@ def main(bin_dir, argv):
         out = run_hook(Path(bin_dir), hook, event, timeout, json.load(sys.stdin))
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         reason = f'{hook}: Codex guard failed ({exc}).'
-        if hook not in wiring.CLOSED:
-            print(reason, file=sys.stderr)
-            return 1
-        out = deny(reason)
+        print(reason, file=sys.stderr)
+        return 2 if hook in wiring.CLOSED else 1    # a closed guard refuses (exit 2, see below); an open one lets go
+    reason = refusal(event, out)
+    if reason is not None:
+        # Exit 2 with the reason on stderr, never a JSON deny on stdout: Codex runs the hook through the session
+        # shell, whose startup files (BASH_ENV, ~/.zshenv, ~/.profile) may print first, and Codex 0.172 reads exit 0
+        # with stdout that is not JSON as an allow. On exit 2 with stderr it blocks whatever stdout holds.
+        print(reason, file=sys.stderr)
+        return 2
     if out:
         print(json.dumps(out))
     return 0
+
+
+def refusal(event, out):
+    """The reason when out refuses a PreToolUse call (a deny, or the older decision: block), else None."""
+    if event != 'PreToolUse' or not isinstance(out, dict):
+        return None
+    spec = out.get('hookSpecificOutput')
+    if isinstance(spec, dict) and spec.get('permissionDecision') == 'deny':
+        reason = spec.get('permissionDecisionReason')
+    elif out.get('decision') == 'block':
+        reason = out.get('reason')
+    else:
+        return None
+    return reason.strip() if isinstance(reason, str) and reason.strip() else 'A guard refused the tool call.'

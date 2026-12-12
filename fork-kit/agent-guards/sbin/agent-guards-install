@@ -203,7 +203,8 @@ class AgentGuardsInstaller(kit_install.Installer):
             # and while already-running sessions drain after `--no-settings`.
             if self.write_file(codex.REQUIREMENTS, codex.requirements_text(f'{self.VERSIONS}/{a.sha}/bin')):
                 self.say(f'wrote {codex.REQUIREMENTS}: managed hooks enabled for new Codex sessions')
-            for problem in codex.launch_shell_problems(self.interactive_shells(), sh_bin=self.SH_BIN):
+            shell_problems = codex.launch_shell_problems(self.interactive_shells(), sh_bin=self.SH_BIN)
+            for problem in shell_problems + self.hook_start_problems(shell_problems):
                 self.say(f'warning: {problem}')
             self.say('managed settings env: ' + (' '.join(f'{k}={v}' for k, v in env.items()) or 'none'))
         else:
@@ -252,17 +253,34 @@ class AgentGuardsInstaller(kit_install.Installer):
     HAND_WIRED = ETC + '/hand-wired-seen.json'   # when a settings file the kit did not write last named a hook
     CLAUDE_PATHS = ('/claude/versions/', '/@anthropic-ai/claude-code')   # in a Claude Code program's real path
 
-    def interactive_shells(self):
-        """(label, shell) for interactive user login shells on the host."""
+    def interactive_users(self):
+        """(name, home, shell) for users with an interactive login shell on the host."""
         if self.HOMES is not None:
             return []
+        return [(e.pw_name, e.pw_dir, e.pw_shell) for e in pwd.getpwall()
+                if e.pw_shell and os.path.basename(e.pw_shell) not in codex.NON_INTERACTIVE_SHELLS]
+
+    def interactive_shells(self):
+        """(label, shell) for interactive user login shells on the host."""
+        return [(f'user {name} login shell', shell) for name, _home, shell in self.interactive_users()]
+
+    def hook_start_problems(self, shell_problems):
+        """Each user's shell startup files that stop a hook before it runs (probed as that user, never as root),
+        and Codex CLIs of a version CI did not prove: warnings, the files and programs are the users' own."""
+        if self.HOMES is not None:      # tests: no host users or programs
+            return []
         out = []
-        for entry in pwd.getpwall():
-            shell = entry.pw_shell
-            if not shell or os.path.basename(shell) in codex.NON_INTERACTIVE_SHELLS:
+        for name, home, shell in self.interactive_users():
+            label = f'user {name} login shell'
+            if any(f'{label} ({shell})' in p for p in shell_problems):
                 continue
-            out.append((f'user {entry.pw_name} login shell', shell))
-        return out
+            prefix = codex.as_user(name, home, shell)
+            out += codex.startup_problems([(label, shell)], prefix=prefix)[0]
+            out += codex.version_problems([p for p in (os.path.join(home, '.local', 'bin', 'codex'),
+                                                       os.path.join(home, '.npm-global', 'bin', 'codex'))
+                                           if os.path.isfile(p)], prefix=prefix)
+        system = [p for p in (self.p('/usr/local/bin/codex'), self.p('/usr/bin/codex')) if os.path.isfile(p)]
+        return out + codex.version_problems(system)
 
     def homes(self):
         return self.HOMES if self.HOMES is not None else sorted({e.pw_dir for e in pwd.getpwall() if e.pw_dir})
