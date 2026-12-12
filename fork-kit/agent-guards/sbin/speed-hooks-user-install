@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""speed-hooks-user-install: the kit's three speed hooks for one user on macOS or Windows, without root
+(fork-kit/agent-guards/README.md, "Install on macOS and Windows").
+
+  speed-hooks-user-install [--uninstall] [--file SETTINGS ...]
+
+Copies poll-loop-guard, read-size-guard and batch-nudge with the two modules they read to
+~/.local/share/fork-kit/agent-guards, so a moved or switched checkout changes nothing for them, then puts their
+entries in the user's Claude Code settings (--file once per settings folder; default: claude-settings' own) through
+the claude-settings kit (backup first, whole file or old file). Other hooks in the file stay. Run again: updates the
+files, and writes the settings only when an entry is missing or different.
+--uninstall takes the entries out and leaves the files: a session that is already running still calls them.
+Linux has the managed install (agent-guards-install). Exit 0 done, 2 an error.
+"""
+import os, sys, tempfile
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+
+sys.dont_write_bytecode = True   # nothing written into the checkout
+KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(KIT, 'lib'))
+from agent_guards import wiring  # noqa: E402
+
+HOOKS = ('poll-loop-guard', 'read-size-guard', 'batch-nudge')
+# not %LOCALAPPDATA%: Windows gives the Microsoft Store Python a private copy of AppData that no other program sees
+HOME_DIR = ('.local', 'share', 'fork-kit', 'agent-guards')
+FILES = [(f'bin/{h}', os.path.join(KIT, 'bin', h)) for h in HOOKS] + [
+    (f'lib/agent_guards/{m}', os.path.join(KIT, 'lib', 'agent_guards', m)) for m in ('__init__.py', 'config.py')] + [
+    ('common/machine_file.py', os.path.join(os.path.dirname(KIT), 'common', 'machine_file.py'))]
+# Python answers a script that is not there with exit 2, which Claude Code reads as "refuse": every Bash call and
+# every Read would stop. So the entry checks for the file itself and fails open.
+RUN = ("import os, sys; p = sys.argv[1]; os.path.isfile(p) or sys.exit(p + ' is missing: hook skipped'); "
+       "sys.argv = [p]; exec(compile(open(p, 'rb').read(), p, 'exec'), {'__name__': '__main__', '__file__': p})")
+
+
+def claude_settings():
+    path = os.path.join(os.path.dirname(KIT), 'claude-settings', 'bin', 'claude-settings')
+    loader = SourceFileLoader('claude_settings', path)
+    module = module_from_spec(spec_from_loader('claude_settings', loader))
+    loader.exec_module(module)
+    return module
+
+
+cs = claude_settings()
+
+
+def copy_files(dest):
+    for name, source in FILES:
+        with open(source, 'rb') as f:
+            data = f.read()
+        target = os.path.join(dest, *name.split('/'))
+        try:
+            with open(target, 'rb') as f:
+                if f.read() == data:
+                    continue
+        except FileNotFoundError:
+            pass
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), suffix='.tmp')
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write(data)
+            os.replace(tmp, target)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+
+
+def handler(hook, dest, timeout):
+    """One hook's settings entry: the program and its arguments, no shell, so it is the same on each OS."""
+    python = getattr(sys, '_base_executable', None) or sys.executable   # not a virtual environment's: that may go
+    return {'type': 'command', 'command': python, 'timeout': timeout,
+            # utf8: Claude Code sends UTF-8, Windows' Python reads the ANSI code page
+            'args': ['-IB', '-X', 'utf8', '-c', RUN, os.path.join(dest, 'bin', hook)]}
+
+
+def ours(h):
+    args = h.get('args') if isinstance(h, dict) else None
+    last = args[-1] if isinstance(args, list) and args else None
+    return isinstance(last, str) and last.replace('\\', '/').endswith(
+        tuple('/'.join(('', *HOME_DIR, 'bin', h)) for h in HOOKS))
+
+
+def wanted(current, dest, install=True):
+    """The "hooks" of a settings file with this kit's entries put in anew (or taken out), all others kept."""
+    hooks = current.get('hooks', {})
+    if not isinstance(hooks, dict) or not all(isinstance(v, list) for v in hooks.values()):
+        raise cs.Refused('"hooks" is not an object of lists; left as it is')
+    out = {}
+    for event, entries in hooks.items():
+        kept = []
+        for e in entries:
+            hs = e.get('hooks') if isinstance(e, dict) else None
+            if isinstance(hs, list) and any(map(ours, hs)):
+                e = dict(e, hooks=[h for h in hs if not ours(h)])
+                if not e['hooks']:
+                    continue
+            kept.append(e)
+        if kept != entries:
+            out[event] = kept
+    if install:
+        for event, matcher, items in wiring.ENTRIES:
+            for hook, timeout in items:
+                if hook in HOOKS:
+                    entries = out.setdefault(event, list(hooks.get(event, [])))
+                    entries.append({'matcher': matcher, 'hooks': [handler(hook, dest, timeout)]})
+    return {'hooks': out} if out else {}
+
+
+def run(files, home, install=True, out=sys.stdout, err=sys.stderr):
+    dest, code = os.path.join(home, *HOME_DIR), 0
+    if install:
+        try:
+            copy_files(dest)   # before the settings: an entry never names a file that is not there
+        except OSError as e:
+            print(f'speed-hooks-user-install: cannot write {dest}: {e}', file=err)
+            return 2
+    for path in files:
+        try:
+            cs.apply_file(path, lambda current: wanted(current, dest, install), out)
+        except (cs.Refused, OSError) as e:
+            print(f'speed-hooks-user-install: {path}: {e}', file=err)
+            code = 2
+    if not code:
+        print(f'New Claude Code sessions {"use" if install else "no longer use"} the hooks in {dest}', file=out)
+    return code
+
+
+def main(argv):
+    files, install, rest = [], True, list(argv)
+    while rest:
+        flag = rest.pop(0)
+        if flag == '--uninstall':
+            install = False
+        elif flag == '--file' and rest:
+            files.append(rest.pop(0))
+        else:
+            print(__doc__.strip(), file=sys.stdout if flag in ('-h', '--help') else sys.stderr)
+            return 0 if flag in ('-h', '--help') else 2
+    if sys.platform not in ('darwin', 'win32'):
+        print('speed-hooks-user-install: macOS and Windows only; Linux has the managed install '
+              '(fork-kit/agent-guards/README.md, "Install")', file=sys.stderr)
+        return 2
+    if sys.platform == 'darwin' and os.geteuid() == 0:
+        print('speed-hooks-user-install: run it as the user whose sessions get the hooks, without sudo',
+              file=sys.stderr)
+        return 2
+    return run(files or [cs.default_file()], os.path.expanduser('~'), install)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
