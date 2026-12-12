@@ -102,7 +102,7 @@ jobs:
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
       # submodule foreach`, which fails on them, sparse checkout or not. The repository is public,
       # so no token is used. Every job of fork-follow.yml and fork-release.yml checks out with this
-      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_checks_ran.
+      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_ci_result's fork-checks steps.
       - name: Checkout
         shell: bash
         env:
@@ -188,7 +188,7 @@ jobs:
     # A called workflow's job may not ask for more than its caller grants, even a job that is
     # skipped: fork-tests.yml's fleet_watch asks for actions: write (it cancels a run stuck waiting
     # for the fleet; never in a release run, which is GitHub-hosted). Its changes and
-    # fork_checks_ran jobs ask for pull-requests: read (a head run's pull request lookup; a
+    # fork_ci_result jobs ask for pull-requests: read (a head run's pull request lookup; a
     # release run never makes it). fork-tests.yml's own top-level permissions keep its other
     # jobs at contents: read.
     permissions:
@@ -209,7 +209,7 @@ jobs:
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
       # submodule foreach`, which fails on them, sparse checkout or not. The repository is public,
       # so no token is used. Every job of fork-follow.yml and fork-release.yml checks out with this
-      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_checks_ran.
+      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_ci_result's fork-checks steps.
       - name: Checkout
         shell: bash
         env:
@@ -571,7 +571,7 @@ jobs:
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
       # submodule foreach`, which fails on them, sparse checkout or not. The repository is public,
       # so no token is used. Every job of fork-follow.yml and fork-release.yml checks out with this
-      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_checks_ran.
+      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_ci_result's fork-checks steps.
       - name: Checkout
         shell: bash
         env:
@@ -793,7 +793,7 @@ jobs:
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
       # submodule foreach`, which fails on them, sparse checkout or not. The repository is public,
       # so no token is used. Every job of fork-follow.yml and fork-release.yml checks out with this
-      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_checks_ran.
+      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_ci_result's fork-checks steps.
       - name: Checkout
         shell: bash
         env:
