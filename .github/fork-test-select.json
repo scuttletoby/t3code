@@ -22,7 +22,6 @@
     ".github/scripts/fork-fleet-walls.test.py",
     ".github/scripts/fork-fleet-walls-contract.test.py",
     ".github/scripts/fork-fleet-walls-wsl2.test.py",
-    ".github/scripts/fork-gate-trust-docs.test.py",
     ".github/scripts/fork-git-retry.test.py",
     ".github/scripts/fork-head-gate-workflow.test.py",
     ".github/scripts/fork-follow.test.sh",
@@ -1207,11 +1206,6 @@
       "test": ".github/scripts/fork-fleet-walls-wsl2.test.py",
       "reads": [".github/**"],
       "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the action_tests job checks out)"
-    },
-    {
-      "test": ".github/scripts/fork-gate-trust-docs.test.py",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
     },
     {
       "test": ".github/scripts/fork-head-gate-workflow.test.py",
