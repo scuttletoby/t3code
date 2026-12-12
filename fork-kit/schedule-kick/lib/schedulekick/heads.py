@@ -13,6 +13,11 @@ ran is enough here) needs nothing. One without:
 3. else one workflow_dispatch on its branch with inputs ref=<the head's commit> and head=true (the workflow's head
    run: it tests the run's own commit, where its checks land), at most maxPerPass a pass, the pull requests updated
    last first. The head is recorded as sent before the call, so it is sent once.
+4. the run cap (#1858) comes last: before the first dispatch of a pass, one runs-list call counts the runs the
+   repository started (every workflow, every event) in the last 10 minutes and the last hour. A pass dispatches
+   only while both stay under the entry's caps (maxRunsPer10Minutes, maxRunsPerHour); the other due heads are held
+   for a later pass (nothing recorded), so a burst of heads without a run (Actions turned back on after a block)
+   cannot start a burst of runs. A failed count is an error about the whole entry: nothing is sent, it waits.
 
 A sent head whose run does not show within LOST_MINUTES is reported once ("lost", also through the alert channel)
 and not sent again: something else is wrong (a dispatch GitHub took and dropped, or a pass stopped between
@@ -45,6 +50,11 @@ PER_PASS = 3
 MAX_PER_PASS = 20
 MARK_DAYS = 7                   # a sent, lost or refused mark outlives its head's absence from a snapshot this long
 HEAD_TRIES = 3                  # a 422 about one commit (not PERMANENT, not ENTRY_WIDE): tries before it is refused
+# The run cap (#1858): a pass dispatches only while the repository has started fewer runs than these, counted over
+# every workflow and event (GitHub blocked the whole fork's Actions for its compute, not one workflow's).
+RUNS_PER_10_MINUTES = 5
+RUNS_PER_HOUR = 40
+MAX_RUNS = 100                  # the most one runs-list page holds (github.LIST_LIMIT): a larger cap could not be read
 # The dispatch refusals that cannot change for that commit: its workflow file has no `head` input, or no
 # workflow_dispatch. Any other refusal (a 422 "Cannot trigger a 'workflow_dispatch' on a disabled workflow" while
 # the workflow is switched off, #517) waits and tries again.
@@ -163,6 +173,19 @@ def head_only(e):
     return e.status == 422 and not e.rate_limited and not any(p.search(str(e)) for p in ENTRY_WIDE)
 
 
+def run_room(entry, api, now, parse_time):
+    """(room, last 10 minutes, last hour): how many more runs the entry's run cap lets this pass start, from one
+    runs-list call of the repository (every workflow, every event) for the last hour."""
+    count, created = api.runs_created(entry.repo, now - datetime.timedelta(hours=1))
+    since, recent = now - datetime.timedelta(minutes=10), 0
+    for text in created:
+        when = parse_time(text)
+        if when is None:
+            raise ApiError(f'runs of {entry.repo}: a created time that is not a time: {str(text)[:40]!r}')
+        recent += when >= since
+    return min(entry.runs_per_10 - recent, entry.runs_per_hour - count), recent, count
+
+
 def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, save=lambda: None,
               limited=lambda e: None, alert=lambda text: None, budget_low=lambda: False):
     """(result, message) for one heads entry; state['heads'][key] updated in place. save() writes the state (called
@@ -194,6 +217,7 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
     b['sent'] = {k: v for k, v in b['sent'].items()
                  if k in current or (parse_time(v.get('at')) or keep_after) > keep_after}
     sent, lost, waiting, errors, tried, entry_error = [], [], 0, [], 0, False
+    cap, held = None, 0         # the run cap's [room, last 10 minutes, last hour], read once the first head is due
     for h in heads:
         if h.has_run:
             b['seen'].pop(h.sha, None)
@@ -224,6 +248,20 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
             if now - first < entry.grace or tried >= entry.per_pass or budget_low():
                 waiting += 1
                 continue
+        if cap is None:
+            try:
+                cap = list(run_room(entry, api, now, parse_time))
+            except ApiError as e:
+                entry_error = True
+                fail(state, entry.key, now, str(e), backoff, most)
+                errors.append(f'run count: {e}')
+                if e.rate_limited:
+                    limited(e)
+                break
+        if cap[0] <= 0:
+            held += 1
+            continue
+        cap[0] -= 1
         tried += 1
         b['sent'][h.sha] = {'at': iso(now), 'branch': h.branch, 'result': 'dispatched'}
         save()
@@ -270,6 +308,9 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
         parts.append('workflow_dispatch sent for ' + ', '.join(sent))
     if waiting:
         parts.append(f'{waiting} without a run waiting (grace or {entry.per_pass} a pass)')
+    if held:
+        parts.append(f'{held} without a run held by the run cap ({cap[1]} runs in the last 10 minutes, at most '
+                     f'{entry.runs_per_10}; {cap[2]} in the last hour, at most {entry.runs_per_hour})')
     if lost:
         parts.append('ALERT: dispatched but no run after '
                      f'{LOST_MINUTES} minutes (not sent again): ' + ', '.join(lost))

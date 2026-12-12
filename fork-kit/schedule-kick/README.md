@@ -175,6 +175,15 @@ seen for `graceMinutes` (0 to 60, default 10) it gets **one** `workflow_dispatch
 `ref` (the head's commit) and `head` (`true`); at most `maxPerPass` (1 to 20, default 3) attempts a tick (refused
 ones count too), the pull requests updated last first.
 
+**Run cap** (#1858): before the first dispatch of a tick, one runs-list call counts the runs the repository started
+in the last hour, of every workflow and every event (GitHub blocks a whole repository's Actions for its compute, not
+one workflow's). A tick dispatches only while fewer than `maxRunsPer10Minutes` (1 to 100, default 5) were created in
+the last 10 minutes and fewer than `maxRunsPerHour` (1 to 100, default 40) in the last hour, its own dispatches
+included. The other due heads are held for a later tick (nothing is recorded for them), so a burst of heads without a
+run, as after Actions is turned back on, cannot start a burst of runs. A count that fails is an error about the whole
+entry: nothing is sent and the entry waits, as for any error. The count includes runs this tool did not start (pull
+request pushes, schedules), so on a busy hour heads wait for a quiet one.
+
 Every head gets a **run**, not a **result**: a head with a run in any state counts as done, so a run cancelled by
 hand, lost with its runner or stuck queued is never dispatched again here (the fleet's watch and sweep and
 `fork-ci-rerun` deal with those), and a head run whose pull request also has no fork-checks run (both events dropped
@@ -204,8 +213,10 @@ the tick. With `ghAs` the App needs Actions write and read access to pull reques
 | More check suites on a commit than read (50), none a run | not sent (cannot tell), with a note                                                                                                 |
 | API error                                                | that entry waits (5 minutes, doubling, at most an hour); a rate limit, or a low REST or GraphQL budget (each counted apart), pauses |
 | A 422 about one commit                                   | that head waits on its own (5, then 10 minutes), refused after 3; the heads after it go on                                          |
+| Run cap reached (#1858)                                  | due heads held for a later tick, nothing recorded; a failed count waits like an API error                                           |
 
-Budget: one GraphQL call a tick per entry (a few points of the 5,000 an hour) plus at most `maxPerPass` dispatches.
+Budget: one GraphQL call a tick per entry (a few points of the 5,000 an hour), one runs-list call in a tick with a
+head due, plus at most `maxPerPass` dispatches.
 
 ## Keep-on: turn workflows back on
 

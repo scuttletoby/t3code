@@ -151,6 +151,42 @@ class Heads(unittest.TestCase):
         self.tick(NOW + datetime.timedelta(minutes=15))
         self.assertEqual(len(self.sent()), 5)
 
+    def test_the_run_cap_holds_due_heads_while_the_repository_started_enough_runs(self):
+        # caps 5 a 10 minutes and 40 an hour (the defaults), counted over every workflow of the repository
+        self.api.answer = answer(prs=[pr(n, f'{n:040x}') for n in range(1, 6)])
+        self.tick(NOW)
+        t = NOW + datetime.timedelta(minutes=10)
+        for minutes in (1, 2, 3, 4):
+            self.api.add_run(REPO, 'fork-checks.yml', github.iso(t - datetime.timedelta(minutes=minutes)), 'push')
+        self.api.github_now = t
+        code, out = self.tick(t)
+        self.assertEqual((code, [s[0] for s in self.sent()]), (0, ['feature-1']), out)    # 4 runs in 10 minutes
+        self.assertIn('4 without a run held by the run cap (4 runs in the last 10 minutes, at most 5', out)
+        t += datetime.timedelta(minutes=15)
+        self.api.github_now = t
+        self.tick(t)                                                        # 5 in the hour: maxPerPass is the limit
+        self.assertEqual([s[0] for s in self.sent()], ['feature-1', 'feature-2', 'feature-3', 'feature-4'])
+        for _ in range(32):
+            self.api.add_run(REPO, 'fork-checks.yml', github.iso(t - datetime.timedelta(minutes=30)), 'push')
+        t += datetime.timedelta(minutes=5)
+        self.tick(t)                                                        # 40 in the hour: #5 is held
+        self.assertEqual(len(self.sent()), 4)
+        self.tick(t + datetime.timedelta(minutes=60))
+        self.assertEqual(self.sent()[-1][0], 'feature-5')
+        self.assertEqual(len([c for c in self.api.calls if c[0] == 'count']), 4)    # one a pass with a head due
+
+    def test_a_failed_run_count_sends_nothing_and_the_entry_waits(self):
+        self.api.answer = answer(prs=[pr(7, A)])
+        self.tick(NOW)
+        self.api.fail['count'] = github.ApiError('GET runs: HTTP 502', status=502)
+        code, out = self.tick(NOW + datetime.timedelta(minutes=10))
+        self.assertEqual((code, self.sent(), self.status()['result']), (1, [], 'error'), out)
+        del self.api.fail['count']
+        self.tick(NOW + datetime.timedelta(minutes=12))
+        self.assertEqual(self.sent(), [])                                   # waits 5 minutes, as for any error
+        self.tick(NOW + datetime.timedelta(minutes=16))
+        self.assertEqual(self.sent(), [('feature-7', A)])
+
     def test_one_graphql_call_a_pass_whatever_the_number_of_heads(self):
         self.api.answer = answer(prs=[pr(n, f'{n:040x}') for n in range(1, 40)])
         self.tick(NOW)
@@ -432,7 +468,9 @@ class Config(unittest.TestCase):
 
     def test_heads_and_keep_on_alone_are_a_config(self):
         cfg = self.load(heads=[{'repo': REPO, 'workflow': WF}], keepOn=[{'repo': REPO, 'workflows': [WF]}])
-        self.assertEqual((cfg.entries, cfg.heads[0].per_pass, cfg.heads[0].grace), ([], 3, datetime.timedelta(minutes=10)))
+        h = cfg.heads[0]
+        self.assertEqual((cfg.entries, h.per_pass, h.grace, h.runs_per_10, h.runs_per_hour),
+                         ([], 3, datetime.timedelta(minutes=10), 5, 40))
         self.assertEqual(cfg.keep_on[0].workflows, [WF])
 
     def test_bad_heads_and_keep_on_are_refused(self):
@@ -441,6 +479,8 @@ class Config(unittest.TestCase):
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'inputs': {}}]}, "unknown key 'inputs'"),
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'maxPerPass': 0}]}, 'maxPerPass'),
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'graceMinutes': True}]}, 'graceMinutes'),
+                ({'heads': [{'repo': REPO, 'workflow': WF, 'maxRunsPer10Minutes': 0}]}, 'maxRunsPer10Minutes'),
+                ({'heads': [{'repo': REPO, 'workflow': WF, 'maxRunsPerHour': 101}]}, 'maxRunsPerHour'),
                 ({'heads': [{'repo': REPO, 'workflow': WF}] * 2}, 'listed twice'),
                 ({'heads': [{'repo': 'nope', 'workflow': WF}]}, 'OWNER/NAME'),
                 ({'keepOn': [{'repo': REPO, 'workflows': []}]}, 'workflows must be a list'),
