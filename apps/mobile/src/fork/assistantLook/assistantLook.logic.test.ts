@@ -18,6 +18,7 @@ import type { ThreadFeedRow } from "../../features/threads/pending-thread-feed";
 import {
   ASSISTANT_CHAT_VIEW_KEY,
   bubbleContentWidth,
+  cardBesideFace,
   isModuleNotFound,
   loadOrFallback,
   OFF_LOOK,
@@ -104,6 +105,57 @@ describe("the on look", () => {
 
   it("leaves every other row alone, the assistant's own replies included", () => {
     expect(sentAsReply({ item: replyRow, index: 1 }, rowPropsFor())).toBeUndefined();
+  });
+});
+
+// Which rows are cards the assistant shows, drawn in its column beside the face (as on the web)?
+describe("the cards the assistant shows", () => {
+  const createdAt = "2026-11-29T10:00:00.000Z";
+  // The rule reads only a row's type, and a request's status and where it is answered.
+  const row = (fields: Record<string, unknown>) =>
+    ({ id: `row-${String(fields.type)}`, createdAt, runId: null, ...fields }) as ThreadFeedRow;
+  const STATUS = {
+    secret_request: "secretStatus",
+    link_request: "linkStatus",
+    feedback_request: "feedbackStatus",
+  } as const;
+  const request = (
+    type: keyof typeof STATUS,
+    status: string,
+    visibility: "local" | "inherited" = "local",
+  ) => {
+    const item = { type, [STATUS[type]]: status };
+    return row({ type: "activity-group", activities: [{ projectedItem: { item, visibility } }] });
+  };
+  const cardProps = (look = ON) => ({ ...rowPropsFor(look), contentWidth: 400 });
+
+  it.each([
+    ["a visual", true, row({ type: "html-render" })],
+    ["an MCP app", true, row({ type: "mcp-app" })],
+    ["an open secret card", true, request("secret_request", "pending")],
+    ["an open link card", true, request("link_request", "pending")],
+    ["an open feedback card", true, request("feedback_request", "pending")],
+    ["a settled secret card", false, request("secret_request", "declined")],
+    ["a settled link card", false, request("link_request", "declined")],
+    [
+      "a card answered in another thread",
+      false,
+      request("feedback_request", "pending", "inherited"),
+    ],
+    ["an assistant reply", false, replyRow],
+  ] as const)("%s: beside the face is %s", (_name, beside, item) => {
+    const drawn = cardBesideFace({ item, index: 2 }, cardProps());
+    expect(drawn !== undefined).toBe(beside);
+    expect(cardBesideFace({ item, index: 2 }, cardProps(OFF_LOOK))).toBeUndefined();
+  });
+
+  it("is drawn by upstream's own row with the off look, at the column's width", () => {
+    const visual = { item: row({ type: "html-render" }), index: 2 };
+    const [info, props] = cardBesideFace(visual, cardProps())!;
+    expect(info).toBe(visual);
+    expect(props.forkAssistantLook).toBe(OFF_LOOK);
+    expect(props.contentWidth).toBe(400 - 30 - 10);
+    expect(props.markdownContentWidth).toBe(360);
   });
 });
 
