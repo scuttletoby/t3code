@@ -350,6 +350,8 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
     status, warnings, failed = {}, [], False
     shaky = []      # (targets, message) of each list call that failed with a passing fault this pass
     paused = waiting_until(state.get('pauseUntil'), now)
+    if paused is None:
+        state.pop('pauseHard', None)    # that pause is over: a low-budget one begun by this pass is not hard
     hard = paused is not None and state.get('pauseHard') is True   # a rate-limit refusal: no call until it ends
     paused_before, low_left = paused, None
     outbox = []     # alert-channel messages: sent after every entry's enables, so a hanging command cannot stall them
@@ -627,8 +629,8 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
                 if e.rate_limited:
                     limited(e)
         remaining = getattr(api, 'remaining', None)
-        if remaining is not None and remaining < min_remaining:
-            pause(state, now, epoch(getattr(api, 'reset', None)))     # never shortens a hard one
+        if remaining is not None and remaining < min_remaining and not hard:     # a hard pause keeps its own end
+            pause(state, now, epoch(getattr(api, 'reset', None)))
             paused = waiting_until(state.get('pauseUntil'), now)
             low_left = remaining if low_left is None else min(low_left, remaining)
     # the passes with a passing list fault within SHAKY_WINDOW; a time ahead of now (a clock set back) is kept: an

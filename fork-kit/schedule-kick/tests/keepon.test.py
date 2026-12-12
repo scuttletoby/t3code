@@ -315,6 +315,24 @@ class KeepOn(unittest.TestCase):
         self.keep_on()
         with open(os.path.join(self.folder, 'keep-on.json')) as f:
             self.assertEqual(json.load(f)['pauseUntil'], github.iso(NOW + datetime.timedelta(seconds=600)))
+        state = {'pauseUntil': github.iso(NOW + datetime.timedelta(seconds=600))}
+        kick.pause(state, NOW, NOW + datetime.timedelta(seconds=60))    # nor does the pause itself, whoever asks
+        self.assertEqual(state['pauseUntil'], github.iso(NOW + datetime.timedelta(seconds=600)))
+
+    def test_a_hard_pause_that_ends_on_a_low_budget_is_not_hard_again(self):
+        # retry-after 60 s with a reset in 30 min: the pause is 60 s; the low-budget one after it goes on calling
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually', 'fork-follow': 'active'})}
+        self.api.fail['enable'] = github.ApiError('HTTP 403 rate limit', rate_limited=True, retry_after=60, status=403)
+        self.api.remaining, self.api.reset = 50, (NOW + datetime.timedelta(minutes=30)).timestamp()
+        self.keep_on()
+        with open(os.path.join(self.folder, 'keep-on.json')) as f:
+            self.assertEqual(json.load(f)['pauseUntil'], github.iso(NOW + datetime.timedelta(seconds=60)))
+        del self.api.fail['enable']
+        self.keep_on(NOW + datetime.timedelta(seconds=90))      # over: turned on, and a low-budget pause begins
+        self.assertEqual(len(self.enables()), 2)
+        self.api.workflow_rows[REPO][0]['state'] = 'disabled_manually'
+        self.keep_on(NOW + datetime.timedelta(seconds=180))     # in that pause: still calls and turns it on
+        self.assertEqual(len(self.enables()), 3)
 
     def test_a_refused_config_leaves_no_old_ok_status(self):
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
@@ -1372,6 +1390,12 @@ class RedCheck(unittest.TestCase):
             'switch: another policy is an error': (
                 'keepon', "if said.startswith('GitHub now has'):", 'if False:',
                 'ActionsSwitch.test_turning_it_on_sends_the_allowed_actions_back_and_reads_them_again'),
+            'a hard pause ends': (
+                'keepon', "        state.pop('pauseHard', None)    # that pause is over", '        pass  #',
+                'KeepOn.test_a_hard_pause_that_ends_on_a_low_budget_is_not_hard_again'),
+            'a low budget never stretches a hard pause': (
+                'keepon', 'remaining < min_remaining and not hard:', 'remaining < min_remaining:',
+                'KeepOn.test_a_hard_pause_that_ends_on_a_low_budget_is_not_hard_again'),
             'a low budget is told': ('keepon', 'if paused_before is None and not hard:', 'if False:',
                                      'Heard.test_a_low_budget_is_told_once_and_keep_on_goes_on'),
             'a low budget goes on': ('keepon', "hard = paused is not None and state.get('pauseHard') is True",
