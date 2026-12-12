@@ -259,7 +259,7 @@ abc1234 and nobody works on it (waiting on it: ...; run 1 of 2)"). Off without a
   once in the log and kept in `stateDir/fix-red.json`; `slot-filler status` prints it ("fix-red: PR #41 red on
   abc1234: 2 fix-red runs on red heads already (...); not queued again: look at it by hand").
 - **Told past `maxRuns`:** a PR whose CI check still fails after `maxRuns` fix-red runs is also told to the parent the
-  writer would have had, in one message in the run that sees it ([Told once](#told-once)).
+  writer would have had, in one message per red head in the run that sees it ([Told once](#told-once)).
 - **Ours, no longer red:** a queued fix-red item (not yet started) whose PR head went green, moved on, or whose PR
   closed or merged is moved to `fixRed.cancelledDir` (default `cancelled/` next to the queue folder, as
   catch-up-rebase) and logged. The moved file gets `"cancelled": {"by": "slot-filler", "why", "at"}`: that mark
@@ -463,24 +463,25 @@ and every machine is then asked as before.
 
 A machine is idle on a run when it has a free agent slot, its capacity check passes, at least one account
 (`defaults.account`, or `claudeAgent`) passes the usage rules there, and no ready queue or backlog item fits it (a
-ready item that waits only for an account's usage does not count as idle; nor do writer items when only lens or
-other slots are free). An item that is queued but not ready (its `readyWhen` is not met yet, or its start is
-stopped) is work too: no alarm for the machines it may run on. After `idleAlarm.passes` (3) idle runs in a row, the
-filler sends the parent one message through `POST /api/fork/delegate/notify`: "[slot filler] slots idle: `<machine>`
-`<free>/<max>` agents (`<free>/<max>` writers) free since T; ...; queue+backlog empty for those machines." When a
-repeating backlog item only waits for its gap or its last run, the message says so instead ("nothing else ready for
-those machines (repeats waiting below)") and lists them last ("Repeats waiting: backlog/<id>.json repeats every N
-min, next after T."). The message is at most 1500 chars, in the order a person acts on it: the idle machines and
-what to do first, then the stopped markers on other machines ("N stopped (a person looks): ..."; each one named is
-whole, the rest are counted: `slot-filler status` lists them all), then the waiting repeats, which are cut first.
-Room is kept for the first repeat, so "below" is said only when one is shown whole; when even that does not fit, the
-message says "N repeating items wait, cut here: the slot filler log names them" instead. It sends one alarm per idle
-streak of a machine (a busy run, or full slots, ends the streak and restarts the count), and two alarms are at least
-`idleAlarm.everyMinutes` (15) apart. Every alarm is logged, delivered or not ("idle alarm NOT delivered (...)": a T3
-without the notify route, or no slot to wake the parent); one that nobody got is tried again after `everyMinutes`.
-`"idleAlarm": {"enabled": false}` turns it off. The state is in `stateDir/idle.json`. `idleAlarm.to` (a list of
-thread ids, default: the config's `parentThreadId`) names who gets it; one that is settled by hand or gone is
-skipped ("idle alarm NOT sent to X: ...").
+ready item that waits only for an account's usage does not count as idle; nor do writer items when only lens or other
+slots are free). An item that is queued but not ready (its `readyWhen` is not met yet, or its start is stopped) is work
+too, as a ready one of its kind is: no alarm for the machines it may run on. An item that can never start is no work:
+its PR closed without a merge, or merged while it waits for CI, or its pinned head moved. Its parent is told ([Told
+once](#told-once)). After `idleAlarm.passes` (3) idle runs in a row, the filler sends the parent one message through
+`POST /api/fork/delegate/notify`: "[slot filler] slots idle: `<machine>` `<free>/<max>` agents (`<free>/<max>` writers)
+free since T; ...; queue+backlog empty for those machines." When a repeating backlog item only waits for its gap or its
+last run, the message says so instead ("nothing else ready for those machines (repeats waiting below)") and lists them
+last ("Repeats waiting: backlog/<id>.json repeats every N min, next after T."). The message is at most 1500 chars, in
+the order a person acts on it: the idle machines and what to do first, then the stopped markers on other machines ("N
+stopped (a person looks): ..."; each one named is whole, the rest are counted: `slot-filler status` lists them all),
+then the waiting repeats, which are cut first. Room is kept for the first repeat, so "below" is said only when one is
+shown whole; when even that does not fit, the message says "N repeating items wait, cut here: the slot filler log names
+them" instead. It sends one alarm per idle streak of a machine (a busy run, or full slots, ends the streak and restarts
+the count), and two alarms are at least `idleAlarm.everyMinutes` (15) apart. Every alarm is logged, delivered or not
+("idle alarm NOT delivered (...)": a T3 without the notify route, or no slot to wake the parent); one that nobody got
+is tried again after `everyMinutes`. `"idleAlarm": {"enabled": false}` turns it off. The state is in
+`stateDir/idle.json`. `idleAlarm.to` (a list of thread ids, default: the config's `parentThreadId`) names who gets it;
+one that is settled by hand or gone is skipped ("idle alarm NOT sent to X: ...").
 
 `slot-filler status` (read only) prints each machine's live agents and writers from T3, its free slots, the
 queue, backlog and in-flight counts, and an `idle:` line per idle machine (free slots, since when, the runs counted,
@@ -488,11 +489,12 @@ the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
 
 ### Told once
 
-Two things only a person can clear are sent to the parent in the run that sees them, one message each: a new stopped
-marker (a start whose retry was refused `bad_request`, [below](#the-state-question)), to its item's parent, and a PR
-past `fixRed.maxRuns`. When that parent is settled or gone, the config's `parentThreadId` gets it. The request ids T3
-took are in `stateDir/told.json`, so a message is never sent again; one T3 did not take is logged once ("NOT delivered
-to ...") and tried again each run.
+Three things the filler cannot clear itself are sent to the parent in the run that sees them, one message each: a new
+stopped marker (a start whose retry was refused `bad_request`, [below](#the-state-question)), to its item's parent; a
+PR past `fixRed.maxRuns`, once per red head; and an item that can never start (see [Idle alarm](#idle-alarm)), to its
+parent, unless autostep queued it and is on (its next sweep cancels it). The item stays queued. When that parent is
+settled or gone, the config's `parentThreadId` gets it. The request ids T3 took are in `stateDir/told.json`, so a
+message is never sent again; one T3 did not take is logged once ("NOT delivered to ...") and tried again each run.
 
 ## Config
 
@@ -897,8 +899,9 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   `inlinePreamble` or `serverOnlyPaths` works as before, except that an inlined brief naming a file under the home,
   queue or state folder is refused on a linked machine (it could not read it there). An in-flight marker left by
   an older filler (no `prompt`) is checked as a new start before it is asked again.
-- **PR closed:** `pr-green` and `pr-merged` items wait with a log line ("closed without a merge"). Delete them
-  by hand.
+- **PR closed:** `pr-green` and `pr-merged` items wait with a log line ("closed without a merge"). Their
+  parent is told once and they do not hold back the idle alarm. Delete them by hand. One whose PR is opened again
+  waits (and counts as work) as before.
 - **Items of another repository (`repo`):** an old item, record or marker without `repo` is the config's
   repository, so it reads, matches and is placed exactly as before; old fix-red ids, `fix-red.json` keys and
   autostep state are unchanged. A repository gh cannot read holds only its items (each logged once, kept) and stops
@@ -938,15 +941,17 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **Backlog item killed half-way:** its marker records where it came from (`from`, and `keep` for a repeating
   item). The next run asks again with the same request id and only finishes the move, so a one-off never starts
   twice; a repeating item's run id `<id>.r<n>` is fixed until that run's record is written.
-- **Idle alarm runs again or stops half-way:** the time of an alarm is written to `idle.json` before the message
-  is sent, with `told` on each machine it names, so a stop never sends a second one for that streak (a stop before
-  the send loses that one alarm). Its request id is the streak's start (`idle-alarm:<time>`), so a retry is the same
-  message. An `idle.json` without `told` (from before) sends one more alarm for a streak that still lasts.
-  `idle.json` is written only when it changes (the count stops at `passes`), so long idle runs write nothing.
+- **Idle alarm runs again or stops half-way:** the time of an alarm is written to `idle.json` before the message is
+  sent, with `told` on each machine it names, so a stop never sends a second one for that streak (a stop before the
+  send loses that one alarm). Its request id is made from the machines it names and the start of their streaks, so a
+  retry that names the same ones is the same message, and one that names another machine is a new one. An `idle.json`
+  without `told` (from before) sends one more alarm for a streak that still lasts. `idle.json` is written only when it
+  changes (the count stops at `passes`), so long idle runs write nothing.
 - **Told once, runs again or stops half-way:** `told.json` is written after T3 took the message. A stop in between
-  sends it again with the same request id, which T3 takes as one message within 30 minutes. A missing or broken
-  `told.json` (also the first run of this version) tells each stopped marker and each PR past `maxRuns` once more.
-  Its ids are never removed (one short line each).
+  sends it again with the same request id, which T3 takes as one message within the same half hour of the clock (a
+  retry after :00 or :30 is sent twice). A missing or broken `told.json` (also the first run of this version) tells
+  each stopped marker, each red PR past `maxRuns` and each item that can never start once more. Its ids are never
+  removed (one short line each).
 - **Recovery starts even if caps are now full:** the route's own slot gate still refuses it.
 - **Fix-red, runs again:** the item's id is one per PR head, and the run count is read from `started/`
   (`fix-red-<n>-*`), so a run with nothing new writes nothing; `fix-red.json` is written only when its list

@@ -44,10 +44,11 @@ Each run (one at a time: a flock; a second run exits at once):
     again for that head;
  7. counts idle machines: free agent slots that no ready queue or backlog item fits, while a usage meter would
     let an account start there. An item that waits (readyWhen, a stopped marker) is work too: no alarm for the
-    machines it may run on. After idleAlarm.passes such runs in a row (3) it sends each parent of idleAlarm.to
-    (default: the config's parentThreadId; a settled or gone one is skipped) ONE message
-    (POST /api/fork/delegate/notify) per idle streak, two alarms at least idleAlarm.everyMinutes (15) apart;
- 8. tells the parent once, in the run that sees it, about each new stopped marker and each PR past fixRed.maxRuns.
+    machines it may run on, unless it can never start (its PR closed, or its head moved). After idleAlarm.passes such
+    runs in a row (3) it sends each parent of idleAlarm.to (default: the config's parentThreadId; a settled
+    or gone one is skipped) ONE message (POST /api/fork/delegate/notify) per idle streak, two alarms at least idleAlarm.everyMinutes (15) apart;
+ 8. tells the parent once, in the run that sees it, about each new stopped marker, each red head of a PR past
+    fixRed.maxRuns and each item that can never start.
 `slot-filler status` prints the live counts from T3, the queue, backlog and in-flight starts, and an `idle` line.
 `slot-filler add FILE` (or `-`, `--backlog`, `--check`) checks one item with the same rules at once and writes it into
 the queue (never over a file), so a bad field is refused when the item is added, not later at a start.
@@ -1801,13 +1802,46 @@ class Filler:
             hint = '' if pr == f'PR #{n}' else f'; can gh\'s token here read {repo}?'
             return f'{pr} unreadable ({str(e)[:120]}){hint}'
 
+    def dead(self, it):
+        """True when a not ready item waits for what cannot come any more: its PR is closed (or merged, when it waits
+        for CI), or its head moved. A PR that cannot be read is not known to be dead."""
+        waits, mark = [(it['readyWhen'], self.item_repo(it))], it.get('autostep')
+        if isinstance(mark, dict) and isinstance(mark.get('pr'), int):
+            waits.append((dict(mark, type='autostep'), self.mark_repo(it)))
+        for rw, repo in waits:
+            if rw['type'] == 'none':
+                continue
+            try:
+                p = self.pr(rw['pr'], repo)
+            except Exception:  # noqa: BLE001 - GitHub down: nothing is known
+                continue
+            if p['state'] == 'CLOSED' or rw['type'] != 'pr-merged' and (
+                    p['state'] != 'OPEN' or rw.get('head') and rw['head'] != p['head']):
+                return True
+        return False
+
+    def tell_dead(self, it, why, path):
+        """One message per item that can never start, to its parent. Not for an autostep item while autostep is on:
+        its next sweep cancels it."""
+        if it.get('autostep') and self.autostep_cfg()[0]:
+            return
+        rw = it['readyWhen']
+        # Without the reason: a PR whose head moves again, or closes later, is no news for this item.
+        self.tell(f'dead:{it["id"]}:{rw.get("pr", 0)}:{str(rw.get("head") or "any")[:7]}', self.parent_of(it),
+                  f'[slot filler] {it["id"]} can not start any more: {why}. Delete {path}, or queue it again with '
+                  'another readyWhen.')
+
+    def mark_repo(self, it):
+        """The repository of an autostep item's pull request."""
+        return self.item_repo(it) if it.get('repo') else (self.autostep_cfg()[0] or {}).get('repository')
+
     def still_wanted(self, mark, it):
         """None when an autostep item's pull request is still open, not a draft, hands-off or moved from the item's
         head, read now (the sweep that queued it can be minutes old); else why it does not start (the next sweep
         cancels it). The item's own `repo` when it has one (autostep writes it, and it holds when autostep is off
         later), else autostep's repository, as the sweep read it."""
         n = mark['pr']
-        repo = self.item_repo(it) if it.get('repo') else (self.autostep_cfg()[0] or {}).get('repository')
+        repo = self.mark_repo(it)
         try:
             p = self.pr(n, repo)
         except Exception as e:  # noqa: BLE001 - GitHub down: never start on an unknown state
@@ -2131,8 +2165,8 @@ class Filler:
                     parents = {w[4][0] for w in ws}    # as the writer's: fixRed's own, else the waiters' shared one
                     own = fr if fr.get('parentThreadId') else {
                         'parentThreadId': parents.pop() if len(parents) == 1 else None}
-                    self.tell(f'fix-red-max:{repo.replace("/", ".", 1) + "-" if other else ""}{n}:{len(runs)}',
-                              self.parent_of(own),
+                    self.tell(f'fix-red-max:{repo.replace("/", ".", 1) + "-" if other else ""}{n}:'
+                              f'{len(runs)}:{head[:7]}', self.parent_of(own),
                               f'[slot filler] {pr}: {check} failed on {head[:7]} after {len(runs)} fix-red runs (the '
                               'most, fixRed.maxRuns), so no other is queued. Look at it by hand.')
                 continue
@@ -4418,10 +4452,9 @@ class Filler:
 
     def fill(self, items, counts, pinned, full, wanted):
         """Starts the ready items, highest priority first, on the first allowed machine with room. `wanted` gets,
-        per machine, the kinds of the ready items that could run there, and 'waiting' for one that is not ready
-        yet (the idle alarm reads it). Returns the
-        items that did not start because a machine backs off for them (or refused them just now): [(item, the
-        first such machine)], so the queue pass can keep that slot from the backlog."""
+        per machine, the kinds of the items that could run there, ready or still waiting (the idle alarm reads
+        it). Returns the items that did not start because a machine backs off for them (or refused them just now):
+        [(item, the first such machine)], so the queue pass can keep that slot from the backlog."""
         items.sort(key=lambda x: (-x[0]['priority'], x[1], x[0]['id']))
         backing = []
         machines = set(self.cfg['machines'])
@@ -4429,7 +4462,7 @@ class Filler:
         def waits(it):      # queued but not ready: work for each machine it may run on, so no idle alarm there
             for name in it.get('machines') or machines:
                 if self.takes(name, it['kind']):
-                    wanted.setdefault(name, set()).add('waiting')
+                    wanted.setdefault(name, set()).add(it['kind'])
         for it, _, key, src, keep in items:
             if machines <= full | set(self.offline):
                 break
@@ -4451,7 +4484,10 @@ class Filler:
             why = self.ready(it)
             if why:
                 self.note(key, f'waiting {it["id"]}: {why}')
-                waits(it)
+                if self.dead(it):
+                    self.tell_dead(it, why, src or os.path.join(self.q, it['id'] + '.json'))
+                else:
+                    waits(it)
                 continue
             allowed = it.get('machines') or list(self.cfg['machines'])
             for name in allowed:
@@ -4776,8 +4812,10 @@ class Filler:
                              f'{"item waits" if one else "items wait"}, cut here: the slot filler log names '
                              f'{"it" if one else "them"})')[:NOTIFY_MAX]
             st['lastAlarmAt'], st['lastAlarm'] = now.timestamp(), iso(now)
-            since = [parse_time(idle[n]['since']) or now for n in ripe]
-            rid = f'idle-alarm:{int(min(since).timestamp())}'    # the streak's: a retry is the same message
+            # Named by its machines and their streaks: a retry is the same message only while it names the same ones
+            # (T3 may have taken the first try, so under its id a machine idle since then would never be told).
+            streaks = json.dumps([[n, idle[n]['since']] for n in sorted(ripe)])
+            rid = f'idle-alarm:{hashlib.sha256(streaks.encode()).hexdigest()[:16]}'
             for n in ripe:
                 idle[n]['told'] = True
             write_json(self.idle_path, st)                  # first: a stop after it never sends a second one

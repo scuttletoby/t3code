@@ -2538,7 +2538,7 @@ class IdleAlarm(Base):
         self.assertEqual(len(self.w.api.notified), 1)
         parent, rid, text = self.w.api.notified[0]
         self.assertEqual(parent, 'thread-orch')
-        self.assertEqual(rid, f'idle-alarm:{int(NOW.timestamp())}')    # the streak's start, not the alarm's time
+        self.assertRegex(rid, r'^idle-alarm:[0-9a-f]{16}$')
         self.assertIn('slots idle: local 3/3 agents (2/2 writers) free since 2026-11-21T12:00:00Z', text)
         self.assertIn('queue+backlog empty for those machines', text)
         self.assertNotIn('north', text)
@@ -2546,7 +2546,8 @@ class IdleAlarm(Base):
         self.assertEqual(len(self.w.api.notified), 1)
         self.busy_run(43)
         self.runs(3, start=44)                              # a new streak: one more, with its own request id
-        self.assertEqual([n[1] for n in self.w.api.notified[1:]], [f'idle-alarm:{int(NOW.timestamp()) + 44 * 60}'])
+        self.assertEqual(len(self.w.api.notified), 2)
+        self.assertNotEqual(self.w.api.notified[1][1], rid)
         self.busy_run(47)
         self.runs(4, start=48)                              # another one at once: 15 minutes between two alarms
         self.assertEqual(len(self.w.api.notified), 2)
@@ -2578,6 +2579,84 @@ class IdleAlarm(Base):
         self.runs(3, start=5)
         self.assertEqual(len(self.w.api.notified), 1)
         self.assertIn('slots idle: local', self.w.api.notified[0][2])
+
+    def test_an_item_that_can_never_start_does_not_silence_the_alarm_in_600_runs(self):
+        closed = dict(green(), state='CLOSED')
+        self.cfg['usage']['maxAgeMinutes'] = 10000
+        for name, ready, pr, why, alarms in (
+                ('merged-closed', {'type': 'pr-merged', 'pr': 7}, closed, 'PR #7 is closed without a merge', 1),
+                ('green-closed', {'type': 'pr-green', 'pr': 7}, closed, 'PR #7 is closed', 1),
+                ('green-merged', {'type': 'pr-green', 'pr': 7}, dict(green(), state='MERGED'), 'PR #7 is merged', 1),
+                ('head-moved', {'type': 'pr-green', 'pr': 7, 'head': HEAD}, green(HEAD2),
+                 'PR #7 head moved from a1b2c3d to bbbbbbb', 1),
+                ('still-red', {'type': 'pr-green', 'pr': 7}, red(), None, 0)):      # a rerun may turn it green
+            with self.subTest(name):
+                shutil.rmtree(self.state, True)
+                self.w.api.notified.clear()
+                self.w.prs[7] = pr
+                path = self.item(name, readyWhen=ready)
+                self.runs(600)
+                texts = [t for _, _, t in self.w.api.notified]
+                self.assertEqual(len([t for t in texts if 'slots idle: local' in t]), alarms)
+                self.assertEqual([t for t in texts if 'slots idle' not in t], [
+                    f'[slot filler] {name} can not start any more: {why}. Delete {path}, or queue it again with '
+                    'another readyWhen.'] if why else [])
+                self.assertTrue(os.path.exists(path))
+                os.remove(path)
+
+    def test_a_dead_item_is_told_once_to_its_parent_and_is_work_again_when_its_pr_reopens(self):
+        self.w.api.own = {'thread-reviews': []}
+        self.w.prs[7] = green(HEAD2)
+        self.item('w1', parentThreadId='thread-reviews', readyWhen={'type': 'pr-green', 'pr': 7, 'head': HEAD})
+        self.runs(1)
+        self.w.prs[7] = green(HEAD3)                        # moved again, then closed: no news
+        self.runs(1, start=1)
+        self.w.prs[7] = dict(green(HEAD3), state='CLOSED')
+        self.runs(1, start=2)
+        self.assertEqual([n[:2] for n in self.w.api.notified if n[1].startswith('dead:')],
+                         [('thread-reviews', 'dead:w1:7:a1b2c3d')])
+        self.assertEqual(len(self.w.api.notified), 2)       # and the idle alarm
+        self.w.prs[7] = pending()                           # opened again, at its head
+        self.runs(1, start=3)
+        self.assertEqual(sf.read_json(os.path.join(self.state, 'idle.json'))['machines'], {})
+        self.w.gh_down = True                               # unreadable is not dead
+        self.runs(4, start=4)
+        self.assertEqual(len(self.w.api.notified), 2)
+
+    def test_a_waiting_writer_is_no_work_for_a_machine_with_no_writer_slot(self):
+        self.w.prs[7] = pending()
+        self.w.api.live = [{'taskId': f't{i}', 'status': 'running', 'live': True, 'environmentId': None}
+                           for i in range(2)]               # 2 writers: the last slot takes only a lens or other
+        self.item('w1', readyWhen={'type': 'pr-green', 'pr': 7})
+        self.runs(3)
+        self.assertEqual(len(self.w.api.notified), 1)
+        self.item('l1', kind='lens', readyWhen={'type': 'pr-green', 'pr': 7})
+        self.runs(5, start=20)
+        self.assertEqual(len(self.w.api.notified), 1)
+
+    def test_a_lost_answer_never_drops_the_alarm_of_a_machine_that_joined_since(self):
+        self.cfg['machines']['north']['maxAgents'] = 2
+        north = [{'taskId': f'n{i}', 'status': 'running', 'live': True, 'environmentId': 'env-north'}
+                 for i in range(2)]
+        self.w.api.live, taken, sent = north, {}, self.w.api.notify
+
+        def lost(parent, rid, text):                        # T3 takes one message per id; the answer is lost
+            taken.setdefault(rid, text)
+            raise sf.ApiError('POST /api/fork/delegate/notify: timed out')
+        self.w.api.notify = lost
+        self.runs(5)
+        self.assertEqual(len(taken), 1)
+        self.runs(1, start=17)                              # the same machines: the same message
+        self.assertEqual(len(taken), 1)
+        self.w.api.live = []
+        self.runs(5, start=18)
+        self.w.api.notify = lambda p, rid, text: taken.setdefault(rid, text) and {'state': 'sent'}
+        self.runs(1, start=33)
+        self.w.api.notify = sent
+        self.assertEqual(len(taken), 2)
+        self.assertIn('; north 2/2 agents', list(taken.values())[1])
+        self.runs(20, start=34)
+        self.assertEqual(self.w.api.notified, [])
 
     def test_a_busy_run_restarts_the_count(self):
         self.runs(2)
@@ -4193,11 +4272,16 @@ class FixRed(Base):
         self.assertTrue(any('not queueing a fix-red writer for PR #7' in l and '2 fix-red runs' in l for l in lines))
         self.assertIn('fix-red: PR #7 red on ccccccc: 2 fix-red runs on red heads already (fix-red-7-a1b2c3d, '
                       'fix-red-7-bbbbbbb); not queued again: look at it by hand', self.status_text())
-        self.w.prs[7] = red('d' * 40)                    # another red head: the same pull request, told already
+        self.w.prs[7] = pending('d' * 40)                # fixed by hand: no news until that head is red too
+        self.run_filler()
+        self.assertEqual(len(self.w.api.notified), 1)
+        self.w.prs[7] = red('d' * 40)
+        self.run_filler()
         self.run_filler()
         self.assertEqual(self.w.api.notified, [
-            ('thread-orch', 'fix-red-max:7:2', '[slot filler] PR #7: fork-ci-result failed on ccccccc after 2 fix-red '
-             'runs (the most, fixRed.maxRuns), so no other is queued. Look at it by hand.')])
+            ('thread-orch', f'fix-red-max:7:2:{h}', f'[slot filler] PR #7: fork-ci-result failed on {h} after 2 '
+             'fix-red runs (the most, fixRed.maxRuns), so no other is queued. Look at it by hand.')
+            for h in ('ccccccc', 'ddddddd')])
 
     def test_a_rerun_keeps_it_waiting_and_green_or_a_new_head_or_a_closed_pr_cancels_it(self):
         self.cfg['machines']['local']['maxWriters'] = 0      # nothing starts: the item stays queued
@@ -4446,13 +4530,13 @@ MUTATIONS = {
         "PR_REF_RE.findall(str(it.get('title') or ''))",
         'Autostep.test_hand_work_of_another_repository_holds_no_step'),
     'autostep: an item reads its pull request in autostep\'s repository': (
-        "repo = self.item_repo(it) if it.get('repo') else (self.autostep_cfg()[0] or {}).get('repository')",
-        "repo = None", 'Autostep.test_an_item_reads_its_pull_request_again_in_autosteps_repository'),
+        "return self.item_repo(it) if it.get('repo') else (self.autostep_cfg()[0] or {}).get('repository')",
+        "return None", 'Autostep.test_an_item_reads_its_pull_request_again_in_autosteps_repository'),
     'autostep: an item it wrote carries autostep\'s repository as its repo': (
         "it['repo'] = a['repository']", "pass", 'Autostep.test_items_of_another_repository_carry_it_as_their_repo'),
     'autostep: an item reads its own repo when autostep is off': (
-        "repo = self.item_repo(it) if it.get('repo') else (self.autostep_cfg()[0] or {}).get('repository')",
-        "repo = (self.autostep_cfg()[0] or {}).get('repository')",
+        "return self.item_repo(it) if it.get('repo') else (self.autostep_cfg()[0] or {}).get('repository')",
+        "return (self.autostep_cfg()[0] or {}).get('repository')",
         'Autostep.test_an_item_of_another_repository_reads_it_after_autostep_is_turned_off'),
     'repos: the known repositories are read once per run': (
         '        if self.known_repos_cache is None:\n', '        if True:\n',
@@ -4835,9 +4919,21 @@ MUTATIONS = {
         "if v['passes'] >= passes and not v.get('told')]\n", "if v['passes'] >= passes]\n",
         'IdleAlarm.test_three_idle_runs_send_one_message_per_idle_streak'),
     'an item that is not ready is work': (
-        "                self.note(key, f'waiting {it[\"id\"]}: {why}')\n                waits(it)\n",
-        "                self.note(key, f'waiting {it[\"id\"]}: {why}')\n",
+        "                else:\n                    waits(it)\n", "",
         'IdleAlarm.test_an_item_that_is_queued_but_not_ready_is_work_for_its_machines'),
+    'a dead item is no work': (
+        "                if self.dead(it):\n", "                if False:\n",
+        'IdleAlarm.test_an_item_that_can_never_start_does_not_silence_the_alarm_in_600_runs'),
+    'a waiting item is work of its kind': (
+        "it['kind']):\n                    wanted.setdefault(name, set()).add(it['kind'])\n",
+        "it['kind']):\n                    wanted.setdefault(name, set()).add('waiting')\n",
+        'IdleAlarm.test_a_waiting_writer_is_no_work_for_a_machine_with_no_writer_slot'),
+    'an alarm for other machines is another message': (
+        "for n in sorted(ripe)])\n", "for n in sorted(ripe)][:1])\n",
+        'IdleAlarm.test_a_lost_answer_never_drops_the_alarm_of_a_machine_that_joined_since'),
+    'fix-red: told per red head': (
+        "f'{len(runs)}:{head[:7]}',", "f'{len(runs)}',",
+        'FixRed.test_one_per_head_a_new_head_gets_another_and_two_red_runs_are_listed_in_status'),
     'a message is told once': (
         "        if rid in told:\n", "        if False:\n",
         'AnyMachine.test_a_new_stopped_marker_is_told_once_and_logged_again_each_day'),
