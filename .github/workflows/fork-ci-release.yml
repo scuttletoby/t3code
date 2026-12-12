@@ -3,8 +3,10 @@ name: Fork CI release
 # Fork only. Releases fork-ci/ as commits other repositories can pin: only fork-ci/, the reusable
 # workflows consumers call and LICENSE, never upstream's tree (.github/scripts/fork-ci-release.py says
 # why and how; fork-ci/README.md says how to pin; .github/fork-ci-release.json lists the files).
-# Runs daily and by hand; it releases only main's tip, only once fork-ci-result passed on it, and only
-# when the release files changed:
+# Fork tests daily (fork-tests-daily.yml) starts it with `source` = the commit it just tested green; by hand it
+# releases `source` (main's tip when empty). It releases only a commit on main, only once the daily run's
+# fork-ci-result is green on it, only when no newer main commit is released already, and only when the
+# release files changed. A refusal is a red run and opens an issue (alert):
 # - plan: no token, writes nothing. Says release or none (and why), or refuses a half state.
 # - guard, release: only when the plan says release. FORK_PUSH_TOKEN from the Environment fork-push
 #   (GITHUB_TOKEN may not push commits that hold a workflow file), guarded exactly as fork-follow.yml
@@ -13,14 +15,17 @@ name: Fork CI release
 #   ci-release, whose head is the newest release commit, runs it, and checks that the runner unpacked
 #   exactly that commit's files. ci/v1 (a main commit) failed exactly here for every consumer.
 #   Dispatch with smoke-only to test the current release without releasing.
+# - alert: one issue for a red run (fork-run-alert.sh), closed by the next good run.
 # The smoke `uses:` names this repository literally: a `uses:` ref cannot be an expression.
 # Tests: .github/scripts/fork-ci-release.test.py.
 
 on:
-  schedule:
-    - cron: "41 7 * * *"
   workflow_dispatch:
     inputs:
+      source:
+        description: The main commit to release (full SHA); empty for main's tip
+        type: string
+        default: ""
       smoke-only:
         description: Only run the consumer smoke test of the current release; release nothing
         type: boolean
@@ -38,6 +43,8 @@ env:
   FORK_PUSH_ENVIRONMENT: fork-push
   # The only branch the Environment may deploy to (fork-follow-guard.sh checks it).
   SERIES_BRANCH: main
+  # The commit to release: Fork tests daily passes the one it tested; the script checks it is on main.
+  SOURCE: ${{ inputs.source || github.sha }}
 
 jobs:
   plan:
@@ -116,7 +123,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >-
           python3 -I .github/scripts/fork-ci-release.py plan --require-check
-          --remote "https://github.com/$GITHUB_REPOSITORY.git" --repo "$GITHUB_REPOSITORY" --source "$GITHUB_SHA"
+          --remote "https://github.com/$GITHUB_REPOSITORY.git" --repo "$GITHUB_REPOSITORY" --source "$SOURCE"
 
   # No Environment here, so the FORK_PUSH_TOKEN secret seen here can only be a repository or
   # organisation secret. Only whether it is empty reaches the step, never the value.
@@ -311,7 +318,7 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="$header"
           export GIT_TERMINAL_PROMPT=0
           python3 -I .github/scripts/fork-ci-release.py release --require-check \
-            --remote "https://github.com/$GITHUB_REPOSITORY.git" --repo "$GITHUB_REPOSITORY" --source "$GITHUB_SHA"
+            --remote "https://github.com/$GITHUB_REPOSITORY.git" --repo "$GITHUB_REPOSITORY" --source "$SOURCE"
 
   smoke:
     name: Consumer smoke test
@@ -413,3 +420,35 @@ jobs:
           fi
           dir="$(dirname "$RUNNER_WORKSPACE")/_actions/scuttletoby/t3code/ci-release"
           python3 -I .github/scripts/fork-ci-release.py verify-download --dir "$dir" --commit "$head"
+
+  alert:
+    name: Release alert
+    needs: [plan, guard, release, smoke]
+    if: ${{ always() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # Two runs at once would both find no open issue and open two.
+    concurrency:
+      group: fork-ci-release-alert
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: |
+            /.github/scripts/fork-gh-guard.sh
+            /.github/scripts/fork-run-alert.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Open, update or close the release issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # A job skipped by its condition (no release to make, smoke-only) is no failure.
+          RESULT: ${{ (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && 'failure' || 'success' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          bash .github/scripts/fork-run-alert.sh --title "Fork CI release failed" --result "$RESULT"
+          --message "Fork CI release refused or failed (see the run): fork-ci consumers stay on the previous release until it is fixed."

@@ -4,14 +4,20 @@ name: Fork tests daily
 # jobs (fork-tests.yml, the `already` step of `changes`), so main is no longer tested after every merge. This runs the
 # full suite on main's tip once a day, as a release-mode run of fork-tests.yml (every Linux job, no path filter; it
 # never skips), so a flaky test or drift outside the tree (runner image, outside services) still shows within a day.
+# It tests exactly the commit it runs on (`ref: ${{ github.sha }}`, not the name main, which can move while the run
+# starts), so its checks land on the commit it tested.
 # It also keeps main's caches fresh: as a schedule run (on main, so pull requests read what it saves) it saves the
 # per-commit Vitest module caches and, on a miss, the Cargo cache (whose key holds the runner's rustc), which only a
 # push to main saved before; the actions/cache steps (vp tasks, Electron, Playwright) save on a miss in any run. A run
 # by hand (workflow_dispatch) tests the same but saves only what those actions/cache steps save.
-# A red run here is red on main: look at it as at a red push run. By hand: Run workflow on main.
+# Since the fork CI cleanup (#1858) Fork tests has no push trigger, so this is main's only full run:
+# - release: when it is green on main, it starts Fork CI release (fork-ci-release.yml) for exactly this commit, which
+#   needs this run's "Tests / fork-ci-result" green (main may have moved on meanwhile; the tested commit is released).
+# - alert: a red run (or a release that could not be started) opens one issue; the next green run closes it.
+# By hand: Run workflow on main (trusted like the schedule: no inputs, tests the commit it runs on).
 on:
   schedule:
-    - cron: "41 5 * * *"
+    - cron: "11 7 * * *"
   workflow_dispatch:
 
 permissions:
@@ -29,4 +35,50 @@ jobs:
       pull-requests: read
     uses: ./.github/workflows/fork-tests.yml
     with:
-      ref: main
+      ref: ${{ github.sha }}
+
+  release:
+    name: Start Fork CI release
+    needs: tests
+    if: ${{ needs.tests.result == 'success' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # A workflow_dispatch made with the workflow token starts a run (unlike a push it makes).
+    permissions:
+      actions: write
+    steps:
+      - name: Release the commit this run tested
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run fork-ci-release.yml --repo "$GITHUB_REPOSITORY" --ref main -f source="$GITHUB_SHA"
+
+  alert:
+    name: Daily alert
+    needs: [tests, release]
+    if: ${{ always() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # Two runs at once (a schedule and a dispatch) would both find no open issue and open two.
+    concurrency:
+      group: fork-tests-daily-alert
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: |
+            /.github/scripts/fork-gh-guard.sh
+            /.github/scripts/fork-run-alert.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Open, update or close the daily issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.tests.result == 'success' && needs.release.result || needs.tests.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          bash .github/scripts/fork-run-alert.sh --title "Fork tests daily failed" --result "$RESULT"
+          --message "The daily full run of Fork tests on main failed, or could not start Fork CI release (see the run). Main is red until a run is green again."

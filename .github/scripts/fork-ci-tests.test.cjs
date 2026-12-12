@@ -512,47 +512,33 @@ test("shards split the files by weight, heaviest first onto the lightest shard, 
   assert.deepEqual(shard(["a.test.sh"], entries, 2, 2), []);
 });
 
-// The kit shards in .github/workflows/fork-tests.yml: the matrix's shard numbers, and the env that hands this script
-// its shard. One job of the kit's tests reached 8 to 9 of its 10 minutes: sharded, each stays under half.
-test("the kit shards: a matrix of shards, each handed to this script, each well under the job's time limit", () => {
+// The kit tests in .github/workflows/fork-tests.yml: one job, so no shard matrix and no FORK_CI_TEST_SHARD (each
+// shard paid its own setup for a few minutes of tests). The whole kit must still fit
+// well under the job's time limit.
+test("the kit tests: one job, no shard matrix, its expected time well under the job's time limit", () => {
   const root = path.resolve(__dirname, "../..");
   const workflow = fs.readFileSync(path.join(root, ".github/workflows/fork-tests.yml"), "utf8");
   const start = workflow.indexOf("\n  kit_tests:\n");
   assert.notEqual(start, -1);
   const rest = workflow.slice(start + 1);
   const job = rest.slice(0, rest.slice(1).search(/\n {2}[a-z_]+:\n/) + 1);
-  const numbers = job.match(/\n {8}shard: \[([\d, ]+)\]\n/);
-  assert.ok(numbers, "kit_tests has no `shard: [1, 2, ...]` matrix");
-  const count = numbers[1].split(",").length;
-  assert.deepEqual(
-    numbers[1].split(",").map(Number),
-    Array.from({ length: count }, (_, i) => i + 1),
-  );
-  assert.ok(count >= 2, numbers[0]);
-  assert.match(
-    job,
-    /\n {10}FORK_CI_TEST_SHARD: \$\{\{ matrix\.shard \}\}\/\$\{\{ strategy\.job-total \}\}\n/,
-  );
+  assert.doesNotMatch(job, /\n {6}matrix:\n/);
+  assert.doesNotMatch(job, /FORK_CI_TEST_SHARD/);
+  assert.match(job, /\n {8}run: node \.github\/scripts\/fork-ci-tests\.cjs fork-kit\/\n/);
   const limit = Number(job.match(/\n {4}timeout-minutes: (\d+)\n/)[1]) * 60;
 
   const entries = readEntries(root);
   const kit = entries.filter((entry) => !entry.runBy && entry.file.startsWith("fork-kit/"));
   const files = kit.map((entry) => entry.file);
-  const shards = Array.from({ length: count }, (_, i) => shard(files, kit, i + 1, count));
-  assert.deepEqual(shards.flat().toSorted(), files.toSorted());
+  assert.ok(files.length > 0);
   const weight = (file) => kit.find((e) => e.file === file).weight ?? 10;
-  const sum = (list) => list.reduce((total, file) => total + weight(file), 0);
-  const loads = shards.map(sum);
-  // Balanced: no shard over the average by more than the heaviest test.
-  const heaviest = Math.max(...files.map(weight));
-  assert.ok(Math.max(...loads) <= sum(files) / count + heaviest, loads.join(" "));
-  // A weight is a file's time with the others running beside it on a usual runner's 4 cores, so a shard takes about
-  // its load over 4, and never less than its heaviest file. Half the limit leaves room for a slow runner.
-  const wall = shards.map((list) => Math.max(sum(list) / 4, ...list.map(weight)));
-  assert.ok(
-    Math.max(...wall) <= limit / 2,
-    `shards' expected seconds ${wall.map(Math.round).join(" ")}, limit ${limit}`,
+  // A weight is a file's time with the others running beside it on a usual runner's 4 cores, so the job takes about
+  // the kit's load over 4, and never less than its heaviest file. Half the limit leaves room for a slow runner.
+  const wall = Math.max(
+    files.reduce((total, file) => total + weight(file), 0) / 4,
+    ...files.map(weight),
   );
+  assert.ok(wall <= limit / 2, `the kit's expected seconds ${Math.round(wall)}, limit ${limit}`);
 });
 
 test("FORK_CI_TEST_SHARD is <index>/<count>; unset or empty is the whole part; anything else throws", () => {

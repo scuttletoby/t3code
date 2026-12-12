@@ -21,7 +21,7 @@ name: Fork CI re-run
 # github-actions and leaves it. Runbook: .github/fork-ci-rerun.md.
 on:
   schedule:
-    - cron: "5-55/10 * * * *"
+    - cron: "5 * * * *"
   workflow_dispatch:
     inputs:
       run_id:

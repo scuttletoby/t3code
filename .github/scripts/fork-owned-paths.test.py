@@ -381,8 +381,9 @@ DETECT_ALL_MOBILE_OFF = {**DETECT_ALL, "mobile_native": "false"}
 narrow = outputs(ctx("pull_request", fork_only_out=NARROW_SERVER, detect=DETECT_ALL_MOBILE_OFF))
 check("workflow: on a partly fork-owned pull request the script's gates stand over the detector's",
       all(narrow.get(g) == NARROW_SERVER[g] for g in UPSTREAM_GATES), json.dumps(narrow))
-check("workflow: the macOS lint rule still adds fork-tests.yml on top of the script's gates",
-      fork_step(NARROW_SERVER, DETECT_ALL_MOBILE_OFF, ".github/workflows/fork-tests.yml\nfork-ci/x.py\n") == "true"
+# A change to fork-tests.yml no longer starts the macOS lint: only the gates do.
+check("workflow: the macOS lint rule passes the script's gates through, with no fork-tests.yml extra",
+      fork_step(NARROW_SERVER, DETECT_ALL_MOBILE_OFF, ".github/workflows/fork-tests.yml\nfork-ci/x.py\n") == "false"
       and fork_step(NARROW_SERVER, DETECT_ALL_MOBILE_OFF, "fork-ci/x.py\n") == "false"
       and fork_step({"fork_only": "false"}, {**DETECT_ALL, "mobile_native": "true"}, "apps/mobile/a.swift\n") == "true"
       and fork_step({}, {}, "") == "", "fork step")
