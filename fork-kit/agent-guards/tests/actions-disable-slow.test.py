@@ -32,7 +32,9 @@ Case, HOOK = AD.Case, AD.HOOK
 
 class WrappedStringsTest(Case):
     """A lens finding of PR 1041 round 2 (Pr1041Round2Test in actions-disable.test.py has the others)."""
-    files = AD.Pr1041Round2Test.files
+    # what the test had as a method of Pr1041Round2Test (its files() reads T through the classes it builds on)
+    R2 = AD.Pr1041Round2Test
+    refused, passes, T, pipe, event, files = R2.refused, R2.passes, R2.T, R2.pipe, R2.event, R2.files
 
     def test_no_command_of_the_tests_crashes_in_a_group_redirect_or_substitution(self):
         """Every string of the guard's tests (actions-disable.test.py, this file, capacity-pipe.test.py), wrapped as
