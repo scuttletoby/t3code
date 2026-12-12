@@ -709,6 +709,23 @@ class Desktop(Base):
                 if stat.S_ISDIR(mode):
                     self.assertEqual(mode & 0o111, 0o111, (n, oct(mode)))
 
+    def test_a_credential_file_tears_the_seed(self):
+        refused = ['.netrc', 'home/_NETRC', 'x/.git-credentials', '.pgpass', 'py/.pypirc', 'm2/settings-security.xml',
+                   'id_ed25519', '.ssh/known_hosts', '.ssh/', 'a/.gnupg/pubring.kbx', '.aws/credentials',
+                   'h/.docker/config.json', '.cargo/credentials.toml', '.kube/config', '.config/gh/hosts.yml',
+                   'gradle.properties', '.npmrc', './.yarnrc.yml', 'settings.xml']
+        for path in refused:
+            with self.subTest(path):
+                shutil.rmtree(self.root, True)
+                self.torn(lambda: self.make('m2', {'ok': b'x', path: b'token=1'}, mtime=time.time() + 5),
+                          'credential file')   # the old seed stays and nothing is left in .new
+        kept = {'node_modules/p/.npmrc': b'1', 'node_modules/p/android/gradle.properties': b'2',
+                'wrapper/dists/settings.xml': b'3', 'repo/credentials': b'4', 'repo/config.json': b'5'}
+        shutil.rmtree(self.root, True)
+        self.make('m2', kept)
+        self.run_seed()
+        self.assertEqual(self.files('m2'), kept, self.said)   # a package's own copy deeper down holds no secret
+
     def test_a_link_out_of_the_seed_is_refused_even_past_the_filter(self):
         self.make('m2', {'a': b'one'})
         self.run_seed()
