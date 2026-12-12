@@ -81,10 +81,12 @@ browser request (one with `Origin`) gets a plain `404`.
   each link's status as `t3_environment_links` works it out (`reachable`, `unreachable`, `expired`), never its
   addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.
 - `GET /api/fork/delegate/memory?parentThreadId=...&environmentId=...` (`orchestration:read`, one to 32
-  `environmentId`s) answers `{machines: [{environmentId, availableMb, totalMb, pressure, labels, sampledAt} |
+  `environmentId`s) answers `{machines: [{environmentId, availableMb, totalMb, pressure, labels, sampledAt,
+  learnedCostMb} |
   {environmentId, error}]}`: each linked machine's memory now, read with `t3_environment_read` over its link as
   the parent thread (concurrently, 3 s each; past that, or on a refusal, that machine is an `error`). `pressure` is
-  that machine's memory pressure level, `labels` its placement labels. A machine whose read carries no memory (an
+  that machine's memory pressure level, `labels` its placement labels, `learnedCostMb` its
+  `agentCostMb` (whole numbers above 0 only; left out when it gives none). A machine whose read carries no memory (an
   older T3 there) is an `error` with `noMemory: true`: the slot filler places it by its count cap, if it has one.
   It starts nothing and needs no parent run;
   `404` (`parent_missing`) when the parent is gone. The slot filler places by memory with it.
@@ -117,6 +119,11 @@ upstream's, for this machine and for a linked one (the read is forwarded there a
 - `usage` (fork issue 1146): this machine's provider accounts for the fleet's Usage tab, below.
   Left out on a server without a provider registry or usage hubs. Placement never reads it: a
   `usage` it cannot decode never refuses a machine.
+- `agentCostMb` (#882 S8): this machine's learned memory cost per agent start, by capacity kind
+  (`agent-writer`, `agent-light`), from its host kit's `heavy facts --kind K` (`memory.costMb`).
+  The slot gate reads the kit in the background at most once a minute and the read takes its last
+  answer, so a slow kit never slows the read. Left out with no kit, or before its first answer.
+  Placement never reads it either; the slot filler gets it through the memory route above.
 
 When the slot gate cannot be read (its count read fails or takes longer than its own limit, the
 gate is not running, or the settings cannot be read), `placement` says `available: false` with a

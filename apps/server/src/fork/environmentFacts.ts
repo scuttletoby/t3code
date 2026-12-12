@@ -9,6 +9,7 @@ import {
   ForkUsageSnapshot,
   HostResourcesSnapshot,
   NonNegativeInt,
+  PositiveInt,
   type ServerSettings,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -62,6 +63,12 @@ export const ResultFields = {
    * tab: names and windows only, each account's id hashed. Left out on a server without them.
    */
   usage: Schema.optionalKey(ForkUsageSnapshot),
+  /**
+   * This machine's learned memory cost per agent start, by capacity kind (`agent-writer`,
+   * `agent-light`), from its host kit's `heavy facts`, for a slot filler on another
+   * machine. Left out with no kit, or before the kit's first answer.
+   */
+  agentCostMb: Schema.optionalKey(Schema.Record(Schema.String, PositiveInt)),
 };
 
 /**
@@ -154,6 +161,12 @@ const selfFacts = Effect.fn("EnvironmentFacts.selfFacts")(
   Effect.catchCause(() => Effect.succeed({ labels: [], notAvailable: REASON_FACTS_UNREAD })),
 );
 
+/** The slot gate's last read of the kit's learned agent costs; never waits on the kit, never fails. */
+const agentCosts = Effect.gen(function* () {
+  const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
+  return Option.isNone(gate) ? {} : yield* gate.value.kitCosts;
+}).pipe(Effect.catchCause(() => Effect.succeed({} as Readonly<Record<string, number>>)));
+
 /**
  * The facts for this machine's `t3_environment_read`, and the gate's machine limit (`null`: none;
  * absent: not counted), which `slotsFree` (clamped at 0) cannot give back once the gate is over it.
@@ -173,9 +186,15 @@ export const readWithSlotLimit = Effect.gen(function* () {
         Effect.option,
         Effect.catchCause(() => Effect.succeedNone),
       );
-  const [hostResources, slots, self, usage] = yield* Effect.all(
-    [hostRead, slotFacts(settings), selfFacts(settings), FleetUsageSnapshot.readSnapshot()],
-    { concurrency: 4 },
+  const [hostResources, slots, self, usage, costs] = yield* Effect.all(
+    [
+      hostRead,
+      slotFacts(settings),
+      selfFacts(settings),
+      FleetUsageSnapshot.readSnapshot(),
+      agentCosts,
+    ],
+    { concurrency: 5 },
   );
   // Not available if either says so; each "no" keeps its reason, slots first.
   const reasons = [slots.available ? undefined : slots.reason, self.notAvailable].filter(
@@ -194,6 +213,7 @@ export const readWithSlotLimit = Effect.gen(function* () {
       placement,
       fileLinks: ENVIRONMENT_FILE_LINK_AGENT_HINT,
       ...(usage === null ? {} : { usage }),
+      ...(Object.keys(costs).length === 0 ? {} : { agentCostMb: costs }),
     },
     slotLimit: slotLimit as number | null | undefined,
   };
@@ -205,8 +225,9 @@ export const readWithSlotLimit = Effect.gen(function* () {
  */
 export const read = Effect.map(readWithSlotLimit, ({ facts }) => facts);
 
-// Placement's decode leaves `usage` out: a usage answer it cannot read never refuses a machine.
-const { usage: _usage, ...PlacementResultFields } = ResultFields;
+// Placement's decode leaves `usage` and `agentCostMb` out: an answer it cannot read there never
+// refuses a machine (the slot filler reads the costs on its own).
+const { usage: _usage, agentCostMb: _agentCostMb, ...PlacementResultFields } = ResultFields;
 const AnswerFacts = Schema.Struct(PlacementResultFields);
 const decodeAnswerFacts = Schema.decodeUnknownSync(AnswerFacts);
 
