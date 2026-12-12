@@ -156,6 +156,9 @@ function feedbackPreview(subject: string) {
 const ENTRIES: ReadonlyArray<Entry> = [
   message("question", "user", "Can you book the table?"),
   message("answer", "assistant", "Booked for seven."),
+  // A new turn, so "Booked for seven." stays its turn's last reply: a second assistant message in
+  // the same turn would fold it into upstream's "Worked for" group, out of the tests' sight.
+  message("follow-up", "user", "Thanks. What about the train?"),
   // A reply that offers quick replies: its closing fence becomes buttons in the look.
   message(
     "offer",
