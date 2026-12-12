@@ -1483,11 +1483,11 @@ def decide(cmd, cwd, pats):
         if p and sub == 'push':
             own = seg[h + 1:h + 1 + git_sub(seg[h + 1:])[1]]   # git's own options: -c, --git-dir, ... steer it
             pargs = no_redirects(seg[h + 1 + git_sub(seg[h + 1:])[1] + 1:])
-            files = git_files(base) if private_repos() and base else frozenset()
+            cfg = git_files(base) if private_repos() and base else frozenset()   # not `files`: the posts' files
             # steered by its own words (git -c, GIT_CONFIG_* before it): run alone it would still go elsewhere
             steered = any(o.startswith(('-c', '--config-env', '--git-dir', '--work-tree')) for o in own) or bool(
                 STEERS.search(' '.join(seg[:h])))
-            sure = None if steered else plain(segs, k, cmd, True, bool(push_args(pargs)[0]), files, base)
+            sure = None if steered else plain(segs, k, cmd, True, bool(push_args(pargs)[0]), cfg, base)
             pushes.append((base, pargs, sure))
         elif p:
             kind = p[0]
