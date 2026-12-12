@@ -497,7 +497,7 @@ named = set()
 for name in app_jobs + ["changes", "merged steps"]:
     part = [st for st in lint_steps if st.get("name") in every] if name == "merged steps" else jobs[name]
     text = yaml.safe_dump(part, width=10_000)
-    named |= {m.rstrip("/") + ("/x" if m.endswith("/") else "") for m in re.findall(r"(?<![\w.-])/?(\.github/[\w./-]+|fork-(?:ci|kit)/[\w./-]*)", text)}
+    named |= {m.rstrip("/") + ("/x" if m.endswith("/") else "") for m in re.findall(r"(?<![\w./-])/?(\.github/[\w./-]+|fork-(?:ci|kit)/[\w./-]*)", text)}
 # A folder named without its `/` (a GIT_TEMPLATE_DIR) stands for the files in it: a pull request changes files.
 named = {f for n in named for f in ([t for t in tracked if t.startswith(n.lstrip("/") + "/")] or [n.lstrip("/")])}
 check("workflow: a folder an app job names counts as the files in it",

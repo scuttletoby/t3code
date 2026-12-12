@@ -2437,7 +2437,8 @@ jobs:
                   'secret_tests': 'true'}
           # `changes` outputs that do not narrow the suite (the macOS lint is judged by its job's result).
           NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
-                       'tested_main', 'probe_seconds', 'tested_tree', 'tested_by', 'tested_by_url'}
+                       'tested_main', 'probe_seconds', 'tested_tree', 'tested_by', 'tested_by_url',
+                       'kit_shards'}
           # Jobs a full suite need not have passed: no test of the tree (the outside refusal, the fleet's watcher, the
           # pull_request_target check, the secret scan, which a release run skips and a skipping push still runs), or
           # judged apart (the macOS lint, which runs only for some changes).
