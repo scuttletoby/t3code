@@ -21,7 +21,9 @@
                                   line "heavy: gave up after waiting" on stderr: a command that exits 76 by itself
                                   has no such line). Dotted names A.B use the capacity rule kind of A while keeping
                                   their own peak history under A.B. A step (--step, else the command line) that exited
-                                  0 before reserves its own learned peak, a new step the kind's
+                                  0 before reserves its own learned peak, a new step the kind's. Without --mb the
+                                  kind starts from its capacity rule start cost (test, test.unit: job-test's 768 MB),
+                                  else 3072 MB
   heavy --measure <kind> [--] <command> [args...]
                                   the same, and record the job's peak memory under <kind> for `heavy capacity`
                                   (lib/heavy_measure.py; a --kind job is recorded under its kind too)
@@ -1003,7 +1005,7 @@ def run(argv, cfg, job=None):
             hq.check_kind(job['kind'])
             # the job's step (its own learned peak; a new step gets the kind's value): --step, else its command line
             step = hq.check_step(job['step']) if job.get('step') is not None else hq.step_key(argv)
-            mb, _how = queue.reservation(job['kind'], job['mb'], step=step)
+            mb, _how = queue.reservation(job['kind'], start_mb(job, hq), step=step)
             # admitted: INT/TERM/HUP stay blocked from here until run_scope takes them, so one that comes just after
             # the admission is no traceback; one that came already stops heavy here, before the command starts
             ticket = queue.enter(job['kind'], mb, unit, os.path.basename(argv[0]), job['wait'], keep_blocked=True,
@@ -1303,12 +1305,13 @@ def job_options(argv):
     if not rest or ('--kind' not in opts and not set(opts) <= {'--measure', '--wait'}):
         return 'usage', argv
     try:
-        mb = int(opts.get('--mb', 3072))
+        mb = int(opts['--mb']) if '--mb' in opts else None     # None: the kind's start cost (start_mb)
         wait = float(opts.get('--wait', DEFAULT_WAIT))
         stall = float(opts['--stall']) if '--stall' in opts else None
     except ValueError:
         return 'usage', argv
-    if not 64 <= mb <= 1 << 20 or not 0 <= wait <= 7 * 86400 or (stall is not None and not 0 < stall <= 7 * 86400):
+    if ((mb is not None and not 64 <= mb <= 1 << 20) or not 0 <= wait <= 7 * 86400
+            or (stall is not None and not 0 < stall <= 7 * 86400)):
         return 'usage', argv
     job = {'kind': opts.get('--kind'), 'mb': mb, 'wait': wait}
     if stall is not None:
@@ -1318,6 +1321,17 @@ def job_options(argv):
     if '--step' in opts:
         job['step'] = opts['--step']
     return job, rest
+
+
+def start_mb(job, hq):
+    """A --kind job's start value: its --mb, else its kind's start cost in the capacity rule (lib/heavy_facts.py
+    job_start_mb: job-test 768 for test or test.unit), else the queue's default (3072)."""
+    if job.get('mb') is not None:
+        return job['mb']
+    try:
+        return kit_module('heavy_facts').job_start_mb(job['kind'], hq.DEFAULT_MB)[0]
+    except (OSError, ImportError, ValueError):     # this kit's facts cannot load: today's flat start value
+        return hq.DEFAULT_MB
 
 
 def queue_module():

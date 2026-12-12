@@ -58,7 +58,8 @@ the open pull requests, a step before start fails, or the run never reaches star
   drift   warn (never fail) when the base branch's rules do not bind the required check to the gate App.
 Exit codes: 0 done (judge: a verdict is written), 1 refused or failed, 2 bad arguments.
 """
-import argparse, base64, binascii, json, os, re, subprocess, sys, tempfile, time, urllib.parse
+import argparse, base64, binascii, contextlib, fcntl, glob, json, os, re, shutil, subprocess, sys, tempfile, time
+import urllib.parse
 
 sys.dont_write_bytecode = True   # no __pycache__ next to the scripts
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -85,6 +86,12 @@ HEAD_JQ = '.[] | [.number, .head.sha, .head.repo.full_name] | @json'   # head.re
 BRANCH_MAX = 255
 GIT_REF_CONTROL = re.compile(r'[\x00-\x1f\x7f]')   # git refuses these in a ref name (check-ref-format)
 SERVER = 'https://github.com'
+# The kept cache (Cache). Every git call there: no automatic gc (gc runs only while no other check reads the cache), and
+# each fetch stays a pack: git syncs a pack to disk, never a loose object, which a power cut can then leave empty.
+CACHE_GIT = ('-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'fetch.unpackLimit=1')
+CACHE_GC = ('-c', 'gc.auto=6700', '-c', 'gc.autoDetach=false', 'gc', '--auto', '-q')   # 6700: git's own default
+CACHE_KEEP = 50   # pull requests whose refs the cache keeps, the newest checks first
+CACHE_WAIT_SECONDS = 300   # how long a check waits for another one's fetch into the cache
 
 
 def gh_run(*a, stdin=None):
@@ -676,11 +683,117 @@ def bare_repository(work, name):
     return (None, problem) if problem else (path, None)
 
 
-def fetch(checkout, base, head):
+def fetch(checkout, base, head, refs='refs/gate'):
     """The base tip and the head, by sha, with their history, into refs only the gate names. None or why not."""
     r = checkout.git('-c', 'gc.auto=0', 'fetch', '-q', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head',
-                     checkout.remote, f'{base}:refs/gate/base', f'{head}:refs/gate/head', fetch=True)
+                     checkout.remote, f'+{base}:{refs}/base', f'+{head}:{refs}/head', fetch=True)
     return None if r.returncode == 0 else pr_queue.fetch_failed(r.stderr, 'GH_TOKEN (the gate\'s read token)')
+
+
+class Cache:
+    """One bare repository kept between checks (made as the queue's: pr_queue.init_bare), so a check fetches only what
+    is new. Only for `review_kit.py merge` on the machine of whoever merges: the folder is that user's alone, but git
+    does not hash again what an earlier check stored, so the gate's own workflow never takes one.
+
+    Two flocks beside it, which the kernel drops when a check ends or is killed: PATH.lock, one check at a time makes,
+    fetches into or cleans the cache; PATH.use, shared by every check that reads it, so only a check that is alone
+    deletes the cache, its leftovers or its old objects. Refs are per pull request (refs/gate/N/base and head), and a
+    check reads by sha, so a later fetch that moves them changes nothing for it."""
+    problem = pr_queue.Queue.cache_problem   # the queue's rule for a cache it may trust; reads self.cache and self.git
+
+    def __init__(self, path, number, base, head, remote):
+        self.cache, self.number, self.shas = os.path.abspath(path), number, (base, head)
+        self.checkout = head_check.Checkout(self.cache, bare=self.shas, remote=remote)
+        self.checkout.auth += CACHE_GIT
+        self.git = self.checkout.git
+
+    def open(self, held):
+        """None when the cache holds the base and the head, whole, and `held` (an ExitStack) keeps it from being
+        deleted; else why this check cannot use it. A cache at fault is deleted, so a later check makes a new one; the
+        network, a login or a commit GitHub does not have is not its fault."""
+        try:
+            os.makedirs(os.path.dirname(self.cache), mode=0o700, exist_ok=True)
+            lock = held.enter_context(open(self.cache + '.lock', 'a'))
+            use = held.enter_context(open(self.cache + '.use', 'a'))
+            end = time.monotonic() + CACHE_WAIT_SECONDS
+            while not try_flock(lock):
+                if time.monotonic() > end:
+                    return f'another check has held its lock for {CACHE_WAIT_SECONDS} s'
+                time.sleep(0.2)
+            alone = try_flock(use)
+            why, at_fault = self.update(alone)
+            if why and at_fault and alone:
+                pr_queue.set_aside(self.cache)
+                why += ' (deleted: the next check makes a new one)'
+            fcntl.flock(use, fcntl.LOCK_SH)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            return why
+        except (OSError, ValueError) as e:   # ValueError: git said something that is no UTF-8
+            return f'cannot be used: {e}'
+
+    def update(self, alone):
+        """(None, False) when the fetch went well and every object of the base and the head is there and every commit
+        and tree of them can be read, else (why, whether the cache is at fault)."""
+        if alone:
+            pr_queue.remove_old(*glob.glob(glob.escape(self.cache) + '.old-*'))   # a run killed while it deleted one
+        if not os.path.lexists(self.cache):
+            os.mkdir(self.cache, 0o700)
+            if why := pr_queue.init_bare(self.cache):
+                return why, True
+        if why := self.problem():
+            return why, True
+        if alone:   # what a killed fetch or gc left
+            inside = glob.escape(self.cache)
+            for left in glob.glob(inside + '/refs/gate/*/*.lock') + glob.glob(inside + '/*.lock') \
+                    + glob.glob(inside + '/objects/pack/tmp_*'):
+                os.remove(left)
+        if why := fetch(self.checkout, *self.shas, f'refs/gate/{self.number}'):
+            return why, not any(rule.search(why) for rule in (pr_queue.NETWORK_RE, pr_queue.NO_LOGIN_RE,
+                                                              pr_queue.GONE_RE))
+        walk = self.git('rev-list', '--objects', '--quiet', *self.shas)
+        if walk.returncode != 0:
+            return f'misses or cannot read an object: {walk.stderr.strip()[:200]}', True
+        listed = self.git('for-each-ref', '--sort=-committerdate', '--format=%(refname)', 'refs/gate/*/base')
+        for ref in listed.stdout.split()[CACHE_KEEP:]:
+            if ref != f'refs/gate/{self.number}/base':
+                self.git('update-ref', '-d', ref)
+                self.git('update-ref', '-d', ref[:-len('base')] + 'head')
+        if alone and (gc := self.git(*CACHE_GC)).returncode != 0:
+            return f'git gc failed: {gc.stderr.strip()[:200]}', True
+        return None, False
+
+
+def try_flock(f):
+    """Whether this process now holds the exclusive flock on the open file f, without waiting."""
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+@contextlib.contextmanager
+def repository(work, number, base, head, remote, cache=None, out=print):
+    """(checkout, None) on a bare repository that holds the base tip and the head, or (None, why not), for a `with`.
+    With `cache` (a folder): that one (Cache), and when it cannot be used, one line that says why and then, as without
+    one, a new repository in `work`, deleted at the end."""
+    with contextlib.ExitStack() as held:
+        if cache:
+            kept = Cache(cache, number, base, head, remote)
+            why = kept.open(held)
+            if not why:
+                yield kept.checkout, None
+                return
+            out(f'head gate cache {kept.cache}: {head_check.escape(why)}: this check fetches into a new repository')
+    path, problem = bare_repository(work, f'merge-{head[:12]}')
+    try:
+        checkout = head_check.Checkout(path or work, bare=(base, head), remote=remote)
+        if not problem and (why := fetch(checkout, base, head)):
+            problem = f'could not fetch the base and the head: {why}'
+        yield (None, problem) if problem else (checkout, None)
+    finally:
+        if path:
+            shutil.rmtree(path, ignore_errors=True)
 
 
 def empty_lenses_problem(checkout, config_path):

@@ -4,8 +4,9 @@
   heavy queue [--json]            what is admitted and what waits, and the memory figures behind it
   heavy waits [--days N] [--json] minutes waited for memory per day (from the wait log)
 
-A job with --kind reserves memory before its scope starts: --mb (the project's start value; default 3072 MB), or
-more once a run of the kind was seen to need more (never less). It is admitted when
+A job with --kind reserves memory before its scope starts: --mb (the project's start value; without it the kind's
+start cost in the capacity rule, test.unit: job-test's, else 3072 MB), or more once a run of the kind was seen to
+need more (never less). It is admitted when
 
   reservation <= budget - used - owed     and     reservation <= MemAvailable - vmReserveMb - owed
 
