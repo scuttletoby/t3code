@@ -85,6 +85,10 @@ check "a variable that differs from the file is noted, naming both" \
 print UPSTREAM=a/b FORK_FOLLOW_CHANNEL=nightly
 check "an UPSTREAM that differs from the file's upstream is refused, naming both" \
   refused "UPSTREAM (a/b, the GitHub parent in a workflow run) is not .github/fork-follow.json's upstream (up-stream/lib.js), which the seam check counts from"
+# GitHub ignores case in owner/name: the parent's spelling is the same repository.
+print UPSTREAM=Up-Stream/LIB.js
+check "an UPSTREAM that differs from the file's only in case is the same repository, not refused" \
+  eval '[[ "$(cat "$root/status")" == 0 ]] && grep -qx "upstream=Up-Stream/LIB.js" "$root/out"'
 print UPSTREAM= SERIES_BRANCH= FORK_FOLLOW_CHANNEL=
 check "an empty variable counts as unset (the workflow passes empty repository variables)" \
   printed "upstream=up-stream/lib.js${nl}series_branch=fork/main${nl}channel=stable"
@@ -97,6 +101,24 @@ check "a file with only the version: the defaults" printed "upstream=${nl}series
 repo '{"version": 1, "channel": "stable"}'
 print
 check "a key left out keeps its default" printed "upstream=${nl}series_branch=main${nl}channel=stable"
+
+# No follow config: the seam check counts from the old fork-upstream.json's url, so an UPSTREAM
+# that names another repository is refused; the same repository (any case, ".git") is not.
+old_file() { # old_file URL: a repository whose HEAD has the old file with that url and no follow config
+  repo
+  (cd "$root/repo" && printf '{"url": "%s"}\n' "$1" > .github/fork-upstream.json && git add -A && git commit -q -m old)
+}
+old_file_refused() {
+  old_file https://github.com/someone-else/t3code.git
+  print UPSTREAM=pingdotgg/t3code
+  refused "is not the repository at https://github.com/someone-else/t3code.git, which the old .github/fork-upstream.json" \
+    || return 1
+  old_file https://github.com/PingDotGG/t3code.git
+  print UPSTREAM=pingdotgg/t3code
+  printed "upstream=pingdotgg/t3code${nl}series_branch=main${nl}channel=nightly"
+}
+check "no follow config: an old fork-upstream.json naming another repository than UPSTREAM is refused, the same one is not" \
+  old_file_refused
 
 # HEAD's file, not the working tree's: a run follows what was committed.
 repo '{"version": 1, "channel": "stable"}'

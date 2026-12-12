@@ -15,7 +15,10 @@
 # stderr when a variable and the file disagree. Not upstream: the seam check counts from the file's
 # upstream only (fork-seam-check.cjs), and the workflows set UPSTREAM to the GitHub parent
 # (fork-follow.yml; fork-release.sh resolve), so an UPSTREAM that differs from the file's is
-# refused: a follow or release from one repository with seams counted from another.
+# refused: a follow or release from one repository with seams counted from another. GitHub
+# ignores case in owner/name, so the compare does too. With no follow config, the seam check counts
+# from the old .github/fork-upstream.json's "url", so an UPSTREAM that is not that repository is
+# refused the same way (an old file that cannot be read is left to the seam check, which refuses it).
 # No file at HEAD keeps the variables and defaults. A file that cannot be used is refused whole,
 # never read in part.
 #
@@ -27,12 +30,16 @@
 # file, the reason on stderr.
 
 fork_follow_config_path=.github/fork-follow.json
+fork_follow_config_old_path=.github/fork-upstream.json
 
 fork_follow_config() {
   local here out key value upstream="" branch="" channel=""
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   fork_follow_config_error="" fork_follow_config_notes=""
-  git cat-file -e "HEAD:$fork_follow_config_path" 2> /dev/null || return 0
+  if ! git cat-file -e "HEAD:$fork_follow_config_path" 2> /dev/null; then
+    fork_follow_config_old_file
+    return
+  fi
   if ! out="$(git show "HEAD:$fork_follow_config_path" | node "$here/fork-follow-config.cjs" 2>&1)"; then
     fork_follow_config_error="$fork_follow_config_path at HEAD cannot be used: ${out:-its check failed}. Nothing was read from it."
     return 1
@@ -44,7 +51,7 @@ fork_follow_config() {
       channel) channel="$value" ;;
     esac
   done <<< "$out"
-  if [[ -n "${UPSTREAM:-}" && -n "$upstream" && "$UPSTREAM" != "$upstream" ]]; then
+  if [[ -n "${UPSTREAM:-}" && -n "$upstream" ]] && ! fork_follow_config_same "$UPSTREAM" "$upstream"; then
     fork_follow_config_error="UPSTREAM ($UPSTREAM, the GitHub parent in a workflow run) is not $fork_follow_config_path's upstream ($upstream), which the seam check counts from: name one repository in both (set the file's upstream to $UPSTREAM, or make $upstream this fork's parent). Nothing was read from it."
     return 1
   fi
@@ -52,6 +59,32 @@ fork_follow_config() {
   fork_follow_config_pick SERIES_BRANCH seriesBranch "$branch"
   fork_follow_config_pick FORK_FOLLOW_CHANNEL channel "$channel"
   export UPSTREAM SERIES_BRANCH FORK_FOLLOW_CHANNEL
+}
+
+# fork_follow_config_same A B: whether owner/name A and B name one GitHub repository (case ignored).
+fork_follow_config_same() {
+  [[ "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" ]]
+}
+
+# fork_follow_config_old_file: with no follow config at HEAD, refuses (returns 1) an old
+# fork-upstream.json whose "url" is not https://github.com/$UPSTREAM (".git" and a final "/" may
+# follow), which the seam check would count from. No UPSTREAM, no old file or one it cannot read: 0.
+fork_follow_config_old_file() {
+  local url repo
+  [[ -n "${UPSTREAM:-}" ]] || return 0
+  git cat-file -e "HEAD:$fork_follow_config_old_path" 2> /dev/null || return 0
+  url="$(git show "HEAD:$fork_follow_config_old_path" | node -e '
+    try {
+      const url = JSON.parse(require("fs").readFileSync(0, "utf8"))?.url;
+      if (typeof url === "string") process.stdout.write(url);
+    } catch {}' 2> /dev/null)" || return 0
+  [[ -n "$url" ]] || return 0
+  repo="${url#https://github.com/}"
+  repo="${repo%/}"
+  repo="${repo%.git}"
+  [[ "$repo" != "$url" ]] && fork_follow_config_same "$UPSTREAM" "$repo" && return 0
+  fork_follow_config_error="UPSTREAM ($UPSTREAM, the GitHub parent in a workflow run) is not the repository at $url, which the old $fork_follow_config_old_path at HEAD names and the seam check counts from: replace that file with $fork_follow_config_path naming \"upstream\": \"$UPSTREAM\". Nothing was read from it."
+  return 1
 }
 
 # fork_follow_config_pick VARIABLE KEY VALUE: the file's VALUE where VARIABLE is unset or empty; a
