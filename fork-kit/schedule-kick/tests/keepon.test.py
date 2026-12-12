@@ -14,6 +14,11 @@ alert at most once an hour), and API errors (error and alert; a rate limit pause
 each workflow but the ones `off` names (without case; a stale name is a warning), a first pass that only reports,
 `--accept`, at most maxPerPass a pass, the owner told of a first re-enable (a failed send or a stop half-way tells
 next pass; broken state is a first pass again), a full page refused, and the config's reasons.
+A block of Actions on GitHub's side (every workflow on, every dispatch refused) is found by a probe dispatch every 15
+minutes: an error each pass while it lasts, one message, cleared only by GitHub's usual answer ("No ref found"; any
+other answer keeps the last result), its status kept on a pass whose list call fails; state without `probes` probes at
+once. A probe branch that exists (GitHub takes the probe: a real run) is an error with one message and no more probes
+until a read finds it gone.
 RedCheck breaks each rule in a copy of lib/schedulekick/ and shows
 its test then fails.
 """
@@ -60,6 +65,10 @@ class KeepOn(unittest.TestCase):
 
     def enables(self):
         return [c[2] for c in self.api.calls if c[0] == 'enable']
+
+    def list_calls(self):
+        """The calls but the Actions probe (a dispatch every 15 minutes)."""
+        return [c for c in self.api.calls if c[0] != 'dispatch']
 
     def test_a_switched_off_target_is_turned_back_on_with_an_alert_line(self):
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually', 'fork-follow': 'active'})}
@@ -124,12 +133,82 @@ class KeepOn(unittest.TestCase):
                 code = f.read()
             self.assertIsNone(re.search(r"/disable\b|'disable'|workflow\s+disable", code), name)
 
+    def test_a_github_block_reads_as_actions_off_and_alerts_once(self):
+        # 12-12: every workflow active, the setting on, yet each dispatch refused. A probe every 15 minutes (a dispatch
+        # on a branch that does not exist: no run) tells it; one message; GitHub's usual answer ends it
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
+        probes = lambda: [c for c in self.api.dispatches() if c[3] == keepon.PROBE_REF]      # noqa: E731
+        self.assertEqual(self.keep_on()[0], 0)
+        self.assertEqual(len(probes()), 1)
+        self.assertEqual(self.status()['targets'][f'{REPO}#actions']['result'], 'on')
+        self.api.blocked = True
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15))[0], 0)    # no probe due yet
+        for seconds in range(15 * 60, 31 * 60, 15):
+            code, out = self.keep_on(NOW + datetime.timedelta(seconds=seconds))
+            self.assertEqual(code, 1, out)
+        self.assertEqual(len(probes()), 3)                                  # at 0, 15 and 30 minutes
+        self.assertIn('Actions off (blocked by GitHub)', self.status()['targets'][f'{REPO}#actions']['message'])
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn('Actions off (blocked by GitHub)', self.alerts[0])
+        self.assertEqual(self.enables(), [])
+        self.api.blocked = False
+        code, out = self.keep_on(NOW + datetime.timedelta(minutes=45))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.status()['targets'][f'{REPO}#actions']['result'], 'on')
+        self.assertEqual(len(self.alerts), 1)
+
+    def test_only_githubs_no_ref_answer_ends_a_block_and_a_failed_list_keeps_its_status(self):
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
+        actions = lambda: self.status()['targets'][f'{REPO}#actions']     # noqa: E731
+        self.api.blocked = True
+        self.assertEqual(self.keep_on()[0], 1)
+        self.api.blocked = False
+        unknown = [github.ApiError('POST ...: HTTP 404 Not Found', status=404),
+                   github.ApiError('POST ...: HTTP 422 Something else', status=422),
+                   github.ApiError('POST ...: HTTP 502 Bad Gateway', status=502)]
+        for n, e in enumerate(unknown, 1):
+            self.api.probe_answer = e
+            code, out = self.keep_on(NOW + datetime.timedelta(minutes=15 * n))
+            self.assertEqual((code, actions()['result']), (1, 'error'), out)  # the last result (the block) holds
+            self.assertIn('got no answer it knows', ' '.join(self.status()['warnings']))
+        self.api.fail['workflows'] = github.ApiError('GET ...: HTTP 404 Not Found', status=404)
+        probes = len(self.api.dispatches())
+        self.keep_on(NOW + datetime.timedelta(minutes=60))
+        self.assertEqual(len(self.api.dispatches()), probes)               # no list, no probe
+        self.assertIn('Actions off (blocked by GitHub)', actions()['message'])
+        del self.api.fail['workflows']
+        self.api.probe_answer = None                                        # GitHub's "No ref found for: ..."
+        code, out = self.keep_on(NOW + datetime.timedelta(minutes=75))
+        self.assertEqual((code, actions()['result']), (0, 'on'), out)
+        self.assertEqual(len([a for a in self.alerts if 'blocked by GitHub' in a]), 1)     # the list fault has its own
+
+    def test_a_probe_branch_that_exists_stops_the_probe_with_one_alert(self):
+        # GitHub took the probe: a branch of that name exists and got a real run. No dispatch on it again (no run every
+        # 15 minutes); a read every 15 minutes asks whether it is gone, then the probe starts again
+        self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
+        self.api.branches.add((REPO, keepon.PROBE_REF))
+        probes = lambda: [c for c in self.api.dispatches() if c[3] == keepon.PROBE_REF]      # noqa: E731
+        for minutes in (0, 15, 30, 45):
+            code, out = self.keep_on(NOW + datetime.timedelta(minutes=minutes))
+            self.assertEqual(code, 1, out)
+        self.assertEqual(len(probes()), 1)
+        self.assertEqual(len([c for c in self.api.calls if c[0] == 'branch']), 3)
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn(f'Delete the branch {keepon.PROBE_REF}', self.alerts[0])
+        self.api.branches.clear()
+        self.keep_on(NOW + datetime.timedelta(minutes=60))                  # the read finds it gone
+        code, out = self.keep_on(NOW + datetime.timedelta(minutes=75))      # the probe again: GitHub's usual answer
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(probes()), 2)
+        self.assertEqual(self.status()['targets'][f'{REPO}#actions']['result'], 'on')
+        self.assertEqual(len(self.alerts), 1)
+
     def test_one_list_call_per_entry_a_pass_and_nothing_when_all_are_on(self):
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
         for n in range(2):
             self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15 * n))[0], 0)
-        self.assertEqual([c[0] for c in self.api.calls], ['workflows'] * 2)
-        self.assertEqual([c[2] is None for c in self.api.calls], [True, False])    # the second asks with the ETag
+        self.assertEqual([c[0] for c in self.list_calls()], ['workflows'] * 2)
+        self.assertEqual([c[2] is None for c in self.list_calls()], [True, False])    # the second asks with the ETag
         self.assertEqual(self.status()['targets'][f'{REPO} fork-tests.yml']['result'], 'on')    # the 304's rows
 
     def test_an_unchanged_list_waits_longer_and_any_change_calls_every_pass_again(self):
@@ -212,7 +291,7 @@ class KeepOn(unittest.TestCase):
             with open(os.path.join(self.folder, 'keep-on.json'), 'w') as f:
                 json.dump({'version': 1, 'targets': {}, 'lists': {REPO: record}}, f)
             self.assertEqual(self.keep_on()[0], 0)
-            self.assertEqual(self.api.calls[-1], ('workflows', REPO, None))
+            self.assertEqual(self.list_calls()[-1], ('workflows', REPO, None))
         # a record whose cached status names another repository's target is no record: no stray status row
         stray = {'other-owner/x fork-tests.yml': {'result': 'on', 'message': 'on'}}
         record = {'etag': 'W/"1"', 'rows': [], 'wait': 60, 'next': github.iso(NOW + datetime.timedelta(seconds=30)),
@@ -221,7 +300,7 @@ class KeepOn(unittest.TestCase):
         with open(os.path.join(self.folder, 'keep-on.json'), 'w') as f:
             json.dump({'version': 1, 'targets': {}, 'lists': {REPO: record}}, f)
         self.assertEqual(self.keep_on()[0], 0)
-        self.assertEqual(self.api.calls[-1], ('workflows', REPO, None))
+        self.assertEqual(self.list_calls()[-1], ('workflows', REPO, None))
         self.assertNotIn('other-owner/x fork-tests.yml', self.status()['targets'])
 
     def test_a_missing_target_is_an_error_with_one_alert_an_hour(self):
@@ -740,15 +819,30 @@ class ActionsSwitch(unittest.TestCase):
         self.api.workflow_rows = {REPO: rows(a='active')}
         self.api.actions_on = {REPO: True}
 
-    def target(self):
+    def target(self, key=None):
         with open(os.path.join(self.folder, 'keep-on-status.json')) as f:
-            return json.load(f)['targets'][self.KEY]
+            return json.load(f)['targets'].get(key or self.KEY)
 
     def kinds(self):
         return [c[0] for c in self.api.calls]
 
     def later(self, **kw):
         return self.keep_on(NOW + datetime.timedelta(**kw))
+
+    def test_the_setting_off_is_not_read_as_a_block_by_github(self):
+        # GitHub's 422 to the probe is the same for both: no probe while the setting is off or was turned on just now
+        self.entry()
+        self.api.actions_on[REPO], self.api.blocked = False, True
+        self.api.fail['turn_actions_on'] = github.ApiError('HTTP 403 Resource not accessible', status=403)
+        self.assertEqual(self.keep_on()[0], 1)
+        self.assertEqual((self.api.dispatches(), self.events), ([], ['actions-off']))
+        self.assertIsNone(self.target(f'{REPO}#actions'))       # never probed: no word on GitHub's block
+        del self.api.fail['turn_actions_on']
+        code, out = self.later(minutes=6)
+        self.assertEqual((code, self.api.dispatches(), self.target()['result']), (0, [], 're-enabled'), out)
+        self.api.blocked = False
+        code, out = self.later(minutes=6, seconds=15)
+        self.assertEqual((code, [c[3] for c in self.api.dispatches()]), (0, [keepon.PROBE_REF]), out)
 
     def test_actions_off_at_the_first_pass_is_turned_on_and_told(self):
         self.entry()
@@ -1292,6 +1386,26 @@ class Clients(unittest.TestCase):
 class RedCheck(unittest.TestCase):
     def test_each_rule_has_a_test_that_fails_without_it(self):
         red_check(self, THIS, {
+            'the probe sees the block': ('keepon', 'if actions_blocked(e):\n                    p.setdefault',
+                                         'if False:\n                    p.setdefault',
+                                         'KeepOn.test_a_github_block_reads_as_actions_off_and_alerts_once'),
+            'only No ref found ends a block': (
+                'keepon', 'elif e.status == 422 and not e.rate_limited and NO_REF.search(str(e)):',
+                'elif e.status in (404, 422):',
+                'KeepOn.test_only_githubs_no_ref_answer_ends_a_block_and_a_failed_list_keeps_its_status'),
+            'a failed list keeps the probe status': (
+                'keepon', '            probe(entry, None, call=False)\n            continue', '            continue',
+                'KeepOn.test_only_githubs_no_ref_answer_ends_a_block_and_a_failed_list_keeps_its_status'),
+            'no probe on a branch that exists': ('keepon', "if due and isinstance(p.get('refTaken'), str):", 'if False:',
+                                                 'KeepOn.test_a_probe_branch_that_exists_stops_the_probe_with_one_alert'),
+            'no probe while the setting is off': (
+                'keepon', "call = call and setting.get('enabled') is not False and", 'call = call and',
+                'ActionsSwitch.test_the_setting_off_is_not_read_as_a_block_by_github'),
+            'no probe in the pass that turned Actions on': (
+                'keepon', " and setting.get('lastReenabled') != iso(now)", '',
+                'ActionsSwitch.test_the_setting_off_is_not_read_as_a_block_by_github'),
+            'the block told once': ('keepon', "if p.get('told') is not True:", 'if True:',
+                                    'KeepOn.test_a_github_block_reads_as_actions_off_and_alerts_once'),
             'named only': ('keepon', '            r = by_file.get(workflow)\n',
                            "            r = by_file.get(workflow) or next(iter(by_file.values()))\n",
                            'KeepOn.test_a_missing_target_is_an_error_with_one_alert_an_hour'),

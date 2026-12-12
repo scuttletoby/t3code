@@ -52,6 +52,23 @@ so a list that fails on every other pass is an error at its third fault too, and
 list unchanged lately) counts for nothing. Only then does the pass exit 1 and alert. A refusal (401, 403, 404), a
 failed enable and every other fault fail the pass at once, as before.
 
+GitHub can also block Actions on a whole repository on its side: every workflow reads `active`, the repository's
+Actions setting reads enabled, and still every dispatch is refused with HTTP 422 "Actions has been disabled for this
+repository" (12-12, hours long). The workflow list cannot show that, so every PROBE_EVERY each entry's repository gets
+one probe: a workflow_dispatch of one of its active workflows (one the entry keeps on) on PROBE_REF, a branch that does
+not exist, which starts no run. Only GitHub's usual answer to that (NO_REF: 422 "No ref found for: ...") means Actions
+takes dispatches; the block's 422 is the target `OWNER/REPO#actions` "Actions off (blocked by GitHub)": an error on
+every pass (exit 1) until a later probe gets NO_REF, and ONE alert-channel message (`told` only after a send works; a
+failed send is tried again an hour later). GitHub answers the block before it looks for the branch (12-12, tested on a
+blocked repository), so a block never reads as NO_REF. Any other answer (another 4xx, a 5xx, no network, the time of
+the pass; a 404 may be a login that lost access) is a warning and keeps what the last probe found. A probe GitHub
+takes (204: a branch of that name exists, and it got a real run) is an error on every pass with ONE message, and that
+repository is not probed again (no run every PROBE_EVERY): every PROBE_EVERY one read asks whether the branch is still
+there, and the probe starts again once it is gone. `probes` in keep-on.json (one record per repository: the last
+probe's time, the block, the branch found) is missing in older state and read as none: the first pass probes. A pass
+whose list call fails (or that is paused, a low budget included) makes no probe and shows the last probe's status. So
+does a pass that finds the setting of an `actionsSwitch` entry off: that 422 is the setting's, not a block by GitHub.
+
 All of a pass's GitHub calls, their retries and a gh-as that hangs included, end within PASS_SECONDS (the client's
 deadline(), shared by every entry): a call after that fails at once as a passing fault, so the pass always writes
 its state, `shakyAt` included, well inside the unit's TimeoutStartSec (2 min), before it sends any alert.
@@ -69,9 +86,9 @@ differs) is told at once. A pass that cannot write its state (a full disk) still
 on, and says so through broken(): at most once an hour, held by the time of the file `keep-on.alerted`, since dating
 a file needs no free space.
 """
-import datetime, fcntl, json, os, subprocess
+import datetime, fcntl, json, os, re, subprocess
 
-from .github import LIST_LIMIT, ApiError, _workflow_rows, actions_policy, etag_text, iso
+from .github import LIST_LIMIT, ApiError, _workflow_rows, actions_blocked, actions_policy, etag_text, iso
 
 TURNED_ON = ('disabled_manually', 'disabled_inactivity')   # the off states keep-on turns back on
 ALERT_EVERY = datetime.timedelta(hours=1)                    # one alert channel message per target and hour at most
@@ -98,6 +115,10 @@ QUIET = ('on', 'off', 'held')   # the results of a pass that changed nothing
 FULL_EVERY = datetime.timedelta(minutes=10)   # a list call without the ETag at least this often
 SHAKY_PASSES = 3          # passes with a passing list fault within SHAKY_WINDOW before it is an error (alert, exit 1)
 SHAKY_WINDOW = datetime.timedelta(minutes=10)
+PROBE_EVERY = datetime.timedelta(minutes=15)   # one probe dispatch per repository at most this often
+PROBE_REF = 'schedule-kick-probe-no-such-branch'   # a dispatch on a branch that does not exist starts no run
+NO_REF = re.compile(r'\bNo ref found\b', re.I)  # GitHub's answer to the probe while Actions takes dispatches
+PROBE = '#actions'         # the status key of a repository's probe: OWNER/REPO#actions (not a workflow target)
 PASS_SECONDS = 60         # all of a pass's GitHub calls together, retries included: the unit's TimeoutStartSec is 2 min
 
 
@@ -148,14 +169,16 @@ def _load(path, warn):
         with open(path, encoding='utf-8') as f:
             raw = json.load(f)
     except FileNotFoundError:
-        return {'version': VERSION, 'targets': {}, 'lists': {}}
+        return {'version': VERSION, 'targets': {}, 'lists': {}, 'probes': {}}
     except (OSError, ValueError) as e:
         warn(f'keep-on state {path} cannot be read ({e}); starting from empty state')
-        return {'version': VERSION, 'targets': {}, 'lists': {}}
+        return {'version': VERSION, 'targets': {}, 'lists': {}, 'probes': {}}
     if not isinstance(raw, dict) or raw.get('version') != VERSION or not isinstance(raw.get('targets'), dict):
         warn(f'keep-on state {path} is not version {VERSION} state; starting from empty state')
-        return {'version': VERSION, 'targets': {}, 'lists': {}}
+        return {'version': VERSION, 'targets': {}, 'lists': {}, 'probes': {}}
     raw['targets'] = {k: v for k, v in raw['targets'].items() if isinstance(v, dict)}
+    probes = raw.get('probes')      # missing in state from before it: no probe yet, the next pass probes
+    raw['probes'] = {k: v for k, v in (probes.items() if isinstance(probes, dict) else ()) if isinstance(v, dict)}
     lists = raw.get('lists')        # missing in state from before it: no ETag, a call every pass until quiet
     raw['lists'] = {k: v for k, v in (lists.items() if isinstance(lists, dict) else ()) if _record(k, v) is not None}
     return raw
@@ -345,7 +368,9 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
     keys = {f'{e.repo.lower()} {w}' for e in cfg.keep_on for w in e.workflows + [SWITCH] * e.actions_switch}
     every = tuple(f'{e.repo.lower()} ' for e in cfg.keep_on if e.every)
     state['targets'] = {k: v for k, v in state['targets'].items() if k in keys or k.startswith(every)}
-    lists = state['lists'] = {k: v for k, v in state['lists'].items() if k in {e.repo.lower() for e in cfg.keep_on}}
+    repos = {e.repo.lower() for e in cfg.keep_on}
+    lists = state['lists'] = {k: v for k, v in state['lists'].items() if k in repos}
+    probes = state['probes'] = {k: v for k, v in state['probes'].items() if k in repos}
     fetched = []    # (entry, shape, rows, etag, time of the last full answer, unchanged) of each list call this pass
     status, warnings, failed = {}, [], False
     shaky = []      # (targets, message) of each list call that failed with a passing fault this pass
@@ -494,6 +519,81 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
         status[key] = {'result': 'on', 'message': 'Actions is on for the repository'}
         return True
 
+    def probe(entry, rows, call=True):
+        """The Actions probe of the entry's repository (at most every PROBE_EVERY) and its status; True: an error.
+        call=False (a pass whose list call failed, or a paused one; also while an actionsSwitch entry's setting is
+        off, and in the pass that turned it on): no GitHub call, the last probe's status (none
+        when there was none)."""
+        repo = entry.repo.lower()
+        # the Actions setting off, or turned on only in this pass: the 422 would be the setting's, not GitHub's block
+        setting = state['targets'].get(f'{repo} {SWITCH}', {}) if entry.actions_switch else {}
+        call = call and setting.get('enabled') is not False and setting.get('lastReenabled') != iso(now)
+        if not call and repo not in probes:
+            return False
+        p = probes.setdefault(repo, {})
+        key, label = f'{repo}{PROBE}', f'{entry.repo} (Actions)'
+        last = p.get('at')
+        due = call and paused is None and not (isinstance(last, str) and iso(now - PROBE_EVERY) < last <= iso(now))
+
+        def no_answer(e, what):
+            warnings.append(f'{entry.repo}: {what} got no answer it knows ({e}): the last result holds')
+            if e.rate_limited:
+                limited(e)      # a hard pause: no more calls this pass
+        if due and isinstance(p.get('refTaken'), str):
+            # the probe branch exists: a dispatch would start a real run. One read instead, until it is gone
+            p['at'] = iso(now)
+            try:
+                there = api.branch_exists(entry.repo, PROBE_REF)
+            except ApiError as e:
+                no_answer(e, f'the read of the branch {PROBE_REF}')
+            else:
+                if not there:
+                    for k in ('refTaken', 'refTold', 'refTriedAt'):
+                        p.pop(k, None)
+                    warnings.append(f'{entry.repo}: the branch {PROBE_REF} is gone: the Actions probe starts again')
+            due = False
+        workflow = _probe_workflow(entry, rows) if due else None
+        if workflow is not None:
+            p['at'] = iso(now)
+            try:
+                api.dispatch(entry.repo, workflow, PROBE_REF, {})
+            except ApiError as e:
+                if actions_blocked(e):
+                    p.setdefault('blockedSince', iso(now))
+                    p['error'] = str(e)[:300]
+                elif e.status == 422 and not e.rate_limited and NO_REF.search(str(e)):
+                    for k in ('blockedSince', 'error', 'told', 'tellTriedAt'):     # GitHub's usual answer: not blocked
+                        p.pop(k, None)
+                else:
+                    no_answer(e, 'the Actions probe')
+            else:
+                for k in ('blockedSince', 'error', 'told', 'tellTriedAt'):          # GitHub took it: not blocked
+                    p.pop(k, None)
+                p.update(refTaken=iso(now), refTold=False)
+        if isinstance(p.get('refTaken'), str):
+            message = (f'the Actions probe dispatch of {workflow or "a workflow"} on {PROBE_REF} was taken on '
+                       f'{p["refTaken"]}: a branch of that name exists and got a real run. Not probed again (no run '
+                       'every 15 minutes) until the branch is deleted; whether GitHub blocks Actions is not known')
+            print(f'schedule-kick keep-on: {label}: error: {message}', file=err)
+            status[key] = {'result': 'error', 'message': message}
+            if p.get('refTold') is not True:
+                alert(p, 'refTriedAt', label, f'{entry.repo}: {message}. Delete the branch {PROBE_REF}.',
+                      lambda: (p.update(refTold=True), p.pop('refTriedAt', None)))
+            return True
+        since = p.get('blockedSince')
+        if not isinstance(since, str):
+            status[key] = {'result': 'on', 'message': f'Actions takes dispatches (last probe {p.get("at", "none")})'}
+            return False
+        message = (f'Actions off (blocked by GitHub) since {since}: the workflows read as on, but a probe dispatch was '
+                   f'refused: {p.get("error", "")}')
+        print(f'schedule-kick keep-on: {label}: error: {message}', file=err)
+        status[key] = {'result': 'error', 'message': message}
+        if p.get('told') is not True:
+            alert(p, 'tellTriedAt', label, f'{entry.repo}: {message}. Nothing on this machine can turn it back on: see '
+                  "the repository's Actions tab and the account's mail from GitHub.",
+                  lambda: (p.update(told=True), p.pop('tellTriedAt', None)))
+        return True
+
     for entry in cfg.keep_on:
         prefix = f'{entry.repo.lower()} '
         whole = (f'{prefix}*', f'{entry.repo} (every workflow)', None)
@@ -504,12 +604,14 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
         if not hard and not _due(old, shape, entry, now):     # unchanged lately: the last call's status holds until the wait is over
             status.update(old['status'])
             warnings.extend(old['warnings'])
+            failed |= probe(entry, old['rows'])
             continue
         for key, label, _ in switch if not hard else ():
             failed |= not keep_actions_on(entry, key, label)
         if hard:                                # by an earlier pass or entry, or by the Actions call just made
             for key, _, _ in switch + targets:
                 status.setdefault(key, {'result': 'paused', 'message': f'GitHub API budget: paused until {iso(paused)}'})
+            failed |= probe(entry, None, call=False)
             continue
         try:
             sent = _etag(old, now)
@@ -521,12 +623,14 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
                 old['wait'] = 0
             if e.transient and not e.rate_limited:
                 shaky.append((targets, f'cannot list the workflows: {e}'))
+                failed |= probe(entry, None, call=False)       # no probe, the last one's status
                 continue
             for key, label, _ in targets:
                 problem(key, label, f'cannot list the workflows: {e}')
             failed = True
             if e.rate_limited:
                 limited(e)
+            probe(entry, None, call=False)
             continue
         rows = old['rows'] if got is None else got      # a 304: the cached answer still holds
         fetched.append((entry, shape, rows, etag, old['fullAt'] if got is None else iso(now),
@@ -540,6 +644,7 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
                 problem(whole[0], whole[1], f'{len(rows)} workflows listed, a full page: keep-on reads one page and '
                         'cannot tell it saw them all (name the workflows instead)')
                 failed = True
+                probe(entry, rows)
                 continue
             base = state['targets'].setdefault(whole[0], {})
             base.pop('error', None)
@@ -628,6 +733,7 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
                 failed = True
                 if e.rate_limited:
                     limited(e)
+        failed |= probe(entry, rows)
         remaining = getattr(api, 'remaining', None)
         if remaining is not None and remaining < min_remaining and not hard:     # a hard pause keeps its own end
             pause(state, now, epoch(getattr(api, 'reset', None)))
@@ -725,6 +831,16 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
     if state.get('alertFailed') != told_failure:
         write_status()                              # the daily report shows a keep-on nobody hears
     return 1 if failed or unsaved is not None else 0
+
+
+def _probe_workflow(entry, rows):
+    """The workflow file the probe dispatches: the first active one the entry keeps on, or None (none to use)."""
+    off = {name.lower() for name in entry.off}
+    for r in sorted(rows, key=lambda r: r['path']):
+        name = r['path'][len('.github/workflows/'):] if r['path'].startswith('.github/workflows/') else None
+        if name and r['state'] == 'active' and (name.lower() not in off if entry.every else name in entry.workflows):
+            return name
+    return None
 
 
 def _remember(lists, entry, shape, rows, etag, full_at, unchanged, status, warnings, now):

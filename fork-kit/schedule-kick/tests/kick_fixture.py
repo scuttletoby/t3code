@@ -35,6 +35,9 @@ class FakeApi:
         self.remaining = None
         self.reset = None           # x-ratelimit-reset of the last answer (epoch seconds)
         self.after_dispatch = None  # called after a dispatch is made (a stop half-way)
+        self.blocked = False        # GitHub blocks Actions on every repository: each dispatch gets the 422
+        self.branches = set()       # (repo, branch) that exist for branch_exists (the keep-on probe's branch)
+        self.probe_answer = None    # an ApiError the keep-on probe gets instead of GitHub's usual "No ref found"
 
     def add_run(self, repo, workflow, created, event='schedule', branch='main'):
         self.runs.setdefault((repo, workflow), []).append((created, event, branch))
@@ -50,6 +53,14 @@ class FakeApi:
 
     def dispatch(self, repo, workflow, ref, inputs):
         self.calls.append(('dispatch', repo, workflow, ref, dict(inputs)))
+        if self.blocked:
+            raise github.ApiError(f'POST /repos/{repo}/actions/workflows/{workflow}/dispatches: HTTP 422 Actions has '
+                                  'been disabled for this repository.', status=422)
+        if ref == keepon.PROBE_REF and self.probe_answer is not None:
+            raise self.probe_answer
+        if ref == keepon.PROBE_REF and (repo, ref) not in self.branches:   # no such branch: no run
+            raise github.ApiError(f'POST /repos/{repo}/actions/workflows/{workflow}/dispatches: HTTP 422 No ref '
+                                  f'found for: {ref}', status=422)
         if 'dispatch' in self.fail:
             raise self.fail['dispatch']
         if ref in self.fail_ref:
@@ -82,6 +93,10 @@ class FakeApi:
         now = 'W/"%08x"' % (zlib.crc32(json.dumps(hashed, sort_keys=True).encode()))
         return (None, etag) if etag == now else (found, now)
 
+    def branch_exists(self, repo, branch):
+        self.calls.append(('branch', repo, branch))
+        return (repo, branch) in self.branches
+
     def enable(self, repo, workflow_id):
         self.calls.append(('enable', repo, workflow_id))
         if 'enable' in self.fail:
@@ -89,6 +104,14 @@ class FakeApi:
         for r in (self.workflow_rows or {}).get(repo, []):
             if r['id'] == workflow_id:
                 r['state'] = 'active'
+
+    def latest_run(self, repo):
+        """The created time of the repository's newest run of any workflow, or None."""
+        self.calls.append(('latest', repo))
+        if 'latest' in self.fail:
+            raise self.fail['latest']
+        found = [c for (r, _), rows in self.runs.items() if r == repo for c, _, _ in rows]
+        return max(found) if found else None
 
     def actions_enabled(self, repo, etag=None):
         """(on, etag, policy) as github.py answers; the same ETag asked again is a 304: (None, etag, None)."""

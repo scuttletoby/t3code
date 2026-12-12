@@ -9,7 +9,10 @@ show; a lost state file with the run showing sends nothing), stops half-way (the
 call; a stop after the call, before the state is written, sends nothing again), old, broken or empty state (no runs
 at all, an empty repository, a broken heads part), a head force-pushed mid-pass (skipped this pass, the old head
 dropped from the state), and API errors (wait and retry; a rate limit or a low budget pauses; a refusal of the
-inputs is recorded and not sent again). Trust: a pull request from another fork is never dispatched.
+inputs is recorded and not sent again; GitHub's block of Actions on the repository pauses the entry, alerts once (a
+failed send again an hour later), gives up no head and adds nothing to the doubling wait, and a block hit by any
+dispatch of a pass holds; heads waiting with no new run on the repository alert once a stretch). Old state has no
+`blocked` or `quiet` mark: read as none; heads it holds as refused because of the block are sent again. Trust: a pull request from another fork is never dispatched.
 RedCheck breaks each rule in a copy of lib/schedulekick/ and shows its test then fails.
 """
 import datetime, io, json, os, shutil, sys, tempfile, unittest
@@ -56,10 +59,11 @@ class Heads(unittest.TestCase):
         self.api = FakeApi(NOW)
         self.cfg = kick.Config('cfg.json', ('tokenFile', '/x'), [], [kick.HeadsEntry(REPO, WF, 10, 3)])
         self.alerts = []
+        self.alert_ok = True        # False: the alert channel fails (the message is recorded as tried)
 
     def alert(self, text):
         self.alerts.append(text)
-        return True, ''
+        return self.alert_ok, '' if self.alert_ok else 'no channel'
 
     def tick(self, now, cfg=None):
         out, err = io.StringIO(), io.StringIO()
@@ -315,6 +319,95 @@ class Heads(unittest.TestCase):
         self.assertEqual(self.sent(), [('feature-7', A), ('feature-7', A)])
         self.assertEqual(self.alerts, [])
 
+    def test_a_github_block_pauses_the_entry_alerts_once_and_gives_up_no_head(self):
+        # 12-12: GitHub refused every dispatch ("Actions has been disabled for this repository") for hours while the
+        # setting read enabled. The entry waits (a try every 15 minutes), one alert; no head uses up its tries
+        self.api.answer = answer(prs=[pr(7, A), pr(8, B)])
+        self.tick(NOW)
+        self.api.blocked = True
+        code, out = self.tick(NOW + datetime.timedelta(minutes=10))
+        self.assertEqual(code, 1)
+        self.assertIn('GitHub blocks Actions', out)
+        for minutes in range(15, 125, 5):           # 2 hours blocked: one dispatch (the probe) each 15 minutes
+            self.tick(NOW + datetime.timedelta(minutes=minutes))
+        self.assertEqual(len(self.api.dispatches()), 8)                     # at 10, 25, 40, ... 115
+        self.assertEqual(set(self.sent()), {('feature-7', A)})              # one head is the probe, #8 not tried
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn('Actions has been disabled', self.alerts[0])
+        self.assertNotIn('quiet', self.state()['heads'][f'heads {REPO} {WF}'])  # the block's alert, not a second
+        self.api.blocked = False
+        code, out = self.tick(NOW + datetime.timedelta(minutes=130))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.sent()[-2:], [('feature-7', A), ('feature-8', B)])   # both go on, none given up
+        bucket = self.state()['heads'][f'heads {REPO} {WF}']
+        self.assertNotIn('blocked', bucket)
+        self.assertEqual({m['result'] for m in bucket['sent'].values()}, {'dispatched'})
+        self.assertEqual(len(self.alerts), 1)
+
+    def test_a_block_in_a_mixed_pass_holds_and_a_failed_alert_is_sent_again_an_hour_later(self):
+        # #7 gets a 422 about its own commit, then #8 the block, in one pass: the block holds (no second alert at the
+        # next recheck). The alert channel fails: tried again an hour later, not each recheck. The block adds nothing
+        # to the doubling wait: a steady 15 minutes
+        self.api.answer = answer(prs=[pr(7, A), pr(8, B)])
+        self.tick(NOW)
+        self.api.fail_ref['feature-7'] = github.ApiError('POST ...: HTTP 422 No ref found for: feature-7', status=422)
+        self.api.fail_ref['feature-8'] = github.ApiError('POST ...: HTTP 422 Actions has been disabled for this repository.', status=422)
+        self.alert_ok = False
+        self.assertEqual(self.tick(NOW + datetime.timedelta(minutes=10))[0], 1)
+        bucket = lambda: self.state()['heads'][f'heads {REPO} {WF}']      # noqa: E731
+        self.assertEqual(bucket()['blocked']['since'], '2026-11-28T03:10:00Z')
+        del self.api.fail_ref['feature-7']
+        for minutes in range(15, 70, 5):        # #7 goes through at 25 (a 204 in the same pass as the block)
+            self.tick(NOW + datetime.timedelta(minutes=minutes))
+            self.assertNotIn('failures', bucket())
+            if minutes == 25:
+                self.api.answer = answer(prs=[pr(7, A, runs=(PATH,)), pr(8, B)])   # its run shows
+        self.assertEqual(bucket()['blocked']['since'], '2026-11-28T03:10:00Z')
+        self.assertEqual(bucket()['retryAfter'], '2026-11-28T04:10:00Z')    # tried at 55: 15 minutes on
+        self.assertEqual(len(self.alerts), 1)                               # one try, failed
+        self.alert_ok = True
+        for minutes in (70, 85):
+            self.tick(NOW + datetime.timedelta(minutes=minutes))
+        self.assertEqual(len(self.alerts), 2)                               # tried again at 70: sent
+        self.assertTrue(bucket()['blocked']['told'])
+        self.assertIn(('feature-7', A), self.sent())
+
+    def test_old_state_heads_refused_because_of_the_block_are_sent_again(self):
+        # before the block was entry-wide, its 422 counted against each head: #7 refused 3 times, #8 on its 2nd try
+        self.api.answer = answer(prs=[pr(7, A), pr(8, B), pr(9, C)])
+        self.tick(NOW)
+        state = self.state()
+        b = state['heads'][f'heads {REPO} {WF}']
+        old = {'at': '2026-11-28T03:05:00Z', 'error': 'POST ...: HTTP 422 Actions has been disabled for this repository.'}
+        b['sent'] = {A: dict(old, branch='feature-7', result='refused', tries=3),
+                     B: dict(old, branch='feature-8', result='retry', tries=2, retryAfter='2026-11-28T03:15:00Z'),
+                     C: dict(old, branch='feature-9', result='refused', error='HTTP 422 Unexpected inputs')}
+        kick.write_json(os.path.join(self.state_dir, 'state.json'), state)
+        code, out = self.tick(NOW + datetime.timedelta(minutes=10))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.sent(), [('feature-7', A), ('feature-8', B)])  # #9's own refusal stays
+        self.assertEqual(self.alerts, [])
+
+    def test_heads_waiting_with_no_new_run_on_the_repository_alert_once(self):
+        # any stall (here GitHub's 5xx on every dispatch): a head waits quietMinutes (30) and the repository's newest
+        # run is as old: one alert for the stretch; a new run ends it
+        self.api.answer = answer(prs=[pr(7, A)])
+        self.api.add_run(REPO, 'other.yml', '2026-11-28T01:00:00Z')
+        self.tick(NOW)
+        self.api.fail['dispatch'] = github.ApiError('HTTP 502', status=502)
+        for minutes in range(10, 30, 5):
+            self.tick(NOW + datetime.timedelta(minutes=minutes))
+        self.assertNotIn('latest', [c[0] for c in self.api.calls])          # read only once a head waited 30 min
+        for minutes in range(30, 65, 5):
+            code, out = self.tick(NOW + datetime.timedelta(minutes=minutes))
+        self.assertEqual(code, 1)
+        self.assertIn('no run of any workflow was created on the repository since 2026-11-28T01:00:00Z', out)
+        self.assertEqual(len(self.alerts), 1)
+        self.api.add_run(REPO, 'other.yml', github.iso(NOW + datetime.timedelta(minutes=62)))
+        self.tick(NOW + datetime.timedelta(minutes=65))
+        self.assertNotIn('quiet', self.state()['heads'][f'heads {REPO} {WF}'])
+        self.assertEqual(len(self.alerts), 1)
+
     def test_refusals_count_toward_max_per_pass(self):
         self.api.answer = answer(prs=[pr(n, f'{n:040x}') for n in range(1, 11)])
         self.tick(NOW)
@@ -441,6 +534,7 @@ class Config(unittest.TestCase):
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'inputs': {}}]}, "unknown key 'inputs'"),
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'maxPerPass': 0}]}, 'maxPerPass'),
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'graceMinutes': True}]}, 'graceMinutes'),
+                ({'heads': [{'repo': REPO, 'workflow': WF, 'quietMinutes': 10}]}, 'quietMinutes'),   # not above grace
                 ({'heads': [{'repo': REPO, 'workflow': WF}] * 2}, 'listed twice'),
                 ({'heads': [{'repo': 'nope', 'workflow': WF}]}, 'OWNER/NAME'),
                 ({'keepOn': [{'repo': REPO, 'workflows': []}]}, 'workflows must be a list'),
@@ -496,6 +590,28 @@ class RedCheck(unittest.TestCase):
                                                  'Heads.test_a_low_rest_budget_stops_the_dispatches_of_a_pass'),
             'GraphQL headers kept apart': ('github', "dict(variables)}, GRAPHQL_BUDGET)", "dict(variables)})",
                                            'Heads.test_token_api_keeps_the_graphql_budget_out_of_the_rest_one'),
+            'a GitHub block is entry-wide': ('heads', "              re.compile(r'\\bActions has been disabled",
+                                             "              re.compile(r'\\bnever matches",
+                                             'Heads.test_a_github_block_pauses_the_entry_alerts_once_and_gives_up_no_head'),
+            'one block alert': ('heads', "if blocked(b) is None:\n                    b['blocked']",
+                                "if True:\n                    b['blocked']",
+                                'Heads.test_a_github_block_pauses_the_entry_alerts_once_and_gives_up_no_head'),
+            'block recheck every 15 min': ('heads', 'retryAfter=iso(now + BLOCKED_RECHECK)',
+                                           'retryAfter=iso(now + 4 * BLOCKED_RECHECK)',
+                                           'Heads.test_a_github_block_pauses_the_entry_alerts_once_and_gives_up_no_head'),
+            'old block refusals let go': ('heads', "and ACTIONS_BLOCKED.search(str(v.get('error', ''))))}", "and False)}",
+                                          'Heads.test_old_state_heads_refused_because_of_the_block_are_sent_again'),
+            'a block hit in the pass holds': ('heads', 'if was is not None and not hit and', 'if was is not None and',
+                                              'Heads.test_a_block_in_a_mixed_pass_holds_and_a_failed_alert_is_sent_again_an_hour_later'),
+            'failed block alert sent again': ('heads', "    if alert(f'{entry.repo}: GitHub refuses",
+                                              "    if not alert(f'{entry.repo}: GitHub refuses",
+                                              'Heads.test_a_block_in_a_mixed_pass_holds_and_a_failed_alert_is_sent_again_an_hour_later'),
+            'block outside the doubling': ('heads', "b.pop('failures', None)\n                b.update(retryAfter",
+                                           "fail(state, entry.key, now, str(e), backoff, most)\n                b.update(retryAfter",
+                                           'Heads.test_a_block_in_a_mixed_pass_holds_and_a_failed_alert_is_sent_again_an_hour_later'),
+            'quiet alert once a stretch': ('heads', "    if not isinstance(mark, dict) or mark.get('last') != last:",
+                                           '    if True:',
+                                           'Heads.test_heads_waiting_with_no_new_run_on_the_repository_alert_once'),
             'graphql errors': ('github', '    if errors:\n        text', '    if False:\n        text',
                                'Heads.test_a_graphql_error_answer_is_an_error_not_an_empty_list'),
         })
