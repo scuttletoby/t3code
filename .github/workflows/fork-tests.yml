@@ -163,6 +163,8 @@ jobs:
       kit_tests: ${{ steps.tooling.outputs.kit_tests || 'true' }}
       kit_root_tests: ${{ steps.tooling.outputs.kit_root_tests || 'true' }}
       secret_tests: ${{ steps.tooling.outputs.secret_tests || 'true' }}
+      # The kit_tests job's shard matrix: all three, or as many as a pull request's chosen kit tests need (#1390).
+      kit_shards: ${{ steps.tooling.outputs.kit_shards || '[1,2,3]' }}
       # The main commit this run tested (the `tested` step; empty when it tested none). fork_ci_result posts it.
       tested_main: ${{ steps.tested.outputs.tested_main }}
       # The git tree of the commit every job tests (the `tree` step). fork_ci_result names its last step after it when
@@ -197,6 +199,7 @@ jobs:
             /.github/fork-ci-tests.txt
             /.github/fork-test-select.json
             /.github/scripts/fork-tooling-select.py
+            /docs/fork/ci-tests/fork-kit/
             /.github/workflows/fork-tests.yml
             /fork-ci/actions/test-select/test_select.py
             /fork-ci/actions/docs-scope/docs_scope.py
@@ -858,10 +861,12 @@ jobs:
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # Three shards for every test; on a pull request that runs only its affected tests, one per ~800 s of its chosen
+    # kit tests' weights (`kit_shards` of `changes`, #1390), so a small change starts one runner, not three.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: ${{ fromJSON(needs.changes.outputs.kit_shards) }}
     steps:
       # The same files as in `workflows` (its comment says why each); the kits' tests read some.
       - name: Checkout
@@ -2144,6 +2149,9 @@ jobs:
           SHA: ${{ needs.changes.outputs.sha || github.sha }}
           # Each job that runs listed fork tests, with its number of legs (fork-contracts.test.py keeps it so).
           RECORD_JOBS: '{"workflows": 1, "action_tests": 1, "kit_tests": 3, "kit_root_tests": 1, "lint": 1}'
+          # The kit shards this run started (the kit_tests matrix): RECORD_JOBS's count, or fewer on a pull request
+          # that ran only its affected tooling tests (#1390).
+          KIT_SHARDS: ${{ needs.changes.outputs.kit_shards }}
           # The tooling tests this run ran (`all`, or a pull request's affected ones: the `tooling` step of `changes`,
           # #1390), and each job's result: a job that ran only tooling tests skips when its gate says it has none.
           TOOLING: ${{ needs.changes.outputs.tooling }}
@@ -2171,6 +2179,19 @@ jobs:
               if not isinstance(selected, list) or not all(type(t) is str for t in selected):
                   problems.append(f'the tooling tests to run are {tooling[:80]!r}, not all or a list of test files')
                   selected = []
+          # The kit legs: 1..N, N up to RECORD_JOBS's count, and that count in a run of every test. Anything else is red.
+          kit = os.environ.get('KIT_SHARDS', '')
+          try:
+              shards = json.loads(kit)
+          except ValueError:
+              shards = None
+          if (not isinstance(shards, list) or not 1 <= len(shards) <= legs['kit_tests']
+                  or shards != list(range(1, len(shards) + 1)) or not all(type(i) is int for i in shards)
+                  or (selected is None and len(shards) != legs['kit_tests'])):
+              problems.append(f'the kit shards are {kit[:40]!r}, not 1..N up to {legs["kit_tests"]} (all of them in a '
+                              'run of every test)')
+          else:
+              legs['kit_tests'] = len(shards)
           results = json.loads(os.environ.get('RESULTS') or '{}')
           gates = (results.get('changes') or {}).get('outputs') or {}
           # A job with no records to look for: skipped, in a run that ran only some tooling tests, because its gate

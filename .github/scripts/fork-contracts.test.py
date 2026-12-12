@@ -4131,18 +4131,30 @@ RECORD_CHECK = "Require a record of every listed fork test"
 RECORD_CHECK_ENV = {"RECORDS": RECORDS_DIR, "RUN_ID": "${{ github.run_id }}",
                     "RUN_ATTEMPT": "${{ github.run_attempt }}", "SHA": "${{ needs.changes.outputs.sha || github.sha }}",
                     # The tooling selection (#1390) and the jobs' results (a gated job skipped: no records wanted).
-                    "TOOLING": "${{ needs.changes.outputs.tooling }}", "RESULTS": "${{ toJSON(needs) }}"}
+                    "TOOLING": "${{ needs.changes.outputs.tooling }}", "RESULTS": "${{ toJSON(needs) }}",
+                    # The kit shards the run started (#1390: fewer on a narrowed pull request run).
+                    "KIT_SHARDS": "${{ needs.changes.outputs.kit_shards }}"}
 CHECK_START, CHECK_END = "python3 -I - <<'CHECK'\n", "\nCHECK\n"
 
 
-def legs(job):
-    """A job's number of legs: 1, or its shard matrix's size; None for another matrix."""
+# The kit shards' matrix: the `changes` job's kit_shards, whose fallback (a run with no selection) is every shard.
+KIT_MATRIX = "${{ fromJSON(needs.changes.outputs.kit_shards) }}"
+KIT_OUTPUT = re.compile(r"\$\{\{ steps\.tooling\.outputs\.kit_shards \|\| '(\[[0-9,]+\])' \}\}")
+
+
+def legs(job, jobs):
+    """A job's number of legs: 1, or its shard matrix's size (KIT_MATRIX: its fallback's, the most it starts); None
+    for another matrix."""
     matrix = (job.get("strategy") or {}).get("matrix")
     if matrix is None:
         return 1
-    if not isinstance(matrix, dict) or set(matrix) != {"shard"} or not isinstance(matrix["shard"], list):
+    shard = matrix.get("shard") if isinstance(matrix, dict) else None
+    if shard == KIT_MATRIX:
+        m = KIT_OUTPUT.fullmatch(str(((jobs.get("changes") or {}).get("outputs") or {}).get("kit_shards")))
+        shard = json.loads(m[1]) if m else None
+    if set(matrix) != {"shard"} or not isinstance(shard, list):
         return None
-    return len(matrix["shard"])
+    return len(shard)
 
 
 def check_script(run):
@@ -4193,7 +4205,7 @@ def record_problems(wf, record_jobs):
     problems, want = [], {}
     for j in sorted(record_jobs):
         job_steps = jobs[j].get("steps") or []
-        n = legs(jobs[j])
+        n = legs(jobs[j], jobs)
         if n is None:
             problems.append(f"fork-tests.yml/{j}: a job that calls the runner has no matrix but `shard` (its legs)")
             continue
@@ -4506,8 +4518,10 @@ QUIET_REFUSED = {
         jobs, "lint", lambda lines: lines + ["!/.github/scripts/fork-ci-unittest.py"]),
     "a kit shard matrix with another key": lambda jobs: jobs["kit_tests"]["strategy"]["matrix"].__setitem__(
         "os", ["a", "b"]),
-    "a fourth kit shard RECORD_JOBS does not know": lambda jobs: jobs["kit_tests"]["strategy"]["matrix"]["shard"]
-        .append(4),
+    "a fourth kit shard RECORD_JOBS does not know": lambda jobs: jobs["changes"]["outputs"].__setitem__(
+        "kit_shards", "${{ steps.tooling.outputs.kit_shards || '[1,2,3,4]' }}"),
+    "a kit matrix of another output": lambda jobs: jobs["kit_tests"]["strategy"]["matrix"].__setitem__(
+        "shard", "${{ fromJSON(needs.changes.outputs.tooling) }}"),
     # and fork-ci-result not checking them.
     "fork_ci_result without the records download": lambda jobs: jobs["fork_ci_result"]["steps"].remove(
         result_step(jobs, "Download the fork test records")),
@@ -4826,9 +4840,9 @@ WRITE_RECORDS = (
     "file.endsWith('.py') ? 'unittest' : null)) }); }")
 
 
-def run_check(artifacts, attempt=1, tweak=None, sha=FIX_SHA, tooling="all", results=None):
+def run_check(artifacts, attempt=1, tweak=None, sha=FIX_SHA, tooling="all", results=None, kit="[1,2,3]"):
     """The check's exit status and output on these records (tweak: changes the written files; tooling: the Changes
-    job's selection; results: the jobs' results, as fork_ci_result's needs)."""
+    job's selection; results: the jobs' results, as fork_ci_result's needs; kit: its kit shards)."""
     with tempfile.TemporaryDirectory() as tmp:
         folder = pathlib.Path(tmp) / "records"
         folder.mkdir()
@@ -4838,7 +4852,7 @@ def run_check(artifacts, attempt=1, tweak=None, sha=FIX_SHA, tooling="all", resu
             tweak(folder)
         env = {"PATH": os.environ["PATH"], "RECORDS": str(folder), "RUN_ID": FIX_RUN, "RUN_ATTEMPT": str(attempt),
                "SHA": sha, "RECORD_JOBS": CHECK_STEP["env"]["RECORD_JOBS"], "TOOLING": tooling,
-               "RESULTS": json.dumps(results or {}),
+               "RESULTS": json.dumps(results or {}), "KIT_SHARDS": kit,
                "GITHUB_STEP_SUMMARY": str(pathlib.Path(tmp) / "summary")}
         done = subprocess.run(["python3", "-I", "-"], input=CHECK_SCRIPT, env=env, capture_output=True, text=True,
                               cwd=tmp)
@@ -5100,11 +5114,22 @@ def selected_records(selection, skipped=(), gates_true=()):
     return records, results
 
 
-def run_selected(selection, skipped=(), gates_true=(), change=None, tooling=None):
+def run_selected(selection, skipped=(), gates_true=(), change=None, tooling=None, kit="[1,2,3]"):
     records, results = selected_records(selection, skipped, gates_true)
     if change:
         change(records, results)
-    return run_check(records, tooling=json.dumps(selection) if tooling is None else tooling, results=results)
+    return run_check(records, tooling=json.dumps(selection) if tooling is None else tooling, results=results, kit=kit)
+
+
+def one_kit_shard(records, results=None):
+    """The kit legs as one shard ran them (#1390: a narrowed run whose kit tests fit one shard)."""
+    calls = [c for i in range(REAL_RECORD_JOBS["kit_tests"]) for c in records.pop(f"fork-test-records-kit_tests-{i}-1")]
+    one = calls[0]
+    for c in calls[1:]:
+        one["results"] += c["results"]
+    one["owed"] = sorted(r[0] for r in one["results"])
+    one.update(name="part-1of1-fork-kit/", call={**one["call"], "shard": "1/1"})
+    records["fork-test-records-kit_tests-0-1"] = [one]
 
 
 TOOLING_ONLY = ("action_tests", "kit_tests", "kit_root_tests")
@@ -5116,6 +5141,21 @@ check("records: a pull request that selected no tooling test (every tooling-only
       status == 0 and "0 runs of listed tests" in out, out)
 status, out = run_selected(["fork-kit/r.test.py"], skipped=("action_tests", "kit_tests"))
 check("records: a selected own run (the root job, its other own run recording none) passes", status == 0, out)
+KIT_PICK = ["fork-a.test.py", "fork-kit/k1.test.py", "fork-kit/k2.test.py"]
+status, out = run_selected(KIT_PICK, skipped=("action_tests", "kit_root_tests"), change=one_kit_shard, kit="[1]")
+check("records: a pull request's kit tests in the one kit shard the Changes job started pass",
+      status == 0 and "3 runs of listed tests" in out, out)
+# The kit legs are held to the shards the Changes job started: no fewer, no more, never fewer in a full run.
+for label, how, reason in [
+    ("three kit legs where the Changes job started one", dict(kit="[1]"), "no records artifact of a job, leg"),
+    ("one kit leg where the Changes job started three", dict(change=one_kit_shard), "kit_tests (leg 2 of 3)"),
+    ("kit shards that do not start at 1", dict(change=one_kit_shard, kit="[2]"), "the kit shards are"),
+    ("more kit shards than RECORD_JOBS", dict(kit="[1,2,3,4]"), "the kit shards are"),
+    ("kit shards that are not a list", dict(kit=""), "the kit shards are"),
+    ("a full run with one kit shard", dict(change=one_kit_shard, kit="[1]", tooling="all"), "the kit shards are"),
+]:
+    status, out = run_selected(KIT_PICK, skipped=("action_tests", "kit_root_tests"), **how)
+    check(f"records: {label} fails, saying why", status == 1 and reason in out, out)
 
 
 def part_all(change):

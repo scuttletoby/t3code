@@ -30,6 +30,10 @@ SHARD_ENV = '${{ matrix.shard }}/${{ strategy.job-total }}'
 RECORDS_ENV = '${{ runner.temp }}/fork-test-records'
 SELECT_ENV = '${{ needs.changes.outputs.tooling }}'
 CALL_ENV = {'FORK_CI_TEST_RECORDS', 'FORK_CI_TEST_SHARD', 'FORK_CI_TEST_SELECT'}
+# A shard matrix from the `changes` job (#1390: fewer kit shards on a narrowed pull request run): the lane runs every
+# test, so it plans the output's fallback, every shard.
+KIT_MATRIX = '${{ fromJSON(needs.changes.outputs.kit_shards) }}'
+KIT_OUTPUT = re.compile(r"\$\{\{ steps\.tooling\.outputs\.kit_shards \|\| '(\[[0-9,]+\])' \}\}")
 STEP_KEYS = {'name', 'env', 'run'}
 CALLER_KEYS = ('env', 'defaults', 'container', 'services')     # what would change every call of a job or workflow
 
@@ -53,6 +57,9 @@ def workflow_calls(text):
         name = job.get('name', key)
         matrix = ((job.get('strategy') or {}).get('matrix') or {})
         shards = matrix.get('shard')
+        if shards == KIT_MATRIX:
+            m = KIT_OUTPUT.fullmatch(str(((data['jobs'].get('changes') or {}).get('outputs') or {}).get('kit_shards')))
+            shards = json.loads(m[1]) if m else None
         for step in job.get('steps') or []:
             run = step.get('run')
             if not isinstance(run, str) or SCRIPT not in run:
@@ -152,9 +159,11 @@ class RedCheck(unittest.TestCase):
         self.assertDiffers(self.plan, self.text.replace(at, 'fork-ci-tests.cjs fork-ci/'))
 
     def test_another_shard_count(self):
-        at = '        shard: [1, 2, 3]\n    steps:\n      # The same files as in `workflows`'
+        at = "kit_shards || '[1,2,3]' }}"
         self.assertEqual(self.text.count(at), 1)
-        self.assertDiffers(self.plan, self.text.replace(at, at.replace('3]', '3, 4]')))
+        self.assertDiffers(self.plan, self.text.replace(at, at.replace('3]', '3,4]')))
+        with self.assertRaises(ValueError):
+            workflow_calls(self.text.replace(at, "kit_shards }}"))
 
     def test_a_renamed_step_or_job(self):
         self.assertDiffers(self.plan, self.text.replace('- name: Fork kit tests\n', '- name: Kit tests\n'))

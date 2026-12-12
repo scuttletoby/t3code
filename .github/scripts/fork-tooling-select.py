@@ -31,6 +31,10 @@ fork-ci-tests.cjs) and one gate per job that runs only tooling tests, `true` whe
 action_tests, kit_tests, kit_root_tests, secret_tests. The jobs that also do other work (workflows, lint) always run
 and run only their chosen tests. A gate that wrongly says `false` leaves a chosen test without a record, which fails
 fork-ci-result (the records check), so a mistake here turns the run red, never green.
+And `kit_shards`, the kit_tests job's shard matrix (#1390 Option D): `[1,2,3]` (KIT_SHARDS) for every test, else one
+shard per SHARD_SECONDS of the chosen kit tests' weights (their entry files, UNWEIGHTED for none, as the runner counts),
+1 to KIT_SHARDS. A narrowed shard so carries at most a full run's shard; an entry it cannot read gives KIT_SHARDS. The
+records check holds the kit records to this count, so a wrong one is red, never a test left out.
 
 `--check` (the lint job, on the whole tree; its test also runs it in the sparse checkout of `workflows`), exit 1 when
 one fails:
@@ -83,6 +87,12 @@ TEST_LIKE = re.compile(r'^(?:\.github/scripts/fork-[^/]*|fork-ci/.*|fork-kit/.*)
 TEST_FILE = re.compile(r'(?:\.github/scripts|fork-ci|fork-kit)/(?:.*/)?[^/]*\.test\.[^./]+')
 FORK_OWN = re.compile(r'(?:fork-kit/|fork-ci/|\.github/scripts/fork-)\S*\.test\.\w+')
 GATES = ('action_tests', 'kit_tests', 'kit_root_tests', 'secret_tests')
+# The kit_tests job's shards in a full run, and the weight (seconds) one shard takes in a narrowed run: about a full
+# shard's (the kit tests' weights add up to ~2,400 s in 2026-12), so few chosen kit tests start one runner, not three.
+KIT_SHARDS = 3
+SHARD_SECONDS = 800
+UNWEIGHTED = 10   # fork-ci-tests.cjs UNWEIGHTED: a test without a weight
+WEIGHT = re.compile(r'~([1-9]\d{0,4})s(?:\s|$)')   # an entry's weight, as fork-ci-tests.cjs readList() reads it
 # The jobs of fork-tests.yml that run only tooling tests from a sparse checkout (their union bounds what such a test
 # can read in CI).
 NARROW_JOBS = ('workflows', 'action_tests', 'kit_tests', 'kit_root_tests')
@@ -227,6 +237,24 @@ def gates(chosen, runs):
         'kit_root_tests': has(lambda t: runs.get(t) == OWN_RUNNER and t.startswith(KIT_PART)),
         'secret_tests': has(lambda t: runs.get(t) == SECRET_RUNNER),
     }
+
+
+def kit_shards(root, chosen, runs):
+    """How many kit_tests shards the chosen tests need (1..KIT_SHARDS), from their entry files' weights. OSError when
+    an entry file cannot be read (the caller then starts every shard)."""
+    total = 0
+    for t in chosen:
+        if t in runs or not t.startswith(KIT_PART):
+            continue
+        with open(os.path.join(root, ENTRIES, t + '.txt'), encoding='utf-8') as f:
+            line = ' '.join(x.split('#', 1)[0].strip() for x in f.read().split('\n')).strip()
+        m = WEIGHT.match(line)
+        total += int(m[1]) if m else UNWEIGHTED
+    return max(1, min(KIT_SHARDS, -(-total // SHARD_SECONDS)))
+
+
+def shard_list(n):
+    return json.dumps(list(range(1, n + 1)), separators=(',', ':'))
 
 
 def selector(root, args, env_extra=None):
@@ -600,14 +628,21 @@ def main(argv=None):
                             e('FORK_CI_TOOLING_SELECT', ''), e('GITHUB_EVENT_PATH', ''),
                             e('CHANGED_PATHS') or os.path.join(e('RUNNER_TEMP') or '.', 'changed-paths'))
     if chosen is None:
-        out = {'tooling': 'all', **{g: 'true' for g in GATES}}
+        out = {'tooling': 'all', **{g: 'true' for g in GATES}, 'kit_shards': shard_list(KIT_SHARDS)}
         print(f'every tooling test: {reason}')
     else:
-        out = {'tooling': json.dumps(chosen, separators=(',', ':')), **gates(chosen, run_by(root))}
+        runs = run_by(root)
+        try:
+            shards = kit_shards(root, chosen, runs)
+        except OSError as err:
+            shards = KIT_SHARDS
+            print(f'every kit shard: an entry file it cannot read ({err})')
+        out = {'tooling': json.dumps(chosen, separators=(',', ':')), **gates(chosen, runs),
+               'kit_shards': shard_list(shards)}
         print(f'affected tooling tests only: {reason}')
         for t in chosen:
             print(f'  {t}')
-    print(' '.join(f'{g}={out[g]}' for g in GATES))
+    print(' '.join(f'{g}={out[g]}' for g in (*GATES, 'kit_shards')))
     gh = e('GITHUB_OUTPUT')
     if gh:
         with open(gh, 'a', encoding='utf-8') as f:
