@@ -24,7 +24,7 @@ keep-on`, its own timer) turns the named workflows back on when something switch
 The GitHub login is `auth`, or for a repository whose owner `authByOwner` names, that owner's: a fine-grained token
 belongs to one owner, so a host that keeps repositories of two owners needs one login per owner (ByOwner below).
 """
-import argparse, datetime, fcntl, json, os, re, stat, sys
+import argparse, datetime, fcntl, json, os, pwd, re, stat, sys
 
 from . import cron as cronmod
 from . import heads as headsmod
@@ -52,7 +52,7 @@ REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z')
 INPUT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_-]{0,99}\Z')
 ENTRY_KEYS = {'repo', 'workflow', 'cron', 'ref', 'inputs', 'graceMinutes'}
 HEADS_KEYS = {'repo', 'workflow', 'graceMinutes', 'maxPerPass'}
-KEEP_ON_KEYS = {'repo', 'workflows', 'every', 'off', 'maxPerPass', 'maxBackoffSeconds'}
+KEEP_ON_KEYS = {'repo', 'workflows', 'every', 'off', 'maxPerPass', 'maxBackoffSeconds', 'actionsSwitch'}
 MAX_HEADS = 10
 MAX_KEEP_ON = 10
 MAX_KEEP_ON_WORKFLOWS = 20
@@ -62,27 +62,30 @@ KEEP_ON_PER_PASS = 3                        # an `every` entry turns on at most 
 MAX_KEEP_ON_PER_PASS = 20
 KEEP_ON_BACKOFF = 60                        # seconds: the longest wait of an unchanged list (maxBackoffSeconds)
 MAX_KEEP_ON_BACKOFF = 3600
+KEEP_ON_SWITCH_BACKOFF = 15                 # its default with actionsSwitch: every pass (an unchanged answer is free)
 MAX_AUTH_BY_OWNER = 20
 
 USAGE = """usage: schedule-kick tick [--config FILE] [--state-dir DIR]
-       schedule-kick keep-on [--config FILE] [--state-dir DIR] [--accept OWNER/REPO]
-       schedule-kick check [--config FILE] [--state-dir DIR]
+       schedule-kick keep-on [--config FILE] [--state-dir DIR] [--accept OWNER/REPO] [--run-as USER]
+       schedule-kick check [--config FILE] [--state-dir DIR] [--run-as USER]
        schedule-kick status [--keep-on] [--state-dir DIR]
        schedule-kick late-check
 
 tick    start each listed workflow whose last cron slot has no run yet (one workflow_dispatch at most per entry),
         then, for each `heads` entry, dispatch the workflow for trusted heads that have no run (at most maxPerPass)
 keep-on turn each workflow a `keepOn` entry names (or, with `every`, each one not in its `off` list) back on if it
-        was switched off (never switches one off). An `every` entry's first pass only reports; --accept OWNER/REPO
-        lets later passes turn on the ones it found off (README, Keep-on)
-check   read the config and print each entry's last slot, and the last keep-on pass's warnings; no network
+        was switched off (never switches one off); with `actionsSwitch`, Actions itself too. An `every` entry's
+        first pass only reports; --accept OWNER/REPO lets later passes turn on the ones it found off (README, Keep-on)
+check   read the config and print each entry's last slot, the last keep-on pass's warnings and whether this user can
+        use the alert channel; no network
 status  print the last tick's status file (--keep-on: the last keep-on pass's); exit 1 unless it was fine
 late-check  in a GitHub Actions job of a listed workflow: skip=true in $GITHUB_OUTPUT when this is the first
         attempt of a `schedule` run of the kicked line ($SCHEDULE_KICK_CRON) and a workflow_dispatch run on its
         branch was created since its slot (README, Late schedule runs)
 
 FILE defaults to $XDG_CONFIG_HOME/schedule-kick/config.json (~/.config/...), DIR to
-$XDG_STATE_HOME/schedule-kick (~/.local/state/...). See fork-kit/schedule-kick/README.md.
+$XDG_STATE_HOME/schedule-kick (~/.local/state/...). --run-as, started as root: the config and the token files are
+root's and read as root, then everything else runs as USER (README, Keep-on as its own user). See fork-kit/schedule-kick/README.md.
 Exit: 0 fine, 1 an entry failed or the tick broke (the next tick tries again), 2 the config was refused
 (nothing sent)."""
 
@@ -112,11 +115,13 @@ class HeadsEntry:
 class KeepOnEntry:
     """`workflows`: the named workflows kept on. `every`: every workflow of the repository is kept on except the
     ones `off` names, each with the reason it is meant to be off. `max_backoff`: the longest wait (seconds) between
-    two list calls while the list stays unchanged (0: a call every pass)."""
+    two list calls while the list stays unchanged (0: a call every pass). `actions_switch`: Actions itself is kept on
+    for the repository too."""
 
-    def __init__(self, repo, workflows, every=False, off=None, per_pass=KEEP_ON_PER_PASS, max_backoff=KEEP_ON_BACKOFF):
+    def __init__(self, repo, workflows, every=False, off=None, per_pass=KEEP_ON_PER_PASS, max_backoff=KEEP_ON_BACKOFF,
+                 actions_switch=False):
         self.repo, self.workflows, self.every, self.off = repo, workflows, every, dict(off or {})
-        self.per_pass, self.max_backoff = per_pass, max_backoff
+        self.per_pass, self.max_backoff, self.actions_switch = per_pass, max_backoff, actions_switch
 
 
 class Config:
@@ -347,7 +352,10 @@ def _keep_on_entry(raw, n):
     repo, workflows, every = _repo(raw, where), raw.get('workflows'), raw.get('every', False)
     if type(every) is not bool:
         raise ConfigError(f'{where}.every must be true or false')
-    backoff = raw.get('maxBackoffSeconds', KEEP_ON_BACKOFF)
+    switch = raw.get('actionsSwitch', False)
+    if type(switch) is not bool:
+        raise ConfigError(f'{where}.actionsSwitch must be true or false')
+    backoff = raw.get('maxBackoffSeconds', KEEP_ON_SWITCH_BACKOFF if switch else KEEP_ON_BACKOFF)
     if type(backoff) is not int or not 0 <= backoff <= MAX_KEEP_ON_BACKOFF:
         raise ConfigError(f'{where}.maxBackoffSeconds must be a whole number of seconds, 0 to {MAX_KEEP_ON_BACKOFF}')
     if every:
@@ -366,7 +374,7 @@ def _keep_on_entry(raw, n):
         per_pass = raw.get('maxPerPass', KEEP_ON_PER_PASS)
         if type(per_pass) is not int or not 1 <= per_pass <= MAX_KEEP_ON_PER_PASS:
             raise ConfigError(f'{where}.maxPerPass must be a whole number, 1 to {MAX_KEEP_ON_PER_PASS}')
-        return KeepOnEntry(repo, [], True, off, per_pass, backoff)
+        return KeepOnEntry(repo, [], True, off, per_pass, backoff, switch)
     for key in ('off', 'maxPerPass'):
         if key in raw:
             raise ConfigError(f'{where}.{key} goes with "every": true (a named entry keeps on only what it names)')
@@ -375,7 +383,7 @@ def _keep_on_entry(raw, n):
     names = [_workflow(w, f'{where}.workflows[{i}]') for i, w in enumerate(workflows)]
     if len(set(names)) != len(names):
         raise ConfigError(f'{where}.workflows names a workflow twice')
-    return KeepOnEntry(repo, names, max_backoff=backoff)
+    return KeepOnEntry(repo, names, max_backoff=backoff, actions_switch=switch)
 
 
 def _list(raw, key, most, parse, ident):
@@ -399,10 +407,14 @@ def grace(raw, where, default):
     return value
 
 
-def load_config(path):
-    """The config, every part checked; ConfigError (nothing is sent) for anything it does not know."""
+def load_config(path, root_only=False):
+    """The config, every part checked; ConfigError (nothing is sent) for anything it does not know. `root_only`
+    (--run-as): refused when anyone but the user this runs as, root, could have written it."""
     try:
         with open(path, 'rb') as f:
+            st = os.fstat(f.fileno())
+            if root_only and (st.st_uid != os.geteuid() or st.st_mode & 0o022):
+                raise ConfigError(f'{path}: with --run-as it must be root\'s and not writable by group or others')
             data = f.read(MAX_CONFIG_BYTES + 1)
     except OSError as e:
         raise ConfigError(f'{path}: cannot read it ({e.strerror})') from None
@@ -438,9 +450,14 @@ def load_config(path):
         keep_on = _list(raw, 'keepOn', MAX_KEEP_ON, _keep_on_entry, lambda k: k.repo.lower())
         if not (out or heads or keep_on):
             raise ConfigError('nothing to do: give entries, heads or keepOn (at least one entry)')
+        cfg = Config(path, auth, out, heads, keep_on, by_owner)
+        for n, k in enumerate(keep_on):
+            if k.actions_switch and cfg.auth_for(k.repo)[0] != 'tokenFile':
+                raise ConfigError(f'keepOn[{n}].actionsSwitch needs a tokenFile login for {k.repo} (a token with '
+                                  'Administration: read and write), not ghAs')
     except ConfigError as e:
         raise ConfigError(f'{path}: {e}') from None
-    return Config(path, auth, out, heads, keep_on, by_owner)
+    return cfg
 
 
 def _login(kind, path):
@@ -509,7 +526,33 @@ def state_folder(path):
     return path
 
 
-def write_json(path, data):
+def become(name):
+    """From root to the user `name` for good (its groups too): what root read stays in memory, nothing else is done as
+    root. ConfigError when that cannot be done; nothing may run after one."""
+    if os.geteuid() != 0:
+        raise ConfigError('--run-as must be started as root (its system unit does)')
+    try:
+        user = pwd.getpwnam(name)
+    except KeyError:
+        raise ConfigError(f'--run-as {name}: no such user (schedule-kick-install --system-keep-on makes it)') from None
+    if user.pw_uid == 0 or user.pw_gid == 0:
+        raise ConfigError(f'--run-as {name}: is root, or in its group')
+    try:
+        os.initgroups(name, user.pw_gid)
+        os.setresgid(user.pw_gid, user.pw_gid, user.pw_gid)
+        os.setresuid(user.pw_uid, user.pw_uid, user.pw_uid)
+    except OSError as e:
+        raise ConfigError(f'--run-as {name}: {e.strerror}') from None
+    os.environ['HOME'] = user.pw_dir
+
+
+def write_readable(path, data):
+    """write_json(), and for keep-on's status file (no secret in it) readable by every user: with --run-as the ones who
+    look at it, the gardener's daily report too, are not the user that wrote it."""
+    write_json(path, data, 0o644 if os.path.basename(path) == 'keep-on-status.json' else 0o600)
+
+
+def write_json(path, data, mode=0o600):
     """Written whole or not at all: a temporary file in the same folder, flushed, then renamed over `path`."""
     folder = os.path.dirname(path)
     tmp = os.path.join(folder, f'.{os.path.basename(path)}.tmp-{os.getpid()}')
@@ -519,6 +562,7 @@ def write_json(path, data):
             json.dump(data, f, indent=1, sort_keys=True)
             f.write('\n')
             f.flush()
+            os.fchmod(f.fileno(), mode)
             os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
@@ -735,14 +779,17 @@ def broken(e, state_dir, err):
     return 1
 
 
-def refuse(message, state_dir, out_err, status='status.json'):
+def refuse(message, state_dir, out_err, status='status.json', write=write_json):
     """Config refused: say so on stderr (the journal) and in the status file; nothing is sent."""
     print(f'schedule-kick: refused, nothing sent: {message}', file=out_err)
     if state_dir:
         try:
             folder = state_folder(state_dir)
-            write_json(os.path.join(folder, status),
-                       {'version': VERSION, 'at': iso(_now()), 'ok': False, 'error': message, 'entries': {}})
+            write(os.path.join(folder, status),
+                  {'version': VERSION, 'at': iso(_now()), 'ok': False, 'error': message, 'entries': {}})
+            if status == 'keep-on-status.json':
+                from . import keepon
+                keepon.refused(folder, message, _now(), out_err, write)
         except (ConfigError, OSError) as e:
             print(f'schedule-kick: cannot write the status file either: {e}', file=out_err)
     return 2
@@ -758,6 +805,7 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
     parser.add_argument('--state-dir')
     parser.add_argument('--keep-on', dest='keep_on_status', action='store_true')
     parser.add_argument('--accept')
+    parser.add_argument('--run-as')
     try:
         a = parser.parse_args(argv)
     except SystemExit:
@@ -767,7 +815,8 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
         from . import late
         return late.main(os.environ, out, err)
     state_dir = a.state_dir or default_state_dir()
-    if (a.keep_on_status and a.command != 'status') or (a.accept is not None and a.command != 'keep-on'):
+    if (a.keep_on_status and a.command != 'status') or (a.accept is not None and a.command != 'keep-on') \
+            or (a.run_as is not None and a.command not in ('keep-on', 'check')):
         print(USAGE, file=err)
         return 2
     if a.command == 'status':
@@ -780,16 +829,27 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
             return 1
         print(json.dumps(status, indent=1, sort_keys=True), file=out)
         return 0 if status.get('ok') is True else 1
+    write, problem, api = write_json, None, None
     try:
-        cfg = load_config(a.config or default_config())
+        cfg = load_config(a.config or default_config(), root_only=a.run_as is not None)
+        if a.command == 'keep-on' and a.accept is None and cfg.keep_on:
+            api = api_factory(cfg)              # reads the token files: before root is given up
     except ConfigError as e:
-        return refuse(str(e), state_dir if a.command in ('tick', 'keep-on') else None, err,
-                      'keep-on-status.json' if a.command == 'keep-on' else 'status.json')
+        problem = str(e)
+    if a.run_as is not None:
+        try:
+            become(a.run_as)
+        except ConfigError as e:
+            return refuse(str(e), None, err)    # still root: no file is written
+        write = write_readable
+    if problem is not None:
+        return refuse(problem, state_dir if a.command in ('tick', 'keep-on') else None, err,
+                      'keep-on-status.json' if a.command == 'keep-on' else 'status.json', write)
     if a.command == 'keep-on':
         from . import keepon
         if a.accept is not None:
             try:
-                return keepon.accept(cfg, state_folder(state_dir), a.accept, _now(), out, err, write_json)
+                return keepon.accept(cfg, state_folder(state_dir), a.accept, _now(), out, err, write)
             except ConfigError as e:
                 print(f'schedule-kick keep-on: {e}', file=err)
                 return 2
@@ -798,16 +858,15 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
             return 0
         try:
             folder = state_folder(state_dir)
-            return keepon.run(cfg, folder, api_factory(cfg), _now(), out, err, write_json, waiting_until, pause,
-                              epoch, MIN_REMAINING)
+            return keepon.run(cfg, folder, api, _now(), out, err, write, waiting_until, pause, epoch, MIN_REMAINING)
         except ConfigError as e:
-            return refuse(str(e), state_dir, err, 'keep-on-status.json')
+            return refuse(str(e), state_dir, err, 'keep-on-status.json', write)
         except Exception as e:      # noqa: BLE001 - a broken pass must not leave an old `ok: true` behind
             print(f'schedule-kick keep-on: the pass broke: {type(e).__name__}: {e}', file=err)
             try:
-                write_json(os.path.join(state_folder(state_dir), 'keep-on-status.json'),
-                           {'version': VERSION, 'at': iso(_now()), 'ok': False,
-                            'error': f'{type(e).__name__}: {e}', 'targets': {}})
+                write(os.path.join(state_folder(state_dir), 'keep-on-status.json'),
+                      {'version': VERSION, 'at': iso(_now()), 'ok': False,
+                       'error': f'{type(e).__name__}: {e}', 'targets': {}})
             except Exception:       # noqa: BLE001
                 pass
             return 1
@@ -829,6 +888,9 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
                       f'{login(k.repo)}', file=out)
             else:
                 print(f'{k.repo}: keep-on turns back on {", ".join(k.workflows)}{login(k.repo)}', file=out)
+            if k.actions_switch:
+                print(f'{k.repo}: keep-on turns Actions itself back on too (the token needs Administration: read and '
+                      'write)', file=out)
         for owner in cfg.unused_owners():
             print(f'warning: authByOwner {owner}: no entry, heads or keepOn repository of this owner uses it',
                   file=out)
@@ -844,6 +906,9 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
             for w in warnings if isinstance(warnings, list) else ():
                 text = ''.join(c if c.isprintable() else '?' for c in f'(keep-on pass at {last.get("at")}): {w}')
                 print(f'warning {text}', file=out)
+            from . import keepon
+            for text in keepon.channel_problems():
+                print(f'warning alert channel: {text}', file=out)
         print(f'config fine: {len(cfg.entries)} entries, {len(cfg.heads)} heads, {len(cfg.keep_on)} keepOn, '
               f'auth {cfg.auth[0]}' + ''.join(f', authByOwner {o} {k}' for o, k, _ in cfg.auth_by_owner.values()),
               file=out)

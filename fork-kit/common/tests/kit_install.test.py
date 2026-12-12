@@ -711,10 +711,13 @@ class Bootstrap(fx.FakeHost):
             with self.subTest(kit=kit, opt='--force'):
                 self.assertEqual(self.refused('--kit', kit, '--force', '--repo', 'a/b', '--sha', SHA1),
                                  f'fork-kit-bootstrap: --force is not an option of --kit {kit}')
+        for opt in ('--system-keep-on', '--no-system-keep-on'):     # schedule-kick's only
+            self.assertEqual(self.refused('--kit', 'cleaner', opt, '--repo', 'a/b', '--sha', SHA1),
+                             f'fork-kit-bootstrap: {opt} is not an option of --kit cleaner')
         if os.geteuid() != 0:                                    # as root it would go on to download
             for args in (['--kit', 'cleaner', '--timer'], ['--no-timer', '--kit', 'cleaner'], ['--kit', 'golive'],
                          ['--kit', 'update-policy', '--timer', '--force'],
-                         ['--kit', 'schedule-kick', '--timer'], ['--kit', 'ci-lane', '--no-timer'],
+                         ['--kit', 'schedule-kick', '--timer', '--system-keep-on'], ['--kit', 'ci-lane', '--no-timer'],
                          ['--kit', 'update-policy', '--timer'],
                          ['--kit', 'gardener', '--timer'], ['--kit', 'claude-login', '--timer'],
                          ['--kit', 'heartbeat', '--timer'], ['--kit', 'unit-watch', '--timer'],

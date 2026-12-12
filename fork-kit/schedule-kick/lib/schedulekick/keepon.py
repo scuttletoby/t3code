@@ -4,33 +4,38 @@ Keep-on).
 Something outside this repository's control sets a few workflows to `disabled_manually` on a 20-minute grid, and
 GitHub drops every event of a workflow while it is off. `schedule-kick keep-on`, run by its own timer every few
 seconds, makes one workflow-list call per `keepOn` entry and turns back on (PUT .../enable) each workflow the entry
-names that is `disabled_manually` or `disabled_inactivity`. Every re-enable is one ALERT line in the journal and
-counts in keep-on-status.json; a target it cannot turn back on (missing, a state it does not know, an API refusal)
-is an error line, exit 1, and an alert through the machine's alert channel (fork-kit/common/README.md), at most once
-an hour for each target.
+names that is `disabled_manually` or `disabled_inactivity`. Every re-enable is one ALERT line in the journal, counts
+in keep-on.json and is told to the owner through the machine's alert channel (fork-kit/common/README.md); a target it
+cannot turn back on (missing, a state it does not know, an API refusal) is an error line, exit 1, and an alert too.
+Each target sends at most one message of a kind an hour. A re-enable within that hour is not lost: `pending` is written
+before the call and counts up, and goes only after a send works, so a failed send, a stop half-way or a second
+switch-off is told by a later pass.
+
+An entry with `"actionsSwitch": true` also keeps Actions itself on for the repository (the target `SWITCH`): each time
+the workflow list is due, one read of the repository's Actions setting (with its ETag) comes first, and a setting that
+is off is turned on, at the first pass too. It needs a token with Administration: read and write; without it the read
+or the turning on is refused, which is an error and an alert, and the setting is asked for again only after HOLD (a
+refusal, unlike a 304, counts against the API budget).
 
 An entry with `"every": true` keeps every workflow of its repository on except the ones its `off` list names (without
 case), each with the reason it is meant to be off. Its first pass (no `OWNER/REPO *` record yet) turns nothing on: it
 holds the ones it would turn on and tells the owner once; `schedule-kick keep-on --accept OWNER/REPO` (accept())
-clears the held list. A pass turns on at most maxPerPass; more is an error and none is turned on. The first time it
-turns one back on, the owner also gets an alert-channel message (a workflow switched off on purpose but missing from
-`off` is noticed, not kept on silently): `pending` is written before the enable, `told` only after a send works, so a
-failed send or a stop half-way is told by a later pass. Messages go out after every entry's enables are done and
-written; each target tries one at most once an hour, and a pass stops sending at its first failed send, so a missing
-or hanging alert channel never holds up the enables. A workflow a named entry kept on (its re-enable counter) is not
-held at the first pass. It reads one page of the list; a full page is an error, since it cannot tell it saw every
-workflow.
+clears the held list. A pass turns on at most maxPerPass; more is an error and none is turned on. Messages go out after
+every entry's enables are done and written; each target tries one at most once an hour, and a pass stops sending at its
+first failed send, so a missing or hanging alert channel never holds up the enables. A workflow a named entry kept on
+(its re-enable counter) is not held at the first pass. It reads one page of the list; a full page is an error, since it
+cannot tell it saw every workflow.
 
 Each re-enable says what GitHub's state tells about who switched it off (WHO): `disabled_manually` is a person or a
 token (the repository's API does not say which), `disabled_inactivity` is GitHub itself.
 
-It never switches a workflow off, and it never touches a workflow its entry does not name: the GitHub client has no
+It never switches a workflow or Actions off, and it never touches a workflow its entry does not name: the GitHub client has no
 call that switches one off (github.py), and only the named rows (or, with `every`, the rows not in `off`) are acted on.
 
 Cheap when nothing changes (`lists` in keep-on.json, one record per repository): the list call sends the ETag of the
 last answer (If-None-Match), and GitHub's 304 (free of the rate limit) reuses that answer's rows. A repository whose
 list came back unchanged with nothing to turn on and no error waits longer before its next call: 30 s, 60 s, ... up
-to the entry's maxBackoffSeconds (default 60); its targets keep the last call's status meanwhile. Any change, enable,
+to the entry's maxBackoffSeconds (default 60, with `actionsSwitch` 15: a call every pass); its targets keep the last call's status meanwhile. Any change, enable,
 error, config change of the entry or of its login, or `--accept` is back to a call every pass. A record that is
 missing, broken or of another shape is no record: a full list call, as before. The 304 trusts that GitHub's ETag
 changes with any row (it is a hash of the body, which has each workflow's `state`). Should it ever not, a switch-off
@@ -57,10 +62,15 @@ ALERT_EVERY = datetime.timedelta(hours=1)                    # one alert channel
 VERSION = 1
 KIT = 'schedule-kick'
 EVENT = 'workflow-off'
+SWITCH = '(Actions setting)'    # an actionsSwitch entry's target for the repository's own setting: no workflow file name
+SWITCH_EVENT = 'actions-off'
+HOLD = datetime.timedelta(minutes=5)    # after a refused read or change of the Actions setting
 WHO = {   # what GitHub's workflow state says about who switched a workflow off
     'disabled_manually': 'GitHub says a person or a token switched it off (the repository API does not say who; '
                          "the owner's security log does: action:workflows.disable_workflow)",
     'disabled_inactivity': 'GitHub switched it off itself, after 60 days without activity in the repository',
+    'off': "a person or a token with Administration switched Actions off for the whole repository (the owner's security "
+           'log says who)',
 }
 GONE = 'deleted'          # a workflow whose file is gone: nothing to keep on
 STEP = 15                 # seconds: the timer's period; the first longer wait is twice this
@@ -95,7 +105,8 @@ def _record(repo, r):
 def _shape(entry, login):
     """What the cached status depends on: the entry's config and the login (kind, path) its repository uses. A change
     of either makes the next pass call."""
-    return json.dumps([entry.workflows, entry.every, entry.off, entry.per_pass, list(login)], sort_keys=True)
+    return json.dumps([entry.workflows, entry.every, entry.off, entry.per_pass, entry.actions_switch, list(login)],
+                      sort_keys=True)
 
 
 def _etag(r, now):
@@ -131,13 +142,13 @@ def _load(path, warn):
     return raw
 
 
-def channel_alert(text, read_channel=None, run=subprocess.run):
-    """Send `text` through the machine file's alert channel. (sent, why): (False, reason) without a channel or when
+def channel_alert(text, event=EVENT, read_channel=None, run=subprocess.run):
+    """Send `text` as `event` through the machine file's alert channel. (sent, why): (False, reason) without a channel or when
     the command fails; never raises."""
     try:
         if read_channel is None:
             import alert as alert_channel                       # fork-kit/common/alert.py, copied beside the kit
-            section, env = alert_channel.read(), alert_channel.environment(KIT, EVENT)
+            section, env = alert_channel.read(), alert_channel.environment(KIT, event)
         else:
             section, env = read_channel()
         if section is None:
@@ -147,6 +158,16 @@ def channel_alert(text, read_channel=None, run=subprocess.run):
         return (True, '') if r.returncode == 0 else (False, f'alert command exit {r.returncode}')
     except Exception as e:      # noqa: BLE001 - an alert that cannot be sent is logged, never fatal
         return False, f'alert not sent: {type(e).__name__}: {e}'
+
+
+def channel_problems():
+    """Why the user this runs as cannot send an alert, [] when it can: read from the machine file, nothing is sent."""
+    try:
+        import alert as alert_channel
+        section = alert_channel.read()
+        return ['none in the machine file (journal only)'] if section is None else alert_channel.user_problems(section)
+    except Exception as e:      # noqa: BLE001 - `check` says it and goes on
+        return [f'{type(e).__name__}: {e}']
 
 
 def run(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epoch, min_remaining, send=channel_alert):
@@ -163,12 +184,36 @@ def run(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epoch
         lock.close()
 
 
-def told(t):
-    """Has the owner heard of a re-enable of this workflow? A target with re-enables from before the `told` field
-    (a named entry's counter, kept when the repository moves to `every`) has: it was named to be kept on."""
-    if 'told' in t or 'pending' in t:
-        return t.get('told') is True
-    return type(t.get('reenabled')) is int and t['reenabled'] >= 1
+def refused(folder, message, now, err, write_json, send=channel_alert):
+    """The config or a token was refused, so nothing is kept on: tell the owner, at most once an hour. The rest of the
+    state stays as it is."""
+    with open(os.path.join(folder, 'keep-on.lock'), 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        path = os.path.join(folder, 'keep-on.json')
+        state = _load(path, lambda m: print(f'schedule-kick keep-on: {m}', file=err))
+        last = state.get('refusedAt')
+        if isinstance(last, str) and iso(now - ALERT_EVERY) < last <= iso(now):
+            return
+        state['refusedAt'] = iso(now)
+        write_json(path, state)
+        sent, why = send(f'keep-on keeps nothing on: {message}')
+        if not sent:
+            print(f'schedule-kick keep-on: {why} (tried again in an hour)', file=err)
+
+
+def _count(value):
+    """A counter from the state file; 0 for anything that is not one."""
+    return value if type(value) is int and value > 0 else 0
+
+
+def _switch_record(t):
+    """The last answer about the Actions setting in its target, as _etag() reads it, or None (asked in full)."""
+    if type(t.get('enabled')) is not bool or not isinstance(t.get('fullAt'), str) or etag_text(t.get('etag')) is None:
+        return None
+    return t
 
 
 def _held(t):
@@ -213,7 +258,7 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
         api.deadline(PASS_SECONDS)
     path = os.path.join(folder, 'keep-on.json')
     state = _load(path, lambda m: print(f'schedule-kick keep-on: {m}', file=err))
-    keys = {f'{e.repo.lower()} {w}' for e in cfg.keep_on for w in e.workflows}
+    keys = {f'{e.repo.lower()} {w}' for e in cfg.keep_on for w in e.workflows + [SWITCH] * e.actions_switch}
     every = tuple(f'{e.repo.lower()} ' for e in cfg.keep_on if e.every)
     state['targets'] = {k: v for k, v in state['targets'].items() if k in keys or k.startswith(every)}
     lists = state['lists'] = {k: v for k, v in state['lists'].items() if k in {e.repo.lower() for e in cfg.keep_on}}
@@ -226,7 +271,7 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
     def alert(t, field, label, text, done=None):
         """Queue a message. `t[field]` is when this target last tried one: sent or not, it waits an hour (a missing
         or broken channel is one line an hour, not one a pass). `done` runs once the message went out."""
-        outbox.append((t, field, label, text, done))
+        outbox.append((t, field, label, text, done, SWITCH_EVENT if label.endswith(SWITCH) else EVENT))
 
     def problem(key, label, message, field='alertedAt'):
         t = state['targets'].setdefault(key, {})
@@ -236,32 +281,104 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
         t['error'] = message
         status[key] = {'result': 'error', 'message': message}
 
-    def tell(label, t):
-        """The owner hears of a re-enable under `every` (once per workflow). `told` is set only when the message
-        went out; until then the `pending` mark stays and a later pass tries again (at most once an hour)."""
-        was = t['pending'].get('was') if isinstance(t.get('pending'), dict) else None
+    def tell(entry, label, t):
+        """The owner hears of the re-enables since the last message. `pending` goes only when the message went out;
+        until then a later pass tries again (at most once an hour)."""
+        pending = t['pending'] if isinstance(t.get('pending'), dict) else {}
+        was, times = pending.get('was'), _count(pending.get('times'))
+        often = f' {times} times since the last message' if times > 1 else ''
+        if label.endswith(SWITCH):
+            meant = ('If it is meant to be off, take "actionsSwitch" out of the keepOn entry first. Check that the '
+                     'allowed actions in the repository\'s Actions settings are still the ones you chose.')
+        elif entry.every:
+            meant = 'If it is meant to be off, add it to "off" with the reason.'
+        else:
+            meant = 'If it is meant to be off, take it out of the keepOn entry.'
+        alert(t, 'tellTriedAt', label, f'{label}: keep-on turned it back on{often}. It was {was}; '
+              f'{WHO.get(was, "GitHub does not say who switched it off")}. {meant}', lambda: t.pop('pending', None))
 
-        def done():
-            t['told'] = True
-            t.pop('pending', None)
-            t.pop('tellTriedAt', None)
-        alert(t, 'tellTriedAt', label, f'{label}: keep-on turned it back on. It was {was} and is not in the entry\'s '
-              f'"off" list; {WHO.get(was, "GitHub does not say who switched it off")}. If it is meant to be off, add '
-              'it to "off" with the reason.', done)
+    def turn_on(entry, key, label, was, call):
+        """call() turns the target on. `pending` is on disk before it, so a pass that stops after the call still
+        tells the owner next pass. An ApiError of the call goes to the caller, with `pending` as it was."""
+        t = state['targets'].setdefault(key, {})
+        before = t.get('pending')
+        times = max(_count(before.get('times')), 1) if isinstance(before, dict) else 0
+        t['pending'] = {'was': was, 'at': iso(now), 'times': times + 1}
+        write_json(path, state)
+        try:
+            call()
+        except ApiError:
+            t.pop('pending')
+            if before is not None:
+                t['pending'] = before
+            raise
+        t.pop('error', None)
+        t['reenabled'] = _count(t.get('reenabled')) + 1
+        t['lastReenabled'] = iso(now)
+        t['lastState'] = was
+        message = f'was {was}: turned back on (re-enable number {t["reenabled"]} since the state began); {WHO[was]}'
+        print(f'schedule-kick keep-on: ALERT {label}: {message}', file=out)
+        tell(entry, label, t)
+        status[key] = {'result': 're-enabled', 'message': message}
+
+    def limited(e):
+        nonlocal paused
+        pause(state, now, now + datetime.timedelta(seconds=e.retry_after) if e.retry_after else epoch(e.reset))
+        paused = waiting_until(state.get('pauseUntil'), now)
+
+    def keep_actions_on(entry, key, label):
+        """The repository's Actions setting: read it, and turn it on when it is off. False: an error."""
+        t = state['targets'].setdefault(key, {})
+        if waiting_until(t.get('holdUntil'), now) is not None and isinstance(t.get('error'), str):
+            problem(key, label, t['error'])
+            return False
+        t.pop('holdUntil', None)
+        doing, reading = 'cannot read the Actions setting', True
+        try:
+            on, etag = api.actions_enabled(entry.repo, etag=_etag(_switch_record(t), now))
+            if on is None:
+                on = t['enabled']
+            else:
+                t.update(enabled=on, etag=etag, fullAt=iso(now))
+            if not on:
+                doing, reading = 'Actions is off for the whole repository, and turning it on failed', False
+                turn_on(entry, key, label, 'off', lambda: api.turn_actions_on(entry.repo))
+                t.pop('etag', None)         # that answer predates the change: the next read is a full one
+                return True
+        except ApiError as e:
+            if reading and e.transient and not e.rate_limited:
+                shaky.append(([(key, label, None)], f'{doing}: {e}'))
+                return True
+            need = ' (the token needs Administration: read and write on this repository)' if e.status in (403, 404) \
+                and not e.rate_limited else ''
+            problem(key, label, f'{doing}: {e}{need}')
+            if e.rate_limited:
+                limited(e)
+            elif not e.transient:
+                t['holdUntil'] = iso(now + HOLD)
+            return False
+        t.pop('error', None)
+        if 'pending' in t:
+            tell(entry, label, t)
+        status[key] = {'result': 'on', 'message': 'Actions is on for the repository'}
+        return True
 
     for entry in cfg.keep_on:
         prefix = f'{entry.repo.lower()} '
         whole = (f'{prefix}*', f'{entry.repo} (every workflow)', None)
         targets = [(f'{prefix}{w}', f'{entry.repo} {w}', w) for w in entry.workflows] if not entry.every else [whole]
-        if paused is not None:
-            for key, _, _ in targets:
-                status[key] = {'result': 'paused', 'message': f'GitHub API budget: paused until {iso(paused)}'}
-            continue
+        switch = [(f'{prefix}{SWITCH}', f'{entry.repo} {SWITCH}', None)] if entry.actions_switch else []
         old = lists.get(entry.repo.lower())
         shape = _shape(entry, cfg.auth_for(entry.repo)[:2])
-        if not _due(old, shape, entry, now):     # unchanged lately: the last call's status holds until the wait is over
+        if paused is None and not _due(old, shape, entry, now):     # unchanged lately: the last call's status holds until the wait is over
             status.update(old['status'])
             warnings.extend(old['warnings'])
+            continue
+        for key, label, _ in switch if paused is None else ():
+            failed |= not keep_actions_on(entry, key, label)
+        if paused is not None:                  # by an earlier pass or entry, or by the Actions call just made
+            for key, _, _ in switch + targets:
+                status.setdefault(key, {'result': 'paused', 'message': f'GitHub API budget: paused until {iso(paused)}'})
             continue
         try:
             sent = _etag(old, now)
@@ -278,9 +395,7 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
                 problem(key, label, f'cannot list the workflows: {e}')
             failed = True
             if e.rate_limited:
-                pause(state, now, now + datetime.timedelta(seconds=e.retry_after) if e.retry_after
-                      else epoch(e.reset))
-                paused = waiting_until(state.get('pauseUntil'), now)
+                limited(e)
             continue
         rows = old['rows'] if got is None else got      # a 304: the cached answer still holds
         fetched.append((entry, shape, rows, etag, old['fullAt'] if got is None else iso(now),
@@ -319,7 +434,8 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
                 # the first pass: the off ones are reported, none is turned on (a stale or missing `off` list must
                 # not switch on, say, 29 workflows at once). `--accept` or an `off` line releases them. One a named
                 # entry kept on (its re-enable counter, kept when the repository moved to `every`) is not held.
-                held = [name for name in would if not told(state['targets'].get(f'{prefix}{name}', {}))]
+                held = [name for name in would
+                        if not _count(state['targets'].get(f'{prefix}{name}', {}).get('reenabled'))]
                 base.update(held=held, heldSince=iso(now), heldTold=not held)
                 base.pop('acceptedAt', None)
             else:
@@ -350,7 +466,7 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
             else:
                 base.pop('capAlertedAt', None)
             targets = [(f'{prefix}{name}', f'{entry.repo} {name}', name) for name in mine if name not in held]
-            kept = {key for key, _, _ in targets} | {whole[0]}
+            kept = {key for key, _, _ in targets + switch} | {whole[0]}
             for name in held:
                 kept.add(f'{prefix}{name}')
             state['targets'] = {k: v for k, v in state['targets'].items() if not k.startswith(prefix) or k in kept}
@@ -366,40 +482,21 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
             if r['state'] == 'active':
                 t = state['targets'].setdefault(key, {})
                 t.pop('error', None)
-                if entry.every and 'pending' in t:      # turned on by a pass that stopped or could not tell
-                    tell(label, t)
+                if 'pending' in t:      # turned on by a pass that stopped, could not tell or told within the hour
+                    tell(entry, label, t)
                 status[key] = {'result': 'on', 'message': 'active'}
                 continue
             if r['state'] not in TURNED_ON:
                 problem(key, label, f'state {r["state"]}: keep-on turns on only {" and ".join(TURNED_ON)}')
                 failed = True
                 continue
-            t = state['targets'].setdefault(key, {})
-            if entry.every and not told(t):
-                # written before the call: a pass that stops after the enable still tells the owner next pass
-                t.update(pending={'was': r['state'], 'at': iso(now)}, told=False)
-                write_json(path, state)
             try:
-                api.enable(entry.repo, r['id'])
+                turn_on(entry, key, label, r['state'], lambda r=r: api.enable(entry.repo, r['id']))
             except ApiError as e:
-                t.pop('pending', None)
                 problem(key, label, f'was {r["state"]}, and turning it back on failed: {e}')
                 failed = True
                 if e.rate_limited:
-                    pause(state, now, now + datetime.timedelta(seconds=e.retry_after) if e.retry_after
-                          else epoch(e.reset))
-                    paused = waiting_until(state.get('pauseUntil'), now)
-                continue
-            t.pop('error', None)
-            t['reenabled'] = int(t.get('reenabled', 0)) + 1 if type(t.get('reenabled', 0)) is int else 1
-            t['lastReenabled'] = iso(now)
-            t['lastState'] = r['state']
-            message = (f'was {r["state"]}: turned back on (re-enable number {t["reenabled"]} since the state began); '
-                       f'{WHO[r["state"]]}')
-            print(f'schedule-kick keep-on: ALERT {label}: {message}', file=out)
-            if entry.every and 'pending' in t:
-                tell(label, t)
-            status[key] = {'result': 're-enabled', 'message': message}
+                    limited(e)
         remaining = getattr(api, 'remaining', None)
         if remaining is not None and remaining < min_remaining:
             pause(state, now, epoch(getattr(api, 'reset', None)))
@@ -435,13 +532,13 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
     write_json(os.path.join(folder, 'keep-on-status.json'),
                {'version': VERSION, 'at': iso(now), 'ok': not failed, 'config': cfg.path, 'targets': status,
                 'warnings': warnings, 'auth': {e.repo: cfg.auth_for(e.repo)[2] for e in cfg.keep_on}})
-    for t, field, label, text, done in outbox:     # the enables are on disk: now the messages
+    for t, field, label, text, done, event in outbox:     # the enables are on disk: now the messages
         last = t.get(field)
         if isinstance(last, str) and iso(now - ALERT_EVERY) < last <= iso(now):
             continue                                # tried within the hour (this pass or before)
         t[field] = iso(now)
         write_json(path, state)                     # a send that hangs and is stopped waits its hour too
-        sent, why = send(text)
+        sent, why = send(text, event=event)
         if sent and done is not None:
             done()
         write_json(path, state)

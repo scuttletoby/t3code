@@ -12,7 +12,7 @@
 #   gardener  fork-kit/gardener/sbin/gardener-install      [--timer | --no-timer]
 #   golive    fork-kit/golive/sbin/t3-golive-install       (none)
 #   heartbeat  fork-kit/heartbeat/sbin/t3-heartbeat-install  [--timer | --no-timer]
-#   schedule-kick  fork-kit/schedule-kick/sbin/schedule-kick-install  [--timer | --no-timer]
+#   schedule-kick  fork-kit/schedule-kick/sbin/schedule-kick-install  [--timer | --no-timer] [--system-keep-on | --no-system-keep-on]
 #   turn-end-guard  fork-kit/turn-end-guard/sbin/turn-end-guard-install  [--settings | --no-settings]
 #   unit-watch  fork-kit/unit-watch/sbin/unit-watch-install  [--timer | --no-timer]
 #   update-policy  fork-kit/update-policy/sbin/update-policy-install  [--timer | --no-timer] [--force]
@@ -29,7 +29,7 @@ unset TMPDIR CURL_HOME SSL_CERT_FILE SSL_CERT_DIR || true
 
 die() { echo "fork-kit-bootstrap: $*" >&2; exit 1; }
 
-kit='' repo='' sha='' opt='' force='' branch='ci-release' api='https://api.github.com' codeload='https://codeload.github.com'
+kit='' repo='' sha='' opt='' force='' system='' branch='ci-release' api='https://api.github.com' codeload='https://codeload.github.com'
 while [ $# -gt 0 ]; do
   case "$1" in
     --kit) [ $# -ge 2 ] || die "--kit needs a value"; kit="$2"; shift 2 ;;
@@ -39,6 +39,7 @@ while [ $# -gt 0 ]; do
     --timer|--no-timer) opt="$1"; shift ;;
     --settings|--no-settings) opt="$1"; shift ;;
     --force) force="$1"; shift ;;
+    --system-keep-on|--no-system-keep-on) system="$1"; shift ;;
     *) die "unknown option $1 (see the top of this file)" ;;
   esac
 done
@@ -57,6 +58,7 @@ case "$kit" in
   *) die "--kit must be one of: agent-guards ci-lane claude-login cleaner gardener golive heartbeat schedule-kick turn-end-guard unit-watch update-policy" ;;
 esac
 [ -z "$force" ] || [ "$kit" = update-policy ] || die "--force is not an option of --kit $kit"
+[ -z "$system" ] || [ "$kit" = schedule-kick ] || die "$system is not an option of --kit $kit"
 case "$kit:$opt" in
   agent-guards:--timer|agent-guards:--no-timer|turn-end-guard:--timer|turn-end-guard:--no-timer|ci-lane:--*settings|claude-login:--*settings|cleaner:--*settings|gardener:--*settings|heartbeat:--*settings|schedule-kick:--*settings|unit-watch:--*settings|update-policy:--*settings)
     die "$opt is not an option of --kit $kit" ;;
@@ -92,4 +94,4 @@ top="$(find "$work/src" -mindepth 1 -maxdepth 1 -type d)"
 dir="$top/fork-kit/$kit"
 [ -f "$dir/$installer" ] || die "release $sha has no fork-kit/$kit installer (is it a release with the kit's installer?)"
 echo "fork-kit-bootstrap: $kit kit, release $sha of $repo, download sha256 $(sha256sum "$work/kit.tar.gz" | cut -d' ' -f1)"
-python3 -I -B "$dir/$installer" install --source "$dir" --sha "$sha" ${opt:+"$opt"} ${force:+"$force"}
+python3 -I -B "$dir/$installer" install --source "$dir" --sha "$sha" ${opt:+"$opt"} ${force:+"$force"} ${system:+"$system"}
