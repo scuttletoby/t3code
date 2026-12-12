@@ -21,9 +21,10 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                Environment, the App key is named only by the guard's presence test and the one token
                step, and that token reaches only the start step right after it and the finish step
                (the last). No other fork workflow names the key.
-  secret-scan  fork-secret-scan.yml has no concurrency group (workflow or job), so no run cancels
-               another's scan (no push trigger since #1858: a pull request's run reads every earlier
-               head of its branch, the daily sweep the rest); fork-tests.yml's `secrets` job calls it (the
+  secret-scan  fork-secret-scan.yml runs on every push (no branch, tag or path filter) on its own,
+               with no concurrency group (workflow or job), so a newer push never cancels the scan of
+               an older head (a pull request's head is a pushed branch: its push run stands in for a
+               pull_request run of its own, #1090); fork-tests.yml's `secrets` job calls it (the
                check a ruleset requires), and no other fork workflow runs the scan script. Its scan
                step runs the script read from the default branch's tip (CONFIG_BRANCH), never the
                checkout's copy. In the job that scans, no step runs the checkout's code (only the
@@ -1795,6 +1796,12 @@ def secret_scan_problems(wfs):
     scan = wfs.get(SCAN_FILE)
     if scan is None:
         return [f"{SCAN_FILE} is missing"]
+    on = scan.get(True, scan.get("on"))
+    if "push" not in triggers(scan):
+        problems.append(f"{SCAN_FILE}: no push trigger (a branch is public from its first push)")
+    elif isinstance(on, dict) and set(on.get("push") or {}) & {
+            "branches", "branches-ignore", "tags", "tags-ignore", "paths", "paths-ignore"}:
+        problems.append(f"{SCAN_FILE}: the push trigger is filtered (every push to any branch is scanned)")
     runs = [(j, step) for j, step in steps(scan) if "fork-secret-scan.sh" in str(step.get("run", ""))]
     if not runs:
         problems.append(f"{SCAN_FILE}: no step runs the scan script")
@@ -1829,7 +1836,7 @@ def secret_scan_problems(wfs):
     return problems
 
 
-check("secret-scan: fork-secret-scan.yml runs uncancelled, with the default "
+check("secret-scan: fork-secret-scan.yml runs on every push, uncancelled, with the default "
       "branch's script in a job that runs no checkout code; fork-tests.yml calls it with its tests, which "
       "cannot fail quietly; fork-secret-sweep.yml calls it daily and alerts by issue",
       not secret_scan_problems(real), "; ".join(secret_scan_problems(real)))
@@ -1893,6 +1900,9 @@ for label, mutate in {
     "a job concurrency group": lambda w: w[SCAN_FILE]["jobs"]["scan"].__setitem__("concurrency", GROUP),
     "a concurrency group that does not cancel": lambda w: w[SCAN_FILE].__setitem__(
         "concurrency", {"group": "scan", "cancel-in-progress": False}),
+    "no push trigger": lambda w: w[SCAN_FILE][True].pop("push"),
+    "a push trigger for main only": lambda w: w[SCAN_FILE][True].__setitem__("push", {"branches": ["main"]}),
+    "a push trigger without tags": lambda w: w[SCAN_FILE][True].__setitem__("push", {"branches": ["**"]}),
     "the scan step running the checkout's script": lambda w: scan_step(w).__setitem__(
         "run", re.sub(r'bash "[^"]*"\s*$', "bash .github/scripts/fork-secret-scan.sh\n", scan_step(w)["run"])),
     "the scan step copying the checkout's script": lambda w: scan_step(w).__setitem__(

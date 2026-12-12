@@ -70,6 +70,18 @@ class Seq(list):
 
 
 PULL = f'repos/{REPO}/pulls/7'
+RESULT = 'fork-ci-result'   # the fork's required check, which the conveyor reads itself (a bypass merges past GitHub's)
+
+
+def ci_run(n, conclusion='success', app='github-actions'):
+    return {'id': n, 'name': RESULT, 'status': 'completed' if conclusion else 'in_progress', 'conclusion': conclusion,
+            'app': {'slug': app}}
+
+
+def ci(head, *runs):
+    """The route of `head`'s fork-ci-result check runs."""
+    return {f'repos/{REPO}/commits/{head}/check-runs?check_name={RESULT}&filter=all&per_page=100':
+            {'total_count': len(runs), 'check_runs': list(runs)}}
 def pull(head, state='open', merged=False, auto=None):
     """Pull request #7 as the REST API gives it: what a hold reads to turn auto-merge off, or to find it merged."""
     return {'state': state, 'merged': merged, 'auto_merge': auto, 'head': {'sha': head},
@@ -78,7 +90,8 @@ def pull(head, state='open', merged=False, auto=None):
 
 class Gh:
     """The GitHub the command reads: the default branch, its tip, the open pull requests into it, pull request #7's
-    view (head_check.test.py's fake_gh, with its reviews query) and its REST read (open, auto-merge off), `pr merge`,
+    view (head_check.test.py's fake_gh, with its reviews query) and its REST read (open, auto-merge off), one green
+    fork-ci-result on its head, `pr merge`,
     which succeeds unless `merge` says otherwise, and `pr merge --disable-auto` (`disarm`). A Seq answers in turn.
     Every call is recorded."""
     def __init__(self, tip, view, listing, routes=None, merge=None, disarm=None):
@@ -86,7 +99,7 @@ class Gh:
         self.routes = {f'repos/{REPO}': {'default_branch': 'main'},
                        f'repos/{REPO}/git/ref/heads/main': {'object': {'sha': tip}},
                        PULL: pull(view.get('headRefOid', '')),
-                       **(routes or {})}
+                       **ci(view.get('headRefOid', ''), ci_run(1)), **(routes or {})}
         self.listing, self.merge, self.disarm = listing, merge or answer(), disarm or answer()
 
     def next(self, key, v):
@@ -209,9 +222,38 @@ class Merge(unittest.TestCase):
 
     def test_a_dry_run_judges_the_review_only_and_merges_nothing(self):
         head = self.head(**{'apps/server/src/x.ts': 'changed\n'})
-        code, out, gh = self.run_merge(head, ['code'], dry_run=True)
+        code, out, gh = self.run_merge(head, ['code'], dry_run=True, routes=ci(head, ci_run(1, 'failure')))
         self.assertEqual((code, gh.merges()), (review_merge.MERGED, []), out)
         self.assertIn(f'would merge: #7 at {head} (squash)', out)
+
+    # --- the newest fork-ci-result on the head must be green (#1873: a ruleset bypass merges past GitHub's check) ----
+    def test_only_a_green_newest_check_merges(self):
+        head = self.head(**{'apps/server/src/x.ts': 'changed\n'})
+        rows = [
+            ('no run yet', [], 'no fork-ci-result run'),
+            ('a red run', [ci_run(1, 'failure')], 'is failure'),
+            ('a red run after a green one', [ci_run(1), ci_run(2, 'cancelled')], 'is cancelled'),
+            ('a newer run still going, listed first', [ci_run(2, None), ci_run(1)], 'is in_progress'),
+            ("another App's green", [ci_run(1, app='other')], 'not by GitHub Actions'),
+            ('a green re-run after a red one', [ci_run(1, 'failure'), ci_run(2)], None),
+        ]
+        for name, runs, says in rows:
+            with self.subTest(name):
+                code, out, gh = self.run_merge(head, ['code'], routes=ci(head, *runs))
+                if says is None:
+                    self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
+                else:
+                    self.assertHeld(code, out, gh, says)
+        path = next(iter(ci(head)))
+        for bad in (answer(1, '', 'HTTP 502'), {'message': 'x'}, {'total_count': 101, 'check_runs': []}):
+            with self.subTest(bad=bad):
+                code, out, gh = self.run_merge(head, ['code'], routes={path: bad})
+                self.assertHeld(code, out, gh, 'could not read')
+        own = json.dumps({**json.loads(FORK_CONFIG), 'required_checks': ['build', 'head_check']})
+        self.tip = self.w.commit(base_files(own))   # a project with its own CI: no such check required, none read
+        head = self.w.commit(base_files(own, **{'apps/server/src/x.ts': 'changed\n'}), [self.tip])
+        code, out, gh = self.run_merge(head, ['code'], routes=ci(head, ci_run(1, 'failure')))
+        self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
 
     # --- a missing or unreadable tier holds ---------------------------------------------------------------------------
     def test_a_base_tip_without_the_config_holds(self):   # no review rules: no tier, so no merge
