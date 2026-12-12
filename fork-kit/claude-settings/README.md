@@ -35,6 +35,17 @@ file: an object (such as `skillOverrides`) merges key by key, so entries the con
 any other value (a boolean, a string, a list) is set as given. The config wins over the file for the keys it names,
 which is what keeps machines in step. Nothing is removed. A key the config does not name is never touched.
 
+The example's keys besides `skillOverrides`, all Claude Code settings that save tokens:
+
+- `disableClaudeAiConnectors: true` and `enableArtifact: false`: no claude.ai connector tools and no Artifact tool,
+  so their names and schemas are not in every session.
+- `subagentPromptCacheTtl: "5m"`: subagents write the prompt cache at 1.25x the input price instead of 2x (1h). T3
+  Code reads the same key from the same `settings.json` (environment, then project, then user settings) and gives it to
+  the tasks it delegates, also those that come from a linked machine. Leave it out where delegated tasks often wait
+  more than 5 minutes between calls: each such wait writes the whole context again.
+- `bashOutputMaxChars: 12000`: a longer Bash output (Claude Code's own limit is 30000) is saved to a file, and the
+  agent gets a short preview and the path.
+
 ## What it does to the file
 
 - **A second run changes nothing**: when every key is already in place the file is not written and no backup is made

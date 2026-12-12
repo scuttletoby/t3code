@@ -1,0 +1,5 @@
+- Change: A Claude task delegated from a linked machine follows Claude Code's `subagentPromptCacheTtl`, as a local child does.
+- Why: It always wrote its prompt cache at the 1h price (2x input instead of 1.25x).
+- Setting: none
+- Default: always (no effect until `subagentPromptCacheTtl` is set in Claude Code's settings)
+- PR: [#1885](https://github.com/scuttletoby/t3code/pull/1885)
