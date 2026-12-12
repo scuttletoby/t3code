@@ -130,6 +130,7 @@ import {
   latestStartedRun,
   recordsAtRunEnd,
   runUnderWay,
+  threadAvailable,
   parseHandoffMessageId,
   parseHandoffWriteMessageId,
   withoutQueued,
@@ -520,8 +521,10 @@ export const make = Effect.gen(function* () {
     threadId: ThreadId,
     tool: CleanPauseToolCall,
   ) {
-    if (cleanPauseUnused.has(threadId)) return null;
     const current = yield* serverSettings.getSettings;
+    const rule = accountThreadRuleOf(current.accountThreadRules, threadId);
+    // A `pause` hold needs no handoff, so an earlier hold that no handoff used does not stop it.
+    if (cleanPauseUnused.has(threadId) && rule !== "pause") return null;
     const thread = yield* projections.getThread(threadId);
     let kept = cleanPauseHolds.get(threadId);
     if (kept === undefined) {
@@ -548,7 +551,7 @@ export const make = Effect.gen(function* () {
       threadId,
       turnId,
       instanceId: thread.modelSelection.instanceId,
-      rule: accountThreadRuleOf(current.accountThreadRules, threadId),
+      rule,
       accounts: noAccounts(thread.modelSelection),
       tool,
       hold: kept,
@@ -592,8 +595,9 @@ export const make = Effect.gen(function* () {
 
   /**
    * Before a Claude tool call starts (cleanPauseGate.ts): whether it runs or is held, by the
-   * thread's rule (`accountThreadRules`: `follow` moves, `pause` waits, `pin` runs). A check that fails or times out lets the call run; the hold is
-   * written only after the timeout, so a call that ran is never kept as held.
+   * thread's rule (`accountThreadRules`: `follow` moves, `pause` waits, `pin` runs). A check that
+   * fails or times out lets the call run; the hold is written only after the timeout, so a call
+   * that ran is never kept as held.
    */
   const cleanPause = Effect.fn("HandoffService.cleanPause")(function* (
     threadId: ThreadId,
@@ -655,10 +659,8 @@ export const make = Effect.gen(function* () {
   });
 
   /**
-   * One look at a `pause` wait: `wait` while its account is still at its limit; otherwise the
-   * thread's next turn starts on the same account, its first line saying what did not run (the
-   * hold goes first, so that turn's calls are read afresh). The wait ends without a resume when the
-   * hold went meanwhile, a newer turn started, or it is older than a week.
+   * One look at a `pause` wait: `wait` on (at its limit, snoozed), else the thread's next turn
+   * starts on its account. The hold goes before the send, so that turn's calls are read afresh.
    */
   const resumeIfDue = Effect.fn("HandoffService.resumeIfDue")(function* (hold: CleanPauseHold) {
     const threadId = hold.threadId;
@@ -668,41 +670,68 @@ export const make = Effect.gen(function* () {
     if (!(nowMs - heldMs < Duration.toMillis(CLEAN_PAUSE_WAIT_LIMIT))) {
       return yield* waitEnded(hold, "it waited a week");
     }
-    const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
+    const current = yield* serverSettings.getSettings;
+    // The account the resume would run on: a person may have switched it since the hold.
+    const runsOn = (yield* projections.getThread(threadId)).modelSelection.instanceId;
+    const state = Option.isNone(pacer)
+      ? AccountOrder.accountStateOf(undefined)
+      : yield* pacer.value.paceOf(runsOn).pipe(
+          Effect.map(AccountOrder.accountStateOf),
+          Effect.orElseSucceed(() => AccountOrder.accountStateOf(undefined)),
+        );
+    // Read last, right before the send: this send skips `dispatchHandoff` and its checks, and the
+    // orchestrator takes a plain message on an archived thread and un-settles or wakes the others.
+    const { thread, runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
+    if (!threadAvailable(thread)) {
+      return yield* waitEnded(hold, "the thread was archived or deleted");
+    }
+    if (thread.settledOverride === "settled") {
+      return yield* waitEnded(hold, "the thread was settled");
+    }
     const latest = latestStartedRun(runs);
     if (runs.some(isActiveRun) || latest === undefined || TurnId.make(latest.id) !== hold.turnId) {
       return yield* waitEnded(hold, "a newer turn started");
     }
-    const current = yield* serverSettings.getSettings;
-    const state = Option.isNone(pacer)
-      ? AccountOrder.accountStateOf(undefined)
-      : yield* pacer.value.paceOf(hold.instanceId).pipe(
-          Effect.map(AccountOrder.accountStateOf),
-          Effect.orElseSucceed(() => AccountOrder.accountStateOf(undefined)),
-        );
+    if (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs) {
+      return "wait" as const;
+    }
+    // Upstream's own resume is armed for the held turn, which failed at the limit: it sends, and
+    // its turn ends this wait.
+    if (thread.limitRecovery?.autoResume === true && thread.limitRecovery.runId === latest.id) {
+      return "wait" as const;
+    }
     // A rule no longer `pause` ends the wait at once: the order decides the next turn's calls.
     const stillPause = accountThreadRuleOf(current.accountThreadRules, threadId) === "pause";
-    if (stillPause && !cleanPauseResumeDue(hold, state, nowMs)) return "wait" as const;
-    const thread = yield* projections.getThread(threadId);
+    // The hold's reset is its own account's; another one only has to be not at its limit.
+    const due =
+      runsOn === hold.instanceId ? cleanPauseResumeDue(hold, state, nowMs) : state.kind !== "spent";
+    if (stillPause && !due) return "wait" as const;
     cleanPauseHolds.delete(threadId);
-    yield* orchestrator
-      .dispatch({
+    const send = (again = "") =>
+      orchestrator.dispatch({
         type: "message.dispatch",
-        commandId: CommandId.make(`server:clean-pause-resume:${threadId}:${hold.turnId}`),
+        commandId: CommandId.make(`server:clean-pause-resume:${threadId}:${hold.turnId}${again}`),
         messageId: MessageId.make(`clean-pause-resume:${threadId}:${hold.turnId}`),
         threadId,
-        text: cleanPauseResumeMessage(hold, { runsOn: thread.modelSelection.instanceId, state }),
+        text: cleanPauseResumeMessage(hold, { runsOn, state }),
         attachments: [],
         createdBy: "agent",
         creationSource: "server",
         dispatchMode: { type: "start_immediately" },
-      })
-      .pipe(Effect.tapError(() => Effect.sync(() => cleanPauseHolds.set(threadId, hold))));
+      });
+    yield* send().pipe(
+      // Upstream answers every repeat of a refused command id with that refusal. A refused command
+      // made nothing, so a later look's try goes under an id of its own, as a handoff's does.
+      Effect.catchTags({
+        OrchestratorCommandPreviouslyRejectedError: () => send(`:${nowMs}`),
+      }),
+      Effect.tapError(() => Effect.sync(() => cleanPauseHolds.set(threadId, hold))),
+    );
     yield* forgetWait(hold);
     yield* Effect.logInfo("clean pause: the waiting thread resumes on its account", {
       threadId,
       runId: hold.turnId,
-      account: hold.instanceId,
+      account: runsOn,
     });
     return "resumed" as const;
   });
@@ -2753,13 +2782,17 @@ export const make = Effect.gen(function* () {
               return;
             }
           }
+          // A stopped turn drops its clean pause hold. A failed `pause` one keeps it: a full account
+          // refuses the request after the held call too, and the turn end below arms its wait.
+          if (
+            run.status === "interrupted" ||
+            (run.status === "failed" && cleanPauseHolds.get(event.threadId)?.next !== "wait")
+          ) {
+            yield* dropUnusedHold(event.threadId, run.id);
+          }
           // A late update of a run a person pressed for would replace the press's loop with a
           // turn end's, which skips a thread under the size backstop; a newer run still replaces
           // it. A turn end's own loop is replaced as before: the new one carries its handoff on.
-          // Release the clean pause hold when a turn fails or is interrupted.
-          if (run.status === "failed" || run.status === "interrupted") {
-            yield* dropUnusedHold(event.threadId, run.id);
-          }
           // A failed run too: one that stopped at the usage limit may move to another account.
           if (
             (run.status === "completed" || run.status === "failed") &&
