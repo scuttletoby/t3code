@@ -15,7 +15,7 @@ module reads the event, and:
 The fast check and its read of stdin have FAST_BUDGET seconds: the read waits for stdin with select() up to that time
 and reads only what is ready, so no read is ever cut and no bytes are lost; the check has the rest under an alarm.
 Past it the hook runs on what was read and the rest of stdin, on its own clock, and answers (the guard refuses at its
-5 s budget; a fast check never refuses).
+30 s budget; a fast check never refuses).
 The hook decides everything the fast check does not; its answer is the answer. Anything unexpected in the fast
 check (a broken event, a machine file problem to report, a missing lib part) goes to the hook, never to a pass.
 tests/fast.test.py runs every case of the hooks' tests both ways and expects the same answer.
@@ -24,7 +24,7 @@ import io, json, os, re, select, signal, sys, time
 
 TEXT_TOOLS = ('Bash', 'Monitor')   # the tools whose tool_input.command is shell text
 # Seconds for reading stdin and the fast check (ms when all is well). Past it the hook decides on its own clock: the
-# guard counts its 5 s budget from the process start (/proc), so it still answers within it, as without this file.
+# guard counts its 30 s budget from the process start (/proc), so it still answers within it, as without this file.
 FAST_BUDGET = 3.0
 
 
@@ -105,8 +105,8 @@ LEAK_NAMES = re.compile(r'(?<![A-Za-z0-9_])(gh|git|curl|wget|https?|xhs?)(?![A-Z
 
 
 def leak(data, env):
-    """leak-guard's own first step: a Bash or Monitor command that names no posting program, or another tool than
-    the fork's GitHub post tools."""
+    """leak-guard's own first step: a Bash or Monitor command that names no posting program (a gh call
+    that only reads is none), or another tool than the fork's GitHub post tools."""
     from agent_guards import config
     settings, problem = config.load('leakGuard')
     if problem:   # the guard says so in its answer
@@ -121,6 +121,8 @@ def leak(data, env):
     cmd = (ev.get('tool_input') or {}).get('command')
     if not isinstance(cmd, str):
         return True
+    from agent_guards import quick
+    cmd = quick.QUICK_GH_READS.sub(r'\1true', cmd)   # a gh call that only reads posts nothing
     plain = cmd.replace('\\\n', '').replace('\\', '').replace("'", '').replace('"', '')
     return not LEAK_NAMES.search(plain)
 

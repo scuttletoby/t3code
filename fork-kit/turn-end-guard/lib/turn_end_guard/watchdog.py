@@ -24,9 +24,11 @@ window's edge can arrive twice: at least once), and an end that came due since g
 folded into the resend under a new request id. A state that cannot be
 written sends nothing.
 
-A wait list that fails (a command that times out after WAIT_TIMEOUT on a loaded disk, a server restarting) is said
-on every run, but fails the run only when it failed LIST_STRIKES runs in a row: `watchdog-lists.json` beside the
-state counts them per project, and a run that reads the list sets it back to 0 (a missing, broken or old file: 0).
+A wait list command that is slow (no answer in WAIT_TIMEOUT: a loaded machine) is a warning in the log. One that fails
+(a server restarting) is said on every run, but fails the run only at LIST_STRIKES failures with no good read between.
+A list not read for LIST_UNREAD seconds, however slow or failing, fails the run too: a command that hangs looks slow.
+`watchdog-lists.json` beside the state keeps both per project, and only a run that reads the list clears them (a
+missing, broken or old file: none).
 
   run(paths, client=None, now=None, dry_run=False) -> (exit code, [log line])
 """
@@ -35,12 +37,13 @@ import datetime, fcntl, hashlib, json, os, sys, time
 from . import guard
 
 STATE_VERSION = 1
-WAIT_TIMEOUT = 10           # seconds for the wait list command (no hook budget here)
+WAIT_TIMEOUT = 30           # seconds for the wait list command (no hook budget here)
 IDLE_SLACK = 10             # seconds: transcript writes this soon after the stop record are that stop's own
 KEEP_DAYS = 31              # woken ends are kept this long (silentEndHours is at most 30 days)
 LIST_MAX = 8                # waits named in one message; the rest are counted
 DEFAULT_TOKEN = '~/.config/slot-filler/token'
-LIST_STRIKES = 3            # runs in a row whose wait list failed before the run fails (a one-off is no fault)
+LIST_STRIKES = 3            # failed wait lists with no good read between before the run fails (a one-off is no fault)
+LIST_UNREAD = 45 * 60       # seconds without a good read before the run fails: a command that hangs looks slow
 BUSY_MINUTES = 15          # a transcript written this recently is a running turn; a running turn writes far more often
 SETTING_KEYS = {'serverUrl', 'tokenFile', 'timeoutSeconds', 'busyMinutes'}
 
@@ -137,14 +140,16 @@ def strikes_path(paths):
 
 
 def read_strikes(paths):
-    """{project: runs in a row its wait list failed}; anything missing, broken or of another shape is {}."""
+    """({project: failed runs since its wait list was last read}, {project: time of the first run since then that did
+    not read it}); anything missing, broken or of another shape is {}."""
     try:
         with open(strikes_path(paths), encoding='utf-8') as f:
             data = json.load(f)
     except (OSError, ValueError, UnicodeDecodeError):
-        return {}
-    got = data.get('failedRuns') if isinstance(data, dict) else None
-    return {k: v for k, v in got.items() if type(v) is int and v > 0} if isinstance(got, dict) else {}
+        return {}, {}
+    failed, unread = (data.get(k) if isinstance(data, dict) else None for k in ('failedRuns', 'unreadSince'))
+    return ({k: v for k, v in failed.items() if type(v) is int and v > 0} if isinstance(failed, dict) else {},
+            {k: v for k, v in unread.items() if type(v) in (int, float)} if isinstance(unread, dict) else {})
 
 
 def pruned(woken, now):
@@ -241,8 +246,8 @@ def request_id(thread, keys):
 def run(paths, client=None, now=None, dry_run=False):
     """(exit code, [log line]). 0: nothing due, everything due sent, or only "no slot free" or "no wait store yet"
     (logged; tried again next run); 1: a wake not sent now (T3 down, its token unusable, a wait list that failed
-    LIST_STRIKES runs in a row), or one not delivered for guard.SENDING_ALARM seconds (escalated once): tried again next run; 2: the config or the
-    state cannot be used (nothing sent)."""
+    LIST_STRIKES times or was not read for LIST_UNREAD seconds), or one not delivered for guard.SENDING_ALARM seconds
+    (escalated once): tried again next run; 2: the config or the state cannot be used (nothing sent)."""
     now = time.time() if now is None else now
     log = []
     try:
@@ -294,7 +299,7 @@ def _run(paths, cfg, woken, client, now, dry_run, log):
             wait_lists[name] = guard.wait_sources(project, WAIT_TIMEOUT, notes)
             log += [f'project {name!r}: {n}' for n in notes]
         waits, errs = wait_lists[name]
-        # a failing source is said (and fails the run at LIST_STRIKES in a row, below), but the other sources and the
+        # a failing source is said (and fails the run in the end: list_strikes), but the other sources and the
         # kept messages still go: the watchdog acts only on a record it reads, so a wait of the failing source is not
         # woken for, never taken as ended
         for err in errs:
@@ -340,7 +345,7 @@ def _run(paths, cfg, woken, client, now, dry_run, log):
                 sent += 1
             else:
                 guard.escalate(paths, thread, name, f'watchdog: {result}: {text}')
-    code = max(code, list_strikes(paths, wait_lists, dry_run, log))
+    code = max(code, list_strikes(paths, wait_lists, now, dry_run, log))
     if not dry_run and len(pruned(woken, now)) != len(woken):
         try:
             save_state(paths, woken, now)       # drops ends older than KEEP_DAYS
@@ -350,24 +355,39 @@ def _run(paths, cfg, woken, client, now, dry_run, log):
     return code, log
 
 
-def list_strikes(paths, wait_lists, dry_run, log):
-    """1 when a project's wait list failed LIST_STRIKES runs in a row (or its count cannot be kept), else 0."""
-    old = read_strikes(paths)
-    new = {name: old.get(name, 0) + 1 for name, (_waits, errs) in wait_lists.items() if errs}
-    code = 0
-    for name, n in sorted(new.items()):
+def list_strikes(paths, wait_lists, now, dry_run, log):
+    """1 when a project's wait list failed LIST_STRIKES times or was not read for LIST_UNREAD seconds, with no good
+    read between (or that cannot be kept), else 0."""
+    old_failed, old_unread = read_strikes(paths)
+    failed, unread, code = {}, {}, 0
+    for name, (_waits, errs) in sorted(wait_lists.items()):
+        if not errs:
+            continue                    # a good read: both start again
+        slow = all(isinstance(e, guard.Slow) for e in errs)     # adds no failure, but clears none either
+        n = old_failed.get(name, 0) + (not slow)
+        if n:
+            failed[name] = n
+        since = old_unread.get(name, now)
+        unread[name] = since = since if since <= now else now   # the clock was set back
         if n >= LIST_STRIKES:
-            log.append(f'project {name!r}: its wait list failed {n} runs in a row: a fault')
+            log.append(f'project {name!r}: its wait list failed {n} times with no good read between: a fault')
             code = 1
+        elif now - since >= LIST_UNREAD:
+            log.append(f'project {name!r}: its wait list was not read for {int((now - since) // 60)} min (slow, or it '
+                       'hangs): a fault')
+            code = 1
+        elif slow:
+            log.append(f'project {name!r}: its wait list is slow (a fault after {LIST_UNREAD // 60} min without a good '
+                       'read)')
         else:
-            log.append(f'project {name!r}: its wait list failed (run {n} of {LIST_STRIKES} in a row before that is a '
-                       'fault)')
-    if not dry_run and new != old:
+            log.append(f'project {name!r}: its wait list failed ({n} of {LIST_STRIKES} with no good read between '
+                       'before that is a fault)')
+    if not dry_run and (failed, unread) != (old_failed, old_unread):
         try:
-            guard.write_json(strikes_path(paths), {'version': STATE_VERSION, 'failedRuns': new})
+            guard.write_json(strikes_path(paths), {'version': STATE_VERSION, 'failedRuns': failed, 'unreadSince': unread})
         except OSError as e:
-            log.append(f'{strikes_path(paths)} not written ({e}): a failing wait list fails the run')
-            code = 1 if new else code
+            log.append(f'{strikes_path(paths)} not written ({e}): a wait list that is not read fails the run')
+            code = 1 if unread else code
     return code
 
 
