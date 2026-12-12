@@ -362,8 +362,11 @@ All report only, and none needs root. Options as in each script's header.
   gate code (a kit upgrade), is read as empty, a broken resume point is dropped, and a newer cache is never
   overwritten. Its findings name the pull request (`#N`). Never fixes: a review is done by people.
   The project files (queue config, tiers registry) are read at `base` after a fetch of the root's `origin` and
-  `git remote set-head origin --auto`, each run (`fetch`, default true; `fetchTimeoutSeconds`, 60: add it to the
-  check's `timeoutSeconds`). A failed fetch (network, login, a root that is missing or not a git repository) is one
+  `git remote set-head origin --auto`, each run (`fetch`, default true; `fetchTimeoutSeconds`, 60, one deadline
+  for both: add it to the check's `timeoutSeconds`; at it git gets TERM, then KILL, and a lock file left is named in
+  the finding). The root must be a full clone (no `--depth`, `--single-branch` or `--filter`): a single-branch clone
+  never fetches a new default branch, and a partial one fetches file contents later, outside that deadline.
+  A failed fetch (network, login, a root that is missing or not a git repository) is one
   `review-tiers.fetch-failed` error and nothing is judged: never verdicts by stale rules. A root without an `origin`
   is read as it is; a dry run does not fetch. With verdicts, `review-tiers.rules` (info) names the commit they were
   judged at and whether it was fetched this run.
