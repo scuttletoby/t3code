@@ -312,7 +312,9 @@ reviewer's tag. The items have no `readyWhen`, but each checks its pull request 
 moved, closed, became a draft or got a hands-off label since the sweep does not start (the next sweep cancels it).
 When `autostep.repository` is not the config's `repo`, each item also gets `"repo": "<autostep.repository>"`: it is
 placed, checked and started as an item of that repository (its parent, `autostep.parentThreadId`, should be a
-`parents` entry with that `repo`), and it keeps reading that repository if autostep is turned off later.
+`parents` entry with that `repo`: else a machine without `environmentId` starts none of them, and when no allowed
+linked machine has a project for that repository either, the log says so once while it lasts, `autostep: <machine>
+starts none of the <repo> items`), and it keeps reading that repository if autostep is turned off later.
 
 - **Work by hand still goes first:** a pull request with other work in flight waits: a queue or backlog item, a
   start without a clear answer, or a live child naming it by its `pr`/`prs`, `readyWhen` (not `pr-merged`) or
@@ -1086,10 +1088,12 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
 - **Push:** with `--force-with-lease=refs/heads/<branch>:<head>` (a compare-and-swap: a
   branch moved on or back since it was read is refused, never overwritten). The head is read again first from
   `refs/pull/<n>/head`; GitHub can leave that ref stale for hours on a conflicting PR, so when it differs from the
-  PR list's head the branch is read too and decides (tried again next run only when both differ). A branch deleted
-  on GitHub is "branch gone": left alone, no error record, not tried again. That branch read leaves
-  `refs/pr-branch/<n>` in the clone; each run that reads the PR list (a full page) drops those of PRs no longer
-  open (one `update-ref` transaction; a failure is logged, next such run). A "## Rebase"
+  PR list's head the branch is read too and decides (tried again next run only when both differ). A branch not on
+  GitHub is "branch gone": left alone, no error record, tried again next run (never marked done: a deleted branch
+  closes the PR, so the next PR list drops it; a branch renamed since the list was read is listed under its new
+  name). That branch read leaves `refs/pr-branch/<n>` in the clone; each run that reads the PR list (a full page)
+  drops those of PRs no longer open (one `update-ref` transaction; a failure is logged, next such run; a dry run
+  deletes no ref and logs "would prune N"). A "## Rebase"
   comment (given up after 5 failed tries). Not clean: `<queueDir>/rebase-<pr>-<head7>-<main7>.json`
   (kind `writer`) and its brief in `<queueDir>/briefs/`, naming the files that still conflict and the commands
   that give the writer the same replay with markers (one commit on main with a count check and a lease when main
@@ -1112,6 +1116,7 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   CONFLICTING, a writer on it, to try again, another run holds the lock, or already handled for this head and
   this main); 1: refused or stopped.
   `--dry-run` logs what it would do and changes nothing (it fetches no blobs for the content check either).
+  A failing run (exit 1, "refused" or "stopped") prints its reason to stderr as well as to the log.
 - **Config:** a `catchUp` block in this config. No block, or `"enabled": false`: off.
 
 ```json

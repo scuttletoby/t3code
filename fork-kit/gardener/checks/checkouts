@@ -31,6 +31,14 @@ dirty tree, another branch, a detached head or a diverged branch is reported and
 checkout runs (core.hooksPath=/dev/null, for the fetch too), nor its fsmonitor, a credential helper (but for the
 fetch, which may need a login) or submodule recursion. A fast-forward whose incoming files a filter driver would
 write (git-lfs smudge, a decrypting filter: a program that may download) is not made: behind says so, to do by hand.
+Git before 2.40 cannot read the incoming attributes: the checkout's own, as committed (its index, never a locally
+edited skip-worktree file), are used, unless the fast-forward adds, changes or deletes a .gitattributes (then any
+configured filter counts). Any other failure to read them: no fast-forward. An ignored .gitattributes in the working
+tree (in .git/info/exclude, say: `status` does not show it) in the top folder or above a file the fast-forward
+writes is read by the checkout where the new index has none, and by neither way of reading the attributes: then any
+configured filter counts too. A configured attr.tree (git 2.46+) is not read, by the merge either. The fast-forward
+goes to the commit <remote>/<default> named when it was read, the one the filters were checked for, even if the ref
+moves meanwhile.
 The merge gets the rest of the run's time, and is not started with less than MERGE_MIN_SECONDS left (out-of-time
 instead); if it is cut all the same, fix-stopped names the checkout.
 
@@ -131,21 +139,30 @@ FETCH = opt.get('fetch', True) and ctx.get('dryRun') is not True
 FIX = ctx['fix'] is True
 today = datetime.date.fromisoformat(ctx['today'])
 # no prompt, no pager, no hook, no fsmonitor, no submodule, fixed words; the user's autostash, gc and maintenance
-# never run from here
+# never run from here; no attr.tree (git 2.46+: attributes from a tree instead of the checkout's, for the merge too,
+# but not for check-attr --source), so the merge reads the attributes the filter check read
 GIT = ['git', '-c', 'merge.autoStash=false', '-c', 'rebase.autoStash=false', '-c', 'gc.auto=0',
        '-c', 'maintenance.auto=false', '-c', 'core.pager=cat', '-c', 'core.hooksPath=/dev/null',
-       '-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false']
-# of the caller's GIT_* only those that say how to reach a remote or which user config to read: the rest (GIT_DIR from
-# a hook, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_CONFIG_PARAMETERS/_COUNT) would point git at another repository
+       '-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false', '-c', 'attr.tree=']
+# of the caller's GIT_* only those that say how to reach a remote, which user config to read, or what git may not do
+# (a protocol limit, no lazy fetch: never lifted here): the rest (GIT_DIR from a hook, GIT_WORK_TREE, GIT_INDEX_FILE,
+# GIT_CONFIG_PARAMETERS/_COUNT) would point git at another repository
 KEEP_GIT = {'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_SSH_VARIANT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM',
-            'GIT_CONFIG_NOSYSTEM', 'GIT_EXEC_PATH', 'GIT_SSL_CAINFO', 'GIT_SSL_CAPATH', 'GIT_PROXY_COMMAND'}
+            'GIT_CONFIG_NOSYSTEM', 'GIT_EXEC_PATH', 'GIT_SSL_CAINFO', 'GIT_SSL_CAPATH', 'GIT_SSL_CERT', 'GIT_SSL_KEY',
+            'GIT_PROXY_COMMAND', 'GIT_PROTOCOL_FROM_USER', 'GIT_NO_LAZY_FETCH'}
 ENV = dict({k: v for k, v in os.environ.items() if not k.startswith('GIT_') or k in KEEP_GIT},
            GIT_TERMINAL_PROMPT='0', GIT_ASKPASS='', SSH_ASKPASS='', GCM_INTERACTIVE='never', LC_ALL='C',
            GIT_OPTIONAL_LOCKS='0')
+# GIT_ALLOW_PROTOCOL replaces git's own protocol rules: kept only as a limit, never to allow ext:: (a remote URL that
+# runs a command), which git refuses unless it is listed there. Nothing left of it allows no protocol at all.
+if 'GIT_ALLOW_PROTOCOL' in os.environ:
+    ENV['GIT_ALLOW_PROTOCOL'] = ':'.join(p for p in os.environ['GIT_ALLOW_PROTOCOL'].split(':') if p != 'ext')
 
 
 class GitError(Exception):
-    pass
+    def __init__(self, text, code=None):
+        super().__init__(text)
+        self.code = code        # git's exit code, when it ran and failed
 
 
 class OutOfTime(Exception):
@@ -159,6 +176,10 @@ def git(repo, *args, ok=(0,), timeout=60, env=ENV, login=False, input=None):
     left = DEADLINE - time.monotonic()
     if left <= 0:
         raise OutOfTime()
+    # An empty credential.helper empties the helper list read so far, and -c is read after every config file, so
+    # the per-URL ones (credential.<url>.helper) are dropped too: git reads them into the same list, in file order.
+    # It does not stop core.askPass (GIT_ASKPASS='' does) nor a helper the caller passes in GIT_CONFIG_PARAMETERS
+    # (dropped with the other GIT_*).
     helper = [] if login else ['-c', 'credential.helper=']
     try:
         p = subprocess.Popen([*GIT, *helper, '-C', repo, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -185,7 +206,7 @@ def git(repo, *args, ok=(0,), timeout=60, env=ENV, login=False, input=None):
     if p.returncode not in ok:
         said = [ln.strip() for ln in (err or out).splitlines() if ln.strip()]
         first = next((ln for ln in said if ln.startswith(('fatal:', 'error:'))), said[-1] if said else '')
-        raise GitError(f'git {args[0]}: {(first or f"exit {p.returncode}")[:200]}')
+        raise GitError(f'git {args[0]}: {(first or f"exit {p.returncode}")[:200]}', p.returncode)
     return p.returncode, out
 
 
@@ -221,9 +242,27 @@ def stale_locks(gitdir):
     return [os.path.relpath(p, common) for p, _ in old], [p for p, _ in old], max((a for _, a in old), default=0)
 
 
+def ignored_attributes(top, written):
+    """The ignored .gitattributes files in the working tree (`status` does not show them) that bear on a path the
+    fast-forward writes: one in the top folder or in a folder above such a path. Where the new index has no
+    .gitattributes, the checkout reads the working tree's, which neither check-attr --source nor --cached sees.
+    Names are matched without case (a case-insensitive file system: core.ignorecase, /mnt/c, CIFS, ext4 casefold,
+    where build/.gitattributes bears on Build/x.bin and .GitAttributes is read): matching too much only holds more
+    back. Run from the top folder: from a folder inside it the paths come back as ../.gitattributes."""
+    _, out = git(top, 'ls-files', '-z', '-o', '-i', '--exclude-standard', '--',
+                 ':(glob,icase,top).gitattributes', ':(glob,icase,top)**/.gitattributes')
+    folders = {''}
+    for p in written:
+        d = os.path.dirname(p).casefold()
+        while d and d not in folders:
+            folders.add(d)
+            d = os.path.dirname(d)
+    return sorted({p for p in out.split('\0') if p and os.path.dirname(p).casefold() in folders})
+
+
 def filtered(folder, target):
-    """The filter drivers (git-lfs, a decrypting filter) that would write files the fast-forward to target brings:
-    their names, or [] when none would run."""
+    """The filter drivers (git-lfs, a decrypting filter) that would write files the fast-forward to target (a
+    commit id) brings: their names, or [] when none would run."""
     _, out = git(folder, 'config', '-z', '--get-regexp', r'^filter\..+\.(smudge|process)$', ok=(0, 1))
     drivers = set()
     for item in out.split('\0'):
@@ -232,14 +271,32 @@ def filtered(folder, target):
             drivers.add(key[len('filter.'):].rpartition('.')[0])
     if not drivers:
         return []
-    _, out = git(folder, 'diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv',
-                 '--diff-filter=d', 'HEAD', target)
-    if not out.strip('\0'):
+    # paths and attributes are read from the top folder: the listed path may be a folder inside the checkout, and
+    # check-attr and ls-files take paths (and list files) from where they run
+    _, out = git(folder, 'rev-parse', '--show-toplevel')
+    top = out.rstrip('\n')
+    # every path the fast-forward touches, a deleted one too (a deleted .gitattributes changes the attributes)
+    _, out = git(top, 'diff', '--name-status', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', 'HEAD',
+                 target)
+    fields = out.split('\0')
+    touched = [(st, p) for st, p in zip(fields[0::2], fields[1::2]) if p]
+    written = [p for st, p in touched if st != 'D']
+    if not written:
         return []
+    if ignored_attributes(top, written):
+        return sorted(drivers)
+    paths = ''.join(p + '\0' for p in written)
     try:        # the attributes as they will be after the fast-forward (git 2.40+)
-        _, out = git(folder, 'check-attr', '-z', '--stdin', '--source', target, 'filter', input=out)
-    except GitError:
-        return sorted(drivers)          # an older git cannot tell: any of them may run
+        _, out = git(top, 'check-attr', '-z', '--stdin', '--source', target, 'filter', input=paths)
+    except GitError as e:
+        if not (e.code == 129 and 'unknown option' in str(e) and 'source' in str(e)):
+            raise       # not an older git: unreadable, no fast-forward
+        # an older git has no --source: the checkout's committed attributes (the index; --cached, so a skip-worktree
+        # .gitattributes edited by hand is not read) are target's when the fast-forward adds, changes or deletes no
+        # .gitattributes; when it does, any of the drivers may run
+        if any(p == '.gitattributes' or p.endswith('/.gitattributes') for _, p in touched):
+            return sorted(drivers)
+        _, out = git(top, 'check-attr', '-z', '--stdin', '--cached', 'filter', input=paths)
     fields = out.split('\0')
     return sorted({v for v in fields[2::3] if v in drivers})
 
@@ -295,11 +352,15 @@ def judge(c):
     else:
         code, out = git(folder, 'symbolic-ref', '-q', '--short', f'refs/remotes/{remote}/HEAD', ok=(0, 1, 128))
         default = out.strip()[len(remote) + 1:] if code == 0 and out.strip().startswith(remote + '/') else ''
-    target = f'refs/remotes/{remote}/{default}'
-    if not default or git(folder, 'rev-parse', '-q', '--verify', target + '^{commit}', ok=(0, 1))[0] != 0:
+    ref = f'refs/remotes/{remote}/{default}'
+    code, out = git(folder, 'rev-parse', '-q', '--verify', ref + '^{commit}', ok=(0, 1)) if default else (1, '')
+    if code != 0 or not out.strip():
         return say('no-default', 'warn', f'no default branch of {remote} is known' +
                    (f' ({remote}/{default} does not exist)' if default else ''),
                    f'{g} remote set-head {q(remote)} --auto, or set "branch" on the entry')
+    # the commit, read once: everything below (the filter check and the merge too) is about this one, whatever moves
+    # the ref meanwhile (a fetch of another process)
+    target = out.strip()
     _, status = git(folder, 'status', '--porcelain', '--untracked-files=normal')
     changed = len([ln for ln in status.splitlines() if ln.strip()])
     if changed:
@@ -314,7 +375,7 @@ def judge(c):
         if track.strip() == '[gone]':
             say('upstream-gone', 'warn', f'on branch {branch}, whose upstream {upstream} is gone (merged or deleted)',
                 f'{g} switch {q(default)} once nothing on {q(branch)} is still needed')
-    on_default = bool(branch) and upstream == target
+    on_default = bool(branch) and upstream == ref
     _, out = git(folder, 'rev-list', '--left-right', '--count', f'HEAD...{target}')
     ahead, behind = (int(x) for x in out.split())
     where_on = f'on {branch}' if branch else 'on a detached HEAD'
@@ -344,7 +405,8 @@ def judge(c):
             return say('fix-stopped', 'warn', f'{where_on}: the fast-forward to {remote}/{default} was stopped '
                        f'half-way when the run\'s {RUN_TIMEOUT} s ran out: files may be half-updated',
                        f'look at {g} status; it was clean before, so once nothing in it is yours: {g} reset --hard '
-                       f'{q(remote + "/" + default)} (remove .git/index.lock first if no git runs there)')
+                       f'{q(remote + "/" + default)} (first, if no git runs there: rm '
+                       f'{q(os.path.join(gitdir, "index.lock"))})')
         except GitError as e:
             return say('fix-failed', 'warn', f'{where_on}: {behind} commits behind; the fast-forward failed ({e})',
                        f'{g} merge --ff-only --no-overwrite-ignore {q(remote + "/" + default)} by hand and fix why it '
