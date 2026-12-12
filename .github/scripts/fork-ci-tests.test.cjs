@@ -513,7 +513,9 @@ test("shards split the files by weight, heaviest first onto the lightest shard, 
 });
 
 // The kit shards in .github/workflows/fork-tests.yml: the matrix's shard numbers, and the env that hands this script
-// its shard. One job of the kit's tests reached 8 to 9 of its 10 minutes: sharded, each stays under half.
+// its shard. One job of the kit's tests reached 8 to 9 of its 10 minutes: sharded, each stays under half. The matrix
+// is the `changes` job's `kit_shards` output (fewer on a narrowed pull request run); its fallback is the list a
+// run of every test starts, so that list is the one each shard must stay well under the limit with.
 test("the kit shards: a matrix of shards, each handed to this script, each well under the job's time limit", () => {
   const root = path.resolve(__dirname, "../..");
   const workflow = fs.readFileSync(path.join(root, ".github/workflows/fork-tests.yml"), "utf8");
@@ -521,8 +523,15 @@ test("the kit shards: a matrix of shards, each handed to this script, each well 
   assert.notEqual(start, -1);
   const rest = workflow.slice(start + 1);
   const job = rest.slice(0, rest.slice(1).search(/\n {2}[a-z_]+:\n/) + 1);
-  const numbers = job.match(/\n {8}shard: \[([\d, ]+)\]\n/);
-  assert.ok(numbers, "kit_tests has no `shard: [1, 2, ...]` matrix");
+  assert.match(
+    job,
+    /\n {8}shard: \$\{\{ fromJSON\(needs\.changes\.outputs\.kit_shards\) \}\}\n/,
+    "kit_tests' shard matrix is not the `changes` job's kit_shards output",
+  );
+  const numbers = workflow.match(
+    /\n {6}kit_shards: \$\{\{ steps\.tooling\.outputs\.kit_shards \|\| '\[([\d,]+)\]' \}\}\n/,
+  );
+  assert.ok(numbers, "the `changes` job has no `kit_shards` output falling back to `[1,2,...]`");
   const count = numbers[1].split(",").length;
   assert.deepEqual(
     numbers[1].split(",").map(Number),

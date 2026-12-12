@@ -162,13 +162,14 @@ class Fixture(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         with open(out) as f:
             got = dict(line.split('=', 1) for line in f.read().splitlines())
-        self.assertEqual(set(got), {'tooling', *GATES}, got)
+        self.assertEqual(set(got), {'tooling', *GATES, 'kit_shards'}, got)
         return got, p.stdout
 
     def runs_all(self, why, **kw):
         got, text = self.run_select(**kw)
         self.assertEqual(got['tooling'], 'all', text)
         self.assertEqual({g: got[g] for g in GATES}, {g: 'true' for g in GATES}, text)
+        self.assertEqual(got['kit_shards'], '[1,2,3]', text)
         self.assertIn(why, text.splitlines()[0])
 
     def picks(self, changed, tests, **kw):
@@ -284,6 +285,25 @@ class Selection(Fixture):
         self.assertEqual({g: got[g] for g in GATES},
                          {'action_tests': 'false', 'kit_tests': 'true', 'kit_root_tests': 'false',
                           'secret_tests': 'false'})
+        self.assertEqual(got['kit_shards'], '[1]')
+
+    def test_the_kit_shards_follow_the_chosen_kit_tests_weights(self):
+        # #1390 Option D: one shard per SHARD_SECONDS (800) of the chosen kit tests' weights, UNWEIGHTED (10) for a test
+        # without one, 1 to 3. The root kit test (`run by`, no entry file) runs in kit_root_tests and adds nothing.
+        a, b, root = 'fork-kit/alpha/tests/a.test.py', 'fork-kit/beta/tests/b.test.py', 'fork-kit/beta/tests/root.test.py'
+        changed = ['fork-kit/alpha/lib/a.py', 'fork-kit/beta/lib/b.py', 'fork-kit/beta/root.py']
+        for wa, wb, want in (('unittest', '# fixture', '[1]'), ('~790s unittest', '~10s unittest', '[1]'),
+                             ('~800s unittest', 'unittest', '[1,2]'), ('~1600s unittest', '~1s unittest', '[1,2,3]'),
+                             ('~99999s unittest', '', '[1,2,3]')):
+            self.write(entry(a), wa + '\n')
+            self.write(entry(b), wb + '\n')
+            with self.subTest(a=wa, b=wb):
+                self.assertEqual(self.picks(changed, [a, b, root])['kit_shards'], want)
+        # An entry file it cannot read (a Changes checkout without them): every shard, never fewer.
+        os.remove(os.path.join(self.root, entry(a)))
+        got, text = self.run_select(changed)
+        self.assertEqual(got['kit_shards'], '[1,2,3]', text)
+        self.assertIn('every kit shard', text)
 
     def test_a_cross_folder_read_picks_the_reader(self):
         got = self.picks(['.github/scripts/fork-fleet-walls/linux'],
@@ -871,6 +891,17 @@ class RealMap(unittest.TestCase):
         trigger = re.search(r'(?ms)^  pull_request:\n(.*?)^  \S', text)
         self.assertIsNotNone(trigger)
         self.assertNotIn('labeled', trigger.group(1))
+
+    def test_the_kit_shards_reach_the_kit_matrix(self):
+        # The workflow's fallback (no selection: a release run) is every shard, the kit matrix is the output, and the
+        # Changes job checks out the kit's entry files (without them every pull request starts every shard).
+        fts = load_script()
+        text = (ROOT / '.github/workflows/fork-tests.yml').read_text()
+        self.assertEqual(fts.shard_list(fts.KIT_SHARDS), '[1,2,3]')
+        self.assertIn("      kit_shards: ${{ steps.tooling.outputs.kit_shards || '[1,2,3]' }}\n", text)
+        self.assertEqual(text.count('shard: ${{ fromJSON(needs.changes.outputs.kit_shards) }}\n'), 1)
+        changes = text.split('\n  changes:\n', 1)[1].split('\n  fleet_watch:\n', 1)[0]
+        self.assertIn('            /docs/fork/ci-tests/fork-kit/\n', changes)
 
     def test_the_part_prefixes_match_the_workflow(self):
         fts = load_script()
