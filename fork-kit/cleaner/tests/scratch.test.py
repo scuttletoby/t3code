@@ -5,7 +5,7 @@ each keep-first step in a copy of the code and shows its test then fails.
 
   python3 -I -B fork-kit/cleaner/tests/scratch.test.py
 """
-import hashlib, json, os, sys, time, unittest
+import hashlib, json, os, pwd, sys, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -294,18 +294,25 @@ class Refusals(Case):
         path = self.session(files={'scratchpad/notes.md': REPORT, 'scratchpad/clone/yarn.lock': ''})
         self.assertDeletes(self.plan(self.scfg()), path)                   # deeper: a clone's own, not the session's
 
-    def live(self, processes, again=None, pauses=None):
+    def live(self, processes, again=None, pauses=None, services=None, locks=('', '')):
         """Facts readers with a fake /proc of `processes` (and the cleaner itself, pid 100). `again`: what /proc holds
         after the pause before the second look (the same when not given; `100: None` leaves the cleaner out); `pauses`
-        gets each pause asked for."""
-        root = self.fake_proc({100: {'cwd': '/'}, **processes})
+        gets each pause asked for. `services`: what the system manager says of a system service, {unit: (main pid,
+        User=)} (it cannot tell of any other). `locks`: the lock list of the first and of the second look."""
+        root = self.fake_proc({100: {'cwd': '/'}, **processes}, locks=locks[0])
 
         def sleep(seconds):
             if pauses is not None:
                 pauses.append(seconds)
             if again is not None:
-                self.fake_proc({pid: p for pid, p in {100: {'cwd': '/'}, **again}.items() if p is not None})
-        return {'processes': lambda: self.c.facts.read_processes(root, 100, sleep=sleep)}
+                self.fake_proc({pid: p for pid, p in {100: {'cwd': '/'}, **again}.items() if p is not None},
+                               locks=locks[1])
+
+        def show(unit):
+            if unit not in (services or {}):
+                raise self.c.facts.Unreadable(f'no unit {unit}')
+            return services[unit]
+        return {'processes': lambda: self.c.facts.read_processes(root, 100, sleep=sleep, show=show)}
 
     def test_a_process_with_a_handle_or_its_folder_in_it_keeps_it(self):
         path = self.session()
@@ -458,43 +465,101 @@ class Refusals(Case):
         pauses = []
         self.assertDeletes(self.plan(cfg, **self.live({200: shown}, None, pauses)), path)
         self.assertEqual(pauses, [])
+        # Every process is read again, not only the hidden ones: a readable one that went to work in the session in
+        # the pause keeps it.
+        elsewhere = {'comm': 'bash', 'cmdline': ['/bin/bash'], 'start': started, 'cwd': '/'}
+        plan = self.plan(cfg, **self.live({200: node, 300: elsewhere},
+                                          {300: {**elsewhere, 'cwd': os.path.join(path, 'scratchpad')}}))
+        self.assertKept(plan, path, 'in use')
+
+    @unittest.skipIf(os.geteuid() == 0, 'root reads every process')
+    def test_the_second_look_keeps_what_the_first_saw(self):
+        """The second look merges with the first: paths, open files, locks and sockets of either look count, a
+        process read in both keeps what it showed in each, and a readable process that ended stays as it was seen."""
+        here = self.mkdir('looks')
+        a, b, c, x = (os.path.join(here, n) for n in 'abcx')
+        started = self.now - 20 * DAY
+        lock = lambda ino: f'1: FLOCK  ADVISORY  WRITE 300 08:01:{ino} 0 EOF\n'      # noqa: E731
+        root = self.fake_proc({100: {'cwd': '/'}, 200: {'comm': 'node', 'hidden': True, 'start': started},
+                               300: {'cwd': a, 'fd': [x], 'start': started}, 301: {'cwd': c, 'start': started}},
+                              locks=lock(11), sockets=[os.path.join(here, 's1')])
+
+        def sleep(seconds):
+            self.fake_proc({100: {'cwd': '/'}, 300: {'cwd': b, 'start': started}, 400: {'cwd': c, 'start': self.now}},
+                           locks=lock(12), sockets=[os.path.join(here, 's2')])
+        processes = self.c.facts.read_processes(root, 100, sleep=sleep, show=lambda unit: (0, ''))
+        self.assertTrue(processes.look_again())
+        for where in (a, b, c, x, os.path.join(here, 's1'), os.path.join(here, 's2')):
+            self.assertTrue(processes.uses(where), where)
+        self.assertEqual(processes.locks, {11, 12})
+        own = {p.pid: p for p in processes.own}
+        self.assertEqual(sorted(own), [100, 300, 301, 400])               # 200 (hidden) ended; 301 (readable) stays
+        self.assertTrue({a, b, x} <= own[300].paths, own[300].paths)
 
     @unittest.skipIf(os.geteuid() == 0, 'root reads every process')
     def test_a_hidden_process_of_a_system_service_is_the_services(self):
-        """A hidden process a system service runs (an `ssh` tunnel in a unit with User=) is that service's: no
-        agent starts in a system service's cgroup. Only a unit root installed, and only when no readable process of
-        the user shares its cgroup (an agent runner set up as a system service)."""
+        """A hidden `ssh` that is the main process of a system service root installed, with User= this user (a
+        tunnel), is that service's. No other hidden process of the user in a system service is excused: cron, atd,
+        an FTP server's session or an agent runner with User= may run an agent. Nor when a readable process of the
+        user shares the service's cgroup, or one's cgroup is not known, or the system manager cannot tell."""
         path = self.session()
         cfg = self.scfg()
         units = self.mkdir('units')
-        for name in ('tunnel.service', 'runner.service', 'tunnel@.service'):
+        for name in ('tunnel.service', 'runner.service', 'tunnel@.service', 'cron.service', 'agents.service',
+                     'vsftpd.service'):
             self.file(os.path.join(units, name), '[Service]\n')
+        me = pwd.getpwuid(os.getuid()).pw_name
         tunnel = {'comm': 'ssh', 'hidden': True, 'parent': 1, 'cmdline': ['/usr/bin/ssh', '-N', 'host'],
                   'cgroup': '/system.slice/tunnel.service'}
+        codex = {'comm': 'codex', 'hidden': True, 'parent': 1, 'cmdline': ['codex', 'exec']}
+        main = {'tunnel.service': (200, me)}
         user = f'/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice'
+        priv = {'comm': 'vsftpd', 'cmdline': ['vsftpd'], 'uid': 0, 'start': self.now - 3 * DAY, 'parent': 1,
+                'cgroup': '/system.slice/vsftpd.service'}
         cases = (
-            ('a system service', {200: tunnel}, None),
-            ('in a slice of its own', {200: {**tunnel, 'cgroup': '/system.slice/net.slice/tunnel.service'}}, None),
-            ('a template unit', {200: {**tunnel, 'cgroup': '/system.slice/tunnel@one.service'}}, None),
+            ('a system service', {200: tunnel}, main, None),
+            ('in a slice of its own', {200: {**tunnel, 'cgroup': '/system.slice/net.slice/tunnel.service'}}, main, None),
+            ('a template unit', {200: {**tunnel, 'cgroup': '/system.slice/tunnel@one.service'}},
+             {'tunnel@one.service': (200, me)}, None),
+            ('User= by its id', {200: tunnel}, {'tunnel.service': (200, str(os.getuid()))}, None),
             ('what it shows still counts', {200: {**tunnel, 'cmdline': ['ssh', '-o', f'ControlPath={path}/sock']}},
-             'in use'),
+             main, 'in use'),
+            ('not the main process', {200: tunnel}, {'tunnel.service': (999, me)}, 'could not read'),
+            ('User= another user', {200: tunnel}, {'tunnel.service': (200, 'root')}, 'could not read'),
+            ('no User= (root)', {200: tunnel}, {'tunnel.service': (200, '')}, 'could not read'),
+            ('the system manager cannot tell', {200: tunnel}, {}, 'could not read'),
             ('a transient unit (systemd-run)', {200: {**tunnel, 'cgroup': '/system.slice/run-u7.service'}},
-             'could not read'),
+             {'run-u7.service': (200, me)}, 'could not read'),
             ('a readable process of the user in it', {200: {**tunnel, 'cgroup': '/system.slice/runner.service'},
                                                       300: {'comm': 'node', 'cmdline': ['node', 'server.js'],
-                                                            'cgroup': '/system.slice/runner.service'}}, 'could not read'),
-            ('a user service', {200: {**tunnel, 'cgroup': f'{user}/tunnel.service'}}, 'could not read'),
+                                                            'cgroup': '/system.slice/runner.service'}},
+             {'runner.service': (200, me)}, 'could not read'),
+            ('a readable process of the user with no cgroup known',
+             {200: tunnel, 300: {'comm': 'node', 'cmdline': ['node', 'server.js'], 'cgroup': None}}, main,
+             'could not read'),
+            ('a user service', {200: {**tunnel, 'cgroup': f'{user}/tunnel.service'}}, main, 'could not read'),
             # (a name that is installed: only the main cgroup counts, not one a service made below its own)
             ('a sub-cgroup of a service', {200: {**tunnel, 'cgroup': '/system.slice/runner.service/tunnel.service'}},
+             {'runner.service': (200, me), 'tunnel.service': (200, me)}, 'could not read'),
+            ('a service of another slice', {200: {**tunnel, 'cgroup': '/machine.slice/tunnel.service'}}, main,
              'could not read'),
-            ('a service of another slice', {200: {**tunnel, 'cgroup': '/machine.slice/tunnel.service'}},
-             'could not read'),
-            ('no cgroup known', {200: {k: v for k, v in tunnel.items() if k != 'cgroup'}}, 'could not read'),
+            ('no cgroup known', {200: {**tunnel, 'cgroup': None}}, main, 'could not read'),
+            # what a service starts for the user may be an agent: only its own `ssh` tunnel is excused
+            ('a codex alone in cron.service', {200: {**codex, 'cgroup': '/system.slice/cron.service'}},
+             {'cron.service': (50, '')}, 'could not read'),
+            ('an ssh cron.service started', {200: {**tunnel, 'cgroup': '/system.slice/cron.service'}},
+             {'cron.service': (50, '')}, 'could not read'),
+            ('a codex as the main process of a unit with User=', {200: {**codex, 'cgroup': '/system.slice/agents.service'}},
+             {'agents.service': (200, me)}, 'could not read'),
+            ('a vsftpd session', {150: priv, 200: {'comm': 'vsftpd', 'cmdline': ['vsftpd'], 'hidden': True,
+                                                   'uid': os.getuid(), 'start': self.now - 2 * DAY, 'parent': 150,
+                                                   'cgroup': '/system.slice/vsftpd.service'}},
+             {'vsftpd.service': (150, '')}, 'could not read'),
         )
         with mock.patch.object(self.c.facts, 'SYSTEM_UNIT_DIRS', (units,)):
-            for name, processes, code in cases:
+            for name, processes, services, code in cases:
                 with self.subTest(case=name):
-                    plan = self.plan(cfg, **self.live(processes))
+                    plan = self.plan(cfg, **self.live(processes, services=services))
                     if code is None:
                         self.assertDeletes(plan, path)
                     else:
@@ -974,6 +1039,7 @@ class Machine(Case):
 ANCESTOR = 'test_a_hidden_process_is_judged_by_its_nearest_readable_ancestor'
 AGAIN = 'test_a_hidden_process_is_read_again_after_one_pause'
 SERVICE = 'test_a_hidden_process_of_a_system_service_is_the_services'
+MERGE = 'test_the_second_look_keeps_what_the_first_saw'
 MUTATIONS = {
     'session alive': ('rules', 'if processes.names(sid):', 'if False:', Refusals, 'test_a_live_session_is_kept_by_its_command_line'),
     'session alive: whole words': ('facts', 'return word in self.words', 'return any(word in w for w in self.words)',
@@ -1010,17 +1076,37 @@ MUTATIONS = {
                     "refusal.code == 'could not read' and False:", Refusals, AGAIN),
     'second look: once for all': ('facts', '        again, self.again = self.again, None\n',
                                   '        again = self.again\n', Refusals, AGAIN),
-    'second look: a process that started in the pause': ('facts', 'if int(pid) in hidden or pid not in first:',
-                                                          'if int(pid) in hidden:', Refusals, AGAIN),
+    'second look: a process that started in the pause': ('facts', '            reading.read(pid)\n        merged',
+                                                          '            reading.read(pid) if int(pid) in first else None\n        merged',
+                                                          Refusals, AGAIN),
+    'second look: every process read again': ('facts', '            reading.read(pid)\n        merged',
+                                               '            reading.read(pid) if int(pid) not in first or first[int(pid)].hidden else None\n        merged',
+                                               Refusals, AGAIN),
+    'second look: the locks of both looks': ('facts', 'lock_lines + locks_now', 'lock_lines', Refusals, MERGE),
+    'second look: the sockets of both looks': ('facts', 'socket_lines + sockets_now', 'socket_lines', Refusals, MERGE),
+    'second look: the first look\'s own paths': ('facts', '                one.paths |= before.paths\n', '', Refusals, MERGE),
+    'second look: a readable one that ended stays': ('facts', 'merged += [one for one in first.values() if not one.hidden]',
+                                                     'pass', Refusals, MERGE),
     'second look: the list shows the cleaner': ('facts', '        if str(me) not in now:\n', '        if False:\n',
                                                 Refusals, AGAIN),
-    'second look: an ended one blocks nothing': ('facts', 'reading.own = [one for one in reading.own if one.pid not in hidden]',
-                                                 'reading.own = list(reading.own)', Refusals, AGAIN),
+    'second look: an ended one blocks nothing': ('facts', 'merged += [one for one in first.values() if not one.hidden]',
+                                                 'merged += list(first.values())', Refusals, AGAIN),
     'system service': ('rules', 'and p.system_service is None\n', '\n', Refusals, SERVICE),
-    'system service: installed by root': ('facts', 'and one.cgroup not in readable and _installed_unit(unit) else',
-                                          'and one.cgroup not in readable else', Refusals, SERVICE),
-    'system service: no readable process of the user in it': ('facts', 'unit if unit and one.cgroup not in readable and',
-                                                              'unit if unit and', Refusals, SERVICE),
+    'system service: installed by root': ('facts', 'or one.cgroup in readable or not _installed_unit(unit):',
+                                          'or one.cgroup in readable:', Refusals, SERVICE),
+    'system service: no readable process of the user in it': ('facts', 'if unit is None or one.cgroup in readable or',
+                                                              'if unit is None or', Refusals, SERVICE),
+    'system service: a readable cgroup unknown voids it': ('facts', '    if None in readable:\n        return\n', '',
+                                                           Refusals, SERVICE),
+    'system service: tunnel programs only': ('facts', 'if one.hidden and one.name in SERVICE_TUNNELS else None',
+                                             'if one.hidden else None', Refusals, SERVICE),
+    'system service: the main process': ('facts', 'if main == one.pid and user in me:', 'if user in me:', Refusals,
+                                         SERVICE),
+    'system service: User= this user': ('facts', 'if main == one.pid and user in me:', 'if main == one.pid:', Refusals,
+                                        SERVICE),
+    'system service: the system manager must tell': ('facts', '        except Unreadable:\n            continue\n        if main',
+                                                      '        except Unreadable:\n            main, user = one.pid, next(iter(me))\n        if main',
+                                                      Refusals, SERVICE),
     'system service: only the system slice': ('facts', "parts[1] != 'system.slice'", 'False', Refusals, SERVICE),
     'system service: its main cgroup only': ('facts', "if any(not part.endswith('.slice') for part in parts[2:-1]):",
                                              'if False:', Refusals, SERVICE),

@@ -55,6 +55,9 @@ STATUS_VERSION = 1      # `stoppedEarly` ({left, deleted}) is new and only there
 # start deletes: half an hour below it, for the delete in progress, the report and the status file.
 UNIT_TIMEOUT_SECONDS = 2 * 3600
 RUN_SECONDS = UNIT_TIMEOUT_SECONDS - 30 * 60
+# A run that has deleted nothing by RUN_SECONDS (a slow plan) may still start deletes until this, so it deletes
+# something; ten minutes are left for the report and the status file (a delete the limit cuts: the journal).
+FIRST_DELETE_SECONDS = UNIT_TIMEOUT_SECONDS - 10 * 60
 # The last alert `alerting` sent (its text and when): the same text is not sent again within a DAY.
 ALERT_FILE = 'last-alert.json'
 DAY_FILE = re.compile(r'\b((?:plan|run|compare)-)\d{4}-\d\d-\d\d(?:\.\d+)?\.txt\b')  # the same failure, another file
@@ -325,7 +328,7 @@ def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, 
     always runs whole. A whole run writes the status file (a crash too, before it is raised again). The alert of a run
     that does not end 0 is sent by `alerting`, around this, once per failure: `memory` (alerting's) gets outDir.
     `budget`: how long it may start deletes (an engine.Budget; RUN_SECONDS from now when not given)."""
-    budget = engine.Budget(RUN_SECONDS) if budget is None else budget
+    budget = engine.Budget(RUN_SECONDS, first=FIRST_DELETE_SECONDS) if budget is None else budget
     if memory is not None:
         memory.folder = cfg.daily_dir
     at = now()
@@ -369,11 +372,17 @@ def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, 
 
 
 def _finish(cfg, say, at, lines, final, budget):
-    """Writes the status file of a whole run, for the gardener's cleaner-daily check."""
+    """Writes the status file of a whole run, for the gardener's cleaner-daily check. A run mode start that did not
+    get through its list (refused: lock busy, an old timer on; failed or crashed before or while deleting) keeps
+    what today's early stop left (`stoppedEarly`), so the next hourly start still goes on."""
     status = {'version': STATUS_VERSION, 'at': _stamp(at), 'mode': cfg.daily_mode, 'exit': final,
               'summary': lines[-1] if lines else '', 'unread': [l for l in lines if l.startswith('  ')][:40]}
     if budget.left:
         status['stoppedEarly'] = {'left': budget.left, 'deleted': budget.deleted}
+    elif not budget.finished and cfg.daily_mode == 'run':
+        before = stopped_early(cfg, time.strftime('%Y-%m-%d', time.gmtime(at)))
+        if before is not None:
+            status['stoppedEarly'] = before
     try:
         os.makedirs(cfg.daily_dir, mode=0o700, exist_ok=True)
         write_status(cfg, status)

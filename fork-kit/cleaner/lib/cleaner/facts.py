@@ -4,16 +4,21 @@ One rule for every reader here: no answer means keep. A reader that cannot give 
 and whoever asked keeps the thing it asked about. Nothing in this file changes anything, except remove_worktree,
 remove_branch and remove_volume, which the engine calls after every check has passed again.
 """
-import calendar, errno, fnmatch, ipaddress, json, os, re, socket, stat, subprocess, time
+import calendar, errno, fnmatch, ipaddress, json, os, pwd, re, socket, stat, subprocess, time
 
 UNIT_DIRS = ('/etc/systemd/system', '/run/systemd/system', '/run/systemd/transient', '/etc/systemd/user',
              '~/.config/systemd/user', '/run/user/{uid}/systemd/user', '/run/user/{uid}/systemd/transient')
 GIT, GH, DOCKER = 'git', 'gh', 'docker'    # tests put stubs here
+SYSTEMCTL = 'systemctl'
 PR_LIMIT = 1000
 PROCESS_SECONDS = 2      # the process list is read again when it is older than this
 HIDDEN_PAUSE = 0.5       # seconds before the second look at the user's hidden processes (read_processes)
-# Where root installs system services: a hidden process of a service found here is the service's (_system_services).
+# Where root installs system services (_system_services): a transient unit (systemd-run) is not one of them.
 SYSTEM_UNIT_DIRS = ('/etc/systemd/system', '/usr/local/lib/systemd/system', '/usr/lib/systemd/system', '/lib/systemd/system')
+# The programs a system service with User= may run as its main process and hide (_system_services): an `ssh` tunnel.
+# Any other hidden process of the user in a system service (cron, atd, an FTP or file server's session, an agent
+# runner) is judged as before: such services start what the user asks, an agent among it.
+SERVICE_TUNNELS = ('ssh',)
 COMMAND_SECONDS = 120
 DELETED = ' (deleted)'
 PATH_IN_TEXT = re.compile(r'''/[^\s"';,=|&<>()]*''')
@@ -42,8 +47,8 @@ class Proc:
     a hidden process shows too); None when not known. `forked_by_root`: a hidden process whose ids are all this
     user's, with no capability, under a root process of the same name that started before it: code that root
     daemon chose, handed to this user (the session process of sshd; see _forked_by_root). `cgroup`: its cgroup
-    (None when not known). `system_service`: the system service that runs this hidden process, when no agent can
-    be in that service (see _system_services); None otherwise."""
+    (None when not known). `system_service`: the system service whose main process this hidden process is, when
+    it is a known tunnel program run for this user (see _system_services); None otherwise."""
 
     def __init__(self, pid, name='', paths=(), words=(), start=None, hidden=False, parent=None, forked_by_root=False,
                  cgroup=None, system_service=None):
@@ -264,15 +269,54 @@ def _installed_unit(name):
     return any(os.path.isfile(os.path.join(folder, one)) for folder in SYSTEM_UNIT_DIRS for one in names)
 
 
-def _system_services(own):
-    """Sets `system_service` on each hidden process that a system service runs and that no agent can be: its
-    cgroup is the main cgroup of a system service installed by root, and every process of this user in that cgroup
-    is hidden. A service that also runs a readable process of the user (an agent runner set up as a system
-    service with User=) gives none: an agent's tool in it may hide."""
+def _user_names():
+    """The names a unit's User= gives this user by: its id, and its name when the user database has it."""
+    names = {str(os.getuid())}
+    try:
+        names.add(pwd.getpwuid(os.getuid()).pw_name)
+    except KeyError:
+        pass
+    return names
+
+
+def service_main(unit):
+    """(main pid, User=) of the system service `unit`, from the system manager (every user may ask it). Raises
+    Unreadable when it cannot tell."""
+    done = _run([SYSTEMCTL, '--system', '--no-pager', 'show', '--property=MainPID', '--property=User', '--', unit],
+                'systemctl')
+    if done.returncode != 0:
+        raise Unreadable(f'systemctl show {unit}: {_first_line(done.stderr)}')
+    values = dict(line.split('=', 1) for line in done.stdout.splitlines() if '=' in line)
+    try:
+        return int(values['MainPID']), values.get('User', '')
+    except (KeyError, ValueError):
+        raise Unreadable(f'systemctl show {unit} names no main pid') from None
+
+
+def _system_services(own, show):
+    """Sets `system_service` on each hidden process that is a system service's own tunnel, not an agent's: it is
+    named in SERVICE_TUNNELS (`ssh`), its cgroup is the main cgroup of a system service installed by root, the
+    system manager (`show`: service_main) names it that service's main process and the service's User= is this
+    user. Never for any other process or service. None for every process when a readable process of the user has
+    no known cgroup (it may sit in any service), and for a service that also runs a readable process of the user
+    (an agent runner set up as a system service with User=: an agent's tool in it may hide). A service the system
+    manager cannot tell of gives none."""
     readable = {p.cgroup for p in own if not p.hidden}
     for one in own:
-        unit = _system_unit(one.cgroup) if one.hidden else None
-        one.system_service = unit if unit and one.cgroup not in readable and _installed_unit(unit) else None
+        one.system_service = None
+    if None in readable:
+        return
+    me = _user_names()
+    for one in own:
+        unit = _system_unit(one.cgroup) if one.hidden and one.name in SERVICE_TUNNELS else None
+        if unit is None or one.cgroup in readable or not _installed_unit(unit):
+            continue
+        try:
+            main, user = show(unit)
+        except Unreadable:
+            continue
+        if main == one.pid and user in me:
+            one.system_service = unit
 
 
 class _Reading:
@@ -351,11 +395,11 @@ class _Reading:
         except OSError:
             pass
 
-    def judge(self):
-        """What a hidden process is, from the facts around it: a root daemon's helper, a system service's."""
+    def judge(self, show):
+        """What a hidden process is, from the facts around it: a root daemon's helper, a system service's tunnel."""
         for one in self.own:
             one.forked_by_root = _forked_by_root(self.proc, one, self.boot)
-        _system_services(self.own)
+        _system_services(self.own, show)
 
     def processes(self, lock_lines, socket_lines, again=None):
         paths = set(self.paths)
@@ -382,40 +426,52 @@ class _Reading:
         return Processes(busy, locks, self.texts, self.words, self.own, again)
 
 
-def read_processes(proc='/proc', me=None, sleep=time.sleep):
+def read_processes(proc='/proc', me=None, sleep=time.sleep, show=None):
     """Processes for everything now running. The cleaner sees its own user's processes in full and of other users
     what the kernel shows it (usually the command line). Raises Unreadable when the list, the lock list or the
-    socket list cannot be read, or the list does not even hold the cleaner itself.
+    socket list cannot be read, or the list does not even hold the cleaner itself. `show`: asks the system manager
+    about a service (service_main when not given).
 
-    The list can take a second look at the user's hidden processes (Processes.look_again, #1784): a process that
-    is starting or ending may refuse the read for a moment (likely why two processes read as hidden once were gone
-    after the run; not proven). After one pause (HIDDEN_PAUSE, `sleep`) for all of them it reads each hidden process
-    again, and every process that was not in the first list (one that started in the pause, which may use a folder).
-    One that ended blocks nothing; one that can be read now is judged by what it shows; one still hidden stays
-    hidden. A pid whose start time changed is another process: it is judged by its own read, as any new one (a new
-    one that hides gets no second pause and stays hidden). The locks and sockets are read again too; what the
-    first look saw stays in the answer, so the second look only ever adds what keeps."""
+    The list can take a second look (Processes.look_again, #1784): a process that is starting or ending may refuse
+    the read for a moment (likely why two processes read as hidden once were gone after the run; not proven). After
+    one pause (HIDDEN_PAUSE, `sleep`) it reads every process again, the lock list and the socket list too, and
+    merges the two looks: what the first look saw (paths, open files, command lines, environments, locks, sockets)
+    still counts, and what changed in the pause counts too (a process that went to work in a folder, one that
+    started). A hidden process that ended blocks nothing; one that can be read now is judged by what it shows (and
+    what it showed before); one still hidden stays hidden. A readable process that ended stays in the list as the
+    first look saw it. A pid whose start time changed is another process: it is judged by its own read, as any
+    new one (a new one that hides gets no second pause and stays hidden); what the old one showed still counts as
+    a path in use. So the second look only ever adds what keeps, except a hidden process that is gone."""
     me = os.getpid() if me is None else me
+    show = service_main if show is None else show
     pids, lock_lines, socket_lines = _listing(proc)
     reading = _Reading(proc)
     for pid in pids:
         reading.read(pid)
     if me not in reading.seen:
         raise Unreadable(f'{proc} does not show this process ({me})')
-    reading.judge()
+    reading.judge(show)
 
     def again():
-        hidden = {one.pid for one in reading.own if one.hidden}
+        first = {one.pid: one for one in reading.own}
         sleep(HIDDEN_PAUSE)
         now, locks_now, sockets_now = _listing(proc)
         if str(me) not in now:
             raise Unreadable(f'{proc} does not show this process ({me}) on the second look')
-        first = set(pids)
-        reading.own = [one for one in reading.own if one.pid not in hidden]
+        reading.own = []
         for pid in now:
-            if int(pid) in hidden or pid not in first:
-                reading.read(pid)
-        reading.judge()
+            reading.read(pid)
+        merged = []
+        for one in reading.own:
+            before = first.pop(one.pid, None)
+            if before is not None and before.start == one.start:     # the same process: both looks count
+                one.paths |= before.paths
+                one.words |= before.words
+            merged.append(one)
+        # Ended in the pause: a hidden one blocks nothing; a readable one stays as it was seen.
+        merged += [one for one in first.values() if not one.hidden]
+        reading.own = merged
+        reading.judge(show)
         return reading.processes(lock_lines + locks_now, socket_lines + sockets_now)
     return reading.processes(lock_lines, socket_lines, again)
 

@@ -51,16 +51,22 @@ UNREAD_NAMED = 20
 
 class Budget:
     """How long a run may go on starting deletes (`fork-cleaner daily`: daily.RUN_SECONDS, below the unit's
-    TimeoutStartSec). Once `seconds` have passed on `clock` since it was made, the run starts no new delete: the one
-    in progress ends, then the totals, the report and the status are written. `left`: the deletes it did not start
-    (0 when it did not stop early); `deleted`: the deletes it finished."""
+    TimeoutStartSec). Once `seconds` have passed on `clock` since it was made (planning counts: the unit's limit
+    counts from its start), the run starts no new delete: the one in progress ends, then the totals, the report and
+    the status are written. A run that has deleted nothing yet may still start deletes until `first` seconds (a
+    slow plan still deletes something; one delete the unit's limit cuts off is finished by the journal). `left`:
+    the deletes it did not start (0 when it did not stop early); `deleted`: the deletes it finished; `finished`:
+    True once a run went through its whole list (it did not stop early, fail or refuse before it)."""
 
-    def __init__(self, seconds, clock=time.monotonic):
+    def __init__(self, seconds, clock=time.monotonic, first=None):
         self.seconds, self.clock = seconds, clock
-        self.end, self.left, self.deleted = clock() + seconds, 0, 0
+        start = clock()
+        self.end, self.first_end = start + seconds, start + max(seconds, seconds if first is None else first)
+        self.left, self.deleted, self.finished = 0, 0, False
 
     def over(self):
-        return self.clock() >= self.end
+        now = self.clock()
+        return now >= self.end and (self.deleted > 0 or now >= self.first_end)
 
 
 class Busy(Exception):
@@ -256,7 +262,8 @@ def half_deleted(cfg, entries, facts=None):
 def delete_all(cfg, facts, items, really, out, log=None, journal=None, budget=None):
     """Goes through the plan's items; returns how many deletes failed. Each item gets `done`: deleted, refused or
     failed (None in a plan), or left (a run whose `budget` ran out before it: never started, so nothing of it is
-    gone, and the next run plans it again). `journal` is the list of journal lines to keep (a run only)."""
+    gone, and the next run plans it again). `journal` is the list of journal lines to keep (a run only). A run that
+    gets through the whole list marks the budget `finished`."""
     failed = 0
     for item in sorted(items, key=lambda i: i.label):
         if really and budget is not None and (budget.left or budget.over()):
@@ -329,6 +336,8 @@ def delete_all(cfg, facts, items, really, out, log=None, journal=None, budget=No
         if budget is not None:
             budget.deleted += 1
         out(f'{done} {getattr(item, "result", None) or told}')
+    if really and budget is not None and not budget.left:
+        budget.finished = True
     return failed
 
 
