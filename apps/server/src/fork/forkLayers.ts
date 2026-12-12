@@ -48,6 +48,7 @@ import * as NeedsYouRoutes from "./needsYou/needsYouRoutes.ts";
 import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
 import * as RunRecorder from "./runRecords/RunRecorder.ts";
 import * as OutsideInputMarks from "./outsideInputMarks.ts";
+import * as OwnerQuestionThreadEnd from "./ownerQuestionThreadEnd.ts";
 import * as SteerIn from "./steerIn.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
@@ -100,6 +101,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   SteerIn.layer,
   // Host tools: the outside input marks of deleted threads move to their live children (issue 885).
   OutsideInputMarks.layer,
+  // An open owner question whose thread is deleted or archived is withdrawn (fork issue 808).
+  OwnerQuestionThreadEnd.layer,
   // A message the threadRoles.assistant thread sent says the user's assistant sent it.
   AssistantSenderRole.layer,
   // With assistant.enabled on, T3 makes and keeps the assistant's thread; provided ThreadRoleTargets

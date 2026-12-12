@@ -10,6 +10,7 @@ import * as Path from "effect/Path";
 
 import { ServerConfig } from "../config.ts";
 import * as OwnerQuestionStore from "./ownerQuestionStore.ts";
+import { makeOwnerQuestionThreadEnd, type ThreadEndShell } from "./ownerQuestionThreadEnd.ts";
 import { type OwnerQuestionRecord, ownerQuestionId } from "./roleQuestion.ts";
 
 const THREAD = ThreadId.make("thread-orchestrator");
@@ -177,6 +178,67 @@ it.layer(NodeServices.layer)("OwnerQuestionStore", (it) => {
       yield* store.answer(record.id, { "Which branch?": "next" }, LATER);
       const after = yield* store.withdraw(record.id, "thread_gone", LATER);
       assert.strictEqual(after?.status, "answered");
+    }),
+  );
+
+  it.effect("withdraws the open records of a deleted or archived thread, on its event", () =>
+    Effect.gen(function* () {
+      const { start } = yield* harness;
+      const store = yield* start;
+      const other = ThreadId.make("thread-other");
+      const first = open("toolu_1");
+      const second = open("toolu_2");
+      const elsewhere = {
+        ...open("toolu_3"),
+        id: ownerQuestionId(other, "toolu_3"),
+        threadId: other,
+      };
+      for (const record of [first, second, elsewhere]) yield* store.insertNew(record);
+      const ends = makeOwnerQuestionThreadEnd({ store, readShell: () => Effect.succeed(null) });
+      // Another thread's end withdraws only its own records; an event that ends nothing, none.
+      yield* ends.onEvent({ type: "thread.archived", threadId: other });
+      yield* ends.onEvent({ type: "thread.unarchived", threadId: THREAD });
+      assert.deepStrictEqual(
+        (yield* store.listOpen).map((record) => record.id).toSorted(),
+        [first.id, second.id].toSorted(),
+      );
+      yield* ends.onEvent({ type: "thread.deleted", threadId: THREAD });
+      assert.deepStrictEqual(yield* store.listOpen, []);
+      assert.strictEqual((yield* store.get(first.id))?.status, "withdrawn");
+      assert.strictEqual((yield* store.get(elsewhere.id))?.status, "withdrawn");
+    }),
+  );
+
+  it.effect("the start sweep withdraws ended threads' records, never unknown or unread ones", () =>
+    Effect.gen(function* () {
+      const { start } = yield* harness;
+      const store = yield* start;
+      const thread = (name: string) => ThreadId.make(`thread-${name}`);
+      const shells: Record<string, ThreadEndShell | "unreadable"> = {
+        "thread-live": { archivedAt: null, deletedAt: null },
+        "thread-archived": { archivedAt: LATER, deletedAt: null },
+        "thread-deleted": { archivedAt: null, deletedAt: LATER },
+        "thread-unknown": null,
+        "thread-unreadable": "unreadable",
+      };
+      const records = Object.keys(shells).map((name) => ({
+        ...open(name),
+        id: ownerQuestionId(ThreadId.make(name), name),
+        threadId: ThreadId.make(name),
+      }));
+      for (const record of records) yield* store.insertNew(record);
+      const ends = makeOwnerQuestionThreadEnd({
+        store,
+        readShell: (id) => {
+          const shell = shells[id];
+          return shell === "unreadable" ? Effect.fail("store down") : Effect.succeed(shell ?? null);
+        },
+      });
+      yield* ends.sweep;
+      assert.deepStrictEqual(
+        (yield* store.listOpen).map((record) => record.threadId).toSorted(),
+        [thread("live"), thread("unknown"), thread("unreadable")].toSorted(),
+      );
     }),
   );
 

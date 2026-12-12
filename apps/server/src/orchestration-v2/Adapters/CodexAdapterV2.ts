@@ -126,6 +126,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
 import * as CodexMcpProfile from "../../fork/codexMcpProfile.ts"; // Fork: MCP profiles
+import * as RoleQuestionSeat from "../../fork/roleQuestionSeat.ts"; // Fork: role-thread questions
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
@@ -2287,6 +2288,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
   // Codex restarts a thread's MCP servers on each resume, and an idle thread or app-server
   // is released after minutes, so a server that keeps failing would repeat its notice.
   const shownMcpStartupFailures = new Map<string, Map<string, string>>();
+  const roleQuestions = yield* RoleQuestionSeat.make; // Fork: role-thread questions
 
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: adapterOptions.instanceId,
@@ -7110,6 +7112,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 payload,
               );
             }
+            const kept = yield* roleQuestions.codex(context, payload); // Fork: role-thread questions
+            if (kept !== null) return kept; // Fork: role-thread questions
 
             const artifacts = yield* buildUserInputRequestArtifacts({
               context,

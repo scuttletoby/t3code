@@ -207,6 +207,7 @@ import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ProcessRunner from "../../processRunner.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as ClaudeMcpProfile from "../../fork/claudeMcpProfile.ts";
+import * as RoleQuestionSeat from "../../fork/roleQuestionSeat.ts"; // Fork: role-thread questions
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
@@ -6527,6 +6528,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const mcpProfiles = yield* ClaudeMcpProfile.makeClaudeMcpProfiles;
+  const roleQuestions = yield* RoleQuestionSeat.make; // Fork: role-thread questions
   const { attachmentsDir, fileSystem, path, random, idAllocator, queryRunner } = adapterOptions;
   const loadModelCatalog = (
     adapterOptions.modelCatalog ?? Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG)
@@ -14047,6 +14049,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           if (toolName === "AskUserQuestion") {
+            const kept = yield* roleQuestions.claude(context, callbackOptions, toolInput); // Fork: role-thread questions
+            if (kept !== null) return kept; // Fork: role-thread questions
             const questions = claudeUserInputQuestions(nativeToolInput);
             const artifacts = yield* buildApprovalRequestArtifacts({
               context,
