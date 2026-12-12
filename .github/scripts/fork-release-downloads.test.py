@@ -52,7 +52,7 @@ def archive_bytes(xz):
     """The same bytes every call (the checksum the step checks is taken from them)."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
-        for name in ("gitleaks", "actionlint", f"shellcheck-v{VERSION}/shellcheck"):
+        for name in ("gitleaks", "actionlint", f"shellcheck-v{VERSION}/shellcheck", "codex-x86_64-unknown-linux-musl"):
             info = tarfile.TarInfo(name)
             info.size, info.mode = len(FAKE_TOOL), 0o755
             tar.addfile(info, io.BytesIO(FAKE_TOOL))
@@ -197,7 +197,7 @@ def tools(tmp):
 class Flags(unittest.TestCase):
     def test_found(self):
         names = [label for label, _ in download_steps()]
-        self.assertEqual(len(names), 5, names)  # three gitleaks (scan, tests, the secret-scan action), actionlint, shellcheck
+        self.assertEqual(len(names), 6, names)  # three gitleaks (scan, tests, the secret-scan action), actionlint, shellcheck, codex
 
     def test_every_gitleaks_step_has_the_same_pin(self):
         # One version and checksum: the fork's scan and the secret-scan action other repositories use.
@@ -214,7 +214,7 @@ class Flags(unittest.TestCase):
                 self.assertTrue(step["env"]["VERSION"])
                 # The checksum right after the download, before any tar (fail closed).
                 after = run[run.index(CURL):]
-                self.assertRegex(after, r'^[^\n]*\n[^\n]*\n"https://github\.com/[^"\s]+/releases/download/v\$\{VERSION\}/'
+                self.assertRegex(after, r'^[^\n]*\n[^\n]*\n"https://github\.com/[^"\s]+/releases/download/(?:rust-)?v\$\{VERSION\}/'
                                         r'\$\{archive\}"\n' + re.escape(CHECK) + r"tar ")
                 self.assertNotIn("--retry-connrefused", run)
                 self.assertNotIn("continue-on-error", step)

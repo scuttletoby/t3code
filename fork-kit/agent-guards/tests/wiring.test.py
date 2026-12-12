@@ -491,6 +491,76 @@ class Command(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("PROBLEM: machine file: agent-guards: unknown key 'gardener'", out.getvalue())
 
+    def test_self_check_verifies_codex_policy_and_launch_shell(self):
+        from agent_guards import codex
+        import contextlib
+        from unittest import mock
+        drop_in = os.path.join(self.tmp, 'none.json')
+        req = os.path.join(self.tmp, 'requirements.toml')
+        def script(name, text):
+            path = os.path.join(self.tmp, name)
+            with open(path, 'w') as f:
+                f.write(text)
+            os.chmod(path, 0o755)
+            return path
+        fake_fish = script('fish', '#!/bin/sh\n')
+        tested = script('codex-tested', f'#!/bin/sh\necho codex-cli {codex.TESTED_VERSIONS[-1]}\n')
+        newer = script('codex-newer', '#!/bin/sh\necho codex-cli 999.0.0\n')
+        # This test's HOME (no startup files of the machine's user) and no BASH_ENV/ENV of the caller.
+        env = {k: v for k, v in os.environ.items() if k not in ('BASH_ENV', 'ENV')}
+        patch = mock.patch.dict(os.environ, {**env, 'HOME': self.tmp}, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        def check(shells=(('agent login shell', '/bin/sh'),), sh_bin='/bin/sh', codex_bins=(tested,), drop=drop_in):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = self.cli.self_check(fx.BIN, drop, self.tmp, codex_requirements=req, sh_bin=sh_bin,
+                                           shells=list(shells), codex_bins=list(codex_bins))
+            return code, out.getvalue()
+        # Without Codex policy active, a non-POSIX launch shell or an untested Codex warns rather than failing.
+        code, text = check(shells=[('agent login shell', fake_fish)], codex_bins=[newer])
+        self.assertEqual(code, 0, text)
+        self.assertIn('WARNING: Codex launch shell: agent login shell', text)
+        self.assertIn('WARNING: Codex version:', text)
+        # The Claude Code drop-in is on but the Codex policy is gone (an install stopped half-way): a problem.
+        wired = os.path.join(self.tmp, 'agent-guards.json')
+        with open(wired, 'w') as f:
+            f.write(wiring.drop_in_text(env=fx.config.harness_env({})[0]))
+        code, text = check(drop=wired)
+        self.assertIn(f'PROBLEM: {req} is not there while the Claude Code drop-in is', text)
+        # With Codex policy active for this release, a POSIX shell and a tested Codex, self-check passes.
+        with open(req, 'w') as f:
+            f.write(codex.requirements_text(fx.BIN))
+        code, text = check()
+        self.assertEqual(code, 0, text)
+        self.assertIn('Codex managed hooks are wired for this release', text)
+        # A startup file that only prints is a note (refusals are exit 2, they still hold).
+        noisy = script('noisy-env', 'echo welcome\n')
+        with mock.patch.dict(os.environ, {'BASH_ENV': noisy}):
+            code, text = check(shells=[('agent login shell', '/bin/bash')])
+        self.assertEqual(code, 0, text)
+        self.assertIn('prints text from a startup file', text)
+        # With Codex policy active: a non-POSIX shell, a missing /bin/sh, a startup file that exits before the hook
+        # runs (Codex then allows every call) or an untested Codex is a PROBLEM.
+        early = script('early-exit-env', 'exit 0\n')
+        for label, kwargs, env_add, needle in (
+            ('non-POSIX shell', {'shells': [('agent login shell', fake_fish)]}, {}, 'not a supported POSIX shell'),
+            ('missing /bin/sh', {'sh_bin': '/nonexistent/sh'}, {}, 'missing or not executable'),
+            ('startup file exits', {'shells': [('agent login shell', '/bin/bash')]}, {'BASH_ENV': early},
+             'stops before the command runs'),
+            ('untested Codex', {'codex_bins': [tested, newer]}, {}, f'Codex version: {newer} is 999.0.0'),
+        ):
+            with self.subTest(label), mock.patch.dict(os.environ, env_add):
+                code, text = check(**kwargs)
+                self.assertEqual(code, 1, text)
+                self.assertIn(needle, text)
+        # A kit-owned requirements file pointing at another release is flagged as stale.
+        with open(req, 'w') as f:
+            f.write(codex.requirements_text('/opt/other/bin'))
+        code, text = check()
+        self.assertEqual(code, 1, text)
+        self.assertIn("not the kit's Codex policy of this release", text)
 
 if __name__ == '__main__':
     unittest.main()
