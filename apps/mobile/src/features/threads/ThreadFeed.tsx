@@ -2321,6 +2321,8 @@ function renderFeedEntry(
   const { markdownStyles, iconSubtleColor, userBubbleColor, m } = props;
   const forkReply = ForkAssistantLook.sentAsReply(info, props); // Fork (assistant look)
   if (forkReply) return renderFeedEntry(...forkReply); // Fork (assistant look)
+  const forkCard = ForkAssistantLook.cardBesideFace(info, props); // Fork (assistant look)
+  if (forkCard) return <ForkAssistantLook.BesideFace row={renderFeedEntry(...forkCard)} />; // Fork (assistant look)
 
   if (entry.type === "guest-pending") {
     return (
@@ -5104,6 +5106,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
         ? undefined
         : resolveThreadFeedFixedItemSize("run-fold");
     }
+    const forkHeight = ForkAssistantLook.cardRowHeight(entry, forkAssistantLook, contentWidth); // Fork (assistant look)
+    if (forkHeight !== undefined) return forkHeight; // Fork (assistant look)
     if (entry.type === "html-render") {
       return htmlRenderRowHeight(htmlRenderFrameHeight(entry.render, contentWidth));
     }
@@ -5210,6 +5214,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     groupedFeed,
     reflowAnchorRef,
   ]);
+  ForkAssistantLook.useClearSizesOnLookChange(forkAssistantLook, hasHtmlRenders, listRef); // Fork (assistant look)
 
   const renderItem = (info: { item: GroupedThreadFeedRow; index: number }) => (
     <DisclosureRow
