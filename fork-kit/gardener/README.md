@@ -182,6 +182,15 @@ All report only, and none needs root. Options as in each script's header.
   itself) is not "merged". Fix hints quote every name and keep a leading `~/` expandable. With `fix`, it runs
   `git worktree prune` (records of worktrees whose folder is gone) and nothing
   else; removing worktrees and branches is the [cleaner](../cleaner/README.md) kit's job, or a person's.
+- **tool-turns**: whether this machine's Claude Code sessions batch their tool calls. One row (`tool-turns.week`,
+  info) for each of the last two complete ISO weeks and the running one: tool turns, calls per tool turn, and the runs
+  of single-read turns (2 or more turns in a row that each made one read-only call). When the turns in such runs, per
+  100 tool turns, did not drop from one complete week to the next, `tool-turns.nudge` (warn) says to lower
+  `batchNudge.afterTurns` to 2, unless it is that low already. It counts with the code and settings of the
+  [agent-guards](../agent-guards/README.md) kit's `batch-nudge` hook (`agentGuardsKit`; not installed: one note, too
+  old: the check fails), so like the hook it leaves out sub-agents. `transcripts`: folders of transcripts, default
+  `["~/.claude/projects"]`; name each account's. It reads all transcripts changed in those weeks every run: give it
+  time in its `timeoutSeconds`. Each machine's gardener reports its own sessions. Never fixes.
 - **units**: systemd units whose last run failed (`units.failed`, error: its result, exit status and since when), so
   a timer's daily job that fails every day is in the daily report instead of only in its journal. `units` names the
   services to check (the service a timer starts, not the timer; one the manager does not know is `units.missing`,
