@@ -819,9 +819,9 @@ class ActionsSwitch(unittest.TestCase):
         self.api.workflow_rows = {REPO: rows(a='active')}
         self.api.actions_on = {REPO: True}
 
-    def target(self):
+    def target(self, key=None):
         with open(os.path.join(self.folder, 'keep-on-status.json')) as f:
-            return json.load(f)['targets'][self.KEY]
+            return json.load(f)['targets'].get(key or self.KEY)
 
     def kinds(self):
         return [c[0] for c in self.api.calls]
@@ -829,12 +829,27 @@ class ActionsSwitch(unittest.TestCase):
     def later(self, **kw):
         return self.keep_on(NOW + datetime.timedelta(**kw))
 
+    def test_the_setting_off_is_not_read_as_a_block_by_github(self):
+        # GitHub's 422 to the probe is the same for both: no probe while the setting is off or was turned on just now
+        self.entry()
+        self.api.actions_on[REPO], self.api.blocked = False, True
+        self.api.fail['turn_actions_on'] = github.ApiError('HTTP 403 Resource not accessible', status=403)
+        self.assertEqual(self.keep_on()[0], 1)
+        self.assertEqual((self.api.dispatches(), self.events), ([], ['actions-off']))
+        self.assertIsNone(self.target(f'{REPO}#actions'))       # never probed: no word on GitHub's block
+        del self.api.fail['turn_actions_on']
+        code, out = self.later(minutes=6)
+        self.assertEqual((code, self.api.dispatches(), self.target()['result']), (0, [], 're-enabled'), out)
+        self.api.blocked = False
+        code, out = self.later(minutes=6, seconds=15)
+        self.assertEqual((code, [c[3] for c in self.api.dispatches()]), (0, [keepon.PROBE_REF]), out)
+
     def test_actions_off_at_the_first_pass_is_turned_on_and_told(self):
         self.entry()
         self.api.actions_on[REPO] = False
         code, out = self.keep_on()
         self.assertEqual((code, self.kinds()), (0, ['actions_enabled', 'turn_actions_on', 'actions_enabled',
-                                                    'workflows', 'dispatch']), out)     # dispatch: the Actions probe
+                                                    'workflows']), out)
         self.assertEqual(self.api.calls[1:3], [('turn_actions_on', REPO, None),     # no policy seen while on
                                                ('actions_enabled', REPO, None)])    # read back in full
         self.assertIn(f'ALERT {REPO} (Actions setting): was off: turned back on', out)
@@ -842,7 +857,7 @@ class ActionsSwitch(unittest.TestCase):
         self.assertIn('keep-on turned it back on. It was off', self.alerts[0])
         self.assertIn('Keep-on never saw the allowed actions while Actions was on', self.alerts[0])
         self.assertEqual(self.later(seconds=15)[0], 0)
-        self.assertIsNotNone(self.api.calls[5][2])                              # the read back's ETag: a 304
+        self.assertIsNotNone(self.api.calls[4][2])                              # the read back's ETag: a 304
         self.assertEqual((self.target()['result'], len(self.alerts)), ('on', 1))
 
     def test_it_is_asked_every_pass_with_the_etag_and_only_when_the_entry_says_so(self):
@@ -1383,6 +1398,12 @@ class RedCheck(unittest.TestCase):
                 'KeepOn.test_only_githubs_no_ref_answer_ends_a_block_and_a_failed_list_keeps_its_status'),
             'no probe on a branch that exists': ('keepon', "if due and isinstance(p.get('refTaken'), str):", 'if False:',
                                                  'KeepOn.test_a_probe_branch_that_exists_stops_the_probe_with_one_alert'),
+            'no probe while the setting is off': (
+                'keepon', "call = call and setting.get('enabled') is not False and", 'call = call and',
+                'ActionsSwitch.test_the_setting_off_is_not_read_as_a_block_by_github'),
+            'no probe in the pass that turned Actions on': (
+                'keepon', " and setting.get('lastReenabled') != iso(now)", '',
+                'ActionsSwitch.test_the_setting_off_is_not_read_as_a_block_by_github'),
             'the block told once': ('keepon', "if p.get('told') is not True:", 'if True:',
                                     'KeepOn.test_a_github_block_reads_as_actions_off_and_alerts_once'),
             'named only': ('keepon', '            r = by_file.get(workflow)\n',

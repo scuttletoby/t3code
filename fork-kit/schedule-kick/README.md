@@ -333,7 +333,9 @@ failed send is tried again an hour later). Nothing on the machine can lift such 
 points at the repository's Actions tab and the account's mail. The probe time and the block are in `keep-on.json`
 (`probes`); state from before it has none and the next pass probes. Any other answer (another 4xx, a 5xx, no
 network, a rate limit; a 404 may be a login that lost access) is a warning and keeps what the last probe found; a pass
-whose list call fails makes no probe and shows the last one's status. A probe GitHub takes (a branch of that name
+whose list call fails or that is paused (a low API budget included) makes no probe and shows the last one's status.
+So does a pass that finds the Actions setting of an `actionsSwitch` entry off, or turns it on: GitHub gives the same 422
+for that, and it is not a block on GitHub's side. A probe GitHub takes (a branch of that name
 exists and got a real run) is an error on every pass with **one** message to delete the branch, and that repository
 is not probed again: every 15 minutes one read asks whether the branch is still there, and the probe starts again
 once it is gone.

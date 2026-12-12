@@ -66,8 +66,8 @@ takes (204: a branch of that name exists, and it got a real run) is an error on 
 repository is not probed again (no run every PROBE_EVERY): every PROBE_EVERY one read asks whether the branch is still
 there, and the probe starts again once it is gone. `probes` in keep-on.json (one record per repository: the last
 probe's time, the block, the branch found) is missing in older state and read as none: the first pass probes. A pass
-whose list call fails (or that is paused: a rate-limit pause or a low budget) makes no probe and shows the last probe's
-status.
+whose list call fails (or that is paused, a low budget included) makes no probe and shows the last probe's status. So
+does a pass that finds the setting of an `actionsSwitch` entry off: that 422 is the setting's, not a block by GitHub.
 
 All of a pass's GitHub calls, their retries and a gh-as that hangs included, end within PASS_SECONDS (the client's
 deadline(), shared by every entry): a call after that fails at once as a passing fault, so the pass always writes
@@ -521,9 +521,13 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
 
     def probe(entry, rows, call=True):
         """The Actions probe of the entry's repository (at most every PROBE_EVERY) and its status; True: an error.
-        call=False (a pass whose list call failed, or a paused one): no GitHub call, the last probe's status (none
+        call=False (a pass whose list call failed, or a paused one; also while an actionsSwitch entry's setting is
+        off, and in the pass that turned it on): no GitHub call, the last probe's status (none
         when there was none)."""
         repo = entry.repo.lower()
+        # the Actions setting off, or turned on only in this pass: the 422 would be the setting's, not GitHub's block
+        setting = state['targets'].get(f'{repo} {SWITCH}', {}) if entry.actions_switch else {}
+        call = call and setting.get('enabled') is not False and setting.get('lastReenabled') != iso(now)
         if not call and repo not in probes:
             return False
         p = probes.setdefault(repo, {})
