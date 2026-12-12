@@ -129,19 +129,22 @@ sleeps, and each failure kept as a fixed test before its fix merges. Projects li
 
 ## How a release is made
 
-[`.github/workflows/fork-ci-release.yml`](../.github/workflows/fork-ci-release.yml) runs once a day
-and can also be started by hand. It runs
-[`.github/scripts/fork-ci-release.py`](../.github/scripts/fork-ci-release.py) on the tip of main.
-It makes a release only when that commit passed `fork-ci-result` and changed the release files.
-The new commit's parent is the previous release. The script pushes branch `ci-release` and tag
-`ci/vN` in one atomic push, and never forces either. A second run on the same main commit does
-nothing.
+[`.github/workflows/fork-ci-release.yml`](../.github/workflows/fork-ci-release.yml) is started by
+Fork tests daily (`fork-tests-daily.yml`) when its full run on main is green, for exactly the commit
+that run tested, and can also be started by hand (`source`: a main commit; empty for main's tip). It
+runs [`.github/scripts/fork-ci-release.py`](../.github/scripts/fork-ci-release.py) on that commit.
+It makes a release only when the commit is on main, its daily run's `Tests / fork-ci-result` is
+green, no newer main commit is released already, and the release files changed. A refused or failed
+run opens an issue. The new commit's parent is the previous release. The script pushes branch
+`ci-release` and tag `ci/vN` in one atomic push, and never forces either. A second run on the same
+main commit does nothing.
 
 The script refuses, and writes nothing, in these cases:
 
 - a half-made release (a tag that is not on the branch, or a branch head that has no tag);
 - a symlink, submodule or other non-file in the release paths;
-- a released workflow that starts on anything other than `workflow_call`.
+- a released workflow that starts on anything other than `workflow_call`;
+- a commit whose daily run is red in its newest attempt, or that has no daily `Tests / fork-ci-result` at all.
 
 Each refusal says what is wrong, and for a half-made release it gives the command that repairs it. Next, a smoke job uses a released action
 the way a consumer does (a remote `uses:` of `ci-release`). It checks that the downloaded files are
@@ -151,7 +154,7 @@ The push needs `FORK_PUSH_TOKEN` (fine-grained, this repository only, Contents a
 read and write). It must be a secret of the Environment `fork-push`, whose deployment branches are
 `main` only, and not a repository secret. `fork-follow.yml` uses the same rule. Until then the guard
 job refuses. Someone with push rights can release from a clean checkout of main with
-`python3 .github/scripts/fork-ci-release.py release --require-check --remote https://github.com/scuttletoby/t3code.git --repo scuttletoby/t3code --source <main tip sha>`
+`python3 .github/scripts/fork-ci-release.py release --require-check --remote https://github.com/scuttletoby/t3code.git --repo scuttletoby/t3code --source <main commit sha>`
 (`plan` instead of `release` shows what would happen and writes nothing).
 
 ## Protection

@@ -165,15 +165,15 @@ tick also logs one line per entry to the journal (`journalctl --user -u schedule
 
 ## Heads: every trusted head gets a run
 
-GitHub drops the events of a workflow while it is switched off, so a pull request head or a push to the default
-branch can end up with no run at all. Each tick, for each `heads` entry, makes **one** GraphQL call: the default
-branch's tip and the 100 most recently updated open pull requests, each head commit with its GitHub Actions check
-suites. Only trusted heads count: the default branch's tip and heads of pull requests from a branch of the same
-repository; a pull request from another fork is never dispatched. A head with any run of the entry's workflow
+GitHub drops the events of a workflow while it is switched off, so a pull request head can end up with no run at
+all. Each tick, for each `heads` entry, makes **one** GraphQL call: the 100 most recently updated open pull requests,
+each head commit with its GitHub Actions check suites. Only trusted heads count: heads of pull requests from a branch
+of the same repository; a pull request from another fork is never dispatched. The default branch's tip is never
+dispatched (#1858: a run of every merge is what a daily full run of the project saves). A head with any run of the entry's workflow
 (any event, any state) needs nothing. A head without one is recorded the first time it is seen, and once it has been
 seen for `graceMinutes` (0 to 60, default 10) it gets **one** `workflow_dispatch` on its branch with the inputs
 `ref` (the head's commit) and `head` (`true`); at most `maxPerPass` (1 to 20, default 3) attempts a tick (refused
-ones count too), the default branch first, then the pull requests updated last.
+ones count too), the pull requests updated last first.
 
 Every head gets a **run**, not a **result**: a head with a run in any state counts as done, so a run cancelled by
 hand, lost with its runner or stuck queued is never dispatched again here (the fleet's watch and sweep and

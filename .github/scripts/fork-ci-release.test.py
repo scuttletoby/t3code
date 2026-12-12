@@ -88,7 +88,8 @@ for k in ("GH_TOKEN", "GITHUB_TOKEN", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "G
     os.environ.pop(k, None)
 os.environ.update(GIT_CONFIG_GLOBAL=str(gitconfig), GIT_CONFIG_NOSYSTEM="1", GH_CONFIG_DIR=str(work / "gh"))
 
-CFG = {"sourceBranch": "main", "requiredCheck": "fork-ci-result", "branch": "ci-release", "tagPrefix": "ci/v",
+CFG = {"sourceBranch": "main", "requiredCheck": "Tests / fork-ci-result",
+       "requiredWorkflow": ".github/workflows/fork-tests-daily.yml", "branch": "ci-release", "tagPrefix": "ci/v",
        "legacyTags": ["ci/v1"], "paths": ["LICENSE", "fork-ci", ".github/workflows/fork-pr-queue.yml"]}
 CALL_ONLY = "on:\n  workflow_call:\n    inputs:\n      x:\n        type: string\njobs: {}\n"
 
@@ -275,26 +276,44 @@ kind, msg = n.run()
 check("half state: release tags but no branch: refused, nothing written",
       kind == "refused" and "branch ci-release does not" in msg and n.refs() == refs, msg)
 
-# --- main moved: before the run, and during it ---------------------------------------------------
+# --- main moved: before the run, during it, and a source older than the release -----------------
 m = World("moved")
 old = sh(m.remote, "rev-parse", "main")
 m.write({"fork-ci/actions/a/a.py": "print('m')\n"})
-m.commit("newer", push=True)
-kind, msg = m.run(source=old)
-check("main moved before the run: releases nothing (the newer commit's run does)",
-      kind == "none" and "not " + old in msg and "refs/heads/ci-release" not in m.refs(), msg)
-
-
-def move_main():
-    m.write({"fork-ci/actions/a/a.py": "print('m2')\n"})
-    m.commit("moved during the run", push=True)
-
-
-kind, msg = m.run(before_push=move_main)
-check("main moved during the run: nothing pushed, exit 0 with the reason",
-      kind == "none" and "moved during the run" in msg and "refs/heads/ci-release" not in m.refs(), msg)
+newer = m.commit("newer", push=True)
+kind, r = m.run(source=old)
+check("main moved on after the source was tested: the tested commit (an ancestor of the tip) is released",
+      kind == "ok" and r["source"] == old and sh(m.remote, "log", "-1", "--format=%B", "ci-release").endswith(
+          f"Fork-CI-Source: {old}"), str(r))
 kind, r = m.run()
-check("main moved: the next run releases the new tip", kind == "ok" and r["source"] == sh(m.remote, "rev-parse", "main"))
+check("then the newer tip is released on top of it", kind == "ok" and r["source"] == newer, str(r))
+refs = m.refs()
+kind, msg = m.run(source=old)
+check("a source older than the current release's: releases nothing", kind == "none" and "newer than" in msg
+      and m.refs() == refs, msg)
+
+
+def rewrite_main():   # a rebase: main no longer holds the commits it had
+    sh(m.src, "reset", "-q", "--hard", old)
+    m.write({"fork-ci/actions/a/a.py": "print('rebased')\n"})
+    m.commit("rebased", push=True)
+
+
+m.write({"fork-ci/actions/a/a.py": "print('m3')\n"})
+m.commit("third", push=True)
+kind, msg = m.run(before_push=rewrite_main)
+check("main rewritten during the run (the source is no longer on it): nothing pushed, exit 0 with the reason",
+      kind == "none" and "no longer on it" in msg and m.refs()["refs/heads/ci-release"] == refs["refs/heads/ci-release"],
+      msg)
+kind, msg = m.run(source=newer)
+check("a source that is not on main (rebased away): releases nothing", kind == "none" and "is not on main" in msg, msg)
+kind, r = m.run()
+check("after a rebase the new tip is released",
+      kind == "ok" and r["source"] == sh(m.remote, "rev-parse", "main"), str(r))
+m.write({"fork-ci/actions/a/a.py": "print('m4')\n"})
+m.commit("fourth", push=True)
+moved_on = m.run(source=sh(m.remote, "rev-parse", "main"), before_push=lambda: m.commit("main moves on", push=True))
+check("main moved on during the run (the source still on it): released", moved_on[0] == "ok", str(moved_on))
 
 c = World("race")
 mine = sh(c.remote, "rev-parse", "main")
@@ -314,56 +333,58 @@ hook.unlink()
 kind, r = p.run()
 check("push refused: a re-run once the remote accepts releases ci/v2", kind == "ok" and r["tag"] == "ci/v2", str(r))
 
-# --- the required check (fork-ci-result) ---------------------------------------------------------
+# --- the required check (Tests / fork-ci-result of Fork tests daily) ------------------------------
 q = World("checks")
-for verdict, want in (("pending", "none"), ("failure", "refused"), ("success", "ok")):
+for verdict, want in (("pending", "none"), ("failure", "refused"), ("missing", "refused"), ("success", "ok")):
     kind, msg = q.run(required=lambda sha, v=verdict: (v, f"fork-ci-result {v}"))
     check(f"required check {verdict}: {want}", kind == want, str(msg))
-PUSH, DISPATCH = 501, 502  # check suite ids of a push run and a workflow_dispatch run of the same commit
-wf_runs = [{"id": 1, "event": "push", "check_suite_id": PUSH},
-           {"id": 2, "event": "workflow_dispatch", "check_suite_id": DISPATCH},
-           {"id": 3, "event": "pull_request", "check_suite_id": 503},
-           {"id": 4, "event": "merge_group", "check_suite_id": 504}]
-check("trusted suites: only push and merge_group workflow runs", rel.trusted_suites(wf_runs) == {PUSH, 504},
-      str(rel.trusted_suites(wf_runs)))
-run = lambda i, status, conclusion, slug="github-actions", suite=PUSH, t="2026-11-14T00:00:0": {  # noqa: E731
-    "id": i, "name": "fork-ci-result", "status": status, "conclusion": conclusion, "started_at": f"{t}{i}Z",
-    "app": {"slug": slug}, "check_suite": {"id": suite}}
+DAILY, BY_HAND = ".github/workflows/fork-tests-daily.yml", ".github/workflows/fork-tests.yml"
+SCHED, DISPATCH, OTHER = 505, 506, 502  # check suite ids
+wf_runs = [{"id": 5, "event": "schedule", "path": DAILY, "head_branch": "main", "check_suite_id": SCHED},
+           {"id": 6, "event": "workflow_dispatch", "path": DAILY, "head_branch": "main", "check_suite_id": DISPATCH},
+           {"id": 2, "event": "workflow_dispatch", "path": BY_HAND, "head_branch": "main", "check_suite_id": OTHER},
+           {"id": 7, "event": "workflow_dispatch", "path": DAILY, "head_branch": "feature", "check_suite_id": 507},
+           {"id": 3, "event": "pull_request", "path": DAILY, "head_branch": "main", "check_suite_id": 503}]
+check("trusted suites: only the daily workflow's schedule and by-hand runs on main",
+      rel.trusted_suites(wf_runs, DAILY, "main") == {SCHED, DISPATCH}, str(rel.trusted_suites(wf_runs, DAILY, "main")))
+NAME = CFG["requiredCheck"]
+run = lambda i, status, conclusion, slug="github-actions", suite=SCHED: {  # noqa: E731
+    "id": i, "name": NAME, "status": status, "conclusion": conclusion, "app": {"slug": slug}, "check_suite": {"id": suite}}
 for label, runs, want in (
-        ("none at all is pending", [], "pending"),
-        ("a push run that passed is green", [run(1, "completed", "success")], "success"),
-        ("a newer passing workflow_dispatch run does not hide an older failed push run",
-         [run(1, "completed", "failure"), run(2, "completed", "success", suite=DISPATCH)], "failure"),
-        ("only workflow_dispatch runs (even green) are not green: pending",
-         [run(1, "completed", "success", suite=DISPATCH)], "pending"),
-        ("a pull_request run does not count", [run(1, "completed", "success", suite=503)], "pending"),
-        ("any failed push run refuses, even under a newer pass (a re-run)",
-         [run(1, "completed", "failure"), run(2, "completed", "success")], "failure"),
+        ("none at all refuses (a wrong name or commit, never a wait)", [], "missing"),
+        ("a check named only fork-ci-result (the old name) is not found", [dict(run(1, "completed", "success"),
+                                                                                name="fork-ci-result")], "missing"),
+        ("a daily run that passed is green", [run(1, "completed", "success")], "success"),
+        ("a daily run by hand that passed is green", [run(1, "completed", "success", suite=DISPATCH)], "success"),
+        ("a green fork-tests.yml run by hand does not count", [run(1, "completed", "success", suite=OTHER)], "missing"),
+        ("a green re-run after a red run releases", [run(1, "completed", "failure"), run(2, "completed", "success")],
+         "success"),
         ("an old pass, a new failure", [run(1, "completed", "success"), run(2, "completed", "failure")], "failure"),
-        ("a push run in progress is pending", [run(1, "completed", "success"), run(2, "in_progress", None)], "pending"),
+        ("a newer run in progress is pending", [run(1, "completed", "success"), run(2, "in_progress", None)], "pending"),
         ("a cancelled run is not a pass", [run(1, "completed", "cancelled")], "failure"),
-        ("a check of the same name from another app does not count", [run(1, "completed", "success", "evil")], "pending")):
-    got, why = rel.check_verdict(runs, "fork-ci-result", rel.trusted_suites(wf_runs))
+        ("a check of the same name from another app does not count", [run(1, "completed", "success", "evil")],
+         "missing")):
+    got, why = rel.check_verdict(runs, NAME, rel.trusted_suites(wf_runs, DAILY, "main"))
     check(f"check verdict: {label}", got == want, f"{got}: {why}")
 
-# The same through main(): the API answers come from the fake gh_get, so the wiring (check runs
-# matched to the commit's push workflow runs) is what decides.
+# The same through main(): the API answers come from the fake gh_get, so the wiring (the check's name in the URL, the
+# daily workflow's runs on main) is what decides.
 g = World("gate")
 gate_sha = sh(g.remote, "rev-parse", "main")
 gate_cfg = g.dir / "release.json"  # the world's paths, not the real config's (it may list files the world lacks)
 gate_cfg.write_text(json.dumps(CFG))
 for label, checks_, want in (
-        ("main(): a green dispatch run over a red push run refuses",
-         [run(1, "completed", "failure"), run(2, "completed", "success", suite=DISPATCH)], 1),
-        ("main(): only a green dispatch run does nothing (pending)", [run(2, "completed", "success", suite=DISPATCH)], 0),
-        ("main(): a green push run plans the release", [run(1, "completed", "success")], 0)):
+        ("main(): a red daily run refuses", [run(1, "completed", "failure")], 1),
+        ("main(): only a green fork-tests.yml run by hand refuses (not found)", [run(2, "completed", "success",
+                                                                                  suite=OTHER)], 1),
+        ("main(): a green daily run plans the release", [run(1, "completed", "success")], 0)):
     asked = []
 
     def fake_gh_get(path, checks_=checks_):
         asked.append(path)
         if "/check-runs?" in path:
             return {"check_runs": checks_}
-        if "/actions/runs?" in path:
+        if "/actions/workflows/fork-tests-daily.yml/runs?" in path:
             return {"workflow_runs": wf_runs}
         raise AssertionError(path)
     real, rel.gh_get = rel.gh_get, fake_gh_get
@@ -374,7 +395,8 @@ for label, checks_, want in (
                              "--source", gate_sha])
     finally:
         rel.gh_get = real
-    check(label, code == want and any(f"head_sha={gate_sha}" in x for x in asked)
+    check(label, code == want and any(f"head_sha={gate_sha}&branch=main" in x for x in asked)
+          and any("check_name=Tests%20%2F%20fork-ci-result&" in x for x in asked)
           and ("release:" in out.getvalue()) == (label.endswith("plans the release")), f"{code} {out.getvalue()} {asked}")
 
 # --- verify-download (the consumer smoke test's check) -------------------------------------------
@@ -440,7 +462,7 @@ except rel.Refuse as e:
     real_ok, why = False, str(e)
 check("real tree: this commit's release would hold plain files only and workflow_call-only workflows",
       real_ok and entries, why)
-check("real tree: fork-ci-release.yml itself is not released (it starts on schedule)",
+check("real tree: fork-ci-release.yml itself is not released (it starts on workflow_dispatch)",
       real_ok and not any(p.endswith("fork-ci-release.yml") for _, _, p in entries))
 # --- every kit installs from this commit's release ---------------------------------------------------
 # A kit's bootstrap downloads a release commit, which holds only the config's paths, and runs the kit's installer
@@ -748,11 +770,17 @@ check("ruleset: both active, nobody bypasses",
 wf = yaml.safe_load((root / ".github/workflows/fork-ci-release.yml").read_text())
 on = wf.get(True, wf.get("on"))
 jobs = wf["jobs"]
-check("workflow: starts only on schedule and workflow_dispatch", set(on) == {"schedule", "workflow_dispatch"}, str(on))
+check("workflow: starts only on workflow_dispatch (Fork tests daily starts it), with a source input",
+      set(on) == {"workflow_dispatch"} and on["workflow_dispatch"]["inputs"]["source"]["default"] == ""
+      and wf["env"]["SOURCE"] == "${{ inputs.source || github.sha }}", str(on))
 check("workflow: one release at a time, never cancelled half-way",
       wf.get("concurrency", {}).get("cancel-in-progress") is False)
-check("workflow: no write permission anywhere (the push uses FORK_PUSH_TOKEN)",
-      wf.get("permissions") == {} and all("write" not in json.dumps(j.get("permissions", {})) for j in jobs.values()))
+check("workflow: no write permission but the alert's issues (the push uses FORK_PUSH_TOKEN)",
+      wf.get("permissions") == {} and jobs["alert"]["permissions"] == {"contents": "read", "issues": "write"}
+      and all("write" not in json.dumps(j.get("permissions", {})) for k, j in jobs.items() if k != "alert"))
+check("workflow: a refused or failed run opens an issue (alert after every job, fork-run-alert.sh)",
+      set(jobs["alert"]["needs"]) == set(jobs) - {"alert"} and "always()" in jobs["alert"]["if"]
+      and "fork-run-alert.sh" in json.dumps(jobs["alert"]))
 uses_token = [jid for jid, j in jobs.items() if "secrets.FORK_PUSH_TOKEN" in json.dumps(j)]
 check("workflow: only guard (presence) and release (value) see FORK_PUSH_TOKEN",
       set(uses_token) == {"guard", "release"} and jobs["release"].get("environment") == "fork-push"
@@ -760,8 +788,20 @@ check("workflow: only guard (presence) and release (value) see FORK_PUSH_TOKEN",
 check("workflow: release runs only after this attempt's guard passed",
       jobs["release"].get("if") == "needs.guard.outputs.attempt == github.run_attempt")
 rel_run = next((s.get("run", "") for s in jobs["release"]["steps"] if s.get("id") == "release"), "")
-check("workflow: release is the script's release with the required check, from this run's commit",
-      "fork-ci-release.py release --require-check" in rel_run and '--source "$GITHUB_SHA"' in rel_run)
+check("workflow: release is the script's release with the required check, of the given source",
+      "fork-ci-release.py release --require-check" in rel_run and '--source "$SOURCE"' in rel_run)
+# The check the release needs is the one Fork tests daily makes: its calling job's name, then fork-tests.yml's result job.
+daily = yaml.safe_load((root / cfg["requiredWorkflow"]).read_text())
+tests_wf = yaml.safe_load((root / ".github/workflows/fork-tests.yml").read_text())
+caller = [j for j in daily["jobs"].values() if j.get("uses") == "./.github/workflows/fork-tests.yml"]
+derived = f"{caller[0]['name']} / {tests_wf['jobs']['fork_ci_result']['name']}" if len(caller) == 1 else None
+check("config: requiredCheck is the check Fork tests daily makes", cfg["requiredCheck"] == derived, str(derived))
+start = daily["jobs"].get("release", {})
+check("daily: a green run on main starts the release of exactly the commit it tested",
+      start.get("needs") == "tests" and "needs.tests.result == 'success'" in start.get("if", "")
+      and "refs/heads/main" in start.get("if", "") and start.get("permissions") == {"actions": "write"}
+      and 'gh workflow run fork-ci-release.yml' in json.dumps(start) and 'source=\\"$GITHUB_SHA\\"' in json.dumps(start)
+      and caller[0]["with"] == {"ref": "${{ github.sha }}"}, json.dumps(start))
 check("workflow: the plan job writes nothing (plan, no token)",
       "fork-ci-release.py plan --require-check" in json.dumps(jobs["plan"]) and "FORK_PUSH" not in json.dumps(jobs["plan"]))
 smoke_uses = [s.get("uses", "") for s in jobs["smoke"]["steps"] if s.get("uses")]

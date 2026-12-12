@@ -24,14 +24,16 @@ reason on stderr and in $GITHUB_STEP_SUMMARY) on:
     not), a branch head that no ci/vN tag names (branch pushed, tag not), tags but no branch;
   - a release tree that would hold a symlink, a submodule, anything but a plain file, a missing
     path, or a workflow that starts on anything but workflow_call;
-  - a source whose required check (fork-ci-result) failed in any push run of it (--require-check;
-    only runs a push or merge queue started count, never a workflow_dispatch);
+  - a source whose required check (requiredCheck, from a run of requiredWorkflow on the source
+    branch) is red in its newest run, or that has no such check at all (--require-check);
   - a push the remote refused (nothing is half-written: the push is atomic).
-They do nothing and exit 0 when the source branch has moved past --source (the run for the newer
-commit releases it), when the required check has not finished yet, and when the release tree is the
-same as the branch head's (a re-run, or a source that did not change fork-ci). An existing tag is
-never moved or deleted: the push forces nothing, so the branch moves only fast-forward and a tag
-that exists is refused.
+They do nothing and exit 0 when --source is not on the source branch (its tip or an ancestor: a
+rebase dropped it), when the current release came from a newer source-branch commit, when the
+required check has not finished yet, and when the release tree is the same as the branch head's (a
+re-run, or a source that did not change fork-ci). The source branch may move on after --source was
+tested: the tested commit is released, never the newer tip. An existing tag is never moved or
+deleted: the push forces nothing, so the branch moves only fast-forward and a tag that exists is
+refused.
 
 verify-download checks that DIR (the folder the runner unpacked a remote `uses:` into) holds exactly
 the files of COMMIT: the consumer smoke test of fork-ci-release.yml.
@@ -50,6 +52,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -74,6 +77,7 @@ def load_config(path=CONFIG):
             raise Refuse(f"{path}: `{key}` is missing")
     cfg.setdefault("legacyTags", [])
     cfg.setdefault("requiredCheck", "")
+    cfg.setdefault("requiredWorkflow", "")
     for p in cfg["paths"]:
         if p.startswith("/") or p.endswith("/") or ".." in p.split("/") or not p:
             raise Refuse(f"{path}: path {p!r} is not a plain path from the repository root")
@@ -217,40 +221,42 @@ def write_tree(repo, entries):
 
 
 # --- the required check ------------------------------------------------------------------------
-# Only check runs of workflow runs that a push to the source branch (or a merge queue) started count.
-# A workflow_dispatch of fork-tests.yml with `ref=<other commit>` runs on the source tip's SHA (GitHub
-# records the dispatching branch's head) but tests another commit, so its fork-ci-result says nothing
-# about the tip; pull_request runs test a merge commit. Those are matched by check suite and ignored.
-TRUSTED_EVENTS = ("push", "merge_group")
+# Only the check runs of requiredWorkflow (Fork tests daily, fork-tests-daily.yml: main's only full run since the fork
+# CI cleanup, #1858, took the push trigger off fork-tests.yml) count, and only its runs on the source branch, started by
+# its schedule or by hand. A run by hand is trusted as much as a scheduled one: the workflow has no inputs, runs the
+# source branch's own file of that commit and tests exactly the commit it runs on (`ref: ${{ github.sha }}`). Its check
+# is named after the calling job: "Tests / fork-ci-result" (fork-ci-release.test.py derives it from both workflows).
+# Not trusted: fork-tests.yml dispatched by hand (its `ref` input can test another commit while its checks land on the
+# branch's head), pull_request runs (they test a merge commit) and any run on another branch.
+TRUSTED_EVENTS = ("schedule", "workflow_dispatch")
 
 
 def check_verdict(runs, name, suites):
-    """'success', 'pending' or 'failure' from the check runs named NAME of a commit. Only GitHub
-    Actions check runs whose check suite is in SUITES (the suites of the commit's push and merge_group
-    workflow runs, see trusted_suites) count. Any counted failure (or cancel) is a failure, even when a
-    newer counted run passed: a re-run that went green does not hide a red push run (the next commit
-    on the source branch releases instead). Otherwise any counted run still going is pending, and no
-    counted run at all is pending too: a commit tested only by hand (workflow_dispatch) is not green,
-    and its push run may not have started yet, so the next scheduled run looks again."""
+    """'success', 'pending', 'failure' or 'missing' from the check runs named NAME of a commit. Only GitHub Actions
+    check runs whose check suite is in SUITES (see trusted_suites) count, and the newest of them (by id) decides: a
+    re-run that went green releases, a newer red or unfinished run holds. No counted run at all is 'missing', which
+    refuses (a loud red run): the release starts only after a green daily run, so a check it cannot find is a wrong
+    name or a wrong commit, never something to wait for."""
     mine = [r for r in runs if r.get("name") == name and (r.get("app") or {}).get("slug") == "github-actions"
             and (r.get("check_suite") or {}).get("id") in suites]
     if not mine:
         others = sum(1 for r in runs if r.get("name") == name)
-        return "pending", (f"no {name} check from a push run on it yet"
-                           + (f" ({others} from other runs, e.g. workflow_dispatch, do not count)" if others else ""))
-    bad = [r for r in mine if r.get("status") == "completed" and r.get("conclusion") != "success"]
-    if bad:
-        return "failure", f"{name} ended {bad[0].get('conclusion')} in a push run (check run {bad[0].get('id')})"
-    going = [r for r in mine if r.get("status") != "completed"]
-    if going:
-        return "pending", f"{name} is {going[0].get('status')}"
-    return "success", f"{name} passed"
+        return "missing", (f"no {name} check from a trusted run on it"
+                           + (f" ({others} from other runs do not count)" if others else "")
+                           + "; a check name or workflow that changed must change in fork-ci-release.json too")
+    newest = max(mine, key=lambda r: r.get("id") or 0)
+    if newest.get("status") != "completed":
+        return "pending", f"{name} is {newest.get('status')} (check run {newest.get('id')})"
+    if newest.get("conclusion") != "success":
+        return "failure", f"{name} ended {newest.get('conclusion')} (check run {newest.get('id')})"
+    return "success", f"{name} passed (check run {newest.get('id')})"
 
 
-def trusted_suites(workflow_runs):
-    """The check suite ids of the workflow runs that TRUSTED_EVENTS started."""
+def trusted_suites(workflow_runs, workflow, branch):
+    """The check suite ids of the runs of WORKFLOW (its path) on BRANCH that TRUSTED_EVENTS started."""
     return {r.get("check_suite_id") for r in workflow_runs
-            if r.get("event") in TRUSTED_EVENTS and r.get("check_suite_id") is not None}
+            if r.get("event") in TRUSTED_EVENTS and r.get("path") == workflow and r.get("head_branch") == branch
+            and r.get("check_suite_id") is not None}
 
 
 def gh_get(path):
@@ -264,11 +270,15 @@ def gh_get(path):
 
 
 def fetch_check_runs(repo_name, sha, name):
-    return gh_get(f"/repos/{repo_name}/commits/{sha}/check-runs?check_name={name}&per_page=100").get("check_runs", [])
+    q = urllib.parse.quote(name, safe="")
+    return gh_get(f"/repos/{repo_name}/commits/{sha}/check-runs?check_name={q}&filter=all&per_page=100").get(
+        "check_runs", [])
 
 
-def fetch_workflow_runs(repo_name, sha):
-    return gh_get(f"/repos/{repo_name}/actions/runs?head_sha={sha}&per_page=100").get("workflow_runs", [])
+def fetch_workflow_runs(repo_name, sha, workflow, branch):
+    file, b = urllib.parse.quote(workflow.rsplit("/", 1)[-1], safe=""), urllib.parse.quote(branch, safe="")
+    return gh_get(f"/repos/{repo_name}/actions/workflows/{file}/runs?head_sha={sha}&branch={b}&per_page=100").get(
+        "workflow_runs", [])
 
 
 def repo_name_of(remote):
@@ -277,6 +287,31 @@ def repo_name_of(remote):
 
 
 # --- the release -------------------------------------------------------------------------------
+def lineage(remote, cfg, source, previous=""):
+    """(on, older), read now: whether SOURCE is the source branch's tip or an ancestor, and whether PREVIOUS (the
+    current release's source) is on the branch but not in SOURCE's history, so SOURCE is older than what is released.
+    A PREVIOUS a rebase took off the branch is never newer. A repository of its own with the branch's commits only (no
+    trees, no files): the release's shallow fetch of --source cannot tell."""
+    with tempfile.TemporaryDirectory(prefix="fork-ci-lineage-") as d:
+        git(d, "init", "-q", "--bare")
+        git(d, "remote", "add", "origin", remote)
+        git(d, "fetch", "-q", "--no-tags", "--filter=tree:0", "origin", f"+refs/heads/{cfg['sourceBranch']}:refs/source")
+        env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}   # a commit that is not on the branch is simply not there
+
+        def under(a, b):
+            return git(d, "merge-base", "--is-ancestor", a, b, check=False, env=env).returncode == 0
+        on = under(source, "refs/source")
+        older = bool(previous) and on and under(previous, "refs/source") and not under(previous, source)
+        return on, older
+
+
+def released_source(repo, commit):
+    """The Fork-CI-Source trailer of a release commit ('' when it has none)."""
+    r = git(repo, "log", "-1", "--format=%(trailers:key=Fork-CI-Source,valueonly,separator=%x20)", commit)
+    found = r.stdout.split()
+    return found[-1] if found and SHA.match(found[-1]) else ""
+
+
 def release(remote, source, cfg, write, required=None, before_push=None, log=print):
     """Plan (write=False) or make the release. Returns a dict (action, tag, sha, source, reason).
     required(source) -> (verdict, why) checks the source's CI; before_push() is a test hook."""
@@ -288,8 +323,8 @@ def release(remote, source, cfg, write, required=None, before_push=None, log=pri
         git(repo, "remote", "add", "origin", remote)
         refs = remote_refs(repo, "origin", cfg)
         tip = refs.get(f"refs/heads/{cfg['sourceBranch']}")
-        if tip != source:
-            raise Skip(f"{cfg['sourceBranch']} is at {tip}, not {source}: the run for the newer commit releases it")
+        if not tip:
+            raise Skip(f"the source branch {cfg['sourceBranch']} does not exist: nothing to release")
         if required:
             verdict, why = required(source)
             if verdict == "pending":
@@ -306,6 +341,14 @@ def release(remote, source, cfg, write, required=None, before_push=None, log=pri
             return git(repo, "merge-base", "--is-ancestor", commit, branch, check=False).returncode == 0
 
         parent, tag = check_state(refs, cfg, on_branch)
+        if tip != source:   # the branch moved on after the source was tested, or the source is not on it at all
+            previous = released_source(repo, parent) if parent else ""
+            here, older = lineage(remote, cfg, source, previous)
+            if not here:
+                raise Skip(f"{source} is not on {cfg['sourceBranch']} (at {tip}; a rebase?): nothing released; the "
+                           "next green daily run releases the branch's tip")
+            if older:
+                raise Skip(f"the current release {parent} is from {previous}, newer than {source}: nothing released")
         _, odd = release_tags(refs, cfg)
         for name in odd:
             log(f"::warning::tag {name} does not read as {cfg['tagPrefix']}<N>; ignored")
@@ -333,9 +376,10 @@ def release(remote, source, cfg, write, required=None, before_push=None, log=pri
             before_push()
         # Right before the push: the source branch and the release refs are as planned.
         now = remote_refs(repo, "origin", cfg)
-        if now.get(f"refs/heads/{cfg['sourceBranch']}") != source:
-            raise Skip(f"{cfg['sourceBranch']} moved during the run (now {now.get('refs/heads/' + cfg['sourceBranch'])}): "
-                       "nothing pushed; the run for the newer commit releases it")
+        moved = now.get(f"refs/heads/{cfg['sourceBranch']}")
+        if moved != tip and not (moved and lineage(remote, cfg, source)[0]):
+            raise Skip(f"{cfg['sourceBranch']} moved during the run (now {moved}) and {source} is no longer on it: "
+                       "nothing pushed; the next green daily run releases the branch's tip")
         if now.get(f"refs/heads/{cfg['branch']}") != branch or f"refs/tags/{tag}" in now:
             raise Refuse(f"the branch {cfg['branch']} or the tag {tag} changed during the run (another release?): "
                          "nothing pushed; run again")
@@ -423,14 +467,15 @@ def main(argv=None):
         cfg = load_config(a.config)
         required = None
         if a.require_check:
-            if not cfg["requiredCheck"]:
-                raise Refuse("--require-check, but the config names no requiredCheck")
+            if not cfg["requiredCheck"] or not cfg["requiredWorkflow"]:
+                raise Refuse("--require-check, but the config names no requiredCheck or no requiredWorkflow")
             name = a.repo or repo_name_of(a.remote)
             if not name:
                 raise Refuse(f"cannot tell OWNER/NAME from {a.remote}; pass --repo")
+            check, wf, branch = cfg["requiredCheck"], cfg["requiredWorkflow"], cfg["sourceBranch"]
             required = lambda sha: check_verdict(  # noqa: E731
-                fetch_check_runs(name, sha, cfg["requiredCheck"]), cfg["requiredCheck"],
-                trusted_suites(fetch_workflow_runs(name, sha)))
+                fetch_check_runs(name, sha, check), check,
+                trusted_suites(fetch_workflow_runs(name, sha, wf, branch), wf, branch))
         result = release(a.remote, a.source, cfg, write=a.cmd == "release", required=required)
     except Skip as e:
         result = {"action": "none", "tag": "", "sha": "", "source": a.source, "parent": "", "reason": str(e)}
