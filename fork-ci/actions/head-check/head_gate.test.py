@@ -18,8 +18,8 @@ _spec = importlib.util.spec_from_file_location('head_check_test', os.path.join(H
 T = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(T)   # first: its guard puts a fake gh on PATH, drops tokens and isolates git
 
-import argparse, base64, io, json, shutil, subprocess, tempfile, types, unittest, unittest.mock  # noqa: E402
-import urllib.parse  # noqa: E402
+import argparse, base64, concurrent.futures, glob, io, json, shutil, subprocess, tempfile, types  # noqa: E402
+import unittest, unittest.mock, urllib.parse  # noqa: E402
 
 sys.path.insert(0, HERE)
 import head_check as H  # noqa: E402
@@ -1139,6 +1139,129 @@ class Judge(Files, unittest.TestCase):
                     unittest.mock.patch('sys.stderr', new_callable=io.StringIO):
                 G.cli([cmd, *argv, '--config', 'c', '--work', 'w', '--verdict', 'v'][:None if cmd == 'judge' else
                                                                                    len(argv) + 1], env={})
+
+
+# --- the cache the merge command keeps ------------------------------------------------------------------------------
+class KeptCache(Files, unittest.TestCase):
+    """G.repository with a cache: what a second check fetches, and what a broken, stopped or shared cache does."""
+    def setUp(self):
+        Files.setUp(self)
+        self.w = T.World()
+        self.addCleanup(self.w.close)
+        self.base = self.w.commit({'a.py': 'a\n'})
+        self.head = self.w.commit({'a.py': 'b\n'}, [self.base])
+        self.newer = self.w.commit({'a.py': 'c\n'}, [self.base])
+        self.work, self.cache = os.path.join(self.files, 'work'), os.path.join(self.files, 'kept', 'o--r.git')
+        os.makedirs(self.work)
+        self.out = []
+
+    def open(self, head=None, number=7):
+        return G.repository(self.work, number, self.base, head or self.head, self.w.remote, self.cache, self.out.append)
+
+    def check(self, head=None, number=7):
+        """One whole check: the git folder it read. It can read its head, and leaves nothing in the work folder."""
+        with self.open(head, number) as (checkout, problem):
+            self.assertIsNone(problem)
+            self.assertIsNone(checkout.problem())
+            self.assertEqual(checkout.git('cat-file', '-e', (head or self.head) + ':a.py').returncode, 0)
+        self.assertEqual(os.listdir(self.work), [])
+        return checkout.git_dir
+
+    def in_cache(self, *a):
+        return self.w.git(self.cache, *a)
+
+    def objects(self):
+        return set(self.in_cache('cat-file', '--batch-all-objects', '--batch-check=%(objectname)').split())
+
+    def test_a_second_check_fetches_only_what_is_new_into_the_cache(self):
+        self.assertEqual(self.check(), self.cache)
+        before = self.objects()
+        with unittest.mock.patch.object(G, 'bare_repository', side_effect=AssertionError('a new repository')):
+            self.assertEqual(self.check(self.newer), self.cache)
+        packs = [f for f in os.listdir(os.path.join(self.cache, 'objects', 'pack')) if f.endswith('.idx')]
+        sizes = sorted(len(self.in_cache('verify-pack', '-v', f'objects/pack/{f}').split('\n')) for f in packs)
+        self.assertEqual(len(packs), 2)
+        self.assertEqual(len(self.objects() - before), 3, 'a commit, a tree and a blob')
+        self.assertLess(sizes[0], sizes[1], 'the second pack does not hold the history again')
+        self.assertEqual(self.out, [])
+
+    def test_a_broken_cache_is_replaced_and_its_check_uses_a_new_repository(self):
+        def other_config():   # an older layout, or one somebody changed
+            self.in_cache('config', 'core.abbrev', '12')
+
+        def open_to_others():
+            os.chmod(self.cache, 0o755)
+
+        def stopped_in_init():
+            shutil.rmtree(self.cache)
+            os.mkdir(self.cache, 0o700)
+
+        def lost_blob():   # git fetch does not notice: the refs say the cache has it
+            pack = glob.glob(os.path.join(self.cache, 'objects', 'pack', '*.pack'))[0]
+            moved = shutil.move(pack, os.path.join(self.files, 'moved.pack'))
+            for f in glob.glob(pack[:-len('pack')] + '*'):
+                os.remove(f)
+            with open(moved, 'rb') as f:
+                subprocess.run(['git', '--git-dir', self.cache, 'unpack-objects', '-q'], stdin=f, check=True)
+            blob = self.in_cache('rev-parse', self.head + ':a.py')
+            os.remove(os.path.join(self.cache, 'objects', blob[:2], blob[2:]))
+
+        for harm in (other_config, open_to_others, stopped_in_init, lost_blob):
+            with self.subTest(harm.__name__):
+                self.assertEqual(self.check(), self.cache)
+                harm()
+                self.out.clear()
+                self.assertNotEqual(self.check(), self.cache)
+                self.assertEqual(len(self.out), 1, self.out)
+                self.assertIn('this check fetches into a new repository', self.out[0])
+                self.out.clear()
+                self.assertEqual((self.check(), self.out), (self.cache, []), 'the next check made a new cache')
+
+    def test_what_a_killed_fetch_left_does_not_stop_the_next_check(self):
+        self.check()
+        left = [os.path.join(self.cache, *p) for p in (('refs', 'gate', '7', 'head.lock'), ('packed-refs.lock',),
+                                                       ('objects', 'pack', 'tmp_pack_x'))]
+        for path in left:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, 'w').close()
+        self.assertEqual((self.check(self.newer), self.out), (self.cache, []))
+        self.assertEqual([p for p in left if os.path.exists(p)], [])
+
+    def test_a_network_error_keeps_the_cache(self):
+        self.check()
+        down = "git fetch failed: fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host"
+        with unittest.mock.patch.object(G, 'fetch', return_value=down), self.open() as (checkout, problem):
+            self.assertIsNone(checkout)
+            self.assertIn('Could not resolve host', problem)
+        self.assertEqual((len(self.out), self.check()), (1, self.cache))
+
+    def test_two_checks_at_once_share_the_cache(self):
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:   # the first run of each: one makes it, the rest wait
+            used = list(pool.map(lambda n: self.check((self.head, self.newer)[n % 2], 7 + n // 2), range(4)))
+        self.assertEqual((used, self.out), ([self.cache] * 4, []))
+        with self.open() as (first, _):
+            self.assertEqual(self.check(self.newer), self.cache)   # the same pull request, pushed again meanwhile
+            self.in_cache('config', 'core.abbrev', '12')
+            self.assertNotEqual(self.check(), self.cache)   # broken, but the first check still reads it
+            self.assertEqual(first.git('cat-file', '-e', self.head + ':a.py').returncode, 0)
+        self.assertNotEqual(self.check(), self.cache)   # nobody reads it: deleted now
+        self.assertEqual(self.check(), self.cache)
+
+    def test_a_check_that_waits_too_long_uses_a_new_repository(self):
+        self.check()
+        with open(self.cache + '.lock', 'a') as held, unittest.mock.patch.object(G, 'CACHE_WAIT_SECONDS', 0):
+            self.assertTrue(G.try_flock(held))
+            self.assertNotEqual(self.check(), self.cache)
+        self.assertIn('another check has held its lock', self.out[0])
+
+    def test_old_refs_are_pruned(self):
+        with unittest.mock.patch.object(G, 'CACHE_KEEP', 2):
+            for number in (5, 6, 7, 8):
+                self.check(number=number)
+        refs = self.in_cache('for-each-ref', '--format=%(refname)').split()
+        self.assertEqual(len(refs), 2 * len({r.split('/')[2] for r in refs}), 'a base and a head of each')
+        self.assertLessEqual(len(refs), 6)
+        self.assertIn('refs/gate/8/head', refs)
 
 
 # --- start and finish -----------------------------------------------------------------------------------------------

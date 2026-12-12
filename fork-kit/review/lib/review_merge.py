@@ -4,7 +4,7 @@ The merge conveyor (the `fork:merge-ready` label) merged pull requests with fewe
 ask (a critical change with the code lens alone, issue #1287): the gate's check was never required, so nothing held
 them. This command is the gate's own judgement, run by whoever merges, before the merge: head_check.decide in bare mode
 (the same code the gate's check run uses, imported, never copied), on the base tip and the head fetched by sha into a
-new bare repository. In `enforce` the path rules name the lenses of the head's weight (a seam-list-only change hits the
+bare repository. In `enforce` the path rules name the lenses of the head's weight (a seam-list-only change hits the
 `gate` rule, so it needs the merge-path and state lenses), and every one of them must have read this head, or an
 override must vouch for it.
 
@@ -26,8 +26,9 @@ pull request GitHub merged at the judged head is merged.
 
 Exit codes: 0 merged (with --dry-run: would merge; also a pull request already merged at the head asked for), 1 held,
 2 a bad call (review_kit.Problem).
-State: reads, then at most one merge, or on a hold at most one auto-merge switch-off. A run stopped half-way leaves
-nothing (the bare repository is removed); a run again judges again from scratch.
+State: reads, then at most one merge, or on a hold at most one auto-merge switch-off. A run again judges again from
+scratch. Only git objects stay between runs, in one cache per repository (cache_path, head_gate.Cache); when it cannot
+be used the run fetches into a new repository and removes it.
 """
 import hashlib
 import os
@@ -61,6 +62,12 @@ def gh_run(*a, stdin=None):
         return subprocess.run(['gh', *a], input=stdin, text=True, capture_output=True, timeout=GH_TIMEOUT)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(['gh', *a], 124, '', f'gh {a[0] if a else ""} timed out after {GH_TIMEOUT} s')
+
+
+def cache_path(repo):
+    """The merge command's git cache for `repo` (head_gate.Cache)."""
+    folder = os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache')
+    return os.path.join(folder, 'fork-review-merge', repo.replace('/', '--') + '.git')
 
 
 def base_tip(repo, gh):
@@ -137,7 +144,7 @@ def tip_settings(checkout, tip, settings):
 
 
 def judge_at(repo, number, branch, tip, settings, required_text, work, remote, gh, out, sleep, decide, want=None,
-             root=ROOT):
+             root=ROOT, cache=None):
     sha, why = pull_head(repo, number, branch, gh, want)
     if why:
         return False, why, None, None
@@ -147,15 +154,8 @@ def judge_at(repo, number, branch, tip, settings, required_text, work, remote, g
     problem = pr_queue.git_problem() or pr_queue.remote_problem(remote)
     if problem:
         return False, problem, sha, None
-    path, problem = head_gate.bare_repository(work, f'merge-{sha[:12]}')
-    try:
-        if problem:
-            return False, problem, sha, None
-        checkout = head_check.Checkout(path, bare=(tip, sha), remote=remote)
-        problem = head_gate.fetch(checkout, tip, sha)
-        if problem:
-            return False, f'could not fetch the base and the head: {problem}', sha, None
-        problem = checkout.problem() or code_problem(checkout, tip, root)
+    with head_gate.repository(work, number, tip, sha, remote, cache, out) as (checkout, problem):
+        problem = problem or checkout.problem() or code_problem(checkout, tip, root)
         if problem:
             return False, problem, sha, None
         config_path, hint = tip_settings(checkout, tip, settings)
@@ -169,9 +169,6 @@ def judge_at(repo, number, branch, tip, settings, required_text, work, remote, g
         if cfg is None:   # decide read it a moment ago: unknown never merges
             return False, f'the config {config_path} at the base tip cannot be read again', sha, None
         return True, why, sha, cfg
-    finally:
-        if path:
-            shutil.rmtree(path, ignore_errors=True)
 
 
 def full_run_problem(repo, number, sha, required_checks, gh):
@@ -229,9 +226,10 @@ def unchanged(repo, number, branch, tip, sha, gh):
 
 
 def merge(repo, number, settings=None, required_text='', head=None, dry_run=False, work=None, remote=None,
-          gh=gh_run, out=print, sleep=time.sleep, decide=head_check.decide, root=ROOT):
+          gh=gh_run, out=print, sleep=time.sleep, decide=head_check.decide, root=ROOT, cache=None):
     """MERGED or HELD, after printing why. `settings`: the kit settings file at the base tip (None: the kit's
-    default). See the module's doc."""
+    default). `cache`: the git cache kept between runs (cache_path), None for a new repository. See the module's
+    doc."""
     def pull_now():
         pull, why, _ = head_gate.api(gh, f'repos/{repo}/pulls/{number}')
         return (pull, None) if isinstance(pull, dict) else (None, why or 'no pull request')
@@ -284,7 +282,7 @@ def merge(repo, number, settings=None, required_text='', head=None, dry_run=Fals
             if why:
                 return held(why)
             ok, why, sha, cfg = judge_at(repo, number, branch, tip, settings, required_text, work, remote, gh,
-                                         out, sleep, decide, head, root)
+                                         out, sleep, decide, head, root, cache)
             # A dry run judges the review only: a merge queue asks it before it starts the full run.
             partial = full_run_problem(repo, number, sha, cfg.required_checks, gh) if ok and not dry_run else None
             problem = partial or (unchanged(repo, number, branch, tip, sha, gh) if ok else None)

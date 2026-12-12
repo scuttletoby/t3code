@@ -484,7 +484,7 @@ def merge_command(argv, out):
     import review_merge   # imports the gate's head_gate too: only this command needs it
     return review_merge.merge(opts['--repo'], int(opts['--pr']), opts.get('--settings'),
                               opts.get('--required-lenses', ''), opts.get('--head'), dry_run,
-                              out=lambda line: print(line, file=out))
+                              out=lambda line: print(line, file=out), cache=review_merge.cache_path(opts['--repo']))
 
 
 def main(argv, out=sys.stdout):
