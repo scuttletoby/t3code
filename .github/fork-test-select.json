@@ -771,6 +771,7 @@
       "reads": [
         "fork-ci/actions/pr-queue/**",
         "fork-kit/agent-guards/**",
+        "fork-kit/claude-settings/**",
         "fork-kit/cleaner/**",
         "fork-kit/gardener/**",
         "fork-kit/heavy/**"
