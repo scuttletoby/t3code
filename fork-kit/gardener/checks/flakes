@@ -1,0 +1,315 @@
+#!/usr/bin/python3 -IB
+"""flakes: tests that failed and then passed on a re-run of the same commit, found in the project's GitHub Actions
+runs of the last days. Report only, even with "fix": it writes no list entry and files no issue.
+
+A run whose last attempt passed (status=success) but that took more than one attempt was red on its commit, then
+green on the same commit: each job that failed in an earlier attempt and passed in a later one failed by chance (a
+flaky test, a runner or network fault), not through the change. For each such job the check reads the job's failure
+annotations: each one on a file (not the job-level ".github" lines such as "Process completed with exit code 1.") names
+a failed test file, and its test when the annotation says it: a Vitest annotation's title ("file > describe > test",
+the file part dropped), or the fork test runner's message "<file> failed (exit N): Class.test_a, Class.test_b". A
+failed job with no such annotation (a setup step, a runner fault) is reported by its failed step instead.
+
+Each test is matched against the project's own lists, read from its root: the known-flake list (`knownFlakes`, a
+file {"flakes": [{"test", "issue"}]}, whole test files) and the quarantine ledger (`quarantine`, a folder of entries
+{"test", "name", "issue", "until"}, one test each, live until "until"). A listed test is a note; any other is a
+warning, since nobody tracks its fix yet. A list that is missing counts as empty; one that cannot be read is a warning
+and counts as empty.
+
+Options (the repository is always the project's own "repo"):
+  days          runs created since this many days before today (UTC), today included (default 2, at most 14)
+  workflows     ["fork-tests.yml", ...]: only these workflow files' runs (default: every workflow)
+  ignoreJobs    [job name]: jobs that fail only because another job failed (a result job that checks the others)
+  knownFlakes   the known-flake list, relative to the project root (default ".github/fork-known-flakes.json")
+  quarantine    the quarantine folder, relative to the project root (default ".github/fork-quarantine")
+  maxCalls      GitHub REST calls per run (default 300, at most 5000); a call takes about a second (a run listing
+                is large), so the check's timeoutSeconds must cover maxCalls x 1 s
+  minRemaining  the REST budget left this hour below which the check makes no call (default 1000)
+
+GitHub: one `gh api rate_limit` (free); per day of the window (per workflow when `workflows` is set) the passed runs
+(pages of 100; GitHub lists at most 1000 for one filter, so a day with more is `flakes.partial`); per run with more
+than one attempt its jobs of every attempt (filter=all); per job that failed and then passed its annotations. No cache:
+the window is short and a re-read costs only the listing. A GitHub error fails the check. A run cut off by maxCalls or
+minRemaining reports what it read (`flakes.partial`).
+
+Findings: `flakes.summary` (info): the runs that passed only on a re-run and what failed in them; `flakes.test` (warn,
+where: the test file; info when a list holds it): a test that failed and then passed, with its runs, jobs and first
+failure line; `flakes.job` (warn when seen in 2 runs or more, else info): a job that failed with no test named, by
+its failed step; `flakes.list-unreadable` (warn); `flakes.partial` (warn); `flakes.no-repo` (info).
+"""
+import datetime, json, os, re, shlex, subprocess, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+from gardener.contract import emit, read_context  # noqa: E402
+
+OPTIONS = ('days', 'workflows', 'ignoreJobs', 'knownFlakes', 'quarantine', 'maxCalls', 'minRemaining')
+LISTING_CAP = 1000      # GitHub lists at most this many runs for one filtered query
+FAILED = ('failure', 'timed_out')
+# The fork test runner's failure annotation: "<file>[ --run <run>] failed (exit N)[: names]", or "... timed out
+# after N s".
+RUNNER_MESSAGE = re.compile(r'\S+(?: --run .*?)? (?:failed \(exit [^)]*\)|timed out after \d+ s)(?:: (?P<names>.+))?')
+MORE_NAMES = re.compile(r' and \d+ more$')
+SHOWN = 3               # runs named in one finding
+
+
+def fail(msg):
+    sys.exit(f'flakes: {msg}')
+
+
+def note(msg):
+    print(f'flakes: {msg}', file=sys.stderr, flush=True)
+
+
+class Budget(Exception):
+    pass
+
+
+class GitHub:
+    def __init__(self, gh, max_calls):
+        self.gh, self.left, self.calls = gh, max_calls, 0
+
+    def get(self, path, free=False):
+        if not free:
+            if self.left <= 0:
+                raise Budget()
+            self.left -= 1
+            self.calls += 1
+        try:
+            p = subprocess.run([self.gh, 'api', path], capture_output=True, text=True, timeout=120,
+                               stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            fail(f'gh api {path}: {type(e).__name__}')
+        if p.returncode != 0:
+            fail(f'gh api {path}: {(p.stderr or p.stdout).strip()[-200:]}')
+        try:
+            return json.loads(p.stdout)
+        except ValueError:
+            fail(f'gh api {path}: the answer is not JSON')
+
+    def paged(self, path, key=None, cap=None):
+        """(items, total_count) of a paged list (pages of 100), at most `cap` items; key: the list's key."""
+        items, total, page = [], None, 1
+        while True:
+            got = self.get(f'{path}{"&" if "?" in path else "?"}per_page=100&page={page}')
+            batch = got.get(key) if key and isinstance(got, dict) else got
+            if not isinstance(batch, list):
+                fail(f'gh api {path}: no list in the answer')
+            if key and isinstance(got.get('total_count'), int):
+                total = got['total_count']
+            items.extend(batch)
+            if len(batch) < 100 or (cap and len(items) >= cap):
+                return items, total if total is not None else len(items)
+            page += 1
+
+
+def read_lists(root, known_path, quarantine_dir, now):
+    """({test file: issue} of the known-flake list, {(test file, name): (issue, until)} of the live quarantine
+    entries). A missing list is empty; an unreadable one is a warning and empty."""
+    known, live = {}, {}
+    path = os.path.join(root, known_path)
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+        for e in data['flakes']:
+            if isinstance(e.get('test'), str):
+                known[e['test']] = e.get('issue')
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        emit('flakes.list-unreadable', 'warn', f'the known-flake list cannot be read ({type(e).__name__}): no test '
+             'counts as listed in it', known_path, 'fix the file; its format is {"flakes": [{"test", "issue"}]}')
+    folder = os.path.join(root, quarantine_dir)
+    try:
+        names = sorted(n for n in os.listdir(folder) if n.endswith('.json'))
+    except FileNotFoundError:
+        names = []
+    except OSError as e:
+        emit('flakes.list-unreadable', 'warn', f'the quarantine folder cannot be read ({e.strerror}): no test counts '
+             'as quarantined', quarantine_dir)
+        names = []
+    for name in names:
+        try:
+            with open(os.path.join(folder, name), encoding='utf-8') as f:
+                e = json.load(f)
+            until = datetime.datetime.strptime(e['until'], '%Y-%m-%dT%H:%M:%SZ').replace(
+                tzinfo=datetime.timezone.utc)
+            if until > now:
+                live[(e['test'], e['name'])] = (e.get('issue'), e['until'])
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            emit('flakes.list-unreadable', 'warn', f'a quarantine entry cannot be read ({type(err).__name__}): it '
+                 'counts as no entry', f'{quarantine_dir}/{name}')
+    return known, live
+
+
+def tests_of(annotation):
+    """[(test file, test name or None)] one failure annotation names; [] for a job-level line (no file)."""
+    if annotation.get('annotation_level') != 'failure':
+        return []
+    path = annotation.get('path') or ''
+    if path in ('', '.github'):
+        return []
+    title = (annotation.get('title') or '').strip()
+    if title:
+        first, sep, rest = title.partition(' > ')     # "[project] src/x.test.ts > describe > test"
+        return [(path, rest if sep and path.endswith(first.split(' ')[-1]) else title)]
+    m = RUNNER_MESSAGE.fullmatch((annotation.get('message') or '').split('\n')[0].strip())
+    if m and m.group('names'):
+        names = [n.strip() for n in MORE_NAMES.sub('', m.group('names')).split(', ') if n.strip()]
+        return [(path, n) for n in dict.fromkeys(names)]
+    return [(path, None)]
+
+
+def flaky_jobs(jobs, ignore):
+    """The jobs that failed in an attempt and passed, under the same name, in a later one."""
+    passed = {}
+    for j in jobs:
+        if j.get('conclusion') == 'success':
+            passed[j.get('name')] = max(passed.get(j.get('name'), 0), j.get('run_attempt') or 1)
+    return [j for j in jobs if j.get('conclusion') in FAILED and j.get('name') not in ignore
+            and passed.get(j.get('name'), 0) > (j.get('run_attempt') or 1)]
+
+
+def plural(n, word):
+    return f'{n} {word}{"" if n == 1 else "s"}'
+
+
+def run_count(runs):
+    """The runs of {(run id, attempt)}: a job can fail in two attempts of one run."""
+    return len({r for r, _ in runs})
+
+
+def runs_text(runs):
+    attempts = {}
+    for r, a in sorted(runs):
+        attempts.setdefault(r, []).append(str(a))
+    shown = ', '.join(f'{r} (attempt{"s" if len(a) > 1 else ""} {", ".join(a)})' for r, a in
+                      list(attempts.items())[:SHOWN])
+    return shown + (f' and {len(attempts) - SHOWN} more' if len(attempts) > SHOWN else '')
+
+
+def main():
+    ctx = read_context()
+    opt = ctx['options']
+    unknown = sorted(set(opt) - set(OPTIONS))
+    if unknown:
+        fail(f'unknown option "{unknown[0]}" (known: {", ".join(OPTIONS)})')
+    days = opt.get('days', 2)
+    if type(days) is not int or not 1 <= days <= 14:
+        fail('"days" must be a whole number from 1 to 14')
+    lists = {}
+    for key in ('workflows', 'ignoreJobs'):
+        v = opt.get(key, [])
+        if not isinstance(v, list) or not all(isinstance(s, str) and s for s in v):
+            fail(f'"{key}" must be a list of names')
+        lists[key] = v
+    paths = {}
+    for key, default in (('knownFlakes', '.github/fork-known-flakes.json'), ('quarantine', '.github/fork-quarantine')):
+        v = opt.get(key, default)
+        if not isinstance(v, str) or not v or os.path.isabs(v) or '..' in v.split('/'):
+            fail(f'"{key}" must be a path inside the project root')
+        paths[key] = v
+    max_calls = opt.get('maxCalls', 300)
+    min_left = opt.get('minRemaining', 1000)
+    for key, v, hi in (('maxCalls', max_calls, 5000), ('minRemaining', min_left, 15000)):
+        if type(v) is not int or not (1 if key == 'maxCalls' else 0) <= v <= hi:
+            fail(f'"{key}" must be a whole number up to {hi}')
+    repo = ctx['project']['repo']
+    if not repo:
+        emit('flakes.no-repo', 'info', 'no repository to read: the project has no "repo"')
+        return
+    try:
+        today = datetime.date.fromisoformat(ctx['today'])
+    except (TypeError, ValueError):
+        fail('the context has no "today" date')
+    root = ctx['project'].get('root') or ''
+    now = datetime.datetime.now(datetime.timezone.utc)
+    known, live = read_lists(root, paths['knownFlakes'], paths['quarantine'], now) if root else ({}, {})
+
+    api = GitHub(ctx['gh'], max_calls)
+    why, capped = '', []
+    reruns = {}     # run id -> run, the passed runs with more than one attempt
+    tests = {}      # (file, name) -> {'runs': {(id, attempt)}, 'jobs': {name}, 'line': first failure line}
+    bare = {}       # (workflow, job, step) -> {(id, attempt)}
+    failed_jobs, flaky_runs = 0, set()
+    try:
+        left = ((api.get('rate_limit', free=True) or {}).get('resources') or {}).get('core', {}).get('remaining')
+        if type(left) is not int:
+            fail('gh api rate_limit: no core "remaining" in the answer')
+        if left < min_left:
+            raise Budget(f'{left} GitHub calls left this hour (under minRemaining {min_left})')
+        sources = [f'repos/{repo}/actions/workflows/{w}/runs' for w in lists['workflows']] or \
+            [f'repos/{repo}/actions/runs']
+        for back in range(days, -1, -1):
+            day = (today - datetime.timedelta(days=back)).isoformat()
+            for source in sources:
+                runs, total = api.paged(f'{source}?status=success&created={day}&exclude_pull_requests=true',
+                                        'workflow_runs', cap=LISTING_CAP)
+                if total > len(runs):
+                    capped.append(day)
+                for run in runs:
+                    if (run.get('run_attempt') or 1) > 1 and isinstance(run.get('id'), int):
+                        reruns[run['id']] = run
+        for rid in sorted(reruns):
+            run = reruns[rid]
+            jobs, _ = api.paged(f'repos/{repo}/actions/runs/{rid}/jobs?filter=all', 'jobs')
+            for job in flaky_jobs(jobs, set(lists['ignoreJobs'])):
+                failed_jobs += 1
+                flaky_runs.add(rid)
+                attempt = job.get('run_attempt') or 1
+                notes, _ = api.paged(f'repos/{repo}/check-runs/{job["id"]}/annotations')
+                named = [(t, a) for a in notes for t in tests_of(a)]
+                for key, a in named:
+                    seen = tests.setdefault(key, {'runs': set(), 'jobs': set(), 'line': ''})
+                    seen['runs'].add((rid, attempt))
+                    seen['jobs'].add(job.get('name') or '?')
+                    seen['line'] = seen['line'] or (a.get('message') or '').split('\n')[0].strip()[:160]
+                if not named:
+                    step = next((s.get('name') for s in job.get('steps') or [] if s.get('conclusion') in FAILED),
+                                None) or 'no step named'
+                    bare.setdefault((run.get('name') or '?', job.get('name') or '?', step), set()).add((rid, attempt))
+    except Budget as e:
+        why = str(e) or f'maxCalls ({max_calls}) ran out'
+
+    window = f'in the last {plural(days, "day")}' + \
+        (f' ({", ".join(lists["workflows"])})' if lists['workflows'] else '')
+    if not flaky_runs:
+        emit('flakes.summary', 'info', f'no run {window} passed only on a re-run')
+    else:
+        named = sum(1 for k in tests if k[1])
+        emit('flakes.summary', 'info',
+             f'{plural(len(flaky_runs), "run")} {window} passed only on a re-run of the same commit: '
+             f'{plural(failed_jobs, "failed job")} passed on the re-run; {plural(len(tests), "test")} failed in them '
+             f'({named} by name), {plural(sum(len(v) for v in bare.values()), "job")} with no test named')
+    order = sorted(tests.items(), key=lambda kv: (-run_count(kv[1]['runs']), kv[0][0], kv[0][1] or ''))
+    for (path, name), seen in order:
+        rid, attempt = min(seen['runs'])
+        what = f'{name} failed' if name else 'it failed'
+        text = (f'{what}, then passed on a re-run of the same commit, in {plural(run_count(seen["runs"]), "run")} '
+                f'({runs_text(seen["runs"])}; {", ".join(sorted(seen["jobs"]))}): {seen["line"]}')
+        q = live.get((path, name)) if name else None
+        if path in known:
+            emit('flakes.test', 'info', f'{text}; listed as a known flake (#{known[path]})', path)
+        elif q:
+            emit('flakes.test', 'info', f'{text}; quarantined until {q[1]} (#{q[0]})', path)
+        else:
+            emit('flakes.test', 'warn', f'{text}; no list holds it', path,
+                 f'open an issue to fix it and list the test in {paths["knownFlakes"]}; the failed attempt: '
+                 f'gh run view {rid} -R {shlex.quote(repo)} --attempt {attempt} --log-failed')
+    for (workflow, job, step), runs in sorted(bare.items(), key=lambda kv: (-run_count(kv[1]), kv[0])):
+        rid, attempt = min(runs)
+        emit('flakes.job', 'warn' if run_count(runs) >= 2 else 'info',
+             f'job "{job}" of {workflow} failed at step "{step}" with no test named, then passed on a re-run, in '
+             f'{plural(run_count(runs), "run")} ({runs_text(runs)})', '',
+             f'a runner or network fault, or a setup step that flakes: gh run view {rid} -R {shlex.quote(repo)} '
+             f'--attempt {attempt} --log-failed')
+    parts = [why] if why else []
+    if capped:
+        parts.append(f'GitHub lists at most {LISTING_CAP} runs for one day, and {", ".join(sorted(set(capped)))} '
+                     'had more')
+    if parts:
+        emit('flakes.partial', 'warn', '; '.join(parts) + ': the report covers only what was read', '',
+             'raise maxCalls (with the timeout) or name the test workflows in "workflows"')
+    note(f'{api.calls} calls')
+
+
+if __name__ == '__main__':
+    main()

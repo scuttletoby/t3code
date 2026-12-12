@@ -862,8 +862,16 @@ test("test files run in parallel, each one's output in its own group, and a fail
       "fork-ci/a.test.sh": meets("a", "b"),
       "fork-ci/b.test.sh": meets("b", "a"),
       "fork-ci/c.test.sh": "echo c-start; echo c-end; exit 3\n",
+      "fork-ci/d.test.py":
+        "import unittest\n" +
+        "class T(unittest.TestCase):\n" +
+        "    def test_ok(self): pass\n" +
+        "    def test_flaky(self): self.fail('by chance')\n" +
+        "unittest.main()\n",
     },
     3,
+    [],
+    "fork-ci/a.test.sh\nfork-ci/b.test.sh\nfork-ci/c.test.sh\nfork-ci/d.test.py unittest",
   );
   try {
     assert.equal(run.status, 1, run.stdout + run.stderr);
@@ -877,7 +885,12 @@ test("test files run in parallel, each one's output in its own group, and a fail
     assert.doesNotMatch(run.stdout, /::error file=fork-ci\/[ab]\.test\.sh/);
     assert.match(
       run.stdout,
-      /::error file=fork-ci\/c\.test\.sh::fork-ci\/c\.test\.sh failed \(exit 3\)/,
+      /::error file=fork-ci\/c\.test\.sh::fork-ci\/c\.test\.sh failed \(exit 3\)\n/,
+    );
+    // A unittest file's annotation names its failed tests (the gardener's flakes check reads them).
+    assert.match(
+      run.stdout,
+      /::error file=fork-ci\/d\.test\.py::fork-ci\/d\.test\.py failed \(exit 1\): T\.test_flaky\n/,
     );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
