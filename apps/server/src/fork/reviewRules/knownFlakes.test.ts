@@ -217,7 +217,7 @@ describe("redPartOf: the failed tests one red check names", () => {
     title,
     message: "AssertionError: expected 4 to equal 3",
   });
-  const RUNNER = "fork-kit/common/tests/kit_install.test.py";
+  const RUNNER = "scripts/tests/sample.test.py";
   const runner = (message: string): CheckAnnotation => ({
     level: "failure",
     path: RUNNER,
