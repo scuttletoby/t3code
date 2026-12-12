@@ -1510,7 +1510,7 @@ for tip in "${deleted[@]}"; do
 # record keeps what they proved, so the next sweep run goes on from there (the error
 # says how: `again` above).
 if ((SECONDS > 6000)); then
-echo "::error::Secret scan: this step passed 20 minutes before the lookups of deleted tips ended, so they stop here, before the job's time limit. $again" >&2
+echo "::error::Secret scan: this step passed 100 minutes before the lookups of deleted tips ended, so they stop here, before the job's time limit. $again" >&2
 [[ -z "$partial" ]] || keep
 exit 2
 fi
