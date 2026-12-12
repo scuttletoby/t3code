@@ -178,6 +178,12 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
   );
   // An outside MCP client of this machine: no thread, so no profile.
   scopes.set("outside", { ...scopeFor("outside"), thread: undefined });
+  // Another machine's link: an outside client too, and the one host tools serve.
+  scopes.set("linked", {
+    ...scopeFor("linked"),
+    thread: undefined,
+    client: { sessionId: "link-1", label: "Agent machine", access: "read-only", linked: true },
+  });
   return McpHttpServer.layerMcpTransport(
     Layer.mergeAll(
       McpHttpServer.layerPullRequestsToolkit,
@@ -829,6 +835,29 @@ describe("the host read tools: only for a project hostTools allows (host tools, 
           ).not.toContain(name);
         }
       }),
+    ),
+  );
+
+  it.effect("an outside client is not offered them, whatever is allowed; a linked machine is", () =>
+    withServer(
+      ({ list, call }) =>
+        Effect.gen(function* () {
+          const hostTools = (names: ReadonlyArray<string>) =>
+            names.filter((name) => name.startsWith("host_")).sort();
+          expect(hostTools(yield* list("outside"))).toEqual([]);
+          expect(hostTools(yield* list("linked"))).toEqual([...HOST].sort());
+          const outside = yield* call("outside", "host_stat", { path: "/tmp" });
+          expect(outside.result?.structuredContent).toBeUndefined();
+          // Past the list: the computer's own policy answers the link (none here, so off).
+          expect(JSON.stringify(yield* call("linked", "host_stat", { path: "/tmp" }))).toContain(
+            "this computer has no read policy",
+          );
+        }),
+      {
+        ...SETTINGS,
+        linkedEnvironmentsEnabled: true,
+        hostTools: { computers: {}, projects: [PROJECT] },
+      },
     ),
   );
 

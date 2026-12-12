@@ -25,7 +25,13 @@ import * as ServerConfig from "../config.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { loadCaller } from "../mcp/threadAccess.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { type HostPathFs, type HostPlatform, nodeHostPathFs, resolveHostPath } from "./hostPath.ts";
+import {
+  type HostPathFs,
+  type HostPathKeys,
+  type HostPlatform,
+  nodeHostPathFs,
+  resolveHostPath,
+} from "./hostPath.ts";
 import { type HostReadContext, type HostReadPolicy, hostReadPolicyProblem } from "./hostPolicy.ts";
 import {
   hostRead,
@@ -41,7 +47,14 @@ export const HOST_READ_TOOLS: ReadonlySet<string> = new Set([
   "host_list",
 ]);
 
-/** The computer's read policy, beside its other state; only a person at the computer writes it. */
+/**
+ * `McpSchema.EnabledWhen` of the three tools: a thread (the T3 tool rule then asks its project, hostToolsVisibility.ts)
+ * or a linked machine, the only callers the calls can serve. Any other outside client is not offered them.
+ */
+export const hostToolsCallersOnly = (): boolean =>
+  McpInvocationContext.hiddenFromOutsideClients() || McpInvocationContext.linkedCallersOnly();
+
+/** The computer's read policy, beside its other state; a person at the computer writes it, no host tool does. */
 export const HOST_READ_POLICY_FILE = NodePath.join("host-tools", "read-policy.json");
 
 const PathField = Schema.String.annotate({
@@ -163,6 +176,8 @@ export const checkHostToolsForwarded = Effect.fn("hostTools.checkForwarded")(fun
 export interface HostReadMachine {
   readonly platform: string;
   readonly home: string;
+  /** T3's own folders and files (its base, state and secrets folders, this policy): never read. */
+  readonly t3Paths: ReadonlyArray<string>;
   readonly pathFs: HostPathFs;
   readonly readFs: HostReadFs;
   /** The policy file's text, or undefined when there is none. */
@@ -171,14 +186,25 @@ export interface HostReadMachine {
 }
 
 const nodeMachine = (
-  stateDir: string,
+  config: ServerConfig.ServerConfig["Service"],
   platform: NodeJS.Platform,
   arch: NodeJS.Architecture,
 ): HostReadMachine => {
-  const policyPath = NodePath.join(stateDir, HOST_READ_POLICY_FILE);
+  const policyPath = NodePath.join(config.stateDir, HOST_READ_POLICY_FILE);
+  const home = NodeOS.homedir();
   return {
     platform,
-    home: NodeOS.homedir(),
+    home,
+    // Each by itself, since any of them may be a link to another place. `.t3`: another T3 here may keep its own there.
+    t3Paths: [
+      config.baseDir,
+      config.stateDir,
+      config.secretsDir,
+      config.dbPath,
+      config.settingsPath,
+      policyPath,
+      NodePath.join(home, ".t3"),
+    ],
     pathFs: nodeHostPathFs,
     readFs: makeNodeHostReadFs(nodeHostPathFs, platform, arch),
     policyPath,
@@ -197,8 +223,8 @@ const isHostPlatform = (platform: string): platform is HostPlatform =>
 
 /**
  * The computer's policy and context, worked out anew on every call (no cache: an edit counts at once). Off, with the
- * reason, when there is no policy file or it cannot be used: never read as an empty policy, which would still read
- * most of the computer.
+ * reason, when there is no policy file, it is not a policy object, or it allows no folder: never read as an empty
+ * policy, which would still read most of the computer.
  */
 export async function hostReadSetup(
   machine: HostReadMachine,
@@ -223,14 +249,18 @@ export async function hostReadSetup(
   } catch {
     return { off: `its read policy ${machine.policyPath} is not JSON` };
   }
-  const fields = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { off: `its read policy ${machine.policyPath} is not a policy object` };
+  }
+  const fields = raw as Record<string, unknown>;
   const keys = Object.keys(fields).filter(
     (key) => !["reach", "granted", "extraSecretPatterns"].includes(key),
   );
   if (keys.length > 0) return { off: `its read policy has unknown keys: ${keys.join(", ")}` };
   const resolved: Record<"reach" | "granted", Array<string>> = { reach: [], granted: [] };
   for (const field of ["reach", "granted"] as const) {
-    const roots = fields[field] ?? [];
+    // `reach` must be there; a field that is there must be a list (`null` is not "none").
+    const roots = field === "granted" && fields[field] === undefined ? [] : fields[field];
     if (!Array.isArray(roots) || roots.some((root) => typeof root !== "string")) {
       return { off: `its read policy's ${field} is not a list of paths` };
     }
@@ -241,19 +271,33 @@ export async function hostReadSetup(
       resolved[field].push(at.compareKey);
     }
   }
+  if (resolved.reach.length + resolved.granted.length === 0) {
+    return { off: `its read policy ${machine.policyPath} allows no folder` };
+  }
+  const patterns = fields.extraSecretPatterns;
   const policy: HostReadPolicy = {
     reach: resolved.reach,
     granted: resolved.granted,
-    extraSecretPatterns: (fields.extraSecretPatterns ?? []) as ReadonlyArray<string>,
+    extraSecretPatterns: (patterns === undefined ? [] : patterns) as ReadonlyArray<string>,
   };
   const problem = hostReadPolicyProblem(policy, platform);
   if (problem !== null) return { off: `its read policy cannot be used: ${problem}` };
   const home = await resolveHostPath(machine.home, { platform, fs: machine.pathFs });
   if (!home.ok)
     return { off: `the home folder ${machine.home} cannot be resolved: ${home.reason}` };
+  const t3Paths: Array<HostPathKeys> = [];
+  for (const path of machine.t3Paths) {
+    const at = await resolveHostPath(path, { platform, fs: machine.pathFs });
+    if (!at.ok) return { off: `T3's own folder ${path} cannot be resolved: ${at.reason}` };
+    t3Paths.push({ compareKey: at.compareKey, secretKey: at.secretKey });
+  }
   return {
     policy,
-    context: { platform, home: { compareKey: home.compareKey, secretKey: home.secretKey } },
+    context: {
+      platform,
+      home: { compareKey: home.compareKey, secretKey: home.secretKey },
+      t3Paths,
+    },
   };
 }
 
@@ -310,13 +354,25 @@ export const hostReadToolCall = Effect.fn("hostTools.call")(function* (
   const here =
     machine ??
     nodeMachine(
-      Option.getOrThrow(config).stateDir,
+      Option.getOrThrow(config),
       yield* HostProcess.Platform,
       yield* HostProcess.Architecture,
     );
   const setup = yield* Effect.promise(() => hostReadSetup(here));
   if ("off" in setup) return yield* denied(`Host tools are off on this computer: ${setup.off}.`);
-  return yield* Effect.promise(() =>
+  const result = yield* Effect.promise(() =>
     hostRead(request, { fs: here.readFs, policy: setup.policy, context: setup.context }),
   );
+  // The computer's own record of what a linked machine asked and got; never the content.
+  yield* Effect.logInfo("host tools: answered a linked machine", {
+    tool,
+    path: request.path.slice(0, 1024),
+    answer: result.ok ? "ok" : result.kind,
+    link: scope.client.sessionId,
+    linkLabel: scope.client.label,
+    // As the linked machine says: which of its threads asked.
+    senderEnvironmentId: scope.client.senderThread?.environmentId,
+    senderThreadId: scope.client.senderThread?.threadId,
+  });
+  return result;
 });

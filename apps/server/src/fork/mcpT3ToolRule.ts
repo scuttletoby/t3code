@@ -286,7 +286,11 @@ const makeVisible = Effect.gen(function* () {
     }
     // Fork (lanes): a search reads the setting as it is now, so lanes turned off since the last
     // list are not found.
-    if (method === "tools/call" && target === TOOL_SEARCH) yield* laneToolsOn;
+    if (method === "tools/call" && target === TOOL_SEARCH) {
+      yield* laneToolsOn;
+      // Fork (host tools): the same for a project no longer allowed.
+      yield* hostToolsOn(thread.threadId);
+    }
     // Fork (lanes): the lane tools only while lanes are on.
     if (LANE_TOOLS.has(target) && !(yield* laneToolsOn)) {
       if (method === "tools/list") return false;

@@ -35,7 +35,8 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { Waits } from "../waits/WaitWorker.ts";
 import { HOST_READ_POLICY_FILE, hostReadSetup, type HostReadMachine } from "./hostReadTools.ts";
-import { nodeHostPathFs } from "./hostPath.ts";
+import { nodeHostPathFs, resolveHostPath } from "./hostPath.ts";
+import { decide, isSecretPath } from "./hostPolicy.ts";
 import { makeNodeHostReadFs } from "./hostRead.ts";
 
 const HERE = EnvironmentId.make("environment-agent-machine");
@@ -133,14 +134,14 @@ const text = (result: McpSchema.CallToolResult): string => {
   return (JSON.parse(first?.text ?? "{}") as { readonly message?: string }).message ?? "";
 };
 
-/** A folder with a notes file and a secret beside it, and the policy that reaches it. */
+/** A folder with a notes file and a secret beside it. */
 const files = () => {
   const root = NodeFS.realpathSync(
     NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "host-read-")),
   );
   NodeFS.writeFileSync(NodePath.join(root, "notes.txt"), "hello from the pc\n");
   NodeFS.writeFileSync(NodePath.join(root, ".env"), "TOKEN=x\n");
-  return { root, policy: JSON.stringify({ reach: [root], granted: [], extraSecretPatterns: [] }) };
+  return { root };
 };
 
 describe("host read tools: the agent machine forwards only as hostTools allows", () => {
@@ -187,8 +188,10 @@ describe("host read tools: the computer reads a linked call under its own read p
     "a policy in place: reads, lists with the secret by name only, refuses the secret",
     () =>
       Effect.gen(function* () {
-        const { root, policy } = files();
+        const { root } = files();
         const config = yield* ServerConfig.ServerConfig;
+        // Reaching T3's own folder too: it stays refused (below).
+        const policy = JSON.stringify({ reach: [root, config.baseDir] });
         const file = NodePath.join(config.stateDir, HOST_READ_POLICY_FILE);
         NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
         NodeFS.writeFileSync(file, policy);
@@ -216,29 +219,89 @@ describe("host read tools: the computer reads a linked call under its own read p
           path: NodePath.join(root, ".env"),
         });
         expect(secret.structuredContent).toMatchObject({ ok: false, kind: "secret" });
+
+        const own = yield* callTool(linkedScope, "host_read", { path: file });
+        expect(own.structuredContent).toMatchObject({ ok: false, kind: "secret" });
       }).pipe(Effect.provide(toolsLayer({}, []))),
   );
 });
 
-describe("host read tools: a read policy that cannot be used turns them off, never reads as empty", () => {
-  const machine = (policy: string | undefined): HostReadMachine => ({
-    platform: "linux",
-    home: NodeOS.homedir(),
-    pathFs: nodeHostPathFs,
-    // These policies never reach a read, so the architecture does not matter.
-    readFs: makeNodeHostReadFs(nodeHostPathFs, "linux", "x64"),
-    policyPath: "/state/host-tools/read-policy.json",
-    policyText: () => Promise.resolve(policy),
-  });
+const machine = (policy: string | undefined): HostReadMachine => ({
+  platform: "linux",
+  home: NodeFS.realpathSync(NodeOS.homedir()),
+  t3Paths: [],
+  pathFs: nodeHostPathFs,
+  // No test opens a file with it, so the architecture does not matter.
+  readFs: makeNodeHostReadFs(nodeHostPathFs, "linux", "x64"),
+  policyPath: "/state/host-tools/read-policy.json",
+  policyText: () => Promise.resolve(policy),
+});
 
+describe("host read tools: T3's own folder is never read, whatever the policy reaches", () => {
+  // `home` and `t3` are under one temp root, which the policy reaches whole.
+  it.each([
+    { where: "in the profile", home: "me", t3: "me/.t3", typed: "me/.t3" },
+    { where: "outside the profile", home: "me", t3: "srv/t3", typed: "srv/t3" },
+    { where: "outside, configured through a link", home: "me", t3: "link", typed: "srv/t3" },
+  ])("$where", async ({ home, t3, typed }) => {
+    const { root } = files();
+    const at = (...names: ReadonlyArray<string>) => NodePath.join(root, ...names);
+    NodeFS.mkdirSync(at(home));
+    NodeFS.mkdirSync(at(typed, "userdata", "secrets"), { recursive: true });
+    NodeFS.writeFileSync(at(typed, "userdata", "secrets", "server-signing-key.bin"), "k");
+    NodeFS.writeFileSync(at(typed, "userdata", "statev2.sqlite"), "db");
+    if (t3 !== typed) NodeFS.symlinkSync(at(typed), at(t3));
+
+    const setup = await hostReadSetup({
+      ...machine(JSON.stringify({ reach: [root], granted: [at(typed)] })),
+      home: at(home),
+      t3Paths: [at(t3)],
+    });
+    if ("off" in setup) throw new Error(setup.off);
+    const { policy, context } = setup;
+    const decided = async (path: string) => {
+      const resolved = await resolveHostPath(path, { platform: "linux", fs: nodeHostPathFs });
+      if (!resolved.ok) throw new Error(resolved.reason);
+      // The one check for a read, and the one a listing of the folder above marks its entry with.
+      const decision = decide({ op: "read", path: resolved }, policy, context);
+      return [decision.ok ? "ok" : decision.kind, isSecretPath(resolved, policy, context)];
+    };
+    for (const name of [
+      "",
+      "userdata",
+      "userdata/secrets/server-signing-key.bin",
+      "userdata/statev2.sqlite",
+    ]) {
+      expect(await decided(at(typed, name))).toEqual(["secret", true]);
+    }
+    expect(await decided(at("notes.txt"))).toEqual(["ok", false]);
+    expect(await decided(at(`${typed}-notes`))).toEqual(["ok", false]);
+  });
+});
+
+describe("host read tools: a read policy that cannot be used turns them off, never reads as empty", () => {
   it.each([
     { policy: undefined, off: "has no read policy" },
     { policy: "{", off: "is not JSON" },
     { policy: '{"reach":[],"everything":true}', off: "unknown keys: everything" },
     { policy: '{"reach":["notes"]}', off: "reach path" },
     { policy: '{"reach":"/"}', off: "reach is not a list of paths" },
-    { policy: '{"extraSecretPatterns":[7]}', off: "cannot be used" },
-  ])("$off", async ({ policy, off }) => {
+    { policy: '{"reach":["/"],"extraSecretPatterns":[7]}', off: "cannot be used" },
+    { policy: '{"reach":["/"],"extraSecretPatterns":null}', off: "cannot be used" },
+    { policy: '{"reach":["/"],"granted":null}', off: "granted is not a list of paths" },
+    { policy: "", off: "is not JSON" },
+    { policy: "null", off: "is not a policy object" },
+    { policy: "false", off: "is not a policy object" },
+    { policy: "0", off: "is not a policy object" },
+    { policy: "[]", off: "is not a policy object" },
+    { policy: '["/"]', off: "is not a policy object" },
+    { policy: '""', off: "is not a policy object" },
+    { policy: '"/home/me/Documents"', off: "is not a policy object" },
+    { policy: "{}", off: "reach is not a list of paths" },
+    { policy: '{"reach":null}', off: "reach is not a list of paths" },
+    { policy: '{"reach":[]}', off: "allows no folder" },
+    { policy: '{"reach":[],"granted":[],"extraSecretPatterns":[]}', off: "allows no folder" },
+  ])("$policy: $off", async ({ policy, off }) => {
     const setup = await hostReadSetup(machine(policy));
     expect("off" in setup && setup.off).toContain(off);
   });

@@ -57,6 +57,7 @@ import {
   HostReadToolResult,
   HostStatToolInput,
   HostStatToolResult,
+  hostToolsCallersOnly,
 } from "../../../hostTools/hostReadTools.ts";
 import { HandoffNowToolResult } from "./handoffNow.ts";
 import {
@@ -399,8 +400,8 @@ const NeedsYouStepTool = Tool.make("needs_you_step", {
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 // Fork (host tools, issue 885): Stage 1's read tools on a linked computer (docs/fork/host-tools.md §9). Listed only for
-// a thread whose project may use host tools here (hostToolsVisibility.ts); a linked machine's call reaches the
-// computer as an outside client, so no EnabledWhen hides them there.
+// a thread whose project may use host tools here (hostToolsVisibility.ts) and to a linked machine, whose call reaches
+// the computer with no thread; any other outside client is not offered them.
 const hostReadDependencies = [
   McpInvocationContext.McpInvocationContext,
   ThreadManagementService.ThreadManagementService,
@@ -420,7 +421,8 @@ const HostReadTool = Tool.make("host_read", {
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true)
-  .annotate(Tool.OpenWorld, true);
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, hostToolsCallersOnly);
 
 const HostStatTool = Tool.make("host_stat", {
   description: "What a path on a linked computer (environmentId) is: kind, size, modified time.",
@@ -434,7 +436,8 @@ const HostStatTool = Tool.make("host_stat", {
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true)
-  .annotate(Tool.OpenWorld, true);
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, hostToolsCallersOnly);
 
 const HostListTool = Tool.make("host_list", {
   description:
@@ -449,7 +452,8 @@ const HostListTool = Tool.make("host_list", {
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true)
-  .annotate(Tool.OpenWorld, true);
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, hostToolsCallersOnly);
 
 export const WaitsToolkit = Toolkit.make(
   WaitForTool,

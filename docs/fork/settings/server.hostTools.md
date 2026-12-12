@@ -53,19 +53,33 @@ then a bad setting, then the computer, then the project.
 ## The computer's read policy
 
 The computer keeps its own policy in `host-tools/read-policy.json` in its T3 state folder
-(`userdata`), written by a person at that computer; no setting and no linked machine can change it.
+(`userdata`), written by a person at that computer. No T3 setting and no host tool changes it, so a
+read-only link cannot. It is not guarded against anything else that runs as you there: a linked machine
+with full access can start an agent on the computer, and that agent can write the file. Until the
+guard service (design §3) owns it, give full access only to machines you trust with the whole computer.
+
 Without that file, or with one that cannot be used, host tools are off on that computer, whatever this
-setting says: an empty policy would still read most of the computer, so it is never assumed.
+setting says. That includes a file that holds no policy object (`null`, `false`, `[]`, a bare string)
+and one that allows no folder (`{}`, or `reach` and `granted` both empty): an empty policy would still
+read most of the computer, so it is never assumed.
 
 ```json
 { "reach": ["/home/me/Documents"], "granted": [], "extraSecretPatterns": [] }
 ```
 
-- `reach`: your data folders (design §4.3 rule 1). Outside them, your profile's config areas and other
-  users' profiles need the owner's ask (a later part), and secrets are never read anywhere.
+- `reach` (required): your data folders (design §4.3 rule 1). Outside them, your profile's config areas
+  and other users' profiles need the owner's ask (a later part); any other file that is not a secret can
+  still be read. Secrets are never read anywhere.
 - `granted`: areas the ask opened; `extraSecretPatterns`: patterns added to the built-in ones.
 - Each path is absolute on that computer; an unknown key, a relative path or a pattern that does not
-  compile turns host tools off there, with the reason in the refusal.
+  compile turns host tools off there, with the reason in the refusal. So does a field that is `null`.
+- T3's own folders there (its home folder with the state folder in it, wherever it is, and `~/.t3`) are
+  refused like a secret, whatever `reach` and `granted` say: they hold the signing key, the sessions, the
+  settings and this file. Project worktrees T3 keeps in that home are refused with it.
+
+The policy is one for every linked machine; it cannot name a link yet. Each answered call is a line in
+the computer's T3 server log: the tool, the path, the answer (never the content), the link, and the
+linked machine's thread as that machine names it.
 
 The computer reads the file on every call, so an edit counts at once. It answers only a call that came
 over a link; on the agent machine a call without `environmentId` is refused. Reading works on Linux
