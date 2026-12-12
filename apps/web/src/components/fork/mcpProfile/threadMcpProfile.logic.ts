@@ -26,6 +26,11 @@ import {
   mcpProfileChoices,
   threadPickPatch,
 } from "../../settings/fork/mcpProfileSettings.logic";
+import {
+  type OutsideInputMenuId,
+  type OutsideInputMenuState,
+  outsideInputMenuItems,
+} from "../hostTools/outsideInputMenu.logic";
 
 /** What the resolver needs of a thread shell (the client's shells hold `null` for no delegation). */
 export type McpProfileShell = Pick<OrchestrationV2ThreadShell, "id" | "projectId" | "lineage"> & {
@@ -285,10 +290,13 @@ const MCP_PROFILE_MENU = "mcp-profile";
 const MCP_PROFILE_MENU_CLEAR = "mcp-profile:clear";
 const PICK_PREFIX = "mcp-profile:pick:";
 
-export type McpProfileMenuId =
+type McpProfileOwnMenuId =
   | typeof MCP_PROFILE_MENU
   | typeof MCP_PROFILE_MENU_CLEAR
   | `${typeof PICK_PREFIX}${string}`;
+
+/** The ids of this entry and of the outside input item drawn after it. */
+export type McpProfileMenuId = McpProfileOwnMenuId | OutsideInputMenuId;
 
 /** What the thread menu needs to show the entry. */
 export interface McpProfileMenuState {
@@ -302,6 +310,11 @@ export interface McpProfileMenuState {
   readonly choices: ReadonlyArray<{ readonly name: string; readonly effect: ThreadPickEffect }>;
   /** False for a client that may not change settings: the entry then only shows the profile. */
   readonly canWrite: boolean;
+  /**
+   * The host tools' "Outside input" item (issue 885), drawn after this entry: both decide which
+   * tools the thread's agents get, and this entry's menu lines carry it.
+   */
+  readonly outsideInput?: OutsideInputMenuState | undefined;
 }
 
 export function mcpProfileMenuState(
@@ -345,6 +358,12 @@ export function mcpProfileMenuItems(
   state: McpProfileMenuState | undefined,
 ): ReadonlyArray<ContextMenuItem<McpProfileMenuId>> {
   if (state === undefined) return [];
+  return [...mcpProfileEntry(state), ...outsideInputMenuItems(state.outsideInput)];
+}
+
+function mcpProfileEntry(
+  state: McpProfileMenuState,
+): ReadonlyArray<ContextMenuItem<McpProfileOwnMenuId>> {
   const entry = {
     id: MCP_PROFILE_MENU,
     label: `MCP profile: ${shortName(state.profile)}`,
@@ -383,15 +402,15 @@ export function mcpProfileMenuItems(
   ];
 }
 
-/** True for an id of this entry. */
-export const isMcpProfileMenuAction = (id: string): id is McpProfileMenuId =>
+/** True for an id of this entry (the outside input item's is not one). */
+export const isMcpProfileMenuAction = (id: string): id is McpProfileOwnMenuId =>
   id === MCP_PROFILE_MENU || id === MCP_PROFILE_MENU_CLEAR || id.startsWith(PICK_PREFIX);
 
 /** The settings patch a click on the entry sends, or null for none (the entry itself, or no change). */
 export function mcpProfileMenuPatch(
   picks: Readonly<Record<string, string>>,
   threadId: string,
-  action: McpProfileMenuId,
+  action: McpProfileOwnMenuId,
 ) {
   if (action === MCP_PROFILE_MENU_CLEAR) return threadPickPatch(picks, threadId, null);
   if (action.startsWith(PICK_PREFIX)) {
