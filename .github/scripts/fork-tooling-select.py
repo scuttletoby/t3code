@@ -105,8 +105,10 @@ WHOLE_TREE = {
 FIXTURES = (
     ('fork-kit/agent-guards/tests/actions-disable.test.py', 'scripts/', 'a path in the shell commands it judges'),
     ('fork-kit/agent-guards/tests/fast.test.py', 'scripts/', 'a path in the shell commands it judges'),
+    ('fork-kit/agent-guards/tests/actions-disable-slow.test.py', 'scripts/', 'a path in the shell commands it judges'),
     ('fork-kit/agent-guards/tests/actions-disable.test.py', 'fork-ci/', 'a path in the pin URLs of the adopt kit'),
     ('fork-kit/agent-guards/tests/fast.test.py', 'fork-ci/', 'a path in the pin URLs of the adopt kit'),
+    ('fork-kit/agent-guards/tests/actions-disable-slow.test.py', 'fork-ci/', 'a path in the pin URLs of the adopt kit'),
     ('fork-kit/review/tests/merge.test.py', '.github/', 'a folder of its temporary repositories'),
     ('fork-kit/review/tests/merge.test.py', 'glob:.github/**', 'a rule in the config of its temporary repositories'),
     ('fork-kit/adopt/tests/adopt.test.py', 'fork-ci/', 'a path in the pin URLs, branches and uses: lines it writes'),
