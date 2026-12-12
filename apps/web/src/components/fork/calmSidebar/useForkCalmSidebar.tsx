@@ -25,6 +25,8 @@ import type { Top } from "./calmSidebarList";
 import { forkAssistantOnAtom, forkThreadRolesAtom } from "./threadRolesAtom";
 // Installs the Role entry's reads and saves for both thread menus (threadRoleMenu.ts).
 import "./threadRoleMenuRuntime";
+// Installs the "Account rule" entry's reads and saves for both thread menus (fork issue 881).
+import "../accountRule/threadAccountRuleMenuRuntime";
 
 /** Whether "Other threads" is open, per device; closed by default. */
 export const CALM_OTHER_EXPANDED_KEY = "t3code:fork:calm-sidebar:other-expanded";
