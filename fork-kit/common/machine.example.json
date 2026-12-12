@@ -101,7 +101,7 @@
     "tokenFile": "file:~/.config/slot-filler/token",
     "scopes": ["user", "system"],
     "allow": ["xdg-desktop-portal*.service", "system:example-vendor-*.service"],
-    "remindHours": 6,
+    "remindHours": 24,
     "holdMinutes": 15,
     "journalLines": 5,
     "stateDir": "~/.local/state/unit-watch"
