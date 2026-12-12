@@ -115,6 +115,7 @@
     "fork-kit/ci-lane/tests/parts.test.py",
     "fork-kit/claude-login/tests/claude-login.test.py",
     "fork-kit/claude-login/tests/install.test.py",
+    "fork-kit/claude-settings/tests/cache_report.test.py",
     "fork-kit/claude-settings/tests/settings.test.py",
     "fork-kit/cleaner/tests/clones.test.py",
     "fork-kit/cleaner/tests/compress.test.py",
